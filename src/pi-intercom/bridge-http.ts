@@ -5,6 +5,7 @@ import { errorMessage, type UnknownRecord } from "../shared/unknown.ts";
 export interface RequestContext {
   readonly signal: AbortSignal;
   readonly requestId: string;
+  readonly onEmptyInboxTimeout: () => void;
   readonly onPeer: (peer: string) => void;
 }
 

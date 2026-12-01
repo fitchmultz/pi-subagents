@@ -5,10 +5,10 @@ import { readBridgeFile, writeBridgeJson } from "./bridge-files.ts";
 import { log } from "./bridge-protocol.ts";
 
 interface Registration {
-  readonly fingerprint: string;
-  readonly name: string;
-  readonly cwd: string;
+  identity: Identity;
   readonly expires: number;
+  retryMs: number;
+  timer?: NodeJS.Timeout | undefined;
 }
 
 interface PresenceOwner {
@@ -18,16 +18,12 @@ interface PresenceOwner {
   readonly restored: (identity: Identity, expires: number) => void;
 }
 
-type PresencePhase =
-  | { readonly kind: "idle" }
-  | { readonly kind: "scheduled"; readonly timer: NodeJS.Timeout }
-  | { readonly kind: "running"; readonly task: Promise<void> }
-  | { readonly kind: "stopped"; readonly task: Promise<void> };
-
 export class PersistentPresence {
   private readonly registrations = new Map<string, Registration>();
-  private phase: PresencePhase = { kind: "idle" };
   private readonly owner: PresenceOwner;
+  private attempts = Promise.resolve();
+  private started = false;
+  private stopped = false;
 
   constructor(owner: PresenceOwner) {
     this.owner = owner;
@@ -35,8 +31,17 @@ export class PersistentPresence {
   }
 
   restoreAll(): void {
+    const restored = new Set<string>();
     for (const identity of this.owner.clients().values()) {
-      this.restore(identity);
+      if (this.restore(identity)) {
+        restored.add(identity.fingerprint256);
+      }
+    }
+    for (const [fp, registration] of this.registrations) {
+      if (!restored.has(fp)) {
+        clearTimeout(registration.timer);
+        this.registrations.delete(fp);
+      }
     }
   }
 
@@ -44,7 +49,7 @@ export class PersistentPresence {
     return join(this.owner.stateDir, `presence-${fingerprint}.json`);
   }
 
-  private restore(identity: Identity): void {
+  private restore(identity: Identity): boolean {
     try {
       const value: unknown = JSON.parse(
         readBridgeFile(this.path(identity.fingerprint256), true, 8192).toString("utf8"),
@@ -58,95 +63,120 @@ export class PersistentPresence {
         Number.isFinite(value.expires) &&
         value.expires > Date.now()
       ) {
-        this.registrations.set(identity.fingerprint256, {
-          fingerprint: identity.fingerprint256,
-          name: identity.name,
-          cwd: identity.cwd,
-          expires: value.expires,
-        });
         this.owner.restored(identity, value.expires);
+        this.register(identity, value.expires);
+        return true;
       }
     } catch {
       // An absent/invalid saved registration never grants a certificate identity.
     }
+    return false;
+  }
+
+  private matching(identity: Identity, expires: number): Registration | undefined {
+    const previous = this.registrations.get(identity.fingerprint256);
+    if (
+      previous?.identity.name === identity.name &&
+      previous.identity.cwd === identity.cwd &&
+      previous.expires === expires
+    ) {
+      return previous;
+    }
+    return undefined;
   }
 
   authenticated(identity: Identity, expires: number): void {
-    const previous = this.registrations.get(identity.fingerprint256);
-    if (
-      previous?.expires === expires &&
-      previous.name === identity.name &&
-      previous.cwd === identity.cwd
-    ) {
+    if (this.matching(identity, expires)) {
       return;
     }
-    const registration = {
+    writeBridgeJson(this.path(identity.fingerprint256), {
       fingerprint: identity.fingerprint256,
       name: identity.name,
       cwd: identity.cwd,
       expires,
-    };
-    writeBridgeJson(this.path(identity.fingerprint256), registration);
+    });
+    this.register(identity, expires);
+  }
+
+  private register(identity: Identity, expires: number): void {
+    const previous = this.matching(identity, expires);
+    if (previous !== undefined) {
+      previous.identity = identity;
+      return;
+    }
+    clearTimeout(this.registrations.get(identity.fingerprint256)?.timer);
+    const registration: Registration = { identity, expires, retryMs: 1000 };
     this.registrations.set(identity.fingerprint256, registration);
-    this.start();
+    if (this.started) {
+      this.schedule(identity.fingerprint256);
+    }
   }
 
   start(): void {
-    if (this.phase.kind === "running" || this.phase.kind === "stopped") {
+    if (this.started || this.stopped) {
       return;
     }
-    this.schedule(0);
-  }
-
-  private schedule(delay: number): void {
-    if (this.phase.kind === "scheduled") {
-      clearTimeout(this.phase.timer);
+    this.started = true;
+    for (const fp of this.registrations.keys()) {
+      this.schedule(fp);
     }
-    const timer = setTimeout(() => {
-      const task = this.maintain().finally(() => {
-        if (this.phase.kind !== "stopped") {
-          this.schedule(15000);
-        }
-      });
-      this.phase = { kind: "running", task };
-    }, delay);
-    this.phase = { kind: "scheduled", timer };
   }
 
-  private async maintain(): Promise<void> {
+  retired(fingerprint: string): void {
+    this.schedule(fingerprint, true);
+  }
+
+  private schedule(fp: string, retry = false): void {
+    const registration = this.registrations.get(fp);
+    if (this.stopped || !registration || registration.timer !== undefined) {
+      return;
+    }
+    const { expires } = registration;
+    const remaining = expires - Date.now();
+    if (remaining <= 0) {
+      this.registrations.delete(fp);
+      return;
+    }
+    const delay = retry ? registration.retryMs : 0;
+    if (retry) {
+      registration.retryMs = Math.min(15000, delay * 2);
+    }
+    registration.timer = setTimeout(
+      () => {
+        // Restoring several pins must not launch competing broker processes.
+        this.attempts = this.attempts.then(() => this.connect(fp, registration));
+      },
+      Math.min(delay, remaining),
+    );
+  }
+
+  private async connect(fp: string, scheduled: Readonly<Registration>): Promise<void> {
+    const registration = this.registrations.get(fp);
+    if (registration !== scheduled) {
+      return;
+    }
+    registration.timer = undefined;
+    if (registration.expires <= Date.now()) {
+      this.registrations.delete(fp);
+      return;
+    }
+    try {
+      await this.owner.connect(registration.identity, registration.expires);
+      registration.retryMs = 1000;
+    } catch {
+      if (this.registrations.get(fp) === registration) {
+        log("presence_retry", { name: registration.identity.name, result: "broker_unavailable" });
+        this.retired(fp);
+      }
+    }
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
     for (const registration of this.registrations.values()) {
-      if (this.phase.kind === "stopped") {
-        return;
-      }
-      const identity = this.owner.clients().get(registration.fingerprint);
-      if (
-        !identity ||
-        identity.name !== registration.name ||
-        identity.cwd !== registration.cwd ||
-        registration.expires <= Date.now()
-      ) {
-        this.registrations.delete(registration.fingerprint);
-        continue;
-      }
-      try {
-        // Each identity has one connection attempt; preserve the native broker's spawn safeguards.
-        await this.owner.connect(identity, registration.expires);
-      } catch {
-        log("presence_retry", { name: identity.name, result: "broker_unavailable" });
-      }
+      clearTimeout(registration.timer);
     }
-  }
-
-  stop(): Promise<void> {
-    const phase = this.phase;
-    if (phase.kind === "stopped") {
-      return phase.task;
-    }
-    if (phase.kind === "scheduled") {
-      clearTimeout(phase.timer);
-    }
-    const task = phase.kind === "running" ? phase.task : Promise.resolve();
-    this.phase = { kind: "stopped", task };
-    return task;
+    this.registrations.clear();
+    await this.attempts;
   }
 }

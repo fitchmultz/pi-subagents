@@ -53,6 +53,8 @@ export class Session {
   private inboxChanged = new AbortController();
   private phase: SessionPhase = { kind: "new" };
   private lease?: NodeJS.Timeout;
+  private emptyPolls = 0;
+  private summaryTimer?: NodeJS.Timeout | undefined;
 
   constructor(owner: SessionOwner, identity: Identity, expires: number) {
     this.owner = owner;
@@ -101,15 +103,15 @@ export class Session {
   }
   private touch(): void {
     clearTimeout(this.lease);
-    this.armLease(IDLE_TIMEOUT);
+    this.armLease(this.inbox.persistent ? Infinity : IDLE_TIMEOUT);
   }
   private armLease(idle: number): void {
-    const due = Math.max(1, Math.min(idle, this.expires - Date.now()));
+    const due = Math.max(1, Math.min(0x7fffffff, idle, this.expires - Date.now()));
     this.lease = setTimeout(() => {
       if (this.expires <= Date.now()) {
         this.close(new Fault(403, "certificate_expired", "Client certificate expired."));
       } else if (due < idle) {
-        // Node can fire before Date.now() reaches the certificate deadline; keep the idle budget.
+        // Long certificate lifetimes exceed Node's timer range. Recheck expiry at each slice.
         this.armLease(idle - due);
       } else {
         this.close(new Fault(410, "lease_expired", "Bridge session idle lease expired."));
@@ -123,7 +125,9 @@ export class Session {
     }
     const controller = new AbortController();
     this.requests.add(controller);
-    this.touch();
+    if (!this.inbox.persistent) {
+      this.touch();
+    }
     return controller;
   }
   end(controller: AbortController): void {
@@ -162,7 +166,10 @@ export class Session {
     this.presence();
     log("registered", this.fields());
   }
-  private async connect(signal: AbortSignal): Promise<void> {
+  get needsConnection(): boolean {
+    return this.phase.kind === "new";
+  }
+  async connect(signal?: AbortSignal): Promise<void> {
     this.guard(signal);
     if (this.phase.kind === "new") {
       const task = Promise.resolve()
@@ -190,7 +197,7 @@ export class Session {
       this.phase = { kind: "connecting", task };
     }
     if (this.phase.kind === "connecting") {
-      await wait(this.phase.task, signal);
+      await (signal === undefined ? this.phase.task : wait(this.phase.task, signal));
     }
     this.guard(signal);
   }
@@ -229,6 +236,7 @@ export class Session {
     });
     this.phase = { kind: "retiring", reason: fault, task };
     clearTimeout(this.lease);
+    this.flushEmptyPolls();
     for (const controller of this.requests) {
       controller.abort(fault);
     }
@@ -324,10 +332,6 @@ export class Session {
     this.guard(signal);
     return peers;
   }
-  async connectedPeers(signal: AbortSignal): Promise<SessionInfo[]> {
-    await this.connect(signal);
-    return this.peers(signal);
-  }
   private async target(to: string, signal: AbortSignal): Promise<SessionInfo> {
     return resolveBridgeTarget(await this.peers(signal), to, this.client.sessionId);
   }
@@ -392,10 +396,15 @@ export class Session {
       const signal = AbortSignal.any([this.inboxChanged.signal, context.signal]);
       const page = read();
       const remaining = deadline - performance.now();
-      if (page.messages.length > 0 || page.lostMessages !== losses || remaining <= 0) {
+      if (page.messages.length > 0 || page.lostMessages !== losses) {
         return page;
       }
-      log("inbox_wait", { ...this.fields(), requestId: context.requestId, after: operation.after });
+      if (remaining <= 0) {
+        if (operation.waitMs > 0) {
+          context.onEmptyInboxTimeout();
+        }
+        return page;
+      }
       try {
         // A nonmatching commit must rearm the same cursor, not start parallel readers.
         await delay(remaining, undefined, { signal });
@@ -405,6 +414,18 @@ export class Session {
         }
       }
       this.guard(context.signal);
+    }
+  }
+  countEmptyPoll(): void {
+    this.emptyPolls++;
+    this.summaryTimer ??= setTimeout(() => this.flushEmptyPolls(), 15 * 60 * 1000);
+  }
+  private flushEmptyPolls(): void {
+    clearTimeout(this.summaryTimer);
+    this.summaryTimer = undefined;
+    if (this.emptyPolls > 0) {
+      log("inbox_wait_summary", { ...this.fields(), count: this.emptyPolls });
+      this.emptyPolls = 0;
     }
   }
   async execute(operation: Operation, context: RequestContext): Promise<UnknownRecord> {

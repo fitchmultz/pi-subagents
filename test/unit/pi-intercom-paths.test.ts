@@ -109,8 +109,12 @@ nodeTest(
     const uid = t.mock.property(process, "getuid", () => fs.statSync(runtimeDir).uid + 1);
     assert.throws(() => prepareBrokerSocketPath(), /Unsafe intercom socket directory/);
     uid.mock.restore();
+    fs.chmodSync(runtimeDir, 0o755);
     assert.equal(prepareBrokerSocketPath(), join(runtimeDir, "broker.sock"));
-    assert.equal(fs.statSync(runtimeDir).mode & 0o777, 0o700);
+    const repaired = fs.statSync(runtimeDir, { bigint: true });
+    assert.equal(repaired.mode & 0o777n, 0o700n);
+    assert.equal(prepareBrokerSocketPath(), join(runtimeDir, "broker.sock"));
+    assert.equal(fs.statSync(runtimeDir, { bigint: true }).ctimeNs, repaired.ctimeNs);
   },
 );
 

@@ -160,7 +160,7 @@ nodeTest(
       await broker.wait(/Intercom broker started/);
       const peer = await agent("known-peer");
       const intruder = await agent("wrong-replier");
-      bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], env);
+      bridge = start("test/fixtures/intercom-bridge-inbox.ts", ["--config", configPath], env);
       const activeBridge = bridge;
       const activeBroker = broker;
       const { url, api, host } = await bridgeApi(activeBridge, credential);
@@ -556,7 +556,7 @@ nodeTest(
           const waiting = api(`inbox?after=${text(full.body.nextCursor)}&waitMs=10000`, undefined, {
             signal: AbortSignal.timeout(3000),
           });
-          await activeBridge.wait(/"event":"inbox_wait"/, offset);
+          await activeBridge.wait(/"event":"fixture_inbox"/, offset);
           const duplicateId = firstMessage(full.body).message.id;
           await peer.send(remoteId, {
             text: "volatile duplicate records a loss",
@@ -672,7 +672,7 @@ nodeTest(
           const asking = api("inbox?waitMs=10000").catch((error: unknown) => ({
             transport: error,
           }));
-          await activeBridge.wait(/"event":"inbox_wait"/, waitingAt);
+          await activeBridge.wait(/"event":"fixture_inbox"/, waitingAt);
           const rotated = parseCredential(await runTool("issue", credentials, "grok-bot"));
           activeBridge.child.kill("SIGHUP");
           await activeBridge.wait(/"event":"allowlist_reloaded"/);
@@ -860,7 +860,7 @@ nodeTest(
       const exited = once(bridge.child, "close");
       bridge.child.kill("SIGKILL");
       await exited;
-      bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], env);
+      bridge = start("test/fixtures/intercom-bridge-inbox.ts", ["--config", configPath], env);
       const restarted = await bridgeApi(bridge, credential);
       assert.deepEqual(messages((await restarted.api("inbox")).body), received);
       let api = restarted.api;
@@ -940,6 +940,7 @@ nodeTest(
         "inbox waits release after commit, respect cursors and never consume mail",
         async () => {
           assertDefined(bridge);
+          const auditFrom = bridge.output().length;
           const started = Date.now();
           const empty = await api("inbox?waitMs=80");
           assert.equal(empty.status, 200);
@@ -951,7 +952,7 @@ nodeTest(
           const waiting = api("inbox?waitMs=10000", undefined, {
             signal: AbortSignal.timeout(3000),
           });
-          await bridge.wait(/"event":"inbox_wait"/, offset);
+          await bridge.wait(/"event":"fixture_inbox"/, offset);
           const passive = await peer.send(remoteId, {
             text: "passive release after durable admission",
             delivery: "passive",
@@ -963,6 +964,14 @@ nodeTest(
             [passive.id],
           );
           assert.equal(firstMessage(released.body).message.delivery, "passive");
+          await bridge.wait(
+            new RegExp(`"requestId":"${text(released.body.requestId)}".*"result":"ok"`),
+            auditFrom,
+          );
+          const audit = bridge.output().slice(auditFrom);
+          assert.ok(!audit.includes(text(empty.body.requestId)));
+          assert.doesNotMatch(audit, /"event":"inbox_wait"/);
+          assert.match(audit, new RegExp(`"event":"received".*"messageId":"${passive.id}"`));
           const db = new DatabaseSync(mailboxPath);
           try {
             const row = db.prepare("SELECT envelope,acked FROM mailbox WHERE id=?").get(passive.id);
@@ -1002,7 +1011,7 @@ nodeTest(
             settled = true;
             return result;
           });
-          await bridge.wait(/"event":"inbox_wait"/, offset);
+          await bridge.wait(/"event":"fixture_inbox"/, offset);
           await peer.send(remoteId, {
             text: "duplicate retained ask must not cause a read spin",
             messageId: ask.id,
@@ -1014,7 +1023,7 @@ nodeTest(
           const futureCursor = String(Number(tail) + 10);
           offset = bridge.output().length;
           const future = api(`inbox?after=${futureCursor}&waitMs=150`);
-          await bridge.wait(new RegExp(`"event":"inbox_wait".*"after":${futureCursor}`), offset);
+          await bridge.wait(new RegExp(`"event":"fixture_inbox".*"after":${futureCursor}`), offset);
           const activeNotice = await peer.send(remoteId, {
             text: "active cursor release",
             delivery: "steer",
@@ -1044,7 +1053,7 @@ nodeTest(
             ],
             { env: cliEnv },
           );
-          await bridge.wait(/"event":"inbox_wait"/, offset);
+          await bridge.wait(/"event":"fixture_inbox"/, offset);
           const cliNotice = await peer.send(remoteId, { text: "maintained CLI longpoll" });
           assert.deepEqual(
             messages(json((await cliWait).stdout)).map((item) => item.message.id),
@@ -1080,7 +1089,7 @@ nodeTest(
           const offset = bridge.output().length;
           const waiting = api("inbox?waitMs=10000", undefined, { signal: cancelled.signal });
           const rejected = assert.rejects(waiting);
-          await bridge.wait(/"event":"inbox_wait"/, offset);
+          await bridge.wait(/"event":"fixture_inbox"/, offset);
           cancelled.abort();
           await rejected;
           await bridge.wait(/"event":"request".*"result":"client_aborted"/, offset);
@@ -1112,7 +1121,7 @@ nodeTest(
               }),
             ),
           );
-          await bridge.wait(/(?:[\s\S]*?"event":"inbox_wait"){8}/, offset);
+          await bridge.wait(/(?:[\s\S]*?"event":"fixture_inbox"){8}/, offset);
           const excess = await api("inbox");
           assert.equal(excess.status, 429);
           assert.equal(record(excess.body.error).code, "too_many_requests");
@@ -1258,7 +1267,7 @@ nodeTest(
       );
 
       await t.test(
-        "lease retirement and broker outage retain obligations and allow offline reads/acks",
+        "persistent presence stays connected without probes and restores after broker disconnect",
         async () => {
           assertDefined(bridge);
           await stop(bridge.child);
@@ -1273,17 +1282,58 @@ nodeTest(
           await bridge.wait(new RegExp(`"messageId":"${obligation.id}"`));
           const beforeLease = messages((await api("inbox")).body);
           const offset = bridge.output().length;
-          bridge.child.kill("SIGUSR2");
-          await bridge.wait(/"result":"lease_expired"/, offset);
+          const advance = async (signal: NodeJS.Signals) => {
+            assertDefined(bridge);
+            const from = bridge.output().length;
+            bridge.child.kill(signal);
+            const output = await bridge.wait(/"event":"fixture_clock"/, from);
+            const clock = output
+              .slice(from)
+              .trim()
+              .split("\n")
+              .map(json)
+              .find((row) => row.event === "fixture_clock");
+            assertDefined(clock);
+            return [clock.clientSockets, clock.lists];
+          };
+          const connected = await advance("SIGALRM");
+          assert.equal(connected[1], 0, "presence never requests the peer list");
+          bridge.child.kill("SIGHUP");
+          await bridge.wait(/"event":"allowlist_reloaded"/, offset);
+          assert.deepEqual(
+            await advance("SIGALRM"),
+            connected,
+            "a healthy connection needs no broker socket probe",
+          );
+          assert.deepEqual(
+            await advance("SIGUSR2"),
+            connected,
+            "persistent presence outlives the idle lease",
+          );
+          assert.ok(!bridge.output().slice(offset).includes('"event":"session_closed"'));
+          for (let i = 0; i < 2; i++) {
+            const timeout = await api("inbox?after=9007199254740991&waitMs=5");
+            assert.equal(timeout.status, 200);
+            assert.deepEqual(messages(timeout.body), []);
+            assert.ok(!bridge.output().includes(text(timeout.body.requestId)));
+          }
+          await advance("SIGQUIT");
+          await bridge.wait(/"event":"inbox_wait_summary".*"count":2/, offset);
           assert.deepEqual(messages((await api("inbox")).body), beforeLease);
           await api("register", {});
           assert.equal(
             (await peer.listSessions()).find((row) => row.id === remoteId)?.pendingAsks,
             1,
           );
+          assert.equal((await api("inbox?after=9007199254740991&waitMs=5")).status, 200);
+          const beforeDisconnect = bridge.output().length;
           assertDefined(broker);
           await stop(broker.child);
-          await bridge.wait(/"result":"broker_disconnected"/, offset);
+          await bridge.wait(/"result":"broker_disconnected"/, beforeDisconnect);
+          assert.match(
+            bridge.output().slice(beforeDisconnect),
+            /"event":"inbox_wait_summary".*"count":1/,
+          );
           assert.deepEqual(messages((await api("inbox")).body), beforeLease);
           assert.deepEqual((await api("ack", { ids: [ordinary.id, obligation.id] })).body.acked, [
             ordinary.id,
@@ -1301,7 +1351,8 @@ nodeTest(
             { name: "saved-sender", cwd: root, model: "fixture" },
             leaseHolder.from.id,
           );
-          await api("register", {});
+          await advance("SIGWINCH");
+          await bridge.wait(/"event":"registered"/, beforeDisconnect);
           const receiving = nextMessage(peer);
           assert.equal(
             (
@@ -1322,12 +1373,12 @@ nodeTest(
         async () => {
           assertDefined(bridge);
           await stop(bridge.child);
-          bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], env);
+          bridge = start("test/fixtures/intercom-bridge-inbox.ts", ["--config", configPath], env);
           api = (await bridgeApi(bridge, credential)).api;
           await api("register", {});
           let offset = bridge.output().length;
           const disconnected = api("inbox?after=9007199254740991&waitMs=10000");
-          await bridge.wait(/"event":"inbox_wait"/, offset);
+          await bridge.wait(/"event":"fixture_inbox"/, offset);
           assertDefined(broker);
           await stop(broker.child);
           const down = await disconnected;
@@ -1341,10 +1392,10 @@ nodeTest(
 
           const clients = config.clients;
           for (const mode of ["revoked", "invalid", "shutdown"]) {
-            // Each transition owns a distinct pending HTTP request, admitted by its audit event.
+            // Each transition owns a distinct pending HTTP request, observed after request-slot admission.
             offset = bridge.output().length;
             const pending = api("inbox?after=9007199254740991&waitMs=10000").catch(() => null);
-            await bridge.wait(/"event":"inbox_wait"/, offset);
+            await bridge.wait(/"event":"fixture_inbox"/, offset);
             if (mode === "shutdown") {
               await stop(bridge.child);
               assert.equal(
@@ -1383,7 +1434,11 @@ nodeTest(
             config.clients = clients;
             writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
             if (mode === "shutdown") {
-              bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], env);
+              bridge = start(
+                "test/fixtures/intercom-bridge-inbox.ts",
+                ["--config", configPath],
+                env,
+              );
               api = (await bridgeApi(bridge, credential)).api;
             } else {
               offset = bridge.output().length;
@@ -1456,7 +1511,7 @@ nodeTest(
           const shortId = text((await shortApi("register", {})).body.sessionId);
           offset = bridge.output().length;
           const pending = shortApi("inbox?waitMs=10000").catch(() => null);
-          await bridge.wait(/"event":"inbox_wait".*"name":"short-lived"/, offset);
+          await bridge.wait(/"event":"fixture_inbox"/, offset);
           const result = await pending;
           assert.ok(result === null || result.body.ok === false);
           await bridge.wait(
@@ -1486,7 +1541,7 @@ nodeTest(
             const waiting = api("inbox?waitMs=10000", undefined, {
               signal: AbortSignal.timeout(3000),
             });
-            await bridge.wait(/"event":"inbox_wait"/, offset);
+            await bridge.wait(/"event":"fixture_inbox"/, offset);
             const rejected = await peer.send(remoteId, { text: "BODY_SENTINEL_NOT_FOR_LOGS" });
             await bridge.wait(
               new RegExp(`"messageId":"${rejected.id}".*"result":"storage_failed"`),

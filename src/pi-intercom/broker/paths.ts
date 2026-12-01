@@ -96,7 +96,9 @@ export function preparePrivateSocketPath(socketPath: string): string {
   if (!stat.isDirectory() || stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid)) {
     throw new Error(`Unsafe intercom socket directory: ${directory}`);
   }
-  fs.chmodSync(directory, 0o700);
+  if ((stat.mode & 0o777) !== 0o700) {
+    fs.chmodSync(directory, 0o700);
+  }
   return socketPath;
 }
 
