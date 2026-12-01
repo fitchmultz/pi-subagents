@@ -199,7 +199,7 @@ nodeTest(
     assert.match(text(contender.error), /Agent ownership is changing/);
     assert.equal(fs.readFileSync(path.join(directory, "actor.lock/process.json"), "utf8"), old);
     const publication = await inspector.before(
-      path.join(repo, "src/agent/process.ts"),
+      path.join(repo, "src/agent/actor-spawn.ts"),
       'write(path.join(dir, "actor.lock", "process.json"),',
     );
     await inspector.resume(breakpoint);

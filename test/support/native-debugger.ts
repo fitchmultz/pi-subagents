@@ -82,6 +82,9 @@ export class NativeDebugger {
     const lineNumber = readFileSync(file, "utf8")
       .split("\n")
       .findIndex((line) => line.includes(operation));
+    if (lineNumber < 0) {
+      throw new Error(`Native breakpoint statement not found in ${file}: ${operation}`);
+    }
     const result = await this.call("Debugger.setBreakpointByUrl", {
       url: pathToFileURL(file).href,
       lineNumber,

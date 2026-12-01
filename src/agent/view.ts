@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { readOutputPage } from "../shared/output-page.ts";
 import { actor, alive, observeAlive } from "./process.ts";
+import { actorKey, localActorAlive } from "./actor-spawn.ts";
 import {
   COMMAND_METADATA_KEYS,
   admissionSchema,
@@ -120,7 +121,9 @@ function processView(base: string, launch: Launch, observed?: ReadonlyMap<string
     ? read(path.join(conversation(base, launch), `exit-${identity.token}.json`), exitSchema)
     : undefined;
   return {
-    live: identity !== undefined && (observed?.get(identity.token) ?? alive(identity)),
+    live:
+      identity !== undefined &&
+      (localActorAlive(identity) ?? observed?.get(actorKey(identity)) ?? alive(identity)),
     exit: exit ?? null,
     exitKnown: exit !== undefined,
   };
@@ -184,7 +187,7 @@ async function observeActors(
   return new Map(
     identities.flatMap((identity, index) => {
       const verdict = verdicts[index];
-      return verdict === undefined ? [] : ([[identity.token, verdict]] as const);
+      return verdict === undefined ? [] : ([[actorKey(identity), verdict]] as const);
     }),
   );
 }

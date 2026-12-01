@@ -111,6 +111,10 @@ if (exposure) {
 if (phase.startsWith("command-polling")) {
   process.env.SINGLE_AGENT_COMMAND_IO = "1";
 }
+if (phase === "bash-seed") {
+  process.env.SINGLE_AGENT_COMMAND_IO = "1";
+  process.env.SINGLE_AGENT_PARENT_EOF = "1";
+}
 if (phase === "usage") {
   process.env.SINGLE_AGENT_JOURNAL_IO = "1";
 }
@@ -573,6 +577,52 @@ const runsTool = () => {
   assert.ok(tool !== undefined, "expected the agent_runs tool");
   return tool;
 };
+async function assertLocalActorAcrossReload(/** @type {string} */ id) {
+  const pid = firstRequest().pid;
+  const processFile = path.join(runDir(id), "actor.lock/process.json");
+  const claim = readValidated(ActorIdentitySchema, processFile);
+  const attachmentFile = path.join(path.dirname(runDir(id)), "attachment.json");
+  const oldAttachment = readValidated(AttachmentSchema, attachmentFile);
+  await until(
+    () => actorTicks().some((tick) => tick.pid === pid),
+    "the actor has checked the parent and its periodic check clock is now held",
+  );
+  await session.reload();
+  const currentAttachment = readValidated(AttachmentSchema, attachmentFile);
+  assert.notEqual(currentAttachment.generation, oldAttachment.generation);
+  assert.equal(currentAttachment.pid, oldAttachment.pid);
+  assert.equal(typeof oldAttachment.lifetime, "string");
+  assert.equal(currentAttachment.lifetime, oldAttachment.lifetime);
+
+  const probes = mock.method(process, "kill");
+  try {
+    const signal = new AbortController().signal;
+    const inspect = await runsTool().execute(
+      "reload-inspect",
+      { action: "inspect", id: id },
+      signal,
+    );
+    const listed = await runsTool().execute("reload-list", { action: "list" }, signal);
+    assert.equal(runDetails(inspect).process?.live, true);
+    assert.equal(runsDetails(listed).runs.find((run) => run.id === id)?.status, "running");
+    const birthProbes = () =>
+      probes.mock.calls.filter(({ arguments: [target, kind] }) => target === pid && kind === 0)
+        .length;
+    assert.equal(birthProbes(), 0, "list and inspect reuse the local handle across reload");
+
+    // The same PID under a different actor generation must use native birth verification.
+    try {
+      write(processFile, { ...claim, token: "different-generation" });
+      const other = await runsTool().execute("other-generation", { action: "list" }, signal);
+      assert.equal(runsDetails(other).runs.find((run) => run.id === id)?.status, "running");
+      assert.ok(birthProbes() > 0, "a different token does not inherit a handle verdict");
+    } finally {
+      write(processFile, claim);
+    }
+  } finally {
+    probes.mock.restore();
+  }
+}
 const delegateTool = () => {
   const tool = session.agent.state.tools.find((candidate) => candidate.name === "delegate");
   assert.ok(tool !== undefined, "expected the delegate tool");
@@ -873,7 +923,7 @@ const NativeStartSchema = obj({ pid: int(), sessionId: str() }, { open: true });
 const nativeStarts = () =>
   publishedRecords("native-actor-starts.jsonl").map(validating(NativeStartSchema));
 /** Actor tick records published by the runtime under test. */
-const ActorTickSchema = obj({ pid: int() }, { open: true });
+const ActorTickSchema = obj({ pid: int(), parentBirthReads: int() }, { open: true });
 const actorTicks = () => publishedRecords("actor-ticks.jsonl").map(validating(ActorTickSchema));
 /** Command poll records published by the runtime under test. */
 const CommandPollSchema = obj(
@@ -1132,7 +1182,6 @@ const NumericExitOutcomeSchema = obj(
   },
   { open: true },
 );
-const AttachmentPidSchema = obj({ pid: int(), identity: opt(str()) }, { open: true });
 const ResultEnvelopeSchema = obj({ result: unknown() }, { open: true });
 const publishedFiles = (/** @type {string} */ directory) =>
   fs.readdirSync(directory).filter((name) => name.endsWith(".json"));
@@ -1523,17 +1572,17 @@ async function backgroundWork() {
 /** Stop cancels the child's job before it aborts the session; the run's result is `stopped`. */
 async function stopBackgroundWork(/** @type {string} */ id, /** @type {string} */ job) {
   const launch = readValidated(LaunchSchema, path.join(runDir(id), "launch.json"));
-  const state = () =>
-    readValidated(
-      StatusSchema,
-      path.join(
-        path.dirname(launch.sessionFile),
-        "background-commands",
-        launch.sessionId,
-        job,
-        "state.json",
-      ),
-    ).status;
+  const directory = path.join(
+    path.dirname(launch.sessionFile),
+    "background-commands",
+    launch.sessionId,
+    job,
+  );
+  // Current forks keep the process state in control/; older forks put it next to job.json.
+  const control = path.join(directory, "control");
+  const file = path.join(fs.existsSync(control) ? control : directory, "state.json");
+  await until(() => fs.existsSync(file), "native background job publishes process state");
+  const state = () => readValidated(StatusSchema, file).status;
   assert.equal(state(), "running");
   const actor = readActorIdentity(runDir(id));
   const exited = () => {
@@ -1787,6 +1836,12 @@ try {
     await until(() => ticks() > settledTick, "real actor liveness tick after admissions");
     const idle = { ticks: ticks(), actor: actorScans(), owner: ownerScans() };
     await until(() => ticks() >= idle.ticks + 3, "three more real actor liveness ticks");
+    const pidTicks = actorTicks().filter((tick) => tick.pid === pid);
+    assert.ok(pidTicks.length > 0, "the actor's command recovery tick is still running");
+    assert.ok(
+      pidTicks.every((tick) => tick.parentBirthReads === 0),
+      "the actor does not launch ps for the owner of its live pipe",
+    );
     const idleScans = {
       actorCommandScans: actorScans() - idle.actor,
       parentCompletionScans: ownerScans() - idle.owner,
@@ -3244,7 +3299,7 @@ try {
       await (phase === "bash-shutdown-timezone" ? stopAcrossZones() : stopWithStaleClaims());
     } else if (phase === "bash-parent-reuse") {
       const file = path.join(path.dirname(runDir(currentRunId())), "attachment.json");
-      const attachment = readValidated(AttachmentPidSchema, file);
+      const attachment = readValidated(AttachmentSchema, file);
       const publishedAt = fs.statSync(file).mtime;
       assert.equal(attachment.pid, process.pid);
       assert.equal(processView(process.pid).group, process.pid, "parent leads its native group");
@@ -3270,6 +3325,9 @@ try {
       fs.writeFileSync(file, JSON.stringify({ ...attachment, pid: bystander.pid }));
       // Retain the attachment's original publication, as a claim predating PID reuse does.
       fs.utimesSync(file, publishedAt, publishedAt);
+      process.kill(process.pid, "SIGKILL");
+    } else if (phase === "bash-seed") {
+      await assertLocalActorAcrossReload(runId);
       process.kill(process.pid, "SIGKILL");
     } else {
       process.kill(process.pid, "SIGKILL");

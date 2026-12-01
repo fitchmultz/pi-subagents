@@ -1,4 +1,5 @@
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { attachmentSchema, type Attachment, type ProcessIdentity } from "./contracts.ts";
 import type { ManagedHost } from "./host.ts";
@@ -40,6 +41,7 @@ export function publishAttachment(
   base: string,
   identity: Omit<ProcessIdentity, "token">,
   generation: string,
+  managed: boolean,
 ): void {
   const lock = new OwnershipLock(base);
   try {
@@ -52,8 +54,27 @@ export function publishAttachment(
     ) {
       throw new Error("Another live main is attached to this session; this main did not attach.");
     }
-    write(file, { ...identity, generation, attached: true });
+    write(file, {
+      ...identity,
+      generation,
+      attached: true,
+      ...(!managed && { lifetime: localLifetime() }),
+    });
   } finally {
     lock.close();
   }
+}
+
+const LIFETIME_KEY = Symbol.for("@fitchmultz/pi-subagents/attachment-lifetime");
+
+/** Reload changes the attachment generation but keeps the same process lifetime. */
+function localLifetime(): string {
+  const host: Record<symbol, unknown> = globalThis;
+  const lifetime = host[LIFETIME_KEY];
+  if (typeof lifetime === "string") {
+    return lifetime;
+  }
+  const token = randomUUID();
+  host[LIFETIME_KEY] = token;
+  return token;
 }

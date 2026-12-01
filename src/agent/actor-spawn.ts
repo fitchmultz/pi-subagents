@@ -1,0 +1,172 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { ChildProcess, spawn } from "node:child_process";
+import { Socket } from "node:net";
+import { fileURLToPath } from "node:url";
+import {
+  readChildProcessIdentity,
+  readProcessClock,
+  trySignalChildTree,
+} from "../shared/post-exit-stdio-guard.ts";
+import { attachmentSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
+import { conversation, read, write } from "./storage.ts";
+import { errorText } from "./host.ts";
+import { notifyInventory } from "./inventory-events.ts";
+
+type ActorKey = Pick<ProcessIdentity, "token" | "pid"> & { readonly directory: string };
+const ACTORS_KEY = Symbol.for("@fitchmultz/pi-subagents/local-actors");
+
+function localActors(): Map<unknown, unknown> {
+  const host: Record<symbol, unknown> = globalThis;
+  const existing = host[ACTORS_KEY];
+  if (existing instanceof Map) {
+    return existing;
+  }
+  const actors = new Map();
+  host[ACTORS_KEY] = actors;
+  return actors;
+}
+
+export function actorKey({ directory, token, pid }: ActorKey): string {
+  return JSON.stringify([path.resolve(directory), token, pid]);
+}
+
+/** Only for observation. Signals always verify a fresh native birth. */
+export function localActorAlive(identity: ActorKey): boolean | undefined {
+  const child = localActors().get(actorKey(identity));
+  return child instanceof ChildProcess
+    ? child.exitCode === null && child.signalCode === null
+    : undefined;
+}
+
+function childEnvironment(launch: Launch): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (
+      key.startsWith("PI_SUBAGENT_") ||
+      ["PI_SESSION_FILE", "PI_SESSION_ID", "PI_INTERCOM_SESSION_NAME"].includes(key)
+    ) {
+      delete env[key];
+    }
+  }
+  return Object.assign(env, {
+    PI_PACKAGE_DIR: launch.sdk,
+    PI_CODING_AGENT_DIR: launch.agentDir,
+    PI_INTERCOM_ROOT_SESSION_ID: launch.owner,
+    PI_INTERCOM_PARENT_SESSION_ID: launch.owner,
+  });
+}
+
+export interface LaunchClaim {
+  readonly spawned: () => void;
+  readonly release: () => void;
+}
+function saveSpawnFailure(dir: string, error: Error): Error {
+  try {
+    write(path.join(dir, "spawn-error.json"), { error: error.message });
+    return error;
+  } catch (failure) {
+    return Object.assign(
+      new Error(`${error.message}; could not save the spawn diagnostic: ${errorText(failure)}`, {
+        cause: error,
+      }),
+      "code" in error ? { code: error.code } : {},
+    );
+  }
+}
+type SpawnOutcome =
+  | { readonly kind: "spawned"; readonly child: ChildProcess; readonly pid: number }
+  | { readonly kind: "failed"; readonly failure: Promise<Error> };
+
+/** Starts the runner, or names the failure that prevented a usable process. */
+function startRunner(
+  base: string,
+  launch: Launch,
+  token: string,
+  claim: LaunchClaim,
+): SpawnOutcome {
+  const dir = conversation(base, launch);
+  const owner = read(path.join(base, "attachment.json"), attachmentSchema);
+  // A managed launcher's lifetime must never depend on a worker's file descriptors.
+  const control =
+    owner?.attached === true && owner.pid === process.pid && owner.lifetime !== undefined
+      ? `${owner.pid}:${owner.lifetime}`
+      : undefined;
+  const log = fs.openSync(path.join(dir, "runner.log"), "a", 0o600);
+  let child: ChildProcess;
+  try {
+    const runner = fileURLToPath(
+      new URL(import.meta.url.endsWith(".ts") ? "./runner.ts" : "./runner.js", import.meta.url),
+    );
+    child = spawn(
+      process.execPath,
+      [runner, base, launch.rootId, token, launch.id, ...(control === undefined ? [] : [control])],
+      {
+        cwd: launch.cwd,
+        env: childEnvironment(launch),
+        detached: true,
+        stdio: control === undefined ? ["ignore", log, log] : ["ignore", log, log, "pipe"],
+      },
+    );
+  } catch (error) {
+    claim.release();
+    fs.closeSync(log);
+    throw error;
+  }
+  const { pid } = child;
+  if (pid === undefined) {
+    claim.release();
+    const failure = new Promise<Error>((resolve) => {
+      child.once("error", (error) => resolve(saveSpawnFailure(dir, error)));
+    });
+    fs.closeSync(log);
+    return {
+      kind: "failed",
+      failure,
+    };
+  }
+  claim.spawned();
+  // The claim is spawned before any later failure: a started runner is never released.
+  fs.closeSync(log);
+  child.on("error", (error) => {
+    write(path.join(dir, "spawn-error.json"), { error: error.message });
+  });
+  return { kind: "spawned", child, pid };
+}
+export async function spawnActor(
+  base: string,
+  launch: Launch,
+  token: string,
+  claim: LaunchClaim,
+): Promise<void> {
+  const dir = conversation(base, launch);
+  const outcome = startRunner(base, launch, token, claim);
+  if (outcome.kind === "failed") {
+    throw await outcome.failure;
+  }
+  const { child, pid } = outcome;
+  const actors = localActors();
+  const key = actorKey({ directory: dir, token, pid });
+  actors.set(key, child);
+  child.on("exit", (code, signal) => {
+    try {
+      write(path.join(dir, `exit-${token}.json`), { pid, code, signal, at: Date.now() });
+    } finally {
+      trySignalChildTree(child, "SIGKILL");
+      actors.delete(key);
+      notifyInventory(base, launch.id);
+    }
+  });
+  const control = child.stdio[3];
+  if (control instanceof Socket) {
+    control.unref();
+  }
+  child.unref();
+  const clock = readProcessClock();
+  write(path.join(dir, "actor.lock", "process.json"), {
+    pid,
+    identity: readChildProcessIdentity(pid) ?? "unverified",
+    token,
+    ...(clock !== undefined ? { clock } : {}),
+  });
+}

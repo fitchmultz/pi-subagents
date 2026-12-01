@@ -1,5 +1,4 @@
 import * as path from "node:path";
-import * as fs from "node:fs";
 import {
   SettingsManager,
   type ExtensionAPI,
@@ -7,8 +6,8 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Container } from "@earendil-works/pi-tui";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
-import { isChild, errorText } from "./host.ts";
-import { launchAt, list, ownerDirectory, runDirectory, read } from "./storage.ts";
+import { errorText } from "./host.ts";
+import { launchAt, list, runDirectory, read } from "./storage.ts";
 import { successorSchema, type Launch } from "./contracts.ts";
 import { readCanonicalResult } from "./usage.ts";
 import { actor, observeAlive } from "./process.ts";
@@ -16,7 +15,6 @@ import { plainText } from "./journal-tail.ts";
 import { pauseLabel, runEscalation, runStatusOf } from "./run-state.ts";
 import { ObservationClient, type Watch } from "./observe-client.ts";
 import { adoptedJournal } from "./saved.ts";
-import { subscribeInventory } from "./inventory-events.ts";
 import type { ObserverRow } from "./observe-chrome.ts";
 import { populateStrip, type WidgetSnapshot } from "./observe-strip.ts";
 
@@ -29,19 +27,17 @@ type InventoryPhase =
   | { readonly kind: "error"; readonly message: string };
 type ScanPhase = { readonly kind: "idle" } | { readonly kind: "running"; rescan: boolean };
 
-class Observer {
+export class Observer {
   private readonly ctx: ExtensionContext;
   private readonly owner: string;
   private readonly base: string;
   private phase: InventoryPhase = { kind: "checking" };
-  private timer?: NodeJS.Timeout | undefined;
   private scanning: ScanPhase = { kind: "idle" };
   /** The open overlay, or undefined while no screen reads this inventory. */
   private screen?: { readonly close: () => void; readonly refresh: () => void } | undefined;
   private readonly rows = new Map<string, ObserverRow>();
   private readonly peers = new Map<string, { token: string; client: ObservationClient }>();
-  private readonly unsubscribeInventory: () => void;
-  private watcher?: fs.FSWatcher | undefined;
+  private readonly changed: () => void;
   private widgetCache?:
     | {
         signature: string;
@@ -52,50 +48,18 @@ class Observer {
   private readonly finished = new Set<string>();
   private pending: string[] = [];
   private total = 0;
-  constructor(ctx: ExtensionContext) {
+  constructor(ctx: ExtensionContext, base: string, changed: () => void) {
     this.ctx = ctx;
     this.owner = ctx.sessionManager.getSessionId();
-    this.base = ownerDirectory(path.resolve(getPiAgentDir()), this.owner);
-    fs.mkdirSync(this.base, { recursive: true, mode: 0o700 });
-    this.unsubscribeInventory = subscribeInventory(this.base, (runId) => this.wake(runId));
-    try {
-      const watcher = fs.watch(this.base, { recursive: true }, (_event, file) => {
-        if (
-          this.watcher === watcher &&
-          this.timer === undefined &&
-          (file === null ||
-            /(?:launch|result|successor|process|escalation|escalation-resolution)\.json$/.test(
-              file,
-            ))
-        ) {
-          this.scan();
-        }
-      });
-      this.watcher = watcher;
-      watcher.on("error", () => {
-        if (this.watcher !== watcher) {
-          return;
-        }
-        watcher.close();
-        this.watcher = undefined;
-        this.scan();
-      });
-    } catch {
-      /* Sparse native execution events still wake inventory without an idle poll. */
-    }
-    this.scan();
+    this.base = base;
+    this.changed = changed;
   }
   dispose(): void {
     if (this.phase.kind === "disposed") {
       return;
     }
     this.phase = { kind: "disposed" };
-    this.unsubscribeInventory();
-    clearInterval(this.timer);
-    this.timer = undefined;
     this.scanning = { kind: "idle" };
-    this.watcher?.close();
-    this.watcher = undefined;
     for (const peer of this.peers.values()) {
       peer.client.close();
     }
@@ -181,17 +145,19 @@ class Observer {
       return [];
     }
   }
-  private wake(runId?: string): void {
+  prioritize(runId: string): void {
     if (this.phase.kind === "disposed") {
       return;
     }
-    if (runId !== undefined && !this.finished.has(runId) && !this.pending.includes(runId)) {
-      this.pending.unshift(runId);
+    if (!this.finished.has(runId)) {
+      this.pending = [runId, ...this.pending.filter((id) => id !== runId)];
     }
-    this.scan();
+  }
+  get needsRefresh(): boolean {
+    return this.pending.length > 0 || [...this.rows.values()].some((row) => row.live);
   }
   /** One scan at a time; triggers during a scan coalesce into one follow-up. */
-  private scan(): void {
+  scan(): void {
     if (this.phase.kind === "disposed") {
       return;
     }
@@ -242,14 +208,7 @@ class Observer {
     this.activity();
     this.widget();
     this.screen?.refresh();
-    const periodic = this.pending.length > 0 || [...this.rows.values()].some((row) => row.live);
-    if (periodic && !this.timer) {
-      this.timer = setInterval(() => this.scan(), 1000);
-      this.timer.unref();
-    } else if (!periodic) {
-      clearInterval(this.timer);
-      this.timer = undefined;
-    }
+    this.changed();
   }
   private activity(): void {
     const visible = this.strip()
@@ -419,7 +378,7 @@ class Observer {
     };
   }
   async show(args: string, ctx: ExtensionContext): Promise<void> {
-    if (ctx.mode !== "tui" || isChild()) {
+    if (ctx.mode !== "tui") {
       ctx.ui.notify("/agents is a read-only interactive main-session view.", "info");
       return;
     }
@@ -461,38 +420,18 @@ class Observer {
       },
     );
   }
-  toolEnded(name: string): void {
-    if (name === "delegate" || name === "agent_runs") {
-      this.scan();
-    }
+  static register(pi: ExtensionAPI, current: () => Observer | undefined): void {
+    pi.registerCommand("agents", {
+      description:
+        "List this parent's children; /agents <run-id or unique 8+ prefix> watches native activity read-only",
+      handler: async (args, ctx) => {
+        const observer = current();
+        if (!observer) {
+          ctx.ui.notify("/agents is a read-only interactive main-session view.", "info");
+          return;
+        }
+        await observer.show(args, ctx);
+      },
+    });
   }
-}
-export default function observe(pi: ExtensionAPI): void {
-  if (isChild()) {
-    return;
-  }
-  let observer: Observer | undefined;
-  const dispose = () => {
-    observer?.dispose();
-    observer = undefined;
-  };
-  pi.on("session_start", (_event, ctx) => {
-    dispose();
-    if (ctx.mode === "tui" && !isChild()) {
-      observer = new Observer(ctx);
-    }
-  });
-  pi.on("session_shutdown", dispose);
-  pi.on("tool_execution_end", (event) => observer?.toolEnded(event.toolName));
-  pi.registerCommand("agents", {
-    description:
-      "List this parent's children; /agents <run-id or unique 8+ prefix> watches native activity read-only",
-    handler: async (args, ctx) => {
-      if (!observer) {
-        ctx.ui.notify("/agents is a read-only interactive main-session view.", "info");
-        return;
-      }
-      await observer.show(args, ctx);
-    },
-  });
 }

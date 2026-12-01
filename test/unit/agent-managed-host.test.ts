@@ -335,6 +335,7 @@ nodeTest(
     const official = await worker(t, "official");
     await official.start();
     assert.equal(attachment("official")?.pid, process.pid);
+    assert.equal(typeof attachment("official")?.lifetime, "string");
     await official.shutdown();
     assert.equal(attachment("official")?.attached, false);
   },
@@ -359,6 +360,7 @@ nodeTest(
       { pid: attachment("handoff")?.pid, attached: attachment("handoff")?.attached },
       { pid: owner.pid, attached: true },
     );
+    assert.equal(attachment("handoff")?.lifetime, undefined, "no worker-owned pipe lifetime");
     const generation = attachment("handoff")?.generation;
     await first.shutdown("handoff");
     assert.equal(
@@ -376,13 +378,26 @@ nodeTest(
       { attached: true, generation },
     );
 
+    const rollback = await worker(t, "handoff", { owner, ready: Promise.resolve(true) });
+    await rollback.start();
+    await until(
+      () => attachment("handoff")?.generation !== generation,
+      "the rollback worker publishes a new attachment after readiness",
+      5_000,
+    );
+    const adopted = attachment("handoff");
+    assert.ok(adopted?.attached === true);
+    assert.equal(adopted.pid, owner.pid);
+    assert.equal(adopted.lifetime, undefined);
+    await rollback.shutdown("handoff");
+
     // Another unready replacement whose user quits releases the launcher-owned children.
     const quitting = await worker(t, "handoff", { owner, ready: Promise.resolve(false) });
     await quitting.start();
     await quitting.shutdown("release");
     assert.deepEqual(
       { attached: attachment("handoff")?.attached, generation: attachment("handoff")?.generation },
-      { attached: false, generation },
+      { attached: false, generation: adopted.generation },
     );
   },
 );

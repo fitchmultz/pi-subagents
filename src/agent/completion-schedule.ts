@@ -3,6 +3,7 @@ export class CompletionSchedule {
   private poll?: NodeJS.Timeout | undefined;
   private hint?: NodeJS.Immediate | undefined;
   private probe?: NodeJS.Timeout | undefined;
+  private probeMs?: number | undefined;
   private readonly scan: () => void;
   private readonly checkHints: () => void;
   constructor(scan: () => void, checkHints: () => void) {
@@ -26,13 +27,18 @@ export class CompletionSchedule {
   }
   /** Recovers change hints the operating system dropped. */
   probeIn(ms: number): void {
+    if (ms === this.probeMs) {
+      return;
+    }
     clearInterval(this.probe);
+    this.probeMs = ms;
     this.probe = setInterval(this.checkHints, ms).unref();
   }
   cancel(): void {
     this.cancelPoll();
     clearInterval(this.probe);
     this.probe = undefined;
+    this.probeMs = undefined;
     clearImmediate(this.hint);
     this.hint = undefined;
   }

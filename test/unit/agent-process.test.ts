@@ -196,22 +196,22 @@ nodeTest(
     const exited = once(goneChild, "exit");
     process.kill(-gone.pid, "SIGKILL");
     await exited;
-    const check = new ParentCheck();
     let stops = 0;
     const stop = () => {
       stops += 1;
     };
+    const check = new ParentCheck(file, stop, []);
 
     attach(gone, "old");
-    const first = check.check(file, stop);
+    const first = check.check();
     // A check in flight absorbs later ticks instead of starting another observation.
-    await Promise.all([first, check.check(file, stop)]);
+    await Promise.all([first, check.check()]);
     assert.equal(stops, 1, "a dead parent detaches the child once");
 
     attach(adopter, "new");
     const observed = t.mock.method(childProcess, "execFile");
     syncBuiltinESMExports();
-    await Promise.all([check.check(file, stop), check.check(file, stop)]);
+    await Promise.all([check.check(), check.check()]);
     t.mock.restoreAll();
     syncBuiltinESMExports();
     assert.equal(
@@ -225,20 +225,20 @@ nodeTest(
     assert.equal(stops, 1, "a live parent keeps the child");
 
     attach(gone, "old");
-    const stale = check.check(file, stop);
+    const stale = check.check();
     // A newer parent adopts the child before the old parent's death is settled.
     attach(adopter, "new");
     await stale;
     assert.equal(stops, 1, "a verdict about a replaced attachment never stops the child");
 
     attach(gone, "new");
-    const abandoned = check.check(file, stop);
+    const abandoned = check.check();
     check.cancel();
     await abandoned;
     assert.equal(stops, 1, "a check settling after its loop ended no longer acts");
 
     attach(adopter, "new", false);
-    const released = check.check(file, stop);
+    const released = check.check();
     assert.equal(stops, 2, "a released attachment detaches at once");
     await released;
   },

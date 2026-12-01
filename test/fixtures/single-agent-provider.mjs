@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import childProcess from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 import { loadNativeAI } from "../support/native-host.ts";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,6 +10,9 @@ import { traceReadSync, traceReaddirSync } from "../support/strict-fixture-fs.ts
 // Observe the actual runner's synchronous command scans, not a replacement Actor.
 function commandIO(/** @type {string} */ root) {
   const original = { open: fs.openSync, close: fs.closeSync };
+  const birthReads = mock.method(childProcess, "execFile");
+  const parent = String(process.ppid);
+  let freezeParentTick = process.env.SINGLE_AGENT_PARENT_EOF === "1";
   /** @type {Map<number, { file: string, opens: number, bytes: number }>} */
   const descriptors = new Map();
   /** @type {{ file: string, opens: number, bytes: number }[]} */ let reads = [];
@@ -16,11 +20,25 @@ function commandIO(/** @type {string} */ root) {
   const tracedOpen = (file, flags, mode) => {
     const fd = original.open(file, flags, mode);
     if (typeof file === "string" && file.endsWith("/attachment.json") && flags === "r") {
-      // The actor's parent liveness check witnesses elapsed loop iterations.
-      fs.appendFileSync(
-        path.join(root, "actor-ticks.jsonl"),
-        JSON.stringify({ pid: process.pid }) + "\n",
-      );
+      // Publish after the check has had a chance to start its birth query.
+      queueMicrotask(() => {
+        if (freezeParentTick) {
+          freezeParentTick = false;
+          const now = performance.now();
+          performance.now = () => now;
+        }
+        const parentBirthReads = birthReads.mock.calls.filter(
+          ({ arguments: [command, args] }) =>
+            typeof command === "string" &&
+            path.basename(command) === "ps" &&
+            Array.isArray(args) &&
+            args.includes(parent),
+        ).length;
+        fs.appendFileSync(
+          path.join(root, "actor-ticks.jsonl"),
+          JSON.stringify({ pid: process.pid, parentBirthReads }) + "\n",
+        );
+      });
     }
     if (typeof file === "string" && file.includes("/commands/") && flags === "r") {
       const count = { file: path.basename(file), opens: 1, bytes: 0 };
