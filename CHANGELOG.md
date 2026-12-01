@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.82 - 2026-12-01
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Quiet idle Intercom bridge connections and inbox audits (PSA-224) (#510) ([beaa485](https://github.com/fitchmultz/pi-subagents/commit/beaa4851df5ff1252009d2483280ac6beff9c371))
+
+### What's Changed
+
+- Quiet idle Intercom bridge connections and inbox audits (PSA-224) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/510
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.81...v0.52.82
+
 ## 0.52.81 - 2026-12-01
 
 <!-- npm-release:unreleased:start -->
