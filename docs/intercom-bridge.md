@@ -36,6 +36,11 @@ unless `--audit PATH` names an owned 0600 file. That file moves to `PATH.1`,
 replacing any older one, before it would pass 32 MiB, so the two files stay
 under 64 MiB together. Keep logs private.
 
+An `inbox_wait_summary` records the number of empty long-poll timeouts for one
+identity. The bridge writes the count 15 minutes after the first such timeout,
+or sooner if the session closes. Reads that return mail or report a new loss,
+immediate reads (`waitMs=0`), and failed requests still log individually.
+
 A rejected connection records its `remote` TCP address and port, a `reason`, and
 the presented certificate's `fingerprint` and pinned `name` when there are any.
 Behind Tailscale Serve the remote end is the forwarder's loopback address. A TCP
@@ -171,7 +176,10 @@ available while the broker is unavailable.
 ## Wake and cold recovery
 
 Authenticated presence is durably recorded and restored only for current,
-unexpired pins. Each private SQLite mailbox uses the proven FULL-sync owner.
+unexpired pins. A restored identity stays connected without polling the broker or
+renewing an idle lease. After a disconnect, the helper retries after one second
+and doubles the delay on failure, up to 15 seconds. Expiry or allowlist removal
+stops retries. Each private SQLite mailbox uses the proven FULL-sync owner.
 Mailbox commits schedule fallback after a short durable postcommit ACK grace
 (target two seconds), independent of consumer polling. Passive mail never wakes.
 ACK retires notification intent; webhook HTTP acceptance alone does not.

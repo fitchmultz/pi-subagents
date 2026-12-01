@@ -30,6 +30,7 @@ class RequestProgress {
   session?: Session | undefined;
   controller?: AbortController | undefined;
   peer?: string | undefined;
+  emptyInboxTimeout = false;
   private deadline?: NodeJS.Timeout | undefined;
   private scope: ReturnType<typeof cancellationScopeFor> = "session";
   admit(session: Session, scope: ReturnType<typeof cancellationScopeFor>): AbortController {
@@ -91,17 +92,16 @@ class Bridge {
         clients: () => this.config.clients,
         restored: (identity, expires) => this.deliveries.session(identity, expires),
         connect: async (identity, expires) => {
-          await spawnBrokerIfNeeded(process.execPath, []);
-          if (!this.allowed(identity)) {
+          if (!this.allowed(identity) || expires <= Date.now()) {
             return;
           }
-          const session = this.session(identity, expires);
-          const controller = session.begin();
-          try {
-            await session.connectedPeers(controller.signal);
-          } finally {
-            session.end(controller);
+          if (this.sessions.get(identity.fingerprint256)?.needsConnection !== false) {
+            await spawnBrokerIfNeeded(process.execPath, []);
+            if (!this.allowed(identity) || expires <= Date.now()) {
+              return;
+            }
           }
+          await this.session(identity, expires).connect();
         },
       });
     }
@@ -191,6 +191,7 @@ class Bridge {
           retired: (fp, generation) => {
             if (this.sessions.get(fp)?.generation === generation) {
               this.sessions.delete(fp);
+              this.presence?.retired(fp);
             }
           },
         },
@@ -288,6 +289,7 @@ class Bridge {
       log("allowlist_reloaded", { result: "accepted", clients: next.clients.size });
     } catch {
       this.config = { ...this.config, clients: new Map() };
+      this.presence?.restoreAll();
       this.deliveries.reload();
       for (const session of this.sessions.values()) {
         session.close(
@@ -412,12 +414,19 @@ class Bridge {
       const data = await session.execute(operation, {
         signal,
         requestId,
+        onEmptyInboxTimeout: () => {
+          progress.emptyInboxTimeout = true;
+        },
         onPeer: (id) => {
           progress.peer = id;
         },
       });
       session.guard(signal);
-      log("request", { ...session.fields(), requestId, peer: progress.peer, result: "ok" });
+      if (progress.emptyInboxTimeout) {
+        session.countEmptyPoll();
+      } else {
+        log("request", { ...session.fields(), requestId, peer: progress.peer, result: "ok" });
+      }
       reply(res, requestId, 200, { ok: true, ...data });
     } catch (error) {
       const fault =
