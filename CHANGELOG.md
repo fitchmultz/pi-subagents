@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.81 - 2026-12-01
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Reduce subagent polling and share owner watches (PSA-223) (#509) ([16ec24a](https://github.com/fitchmultz/pi-subagents/commit/16ec24a59fd9d5f20fcf1bd08549951d6cbb6bb6))
+
+### What's Changed
+
+- Reduce subagent polling and share owner watches (PSA-223) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/509
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.80...v0.52.81
+
 ## 0.52.80 - 2026-11-27
 
 <!-- npm-release:unreleased:start -->
