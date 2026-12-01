@@ -730,7 +730,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
               await runtime.dispose();
             }
           } finally {
-            mode.stop();
+            await Promise.try(mode.stop.bind(mode));
             restoreEnvironment(prior);
             await cleanupActors(root);
           }
@@ -1355,7 +1355,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       assert.equal(runtime.session.isStreaming, false);
       await runtime.dispose();
       work.disposed = true;
-      mode.stop();
+      await Promise.try(mode.stop.bind(mode));
       await newCommand;
       assert.equal(terminal.input, undefined, "native terminal transport is stopped");
     },
@@ -1541,7 +1541,7 @@ nodeTest(
         try {
           await runtime.dispose();
         } finally {
-          mode.stop();
+          await Promise.try(mode.stop.bind(mode));
           opens.restore();
           probes.restore();
           scans.restore();
@@ -1899,7 +1899,7 @@ nodeTest(
     });
     t.after(async () => {
       await runtime.dispose();
-      mode.stop();
+      await Promise.try(mode.stop.bind(mode));
     });
     await mode.init();
     assert.ok(view instanceof TuiAltScreen);
