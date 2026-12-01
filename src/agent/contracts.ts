@@ -262,6 +262,7 @@ export const attachmentSchema = obj(
     ...processIdentityFields,
     generation: str(),
     attached: bool(),
+    lifetime: opt(str()),
   },
   { open: true },
 );

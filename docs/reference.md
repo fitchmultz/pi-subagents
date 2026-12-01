@@ -151,14 +151,18 @@ available; no other directory is substituted. A pre-existing ambiguous actor
 claim still requires inspection and is not removed automatically. Official Pi
 keeps idle children resident. Parent exit or session replacement stops its actors and verified owned
 native shells, allowing native abort a short grace period before escalation.
-Actors also watch for parent death, including a hard kill. Ordinary extension
-reload keeps children alive because the parent has not exited.
+Actors also watch for parent death, including a hard kill. When the spawner
+owns the child, the operating system closes a control pipe as soon as the
+spawner exits. The child rereads the current attachment before stopping.
+An ordinary extension reload leaves the pipe open and keeps children alive.
 
 Under a fitchmultz/pi fork launcher that provides `ctx.managedHost`, the launcher
 that survives `pi restart` and `/restart` owns child lifetime instead of the worker
 process. A restart keeps children running; the replacement attaches and delivers
 their completions only after it becomes ready, and startup rollback keeps them too.
 Quitting, including quitting a replacement before it is ready, still stops them.
+Children of a managed launcher, or children adopted by a different owner,
+check the recorded owner's process identity instead of relying on a worker's pipe.
 After upgrading, relaunch the full CLI once: a worker started by an already-running
 older launcher has no `managedHost`, so restart still stops children with the old
 worker. Official Pi, SDK, print and RPC sessions keep worker-lifetime ownership.
@@ -355,22 +359,23 @@ outside `actor.lock` and are never unlinked. Contention refuses the operation
 without waiting or reclaiming a live lock; retry after the other operation finishes.
 Closing the connection or process exit releases the OS lock.
 
-After that, the main reconciles when its owner directory, an unfinished run's
-`result.json`, a pending-accounting child journal or the retired legacy result
-directory changes, and after settlement or `agent_runs` controls. A change only
-starts reconciliation; canonical results, admissions and journal receipts still
-decide delivery. Directories the platform cannot watch, and failed reconciliations,
-fall back to the previous 200 ms polling. An idle main does no recurring scan.
-Instead, once a second it stats the inputs the last reconciliation read (the owner
-and legacy directories and each awaited file) and reconciles if any changed. A
-change notification the OS drops, or a legacy directory created after attachment,
-therefore delays delivery by at most about a second.
+Completion delivery and the interactive inventory share non-recursive directory
+watches. The main watches its owner directory and the directories that hold
+unfinished run metadata, pending-accounting journals, and retired legacy results.
+Child exits, settlement, and `agent_runs` controls can also trigger reconciliation.
+Change hints trigger fresh reads; canonical results, admissions, and journal
+receipts decide delivery. A required watch or reconciliation that fails falls
+back to 200 ms polling.
+
+To recover dropped hints, the main checks input timestamps once a second while
+it is tracking active runs, awaiting results, or waiting for accounting. With
+none of those, it checks every 15 seconds and reconciles only if an input changed.
+A watched change still wakes an idle main immediately.
 
 Actors admit durable commands the same way: a change to their `commands`
-directory, a stop or a deferred run starts a scan. Their one-second parent
-liveness check also rechecks the directory for changes, so a dropped notification
-delays admission by at most that check. Without a watch, actors poll every 100 ms
-as before.
+directory, a stop or a deferred run starts a scan. A one-second recovery check
+rechecks the directory for changes even when a control pipe handles parent death.
+Without a watch, actors poll every 100 ms as before.
 
 Completion notices use steering, not follow-up delivery. A busy parent receives
 results at the next native tool boundary; it need not finish its task first.
@@ -412,7 +417,7 @@ the native parent is replaced; it stays while saved runs are still being checked
 a footer-only count.
 Use Up/Down to select, Enter to watch, and Escape to return/close (the displayed
 hints follow Pi's configured selection keys). `/agents <exact-run-id>` opens that
-run directly. Children and print/RPC modes do not install a watcher.
+run directly. Children and print/RPC modes do not install the interactive observer.
 
 If native opening migrates an older-format journal, an existing reader rejects its
 changed generation. Reopen the conversation to index the migrated journal.

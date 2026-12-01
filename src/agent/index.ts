@@ -33,12 +33,10 @@ import {
   successor,
   write,
 } from "./storage.ts";
-import { notifications, deliver, settle } from "./notifications.ts";
+import { settle } from "./notifications.ts";
 import { prepareLaunch } from "./launch.ts";
 import { renderReceipt, renderInventory, renderInspection } from "./view.ts";
-import { legacyInputDirectories, reconcileLegacy } from "./legacy.ts";
-import { pathStamp } from "./wake.ts";
-import { CompletionWatches } from "./completion-watches.ts";
+import { CompletionCoordinator } from "./completion-coordinator.ts";
 import { savedContinuation } from "./saved.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
@@ -46,11 +44,11 @@ import { executionCwd } from "./cwd.ts";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import { registerCompactMessages } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
-import { CompletionSchedule } from "./completion-schedule.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { OverseerController } from "./overseer.ts";
 import { attachParentSkeptic } from "./overseer-parent-skeptic.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
+import type { Observer } from "./observe.ts";
 
 const CONTINUE_PROMPT_REQUIRED =
   'continue requires the entire new prompt. Pass prompt or use action: "inspect" to check whether the run is paused at a checkpoint.';
@@ -58,22 +56,16 @@ const CONTINUE_PROMPT_REQUIRED =
 class AgentRuntime {
   private attachment: AttachmentState = { kind: "detached" };
   private readonly reporter = new BackgroundReporter(() => this.ctx);
-  private readonly watches: CompletionWatches;
-  private readonly schedule = new CompletionSchedule(
-    () => this.scan(),
-    () => this.recover(),
-  );
-  private awaited: ReadonlySet<string> = new Set();
-  private observed = new Map<string, string>();
+  private readonly completion: CompletionCoordinator;
   private attachmentTail: Promise<void> = Promise.resolve();
   private readonly shutdown = new AbortController();
   private readonly child = isChild();
   private readonly agentDir = path.resolve(getPiAgentDir());
   private readonly pi: ExtensionAPI;
   private readonly overseer: OverseerController;
-  constructor(pi: ExtensionAPI) {
+  constructor(pi: ExtensionAPI, ObserverView: typeof Observer | undefined) {
     this.pi = pi;
-    this.watches = new CompletionWatches(this.reporter, this.wake);
+    this.completion = new CompletionCoordinator(pi, this.reporter, ObserverView);
     this.overseer = new OverseerController(pi, () =>
       this.attachment.kind === "attached" ? this.base : undefined,
     );
@@ -119,54 +111,6 @@ class AgentRuntime {
       throw new Error(message);
     }
   }
-  private readonly wake = (): void => this.schedule.wake();
-  private readonly recover = (): void => {
-    for (const [file, seen] of this.observed) {
-      if (pathStamp(file) !== seen) {
-        this.wake();
-        return;
-      }
-    }
-  };
-  private readonly scan = (): void => {
-    this.schedule.cancelPoll();
-    if (this.stopping || this.attachment.kind !== "attached" || this.child) {
-      return;
-    }
-    const { context } = this.attachment.binding;
-    const inputs = () => [this.base, ...legacyInputDirectories(), ...this.awaited];
-    const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
-    let reconciled = true;
-    try {
-      const { notices, awaited } = notifications(context, this.base, this.owner);
-      this.awaited = awaited;
-      notices.unshift(...reconcileLegacy(context, this.reporter));
-      deliver(this.pi, context, notices);
-      if (notices.length > 0) {
-        notifyInventory(this.base);
-      }
-      this.reporter.recover("completion-scan");
-    } catch (error) {
-      reconciled = false;
-      this.reporter.report(
-        "completion-scan",
-        `Agent completion reconciliation: ${errorText(error)}`,
-      );
-    }
-    this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
-    const next = this.watches.update(this.base, legacyInputDirectories(), this.awaited);
-    if (!reconciled || next === "poll") {
-      this.schedule.pollIn(200);
-    } else if (next === "rescan") {
-      this.wake();
-    }
-  };
-  private unwatch(): void {
-    this.schedule.cancel();
-    this.observed.clear();
-    this.watches.close();
-    this.awaited = new Set();
-  }
   private start(context: ExtensionContext): Promise<void> | undefined {
     if (this.stopping) {
       return;
@@ -205,7 +149,7 @@ class AgentRuntime {
     return attempt;
   }
   private async attach(binding: AttachmentBinding): Promise<void> {
-    this.unwatch();
+    this.completion.close();
     const attaching: AttachmentState = { kind: "attaching", binding, generation: randomUUID() };
     this.attachment = attaching;
     try {
@@ -214,14 +158,18 @@ class AgentRuntime {
         return;
       }
       await fs.promises.mkdir(binding.base, { recursive: true, mode: 0o700 });
-      publishAttachment(binding.base, ownIdentity(binding.host?.owner.pid), attaching.generation);
+      publishAttachment(
+        binding.base,
+        ownIdentity(binding.host?.owner.pid),
+        attaching.generation,
+        binding.host !== undefined,
+      );
       if (this.stopping) {
         return;
       }
       this.attachment = { ...attaching, kind: "attached" };
       this.overseer.publishLive(binding.base);
-      this.schedule.pollIn(200);
-      this.schedule.probeIn(1000);
+      this.completion.start(binding);
     } catch (error) {
       this.attachment = { ...attaching, kind: "failed" };
       throw error;
@@ -229,7 +177,7 @@ class AgentRuntime {
   }
   private async dispose(retain: boolean): Promise<void> {
     this.reporter.shutdown();
-    this.unwatch();
+    this.completion.close();
     this.shutdown.abort();
     try {
       await this.attachmentTail;
@@ -408,7 +356,7 @@ class AgentRuntime {
       const all = list(this.base).map((id) => launchAt(this.base, id, this.owner));
       return renderInventory(this.base, all, this.ctx, input);
     }
-    this.scan();
+    this.completion.scan();
     if (input.id === undefined) {
       throw new Error("id is required.");
     }
@@ -438,6 +386,7 @@ class AgentRuntime {
     if (!this.child) {
       this.overseer.register();
       attachParentSkeptic(this.pi, () => this.overseer.current);
+      this.completion.registerView();
     }
     serveParked(
       this.pi,
@@ -450,10 +399,10 @@ class AgentRuntime {
         this.attachment.kind === "attached" &&
         settle(this.owner, context.hasPendingMessages() || event.context.pendingMessages.length > 0)
       ) {
-        this.wake();
+        this.completion.wake();
       }
     });
-    this.pi.on("agent_settled", () => this.scan());
+    this.pi.on("agent_settled", () => this.completion.scan());
     this.pi.on("session_shutdown", (event) =>
       this.dispose(event.reason === "reload" || retainsChildren(event)),
     );
@@ -495,7 +444,7 @@ class AgentRuntime {
     );
   }
 }
-export default function agents(pi: ExtensionAPI): void {
+export default function agents(pi: ExtensionAPI, ObserverView?: typeof Observer): void {
   rememberSDK(loadedSDK);
-  new AgentRuntime(pi).register();
+  new AgentRuntime(pi, ObserverView).register();
 }

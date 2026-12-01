@@ -25,7 +25,7 @@ process.on("message", (message: unknown) => {
       held?.close();
       held = undefined;
     } else if (action === "attach") {
-      publishAttachment(base, ownIdentity(), `main-${process.pid}`);
+      publishAttachment(base, ownIdentity(), `main-${process.pid}`, false);
     } else if (action === "ensure" || action === "spawn-failure") {
       // Real runners stop at Node's native entry, before SDK/provider effects.
       process.env.NODE_OPTIONS = "--inspect-brk=127.0.0.1:0";

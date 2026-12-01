@@ -97,7 +97,7 @@ async function launchChild(
     }
   });
 
-  publishAttachment(base, ownIdentity(), randomUUID());
+  publishAttachment(base, ownIdentity(), randomUUID(), false);
   const id = randomUUID();
   const dir = runDirectory(base, id);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

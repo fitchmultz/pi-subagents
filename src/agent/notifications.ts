@@ -217,16 +217,14 @@ function noteNotice(launch: Launch, note: OverseerNote): Completion {
 
 function inspectRunEscalation(
   base: string,
-  owner: string,
-  id: string,
+  launch: Launch,
   awaited: Set<string>,
 ): { launch: Launch; escalation: Escalation } | undefined {
-  const launch = launchAt(base, id, owner);
   const live = activeOverseer(base, launch);
   if (!live.enabled) {
     return undefined;
   }
-  const dir = runDirectory(base, id);
+  const dir = runDirectory(base, launch.id);
   const escFile = path.join(dir, "escalation.json");
   awaited.add(escFile);
   const escalation = readEscalation(escFile);
@@ -280,29 +278,27 @@ function collectNoteNotices(input: {
 
 function pendingNotesForRun(input: {
   readonly base: string;
-  readonly owner: string;
-  readonly id: string;
-  readonly launch?: Launch | undefined;
+  readonly launch: Launch;
   readonly where: "file" | "memory";
   readonly getSeen: () => ReadonlySet<string>;
   readonly awaited: Set<string>;
 }): Completion[] {
-  const { base, owner, id, where, getSeen, awaited } = input;
+  const { base, launch, where, getSeen, awaited } = input;
+  const { id } = launch;
   awaited.add(path.join(runDirectory(base, id), "overseer-notes.json"));
   const notes = readOverseerNotes(base, id);
   if (notes.length === 0) {
     return [];
   }
-  const launch = input.launch ?? launchAt(base, id, owner);
   return collectNoteNotices({ launch, notes, where, seen: getSeen() });
 }
 
 function pendingOverseerNotices(
   ctx: Pick<ExtensionContext, "sessionManager">,
-  options: { base: string; owner: string; unsettledIds: readonly string[]; awaited: Set<string> },
+  options: { base: string; owner: string; unfinished: readonly Launch[]; awaited: Set<string> },
 ): Completion[] {
-  const { base, owner, unsettledIds, awaited } = options;
-  if (unsettledIds.length === 0) {
+  const { base, owner, unfinished, awaited } = options;
+  if (unfinished.length === 0) {
     return [];
   }
   let seenEsc: ReadonlySet<string> | undefined;
@@ -313,8 +309,8 @@ function pendingOverseerNotices(
   };
   const where = ctx.sessionManager.getSessionFile() === undefined ? "memory" : "file";
   const notices: Completion[] = [];
-  for (const id of unsettledIds) {
-    const found = inspectRunEscalation(base, owner, id, awaited);
+  for (const launch of unfinished) {
+    const found = inspectRunEscalation(base, launch, awaited);
     if (found !== undefined) {
       seenEsc ??= escalationReceipts(ctx.sessionManager, owner);
       const notice = collectEscalationNotice({ found, owner, where, seen: seenEsc });
@@ -325,9 +321,7 @@ function pendingOverseerNotices(
     notices.push(
       ...pendingNotesForRun({
         base,
-        owner,
-        id,
-        launch: found?.launch,
+        launch,
         where,
         getSeen: getSeenNotes,
         awaited,
@@ -400,7 +394,10 @@ interface Scan {
   readonly known: ReadonlyMap<string, Settled>;
   readonly settled: Map<string, Settled>;
 }
-function completedRun({ base, owner, known, settled }: Scan, id: string): Completed | undefined {
+function completedRun(
+  { base, owner, known, settled }: Scan,
+  id: string,
+): Completed | { unfinished: Launch } {
   const directory = runDirectory(base, id);
   const launch = stamp(path.join(directory, "launch.json"));
   const result = stamp(path.join(directory, "result.json"));
@@ -416,7 +413,7 @@ function completedRun({ base, owner, known, settled }: Scan, id: string): Comple
   }
   const loaded = load(base, id, owner);
   if (loaded.result === undefined) {
-    return;
+    return { unfinished: loaded.launch };
   }
   const order = { endedAt: loaded.result.endedAt, createdAt: loaded.launch.createdAt };
   const pending = accountingState(loaded.result).kind === "pending" ? loaded : undefined;
@@ -429,7 +426,7 @@ function completed(
   base: string,
   owner: string,
   awaited: Set<string>,
-  unsettledIds: string[],
+  unfinished: Launch[],
 ): Completed[] {
   const key = JSON.stringify([base, owner]);
   const scan = {
@@ -440,13 +437,15 @@ function completed(
   };
   const runs = list(base).flatMap((id) => {
     const run = completedRun(scan, id);
-    if (run === undefined) {
+    if ("unfinished" in run) {
       awaited.add(path.join(runDirectory(base, id), "result.json"));
-      unsettledIds.push(id);
-    } else if (run.loaded && accountingState(run.loaded.result).kind === "pending") {
+      unfinished.push(run.unfinished);
+      return [];
+    }
+    if (run.loaded && accountingState(run.loaded.result).kind === "pending") {
       awaited.add(run.loaded.launch.sessionFile);
     }
-    return run ?? [];
+    return run;
   });
   settledRuns.delete(key);
   settledRuns.set(key, scan.settled);
@@ -463,6 +462,7 @@ function completed(
 export interface Reconciliation {
   readonly notices: Completion[];
   readonly awaited: ReadonlySet<string>;
+  readonly unfinished: readonly Launch[];
 }
 export function notifications(
   ctx: Pick<ExtensionContext, "sessionManager">,
@@ -471,9 +471,9 @@ export function notifications(
 ): Reconciliation {
   const notices: Completion[] = [];
   const awaited = new Set<string>();
-  const unsettledIds: string[] = [];
-  const runs = completed(base, owner, awaited, unsettledIds);
-  notices.push(...pendingOverseerNotices(ctx, { base, owner, unsettledIds, awaited }));
+  const unfinished: Launch[] = [];
+  const runs = completed(base, owner, awaited, unfinished);
+  notices.push(...pendingOverseerNotices(ctx, { base, owner, unfinished, awaited }));
   const receipts = runs.length === 0 ? undefined : completionReceipts(ctx.sessionManager, owner);
   const where = ctx.sessionManager.getSessionFile() === undefined ? "memory" : "file";
   for (const run of runs) {
@@ -496,5 +496,5 @@ export function notifications(
       notices.push(notification(base, loaded.launch, loaded.result));
     }
   }
-  return { notices, awaited };
+  return { notices, awaited, unfinished };
 }

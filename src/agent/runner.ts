@@ -45,7 +45,7 @@ class Actor {
   private stopPhase: StopPhase = { kind: "active" };
   private nextParentCheck = 0;
   private parkOutcome: ParkOutcome = "resident";
-  private readonly parent = new ParentCheck();
+  private readonly parent: ParentCheck;
   // Raised when durable commands may need admission: change hints and stop.
   private readonly wake = new Wake();
   // A deferred run waits for an idle session, which has no command-file event.
@@ -63,6 +63,7 @@ class Actor {
     this.base = base;
     this.initial = initial;
     this.token = token;
+    this.parent = new ParentCheck(path.join(base, "attachment.json"), this.stop, this.errors);
     this.sentinel = new OverseerSentinel({
       base,
       activeLaunch: () => (this.work.kind === "running" ? this.work.launch : initial),
@@ -336,10 +337,7 @@ class Actor {
     if (!this.stopping && now >= this.nextParentCheck) {
       this.nextParentCheck = now + 1000;
       // One observation at a time; a slow one keeps the regular schedule.
-      const file = path.join(this.base, "attachment.json");
-      this.parent.check(file, this.stop).catch((error: unknown) => {
-        this.errors.push(errorText(error));
-      });
+      this.parent.check().catch((error: unknown) => this.errors.push(errorText(error)));
     }
     return this.stopping && this.work.kind === "idle" && (this.actor?.session.isIdle ?? true);
   }
@@ -480,7 +478,7 @@ class Actor {
     });
     parked.adopt();
   }
-  async serve(): Promise<void> {
+  async serve(control: string | undefined): Promise<void> {
     let runtime: Runtime | undefined;
     let parked: Parking | undefined;
     let parkedBeforeOpen: string | undefined;
@@ -492,6 +490,7 @@ class Actor {
       runtime = await this.start(sdk, parked);
       process.on("SIGTERM", this.stop);
       process.on("SIGINT", this.stop);
+      this.parent.watch(control);
       await this.admitCommands(runtime, parked);
       if (this.work.kind === "running") {
         await this.work.task;
@@ -530,8 +529,8 @@ class Actor {
     process.exit();
   }
 }
-const [base, rootId, token, firstId] = process.argv.slice(2);
+const [base, rootId, token, firstId, control] = process.argv.slice(2);
 if (base === undefined || rootId === undefined || token === undefined || firstId === undefined) {
   throw new Error("Expected saved conversation and actor claim.");
 }
-await new Actor(base, launchAt(base, firstId, path.basename(base)), token).serve();
+await new Actor(base, launchAt(base, firstId, path.basename(base)), token).serve(control);

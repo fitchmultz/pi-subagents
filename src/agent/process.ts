@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,7 +14,7 @@ import { agentObservationSocketPath } from "../pi-intercom/broker/paths.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { processSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { conversation, enqueue, read, write } from "./storage.ts";
-import { errorText } from "./host.ts";
+import { localActorAlive, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
 import { generation, handoffToken, parkedFile } from "./generation.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
@@ -26,7 +25,14 @@ interface Published {
 }
 type OwnedProcess = ProcessIdentity & Published;
 type ClaimedProcess = Pick<ProcessIdentity, "pid" | "identity" | "clock"> & Published;
+type ActorIdentity = OwnedProcess & { readonly directory: string };
+
 /** Owner records follow their process's birth; stat after read only moves the bound later. */
+export function published<T extends object>(file: string, record: T): T & Published;
+export function published<T extends object>(
+  file: string,
+  record: T | undefined,
+): (T & Published) | undefined;
 export function published<T extends object>(
   file: string,
   record: T | undefined,
@@ -60,13 +66,17 @@ export function alive(identity: ClaimedProcess): boolean {
   return presence(identity) !== "exited";
 }
 /** Routine `alive` without waiting on `ps`; signals still use the synchronous proof. */
-export async function observeAlive(identities: readonly ClaimedProcess[]): Promise<boolean[]> {
+export async function observeAlive(
+  identities: readonly (ClaimedProcess | ActorIdentity)[],
+): Promise<boolean[]> {
   const verdicts: boolean[] = [];
   for (const claim of identities) {
     // One `ps` at a time: each spawn briefly holds the event loop, so concurrent spawns add up.
     const { pid, identity, clock } = claim;
     verdicts.push(
-      probe(claim) ?? !(await observeChildProcessReplaced(pid, identity, claim.published, clock)),
+      ("directory" in claim ? localActorAlive(claim) : undefined) ??
+        probe(claim) ??
+        !(await observeChildProcessReplaced(pid, identity, claim.published, clock)),
     );
   }
   return verdicts;
@@ -86,9 +96,11 @@ export function ownIdentity(pid = process.pid): Omit<ProcessIdentity, "token"> {
     ...(clock !== undefined ? { clock } : {}),
   };
 }
-export function actor(base: string, launch: Launch): OwnedProcess | undefined {
-  const file = path.join(conversation(base, launch), "actor.lock", "process.json");
-  return published(file, read(file, processSchema));
+export function actor(base: string, launch: Launch): ActorIdentity | undefined {
+  const directory = conversation(base, launch);
+  const file = path.join(directory, "actor.lock", "process.json");
+  const identity = published(file, read(file, processSchema));
+  return identity && { ...identity, directory };
 }
 type ActorClaim =
   | { readonly kind: "absent" | "launcher-only"; readonly process: undefined }
@@ -125,114 +137,6 @@ export function inspectActorClaim(base: string, launch: Launch): ActorClaim {
         : "launcher-only",
     process: undefined,
   };
-}
-function childEnvironment(launch: Launch): NodeJS.ProcessEnv {
-  const env = { ...process.env };
-  for (const key of Object.keys(env)) {
-    if (
-      key.startsWith("PI_SUBAGENT_") ||
-      ["PI_SESSION_FILE", "PI_SESSION_ID", "PI_INTERCOM_SESSION_NAME"].includes(key)
-    ) {
-      delete env[key];
-    }
-  }
-  return Object.assign(env, {
-    PI_PACKAGE_DIR: launch.sdk,
-    PI_CODING_AGENT_DIR: launch.agentDir,
-    PI_INTERCOM_ROOT_SESSION_ID: launch.owner,
-    PI_INTERCOM_PARENT_SESSION_ID: launch.owner,
-  });
-}
-interface LaunchClaim {
-  readonly spawned: () => void;
-  readonly release: () => void;
-}
-function saveSpawnFailure(dir: string, error: Error): Error {
-  try {
-    write(path.join(dir, "spawn-error.json"), { error: error.message });
-    return error;
-  } catch (failure) {
-    return Object.assign(
-      new Error(`${error.message}; could not save the spawn diagnostic: ${errorText(failure)}`, {
-        cause: error,
-      }),
-      "code" in error ? { code: error.code } : {},
-    );
-  }
-}
-type SpawnOutcome =
-  | { readonly kind: "spawned"; readonly child: ChildProcess; readonly pid: number }
-  | { readonly kind: "failed"; readonly failure: Promise<Error> };
-
-/** Starts the runner, or names the failure that prevented a usable process. */
-function startRunner(
-  base: string,
-  launch: Launch,
-  token: string,
-  claim: LaunchClaim,
-): SpawnOutcome {
-  const dir = conversation(base, launch);
-  const log = fs.openSync(path.join(dir, "runner.log"), "a", 0o600);
-  let child: ChildProcess;
-  try {
-    const runner = fileURLToPath(
-      new URL(import.meta.url.endsWith(".ts") ? "./runner.ts" : "./runner.js", import.meta.url),
-    );
-    child = spawn(process.execPath, [runner, base, launch.rootId, token, launch.id], {
-      cwd: launch.cwd,
-      env: childEnvironment(launch),
-      detached: true,
-      stdio: ["ignore", log, log],
-    });
-  } catch (error) {
-    claim.release();
-    fs.closeSync(log);
-    throw error;
-  }
-  const { pid } = child;
-  if (pid === undefined) {
-    claim.release();
-    const failure = new Promise<Error>((resolve) => {
-      child.once("error", (error) => resolve(saveSpawnFailure(dir, error)));
-    });
-    fs.closeSync(log);
-    return {
-      kind: "failed",
-      failure,
-    };
-  }
-  claim.spawned();
-  // The claim is spawned before any later failure: a started runner is never released.
-  fs.closeSync(log);
-  child.on("error", (error) => {
-    write(path.join(dir, "spawn-error.json"), { error: error.message });
-  });
-  return { kind: "spawned", child, pid };
-}
-async function spawnActor(
-  base: string,
-  launch: Launch,
-  token: string,
-  claim: LaunchClaim,
-): Promise<void> {
-  const dir = conversation(base, launch);
-  const outcome = startRunner(base, launch, token, claim);
-  if (outcome.kind === "failed") {
-    throw await outcome.failure;
-  }
-  const { child, pid } = outcome;
-  child.on("exit", (code, signal) => {
-    write(path.join(dir, `exit-${token}.json`), { pid, code, signal, at: Date.now() });
-    trySignalChildTree(child, "SIGKILL");
-  });
-  child.unref();
-  const clock = readProcessClock();
-  write(path.join(dir, "actor.lock", "process.json"), {
-    pid,
-    identity: readChildProcessIdentity(pid) ?? "unverified",
-    token,
-    ...(clock !== undefined ? { clock } : {}),
-  });
 }
 async function awaitStopping(
   dir: string,

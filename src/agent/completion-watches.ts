@@ -1,12 +1,31 @@
 import * as path from "node:path";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import { errorMessage } from "../shared/unknown.ts";
-import { DirectoryWatch, type WatchState } from "./wake.ts";
+import type { Launch } from "./contracts.ts";
+import { conversation, runDirectory } from "./storage.ts";
+import { DirectoryWatch, pathStamp, type WatchState } from "./wake.ts";
 
-/** Owns change hints for completion inputs and reports failures without losing polling. */
+/** The observer follows active run metadata, not every entry below the owner directory. */
+export function observerInputs(base: string, unfinished: readonly Launch[]): ReadonlySet<string> {
+  const files = new Set<string>();
+  for (const launch of unfinished) {
+    const run = runDirectory(base, launch.id);
+    files.add(path.join(run, "successor.json"));
+    files.add(path.join(run, "escalation.json"));
+    files.add(path.join(run, "escalation-resolution.json"));
+    const lock = path.join(conversation(base, launch), "actor.lock");
+    files.add(lock);
+    if (pathStamp(lock) !== "") {
+      files.add(path.join(lock, "process.json"));
+    }
+  }
+  return files;
+}
+
+/** Owns non-recursive change hints for completion and interactive inventory. */
 export class CompletionWatches {
   private readonly watches = new Map<string, DirectoryWatch>();
-  private awaited: ReadonlySet<string> = new Set();
+  private files: ReadonlySet<string> = new Set();
   private readonly reporter: BackgroundReporter;
   private readonly wake: () => void;
   constructor(reporter: BackgroundReporter, wake: () => void) {
@@ -17,20 +36,18 @@ export class CompletionWatches {
   update(
     base: string,
     legacy: readonly string[],
-    awaited: ReadonlySet<string>,
+    files: ReadonlySet<string>,
   ): "poll" | "rescan" | "hints" {
-    this.awaited = awaited;
-    const directories = [
-      ...new Set([base, ...legacy, ...[...awaited].map((file) => path.dirname(file))]),
-    ];
+    this.files = files;
+    const directories = new Set([base, ...legacy, ...[...files].map((file) => path.dirname(file))]);
     for (const [directory, watch] of this.watches) {
-      if (!directories.includes(directory)) {
+      if (!directories.has(directory)) {
         watch.close();
         this.watches.delete(directory);
         this.reporter.recover(`watch:${directory}`);
       }
     }
-    const states = directories.map((directory): [string, WatchState] => [
+    const states = [...directories].map((directory): [string, WatchState] => [
       directory,
       this.ensure(directory, directory === base || legacy.includes(directory)),
     ]);
@@ -45,7 +62,7 @@ export class CompletionWatches {
     if (watch === undefined) {
       watch = new DirectoryWatch(
         directory,
-        (file) => every || file === null || this.awaited.has(path.join(directory, file)),
+        (file) => every || file === null || this.files.has(path.join(directory, file)),
         this.wake,
       );
       this.watches.set(directory, watch);
@@ -68,6 +85,6 @@ export class CompletionWatches {
       this.reporter.recover(`watch:${directory}`);
     }
     this.watches.clear();
-    this.awaited = new Set();
+    this.files = new Set();
   }
 }

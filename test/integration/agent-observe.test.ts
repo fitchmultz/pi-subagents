@@ -25,6 +25,7 @@ import { spy, stub } from "sinon";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { notifyInventory } from "../../src/agent/inventory-events.ts";
+import { Observer } from "../../src/agent/observe.ts";
 import { write } from "../../src/agent/storage.ts";
 import type { ObserverTranscript } from "../../src/agent/observe-transcript.ts";
 import type { ObservationClient } from "../../src/agent/observe-client.ts";
@@ -276,6 +277,7 @@ async function rejectUnavailableSelection(options: {
   directory: string;
   launch: object;
   content: string;
+  reconcile?: () => void;
 }): Promise<void> {
   const { terminal, screen, directory, content } = options;
   if (!(screen instanceof TuiAltScreen)) {
@@ -283,6 +285,7 @@ async function rejectUnavailableSelection(options: {
   }
   const shown = () => screen.getScreenLines().map(stripTerminalSequences).join("\n");
   publishUnavailable(options);
+  options.reconcile?.();
   await until(
     () => shown().includes("unavailable"),
     "the wide side list publishes the unavailable run",
@@ -296,6 +299,7 @@ async function rejectUnavailableSelection(options: {
   );
   assert.ok(shown().includes(content), "failed selection keeps the healthy reading on screen");
   fs.rmSync(directory, { recursive: true });
+  options.reconcile?.();
 }
 
 async function exerciseReading(options: {
@@ -307,6 +311,7 @@ async function exerciseReading(options: {
   a: ReturnType<typeof usageLaunch>;
   b: ReturnType<typeof usageLaunch>;
   journalReads: () => number;
+  reconcile: () => void;
 }): Promise<void> {
   const { terminal, screen, a, b } = options;
   const native = sdk.SessionManager.open(a.sessionFile);
@@ -494,6 +499,7 @@ async function exerciseReading(options: {
     status: "stopped",
     endedAt: 1,
   });
+  options.reconcile();
   await until(
     () => shown().includes("stopped · reader-b"),
     "the hidden screen processes the owner's published inventory update",
@@ -535,6 +541,7 @@ async function exerciseReading(options: {
     screen,
     ...unavailable,
     content: "LATEST_TAIL",
+    reconcile: options.reconcile,
   });
   native.appendMessage(fauxAssistantMessage("AFTER_REJECTED_SELECTION"));
   await until(
@@ -552,6 +559,7 @@ async function exerciseReading(options: {
   );
   const failedReads = options.journalReads();
   publishUnavailable(unavailable);
+  options.reconcile();
   await until(
     () => shown().includes("unavailable"),
     "the failed reading processes another published owner update",
@@ -563,6 +571,7 @@ async function exerciseReading(options: {
     "owner updates do not open a genuinely failed reading's journal",
   );
   fs.rmSync(unavailable.directory, { recursive: true });
+  options.reconcile();
   terminal.click(screen, "running · reader-a");
   await until(
     () =>
@@ -1437,6 +1446,11 @@ nodeTest(
     models.registerNativeProvider(faux.provider);
     let view: TUI | undefined;
     let ui: sdk.ExtensionUIContext | undefined;
+    let observer: Observer | undefined;
+    const reconcile = () => {
+      assert.ok(observer !== undefined);
+      observer.scan();
+    };
     const services = await sdk.createAgentSessionServices({
       cwd: root,
       agentDir,
@@ -1448,16 +1462,22 @@ nodeTest(
         noContextFiles: true,
         noThemes: true,
         noPromptTemplates: true,
-        additionalExtensionPaths: [path.resolve("src/agent/observe.ts")],
         extensionFactories: [
           (pi) => {
+            Observer.register(pi, () => observer);
             pi.on("session_start", (_event, ctx) => {
+              // Drive the view directly here to count its reads separately from completion delivery.
+              observer = new Observer(ctx, base, () => {
+                // This fixture explicitly advances each refresh.
+              });
+              reconcile();
               ui = ctx.ui;
               ctx.ui.setWidget("test-observer-screen", (tui) => {
                 view = tui;
                 return new Container();
               });
             });
+            pi.on("session_shutdown", () => observer?.dispose());
           },
         ],
       },
@@ -1545,6 +1565,7 @@ nodeTest(
     );
     assert.match(terminal.text(), /Checking saved child runs…/);
     assert.doesNotMatch(terminal.text(), /No child runs to show/);
+    reconcile();
     await until(
       () => terminal.text().includes("Agents: 2 active · 122 runs"),
       "initial owner metadata scan has completed",
@@ -1585,6 +1606,7 @@ nodeTest(
     opens.resetHistory();
     probes.resetHistory();
     scans.resetHistory();
+    reconcile();
     await until(scanned, "next actual metadata scan processed the owner inventory");
     const reads = opened();
     assert.ok(
@@ -1612,6 +1634,7 @@ nodeTest(
     opens.resetHistory();
     probes.resetHistory();
     scans.resetHistory();
+    reconcile();
     await until(scanned, "owner processes the published A-to-B successor on the next scan");
     assert.ok(opened().includes(path.join(base, firstId, "successor.json")));
     assert.equal(
@@ -1640,6 +1663,7 @@ nodeTest(
       diffDigest: "digest-second",
       since: "launch",
     });
+    reconcile();
     await until(
       () => shown().includes("○ active-second · paused: skeptic flag #1"),
       "strip renders paused overseer escalations distinctly",
@@ -1663,6 +1687,7 @@ nodeTest(
       shown,
     );
     fs.rmSync(path.join(base, secondId, "escalation.json"), { force: true });
+    reconcile();
     await until(
       () => shown().includes("running · active-second"),
       "clearing escalation restores normal running display",
@@ -1679,6 +1704,7 @@ nodeTest(
     opens.resetHistory();
     probes.resetHistory();
     scans.resetHistory();
+    reconcile();
     await until(scanned, "owner processes B's canonical completion on the next scan");
     assert.ok(
       opened().includes(path.join(base, secondId, "result.json")),
@@ -1720,6 +1746,7 @@ nodeTest(
       rootId: "foreign-owner",
       owner: "another-native-parent",
     });
+    reconcile();
     await until(
       () =>
         shown().includes("○ foreign-owner · unavailable") && shown().includes("inventory error"),
@@ -1727,6 +1754,7 @@ nodeTest(
       shown,
     );
     fs.rmSync(unreadable, { recursive: true });
+    reconcile();
     await until(() => !shown().includes("Agents:"), "resolved uncertainty clears the strip", shown);
     for (let i = 0; i < 101; i++) {
       publish(`padding-${String(i).padStart(3, "0")}`, true);
@@ -1772,6 +1800,7 @@ nodeTest(
       a,
       b,
       journalReads: () => opened().filter((file) => file === a.sessionFile).length,
+      reconcile,
     });
   },
 );
@@ -1832,7 +1861,7 @@ nodeTest(
         noContextFiles: true,
         noThemes: true,
         noPromptTemplates: true,
-        additionalExtensionPaths: [path.resolve("src/agent/observe.ts")],
+        additionalExtensionPaths: [path.resolve("src/index.ts")],
         extensionFactories: [
           (pi) => {
             pi.on("session_start", (_event, ctx) => {
@@ -1906,7 +1935,29 @@ nodeTest(
       3000,
     );
 
-    // Finish run-1 so no live runs or pending ids remain and the observer stops its 1 s timer.
+    const scratch = path.join(base, run1Id, "scratch");
+    write(path.join(scratch, "nested", "result.json"), { scratch: true });
+    assert.equal(
+      watchStub.withArgs(base).callCount,
+      1,
+      "completion and inventory share one root watch",
+    );
+    assert.equal(watchStub.withArgs(path.join(base, run1Id, "actor.lock")).callCount, 1);
+    const ownerWatches = watchStub
+      .getCalls()
+      .filter(
+        ({ args: [target] }) =>
+          typeof target === "string" && (target === base || target.startsWith(base + path.sep)),
+      );
+    assert.ok(
+      ownerWatches.every(
+        ({ args: [target, options] }) =>
+          !String(target).startsWith(scratch) && record(options).recursive !== true,
+      ),
+      "owner watches never descend into scratch directories",
+    );
+
+    // Finish run-1 so no live runs or pending ids remain and fast refresh stops.
     write(path.join(base, run1Id, "result.json"), {
       id: run1Id,
       owner,
