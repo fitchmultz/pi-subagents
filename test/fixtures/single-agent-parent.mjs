@@ -1572,17 +1572,17 @@ async function backgroundWork() {
 /** Stop cancels the child's job before it aborts the session; the run's result is `stopped`. */
 async function stopBackgroundWork(/** @type {string} */ id, /** @type {string} */ job) {
   const launch = readValidated(LaunchSchema, path.join(runDir(id), "launch.json"));
-  const state = () =>
-    readValidated(
-      StatusSchema,
-      path.join(
-        path.dirname(launch.sessionFile),
-        "background-commands",
-        launch.sessionId,
-        job,
-        "state.json",
-      ),
-    ).status;
+  const directory = path.join(
+    path.dirname(launch.sessionFile),
+    "background-commands",
+    launch.sessionId,
+    job,
+  );
+  // Current forks keep the process state in control/; older forks put it next to job.json.
+  const control = path.join(directory, "control");
+  const file = path.join(fs.existsSync(control) ? control : directory, "state.json");
+  await until(() => fs.existsSync(file), "native background job publishes process state");
+  const state = () => readValidated(StatusSchema, file).status;
   assert.equal(state(), "running");
   const actor = readActorIdentity(runDir(id));
   const exited = () => {

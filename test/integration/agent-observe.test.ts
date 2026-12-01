@@ -544,6 +544,7 @@ async function exerciseReading(options: {
     reconcile: options.reconcile,
   });
   native.appendMessage(fauxAssistantMessage("AFTER_REJECTED_SELECTION"));
+  options.reconcile();
   await until(
     () => shown().includes("AFTER_REJECTED_SELECTION"),
     "failed selection does not pause hydration of the displayed healthy reading",
@@ -552,6 +553,7 @@ async function exerciseReading(options: {
   );
   fs.renameSync(a.sessionFile, `${a.sessionFile}.replaced`);
   fs.copyFileSync(`${a.sessionFile}.replaced`, a.sessionFile);
+  options.reconcile();
   await until(
     () => shown().includes("Native journal was replaced or truncated; reopen this conversation."),
     "a genuine reading failure remains visible",
@@ -581,6 +583,7 @@ async function exerciseReading(options: {
     shown,
   );
   native.appendMessage(fauxAssistantMessage("AFTER_REOPENED_READING"));
+  options.reconcile();
   await until(
     () => shown().includes("AFTER_REOPENED_READING"),
     "the reopened reading hydrates new published content",
@@ -650,51 +653,53 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
           retry: { enabled: false },
         }),
       );
-      const models = await sdk.ModelRuntime.create({
-        credentials: new InMemoryCredentialStore(),
-        modelsPath: null,
-        refreshOnCreate: false,
-      });
       const faux = fauxProvider({
         provider: "observe-fixture",
         models: [{ id: "native-observe", reasoning: false }],
       });
       let view: TUI | undefined;
-      const services = await sdk.createAgentSessionServices({
-        cwd: root,
-        agentDir,
-        modelRuntime: models,
-        settingsManager: sdk.SettingsManager.create(root, agentDir),
-        resourceLoaderOptions: {
-          noExtensions: true,
-          noSkills: true,
-          noContextFiles: true,
-          noThemes: true,
-          noPromptTemplates: true,
-          additionalExtensionPaths: [path.resolve("src/index.ts"), providerFile],
-          extensionFactories: [
-            (pi) => {
-              pi.on("session_start", (_event, ctx) => {
-                ctx.ui.setWidget("test-observer-screen", (tui) => {
-                  view = tui;
-                  return new Container();
-                });
-              });
-            },
-          ],
-        },
-      });
-      assert.deepEqual(services.resourceLoader.getExtensions().errors, []);
       const runtime = await sdk.createAgentSessionRuntime(
-        async ({ sessionManager }) => ({
-          ...(await sdk.createAgentSessionFromServices({
+        async ({ sessionManager, sessionStartEvent }) => {
+          const services = await sdk.createAgentSessionServices({
+            cwd: root,
+            agentDir,
+            modelRuntime: await sdk.ModelRuntime.create({
+              credentials: new InMemoryCredentialStore(),
+              modelsPath: null,
+              refreshOnCreate: false,
+            }),
+            settingsManager: sdk.SettingsManager.create(root, agentDir),
+            resourceLoaderOptions: {
+              noExtensions: true,
+              noSkills: true,
+              noContextFiles: true,
+              noThemes: true,
+              noPromptTemplates: true,
+              additionalExtensionPaths: [path.resolve("src/index.ts"), providerFile],
+              extensionFactories: [
+                (pi) => {
+                  pi.on("session_start", (_event, ctx) => {
+                    ctx.ui.setWidget("test-observer-screen", (tui) => {
+                      view = tui;
+                      return new Container();
+                    });
+                  });
+                },
+              ],
+            },
+          });
+          assert.deepEqual(services.resourceLoader.getExtensions().errors, []);
+          return {
+            ...(await sdk.createAgentSessionFromServices({
+              services,
+              sessionManager,
+              ...(sessionStartEvent === undefined ? {} : { sessionStartEvent }),
+              model: faux.getModel(),
+            })),
             services,
-            sessionManager,
-            model: faux.getModel(),
-          })),
-          services,
-          diagnostics: services.diagnostics,
-        }),
+            diagnostics: services.diagnostics,
+          };
+        },
         {
           cwd: root,
           agentDir,
