@@ -32,10 +32,11 @@ were added with `-e`; no credentials, model turns, or installed-runtime changes.
 These measure extension factory loading, not interactive startup, completion
 latency, or steady-state memory. The minimum decreased, but the delta is smaller
 than the baseline's observed first-run spread: this small sample is not a general
-speedup claim. The long-lived costs remain explicit: a main reconciles receipts
-when watched completion inputs change and stats those inputs each second, native
-actors check their parent each second and scan durable commands on change, and the
-broker maintains connections/presence. Completed actors stay messageable
+speedup claim. A main reconciles receipts when watched completion inputs change.
+A recovery probe checks for missed changes every second while completion inputs
+or the open viewer need attention, and every 15 seconds when idle. Native actors
+check their parent each second and scan durable commands on change. The broker
+maintains connections and presence. Completed actors stay messageable
 while attached; observed owner detachment ends their lifetime. On the fork, when native
 working-session capture and broker parking support are both available, a child
 idle for five minutes parks its exact working state and exits, releasing its
