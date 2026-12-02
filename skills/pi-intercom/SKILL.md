@@ -61,14 +61,16 @@ block says which.
 
 The name and the ID of a row are targets: `send` and `ask` with
 `to:"name@device"` reach that main. Its reply to an ask comes back as the tool
-result. A message from another device shows its sender as `name@device`; use
-that as `to` for a message back, and `reply` for an ask. A failure says whether
+result. A native message from another device shows its sender as `name@device`;
+use that as `to` for a message back, and `reply` for an ask. For a forwarded
+notice, send to the reply address shown in its header, if any. A failure says whether
 the message was not sent, or whether its delivery is unknown; check the
 recipient before sending an unknown one again. `last` reads only the sessions of
 this device.
 
-A child cannot use `device` or a `name@device` target; its main does that. If no
-devices are configured, a `device` list names the file and the keys to set.
+A target ending in this device's alias or hostname resolves locally using the
+usual group rules. Only mains can contact other devices. If no devices are
+configured, a `device` list names the file and the keys to set.
 
 ## Delivery and paging
 

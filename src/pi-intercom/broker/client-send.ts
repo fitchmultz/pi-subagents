@@ -48,6 +48,7 @@ export function sendPacket(input: {
       timestamp: Date.now(),
       replyTo: options.replyTo,
       expectsReply: options.expectsReply,
+      returnAddress: options.returnAddress,
       guard: options.guard,
       replyHint: options.replyHint,
       ...(options.human ? { human: options.human } : {}),

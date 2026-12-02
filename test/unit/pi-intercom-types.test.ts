@@ -81,6 +81,16 @@ nodeDescribe("pi-intercom wire validation", () => {
     assert.equal(isAttachment({ type: "file", name: "bad\nname", content: "ok" }), false);
   });
 
+  nodeIt("accepts a local mailbox address only on an uncorrelated send", () => {
+    const notice = { ...message, returnAddress: "grok-bot-fitch-os", expectsReply: false };
+    assert.equal(isMessage(notice), true);
+    for (const returnAddress of ["", "grok-bot@desk", "grok-bot\nreply", " grok-bot", 1]) {
+      assert.equal(isMessage({ ...notice, returnAddress }), false);
+    }
+    assert.equal(isMessage({ ...notice, expectsReply: true }), false);
+    assert.equal(isMessage({ ...notice, replyTo: "some-ask" }), false);
+  });
+
   nodeIt("rejects invalid session counters and labels", () => {
     assert.equal(isSessionRegistration({ cwd: "/tmp", model: "test", pendingAsks: -1 }), false);
     assert.equal(

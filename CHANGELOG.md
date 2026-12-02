@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Forwarded Intercom messages can advertise a verified durable bridge mailbox for replies.
+  One-way notices say when they have no reply address. Device lists show bridge mailboxes,
+  and `send` and `ask` resolve a target qualified with this device locally (PSA-220).
+
 - Child Overseer follows the selected Git worktree. Its skeptic sees the full intended change
   alongside the incremental checkpoint, so a final docs edit does not hide earlier implementation
   or tests. Restacked branches use their configured comparison base (PSA-219).

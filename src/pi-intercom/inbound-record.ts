@@ -41,6 +41,7 @@ function isLocalJournalMessage(value: unknown): value is Message {
     [
       "replyTo",
       "expectsReply",
+      "returnAddress",
       "human",
       "topic",
       "delivery",

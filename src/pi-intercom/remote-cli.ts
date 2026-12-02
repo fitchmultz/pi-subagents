@@ -2,9 +2,14 @@ import { hash, randomUUID } from "node:crypto";
 import { text } from "node:stream/consumers";
 import { IntercomClient } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
-import { isDeviceAlias } from "./config.ts";
 import { resolveConnectedTarget, resolvePeerHealth } from "./connected-target.ts";
+import {
+  REMOTE_BRIDGE_MODEL,
+  REMOTE_CLI_MODEL,
+  REMOTE_CLI_NATIVE_MODEL,
+} from "./remote-metadata.ts";
 import { ReplyWait } from "./reply-wait.ts";
+import { resolveSessionTarget } from "./session-targets.ts";
 import {
   AskDeliveryError,
   RecoveryError,
@@ -18,7 +23,7 @@ import {
   type SendResult,
   type SessionInfo,
 } from "./types.ts";
-import { safeLabel } from "./validation.ts";
+import { isAddressName, safeLabel } from "./validation.ts";
 import { errorMessage, hasErrorCode, isRecord } from "../shared/unknown.ts";
 
 export interface RemoteRequest {
@@ -30,6 +35,7 @@ export interface RemoteMessage extends RemoteRequest {
   readonly command: "send" | "ask";
   readonly device: string;
   readonly from: { readonly id: string; readonly name: string; readonly cwd: string };
+  readonly nativeSender?: true;
   readonly to: string;
   readonly message: SendOptions;
   readonly timeoutMs: number;
@@ -68,11 +74,10 @@ export type RemoteReply =
     };
 
 const REMOTE_ID_PREFIX = "remote-";
-const COMMAND_MODEL = "remote-cli";
 const HEARTBEAT_MS = 1000;
 
 async function joinBroker(
-  session: { readonly name: string; readonly cwd: string },
+  session: Pick<SessionInfo, "name" | "cwd" | "model">,
   id: string,
 ): Promise<IntercomClient | undefined> {
   if (!isOwnedBrokerSocket(getBrokerSocketPath())) {
@@ -83,7 +88,7 @@ async function joinBroker(
     // The pending request rejects with the same failure.
   });
   try {
-    await client.connect({ ...session, model: COMMAND_MODEL }, id);
+    await client.connect(session, id);
     if (client.sessionId !== id) {
       throw new Error(
         "This remote sender already has a command connected; wait for it to finish before sending another command.",
@@ -128,7 +133,7 @@ function print(reply: RemoteReply): void {
 
 async function list(request: RemoteRequest): Promise<RemoteReply> {
   const client = await joinBroker(
-    { name: `intercom-list@${request.origin}`, cwd: process.cwd() },
+    { name: `intercom-list@${request.origin}`, cwd: process.cwd(), model: REMOTE_CLI_MODEL },
     `${REMOTE_ID_PREFIX}${randomUUID()}`,
   );
   if (client === undefined) {
@@ -140,10 +145,7 @@ async function list(request: RemoteRequest): Promise<RemoteReply> {
       version: 1,
       now: Date.now(),
       sessions: sessions
-        .filter(
-          ({ id, model }) =>
-            id !== client.sessionId && !id.startsWith(REMOTE_ID_PREFIX) && model !== COMMAND_MODEL,
-        )
+        .filter(({ model }) => model !== REMOTE_CLI_MODEL && model !== REMOTE_CLI_NATIVE_MODEL)
         .map(listed),
     };
   } finally {
@@ -158,6 +160,7 @@ function sendOptions(value: unknown, expectsReply: boolean): SendOptions {
         timestamp: 0,
         expectsReply,
         replyTo: value.replyTo,
+        returnAddress: value.returnAddress,
         delivery: value.delivery,
         queueMode: value.queueMode,
         threadId: value.threadId,
@@ -187,16 +190,20 @@ function senderOf(from: unknown): RemoteMessage["from"] | undefined {
 }
 
 function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {
-  const { device, to, timeoutMs } = input;
+  const { device, to, timeoutMs, nativeSender } = input;
   const from = senderOf(input.from);
   const ask = request.command === "ask";
   if (
-    !isDeviceAlias(device) ||
+    !isAddressName(device) ||
     from === undefined ||
     typeof to !== "string" ||
     typeof timeoutMs !== "number"
   ) {
     throw new Error("Expected a device, a sender, a target and a message.");
+  }
+  const message = sendOptions(input.message, ask);
+  if (nativeSender === true && message.returnAddress !== undefined) {
+    throw new Error("returnAddress is only for forwarded sends.");
   }
   return {
     ...request,
@@ -204,7 +211,8 @@ function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {
     device,
     from,
     to,
-    message: sendOptions(input.message, ask),
+    message,
+    ...(nativeSender === true ? { nativeSender } : {}),
     timeoutMs,
   };
 }
@@ -282,6 +290,19 @@ async function askHere({ client, request, peer, track }: Dispatch): Promise<Remo
 }
 
 async function sendHere({ client, request, peer, track }: Dispatch): Promise<RemoteReply> {
+  const returnAddress = request.message.returnAddress;
+  if (returnAddress !== undefined) {
+    const { target } = resolveSessionTarget(await client.listSessions(), returnAddress);
+    if (
+      target?.model !== REMOTE_BRIDGE_MODEL ||
+      target.durableMailbox !== true ||
+      target.name?.toLowerCase() !== returnAddress.toLowerCase()
+    ) {
+      throw new Error(
+        `Return address "${returnAddress}" does not resolve to a connected durable bridge mailbox.`,
+      );
+    }
+  }
   track({ kind: "unconfirmed" });
   return { version: 1, receipt: await client.send(peer ?? request.to, request.message) };
 }
@@ -305,7 +326,11 @@ async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> 
   const { origin, device, from, to } = request;
   const identity = hash("sha256", `${origin}\0${from.id}`, "hex").slice(0, 32);
   const client = await joinBroker(
-    { name: `${from.name}@${origin}`, cwd: from.cwd },
+    {
+      name: `${from.name}@${origin}`,
+      cwd: from.cwd,
+      model: request.nativeSender === true ? REMOTE_CLI_NATIVE_MODEL : REMOTE_CLI_MODEL,
+    },
     `${REMOTE_ID_PREFIX}${identity}`,
   );
   if (client === undefined) {
@@ -347,7 +372,7 @@ function parseRequest(input: string): { readonly request: RemoteRequest; readonl
     !isRecord(body) ||
     body.version !== 1 ||
     typeof body.command !== "string" ||
-    !isDeviceAlias(body.origin)
+    !isAddressName(body.origin)
   ) {
     throw new Error("Expected a version 1 request with a command and an origin device.");
   }

@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { resolveConnectedTarget } from "../connected-target.ts";
+import { resolveLocalTarget, resolveSendTarget } from "../outbound-target.ts";
 import type { IntercomConfig } from "../config.ts";
-import type { DeviceTarget, RemoteDevices } from "../devices.ts";
+import type { DeviceTarget, LocalDeviceTarget, RemoteDevices } from "../devices.ts";
 import { formatAttachments, normalizeLine, pendingAskPreview } from "../message-format.ts";
 import {
   askFailure,
   deliveryFailure,
+  missingLocalTarget,
   outboundError,
   replyDeliveryFailure,
   replyFailure,
@@ -212,16 +214,6 @@ function executeClaim(peer: AgyToolPeer, params: IntercomToolParams): ToolResult
   return toolText(`Updated workingOn claim: ${normalized}`, { workingOn: normalized });
 }
 
-async function resolveSendTarget(
-  peer: AgyToolPeer,
-  active: IntercomTransport,
-  to: string,
-  replyTo: string | undefined,
-): Promise<string | DeviceTarget> {
-  const asker = (replyTo ?? "") === "" ? null : await resolveConnectedTarget(active, to);
-  return asker ?? peer.devices.address(to) ?? (await resolveConnectedTarget(active, to)) ?? to;
-}
-
 function formatSentResult(
   peer: AgyToolPeer,
   sent: {
@@ -257,13 +249,16 @@ async function executeSend(
   params: IntercomToolParams,
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
-  if ((params.to ?? "") === "" || (params.message ?? "") === "") {
+  const to = params.to ?? "";
+  if (to === "" || (params.message ?? "") === "") {
     return toolError("Missing 'to' or 'message' parameter");
   }
-  const to = params.to ?? "";
   let progress: SendProgress = { kind: "not-sent" };
   try {
-    const target = await resolveSendTarget(peer, active, to, params.replyTo);
+    const target = await resolveSendTarget(active, peer.devices, to, params.replyTo);
+    if (target === null) {
+      return missingLocalTarget("Message", to);
+    }
     if (target === active.sessionId) {
       return toolError("Cannot message the current session");
     }
@@ -286,18 +281,15 @@ async function executeSend(
 async function executeAskDevice(
   peer: AgyToolPeer,
   active: IntercomTransport,
-  params: IntercomToolParams,
+  input: { readonly params: IntercomToolParams; readonly device: DeviceTarget },
   signal: AbortSignal | undefined,
-): Promise<ToolResultLike | undefined> {
+): Promise<ToolResultLike> {
+  const { params, device } = input;
   const to = params.to ?? "";
   const questionId = randomUUID();
   const options = sendOptions(params);
   let progress: SendProgress = { kind: "not-sent" };
   try {
-    const device = peer.devices.address(to);
-    if (device === undefined) {
-      return;
-    }
     const reply = await peer.devices.ask(active, device, {
       options: { ...options, messageId: questionId },
       signal,
@@ -317,23 +309,14 @@ async function prepareLocalAskTarget(
   active: IntercomTransport,
   to: string,
   signal: AbortSignal | undefined,
+  local: LocalDeviceTarget | undefined,
 ): Promise<{ readonly target: string } | { readonly error: ToolResultLike }> {
-  const target = await resolveConnectedTarget(active, to);
+  const target = await resolveLocalTarget(active, to, local);
   if (signal?.aborted === true) {
     return { error: toolError("Cancelled") };
   }
   if (target === null) {
-    return {
-      error: outboundError(
-        `Ask to "${to}" was not sent: connected session not found.`,
-        "delivery_failed",
-        [
-          { action: "list" },
-          { action: "send", guidance: "Retry with an exact active recipient target." },
-        ],
-        { accepted: false, delivered: false },
-      ),
-    };
+    return { error: missingLocalTarget("Ask", to) };
   }
   if (target === active.sessionId) {
     return { error: toolError("Cannot message the current session") };
@@ -344,9 +327,10 @@ async function prepareLocalAskTarget(
 async function executeAskLocal(
   peer: AgyToolPeer,
   active: IntercomTransport,
-  params: IntercomToolParams,
+  input: { readonly params: IntercomToolParams; readonly device?: LocalDeviceTarget | undefined },
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
+  const { params, device } = input;
   const to = params.to ?? "";
   let questionId: string | undefined;
   let progress: SendProgress = { kind: "not-sent" };
@@ -357,7 +341,7 @@ async function executeAskLocal(
     if (signal?.aborted === true) {
       throw new Error("Cancelled");
     }
-    const prepared = await prepareLocalAskTarget(active, to, signal);
+    const prepared = await prepareLocalAskTarget(active, to, signal, device);
     if ("error" in prepared) {
       return prepared.error;
     }
@@ -391,13 +375,19 @@ async function executeAsk(
   params: IntercomToolParams,
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
-  if ((params.to ?? "") === "" || (params.message ?? "") === "") {
+  const to = params.to ?? "";
+  if (to === "" || (params.message ?? "") === "") {
     return toolError("Missing 'to' or 'message' parameter");
   }
-  return (
-    (await executeAskDevice(peer, active, params, signal)) ??
-    (await executeAskLocal(peer, active, params, signal))
-  );
+  let device: ReturnType<RemoteDevices["address"]>;
+  try {
+    device = peer.devices.address(to);
+  } catch (error) {
+    return askFailure(error, { to, progress: { kind: "not-sent" } });
+  }
+  return await (device?.kind === "remote"
+    ? executeAskDevice(peer, active, { params, device }, signal)
+    : executeAskLocal(peer, active, { params, device }, signal));
 }
 
 async function executeReply(
