@@ -225,6 +225,64 @@ nodeDescribe("parent skeptic verification evidence", () => {
     },
   );
 
+  nodeIt(
+    "keeps an earlier inline watcher verdict when its completion arrives after other checks",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });
+      const root = manager.getSessionDir();
+      const url = "https://github.com/fitchmultz/pi-oracle/pull/112";
+      const head = "43f3ba73698c1051d313b9b992fd62c1c7e3db08";
+      const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+      const logFile = path.join(
+        root,
+        "background-commands",
+        manager.getSessionId(),
+        id,
+        "output.log",
+      );
+      const launch = `node /skills/watch-pr/scripts/watch-pr.mjs ${url} --sha ${head}`;
+      appendEvidenceTool(
+        manager,
+        "background_command",
+        { action: "start", command: launch },
+        "Started watcher",
+        {
+          details: { id, command: launch, status: "running", logFile },
+        },
+      );
+      appendEvidenceTool(manager, "read", { path: logFile }, readyVerdict(url, head));
+      const inline = manager.getLeafEntry();
+      assert.ok(inline !== undefined);
+      for (let i = 0; i < 12; i += 1) {
+        appendEvidenceTool(
+          manager,
+          "bash",
+          { command: `gh pr checks ${i + 1}` },
+          "Other PR still pending",
+        );
+      }
+      // No live log is needed: the previously read terminal block is already in the journal.
+      manager.appendCustomMessageEntry(
+        "background-command-complete",
+        `Background commands finished:\n${JSON.stringify({ id, status: "succeeded", exitCode: 0, commandPreview: launch.slice(0, 160), logFile })}`,
+        true,
+        { jobIds: [id] },
+      );
+      const prompt = await evidencePrompt(
+        t,
+        manager,
+        "gh-personal pr merge 112 --repo fitchmultz/pi-oracle",
+      );
+      assert.match(
+        prompt,
+        /READY\n  pr: [^\n]*\/112\n  commit: 43f3ba73698c1051d313b9b992fd62c1c7e3db08/u,
+      );
+      assert.ok(prompt.includes(`read at ${inline.timestamp} [entry ${inline.id}]`));
+      assert.equal(prompt.match(/\n  READY\n/gu)?.length, 1);
+    },
+  );
+
   nodeIt("does not relabel the previous green check as the current head", async (t) => {
     const manager = replaySession(t);
     const replay = parentEvidenceReplays.find(({ pr }) => pr === 67);

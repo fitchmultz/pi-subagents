@@ -29,6 +29,16 @@ const MAX_TARGET_CHARS = 520;
 
 type Observation = () => string | undefined;
 
+interface CheckObservation {
+  readonly render: Observation;
+  readonly logFile: string | undefined;
+}
+
+interface InlineVerdict {
+  readonly logFile: string;
+  readonly text: string;
+}
+
 interface ParentEvidence {
   readonly verification: readonly string[];
   readonly peers: readonly string[];
@@ -70,6 +80,11 @@ function watcherSource(
   const launch = excerpt(command, MAX_TARGET_CHARS).replace(/\s+/gu, " ");
   const worktree = cwd === undefined ? "" : `; cwd=${excerpt(cwd, MAX_TARGET_CHARS)}`;
   return `background-command-complete job=${id} status=${status} exitCode=${exitCode ?? "unknown"}; watcher launch=${launch}${worktree}`;
+}
+
+function inlineVerdict(logFile: string, output: string): InlineVerdict | undefined {
+  const text = watcherVerdict(output);
+  return text === undefined ? undefined : { logFile, text };
 }
 
 function remember<T>(rows: T[], value: T): void {
@@ -129,8 +144,11 @@ function peerReport(entry: CustomMessageEntry): string | undefined {
 class EvidenceCollector {
   private readonly calls = new Map<string, ToolCall>();
   private readonly jobs = new Map<string, WatcherJob>();
-  private readonly inlineVerdicts = new Set<string>();
-  private readonly checks: Observation[] = [];
+  private readonly inlineVerdicts = new Map<
+    string,
+    { readonly source: string; readonly text: string }
+  >();
+  private readonly checks: CheckObservation[] = [];
   private readonly other: Observation[] = [];
   private readonly peers: string[] = [];
   private readonly session: ParentSession;
@@ -157,13 +175,23 @@ class EvidenceCollector {
       }
     }
     // Budget for check results before routine tool output; newest first within each group.
-    const verification = [this.checks, this.other].flatMap((rows) =>
+    const verification = [this.checks.map(({ render }) => render), this.other].flatMap((rows) =>
       rows.toReversed().flatMap((render) => {
         const row = render();
         return row === undefined ? [] : [row];
       }),
     );
     return { verification, peers: this.peers.toReversed() };
+  }
+
+  private rememberCheck(render: Observation, logFile?: string): void {
+    if (logFile !== undefined) {
+      const previous = this.checks.findIndex((row) => row.logFile === logFile);
+      if (previous >= 0) {
+        this.checks.splice(previous, 1);
+      }
+    }
+    remember(this.checks, { render, logFile });
   }
 
   private visitMessage(entry: SessionMessageEntry, message: ProjectedMessage): void {
@@ -186,19 +214,31 @@ class EvidenceCollector {
       return;
     }
     this.calls.delete(message.toolCallId);
+    this.recordToolResult(entry, call, message);
+  }
+
+  private recordToolResult(entry: SessionMessageEntry, call: ToolCall, message: ToolResult): void {
     const target = summarizeCall(call);
-    const { verdict, job } =
+    const { inline, job } =
       message.isError || message !== entry.message ? {} : this.inlineWatcher(call, message);
-    const isCheck = verdict !== undefined || job !== undefined || isCheckCommand(call);
-    const rows = isCheck ? this.checks : this.other;
     const cwd = job?.cwd === undefined ? "" : `; watcher cwd=${excerpt(job.cwd, MAX_TARGET_CHARS)}`;
-    remember(rows, () =>
+    const render = (): string =>
       observation(
         entry,
         `${target} (isError=${message.isError})${cwd}`,
-        verdict ?? excerpt(textContent(message.content)),
-      ),
-    );
+        inline?.text ?? excerpt(textContent(message.content)),
+      );
+    if (inline !== undefined) {
+      this.inlineVerdicts.set(inline.logFile, {
+        source: `${call.name} at ${entry.timestamp} [entry ${entry.id}] (isError=false)`,
+        text: inline.text,
+      });
+      this.rememberCheck(render, inline.logFile);
+    } else if (job !== undefined || isCheckCommand(call)) {
+      this.rememberCheck(render);
+    } else {
+      remember(this.other, render);
+    }
   }
 
   private inlineWatcher(
@@ -206,12 +246,12 @@ class EvidenceCollector {
     message: ToolResult,
   ): {
     readonly job?: WatcherJob | undefined;
-    readonly verdict?: string | undefined;
+    readonly inline?: InlineVerdict | undefined;
   } {
     if (call.name === "read" && typeof call.arguments.path === "string") {
       const file = call.arguments.path;
       return file.endsWith("/output.log")
-        ? { verdict: this.inlineVerdict(file, textContent(message.content)) }
+        ? { inline: inlineVerdict(file, textContent(message.content)) }
         : {};
     }
     if (!isWatcherReceiptCall(call)) {
@@ -222,15 +262,7 @@ class EvidenceCollector {
       return {};
     }
     this.jobs.set(job.id, job);
-    return { job, verdict: this.inlineVerdict(job.logFile, job.outputTail ?? "") };
-  }
-
-  private inlineVerdict(logFile: string, text: string): string | undefined {
-    const verdict = watcherVerdict(text);
-    if (verdict !== undefined) {
-      this.inlineVerdicts.add(logFile);
-    }
-    return verdict;
+    return { job, inline: inlineVerdict(job.logFile, job.outputTail ?? "") };
   }
 
   private visitCustom(entry: CustomMessageEntry): void {
@@ -246,13 +278,20 @@ class EvidenceCollector {
       }
     } else if (entry.customType === "background-command-complete") {
       for (const completion of watcherCompletions(entry.details, textContent(entry.content))) {
-        const keptReceipt = this.jobs.get(completion.id);
-        if (keptReceipt === undefined && !this.compacted) {
-          continue;
-        }
-        remember(this.checks, () => this.renderCompletion(entry, completion, keptReceipt));
+        this.visitCompletion(entry, completion);
       }
     }
+  }
+
+  private visitCompletion(entry: CustomMessageEntry, completion: WatcherCompletion): void {
+    const keptReceipt = this.jobs.get(completion.id);
+    if (keptReceipt === undefined && !this.compacted) {
+      return;
+    }
+    this.rememberCheck(
+      () => this.renderCompletion(entry, completion, keptReceipt),
+      keptReceipt?.logFile === completion.logFile ? completion.logFile : undefined,
+    );
   }
 
   private renderCompletion(
@@ -260,24 +299,22 @@ class EvidenceCollector {
     completion: WatcherCompletion,
     keptReceipt: WatcherJob | undefined,
   ): string | undefined {
-    const { id, status } = completion;
-    const job = keptReceipt ?? this.archivedWatcher(entry.id, id);
-    if (job === undefined) {
+    const job = keptReceipt ?? this.archivedWatcher(entry.id, completion.id);
+    if (job === undefined || job.logFile !== completion.logFile) {
       return undefined;
     }
-    const hasInlineVerdict = this.inlineVerdicts.has(job.logFile);
-    if (hasInlineVerdict && status === "succeeded") {
-      return undefined;
-    }
-    let verdict = watcherVerdict(completion.outputTail);
-    if (verdict === undefined && !hasInlineVerdict) {
-      verdict = readWatcherVerdict(this.session, completion, job.logFile);
-    }
-    return observation(
-      entry,
-      watcherSource(completion, keptReceipt?.command ?? completion.commandPreview, job.cwd),
-      verdict ?? "process finished; verdict/head unknown",
+    const source = watcherSource(
+      completion,
+      keptReceipt?.command ?? completion.commandPreview,
+      job.cwd,
     );
+    const noticeVerdict = watcherVerdict(completion.outputTail);
+    const inline = this.inlineVerdicts.get(job.logFile);
+    if (noticeVerdict === undefined && inline !== undefined) {
+      return observation(entry, `${source}; verdict from ${inline.source}`, inline.text);
+    }
+    const verdict = noticeVerdict ?? readWatcherVerdict(this.session, completion, job.logFile);
+    return observation(entry, source, verdict ?? "process finished; verdict/head unknown");
   }
 
   private archivedWatcher(entryId: string, jobId: string): WatcherJob | undefined {
