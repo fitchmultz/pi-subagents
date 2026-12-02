@@ -217,17 +217,21 @@ journal from byte 0 in the same test on both hosts.
 
 ### Host SDK reuse on first delegation
 
-In a production-only install, Pi's loader gives the extension the running host's
-SDK. The extension now keeps that module when its factory runs. The SDK adapter
-returns it for the selected Pi package when the module's `getPackageDir()` resolves
-to that package and `PI_PACKAGE_DIR` is unset. The first delegation, `/agents` and
-parked-history restore therefore no longer import a second, unbundled copy of the
-same SDK from disk. Before, each parent process paid that load once, and later
-calls reused the second copy. The adapter still imports the selected package's
-`dist/index.js` everywhere else. That covers a set `PI_PACKAGE_DIR`, which replaces
-every copy's `getPackageDir()` answer, and a package-local SDK copy, such as a full
-development install or one removed by a later refresh. Detached children also keep
-the import.
+In a production-only install, Pi's loader gives the parent extension the running
+host's SDK. The parent entry keeps that module when its factory runs. The SDK
+adapter returns it for the selected Pi package when the module's `getPackageDir()`
+resolves to that package and `PI_PACKAGE_DIR` is unset. The first delegation,
+`/agents` and parked-history restore therefore no longer import a second, unbundled
+copy of the same SDK from disk. Before, each parent process paid that load once,
+and later calls reused the second copy. Everywhere else—including a set
+`PI_PACKAGE_DIR` (which replaces every copy's `getPackageDir()` answer), a
+package-local SDK copy such as a full development install, and detached children
+started by `runner.ts`—the adapter resolves `@earendil-works/pi-coding-agent/sdk`
+from the selected host's `package.json` exports when available, and falls back to
+`dist/index.js` on hosts that do not export `./sdk`. Detached children record the
+runner-loaded module via `rememberSDK()` and skip importing bare
+`@earendil-works/pi-coding-agent` in the child extension entry so they keep one SDK
+instance without double-loading unbundled `dist/index.js`.
 
 On macOS arm64 with Node v24.22.1, five alternating before/after pairs per host
 and scenario ran the real bundled print-mode CLI. The package was installed through

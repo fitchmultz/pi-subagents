@@ -165,12 +165,13 @@ function verifyDeclarations(/** @type {string} */ consumerDir) {
   );
 }
 
-function hasBundledSdk(/** @type {string} */ rootDir) {
+function bundledSdkPath(/** @type {string} */ rootDir) {
   try {
-    createRequire(join(rootDir, "package.json")).resolve("@earendil-works/pi-coding-agent/sdk");
-    return true;
+    return createRequire(join(rootDir, "package.json")).resolve(
+      "@earendil-works/pi-coding-agent/sdk",
+    );
   } catch {
-    return false;
+    return;
   }
 }
 
@@ -179,24 +180,14 @@ async function verifyHostSdk(
   /** @type {typeof import("@earendil-works/pi-coding-agent")} */ sdk,
 ) {
   const loadedSdk = await nativeHost.loadSDK(hostRoot);
-  if (!hasBundledSdk(hostRoot)) {
+  const bundledSdk = bundledSdkPath(hostRoot);
+  if (bundledSdk === undefined) {
     assert.equal(loadedSdk, sdk, "actor must use the exact selected host SDK");
     return;
   }
-  const previousDir = process.env.PI_PACKAGE_DIR;
-  delete process.env.PI_PACKAGE_DIR;
-  try {
-    assert.equal(
-      realpathSync(loadedSdk.getPackageDir()),
-      realpathSync(hostRoot),
-      "actor must load bundled ./sdk from the selected host root",
-    );
-  } finally {
-    if (previousDir !== undefined) {
-      process.env.PI_PACKAGE_DIR = previousDir;
-    }
-  }
-  assert.equal(typeof loadedSdk.createAgentSessionRuntime, "function");
+  /** @type {unknown} */
+  const expectedSdk = await import(pathToFileURL(bundledSdk).href);
+  assert.equal(loadedSdk, expectedSdk, "actor must load the exact selected host ./sdk bundle");
 }
 
 async function verifyRuntime(
