@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { findPackageJSON } from "node:module";
+import { createRequire, findPackageJSON } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as SDK from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
@@ -121,6 +121,15 @@ let resolvedSDK: HostSDK | undefined;
 export function rememberSDK(sdk: HostSDK): void {
   resolvedSDK = sdk;
 }
+function sdkEntry(root: string): string {
+  try {
+    return createRequire(path.join(root, "package.json")).resolve(
+      "@earendil-works/pi-coding-agent/sdk",
+    );
+  } catch {
+    return path.join(root, "dist/index.js");
+  }
+}
 export async function loadSDK(root: string): Promise<HostSDK> {
   // Reuse it only as the selected root. PI_PACKAGE_DIR replaces getPackageDir()'s own
   // location, so only an unset override proves that identity.
@@ -133,7 +142,7 @@ export async function loadSDK(root: string): Promise<HostSDK> {
   }
   // Selected host SDK, not a second package-local runtime hidden behind Jiti aliases.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: selected host module must retain its runtime identity.
-  const sdk: HostSDK = await import(pathToFileURL(path.join(root, "dist/index.js")).href);
+  const sdk: HostSDK = await import(pathToFileURL(sdkEntry(root)).href);
   return sdk;
 }
 export function runtimeEntry(): string {

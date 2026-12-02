@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostRoot } from "./compat-host.mjs";
@@ -164,6 +165,31 @@ function verifyDeclarations(/** @type {string} */ consumerDir) {
   );
 }
 
+function bundledSdkPath(/** @type {string} */ rootDir) {
+  try {
+    return createRequire(join(rootDir, "package.json")).resolve(
+      "@earendil-works/pi-coding-agent/sdk",
+    );
+  } catch {
+    return;
+  }
+}
+
+async function verifyHostSdk(
+  /** @type {typeof import("../src/agent/host.ts")} */ nativeHost,
+  /** @type {typeof import("@earendil-works/pi-coding-agent")} */ sdk,
+) {
+  const loadedSdk = await nativeHost.loadSDK(hostRoot);
+  const bundledSdk = bundledSdkPath(hostRoot);
+  if (bundledSdk === undefined) {
+    assert.equal(loadedSdk, sdk, "actor must use the exact selected host SDK");
+    return;
+  }
+  /** @type {unknown} */
+  const expectedSdk = await import(pathToFileURL(bundledSdk).href);
+  assert.equal(loadedSdk, expectedSdk, "actor must load the exact selected host ./sdk bundle");
+}
+
 async function verifyRuntime(
   /** @type {{ packageRoot: string, consumerDir: string }} */ { packageRoot, consumerDir },
 ) {
@@ -177,11 +203,7 @@ async function verifyRuntime(
   /** @type {typeof import("../src/agent/host.ts")} */
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: load the selected runtime artifact with its authoritative source contract.
   const nativeHost = await import(pathToFileURL(join(packageRoot, "dist/agent/host.js")).href);
-  assert.equal(
-    await nativeHost.loadSDK(hostRoot),
-    sdk,
-    "actor must use the exact selected host SDK",
-  );
+  await verifyHostSdk(nativeHost, sdk);
   assert.equal(
     existsSync(join(packageRoot, "dist/agent/typebox.js")),
     false,

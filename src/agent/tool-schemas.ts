@@ -2,7 +2,6 @@ import { Type, type Static } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { THINKING_LEVELS } from "./contracts.ts";
-import { renderCompactResult } from "../shared/compact-cards.ts";
 import { isRecord } from "../shared/unknown.ts";
 
 // Main-session tool parameters only; the detached runner must not load pi-ai values.
@@ -73,12 +72,16 @@ function prepareDelegateArguments(args: unknown): unknown {
   return prepared;
 }
 
-export function registerAgentTools(
-  pi: ExtensionAPI,
-  child: boolean,
-  executeDelegate: ToolDefinition<typeof delegateSchema>["execute"],
-  executeRuns: ToolDefinition<typeof runsSchema>["execute"],
-): void {
+export interface AgentToolRegistration {
+  readonly child: boolean;
+  readonly executeDelegate: ToolDefinition<typeof delegateSchema>["execute"];
+  readonly executeRuns: ToolDefinition<typeof runsSchema>["execute"];
+  readonly renderResult?: ToolDefinition["renderResult"];
+}
+
+export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistration): void {
+  const { child, executeDelegate, executeRuns, renderResult } = options;
+  const renderer = renderResult !== undefined ? { renderResult } : {};
   // The hook returns raw input; Pi validates it with delegateSchema before calling executeDelegate.
   const delegateTool: ToolDefinition = {
     name: "delegate",
@@ -89,7 +92,7 @@ export function registerAgentTools(
     prepareArguments: prepareDelegateArguments,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     exposure: child ? "hidden" : "direct",
-    renderResult: renderCompactResult,
+    ...renderer,
     execute: executeDelegate,
   };
   pi.registerTool(delegateTool);
@@ -101,7 +104,7 @@ export function registerAgentTools(
     parameters: runsSchema,
     outputSchema: runsOutputSchema,
     exposure: child ? "hidden" : "direct",
-    renderResult: renderCompactResult,
+    ...renderer,
     execute: executeRuns,
   });
 }

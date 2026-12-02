@@ -17,6 +17,7 @@ import { registerIntercomTools } from "./tool-registration.ts";
 import { isParkRequest, PARK, PARKED_HISTORY, WAKE, type WakeResult } from "../shared/parking.ts";
 import type { NativeHistory } from "./last-message.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
+import type { CompactCards } from "../shared/compact-cards.ts";
 
 /** The agent runtime answers for its exited parked child from the captured native session. */
 function parkedHistory(pi: ExtensionAPI, peer: string): Promise<NativeHistory | undefined> {
@@ -106,7 +107,7 @@ function registerParkingHooks(
   ]);
 }
 
-export default function piIntercomExtension(pi: ExtensionAPI): void {
+export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: CompactCards): void {
   const { config, lifecycle, reporter, child } = setupReporting(pi);
   const replies = new ReplyTracker(config.askTimeoutMs);
   const journal = new InboundJournal(pi, lifecycle, replies);
@@ -170,6 +171,10 @@ export default function piIntercomExtension(pi: ExtensionAPI): void {
     replies,
     wait,
   }).register();
-  registerIntercomTools(pi, new IntercomTools({ connection, outbound, inspection }));
+  registerIntercomTools(
+    pi,
+    new IntercomTools({ connection, outbound, inspection }),
+    child ? undefined : compactCards,
+  );
   registerParkingHooks(pi, { connection, inbound, journal, replies, wait, delivery });
 }

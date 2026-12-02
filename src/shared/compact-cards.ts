@@ -146,3 +146,8 @@ export function registerCompactMessages(pi: ExtensionAPI, types: readonly string
     });
   }
 }
+
+export interface CompactCards {
+  readonly registerCompactMessages: typeof registerCompactMessages;
+  readonly renderCompactResult: typeof renderCompactResult;
+}

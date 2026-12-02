@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import * as loadedSDK from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   inspectActorClaim,
@@ -17,7 +16,7 @@ import {
   type AttachmentBinding,
   type AttachmentState,
 } from "./attachment.ts";
-import { isChild, errorText, managedHost, rememberSDK, retainsChildren } from "./host.ts";
+import { isChild, errorText, managedHost, retainsChildren } from "./host.ts";
 import { serveParked } from "./parking.ts";
 import { attachmentSchema, commandSchema, type Launch } from "./contracts.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
@@ -42,7 +41,7 @@ import { continuationDecision, readRunState, runEscalation } from "./run-state.t
 import { registerSubagentBackgroundWork } from "./background-work.ts";
 import { executionCwd } from "./cwd.ts";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
-import { registerCompactMessages } from "../shared/compact-cards.ts";
+import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { OverseerController } from "./overseer.ts";
@@ -52,6 +51,11 @@ import type { Observer } from "./observe.ts";
 
 const CONTINUE_PROMPT_REQUIRED =
   'continue requires the entire new prompt. Pass prompt or use action: "inspect" to check whether the run is paused at a checkpoint.';
+
+export interface AgentUI {
+  readonly Observer?: typeof Observer;
+  readonly compactCards?: CompactCards;
+}
 
 class AgentRuntime {
   private attachment: AttachmentState = { kind: "detached" };
@@ -63,9 +67,11 @@ class AgentRuntime {
   private readonly agentDir = path.resolve(getPiAgentDir());
   private readonly pi: ExtensionAPI;
   private readonly overseer: OverseerController;
-  constructor(pi: ExtensionAPI, ObserverView: typeof Observer | undefined) {
+  private readonly compactCards: CompactCards | undefined;
+  constructor(pi: ExtensionAPI, ui?: AgentUI) {
     this.pi = pi;
-    this.completion = new CompletionCoordinator(pi, this.reporter, ObserverView);
+    this.compactCards = ui?.compactCards;
+    this.completion = new CompletionCoordinator(pi, this.reporter, ui?.Observer);
     this.overseer = new OverseerController(pi, () =>
       this.attachment.kind === "attached" ? this.base : undefined,
     );
@@ -377,13 +383,13 @@ class AgentRuntime {
     return this.continue(launch, input);
   }
   register(): void {
-    registerCompactMessages(this.pi, [
-      "agent-completion",
-      "agent-escalation",
-      "overseer-note",
-      "subagent-notify",
-    ]);
     if (!this.child) {
+      this.compactCards?.registerCompactMessages(this.pi, [
+        "agent-completion",
+        "agent-escalation",
+        "overseer-note",
+        "subagent-notify",
+      ]);
       this.overseer.register();
       attachParentSkeptic(this.pi, () => this.overseer.current);
       this.completion.registerView();
@@ -436,15 +442,16 @@ class AgentRuntime {
         return;
       });
     }
-    registerAgentTools(
-      this.pi,
-      this.child,
-      (...args) => this.delegate(args[1], args[2], args[4]),
-      (...args) => this.runs(args[1], args[4]),
-    );
+    registerAgentTools(this.pi, {
+      child: this.child,
+      executeDelegate: (...args) => this.delegate(args[1], args[2], args[4]),
+      executeRuns: (...args) => this.runs(args[1], args[4]),
+      ...(this.child || this.compactCards === undefined
+        ? {}
+        : { renderResult: this.compactCards.renderCompactResult }),
+    });
   }
 }
-export default function agents(pi: ExtensionAPI, ObserverView?: typeof Observer): void {
-  rememberSDK(loadedSDK);
-  new AgentRuntime(pi, ObserverView).register();
+export default function agents(pi: ExtensionAPI, ui?: AgentUI): void {
+  new AgentRuntime(pi, ui).register();
 }

@@ -5,7 +5,7 @@ import { commandSchema, type Command, type Launch } from "./contracts.ts";
 import { commandIdentity, launchAt, read, runDirectory, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
-import { errorText, loadSDK } from "./host.ts";
+import { errorText, loadSDK, rememberSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { UsageIndex } from "./usage.ts";
 import { initializeCwd } from "./cwd.ts";
@@ -486,6 +486,7 @@ class Actor {
       // Capture the old generation before SDK import or any native working-state operation.
       parkedBeforeOpen = parkedToken(this.dir);
       const sdk = await loadSDK(this.initial.sdk);
+      rememberSDK(sdk);
       parked = new Parking(this.base, this.initial, this.token, sdk);
       runtime = await this.start(sdk, parked);
       process.on("SIGTERM", this.stop);
