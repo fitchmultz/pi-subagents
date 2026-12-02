@@ -121,14 +121,25 @@ let resolvedSDK: HostSDK | undefined;
 export function rememberSDK(sdk: HostSDK): void {
   resolvedSDK = sdk;
 }
-function sdkEntry(root: string): string {
+function isWithinRoot(root: string, target: string): boolean {
+  const rel = path.relative(fs.realpathSync(root), fs.realpathSync(target));
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+function sdkSpecifier(root: string): string {
   try {
-    return createRequire(path.join(root, "package.json")).resolve(
+    const resolved = createRequire(path.join(root, "package.json")).resolve(
       "@earendil-works/pi-coding-agent/sdk",
     );
+    if (!path.isAbsolute(resolved)) {
+      return resolved;
+    }
+    if (isWithinRoot(root, resolved)) {
+      return pathToFileURL(resolved).href;
+    }
   } catch {
-    return path.join(root, "dist/index.js");
+    // Absent or invalid ./sdk export; fall back to dist/index.js below.
   }
+  return pathToFileURL(path.join(root, "dist/index.js")).href;
 }
 export async function loadSDK(root: string): Promise<HostSDK> {
   // Reuse it only as the selected root. PI_PACKAGE_DIR replaces getPackageDir()'s own
@@ -142,7 +153,7 @@ export async function loadSDK(root: string): Promise<HostSDK> {
   }
   // Selected host SDK, not a second package-local runtime hidden behind Jiti aliases.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: selected host module must retain its runtime identity.
-  const sdk: HostSDK = await import(pathToFileURL(sdkEntry(root)).href);
+  const sdk: HostSDK = await import(sdkSpecifier(root));
   return sdk;
 }
 export function runtimeEntry(): string {

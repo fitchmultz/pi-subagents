@@ -163,6 +163,42 @@ nodeDescribe("loadSDK", () => {
     },
   );
 
+  nodeIt(
+    "does not escape into an ancestor node_modules ./sdk when the selected root lacks exports",
+    async (t) => {
+      const parent = fs.mkdtempSync(path.join(os.tmpdir(), "ps-sdk-ancestor-"));
+      t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+      const ancestorPkg = path.join(parent, "node_modules", "@earendil-works", "pi-coding-agent");
+      fs.mkdirSync(path.join(ancestorPkg, "dist", "bundle"), { recursive: true });
+      fs.writeFileSync(
+        path.join(ancestorPkg, "package.json"),
+        JSON.stringify({
+          name: "@earendil-works/pi-coding-agent",
+          type: "module",
+          exports: { "./sdk": "./dist/bundle/index.js" },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(ancestorPkg, "dist", "bundle", "index.js"),
+        'export const source = "ancestor-bundled-sdk";\n',
+      );
+
+      const selected = path.join(parent, "selected-sdk");
+      fs.mkdirSync(path.join(selected, "dist"), { recursive: true });
+      fs.writeFileSync(
+        path.join(selected, "package.json"),
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+      );
+      fs.writeFileSync(
+        path.join(selected, "dist", "index.js"),
+        'export const source = "selected-unbundled-index";\n',
+      );
+
+      const sdk = await loadSDK(selected);
+      assert.equal(Reflect.get(sdk, "source"), "selected-unbundled-index");
+    },
+  );
+
   nodeIt("still reuses rememberSDK() when PI_PACKAGE_DIR is unset and root matches", async (t) => {
     const pkgRoot = createFakePackage(
       t,
@@ -185,6 +221,70 @@ nodeDescribe("loadSDK", () => {
     rememberSDK(wrapped);
     assert.equal(await loadSDK(pkgRoot), wrapped);
   });
+
+  nodeIt(
+    "imports a pi-virtual: URL returned by Node module.registerHooks without mangling it via pathToFileURL",
+    (t) => {
+      const pkgRoot = createFakePackage(
+        t,
+        JSON.stringify({
+          name: "@earendil-works/pi-coding-agent",
+          type: "module",
+          exports: {
+            ".": { import: "./dist/index.js" },
+            "./sdk": { import: "./dist/bundle/index.js", default: "./dist/bundle/index.js" },
+          },
+        }),
+        { includeBundle: true },
+      );
+      const hostUrl = pathToFileURL(path.join(REPO_ROOT, "src/agent/host.ts")).href;
+      const probeScript = `
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+
+const VIRTUAL_PREFIX = "pi-virtual:";
+const TARGET_SPECIFIER = "@earendil-works/pi-coding-agent/sdk";
+const VIRTUAL_URL = VIRTUAL_PREFIX + encodeURIComponent(TARGET_SPECIFIER);
+const hook = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === TARGET_SPECIFIER) {
+      return { url: VIRTUAL_URL, shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+  load(url, context, next) {
+    if (url === VIRTUAL_URL) {
+      return {
+        format: "module",
+        shortCircuit: true,
+        source: 'export const source = "virtual-bundled-sdk";\\n',
+      };
+    }
+    return next(url, context);
+  },
+});
+
+try {
+  const { loadSDK } = await import(${JSON.stringify(hostUrl)});
+  const sdk = await loadSDK(${JSON.stringify(pkgRoot)});
+  assert.equal(sdk.source, "virtual-bundled-sdk");
+} finally {
+  hook.deregister();
+}
+`;
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, PI_PACKAGE_DIR: pkgRoot },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(
+        result.status,
+        0,
+        `virtual SDK hook probe failed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+      );
+    },
+  );
 });
 
 nodeDescribe("child vs parent TUI renderer loading", () => {
