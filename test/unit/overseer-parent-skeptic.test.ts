@@ -85,6 +85,7 @@ async function evidencePrompt(
   t: TestContext,
   manager: SessionManager,
   command: string,
+  contextWindow = 200_000,
 ): Promise<string> {
   const root = manager.getCwd();
   const native = await createNativeSessionFixture({
@@ -98,7 +99,7 @@ async function evidencePrompt(
   t.after(native.dispose);
   let seen = "";
   const registry = makeRegistry(
-    [makeModel("cloudflare-ai-gateway", "claude-haiku-5-5")],
+    [{ ...makeModel("cloudflare-ai-gateway", "claude-haiku-5-5"), contextWindow }],
     async (_model, prompt) => {
       seen = prompt;
       return fakeAssistant([{ type: "text", text: '{"action":"ok","findings":[]}' }]);
@@ -175,6 +176,29 @@ nodeDescribe("parent skeptic verification evidence", () => {
         /READY\n  pr: [^\n]*\/67\n  commit: dfac5a9045ba88042b363cb4367c701a0775b33e/u,
       );
       assert.ok(prompt.indexOf('"conclusion":"FAILURE"') < prompt.indexOf("\n  READY"));
+    },
+  );
+
+  nodeIt(
+    "does not spend a tight prompt budget on an older pass after a newer result does not fit",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({
+        role: "user",
+        content: "Merge only after review passes.",
+        timestamp: 1,
+      });
+      appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, "OLDER GREEN CHECK");
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: "gh pr checks 7" },
+        `NEWEST REVIEW FAILED\n${"failure details\n".repeat(200)}`,
+        { isError: true },
+      );
+      const prompt = await evidencePrompt(t, manager, "gh pr merge 7 --squash", 2_950);
+      assert.match(prompt, /NEWEST REVIEW FAILED/u);
+      assert.doesNotMatch(prompt, /OLDER GREEN CHECK/u);
     },
   );
 
@@ -296,6 +320,59 @@ nodeDescribe("parent skeptic verification evidence", () => {
       assert.equal(prompt.match(/process finished; verdict\/head unknown/gu)?.length, 1);
     },
   );
+
+  nodeIt("recovers a visible watcher completion whose matching start was compacted", async (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });
+    const root = manager.getSessionDir();
+    const url = "https://github.com/fitchmultz/pi-oracle/pull/112";
+    const head = "43f3ba73698c1051d313b9b992fd62c1c7e3db08";
+    const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+    const logFile = path.join(
+      root,
+      "background-commands",
+      manager.getSessionId(),
+      id,
+      "output.log",
+    );
+    const preview = `node /skills/watch-pr/scripts/watch-pr.mjs ${url}`;
+    const command = `${preview} --sha ${head}`;
+    appendEvidenceTool(
+      manager,
+      "background_command",
+      { action: "start", command },
+      "OLD RAW RECEIPT",
+      {
+        details: { id, command, status: "running", logFile },
+      },
+    );
+    manager.appendMessage({
+      role: "user",
+      content: "Continue checking while I am away.",
+      timestamp: 2,
+    });
+    const kept = manager.getLeafId();
+    assert.ok(kept !== null);
+    manager.appendCompaction("Watcher started before compaction.", kept, 5000);
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    fs.writeFileSync(logFile, readyVerdict(url, head));
+    manager.appendCustomMessageEntry(
+      "background-command-complete",
+      `Background commands finished:\n${JSON.stringify({ id, status: "succeeded", exitCode: 0, commandPreview: preview, logFile })}`,
+      true,
+      { jobIds: [id] },
+    );
+    const prompt = await evidencePrompt(
+      t,
+      manager,
+      "gh-personal pr merge 112 --repo fitchmultz/pi-oracle",
+    );
+    assert.match(
+      prompt,
+      /READY\n  pr: [^\n]*\/112\n  commit: 43f3ba73698c1051d313b9b992fd62c1c7e3db08/u,
+    );
+    assert.doesNotMatch(prompt, /OLD RAW RECEIPT/u);
+  });
 
   nodeIt(
     "pairs active kept calls and results, ignoring other branches and compacted entries",

@@ -71,10 +71,13 @@ When enabled:
   or high-impact shell commands (`gh pr merge`, `git push`, `git commit --no-verify`,
   `git reset --hard`, `git clean -f`, `git branch -D`, `npm`/`pnpm`/`yarn publish`,
   `wrangler deploy`, `chezmoi apply`), the skeptic
-  checks the proposed action against your chronological owner conversation (pairing short chat
-  replies with the preceding assistant prompt, including completed `ask_question` answers, and
-  passing a bounded tail of recent post-rollover parent updates since your last turn as
-  non-authoritative context). `contradicts_owner` and `dropped_constraint` findings must quote
+  checks the proposed action against your chronological owner conversation, including completed
+  `ask_question` answers. The judge also receives bounded evidence from the active branch:
+  tool results, watcher verdicts, child reports, and recent assistant updates. Peer Intercom
+  messages appear separately with their native sender. Only your instructions can lift an owner
+  hold or waive a rule you set. If you require checks and review before merging, the latest
+  failure or pending result for the exact PR head can block the merge.
+  `contradicts_owner` and `dropped_constraint` findings must quote
   verbatim both an owner instruction (from your chat messages or completed `ask_question` answers,
   never assistant text) and the offending text in the proposed action; `bypass_protection`
   findings (unauthorized `gh pr merge --admin`, `git commit --no-verify` / `-n`, or

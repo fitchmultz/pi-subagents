@@ -9,10 +9,13 @@ import { normalizeSessionInfo } from "../pi-intercom/types.ts";
 import { safeLabel } from "../pi-intercom/validation.ts";
 import { isRecord } from "../shared/unknown.ts";
 import {
+  findArchivedWatcher,
+  isWatcherReceiptCall,
   readWatcherVerdict,
   watcherCompletions,
   watcherJob,
   watcherVerdict,
+  type WatcherCompletion,
   type WatcherJob,
 } from "./overseer-watcher-evidence.ts";
 
@@ -24,7 +27,10 @@ const MAX_RECORDS_PER_KIND = 12;
 const MAX_RESULT_CHARS = 1600;
 const MAX_TARGET_CHARS = 520;
 
-type Observation = () => string | undefined;
+interface Observation {
+  readonly order: number;
+  readonly render: () => string | undefined;
+}
 
 interface ParentEvidence {
   readonly verification: readonly string[];
@@ -33,7 +39,7 @@ interface ParentEvidence {
 
 type ParentSession = Pick<
   ExtensionContext["sessionManager"],
-  "buildSessionProjection" | "getSessionDir" | "getSessionId"
+  "buildSessionProjection" | "getBranch" | "getSessionDir" | "getSessionId"
 >;
 type ProjectedMessage = ProjectedSessionEntry["messages"][number];
 type ToolResult = Extract<ProjectedMessage, { role: "toolResult" }>;
@@ -57,6 +63,16 @@ function observation(
   body: string,
 ): string {
   return `- ${entry.timestamp} [entry ${entry.id}] ${source}\n  ${body.replaceAll("\n", "\n  ")}`;
+}
+
+function watcherSource(
+  { id, status, exitCode }: WatcherCompletion,
+  command: string,
+  cwd?: string,
+): string {
+  const launch = excerpt(command, MAX_TARGET_CHARS).replace(/\s+/gu, " ");
+  const worktree = cwd === undefined ? "" : `; cwd=${excerpt(cwd, MAX_TARGET_CHARS)}`;
+  return `background-command-complete job=${id} status=${status} exitCode=${exitCode ?? "unknown"}; watcher launch=${launch}${worktree}`;
 }
 
 function remember<T>(rows: T[], value: T): void {
@@ -115,8 +131,10 @@ class EvidenceCollector {
   private readonly checks: Observation[] = [];
   private readonly other: Observation[] = [];
   private readonly peers: string[] = [];
-
   private readonly session: ParentSession;
+  private compacted = false;
+  private branch: ReturnType<ParentSession["getBranch"]> | undefined;
+  private order = 0;
 
   constructor(session: ParentSession) {
     this.session = session;
@@ -124,6 +142,7 @@ class EvidenceCollector {
 
   capture(): ParentEvidence {
     for (const { sourceEntry, messages } of this.session.buildSessionProjection().entries) {
+      this.order += 1;
       const [message] = messages;
       if (sourceEntry.type === "message" && message !== undefined) {
         this.visitMessage(sourceEntry, message);
@@ -133,16 +152,22 @@ class EvidenceCollector {
         message.content === sourceEntry.content
       ) {
         this.visitCustom(sourceEntry);
+      } else if (sourceEntry.type === "compaction") {
+        this.compacted = true;
       }
     }
-    // Keep check observations first for budgeting. Each record carries its journal time.
-    const verification = [this.checks, this.other].flatMap((rows) =>
-      rows.toReversed().flatMap((render) => {
+    // Keep a window of each kind, then budget across both in observation order.
+    const verification = [...this.checks, ...this.other]
+      .sort((a, b) => b.order - a.order)
+      .flatMap(({ render }) => {
         const row = render();
         return row === undefined ? [] : [row];
-      }),
-    );
+      });
     return { verification, peers: this.peers.toReversed() };
+  }
+
+  private rememberObservation(rows: Observation[], render: Observation["render"]): void {
+    remember(rows, { order: this.order, render });
   }
 
   private visitMessage(entry: SessionMessageEntry, message: ProjectedMessage): void {
@@ -171,7 +196,7 @@ class EvidenceCollector {
     const isCheck = verdict !== undefined || job !== undefined || CHECK_COMMAND.test(target);
     const rows = isCheck ? this.checks : this.other;
     const cwd = job?.cwd === undefined ? "" : `; watcher cwd=${excerpt(job.cwd, MAX_TARGET_CHARS)}`;
-    remember(rows, () =>
+    this.rememberObservation(rows, () =>
       observation(
         entry,
         `${target} (isError=${message.isError})${cwd}`,
@@ -193,10 +218,7 @@ class EvidenceCollector {
         ? { verdict: this.inlineVerdict(file, textContent(message.content)) }
         : {};
     }
-    if (
-      call.name !== "background_command" ||
-      (call.arguments.action !== "start" && call.arguments.action !== "status")
-    ) {
+    if (!isWatcherReceiptCall(call)) {
       return {};
     }
     const job = watcherJob(message.details);
@@ -219,7 +241,7 @@ class EvidenceCollector {
     if (entry.customType === "agent-completion") {
       const report = childReport(entry);
       if (report !== undefined) {
-        remember(this.other, () => report);
+        this.rememberObservation(this.other, () => report);
       }
     } else if (entry.customType === "intercom_message") {
       const report = peerReport(entry);
@@ -227,29 +249,46 @@ class EvidenceCollector {
         remember(this.peers, report);
       }
     } else if (entry.customType === "background-command-complete") {
-      for (const completion of watcherCompletions(
-        entry.details,
-        textContent(entry.content),
-        this.jobs,
-      )) {
-        const { job, status, exitCode } = completion;
-        remember(this.checks, () => {
-          if (this.inlineVerdicts.has(job.logFile) && status === "succeeded") {
-            return;
-          }
-          let verdict = watcherVerdict(completion.outputTail);
-          if (verdict === undefined && !this.inlineVerdicts.has(job.logFile)) {
-            verdict = readWatcherVerdict(this.session, completion);
-          }
-          const launch = excerpt(job.command, MAX_TARGET_CHARS).replace(/\s+/gu, " ");
-          return observation(
-            entry,
-            `background-command-complete job=${job.id} status=${status} exitCode=${exitCode ?? "unknown"}; watcher launch=${launch}${job.cwd === undefined ? "" : `; cwd=${excerpt(job.cwd, MAX_TARGET_CHARS)}`}`,
-            verdict ?? "process finished; verdict/head unknown",
-          );
-        });
+      for (const completion of watcherCompletions(entry.details, textContent(entry.content))) {
+        const keptReceipt = this.jobs.get(completion.id);
+        if (keptReceipt === undefined && !this.compacted) {
+          continue;
+        }
+        this.rememberObservation(this.checks, () =>
+          this.renderCompletion(entry, completion, keptReceipt),
+        );
       }
     }
+  }
+
+  private renderCompletion(
+    entry: CustomMessageEntry,
+    completion: WatcherCompletion,
+    keptReceipt: WatcherJob | undefined,
+  ): string | undefined {
+    const { id, status } = completion;
+    const job = keptReceipt ?? this.archivedWatcher(entry.id, id);
+    if (job === undefined) {
+      return undefined;
+    }
+    const hasInlineVerdict = this.inlineVerdicts.has(job.logFile);
+    if (hasInlineVerdict && status === "succeeded") {
+      return undefined;
+    }
+    let verdict = watcherVerdict(completion.outputTail);
+    if (verdict === undefined && !hasInlineVerdict) {
+      verdict = readWatcherVerdict(this.session, completion, job.logFile);
+    }
+    return observation(
+      entry,
+      watcherSource(completion, keptReceipt?.command ?? completion.commandPreview, job.cwd),
+      verdict ?? "process finished; verdict/head unknown",
+    );
+  }
+
+  private archivedWatcher(entryId: string, jobId: string): WatcherJob | undefined {
+    this.branch ??= this.session.getBranch();
+    return findArchivedWatcher(this.branch, entryId, jobId);
   }
 }
 
