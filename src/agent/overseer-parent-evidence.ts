@@ -8,7 +8,7 @@ import type {
 import { normalizeSessionInfo } from "../pi-intercom/types.ts";
 import { safeLabel } from "../pi-intercom/validation.ts";
 import { isRecord } from "../shared/unknown.ts";
-import { PARENT_EVIDENCE_BUDGET } from "./overseer-parent-prompt-budget.ts";
+import { PARENT_EVIDENCE_BUDGET, type VerificationCheck } from "./overseer-parent-prompt-budget.ts";
 import {
   findArchivedWatcher,
   isWatcherReceiptCall,
@@ -62,7 +62,8 @@ interface CompletionVerdict {
 }
 
 interface ParentEvidence {
-  readonly verification: readonly string[];
+  readonly checks: readonly VerificationCheck[];
+  readonly otherVerification: readonly string[];
   readonly peers: readonly string[];
 }
 
@@ -242,12 +243,13 @@ class EvidenceCollector {
       }
     }
     return {
-      verification: [...this.renderChecks(), ...this.other.toReversed().map((render) => render())],
+      checks: this.renderChecks(),
+      otherVerification: this.other.toReversed().map((render) => render()),
       peers: this.peers.toReversed(),
     };
   }
 
-  private renderChecks(): string[] {
+  private renderChecks(): VerificationCheck[] {
     // Keep completion receipts in their own window so a delayed receipt cannot
     // evict a newer direct check. Order both windows by when the verdict was observed.
     const checks = [...this.checks.map(({ render }) => render), ...this.completions]
@@ -259,7 +261,7 @@ class EvidenceCollector {
         a.observedAt === b.observedAt ? b.order - a.order : b.observedAt - a.observedAt,
       );
     const seen = new Set<string>();
-    const rows: string[] = [];
+    const rows: VerificationCheck[] = [];
     for (const { verdictKey, text } of checks) {
       if (verdictKey !== undefined) {
         if (seen.has(verdictKey)) {
@@ -267,7 +269,7 @@ class EvidenceCollector {
         }
         seen.add(verdictKey);
       }
-      rows.push(text);
+      rows.push({ text, terminalWatcher: verdictKey !== undefined });
     }
     return rows;
   }

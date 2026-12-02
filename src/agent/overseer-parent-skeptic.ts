@@ -17,6 +17,7 @@ import { hasProtectionBypassFlag, isHighImpactBash } from "./overseer-bash-gate.
 import { captureParentEvidence } from "./overseer-parent-evidence.ts";
 import {
   formatEvidenceSection,
+  formatVerificationSection,
   MIN_RECENT_UPDATE_BUDGET_CHARS,
   PARENT_EVIDENCE_BUDGET,
   RECENT_UPDATES_MAX_CHARS,
@@ -319,9 +320,10 @@ function buildParentUserMessage(input: ParentSkepticInput, contextWindow: number
     RECENT_UPDATES_MAX_CHARS,
     Math.max(0, Math.floor(contextWindow * 2) - fixedChars),
   );
-  const verificationSection = formatEvidenceSection(
+  const verificationSection = formatVerificationSection(
     "## Verification evidence (match targets and heads; use observation times)",
-    input.evidence.verification,
+    input.evidence.checks,
+    input.evidence.otherVerification,
     budget,
   );
   const peerSection = formatEvidenceSection(

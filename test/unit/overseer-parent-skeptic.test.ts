@@ -295,7 +295,7 @@ nodeDescribe("parent skeptic verification evidence", () => {
   );
 
   nodeIt(
-    "dates a recovered watcher verdict by the log write, not the delayed completion notice",
+    "keeps a recovered watcher verdict at its log time even when other checks fill the prompt budget",
     async (t) => {
       const manager = replaySession(t);
       manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });
@@ -332,6 +332,14 @@ nodeDescribe("parent skeptic verification evidence", () => {
         },
         `{"headRefOid":"${head}","statusCheckRollup":[{"name":"Pi Durable Review","conclusion":"FAILURE"}]}`,
       );
+      for (let i = 1; i <= 11; i += 1) {
+        appendEvidenceTool(
+          manager,
+          "bash",
+          { command: `gh pr view ${i} --repo fitchmultz/unrelated --json statusCheckRollup` },
+          "Unrelated PR check detail. ".repeat(100),
+        );
+      }
       manager.appendCustomMessageEntry(
         "background-command-complete",
         `Background commands finished:\n${JSON.stringify({ id, status: "succeeded", exitCode: 0, commandPreview: launch.slice(0, 160), logFile })}`,
@@ -353,6 +361,7 @@ nodeDescribe("parent skeptic verification evidence", () => {
         prompt.includes(`- ${loggedAt} [entry ${completion.id}] background-command-complete`),
       );
       assert.match(prompt, /watcher log last write/u);
+      assert.match(prompt, /gh pr view 11 --repo fitchmultz\/unrelated/u);
     },
   );
 

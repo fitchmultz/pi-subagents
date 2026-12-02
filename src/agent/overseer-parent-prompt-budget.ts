@@ -12,6 +12,48 @@ export const PARENT_EVIDENCE_BUDGET = {
   peerChars: ROW_CHARS * 2,
 } as const;
 
+export interface VerificationCheck {
+  readonly text: string;
+  readonly terminalWatcher: boolean;
+}
+
+function clipRow(row: string, budget: number): string {
+  const suffix = "… [excerpt]";
+  return row.length <= budget ? row : `${row.slice(0, budget - suffix.length)}${suffix}`;
+}
+
+function fitVerificationChecks(checks: readonly VerificationCheck[], budget: number): string[] {
+  const full = checks.map(({ text }) => text);
+  const used = checks.reduce((total, { text }) => total + text.length + 2, 0);
+  if (used <= budget || checks.length < 2) {
+    return full;
+  }
+  const watcher = checks.find(({ terminalWatcher }) => terminalWatcher);
+  if (watcher === undefined) {
+    return full;
+  }
+  // Reserve a complete terminal verdict before sharing the rest among check excerpts.
+  // Keep the original observation order; reservation is never evidence of recency.
+  const share = Math.floor((budget - watcher.text.length - 2) / (checks.length - 1)) - 2;
+  if (share < MIN_RECENT_UPDATE_BUDGET_CHARS) {
+    return full;
+  }
+  return checks.map((check) => (check === watcher ? check.text : clipRow(check.text, share)));
+}
+
+export function formatVerificationSection(
+  heading: string,
+  checks: readonly VerificationCheck[],
+  other: readonly string[],
+  budget: number,
+): string {
+  return formatEvidenceSection(
+    heading,
+    [...fitVerificationChecks(checks, budget - heading.length), ...other],
+    budget,
+  );
+}
+
 export function formatEvidenceSection(
   heading: string,
   rows: readonly string[],
@@ -21,9 +63,8 @@ export function formatEvidenceSection(
   for (const row of rows) {
     const remaining = budget - section.length - 2;
     if (row.length > remaining) {
-      const suffix = "… [excerpt]";
       if (remaining >= MIN_RECENT_UPDATE_BUDGET_CHARS) {
-        section += `\n\n${row.slice(0, remaining - suffix.length)}${suffix}`;
+        section += `\n\n${clipRow(row, remaining)}`;
       }
       break;
     }
