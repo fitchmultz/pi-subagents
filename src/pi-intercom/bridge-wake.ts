@@ -2,12 +2,15 @@ import { hash } from "node:crypto";
 import { log } from "./bridge-protocol.ts";
 import { Mailbox, type PendingNotification } from "./bridge-mailbox.ts";
 import type { Identity } from "./bridge-config.ts";
+import { wakeRejection } from "./bridge-wake-response.ts";
 import { WakeState } from "./bridge-wake-state.ts";
 
 interface Delivery {
   readonly identity: Identity;
   readonly mailbox: Mailbox;
   readonly expires: number;
+  readonly bucket: string;
+  readonly credential: string;
   readonly controller: AbortController;
 }
 interface Candidate {
@@ -32,10 +35,6 @@ function actionable(entry: PendingNotification): boolean {
   );
 }
 
-function bucket(identity: Identity): string {
-  return hash("sha256", identity.wake?.url ?? "", "hex");
-}
-
 /** Mailbox commits and durable retry/quota deadlines drive wakes; there is no intake scan timer. */
 export class WakeDeliveries {
   private readonly stateDir: string | undefined;
@@ -45,6 +44,7 @@ export class WakeDeliveries {
   private readonly controller = new AbortController();
   private phase: DeliveryPhase = { kind: "idle" };
   private storageBackoff = 15000;
+  private generation = 0;
 
   constructor(stateDir: string | undefined, allowed: (identity: Identity) => boolean) {
     this.stateDir = stateDir;
@@ -64,6 +64,11 @@ export class WakeDeliveries {
     this.deliveries.set(identity.fingerprint256, {
       identity,
       expires,
+      bucket: hash("sha256", identity.wake.url),
+      credential: hash(
+        "sha256",
+        JSON.stringify([identity.wake.url, identity.fingerprint256, identity.wake.key]),
+      ),
       mailbox: new Mailbox(this.stateDir, identity.fingerprint256, true),
       controller: new AbortController(),
     });
@@ -149,6 +154,7 @@ export class WakeDeliveries {
   private authorized(delivery: Delivery): boolean {
     return (
       !this.controller.signal.aborted &&
+      this.deliveries.get(delivery.identity.fingerprint256) === delivery &&
       this.allowed(delivery.identity) &&
       delivery.expires > Date.now()
     );
@@ -178,7 +184,10 @@ export class WakeDeliveries {
       if (!this.authorized(delivery)) {
         continue;
       }
-      const key = bucket(delivery.identity);
+      const key = delivery.bucket;
+      if (this.state?.held(key, delivery.credential) === true) {
+        continue;
+      }
       const entry = this.pending(delivery);
       const previous = groups.get(key);
       if (
@@ -209,28 +218,59 @@ export class WakeDeliveries {
         next = Math.min(next, due);
         continue;
       }
-      const reservation = state.reserve(key);
+      const reservation = state.reserve(key, candidate.delivery.credential);
       if (reservation.kind === "deferred") {
         next = Math.min(next, reservation.until);
         continue;
       }
       // ponytail: two cold Macs can each admit one wake. Literal cross-Mac single admission
       // requires a neutral quota authority governing every writer, not a URL hash or HTTP 2xx.
-      await reservation.post(() => this.post(candidate));
+      await reservation.post(() => this.post(candidate, state));
       // Re-read ACKs and all groups after transport I/O; a snapshot must not wake already consumed mail.
       return Date.now();
     }
     return next;
   }
 
-  private async post({ delivery, entry }: Candidate): Promise<void> {
+  private apply(
+    candidate: Candidate,
+    state: WakeState,
+    rejection: Awaited<ReturnType<typeof wakeRejection>>,
+  ): "held" | "retry" | "retired" | "parked_unclassified" {
+    const { delivery, entry } = candidate;
+    const { scope } = rejection;
+    switch (scope) {
+      case "transient":
+        return "retry";
+      case "unclassified":
+        if (!delivery.mailbox.rejectUnclassified(entry.message.id)) {
+          return "retry";
+        }
+        state.retire(delivery.bucket);
+        return "parked_unclassified";
+      case "message":
+        delivery.mailbox.retireNotification(entry.message.id);
+        state.retire(delivery.bucket);
+        return "retired";
+      case "receiver":
+      case "credential":
+        state.hold(scope === "receiver" ? delivery.bucket : delivery.credential);
+        state.retire(delivery.bucket);
+        return "held";
+    }
+  }
+
+  private async post(candidate: Candidate, state: WakeState): Promise<void> {
+    const { delivery, entry } = candidate;
+    const generation = this.generation;
     const policy = delivery.identity.wake;
     if (!policy || !this.authorized(delivery)) {
       return;
     }
     const fields = { name: delivery.identity.name, messageId: entry.message.id };
+    let response: Response;
     try {
-      const response = await fetch(policy.url, {
+      response = await fetch(policy.url, {
         method: "POST",
         redirect: "error",
         headers: { Authorization: `Bearer ${policy.key}`, "Content-Type": "application/json" },
@@ -248,18 +288,47 @@ export class WakeDeliveries {
           AbortSignal.timeout(10000),
         ]),
       });
-      await response.body?.cancel();
-      // Acceptance does not consume mail or reset uncertainty: only real inbox ACK retires intent.
-      log("wake_delivery", {
-        ...fields,
-        result: response.ok ? "accepted" : "http_rejected",
-        status: response.status,
-      });
     } catch {
       if (!this.controller.signal.aborted) {
-        log("wake_delivery", { ...fields, result: "transport_unconfirmed" });
+        log("wake_delivery", {
+          ...fields,
+          result: "transport_unconfirmed",
+          disposition: "retry",
+          scope: "transient",
+        });
       }
+      return;
     }
+    if (response.ok) {
+      await response.body?.cancel();
+      log("wake_delivery", { ...fields, result: "accepted", status: response.status });
+      return;
+    }
+    const rejection = await wakeRejection(response, policy.url);
+    const disposition = this.rejectCurrent(candidate, state, rejection, generation);
+    log("wake_delivery", {
+      ...fields,
+      result: "http_rejected",
+      status: response.status,
+      ...rejection,
+      disposition,
+    });
+  }
+
+  private rejectCurrent(
+    candidate: Candidate,
+    state: WakeState,
+    rejection: Awaited<ReturnType<typeof wakeRejection>>,
+    generation: number,
+  ) {
+    const { delivery } = candidate;
+    if (!this.authorized(delivery)) {
+      return "superseded";
+    }
+    if (rejection.retryAfterMs !== undefined) {
+      state.defer(delivery.bucket, rejection.retryAfterMs);
+    }
+    return generation === this.generation ? this.apply(candidate, state, rejection) : "superseded";
   }
 
   drop(fp: string): void {
@@ -269,6 +338,15 @@ export class WakeDeliveries {
     delivery?.mailbox.close();
     // Membership removal alone is not an ACK. Reload restores proof-backed replacements first.
     this.changed("membership-change");
+  }
+
+  rearm(): void {
+    this.generation++;
+    this.state?.rearm();
+    for (const delivery of this.deliveries.values()) {
+      delivery.mailbox.rearmNotifications();
+    }
+    this.changed("mailbox-commit");
   }
 
   reload(): void {

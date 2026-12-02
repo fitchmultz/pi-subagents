@@ -9,6 +9,7 @@ import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, statSync }
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { randomUUID, X509Certificate } from "node:crypto";
+import { waitFor } from "../support/native-readiness.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import { getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
@@ -25,6 +26,24 @@ import {
 
 const repo = resolve(import.meta.dirname, "../..");
 const relayDelayMs = 250;
+
+function verifyRejection(mailboxPath: string, audit: string, rejectedId: string) {
+  const retained = new DatabaseSync(mailboxPath);
+  try {
+    const flags = retained.prepare("SELECT acked,notified FROM mailbox WHERE id=?").get(rejectedId);
+    assert.equal(flags?.acked, 0);
+    assert.equal(flags.notified, 1);
+  } finally {
+    retained.close();
+  }
+  for (const path of [audit, mailboxPath, join(mailboxPath, "..", "wake-quota.sqlite")]) {
+    assert.ok(!readFileSync(path).includes("SENTINEL_SECRET_VALUE"));
+  }
+  const auditText = readFileSync(audit, "utf8");
+  for (const privateValue of ["fixture-bearer-secret", "https://127.0.0.1:", "rejected question"]) {
+    assert.ok(!auditText.includes(privateValue));
+  }
+}
 
 async function advanceClock(bridge: ReturnType<typeof start>, signal: NodeJS.Signals) {
   const after = bridge.output().length;
@@ -152,8 +171,18 @@ nodeTest(
               authorization: req.headers.authorization,
               body: JSON.parse(body) as unknown,
             });
-            res.writeHead(requests.length === 1 ? 503 : 204);
-            res.end();
+            if (record(requests.at(-1)?.body).text === "rejected question") {
+              res.writeHead(400);
+              // An exact-limit JSON diagnosis is complete; the provider's other fields stay private.
+              res.end(
+                JSON.stringify({ code: "invalid_payload", detail: "SENTINEL_SECRET_VALUE" }).padEnd(
+                  65536,
+                ),
+              );
+            } else {
+              res.writeHead(requests.length === 1 ? 503 : 204);
+              res.end();
+            }
           });
         },
       );
@@ -438,12 +467,27 @@ nodeTest(
       await bridge.wait(/"event":"fixture_clock"/, afterAck);
       assert.equal(requests.length, 3, "durable intake ACK suppresses repeated accepted wakes");
       await stop(bridge.child);
-      bridge = start("src/pi-intercom/bridge.ts", ["--config", configPath], helperEnv);
-      await bridge.wait(/"event":"registered"/);
-      const afterRestart = await peer.send(remoteId, {
-        text: "still addressable without box polls",
-      });
-      await bridge.wait(new RegExp(`"messageId":"${afterRestart.id}"`));
+      const audit = join(root, "audit.jsonl");
+      writeFileSync(audit, "", { mode: 0o600 });
+      bridge = start(
+        "test/fixtures/intercom-bridge-clock.ts",
+        ["--config", configPath, "--audit", audit],
+        helperEnv,
+      );
+      const audited = (pattern: RegExp) =>
+        waitFor(() => pattern.test(readFileSync(audit, "utf8")), pattern.source, 15000);
+      await audited(/"event":"listening"/);
+      await advanceClock(bridge, "SIGALRM");
+      await audited(/"event":"registered"/);
+      const rejected = await peer.send(remoteId, { text: "rejected question", expectsReply: true });
+      const following = await peer.send(remoteId, { text: "still addressable without box polls" });
+      await audited(new RegExp(`"messageId":"${following.id}".*"result":"stored"`));
+      await advanceClock(bridge, "SIGWINCH");
+      await audited(new RegExp(`"messageId":"${rejected.id}".*"disposition":"retired"`));
+      await advanceClock(bridge, "SIGWINCH");
+      await advanceClock(bridge, "SIGWINCH");
+      await audited(new RegExp(`"messageId":"${following.id}".*"result":"accepted"`));
+      verifyRejection(mailboxPath, audit, rejected.id);
       assert.equal(
         broker.child.exitCode,
         null,
@@ -479,6 +523,30 @@ nodeTest(
         "fitch-os",
         "same-CA server renewal preserves the existing client key and authorization",
       );
+      const [question, followingMail] = records((await afterRenewal.api("inbox")).body.messages);
+      assert.equal(record(record(question).from).id, peer.sessionId);
+      assert.equal(record(record(question).message).id, rejected.id);
+      assert.equal(record(record(question).message).expectsReply, true);
+      assert.equal(record(record(record(question).message).content).text, "rejected question");
+      assert.equal(record(record(followingMail).message).id, following.id);
+      const answer = once(peer, "message", { signal: t.signal });
+      assert.equal(
+        (
+          await afterRenewal.api("send", {
+            to: peer.sessionId,
+            replyTo: rejected.id,
+            message: "answer",
+          })
+        ).body.accepted,
+        true,
+      );
+      const answerEvent: readonly unknown[] = await answer;
+      const reply = answerEvent[1];
+      assert.equal(record(reply).replyTo, rejected.id);
+      assert.deepEqual(
+        (await afterRenewal.api("ack", { ids: [rejected.id, following.id] })).body.acked,
+        [rejected.id, following.id],
+      );
       await stop(bridge.child);
 
       config.clients = [];
@@ -489,7 +557,7 @@ nodeTest(
         !(await peer.listSessions()).some((entry) => entry.id === remoteId),
         "saved proof cannot restore a revoked identity",
       );
-      assert.equal(requests.length, 3);
+      assert.equal(requests.length, 5);
     } finally {
       if (bridge) {
         await stop(bridge.child);
