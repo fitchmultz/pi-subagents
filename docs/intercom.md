@@ -209,7 +209,8 @@ one block per device and no session of this device:
 
 `to` is a name or an ID from a device list, with its `@device` ending. The text
 after the last `@` selects a configured device, ignoring letter case. This
-device's configured alias or hostname resolves the target locally without SSH.
+device's configured alias resolves locally without SSH. Its hostname does too
+when no configured alias matches.
 On either device, Intercom resolves the part before `@` by name, ID, or ID
 prefix of at least 8 characters and uses the usual visibility rules. A
 recognized device suffix takes precedence over a local name containing `@`.

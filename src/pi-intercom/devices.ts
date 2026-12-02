@@ -346,10 +346,13 @@ export class RemoteDevices {
     }
     const name = target.slice(0, at);
     const wanted = target.slice(at + 1).toLowerCase();
-    if (wanted === this.config.device?.toLowerCase() || wanted === this.hostname) {
+    const device = this.config.otherDevices.find((alias) => alias.toLowerCase() === wanted);
+    if (
+      wanted === this.config.device?.toLowerCase() ||
+      (device === undefined && wanted === this.hostname)
+    ) {
       return { kind: "local", name, suffix: target.slice(at) };
     }
-    const device = this.config.otherDevices.find((alias) => alias.toLowerCase() === wanted);
     if (device === undefined) {
       return undefined;
     }

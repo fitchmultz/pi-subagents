@@ -153,21 +153,25 @@ async function list(request: RemoteRequest): Promise<RemoteReply> {
   }
 }
 
-function sendOptions(value: unknown, expectsReply: boolean): SendOptions {
-  const message = isRecord(value)
-    ? {
-        id: value.messageId,
-        timestamp: 0,
-        expectsReply,
-        replyTo: value.replyTo,
-        returnAddress: value.returnAddress,
-        delivery: value.delivery,
-        queueMode: value.queueMode,
-        threadId: value.threadId,
-        passive: value.passive,
-        content: { text: value.text, attachments: value.attachments },
-      }
-    : undefined;
+function sendOptions(value: unknown, expectsReply: boolean, nativeSender: boolean): SendOptions {
+  if (!isRecord(value)) {
+    throw new Error("Invalid message format");
+  }
+  if ((expectsReply || nativeSender) && value.returnAddress !== undefined) {
+    throw new Error("returnAddress is only for forwarded sends.");
+  }
+  const message = {
+    id: value.messageId,
+    timestamp: 0,
+    expectsReply,
+    replyTo: value.replyTo,
+    returnAddress: value.returnAddress,
+    delivery: value.delivery,
+    queueMode: value.queueMode,
+    threadId: value.threadId,
+    passive: value.passive,
+    content: { text: value.text, attachments: value.attachments },
+  };
   if (!isMessage(message)) {
     throw new Error("Invalid message format");
   }
@@ -201,17 +205,13 @@ function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {
   ) {
     throw new Error("Expected a device, a sender, a target and a message.");
   }
-  const message = sendOptions(input.message, ask);
-  if (nativeSender === true && message.returnAddress !== undefined) {
-    throw new Error("returnAddress is only for forwarded sends.");
-  }
   return {
     ...request,
     command: ask ? "ask" : "send",
     device,
     from,
     to,
-    message,
+    message: sendOptions(input.message, ask, nativeSender === true),
     ...(nativeSender === true ? { nativeSender } : {}),
     timeoutMs,
   };
