@@ -44,6 +44,7 @@ import {
 } from "../../src/agent/overseer.ts";
 import { read, runDirectory } from "../../src/agent/storage.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
 
 function initGitRepo(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-v2-"));
@@ -271,36 +272,55 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
     },
   );
 
-  nodeIt("falls back across auto skeptic candidates and records checkpoints on disk", async (t) => {
+  nodeIt("falls back after transport errors and malformed verdicts", async (t) => {
     const repo = initGitRepo(t);
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-base-"));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
     const launch = makeLaunch(base, repo);
 
     const haiku = makeModel("cloudflare-ai-gateway", "claude-haiku-5-5", false);
-    const luna = makeModel("cloudflare-ai-gateway", "gpt-6-luna", true);
+    const directHaiku = {
+      ...makeModel("anthropic", "claude-haiku-5-5", false),
+      api: "anthropic-messages",
+      compat: { supportsStrictTools: true },
+    } satisfies Model<"anthropic-messages">;
+    const gatewayLuna = makeModel("cloudflare-ai-gateway", "gpt-6-luna", true);
+    const luna = makeModel("openai", "gpt-6-luna", true);
     const asked: string[] = [];
-    const registry = makeStreamRegistry([haiku, luna], async (model) => {
-      asked.push(`${model.provider}/${model.id}`);
-      if (model.id === "claude-haiku-5-5") {
-        return fakeAssistant("", "error", "rate limited");
-      }
-      return fakeAssistant(
-        JSON.stringify({
-          action: "flag",
-          findings: [
-            {
-              kind: "dropped_behavior",
-              file: "src/recovery.ts",
-              excerpt:
-                "const priorWindow = notes.primaryNotePath === undefined ? history : undefined;",
-              why: "Drops checkpoint before checking whether notes fit.",
-              blocking: true,
-            },
-          ],
-        }),
-      );
-    });
+    const models = [haiku, directHaiku, gatewayLuna, luna];
+    const registry: SkepticModelRegistry = {
+      getAvailable: () => models,
+      find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
+      streamSimple: (model, context) => ({
+        result: async () => {
+          asked.push(`${model.provider}/${model.id}`);
+          if (model === haiku) {
+            return fakeAssistant("", "error", "rate limited");
+          }
+          if (model === directHaiku) {
+            return streamMalformedAnthropicVerdict(directHaiku, context, "report_findings");
+          }
+          if (model === gatewayLuna) {
+            return fakeAssistant('{"action":"ok","findings":[]}}');
+          }
+          return fakeAssistant(
+            JSON.stringify({
+              action: "flag",
+              findings: [
+                {
+                  kind: "dropped_behavior",
+                  file: "src/recovery.ts",
+                  excerpt:
+                    "const priorWindow = notes.primaryNotePath === undefined ? history : undefined;",
+                  why: "Drops checkpoint before checking whether notes fit.",
+                  blocking: true,
+                },
+              ],
+            }),
+          );
+        },
+      }),
+    };
 
     const failed = new Set<string>();
     const outcome = await evaluateLiveSkeptic(base, launch, {
@@ -314,16 +334,32 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
       failed,
       signal: undefined,
     });
-    assert.equal(outcome.kind, "verdict");
+    assert.equal(
+      outcome.kind,
+      "verdict",
+      outcome.kind === "unavailable" ? outcome.error : undefined,
+    );
     assert.deepEqual(asked, [
       "cloudflare-ai-gateway/claude-haiku-5-5",
+      "anthropic/claude-haiku-5-5",
       "cloudflare-ai-gateway/gpt-6-luna",
+      "openai/gpt-6-luna",
     ]);
-    assert.equal(outcome.verdict.model, "cloudflare-ai-gateway/gpt-6-luna:medium");
+    assert.equal(outcome.verdict.model, "openai/gpt-6-luna:medium");
     assert.equal(outcome.verdict.blocking.length, 1);
     assert.equal(outcome.checkpoint.outcome, "flagged");
-    assert.equal(outcome.checkpoint.failed?.length, 1);
-    assert.ok(failed.has("cloudflare-ai-gateway/claude-haiku-5-5:low"));
+    assert.equal(outcome.checkpoint.failed?.length, 3);
+    assert.equal(outcome.checkpoint.failed[0]?.reason, "rate limited");
+    assert.match(outcome.checkpoint.failed[1]?.reason ?? "", /Received arguments:/u);
+    assert.equal(outcome.checkpoint.failed[2]?.reason, "response did not contain valid JSON");
+    assert.deepEqual(
+      [...failed],
+      [
+        "cloudflare-ai-gateway/claude-haiku-5-5:low",
+        "anthropic/claude-haiku-5-5:low",
+        "cloudflare-ai-gateway/gpt-6-luna:medium",
+      ],
+    );
   });
 
   nodeIt(

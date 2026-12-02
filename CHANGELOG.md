@@ -7,6 +7,8 @@
 - Child Overseer follows the selected Git worktree. Its skeptic sees the full intended change
   alongside the incremental checkpoint, so a final docs edit does not hide earlier implementation
   or tests. Restacked branches use their configured comparison base (PSA-219).
+- Overseer requests strict tool arguments for child and parent verdicts on supported routes.
+  Malformed verdicts still fall back to the next judge (PSA-217).
 
 ## 0.52.84 - 2026-12-02
 
