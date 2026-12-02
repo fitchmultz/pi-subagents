@@ -40,6 +40,17 @@ export default function fixture(pi: ExtensionAPI): void {
       if (hasMessage(context, "TOOL_ERROR_LOOP")) {
         return fauxAssistantMessage([fauxToolCall("bash", { command: "exit 1" }, { id: "err-1" })]);
       }
+      if (hasMessage(context, "SAME_TURN_REPOSITORY_SWITCH")) {
+        return fauxAssistantMessage([
+          fauxToolCall("write", { path: "same-turn.md", content: "Edited before switching.\n" }),
+          fauxToolCall("change_dir", { path: cwd }),
+        ]);
+      }
+      if (hasMessage(context, "VERIFY_IN_OTHER_REPOSITORY")) {
+        return fauxAssistantMessage([
+          fauxToolCall("write", { path: "first.md", content: "Edited before shape check.\n" }),
+        ]);
+      }
       return fauxAssistantMessage([
         fauxToolCall("change_dir", { path: cwd }, { id: "enter-worktree" }),
         fauxToolCall(
@@ -62,6 +73,17 @@ export default function fixture(pi: ExtensionAPI): void {
       if (hasMessage(context, "TOOL_ERROR_LOOP")) {
         return fauxAssistantMessage([fauxToolCall("bash", { command: "exit 2" }, { id: "err-2" })]);
       }
+      if (hasMessage(context, "SAME_TURN_REPOSITORY_SWITCH")) {
+        return fauxAssistantMessage("DONE_AFTER_SWITCH");
+      }
+      if (hasMessage(context, "VERIFY_IN_OTHER_REPOSITORY")) {
+        return fauxAssistantMessage([
+          fauxToolCall("write", {
+            path: "src/timer.ts",
+            content: "export const INTERVAL_MS = 5 * 60_000;\n",
+          }),
+        ]);
+      }
       if (hasMessage(context, "FIX_INTERVAL_TO_60S")) {
         fs.writeFileSync(path.join(cwd, "src", "timer.ts"), "export const INTERVAL_MS = 60_000;\n");
         return fauxAssistantMessage("FIXED_60S");
@@ -77,6 +99,12 @@ export default function fixture(pi: ExtensionAPI): void {
       if (hasMessage(context, "TOOL_ERROR_LOOP")) {
         return fauxAssistantMessage([fauxToolCall("bash", { command: "exit 3" }, { id: "err-3" })]);
       }
+      if (hasMessage(context, "VERIFY_IN_OTHER_REPOSITORY")) {
+        return fauxAssistantMessage([
+          fauxToolCall("change_dir", { path: cwd }),
+          fauxToolCall("write", { path: "second.md", content: "Edited in the second repo.\n" }),
+        ]);
+      }
       if (hasMessage(context, "FIX_INTERVAL_TO_60S")) {
         fs.writeFileSync(path.join(cwd, "src", "timer.ts"), "export const INTERVAL_MS = 60_000;\n");
         return fauxAssistantMessage("FIXED_AFTER_FINAL_STEER");
@@ -87,6 +115,9 @@ export default function fixture(pi: ExtensionAPI): void {
       if (hasMessage(context, "CONTINUE_IN_WORKTREE")) {
         fs.writeFileSync(path.join(cwd, "successor.md"), "Successor edit\n");
         return fauxAssistantMessage("CONTINUED");
+      }
+      if (hasMessage(context, "VERIFY_IN_OTHER_REPOSITORY")) {
+        return fauxAssistantMessage("DONE_AFTER_VERIFICATION");
       }
       return fauxAssistantMessage("RECOVERED_AFTER_ERROR_STEER");
     },

@@ -12,7 +12,8 @@ const unreadableKey = (snapshot: TreeSnapshot): string =>
   snapshot.intermediateKey ?? snapshot.intermediate ?? "unreadable";
 
 class Checkout {
-  latest: TreeSnapshot;
+  snapshot: TreeSnapshot;
+  lastReadable: TreeSnapshot;
   seen: TreeSnapshot;
   acknowledged = false;
   acknowledgedUnreadable: { readonly key: string; readonly final: boolean } | undefined;
@@ -29,8 +30,11 @@ class Checkout {
   readonly start: TreeSnapshot;
   readonly intended: TreeSnapshot;
   readonly since: "entry" | "base";
-  constructor(snapshot: TreeSnapshot, previous?: Checkout) {
-    this.latest = snapshot;
+  readonly top: string;
+  constructor(cwd: string, snapshot: TreeSnapshot, previous?: Checkout) {
+    this.snapshot = snapshot;
+    this.lastReadable = snapshot;
+    this.top = snapshot.topLevel ?? cwd;
     this.entry = previous !== undefined && !previous.entry.unreadable ? previous.entry : snapshot;
     this.intended =
       snapshot.base === undefined ? this.entry : { ...snapshot, tree: snapshot.base.commit };
@@ -80,37 +84,49 @@ function needsNewBase(checkout: Checkout, snapshot: TreeSnapshot, cwd: string): 
   return (
     snapshot.isGit &&
     !snapshot.unreadable &&
-    (checkout.entry.unreadable || changedComparison(checkout.latest, snapshot, checkout.seen, cwd))
+    (checkout.entry.unreadable ||
+      changedComparison(checkout.lastReadable, snapshot, checkout.seen, cwd))
   );
 }
 
 /** Entry, acknowledged focus and skeptic verdicts belong to one worktree and comparison base. */
 export class ReviewWorktrees {
   private readonly checkouts = new Map<string, Checkout>();
+  private readonly departed = new Set<string>();
   private active: { readonly cwd: string; readonly key: string } | undefined;
   private readonly excludePaths: readonly string[];
   constructor(excludePaths: readonly string[]) {
     this.excludePaths = excludePaths;
   }
 
-  select(cwd: string): Selection {
+  private capture(cwd: string, previousKey?: string): { key: string; checkout: Checkout } {
     const snapshot = captureSnapshot(cwd, this.excludePaths);
-    const key = snapshot.gitDir ?? (this.active?.cwd === cwd ? this.active.key : cwd);
-    const top = snapshot.topLevel ?? cwd;
+    const key = snapshot.gitDir ?? previousKey ?? cwd;
     let checkout = this.checkouts.get(key);
     if (checkout === undefined || needsNewBase(checkout, snapshot, cwd)) {
-      checkout = new Checkout(snapshot, checkout);
+      checkout = new Checkout(cwd, snapshot, checkout);
       this.checkouts.set(key, checkout);
     } else if (snapshot.isGit && !snapshot.unreadable) {
-      checkout.latest = snapshot;
+      checkout.lastReadable = snapshot;
       checkout.acknowledgedUnreadable = undefined;
     }
-    this.active = { cwd, key };
-    return { snapshot, checkout, top };
+    checkout.snapshot = snapshot;
+    return { key, checkout };
   }
 
-  review(cwd: string): WorktreeReview {
-    const { snapshot, checkout, top } = this.select(cwd);
+  /** Capture the previous checkout before following the new directory. */
+  select(cwd: string): Checkout {
+    const active = this.active;
+    if (active !== undefined && active.cwd !== cwd) {
+      this.departed.add(this.capture(active.cwd, active.key).key);
+    }
+    const selected = this.capture(cwd, active?.cwd === cwd ? active.key : undefined);
+    this.active = { cwd, key: selected.key };
+    return selected.checkout;
+  }
+
+  private review(checkout: Checkout): WorktreeReview {
+    const { snapshot, top } = checkout;
     const focus = diffSnapshots(top, checkout.seen, snapshot, ESCALATION_EXCERPT_CHARS);
     const full =
       checkout.seen.tree === checkout.intended.tree
@@ -123,10 +139,46 @@ export class ReviewWorktrees {
     return { snapshot, checkout, top, base, full, focus };
   }
 
+  /** The active checkout comes first for tool-error pauses. */
+  reviewTurn(cwd: string | undefined): WorktreeReview[] {
+    const active = cwd === undefined ? undefined : this.select(cwd);
+    const reviews = active === undefined ? [] : [this.review(active)];
+    if (active !== undefined) {
+      for (const [key, checkout] of this.checkouts) {
+        if (checkout !== active && this.departed.has(key)) {
+          reviews.push(this.review(checkout));
+        }
+      }
+    }
+    this.departed.clear();
+    return reviews;
+  }
+
+  *reviewAll(cwd: string): Generator<WorktreeReview> {
+    const active = this.select(cwd);
+    for (const checkout of this.checkouts.values()) {
+      const { snapshot, start, seen } = checkout;
+      if (
+        checkout === active ||
+        snapshot.unreadable ||
+        snapshot.isGit !== start.isGit ||
+        snapshot.tree !== start.tree ||
+        snapshot.tree !== seen.tree
+      ) {
+        yield this.review(checkout);
+      }
+    }
+  }
+
   changedFiles(cwd: string): string[] | undefined {
-    const { snapshot, checkout, top } = this.select(cwd);
-    const { files } = diffSnapshots(top, checkout.start, snapshot, 0);
-    return files.length === 0 ? undefined : files.slice(0, 100);
+    this.select(cwd);
+    const files = new Set<string>();
+    for (const { snapshot, start, top } of this.checkouts.values()) {
+      for (const file of diffSnapshots(top, start, snapshot, 0).files) {
+        files.add(file);
+      }
+    }
+    return files.size === 0 ? undefined : [...files].toSorted().slice(0, 100);
   }
 
   acknowledge(review: WorktreeReview, final = false): void {
@@ -137,6 +189,7 @@ export class ReviewWorktrees {
         ? captureSnapshot(top, this.excludePaths)
         : snapshot;
     if (!next.unreadable && next.gitDir === checkout.seen.gitDir) {
+      checkout.snapshot = next;
       checkout.seen = next;
       checkout.lastAttemptLines = 0;
       checkout.acknowledgedUnreadable = undefined;
