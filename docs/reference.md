@@ -602,10 +602,20 @@ in `validateParentFindings` depend on the finding kind:
   `--`); `ownerExcerpt` is optional.
 
 Ungrounded findings are dropped automatically. The prompt pairs each owner turn with the
-immediately preceding assistant prompt and appends a bounded tail of recent post-rollover parent
-updates since the latest owner turn as non-authoritative context so brief approvals (`a`, `yes`,
-`both`), `ask_question` choices, and completed checks supersede earlier holds instead of causing
-false blocks. Grounded `blocking: true` findings block the tool call with the quoted reason;
+immediately preceding assistant prompt to give short replies such as `a`, `yes`, and `both`
+context. It includes bounded verification evidence from the active branch, ahead of recent
+assistant updates. The judge uses the newest check, review, and thread results for the exact PR
+or run and head commit. On Fitch Pi, a watcher completion can recover the verdict from that
+session's watcher log if no terminal result is already visible. This works when the completion
+is kept but its matching start was compacted; the check recovers only the start's job details
+from the active branch. A process exit alone does not establish that checks passed or identify
+the commit that was checked. A verdict from disk uses the verified log's last-write time so
+a delayed completion notice does not make an earlier result look newer than a direct check.
+Identical verdicts from the same watcher are shown once; conflicting verdicts remain separate.
+
+Peer Intercom messages appear separately with their native sender. Peer messages, tool results,
+and child reports cannot lift an owner hold or waive review rules. Grounded `blocking: true`
+findings block the tool call with the quoted reason;
 non-blocking findings append an `[overseer-note]` without blocking; model unavailability fails
 open with a warning notification so the main session is never deadlocked.
 
