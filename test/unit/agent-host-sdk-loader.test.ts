@@ -17,7 +17,7 @@ const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 function createFakePackage(
   t: TestContext,
   manifestContent: string | undefined,
-  options?: { readonly includeBundle?: boolean; readonly symlinkTarget?: string },
+  options?: { readonly includeBundle?: boolean },
 ): string {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "ps-sdk-loader-"));
   t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
@@ -32,37 +32,31 @@ function createFakePackage(
   );
   if (options?.includeBundle === true) {
     fs.writeFileSync(
-      path.join(pkgRoot, "dist", "bundle", "sdk.js"),
+      path.join(pkgRoot, "dist", "bundle", "index.js"),
       'export const source = "bundled-sdk";\n',
     );
-  }
-  if (options?.symlinkTarget !== undefined) {
-    fs.symlinkSync(options.symlinkTarget, path.join(pkgRoot, "dist", "bundle", "link.js"));
   }
   return pkgRoot;
 }
 
 nodeDescribe("loadSDK", () => {
   nodeIt(
-    "selects exports['./sdk'] for string, { import, types }, and { default } forms",
+    "selects exports['./sdk'] natively for string and { types, import, default } targets",
     async (t) => {
       const manifests = [
         {
           name: "string target",
-          exports: { ".": "./dist/index.js", "./sdk": "./dist/bundle/sdk.js" },
+          exports: { ".": "./dist/index.js", "./sdk": "./dist/bundle/index.js" },
         },
         {
-          name: "import + types object",
+          name: "types + import + default object",
           exports: {
             ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
-            "./sdk": { types: "./dist/index.d.ts", import: "./dist/bundle/sdk.js" },
-          },
-        },
-        {
-          name: "default object",
-          exports: {
-            ".": { import: "./dist/index.js" },
-            "./sdk": { types: "./dist/index.d.ts", default: "./dist/bundle/sdk.js" },
+            "./sdk": {
+              types: "./dist/index.d.ts",
+              import: "./dist/bundle/index.js",
+              default: "./dist/bundle/index.js",
+            },
           },
         },
       ];
@@ -94,7 +88,6 @@ nodeDescribe("loadSDK", () => {
       const cases: readonly {
         readonly label: string;
         readonly manifest: string | undefined;
-        readonly symlinkTarget?: string;
       }[] = [
         {
           label: "absent ./sdk (Vanilla Pi)",
@@ -156,23 +149,10 @@ nodeDescribe("loadSDK", () => {
             exports: { "./sdk": "./dist" },
           }),
         },
-        {
-          label: "symlink escaping package root",
-          manifest: JSON.stringify({
-            name: "@earendil-works/pi-coding-agent",
-            type: "module",
-            exports: { "./sdk": "./dist/bundle/link.js" },
-          }),
-          symlinkTarget: outsideFile,
-        },
       ];
 
       for (const item of cases) {
-        const pkgRoot = createFakePackage(
-          t,
-          item.manifest,
-          item.symlinkTarget !== undefined ? { symlinkTarget: item.symlinkTarget } : undefined,
-        );
+        const pkgRoot = createFakePackage(t, item.manifest);
         fs.writeFileSync(
           path.join(path.dirname(pkgRoot), "outside.js"),
           'export const source = "escaped-relative";\n',
@@ -189,7 +169,7 @@ nodeDescribe("loadSDK", () => {
       JSON.stringify({
         name: "@earendil-works/pi-coding-agent",
         type: "module",
-        exports: { "./sdk": "./dist/bundle/sdk.js" },
+        exports: { "./sdk": "./dist/bundle/index.js" },
       }),
       { includeBundle: true },
     );
@@ -316,7 +296,11 @@ try {
           type: "module",
           exports: {
             ".": { import: "./dist/index.js" },
-            "./sdk": { import: "./dist/bundle/sdk.js" },
+            "./sdk": {
+              types: "./dist/index.d.ts",
+              import: "./dist/bundle/index.js",
+              default: "./dist/bundle/index.js",
+            },
           },
         }),
       );
@@ -328,7 +312,7 @@ export const source = "unbundled-index";
 `,
       );
       fs.writeFileSync(
-        path.join(fakeHost, "dist", "bundle", "sdk.js"),
+        path.join(fakeHost, "dist", "bundle", "index.js"),
         `export class SessionManager {}
 export function getPackageDir() { return ${JSON.stringify(fakeHost)}; }
 export const source = "bundled-sdk";

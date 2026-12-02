@@ -75,14 +75,14 @@ rather than allowing `any` to propagate.
 
 | Directive location                           | Runtime artifact and required identity                     |
 | -------------------------------------------- | ---------------------------------------------------------- |
-| `src/agent/host.ts:181`                      | SDK from the caller-selected package root.                 |
+| `src/agent/host.ts:144`                      | SDK from the caller-selected package root.                 |
 | `src/agent/observe-layout.ts:18`             | Selected host's TUI root.                                  |
 | `src/agent/observe-layout.ts:20`             | That TUI's layout module.                                  |
 | `src/agent/observe-layout.ts:22`             | That TUI's dispatch module.                                |
 | `.github/scripts/ci-host.mjs:32`             | `common.mjs` from the workflow-pinned automation checkout. |
 | `.github/scripts/ci-host.mjs:37`             | `hosts.mjs` from that same automation checkout.            |
-| `scripts/package-smoke.mjs:178`              | Installed package's emitted host loader, not source.       |
-| `scripts/package-smoke.mjs:192`              | Installed package's emitted broker launcher.               |
+| `scripts/package-smoke.mjs:213`              | Installed package's emitted host loader, not source.       |
+| `scripts/package-smoke.mjs:223`              | Installed package's emitted broker launcher.               |
 | `test/support/native-host.ts:13`             | Pi AI companion resolved from the caller-selected SDK.     |
 | `test/fixtures/single-agent-shutdown.mjs:36` | Supplied repository's compiled agent entry.                |
 | `test/fixtures/single-agent-parent.mjs:146`  | Supplied repository's compiled agent entry.                |

@@ -12,6 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostRoot } from "./compat-host.mjs";
@@ -165,13 +166,12 @@ function verifyDeclarations(/** @type {string} */ consumerDir) {
 }
 
 function hasBundledSdk(/** @type {string} */ rootDir) {
-  /** @type {unknown} */
-  const hostManifest = JSON.parse(readFileSync(join(rootDir, "package.json"), "utf8"));
-  return (
-    isRecord(hostManifest) &&
-    isRecord(hostManifest.exports) &&
-    hostManifest.exports["./sdk"] !== undefined
-  );
+  try {
+    createRequire(join(rootDir, "package.json")).resolve("@earendil-works/pi-coding-agent/sdk");
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function verifyHostSdk(

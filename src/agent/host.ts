@@ -1,12 +1,11 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { findPackageJSON } from "node:module";
+import { createRequire, findPackageJSON } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type * as SDK from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readIntercomLineage } from "../pi-intercom/identity.ts";
-import { isRecord } from "../shared/unknown.ts";
 
 export { errorMessage as errorText } from "../shared/unknown.ts";
 
@@ -122,50 +121,13 @@ let resolvedSDK: HostSDK | undefined;
 export function rememberSDK(sdk: HostSDK): void {
   resolvedSDK = sdk;
 }
-function exportTarget(entry: unknown): string | undefined {
-  if (typeof entry === "string") {
-    return entry;
-  }
-  if (!isRecord(entry)) {
-    return undefined;
-  }
-  return exportTarget(entry.import) ?? exportTarget(entry.default);
-}
-function isInside(rootDir: string, filePath: string): boolean {
-  const relative = path.relative(rootDir, filePath);
-  return (
-    relative.length > 0 &&
-    relative !== ".." &&
-    !relative.startsWith(`..${path.sep}`) &&
-    !path.isAbsolute(relative)
-  );
-}
-function resolveExportPath(root: string, target: string): string | undefined {
-  if (!target.startsWith("./") || target.includes("\0")) {
-    return undefined;
-  }
-  const rootReal = fs.realpathSync(root);
-  const candidate = path.resolve(rootReal, target);
-  if (!isInside(rootReal, candidate)) {
-    return undefined;
-  }
-  const resolved = fs.realpathSync(candidate);
-  if (!isInside(rootReal, resolved) || !fs.statSync(resolved).isFile()) {
-    return undefined;
-  }
-  return resolved;
-}
 function sdkEntry(root: string): string {
-  const fallback = path.join(root, "dist/index.js");
   try {
-    const manifest: unknown = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
-    if (!isRecord(manifest) || !isRecord(manifest.exports)) {
-      return fallback;
-    }
-    const target = exportTarget(manifest.exports["./sdk"]);
-    return target === undefined ? fallback : (resolveExportPath(root, target) ?? fallback);
+    return createRequire(path.join(root, "package.json")).resolve(
+      "@earendil-works/pi-coding-agent/sdk",
+    );
   } catch {
-    return fallback;
+    return path.join(root, "dist/index.js");
   }
 }
 export async function loadSDK(root: string): Promise<HostSDK> {
