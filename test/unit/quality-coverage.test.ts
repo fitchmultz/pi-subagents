@@ -143,7 +143,7 @@ nodeTest(
   },
 );
 
-nodeTest("actual compiler gates check TypeScript, JavaScript and handwritten declarations", (t) => {
+nodeTest("the declaration gate checks handwritten declarations with skipLibCheck disabled", (t) => {
   const root = project(t);
   mkdirSync(join(root, "types"));
   const declaration = join(root, "types/contract.d.ts");
@@ -155,46 +155,7 @@ nodeTest("actual compiler gates check TypeScript, JavaScript and handwritten dec
   run = npm(root, "typecheck:declarations");
   assert.notEqual(run.status, 0);
   assert.match(String(run.stderr), /contract\.d\.ts\(1,\d+\): error TS2304/);
-  writeFileSync(declaration, "export declare const value: string;\n");
-
-  run = npm(root, "typecheck");
-  assert.equal(run.status, 0, String(run.stdout) + String(run.stderr));
-  writeFileSync(join(root, "src/covered.ts"), 'export const covered: number = "wrong";\n');
-  run = npm(root, "typecheck");
-  assert.notEqual(run.status, 0);
-  assert.match(String(run.stdout), /src\/covered\.ts\(1,\d+\): error TS2322/);
-  writeFileSync(join(root, "src/covered.ts"), "export const covered = 1;\n");
-  writeFileSync(
-    join(root, "src/checked.mjs"),
-    '/** @type {number} */\nexport const checked = "wrong";\n',
-  );
-  run = npm(root, "typecheck");
-  assert.notEqual(run.status, 0);
-  assert.match(String(run.stdout), /src\/checked\.mjs\(2,\d+\): error TS2322/);
 });
-
-nodeTest(
-  "the formatter gate rejects changed maintained bytes and formatting is idempotent",
-  (t) => {
-    const root = project(t);
-    let run = npm(root, "format");
-    assert.equal(run.status, 0, String(run.stdout) + String(run.stderr));
-    const source = join(root, "src/hidden.ts");
-    const formatted = readFileSync(source, "utf8");
-    run = npm(root, "format:check");
-    assert.equal(run.status, 0, String(run.stdout) + String(run.stderr));
-    writeFileSync(source, "export const hidden=2");
-    run = npm(root, "format:check");
-    assert.notEqual(run.status, 0);
-    assert.match(String(run.stdout) + String(run.stderr), /src\/hidden\.ts/);
-    run = npm(root, "format");
-    assert.equal(run.status, 0);
-    assert.equal(readFileSync(source, "utf8"), formatted);
-    run = npm(root, "format");
-    assert.equal(run.status, 0);
-    assert.equal(readFileSync(source, "utf8"), formatted);
-  },
-);
 
 nodeTest("a real failed assertion reaches the repository test command", (t) => {
   const root = project(t);

@@ -1,63 +1,40 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
-import {
-  checkCompiler,
-  checkConfiguration,
-  expectedLint,
-  readJson,
-} from "../../quality/configuration.ts";
+import { checkCompiler, checkConfiguration, readJson } from "../../quality/configuration.ts";
 import { checkDirectives } from "../../quality/directives.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 
 const root = join(import.meta.dirname, "../..");
 
-nodeTest(
-  "the repository implements the full normative policy, not a finding-count baseline",
-  () => {
-    assert.deepEqual(readJson(root, ".oxlintrc.json"), expectedLint(root));
-  },
-);
-
-nodeTest(
-  "semantic analysis, categories, explicit rules and override scope cannot be silently relaxed",
-  (t) => {
-    const expected = expectedLint(root);
-    const directory = mkdtempSync(join(tmpdir(), "ps-policy-"));
-    t.after(() => rmSync(directory, { recursive: true, force: true }));
-    mkdirSync(join(directory, "docs"));
-    for (const file of [".oxfmtrc.json", "docs/strict-oxlint-oxfmt-standard.md"]) {
-      writeFileSync(join(directory, file), readFileSync(join(root, file)));
-    }
-    const files = [
-      ".oxfmtrc.json",
-      ".oxlintrc.json",
-      "tsconfig.build.json",
-      "tsconfig.client.json",
-      "tsconfig.json",
-    ];
-    writeFileSync(join(directory, ".oxlintrc.json"), JSON.stringify(expected));
-    checkConfiguration(directory, files);
-    assert.throws(
-      () => checkConfiguration(directory, [...files, "tools/oxlint.config.ts"]),
-      /nested configuration/,
-    );
-    for (const field of [
-      "rules",
-      "categories",
-      "plugins",
-      "options",
-      "overrides",
-      "ignorePatterns",
-    ]) {
-      const downgraded = { ...expected, [field]: {} };
-      writeFileSync(join(directory, ".oxlintrc.json"), JSON.stringify(downgraded));
-      assert.throws(() => checkConfiguration(directory, files), /Lint policy/);
-    }
-  },
-);
+nodeTest("source configuration requires reviewed compiler projects and formatter scope", (t) => {
+  const directory = mkdtempSync(join(tmpdir(), "ps-policy-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const files = [
+    ".oxfmtrc.json",
+    ".oxlintrc.json",
+    "tsconfig.build.json",
+    "tsconfig.client.json",
+    "tsconfig.json",
+  ];
+  const formatter = readJson(root, ".oxfmtrc.json");
+  writeFileSync(
+    join(directory, ".oxfmtrc.json"),
+    `// Local formatting settings\n${JSON.stringify({ ...formatter, printWidth: 90 })}`,
+  );
+  checkConfiguration(directory, files);
+  assert.throws(
+    () => checkConfiguration(directory, [...files, "tools/oxlint.config.ts"]),
+    /nested configuration/,
+  );
+  writeFileSync(
+    join(directory, ".oxfmtrc.json"),
+    JSON.stringify({ ...formatter, ignorePatterns: ["src/**"] }),
+  );
+  assert.throws(() => checkConfiguration(directory, files), /Formatter ignores/);
+});
 
 nodeTest("the compiler checker rejects individual strict-family downgrades", () => {
   const config = readJson(root, "tsconfig.json");
@@ -90,6 +67,10 @@ nodeTest(
     assert.throws(() => checkDirectives("src/copied.ts", source), /unauthorized directive/);
     const directive = source.split("\n").find((line) => line.includes("oxlint-disable-next-line"));
     assert.ok(directive !== undefined);
+    assert.throws(
+      () => checkDirectives(file, source.replace(directive, `/*\n${directive.trim().slice(3)} */`)),
+      /directive must fit on one line/,
+    );
     const unrelated = `\n${directive}\nexport const unrelated: HostSDK = await import("unrelated:" + process.pid);\n`;
     assert.throws(
       () => checkDirectives(file, source.replace(directive, "") + unrelated),

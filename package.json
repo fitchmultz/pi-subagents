@@ -2,37 +2,26 @@
   "name": "@fitchmultz/pi-subagents",
   "version": "0.52.84",
   "description": "Pi extension for subagent orchestration and local session coordination",
-  "license": "MIT",
-  "type": "module",
-  "exports": {
-    "./intercom-client": {
-      "types": {
-        "development": "./src/intercom-client.ts",
-        "default": "./dist/intercom-client.d.ts"
-      },
-      "import": "./dist/intercom-client.js"
-    },
-    "./package.json": "./package.json"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/fitchmultz/pi-subagents.git"
-  },
+  "keywords": [
+    "agents",
+    "ai",
+    "cli",
+    "coordination",
+    "intercom",
+    "pi",
+    "pi-coding-agent",
+    "pi-package",
+    "subagents"
+  ],
   "homepage": "https://github.com/fitchmultz/pi-subagents#readme",
   "bugs": {
     "url": "https://github.com/fitchmultz/pi-subagents/issues"
   },
-  "keywords": [
-    "pi-package",
-    "pi",
-    "pi-coding-agent",
-    "subagents",
-    "ai",
-    "agents",
-    "cli",
-    "intercom",
-    "coordination"
-  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fitchmultz/pi-subagents.git"
+  },
   "files": [
     "dist",
     "src/**/*.ts",
@@ -51,6 +40,20 @@
     "README.md",
     "CHANGELOG.md"
   ],
+  "type": "module",
+  "exports": {
+    "./intercom-client": {
+      "types": {
+        "development": "./src/intercom-client.ts",
+        "default": "./dist/intercom-client.d.ts"
+      },
+      "import": "./dist/intercom-client.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "node ./scripts/build.mjs",
     "prepare": "node ./scripts/prepare.mjs",
@@ -72,13 +75,27 @@
     "check:quality": "node quality/check.ts",
     "typecheck:declarations": "node quality/declarations.ts"
   },
-  "pi": {
-    "extensions": [
-      "./dist/index.js"
-    ],
-    "skills": [
-      "./skills"
-    ]
+  "dependencies": {
+    "@earendil-works/pi-schema": "1.7.0"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-agent-core": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-coding-agent": "1.7.0",
+    "@earendil-works/pi-tui": "1.7.0",
+    "@types/node": "24.19.2",
+    "@types/semver": "7.8.0",
+    "@types/sinon": "22.0.2",
+    "jsonc-parser": "3.3.1",
+    "oxc-parser": "0.157.0",
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0",
+    "semver": "7.8.6",
+    "sinon": "22.1.0",
+    "tsrs": "7.1.0-beta.tsrs8",
+    "type-fest": "5.10.0",
+    "typebox": "1.4.3",
+    "typescript": "7.0.2"
   },
   "peerDependencies": {
     "@earendil-works/pi-agent-core": "*",
@@ -104,31 +121,15 @@
       "optional": true
     }
   },
-  "devDependencies": {
-    "@earendil-works/pi-agent-core": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@earendil-works/pi-tui": "1.7.0",
-    "@types/node": "24.19.2",
-    "@types/semver": "7.8.0",
-    "@types/sinon": "22.0.2",
-    "oxc-parser": "0.157.0",
-    "oxfmt": "0.79.0",
-    "oxlint": "1.94.0",
-    "semver": "7.8.6",
-    "sinon": "22.1.0",
-    "tsrs": "7.1.0-beta.tsrs2",
-    "type-fest": "5.10.0",
-    "typebox": "1.4.3",
-    "typescript": "7.0.2"
-  },
-  "publishConfig": {
-    "access": "public"
-  },
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"
   },
-  "dependencies": {
-    "@earendil-works/pi-schema": "1.7.0"
+  "pi": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "skills": [
+      "./skills"
+    ]
   }
 }

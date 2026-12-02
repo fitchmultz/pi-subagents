@@ -31,9 +31,12 @@ process.once("message", () => {
   try {
     write(file, { winner: Number(id), body: "P".repeat(200_000) }, true);
   } catch (error) {
-    if (
-      !(typeof error === "object" && error !== null && "code" in error && error.code === "EEXIST")
-    ) {
+    if (!(
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "EEXIST"
+    )) {
       throw error;
     }
     outcome = "exists";

@@ -1,13 +1,11 @@
 # Code quality
 
-The [Strict Oxlint/Oxfmt Engineering Standard v5.2](strict-oxlint-oxfmt-standard.md)
-owns the policy. [Quality exceptions](quality-exceptions.md) records the few
-operations that require different treatment. No finding budget or suppression
-baseline is accepted.
+This repository adopts the [Strict Oxlint and Oxfmt Engineering Standard v5.8](https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md).
+[Quality exceptions](quality-exceptions.md) records the operations that require different treatment.
 
 ## Commands
 
-Use the committed npm lockfile. Local checks are:
+Use the committed npm lockfile. To check a local checkout, run:
 
 ```sh
 npm ci --ignore-scripts
@@ -19,98 +17,75 @@ npm run check:quality
 npm run build
 ```
 
-`npm run lint:fix` and `npm run format` are writing conveniences.
-`npm run lint:agent` is another output format for the same lint gate.
+`npm run lint:fix` and `npm run format` write changes.
+`npm run lint:agent` reports the same lint findings in a compact format.
+To inspect the resolved root config or the files Oxlint selects, run `npx oxlint --print-config`
+or `npx oxlint --debug=files .`.
 
-Full `npm run ci` remains hosted-only. It runs each independent gate even when
-another fails: native lint, format, implementation types, handwritten declaration
-types, policy and coverage, package/install smokes, unit tests, and
-integration tests. Package smokes build the actual artifacts before testing them.
-The aggregate fails if any gate fails.
+`npm run ci` is the hosted acceptance command. It runs lint, formatting, implementation
+and declaration checks, coverage and directive checks, package and install smokes, and
+unit and integration tests. It reports individual failures and still runs independent gates.
+The package smokes build the artifacts before testing them.
 
-CI qualifies official Pi on Linux and the maintained fork on Linux and macOS.
-Those are distinct runtime graphs, not interchangeable version labels. Android has no published tsrs semantic backend; native semantic qualification runs on
-a supported host. A skipped local native probe is not hosted acceptance.
+CI qualifies official Pi on Linux and Fitch Pi on Linux and macOS. The two hosts use different
+dependency graphs. Android has no published `tsrs` backend, so semantic lint runs on a
+supported host.
 
-## Coverage and enforcement
+## Source coverage
 
-`quality/check.ts` compares the effective policy with the normative JSON in the
-standard and the explicit repository mappings. It checks native lint membership,
-resolved compiler membership, formatter ownership, and required command scope.
-The inventory includes ignored files outside generated, dependency, and private
-runtime trees, so hiding maintained code with a Git ignore does not exempt it.
+- `src/**`, `scripts/**`, `quality/**`, and `.github/scripts/**` use the production profile.
+  Mixed-use helpers keep that profile.
+- `test/**` contains tests, fixtures, and test-only support. The Node runner profile (§6.4)
+  allows only `nodeTest`, `nodeIt`, and `nodeDescribe` imports from `node:test` to leave
+  registration promises to the runner. Await or return `t.test(...)` calls from running tests.
+- `*.test-d.{ts,mts,cts}` are checked consumer contracts. An expected type failure requires
+  an explanation and a passing counterpart.
+- Handwritten `*.d.{ts,mts,cts}` use the declaration profile. They have no structural size
+  limits. `quality/declarations.ts` checks them and their real dependency closure with
+  `skipLibCheck: false`. The repository currently has no handwritten declarations.
 
-The compiler's own resolution checks production dependencies on test support,
-including aliases, re-exports, and literal dynamic imports. Oxc's parser identifies
-actual comments and operation-bound directives. Strings containing example
-directives are data. Copied, moved, duplicate, stale, and wrong-operation
-directives fail; unused directives also fail native lint.
+`quality/check.ts` checks native lint selection, compiler membership, formatter ownership,
+and acceptance command scope. Its inventory includes files hidden by Git ignores outside
+of generated, dependency, and private runtime trees. The compiler also checks that production
+does not depend on test support through imports, re-exports, aliases, or literal dynamic imports.
 
-The source profiles are:
+`tsconfig.json` checks maintained TypeScript and JavaScript with `noCheck: false`, checked
+JavaScript, and explicit ES2025 and Node settings. Normal implementation checking uses
+`skipLibCheck: true` because third-party declarations can conflict. `tsconfig.build.json`
+and `tsconfig.client.json` only emit files already checked by the root project. Packed-consumer
+type tests and native package and install smokes check the emitted results.
 
-- `src/**`, `scripts/**`, `quality/**`, and `.github/scripts/**` are production
-  implementation. Mixed-use helpers retain that profile.
-- `test/**` contains tests, fixtures, and exclusively test-used support.
-- `*.test-d.{ts,mts,cts}` are compiler-checked negative consumer contracts with
-  explained expected failures and passing counterparts.
-- Handwritten `*.d.{ts,mts,cts}` files receive the declaration profile and an
-  actual `skipLibCheck:false` check through `quality/declarations.ts`.
+Oxfmt owns maintained source and supported document formats. It sorts `package.json` keys
+and leaves import order intact. npm owns `package-lock.json`, and the build owns `dist/**`
+and temporary publication trees. Captured `docs/evidence/*.log` files retain original command
+bytes. No committed generated output needs a separate freshness check.
 
-The root `tsconfig.json` checks all maintained TS and JS with the full required
-strict options. The application retains `skipLibCheck:true` because the installed
-SDK dependency closure includes incompatible third-party declaration imports.
-The declaration gate checks any handwritten declarations and their real dependency
-closure without that option or permissive stubs. There are currently no handwritten
-declaration files.
+## Stricter local checks
 
-`tsconfig.build.json` and `tsconfig.client.json` are emission configurations, not
-substitutes for the checked root project. Build-swap tests, packed-consumer type
-tests, and actual package/native-install smokes verify their outputs.
-
-Production limits are complexity 10, depth 3, parameters 4, statements 40,
-function lines 80, and file lines 500. Tests retain complexity 15, depth 4, and
-parameters 6 without statement or line limits. These are the standard's profiles,
-not local exceptions. There is no React, DOM JSX, Jest, or Vitest implementation;
-Node's test runner owns execution. A real failing assertion is qualified through
-the repository test command.
-
-Oxfmt owns supported maintained files, with width 100, two spaces, LF, double
-quotes, and no import/package/Tailwind/JSDoc transformations. npm owns
-`package-lock.json`; the build owns `dist/**` and temporary publication trees.
-Captured `docs/evidence/*.log` files retain original command bytes. Git, Pi state,
-dependency trees, npm cache, and OS metadata are not maintained source.
-No committed generated output requires a separate freshness generator.
-
-The existing viewer import restriction remains: lazy viewer values must come
-from the selected host through `observe-layout.ts`. It strengthens the base
-policy and protects runtime identity. It is not a new requirement of this standard.
+- Production `max-params` stays at **4** under §9.5. The tighter limit catches growing
+  internal signatures and passes the current source. Tests use 6. Production complexity
+  is 10, nesting depth is 3, and file length is 800 effective lines. Test complexity is 15,
+  depth is 4, and file length is unchecked.
+- The `node` Oxlint plugin adds Node-specific checks, including `node/no-exports-assign`,
+  which catches CommonJS exports that would be lost by reassigning `exports`.
+- The lazy viewer's `no-restricted-imports` override blocks value imports from
+  `@earendil-works/**`. Runtime values must come from the selected host through
+  `src/agent/observe-layout.ts`, so the viewer uses the correct host's classes.
+- TypeScript `noUnusedLocals` catches dead bindings. `erasableSyntaxOnly` and
+  `verbatimModuleSyntax` check source executed directly by Node.
+- The directive inventory binds each exception to its source file, rule, and operation.
+  Oxc's parser distinguishes comments from examples in strings. The checker rejects copied,
+  duplicated, stale, multi-line, and wrong-operation directives. Native lint rejects unused
+  directives independently.
 
 ## Adoption record
 
-Repository: `fitchmultz/pi-subagents`. Standard: v5.2, 3 November 2026.
-Runtime: Node `>=24.22.3 <25 || >=26.13.1`, npm, committed lockfile.
-Qualified tools: Oxlint 1.94.0, tsrs 7.1.0-beta.tsrs2 (type-aware backend under
-QX-008, targeting TypeScript 7.1.0-beta), Oxfmt 0.79.0, TypeScript 7.0.2
-(canonical compiler gate), oxc-parser 0.157.0, and `@types/node` 24.19.2.
-
-The initial adoption starts at `7f449e2dcc8e7e82432bea79a2709f0b49256239`.
-The `tsrs` backend rollout starts from `fe5ba3603edf97a8afac7be7bced5b3e6cbb5a32`
-(verified code revision `962cb87cb71fc3987f674364b7ce6af9abec050a`); see
-[Quality exceptions](quality-exceptions.md#qx-008-rust-type-aware-lint-backend-tsrs-replacing-oxlint-tsgolint)
-for matched local measurements, version-skew tracking, and revisit triggers.
-The adoption PR records the exact integrated head and hosted results; CI verifies
-the source SHA before qualification. Local M1 evidence uses Node 24.22.1 and
-official Pi 1.5.0; separate native fork coverage runs against its selected graph.
-
-Qualification lives in `strict-oxlint-qualification.test.ts`,
-`lint-node-test-allowance.test.ts`, `quality-coverage.test.ts`,
-`strict-oxlint-policy.test.ts`, and `quality-acceptance.test.ts`.
-These cover semantic and category rules, all six structural boundaries, Node
-registration origins, operation attachment, strict JS/TS/declaration checking,
-formatting idempotence, coverage omissions, and acceptance exit propagation.
-The adoption also exercised each aggregate gate's failure independently; ordinary
-regression coverage retains one representative failure plus the all-green case.
-
-The policy and source repairs are integrated. Completion requires the adoption
-PR's exact-head hosted checks and release verification; local passes alone do not
-establish complete adoption.
+- Repository: `fitchmultz/pi-subagents`.
+- Standard: [v5.8, 2 December 2026](https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md).
+- Runtime: Node `>=24.22.3 <25 || >=26.13.1`, npm, and the committed lockfile.
+- Tools: Oxlint `1.96.0`, `tsrs` `7.1.0-beta.tsrs8`, Oxfmt `0.81.0`, and TypeScript `7.0.2`.
+  `tsrs` supplies type-aware lint; TypeScript remains the canonical compiler gate.
+- Repository-owned checks are covered by `quality-coverage.test.ts`,
+  `strict-oxlint-policy.test.ts`, `quality-acceptance.test.ts`, and
+  `lint-node-test-allowance.test.ts`. The [v5.8 upgrade PR](https://github.com/fitchmultz/pi-subagents/pulls?q=is%3Apr+head%3Achore%2Foxlint-oxfmt-v5-8)
+  records local verification and the hosted checks for the integrated revision.

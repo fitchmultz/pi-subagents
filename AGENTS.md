@@ -22,11 +22,9 @@ Use the committed npm lockfile. Obtain passing `npm run lint`, `npm run format:c
 and `npm run typecheck` evidence before delivery. `npm run ci` includes these checks and the
 package/install smokes and complete test suites. Keep the strict rules in
 `.oxlintrc.json` and formatting in `.oxfmtrc.json`; use the published tools directly.
-The lint and exception policy follows the repository copy of the
-[strict Oxlint/Oxfmt standard](docs/strict-oxlint-oxfmt-standard.md); relax an applicable
-rule only with an evidence-backed record in
-[Quality exceptions](docs/quality-exceptions.md). `test/unit/strict-oxlint-policy.test.ts`
-keeps the effective configuration, override inventory and directive inventory honest.
+Follow the [Strict Oxlint and Oxfmt Engineering Standard](https://fitchhub.com/standards/oxlint-oxfmt.md).
+Record any justified relaxation in [Quality exceptions](docs/quality-exceptions.md).
+`test/unit/strict-oxlint-policy.test.ts` checks source configuration and the directive inventory.
 See [Code quality](docs/code-quality.md) for the rules, commands and adoption record.
 
 # Rule enforcement

@@ -14,8 +14,7 @@ interface Operation {
   readonly rule: string;
 }
 
-// These are operation-bound decisions, not tolerated finding counts. Each has a
-// contract comparison and native accepted/rejected controls in quality-exceptions.md.
+// Each operation-bound decision has a contract comparison in quality-exceptions.md.
 const sites: readonly Site[] = [
   {
     file: "test/fixtures/native-execution-cwd-owner.ts",
@@ -262,6 +261,10 @@ export function checkDirectives(file: string, source: string): void {
     if (!value.startsWith("oxlint-disable-next-line")) {
       continue;
     }
+    assert.ok(
+      !/[\r\n\u2028\u2029]/u.test(comment.value),
+      `${file}: directive must fit on one line`,
+    );
     const match = /^oxlint-disable-next-line ([\w/-]+) -- (QX-\d+): .+/.exec(value);
     assert.ok(match !== null, `${file}: use one rule, a decision ID and its contract reason`);
     const nextLine = source.indexOf("\n", comment.end) + 1;

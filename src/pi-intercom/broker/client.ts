@@ -7,7 +7,6 @@ import { BrokerConnection, connectBrokerSocket } from "./connection.ts";
 import { SnapshotReader } from "./snapshot-reader.ts";
 import { PendingRequests } from "./pending-requests.ts";
 import { LastMessageRequests, lastRequest } from "./client-last.ts";
-import { ParkRequests } from "./client-park.ts";
 import { WakeMessages } from "./client-wake.ts";
 import { isNativeReadResult } from "./last.ts";
 import {
@@ -61,6 +60,47 @@ interface Registration {
   readonly receiptReads: boolean;
   readonly parking: boolean;
   readonly wakeResults: boolean;
+}
+
+/** Parking negotiation and its single outstanding broker acknowledgement. */
+class ParkRequests {
+  private state:
+    | { readonly kind: "idle" }
+    | {
+        readonly kind: "pending";
+        readonly promise: Promise<boolean>;
+        readonly resolve: (parked: boolean) => void;
+      } = { kind: "idle" };
+  settle(parked: boolean): void {
+    const state = this.state;
+    this.state = { kind: "idle" };
+    if (state.kind === "pending") {
+      state.resolve(parked);
+    }
+  }
+  /** True once the broker retains later input; false when it cannot or the socket closed. */
+  request(socket: () => net.Socket, on: boolean, supported: boolean): Promise<boolean> {
+    if (on && this.state.kind === "pending") {
+      return this.state.promise;
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<boolean>();
+    this.settle(false);
+    if (on && supported) {
+      this.state = { kind: "pending", promise, resolve };
+    }
+    try {
+      if (supported) {
+        writeMessage(socket(), { type: on ? "park" : "unpark" });
+      }
+      if (this.state.kind === "idle") {
+        resolve(false);
+      }
+    } catch (error) {
+      this.state = { kind: "idle" };
+      reject(error);
+    }
+    return promise;
+  }
 }
 
 export class IntercomClient extends EventEmitter {
