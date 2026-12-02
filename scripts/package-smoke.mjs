@@ -12,8 +12,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { createRequire } from "node:module";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostRoot } from "./compat-host.mjs";
 import { compilerInvocation } from "./typescript.mjs";
@@ -165,36 +164,30 @@ function verifyDeclarations(/** @type {string} */ consumerDir) {
   );
 }
 
-function bundledSdkSpecifier(/** @type {string} */ rootDir) {
-  try {
-    const resolved = createRequire(join(rootDir, "package.json")).resolve(
-      "@earendil-works/pi-coding-agent/sdk",
-    );
-    if (!isAbsolute(resolved)) {
-      return resolved;
-    }
-    const rel = relative(realpathSync(rootDir), realpathSync(resolved));
-    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
-      ? pathToFileURL(resolved).href
-      : undefined;
-  } catch {
-    return;
-  }
-}
-
 async function verifyHostSdk(
   /** @type {typeof import("../src/agent/host.ts")} */ nativeHost,
   /** @type {typeof import("@earendil-works/pi-coding-agent")} */ sdk,
 ) {
   const loadedSdk = await nativeHost.loadSDK(hostRoot);
-  const bundledSdk = bundledSdkSpecifier(hostRoot);
-  if (bundledSdk === undefined) {
-    assert.equal(loadedSdk, sdk, "actor must use the exact selected host SDK");
+  /** @type {unknown} */
+  const hostManifest = JSON.parse(readFileSync(join(hostRoot, "package.json"), "utf8"));
+  assert.ok(isRecord(hostManifest), "selected host package.json must be an object");
+  if (
+    isRecord(hostManifest.exports) &&
+    hostManifest.exports["./sdk"] !== undefined &&
+    hostManifest.exports["./sdk"] !== null
+  ) {
+    const bundlePath = join(hostRoot, "dist/bundle/index.js");
+    assert.ok(
+      existsSync(bundlePath),
+      "selected host ./sdk bundle must exist at dist/bundle/index.js",
+    );
+    /** @type {unknown} */
+    const expectedSdk = await import(pathToFileURL(bundlePath).href);
+    assert.equal(loadedSdk, expectedSdk, "actor must load the exact selected host ./sdk bundle");
     return;
   }
-  /** @type {unknown} */
-  const expectedSdk = await import(bundledSdk);
-  assert.equal(loadedSdk, expectedSdk, "actor must load the exact selected host ./sdk bundle");
+  assert.equal(loadedSdk, sdk, "actor must use the exact selected host SDK");
 }
 
 async function verifyRuntime(
