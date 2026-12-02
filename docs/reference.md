@@ -341,6 +341,11 @@ warn when a newer assistant turn failed after or
 without a completed response. See [local messaging](intercom.md)
 for topology, target resolution, native replay, and delivery distinctions.
 
+`send` and `ask` use local visibility rules for `name@this-device`, without SSH.
+Device discovery includes bridge mailboxes. For an automated forward, use the
+[verified `returnAddress` field](intercom.md#forward-a-notice-with-a-return-address)
+to give the recipient a mailbox for a new `send`. Use `reply` for a pending `ask`.
+
 ### Usage accounting
 
 New calls do not attribute child usage to the parent's token/cost totals. Each

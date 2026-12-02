@@ -53,9 +53,15 @@ export type DeviceListing =
   | { readonly device: string; readonly failure: string };
 
 export interface DeviceTarget {
+  readonly kind: "remote";
   readonly origin: string;
   readonly device: string;
   readonly name: string;
+}
+export interface LocalDeviceTarget {
+  readonly kind: "local";
+  readonly name: string;
+  readonly suffix: string;
 }
 type Sender = Readonly<Pick<IntercomTransport, "listSessions" | "sessionId">>;
 type Options = Parameters<IntercomTransport["send"]>[1];
@@ -330,24 +336,25 @@ export class RemoteDevices {
     };
   }
   // Configured `@device` suffixes take case-insensitive precedence over local names.
-  address(to: string): DeviceTarget | undefined {
+  address(to: string): DeviceTarget | LocalDeviceTarget | undefined {
     const target = to.trim();
     const at = target.lastIndexOf("@");
-    const wanted = target.slice(at + 1).toLowerCase();
-    const device = [this.config.device, ...this.config.otherDevices].find(
-      (alias) => alias?.toLowerCase() === wanted,
-    );
-    if (at < 1 || device === undefined) {
+    if (at < 1) {
       return undefined;
     }
     const name = target.slice(0, at);
-    if (device === this.config.device) {
-      throw new Error(`"${device}" is this device. Use the target ${JSON.stringify(name)}.`);
+    const wanted = target.slice(at + 1).toLowerCase();
+    if (wanted === this.config.device?.toLowerCase()) {
+      return { kind: "local", name, suffix: target.slice(at) };
+    }
+    const device = this.config.otherDevices.find((alias) => alias.toLowerCase() === wanted);
+    if (device === undefined) {
+      return undefined;
     }
     if ("refusal" in this.access) {
       throw new Error(this.access.refusal);
     }
-    return { origin: this.access.self, device, name };
+    return { kind: "remote", origin: this.access.self, device, name };
   }
   private async deliver(
     command: "send" | "ask",
@@ -378,6 +385,7 @@ export class RemoteDevices {
       origin: target.origin,
       device: target.device,
       from: { id: from.id, name: from.name ?? from.id, cwd: from.cwd },
+      ...(command === "send" ? { nativeSender: true } : {}),
       to: target.name,
       message: { ...options, messageId },
       timeoutMs: this.config.askTimeoutMs,

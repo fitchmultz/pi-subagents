@@ -1,4 +1,5 @@
-import type { Attachment, Message } from "./types.ts";
+import { REMOTE_CLI_MODEL } from "./remote-metadata.ts";
+import type { Attachment, Message, SessionInfo } from "./types.ts";
 import { isRecord, MAX_TURN_ERROR_LENGTH } from "./validation.ts";
 
 export function formatAttachments(attachments: readonly Attachment[]): string {
@@ -10,6 +11,26 @@ export function formatAttachments(attachments: readonly Attachment[]): string {
     )
     .join("");
 }
+
+export function formatForwardedNoticeHeader(
+  from: SessionInfo,
+  message: Message,
+): string | undefined {
+  if (
+    from.model !== REMOTE_CLI_MODEL ||
+    from.nativeSender === true ||
+    message.expectsReply === true
+  ) {
+    return;
+  }
+  const sender = from.name ?? from.id.slice(0, 8);
+  const route =
+    message.returnAddress === undefined
+      ? "no Intercom reply address"
+      : `Reply via intercom send to \`${message.returnAddress}\``;
+  return `**📨 Forwarded by ${sender}** · ${route}`;
+}
+
 export function inboundIdFromCustomMessage(message: unknown): string | undefined {
   if (
     !isRecord(message) ||

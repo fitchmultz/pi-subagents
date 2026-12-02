@@ -10,6 +10,8 @@ import type {
 import { requestedDelivery } from "./inbound-record.ts";
 import { runCooperatively } from "../shared/cooperative.ts";
 import { asError } from "./validation.ts";
+import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
+import { formatForwardedNoticeHeader } from "./message-format.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
 type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "isIdle" | "live" | "toolCount">;
@@ -37,6 +39,20 @@ interface DeliveryHooks {
   readonly syncStatus: () => void;
   readonly reporter: BackgroundReporter;
 }
+
+function senderHeader({ from, message }: InboundMessageEntry): string {
+  const forwarded = formatForwardedNoticeHeader(from, message);
+  if (forwarded !== undefined) {
+    return forwarded;
+  }
+  const sender = from.name ?? from.id.slice(0, 8);
+  const location =
+    from.model === REMOTE_BRIDGE_MODEL
+      ? "Intercom bridge mailbox"
+      : `Native session cwd: ${from.cwd}`;
+  return `**📨 From ${sender}** (${location})`;
+}
+
 type TaskSlot =
   | { readonly kind: "idle" }
   | { readonly kind: "owned"; readonly task: Promise<void> };
@@ -329,7 +345,6 @@ export class InboundDeliveryOwner {
     }
   }
   private nativeMessage(entry: InboundMessageEntry): Parameters<ExtensionAPI["sendMessage"]>[0] {
-    const sender = entry.from.name ?? entry.from.id.slice(0, 8);
     const command = entry.replyCommand ?? "";
     const reply = command === "" ? "" : `\n\nTo reply, use the intercom tool: ${command}`;
     const hint = entry.message.replyHint;
@@ -338,7 +353,7 @@ export class InboundDeliveryOwner {
       : "";
     return {
       customType: "intercom_message",
-      content: `**📨 From ${sender}** (Native session cwd: ${entry.from.cwd})${reply}${publication}\n\n${entry.bodyText}`,
+      content: `${senderHeader(entry)}${reply}${publication}\n\n${entry.bodyText}`,
       display: true,
       details: { ...entry, bodyText: entry.bodyText },
     };

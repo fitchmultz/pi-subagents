@@ -1,3 +1,4 @@
+import { validRemoteSessionMetadata, validReturnAddress } from "./remote-metadata.ts";
 import {
   finiteNumber,
   isRecord,
@@ -6,6 +7,7 @@ import {
   optionalBoolean,
   optionalFiniteNumber,
   optionalLabel,
+  optionalProjectId,
   optionalTurnError,
   optionalWorkingOn,
   safeLabel,
@@ -21,6 +23,8 @@ export interface SessionInfo {
   readonly name?: string | undefined;
   readonly cwd: string;
   readonly model: string;
+  readonly durableMailbox?: true | undefined;
+  readonly nativeSender?: true | undefined;
   /** Opaque same-repository/worktree identity used for ambient peer awareness. */
   readonly projectId?: string | undefined;
   readonly gitRepo?: string | undefined;
@@ -154,6 +158,8 @@ export interface Message {
   readonly timestamp: number;
   readonly replyTo?: string | undefined;
   readonly expectsReply?: boolean | undefined;
+  /** Local bridge mailbox target for a forwarded send; never a reply correlation. */
+  readonly returnAddress?: string | undefined;
   /** Recipients verify parent ownership before elevating human origin. */
   readonly human?: HumanMessageOrigin | undefined;
   readonly topic?: TopicUpdate | undefined;
@@ -185,7 +191,7 @@ export function isAttachment(value: unknown): value is Attachment {
 }
 
 function validMessageOrigin(message: Readonly<Record<string, unknown>>): boolean {
-  if (!validMessageGuard(message)) {
+  if (!validMessageGuard(message) || !validReturnAddress(message)) {
     return false;
   }
   if (message.human !== undefined && !isHumanMessageOrigin(message.human)) {
@@ -328,10 +334,6 @@ function validSessionLineage(value: Readonly<Record<string, unknown>>): boolean 
   );
 }
 
-function validSessionProject(value: unknown): boolean {
-  return value === undefined || (typeof value === "string" && /^[a-f0-9]{64}$/.test(value));
-}
-
 export function isSessionRegistration(value: unknown): value is Omit<SessionInfo, "id"> {
   if (!isRecord(value) || !safeLabel(value.cwd) || !safeLabel(value.model)) {
     return false;
@@ -340,7 +342,8 @@ export function isSessionRegistration(value: unknown): value is Omit<SessionInfo
     [value.name, value.status, value.gitRepo, value.gitBranch].every(optionalLabel) &&
     optionalWorkingOn(value.workingOn) &&
     validSessionLineage(value) &&
-    validSessionProject(value.projectId) &&
+    optionalProjectId(value.projectId) &&
+    validRemoteSessionMetadata(value) &&
     validSessionHealth(value) &&
     validSessionTopics(value)
   );

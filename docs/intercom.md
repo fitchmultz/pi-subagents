@@ -185,17 +185,15 @@ one block per device and no session of this device:
 
 - A row has the fields of a local main row. Its name and its ID end in `@device`.
   Ages are measured on the clock of the listed device.
-- Only Pi main sessions are listed. The children and the bridge identities of
-  the other device are left out.
+- Pi main sessions and authenticated bridge mailboxes are listed. Child
+  sessions and transient command peers are left out.
 - `to` keeps the sessions whose name or ID contains that text, as in a local
   list. A text copied from a row can keep its `@device` ending: it matches that
   row on that device. `scope` and `children` cannot be combined with `device`.
 - The name and the ID of a row are targets for `send` and `ask`. `last` reads
   only the sessions of this device.
-- Only a main session can use `device` or a `name@device` target. A child gets a
-  refusal, and its main handles anything that involves another device. Like the
-  group rules, this is a coordination rule, not a sandbox against code that runs
-  as the same user.
+- Only a main session can contact another device. A child can qualify a local
+  target with this device's configured alias, subject to the usual group rules.
 - Without `device` and without a `name@device` target, the tool contacts no
   other device.
 
@@ -210,12 +208,11 @@ one block per device and no session of this device:
 ### Send to and ask a main on another device
 
 `to` is a name or an ID from a device list, with its `@device` ending. The text
-after the last `@` selects the device when it is a configured device name, in
-any letter case. Such a target always goes to that device, also when a session
-of this device has the same full name. The part before the `@` is resolved on
-the other device like a local target: by name, by ID, or by an ID prefix of at
-least 8 characters. `@` with the name of this device is refused with the target
-to use instead.
+after the last `@` selects a configured device, ignoring letter case. This
+device's configured alias resolves locally without SSH.
+On either device, Intercom resolves the part before `@` by name, ID, or ID
+prefix of at least 8 characters and uses the usual visibility rules. A
+recognized device suffix takes precedence over a local name containing `@`.
 
 ```text
 Message sent to api-fix@laptop (wakes idle recipients and steers active recipients at the next tool boundary)
@@ -288,12 +285,11 @@ Device names come from `intercom/config.json` under `PI_CODING_AGENT_DIR`
 | `device`       | The name of this device: the SSH alias that the other devices use for it.                                                                                  |
 | `otherDevices` | The other devices: the SSH aliases that this device uses for them. An entry equal to `device` is skipped, so the same list can be written on every device. |
 
-A name consists of letters, digits, `.`, `_` and `-`, and starts with a letter
-or a digit. No device is reachable until both keys are set: a list with `device`
-then answers that no devices are configured and names this file and both keys,
-and a `name@device` target is read as the name of a local session. Set both keys
-on every device: a recipient needs the sender's device in its own `otherDevices`
-to send a message back. A session reads the file when it starts or reloads.
+A device alias consists of letters, digits, `.`, `_` and `-`, and starts with a
+letter or a digit. Set both keys to contact another device: a recipient needs
+the sender's device in its own `otherDevices` to send a message back. Local
+qualification with this device's configured alias works without `otherDevices`.
+A session reads the file when it starts or reloads.
 
 ### How a device is reached
 
@@ -387,11 +383,14 @@ listener, service or port is added on any device.
 
 - For a list, the main is named `intercom-list@<origin>`.
 - For a message, the main is named `<sender name>@<origin>`, with the sender's
-  working directory and the model name `remote-cli`. Its ID is `remote-` and a
+  working directory. Native Intercom sends include `nativeSender: true` at the
+  top level of the request. The command keeps that flag on the registered
+  `remote-cli` peer to distinguish native sends from forwards. Its ID is `remote-` and a
   hash of the origin and the sender's ID, so sequential commands of one sender
   are the same peer to the recipient. An overlapping command from that sender
   fails before sending a message; wait for the connected command to finish.
-  Device lists leave these mains out.
+  Device lists leave these command peers out and include authenticated bridge
+  mailboxes.
 - A waiting ask first prints the receipt of its question as a line of its own,
   then an empty line every second. The receipt tells the asker that the question
   arrived, also when the connection is lost later. The empty lines tell the
@@ -402,6 +401,33 @@ For each listed main, these fields leave its device, inside the SSH connection:
 ID, name, cwd, model, project ID, `gitRepo`, `gitBranch`, `workingOn`, status,
 `startedAt`, `acceptsAsks`, `pendingAsks`, `lastSeen`, `lastIntercomActivity`
 and `lastTurnError`.
+
+### Forward a notice with a return address
+
+An automation calling `remote-cli.js` directly leaves `nativeSender` unset.
+A forwarding `send` can set `message.returnAddress` to an exact mailbox name
+on the receiving device. For example, put this object in `message`:
+
+```json
+{
+  "text": "The PR review found a missing test.",
+  "messageId": "review-notice-123",
+  "returnAddress": "grok-bot-fitch-os"
+}
+```
+
+Use an unqualified name starting with a letter or digit and containing only
+letters, digits, `.`, `_`, or `-`. The command rejects the send if the name does
+not resolve to a connected [durable bridge mailbox](intercom-bridge.md).
+Pi and Antigravity recipients see `Reply via intercom send to …` and can send a
+new message to that mailbox. A return address does not create a pending ask and cannot be
+combined with `replyTo`. The receiving device's command, Pi extension, and
+bridge must support return addresses.
+
+Without that field, an unmarked send reads `Forwarded by … · no Intercom reply
+address`. Older native senders do not set `nativeSender`; update both ends to
+keep native sender labeling during cross-device sends. Correlated asks still
+use `reply` regardless of the sender version.
 
 ## Send, ask, and reply
 

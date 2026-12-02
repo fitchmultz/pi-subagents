@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Forwarded Intercom messages can advertise a verified durable bridge mailbox for replies.
+  One-way notices say when they have no reply address. Device lists show bridge mailboxes,
+  and `send` and `ask` resolve a target qualified with this device locally (PSA-220).
 - The Intercom bridge stops retrying permanently rejected wakes and parks unknown rejections after five attempts without consuming unread mail. A policy reload re-arms held receivers and parked mail. Temporary failures honor the receiver’s retry deadline (PSA-216).
 
 - Child Overseer follows the selected Git worktree. Its skeptic sees the full intended change

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SendResult } from "./broker/client.ts";
 import type { IntercomTransport } from "./transport.ts";
-import { resolveConnectedTarget } from "./connected-target.ts";
+import { resolveLocalTarget, resolveSendTarget } from "./outbound-target.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
@@ -19,6 +19,7 @@ import type { SendProgress } from "./tool-results.ts";
 import {
   askFailure,
   deliveryFailure,
+  missingLocalTarget,
   outboundError,
   replyDeliveryFailure,
   replyFailure,
@@ -26,7 +27,7 @@ import {
   sendFailure,
   sendHint,
 } from "./outbound-results.ts";
-import type { DeviceTarget, RemoteDevices } from "./devices.ts";
+import type { DeviceTarget, LocalDeviceTarget, RemoteDevices } from "./devices.ts";
 import { sendOptions, toolError, toolText } from "./tool-arguments.ts";
 
 type Lifecycle = Readonly<Pick<IntercomLifecycle, "markActivity">>;
@@ -43,6 +44,11 @@ interface OutboundOwners {
   readonly wait: ReplyWaitHandle;
   readonly devices: Devices;
 }
+interface AskTarget {
+  readonly to: string;
+  readonly local?: LocalDeviceTarget | undefined;
+}
+
 export class IntercomOutbound {
   private readonly owners: OutboundOwners;
   private readonly config: IntercomConfig;
@@ -108,20 +114,6 @@ export class IntercomOutbound {
       },
     );
   }
-  /**
-   * A session of this device, or of another one for a `name@device` target. An answer goes to
-   * the asker that waits here: the asker of another device is connected under that same name.
-   */
-  private async sendTarget(
-    active: IntercomTransport,
-    to: string,
-    replyTo: string | undefined,
-  ): Promise<string | DeviceTarget> {
-    const asker = (replyTo ?? "") === "" ? null : await resolveConnectedTarget(active, to);
-    return (
-      asker ?? this.owners.devices.address(to) ?? (await resolveConnectedTarget(active, to)) ?? to
-    );
-  }
   async send(
     active: IntercomTransport,
     params: IntercomToolParams,
@@ -133,7 +125,10 @@ export class IntercomOutbound {
     }
     let progress: SendProgress = { kind: "not-sent" };
     try {
-      const target = await this.sendTarget(active, to, params.replyTo);
+      const target = await resolveSendTarget(active, this.owners.devices, to, params.replyTo);
+      if (target === null) {
+        return missingLocalTarget("Message", to);
+      }
       if (target === active.sessionId) {
         return toolError("Cannot message the current session");
       }
@@ -188,25 +183,15 @@ export class IntercomOutbound {
   }
   private async prepareAsk(
     active: IntercomTransport,
-    to: string,
+    { to, local }: AskTarget,
     signal: AbortSignal | undefined,
   ): Promise<{ readonly target: string } | { readonly error: ToolResultLike }> {
-    const target = await resolveConnectedTarget(active, to);
+    const target = await resolveLocalTarget(active, to, local);
     if (this.isCancelled(signal)) {
       return { error: toolError("Cancelled") };
     }
     if (target === null) {
-      return {
-        error: outboundError(
-          `Ask to "${to}" was not sent: connected session not found.`,
-          "delivery_failed",
-          [
-            { action: "list" },
-            { action: "send", guidance: "Retry with an exact active recipient target." },
-          ],
-          { accepted: false, delivered: false },
-        ),
-      };
+      return { error: missingLocalTarget("Ask", to) };
     }
     if (target === active.sessionId) {
       return { error: toolError("Cannot message the current session") };
@@ -214,23 +199,19 @@ export class IntercomOutbound {
     return { target };
   }
   /**
-   * Asks a session of another device; undefined when `to` names a session of this one. One
-   * `ssh` command holds the question and the wait, so no local reply waiter is reserved.
+   * One `ssh` command holds the question and the wait, so no local reply waiter is reserved.
    */
   private async askDevice(
     active: IntercomTransport,
-    to: string,
+    target: Readonly<{ to: string; device: DeviceTarget }>,
     params: IntercomToolParams,
     signal: AbortSignal | undefined,
-  ): Promise<ToolResultLike | undefined> {
+  ): Promise<ToolResultLike> {
+    const { to, device } = target;
     const questionId = randomUUID();
     const options = sendOptions(params);
     let progress: SendProgress = { kind: "not-sent" };
     try {
-      const device = this.owners.devices.address(to);
-      if (device === undefined) {
-        return undefined;
-      }
       const reply = await this.owners.devices.ask(active, device, {
         options: { ...options, messageId: questionId },
         signal,
@@ -254,17 +235,23 @@ export class IntercomOutbound {
     if (to === undefined) {
       return toolError("Missing 'to' or 'message' parameter");
     }
-    return (
-      (await this.askDevice(active, to, params, signal)) ??
-      (await this.askLocal(active, to, params, signal))
-    );
+    let target: ReturnType<Devices["address"]>;
+    try {
+      target = this.owners.devices.address(to);
+    } catch (error) {
+      return askFailure(error, { to, progress: { kind: "not-sent" } });
+    }
+    return await (target?.kind === "remote"
+      ? this.askDevice(active, { to, device: target }, params, signal)
+      : this.askLocal(active, { to, local: target }, params, signal));
   }
   private async askLocal(
     active: IntercomTransport,
-    to: string,
+    address: AskTarget,
     params: IntercomToolParams,
     signal: AbortSignal | undefined,
   ): Promise<ToolResultLike> {
+    const { to } = address;
     let questionId: string | undefined;
     let progress: SendProgress = { kind: "not-sent" };
     try {
@@ -274,7 +261,7 @@ export class IntercomOutbound {
       if (this.isCancelled(signal)) {
         throw new Error("Cancelled");
       }
-      const prepared = await this.prepareAsk(active, to, signal);
+      const prepared = await this.prepareAsk(active, address, signal);
       if ("error" in prepared) {
         return prepared.error;
       }

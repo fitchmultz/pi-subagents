@@ -286,6 +286,37 @@ nodeTest(
     });
     assert.match(text(stopResp.reason), /Queued while active/);
 
+    const forwarder = new IntercomClient();
+    t.after(() => forwarder.disconnect());
+    await forwarder.connect(
+      { name: "pr-review@desk", cwd: workspace, model: "remote-cli" },
+      "forward-command",
+    );
+    for (const [returnAddress, hint] of [
+      [undefined, "no Intercom reply address"],
+      ["grok-bot-fitch-os", "Reply via intercom send to `grok-bot-fitch-os`"],
+    ] as const) {
+      const notice = returnAddress === undefined ? "One-way review notice" : "Replyable review";
+      assert.equal(
+        (await forwarder.send(peerId, { text: notice, expectsReply: false, returnAddress }))
+          .accepted,
+        true,
+      );
+      const forwarded = await waitFor(async () => {
+        const response = await runHook({
+          hookEventName: "Stop",
+          conversationId: convId,
+          terminationReason: "NO_TOOL_CALL",
+        });
+        return response.decision === "continue" ? text(response.reason) : undefined;
+      });
+      assert.ok(
+        forwarded.includes(`**📨 Forwarded by pr-review@desk** · ${hint}\n\n${notice}`),
+        forwarded,
+      );
+      assert.doesNotMatch(forwarded, /To reply, call|forward-command/);
+    }
+
     // Now finish the turn cleanly so agy becomes idle.
     const idleStop = await runHook({
       hookEventName: "Stop",

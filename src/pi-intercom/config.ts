@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getPiAgentDir } from "./agent-dir.ts";
-import { isRecord, isUnknownArray } from "./validation.ts";
+import { isAddressName, isRecord, isUnknownArray } from "./validation.ts";
 import { errorMessage } from "../shared/unknown.ts";
 
 export interface IntercomConfig {
@@ -99,15 +99,11 @@ function configuredTimeout(
   }
   return value;
 }
-/** A device name goes to `ssh` as the destination: it must not read as an option or a path. */
-export function isDeviceAlias(value: unknown): value is string {
-  return typeof value === "string" && /^[a-z0-9][a-z0-9._-]*$/i.test(value);
-}
 function configuredDevice(parsed: Readonly<Record<string, unknown>>): string | undefined {
   if (!Object.hasOwn(parsed, "device")) {
     return defaults.device;
   }
-  if (!isDeviceAlias(parsed.device)) {
+  if (!isAddressName(parsed.device)) {
     throw new Error('"device" must be an SSH alias of letters, digits, ".", "_" and "-"');
   }
   return parsed.device;
@@ -120,7 +116,7 @@ function configuredOtherDevices(
     return defaults.otherDevices;
   }
   const { otherDevices } = parsed;
-  if (!isUnknownArray(otherDevices) || !otherDevices.every(isDeviceAlias)) {
+  if (!isUnknownArray(otherDevices) || !otherDevices.every(isAddressName)) {
     throw new Error(
       '"otherDevices" must be an array of SSH aliases of letters, digits, ".", "_" and "-"',
     );

@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { IntercomClient } from "./broker/client.ts";
 import { resolveSessionGitContext } from "./session-targets.ts";
 import type { Message, SendResult, SessionInfo } from "./types.ts";
+import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
 import type { Identity } from "./bridge-config.ts";
 import { Fault, cancelled, log, wait } from "./bridge-protocol.ts";
 import { Mailbox } from "./bridge-mailbox.ts";
@@ -145,7 +146,8 @@ export class Session {
       {
         name: this.identity.name,
         cwd: this.identity.cwd,
-        model: "remote-bridge",
+        model: REMOTE_BRIDGE_MODEL,
+        ...(this.inbox.persistent ? { durableMailbox: true } : {}),
         ...git,
         status: "idle",
         acceptsAsks: true,

@@ -70,6 +70,19 @@ nodeDescribe("pi-intercom wire validation", () => {
     );
   });
 
+  nodeIt("accepts native sender metadata only for a remote command peer", () => {
+    const base = { id: "remote-command", cwd: "/repo", model: "remote-cli" };
+    assert.deepEqual(normalizeSessionInfo({ ...base, nativeSender: true }), {
+      ...base,
+      nativeSender: true,
+    });
+    assert.equal(normalizeSessionInfo({ ...base, nativeSender: false }), null);
+    assert.equal(
+      normalizeSessionInfo({ ...base, model: "remote-bridge", nativeSender: true }),
+      null,
+    );
+  });
+
   nodeIt("rejects control characters and non-finite numbers", () => {
     assert.equal(isMessage({ ...message, id: "m\n1" }), false);
     assert.equal(isMessage({ ...message, timestamp: Number.NaN }), false);
@@ -79,6 +92,16 @@ nodeDescribe("pi-intercom wire validation", () => {
       false,
     );
     assert.equal(isAttachment({ type: "file", name: "bad\nname", content: "ok" }), false);
+  });
+
+  nodeIt("accepts a local mailbox address only on an uncorrelated send", () => {
+    const notice = { ...message, returnAddress: "grok-bot-fitch-os", expectsReply: false };
+    assert.equal(isMessage(notice), true);
+    for (const returnAddress of ["", "grok-bot@desk", "grok-bot\nreply", " grok-bot", 1]) {
+      assert.equal(isMessage({ ...notice, returnAddress }), false);
+    }
+    assert.equal(isMessage({ ...notice, expectsReply: true }), false);
+    assert.equal(isMessage({ ...notice, replyTo: "some-ask" }), false);
   });
 
   nodeIt("rejects invalid session counters and labels", () => {

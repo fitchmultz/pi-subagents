@@ -51,6 +51,18 @@ export function deliveryFailure(to: string, result: SendResult): ToolResultLike 
     },
   );
 }
+export function missingLocalTarget(action: "Message" | "Ask", to: string): ToolResultLike {
+  return outboundError(
+    `${action} to "${to}" was not sent: connected session not found.`,
+    "delivery_failed",
+    [
+      { action: "list" },
+      { action: "send", guidance: "Retry with an exact active recipient target." },
+    ],
+    { accepted: false, delivered: false },
+  );
+}
+
 export function sendHint(params: IntercomToolParams): string {
   if (params.replyTo !== undefined && params.replyTo !== "") {
     return "";

@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
@@ -50,6 +50,7 @@ import {
   text,
   numberValue,
 } from "../support/assertions.ts";
+import { bridgeApi, exec, parseCredential, start, stop } from "../support/intercom-bridge.ts";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const evidenceDir = process.env.PI_INTERCOM_TEST_EVIDENCE_DIR;
@@ -4016,6 +4017,23 @@ nodeTest(
       { name: "bridge-bot", cwd: root, model: "remote-bridge" },
       "remote-fixture-bridge",
     );
+    for (const nativeSender of [undefined, true] as const) {
+      const transient = new IntercomClient();
+      t.after(() => transient.disconnect());
+      const name = nativeSender === true ? "native-relay" : "one-way-forward";
+      await transient.connect(
+        { name: `${name}@peer`, cwd: root, model: "remote-cli", nativeSender },
+        `test-${name}`,
+      );
+    }
+    const present = await main.sender.listSessions();
+    assert.deepEqual(
+      present
+        .filter(({ model }) => model === "remote-cli")
+        .toSorted((left, right) => left.id.localeCompare(right.id))
+        .map(({ nativeSender }) => nativeSender),
+      [true, undefined],
+    );
     const list = async (
       caller: { readonly session: AgentSession },
       params: Readonly<Record<string, unknown>>,
@@ -4046,8 +4064,7 @@ nodeTest(
     const blocks = (await list(main, { device: "all" })).split("\n\n");
     assert.equal(blocks.length, 6, "five devices and the closing line");
     const [peer = "", quiet, down, old, broken, footer] = blocks;
-    // `peer` answers from this suite's broker: its mains, without the bridge identity, the
-    // child and the listing command itself.
+    // The bridge mailbox is addressable; transient command peers and children are not listed.
     const rows = peer.split("\n").slice(1);
     assert.equal(peer.split("\n")[0], `**Main sessions on peer (${rows.length}):**`);
     const mainRow = rows.find((row) => row.startsWith("• device-main@peer ("));
@@ -4064,7 +4081,8 @@ nodeTest(
       rows.find((row) => row.startsWith("• fixture-host@peer (")) ?? "",
       /worker_started:/,
     );
-    assert.doesNotMatch(peer, /bridge-bot|device-child|intercom-list|remote-/);
+    assert.ok(rows.some((row) => row.startsWith("• bridge-bot@peer (")));
+    assert.doesNotMatch(peer, /device-child|intercom-list|\(remote-cli\)/);
     assert.equal(quiet, "**Main sessions on quiet (0):** no Pi session is connected there.");
     const listedAt = Date.now();
     const reply = (device: string) =>
@@ -4074,8 +4092,16 @@ nodeTest(
     assert.deepEqual(quietReply, { version: 1, sessions: [] });
     assert.ok(numberValue(now) <= listedAt && numberValue(now) > listedAt - 60_000);
     assert.equal(existsSync(devices.quietRuntime), false, "the command starts no broker");
+    const sessions = records(reply("peer").sessions);
+    assert.ok(
+      sessions.some(({ model, name }) => model === "remote-bridge" && name === "bridge-bot"),
+    );
+    assert.deepEqual(
+      sessions.filter(({ model }) => model === "remote-cli"),
+      [],
+    );
     // Only the fields of a row leave the device: no session root, incarnation or guard.
-    const sent = records(reply("peer").sessions).find((session) => session.name === "device-main");
+    const sent = sessions.find((session) => session.name === "device-main");
     assertDefined(sent);
     assert.ok(numberValue(sent.startedAt) <= listedAt && numberValue(sent.startedAt) > 0);
     assert.deepEqual(Object.keys(sent).toSorted(), [
@@ -4128,6 +4154,137 @@ nodeTest(
     assert.deepEqual([main.errors, child.errors, unset.errors], [[], [], []]);
   },
 );
+
+nodeTest("forwarded PR feedback advertises only a verified bridge mailbox", async (t) => {
+  const recipient = await makeSession(t, "review-recipient");
+  const mailbox = "grok-bot-fitch-os";
+  const keys = path.join(root, "review-keys");
+  const { stdout } = await exec(process.execPath, [
+    path.join(repo, "scripts/intercom-bridge-credentials.mjs"),
+    "init",
+    keys,
+    mailbox,
+    "--port",
+    "0",
+    "--cwd",
+    root,
+  ]);
+  const credential = parseCredential(JSON.parse(stdout));
+  const configPath = path.join(keys, "config.json");
+  const config = record(readJson(configPath));
+  config.stateDir = path.join(root, "review-mailboxes");
+  mkdirSync(text(config.stateDir), { mode: 0o700 });
+  writeFileSync(configPath, JSON.stringify(config));
+  const launchBridge = () =>
+    start("src/pi-intercom/bridge.ts", ["--config", configPath], process.env);
+  const bridge = launchBridge();
+  t.after(() => stop(bridge.child));
+  const { api } = await bridgeApi(bridge, credential);
+  assert.equal((await api("register", {})).status, 200);
+
+  const dispatch = (
+    messageId: string,
+    returnAddress?: string,
+    command: "send" | "ask" = "send",
+  ) => {
+    const result = spawnSync(process.execPath, [path.join(repo, "src/pi-intercom/remote-cli.ts")], {
+      cwd: root,
+      encoding: "utf8",
+      input: JSON.stringify({
+        version: 1,
+        command,
+        origin: "review-box",
+        device: "desk",
+        from: { id: "pr-review", name: "pr-review", cwd: root },
+        to: "review-recipient",
+        message: { text: "PR feedback", messageId, returnAddress },
+        timeoutMs: 120_000,
+      }),
+    });
+    assert.ifError(result.error);
+    return { status: result.status, reply: record(JSON.parse(result.stdout)) };
+  };
+  assert.deepEqual(dispatch("invalid-ask", mailbox, "ask"), {
+    status: 1,
+    reply: { version: 1, error: "returnAddress is only for forwarded sends." },
+  });
+  const unverified = dispatch("unverified-feedback", "review-recipient");
+  assert.equal(unverified.status, 1);
+  assert.match(
+    text(unverified.reply.error),
+    /does not resolve to a connected durable bridge mailbox/,
+  );
+
+  recipient.faux.setResponses([
+    fauxAssistantMessage("Read the notification"),
+    (context) => {
+      const modelMessage = JSON.stringify(context.messages.at(-1));
+      const target = /Reply via intercom send to `([^`]+)`/.exec(modelMessage)?.[1];
+      assertDefined(target);
+      return fauxAssistantMessage(
+        fauxToolCall("intercom", {
+          action: "send",
+          to: target,
+          message: "Rebuttal: the existing check covers the reported path.",
+        }),
+        { stopReason: "toolUse" },
+      );
+    },
+    fauxAssistantMessage("Sent the rebuttal"),
+  ]);
+  const notice = dispatch("one-way-feedback");
+  assert.equal(notice.status, 0);
+  assert.equal(at(notice.reply, "receipt", "accepted"), true);
+  await waitFor(
+    () => recipient.visible("one-way-feedback").length === 1 && recipient.session.isIdle,
+    "the native one-way notification",
+  );
+  assert.equal(
+    at(recipient.visible("one-way-feedback")[0], "content"),
+    "**📨 Forwarded by pr-review@review-box** · no Intercom reply address\n\nPR feedback",
+  );
+
+  const forwarded = dispatch("replyable-feedback", mailbox);
+  assert.equal(forwarded.status, 0);
+  assert.equal(at(forwarded.reply, "receipt", "accepted"), true);
+  await waitFor(
+    () => recipient.visible("replyable-feedback").length === 1 && recipient.session.isIdle,
+    "the native replyable notification",
+  );
+  const visible = recipient.visible("replyable-feedback")[0];
+  const header = text(at(visible, "content"));
+  assert.equal(
+    header,
+    "**📨 Forwarded by pr-review@review-box** · Reply via intercom send to `grok-bot-fitch-os`\n\nPR feedback",
+  );
+  assert.equal(at(visible, "details", "message", "returnAddress"), mailbox);
+  assert.equal(at(visible, "details", "message", "expectsReply"), false);
+  assert.equal(at(visible, "details", "message", "replyTo"), undefined);
+  assert.equal(await noPendingAsk(recipient), true);
+
+  const sent = recipient.session.sessionManager
+    .getEntries()
+    .findLast((entry) => entry.type === "custom" && entry.customType === "intercom_sent");
+  assert.equal(at(sent, "data", "to"), mailbox);
+  const inbox = await api("inbox?waitMs=5000");
+  assert.equal(inbox.status, 200);
+  assert.equal(records(inbox.body.messages).length, 1);
+  const rebuttal = records(inbox.body.messages)[0];
+  assert.equal(at(rebuttal, "message", "id"), at(sent, "data", "messageId"));
+  assert.equal(at(rebuttal, "from", "name"), "review-recipient");
+  assert.equal(
+    at(rebuttal, "message", "content", "text"),
+    "Rebuttal: the existing check covers the reported path.",
+  );
+  await stop(bridge.child);
+  const restarted = launchBridge();
+  t.after(() => stop(restarted.child));
+  const restored = await bridgeApi(restarted, credential);
+  const persisted = await restored.api("inbox");
+  assert.equal(persisted.status, 200);
+  assert.deepEqual(persisted.body.messages, inbox.body.messages);
+  assert.deepEqual(recipient.errors, []);
+});
 
 /** The device `far`: its own broker, and one main named `name` that is connected to it. */
 async function farDevice(
@@ -4182,6 +4339,57 @@ const noPendingAsk = async (session: { readonly session: AgentSession }) =>
   JSON.stringify(await executeIntercom(session, { action: "pending" })).includes(
     "No unresolved inbound asks",
   );
+
+nodeTest(
+  "native send and ask resolve this device's qualified targets on the local broker",
+  async (t) => {
+    const devices = standInDevices(t);
+    const config = { device: "home" };
+    const main = await makeSession(t, "local-sender", { config });
+    const peer = await makeSession(t, "local-peer", { config });
+    peer.faux.setResponses([
+      fauxAssistantMessage("Noted"),
+      fauxAssistantMessage(fauxToolCall("intercom", { action: "reply", message: "Port 8443." }), {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Answered"),
+    ]);
+
+    const sent = await executeIntercom(main, {
+      action: "send",
+      to: "local-peer@HOME",
+      message: "Deploy finished.",
+    });
+    assert.match(text(sent.content[0]?.text), /^Message sent to local-peer@HOME /);
+    const sentId = text(at(sent, "details", "messageId"));
+    await waitFor(() => peer.visible(sentId).length === 1 && peer.session.isIdle, "the local send");
+    const to = "local-peer@home";
+    const answer = await executeIntercom(main, { action: "ask", to, message: "Which port?" });
+    assert.equal(answer.content[0]?.text, `**Reply from ${to}:**\nPort 8443.`);
+    await peer.session.waitForIdle();
+    assert.equal(await noPendingAsk(peer), true);
+    const duplicate = new IntercomClient();
+    t.after(() => duplicate.disconnect());
+    await duplicate.connect({ name: "local-peer", cwd: root, model: "fixture" }, "duplicate-peer");
+    const peerId = (
+      await registeredSession(peer.sender, peer.session.sessionManager.getSessionId())
+    ).id;
+    for (const action of ["send", "ask"]) {
+      const failure = await failureOf(
+        executeIntercom(main, { action, to: "local-peer@HOME", message: "Ambiguous target" }),
+      );
+      assert.equal(failure.details.reasonCode, "ambiguous_target");
+      assert.match(failure.message, /Target "local-peer@HOME" matches multiple sessions/);
+      const targets = [...failure.message.matchAll(/local-peer → ([\w-]+)@HOME/g)].map(
+        ([, target]) => text(target),
+      );
+      assert.equal(targets.length, 2);
+      assert.ok(targets.some((target) => peerId.startsWith(target)));
+      assert.ok(targets.some((target) => "duplicate-peer".startsWith(target)));
+    }
+    assert.deepEqual(devices.calls(), []);
+  },
+);
 
 nodeTest(
   "native send and ask reach a main of another device by its name@device target, in both directions",
@@ -4246,10 +4454,13 @@ nodeTest(
       "the message on far",
     );
     // The recipient reads the sender as a target that it can answer.
+    const received = far.visible(sentId)[0];
     assert.equal(
-      at(far.visible(sentId)[0], "content"),
+      at(received, "content"),
       `**📨 From home-main@home** (Native session cwd: ${mainCwd})\n\nDeploy finished on home.`,
     );
+    assert.equal(at(received, "details", "from", "model"), "remote-cli");
+    assert.equal(at(received, "details", "from", "nativeSender"), true);
     // One ssh carried it: the constant command line, and the request on its stdin.
     assert.equal(devices.calls().length, 1);
     assert.match(text(devices.calls()[0]), / far echo; test -f \S+remote-cli\.js && exec node /);
@@ -4262,6 +4473,7 @@ nodeTest(
           origin: "home",
           device: "far",
           from: { id: mainPeer.id, name: "home-main", cwd: mainCwd },
+          nativeSender: true,
           to: "far-main",
           message: { text: "Deploy finished on home.", delivery: "steer", messageId: sentId },
           timeoutMs: 120_000,
@@ -4499,7 +4711,7 @@ nodeTest(
       false,
     );
     const farTarget = legacyRemote.address("far-busy@far");
-    assertDefined(farTarget);
+    assert.equal(farTarget?.kind, "remote");
     far.faux.setResponses([
       fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" }),
       fauxAssistantMessage(fauxToolCall("intercom", { action: "reply", message: "Use blue." }), {
@@ -4620,13 +4832,15 @@ nodeTest(
         fromChild.message,
         `${action === "send" ? "Failed to send" : "Failed"}: Only a main session reaches other devices. Ask your main to do it.\n${expectedGuidance(fromChild.details)}`,
       );
-      const self = await failureOf(
-        executeIntercom(main, { action, to: "far-quiet@HOME", message }),
+      const missing = await failureOf(
+        executeIntercom(main, { action, to: "pr-review@HOME", message }),
       );
       assert.equal(
-        self.message,
-        `${action === "send" ? "Failed to send" : "Failed"}: "home" is this device. Use the target "far-quiet".\n${expectedGuidance(self.details)}`,
+        missing.message.split("\n")[0],
+        `${action === "send" ? "Message" : "Ask"} to "pr-review@HOME" was not sent: connected session not found.`,
       );
+      assert.doesNotMatch(missing.message, /Use the target/);
+      assert.equal(missing.details.reasonCode, "delivery_failed");
     }
     assert.deepEqual(devices.calls(), []);
 

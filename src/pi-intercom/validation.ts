@@ -52,6 +52,15 @@ export function safeLabel(value: unknown): boolean {
   return typeof value === "string" && value.length > 0 && !UNSAFE_LABEL_CONTROLS.test(value);
 }
 
+/** Bare device alias or mailbox name, never a qualified address or SSH option. */
+export function isAddressName(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z0-9][a-z0-9._-]*$/i.test(value);
+}
+
+export function optionalProjectId(value: unknown): boolean {
+  return value === undefined || (typeof value === "string" && /^[a-f0-9]{64}$/.test(value));
+}
+
 export function optionalLabel(value: unknown): boolean {
   return value === undefined || safeLabel(value);
 }
