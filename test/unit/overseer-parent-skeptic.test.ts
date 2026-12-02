@@ -209,7 +209,7 @@ nodeDescribe("parent skeptic verification evidence", () => {
       const replay = parentEvidenceReplays.find(({ pr }) => pr === 112);
       assert.ok(replay !== undefined);
       const { command } = buildParentEvidenceReplay(manager, replay);
-      for (let i = 0; i < 8; i += 1) {
+      for (let i = 0; i < 12; i += 1) {
         appendEvidenceTool(
           manager,
           "read",
@@ -226,7 +226,7 @@ nodeDescribe("parent skeptic verification evidence", () => {
   );
 
   nodeIt(
-    "keeps an earlier inline watcher verdict when its completion arrives after other checks",
+    "keeps an earlier inline watcher verdict without advancing its timestamp or evicting a newer failure",
     async (t) => {
       const manager = replaySession(t);
       manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });
@@ -254,7 +254,15 @@ nodeDescribe("parent skeptic verification evidence", () => {
       appendEvidenceTool(manager, "read", { path: logFile }, readyVerdict(url, head));
       const inline = manager.getLeafEntry();
       assert.ok(inline !== undefined);
-      for (let i = 0; i < 12; i += 1) {
+      appendEvidenceTool(
+        manager,
+        "bash",
+        {
+          command: "gh pr view 112 --repo fitchmultz/pi-oracle --json headRefOid,statusCheckRollup",
+        },
+        `{"headRefOid":"${head}","statusCheckRollup":[{"name":"Pi Durable Review","conclusion":"FAILURE"}]}`,
+      );
+      for (let i = 0; i < 11; i += 1) {
         appendEvidenceTool(
           manager,
           "bash",
@@ -278,7 +286,10 @@ nodeDescribe("parent skeptic verification evidence", () => {
         prompt,
         /READY\n  pr: [^\n]*\/112\n  commit: 43f3ba73698c1051d313b9b992fd62c1c7e3db08/u,
       );
-      assert.ok(prompt.includes(`read at ${inline.timestamp} [entry ${inline.id}]`));
+      assert.ok(prompt.includes(`- ${inline.timestamp} [entry ${inline.id}] read`));
+      const failed = prompt.indexOf('"conclusion":"FAILURE"');
+      assert.ok(failed >= 0 && failed < prompt.indexOf("\n  READY"));
+      assert.doesNotMatch(prompt, /background-command-complete/u);
       assert.equal(prompt.match(/\n  READY\n/gu)?.length, 1);
     },
   );
