@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import { compilerInvocation } from "../../scripts/typescript.mjs";
 import extension from "../../src/index.ts";
 import { loadSDK, rememberSDK } from "../../src/agent/host.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
@@ -207,9 +208,11 @@ nodeDescribe("loadSDK", () => {
 });
 
 nodeDescribe("child vs parent TUI renderer loading", () => {
-  nodeIt("skips compact-cards and @earendil-works/pi-tui imports in child mode", () => {
-    const entryUrl = pathToFileURL(path.join(REPO_ROOT, "src/index.ts")).href;
-    const probeScript = `
+  nodeIt(
+    "skips compact-cards, @earendil-works/pi-tui, and bare @earendil-works/pi-coding-agent imports in child mode",
+    () => {
+      const entryUrl = pathToFileURL(path.join(REPO_ROOT, "src/index.ts")).href;
+      const probeScript = `
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
@@ -218,6 +221,8 @@ const forbidden = [];
 const hook = registerHooks({
   resolve(specifier, context, next) {
     if (
+      specifier === "@earendil-works/pi-coding-agent" ||
+      specifier.startsWith("@earendil-works/pi-coding-agent/") ||
       specifier === "@earendil-works/pi-tui" ||
       specifier.startsWith("@earendil-works/pi-tui/") ||
       specifier.includes("compact-cards") ||
@@ -247,7 +252,11 @@ try {
   assert.deepEqual(loaded.errors, []);
   const registered = loaded.extensions.at(0);
   assert.ok(registered !== undefined);
-  assert.deepEqual(forbidden, [], "child mode must not import compact-cards, observe, or pi-tui");
+  assert.deepEqual(
+    forbidden,
+    [],
+    "child mode must not import bare pi-coding-agent, compact-cards, observe, or pi-tui",
+  );
   assert.equal(registered.messageRenderers.size, 0, "child mode must not register TUI message renderers");
   for (const name of ["delegate", "agent_runs", "intercom"]) {
     const tool = registered.tools.get(name);
@@ -258,22 +267,150 @@ try {
   hook.deregister();
 }
 `;
-    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
-      cwd: REPO_ROOT,
-      env: {
-        ...process.env,
-        PI_INTERCOM_ROOT_SESSION_ID: "child-probe-session",
-        PI_INTERCOM_PARENT_SESSION_ID: "child-probe-session",
-      },
-      encoding: "utf8",
-      timeout: 30_000,
-    });
-    assert.equal(
-      result.status,
-      0,
-      `child probe failed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
-    );
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          PI_INTERCOM_ROOT_SESSION_ID: "child-probe-session",
+          PI_INTERCOM_PARENT_SESSION_ID: "child-probe-session",
+        },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(
+        result.status,
+        0,
+        `child probe failed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+      );
+    },
+  );
+
+  nodeIt(
+    "compiled dist/index.js in child mode keeps runner ./sdk SessionManager identity without importing bare @earendil-works/pi-coding-agent",
+    (t) => {
+      const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "ps-child-dist-"));
+      t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+      const distDir = path.join(workspace, "dist");
+      fs.writeFileSync(path.join(workspace, "package.json"), '{"type":"module"}\n');
+      fs.symlinkSync(
+        path.join(REPO_ROOT, "node_modules"),
+        path.join(workspace, "node_modules"),
+        "dir",
+      );
+      const compiler = compilerInvocation();
+      const compile = spawnSync(
+        compiler.command,
+        [...compiler.args, "-p", "tsconfig.build.json", "--outDir", distDir],
+        { cwd: REPO_ROOT, encoding: "utf8", timeout: 60_000 },
+      );
+      assert.equal(
+        compile.status,
+        0,
+        `compile failed:\nstdout: ${compile.stdout}\nstderr: ${compile.stderr}`,
+      );
+
+      const fakeHost = createFakePackage(
+        t,
+        JSON.stringify({
+          name: "@earendil-works/pi-coding-agent",
+          type: "module",
+          exports: {
+            ".": { import: "./dist/index.js" },
+            "./sdk": { import: "./dist/bundle/sdk.js" },
+          },
+        }),
+      );
+      fs.writeFileSync(
+        path.join(fakeHost, "dist", "index.js"),
+        `export class SessionManager {}
+export function getPackageDir() { return ${JSON.stringify(fakeHost)}; }
+export const source = "unbundled-index";
+`,
+      );
+      fs.writeFileSync(
+        path.join(fakeHost, "dist", "bundle", "sdk.js"),
+        `export class SessionManager {}
+export function getPackageDir() { return ${JSON.stringify(fakeHost)}; }
+export const source = "bundled-sdk";
+`,
+      );
+
+      const hostUrl = pathToFileURL(path.join(distDir, "agent/host.js")).href;
+      const entryUrl = pathToFileURL(path.join(distDir, "index.js")).href;
+      const probeScript = `
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+
+const { loadSDK, rememberSDK } = await import(${JSON.stringify(hostUrl)});
+const runnerSdk = await loadSDK(${JSON.stringify(fakeHost)});
+assert.equal(runnerSdk.source, "bundled-sdk");
+rememberSDK(runnerSdk);
+
+const forbidden = [];
+const hook = registerHooks({
+  resolve(specifier, context, next) {
+    if (
+      specifier === "@earendil-works/pi-coding-agent" ||
+      specifier.startsWith("@earendil-works/pi-coding-agent/") ||
+      specifier === "@earendil-works/pi-tui" ||
+      specifier.startsWith("@earendil-works/pi-tui/") ||
+      specifier.includes("compact-cards") ||
+      specifier.includes("observe.")
+    ) {
+      forbidden.push({ specifier, parentURL: context.parentURL });
+    }
+    return next(specifier, context);
+  },
+});
+
+try {
+  const { default: ext } = await import(${JSON.stringify(entryUrl)});
+  const loader = new DefaultResourceLoader({
+    cwd: ${JSON.stringify(workspace)},
+    agentDir: ${JSON.stringify(getPiAgentDir())},
+    settingsManager: SettingsManager.inMemory(),
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [ext],
   });
+  await loader.reload();
+  const loaded = loader.getExtensions();
+  assert.deepEqual(loaded.errors, []);
+  assert.deepEqual(
+    forbidden,
+    [],
+    "compiled dist/index.js in child mode must never import bare pi-coding-agent or TUI modules",
+  );
+  // Both PI_PACKAGE_DIR set (file-URL cache) and unset (rememberSDK) keep runner ./sdk identity.
+  assert.equal((await loadSDK(${JSON.stringify(fakeHost)})).SessionManager, runnerSdk.SessionManager);
+  delete process.env.PI_PACKAGE_DIR;
+  assert.equal((await loadSDK(${JSON.stringify(fakeHost)})).SessionManager, runnerSdk.SessionManager);
+} finally {
+  hook.deregister();
+}
+`;
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+        cwd: workspace,
+        env: {
+          ...process.env,
+          PI_PACKAGE_DIR: fakeHost,
+          PI_INTERCOM_ROOT_SESSION_ID: "child-dist-probe",
+          PI_INTERCOM_PARENT_SESSION_ID: "child-dist-probe",
+        },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(
+        result.status,
+        0,
+        `compiled child probe failed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+      );
+    },
+  );
 
   nodeIt("registers compact-cards message and tool renderers in parent mode", async () => {
     const loader = new DefaultResourceLoader({

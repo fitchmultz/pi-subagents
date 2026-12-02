@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import * as loadedSDK from "@earendil-works/pi-coding-agent";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   inspectActorClaim,
@@ -17,7 +16,7 @@ import {
   type AttachmentBinding,
   type AttachmentState,
 } from "./attachment.ts";
-import { isChild, errorText, managedHost, rememberSDK, retainsChildren } from "./host.ts";
+import { isChild, errorText, managedHost, retainsChildren } from "./host.ts";
 import { serveParked } from "./parking.ts";
 import { attachmentSchema, commandSchema, type Launch } from "./contracts.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
@@ -454,6 +453,5 @@ class AgentRuntime {
   }
 }
 export default function agents(pi: ExtensionAPI, ui?: AgentUI): void {
-  rememberSDK(loadedSDK);
   new AgentRuntime(pi, ui).register();
 }
