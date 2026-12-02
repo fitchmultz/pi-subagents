@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.84 - 2026-12-02
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(host): load bundled ./sdk export and skip TUI cards in child runs (PIF-304) (#512) ([f138649](https://github.com/fitchmultz/pi-subagents/commit/f1386495f2d574a9971f435ff51a47fd838622f1))
+
+### What's Changed
+
+- feat(host): load bundled ./sdk export and skip TUI cards in child runs (PIF-304) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/512
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.83...v0.52.84
+
 ## 0.52.83 - 2026-12-02
 
 <!-- npm-release:unreleased:start -->
