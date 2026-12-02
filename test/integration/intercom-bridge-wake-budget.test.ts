@@ -82,6 +82,8 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
   const stateDir = join(root, "state");
   mkdirSync(stateDir, { mode: 0o700 });
   const requests: { readonly path: string | undefined; readonly body: unknown }[] = [];
+  const headers: Record<string, string> = {};
+  const receiver = { status: 503, body: "", headers };
   const server = createServer(
     { cert: readFileSync(text(config.cert)), key: readFileSync(text(config.key)) },
     (req, res) => {
@@ -91,8 +93,8 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
       });
       req.on("end", () => {
         requests.push({ path: req.url, body: JSON.parse(body) as unknown });
-        res.writeHead(400);
-        res.end();
+        res.writeHead(receiver.status, receiver.headers);
+        res.end(receiver.body);
       });
     },
   );
@@ -108,7 +110,7 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
     const envFile = join(root, `wake-${index}.env`);
     writeFileSync(
       envFile,
-      `GROK_WAKE_WEBHOOK_URL=https://127.0.0.1:${address.port}/${index === 1 ? "other" : "wake"}\nGROK_WAKE_WEBHOOK_KEY=fixture-secret\n`,
+      `GROK_WAKE_WEBHOOK_URL=https://127.0.0.1:${address.port}/${index === 1 ? "other" : "wake"}\nGROK_WAKE_WEBHOOK_KEY=${index === 2 ? "another-secret" : "fixture-secret"}\n`,
       { mode: 0o600 },
     );
     client.wake = { envFile };
@@ -205,6 +207,7 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
     apis,
     remoteIds,
     requests,
+    receiver,
     server,
     peer,
     clock,
@@ -216,6 +219,188 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
     current: () => bridge,
   };
 }
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function queue(f: Fixture, index: number, message: string) {
+  const sent = await f.peer.send(f.remoteId(index), { text: message });
+  await f.current().wait(new RegExp(`"messageId":"${sent.id}".*"result":"stored"`));
+  return sent.id;
+}
+
+async function rearm(f: Fixture) {
+  const after = f.current().output().length;
+  f.current().child.kill("SIGHUP");
+  await f.current().wait(/"event":"allowlist_reloaded","result":"accepted"/, after);
+}
+
+nodeTest("a rejection in flight during re-arm cannot hold the reloaded endpoint", async (t) => {
+  const f = await fixture(t);
+  f.server.removeAllListeners("request");
+  const partial = Promise.withResolvers<() => void>();
+  let count = 0;
+  f.server.on("request", (req, res) => {
+    req.resume();
+    if (++count === 1) {
+      res.writeHead(400);
+      res.write('{"success":false,');
+      partial.resolve(() => res.end('"error":"Automation fixture is disabled"}'));
+    } else {
+      res.writeHead(204);
+      res.end();
+    }
+  });
+  const id = await queue(f, 0, "posted before reload");
+  await f.clock("SIGWINCH");
+  const finish = await partial.promise;
+  await rearm(f);
+  finish();
+  await f.current().wait(/"reason":"automation_disabled".*"disposition":"superseded"/);
+  await f.clock("SIGUSR1");
+  await f.current().wait(new RegExp(`"messageId":"${id}".*"result":"accepted"`));
+  assert.equal(count, 2);
+});
+
+nodeTest(
+  "a disabled endpoint stays held across restart; SIGHUP re-arms the same URL",
+  async (t) => {
+    const f = await fixture(t, 3);
+    f.receiver.status = 400;
+    f.receiver.body = JSON.stringify({
+      success: false,
+      error: "Automation fixture-id is disabled",
+    });
+    const held = await queue(f, 0, "held on this endpoint");
+    await f.clock("SIGWINCH");
+    await f.current().wait(/"reason":"automation_disabled"/);
+    f.receiver.status = 204;
+    await f.restart();
+    await queue(f, 2, "separate credential on the disabled endpoint");
+    const other = await queue(f, 1, "independent endpoint");
+    await f.clock("SIGUSR2");
+    await f.current().wait(new RegExp(`"messageId":"${other}".*"result":"accepted"`));
+    assert.deepEqual(
+      f.requests.map((request) => request.path),
+      ["/wake", "/other"],
+    );
+    assert.deepEqual(
+      (await (await bridgeApi(f.current(), f.credential(1))).api("ack", { ids: [other] })).body
+        .acked,
+      [other],
+    );
+    await rearm(f);
+    await f.clock("SIGWINCH");
+    await f.clock("SIGWINCH");
+    await f.current().wait(new RegExp(`"messageId":"${held}".*"result":"accepted"`));
+  },
+);
+
+nodeTest(
+  "a rejected credential leaves another credential on the same endpoint eligible",
+  async (t) => {
+    const f = await fixture(t, 3);
+    f.receiver.status = 401;
+    const denied = await queue(f, 0, "wrong key");
+    const valid = await queue(f, 2, "different key");
+    await f.clock("SIGWINCH");
+    await f.current().wait(new RegExp(`"messageId":"${denied}".*"reason":"auth_rejected"`));
+    f.receiver.status = 204;
+    await f.clock("SIGWINCH");
+    await f.clock("SIGWINCH");
+    await f.current().wait(new RegExp(`"messageId":"${valid}".*"result":"accepted"`));
+    assert.deepEqual(
+      f.requests.map((req) => record(req.body).message_id),
+      [denied, valid],
+    );
+  },
+);
+
+nodeTest(
+  "unclassified 400 parks on its fifth rejection; following mail proceeds and reload re-arms",
+  async (t) => {
+    const f = await fixture(t);
+    f.receiver.status = 400;
+    // A parseable disabled response prefix cannot classify an oversized body.
+    f.receiver.body = JSON.stringify({
+      success: false,
+      error: "Automation fixture-id is disabled",
+    }).padEnd(65537);
+    const parked = await queue(f, 0, "unknown response");
+    const next = await queue(f, 0, "following message");
+    for (let attempt = 1; attempt <= 5; attempt++) {
+      const after = f.current().output().length;
+      await f.clock(attempt === 1 ? "SIGWINCH" : "SIGUSR2");
+      await f
+        .current()
+        .wait(
+          new RegExp(
+            `"reason":"unclassified".*"disposition":"${attempt === 5 ? "parked_unclassified" : "retry"}"`,
+          ),
+          after,
+        );
+      assert.equal(f.requests.length, attempt);
+      if (attempt === 2) {
+        await f.restart();
+      }
+    }
+    f.receiver.status = 204;
+    await f.clock("SIGWINCH");
+    await f.clock("SIGWINCH");
+    await f.current().wait(new RegExp(`"messageId":"${next}".*"result":"accepted"`));
+    assert.deepEqual(
+      f.requests.map((req) => record(req.body).message_id),
+      [parked, parked, parked, parked, parked, next],
+    );
+    const { api } = await bridgeApi(f.current(), f.credential(0));
+    assert.deepEqual((await api("ack", { ids: [next] })).body.acked, [next]);
+    assert.deepEqual(
+      records((await api("inbox")).body.messages).map((row) => record(row.message).id),
+      [parked],
+    );
+    await rearm(f);
+    await f.clock("SIGWINCH");
+    await f.current().wait(new RegExp(`"messageId":"${parked}".*"result":"accepted"`));
+  },
+);
+
+nodeTest(
+  "408, 429 and 503 retry, preserving both Retry-After forms through empty batches and restarts",
+  async (t) => {
+    const f = await fixture(t);
+    f.receiver.status = 408;
+    const first = await queue(f, 0, "request timeout");
+    await f.clock("SIGWINCH");
+    await f.current().wait(/"reason":"upstream_timeout"/);
+    f.receiver.status = 429;
+    f.receiver.headers["Retry-After"] = "720";
+    await f.clock("SIGUSR1");
+    await f.current().wait(/"reason":"rate_limited".*"retryAfterMs":720000/);
+    const [attempt] = f.rows("SELECT MAX(attemptedAt) AS at FROM wake_attempts");
+    assert.ok(attempt);
+    assert.equal(
+      f.rows("SELECT due FROM wake_retry_after")[0]?.due,
+      numberValue(attempt.at) + 720000,
+    );
+    await f.api(0).api("ack", { ids: [first] });
+    await f.restart();
+    const fresh = await queue(f, 0, "mail after ACK and restart");
+    await f.clock("SIGUSR2");
+    await f.clock("SIGUSR2");
+    assert.equal(f.requests.length, 2);
+    const httpDate = new Date(numberValue(attempt.at) + 5400000).toUTCString();
+    f.receiver.status = 503;
+    f.receiver.body = JSON.stringify({ code: "team_ip_allowlist_unavailable" });
+    f.receiver.headers["Retry-After"] = httpDate;
+    await f.clock("SIGQUIT");
+    await f.current().wait(/"reason":"server_error"/);
+    assert.equal(f.rows("SELECT due FROM wake_retry_after")[0]?.due, Date.parse(httpDate));
+    f.receiver.status = 204;
+    await f.clock("SIGUSR2");
+    assert.equal(f.requests.length, 3);
+    await f.clock("SIGQUIT");
+    await f.current().wait(new RegExp(`"messageId":"${fresh}".*"result":"accepted"`));
+  },
+);
 
 nodeTest(
   "real mailbox commit reaches HTTPS just after ACK grace without consumer polling",
@@ -466,7 +651,7 @@ nodeTest(
     assert.equal(
       f.rows("SELECT attemptedAt FROM wake_attempts").length,
       20,
-      "400s also consume allowance",
+      "transient rejections also consume allowance",
     );
     assert.ok(f.requests.some((request) => request.path === "/other"));
     const final = await f.peer.send(f.remoteId(0), { text: "quota-deferred payload" });

@@ -724,7 +724,7 @@ device/inode, leaving a replacement claim untouched. Shutdown likewise removes
 only the socket inode it bound and the PID inode it published; a successor's
 endpoint files remain intact.
 
-Remote authenticated mail is separate: see [bridge setup](intercom-bridge.md).
+Remote authenticated mail is separate. A rejected bridge webhook can stop waking a receiver without removing the message from its inbox. See [rejected wake requests and re-arm](intercom-bridge.md#rejected-wake-requests).
 
 ## Antigravity (`agy`) peer adapter
 

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- The Intercom bridge stops retrying permanently rejected wakes and parks unknown rejections after five attempts without consuming unread mail. A policy reload re-arms held receivers and parked mail. Temporary failures honor the receiver’s retry deadline (PSA-216).
+
 - Child Overseer follows the selected Git worktree. Its skeptic sees the full intended change
   alongside the incremental checkpoint, so a final docs edit does not hide earlier implementation
   or tests. Restacked branches use their configured comparison base (PSA-219).
