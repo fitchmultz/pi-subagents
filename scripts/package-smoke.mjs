@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { hostRoot } from "./compat-host.mjs";
 import { compilerInvocation } from "./typescript.mjs";
@@ -165,11 +165,18 @@ function verifyDeclarations(/** @type {string} */ consumerDir) {
   );
 }
 
-function bundledSdkPath(/** @type {string} */ rootDir) {
+function bundledSdkSpecifier(/** @type {string} */ rootDir) {
   try {
-    return createRequire(join(rootDir, "package.json")).resolve(
+    const resolved = createRequire(join(rootDir, "package.json")).resolve(
       "@earendil-works/pi-coding-agent/sdk",
     );
+    if (!isAbsolute(resolved)) {
+      return resolved;
+    }
+    const rel = relative(realpathSync(rootDir), realpathSync(resolved));
+    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel)
+      ? pathToFileURL(resolved).href
+      : undefined;
   } catch {
     return;
   }
@@ -180,13 +187,13 @@ async function verifyHostSdk(
   /** @type {typeof import("@earendil-works/pi-coding-agent")} */ sdk,
 ) {
   const loadedSdk = await nativeHost.loadSDK(hostRoot);
-  const bundledSdk = bundledSdkPath(hostRoot);
+  const bundledSdk = bundledSdkSpecifier(hostRoot);
   if (bundledSdk === undefined) {
     assert.equal(loadedSdk, sdk, "actor must use the exact selected host SDK");
     return;
   }
   /** @type {unknown} */
-  const expectedSdk = await import(pathToFileURL(bundledSdk).href);
+  const expectedSdk = await import(bundledSdk);
   assert.equal(loadedSdk, expectedSdk, "actor must load the exact selected host ./sdk bundle");
 }
 
