@@ -25,6 +25,7 @@ import {
 } from "./overseer-worktree.ts";
 import {
   clearJudgeUnavailable,
+  findingEvidence,
   recordJudgeCheckpoint,
   recordJudgeUnavailable,
   ToolErrorWindow,
@@ -223,9 +224,7 @@ export class OverseerSentinel {
       reviewedWorktree: review.top,
       comparisonBase: review.base,
       ...(payload.model !== undefined ? { model: payload.model } : {}),
-      ...(payload.findings !== undefined && payload.findings.length > 0
-        ? { findings: [...payload.findings] }
-        : {}),
+      ...findingEvidence(payload.findings, review),
       ...(payload.toolErrorTurns !== undefined ? { toolErrorTurns: payload.toolErrorTurns } : {}),
       changedFiles: [...delta.files],
       diffExcerpt: delta.diff.slice(0, ESCALATION_EXCERPT_CHARS),

@@ -679,8 +679,8 @@ nodeDescribe("overseer sentinel checkpoints", () => {
               findings: [
                 {
                   kind: "bug",
-                  file: "README.md",
-                  excerpt: "The app returns ten.",
+                  file: "src/app.ts",
+                  excerpt: "export const a = 10;",
                   why: "Confirm the public return value.",
                   blocking: true,
                 },
@@ -744,6 +744,16 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       assert.equal(midEsc.kind, "skeptic");
       assert.deepEqual(midEsc.changedFiles, ["README.md"]);
       assert.doesNotMatch(midEsc.diffExcerpt, /app\.ts|app\.test\.ts/u);
+      const evidence = checkpointEvidenceLines(midEsc).join("\n");
+      assert.match(evidence, /src\/app\.ts: "export const a = 10;"/u);
+      const command = midEsc.intendedDiffCommand;
+      assert.ok(command !== undefined && evidence.includes(command));
+      const patch = execFileSync("git", command.split(" ").slice(1), {
+        cwd: repo,
+        encoding: "utf8",
+      });
+      assert.match(patch, /\+export const a = 10;/u);
+      assert.match(patch, /\+The app returns ten/u);
       resolveActiveEscalation(base, launch, "approved");
       await midTurn;
       assert.equal(prompts.length, 2);

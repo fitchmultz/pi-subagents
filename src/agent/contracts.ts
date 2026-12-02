@@ -98,6 +98,7 @@ export const escalationSchema = obj(
     since: oneOf(["launch", "entry", "base", "checkpoint"]),
     reviewedWorktree: opt(str()),
     comparisonBase: opt(str()),
+    intendedDiffCommand: opt(str()),
     stat: opt(str()),
     diffCommand: opt(str()),
     steers: opt(int({ minimum: 0 })),
