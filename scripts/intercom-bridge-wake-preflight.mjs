@@ -47,9 +47,12 @@ try {
     process.kill(pid, 0);
     throw new Error("Legacy helper is still running; stop it before preflight.");
   } catch (error) {
-    if (
-      !(typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH")
-    ) {
+    if (!(
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "ESRCH"
+    )) {
       throw error;
     }
   }
