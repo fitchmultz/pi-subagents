@@ -611,6 +611,7 @@ is kept but its matching start was compacted; the check recovers only the start'
 from the active branch. A process exit alone does not establish that checks passed or identify
 the commit that was checked. A verdict from disk uses the verified log's last-write time so
 a delayed completion notice does not make an earlier result look newer than a direct check.
+Identical verdicts from the same watcher are shown once; conflicting verdicts remain separate.
 
 Peer Intercom messages appear separately with their native sender. Peer messages, tool results,
 and child reports cannot lift an owner hold or waive review rules. Grounded `blocking: true`

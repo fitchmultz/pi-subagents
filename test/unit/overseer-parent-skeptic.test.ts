@@ -356,6 +356,63 @@ nodeDescribe("parent skeptic verification evidence", () => {
     },
   );
 
+  nodeIt(
+    "keeps a conflicting undated BLOCKED notice alongside the earlier READY for the same job",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });
+      const root = manager.getSessionDir();
+      const url = "https://github.com/fitchmultz/pi-oracle/pull/112";
+      const head = "43f3ba73698c1051d313b9b992fd62c1c7e3db08";
+      const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+      const logFile = path.join(
+        root,
+        "background-commands",
+        manager.getSessionId(),
+        id,
+        "output.log",
+      );
+      const launch = `node /skills/watch-pr/scripts/watch-pr.mjs ${url} --sha ${head}`;
+      appendEvidenceTool(
+        manager,
+        "background_command",
+        { action: "start", command: launch },
+        "Started watcher",
+        {
+          details: { id, command: launch, status: "running", logFile },
+        },
+      );
+      appendEvidenceTool(manager, "read", { path: logFile }, readyVerdict(url, head));
+      const failure = `BLOCKED: 1 check failed\npr: ${url}\ncommit: ${head}\nchecks on 43f3ba7: 0 passed, 1 failed`;
+      const header = {
+        id,
+        status: "failed",
+        exitCode: 4,
+        commandPreview: launch.slice(0, 160),
+        logFile,
+      };
+      manager.appendCustomMessageEntry(
+        "background-command-complete",
+        `Background commands finished:\n${JSON.stringify(header)}\nOutput tail:\n${failure}`,
+        true,
+        { jobIds: [id] },
+      );
+      const prompt = await evidencePrompt(
+        t,
+        manager,
+        "gh-personal pr merge 112 --repo fitchmultz/pi-oracle",
+      );
+      assert.match(
+        prompt,
+        /\n  READY\n  pr: [^\n]*\/112\n  commit: 43f3ba73698c1051d313b9b992fd62c1c7e3db08/u,
+      );
+      assert.match(
+        prompt,
+        /time unknown \[entry [^\]]+\] background-command-complete[^\n]+\n  BLOCKED: 1 check failed\n  pr: [^\n]*\/112\n  commit: 43f3ba73698c1051d313b9b992fd62c1c7e3db08/u,
+      );
+    },
+  );
+
   nodeIt("does not relabel the previous green check as the current head", async (t) => {
     const manager = replaySession(t);
     const replay = parentEvidenceReplays.find(({ pr }) => pr === 67);

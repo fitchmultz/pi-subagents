@@ -35,12 +35,12 @@ interface Check {
   readonly observedAt: number;
   readonly order: number;
   readonly text: string;
-  readonly logFile: string | undefined;
+  readonly verdictKey: string | undefined;
 }
 
 interface CheckCandidate {
   readonly render: () => Check | undefined;
-  readonly logFile: string | undefined;
+  readonly verdictKey: string | undefined;
 }
 
 interface InlineVerdict {
@@ -99,6 +99,10 @@ function observationTime(timestamp: string): number {
   return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
 }
 
+function watcherVerdictKey(logFile: string, text: string): string {
+  return JSON.stringify([logFile, text]);
+}
+
 function completionCheck(
   entry: Pick<CustomMessageEntry, "id" | "timestamp"> & { readonly order: number },
   source: string,
@@ -107,7 +111,7 @@ function completionCheck(
 ): Check {
   if (text === undefined) {
     return {
-      logFile: undefined,
+      verdictKey: undefined,
       observedAt: observationTime(entry.timestamp),
       order: entry.order,
       text: observation(entry, source, "process finished; verdict/head unknown"),
@@ -117,7 +121,7 @@ function completionCheck(
   const timing =
     writtenAt === undefined ? "watcher verdict time unknown" : "watcher log last write";
   return {
-    logFile,
+    verdictKey: watcherVerdictKey(logFile, text),
     observedAt: writtenAt ?? Number.NEGATIVE_INFINITY,
     // No journal position for the log write itself. Prefer direct evidence at the same millisecond.
     order: 0,
@@ -148,8 +152,8 @@ function remember<T>(rows: T[], value: T): void {
 }
 
 function rememberCheck(rows: CheckCandidate[], candidate: CheckCandidate): void {
-  if (candidate.logFile !== undefined) {
-    const previous = rows.findIndex((row) => row.logFile === candidate.logFile);
+  if (candidate.verdictKey !== undefined) {
+    const previous = rows.findIndex((row) => row.verdictKey === candidate.verdictKey);
     if (previous >= 0) {
       rows.splice(previous, 1);
     }
@@ -209,7 +213,7 @@ class EvidenceCollector {
   private readonly jobs = new Map<string, WatcherJob>();
   private readonly inlineVerdicts = new Map<string, InlineObservation>();
   private readonly checks: CheckCandidate[] = [];
-  private readonly completions: CheckCandidate[] = [];
+  private readonly completions: CheckCandidate["render"][] = [];
   private readonly other: Observation[] = [];
   private readonly peers: string[] = [];
   private readonly session: ParentSession;
@@ -246,8 +250,8 @@ class EvidenceCollector {
   private renderChecks(): string[] {
     // Keep completion receipts in their own window so a delayed receipt cannot
     // evict a newer direct check. Order both windows by when the verdict was observed.
-    const checks = [...this.checks, ...this.completions]
-      .flatMap(({ render }) => {
+    const checks = [...this.checks.map(({ render }) => render), ...this.completions]
+      .flatMap((render) => {
         const row = render();
         return row === undefined ? [] : [row];
       })
@@ -256,12 +260,12 @@ class EvidenceCollector {
       );
     const seen = new Set<string>();
     const rows: string[] = [];
-    for (const { logFile, text } of checks) {
-      if (logFile !== undefined) {
-        if (seen.has(logFile)) {
+    for (const { verdictKey, text } of checks) {
+      if (verdictKey !== undefined) {
+        if (seen.has(verdictKey)) {
           continue;
         }
-        seen.add(logFile);
+        seen.add(verdictKey);
       }
       rows.push(text);
     }
@@ -309,11 +313,12 @@ class EvidenceCollector {
       });
     }
     if (inline !== undefined || job !== undefined || isCheckCommand(call)) {
-      const logFile = inline?.logFile;
+      const verdictKey =
+        inline === undefined ? undefined : watcherVerdictKey(inline.logFile, inline.text);
       const observedAt = observationTime(entry.timestamp);
       rememberCheck(this.checks, {
-        logFile,
-        render: () => ({ observedAt, order, logFile, text: render() }),
+        verdictKey,
+        render: () => ({ observedAt, order, verdictKey, text: render() }),
       });
     } else {
       remember(this.other, render);
@@ -368,10 +373,7 @@ class EvidenceCollector {
       return;
     }
     const order = this.order;
-    rememberCheck(this.completions, {
-      render: () => this.renderCompletion(entry, order, completion, keptReceipt),
-      logFile: keptReceipt?.logFile === completion.logFile ? completion.logFile : undefined,
-    });
+    remember(this.completions, () => this.renderCompletion(entry, order, completion, keptReceipt));
   }
 
   private renderCompletion(
@@ -388,7 +390,7 @@ class EvidenceCollector {
     const { inline } = verdict;
     if (inline !== undefined) {
       return {
-        logFile: job.logFile,
+        verdictKey: watcherVerdictKey(job.logFile, inline.text),
         observedAt: observationTime(inline.entry.timestamp),
         order: inline.order,
         text: observation(inline.entry, inline.source, inline.text),
