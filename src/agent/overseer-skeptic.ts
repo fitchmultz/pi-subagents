@@ -51,6 +51,7 @@ const REPORT_FINDINGS_TOOL: Tool = {
   name: "report_findings",
   description: "Report the grounded skeptic review verdict for the git diff.",
   parameters: skepticResponseSchema,
+  constrainedSampling: { type: "json_schema", strict: "prefer" },
 };
 
 export interface SkepticModelRegistry {

@@ -604,7 +604,7 @@ in `validateParentFindings` depend on the finding kind:
 - `bypass_protection` (unauthorized `gh pr merge --admin`, `git commit --no-verify` / `-n`, or
   `git push --no-verify`) requires the command and `actionExcerpt` to carry a real bypass flag
   (verified via `hasProtectionBypassFlag`, ignoring quoted messages/bodies and operands after
-  `--`); `ownerExcerpt` is optional.
+  `--`). Include `ownerExcerpt`; it may be an empty string (`""`).
 
 Ungrounded findings are dropped automatically. The prompt pairs each owner turn with the
 immediately preceding assistant prompt to give short replies such as `a`, `yes`, and `both`

@@ -9,6 +9,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 import {
   attachParentSkeptic,
+  evaluateParentAction,
   extractParentAction,
   validateParentFindings,
 } from "../../src/agent/overseer-parent-skeptic.ts";
@@ -16,6 +17,7 @@ import type { SkepticModelRegistry } from "../../src/agent/overseer-skeptic.ts";
 import { captureOwnerBranchContext, type OverseerState } from "../../src/agent/overseer.ts";
 import { record } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
 import {
   appendEvidenceTool,
   appendWatcherNotice,
@@ -982,6 +984,60 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
 });
 
 nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
+  nodeIt("falls back from malformed tool arguments and extra-brace JSON text", async () => {
+    const haiku = {
+      ...makeModel("anthropic", "claude-haiku-5-5"),
+      api: "anthropic-messages",
+      compat: { supportsStrictTools: true },
+    } satisfies Model<"anthropic-messages">;
+    const gatewayLuna = makeModel("cloudflare-ai-gateway", "gpt-6-luna");
+    const luna = makeModel("openai", "gpt-6-luna");
+    const models = [haiku, gatewayLuna, luna];
+    const failed = new Set<string>();
+    const outcome = await evaluateParentAction({
+      modelRegistry: {
+        getAvailable: () => models,
+        find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
+        streamSimple: (model, context) => ({
+          result: async () => {
+            if (model === haiku) {
+              return streamMalformedAnthropicVerdict(haiku, context, "report_parent_findings");
+            }
+            return fakeAssistant([
+              {
+                type: "text",
+                text:
+                  model === gatewayLuna
+                    ? '{"action":"ok","findings":[]}}'
+                    : '{"action":"ok","findings":[]}',
+              },
+            ]);
+          },
+        }),
+      },
+      judgeSpec: "auto",
+      context: {
+        ownerConversation: "[Owner]\nOpen a PR and leave it unmerged.",
+        ownerTexts: ["Open a PR and leave it unmerged."],
+        recentAssistantUpdates: [],
+      },
+      evidence: { checks: [], otherVerification: [], peers: [] },
+      action: { kind: "bash", label: "bash", text: "git push origin feature" },
+      failed,
+      signal: undefined,
+    });
+    assert.equal(
+      outcome.kind,
+      "verdict",
+      outcome.kind === "unavailable" ? outcome.error : undefined,
+    );
+    assert.equal(outcome.verdict.model, "openai/gpt-6-luna:medium");
+    assert.deepEqual(
+      [...failed],
+      ["anthropic/claude-haiku-5-5:low", "cloudflare-ai-gateway/gpt-6-luna:medium"],
+    );
+  });
+
   nodeIt(
     "blocks grounded contradictions on delegate and high-impact bash, honors newer owner overrides, and skips ordinary commands",
     async (t) => {
