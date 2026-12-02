@@ -51,19 +51,22 @@ When enabled:
 - No file-glob contracts or contract amendments are required. Pass `readOnly: true` for research,
   audit, or review children to disable file-editing tools; editing children work freely in plain
   English (prefer isolated worktrees).
-- Editing children pause at natural checkpoints using a single delta watermark ("what changed
-  since the parent last looked"):
+- Checkpoint notices show what changed in the child's active Git worktree since entry or the
+  parent's last checkpoint there:
   1. **Early shape check:** once per editing run on the first mutating turn that modifies the
      working tree so the parent can course-correct while pivots are cheap.
   2. **Grounded skeptic (mid-flight):** a fast reasoning model (`claude-haiku-5-5:low` →
      `gpt-6-luna:medium` → `gemini-3.8-flash:medium` → `gemini-4-hydrogen:medium` on `auto`, or
      any `provider/model[:thinking]` via `/overseer-judge`) scans new diffs against the owner's
-     intent, child task, and guidance.
+     intent, child task, and guidance. It sees the full intended change and earlier checkpoint
+     decisions as context. If `branch.<branch>.gh-merge-base` is set, the full change starts at
+     its merge base with `HEAD`; otherwise the comparison starts at worktree entry.
      Every finding is validated in code against the real diff (`file` + literal `excerpt`);
      ungrounded findings are dropped automatically so content-free pauses cannot happen.
      Blocking findings pause the child; non-blocking findings send a quiet FYI note while it runs.
   3. **Pre-ship final diff check:** right before settling, if changes remain since the parent's
-     last checkpoint, the child pauses so the parent sees the final diff before completion.
+     last checkpoint, the child pauses so the parent sees the remaining delta. The skeptic
+     evaluates the full change for completion.
 - **Parent-side skeptic (main session):** before `delegate`, `agent_runs({ action: "continue", prompt })`,
   or high-impact shell commands (`gh pr merge`, `git push`, `git commit --no-verify`,
   `git reset --hard`, `git clean -f`, `git branch -D`, `npm`/`pnpm`/`yarn publish`,

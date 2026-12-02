@@ -523,12 +523,18 @@ No delegation contract or file-glob allowlist is required.
   skeptic sees the owner's actual intent even on `context: "fresh"` launches or after context
   rollover.
 
-### Single-watermark checkpoints
+### Worktree checkpoints
 
-Each overseen run tracks one working-tree watermark (`lastSeen`, initialized at launch via a
-temporary index copy and `git write-tree` without touching the real index or working tree) and
-advances it whenever the parent answers a checkpoint. Every checkpoint shows only the delta since
-that watermark.
+Overseer follows the child's selected working directory, including `change_dir` within a tool
+batch. Each Git worktree has its own entry snapshot and last acknowledged checkpoint. Clean
+snapshots use the `HEAD` tree; dirty snapshots include untracked files through a private Git
+index. Pauses name the reviewed worktree and show only the changes since entry, a reset comparison
+base, or the last checkpoint there.
+
+For the full intended change, Overseer compares the current working tree to the merge base of
+`HEAD` and `branch.<currentBranch>.gh-merge-base`. If it cannot resolve a base, it labels the
+comparison “since entry; PR base unknown.” A restack resets the incremental comparison. During
+a merge or rebase, Overseer reports the intermediate state without judging it as a finished change.
 
 Three predictable triggers pause the child and notify the parent with `[agent-escalation]`:
 
@@ -536,11 +542,12 @@ Three predictable triggers pause the child and notify the parent with `[agent-es
    that modifies the working tree.
 2. **Grounded skeptic (`skeptic`) & tool errors (`tool_errors`):** mid-flight, every `4` mutating
    turns or `120` changed diff lines since the last skeptic check (and before settlement if
-   unjudged edits remain), the skeptic model evaluates the new diff against `ownerContext`,
-   `taskPrompt`, and delivered parent `guidance`. Three consecutive turns with finalized tool
+   unjudged edits remain), the skeptic receives the full intended patch, the incremental focus
+   when different, earlier checkpoint decisions, and delivered parent guidance. It focuses on
+   new hunks mid-run and the full change at settlement. Three consecutive turns with finalized tool
    errors trigger a `tool_errors` pause listing the exact Pi turn entry IDs and call outcomes.
 3. **Pre-ship final diff (`final_diff`):** right before the child settles (`agent_before_settle`),
-   if unreviewed file changes exist since `lastSeen`, the child pauses so the parent sees the final
+   if unreviewed file changes exist since the last acknowledged checkpoint, the child pauses so the parent sees the final
    diff before completion. If no edits occurred since the previous checkpoint, the child settles
    without double-pausing.
 

@@ -12,7 +12,7 @@ import { initializeCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
-import { captureOverseerBaseline, saveResult, saveTerminalResult } from "./run-result.ts";
+import { saveResult, saveTerminalResult } from "./run-result.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import { parkedToken } from "./generation.ts";
 import { OverseerSentinel } from "./overseer-sentinel.ts";
@@ -134,9 +134,9 @@ class Actor {
     }
   }
   private run(launch: Launch): void {
-    const { session } = this.requireActor();
-    const baseline = new Set(session.sessionManager.getEntries().map((entry) => entry.id));
-    const task = Promise.resolve().then(() => this.executeRun(launch, session, baseline));
+    const actor = this.requireActor();
+    const baseline = new Set(actor.session.sessionManager.getEntries().map((entry) => entry.id));
+    const task = Promise.resolve().then(() => this.executeRun(launch, actor, baseline));
     // executeRun saves its own failures; only a failing save rejects past it. That
     // rejection stays observed here even after the work slot returns to idle.
     const observed = task.catch((error: unknown) => this.observeBrokenRun(launch, error));
@@ -170,10 +170,9 @@ class Actor {
   }
   private async executeRun(
     launch: Launch,
-    session: AgentSession,
+    { session, context }: LiveActor,
     baseline: ReadonlySet<string>,
   ): Promise<void> {
-    const repoBaseline = captureOverseerBaseline(this.base, launch);
     const save = (error?: string): void =>
       saveResult(this.base, launch, {
         session,
@@ -181,7 +180,7 @@ class Actor {
         accounting: this.accounting,
         stopping: this.stopping,
         error,
-        repoBaseline,
+        changedFiles: this.sentinel.changedFiles(context.pi, context.ctx),
       });
     try {
       const refusal = this.runRefusal(launch);
@@ -189,6 +188,7 @@ class Actor {
         // The catch saves the refusal as the run's terminal result.
         throw new Error(refusal);
       }
+      this.sentinel.enter(context.pi, context.ctx);
       await session.prompt(launch.prompt, { expandPromptTemplates: false });
       if (!this.stopping && reporting(session)) {
         // The child's own background work can still wake it: its result is not final yet.

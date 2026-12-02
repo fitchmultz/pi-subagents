@@ -40,14 +40,18 @@ export default function fixture(pi: ExtensionAPI): void {
       if (hasMessage(context, "TOOL_ERROR_LOOP")) {
         return fauxAssistantMessage([fauxToolCall("bash", { command: "exit 1" }, { id: "err-1" })]);
       }
-      // First working-tree edit triggers the one-time early shape_check pause.
-      fs.writeFileSync(
-        path.join(cwd, "src", "timer.ts"),
-        "export const INTERVAL_MS = 5 * 60_000;\n",
-      );
-      fs.writeFileSync(path.join(cwd, "src", "extra.ts"), "export const ok = true;\n");
       return fauxAssistantMessage([
-        fauxToolCall("bash", { command: "printf turn1" }, { id: "turn1-bash" }),
+        fauxToolCall("change_dir", { path: cwd }, { id: "enter-worktree" }),
+        fauxToolCall(
+          "write",
+          { path: "src/timer.ts", content: "export const INTERVAL_MS = 5 * 60_000;\n" },
+          { id: "timer" },
+        ),
+        fauxToolCall(
+          "write",
+          { path: "src/extra.ts", content: "export const ok = true;\n" },
+          { id: "extra" },
+        ),
       ]);
     },
     async (context) => {
@@ -79,7 +83,13 @@ export default function fixture(pi: ExtensionAPI): void {
       }
       return fauxAssistantMessage("DONE_TURN_3");
     },
-    async () => fauxAssistantMessage("RECOVERED_AFTER_ERROR_STEER"),
+    async (context) => {
+      if (hasMessage(context, "CONTINUE_IN_WORKTREE")) {
+        fs.writeFileSync(path.join(cwd, "successor.md"), "Successor edit\n");
+        return fauxAssistantMessage("CONTINUED");
+      }
+      return fauxAssistantMessage("RECOVERED_AFTER_ERROR_STEER");
+    },
   ]);
   pi.registerProvider(worker.provider);
 
@@ -109,7 +119,10 @@ export default function fixture(pi: ExtensionAPI): void {
       }
       return fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] }));
     },
-    async () => fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] })),
+    async (context) => {
+      fs.appendFileSync(skepticLog, `\n${JSON.stringify(context.messages)}`);
+      return fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] }));
+    },
     async () => fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] })),
   ]);
   pi.registerProvider(skeptic.provider);

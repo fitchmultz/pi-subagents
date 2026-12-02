@@ -13,6 +13,7 @@ import {
   type SkepticFinding,
   type ToolErrorTurn,
 } from "./contracts.ts";
+import type { WorktreeReview } from "./overseer-worktree.ts";
 import { read, runDirectory, write } from "./storage.ts";
 
 const CONSECUTIVE_ERROR_TURN_LIMIT = 3;
@@ -85,6 +86,23 @@ export function checkpointKindLabel(escalation: Pick<Escalation, "kind">): strin
   }
 }
 
+export function findingEvidence(
+  findings: readonly SkepticFinding[] | undefined,
+  review: WorktreeReview,
+): Pick<Escalation, "findings" | "intendedDiffCommand"> {
+  if (findings === undefined || findings.length === 0) {
+    return {};
+  }
+  const from = review.checkout.intended.tree;
+  const to = review.snapshot.tree;
+  return {
+    findings: [...findings],
+    ...(from !== undefined && to !== undefined && review.full.diff !== review.focus.diff
+      ? { intendedDiffCommand: `git diff ${from} ${to}` }
+      : {}),
+  };
+}
+
 export function formatFindingsLines(findings: readonly SkepticFinding[]): string[] {
   return findings.map(
     (finding) => `  - [${finding.kind}] ${finding.file}: "${finding.excerpt}" — ${finding.why}`,
@@ -96,6 +114,9 @@ export function checkpointEvidenceLines(escalation: Escalation): string[] {
   if (escalation.findings !== undefined && escalation.findings.length > 0) {
     lines.push("Grounded findings:");
     lines.push(...formatFindingsLines(escalation.findings));
+  }
+  if (escalation.intendedDiffCommand !== undefined) {
+    lines.push(`Full intended change for these findings: ${escalation.intendedDiffCommand}`);
   }
   if (escalation.toolErrorTurns !== undefined) {
     lines.push("Tool outcomes reported by Pi (turn entry and call IDs):");

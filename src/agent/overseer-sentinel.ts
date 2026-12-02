@@ -16,19 +16,21 @@ import {
   type OverseerNotes,
   type SkepticFinding,
 } from "./contracts.ts";
+import { executionCwd } from "./cwd.ts";
+import type { TreeDelta } from "./overseer-diff.ts";
 import {
-  captureSnapshot,
-  diffSnapshots,
-  type TreeDelta,
-  type TreeSnapshot,
-} from "./overseer-diff.ts";
+  ESCALATION_EXCERPT_CHARS,
+  ReviewWorktrees,
+  type WorktreeReview,
+} from "./overseer-worktree.ts";
 import {
   clearJudgeUnavailable,
+  findingEvidence,
   recordJudgeCheckpoint,
   recordJudgeUnavailable,
   ToolErrorWindow,
 } from "./overseer-evidence.ts";
-import { checkpointGuidance } from "./overseer-guidance.ts";
+import { checkpointGuidance, type CheckpointCorrection } from "./overseer-guidance.ts";
 import { EscalationPause, type EscalationAnswer, type SteerCommand } from "./overseer-pause.ts";
 import {
   evaluateLiveSkeptic,
@@ -49,20 +51,14 @@ const MUTATING_TOOLS = new Set([
 ]);
 const SKEPTIC_TURN_INTERVAL = 4;
 const SKEPTIC_DIFF_DELTA = 120;
-const ESCALATION_EXCERPT_CHARS = 3000;
 
 interface RunSentinelState {
   readonly runId: string;
-  readonly excludePaths: readonly string[];
-  /** Last snapshot the parent saw (or launch). Every checkpoint shows the delta since here. */
-  lastSeen: TreeSnapshot;
-  hasSeenCheckpoint: boolean;
+  readonly worktrees: ReviewWorktrees;
+  readonly history: string[];
   shapeChecked: boolean;
-  /** Last snapshot the skeptic evaluated, and the line count of the delta it saw. */
-  lastSkeptic: { readonly tree: string | undefined; readonly lines: number };
-  turnsSinceSkeptic: number;
   readonly toolErrors: ToolErrorWindow;
-  readonly admittedCorrections: Map<string, string>;
+  readonly admittedCorrections: Map<string, CheckpointCorrection>;
   readonly failedJudges: Set<string>;
   pauses: number;
   steers: number;
@@ -86,7 +82,7 @@ interface SentinelOptions {
   readonly queueCorrections: (commands: readonly SteerCommand[]) => void;
 }
 
-export const harnessExcludePaths = (base: string, launch: Launch): string[] => [
+const harnessExcludePaths = (base: string, launch: Launch): string[] => [
   base,
   launch.agentDir,
   path.dirname(launch.sessionFile),
@@ -106,22 +102,29 @@ function appendOverseerNote(base: string, note: OverseerNote): void {
 const shouldTriggerShapeCheck = (state: RunSentinelState, delta: TreeDelta): boolean =>
   !state.shapeChecked && !delta.unreadable && delta.files.length > 0;
 
-function shouldRunSkeptic(
-  state: RunSentinelState,
-  snapshot: TreeSnapshot,
-  delta: TreeDelta,
-  finalSettle: boolean,
-): boolean {
-  if (delta.unreadable || delta.files.length === 0 || delta.diff === "") {
+function alreadyJudged(review: WorktreeReview, final: boolean): boolean {
+  const { checkout, snapshot, focus } = review;
+  const previous = checkout.skeptic;
+  return (
+    previous !== undefined &&
+    previous.tree === snapshot.tree &&
+    ((checkout.acknowledged && focus.files.length === 0) ||
+      (previous.from === checkout.seen.tree && (!final || previous.final)))
+  );
+}
+
+function shouldRunSkeptic(review: WorktreeReview, final: boolean): boolean {
+  const { full, focus, checkout } = review;
+  if (full.unreadable || (full.diff === "" && focus.diff === "") || focus.unreadable) {
     return false;
   }
-  if (snapshot.tree !== undefined && snapshot.tree === state.lastSkeptic.tree) {
+  if (alreadyJudged(review, final)) {
     return false;
   }
   return (
-    finalSettle ||
-    state.turnsSinceSkeptic >= SKEPTIC_TURN_INTERVAL ||
-    Math.abs(delta.lineCount - state.lastSkeptic.lines) >= SKEPTIC_DIFF_DELTA
+    final ||
+    checkout.turnsSinceAttempt >= SKEPTIC_TURN_INTERVAL ||
+    Math.abs(focus.lineCount - checkout.lastAttemptLines) >= SKEPTIC_DIFF_DELTA
   );
 }
 
@@ -159,10 +162,17 @@ export class OverseerSentinel {
     return this.pause?.steer(command) ?? false;
   }
 
-  private primeBaseline(launch: Launch): void {
+  enter(pi: ExtensionAPI, ctx: ExtensionContext): void {
+    const launch = this.options.activeLaunch();
     if (activeOverseer(this.options.base, launch).enabled) {
-      this.ensureState(launch);
+      this.ensureState(launch).worktrees.select(executionCwd(pi, ctx));
     }
+  }
+
+  changedFiles(pi: ExtensionAPI, ctx: ExtensionContext): string[] | undefined {
+    return this.state?.runId === this.options.activeLaunch().id
+      ? this.state.worktrees.changedFiles(executionCwd(pi, ctx))
+      : undefined;
   }
 
   private ensureState(launch: Launch): RunSentinelState {
@@ -170,15 +180,12 @@ export class OverseerSentinel {
       return this.state;
     }
     const excludePaths = harnessExcludePaths(this.options.base, launch);
-    const start = captureSnapshot(launch.cwd, excludePaths);
+
     this.state = {
       runId: launch.id,
-      excludePaths,
-      lastSeen: start,
-      hasSeenCheckpoint: false,
+      worktrees: new ReviewWorktrees(excludePaths),
+      history: [],
       shapeChecked: false,
-      lastSkeptic: { tree: start.tree, lines: 0 },
-      turnsSinceSkeptic: 0,
       toolErrors: new ToolErrorWindow(),
       admittedCorrections: new Map(),
       failedJudges: new Set(),
@@ -191,9 +198,9 @@ export class OverseerSentinel {
   private async pauseForParent(
     launch: Launch,
     payload: PausePayload,
-    snapshot: TreeSnapshot,
-    delta: TreeDelta,
+    review: WorktreeReview,
   ): Promise<EscalationAnswer> {
+    const { snapshot, focus: delta } = review;
     const current = this.ensureState(launch);
     current.pauses += 1;
     current.toolErrors.clear();
@@ -204,16 +211,19 @@ export class OverseerSentinel {
       at: Date.now(),
       pauseNumber: current.pauses,
       kind: payload.kind,
-      summary: payload.summary,
+      summary:
+        snapshot.intermediate === undefined
+          ? payload.summary
+          : `Intermediate worktree state: ${snapshot.intermediate}. Review after resolution; no finished diff is available.`,
+      reviewedWorktree: review.top,
+      comparisonBase: review.base,
       ...(payload.model !== undefined ? { model: payload.model } : {}),
-      ...(payload.findings !== undefined && payload.findings.length > 0
-        ? { findings: [...payload.findings] }
-        : {}),
+      ...findingEvidence(payload.findings, review),
       ...(payload.toolErrorTurns !== undefined ? { toolErrorTurns: payload.toolErrorTurns } : {}),
       changedFiles: [...delta.files],
       diffExcerpt: delta.diff.slice(0, ESCALATION_EXCERPT_CHARS),
       diffDigest: snapshot.tree ?? "non-git",
-      since: current.hasSeenCheckpoint ? "checkpoint" : "launch",
+      since: review.checkout.acknowledged ? "checkpoint" : review.checkout.since,
       ...(delta.stat !== "" ? { stat: delta.stat } : {}),
       ...(delta.diffCommand !== undefined ? { diffCommand: delta.diffCommand } : {}),
       steers: current.steers,
@@ -235,31 +245,13 @@ export class OverseerSentinel {
       .finally(() => {
         this.pause = undefined;
       });
-    this.applyAnswer(launch, snapshot, payload.kind, answer);
+    this.applyAnswer(launch, review, payload.kind, answer);
     return answer;
-  }
-
-  private advanceWatermark(launch: Launch, snapshot: TreeSnapshot, kind: CheckpointKind): void {
-    const current = this.state;
-    if (current === undefined) {
-      return;
-    }
-    const lostGit = current.lastSeen.isGit && !snapshot.isGit;
-    const next =
-      snapshot.unreadable || lostGit ? captureSnapshot(launch.cwd, current.excludePaths) : snapshot;
-    if (!next.unreadable && (!current.lastSeen.isGit || next.isGit)) {
-      current.lastSeen = next;
-      current.lastSkeptic = { tree: next.tree, lines: 0 };
-    }
-    current.hasSeenCheckpoint = true;
-    if (kind !== "tool_errors") {
-      current.shapeChecked = true;
-    }
   }
 
   private applyAnswer(
     launch: Launch,
-    snapshot: TreeSnapshot,
+    review: WorktreeReview,
     kind: CheckpointKind,
     answer: EscalationAnswer,
   ): void {
@@ -271,16 +263,24 @@ export class OverseerSentinel {
       if (isJudgeDisabled(this.options.base, launch)) {
         clearJudgeUnavailable(this.options.base, launch.id);
       }
-      current.lastSkeptic = { tree: undefined, lines: 0 };
+      const { checkout } = review;
+      checkout.skeptic = undefined;
       return;
     }
     // Parent reviewed this state: advance watermark to a readable snapshot without poisoning lastSeen.
-    this.advanceWatermark(launch, snapshot, kind);
+    current.worktrees.acknowledge(review);
+    if (kind !== "tool_errors") {
+      current.shapeChecked = true;
+    }
+    const decision = answer.commands.length > 0 ? "steered" : "approved";
+    current.history.push(
+      `#${current.pauses} ${kind} ${decision} in ${review.top} (${review.base}): ${review.focus.files.join(", ")}`,
+    );
     clearJudgeUnavailable(this.options.base, launch.id);
     if (answer.commands.length > 0) {
       current.steers += 1;
       for (const { id, prompt } of answer.commands) {
-        current.admittedCorrections.set(id, prompt);
+        current.admittedCorrections.set(id, { prompt, checkpoint: current.pauses });
       }
       this.options.queueCorrections(answer.commands);
     }
@@ -289,8 +289,8 @@ export class OverseerSentinel {
   private async runSkeptic(
     launch: Launch,
     ctx: ExtensionContext,
-    snapshot: TreeSnapshot,
-    delta: TreeDelta,
+    review: WorktreeReview,
+    final: boolean,
   ): Promise<LiveSkepticOutcome> {
     const live = activeOverseer(this.options.base, launch);
     if (!live.enabled || live.judge === "off") {
@@ -308,21 +308,34 @@ export class OverseerSentinel {
       ownerContext: launch.ownerContext,
       taskPrompt: launch.prompt,
       guidance,
-      changedFiles: delta.files,
-      diff: delta.diff,
+      changedFiles: [...new Set([...review.full.files, ...review.focus.files])],
+      diff: review.full.diff,
+      review: {
+        description: `${review.top}; branch: ${review.snapshot.branch ?? "detached"}; base: ${review.base}; current tree: ${review.snapshot.tree ?? "unavailable"}`,
+        final,
+        history: current.history,
+        focus: review.focus.diff === review.full.diff ? undefined : review.focus.diff,
+      },
       failed: current.failedJudges,
       signal: ctx.signal,
     });
-    this.recordSkepticOutcome(launch, snapshot, delta, outcome);
+    const { checkout } = review;
+    if (outcome.kind === "verdict" || outcome.kind === "unavailable") {
+      checkout.turnsSinceAttempt = 0;
+      checkout.lastAttemptLines = review.focus.lineCount;
+    }
+    if (outcome.kind === "verdict") {
+      checkout.skeptic = {
+        from: checkout.seen.tree,
+        tree: review.snapshot.tree,
+        final,
+      };
+    }
+    this.recordSkepticOutcome(launch, outcome);
     return outcome;
   }
 
-  private recordSkepticOutcome(
-    launch: Launch,
-    snapshot: TreeSnapshot,
-    delta: TreeDelta,
-    outcome: LiveSkepticOutcome,
-  ): void {
+  private recordSkepticOutcome(launch: Launch, outcome: LiveSkepticOutcome): void {
     if (outcome.kind === "disabled") {
       clearJudgeUnavailable(this.options.base, launch.id);
       return;
@@ -330,9 +343,7 @@ export class OverseerSentinel {
     if (outcome.kind === "aborted") {
       return;
     }
-    const current = this.ensureState(launch);
-    current.turnsSinceSkeptic = 0;
-    current.lastSkeptic = { tree: snapshot.tree, lines: delta.lineCount };
+
     if (outcome.kind === "skipped") {
       clearJudgeUnavailable(this.options.base, launch.id);
       return;
@@ -358,22 +369,22 @@ export class OverseerSentinel {
   private async checkTurnDelta(
     launch: Launch,
     ctx: ExtensionContext,
-    snapshot: TreeSnapshot,
-    delta: TreeDelta,
+    review: WorktreeReview,
   ): Promise<void> {
+    const delta = review.focus;
     if (launch.readOnly === true || delta.files.length === 0) {
       return;
     }
     const current = this.ensureState(launch);
     const structural = structuralTurnPayload(current, delta);
     if (structural !== undefined) {
-      await this.pauseForParent(launch, structural, snapshot, delta);
+      await this.pauseForParent(launch, structural, review);
       return;
     }
-    if (!shouldRunSkeptic(current, snapshot, delta, false)) {
+    if (!shouldRunSkeptic(review, false)) {
       return;
     }
-    const outcome = await this.runSkeptic(launch, ctx, snapshot, delta);
+    const outcome = await this.runSkeptic(launch, ctx, review, false);
     if (
       outcome.kind === "verdict" &&
       outcome.verdict.blocking.length > 0 &&
@@ -388,13 +399,16 @@ export class OverseerSentinel {
           summary: `${outcome.verdict.model} flagged ${count} grounded concern${count === 1 ? "" : "s"}.`,
           findings: outcome.verdict.blocking,
         },
-        snapshot,
-        delta,
+        review,
       );
     }
   }
 
-  private async onTurnEnd(event: TurnEndEvent, ctx: ExtensionContext): Promise<void> {
+  private async onTurnEnd(
+    event: TurnEndEvent,
+    ctx: ExtensionContext,
+    pi: ExtensionAPI,
+  ): Promise<void> {
     const launch = this.options.activeLaunch();
     if (!activeOverseer(this.options.base, launch).enabled || this.options.isStopping()) {
       return;
@@ -402,14 +416,13 @@ export class OverseerSentinel {
     const current = this.ensureState(launch);
     const toolErrorTurns = current.toolErrors.record(event);
     const mutated = event.toolResults.some((result) => MUTATING_TOOLS.has(result.toolName));
-    if (mutated) {
-      current.turnsSinceSkeptic += 1;
-    }
     if (!mutated && toolErrorTurns === undefined) {
       return;
     }
-    const snapshot = captureSnapshot(launch.cwd, current.excludePaths);
-    const delta = diffSnapshots(launch.cwd, current.lastSeen, snapshot, ESCALATION_EXCERPT_CHARS);
+    const review = current.worktrees.review(executionCwd(pi, ctx));
+    if (mutated) {
+      review.checkout.turnsSinceAttempt += 1;
+    }
     if (toolErrorTurns !== undefined) {
       await this.pauseForParent(
         launch,
@@ -418,12 +431,11 @@ export class OverseerSentinel {
           summary: `${toolErrorTurns.length} consecutive turns reported tool errors.`,
           toolErrorTurns,
         },
-        snapshot,
-        delta,
+        review,
       );
       return;
     }
-    await this.checkTurnDelta(launch, ctx, snapshot, delta);
+    await this.checkTurnDelta(launch, ctx, review);
   }
 
   private buildFinalPayload(
@@ -456,14 +468,12 @@ export class OverseerSentinel {
   private async evaluateFinalSkeptic(
     launch: Launch,
     ctx: ExtensionContext,
-    snapshot: TreeSnapshot,
-    delta: TreeDelta,
+    review: WorktreeReview,
   ): Promise<{ readonly model: string; readonly findings: readonly SkepticFinding[] } | undefined> {
-    const current = this.ensureState(launch);
-    if (!shouldRunSkeptic(current, snapshot, delta, true)) {
+    if (!shouldRunSkeptic(review, true)) {
       return undefined;
     }
-    const outcome = await this.runSkeptic(launch, ctx, snapshot, delta);
+    const outcome = await this.runSkeptic(launch, ctx, review, true);
     return outcome.kind === "verdict" && outcome.verdict.blocking.length > 0
       ? { model: outcome.verdict.model, findings: outcome.verdict.blocking }
       : undefined;
@@ -472,6 +482,7 @@ export class OverseerSentinel {
   private async onBeforeSettle(
     event: AgentBeforeSettleEvent,
     ctx: ExtensionContext,
+    pi: ExtensionAPI,
   ): Promise<BoundaryResult | undefined> {
     const launch = this.options.activeLaunch();
     const skip =
@@ -483,33 +494,26 @@ export class OverseerSentinel {
       return undefined;
     }
     const current = this.ensureState(launch);
-    const snapshot = captureSnapshot(launch.cwd, current.excludePaths);
-    const delta = diffSnapshots(launch.cwd, current.lastSeen, snapshot, ESCALATION_EXCERPT_CHARS);
-    if (delta.files.length === 0) {
-      return undefined;
-    }
-    const skeptic = await this.evaluateFinalSkeptic(launch, ctx, snapshot, delta);
-    if (this.options.isStopping()) {
+    const review = current.worktrees.review(executionCwd(pi, ctx));
+    const skeptic = await this.evaluateFinalSkeptic(launch, ctx, review);
+    if ((review.focus.files.length === 0 && skeptic === undefined) || this.options.isStopping()) {
       return undefined;
     }
     const answer = await this.pauseForParent(
       launch,
-      this.buildFinalPayload(delta, skeptic),
-      snapshot,
-      delta,
+      this.buildFinalPayload(review.focus, skeptic),
+      review,
     );
-    return answer.verdict !== "stopped" &&
-      answer.verdict !== "released" &&
-      answer.commands.length > 0
-      ? { continue: true }
-      : undefined;
+    return "commands" in answer && answer.commands.length > 0 ? { continue: true } : undefined;
   }
 
   attach(pi: ExtensionAPI): void {
-    const prime = () => this.primeBaseline(this.options.activeLaunch());
-    pi.on("session_start", prime);
-    pi.on("before_agent_start", prime);
-    pi.on("turn_end", (event, ctx) => this.onTurnEnd(event, ctx));
-    pi.on("agent_before_settle", (event, ctx) => this.onBeforeSettle(event, ctx));
+    pi.on("tool_result", (event, ctx) => {
+      if (event.toolName === "change_dir" && !event.isError) {
+        this.enter(pi, ctx);
+      }
+    });
+    pi.on("turn_end", (event, ctx) => this.onTurnEnd(event, ctx, pi));
+    pi.on("agent_before_settle", (event, ctx) => this.onBeforeSettle(event, ctx, pi));
   }
 }
