@@ -10,7 +10,8 @@ import type {
 import { requestedDelivery } from "./inbound-record.ts";
 import { runCooperatively } from "../shared/cooperative.ts";
 import { asError } from "./validation.ts";
-import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
+import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
+import { formatForwardedNoticeHeader } from "./message-format.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
 type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "isIdle" | "live" | "toolCount">;
@@ -40,18 +41,11 @@ interface DeliveryHooks {
 }
 
 function senderHeader({ from, message }: InboundMessageEntry): string {
-  const sender = from.name ?? from.id.slice(0, 8);
-  if (
-    from.model === REMOTE_CLI_MODEL &&
-    from.nativeSender !== true &&
-    message.expectsReply !== true
-  ) {
-    const route =
-      message.returnAddress === undefined
-        ? "no Intercom reply address"
-        : `Reply via intercom send to \`${message.returnAddress}\``;
-    return `**📨 Forwarded by ${sender}** · ${route}`;
+  const forwarded = formatForwardedNoticeHeader(from, message);
+  if (forwarded !== undefined) {
+    return forwarded;
   }
+  const sender = from.name ?? from.id.slice(0, 8);
   const location =
     from.model === REMOTE_BRIDGE_MODEL
       ? "Intercom bridge mailbox"

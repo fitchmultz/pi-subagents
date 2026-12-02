@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { formatAttachments } from "../message-format.ts";
+import { formatAttachments, formatForwardedNoticeHeader } from "../message-format.ts";
 import type { Message, SessionInfo } from "../types.ts";
 import { errorMessage, isRecord } from "../validation.ts";
 import { resolveAgentApiCommand, type AgyWakeCredentials } from "./paths.ts";
@@ -22,8 +22,12 @@ export function formatAgyInboundMessage(
   message: Message,
   options: { readonly replyHint: boolean; readonly replyTarget?: string | undefined },
 ): string {
-  const sender = from.name !== undefined && from.name !== "" ? from.name : from.id.slice(0, 8);
   const body = `${message.content.text}${formatAttachments(message.content.attachments ?? [])}`;
+  const forwarded = formatForwardedNoticeHeader(from, message);
+  if (forwarded !== undefined) {
+    return `${forwarded}\n\n${body}`;
+  }
+  const sender = from.name !== undefined && from.name !== "" ? from.name : from.id.slice(0, 8);
   const replyLine = buildReplyInstruction(from, message, options);
   const header = `**Intercom message from ${sender}** (peer: ${from.id}, cwd: ${from.cwd})${replyLine}`;
   return `${header}\n\n${body}`;

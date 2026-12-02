@@ -419,8 +419,8 @@ on the receiving device. For example, put this object in `message`:
 Use an unqualified name starting with a letter or digit and containing only
 letters, digits, `.`, `_`, or `-`. The command rejects the send if the name does
 not resolve to a connected [durable bridge mailbox](intercom-bridge.md).
-The recipient sees `Reply via intercom send to …` and can send a new message to
-that mailbox. A return address does not create a pending ask and cannot be
+Pi and Antigravity recipients see `Reply via intercom send to …` and can send a
+new message to that mailbox. A return address does not create a pending ask and cannot be
 combined with `replyTo`. The receiving device's command, Pi extension, and
 bridge must support return addresses.
 
