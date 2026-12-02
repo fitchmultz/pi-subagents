@@ -8,10 +8,14 @@ import {
 
 export const ESCALATION_EXCERPT_CHARS = 3000;
 
+const unreadableKey = (snapshot: TreeSnapshot): string =>
+  snapshot.intermediateKey ?? snapshot.intermediate ?? "unreadable";
+
 class Checkout {
   latest: TreeSnapshot;
   seen: TreeSnapshot;
   acknowledged = false;
+  acknowledgedUnreadable: { readonly key: string; readonly final: boolean } | undefined;
   turnsSinceAttempt = 0;
   lastAttemptLines = 0;
   skeptic:
@@ -34,14 +38,31 @@ class Checkout {
     this.start = this.since === "base" ? this.intended : this.entry;
     this.seen = this.start;
   }
+
+  unreadableAcknowledged(snapshot: TreeSnapshot, final: boolean): boolean {
+    const ack = this.acknowledgedUnreadable;
+    return ack !== undefined && ack.key === unreadableKey(snapshot) && (!final || ack.final);
+  }
+
+  acknowledgeUnreadable(snapshot: TreeSnapshot, final: boolean): void {
+    const key = unreadableKey(snapshot);
+    const alreadyFinal =
+      this.acknowledgedUnreadable?.key === key && this.acknowledgedUnreadable.final;
+    this.acknowledgedUnreadable = { key, final: final || alreadyFinal };
+  }
 }
 
-function changedComparison(previous: TreeSnapshot, next: TreeSnapshot, cwd: string): boolean {
+function changedComparison(
+  previous: TreeSnapshot,
+  next: TreeSnapshot,
+  seen: TreeSnapshot,
+  cwd: string,
+): boolean {
   return (
     previous.branch !== next.branch ||
     previous.base?.ref !== next.base?.ref ||
     previous.base?.commit !== next.base?.commit ||
-    rewrittenHead(cwd, previous, next)
+    (next.tree !== seen.tree && rewrittenHead(cwd, previous, next))
   );
 }
 
@@ -59,7 +80,7 @@ function needsNewBase(checkout: Checkout, snapshot: TreeSnapshot, cwd: string): 
   return (
     snapshot.isGit &&
     !snapshot.unreadable &&
-    (checkout.entry.unreadable || changedComparison(checkout.latest, snapshot, cwd))
+    (checkout.entry.unreadable || changedComparison(checkout.latest, snapshot, checkout.seen, cwd))
   );
 }
 
@@ -82,6 +103,7 @@ export class ReviewWorktrees {
       this.checkouts.set(key, checkout);
     } else if (snapshot.isGit && !snapshot.unreadable) {
       checkout.latest = snapshot;
+      checkout.acknowledgedUnreadable = undefined;
     }
     this.active = { cwd, key };
     return { snapshot, checkout, top };
@@ -107,7 +129,7 @@ export class ReviewWorktrees {
     return files.length === 0 ? undefined : files.slice(0, 100);
   }
 
-  acknowledge(review: WorktreeReview): void {
+  acknowledge(review: WorktreeReview, final = false): void {
     const { checkout, snapshot, top } = review;
     // Retry a transient unreadable or lost repository at the reviewed path only.
     const next =
@@ -117,6 +139,9 @@ export class ReviewWorktrees {
     if (!next.unreadable && next.gitDir === checkout.seen.gitDir) {
       checkout.seen = next;
       checkout.lastAttemptLines = 0;
+      checkout.acknowledgedUnreadable = undefined;
+    } else if (review.focus.unreadable) {
+      checkout.acknowledgeUnreadable(next.unreadable ? next : snapshot, final);
     }
     checkout.acknowledged = true;
   }

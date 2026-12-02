@@ -67,6 +67,7 @@ interface RunSentinelState {
 interface PausePayload {
   readonly kind: CheckpointKind;
   readonly summary: string;
+  readonly final?: boolean | undefined;
   readonly model?: string | undefined;
   readonly findings?: readonly SkepticFinding[] | undefined;
   readonly toolErrorTurns?: Escalation["toolErrorTurns"] | undefined;
@@ -130,9 +131,13 @@ function shouldRunSkeptic(review: WorktreeReview, final: boolean): boolean {
 
 function structuralTurnPayload(
   current: RunSentinelState,
-  delta: TreeDelta,
+  review: WorktreeReview,
 ): PausePayload | undefined {
+  const { focus: delta, snapshot, checkout } = review;
   if (delta.unreadable) {
+    if (snapshot.intermediate !== undefined || checkout.unreadableAcknowledged(snapshot, false)) {
+      return undefined;
+    }
     return {
       kind: current.shapeChecked ? "final_diff" : "shape_check",
       summary:
@@ -245,14 +250,14 @@ export class OverseerSentinel {
       .finally(() => {
         this.pause = undefined;
       });
-    this.applyAnswer(launch, review, payload.kind, answer);
+    this.applyAnswer(launch, review, payload, answer);
     return answer;
   }
 
   private applyAnswer(
     launch: Launch,
     review: WorktreeReview,
-    kind: CheckpointKind,
+    payload: PausePayload,
     answer: EscalationAnswer,
   ): void {
     const current = this.state;
@@ -268,13 +273,13 @@ export class OverseerSentinel {
       return;
     }
     // Parent reviewed this state: advance watermark to a readable snapshot without poisoning lastSeen.
-    current.worktrees.acknowledge(review);
-    if (kind !== "tool_errors") {
+    current.worktrees.acknowledge(review, payload.final === true && answer.commands.length === 0);
+    if (payload.kind !== "tool_errors") {
       current.shapeChecked = true;
     }
     const decision = answer.commands.length > 0 ? "steered" : "approved";
     current.history.push(
-      `#${current.pauses} ${kind} ${decision} in ${review.top} (${review.base}): ${review.focus.files.join(", ")}`,
+      `#${current.pauses} ${payload.kind} ${decision} in ${review.top} (${review.base}): ${review.focus.files.join(", ")}`,
     );
     clearJudgeUnavailable(this.options.base, launch.id);
     if (answer.commands.length > 0) {
@@ -376,7 +381,7 @@ export class OverseerSentinel {
       return;
     }
     const current = this.ensureState(launch);
-    const structural = structuralTurnPayload(current, delta);
+    const structural = structuralTurnPayload(current, review);
     if (structural !== undefined) {
       await this.pauseForParent(launch, structural, review);
       return;
@@ -446,6 +451,7 @@ export class OverseerSentinel {
       const count = skeptic.findings.length;
       return {
         kind: "skeptic",
+        final: true,
         model: skeptic.model,
         findings: skeptic.findings,
         summary: `Pre-ship check: ${skeptic.model} flagged ${count} grounded concern${count === 1 ? "" : "s"} before completion.`,
@@ -454,6 +460,7 @@ export class OverseerSentinel {
     if (delta.unreadable) {
       return {
         kind: "final_diff",
+        final: true,
         summary:
           "Final diff check: working-tree diff is unavailable (git snapshot unreadable or pruned); inspect changes before completion.",
       };
@@ -461,6 +468,7 @@ export class OverseerSentinel {
     const plural = delta.files.length === 1 ? "" : "s";
     return {
       kind: "final_diff",
+      final: true,
       summary: `Final diff check: ${delta.files.length} file${plural} (${delta.lineCount} diff lines) changed since last look.`,
     };
   }
@@ -477,6 +485,19 @@ export class OverseerSentinel {
     return outcome.kind === "verdict" && outcome.verdict.blocking.length > 0
       ? { model: outcome.verdict.model, findings: outcome.verdict.blocking }
       : undefined;
+  }
+
+  private shouldSkipFinalPause(
+    review: WorktreeReview,
+    skeptic: { readonly model: string; readonly findings: readonly SkepticFinding[] } | undefined,
+  ): boolean {
+    if (skeptic !== undefined) {
+      return false;
+    }
+    if (review.focus.files.length === 0) {
+      return true;
+    }
+    return review.focus.unreadable && review.checkout.unreadableAcknowledged(review.snapshot, true);
   }
 
   private async onBeforeSettle(
@@ -496,7 +517,7 @@ export class OverseerSentinel {
     const current = this.ensureState(launch);
     const review = current.worktrees.review(executionCwd(pi, ctx));
     const skeptic = await this.evaluateFinalSkeptic(launch, ctx, review);
-    if ((review.focus.files.length === 0 && skeptic === undefined) || this.options.isStopping()) {
+    if (this.shouldSkipFinalPause(review, skeptic) || this.options.isStopping()) {
       return undefined;
     }
     const answer = await this.pauseForParent(
