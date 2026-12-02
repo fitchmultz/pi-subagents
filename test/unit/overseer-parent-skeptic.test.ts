@@ -202,6 +202,29 @@ nodeDescribe("parent skeptic verification evidence", () => {
     },
   );
 
+  nodeIt(
+    "keeps a completed watcher verdict ahead of later routine reads under the prompt budget",
+    async (t) => {
+      const manager = replaySession(t);
+      const replay = parentEvidenceReplays.find(({ pr }) => pr === 112);
+      assert.ok(replay !== undefined);
+      const { command } = buildParentEvidenceReplay(manager, replay);
+      for (let i = 0; i < 8; i += 1) {
+        appendEvidenceTool(
+          manager,
+          "read",
+          { path: `/project/source-${i}.ts` },
+          "routine source text\n".repeat(100),
+        );
+      }
+      const prompt = await evidencePrompt(t, manager, command);
+      const ready = prompt.indexOf(`commit: ${replay.head} (head did not move`);
+      const routine = prompt.indexOf("routine source text");
+      assert.ok(ready >= 0 && routine > ready);
+      assert.ok(prompt.length < 13_000);
+    },
+  );
+
   nodeIt("does not relabel the previous green check as the current head", async (t) => {
     const manager = replaySession(t);
     const replay = parentEvidenceReplays.find(({ pr }) => pr === 67);

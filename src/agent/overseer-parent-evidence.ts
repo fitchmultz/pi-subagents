@@ -27,10 +27,7 @@ const MAX_RECORDS_PER_KIND = 12;
 const MAX_RESULT_CHARS = 1600;
 const MAX_TARGET_CHARS = 520;
 
-interface Observation {
-  readonly order: number;
-  readonly render: () => string | undefined;
-}
+type Observation = () => string | undefined;
 
 interface ParentEvidence {
   readonly verification: readonly string[];
@@ -88,6 +85,11 @@ function summarizeCall({ name, arguments: args }: ToolCall): string {
   return `${name} ${excerpt(target, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`.trimEnd();
 }
 
+function isCheckCommand({ arguments: args }: ToolCall): boolean {
+  const command = args.command ?? args.code;
+  return typeof command === "string" && CHECK_COMMAND.test(command);
+}
+
 function childReport(entry: CustomMessageEntry): string | undefined {
   const details: unknown = entry.details;
   if (!isRecord(details) || typeof details.id !== "string" || !isRecord(details.result)) {
@@ -134,7 +136,6 @@ class EvidenceCollector {
   private readonly session: ParentSession;
   private compacted = false;
   private branch: ReturnType<ParentSession["getBranch"]> | undefined;
-  private order = 0;
 
   constructor(session: ParentSession) {
     this.session = session;
@@ -142,7 +143,6 @@ class EvidenceCollector {
 
   capture(): ParentEvidence {
     for (const { sourceEntry, messages } of this.session.buildSessionProjection().entries) {
-      this.order += 1;
       const [message] = messages;
       if (sourceEntry.type === "message" && message !== undefined) {
         this.visitMessage(sourceEntry, message);
@@ -156,18 +156,14 @@ class EvidenceCollector {
         this.compacted = true;
       }
     }
-    // Keep a window of each kind, then budget across both in observation order.
-    const verification = [...this.checks, ...this.other]
-      .sort((a, b) => b.order - a.order)
-      .flatMap(({ render }) => {
+    // Budget for check results before routine tool output; newest first within each group.
+    const verification = [this.checks, this.other].flatMap((rows) =>
+      rows.toReversed().flatMap((render) => {
         const row = render();
         return row === undefined ? [] : [row];
-      });
+      }),
+    );
     return { verification, peers: this.peers.toReversed() };
-  }
-
-  private rememberObservation(rows: Observation[], render: Observation["render"]): void {
-    remember(rows, { order: this.order, render });
   }
 
   private visitMessage(entry: SessionMessageEntry, message: ProjectedMessage): void {
@@ -193,10 +189,10 @@ class EvidenceCollector {
     const target = summarizeCall(call);
     const { verdict, job } =
       message.isError || message !== entry.message ? {} : this.inlineWatcher(call, message);
-    const isCheck = verdict !== undefined || job !== undefined || CHECK_COMMAND.test(target);
+    const isCheck = verdict !== undefined || job !== undefined || isCheckCommand(call);
     const rows = isCheck ? this.checks : this.other;
     const cwd = job?.cwd === undefined ? "" : `; watcher cwd=${excerpt(job.cwd, MAX_TARGET_CHARS)}`;
-    this.rememberObservation(rows, () =>
+    remember(rows, () =>
       observation(
         entry,
         `${target} (isError=${message.isError})${cwd}`,
@@ -241,7 +237,7 @@ class EvidenceCollector {
     if (entry.customType === "agent-completion") {
       const report = childReport(entry);
       if (report !== undefined) {
-        this.rememberObservation(this.other, () => report);
+        remember(this.other, () => report);
       }
     } else if (entry.customType === "intercom_message") {
       const report = peerReport(entry);
@@ -254,9 +250,7 @@ class EvidenceCollector {
         if (keptReceipt === undefined && !this.compacted) {
           continue;
         }
-        this.rememberObservation(this.checks, () =>
-          this.renderCompletion(entry, completion, keptReceipt),
-        );
+        remember(this.checks, () => this.renderCompletion(entry, completion, keptReceipt));
       }
     }
   }
