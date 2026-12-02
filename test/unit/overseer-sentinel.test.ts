@@ -945,6 +945,132 @@ nodeDescribe("overseer sentinel checkpoints", () => {
     },
   );
 
+  nodeIt(
+    "does not pause mid-turn during conflict resolution, avoids settlement loops in intermediate states, and skips no-op commit amends",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const git = (...args: string[]): string =>
+        execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+      git("branch", "stack-base");
+      git("switch", "-qc", "feature");
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 'feature';\n");
+      git("commit", "-qam", "Feature edit");
+      git("switch", "-qc", "incoming", "stack-base");
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 'incoming';\n");
+      git("commit", "-qam", "Incoming edit");
+      git("switch", "-q", "feature");
+
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-merge-loop-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "off" } });
+      let stopping = false;
+      t.after(() => {
+        stopping = true;
+      });
+      const sentinel = new OverseerSentinel({
+        base,
+        activeLaunch: () => launch,
+        activeRunBaseline: () => new Set<string>(),
+        isStopping: () => stopping,
+        queueCorrections: () => assert.fail("unexpected steer"),
+      });
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: base,
+        configure: (pi) => sentinel.attach(pi),
+      });
+      t.after(() => native.dispose());
+      sentinel.enter(native.pi, native.context);
+      const turnEnd = native.extensions[0]?.handlers.get("turn_end")?.[0];
+      const settle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
+      assert.ok(turnEnd !== undefined && settle !== undefined);
+      const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
+
+      // Entering merge conflict and editing across multiple turns mid-run must not pause.
+      assert.throws(() => git("merge", "incoming"));
+      await turnEnd(makeTurnEvent("bash"), native.context);
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 'merged';\n");
+      await turnEnd(makeTurnEvent("apply_patch"), native.context);
+      assert.equal(fs.existsSync(escFile), false);
+
+      // Settling while still in an unfinished merge pauses once, and approval suppresses a repeat loop.
+      const settleConflict = Promise.resolve(settle(settleEvent, native.context));
+      const conflictEsc = await waitForEscalation(escFile);
+      assert.match(conflictEsc.summary, /Intermediate worktree state: merge in progress/u);
+      resolveActiveEscalation(base, launch, "approved");
+      assert.equal(await settleConflict, undefined);
+      assert.equal(await settle(settleEvent, native.context), undefined);
+
+      // Resolving the merge restores normal readable diff review of the final resolved change.
+      git("add", "src/app.ts");
+      git("commit", "-qm", "Resolve merge conflict");
+      const settleResolved = Promise.resolve(settle(settleEvent, native.context));
+      const resolvedEsc = await waitForEscalation(escFile);
+      assert.equal(resolvedEsc.kind, "final_diff");
+      assert.deepEqual(resolvedEsc.changedFiles, ["src/app.ts"]);
+      resolveActiveEscalation(base, launch, "approved");
+      assert.equal(await settleResolved, undefined);
+
+      // Amending only the commit message (identical tree) must not trigger a redundant re-review.
+      git("commit", "--amend", "-qm", "Resolve merge conflict cleanly");
+      assert.equal(await settle(settleEvent, native.context), undefined);
+    },
+  );
+
+  nodeIt(
+    "pauses at most once mid-turn for a persistent non-intermediate unreadable snapshot",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-unreadable-once-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "off" } });
+      let stopping = false;
+      t.after(() => {
+        stopping = true;
+      });
+      const sentinel = new OverseerSentinel({
+        base,
+        activeLaunch: () => launch,
+        activeRunBaseline: () => new Set<string>(),
+        isStopping: () => stopping,
+        queueCorrections: () => assert.fail("unexpected steer"),
+      });
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: base,
+        configure: (pi) => sentinel.attach(pi),
+      });
+      t.after(() => native.dispose());
+      sentinel.enter(native.pi, native.context);
+      const turnEnd = native.extensions[0]?.handlers.get("turn_end")?.[0];
+      assert.ok(turnEnd !== undefined);
+      const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
+
+      const blocker = path.join(base, "not-a-dir");
+      fs.writeFileSync(blocker, "block");
+      const prevObjDir = process.env.GIT_OBJECT_DIRECTORY;
+      process.env.GIT_OBJECT_DIRECTORY = blocker;
+      t.after(() => {
+        if (prevObjDir === undefined) {
+          delete process.env.GIT_OBJECT_DIRECTORY;
+        } else {
+          process.env.GIT_OBJECT_DIRECTORY = prevObjDir;
+        }
+      });
+
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 1;\n");
+      const firstTurn = Promise.resolve(turnEnd(makeTurnEvent("write"), native.context));
+      const firstEsc = await waitForEscalation(escFile);
+      assert.deepEqual(firstEsc.changedFiles, [UNREADABLE_DIFF_MARKER]);
+      resolveActiveEscalation(base, launch, "approved");
+      await firstTurn;
+
+      // Subsequent edit turns while still unreadable must not spam-pause.
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 2;\n");
+      await turnEnd(makeTurnEvent("write"), native.context);
+      assert.equal(fs.existsSync(escFile), false);
+    },
+  );
   nodeIt("skips shape_check and final_diff for readOnly runs", async (t) => {
     const repo = initGitRepo(t);
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-ro-"));
