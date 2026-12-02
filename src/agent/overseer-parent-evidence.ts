@@ -8,7 +8,11 @@ import type {
 import { normalizeSessionInfo } from "../pi-intercom/types.ts";
 import { safeLabel } from "../pi-intercom/validation.ts";
 import { isRecord } from "../shared/unknown.ts";
-import { PARENT_EVIDENCE_BUDGET, type VerificationCheck } from "./overseer-parent-prompt-budget.ts";
+import {
+  evidenceExcerpt,
+  PARENT_EVIDENCE_BUDGET,
+  type VerificationCheck,
+} from "./overseer-parent-prompt-budget.ts";
 import {
   findArchivedWatcher,
   isWatcherReceiptCall,
@@ -23,11 +27,8 @@ import {
 const TOOL_NAMES = new Set(["bash", "read", "background_command", "agent_runs", "codemode"]);
 const CHECK_COMMAND =
   /\b(?:watch-(?:pr|run)\.mjs|pr-threads\.mjs|pr\s+(?:view|checks|create|merge)|run\s+(?:view|watch))\b/u;
-const {
-  recordsPerKind: MAX_RECORDS_PER_KIND,
-  resultChars: MAX_RESULT_CHARS,
-  targetChars: MAX_TARGET_CHARS,
-} = PARENT_EVIDENCE_BUDGET;
+const { recordsPerKind: MAX_RECORDS_PER_KIND, targetChars: MAX_TARGET_CHARS } =
+  PARENT_EVIDENCE_BUDGET;
 
 type Observation = () => string;
 
@@ -73,13 +74,6 @@ type ParentSession = Pick<
 >;
 type ProjectedMessage = ProjectedSessionEntry["messages"][number];
 type ToolResult = Extract<ProjectedMessage, { role: "toolResult" }>;
-
-function excerpt(text: string, max = MAX_RESULT_CHARS): string {
-  const trimmed = text.trim();
-  return trimmed.length <= max
-    ? trimmed
-    : `${trimmed.slice(0, Math.floor(max * 0.7))}\n… [excerpt] …\n${trimmed.slice(-Math.floor(max * 0.25))}`;
-}
 
 function textContent(content: CustomMessageEntry["content"]): string {
   return typeof content === "string"
@@ -135,8 +129,8 @@ function watcherSource(
   command: string,
   cwd?: string,
 ): string {
-  const launch = excerpt(command, MAX_TARGET_CHARS).replace(/\s+/gu, " ");
-  const worktree = cwd === undefined ? "" : `; cwd=${excerpt(cwd, MAX_TARGET_CHARS)}`;
+  const launch = evidenceExcerpt(command, MAX_TARGET_CHARS).replace(/\s+/gu, " ");
+  const worktree = cwd === undefined ? "" : `; cwd=${evidenceExcerpt(cwd, MAX_TARGET_CHARS)}`;
   return `background-command-complete job=${id} status=${status} exitCode=${exitCode ?? "unknown"}; watcher launch=${launch}${worktree}`;
 }
 
@@ -165,7 +159,7 @@ function rememberCheck(rows: CheckCandidate[], candidate: CheckCandidate): void 
 function summarizeCall({ name, arguments: args }: ToolCall): string {
   const parts = [args.action, args.cwd, args.id, args.path, args.command, args.code];
   const target = parts.filter((part): part is string => typeof part === "string").join(" ");
-  return `${name} ${excerpt(target, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`.trimEnd();
+  return `${name} ${evidenceExcerpt(target, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`.trimEnd();
 }
 
 function isCheckCommand({ arguments: args }: ToolCall): boolean {
@@ -187,8 +181,8 @@ function childReport(entry: CustomMessageEntry): string | undefined {
     typeof endedAt === "number" && Number.isFinite(endedAt) ? `; endedAt epoch ms=${endedAt}` : "";
   return observation(
     entry,
-    `agent-completion (child-reported; id=${excerpt(details.id, MAX_TARGET_CHARS)}; status=${status}${ended})`,
-    excerpt(textContent(entry.content)),
+    `agent-completion (child-reported; id=${evidenceExcerpt(details.id, MAX_TARGET_CHARS)}; status=${status}${ended})`,
+    evidenceExcerpt(textContent(entry.content)),
   );
 }
 
@@ -204,8 +198,8 @@ function peerReport(entry: CustomMessageEntry): string | undefined {
   const label = from.name === undefined ? from.id : `${from.name} (${from.id})`;
   return observation(
     entry,
-    `intercom_message from ${excerpt(label, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`,
-    excerpt(details.bodyText),
+    `intercom_message from ${evidenceExcerpt(label, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`,
+    evidenceExcerpt(details.bodyText),
   );
 }
 
@@ -301,11 +295,12 @@ class EvidenceCollector {
     const target = summarizeCall(call);
     const { inline, job } =
       message.isError || message !== entry.message ? {} : this.inlineWatcher(call, message);
-    const cwd = job?.cwd === undefined ? "" : `; watcher cwd=${excerpt(job.cwd, MAX_TARGET_CHARS)}`;
+    const cwd =
+      job?.cwd === undefined ? "" : `; watcher cwd=${evidenceExcerpt(job.cwd, MAX_TARGET_CHARS)}`;
     const source = `${target} (isError=${message.isError})${cwd}`;
     const order = this.order;
     const render = (): string =>
-      observation(entry, source, inline?.text ?? excerpt(textContent(message.content)));
+      observation(entry, source, inline?.text ?? evidenceExcerpt(textContent(message.content)));
     if (inline !== undefined) {
       this.inlineVerdicts.set(inline.logFile, {
         entry: { id: entry.id, timestamp: entry.timestamp },

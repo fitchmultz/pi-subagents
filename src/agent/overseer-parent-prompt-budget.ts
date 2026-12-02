@@ -17,9 +17,16 @@ export interface VerificationCheck {
   readonly terminalWatcher: boolean;
 }
 
-function clipRow(row: string, budget: number): string {
-  const suffix = "… [excerpt]";
-  return row.length <= budget ? row : `${row.slice(0, budget - suffix.length)}${suffix}`;
+export function evidenceExcerpt(text: string, budget = PARENT_EVIDENCE_BUDGET.resultChars): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= budget) {
+    return trimmed;
+  }
+  const gap = "\n[…]\n";
+  const available = budget - gap.length;
+  // Keep the target and provenance at the start, and final conclusions at the end.
+  const tail = Math.floor(available / 4);
+  return `${trimmed.slice(0, available - tail)}${gap}${trimmed.slice(-tail)}`;
 }
 
 function fitVerificationChecks(checks: readonly VerificationCheck[], budget: number): string[] {
@@ -38,7 +45,9 @@ function fitVerificationChecks(checks: readonly VerificationCheck[], budget: num
   if (share < MIN_RECENT_UPDATE_BUDGET_CHARS) {
     return full;
   }
-  return checks.map((check) => (check === watcher ? check.text : clipRow(check.text, share)));
+  return checks.map((check) =>
+    check === watcher ? check.text : evidenceExcerpt(check.text, share),
+  );
 }
 
 export function formatVerificationSection(
@@ -64,7 +73,7 @@ export function formatEvidenceSection(
     const remaining = budget - section.length - 2;
     if (row.length > remaining) {
       if (remaining >= MIN_RECENT_UPDATE_BUDGET_CHARS) {
-        section += `\n\n${clipRow(row, remaining)}`;
+        section += `\n\n${evidenceExcerpt(row, remaining)}`;
       }
       break;
     }

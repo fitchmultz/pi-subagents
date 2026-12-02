@@ -324,13 +324,21 @@ nodeDescribe("parent skeptic verification evidence", () => {
       fs.writeFileSync(logFile, readyVerdict(url, head));
       const wroteAt = new Date(Date.now() - 60_000);
       fs.utimesSync(logFile, wroteAt, wroteAt);
+      const statusCheckRollup = [
+        ...Array.from({ length: 16 }, (_, index) => ({
+          name: `Qualification ${index + 1}`,
+          status: "COMPLETED",
+          conclusion: "SUCCESS",
+        })),
+        { name: "Pi Durable Review", status: "COMPLETED", conclusion: "FAILURE" },
+      ];
       appendEvidenceTool(
         manager,
         "bash",
         {
           command: "gh pr view 112 --repo fitchmultz/pi-oracle --json headRefOid,statusCheckRollup",
         },
-        `{"headRefOid":"${head}","statusCheckRollup":[{"name":"Pi Durable Review","conclusion":"FAILURE"}]}`,
+        JSON.stringify({ headRefOid: head, statusCheckRollup }),
       );
       for (let i = 1; i <= 11; i += 1) {
         appendEvidenceTool(
@@ -356,6 +364,10 @@ nodeDescribe("parent skeptic verification evidence", () => {
       const ready = prompt.indexOf("\n  READY");
       const failed = prompt.indexOf('"conclusion":"FAILURE"');
       assert.ok(failed >= 0 && ready > failed);
+      assert.match(
+        prompt,
+        /"name":"Pi Durable Review","status":"COMPLETED","conclusion":"FAILURE"/u,
+      );
       const loggedAt = new Date(fs.statSync(logFile).mtimeMs).toISOString();
       assert.ok(
         prompt.includes(`- ${loggedAt} [entry ${completion.id}] background-command-complete`),
