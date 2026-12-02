@@ -1,12 +1,12 @@
 import { execFile, execFileSync, type ChildProcess } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
-import { isLinuxProcessReplaced, readLinuxProcess } from "./linux-process.ts";
+import { isLinuxBirth, isLinuxProcessReplaced, readLinuxProcess } from "./linux-process.ts";
 import { hasErrorCode } from "./unknown.ts";
 
 const BIRTH_FIELDS = ["lstart=", "pgid="];
 
 // macOS ships /bin/ps; resolving "ps" through PATH can spawn once per missing entry.
-export const PS_COMMAND = process.platform === "darwin" ? "/bin/ps" : "ps";
+const PS_COMMAND = process.platform === "darwin" ? "/bin/ps" : "ps";
 
 interface AgentProcessExit {
   readonly pid?: number | undefined;
@@ -53,12 +53,13 @@ export function readProcessClock(): ProcessClock | undefined {
 }
 
 /** Capture the detached group leader's birth identity; Pi may replace its command-line title. */
-export function readChildProcessIdentity(pid: number): string | undefined {
+export function readChildProcessIdentity(pid: number, requireGroup?: "leader"): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) {
     return undefined;
   }
   if (process.platform === "linux") {
-    return readLinuxProcess(pid)?.identity;
+    const current = readLinuxProcess(pid);
+    return requireGroup === "leader" && current?.pgid !== pid ? undefined : current?.identity;
   }
   return groupLeader(pid, readPsFields(pid, BIRTH_FIELDS));
 }
@@ -106,6 +107,13 @@ function observePsFields(
 // C-locale ps lstart (whole-second birth, in the reader's zone), then the process group.
 const PS_IDENTITY = /^[A-Z][a-z]{2} ([A-Z][a-z]{2}) (\d{1,2}) (\d{2}):(\d{2}):(\d{2}) (\d{4}) \d+$/;
 const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+/** Only formats the local shell registrar can publish are eligible for removal. */
+export function isShellBirth(pid: number, identity: string): boolean {
+  return process.platform === "linux"
+    ? isLinuxBirth(identity)
+    : PS_IDENTITY.test(identity) && groupLeader(pid, identity) !== undefined;
+}
 
 /** Parses a birth observed with TZ=UTC0. */
 function utcBirth(birth: string | undefined): number {

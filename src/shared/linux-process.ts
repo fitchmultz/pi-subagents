@@ -5,17 +5,25 @@ import { closeSync, openSync, readFileSync, readlinkSync } from "node:fs";
 const IDENTITY =
   /^linux-v1 ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}) (pid:\[\d+\]) (time:\[\d+\]) (\d+)$/;
 
-function processIdentity(base: string, pid: number): string | undefined {
+interface LinuxBirth {
+  readonly identity: string;
+  readonly pgid: number;
+}
+
+export function isLinuxBirth(identity: string): boolean {
+  return IDENTITY.test(identity);
+}
+
+function processBirth(base: string, pid: number): LinuxBirth | undefined {
   const stat = readFileSync(`${base}/stat`, "utf8");
   // comm can contain spaces, newlines and ')'; fields after its final ')' are fixed.
   if (!stat.startsWith(`${pid} (`)) {
     return;
   }
-  const startTicks = stat
-    .slice(stat.lastIndexOf(")") + 2)
-    .split(/\s+/)
-    .at(19);
-  if (startTicks === undefined) {
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
+  const pgid = Number(fields[2]); // field 5, from the same pinned read as field 22
+  const startTicks = fields[19];
+  if (startTicks === undefined || !Number.isSafeInteger(pgid)) {
     return;
   }
   const bootId = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
@@ -23,7 +31,7 @@ function processIdentity(base: string, pid: number): string | undefined {
   // Linux applies the reader's time-namespace offset to stat.starttime.
   const timeNamespace = readlinkSync("/proc/self/ns/time");
   const identity = `linux-v1 ${bootId} ${pidNamespace} ${timeNamespace} ${startTicks}`;
-  return IDENTITY.test(identity) ? identity : undefined;
+  return isLinuxBirth(identity) ? { identity, pgid } : undefined;
 }
 
 function threadGroupLeader(status: string, pid: number): number | undefined {
@@ -38,7 +46,9 @@ function threadGroupLeader(status: string, pid: number): number | undefined {
   return tgid;
 }
 
-export function readLinuxProcess(pid: number): { tgid: number; identity?: string } | undefined {
+export function readLinuxProcess(
+  pid: number,
+): ({ tgid: number } & Partial<LinuxBirth>) | undefined {
   if (process.platform !== "linux") {
     return undefined;
   }
@@ -62,8 +72,8 @@ export function readLinuxProcess(pid: number): { tgid: number; identity?: string
     if (tgid !== pid) {
       return { tgid };
     }
-    const identity = processIdentity(base, pid);
-    return identity !== undefined ? { tgid, identity } : undefined;
+    const birth = processBirth(base, pid);
+    return birth && { tgid, ...birth };
   } catch {
     // Unavailable procfs, permissions or incomplete observations prove nothing.
     return undefined;

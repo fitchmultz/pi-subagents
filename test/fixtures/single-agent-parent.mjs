@@ -3632,11 +3632,18 @@ try {
         assert.deepEqual(fs.readFileSync(foreign), foreignBytes, "foreign claim did not block");
         assert.equal(deniedProbe(deniedPid), "EPERM", "the permission-denied PID stayed live");
       }
+      assert.equal(
+        fs.existsSync(recordFile),
+        false,
+        "handoff pruned the dead orphan shell witness",
+      );
       await survives("reused PID survives the continuation");
     } finally {
       fs.rmSync(stale, { force: true });
       fs.rmSync(foreign, { force: true });
-      fs.writeFileSync(recordFile, JSON.stringify(shell));
+      if (fs.existsSync(recordFile)) {
+        fs.writeFileSync(recordFile, JSON.stringify(shell));
+      }
       assert.ok(bystander.pid !== undefined, "expected the bystander pid");
       process.kill(bystander.pid, "SIGKILL");
     }

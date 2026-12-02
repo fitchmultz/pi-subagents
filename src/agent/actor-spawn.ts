@@ -60,6 +60,7 @@ function childEnvironment(launch: Launch): NodeJS.ProcessEnv {
 export interface LaunchClaim {
   readonly spawned: () => void;
   readonly release: () => void;
+  readonly reaped: (token: string) => void;
 }
 function saveSpawnFailure(dir: string, error: Error): Error {
   try {
@@ -155,6 +156,7 @@ export async function spawnActor(
       trySignalChildTree(child, "SIGKILL");
       actors.delete(key);
       notifyInventory(base, launch.id);
+      claim.reaped(token);
     }
   });
   const control = child.stdio[3];

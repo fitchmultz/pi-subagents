@@ -312,6 +312,24 @@ whole-second/tick uncertainty do not prove replacement; identity checks still
 fail closed rather than signal an unverified PID. An existing record without a
 clock bound remains usable when its original process identity is verifiable.
 
+### Prune shell witnesses
+
+After an actor is reaped or its generation is replaced, dead shell witnesses
+can be removed. A live orphan keeps its witness so cold Stop can still find it.
+To reclaim witnesses from older generations, run the packaged command on the
+machine and in the PID namespace that produced the records. Pass the
+`sessions/agent-runs` directory, not a journal or an individual run:
+
+```sh
+node dist/agent/prune-dead-witnesses.js --dry-run --root ~/.pi/agent/sessions/agent-runs
+node dist/agent/prune-dead-witnesses.js --apply --root ~/.pi/agent/sessions/agent-runs
+```
+
+Both modes check the current ownership and birth evidence. Apply deletes only
+confirmed dead shell publications and their private backing files, then removes
+empty closed generation directories. Active generations, ambiguous claims,
+malformed records and unfinished publications stay in place.
+
 ## `intercom`
 
 Use `list`, `claim`, `send`, and `last` for normal coordination. `ask`, `reply`,
