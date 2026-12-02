@@ -68,7 +68,7 @@ the message was not sent, or whether its delivery is unknown; check the
 recipient before sending an unknown one again. `last` reads only the sessions of
 this device.
 
-A target ending in this device's alias or hostname resolves locally using the
+A target ending in this device's configured alias resolves locally using the
 usual group rules. Only mains can contact other devices. If no devices are
 configured, a `device` list names the file and the keys to set.
 

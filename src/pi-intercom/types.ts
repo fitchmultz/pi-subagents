@@ -1,4 +1,4 @@
-import { validDurableMailbox, validReturnAddress } from "./remote-metadata.ts";
+import { validRemoteSessionMetadata, validReturnAddress } from "./remote-metadata.ts";
 import {
   finiteNumber,
   isRecord,
@@ -24,6 +24,7 @@ export interface SessionInfo {
   readonly cwd: string;
   readonly model: string;
   readonly durableMailbox?: true | undefined;
+  readonly nativeSender?: true | undefined;
   /** Opaque same-repository/worktree identity used for ambient peer awareness. */
   readonly projectId?: string | undefined;
   readonly gitRepo?: string | undefined;
@@ -342,7 +343,7 @@ export function isSessionRegistration(value: unknown): value is Omit<SessionInfo
     optionalWorkingOn(value.workingOn) &&
     validSessionLineage(value) &&
     optionalProjectId(value.projectId) &&
-    validDurableMailbox(value) &&
+    validRemoteSessionMetadata(value) &&
     validSessionHealth(value) &&
     validSessionTopics(value)
   );

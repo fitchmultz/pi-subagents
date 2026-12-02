@@ -41,7 +41,11 @@ interface DeliveryHooks {
 
 function senderHeader({ from, message }: InboundMessageEntry): string {
   const sender = from.name ?? from.id.slice(0, 8);
-  if (from.model === REMOTE_CLI_MODEL && message.expectsReply !== true) {
+  if (
+    from.model === REMOTE_CLI_MODEL &&
+    from.nativeSender !== true &&
+    message.expectsReply !== true
+  ) {
     const route =
       message.returnAddress === undefined
         ? "no Intercom reply address"

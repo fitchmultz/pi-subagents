@@ -3,11 +3,7 @@ import { text } from "node:stream/consumers";
 import { IntercomClient } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
 import { resolveConnectedTarget, resolvePeerHealth } from "./connected-target.ts";
-import {
-  REMOTE_BRIDGE_MODEL,
-  REMOTE_CLI_MODEL,
-  REMOTE_CLI_NATIVE_MODEL,
-} from "./remote-metadata.ts";
+import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { ReplyWait } from "./reply-wait.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
 import {
@@ -77,7 +73,7 @@ const REMOTE_ID_PREFIX = "remote-";
 const HEARTBEAT_MS = 1000;
 
 async function joinBroker(
-  session: Pick<SessionInfo, "name" | "cwd" | "model">,
+  session: Pick<SessionInfo, "name" | "cwd" | "model" | "nativeSender">,
   id: string,
 ): Promise<IntercomClient | undefined> {
   if (!isOwnedBrokerSocket(getBrokerSocketPath())) {
@@ -144,9 +140,7 @@ async function list(request: RemoteRequest): Promise<RemoteReply> {
     return {
       version: 1,
       now: Date.now(),
-      sessions: sessions
-        .filter(({ model }) => model !== REMOTE_CLI_MODEL && model !== REMOTE_CLI_NATIVE_MODEL)
-        .map(listed),
+      sessions: sessions.filter(({ model }) => model !== REMOTE_CLI_MODEL).map(listed),
     };
   } finally {
     await client.disconnect();
@@ -329,7 +323,8 @@ async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> 
     {
       name: `${from.name}@${origin}`,
       cwd: from.cwd,
-      model: request.nativeSender === true ? REMOTE_CLI_NATIVE_MODEL : REMOTE_CLI_MODEL,
+      model: REMOTE_CLI_MODEL,
+      ...(request.nativeSender === true ? { nativeSender: request.nativeSender } : {}),
     },
     `${REMOTE_ID_PREFIX}${identity}`,
   );

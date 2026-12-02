@@ -193,7 +193,7 @@ one block per device and no session of this device:
 - The name and the ID of a row are targets for `send` and `ask`. `last` reads
   only the sessions of this device.
 - Only a main session can contact another device. A child can qualify a local
-  target with this device's alias or hostname, subject to the usual group rules.
+  target with this device's configured alias, subject to the usual group rules.
 - Without `device` and without a `name@device` target, the tool contacts no
   other device.
 
@@ -209,8 +209,7 @@ one block per device and no session of this device:
 
 `to` is a name or an ID from a device list, with its `@device` ending. The text
 after the last `@` selects a configured device, ignoring letter case. This
-device's configured alias resolves locally without SSH. Its hostname does too
-when no configured alias matches.
+device's configured alias resolves locally without SSH.
 On either device, Intercom resolves the part before `@` by name, ID, or ID
 prefix of at least 8 characters and uses the usual visibility rules. A
 recognized device suffix takes precedence over a local name containing `@`.
@@ -289,7 +288,7 @@ Device names come from `intercom/config.json` under `PI_CODING_AGENT_DIR`
 A device alias consists of letters, digits, `.`, `_` and `-`, and starts with a
 letter or a digit. Set both keys to contact another device: a recipient needs
 the sender's device in its own `otherDevices` to send a message back. Local
-qualification with this device's alias or hostname works without `otherDevices`.
+qualification with this device's configured alias works without `otherDevices`.
 A session reads the file when it starts or reloads.
 
 ### How a device is reached
@@ -385,7 +384,8 @@ listener, service or port is added on any device.
 - For a list, the main is named `intercom-list@<origin>`.
 - For a message, the main is named `<sender name>@<origin>`, with the sender's
   working directory. Native Intercom sends include `nativeSender: true` at the
-  top level of the request to distinguish them from forwards. Its ID is `remote-` and a
+  top level of the request. The command keeps that flag on the registered
+  `remote-cli` peer to distinguish native sends from forwards. Its ID is `remote-` and a
   hash of the origin and the sender's ID, so sequential commands of one sender
   are the same peer to the recipient. An overlapping command from that sender
   fails before sending a message; wait for the connected command to finish.

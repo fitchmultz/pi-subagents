@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { findPackageJSON } from "node:module";
-import { hostname, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
 import {
@@ -3945,7 +3945,7 @@ case "$device" in
   older) export HOME='${fixture}/older-home' ;;
   quiet) export PI_INTERCOM_RUNTIME_DIR='${quietRuntime}' ;;
   broken) export PI_INTERCOM_RUNTIME_DIR=relative ;;
-  far | drop | fade | '${hostname()}') export PI_INTERCOM_RUNTIME_DIR='${farRuntime}' ;;
+  far | drop | fade) export PI_INTERCOM_RUNTIME_DIR='${farRuntime}' ;;
 esac
 remote() {
   tee -a "${fixture}/request-$device.json" | sh -c "$command" | tee "${fixture}/reply-$device.json"
@@ -4017,19 +4017,22 @@ nodeTest(
       { name: "bridge-bot", cwd: root, model: "remote-bridge" },
       "remote-fixture-bridge",
     );
-    const commandModels = new Set(["remote-cli", "remote-cli-native"]);
-    for (const model of commandModels) {
+    for (const nativeSender of [undefined, true] as const) {
       const transient = new IntercomClient();
       t.after(() => transient.disconnect());
-      await transient.connect({ name: `${model}@peer`, cwd: root, model }, `test-${model}`);
+      const name = nativeSender === true ? "native-relay" : "one-way-forward";
+      await transient.connect(
+        { name: `${name}@peer`, cwd: root, model: "remote-cli", nativeSender },
+        `test-${name}`,
+      );
     }
     const present = await main.sender.listSessions();
     assert.deepEqual(
       present
-        .filter(({ model }) => commandModels.has(model))
-        .map(({ model }) => model)
-        .toSorted(),
-      [...commandModels].toSorted(),
+        .filter(({ model }) => model === "remote-cli")
+        .toSorted((left, right) => left.id.localeCompare(right.id))
+        .map(({ nativeSender }) => nativeSender),
+      [true, undefined],
     );
     const list = async (
       caller: { readonly session: AgentSession },
@@ -4079,7 +4082,7 @@ nodeTest(
       /worker_started:/,
     );
     assert.ok(rows.some((row) => row.startsWith("• bridge-bot@peer (")));
-    assert.doesNotMatch(peer, /device-child|intercom-list|\(remote-cli(?:-native)?\)/);
+    assert.doesNotMatch(peer, /device-child|intercom-list|\(remote-cli\)/);
     assert.equal(quiet, "**Main sessions on quiet (0):** no Pi session is connected there.");
     const listedAt = Date.now();
     const reply = (device: string) =>
@@ -4094,7 +4097,7 @@ nodeTest(
       sessions.some(({ model, name }) => model === "remote-bridge" && name === "bridge-bot"),
     );
     assert.deepEqual(
-      sessions.filter(({ model }) => commandModels.has(text(model))),
+      sessions.filter(({ model }) => model === "remote-cli"),
       [],
     );
     // Only the fields of a row leave the device: no session root, incarnation or guard.
@@ -4360,7 +4363,7 @@ nodeTest(
     assert.match(text(sent.content[0]?.text), /^Message sent to local-peer@HOME /);
     const sentId = text(at(sent, "details", "messageId"));
     await waitFor(() => peer.visible(sentId).length === 1 && peer.session.isIdle, "the local send");
-    const to = `local-peer@${hostname()}`;
+    const to = "local-peer@home";
     const answer = await executeIntercom(main, { action: "ask", to, message: "Which port?" });
     assert.equal(answer.content[0]?.text, `**Reply from ${to}:**\nPort 8443.`);
     await peer.session.waitForIdle();
@@ -4393,10 +4396,8 @@ nodeTest(
   async (t) => {
     const devices = standInDevices(t);
     const far = await farDevice(t, devices, "far-main");
-    const alias = hostname();
-    const qualified = `far-main@${alias}`;
     const main = await makeSession(t, "home-main", {
-      config: { device: "home", otherDevices: ["far", alias] },
+      config: { device: "home", otherDevices: ["far"] },
     });
     const mainCwd = path.join(root, "home-main");
     const mainPeer = await registeredSession(
@@ -4434,15 +4435,14 @@ nodeTest(
       fauxAssistantMessage("Answered again"),
     ]);
 
-    // An explicit remote alias wins even when the local hostname is identical.
     const sent = await executeIntercom(main, {
       action: "send",
-      to: qualified,
+      to: "far-main@far",
       message: "Deploy finished on home.",
     });
     assert.equal(
       sent.content[0]?.text,
-      `Message sent to ${qualified} (wakes idle recipients and steers active recipients at the next tool boundary)`,
+      "Message sent to far-main@far (wakes idle recipients and steers active recipients at the next tool boundary)",
     );
     const sentId = text(at(sent, "details", "messageId"));
     assert.deepEqual(
@@ -4454,23 +4454,24 @@ nodeTest(
       "the message on far",
     );
     // The recipient reads the sender as a target that it can answer.
+    const received = far.visible(sentId)[0];
     assert.equal(
-      at(far.visible(sentId)[0], "content"),
+      at(received, "content"),
       `**📨 From home-main@home** (Native session cwd: ${mainCwd})\n\nDeploy finished on home.`,
     );
+    assert.equal(at(received, "details", "from", "model"), "remote-cli");
+    assert.equal(at(received, "details", "from", "nativeSender"), true);
     // One ssh carried it: the constant command line, and the request on its stdin.
     assert.equal(devices.calls().length, 1);
-    const call = text(devices.calls()[0]);
-    assert.ok(call.includes(` ${alias} echo; `));
-    assert.match(call, / echo; test -f \S+remote-cli\.js && exec node /);
+    assert.match(text(devices.calls()[0]), / far echo; test -f \S+remote-cli\.js && exec node /);
     assert.deepEqual(
-      devices.requests(alias).map((line) => record(JSON.parse(line))),
+      devices.requests("far").map((line) => record(JSON.parse(line))),
       [
         {
           version: 1,
           command: "send",
           origin: "home",
-          device: alias,
+          device: "far",
           from: { id: mainPeer.id, name: "home-main", cwd: mainCwd },
           nativeSender: true,
           to: "far-main",
@@ -4495,10 +4496,10 @@ nodeTest(
     // The answer reaches the asker that waits on far. It is not sent to home as a new message.
     const again = await executeIntercom(main, {
       action: "ask",
-      to: qualified,
+      to: "far-main@far",
       message: "Which version?",
     });
-    assert.equal(again.content[0]?.text, `**Reply from ${qualified}:**\nVersion 7.`);
+    assert.equal(again.content[0]?.text, "**Reply from far-main@far:**\nVersion 7.");
     await far.session.waitForIdle();
     assert.equal(await noPendingAsk(far), true);
     assert.equal(devices.calls().length, 3, "far ran no ssh for its answer");
@@ -4510,11 +4511,11 @@ nodeTest(
       .filter((entry) => entry.customType.startsWith("intercom_"))
       .map((entry) => [entry.customType, at(entry, "data", "to") ?? at(entry, "data", "from")]);
     assert.deepEqual(journal, [
-      ["intercom_sent", qualified],
+      ["intercom_sent", "far-main@far"],
       ["intercom_sent", "far-main@FAR"],
       ["intercom_received", "far-main@FAR"],
-      ["intercom_sent", qualified],
-      ["intercom_received", qualified],
+      ["intercom_sent", "far-main@far"],
+      ["intercom_received", "far-main@far"],
     ]);
 
     // The name that far read is the target for the way back.

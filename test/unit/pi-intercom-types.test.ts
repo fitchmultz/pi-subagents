@@ -70,6 +70,19 @@ nodeDescribe("pi-intercom wire validation", () => {
     );
   });
 
+  nodeIt("accepts native sender metadata only for a remote command peer", () => {
+    const base = { id: "remote-command", cwd: "/repo", model: "remote-cli" };
+    assert.deepEqual(normalizeSessionInfo({ ...base, nativeSender: true }), {
+      ...base,
+      nativeSender: true,
+    });
+    assert.equal(normalizeSessionInfo({ ...base, nativeSender: false }), null);
+    assert.equal(
+      normalizeSessionInfo({ ...base, model: "remote-bridge", nativeSender: true }),
+      null,
+    );
+  });
+
   nodeIt("rejects control characters and non-finite numbers", () => {
     assert.equal(isMessage({ ...message, id: "m\n1" }), false);
     assert.equal(isMessage({ ...message, timestamp: Number.NaN }), false);
