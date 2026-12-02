@@ -294,6 +294,68 @@ nodeDescribe("parent skeptic verification evidence", () => {
     },
   );
 
+  nodeIt(
+    "dates a recovered watcher verdict by the log write, not the delayed completion notice",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });
+      const root = manager.getSessionDir();
+      const url = "https://github.com/fitchmultz/pi-oracle/pull/112";
+      const head = "43f3ba73698c1051d313b9b992fd62c1c7e3db08";
+      const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+      const logFile = path.join(
+        root,
+        "background-commands",
+        manager.getSessionId(),
+        id,
+        "output.log",
+      );
+      const launch = `node /skills/watch-pr/scripts/watch-pr.mjs ${url} --sha ${head}`;
+      appendEvidenceTool(
+        manager,
+        "background_command",
+        { action: "start", command: launch },
+        "Started watcher",
+        {
+          details: { id, command: launch, status: "running", logFile },
+        },
+      );
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, readyVerdict(url, head));
+      const wroteAt = new Date(Date.now() - 60_000);
+      fs.utimesSync(logFile, wroteAt, wroteAt);
+      appendEvidenceTool(
+        manager,
+        "bash",
+        {
+          command: "gh pr view 112 --repo fitchmultz/pi-oracle --json headRefOid,statusCheckRollup",
+        },
+        `{"headRefOid":"${head}","statusCheckRollup":[{"name":"Pi Durable Review","conclusion":"FAILURE"}]}`,
+      );
+      manager.appendCustomMessageEntry(
+        "background-command-complete",
+        `Background commands finished:\n${JSON.stringify({ id, status: "succeeded", exitCode: 0, commandPreview: launch.slice(0, 160), logFile })}`,
+        true,
+        { jobIds: [id] },
+      );
+      const completion = manager.getLeafEntry();
+      assert.ok(completion !== undefined);
+      const prompt = await evidencePrompt(
+        t,
+        manager,
+        "gh-personal pr merge 112 --repo fitchmultz/pi-oracle",
+      );
+      const ready = prompt.indexOf("\n  READY");
+      const failed = prompt.indexOf('"conclusion":"FAILURE"');
+      assert.ok(failed >= 0 && ready > failed);
+      const loggedAt = new Date(fs.statSync(logFile).mtimeMs).toISOString();
+      assert.ok(
+        prompt.includes(`- ${loggedAt} [entry ${completion.id}] background-command-complete`),
+      );
+      assert.match(prompt, /watcher log last write/u);
+    },
+  );
+
   nodeIt("does not relabel the previous green check as the current head", async (t) => {
     const manager = replaySession(t);
     const replay = parentEvidenceReplays.find(({ pr }) => pr === 67);

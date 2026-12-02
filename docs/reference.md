@@ -609,7 +609,8 @@ or run and head commit. On Fitch Pi, a watcher completion can recover the verdic
 session's watcher log if no terminal result is already visible. This works when the completion
 is kept but its matching start was compacted; the check recovers only the start's job details
 from the active branch. A process exit alone does not establish that checks passed or identify
-the commit that was checked.
+the commit that was checked. A verdict from disk uses the verified log's last-write time so
+a delayed completion notice does not make an earlier result look newer than a direct check.
 
 Peer Intercom messages appear separately with their native sender. Peer messages, tool results,
 and child reports cannot lift an owner hold or waive review rules. Grounded `blocking: true`

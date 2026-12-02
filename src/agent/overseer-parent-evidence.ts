@@ -32,6 +32,7 @@ const {
 type Observation = () => string;
 
 interface Check {
+  readonly observedAt: number;
   readonly order: number;
   readonly text: string;
   readonly logFile: string | undefined;
@@ -52,6 +53,12 @@ interface InlineObservation {
   readonly order: number;
   readonly source: string;
   readonly text: string;
+}
+
+interface CompletionVerdict {
+  readonly text?: string | undefined;
+  readonly inline?: InlineObservation | undefined;
+  readonly writtenAt?: number | undefined;
 }
 
 interface ParentEvidence {
@@ -85,6 +92,37 @@ function observation(
   body: string,
 ): string {
   return `- ${entry.timestamp} [entry ${entry.id}] ${source}\n  ${body.replaceAll("\n", "\n  ")}`;
+}
+
+function observationTime(timestamp: string): number {
+  const parsed = Date.parse(timestamp);
+  return Number.isNaN(parsed) ? Number.NEGATIVE_INFINITY : parsed;
+}
+
+function completionCheck(
+  entry: Pick<CustomMessageEntry, "id" | "timestamp"> & { readonly order: number },
+  source: string,
+  logFile: string,
+  { text, writtenAt }: CompletionVerdict,
+): Check {
+  if (text === undefined) {
+    return {
+      logFile: undefined,
+      observedAt: observationTime(entry.timestamp),
+      order: entry.order,
+      text: observation(entry, source, "process finished; verdict/head unknown"),
+    };
+  }
+  const timestamp = writtenAt === undefined ? "time unknown" : new Date(writtenAt).toISOString();
+  const timing =
+    writtenAt === undefined ? "watcher verdict time unknown" : "watcher log last write";
+  return {
+    logFile,
+    observedAt: writtenAt ?? Number.NEGATIVE_INFINITY,
+    // No journal position for the log write itself. Prefer direct evidence at the same millisecond.
+    order: 0,
+    text: observation({ id: entry.id, timestamp }, `${source}; ${timing}`, text),
+  };
 }
 
 function watcherSource(
@@ -213,7 +251,9 @@ class EvidenceCollector {
         const row = render();
         return row === undefined ? [] : [row];
       })
-      .sort((a, b) => b.order - a.order);
+      .sort((a, b) =>
+        a.observedAt === b.observedAt ? b.order - a.order : b.observedAt - a.observedAt,
+      );
     const seen = new Set<string>();
     const rows: string[] = [];
     for (const { logFile, text } of checks) {
@@ -270,9 +310,10 @@ class EvidenceCollector {
     }
     if (inline !== undefined || job !== undefined || isCheckCommand(call)) {
       const logFile = inline?.logFile;
+      const observedAt = observationTime(entry.timestamp);
       rememberCheck(this.checks, {
         logFile,
-        render: () => ({ order, logFile, text: render() }),
+        render: () => ({ observedAt, order, logFile, text: render() }),
       });
     } else {
       remember(this.other, render);
@@ -343,10 +384,12 @@ class EvidenceCollector {
     if (job === undefined || job.logFile !== completion.logFile) {
       return undefined;
     }
-    const { text, inline } = this.completionVerdict(completion, job.logFile);
+    const verdict = this.completionVerdict(completion, job.logFile);
+    const { inline } = verdict;
     if (inline !== undefined) {
       return {
         logFile: job.logFile,
+        observedAt: observationTime(inline.entry.timestamp),
         order: inline.order,
         text: observation(inline.entry, inline.source, inline.text),
       };
@@ -356,29 +399,26 @@ class EvidenceCollector {
       keptReceipt?.command ?? completion.commandPreview,
       job.cwd,
     );
-    return {
-      logFile: text === undefined ? undefined : job.logFile,
-      order,
-      text: observation(entry, source, text ?? "process finished; verdict/head unknown"),
-    };
+    return completionCheck(
+      { id: entry.id, timestamp: entry.timestamp, order },
+      source,
+      job.logFile,
+      verdict,
+    );
   }
 
-  private completionVerdict(
-    completion: WatcherCompletion,
-    logFile: string,
-  ): {
-    readonly text?: string | undefined;
-    readonly inline?: InlineObservation | undefined;
-  } {
-    const text = watcherVerdict(completion.outputTail);
-    if (text !== undefined) {
-      return { text };
-    }
+  private completionVerdict(completion: WatcherCompletion, logFile: string): CompletionVerdict {
+    const notice = watcherVerdict(completion.outputTail);
     const inline = this.inlineVerdicts.get(logFile);
-    if (inline === undefined) {
-      return { text: readWatcherVerdict(this.session, completion, logFile) };
+    if (inline !== undefined) {
+      if (notice === inline.text || (notice === undefined && completion.status === "succeeded")) {
+        return { inline };
+      }
+      return { text: notice };
     }
-    return completion.status === "succeeded" ? { inline } : {};
+    const disk = readWatcherVerdict(this.session, completion, logFile);
+    // Date notice text only when it agrees with the verified log. Delivery time is not verdict time.
+    return notice === undefined || notice === disk?.text ? (disk ?? {}) : { text: notice };
   }
 
   private archivedWatcher(entryId: string, jobId: string): WatcherJob | undefined {

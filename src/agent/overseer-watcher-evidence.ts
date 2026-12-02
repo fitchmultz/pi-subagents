@@ -191,7 +191,7 @@ export function readWatcherVerdict(
   session: WatcherSession,
   { id, logFile }: WatcherCompletion,
   receiptLogFile: string,
-): string | undefined {
+): { readonly text: string; readonly writtenAt: number } | undefined {
   const sessionId = session.getSessionId();
   if (!JOB_ID.test(sessionId)) {
     return undefined;
@@ -204,10 +204,15 @@ export function readWatcherVerdict(
   }
   try {
     const canonical = path.join(fs.realpathSync(sessionDir), ...parts);
-    if (fs.realpathSync(expected) !== canonical || !fs.lstatSync(canonical).isFile()) {
+    if (fs.realpathSync(expected) !== canonical) {
       return undefined;
     }
-    return watcherVerdict(readOutputPage(canonical, { length: VERDICT_TAIL_BYTES }).text);
+    const metadata = fs.lstatSync(canonical);
+    if (!metadata.isFile()) {
+      return undefined;
+    }
+    const text = watcherVerdict(readOutputPage(canonical, { length: VERDICT_TAIL_BYTES }).text);
+    return text === undefined ? undefined : { text, writtenAt: Math.floor(metadata.mtimeMs) };
   } catch {
     // Pi can prune acknowledged logs; a successful exit alone is not a verdict.
     return undefined;
