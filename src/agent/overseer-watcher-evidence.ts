@@ -1,0 +1,154 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { readOutputPage } from "../shared/output-page.ts";
+import { isRecord } from "../shared/unknown.ts";
+
+type WatcherSession = Pick<ExtensionContext["sessionManager"], "getSessionDir" | "getSessionId">;
+
+const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
+const WATCHER_COMMAND =
+  /^(?:\s*(?:\S*\/)?node\s+)?["']?(?:[^\s"']*\/)?watch-(?:pr|run)\.mjs["']?(?:\s|$)/u;
+const COMPLETED_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
+const VERDICT_HEADER =
+  /^(?:READY|MERGED|BLOCKED|PASSED|FAILED|SETTLED|CANCELLED|UNKNOWN|TIMEOUT|PENDING)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+\r?\n(?:workflow: [^\r\n]*\r?\n)?commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$)/gmu;
+const VERDICT_SUMMARY =
+  /^(?: {2}\S|(?:checks on [\da-f]+|expected checks|reviewers|unresolved review threads|unaddressed PR comments|merge|jobs):)/u;
+// watch-pr and watch-run bound the terminal block to 2048 bytes. Keep an extra
+// byte so that a verdict at the very start of the block has a line boundary.
+const VERDICT_TAIL_BYTES = 2049;
+
+export interface WatcherJob {
+  readonly id: string;
+  readonly command: string;
+  readonly logFile: string;
+  readonly cwd: string | undefined;
+  readonly outputTail: string | undefined;
+}
+
+export function watcherJob(details: unknown): WatcherJob | undefined {
+  if (
+    !isRecord(details) ||
+    typeof details.id !== "string" ||
+    !JOB_ID.test(details.id) ||
+    typeof details.command !== "string" ||
+    !WATCHER_COMMAND.test(details.command) ||
+    typeof details.logFile !== "string"
+  ) {
+    return undefined;
+  }
+  return {
+    id: details.id,
+    command: details.command,
+    logFile: details.logFile,
+    cwd: typeof details.cwd === "string" ? details.cwd : undefined,
+    outputTail: typeof details.outputTail === "string" ? details.outputTail : undefined,
+  };
+}
+
+interface WatcherCompletion {
+  readonly job: WatcherJob;
+  readonly status: string;
+  readonly logFile: string;
+  readonly exitCode: number | undefined;
+  readonly outputTail: string;
+}
+
+function parseJobLine(line: string):
+  | {
+      readonly id: string;
+      readonly logFile: string;
+      readonly status: string;
+      readonly exitCode: number | undefined;
+    }
+  | undefined {
+  let record: unknown;
+  try {
+    record = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (
+    !isRecord(record) ||
+    typeof record.id !== "string" ||
+    typeof record.logFile !== "string" ||
+    typeof record.status !== "string" ||
+    !COMPLETED_STATUSES.has(record.status)
+  ) {
+    return undefined;
+  }
+  return {
+    id: record.id,
+    status: record.status,
+    logFile: record.logFile,
+    exitCode: typeof record.exitCode === "number" ? record.exitCode : undefined,
+  };
+}
+
+/** Fitch Pi's notice carries native IDs in details and one JSON header per job in content. */
+export function watcherCompletions(
+  details: unknown,
+  content: string,
+  jobs: ReadonlyMap<string, WatcherJob>,
+): WatcherCompletion[] {
+  if (!isRecord(details) || !Array.isArray(details.jobIds)) {
+    return [];
+  }
+  const completions: WatcherCompletion[] = [];
+  for (const block of content.split(/\n(?=\{"id":)/u).slice(1)) {
+    const [header = "", ...lines] = block.split("\n");
+    const record = parseJobLine(header);
+    if (record === undefined || !details.jobIds.includes(record.id)) {
+      continue;
+    }
+    const job = jobs.get(record.id);
+    if (job !== undefined) {
+      completions.push({ ...record, job, outputTail: lines.join("\n") });
+    }
+  }
+  return completions;
+}
+
+export function watcherVerdict(output: string): string | undefined {
+  const tail = output.slice(-VERDICT_TAIL_BYTES);
+  const last = Array.from(tail.matchAll(VERDICT_HEADER)).at(-1);
+  if (last === undefined) {
+    return undefined;
+  }
+  const [header] = last;
+  const lines = [header.trimEnd()];
+  for (const line of tail.slice(last.index + header.length).split(/\r?\n/u)) {
+    if (!VERDICT_SUMMARY.test(line)) {
+      break;
+    }
+    lines.push(line);
+  }
+  return lines.join("\n");
+}
+
+/** Never open the path supplied by a journal message: derive it from active session ownership. */
+export function readWatcherVerdict(
+  session: WatcherSession,
+  { job, logFile }: WatcherCompletion,
+): string | undefined {
+  const sessionId = session.getSessionId();
+  if (!JOB_ID.test(sessionId)) {
+    return undefined;
+  }
+  const parts = ["background-commands", sessionId, job.id, "output.log"];
+  const sessionDir = session.getSessionDir();
+  const expected = path.resolve(sessionDir, ...parts);
+  if (logFile !== expected || job.logFile !== expected) {
+    return undefined;
+  }
+  try {
+    const canonical = path.join(fs.realpathSync(sessionDir), ...parts);
+    if (fs.realpathSync(expected) !== canonical || !fs.lstatSync(canonical).isFile()) {
+      return undefined;
+    }
+    return watcherVerdict(readOutputPage(canonical, { length: VERDICT_TAIL_BYTES }).text);
+  } catch {
+    // Pi can prune acknowledged logs; a successful exit alone is not a verdict.
+    return undefined;
+  }
+}
