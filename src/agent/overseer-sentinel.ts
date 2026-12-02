@@ -57,7 +57,6 @@ interface RunSentinelState {
   readonly worktrees: ReviewWorktrees;
   readonly history: string[];
   shapeChecked: boolean;
-  turnsSinceSkeptic: number;
   readonly toolErrors: ToolErrorWindow;
   readonly admittedCorrections: Map<string, CheckpointCorrection>;
   readonly failedJudges: Set<string>;
@@ -114,11 +113,7 @@ function alreadyJudged(review: WorktreeReview, final: boolean): boolean {
   );
 }
 
-function shouldRunSkeptic(
-  state: RunSentinelState,
-  review: WorktreeReview,
-  final: boolean,
-): boolean {
+function shouldRunSkeptic(review: WorktreeReview, final: boolean): boolean {
   const { full, focus, checkout } = review;
   if (full.unreadable || (full.diff === "" && focus.diff === "") || focus.unreadable) {
     return false;
@@ -128,8 +123,8 @@ function shouldRunSkeptic(
   }
   return (
     final ||
-    state.turnsSinceSkeptic >= SKEPTIC_TURN_INTERVAL ||
-    Math.abs(focus.lineCount - (checkout.skeptic?.lines ?? 0)) >= SKEPTIC_DIFF_DELTA
+    checkout.turnsSinceAttempt >= SKEPTIC_TURN_INTERVAL ||
+    Math.abs(focus.lineCount - checkout.lastAttemptLines) >= SKEPTIC_DIFF_DELTA
   );
 }
 
@@ -191,7 +186,6 @@ export class OverseerSentinel {
       worktrees: new ReviewWorktrees(excludePaths),
       history: [],
       shapeChecked: false,
-      turnsSinceSkeptic: 0,
       toolErrors: new ToolErrorWindow(),
       admittedCorrections: new Map(),
       failedJudges: new Set(),
@@ -325,15 +319,17 @@ export class OverseerSentinel {
       failed: current.failedJudges,
       signal: ctx.signal,
     });
+    const { checkout } = review;
+    if (outcome.kind === "verdict" || outcome.kind === "unavailable") {
+      checkout.turnsSinceAttempt = 0;
+      checkout.lastAttemptLines = review.focus.lineCount;
+    }
     if (outcome.kind === "verdict") {
-      const { checkout } = review;
       checkout.skeptic = {
         from: checkout.seen.tree,
         tree: review.snapshot.tree,
-        lines: review.focus.lineCount,
         final,
       };
-      current.turnsSinceSkeptic = 0;
     }
     this.recordSkepticOutcome(launch, outcome);
     return outcome;
@@ -385,7 +381,7 @@ export class OverseerSentinel {
       await this.pauseForParent(launch, structural, review);
       return;
     }
-    if (!shouldRunSkeptic(current, review, false)) {
+    if (!shouldRunSkeptic(review, false)) {
       return;
     }
     const outcome = await this.runSkeptic(launch, ctx, review, false);
@@ -420,13 +416,13 @@ export class OverseerSentinel {
     const current = this.ensureState(launch);
     const toolErrorTurns = current.toolErrors.record(event);
     const mutated = event.toolResults.some((result) => MUTATING_TOOLS.has(result.toolName));
-    if (mutated) {
-      current.turnsSinceSkeptic += 1;
-    }
     if (!mutated && toolErrorTurns === undefined) {
       return;
     }
     const review = current.worktrees.review(executionCwd(pi, ctx));
+    if (mutated) {
+      review.checkout.turnsSinceAttempt += 1;
+    }
     if (toolErrorTurns !== undefined) {
       await this.pauseForParent(
         launch,
@@ -474,8 +470,7 @@ export class OverseerSentinel {
     ctx: ExtensionContext,
     review: WorktreeReview,
   ): Promise<{ readonly model: string; readonly findings: readonly SkepticFinding[] } | undefined> {
-    const current = this.ensureState(launch);
-    if (!shouldRunSkeptic(current, review, true)) {
+    if (!shouldRunSkeptic(review, true)) {
       return undefined;
     }
     const outcome = await this.runSkeptic(launch, ctx, review, true);

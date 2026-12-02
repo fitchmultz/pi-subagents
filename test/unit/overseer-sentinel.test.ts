@@ -594,6 +594,15 @@ async function waitForEscalation(escFile: string): Promise<Escalation> {
   throw new Error(`Timed out waiting for escalation at ${escFile}`);
 }
 
+function assertScorecardContext(prompt: string): void {
+  const [full = "", focus = ""] = prompt.split("## Incremental review focus");
+  assert.match(full, /#1 shape_check approved/u);
+  assert.match(full, /\+export const a = 10;/u);
+  assert.match(full, /\+assert.equal\(a, 10\);/u);
+  assert.match(full, /\+The app returns ten/u);
+  assert.doesNotMatch(focus, /app\.ts|app\.test\.ts/u);
+}
+
 const emptyBoundaryContext = {
   pendingMessages: [],
   contextEntries: [],
@@ -672,6 +681,9 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       const prompts: string[] = [];
       const streamReg = makeStreamRegistry([haiku], async (_model, prompt) => {
         prompts.push(prompt);
+        if (prompt.includes("retry-edit")) {
+          return fakeAssistant("", "error", "Provider unavailable");
+        }
         if (prompt.includes("Mid-run")) {
           return fakeAssistant(
             JSON.stringify({
@@ -760,16 +772,14 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       const mid = prompts.at(-1);
       assert.ok(mid !== undefined);
       assert.match(mid, /Mid-run/u);
-      assert.match(mid, /#1 shape_check approved/u);
-      const [full = "", focus = ""] = mid.split("## Incremental review focus");
-      assert.match(full, /\+export const a = 10;/u);
-      assert.match(full, /\+assert.equal\(a, 10\);/u);
-      assert.match(full, /\+The app returns ten/u);
-      assert.match(focus, /\+The app returns ten/u);
-      assert.doesNotMatch(focus, /app\.ts|app\.test\.ts/u);
+      assertScorecardContext(mid);
+      assert.match(mid, /## Incremental review focus[\s\S]*\+The app returns ten/u);
 
       // New change + final settle -> runs skeptic (emits non-blocking note) and pauses for final_diff!
-      fs.writeFileSync(path.join(repo, "src", "follow.ts"), "export const extraTimeout = 9999;\n");
+      fs.writeFileSync(
+        path.join(repo, "src", "follow.ts"),
+        `export const extraTimeout = 9999;\n${"// reviewed implementation line\n".repeat(125)}`,
+      );
       const finalPromise = Promise.resolve(beforeSettle(settleEvent, native.context));
       const finalEsc = await waitForEscalation(escFile);
       assert.equal(finalEsc.kind, "final_diff");
@@ -779,11 +789,9 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       const final = prompts.at(-1);
       assert.ok(final !== undefined);
       assert.match(final, /At settlement/u);
-      assert.match(final, /#1 shape_check approved/u);
+      assertScorecardContext(final);
       assert.match(final, /#2 skeptic approved/u);
-      assert.match(final, /\+export const a = 10;/u);
-      assert.match(final, /\+assert.equal\(a, 10\);/u);
-      assert.match(final, /\+The app returns ten/u);
+      assert.match(final, /## Incremental review focus[\s\S]*\+export const extraTimeout/u);
 
       const notes = readOverseerNotes(base, launch.id);
       assert.equal(notes.length, 1);
@@ -804,6 +812,20 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         ),
         true,
       );
+
+      // The approved large focus is no longer the line baseline. An unavailable judge
+      // consumes its attempt, but never stands in for a verdict at settlement.
+      for (let turn = 1; turn <= 7; turn++) {
+        fs.writeFileSync(path.join(repo, "retry-edit.md"), `Small edit ${turn}\n`);
+        await turnEnd(makeTurnEvent("write"), native.context);
+        assert.equal(prompts.length, 3 + Math.floor(turn / 4), `attempt cadence on turn ${turn}`);
+      }
+      assert.ok(judgeUnavailable(base, launch.id) !== undefined);
+      const retrySettle = Promise.resolve(beforeSettle(settleEvent, native.context));
+      assert.equal((await waitForEscalation(escFile)).kind, "final_diff");
+      assert.equal(prompts.length, 5, "settlement retried despite the recent failed attempt");
+      resolveActiveEscalation(base, launch, "approved");
+      await retrySettle;
     },
   );
 

@@ -12,11 +12,12 @@ class Checkout {
   latest: TreeSnapshot;
   seen: TreeSnapshot;
   acknowledged = false;
+  turnsSinceAttempt = 0;
+  lastAttemptLines = 0;
   skeptic:
     | {
         readonly from: string | undefined;
         readonly tree: string | undefined;
-        readonly lines: number;
         readonly final: boolean;
       }
     | undefined;
@@ -115,6 +116,7 @@ export class ReviewWorktrees {
         : snapshot;
     if (!next.unreadable && next.gitDir === checkout.seen.gitDir) {
       checkout.seen = next;
+      checkout.lastAttemptLines = 0;
     }
     checkout.acknowledged = true;
   }
