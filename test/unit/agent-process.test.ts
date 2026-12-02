@@ -46,6 +46,21 @@ nodeTest(
     fs.writeFileSync(`${file}.abandoned.data`, '{"pid":');
     fs.writeFileSync(`${file}.abandoned.tmp`, '{"pid":');
     assert.deepEqual(inventory(), [identity]);
+    fs.unlinkSync(path.join(path.dirname(file), fs.readlinkSync(file)));
+    assert.throws(
+      inventory,
+      /missing native shell identity/,
+      "a dangling publication is ambiguous",
+    );
+    const open = fs.openSync;
+    t.mock.method(fs, "openSync", (name: fs.PathLike, flags: string | number) => {
+      if (name === file) {
+        fs.unlinkSync(file); // A pruner won after readdir but before read.
+      }
+      return open(name, flags);
+    });
+    syncBuiltinESMExports();
+    assert.deepEqual(inventory(), [], "a removed publication is no longer a signal target");
   },
 );
 
