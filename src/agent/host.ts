@@ -1,13 +1,20 @@
+import { execFile } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRequire, findPackageJSON } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import type * as SDK from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readIntercomLineage } from "../pi-intercom/identity.ts";
+import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 
 export { errorMessage as errorText } from "../shared/unknown.ts";
+
+const PACKAGE_NAME = "@earendil-works/pi-coding-agent";
+const SDK_SPECIFIER = `${PACKAGE_NAME}/sdk`;
+const execFileAsync = promisify(execFile);
 
 /** Native fork lifetime owner; structural detection keeps official Pi supported. */
 export interface ManagedHost {
@@ -70,18 +77,13 @@ type HostSDK = Omit<
     | { status: "ambiguous" | "not-found" };
 };
 
-function isPackage(root: string): boolean {
+function packageManifest(root: string): UnknownRecord | undefined {
   const file = path.join(root, "package.json");
   if (!fs.existsSync(file)) {
-    return false;
+    return undefined;
   }
   const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-  return (
-    typeof value === "object" &&
-    value !== null &&
-    "name" in value &&
-    value.name === "@earendil-works/pi-coding-agent"
-  );
+  return isRecord(value) && value.name === PACKAGE_NAME ? value : undefined;
 }
 function launcherPackage(): string | undefined {
   const entry = process.argv.at(1);
@@ -90,7 +92,7 @@ function launcherPackage(): string | undefined {
   }
   let directory = path.dirname(fs.realpathSync(entry));
   while (directory !== path.dirname(directory)) {
-    if (isPackage(directory)) {
+    if (packageManifest(directory) !== undefined) {
       return directory;
     }
     directory = path.dirname(directory);
@@ -100,7 +102,7 @@ function launcherPackage(): string | undefined {
 export function packageRoot(): string {
   const configured = process.env.PI_PACKAGE_DIR;
   if (configured !== undefined && configured.length > 0) {
-    if (!isPackage(configured)) {
+    if (packageManifest(configured) === undefined) {
       throw new Error("PI_PACKAGE_DIR is not a Pi SDK.");
     }
     return configured;
@@ -109,7 +111,7 @@ export function packageRoot(): string {
   if (launcher !== undefined) {
     return launcher;
   }
-  const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
+  const manifest = findPackageJSON(PACKAGE_NAME, import.meta.url);
   if (manifest === undefined) {
     throw new Error("Cannot locate the native Pi SDK.");
   }
@@ -122,38 +124,81 @@ export function rememberSDK(sdk: HostSDK): void {
   resolvedSDK = sdk;
 }
 function isWithinRoot(root: string, target: string): boolean {
-  const rel = path.relative(fs.realpathSync(root), fs.realpathSync(target));
-  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+  const rel = path.relative(root, fs.realpathSync(target));
+  return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
-function sdkSpecifier(root: string): string {
+function localSDK(root: string): string | undefined {
   try {
-    const resolved = createRequire(path.join(root, "package.json")).resolve(
-      "@earendil-works/pi-coding-agent/sdk",
-    );
-    if (!path.isAbsolute(resolved)) {
+    const resolved = createRequire(path.join(root, "package.json")).resolve(SDK_SPECIFIER);
+    if (resolved.startsWith("pi-virtual:") && launcherPackage() === root) {
       return resolved;
     }
-    if (isWithinRoot(root, resolved)) {
+    if (path.isAbsolute(resolved) && isWithinRoot(root, resolved)) {
       return pathToFileURL(resolved).href;
     }
   } catch {
-    // Absent or invalid ./sdk export; fall back to dist/index.js below.
+    // The require conditions may not select an import-only export.
   }
-  return pathToFileURL(path.join(root, "dist/index.js")).href;
+  return undefined;
+}
+
+async function diskSDK(root: string): Promise<string | undefined> {
+  try {
+    // The bundled host's global hook can hide a different package's own export.
+    // A fresh Node resolver sees that package's import conditions without the hook.
+    const { stdout } = await execFileAsync(
+      process.execPath,
+      [
+        "--input-type=module",
+        "--eval",
+        `process.stdout.write(import.meta.resolve(${JSON.stringify(SDK_SPECIFIER)}))`,
+      ],
+      { cwd: root, env: { ...process.env, NODE_OPTIONS: "" } },
+    );
+    const url = stdout.trim();
+    const target = fileURLToPath(url);
+    if (isWithinRoot(root, target) && fs.statSync(target).isFile()) {
+      return url;
+    }
+  } catch {
+    // This installation has no loadable ./sdk target.
+  }
+  return undefined;
+}
+
+async function sdkSpecifier(root: string): Promise<string> {
+  const manifest = packageManifest(root);
+  if (manifest === undefined) {
+    throw new Error(`Not a Pi SDK package: ${root}`);
+  }
+  const exported = recordAt(manifest, "exports")?.["./sdk"];
+  if (typeof exported === "string" || isRecord(exported) || isUnknownArray(exported)) {
+    const specifier = localSDK(root) ?? (await diskSDK(root));
+    if (specifier !== undefined) {
+      return specifier;
+    }
+  }
+  const fallback = path.join(root, "dist/index.js");
+  if (!isWithinRoot(root, fallback)) {
+    throw new Error(`Pi SDK target is outside its package: ${fallback}`);
+  }
+  return pathToFileURL(fallback).href;
 }
 export async function loadSDK(root: string): Promise<HostSDK> {
+  const selected = fs.realpathSync(root);
   // Reuse it only as the selected root. PI_PACKAGE_DIR replaces getPackageDir()'s own
   // location, so only an unset override proves that identity.
   if (
     resolvedSDK !== undefined &&
     (process.env.PI_PACKAGE_DIR ?? "") === "" &&
-    fs.realpathSync(resolvedSDK.getPackageDir()) === fs.realpathSync(root)
+    fs.realpathSync(resolvedSDK.getPackageDir()) === selected
   ) {
     return resolvedSDK;
   }
+  const specifier = await sdkSpecifier(selected);
   // Selected host SDK, not a second package-local runtime hidden behind Jiti aliases.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: selected host module must retain its runtime identity.
-  const sdk: HostSDK = await import(sdkSpecifier(root));
+  const sdk: HostSDK = await import(specifier);
   return sdk;
 }
 export function runtimeEntry(): string {

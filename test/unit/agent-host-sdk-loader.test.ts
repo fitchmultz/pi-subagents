@@ -98,10 +98,6 @@ nodeDescribe("loadSDK", () => {
           }),
         },
         {
-          label: "missing package.json",
-          manifest: undefined,
-        },
-        {
           label: "non-object exports",
           manifest: JSON.stringify({
             name: "@earendil-works/pi-coding-agent",
@@ -160,6 +156,15 @@ nodeDescribe("loadSDK", () => {
         const sdk = await loadSDK(pkgRoot);
         assert.equal(Reflect.get(sdk, "source"), "unbundled-index", item.label);
       }
+
+      const escapedFallback = createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+      );
+      const fallback = path.join(escapedFallback, "dist/index.js");
+      fs.unlinkSync(fallback);
+      fs.symlinkSync(outsideFile, fallback);
+      await assert.rejects(loadSDK(escapedFallback), /outside its package/u);
     },
   );
 
@@ -223,7 +228,7 @@ nodeDescribe("loadSDK", () => {
   });
 
   nodeIt(
-    "imports a pi-virtual: URL returned by Node module.registerHooks without mangling it via pathToFileURL",
+    "uses a virtual SDK only for the running host and resolves SDK overrides from their own package",
     (t) => {
       const pkgRoot = createFakePackage(
         t,
@@ -237,6 +242,21 @@ nodeDescribe("loadSDK", () => {
         }),
         { includeBundle: true },
       );
+      const override = createFakePackage(
+        t,
+        JSON.stringify({
+          name: "@earendil-works/pi-coding-agent",
+          type: "module",
+          exports: { "./sdk": { import: "./dist/bundle/index.js" } },
+        }),
+        { includeBundle: true },
+      );
+      const official = createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+      );
+      const unrelated = createFakePackage(t, '{"name":"unrelated","type":"module"}');
+      const missingManifest = createFakePackage(t, undefined);
       const hostUrl = pathToFileURL(path.join(REPO_ROOT, "src/agent/host.ts")).href;
       const probeScript = `
 import assert from "node:assert/strict";
@@ -268,16 +288,21 @@ try {
   const { loadSDK } = await import(${JSON.stringify(hostUrl)});
   const sdk = await loadSDK(${JSON.stringify(pkgRoot)});
   assert.equal(sdk.source, "virtual-bundled-sdk");
+  process.env.PI_PACKAGE_DIR = ${JSON.stringify(override)};
+  assert.equal((await loadSDK(process.env.PI_PACKAGE_DIR)).source, "bundled-sdk");
+  assert.equal((await loadSDK(${JSON.stringify(official)})).source, "unbundled-index");
+  await assert.rejects(loadSDK(${JSON.stringify(unrelated)}));
+  await assert.rejects(loadSDK(${JSON.stringify(missingManifest)}));
+  await assert.rejects(loadSDK(${JSON.stringify(path.join(pkgRoot, "missing"))}));
 } finally {
   hook.deregister();
 }
 `;
-      const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
-        cwd: REPO_ROOT,
-        env: { ...process.env, PI_PACKAGE_DIR: pkgRoot },
-        encoding: "utf8",
-        timeout: 30_000,
-      });
+      const result = spawnSync(
+        process.execPath,
+        ["--input-type=module", "-e", probeScript, path.join(pkgRoot, "dist/index.js")],
+        { cwd: REPO_ROOT, encoding: "utf8", timeout: 30_000 },
+      );
       assert.equal(
         result.status,
         0,
