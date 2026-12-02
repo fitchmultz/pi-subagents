@@ -40,7 +40,7 @@ const sites: readonly Site[] = [
     file: "src/agent/host.ts",
     id: "QX-004",
     rule: "typescript/no-unsafe-assignment",
-    selector: 'loadSDK/sdk = await import(pathToFileURL(path.join(root, "dist/index.js")).href)',
+    selector: "loadSDK/sdk = await import(pathToFileURL(sdkEntry(root)).href)",
   },
   {
     file: "src/agent/observe-layout.ts",

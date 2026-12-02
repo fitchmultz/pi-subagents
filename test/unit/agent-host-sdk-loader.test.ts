@@ -1,0 +1,311 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
+import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+import extension from "../../src/index.ts";
+import { loadSDK, rememberSDK } from "../../src/agent/host.ts";
+import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
+
+function createFakePackage(
+  t: TestContext,
+  manifestContent: string | undefined,
+  options?: { readonly includeBundle?: boolean; readonly symlinkTarget?: string },
+): string {
+  const parent = fs.mkdtempSync(path.join(os.tmpdir(), "ps-sdk-loader-"));
+  t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+  const pkgRoot = path.join(parent, "pkg");
+  fs.mkdirSync(path.join(pkgRoot, "dist", "bundle"), { recursive: true });
+  if (manifestContent !== undefined) {
+    fs.writeFileSync(path.join(pkgRoot, "package.json"), manifestContent);
+  }
+  fs.writeFileSync(
+    path.join(pkgRoot, "dist", "index.js"),
+    'export const source = "unbundled-index";\n',
+  );
+  if (options?.includeBundle === true) {
+    fs.writeFileSync(
+      path.join(pkgRoot, "dist", "bundle", "sdk.js"),
+      'export const source = "bundled-sdk";\n',
+    );
+  }
+  if (options?.symlinkTarget !== undefined) {
+    fs.symlinkSync(options.symlinkTarget, path.join(pkgRoot, "dist", "bundle", "link.js"));
+  }
+  return pkgRoot;
+}
+
+nodeDescribe("loadSDK", () => {
+  nodeIt(
+    "selects exports['./sdk'] for string, { import, types }, and { default } forms",
+    async (t) => {
+      const manifests = [
+        {
+          name: "string target",
+          exports: { ".": "./dist/index.js", "./sdk": "./dist/bundle/sdk.js" },
+        },
+        {
+          name: "import + types object",
+          exports: {
+            ".": { types: "./dist/index.d.ts", import: "./dist/index.js" },
+            "./sdk": { types: "./dist/index.d.ts", import: "./dist/bundle/sdk.js" },
+          },
+        },
+        {
+          name: "default object",
+          exports: {
+            ".": { import: "./dist/index.js" },
+            "./sdk": { types: "./dist/index.d.ts", default: "./dist/bundle/sdk.js" },
+          },
+        },
+      ];
+
+      for (const entry of manifests) {
+        const pkgRoot = createFakePackage(
+          t,
+          JSON.stringify({
+            name: "@earendil-works/pi-coding-agent",
+            type: "module",
+            exports: entry.exports,
+          }),
+          { includeBundle: true },
+        );
+        const sdk = await loadSDK(pkgRoot);
+        assert.equal(Reflect.get(sdk, "source"), "bundled-sdk", entry.name);
+      }
+    },
+  );
+
+  nodeIt(
+    "falls back to dist/index.js when exports['./sdk'] is absent, invalid, or unsafe",
+    async (t) => {
+      const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), "ps-sdk-outside-"));
+      t.after(() => fs.rmSync(outsideDir, { recursive: true, force: true }));
+      const outsideFile = path.join(outsideDir, "outside.js");
+      fs.writeFileSync(outsideFile, 'export const source = "escaped-outside";\n');
+
+      const cases: readonly {
+        readonly label: string;
+        readonly manifest: string | undefined;
+        readonly symlinkTarget?: string;
+      }[] = [
+        {
+          label: "absent ./sdk (Vanilla Pi)",
+          manifest: JSON.stringify({
+            name: "@earendil-works/pi-coding-agent",
+            type: "module",
+            exports: { ".": { types: "./dist/index.d.ts", import: "./dist/index.js" } },
+          }),
+        },
+        {
+          label: "missing package.json",
+          manifest: undefined,
+        },
+        {
+          label: "non-object exports",
+          manifest: JSON.stringify({
+            name: "@earendil-works/pi-coding-agent",
+            type: "module",
+            exports: null,
+          }),
+        },
+        {
+          label: "missing target file",
+          manifest: JSON.stringify({
+            name: "@earendil-works/pi-coding-agent",
+            type: "module",
+            exports: { "./sdk": "./dist/bundle/missing.js" },
+          }),
+        },
+        {
+          label: "relative path traversal with ../",
+          manifest: JSON.stringify({
+            name: "@earendil-works/pi-coding-agent",
+            type: "module",
+            exports: { "./sdk": "../outside.js" },
+          }),
+        },
+        {
+          label: "dot-slash path traversal",
+          manifest: JSON.stringify({
+            name: "@earendil-works/pi-coding-agent",
+            type: "module",
+            exports: { "./sdk": "./dist/../../outside.js" },
+          }),
+        },
+        {
+          label: "absolute path target",
+          manifest: JSON.stringify({
+            name: "@earendil-works/pi-coding-agent",
+            type: "module",
+            exports: { "./sdk": outsideFile },
+          }),
+        },
+        {
+          label: "directory target",
+          manifest: JSON.stringify({
+            name: "@earendil-works/pi-coding-agent",
+            type: "module",
+            exports: { "./sdk": "./dist" },
+          }),
+        },
+        {
+          label: "symlink escaping package root",
+          manifest: JSON.stringify({
+            name: "@earendil-works/pi-coding-agent",
+            type: "module",
+            exports: { "./sdk": "./dist/bundle/link.js" },
+          }),
+          symlinkTarget: outsideFile,
+        },
+      ];
+
+      for (const item of cases) {
+        const pkgRoot = createFakePackage(
+          t,
+          item.manifest,
+          item.symlinkTarget !== undefined ? { symlinkTarget: item.symlinkTarget } : undefined,
+        );
+        fs.writeFileSync(
+          path.join(path.dirname(pkgRoot), "outside.js"),
+          'export const source = "escaped-relative";\n',
+        );
+        const sdk = await loadSDK(pkgRoot);
+        assert.equal(Reflect.get(sdk, "source"), "unbundled-index", item.label);
+      }
+    },
+  );
+
+  nodeIt("still reuses rememberSDK() when PI_PACKAGE_DIR is unset and root matches", async (t) => {
+    const pkgRoot = createFakePackage(
+      t,
+      JSON.stringify({
+        name: "@earendil-works/pi-coding-agent",
+        type: "module",
+        exports: { "./sdk": "./dist/bundle/sdk.js" },
+      }),
+      { includeBundle: true },
+    );
+    const previousDir = process.env.PI_PACKAGE_DIR;
+    delete process.env.PI_PACKAGE_DIR;
+    t.after(() => {
+      if (previousDir !== undefined) {
+        process.env.PI_PACKAGE_DIR = previousDir;
+      }
+    });
+    const fakeRemembered = await loadSDK(pkgRoot);
+    const wrapped = { ...fakeRemembered, getPackageDir: () => pkgRoot };
+    rememberSDK(wrapped);
+    assert.equal(await loadSDK(pkgRoot), wrapped);
+  });
+});
+
+nodeDescribe("child vs parent TUI renderer loading", () => {
+  nodeIt("skips compact-cards and @earendil-works/pi-tui imports in child mode", () => {
+    const entryUrl = pathToFileURL(path.join(REPO_ROOT, "src/index.ts")).href;
+    const probeScript = `
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { DefaultResourceLoader, SettingsManager } from "@earendil-works/pi-coding-agent";
+
+const forbidden = [];
+const hook = registerHooks({
+  resolve(specifier, context, next) {
+    if (
+      specifier === "@earendil-works/pi-tui" ||
+      specifier.startsWith("@earendil-works/pi-tui/") ||
+      specifier.includes("compact-cards") ||
+      specifier.includes("observe.")
+    ) {
+      forbidden.push({ specifier, parentURL: context.parentURL });
+    }
+    return next(specifier, context);
+  },
+});
+
+try {
+  const { default: ext } = await import(${JSON.stringify(entryUrl)});
+  const loader = new DefaultResourceLoader({
+    cwd: process.cwd(),
+    agentDir: ${JSON.stringify(getPiAgentDir())},
+    settingsManager: SettingsManager.inMemory(),
+    noExtensions: true,
+    noSkills: true,
+    noPromptTemplates: true,
+    noThemes: true,
+    noContextFiles: true,
+    extensionFactories: [ext],
+  });
+  await loader.reload();
+  const loaded = loader.getExtensions();
+  assert.deepEqual(loaded.errors, []);
+  const registered = loaded.extensions.at(0);
+  assert.ok(registered !== undefined);
+  assert.deepEqual(forbidden, [], "child mode must not import compact-cards, observe, or pi-tui");
+  assert.equal(registered.messageRenderers.size, 0, "child mode must not register TUI message renderers");
+  for (const name of ["delegate", "agent_runs", "intercom"]) {
+    const tool = registered.tools.get(name);
+    assert.ok(tool !== undefined, name);
+    assert.equal(tool.definition.renderResult, undefined, name + " must omit renderResult in child mode");
+  }
+} finally {
+  hook.deregister();
+}
+`;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+      cwd: REPO_ROOT,
+      env: {
+        ...process.env,
+        PI_INTERCOM_ROOT_SESSION_ID: "child-probe-session",
+        PI_INTERCOM_PARENT_SESSION_ID: "child-probe-session",
+      },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(
+      result.status,
+      0,
+      `child probe failed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    );
+  });
+
+  nodeIt("registers compact-cards message and tool renderers in parent mode", async () => {
+    const loader = new DefaultResourceLoader({
+      cwd: REPO_ROOT,
+      agentDir: getPiAgentDir(),
+      settingsManager: SettingsManager.inMemory(),
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      extensionFactories: [extension],
+    });
+    await loader.reload();
+    const loaded = loader.getExtensions();
+    assert.deepEqual(loaded.errors, []);
+    const registered = loaded.extensions.at(0);
+    assert.ok(registered !== undefined);
+    for (const type of [
+      "agent-completion",
+      "agent-escalation",
+      "overseer-note",
+      "subagent-notify",
+      "intercom_message",
+      "subagent-human-message",
+    ]) {
+      assert.ok(registered.messageRenderers.has(type), `parent mode must register ${type}`);
+    }
+    for (const name of ["delegate", "agent_runs", "intercom"]) {
+      const tool = registered.tools.get(name);
+      assert.ok(tool !== undefined, name);
+      assert.equal(typeof tool.definition.renderResult, "function", `${name} renderResult`);
+    }
+  });
+});

@@ -164,6 +164,41 @@ function verifyDeclarations(/** @type {string} */ consumerDir) {
   );
 }
 
+function hasBundledSdk(/** @type {string} */ rootDir) {
+  /** @type {unknown} */
+  const hostManifest = JSON.parse(readFileSync(join(rootDir, "package.json"), "utf8"));
+  return (
+    isRecord(hostManifest) &&
+    isRecord(hostManifest.exports) &&
+    hostManifest.exports["./sdk"] !== undefined
+  );
+}
+
+async function verifyHostSdk(
+  /** @type {typeof import("../src/agent/host.ts")} */ nativeHost,
+  /** @type {typeof import("@earendil-works/pi-coding-agent")} */ sdk,
+) {
+  const loadedSdk = await nativeHost.loadSDK(hostRoot);
+  if (!hasBundledSdk(hostRoot)) {
+    assert.equal(loadedSdk, sdk, "actor must use the exact selected host SDK");
+    return;
+  }
+  const previousDir = process.env.PI_PACKAGE_DIR;
+  delete process.env.PI_PACKAGE_DIR;
+  try {
+    assert.equal(
+      realpathSync(loadedSdk.getPackageDir()),
+      realpathSync(hostRoot),
+      "actor must load bundled ./sdk from the selected host root",
+    );
+  } finally {
+    if (previousDir !== undefined) {
+      process.env.PI_PACKAGE_DIR = previousDir;
+    }
+  }
+  assert.equal(typeof loadedSdk.createAgentSessionRuntime, "function");
+}
+
 async function verifyRuntime(
   /** @type {{ packageRoot: string, consumerDir: string }} */ { packageRoot, consumerDir },
 ) {
@@ -177,11 +212,7 @@ async function verifyRuntime(
   /** @type {typeof import("../src/agent/host.ts")} */
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: load the selected runtime artifact with its authoritative source contract.
   const nativeHost = await import(pathToFileURL(join(packageRoot, "dist/agent/host.js")).href);
-  assert.equal(
-    await nativeHost.loadSDK(hostRoot),
-    sdk,
-    "actor must use the exact selected host SDK",
-  );
+  await verifyHostSdk(nativeHost, sdk);
   assert.equal(
     existsSync(join(packageRoot, "dist/agent/typebox.js")),
     false,

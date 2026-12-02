@@ -75,7 +75,7 @@ rather than allowing `any` to propagate.
 
 | Directive location                           | Runtime artifact and required identity                     |
 | -------------------------------------------- | ---------------------------------------------------------- |
-| `src/agent/host.ts:135`                      | SDK from the caller-selected package root.                 |
+| `src/agent/host.ts:181`                      | SDK from the caller-selected package root.                 |
 | `src/agent/observe-layout.ts:18`             | Selected host's TUI root.                                  |
 | `src/agent/observe-layout.ts:20`             | That TUI's layout module.                                  |
 | `src/agent/observe-layout.ts:22`             | That TUI's dispatch module.                                |
