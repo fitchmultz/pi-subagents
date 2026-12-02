@@ -162,6 +162,41 @@ function mcpText(response: Readonly<Record<string, unknown>>): string {
   return text(record(content[0]).text);
 }
 
+nodeTest("agy offers a return route after a native cross-device sender exits", async (t) => {
+  const cwd = isolatedAgent(t);
+  await startMcpServer(t);
+  const conversationId = "conv-cross-device";
+  await runHook({ hookEventName: "SessionStart", conversationId, cwd });
+
+  const child = execFileAsync(process.execPath, ["src/pi-intercom/remote-cli.ts"]);
+  child.child.stdin?.end(
+    JSON.stringify({
+      version: 1,
+      command: "send",
+      origin: "desk",
+      device: "laptop",
+      from: { id: "pi-coord-11112222", name: "pi-coordinator", cwd },
+      to: agyPeerId(conversationId),
+      timeoutMs: 5000,
+      nativeSender: true,
+      message: { text: "Native cross-device send", messageId: "native-cross-device-send" },
+    }),
+  );
+  const { stdout } = await child;
+  assert.equal(record(record(json(stdout)).receipt).accepted, true);
+
+  const delivered = await waitFor(async () => {
+    const response = await runHook({
+      hookEventName: "Stop",
+      conversationId,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    return response.decision === "continue" ? text(response.reason) : undefined;
+  });
+  assert.match(delivered, /Native cross-device send/u);
+  assert.match(delivered, /"action":"send","to":"pi-coordinator@desk"/u);
+});
+
 nodeTest(
   "agy MCP bridge supports bidirectional Intercom messaging, wake via agentapi, last, title sync, and clean exit",
   async (t) => {

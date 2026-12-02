@@ -5,6 +5,7 @@ import { spawnBrokerIfNeeded } from "../broker/spawn.ts";
 import type { IntercomConfig } from "../config.ts";
 import { RemoteDevices } from "../devices.ts";
 import { normalizeLine } from "../message-format.ts";
+import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
 import { ReplyTracker } from "../reply-tracker.ts";
 import { ReplyWait } from "../reply-wait.ts";
 import {
@@ -314,6 +315,10 @@ export class AgyPeer {
   }
 
   private async resolveReplyTargetLabel(from: SessionInfo): Promise<string> {
+    const name = nonEmpty(from.name);
+    if (from.model === REMOTE_CLI_MODEL && from.nativeSender === true && name !== undefined) {
+      return name;
+    }
     if (!this.client || !this.client.isConnected()) {
       return from.id;
     }

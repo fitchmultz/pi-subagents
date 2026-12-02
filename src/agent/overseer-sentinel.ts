@@ -415,20 +415,19 @@ export class OverseerSentinel {
     pi: ExtensionAPI,
   ): Promise<void> {
     const launch = this.options.activeLaunch();
-    if (!activeOverseer(this.options.base, launch).enabled || this.options.isStopping()) {
+    if (!this.canReview(launch)) {
       return;
     }
     const current = this.ensureState(launch);
     const toolErrorTurns = current.toolErrors.record(event);
     const mutated = event.toolResults.some((result) => MUTATING_TOOLS.has(result.toolName));
-    if (!mutated && toolErrorTurns === undefined) {
-      return;
-    }
-    const review = current.worktrees.review(executionCwd(pi, ctx));
-    if (mutated) {
-      review.checkout.turnsSinceAttempt += 1;
-    }
-    if (toolErrorTurns !== undefined) {
+    const cwd = mutated || toolErrorTurns !== undefined ? executionCwd(pi, ctx) : undefined;
+    const reviews = current.worktrees.reviewTurn(cwd);
+    const active = reviews[0];
+    if (toolErrorTurns !== undefined && active !== undefined) {
+      if (mutated) {
+        active.checkout.turnsSinceAttempt += 1;
+      }
       await this.pauseForParent(
         launch,
         {
@@ -436,11 +435,18 @@ export class OverseerSentinel {
           summary: `${toolErrorTurns.length} consecutive turns reported tool errors.`,
           toolErrorTurns,
         },
-        review,
+        active,
       );
       return;
     }
-    await this.checkTurnDelta(launch, ctx, review);
+    const steers = current.steers;
+    for (const review of reviews) {
+      review.checkout.turnsSinceAttempt += 1;
+      await this.checkTurnDelta(launch, ctx, review);
+      if (current.steers !== steers || !this.canReview(launch)) {
+        return;
+      }
+    }
   }
 
   private buildFinalPayload(
@@ -500,22 +506,15 @@ export class OverseerSentinel {
     return review.focus.unreadable && review.checkout.unreadableAcknowledged(review.snapshot, true);
   }
 
-  private async onBeforeSettle(
-    event: AgentBeforeSettleEvent,
+  private canReview(launch: Launch): boolean {
+    return !this.options.isStopping() && activeOverseer(this.options.base, launch).enabled;
+  }
+
+  private async checkFinalDelta(
+    launch: Launch,
     ctx: ExtensionContext,
-    pi: ExtensionAPI,
+    review: WorktreeReview,
   ): Promise<BoundaryResult | undefined> {
-    const launch = this.options.activeLaunch();
-    const skip =
-      event.outcome !== "completed" ||
-      !activeOverseer(this.options.base, launch).enabled ||
-      launch.readOnly === true ||
-      this.options.isStopping();
-    if (skip) {
-      return undefined;
-    }
-    const current = this.ensureState(launch);
-    const review = current.worktrees.review(executionCwd(pi, ctx));
     const skeptic = await this.evaluateFinalSkeptic(launch, ctx, review);
     if (this.shouldSkipFinalPause(review, skeptic) || this.options.isStopping()) {
       return undefined;
@@ -526,6 +525,25 @@ export class OverseerSentinel {
       review,
     );
     return "commands" in answer && answer.commands.length > 0 ? { continue: true } : undefined;
+  }
+
+  private async onBeforeSettle(
+    event: AgentBeforeSettleEvent,
+    ctx: ExtensionContext,
+    pi: ExtensionAPI,
+  ): Promise<BoundaryResult | undefined> {
+    const launch = this.options.activeLaunch();
+    if (event.outcome !== "completed" || launch.readOnly === true || !this.canReview(launch)) {
+      return undefined;
+    }
+    const current = this.ensureState(launch);
+    for (const review of current.worktrees.reviewAll(executionCwd(pi, ctx))) {
+      const result = await this.checkFinalDelta(launch, ctx, review);
+      if (result !== undefined || !this.canReview(launch)) {
+        return result;
+      }
+    }
+    return undefined;
   }
 
   attach(pi: ExtensionAPI): void {

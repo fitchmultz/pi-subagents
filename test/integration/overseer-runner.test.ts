@@ -289,6 +289,72 @@ nodeTest(
 );
 
 nodeTest(
+  "reviews edits before a same-turn switch to another repository",
+  { timeout: 30_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const worktree = makeGitRepo(t);
+    const run = await launchChild(t, {
+      repo,
+      worktree,
+      prompt: "SAME_TURN_REPOSITORY_SWITCH",
+      judge: "off",
+    });
+
+    const boundary = await until(() => run.readEsc() ?? run.readRes(), "first review or result");
+    assert.ok(fs.existsSync(path.join(repo, "same-turn.md")));
+    assert.ok(
+      "kind" in boundary,
+      `expected shape_check in the edited repo, received ${JSON.stringify(boundary)}`,
+    );
+    assert.equal(boundary.kind, "shape_check");
+    assert.equal(boundary.reviewedWorktree, fs.realpathSync(repo));
+    assert.deepEqual(boundary.changedFiles, ["same-turn.md"]);
+    assert.ok(resolveActiveEscalation(run.base, run.launch, "approved") !== undefined);
+
+    const result = await until(run.readRes, "result after reviewing the first repo");
+    assert.equal(result.status, "completed");
+    assert.deepEqual(result.changedFiles, ["same-turn.md"]);
+  },
+);
+
+nodeTest(
+  "reviews both repositories before settling after a later switch",
+  { timeout: 30_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const worktree = makeGitRepo(t);
+    const run = await launchChild(t, { repo, worktree, prompt: "VERIFY_IN_OTHER_REPOSITORY" });
+    const shape = await until(run.readEsc, "shape check in the first repo");
+    assert.equal(shape.kind, "shape_check");
+    assert.equal(shape.reviewedWorktree, fs.realpathSync(repo));
+    assert.ok(resolveActiveEscalation(run.base, run.launch, "approved") !== undefined);
+
+    const skeptic = await until(() => {
+      const check = run.readEsc();
+      return check?.id !== shape.id ? check : undefined;
+    }, "next checkpoint");
+    assert.equal(skeptic.kind, "skeptic", JSON.stringify(skeptic));
+    assert.equal(skeptic.reviewedWorktree, fs.realpathSync(repo));
+    assert.deepEqual(skeptic.changedFiles, ["src/timer.ts"]);
+    assert.ok(resolveActiveEscalation(run.base, run.launch, "approved") !== undefined);
+
+    const finalDiff = await until(() => {
+      const check = run.readEsc();
+      return check?.id !== skeptic.id ? check : undefined;
+    }, "final diff in the second repo");
+    assert.equal(finalDiff.kind, "final_diff");
+    assert.equal(finalDiff.reviewedWorktree, fs.realpathSync(worktree));
+    assert.deepEqual(finalDiff.changedFiles, ["second.md"]);
+    assert.ok(resolveActiveEscalation(run.base, run.launch, "approved") !== undefined);
+
+    const result = await until(run.readRes, "result after reviewing both repositories");
+    assert.equal(result.status, "completed");
+    assert.deepEqual(result.changedFiles?.toSorted(), ["first.md", "second.md", "src/timer.ts"]);
+  },
+);
+
+nodeTest(
   "tool-error loop pauses after 3 consecutive error turns and resumes on steer",
   { timeout: 30_000 },
   async (t) => {
