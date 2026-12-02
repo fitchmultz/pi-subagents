@@ -34,6 +34,8 @@ export interface NotificationPage extends InboxPage {
   readonly messages: readonly PendingNotification[];
 }
 
+const PARK_AFTER = 5;
+
 function database(stateDir: string, fingerprint: string): DatabaseSync {
   const { db } = privateDatabase(stateDir, `${certificateFingerprint(fingerprint)}.sqlite`);
   try {
@@ -51,6 +53,7 @@ function database(stateDir: string, fingerprint: string): DatabaseSync {
       CREATE INDEX IF NOT EXISTS unread ON mailbox(sequence) WHERE acked=0;
       CREATE INDEX IF NOT EXISTS asks ON mailbox(ask) WHERE ask=1 AND acked=0;
       CREATE INDEX IF NOT EXISTS notifications ON mailbox(sequence) WHERE notified=0;
+      CREATE TABLE IF NOT EXISTS wake_rejections(id TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS losses (
         singleton INTEGER PRIMARY KEY CHECK(singleton=1),
         count INTEGER NOT NULL
@@ -250,6 +253,20 @@ export class Mailbox {
   pendingNotifications(after = 0, limit = INBOX_COUNT): NotificationPage {
     return this.readPage(after, limit, true);
   }
+  rejectUnclassified(id: string): boolean {
+    const db = this.db;
+    return this.stored(
+      () =>
+        db
+          ?.prepare(`INSERT INTO wake_rejections(id,attempts)
+      SELECT id,1 FROM mailbox WHERE id=? AND notified=0 AND acked=0
+      ON CONFLICT(id) DO UPDATE SET attempts=attempts+1 RETURNING attempts`)
+          .get(id)?.attempts === PARK_AFTER,
+    );
+  }
+  rearmNotifications(): void {
+    this.stored(() => this.db?.exec("DELETE FROM wake_rejections"));
+  }
   retireNotification(id: string): void {
     this.requireOpen();
     const db = this.db;
@@ -261,6 +278,7 @@ export class Mailbox {
           )
           .run(id),
       );
+      this.stored(() => db.prepare("DELETE FROM wake_rejections WHERE id=?").run(id));
     }
   }
   private readPage(after: number, limit: number, notifications: true): NotificationPage;
@@ -314,7 +332,7 @@ export class Mailbox {
     if (this.db) {
       return this.db
         .prepare(
-          `SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE ${notifications ? "notified=0" : "acked=0"} AND sequence>? ORDER BY sequence LIMIT ?`,
+          `SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE ${notifications ? `notified=0 AND id NOT IN (SELECT id FROM wake_rejections WHERE attempts>=${PARK_AFTER})` : "acked=0"} AND sequence>? ORDER BY sequence LIMIT ?`,
         )
         .iterate(after, limit + 1);
     }

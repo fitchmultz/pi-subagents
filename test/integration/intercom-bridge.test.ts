@@ -1673,8 +1673,11 @@ nodeTest(
       const from = {id:"saved-sender",cwd:"/fixture",model:"fixture"};
       const replay = mailbox.add({from,message:{id:"notice",timestamp:3,content:{text:"do not resurrect"}}});
       mailbox.add({from,message:{id:"notify-first",timestamp:4,content:{text:"reverse order"}}});
+      mailbox.rejectUnclassified("notify-first");
       mailbox.retireNotification("notify-first");
+      mailbox.rearmNotifications();
       const stillUnread = mailbox.page(0,256);
+      const rearmed = mailbox.pendingNotifications();
       mailbox.ack(["notify-first"]);
       mailbox.add({from,message:{id:"ack-first",timestamp:5,content:{text:"retained legacy intent"}}});
       // Legacy storage can retain notification intent after the payload was ACKed.
@@ -1687,7 +1690,7 @@ nodeTest(
       const retained = mailbox.pendingNotifications();
       mailbox.retireNotification("ack-first");
       const retainedReplay = mailbox.add({from,message:{id:"ack-first",timestamp:6,content:{text:"do not resurrect"}}});
-      console.log(JSON.stringify({restored,replay,stillUnread,retained,retainedReplay,inbox:mailbox.page(0,256),wake:mailbox.pendingNotifications()}));
+      console.log(JSON.stringify({restored,replay,stillUnread,rearmed,retained,retainedReplay,inbox:mailbox.page(0,256),wake:mailbox.pendingNotifications()}));
     `);
       assert.deepEqual(record(second.restored), record(first.wake));
       assert.equal(second.replay, "duplicate");
@@ -1695,6 +1698,7 @@ nodeTest(
         messages(record(second.stillUnread)).map((item) => item.message.id),
         ["notify-first"],
       );
+      assert.deepEqual(record(second.rearmed).messages, [], "re-arm does not revive retired mail");
       const retained = record(second.retained).messages;
       assert.ok(Array.isArray(retained));
       assert.equal(retained.length, 1);

@@ -192,6 +192,29 @@ an uncertain stopped owner. Invalid/unreadable state fails closed, never resets
 usage. Separate state directories are independent budgets, not a way to multiply
 an installation's allowance. Preserve quota/history through upgrades.
 
+### Rejected wake requests
+
+A rejected webhook never acknowledges mail. The consumer can still poll its
+inbox, reply using the original sender and message ID, and ACK after intake.
+
+| Receiver response                                                                     | What the helper does                                                                                                                                          |
+| ------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Recognized invalid payload, non-temporary 413, or recognized 422 idempotency conflict | Retires only that notification. Later mail on the same URL remains eligible.                                                                                  |
+| Disabled automation, 410, or 405                                                      | Holds the URL across restarts, including other clients that use it.                                                                                           |
+| 401 or recognized 403 IP denial                                                       | Holds only the affected identity and credential on that URL.                                                                                                  |
+| Unknown 4xx                                                                           | Retries with backoff. After five unclassified rejections of the same notification it logs `parked_unclassified` and advances to later mail.                   |
+| 408, 429, 5xx, temporary 413, or unconfirmed transport                                | Leaves the notification pending. A valid `Retry-After` (seconds or HTTP date) sets a minimum delay for that URL, even after ACK, new mail, reload or restart. |
+
+After repairing an endpoint or key, send **SIGHUP to the bridge helper**. A
+successful config reload clears receiver and credential holds and re-arms
+parked notifications for its active authorized mailboxes, even at the same URL.
+It does not revive retired notifications, reset quota, or shorten a receiver's
+retry deadline. Restart alone preserves holds and parking.
+
+The `wake_delivery` audit event keeps `result: "http_rejected"`, the status,
+fixed `reason`, `scope` and `disposition`, and the delay when supplied. It
+does not copy the receiver's response body, URL, or key.
+
 The companion Box worker independently ingests each profile, fsyncs before ACK,
 deduplicates and recovers from cursor zero. Its wake owner separately tracks
 accepted versus consumed/failed mail. This is bounded at-least-once notification,

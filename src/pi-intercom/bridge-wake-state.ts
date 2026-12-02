@@ -138,6 +138,8 @@ export class WakeState {
 
   private migrate(): void {
     this.transaction(() => {
+      this.db.exec(`CREATE TABLE IF NOT EXISTS wake_holds(policy TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS wake_retry_after(bucket TEXT PRIMARY KEY, due INTEGER NOT NULL);`);
       if (this.db.prepare("SELECT version FROM wake_meta").get()?.version !== 1) {
         return;
       }
@@ -200,18 +202,55 @@ export class WakeState {
     }
   }
 
+  held(bucket: string, credential: string): boolean {
+    this.validate();
+    return (
+      this.db
+        .prepare("SELECT 1 FROM wake_holds WHERE policy IN (?,?) LIMIT 1")
+        .get(bucket, credential) !== undefined
+    );
+  }
+
+  hold(policy: string): void {
+    this.validate();
+    this.db.prepare("INSERT OR IGNORE INTO wake_holds VALUES(?)").run(policy);
+  }
+
+  rearm(): void {
+    this.validate();
+    this.db.exec("DELETE FROM wake_holds");
+  }
+
+  defer(bucket: string, delay: number): void {
+    this.validate();
+    this.db
+      .prepare(`INSERT INTO wake_retry_after VALUES(?,?)
+      ON CONFLICT(bucket) DO UPDATE SET due=MAX(due,excluded.due)`)
+      .run(bucket, Math.min(Number.MAX_SAFE_INTEGER, Date.now() + delay));
+  }
+
+  private retryAfter(bucket: string): number {
+    return integer(
+      this.db.prepare("SELECT due FROM wake_retry_after WHERE bucket=?").get(bucket)?.due ?? 0,
+    );
+  }
+
   deadline(bucket: string): number {
     this.validate();
+    const minimum = this.retryAfter(bucket);
     const existing = this.db.prepare("SELECT due FROM wake_batches WHERE bucket=?").get(bucket);
     if (existing) {
-      return integer(existing.due);
+      return Math.max(minimum, integer(existing.due));
     }
     // First observation occurs only after mailbox FULL commit, never at the pre-write receivedAt.
     // Keep this grace durable too: new arrivals/reload/restart cannot restart an existing deadline.
     this.db
       .prepare("INSERT OR IGNORE INTO wake_batches VALUES(?,?,0)")
       .run(bucket, Date.now() + 2000);
-    return integer(this.db.prepare("SELECT due FROM wake_batches WHERE bucket=?").get(bucket)?.due);
+    return Math.max(
+      minimum,
+      integer(this.db.prepare("SELECT due FROM wake_batches WHERE bucket=?").get(bucket)?.due),
+    );
   }
 
   retire(bucket: string): void {
@@ -220,12 +259,14 @@ export class WakeState {
   }
 
   /** Persist quota and uncertainty before exposing a single-use POST reservation. */
-  reserve(bucket: string): WakeReservation {
+  reserve(bucket: string, credential = bucket): WakeReservation {
     this.retrySettlement();
     if (this.phase.kind !== "idle") {
       throw new Error("A wake reservation is already active or its owner is closed.");
     }
-    const until = this.transaction(() => this.reservation(bucket));
+    const until = this.transaction(() =>
+      this.held(bucket, credential) ? Infinity : this.reservation(bucket),
+    );
     if (until !== undefined) {
       return { kind: "deferred", until };
     }
@@ -315,9 +356,11 @@ export class WakeState {
       return clock;
     }
     const row = this.db.prepare("SELECT due, backoff FROM wake_batches WHERE bucket=?").get(bucket);
-    if (row && integer(row.due) > now) {
-      return integer(row.due);
+    const due = Math.max(row ? integer(row.due) : 0, this.retryAfter(bucket));
+    if (due > now) {
+      return due;
     }
+    this.db.prepare("DELETE FROM wake_retry_after WHERE due<=?").run(now);
     this.db.prepare("DELETE FROM wake_attempts WHERE settledAt<=?").run(now - HOUR_MS);
     const attempts = this.db
       .prepare("SELECT settledAt FROM wake_attempts ORDER BY settledAt")

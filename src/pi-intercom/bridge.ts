@@ -286,6 +286,7 @@ class Bridge {
       }
       this.config = next;
       this.revokeRemoved();
+      this.deliveries.rearm();
       log("allowlist_reloaded", { result: "accepted", clients: next.clients.size });
     } catch {
       this.config = { ...this.config, clients: new Map() };
@@ -330,7 +331,6 @@ class Bridge {
     }
     // Retire stale sessions before publishing replacement delivery membership for the same pin.
     this.presence?.restoreAll();
-    this.deliveries.changed("mailbox-commit");
   }
   private stop(): void {
     this.shutdown().catch(() => {
@@ -476,7 +476,7 @@ function main(): void {
   const args = command();
   if (args !== undefined && "help" in args) {
     process.stdout.write(
-      "Usage: node dist/pi-intercom/bridge.js --config PATH [--audit PATH]\n\nOptional loopback HTTPS/mTLS bridge for the local pi-intercom broker.\nConfig and TLS key must be owned by you with mode 0600.\nJSONL metadata goes to stdout, or with --audit to that owned 0600 file, which\nmoves to PATH.1 before it would pass 32 MiB.\nWithout stateDir, messaging never starts the broker. Durable presence safely starts\none only when none is running; it never restarts or replaces a live broker.\nSIGHUP reloads the client allowlist (invalid reload denies all clients).\nRestart this helper for TLS/listener rotation. SIGINT/SIGTERM disconnect peers.\n\nExample: node dist/pi-intercom/bridge.js --config ~/.pi/agent/intercom/bridge.json\n",
+      "Usage: node dist/pi-intercom/bridge.js --config PATH [--audit PATH]\n\nOptional loopback HTTPS/mTLS bridge for the local pi-intercom broker.\nConfig and TLS key must be owned by you with mode 0600.\nJSONL metadata goes to stdout, or with --audit to that owned 0600 file, which\nmoves to PATH.1 before it would pass 32 MiB.\nWithout stateDir, messaging never starts the broker. Durable presence safely starts\none only when none is running; it never restarts or replaces a live broker.\nSIGHUP reloads the client allowlist and re-arms held or parked wakes (invalid reload denies all clients).\nRestart this helper for TLS/listener rotation. SIGINT/SIGTERM disconnect peers.\n\nExample: node dist/pi-intercom/bridge.js --config ~/.pi/agent/intercom/bridge.json\n",
     );
     return;
   }

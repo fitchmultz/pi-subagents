@@ -494,6 +494,7 @@ approval workflow.
 No package update implicitly grants deployment, publication, a global model/auth
 change, or permission to restart a live bridge. Remote messaging requires the
 separate authenticated bridge setup and coordinated companion migration.
+[Rejected bridge wakes](intercom-bridge.md#rejected-wake-requests) remain available as unread mail. A successful bridge policy reload re-arms held receivers and parked notifications.
 
 ## Overseer mode
 
