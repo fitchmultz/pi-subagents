@@ -20,7 +20,15 @@ import { resolveActiveEscalation } from "../../src/agent/overseer-pause.ts";
 import { publishAttachment } from "../../src/agent/attachment.ts";
 import { ensureActor, ownIdentity } from "../../src/agent/process.ts";
 import { stopRun } from "../../src/agent/shutdown.ts";
-import { enqueue, ownerDirectory, read, runDirectory, write } from "../../src/agent/storage.ts";
+import {
+  enqueue,
+  ownerDirectory,
+  read,
+  runDirectory,
+  successor,
+  write,
+} from "../../src/agent/storage.ts";
+import { notifications } from "../../src/agent/notifications.ts";
 import { nativeSdkRoot } from "../support/native-sdk.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -45,7 +53,7 @@ async function until<T>(
 function makeGitRepo(t: TestContext): string {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-int-"));
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
-  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
   fs.mkdirSync(path.join(repo, "src"), { recursive: true });
@@ -59,6 +67,7 @@ async function launchChild(
   t: TestContext,
   options: {
     readonly repo: string;
+    readonly worktree?: string;
     readonly prompt: string;
     readonly readOnly?: boolean;
     readonly judge?: string;
@@ -73,7 +82,10 @@ async function launchChild(
   fs.writeFileSync(
     path.join(agentDir, "settings.json"),
     JSON.stringify({
-      extensions: [FIXTURE_ENTRY],
+      extensions: [
+        FIXTURE_ENTRY,
+        path.join(REPO_ROOT, "test/fixtures/native-execution-cwd-owner.ts"),
+      ],
       defaultProjectTrust: "always",
       retry: { enabled: false },
       compaction: { enabled: false },
@@ -82,7 +94,7 @@ async function launchChild(
 
   const prevRepo = process.env.OVERSEER_TEST_REPO;
   const prevLog = process.env.OVERSEER_TEST_SKEPTIC_LOG;
-  process.env.OVERSEER_TEST_REPO = options.repo;
+  process.env.OVERSEER_TEST_REPO = options.worktree ?? options.repo;
   process.env.OVERSEER_TEST_SKEPTIC_LOG = skepticLog;
   t.after(() => {
     if (prevRepo === undefined) {
@@ -156,7 +168,7 @@ async function launchChild(
     fs.existsSync(path.join(dir, "output.txt"))
       ? fs.readFileSync(path.join(dir, "output.txt"), "utf8")
       : "";
-  return { base, dir, launch, skepticLog, readEsc, readRes, readOut };
+  return { base, dir, launch, manager, skepticLog, readEsc, readRes, readOut };
 }
 
 nodeTest(
@@ -177,12 +189,17 @@ nodeTest(
 );
 
 nodeTest(
-  "shape_check pauses on early edits, grounded skeptic flags quoted hunk on pre-ship check, and steer fixes before settle",
+  "reviews and continues in the selected worktree after a same-batch switch and edits",
   { timeout: 45_000 },
   async (t) => {
     const repo = makeGitRepo(t);
+    const worktree = `${repo}-child`;
+    execFileSync("git", ["worktree", "add", "-qb", "topic", worktree], { cwd: repo });
+    fs.writeFileSync(path.join(worktree, "preexisting.md"), "Already here on entry\n");
+    t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
     const run = await launchChild(t, {
       repo,
+      worktree,
       prompt: "Implement 60-second timer in src/timer.ts",
       ownerContext: "Owner rule: use a 60-second check interval.",
     });
@@ -190,8 +207,12 @@ nodeTest(
     // 1. Early shape check pause after touching 2 files.
     const shapeEsc = await until(run.readEsc, "early shape_check pause");
     assert.equal(shapeEsc.kind, "shape_check");
-    assert.equal(shapeEsc.since, "launch");
+    assert.equal(shapeEsc.since, "entry");
     assert.deepEqual(shapeEsc.changedFiles, ["src/extra.ts", "src/timer.ts"]);
+    assert.equal(shapeEsc.reviewedWorktree, fs.realpathSync(worktree));
+    fs.writeFileSync(path.join(repo, "parent-only.md"), "Unrelated main change\n");
+    execFileSync("git", ["add", "parent-only.md"], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "Main advances independently"], { cwd: repo });
     assert.ok(resolveActiveEscalation(run.base, run.launch, "approved") !== undefined);
 
     // 2. Child edits timer.ts again with 5*60_000 -> grounded skeptic flags exact hunk before settle.
@@ -201,6 +222,17 @@ nodeTest(
     }, "grounded skeptic pause before settle");
     assert.equal(skepticEsc.kind, "skeptic");
     assert.equal(skepticEsc.since, "checkpoint");
+    const notice = notifications({ sessionManager: run.manager }, run.base, run.launch.owner)
+      .notices[0]?.message.content;
+    assert.ok(
+      typeof notice === "string" && notice.includes(`paused in ${fs.realpathSync(worktree)}.`),
+    );
+    assert.doesNotMatch(notice, /parent-only|extra\.ts/u);
+    assert.deepEqual(skepticEsc.changedFiles, ["src/timer.ts"]);
+    const request = fs.readFileSync(run.skepticLog, "utf8");
+    assert.ok(request.includes(fs.realpathSync(worktree)));
+    assert.match(request, /src\/extra.ts/u);
+    assert.doesNotMatch(request, /parent-only/u);
     const findings = skepticEsc.findings ?? [];
     assert.equal(findings.length, 1);
     const [firstFinding] = findings;
@@ -224,13 +256,35 @@ nodeTest(
       return e !== undefined && e.id !== skepticEsc.id ? e : undefined;
     }, "final_diff pause after steer");
     assert.equal(finalEsc.kind, "final_diff");
+    const corrected = fs.readFileSync(run.skepticLog, "utf8").split("\n").at(-1) ?? "";
+    assert.match(corrected, /#2 skeptic steered/u);
+    assert.match(corrected, /Checkpoint #2 correction: FIX_INTERVAL_TO_60S/u);
     assert.ok(finalEsc.diffExcerpt.includes("INTERVAL_MS = 60_000"));
     assert.ok(resolveActiveEscalation(run.base, run.launch, "approved") !== undefined);
 
     const result = await until(run.readRes, "final settled result");
     assert.equal(result.status, "completed");
     assert.equal(run.readOut(), "FIXED_AFTER_FINAL_STEER");
-    assert.match(fs.readFileSync(path.join(repo, "src", "timer.ts"), "utf8"), /60_000/u);
+    assert.deepEqual(result.changedFiles, ["src/extra.ts", "src/timer.ts"]);
+    assert.match(fs.readFileSync(path.join(worktree, "src", "timer.ts"), "utf8"), /60_000/u);
+
+    const next = successor(run.base, run.launch, "CONTINUE_IN_WORKTREE");
+    assert.ok(next !== undefined);
+    assert.equal(next.cwd, repo);
+    enqueue(run.base, next, { action: "run" });
+    const dir = runDirectory(run.base, next.id);
+    const esc = await until(
+      () => read(path.join(dir, "escalation.json"), escalationSchema),
+      "successor review",
+    );
+    assert.equal(esc.reviewedWorktree, fs.realpathSync(worktree));
+    assert.deepEqual(esc.changedFiles, ["successor.md"]);
+    resolveActiveEscalation(run.base, next, "approved");
+    const continued = await until(
+      () => read(path.join(dir, "result.json"), resultSchema),
+      "successor result",
+    );
+    assert.deepEqual(continued.changedFiles, ["successor.md"]);
   },
 );
 

@@ -7,6 +7,11 @@ import { missing } from "./storage.ts";
 export interface TreeSnapshot {
   readonly isGit: boolean;
   readonly topLevel: string | undefined;
+  readonly gitDir?: string;
+  readonly branch?: string | undefined;
+  readonly head?: string | undefined;
+  readonly base?: { readonly ref: string; readonly commit: string } | undefined;
+  readonly intermediate?: string | undefined;
   readonly tree: string | undefined;
   readonly unreadable: boolean;
 }
@@ -123,15 +128,80 @@ function writeWorkingTree(topLevel: string, excluded: readonly string[]): string
   }
 }
 
+function comparisonBase(cwd: string, branch: string, head: string): TreeSnapshot["base"] {
+  const ref = trimmed(git(cwd, ["config", "--get", `branch.${branch}.gh-merge-base`]));
+  if (ref === undefined) {
+    return undefined;
+  }
+  const commit = trimmed(git(cwd, ["merge-base", "--", ref, head]));
+  return commit === undefined ? undefined : { ref, commit };
+}
+
+function intermediateState(gitDir: string, status: string | undefined): string | undefined {
+  if (
+    ["rebase-merge", "rebase-apply", "REBASE_HEAD"].some((p) => fs.existsSync(path.join(gitDir, p)))
+  ) {
+    return "rebase in progress";
+  }
+  if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) {
+    return "merge in progress";
+  }
+  return status?.split("\0").some((record) => record.startsWith("u ")) === true
+    ? "unresolved index conflicts"
+    : undefined;
+}
+
+function workingTree(
+  top: string,
+  excluded: readonly string[],
+  status: string | undefined,
+): string | undefined {
+  if (status === undefined) {
+    return undefined;
+  }
+  if (status === "") {
+    const clean = trimmed(git(top, ["rev-parse", "--verify", "HEAD^{tree}"]));
+    if (clean !== undefined) {
+      return clean;
+    }
+  }
+  return writeWorkingTree(top, excluded);
+}
+
 export function captureSnapshot(cwd: string, excludePaths: readonly string[]): TreeSnapshot {
   const topLevel = trimmed(git(cwd, ["rev-parse", "--show-toplevel"]));
-  if (topLevel === undefined) {
+  const gitDir = trimmed(git(cwd, ["rev-parse", "--absolute-git-dir"]));
+  if (topLevel === undefined || gitDir === undefined) {
     return NON_GIT;
   }
-  const tree = writeWorkingTree(topLevel, excludedPrefixes(topLevel, excludePaths));
+  const branch = trimmed(git(topLevel, ["symbolic-ref", "--quiet", "HEAD"]))?.replace(
+    /^refs\/heads\//u,
+    "",
+  );
+  const head = trimmed(git(topLevel, ["rev-parse", "--verify", "HEAD"]));
+  const base =
+    branch !== undefined && head !== undefined ? comparisonBase(topLevel, branch, head) : undefined;
+  const status = git(topLevel, [
+    "--no-optional-locks",
+    "status",
+    "--porcelain=v2",
+    "-z",
+    "--no-renames",
+    "--untracked-files=all",
+  ]);
+  const intermediate = intermediateState(gitDir, status);
+  const tree =
+    intermediate === undefined
+      ? workingTree(topLevel, excludedPrefixes(topLevel, excludePaths), status)
+      : undefined;
   return {
     isGit: true,
     topLevel,
+    gitDir,
+    branch,
+    head,
+    base,
+    intermediate,
     tree,
     unreadable: tree === undefined,
   };
@@ -145,6 +215,15 @@ function repoRelativeFiles(cwd: string, topLevel: string, rawNames: string): str
     .filter(Boolean)
     .map((repoRel) => toPosix(path.relative(base, path.join(top, repoRel))))
     .toSorted();
+}
+
+export function rewrittenHead(cwd: string, previous: TreeSnapshot, next: TreeSnapshot): boolean {
+  return (
+    previous.head !== undefined &&
+    next.head !== undefined &&
+    previous.head !== next.head &&
+    git(cwd, ["merge-base", "--is-ancestor", previous.head, next.head]) === undefined
+  );
 }
 
 function countDiffLines(diff: string): number {
@@ -167,6 +246,7 @@ function isUnreadableDelta(from: TreeSnapshot, to: TreeSnapshot): boolean {
   return (
     !from.isGit ||
     !to.isGit ||
+    from.gitDir !== to.gitDir ||
     from.unreadable ||
     to.unreadable ||
     from.tree === undefined ||

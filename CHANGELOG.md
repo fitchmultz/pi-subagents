@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Child Overseer follows the selected Git worktree. Its skeptic sees the full intended change
+  alongside the incremental checkpoint, so a final docs edit does not hide earlier implementation
+  or tests. Restacked branches use their configured comparison base (PSA-219).
+
 ## 0.52.84 - 2026-12-02
 
 <!-- npm-release:unreleased:start -->

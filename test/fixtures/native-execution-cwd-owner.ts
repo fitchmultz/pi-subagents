@@ -60,7 +60,10 @@ export default function (pi: ExtensionAPI): void {
     event.systemPromptOptions.cwd = cwd;
   });
   pi.on("tool_call", (event) => {
-    if (event.toolName === "read" && typeof event.input.path === "string") {
+    if (
+      (event.toolName === "read" || event.toolName === "write") &&
+      typeof event.input.path === "string"
+    ) {
       // Native tool_call permits the directory owner to resolve the input path.
       // oxlint-disable-next-line no-param-reassign -- QX-003: Pi executes this same mutable tool-call input.
       event.input.path = resolve(cwd, event.input.path);

@@ -667,9 +667,28 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         await native.dispose();
       });
 
+      sentinel.enter(native.pi, native.context);
       const haiku = makeModel("cloudflare-ai-gateway", "claude-haiku-5-5", false);
-      const streamReg = makeStreamRegistry([haiku], async () =>
-        fakeAssistant(
+      const prompts: string[] = [];
+      const streamReg = makeStreamRegistry([haiku], async (_model, prompt) => {
+        prompts.push(prompt);
+        if (prompt.includes("Mid-run")) {
+          return fakeAssistant(
+            JSON.stringify({
+              action: "flag",
+              findings: [
+                {
+                  kind: "bug",
+                  file: "README.md",
+                  excerpt: "The app returns ten.",
+                  why: "Confirm the public return value.",
+                  blocking: true,
+                },
+              ],
+            }),
+          );
+        }
+        return fakeAssistant(
           JSON.stringify({
             action: "flag",
             findings: [
@@ -682,8 +701,8 @@ nodeDescribe("overseer sentinel checkpoints", () => {
               },
             ],
           }),
-        ),
-      );
+        );
+      });
       Object.assign(native.context.modelRegistry, streamReg);
 
       const ext = native.extensions[0];
@@ -693,7 +712,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
 
       // Edit 2 files -> triggers early shape_check pause.
       fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const a = 10;\n");
-      fs.writeFileSync(path.join(repo, "src", "b.ts"), "export const b = 20;\n");
+      fs.writeFileSync(path.join(repo, "src", "app.test.ts"), "assert.equal(a, 10);\n");
 
       const shapePromise = Promise.resolve(turnEnd(makeTurnEvent("write"), native.context));
       const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
@@ -715,6 +734,30 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       // No new changes -> agent_before_settle does not double-pause!
       assert.equal(await beforeSettle(settleEvent, native.context), undefined);
 
+      assert.equal(prompts.length, 1, "shape approval did not stand in for a skeptic verdict");
+      fs.writeFileSync(path.join(repo, "README.md"), "The app returns ten.\n");
+      for (let turn = 0; turn < 3; turn++) {
+        await turnEnd(makeTurnEvent("bash"), native.context);
+      }
+      const midTurn = Promise.resolve(turnEnd(makeTurnEvent("write"), native.context));
+      const midEsc = await waitForEscalation(escFile);
+      assert.equal(midEsc.kind, "skeptic");
+      assert.deepEqual(midEsc.changedFiles, ["README.md"]);
+      assert.doesNotMatch(midEsc.diffExcerpt, /app\.ts|app\.test\.ts/u);
+      resolveActiveEscalation(base, launch, "approved");
+      await midTurn;
+      assert.equal(prompts.length, 2);
+      const mid = prompts.at(-1);
+      assert.ok(mid !== undefined);
+      assert.match(mid, /Mid-run/u);
+      assert.match(mid, /#1 shape_check approved/u);
+      const [full = "", focus = ""] = mid.split("## Incremental review focus");
+      assert.match(full, /\+export const a = 10;/u);
+      assert.match(full, /\+assert.equal\(a, 10\);/u);
+      assert.match(full, /\+The app returns ten/u);
+      assert.match(focus, /\+The app returns ten/u);
+      assert.doesNotMatch(focus, /app\.ts|app\.test\.ts/u);
+
       // New change + final settle -> runs skeptic (emits non-blocking note) and pauses for final_diff!
       fs.writeFileSync(path.join(repo, "src", "follow.ts"), "export const extraTimeout = 9999;\n");
       const finalPromise = Promise.resolve(beforeSettle(settleEvent, native.context));
@@ -722,6 +765,15 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       assert.equal(finalEsc.kind, "final_diff");
       assert.equal(finalEsc.since, "checkpoint");
       assert.deepEqual(finalEsc.changedFiles, ["src/follow.ts"]);
+      assert.doesNotMatch(finalEsc.diffExcerpt, /app\.ts|app\.test\.ts/u);
+      const final = prompts.at(-1);
+      assert.ok(final !== undefined);
+      assert.match(final, /At settlement/u);
+      assert.match(final, /#1 shape_check approved/u);
+      assert.match(final, /#2 skeptic approved/u);
+      assert.match(final, /\+export const a = 10;/u);
+      assert.match(final, /\+assert.equal\(a, 10\);/u);
+      assert.match(final, /\+The app returns ten/u);
 
       const notes = readOverseerNotes(base, launch.id);
       assert.equal(notes.length, 1);
@@ -734,7 +786,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       assert.deepEqual(await finalPromise, { continue: true });
       assert.equal(corrections.length, 1);
 
-      assert.equal(readJudgeCheckpoints(base, launch.id).length, 1);
+      assert.equal(readJudgeCheckpoints(base, launch.id).length, 3);
       assert.equal(judgeUnavailable(base, launch.id), undefined);
       assert.equal(
         inspectJudgeCheckpoints(base, launch.id, (n) => String(n)).lines[0]?.includes(
@@ -742,6 +794,86 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         ),
         true,
       );
+    },
+  );
+
+  nodeIt(
+    "recomputes a stacked PR after a restack and does not judge a merge conflict",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const git = (...args: string[]): string =>
+        execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+      git("branch", "stack-base");
+      git("switch", "-qc", "loader");
+      git("config", "branch.loader.gh-merge-base", "stack-base");
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const loader = true;\n");
+      git("commit", "-qam", "Implement loader");
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-stack-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const launch = makeLaunch(base, repo);
+      let stopping = false;
+      t.after(() => {
+        stopping = true;
+      });
+      const sentinel = new OverseerSentinel({
+        base,
+        activeLaunch: () => launch,
+        activeRunBaseline: () => new Set<string>(),
+        isStopping: () => stopping,
+        queueCorrections: () => assert.fail("unexpected steer"),
+      });
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: base,
+        configure: (pi) => sentinel.attach(pi),
+      });
+      t.after(() => native.dispose());
+      sentinel.enter(native.pi, native.context);
+      const requests: string[] = [];
+      Object.assign(
+        native.context.modelRegistry,
+        makeStreamRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_model, prompt) => {
+          requests.push(prompt);
+          return fakeAssistant('{"action":"ok","findings":[]}');
+        }),
+      );
+      const settle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
+      assert.ok(settle !== undefined);
+      const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
+      const checkpoint = async (): Promise<Escalation> => {
+        const pending = Promise.resolve(settle(settleEvent, native.context));
+        const notice = await waitForEscalation(escFile);
+        resolveActiveEscalation(base, launch, "approved");
+        await pending;
+        return notice;
+      };
+      fs.writeFileSync(path.join(repo, "loader.md"), "Loader docs\n");
+      assert.deepEqual((await checkpoint()).changedFiles, ["loader.md"]);
+      git("switch", "-qc", "metal", "stack-base");
+      fs.writeFileSync(path.join(repo, "metal-only.ts"), "Unrelated sibling\n");
+      git("add", "metal-only.ts");
+      git("commit", "-qm", "Add Metal sibling");
+      git("switch", "-q", "loader");
+      git("rebase", "--onto", "metal", "stack-base");
+      git("config", "branch.loader.gh-merge-base", "metal");
+      const stack = await checkpoint();
+      assert.equal(stack.comparisonBase, `metal (${git("rev-parse", "metal")})`);
+      assert.deepEqual(stack.changedFiles, ["loader.md", "src/app.ts"]);
+      assert.match(requests[1] ?? "", /\+export const loader = true;/u);
+      assert.match(requests[1] ?? "", /\+Loader docs/u);
+      assert.doesNotMatch(requests[1] ?? "", /metal-only\.ts/u);
+
+      git("switch", "-qc", "warmup", "metal");
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const incoming = true;\n");
+      git("commit", "-qam", "Conflicting parent change");
+      git("switch", "-q", "loader");
+      assert.throws(() => git("merge", "warmup"));
+      const conflict = await checkpoint();
+      assert.match(conflict.summary, /Intermediate worktree state: merge in progress/u);
+      assert.doesNotMatch(conflict.diffExcerpt, /incoming/u);
+      assert.equal(requests.length, 2, "no skeptic request for the conflicted merge");
+      git("merge", "--abort");
+      assert.equal(await settle(settleEvent, native.context), undefined);
     },
   );
 
@@ -818,6 +950,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         await native.dispose();
       });
 
+      sentinel.enter(native.pi, native.context);
       const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
       assert.ok(beforeSettle !== undefined);
 
@@ -870,6 +1003,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         await native.dispose();
       });
 
+      sentinel.enter(native.pi, native.context);
       const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
       assert.ok(beforeSettle !== undefined);
 

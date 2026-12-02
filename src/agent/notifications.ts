@@ -151,7 +151,7 @@ function notification(base: string, launch: Launch, result: Result): Completion 
 
 function changeLines(escalation: Escalation): string[] {
   const files = escalation.changedFiles.length > 0 ? escalation.changedFiles.join(", ") : "(none)";
-  const header = `Changes since ${escalation.since === "checkpoint" ? "last checkpoint" : "launch"}:`;
+  const header = `Changes since ${escalation.since === "checkpoint" ? "last checkpoint" : escalation.since}:`;
   const stat =
     escalation.stat === undefined
       ? `  ${files}`
@@ -174,7 +174,8 @@ function escalationNotice(launch: Launch, escalation: Escalation): Completion {
       customType: "agent-escalation",
       display: true,
       content: [
-        `[Overseer checkpoint #${escalation.pauseNumber} - ${checkpointKindLabel(escalation)}] Run ${label} paused in ${launch.cwd}.`,
+        `[Overseer checkpoint #${escalation.pauseNumber} - ${checkpointKindLabel(escalation)}] Run ${label} paused in ${escalation.reviewedWorktree ?? launch.cwd}.`,
+        escalation.comparisonBase === undefined ? "" : `Comparison: ${escalation.comparisonBase}`,
         ...checkpointEvidenceLines(escalation),
         ...changeLines(escalation),
         steers === 0 ? "" : `Earlier pauses answered with steering: ${steers}.`,

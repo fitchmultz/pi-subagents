@@ -4,9 +4,6 @@ import type { AgentSession } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { AccountingState, Launch, Result } from "./contracts.ts";
 import { errorText } from "./host.ts";
-import { activeOverseer } from "./overseer.ts";
-import { captureSnapshot, diffSnapshots, type TreeSnapshot } from "./overseer-diff.ts";
-import { harnessExcludePaths } from "./overseer-sentinel.ts";
 import { runDirectory, write } from "./storage.ts";
 import { accountingFields, type UsageIndex } from "./usage.ts";
 
@@ -60,26 +57,7 @@ export interface EndedRun {
   readonly accounting: UsageIndex;
   readonly stopping: boolean;
   readonly error?: string | undefined;
-  readonly repoBaseline?: TreeSnapshot | undefined;
-}
-
-export function captureOverseerBaseline(base: string, launch: Launch): TreeSnapshot | undefined {
-  return activeOverseer(base, launch).enabled
-    ? captureSnapshot(launch.cwd, harnessExcludePaths(base, launch))
-    : undefined;
-}
-
-function detectedChanges(
-  base: string,
-  launch: Launch,
-  baseline: TreeSnapshot | undefined,
-): string[] | undefined {
-  if (baseline === undefined) {
-    return undefined;
-  }
-  const current = captureSnapshot(launch.cwd, harnessExcludePaths(base, launch));
-  const changed = diffSnapshots(launch.cwd, baseline, current, 0).files;
-  return changed.length > 0 ? changed.slice(0, 100) : undefined;
+  readonly changedFiles?: string[] | undefined;
 }
 
 function usage(launch: Launch, run: EndedRun, terminal: string | undefined): AccountingState {
@@ -126,7 +104,7 @@ export function saveResult(base: string, launch: Launch, run: EndedRun): void {
   const terminal = response(run.session, run.baseline);
   const message = terminal?.message;
   const failure = failureReason(run.error, message);
-  const changedFiles = detectedChanges(base, launch, run.repoBaseline);
+  const { changedFiles } = run;
   const result: Result = {
     id: launch.id,
     owner: launch.owner,

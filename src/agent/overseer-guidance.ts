@@ -5,6 +5,11 @@ import { isRecord } from "../shared/unknown.ts";
 import type { Launch } from "./contracts.ts";
 import { OVERSEER_CORRECTION } from "./overseer-pause.ts";
 
+export interface CheckpointCorrection {
+  readonly prompt: string;
+  readonly checkpoint: number;
+}
+
 function userText({ content }: UserMessage): string {
   return typeof content === "string"
     ? content
@@ -17,7 +22,7 @@ function userText({ content }: UserMessage): string {
 function ownerCustomText(
   entry: CustomMessageEntry,
   owner: string,
-  corrections: Map<string, string>,
+  corrections: Map<string, CheckpointCorrection>,
 ): string | undefined {
   if (entry.customType === OVERSEER_CORRECTION) {
     return takeCorrection(entry, corrections);
@@ -33,18 +38,18 @@ function ownerCustomText(
 
 function takeCorrection(
   entry: CustomMessageEntry,
-  remaining: Map<string, string>,
+  remaining: Map<string, CheckpointCorrection>,
 ): string | undefined {
   const details: unknown = entry.details;
   if (!isRecord(details) || typeof details.commandId !== "string") {
     return undefined;
   }
-  const prompt = remaining.get(details.commandId);
-  if (prompt === undefined || prompt !== entry.content) {
+  const correction = remaining.get(details.commandId);
+  if (correction === undefined || correction.prompt !== entry.content) {
     return undefined;
   }
   remaining.delete(details.commandId);
-  return prompt;
+  return `Checkpoint #${correction.checkpoint} correction: ${correction.prompt}`;
 }
 
 /** Only task-owner guidance placed on the native branch, not queued commands or review notes. */
@@ -53,7 +58,7 @@ export function checkpointGuidance(
   launch: Launch,
   source: {
     readonly baseline: ReadonlySet<string> | undefined;
-    readonly admittedCorrections: ReadonlyMap<string, string>;
+    readonly admittedCorrections: ReadonlyMap<string, CheckpointCorrection>;
   },
 ): string[] {
   const { baseline, admittedCorrections } = source;
