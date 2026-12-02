@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.83 - 2026-12-02
+
+<!-- npm-release:unreleased:start -->
+
 - Native bash registration uses one fewer `ps` call on macOS and Android, and none on Linux. Closed actor generations release confirmed dead shell witnesses. The [maintenance command](docs/reference.md#prune-shell-witnesses) can also reclaim older witnesses (PSA-225).
+
+<!-- npm-release:unreleased:end -->
+
+- Prune dead shell witnesses and reuse the shell group observation (PSA-225) (#511) ([163b808](https://github.com/fitchmultz/pi-subagents/commit/163b8088cbc8f062044c648e994c8238bc669400))
+
+### What's Changed
+
+- Prune dead shell witnesses and reduce native bash registration cost (PSA-225) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/511
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.82...v0.52.83
 
 ## 0.52.82 - 2026-12-01
 
