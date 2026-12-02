@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Native bash registration uses one fewer `ps` call on macOS and Android, and none on Linux. Closed actor generations release confirmed dead shell witnesses. The [maintenance command](docs/reference.md#prune-shell-witnesses) can also reclaim older witnesses (PSA-225).
+
 ## 0.52.82 - 2026-12-01
 
 <!-- npm-release:unreleased:start -->

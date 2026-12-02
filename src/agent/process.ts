@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   isChildProcessReplaced,
+  isShellBirth,
   observeChildProcessReplaced,
   readChildProcessIdentity,
   readProcessClock,
@@ -13,7 +14,7 @@ import {
 import { agentObservationSocketPath } from "../pi-intercom/broker/paths.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { processSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
-import { conversation, enqueue, read, write } from "./storage.ts";
+import { conversation, enqueue, exclusivePublication, missing, read, write } from "./storage.ts";
 import { localActorAlive, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
 import { generation, handoffToken, parkedFile } from "./generation.ts";
 import { notifyInventory } from "./inventory-events.ts";
@@ -185,6 +186,7 @@ async function launchClaimedActor(base: string, launch: Launch, lock: string): P
   let token: string | undefined;
   let state: "claimed" | "spawned" | "released" = "claimed";
   const claim: LaunchClaim = {
+    reaped: (closed) => pruneAfterExit(conversation(base, launch), closed),
     spawned: () => {
       state = "spawned";
     },
@@ -247,6 +249,7 @@ async function ensureClaimedActor(base: string, launch: Launch): Promise<void> {
   }
   parkFailure(base, launch, existing);
   if (existing) {
+    pruneAfterExit(dir, existing.token);
     if (shells(base, launch, existing.token).some(alive)) {
       throw new Error("Owned native shell work remains live; stop it before continuing.");
     }
@@ -395,21 +398,127 @@ export function shells(
   token: string,
 ): (OwnedProcess & { readonly file: string })[] {
   const dir = path.join(conversation(base, launch), "shells", token);
-  if (!fs.existsSync(dir)) {
-    return [];
-  }
-  return fs
-    .readdirSync(dir)
+  return shellEntries(dir)
+    .map((entry) => entry.name)
     .filter((name) => name.endsWith(".json"))
-    .map((name) => {
+    .flatMap((name) => {
       const file = path.join(dir, name);
       const identity = shell(file, token);
       if (!identity) {
-        throw new Error("Foreign or missing native shell identity.");
+        // A closed generation can be reclaimed after enumeration. A dangling
+        // publication is different: its missing contents are still ambiguous.
+        if (fs.lstatSync(file, { throwIfNoEntry: false })) {
+          throw new Error("Foreign or missing native shell identity.");
+        }
+        return [];
       }
       return Object.assign(identity, { file });
     });
 }
+function shellEntries(dir: string): fs.Dirent[] {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true });
+  } catch (error) {
+    if (missing(error)) {
+      return [];
+    }
+    throw error;
+  }
+}
+
+const UUID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+
+function ownedDirectory(dir: string): boolean {
+  const stat = fs.lstatSync(dir, { throwIfNoEntry: false });
+  return (
+    stat?.isDirectory() === true && stat.uid === process.getuid?.() && (stat.mode & 0o022) === 0
+  );
+}
+
+function deadPublication(file: string, token: string): readonly string[] {
+  try {
+    const files = exclusivePublication(file);
+    if (files) {
+      const identity = shell(file, token);
+      if (identity && isShellBirth(identity.pid, identity.identity) && !alive(identity)) {
+        return files;
+      }
+    }
+  } catch {
+    // Malformed, foreign or unreadable records must remain untouched.
+  }
+  return [];
+}
+
+function removeEmptyGeneration(ledger: string): void {
+  try {
+    fs.rmdirSync(ledger);
+  } catch (error) {
+    if (!missing(error) && !hasErrorCode(error, "ENOTEMPTY")) {
+      throw error;
+    }
+  }
+}
+
+/** Caller has fenced this exact, never-reused actor token. No signal is sent here. */
+function pruneGeneration(dir: string, token: string, apply: boolean): number {
+  const root = path.join(dir, "shells");
+  const ledger = path.join(root, token);
+  if (!UUID.test(token) || !ownedDirectory(root) || !ownedDirectory(ledger)) {
+    return 0;
+  }
+  let count = 0;
+  for (const { name } of shellEntries(ledger)) {
+    if (!name.endsWith(".json") || !UUID.test(name.slice(0, -5))) {
+      continue;
+    }
+    const files = deadPublication(path.join(ledger, name), token);
+    if (files.length > 0) {
+      if (apply) {
+        files.forEach((item) => fs.rmSync(item, { force: true }));
+      }
+      count++;
+    }
+  }
+  if (apply) {
+    removeEmptyGeneration(ledger);
+  }
+  return count;
+}
+
+function pruneAfterExit(dir: string, token: string): void {
+  try {
+    pruneGeneration(dir, token, true);
+  } catch {
+    // Best-effort housekeeping cannot interrupt actor cleanup or ownership handoff.
+  }
+}
+
+/** Snapshot directories *before* checking ownership. Future launches always get a fresh token. */
+export function pruneClosedShells(base: string, launch: Launch, apply: boolean): number {
+  const dir = conversation(base, launch);
+  const root = path.join(dir, "shells");
+  if (!ownedDirectory(root)) {
+    return 0;
+  }
+  const candidates = shellEntries(root).filter((entry) => entry.isDirectory());
+  const lock = path.join(dir, "actor.lock");
+  if (fs.lstatSync(lock, { throwIfNoEntry: false }) && !ownedDirectory(lock)) {
+    return 0;
+  }
+  const claim = inspectActorClaim(base, launch);
+  if (claim.kind === "uncertain" || claim.kind === "launcher-only") {
+    return 0;
+  }
+  let count = 0;
+  for (const { name } of candidates) {
+    if (claim.kind !== "actor-live" || name !== claim.process.token) {
+      count += pruneGeneration(dir, name, apply);
+    }
+  }
+  return count;
+}
+
 function quote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }

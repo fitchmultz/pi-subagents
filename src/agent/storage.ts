@@ -74,6 +74,32 @@ export function write(file: string, value: unknown, exclusive = false): void {
   }
 }
 
+const UUID_DATA = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\.data$/;
+
+/** Recognize only a completed exclusive publication, including its private Termux backing file. */
+export function exclusivePublication(file: string): readonly string[] | undefined {
+  const entry = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (!entry || entry.uid !== process.getuid?.()) {
+    return;
+  }
+  const ownedFile = (stat: fs.Stats | undefined) =>
+    stat?.isFile() === true &&
+    stat.nlink === 1 &&
+    stat.uid === entry.uid &&
+    (stat.mode & 0o022) === 0;
+  if (!entry.isSymbolicLink()) {
+    // linkSync publishes before the writer removes its second link.
+    return ownedFile(entry) ? [file] : undefined;
+  }
+  const target = fs.readlinkSync(file);
+  const prefix = `${path.basename(file)}.`;
+  if (!target.startsWith(prefix) || !UUID_DATA.test(target.slice(prefix.length))) {
+    return;
+  }
+  const data = path.join(path.dirname(file), target);
+  return ownedFile(fs.lstatSync(data, { throwIfNoEntry: false })) ? [file, data] : undefined;
+}
+
 export function safeId(id: string): string {
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) {
     throw new Error("Invalid run/session ID.");
