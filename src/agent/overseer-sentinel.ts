@@ -273,7 +273,7 @@ export class OverseerSentinel {
       return;
     }
     // Parent reviewed this state: advance watermark to a readable snapshot without poisoning lastSeen.
-    current.worktrees.acknowledge(review, payload.final === true);
+    current.worktrees.acknowledge(review, payload.final === true && answer.commands.length === 0);
     if (payload.kind !== "tool_errors") {
       current.shapeChecked = true;
     }

@@ -8,7 +8,8 @@ import {
 
 export const ESCALATION_EXCERPT_CHARS = 3000;
 
-const unreadableKey = (snapshot: TreeSnapshot): string => snapshot.intermediate ?? "unreadable";
+const unreadableKey = (snapshot: TreeSnapshot): string =>
+  snapshot.intermediateKey ?? snapshot.intermediate ?? "unreadable";
 
 class Checkout {
   latest: TreeSnapshot;

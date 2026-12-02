@@ -12,6 +12,7 @@ export interface TreeSnapshot {
   readonly head?: string | undefined;
   readonly base?: { readonly ref: string; readonly commit: string } | undefined;
   readonly intermediate?: string | undefined;
+  readonly intermediateKey?: string | undefined;
   readonly tree: string | undefined;
   readonly unreadable: boolean;
 }
@@ -137,18 +138,47 @@ function comparisonBase(cwd: string, branch: string, head: string): TreeSnapshot
   return commit === undefined ? undefined : { ref, commit };
 }
 
-function intermediateState(gitDir: string, status: string | undefined): string | undefined {
+function readGitFile(gitDir: string, relative: string): string {
+  try {
+    return fs.readFileSync(path.join(gitDir, relative), "utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function intermediateOperation(
+  gitDir: string,
+  head: string | undefined,
+  status: string | undefined,
+): { readonly label: string; readonly key: string } | undefined {
   if (
     ["rebase-merge", "rebase-apply", "REBASE_HEAD"].some((p) => fs.existsSync(path.join(gitDir, p)))
   ) {
-    return "rebase in progress";
+    const parts = [
+      "rebase",
+      head ?? "",
+      readGitFile(gitDir, "REBASE_HEAD"),
+      readGitFile(gitDir, "rebase-merge/orig-head"),
+      readGitFile(gitDir, "rebase-merge/onto"),
+      readGitFile(gitDir, "rebase-apply/orig-head"),
+      readGitFile(gitDir, "rebase-apply/next"),
+    ];
+    return { label: "rebase in progress", key: parts.join(":") };
   }
   if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) {
-    return "merge in progress";
+    return {
+      label: "merge in progress",
+      key: `merge:${head ?? ""}:${readGitFile(gitDir, "MERGE_HEAD")}`,
+    };
   }
-  return status?.split("\0").some((record) => record.startsWith("u ")) === true
-    ? "unresolved index conflicts"
-    : undefined;
+  const conflicts = status?.split("\0").filter((record) => record.startsWith("u ")) ?? [];
+  if (conflicts.length > 0) {
+    return {
+      label: "unresolved index conflicts",
+      key: `conflicts:${head ?? ""}:${conflicts.join("\0")}`,
+    };
+  }
+  return undefined;
 }
 
 function workingTree(
@@ -189,7 +219,7 @@ export function captureSnapshot(cwd: string, excludePaths: readonly string[]): T
     "--no-renames",
     "--untracked-files=all",
   ]);
-  const intermediate = intermediateState(gitDir, status);
+  const intermediate = intermediateOperation(gitDir, head, status);
   const tree =
     intermediate === undefined
       ? workingTree(topLevel, excludedPrefixes(topLevel, excludePaths), status)
@@ -201,7 +231,8 @@ export function captureSnapshot(cwd: string, excludePaths: readonly string[]): T
     branch,
     head,
     base,
-    intermediate,
+    intermediate: intermediate?.label,
+    intermediateKey: intermediate?.key,
     tree,
     unreadable: tree === undefined,
   };

@@ -958,6 +958,9 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       git("switch", "-qc", "incoming", "stack-base");
       fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 'incoming';\n");
       git("commit", "-qam", "Incoming edit");
+      git("switch", "-qc", "incoming-two", "stack-base");
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 'incoming-two';\n");
+      git("commit", "-qam", "Second incoming edit");
       git("switch", "-q", "feature");
 
       const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-merge-loop-"));
@@ -1000,6 +1003,20 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       resolveActiveEscalation(base, launch, "approved");
       assert.equal(await settleConflict, undefined);
       assert.equal(await settle(settleEvent, native.context), undefined);
+
+      // Resolving merge #1 and immediately hitting a distinct merge #2 conflict without an
+      // intervening readable snapshot must pause again at settlement.
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 'merged-one';\n");
+      git("add", "src/app.ts");
+      git("commit", "-qm", "Resolve first merge");
+      assert.throws(() => git("merge", "incoming-two"));
+      await turnEnd(makeTurnEvent("bash"), native.context);
+      assert.equal(fs.existsSync(escFile), false);
+      const settleSecondConflict = Promise.resolve(settle(settleEvent, native.context));
+      const secondConflictEsc = await waitForEscalation(escFile);
+      assert.match(secondConflictEsc.summary, /Intermediate worktree state: merge in progress/u);
+      resolveActiveEscalation(base, launch, "approved");
+      assert.equal(await settleSecondConflict, undefined);
 
       // Resolving the merge restores normal readable diff review of the final resolved change.
       git("add", "src/app.ts");
