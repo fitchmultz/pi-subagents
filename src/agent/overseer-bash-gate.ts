@@ -25,11 +25,9 @@ interface ParsedShell {
 interface ScanContext {
   readonly depth: number;
   readonly matcher: CommandMatcher;
-  readonly onUnparseable: (command: string) => boolean;
 }
 
 const LEADING_SHELL_OPERATORS = /^\s*(?:&&|\|\||[|;&])+\s*/u;
-const RAW_BYPASS_TOKEN = /(?:^|[\s;|&()"'=])(?:--admin|--no-verify|-[A-Za-z]*n\b)/u;
 
 const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree"]);
 const GH_VALUE_FLAGS = new Set(["-R", "--repo", "-H", "--hostname"]);
@@ -502,7 +500,7 @@ async function scanBash(sh: ShSyntax, command: string, context: ScanContext): Pr
   }
   const parsed = await parseShellAst(sh, command);
   if (parsed === undefined) {
-    return context.onUnparseable(command);
+    return true;
   }
   return await scanParsedAst(sh, parsed, context);
 }
@@ -514,15 +512,14 @@ export async function isHighImpactBash(command: string): Promise<boolean> {
   return await scanBash(await loadShSyntax(), command, {
     depth: 0,
     matcher: matchHighImpactCommand,
-    onUnparseable: () => true,
   });
 }
 
 /**
  * Reports whether a shell command invokes a real protection-bypass flag (`gh pr merge --admin`,
  * `git commit --no-verify` / `-n`, or `git push --no-verify`), ignoring quoted commit/PR bodies
- * and operands after `--` on valid Bash commands and failing closed when an unparseable command
- * contains a bypass flag token.
+ * and operands after `--` on valid Bash commands and failing closed (`true`) when the command
+ * cannot be parsed as Bash.
  */
 export async function hasProtectionBypassFlag(command: string): Promise<boolean> {
   if (command.trim() === "") {
@@ -531,6 +528,5 @@ export async function hasProtectionBypassFlag(command: string): Promise<boolean>
   return await scanBash(await loadShSyntax(), command, {
     depth: 0,
     matcher: matchProtectionBypassCommand,
-    onUnparseable: (raw) => RAW_BYPASS_TOKEN.test(raw.replace(/\\\r?\n/gu, "")),
   });
 }

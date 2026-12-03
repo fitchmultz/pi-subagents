@@ -235,10 +235,17 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "2>&1 git push --no-verify ${",
       'echo "$(git push --no-verify)" ${',
       "cat <<EOF\n$(git push --no-verify)\nEOF\nf() done",
-      // Unparseable commands carrying a bypass flag token also fail closed.
+      // Unparseable commands fail closed, including shell-spliced/escaped bypass flags.
+      'git push --no-ver"ify"\nfi',
+      'git push --no-""verify\nfi',
+      "git push \\--no-verify\nfi",
+      'git commit -"n"\nfi',
+      'gh pr merge 42 --ad"min"\nfi',
       'git commit -m "clarify --no-verify gating"\nfi',
       'gh pr merge 42 --squash -b "do not use --admin"\nfi',
       "git push origin -- --no-verify $((1+",
+      "git push origin main\nfi",
+      "echo ((",
     ]) {
       assert.equal(
         await hasProtectionBypassFlag(excerpt),
@@ -250,8 +257,6 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
     for (const nonBypass of [
       "&& gh pr view 42",
       '&& git commit -m "keep --no-verify"',
-      "git push origin main\nfi",
-      "echo ((",
       'echo "line1\ngit push --no-verify\nline3"',
       "cat <<'EOF'\ngit push --no-verify\nEOF",
       'cat <<"EOF"\n$(git push --no-verify)\nEOF',
