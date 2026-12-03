@@ -24,9 +24,11 @@ export const DEFAULT_OVERSEER_MODEL = "inherit";
 export const DEFAULT_OVERSEER_JUDGE = "auto";
 
 export function overseerUsageRecorder(
-  pi: Partial<Pick<ExtensionAPI, "appendUsage">>,
+  pi: Pick<ExtensionAPI, "appendUsage">,
 ): (record: UsageRecord) => void {
-  return (record) => pi.appendUsage?.(record);
+  return (record) => {
+    pi.appendUsage(record);
+  };
 }
 
 /** Live parent overseer state, shared with running children via `<base>/overseer.json`. */
