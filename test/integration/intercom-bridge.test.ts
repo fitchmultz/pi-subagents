@@ -764,10 +764,19 @@ nodeTest(
         ["--config", join(root, "keys/config.json"), "--audit", audit],
         env,
       );
-      const current = () =>
-        existsSync(previous)
-          ? readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map(json)
-          : [];
+      const current = () => {
+        if (!existsSync(previous)) {
+          return [];
+        }
+        try {
+          return readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map(json);
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+            return [];
+          }
+          throw error;
+        }
+      };
       await waitFor(
         () => current().some((row) => row.event === "listening"),
         "the listening event in a new audit generation",
