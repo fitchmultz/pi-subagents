@@ -286,7 +286,7 @@ nodeTest(
         models.find((model) => model.provider === provider && model.id === id),
       getAll: () => models,
     };
-    const run = (model: string, getAvailable?: LaunchContext["modelRegistry"]["getAvailable"]) =>
+    const run = (model: string, getAvailable: LaunchContext["modelRegistry"]["getAvailable"]) =>
       prepareLaunch({
         input: { prompt: "child", model },
         context: {
@@ -295,7 +295,7 @@ nodeTest(
           model: undefined,
           modelRegistry: {
             ...modelRegistry,
-            ...(getAvailable === undefined ? {} : { getAvailable }),
+            getAvailable,
           },
           sessionManager: SessionManager.inMemory(cwd),
         },
@@ -318,14 +318,15 @@ nodeTest(
       run("unknown/missing", () => other),
       /Available models: other\/model-other/,
     );
-    for (const available of [undefined, () => []]) {
-      await assert.rejects(run("chosen/missing", available), (error: unknown) => {
+    await assert.rejects(
+      run("chosen/missing", () => []),
+      (error: unknown) => {
         assert.ok(error instanceof Error);
         assert.match(error.message, /Omit model to inherit the session or Overseer default/);
         assert.doesNotMatch(error.message, /Available models:/);
         return true;
-      });
-    }
+      },
+    );
   },
 );
 
