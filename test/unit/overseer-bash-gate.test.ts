@@ -223,6 +223,18 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       'git commit -m "" --no-verify $((1+',
       "git push --no-verify ${unclosed",
       "fi\ngit push --no-verify",
+      "echo deploy\nGIT_TERMINAL_PROMPT=0 git push --no-verify\nf() done",
+      "echo deploy\nbash -c 'git push --no-verify'\nf() done",
+      "echo deploy\nif true; then git push --no-verify; fi\nf() done",
+      'gh pr merge 42 -b "line1\nline2" --admin\nf() done',
+      "GIT_TERMINAL_PROMPT=0 git push --no-verify; f() done",
+      "GIT_TERMINAL_PROMPT=0 git push --no-verify ${",
+      "bash -lc 'git push --no-verify' ${",
+      "eval 'gh pr merge 42 --admin' ${",
+      "if true; then GIT_TERMINAL_PROMPT=0 git push --no-verify; done",
+      "2>&1 git push --no-verify ${",
+      'echo "$(git push --no-verify)" ${',
+      "cat <<EOF\n$(git push --no-verify)\nEOF\nf() done",
     ]) {
       assert.equal(
         await hasProtectionBypassFlag(excerpt),
@@ -242,6 +254,14 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "echo ((",
       'echo "line1\ngit push --no-verify\nline3"\nfi',
       'echo "line1\ngit push --no-verify\nline3" $((1+',
+      'echo "line1\ngit push --no-verify\nline3"\nf() done',
+      "cat <<'EOF'\ngit push --no-verify\nEOF\nf() done",
+      'cat <<"EOF"\n$(git push --no-verify)\nEOF\nf() done',
+      'echo "line1\ngit push --no-verify\nline3" )',
+      "cat <<'EOF' )\ngit push --no-verify\nEOF",
+      'echo "line1; git push --no-verify\nline2',
+      "echo '$(git push --no-verify)' ${",
+      "FOO='git push --no-verify' ${",
     ]) {
       assert.equal(
         await hasProtectionBypassFlag(nonBypass),

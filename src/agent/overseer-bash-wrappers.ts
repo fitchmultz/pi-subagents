@@ -1,5 +1,4 @@
 import * as path from "node:path";
-import { parse as parseShellQuote, type ParseEntry } from "shell-quote";
 
 interface WrapperSpec {
   readonly shortValueFlags?: ReadonlySet<string>;
@@ -373,69 +372,4 @@ export function extractInlineScript(cmd: string, args: readonly string[]): strin
     return joined.trim() === "" ? undefined : joined;
   }
   return undefined;
-}
-
-const REDIRECTION_OPERATORS = new Set([
-  ">",
-  ">>",
-  "<",
-  "<<",
-  "<<<",
-  "<<-",
-  ">&",
-  "<&",
-  "<>",
-  ">|",
-  "&>",
-  "&>>",
-]);
-
-function parseShellQuoteEntries(statement: string): readonly ParseEntry[] {
-  const stripped = statement.replace(/^(?:\s*#[^\r\n]*\r?\n)+/u, "");
-  const keepDollar = (name: string): string => `$${name}`;
-  try {
-    return parseShellQuote(stripped, keepDollar);
-  } catch {
-    return parseShellQuote(stripped.replace(/\$\{/gu, "X{"), keepDollar);
-  }
-}
-
-function appendFallbackWord(current: string[], word: string, skipRedirectTarget: boolean): boolean {
-  if (!skipRedirectTarget) {
-    current.push(word);
-  }
-  return false;
-}
-
-/** Tokenize an unparseable shell statement into command segments via `shell-quote`. */
-export function tokenizeUnparseableStatement(statement: string): readonly (readonly string[])[] {
-  const hasExplicitEmptyQuote = statement.includes('""') || statement.includes("''");
-  const segments: string[][] = [];
-  let current: string[] = [];
-  let skipRedirectTarget = false;
-  const flush = (): void => {
-    if (current.length > 0) {
-      segments.push(current);
-      current = [];
-    }
-    skipRedirectTarget = false;
-  };
-  for (const entry of parseShellQuoteEntries(statement)) {
-    if (typeof entry === "string") {
-      if (entry === "" && !hasExplicitEmptyQuote) {
-        continue;
-      }
-      skipRedirectTarget = appendFallbackWord(current, entry, skipRedirectTarget);
-    } else if ("comment" in entry) {
-      break;
-    } else if (entry.op === "glob") {
-      skipRedirectTarget = appendFallbackWord(current, entry.pattern, skipRedirectTarget);
-    } else if (REDIRECTION_OPERATORS.has(entry.op)) {
-      skipRedirectTarget = true;
-    } else {
-      flush();
-    }
-  }
-  flush();
-  return segments;
 }

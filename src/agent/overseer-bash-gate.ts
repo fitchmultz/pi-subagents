@@ -15,9 +15,16 @@ import {
   SHELL_COMMANDS,
   extractInlineScript,
   parseShellRunnerArgs,
-  tokenizeUnparseableStatement,
   unwrapCommandTokens,
 } from "./overseer-bash-wrappers.ts";
+import {
+  hasUnconsumedHeredoc,
+  stripLeadingShellPreamble,
+  takeUnparseableChunk,
+  tokenizeUnparseableStatement,
+  topLevelPrefixBoundaries,
+  type UnparseableChunk,
+} from "./overseer-bash-fallback.ts";
 
 type ShSyntax = typeof shSyntax;
 
@@ -423,14 +430,13 @@ function collectAstNodes(
   return { calls, redirStmts };
 }
 
-async function inspectCallExpr(
+async function inspectCommandTokens(
   sh: ShSyntax,
-  call: CallExpr,
-  reader: SourceReader,
+  rawTokens: readonly string[],
   context: ScanContext,
 ): Promise<boolean> {
-  const rawTokens = call.args.map((word) => wordText(word, reader));
-  const cmdTokens = await unwrapCommandTokens(rawTokens, context.depth, (raw) =>
+  const stripped = stripLeadingShellPreamble(rawTokens);
+  const cmdTokens = await unwrapCommandTokens(stripped, context.depth, (raw) =>
     splitEnvString(sh, raw),
   );
   const rawCmd = cmdTokens[0];
@@ -448,6 +454,16 @@ async function inspectCallExpr(
     );
   }
   return context.matcher(cmd, cmdTokens);
+}
+
+async function inspectCallExpr(
+  sh: ShSyntax,
+  call: CallExpr,
+  reader: SourceReader,
+  context: ScanContext,
+): Promise<boolean> {
+  const rawTokens = call.args.map((word) => wordText(word, reader));
+  return await inspectCommandTokens(sh, rawTokens, context);
 }
 
 async function inspectShellRedirs(
@@ -501,6 +517,28 @@ interface PrefixRecovery {
   readonly consumedEnd: number;
 }
 
+function prefixCandidateSlices(source: string, charOffset: number): readonly string[] {
+  if (charOffset <= 0) {
+    return [];
+  }
+  const directSlice = source.slice(0, charOffset);
+  const wordBoundaryLen = directSlice.replace(/\S+$/u, "").length;
+  const ends = [charOffset, wordBoundaryLen, ...topLevelPrefixBoundaries(directSlice).toReversed()];
+  const tried = new Set<number>();
+  const slices: string[] = [];
+  for (const end of ends) {
+    if (end <= 0 || tried.has(end)) {
+      continue;
+    }
+    tried.add(end);
+    const candidate = directSlice.slice(0, end);
+    if (candidate.trim() !== "" && (end >= source.length || !hasUnconsumedHeredoc(candidate))) {
+      slices.push(candidate);
+    }
+  }
+  return slices;
+}
+
 async function recoverValidPrefix(sh: ShSyntax, source: string): Promise<PrefixRecovery> {
   let charOffset = 0;
   try {
@@ -511,35 +549,30 @@ async function recoverValidPrefix(sh: ShSyntax, source: string): Promise<PrefixR
       charOffset = sh.createSourceIndex(source)(error.pos.offset);
     }
   }
-  if (charOffset <= 0) {
-    return { consumedEnd: 0 };
+  for (const candidate of prefixCandidateSlices(source, charOffset)) {
+    const parsed = await parseShellAst(sh, candidate);
+    if (parsed !== undefined) {
+      return { parsed, consumedEnd: candidate.length };
+    }
   }
-  const directSlice = source.slice(0, charOffset);
-  const directParsed = directSlice.trim() === "" ? undefined : await parseShellAst(sh, directSlice);
-  if (directParsed !== undefined) {
-    return { parsed: directParsed, consumedEnd: charOffset };
-  }
-  const wordBoundarySlice = directSlice.replace(/\S+$/u, "");
-  if (wordBoundarySlice.trim() === "") {
-    return { consumedEnd: 0 };
-  }
-  const boundaryParsed = await parseShellAst(sh, wordBoundarySlice);
-  return boundaryParsed === undefined
-    ? { consumedEnd: 0 }
-    : { parsed: boundaryParsed, consumedEnd: wordBoundarySlice.length };
+  return { consumedEnd: 0 };
 }
 
-async function scanFallbackTokens(
+async function scanFallbackChunk(
   sh: ShSyntax,
-  fragment: string,
+  chunk: UnparseableChunk,
   context: ScanContext,
 ): Promise<boolean> {
-  for (const rawTokens of tokenizeUnparseableStatement(fragment)) {
-    const cmdTokens = await unwrapCommandTokens(rawTokens, context.depth, (raw) =>
-      splitEnvString(sh, raw),
-    );
-    const rawCmd = cmdTokens[0];
-    if (rawCmd !== undefined && context.matcher(path.posix.basename(rawCmd), cmdTokens)) {
+  for (const rawTokens of tokenizeUnparseableStatement(chunk.statement)) {
+    if (await inspectCommandTokens(sh, rawTokens, context)) {
+      return true;
+    }
+  }
+  if (context.depth >= MAX_SHELL_NESTING) {
+    return false;
+  }
+  for (const subshell of chunk.subshells) {
+    if (await scanBash(sh, subshell, { ...context, depth: context.depth + 1 })) {
       return true;
     }
   }
@@ -556,10 +589,6 @@ async function scanUnparseableScript(
   }
   let remaining = command;
   while (remaining.trim() !== "") {
-    const whole = await parseShellAst(sh, remaining);
-    if (whole !== undefined) {
-      return await scanParsedAst(sh, whole, context);
-    }
     const prefix = await recoverValidPrefix(sh, remaining);
     if (prefix.parsed !== undefined) {
       if (await scanParsedAst(sh, prefix.parsed, context)) {
@@ -568,15 +597,14 @@ async function scanUnparseableScript(
       remaining = remaining.slice(prefix.consumedEnd);
       continue;
     }
-    const newlineIndex = remaining.indexOf("\n");
-    const brokenLine = newlineIndex === -1 ? remaining : remaining.slice(0, newlineIndex);
-    if (await scanFallbackTokens(sh, brokenLine, context)) {
+    const chunk = takeUnparseableChunk(remaining);
+    if (await scanFallbackChunk(sh, chunk, context)) {
       return true;
     }
-    if (newlineIndex === -1) {
+    if (chunk.consumedEnd <= 0 || chunk.consumedEnd >= remaining.length) {
       break;
     }
-    remaining = remaining.slice(newlineIndex + 1);
+    remaining = remaining.slice(chunk.consumedEnd);
   }
   return false;
 }
