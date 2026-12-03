@@ -184,6 +184,7 @@ nodeTest("AgyInboundQueue invokes onDrain on drain and onEvict on overflow or cl
 
   for (let index = 0; index < 65; index += 1) {
     const id = `notice-${index}`;
+    assert.equal(queue.remember(id), true);
     queue.enqueue(id, `Body ${index}`, {
       onDrain: () => drained.push(id),
       onEvict: () => evicted.push(id),
@@ -191,6 +192,10 @@ nodeTest("AgyInboundQueue invokes onDrain on drain and onEvict on overflow or cl
   }
   assert.deepEqual(evicted, ["notice-0"]);
   assert.equal(drained.length, 0);
+  // Evicted notice-0 is forgotten so the scanner can re-enqueue it, while active notice-1 remains remembered.
+  assert.equal(queue.remember("notice-1"), false);
+  assert.equal(queue.remember("notice-0"), true);
+  queue.forget("notice-0");
 
   const batch = queue.drain();
   assert.ok(batch !== undefined);
@@ -200,7 +205,10 @@ nodeTest("AgyInboundQueue invokes onDrain on drain and onEvict on overflow or cl
   assert.equal(drained[0], "notice-1");
   assert.equal(drained[63], "notice-64");
   assert.deepEqual(evicted, ["notice-0"]);
+  // Drained items stay remembered against duplicate delivery.
+  assert.equal(queue.remember("notice-1"), false);
 
+  assert.equal(queue.remember("notice-clear"), true);
   queue.enqueue("notice-clear", "Pending at shutdown", {
     onDrain: () => drained.push("notice-clear"),
     onEvict: () => evicted.push("notice-clear"),
@@ -208,6 +216,7 @@ nodeTest("AgyInboundQueue invokes onDrain on drain and onEvict on overflow or cl
   queue.clear();
   assert.equal(queue.length, 0);
   assert.deepEqual(evicted, ["notice-0", "notice-clear"]);
+  assert.equal(queue.remember("notice-clear"), true);
 });
 
 nodeTest("formatAgyAgentNotice formats completions, checkpoints, and heads-up notes", () => {

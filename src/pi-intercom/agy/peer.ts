@@ -449,6 +449,7 @@ export class AgyPeer {
         }
       }
       if (this.isClosed()) {
+        this.inboundQueue.forget(key);
         callbacks.release();
         return;
       }
