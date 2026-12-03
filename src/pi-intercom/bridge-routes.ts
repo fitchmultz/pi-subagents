@@ -41,6 +41,9 @@ const fields = {
     "to",
     "message",
     "messageId",
+    // Accepted and ignored during the companion grok-pi-bridge (GPB-202) cutover:
+    // pre-cutover box/peer-delivery.mjs:59 passes `--passive` and box/pi:131 passes `--reply-to`
+    // while grok-pi-bridge CI pins a released pi-subagents commit SHA.
     "passive",
     "expectsReply",
     "replyTo",

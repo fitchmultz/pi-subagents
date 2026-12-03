@@ -81,7 +81,10 @@ configured, a `device` list names the file and the keys to set.
 
 Every `send` across Intercom has one delivery behavior: immediate steering. It
 wakes dormant or idle recipients immediately and delivers to busy recipients at
-their next tool boundary.
+their next tool boundary. (Remote Intercom bridge mailboxes that gate container
+wakes on a quota still store every message in the durable mailbox, and suppress
+the remote wake webhook only when a non-question note starts with `ACK`,
+`DUP-ACK`, `FYI`, `NOTE`, `RECEIPT`, or `NOWAKE`.)
 
 `last` returns a stable entry ID and offsets. Follow its exact next-page call to
 retrieve all text; offsets are UTF-16 code units, not bytes. A read never sends a
