@@ -7,12 +7,7 @@ import {
   type InboundMessageEntry,
   type PendingInboundMessage,
 } from "./runtime-types.ts";
-import {
-  checkpointMessageId,
-  isInboundCheckpoint,
-  publicationMetadata,
-  requestedDelivery,
-} from "./inbound-record.ts";
+import { checkpointMessageId, isInboundCheckpoint, publicationMetadata } from "./inbound-record.ts";
 import {
   isReceiptQuery,
   type NativeReceipt,
@@ -106,7 +101,6 @@ export class InboundJournal {
           incarnation: from.incarnation,
         },
         textSha256: hash("sha256", message.content.text, "hex"),
-        delivery: requestedDelivery(message),
         ...publicationMetadata(message),
         checkpointEntryId: entryId,
         receivedAt,
@@ -177,22 +171,6 @@ export class InboundJournal {
     this.reconciledLeaf = null;
   }
   keep(entry: PendingInboundMessage): void {
-    if (
-      entry.stage === "queued" &&
-      entry.message.queueMode === "replace" &&
-      entry.message.threadId !== undefined &&
-      entry.message.threadId !== ""
-    ) {
-      for (const pending of this.queued()) {
-        if (
-          pending.stage === "queued" &&
-          pending.from.id === entry.from.id &&
-          pending.message.threadId === entry.message.threadId
-        ) {
-          this.supersede(pending.message.id);
-        }
-      }
-    }
     this.store(entry);
   }
   private store(entry: PendingInboundMessage): void {
@@ -208,9 +186,6 @@ export class InboundJournal {
       entry: { ...entry, stage: "native" },
     });
   }
-  private supersede(id: string): void {
-    this.consume(id);
-  }
   setStage(entry: PendingInboundMessage, stage: PendingInboundMessage["stage"]): void {
     if (entry.stage === stage) {
       return;
@@ -218,17 +193,13 @@ export class InboundJournal {
     this.store({ ...entry, stage });
     this.checkpoint({ messageId: entry.message.id, stage });
   }
-  remember(
-    entry: InboundMessageEntry,
-    stage: PendingInboundMessage["stage"],
-    flushDelivery: PendingInboundMessage["flushDelivery"],
-  ): void {
+  remember(entry: InboundMessageEntry, stage: PendingInboundMessage["stage"]): void {
     const pending = this.get(entry.message.id);
     if (pending) {
       this.setStage(pending, stage);
       return;
     }
-    const saved = { ...entry, stage, flushDelivery, receivedAt: Date.now() };
+    const saved: PendingInboundMessage = { ...entry, stage, receivedAt: Date.now() };
     this.keep(saved);
     this.checkpoint({ entry: saved });
   }

@@ -16,10 +16,7 @@ export type Operation =
       readonly route: "POST /v1/send";
       readonly to: string;
       readonly message: string;
-      readonly passive?: boolean | undefined;
       readonly messageId?: string | undefined;
-      readonly replyTo?: string | undefined;
-      readonly expectsReply?: boolean | undefined;
     };
 type Route = Operation["route"];
 
@@ -40,7 +37,20 @@ const fields = {
   "GET /v1/inbox": [],
   "POST /v1/register": [],
   "POST /v1/ack": ["ids"],
-  "POST /v1/send": ["to", "message", "passive", "messageId", "replyTo", "expectsReply"],
+  "POST /v1/send": [
+    "to",
+    "message",
+    "messageId",
+    // Accepted and ignored during the companion grok-pi-bridge (GPB-202) cutover:
+    // pre-cutover box/peer-delivery.mjs:59 passes `--passive` and box/pi:131 passes `--reply-to`
+    // while grok-pi-bridge CI pins a released pi-subagents commit SHA.
+    "passive",
+    "expectsReply",
+    "replyTo",
+    "delivery",
+    "queueMode",
+    "threadId",
+  ],
 };
 function isRoute(route: string): route is Route {
   return Object.hasOwn(fields, route);
@@ -112,38 +122,32 @@ export async function operationFor(
   route: Route,
   signal: AbortSignal,
 ): Promise<Operation> {
-  const input = req.method === "POST" ? object(await body(req, signal), fields[route]) : {};
+  const raw = req.method === "POST" ? await body(req, signal) : {};
   switch (route) {
     case "GET /v1/list":
+      return { route };
     case "POST /v1/register":
+      object(raw, fields[route]);
       return { route };
     case "GET /v1/inbox":
       return inboxQuery(req);
-    case "POST /v1/ack":
+    case "POST /v1/ack": {
+      const input = object(raw, fields[route]);
       if (!isUnknownArray(input.ids) || input.ids.length > INBOX_COUNT) {
         throw new Fault(400, "invalid_input", "ids must be an array of at most 256 message IDs.");
       }
       return { route, ids: [...new Set(input.ids.map((id) => label(id, "message ID")))] };
+    }
     case "POST /v1/send":
-      return send(input);
+      return send(raw);
   }
 }
-function send(
-  input: Readonly<Record<string, unknown>>,
-): Extract<Operation, { readonly route: "POST /v1/send" }> {
-  if (
-    (input.passive !== undefined && typeof input.passive !== "boolean") ||
-    (input.expectsReply !== undefined && typeof input.expectsReply !== "boolean")
-  ) {
-    throw new Fault(400, "invalid_input", "passive and expectsReply must be booleans.");
-  }
+function send(raw: unknown): Extract<Operation, { readonly route: "POST /v1/send" }> {
+  const input = object(raw, fields["POST /v1/send"]);
   return {
     route: "POST /v1/send",
     to: label(input.to, "to").trim(),
     message: text(input.message),
-    passive: input.passive,
     messageId: input.messageId === undefined ? undefined : label(input.messageId, "message ID"),
-    replyTo: input.replyTo === undefined ? undefined : label(input.replyTo, "replyTo"),
-    expectsReply: input.expectsReply,
   };
 }

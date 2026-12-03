@@ -12,9 +12,6 @@ const detailFields = new Set([
   "noteId",
   "completed",
   "receivedResult",
-  "completion",
-  "subagentCompletion",
-  "wait",
 ]);
 function detailsProjection(details: readonly (string | number)[]): boolean | number {
   if (details[0] !== "details") {
@@ -23,16 +20,7 @@ function detailsProjection(details: readonly (string | number)[]): boolean | num
   if (details.length === 1) {
     return true;
   }
-  if (details.length === 2) {
-    return detailFields.has(String(details[1])) ? 4096 : false;
-  }
-  return details.length === 3 &&
-    ["completion", "subagentCompletion", "wait"].includes(String(details[1])) &&
-    ["runId", "key", "ownerSessionId", "completionId", "status", "index"].includes(
-      String(details[2]),
-    )
-    ? 4096
-    : false;
+  return details.length === 2 && detailFields.has(String(details[1])) ? 4096 : false;
 }
 const receiptProjection: Projection = (keys) => {
   if (keys.length === 0) {
@@ -202,17 +190,6 @@ function remembered(
     }
   }
   return journal;
-}
-
-export function receiptId(
-  file: string | undefined,
-  owner: string,
-  matches: (entry: UnknownRecord) => boolean,
-): string | undefined {
-  const found = owned(file, owner)?.entries.find(
-    (entry) => entry.type !== "session" && matches(entry),
-  );
-  return typeof found?.id === "string" ? found.id : undefined;
 }
 
 export function completionReceipts(

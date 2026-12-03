@@ -13,36 +13,63 @@ import { ParkedSessions, reachable, type ParkablePeer } from "./parked.ts";
 import { acceptBrokerConnection, registeredSessionInfo } from "./server-connection.ts";
 import { guardedDeliveryError } from "./guard.ts";
 import {
-  compactTopicMessage,
   normalizeMessage,
   normalizeSessionInfo,
   type SessionInfo,
   type Message,
   type BrokerMessage,
   type SendResult,
-  type SessionSnapshot,
-  type TopicUpdate,
 } from "../types.ts";
 
 import { errorMessage, isRecord, type UnknownRecord } from "../../shared/unknown.ts";
-import {
-  messageSender,
-  snapshotFrames,
-  TopicSnapshot,
-  publicationMessage,
-  preparedPublication,
-  deliveryAcknowledgement,
-  shouldReplaceDelivery,
-} from "./snapshots.ts";
-
-import { ReplaceDeliveries } from "./replace-deliveries.ts";
 
 const PID_PATH = join(getBrokerRuntimeDir(), "broker.pid");
 
+function sessionListFrames(
+  requestId: string,
+  infos: readonly SessionInfo[],
+  stream: boolean,
+): BrokerMessage[] {
+  const frames: BrokerMessage[] = stream
+    ? [
+        ...infos.map((info) => ({
+          type: "sessions" as const,
+          requestId,
+          sessions: [info],
+          more: true,
+        })),
+        { type: "sessions", requestId, sessions: [], more: false },
+      ]
+    : [{ type: "sessions", requestId, sessions: infos }];
+  for (const frame of frames) {
+    const error = validateIntercomMessageSize(frame);
+    if (error) {
+      throw error;
+    }
+  }
+  return frames;
+}
+
+function deliveryAcknowledgement(receipt: SendResult): BrokerMessage {
+  if (!receipt.accepted) {
+    return {
+      type: "delivery_failed",
+      messageId: receipt.id,
+      reason: receipt.reason ?? "Delivery failed",
+    };
+  }
+  if (receipt.queued === true) {
+    return {
+      type: "delivery_queued",
+      messageId: receipt.id,
+      reason: receipt.reason ?? "Message queued",
+    };
+  }
+  return { type: "delivered", messageId: receipt.id };
+}
+
 interface ConnectedSession extends ParkablePeer {
   info: SessionInfo;
-  topics: TopicSnapshot;
-  readonly topicFrames: boolean;
   readonly lastMessages: boolean;
   readonly receiptReads: boolean;
 }
@@ -51,7 +78,6 @@ class IntercomBroker {
   private readonly sessions = new Map<string, ConnectedSession>();
   private readonly lastMessages = new LastMessageRelay(this.sessions);
   private readonly parking = new ParkedSessions(this.sessions, this.deliverMessage.bind(this));
-  private readonly replacements = new ReplaceDeliveries(this.deliverMessage.bind(this));
   private readonly server: net.Server;
   private shutdownTimer: NodeJS.Timeout | null = null;
   private readonly socketPath: string;
@@ -168,14 +194,10 @@ class IntercomBroker {
     const registered = registeredSessionInfo(msg, this.sessions);
     const { id, resumed } = this.parking.claim(msg.requestedId, registered);
     const info: SessionInfo = { ...registered, id };
-    snapshotFrames(randomUUID(), [info], true);
-    const topicFrames = msg.topicFrames === true;
+    sessionListFrames(randomUUID(), [info], true);
     this.sessions.set(id, {
       socket,
-      info: messageSender(info),
-      // A woken generation registers no topics; the parked identity's owner keeps them.
-      topics: resumed?.topics ?? new TopicSnapshot(info),
-      topicFrames,
+      info,
       lastMessages: msg.lastMessages === true,
       ...this.parking.features(msg),
       receiptReads: msg.receiptReads === 1,
@@ -193,7 +215,6 @@ class IntercomBroker {
       ...this.parking.capabilities(msg),
       receiptReads: 1,
       ...(msg.guardedDelivery === 1 ? { guardedDelivery: 1 } : {}),
-      ...(topicFrames ? { topicsSupported: true, topicFrames: true } : {}),
     });
     this.parking.registered(id, resumed);
   }
@@ -206,34 +227,9 @@ class IntercomBroker {
     this.lastMessages.disconnected(sessionId);
     if (!this.parking.closed(sessionId)) {
       this.sessions.delete(sessionId);
-      this.replacements.disconnected(sessionId);
       this.broadcast({ type: "session_left", sessionId }, session.info);
     }
     this.scheduleShutdownCheck();
-  }
-
-  private planPublications(
-    fromId: string,
-    from: SessionInfo,
-    publication?: TopicUpdate,
-  ): Array<{ to: string; message: Message }> {
-    const deliveries: Array<{ to: string; message: Message }> = [];
-    if (!publication) {
-      return deliveries;
-    }
-    for (const target of this.sessions.values()) {
-      const subscription = target.topics.subscription(publication.topic);
-      if (target.info.id === fromId || !subscription || !canSeeSession(from, target.info)) {
-        continue;
-      }
-      const message = publicationMessage(publication, subscription.awaitRelease === true);
-      const error = this.validateDeliveryPayload(from, message, target);
-      if (error !== null) {
-        throw new Error(error);
-      }
-      deliveries.push({ to: target.info.id, message });
-    }
-    return deliveries;
   }
 
   private list(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
@@ -246,47 +242,13 @@ class IntercomBroker {
       if (!session) {
         throw new Error("Sender session not found");
       }
-      const prepared = session.topics.prepare(msg.change, session.topicFrames);
-      const nextInfo = prepared.restore
-        ? session.info
-        : session.topics.snapshot(session.info, prepared);
-      const from = messageSender(nextInfo);
-      const deliveries = this.planPublications(currentId, from, preparedPublication(prepared));
-      // Validate every frame before committing state or delivering publications.
-      if (prepared.restore) {
-        session.topics.validateRestore(session.info, prepared, requestId);
-      }
-      const infos = prepared.restore
-        ? []
-        : [...this.sessions.values()]
-            .filter((entry) => canSeeSession(from, entry.info))
-            .map((entry) => {
-              if (entry === session) {
-                return nextInfo;
-              }
-              return msg.stream === true ? entry.topics.snapshot(entry.info) : entry.info;
-            });
-      const frames = snapshotFrames(requestId, infos, msg.stream === true);
-      const last = frames.pop();
-      session.topics.commit(prepared);
-      session.info = messageSender(nextInfo);
-      const receipts: Array<SessionSnapshot["receipts"][number]> = [];
-      for (const { to, message } of deliveries) {
-        receipts.push({ to, ...this.sendToSession(currentId, to, from, message) });
-      }
+      const infos = [...this.sessions.values()]
+        .filter((entry) => canSeeSession(session.info, entry.info))
+        .map((entry) => entry.info);
+      const frames = sessionListFrames(requestId, infos, msg.stream === true);
       for (const frame of frames) {
         writeMessage(socket, frame);
       }
-      for (const receipt of receipts) {
-        writeMessage(socket, {
-          type: "sessions",
-          requestId,
-          sessions: [],
-          receipts: [receipt],
-          more: true,
-        });
-      }
-      writeMessage(socket, last);
     } catch (error) {
       writeMessage(socket, {
         type: "sessions",
@@ -329,12 +291,7 @@ class IntercomBroker {
         return;
       }
       this.touchActivity(currentId, true);
-      const receipt = this.sendToSession(
-        currentId,
-        target.info.id,
-        messageSender(fromSession.info),
-        message,
-      );
+      const receipt = this.sendToSession(target.info.id, fromSession.info, message);
       writeMessage(socket, deliveryAcknowledgement(receipt));
       return;
     }
@@ -354,7 +311,7 @@ class IntercomBroker {
       return;
     }
     const update: Record<string, unknown> = {
-      ...session.topics.snapshot(session.info),
+      ...session.info,
       lastSeen: Date.now(),
     };
     for (const key of [
@@ -369,8 +326,6 @@ class IntercomBroker {
       "gitRepo",
       "gitBranch",
       "workingOn",
-      "subscriptions",
-      "topics",
       "applicationGuard",
     ]) {
       if (msg[key] !== undefined) {
@@ -393,28 +348,16 @@ class IntercomBroker {
     if (!nextInfo) {
       throw new Error("Invalid presence update");
     }
-    snapshotFrames(randomUUID(), [nextInfo], true);
-    if (msg.topics !== undefined || msg.subscriptions !== undefined) {
-      session.topics = new TopicSnapshot(nextInfo);
-    }
-    session.info = messageSender(nextInfo);
+    sessionListFrames(randomUUID(), [nextInfo], true);
+    session.info = nextInfo;
   }
 
-  private sendToSession(
-    fromId: string,
-    toId: string,
-    from: SessionInfo,
-    message: Message,
-  ): SendResult {
+  private sendToSession(toId: string, from: SessionInfo, message: Message): SendResult {
     const target = this.sessions.get(toId);
-    if (target && target.parked === undefined && shouldReplaceDelivery(message, target.info)) {
-      return this.queueReplaceDelivery(fromId, toId, from, message);
-    }
     const reason = this.deliverMessage(toId, from, message);
     if (reason !== null) {
       return { id: message.id, accepted: false, delivered: false, reason };
     }
-    this.replacements.supersede(fromId, toId, message);
     const queued = target?.parked !== undefined;
     return {
       id: message.id,
@@ -438,48 +381,15 @@ class IntercomBroker {
     };
   }
 
-  private queueReplaceDelivery(
-    fromId: string,
-    toId: string,
-    from: SessionInfo,
-    message: Message,
-  ): SendResult {
-    const validationError = this.validateDeliveryPayload(from, message, this.sessions.get(toId));
-    if (validationError !== null) {
-      return { id: message.id, accepted: false, delivered: false, reason: validationError };
-    }
-    this.replacements.stage(fromId, toId, from, message);
-    return {
-      id: message.id,
-      accepted: true,
-      delivered: false,
-      queued: true,
-      reason: "Queued for replace-mode delivery",
-    };
-  }
-
-  /** One admission rule; retained input is checked as the uncompacted envelope any later
-   * transport generation accepts. */
-  private validateDeliveryPayload(
-    from: SessionInfo,
-    message: Message,
-    target: ConnectedSession | undefined,
-  ): string | null {
-    const compact = target?.parked === undefined && target?.topicFrames === true;
-    return (
-      validateIntercomMessageSize({
-        type: "message",
-        from: messageSender(from),
-        message: compact ? compactTopicMessage(message) : message,
-      })?.message ?? null
-    );
+  private validateDeliveryPayload(from: SessionInfo, message: Message): string | null {
+    return validateIntercomMessageSize({ type: "message", from, message })?.message ?? null;
   }
 
   private deliverMessage(toId: string, from: SessionInfo, message: Message): string | null {
     const target = this.sessions.get(toId);
     const refused =
       guardedDeliveryError(this.sessions, toId, message) ??
-      this.validateDeliveryPayload(from, message, target);
+      this.validateDeliveryPayload(from, message);
     if (refused !== null || this.parking.retain(target, from, message)) {
       return refused;
     }
@@ -488,11 +398,7 @@ class IntercomBroker {
     }
     this.touchActivity(toId, true);
     try {
-      writeMessage(target.socket, {
-        type: "message",
-        from: messageSender(from),
-        message: target.topicFrames ? compactTopicMessage(message) : message,
-      });
+      writeMessage(target.socket, { type: "message", from, message });
       return null;
     } catch (error) {
       return error instanceof Error ? error.message : errorMessage(error);

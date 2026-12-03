@@ -23,7 +23,6 @@ import {
   safeLabel,
 } from "../validation.ts";
 import { validateIntercomMessageSize, writeMessage } from "./framing.ts";
-import { messageSender } from "./snapshots.ts";
 import { findSessions } from "./targets.ts";
 
 export type NativeReadQuery = LastMessageQuery | ReceiptQuery;
@@ -48,8 +47,6 @@ function isNativeReceipt(value: unknown): value is NativeReceipt {
 }
 function receiptPublication(value: UnknownRecord): boolean {
   return (
-    typeof value.delivery === "string" &&
-    ["queue", "steer", "passive"].includes(value.delivery) &&
     (value.guard === undefined || isDeliveryGuard(value.guard)) &&
     (value.replyHint === undefined || isPublicationReplyHint(value.replyHint))
   );
@@ -231,9 +228,9 @@ export class LastMessageRelay {
     const frame = {
       type: "last_request" as const,
       requestId: token,
-      from: messageSender(from.info),
+      from: from.info,
       query: message.query,
-      parked: delegated === undefined ? undefined : messageSender(delegated.target.info),
+      parked: delegated?.target.info,
     };
     const error =
       unavailable(targets, message.to, this.pending.size, { query: message.query, via }) ??

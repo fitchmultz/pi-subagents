@@ -4,12 +4,7 @@ export const REMOTE_CLI_MODEL = "remote-cli";
 export const REMOTE_BRIDGE_MODEL = "remote-bridge";
 
 export function validReturnAddress(value: Readonly<Record<string, unknown>>): boolean {
-  return (
-    value.returnAddress === undefined ||
-    (isAddressName(value.returnAddress) &&
-      value.expectsReply !== true &&
-      value.replyTo === undefined)
-  );
+  return value.returnAddress === undefined || isAddressName(value.returnAddress);
 }
 
 function validDurableMailbox(value: Readonly<Record<string, unknown>>): boolean {

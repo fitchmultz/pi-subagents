@@ -121,7 +121,7 @@ function runNodeTest(label, files, timeoutMs, concurrency) {
     join(process.platform === "android" ? tmpdir() : "/tmp", "pi-subagents-"),
   );
   const env = sanitizedEnv();
-  env.PI_SUBAGENT_TEMP_ROOT = tempRoot;
+  env.PI_SUBAGENTS_TEST_SUITE_HOME = tempRoot;
   env.PI_INTERCOM_RUNTIME_DIR = join(tempRoot, "ic");
   env.HOME = tempRoot;
   delete env.PI_CODING_AGENT_DIR;

@@ -292,10 +292,6 @@ nodeTest(
           ["send", { to: peer.sessionId, message: "unsafe", type: "unregister" }],
           ["presence", {}],
           ["send", { to: peer.sessionId, message: "bad\u001bcontrol" }],
-          ...[null, "true", 1, {}, []].map(
-            (passive) =>
-              ["send", { to: peer.sessionId, message: "invalid passive flag", passive }] as const,
-          ),
           ["ask", { to: peer.sessionId, message: "invalid passive ask", passive: true }],
           ["reply", { replyTo: "missing", message: "invalid passive reply", passive: true }],
         ] as const) {
@@ -347,7 +343,7 @@ nodeTest(
           text(sent.body.id),
           /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
         );
-        assert.equal(received.message.delivery, "steer");
+        assert.equal(Object.hasOwn(received.message, "delivery"), false);
         for (const passive of [false, true]) {
           const messageId = passive ? " exact HTTP passive ID " : "x".repeat(512);
           const incoming = nextMessage(peer);
@@ -361,43 +357,42 @@ nodeTest(
           assert.equal(receipt.body.id, messageId);
           const delivered = await incoming;
           assert.equal(delivered.message.id, messageId);
-          assert.equal(delivered.message.delivery, passive ? "passive" : "steer");
+          assert.equal(Object.hasOwn(delivered.message, "delivery"), false);
           assert.equal(delivered.message.content.text, `HTTP passive=${passive}`);
         }
         for (const messageId of [undefined, " exact CLI passive ID ", "c".repeat(512)]) {
-          const passiveIncoming = nextMessage(peer);
+          const cliIncoming = nextMessage(peer);
           const output = await exec(
             process.execPath,
             [
               join(repo, "scripts/intercom-remote.mjs"),
               "send",
-              "--passive",
               ...(messageId === undefined ? [] : ["--id", messageId]),
               "--to",
               text(peer.sessionId),
               "--message",
-              "CLI passive\nexact text",
+              "CLI steer\nexact text",
             ],
             { env: cliEnv },
           );
-          const passiveReceipt = json(output.stdout);
-          assert.equal(passiveReceipt.accepted, true);
+          const cliReceipt = json(output.stdout);
+          assert.equal(cliReceipt.accepted, true);
           if (messageId === undefined) {
             assert.match(
-              text(passiveReceipt.id),
+              text(cliReceipt.id),
               /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
             );
-            assert.notEqual(passiveReceipt.id, sent.body.id);
+            assert.notEqual(cliReceipt.id, sent.body.id);
           } else {
-            assert.equal(passiveReceipt.id, messageId);
+            assert.equal(cliReceipt.id, messageId);
           }
-          const passiveMessage = await passiveIncoming;
-          assert.equal(passiveMessage.message.id, passiveReceipt.id);
-          assert.equal(passiveMessage.message.delivery, "passive");
-          assert.equal(passiveMessage.message.content.text, "CLI passive\nexact text");
+          const cliMessage = await cliIncoming;
+          assert.equal(cliMessage.message.id, cliReceipt.id);
+          assert.equal(Object.hasOwn(cliMessage.message, "delivery"), false);
+          assert.equal(cliMessage.message.content.text, "CLI steer\nexact text");
         }
         await assert.rejects(
-          exec(process.execPath, [join(repo, "scripts/intercom-remote.mjs"), "ask", "--passive"], {
+          exec(process.execPath, [join(repo, "scripts/intercom-remote.mjs"), "ask"], {
             env: cliEnv,
           }),
           /Choose an action/,
@@ -504,22 +499,20 @@ nodeTest(
           assert.equal(sent.body.accepted, true);
           const question = await receiving;
           assert.equal(question.message.id, "correlated-question");
-          assert.equal(question.message.expectsReply, true);
+          assert.equal(Object.hasOwn(question.message, "expectsReply"), false);
           const unrelated = await intruder.send(question.from.id, {
             text: "another sender",
-            replyTo: question.message.id,
           });
           const reply = await peer.send(question.from.id, {
             text: "correlated answer",
-            replyTo: question.message.id,
           });
           await activeBridge.wait(new RegExp(`"messageId":"${reply.id}"`));
           const page = messages((await api("inbox")).body);
           assert.deepEqual(
-            page.map((item) => [item.from.id, item.message.id, item.message.replyTo]),
+            page.map((item) => [item.from.id, item.message.id, item.message.content.text]),
             [
-              [intruder.sessionId, unrelated.id, "correlated-question"],
-              [peer.sessionId, reply.id, "correlated-question"],
+              [intruder.sessionId, unrelated.id, "another sender"],
+              [peer.sessionId, reply.id, "correlated answer"],
             ],
           );
           assert.deepEqual(messages((await api("inbox")).body), page);
@@ -771,10 +764,19 @@ nodeTest(
         ["--config", join(root, "keys/config.json"), "--audit", audit],
         env,
       );
-      const current = () =>
-        existsSync(previous)
-          ? readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map(json)
-          : [];
+      const current = () => {
+        if (!existsSync(previous)) {
+          return [];
+        }
+        try {
+          return readFileSync(audit, "utf8").trim().split("\n").filter(Boolean).map(json);
+        } catch (error) {
+          if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+            return [];
+          }
+          throw error;
+        }
+      };
       await waitFor(
         () => current().some((row) => row.event === "listening"),
         "the listening event in a new audit generation",
@@ -849,7 +851,7 @@ nodeTest(
       const first = await bridgeApi(bridge, credential);
       const remoteId = text((await first.api("register", {})).body.sessionId);
       const notice = await peer.send(remoteId, { text: "keep through cold restart" });
-      const question = await peer.send(remoteId, { text: "saved obligation", expectsReply: true });
+      const question = await peer.send(remoteId, { text: "saved obligation" });
       await bridge.wait(new RegExp(`"messageId":"${question.id}"`));
       const received = messages((await first.api("inbox")).body);
       assert.deepEqual(
@@ -908,7 +910,7 @@ nodeTest(
             true,
           );
           const answer = await receiving;
-          assert.equal(answer.message.replyTo, question.id);
+          assert.equal(answer.message.content.text, "saved sender answer");
           assert.equal(answer.from.id, remoteId);
           assert.equal(messages((await api("inbox")).body).length, 0);
           await peer.send(remoteId, {
@@ -927,11 +929,11 @@ nodeTest(
           const outgoing = await receivingQuestion;
           const reply = await peer.send(remoteId, {
             text: "durable outgoing answer",
-            replyTo: outgoing.message.id,
           });
           await bridge?.wait(new RegExp(`"messageId":"${reply.id}"`));
           assert.equal(firstMessage((await api("inbox")).body).message.id, reply.id);
           await api("ack", { ids: [reply.id] });
+          assert.equal(outgoing.message.id, "durable-question");
         },
       );
 
@@ -953,8 +955,7 @@ nodeTest(
           });
           await bridge.wait(/"event":"fixture_inbox"/, offset);
           const passive = await peer.send(remoteId, {
-            text: "passive release after durable admission",
-            delivery: "passive",
+            text: "FYI: release after durable admission",
           });
           const released = await waiting;
           assert.equal(released.status, 200);
@@ -962,7 +963,7 @@ nodeTest(
             messages(released.body).map((item) => item.message.id),
             [passive.id],
           );
-          assert.equal(firstMessage(released.body).message.delivery, "passive");
+          assert.equal(Object.hasOwn(firstMessage(released.body).message, "delivery"), false);
           await bridge.wait(
             new RegExp(`"requestId":"${text(released.body.requestId)}".*"result":"ok"`),
             auditFrom,
@@ -998,7 +999,7 @@ nodeTest(
           assert.deepEqual(cliImmediate.messages, released.body.messages);
           await api("ack", { ids: [passive.id] });
 
-          const ask = await peer.send(remoteId, { text: "retained ask", expectsReply: true });
+          const ask = await peer.send(remoteId, { text: "retained ask" });
           await bridge.wait(new RegExp(`"messageId":"${ask.id}"`));
           const tail = text((await api("inbox")).body.nextCursor);
           assert.deepEqual((await api("ack", { ids: [ask.id] })).body.acked, [ask.id]);
@@ -1014,7 +1015,6 @@ nodeTest(
           await peer.send(remoteId, {
             text: "duplicate retained ask must not cause a read spin",
             messageId: ask.id,
-            expectsReply: true,
           });
           await bridge.wait(new RegExp(`"messageId":"${ask.id}".*"result":"duplicate"`), offset);
           await api("list"); // Owner processed the duplicate before this negative assertion.
@@ -1025,7 +1025,6 @@ nodeTest(
           await bridge.wait(new RegExp(`"event":"fixture_inbox".*"after":${futureCursor}`), offset);
           const activeNotice = await peer.send(remoteId, {
             text: "active cursor release",
-            delivery: "steer",
           });
           const page = (await next).body;
           assert.deepEqual(
@@ -1034,7 +1033,7 @@ nodeTest(
           );
           const releasedNotice = firstMessage(page);
           assert.equal(releasedNotice.message.content.text, "active cursor release");
-          assert.equal(releasedNotice.message.delivery, "steer");
+          assert.equal(Object.hasOwn(releasedNotice.message, "delivery"), false);
           const unmatched = (await future).body;
           assert.deepEqual(messages(unmatched), []);
           assert.equal(unmatched.nextCursor, futureCursor, "notifications never advance a cursor");
@@ -1068,7 +1067,7 @@ nodeTest(
             replyTo: ask.id,
             message: "answer stored obligation",
           });
-          assert.equal((await receiving).message.replyTo, ask.id);
+          assert.equal((await receiving).message.content.text, "answer stored obligation");
         },
       );
 
@@ -1097,9 +1096,9 @@ nodeTest(
             (await peer.listSessions()).find((row) => row.id === remoteId)?.name,
             "grok-bot",
           );
+          assert.equal(outgoing.message.content.text, "survive read cancellation");
           const reply = await peer.send(remoteId, {
             text: "ask remained live",
-            replyTo: outgoing.message.id,
           });
           await bridge.wait(new RegExp(`"messageId":"${reply.id}"`));
           assert.equal(firstMessage((await api("inbox")).body).message.id, reply.id);
@@ -1276,7 +1275,6 @@ nodeTest(
           const ordinary = await peer.send(remoteId, { text: "across lease and outage" });
           const obligation = await peer.send(remoteId, {
             text: "reply after reconnect",
-            expectsReply: true,
           });
           await bridge.wait(new RegExp(`"messageId":"${obligation.id}"`));
           const beforeLease = messages((await api("inbox")).body);
@@ -1336,7 +1334,7 @@ nodeTest(
           assert.equal(legacySend.status, 200);
           const { message: deliveredLegacy } = await incomingLegacy;
           assert.equal(deliveredLegacy.content.text, "legacy-grok-box-steer");
-          assert.equal(deliveredLegacy.delivery, "steer");
+          assert.equal(Object.hasOwn(deliveredLegacy, "delivery"), false);
           assert.equal((await api("inbox?after=9007199254740991&waitMs=5")).status, 200);
           const beforeDisconnect = bridge.output().length;
           assertDefined(broker);
@@ -1376,7 +1374,7 @@ nodeTest(
             ).body.accepted,
             true,
           );
-          assert.equal((await receiving).message.replyTo, obligation.id);
+          assert.equal((await receiving).message.content.text, "obligation settled");
         },
       );
 
@@ -1668,18 +1666,108 @@ nodeTest(
         ).stdout,
       );
     try {
+      const legacyDbPath = join(root, `${"A".repeat(64)}.sqlite`);
+      const legacyDb = new DatabaseSync(legacyDbPath);
+      try {
+        legacyDb.exec(`
+          CREATE TABLE mailbox(
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            envelope TEXT,
+            bytes INTEGER NOT NULL,
+            receivedAt INTEGER NOT NULL,
+            acked INTEGER NOT NULL DEFAULT 0,
+            ask INTEGER NOT NULL,
+            notified INTEGER NOT NULL DEFAULT 1
+          );
+          CREATE INDEX asks ON mailbox(ask) WHERE ask=1 AND acked=0;
+          INSERT INTO mailbox(id,envelope,bytes,receivedAt,acked,ask,notified)
+          VALUES('pre-psa-231','{"from":{"id":"saved-sender","cwd":"/fixture","model":"fixture"},"message":{"id":"pre-psa-231","timestamp":0,"expectsReply":true,"replyTo":"old","content":{"text":"migrated row"}}}',180,100,0,1,0);
+        `);
+      } finally {
+        legacyDb.close();
+      }
+      chmodSync(legacyDbPath, 0o600);
       const first = await run(`
       const from = {id:"saved-sender",cwd:"/fixture",model:"fixture"};
+      const migrated = mailbox.page(0,256);
       mailbox.add({from,message:{id:"notice",timestamp:1,content:{text:"notice payload"}}});
-      mailbox.add({from,message:{id:"ask",timestamp:2,expectsReply:true,content:{text:"ask payload"}}});
-      const ack = mailbox.ack(["notice","ask"]);
-      console.log(JSON.stringify({ack,inbox:mailbox.page(0,256),wake:mailbox.pendingNotifications()}));
+      mailbox.add({from,message:{id:"ask",timestamp:2,content:{text:"ask payload"}}});
+      const ack = mailbox.ack(["pre-psa-231","notice","ask"]);
+      console.log(JSON.stringify({migrated,ack,inbox:mailbox.page(0,256),wake:mailbox.pendingNotifications()}));
     `);
-      assert.deepEqual(record(first.ack).acked, ["notice", "ask"]);
+      const [migratedRow] = messages(record(first.migrated));
+      assertDefined(migratedRow);
+      assert.equal(migratedRow.message.id, "pre-psa-231");
+      assert.equal(Object.hasOwn(record(migratedRow.message), "expectsReply"), false);
+      assert.equal(Object.hasOwn(record(migratedRow.message), "replyTo"), false);
+      const migratedDb = new DatabaseSync(join(root, `${"A".repeat(64)}.sqlite`));
+      try {
+        const columns = migratedDb.prepare("PRAGMA table_info(mailbox)").all();
+        assert.equal(
+          columns.some((col) => col.name === "ask"),
+          true,
+          "retains ask column so prior-release bridge rollback stays openable",
+        );
+        // Simulate rolling back to the prior compiled bridge release (`CREATE INDEX asks` + `INSERT ... ask`).
+        migratedDb.exec("CREATE INDEX IF NOT EXISTS asks ON mailbox(ask) WHERE ask=1 AND acked=0;");
+        migratedDb
+          .prepare(
+            'INSERT INTO mailbox(id,envelope,bytes,ask,receivedAt,notified) VALUES(\'rollback-probe\',\'{"from":{"id":"saved-sender","cwd":"/fixture","model":"fixture"},"message":{"id":"rollback-probe","timestamp":5,"content":{"text":"rollback"}}}\',140,1,200,1)',
+          )
+          .run();
+        migratedDb.prepare("DELETE FROM mailbox WHERE id='rollback-probe'").run();
+      } finally {
+        migratedDb.close();
+      }
+      // Also verify an intermediate database lacking `ask` restores the column and `asks` index on open.
+      const asklessDbPath = join(root, `${"B".repeat(64)}.sqlite`);
+      const asklessDb = new DatabaseSync(asklessDbPath);
+      try {
+        asklessDb.exec(`
+          CREATE TABLE mailbox(
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            envelope TEXT,
+            bytes INTEGER NOT NULL,
+            receivedAt INTEGER NOT NULL,
+            acked INTEGER NOT NULL DEFAULT 0,
+            notified INTEGER NOT NULL DEFAULT 1
+          );
+        `);
+      } finally {
+        asklessDb.close();
+      }
+      chmodSync(asklessDbPath, 0o600);
+      await exec(process.execPath, [
+        "--input-type=module",
+        "-e",
+        `import { Mailbox } from ${JSON.stringify(module)};
+           const mb = new Mailbox(${JSON.stringify(root)}, ${JSON.stringify("B".repeat(64))}, true);
+           mb.add({from:{id:"s",cwd:"/f",model:"m"},message:{id:"restored",timestamp:1,content:{text:"ok"}}});
+           mb.close();`,
+      ]);
+      const restoredDb = new DatabaseSync(asklessDbPath);
+      try {
+        const cols = restoredDb.prepare("PRAGMA table_info(mailbox)").all();
+        assert.equal(
+          cols.some((col) => col.name === "ask"),
+          true,
+        );
+        const idxs = restoredDb.prepare("PRAGMA index_list(mailbox)").all();
+        assert.equal(
+          idxs.some((idx) => idx.name === "asks"),
+          true,
+        );
+      } finally {
+        restoredDb.close();
+      }
+      assert.deepEqual(record(first.ack).acked, ["pre-psa-231", "notice", "ask"]);
       assert.deepEqual(messages(record(first.inbox)), []);
       assert.deepEqual(record(first.wake).messages, []);
       const second = await run(`
       const restored = mailbox.pendingNotifications();
+      mailbox.retireNotification("pre-psa-231");
       mailbox.retireNotification("notice");
       mailbox.retireNotification("ask");
       const from = {id:"saved-sender",cwd:"/fixture",model:"fixture"};

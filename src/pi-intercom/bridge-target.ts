@@ -5,7 +5,7 @@ import type { SessionInfo } from "./types.ts";
 export function bridgeSessionList(
   peers: readonly SessionInfo[],
 ): readonly (SessionInfo & { readonly target: string })[] {
-  return peers.map(({ topics: _topics, subscriptions: _subscriptions, ...entry }) => ({
+  return peers.map((entry) => ({
     ...entry,
     target: formatSessionTarget(entry, peers),
   }));

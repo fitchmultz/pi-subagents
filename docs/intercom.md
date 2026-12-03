@@ -109,7 +109,7 @@ or session replacement, not on transport reconnect. Peer IDs still belong to
 the broker. Two current mains for one root make guarded sends ambiguous.
 
 A guarded send requires an exact peer ID, a caller-recorded original message ID,
-`expectsReply:false`, and
+and
 `guard:{rootSessionId,peerId,incarnation,applicationGuard}`. The broker checks
 the complete binding before routing; the native recipient checks again before
 initial admission, before its first checkpoint or immediate placement. Children
@@ -404,15 +404,15 @@ keep native sender labeling during cross-device sends.
 intercom({ action: "send", to: "reviewer", message: "Check refresh-token rotation." });
 ```
 
-Every `intercom` tool `send` uses **steer** delivery: it wakes an idle
+Every Intercom `send` uses **steer** delivery: it wakes a dormant or idle
 recipient or reaches busy work at the next tool boundary. Print-mode recipients
 use the same rule. Inbound native messages display both the sender's name and
 exact peer ID (or `name@device` for cross-device sends) in the header so a peer
 that needs to respond can call `intercom({ action: "send", to: "...", message: "..." })`
 directly.
-The LLM tool does not expose `delivery`, `passive`, `queueMode`, or `threadId`
-(programmatic broker/bridge clients using `@fitchmultz/pi-subagents/intercom-client`
-retain explicit wire delivery modes).
+There are no passive, queued, or replace delivery modes anywhere on Intercom;
+broker and bridge handlers ignore unknown legacy JSON fields if an older remote
+peer sends them and deliver every message as immediate steering.
 
 Do not send acknowledgements, thanks or receipts that need no action, and do not
 reply to a message that needs none. A send to an idle recipient costs it a full
@@ -482,7 +482,7 @@ returns `receipt_not_found`, which proves neither no effect nor task success.
 Missing handlers are unsupported; there is no packaged parser fallback.
 
 The version-1 receipt contains the exact root and message ID, original sender
-peer/root/incarnation where recorded, requested delivery, received timestamp,
+peer/root/incarnation where recorded, received timestamp,
 checkpoint entry ID, selected guard and publication-hint fields, and
 `textSha256`. That hash is lowercase SHA-256 of the exact raw sender text encoded
 as UTF-8, before banners, hints, or newline/Unicode normalization. It is computed
@@ -540,8 +540,6 @@ try {
   const result = await client.send(savedTarget.peerId, {
     messageId: savedMessageId,
     text: savedText,
-    expectsReply: false,
-    delivery: "steer",
     guard: savedTarget, // rootSessionId, peerId, incarnation, applicationGuard
     replyHint: {
       tool: "my_publication_tool",
@@ -577,7 +575,7 @@ report current transport state, not recipient activity or successful work.
 `disconnect()` closes this socket and joins its cleanup; reconnect explicitly
 with a new `connectIntercom` call. There are no reconnect or resend timers.
 
-Public sends require an original message ID, explicit delivery, `expectsReply:false`
+Public sends require an original message ID
 and the complete exact guard. Concurrent sends with one pending ID reject rather
 than replacing its acknowledgement waiter. Invalid inputs, old capability
 negotiation, stale consent/context and ambiguous roots never downgrade to an
@@ -606,12 +604,12 @@ branch changes, shutdown, and fresh-process recovery must not fabricate receipts
 or adopt another native session's pending messages.
 
 An already-admitted message ID cannot publish a second copy. The same applies to deliberately
-replaced/discarded queued messages, including native journal restoration. A new ID
+discarded queued messages, including native journal restoration. A new ID
 is a new input even if its text is identical. This recipient-side deduplication is
 not an end-to-end exactly-once guarantee for arbitrary tool side effects.
 
-Idle recovery preserves admission order within the non-passive backlog and wakes
-once on its last item; passive breadcrumbs are appended before that waking work.
+Idle recovery preserves admission order within the backlog and wakes
+once on its last item.
 A busy recipient's steer is handed to Pi's native
 queue and consumed at its next tool boundary; no extension probe asks another
 tool to give up the turn.

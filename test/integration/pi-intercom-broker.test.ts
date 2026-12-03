@@ -15,12 +15,7 @@ import {
 } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { array, assertDefined, json, record, text } from "../support/assertions.ts";
-import type {
-  LastMessageQuery,
-  Message,
-  SessionInfo,
-  TopicUpdate,
-} from "../../src/pi-intercom/types.ts";
+import type { LastMessageQuery, Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 
 function isolatedAgent(t: TestContext): void {
@@ -35,10 +30,6 @@ function isolatedAgent(t: TestContext): void {
     }
     rmSync(directory, { recursive: true, force: true });
   });
-}
-
-function topic(name: string, body = "current state", revision = 1): TopicUpdate {
-  return { topic: name, text: body, event: "update", revision, updatedAt: 1 };
 }
 
 async function startBroker(t: TestContext): Promise<ChildProcess> {
@@ -62,158 +53,8 @@ async function startBroker(t: TestContext): Promise<ChildProcess> {
   return broker;
 }
 
-nodeTest(
-  "broker restores transactionally with exact cached frame limits and ordered records",
-  async (t) => {
-    isolatedAgent(t);
-    const observer = new IntercomClient();
-    observer.on("error", (error: Error) => assert.fail(error.message));
-    // After hooks run in registration order; disconnect before the broker shutdown below.
-    t.after(() => observer.disconnect());
-    await startBroker(t);
-    const socket = net.connect(prepareBrokerSocketPath());
-    socket.on("error", () => {
-      // Protocol failures are asserted through responses and client disconnection below.
-    });
-    t.after(() => socket.destroy());
-    await once(socket, "connect");
-    const received = new EventEmitter();
-    socket.on(
-      "data",
-      createMessageReader(
-        (value) => {
-          received.emit("packet", value);
-        },
-        (error) => {
-          socket.destroy(error);
-        },
-      ),
-    );
-    const request = async (value: unknown) => {
-      const response = once(received, "packet");
-      writeMessage(socket, value);
-      const packets: unknown = await response;
-      return record(array(packets)[0]);
-    };
-    const initial = [
-      topic("duplicate", "first"),
-      topic("duplicate", "last"),
-      topic("largest", "日".repeat(1000)),
-    ];
-    const registered = await request({
-      type: "register",
-      requestedId: "restore-owner",
-      topicFrames: true,
-      session: { cwd: "/synthetic", model: "synthetic", topics: initial, subscriptions: [] },
-    });
-    assert.equal(registered.sessionId, "restore-owner");
-    await observer.connect({ cwd: "/observer", model: "synthetic" });
-    const observed = async () => {
-      const row = (await observer.listSessions()).find((info) => info.id === "restore-owner");
-      assertDefined(row);
-      return row;
-    };
-    assert.deepEqual(
-      (await observed()).topics,
-      initial,
-      "registration preserves original rows until mutation",
-    );
-    const restore = (change: unknown, requestId = "restore-request") =>
-      request({ type: "list", requestId, stream: true, change });
-    const ack = await restore({ action: "restore", topic: topic("new", "new state") });
-    assert.deepEqual(ack.sessions, [], "restore acknowledgements never echo the registry");
-    assert.equal(ack.more, false);
-    assert.deepEqual((await observed()).topics, [
-      initial[1],
-      initial[2],
-      topic("new", "new state"),
-    ]);
-    await restore({ action: "restore", topic: topic("duplicate", "stale", 1) });
-    await restore({ action: "restore", topic: topic("duplicate", "newer", 3) });
-    await restore({ action: "restore", subscription: { topic: "new", awaitRelease: true } });
-    const before = await observed();
-    assert.deepEqual(before.topics, [
-      topic("duplicate", "newer", 3),
-      initial[2],
-      topic("new", "new state"),
-    ]);
-    assert.deepEqual(before.subscriptions, [{ topic: "new", awaitRelease: true }]);
-
-    // The incoming request fits, but its long escaped ID makes an existing topic's reply too large.
-    const longRequestId = '"'.repeat((MAX_FRAME_SIZE_BYTES - 1024) / 2);
-    const denied = await restore(
-      { action: "restore", topic: topic("not-committed") },
-      longRequestId,
-    );
-    assert.match(text(denied.error), /message too large/);
-    assert.deepEqual((await observed()).topics, before.topics);
-    assert.deepEqual((await observed()).subscriptions, before.subscriptions);
-
-    // Replacing the largest row must lower the cached maximum, not retain a false rejection.
-    const correction = await restore(
-      { action: "restore", topic: topic("largest", "small", 2) },
-      longRequestId,
-    );
-    assert.equal(correction.error, undefined);
-    const invalid = await restore({
-      action: "restore",
-      topic: { ...topic("invalid"), revision: 0 },
-    });
-    assert.match(text(invalid.error), /Invalid topic change/);
-    const final = await observed();
-    assert.deepEqual(final.topics, [
-      topic("duplicate", "newer", 3),
-      topic("largest", "small", 2),
-      topic("new", "new state"),
-    ]);
-    assert.deepEqual(final.subscriptions, before.subscriptions);
-
-    writeMessage(socket, { type: "presence", status: "idle" });
-    const legacy = await request({ type: "list", requestId: "presence-barrier", stream: false });
-    assert.equal(array(legacy.sessions).length, 2);
-    for (const row of array(legacy.sessions)) {
-      assert.equal(Object.hasOwn(record(row), "topics"), false);
-      assert.equal(Object.hasOwn(record(row), "subscriptions"), false);
-    }
-    const identityUpdate = await observed();
-    assert.equal(identityUpdate.status, "idle");
-    assert.deepEqual(identityUpdate.topics, final.topics);
-    assert.deepEqual(identityUpdate.subscriptions, final.subscriptions);
-
-    // Explicit presence replacements must invalidate the byte cache for either record kind.
-    const replacement = topic("replacement", "日".repeat(1000));
-    writeMessage(socket, { type: "presence", topics: [replacement] });
-    const topicLimit = await restore(
-      { action: "restore", topic: topic("not-committed") },
-      longRequestId,
-    );
-    assert.match(text(topicLimit.error), /message too large/);
-    assert.deepEqual((await observed()).topics, [replacement]);
-    await restore({ action: "restore", topic: topic("replacement", "small", 2) });
-    const subscription = { topic: "s".repeat(3000), awaitRelease: true };
-    writeMessage(socket, { type: "presence", subscriptions: [subscription] });
-    const subscriptionLimit = await restore(
-      { action: "restore", topic: topic("not-committed") },
-      longRequestId,
-    );
-    assert.match(text(subscriptionLimit.error), /message too large/);
-    const afterPresence = await observed();
-    assert.deepEqual(afterPresence.topics, [topic("replacement", "small", 2)]);
-    assert.deepEqual(afterPresence.subscriptions, [subscription]);
-  },
-);
-
-for (const outcome of [
-  "complete",
-  "broker-error",
-  "topic",
-  "subscription",
-  "receipt",
-  "identity",
-  "disconnect",
-  "timeout",
-] as const) {
-  nodeTest(`multipart client snapshots stay private through ${outcome}`, async (t) => {
+for (const outcome of ["complete", "broker-error", "identity", "disconnect", "timeout"] as const) {
+  nodeTest(`session list responses stay private through ${outcome}`, async (t) => {
     isolatedAgent(t);
     let socket: net.Socket | undefined;
     let requestId: unknown;
@@ -223,8 +64,6 @@ for (const outcome of [
       cwd: "/synthetic",
       model: "synthetic",
     };
-    const first = topic("first"),
-      second = topic("second");
     const server = net.createServer((peer) => {
       socket = peer;
       peer.on("error", () => {
@@ -239,23 +78,9 @@ for (const outcome of [
               writeMessage(peer, {
                 type: "registered",
                 sessionId: "client-session",
-                topicsSupported: true,
-                topicFrames: true,
               });
             } else if (input.type === "list") {
               requestId = input.requestId;
-              writeMessage(peer, {
-                type: "sessions",
-                requestId,
-                sessions: [{ ...identity, topics: [], subscriptions: [] }],
-                more: true,
-              });
-              writeMessage(peer, {
-                type: "sessions",
-                requestId,
-                sessions: [{ id: identity.id, topics: [first], status: "busy" }],
-                more: true,
-              });
               writeMessage(peer, {
                 type: "message",
                 from: identity,
@@ -298,7 +123,6 @@ for (const outcome of [
         client.send("old-peer", {
           messageId: "guarded-on-old-broker",
           text: "must not be sent without negotiation",
-          expectsReply: false,
           guard: {
             peerId: "old-peer",
             rootSessionId: "old-root",
@@ -311,7 +135,7 @@ for (const outcome of [
     }
     const barrier = once(client, "message");
     let settled = false;
-    const result = client.updateTopics({ action: "subscribe", subscription: { topic: "first" } });
+    const result = client.listSessions();
     const settlement = result.then(
       () => {
         settled = true;
@@ -323,11 +147,7 @@ for (const outcome of [
       },
     );
     await barrier;
-    assert.equal(
-      settled,
-      false,
-      "actual following-message delivery proves partial rows were consumed privately",
-    );
+    assert.equal(settled, false, "actual following-message delivery proves list awaits its reply");
     assertDefined(socket);
     if (outcome === "timeout") {
       await assert.rejects(result, { code: "list_timeout" });
@@ -346,7 +166,6 @@ for (const outcome of [
         type: "sessions",
         requestId: expiredId,
         sessions: [{ ...identity, name: "expired snapshot" }],
-        more: false,
       });
       writeMessage(socket, {
         type: "message",
@@ -355,10 +174,12 @@ for (const outcome of [
       });
       await lateBarrier;
       assert.equal(nextSettled, false, "an expired response cannot complete a later request");
-      writeMessage(socket, { type: "sessions", requestId, sessions: [], more: false });
-      assert.deepEqual(await next, [
-        { ...identity, status: "busy", topics: [first], subscriptions: [] },
-      ]);
+      writeMessage(socket, {
+        type: "sessions",
+        requestId,
+        sessions: [{ ...identity, status: "busy" }],
+      });
+      assert.deepEqual(await next, [{ ...identity, status: "busy" }]);
       assert.deepEqual(errors, []);
       return;
     }
@@ -372,40 +193,15 @@ for (const outcome of [
         error: "snapshot rejected",
       });
     } else {
-      const rows: unknown[] = [
-        {
-          id: identity.id,
-          topics: [second],
-          subscriptions: [{ topic: "first", awaitRelease: true }],
-        },
-      ];
-      const receipts: unknown[] = [
-        {
-          to: "recipient",
-          id: "message",
-          accepted: true,
-          delivered: false,
-          queued: true,
-          reason: "queued",
-        },
-      ];
-      if (outcome === "topic") {
-        rows.push({ id: identity.id, topics: [{ ...second, text: "bad\u0000text" }] });
-      }
-      if (outcome === "subscription") {
-        rows.push({ id: identity.id, subscriptions: [{ topic: "first", awaitRelease: "yes" }] });
-      }
+      const rows: unknown[] = [{ ...identity, status: "busy" }];
       if (outcome === "identity") {
         rows.push({ id: identity.id, cwd: "" });
       }
-      if (outcome === "receipt") {
-        receipts.push({ to: "recipient", id: "bad", accepted: "yes", delivered: false });
-      }
-      writeMessage(socket, { type: "sessions", requestId, sessions: rows, receipts, more: false });
+      writeMessage(socket, { type: "sessions", requestId, sessions: rows });
     }
     if (outcome === "complete") {
-      const snapshot = await result;
-      const [session] = snapshot.sessions;
+      const sessions = await result;
+      const [session] = sessions;
       assert.ok(session !== undefined, "expected one session row");
       assert.equal(Object.getPrototypeOf(session), Object.prototype);
       assert.equal(Object.hasOwn(session, "__proto__"), true);
@@ -413,26 +209,7 @@ for (const outcome of [
         pendingAsks: 99,
       });
       assert.equal("pendingAsks" in session, false);
-      assert.deepEqual(snapshot, {
-        sessions: [
-          {
-            ...identity,
-            status: "busy",
-            topics: [first, second],
-            subscriptions: [{ topic: "first", awaitRelease: true }],
-          },
-        ],
-        receipts: [
-          {
-            to: "recipient",
-            id: "message",
-            accepted: true,
-            delivered: false,
-            queued: true,
-            reason: "queued",
-          },
-        ],
-      });
+      assert.deepEqual(sessions, [{ ...identity, status: "busy" }]);
       assert.deepEqual(errors, []);
     } else {
       await assert.rejects(
@@ -841,23 +618,6 @@ nodeTest(
       assert.deepEqual(await main.last(otherChild.sessionId ?? ""), { error: "Session not found" });
       await otherChild.listSessions(); // Real recipient socket barrier after the denied broker request.
       assert.equal(lastRequests, 0);
-      const messages: unknown[] = [];
-      child.on("message", (...event: unknown[]) => {
-        messages.push(event);
-      });
-      await child.updateTopics({ action: "subscribe", subscription: { topic: "coordination" } });
-      await otherChild.updateTopics({
-        action: "publish",
-        topic: topic("coordination", "foreign private state"),
-      });
-      await child.listSessions(); // Publication accepted and the recipient processed a later broker response.
-      assert.deepEqual(messages, []);
-      const publication = once(child, "message");
-      await sibling.updateTopics({
-        action: "publish",
-        topic: topic("coordination", "same-group state"),
-      });
-      await publication;
 
       // A peer cannot switch its collaboration group through a presence frame.
       assertDefined(child.sessionId);
@@ -937,7 +697,7 @@ nodeTest(
 );
 
 nodeTest(
-  "a parked child keeps its identity, topics and admitted input until one genuine wake",
+  "a parked child keeps its identity and admitted input until one genuine wake",
   async (t) => {
     isolatedAgent(t);
     const broker = await startBroker(t);
@@ -974,50 +734,20 @@ nodeTest(
       });
       child.updatePresence({ status: "idle" });
       await child.listSessions();
-      const replacement = {
-        delivery: "queue",
-        queueMode: "replace",
-        threadId: "park-transition",
-      } as const;
       const routed: string[] = [];
       child.on("message", (_from: SessionInfo, message: Message) => {
         routed.push(message.content.text);
       });
-      assert.equal(
-        (
-          await sender.send(childId, {
-            ...replacement,
-            text: "stale before parking",
-          })
-        ).queued,
-        true,
-      );
       assert.equal(await child.park(), true);
       const latest = await sender.send(childId, {
-        ...replacement,
         text: "latest while parked",
       });
       assert.deepEqual([latest.accepted, latest.delivered, latest.queued], [true, false, true]);
-      main.updatePresence({ status: "idle" });
-      await main.listSessions();
-      const window = once(main, "message");
-      assert.equal(
-        (
-          await sender.send(text(main.sessionId), {
-            ...replacement,
-            text: "later staged window",
-          })
-        ).queued,
-        true,
-      );
-      await window;
+      const flushedLive = once(child, "message");
       await child.park(false);
-      await child.listSessions();
-      await child.updateTopics({ action: "publish", topic: topic("status") });
+      await flushedLive;
       assert.equal(await child.park(), true);
       assert.deepEqual(routed, ["latest while parked"]);
-      const crumb = await sender.send(childId, { text: "breadcrumb", passive: true });
-      assert.deepEqual([crumb.accepted, crumb.delivered, crumb.queued], [true, false, true]);
       // Parked input passes the same final-envelope admission as resident delivery: this send
       // frame fits exactly, but the delivered envelope adds sender metadata.
       const probe = await sender.send(childId, { text: "x".repeat(MAX_FRAME_SIZE_BYTES) }).then(
@@ -1033,7 +763,7 @@ nodeTest(
       assert.equal((await sender.send(childId, { text: "work" })).queued, true);
       await woke;
       await main.listSessions(); // Socket barrier: any second wake would precede this reply.
-      assert.deepEqual(wakes, [childId], "passive input and exit alone never wake the child");
+      assert.deepEqual(wakes, [childId], "exit alone never wakes the child before new input");
       main.on("last_request", (request: { requestId: string; parked?: SessionInfo }) => {
         assert.equal(request.parked?.id, childId);
         main.respondLast(request.requestId, {
@@ -1083,7 +813,7 @@ nodeTest(
       const flushed = new Promise<void>((resolve) => {
         restored.on("message", (_from: SessionInfo, message: Message) => {
           received.push(message.content.text);
-          if (received.length === 2) {
+          if (received.length === 1) {
             resolve();
           }
         });
@@ -1100,12 +830,9 @@ nodeTest(
       );
       assert.equal(restored.sessionId, childId);
       await flushed;
-      assert.deepEqual(received, ["breadcrumb", "work"]);
+      assert.deepEqual(received, ["work"]);
       const row = (await returned.listSessions()).find((info) => info.id === childId);
-      assert.deepEqual(
-        array(row?.topics).map((entry) => record(entry).topic),
-        ["status"],
-      );
+      assert.equal(row?.id, childId);
     } finally {
       await Promise.all(clients.map((client) => client.disconnect()));
     }
@@ -1166,13 +893,13 @@ nodeTest(
     await child.disconnect();
 
     const firstWake = once(main, "wake_request");
-    const first = await sender.send(childId, { text: "first ask", expectsReply: true });
+    const first = await sender.send(childId, { text: "first ask" });
     assert.deepEqual([first.accepted, first.delivered, first.queued], [true, false, true]);
     assert.match(text(first.reason), /parked child/);
     const firstRequest = array(await firstWake);
     assert.equal(firstRequest[0], childId);
     const request = text(firstRequest[1]);
-    const second = await other.send(childId, { text: "second ask", expectsReply: true });
+    const second = await other.send(childId, { text: "second ask" });
     assert.equal(second.queued, true);
     await main.listSessions();
     assert.equal(wakes.length, 1, "the second input waits behind the in-flight wake");
@@ -1201,7 +928,7 @@ nodeTest(
       unnegotiated.push(notice);
     });
     const thirdWake = once(main, "wake_request");
-    const third = await legacy.send(childId, { text: "third ask", expectsReply: true });
+    const third = await legacy.send(childId, { text: "third ask" });
     assert.deepEqual([third.accepted, third.delivered, third.queued], [true, false, true]);
     assert.match(text(third.reason), /last wake failed: saved directory unavailable/);
     assert.match(text(third.reason), /may still arrive/);

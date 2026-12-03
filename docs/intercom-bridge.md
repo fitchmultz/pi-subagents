@@ -132,13 +132,13 @@ Every operation requires mTLS and the current pin. Responses include
 close before HTTP when authentication fails. There are no automatic mutation
 retries. A lost response is **UNKNOWN**, not proof that a message was unsent.
 
-| Route               | Input                                                     | Result                                                     |
-| ------------------- | --------------------------------------------------------- | ---------------------------------------------------------- |
-| `POST /v1/register` | `{}`                                                      | credential-derived `sessionId`, `name`                     |
-| `GET /v1/list`      | none                                                      | `sessionId`, peers with exact IDs/unambiguous targets      |
-| `POST /v1/send`     | `{to,message,messageId?,passive?,replyTo?,expectsReply?}` | real broker send receipt                                   |
-| `GET /v1/inbox`     | `after`, `limit=1..256`, `waitMs=0..10000`                | complete envelopes, `nextCursor`, `hasMore`, loss metadata |
-| `POST /v1/ack`      | `{ids}` (at most 256)                                     | `acked`; durable intake ownership transferred              |
+| Route               | Input                                      | Result                                                     |
+| ------------------- | ------------------------------------------ | ---------------------------------------------------------- |
+| `POST /v1/register` | `{}`                                       | credential-derived `sessionId`, `name`                     |
+| `GET /v1/list`      | none                                       | `sessionId`, peers with exact IDs/unambiguous targets      |
+| `POST /v1/send`     | `{to,message,messageId?}`                  | real broker send receipt                                   |
+| `GET /v1/inbox`     | `after`, `limit=1..256`, `waitMs=0..10000` | complete envelopes, `nextCursor`, `hasMore`, loss metadata |
+| `POST /v1/ack`      | `{ids}` (at most 256)                      | `acked`; durable intake ownership transferred              |
 
 `to` uses the existing exact-ID/name resolver; ambiguity never selects a peer.
 Explicit message IDs survive byte-for-byte. Use a fresh `--id` / `messageId` for
@@ -147,12 +147,11 @@ recipients ignore an already-admitted ID even if a retry changes its payload,
 while the broker can still report transport acceptance. Do not reuse a previous
 ID to send a different instruction.
 
-`passive:true` is mailbox-only and never wakes. Acceptance means transport/broker
+Every `send` delivers as immediate steering. Acceptance means transport/broker
 admission, not native journal persistence, model start, reply completion or task
 completion. A bare `ok:true` is not an acceptance receipt.
-Optional legacy `replyTo` and `expectsReply` fields on `POST /v1/send` are
-accepted for backwards compatibility with existing remote helpers and delivered
-as ordinary steering sends (or passive when `passive:true`).
+Unknown legacy JSON fields on `POST /v1/send` are ignored for backwards
+compatibility with older remote helpers and delivered as steering sends.
 
 The maintained client is `scripts/intercom-remote.mjs`. Copy it unchanged with
 only the CA, client certificate and private key to a private remote directory.
@@ -162,13 +161,13 @@ Set `INTERCOM_BRIDGE_URL` to the local forwarder HTTPS origin and
 
 ```sh
 node intercom-remote.mjs list
-node intercom-remote.mjs send --to EXACT_ID --id REQUEST_ID --expects-reply --message 'Status?'
-node intercom-remote.mjs send --to ORIGINAL_SENDER_ID --reply-to REQUEST_ID --message 'Answer'
+node intercom-remote.mjs send --to EXACT_ID --id REQUEST_ID --message 'Status?'
+node intercom-remote.mjs send --to ORIGINAL_SENDER_ID --message 'Answer'
 ```
 
-Replies are ordinary correlated sends. The consumer must fsync the **complete
-sender/message envelope**, including `replyTo`/`expectsReply`, before ACK. ACK
-now tombstones all payloads, including requests expecting a reply. Pending work
+Replies are ordinary steering sends. The consumer must fsync the **complete
+sender/message envelope** before ACK. ACK
+tombstones all payloads. Pending work
 and reply duties belong to the durable consumer mailbox after transfer; there
 is no server `retained` ask or synchronous HTTP waiter. Failed/offline replies
 must leave that local duty pending. Exact-ID tombstones prevent replay
@@ -184,7 +183,9 @@ renewing an idle lease. After a disconnect, the helper retries after one second
 and doubles the delay on failure, up to 15 seconds. Expiry or allowlist removal
 stops retries. Each private SQLite mailbox uses the proven FULL-sync owner.
 Mailbox commits schedule fallback after a short durable postcommit ACK grace
-(target two seconds), independent of consumer polling. Passive mail never wakes.
+(target two seconds), independent of consumer polling. Pure `FYI` / `ACK` /
+`NOTE` / `RECEIPT` / `NOWAKE` prefixes without a question or request suppress
+wakes; actionable messages wake dormant peers subject to the 20/hour cap.
 ACK retires notification intent; webhook HTTP acceptance alone does not.
 
 Wake reservations persist before POST. One shared Mac ledger covers all

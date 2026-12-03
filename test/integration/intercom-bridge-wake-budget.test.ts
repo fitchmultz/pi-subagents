@@ -705,7 +705,7 @@ nodeTest(
 );
 
 nodeTest(
-  "healthy fsynced ACK, passive and exact note prefixes suppress wake; explicit asks and retained fingerprints coalesce",
+  "healthy fsynced ACK and exact note prefixes suppress wake; explicit requests and retained fingerprints coalesce",
   { timeout: 60000 },
   async (t) => {
     const f = await fixture(t, 3);
@@ -721,13 +721,11 @@ nodeTest(
     for (const message of messages) {
       ids.push((await f.peer.send(f.remoteId(0), { text: message })).id);
     }
-    const passiveAsk = await f.peer.send(f.remoteId(0), {
-      text: "ACK: passive ask",
-      delivery: "passive",
+    const bracketedFyi = await f.peer.send(f.remoteId(0), {
+      text: "[FYI] bracketed note",
     });
     const healthy = await f.peer.send(f.remoteId(0), {
-      text: "healthy primary intake",
-      expectsReply: true,
+      text: "Can you inspect healthy primary intake?",
     });
     await f.current().wait(new RegExp(`"messageId":"${healthy.id}"`));
     const intake = (await f.api(0).api("inbox")).body;
@@ -748,7 +746,6 @@ nodeTest(
     );
     const explicit = await f.peer.send(f.remoteId(0), {
       text: "ACK: please answer this request",
-      expectsReply: true,
     });
     const joined = [];
     for (let index = 0; index < 32; index++) {
@@ -764,7 +761,7 @@ nodeTest(
     const [wakeRequest] = f.requests;
     assert.ok(wakeRequest !== undefined, "expected one cold wake request");
     assert.equal(record(wakeRequest.body).message_id, explicit.id);
-    assert.equal(record(wakeRequest.body).ask_id, explicit.id);
+    assert.equal(record(wakeRequest.body).ask_id, null);
     for (let index = 0; index < 32; index++) {
       joined.push((await f.peer.send(f.remoteId(2), { text: `after POST flood ${index}` })).id);
     }
@@ -774,8 +771,8 @@ nodeTest(
     await f.clock("SIGWINCH");
     assert.equal(f.requests.length, 1, "new pending flood does not bypass cold batch backoff");
     assert.deepEqual(
-      (await f.api(0).api("ack", { ids: [explicit.id, passiveAsk.id] })).body.acked,
-      [explicit.id, passiveAsk.id],
+      (await f.api(0).api("ack", { ids: [explicit.id, bracketedFyi.id] })).body.acked,
+      [explicit.id, bracketedFyi.id],
     );
     const [attemptRow] = f.rows("SELECT attemptedAt FROM wake_attempts");
     assert.ok(attemptRow !== undefined, "expected a wake attempt row");

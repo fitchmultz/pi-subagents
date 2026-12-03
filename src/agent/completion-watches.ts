@@ -33,13 +33,9 @@ export class CompletionWatches {
     this.wake = wake;
   }
 
-  update(
-    base: string,
-    legacy: readonly string[],
-    files: ReadonlySet<string>,
-  ): "poll" | "rescan" | "hints" {
+  update(base: string, files: ReadonlySet<string>): "poll" | "rescan" | "hints" {
     this.files = files;
-    const directories = new Set([base, ...legacy, ...[...files].map((file) => path.dirname(file))]);
+    const directories = new Set([base, ...[...files].map((file) => path.dirname(file))]);
     for (const [directory, watch] of this.watches) {
       if (!directories.has(directory)) {
         watch.close();
@@ -49,9 +45,9 @@ export class CompletionWatches {
     }
     const states = [...directories].map((directory): [string, WatchState] => [
       directory,
-      this.ensure(directory, directory === base || legacy.includes(directory)),
+      this.ensure(directory, directory === base),
     ]);
-    if (states.some(([directory, state]) => state === "unwatched" && !legacy.includes(directory))) {
+    if (states.some(([, state]) => state === "unwatched")) {
       return "poll";
     }
     return states.some(([, state]) => state === "armed") ? "rescan" : "hints";

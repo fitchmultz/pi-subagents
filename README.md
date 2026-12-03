@@ -1,7 +1,9 @@
 # pi-subagents
 
-One Pi extension for delegation and local agent communication. Three tools, one
-agent type, no profile bodies.
+One unified Pi extension for child delegation (`delegate`, `agent_runs`) and
+steering-only peer-to-peer messaging (`intercom`) across local Pi sessions,
+other devices, and Google Antigravity (`agy`). Three tools, one agent type, no
+profile bodies, and no additional package needed for `intercom`.
 
 ```bash
 pi install npm:@fitchmultz/pi-subagents
@@ -100,6 +102,8 @@ intercom({ action: "last", to: "auth-review" });
 `send` wakes idle peers and steers busy peers at their next tool boundary. `last` reads the peer's last completed assistant response
 without waking it; large responses are paged, not silently truncated. Discovery
 works across project directories and Pi agent directories under the same OS user.
+Main sessions can also list and message main sessions on other devices (`device`
+and `name@device`) and standalone Google Antigravity (`agy`) IDE sessions.
 `send` resolves `name@this-device` locally. Forwarded notices show the
 bridge mailbox to send back to, or say when there is no Intercom reply address.
 See [device addressing and forwarding](docs/intercom.md#main-sessions-on-other-devices).
@@ -128,11 +132,16 @@ standalone main peers via the bundled stdio MCP server
 
 ## Bundled skills
 
-The package ships two skills that match tool availability.
+This single `pi-subagents` extension ships all three tools (`delegate`,
+`agent_runs`, and `intercom`) together with two skills that match tool
+availability (do not install the unrelated third-party `npm:pi-intercom`
+package alongside `@fitchmultz/pi-subagents`, as both claim the `intercom` tool
+and `pi-intercom` skill names):
 [`pi-subagents`](skills/pi-subagents/SKILL.md) covers `delegate` and `agent_runs`,
 which only main sessions receive. [`pi-intercom`](skills/pi-intercom/SKILL.md)
-covers `intercom`, which every session has, including children and mains that
-never delegate. Load either with `/skill:pi-subagents` or `/skill:pi-intercom`.
+covers peer-to-peer `intercom` messaging across local, cross-device, and
+Antigravity sessions, which every session has (including children and mains that
+never delegate). Load either with `/skill:pi-subagents` or `/skill:pi-intercom`.
 
 ## Watch agents without prompting them
 

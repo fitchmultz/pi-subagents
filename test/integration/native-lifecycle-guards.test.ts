@@ -9,8 +9,6 @@ import { after, before, test as nodeTest } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import net from "node:net";
-import { assertDefined } from "../support/assertions.ts";
-import type { Message } from "../../src/pi-intercom/types.ts";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const root = realpathSync(mkdtempSync(path.join(tmpdir(), "native-lifecycle-")));
@@ -30,7 +28,6 @@ for (const key of Object.keys(process.env)) {
 Object.assign(process.env, {
   HOME: path.join(root, "home"),
   PI_CODING_AGENT_DIR: agentDir,
-  PI_SUBAGENT_TEMP_ROOT: path.join(root, "pi-subagents-runs"),
   PI_OFFLINE: "1",
 });
 const { IntercomClient } = await import("../../src/pi-intercom/broker/client.ts");
@@ -101,57 +98,5 @@ nodeTest(
     assert.equal(readFileSync(pidPath, "utf8"), record);
     assert.equal(keeper.isConnected(), true);
     await keeper.listSessions();
-  },
-);
-
-// Kept as counterexamples to unsafe disconnect/stop approaches, not proposed fixes.
-nodeTest(
-  "unchanged protocol: accepted replace delivery is lost on recipient disconnect",
-  async () => {
-    const recipient = new IntercomClient();
-    const received: string[] = [];
-    recipient.on("message", (_from: unknown, message: Message) => {
-      received.push(message.content.text);
-    });
-    await recipient.connect({
-      name: "queue-loss",
-      cwd: root,
-      model: "none",
-      status: "idle",
-    });
-    const receipt = await keeper.send("queue-loss", {
-      text: "accepted only in broker memory",
-      delivery: "queue",
-      queueMode: "replace",
-      threadId: "proof",
-    });
-    assert.equal(receipt.accepted, true);
-    assert.equal(receipt.queued, true);
-    assert.deepEqual([...received], []);
-    const originalId = recipient.sessionId;
-    assertDefined(originalId);
-    const left = once(keeper, "session_left");
-    await recipient.disconnect();
-    assert.deepEqual(await left, [originalId]);
-    await recipient.connect(
-      { name: "queue-loss", cwd: root, model: "none", status: "idle" },
-      originalId,
-    );
-    assert.equal(recipient.sessionId, originalId);
-    const fresh = await keeper.send("queue-loss", {
-      text: "fresh processed delivery",
-      delivery: "queue",
-      queueMode: "replace",
-      threadId: "fresh-proof",
-    });
-    assert.equal(fresh.accepted, true);
-    assert.equal(fresh.queued, true);
-    await waitFor(() => received.includes("fresh processed delivery"));
-    assert.deepEqual(received, ["fresh processed delivery"]);
-    await recipient.disconnect();
-    writeFileSync(
-      path.join(root, "accepted-queued-disconnect.json"),
-      JSON.stringify({ receipt, received }),
-    );
   },
 );

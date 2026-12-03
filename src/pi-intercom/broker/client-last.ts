@@ -18,7 +18,7 @@ import {
   type SessionInfo,
 } from "../types.ts";
 import { writeMessage } from "./framing.ts";
-import { PendingRequests } from "./pending-requests.ts";
+import { PendingRequests } from "./connection.ts";
 
 /** A peer's read of this session or, for a main, of its exited `parked` child. */
 export function lastRequest(msg: UnknownRecord): {

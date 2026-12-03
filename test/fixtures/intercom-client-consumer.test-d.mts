@@ -112,8 +112,6 @@ try {
   const send: GuardedSendOptions = Object.freeze({
     messageId,
     text: "  Original sender 日本語 😀 e\u0301 é\n\tKeep spacing.  ",
-    expectsReply: false,
-    delivery: "passive",
     guard,
     replyHint,
   });

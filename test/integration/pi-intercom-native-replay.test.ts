@@ -75,7 +75,6 @@ for (const key of Object.keys(process.env)) {
 process.env.HOME = path.join(root, "home");
 process.env.USERPROFILE = process.env.HOME;
 process.env.PI_CODING_AGENT_DIR = agentDir;
-process.env.PI_SUBAGENT_TEMP_ROOT = path.join(root, "pi-subagents-runtime");
 process.env.PI_OFFLINE = "1";
 process.env.JITI_FS_CACHE = path.join(root, "jiti");
 
@@ -114,7 +113,6 @@ const { fauxProvider, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStor
     () => import("@earendil-works/pi-ai"),
   );
 const { IntercomClient } = await import("../../src/pi-intercom/broker/client.ts");
-const { RemoteDevices } = await import("../../src/pi-intercom/devices.ts");
 
 function launchBroker(
   runtime = process.env.PI_INTERCOM_RUNTIME_DIR,
@@ -129,7 +127,6 @@ function launchBroker(
       TMPDIR: tmpdir(),
       PI_CODING_AGENT_DIR: agentDir,
       PI_INTERCOM_RUNTIME_DIR: runtime,
-      PI_SUBAGENT_TEMP_ROOT: process.env.PI_SUBAGENT_TEMP_ROOT,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -625,8 +622,6 @@ nodeTest(
     const receipt = await receiver.sender.send(guard.peerId, {
       messageId: "in-flight-old-consent",
       text: "not admitted",
-      expectsReply: false,
-      delivery: "passive",
       guard,
     });
     assert.equal(receipt.delivered, true, "broker acceptance precedes recipient admission");
@@ -647,16 +642,19 @@ nodeTest(
         ),
       "new consent advertised",
     );
+    receiver.faux.setResponses([
+      fauxAssistantMessage("Fresh guard handled"),
+      fauxAssistantMessage(fauxToolCall("hold_guard", {}), { stopReason: "toolUse" }),
+      fauxAssistantMessage("Current work done"),
+    ]);
     await receiver.sender.send(guard.peerId, {
       messageId: "fresh-guard",
       text: commandText,
-      expectsReply: false,
-      delivery: "passive",
       guard: { ...guard, applicationGuard: "consent-2" },
       replyHint: { tool: "publish_reply", commandId, commandFingerprint },
     });
     await waitFor(
-      () => receiver.visible("fresh-guard").length === 1,
+      () => receiver.visible("fresh-guard").length === 1 && receiver.session.isIdle,
       "recipient publication barrier",
     );
     assert.equal(receiver.visible("in-flight-old-consent").length, 0);
@@ -670,11 +668,7 @@ nodeTest(
       /publish_reply with commandId 12345678-1234-1234-1234-123456789abc/,
     );
     assert.doesNotMatch(await receiver.status(), /pending_asks:1/);
-    assert.equal(receiver.faux.state.callCount, 0);
-    receiver.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("hold_guard", {}), { stopReason: "toolUse" }),
-      fauxAssistantMessage("Current work done"),
-    ]);
+    assert.equal(receiver.faux.state.callCount, 1);
     const running = receiver.session.prompt("Start fixture work");
     await waitFor(() => toolStarted, "native tool execution before admission");
     assert.equal(
@@ -682,8 +676,6 @@ nodeTest(
         await receiver.sender.send(guard.peerId, {
           messageId: "admitted-before-withdrawal",
           text: "owned before withdrawal",
-          expectsReply: false,
-          delivery: "passive",
           guard: { ...guard, applicationGuard: "consent-2" },
         })
       ).delivered,
@@ -706,8 +698,6 @@ nodeTest(
         await receiver.sender.send(guard.peerId, {
           messageId: "new-after-withdrawal",
           text: "not newly admitted",
-          expectsReply: false,
-          delivery: "passive",
           guard: { ...guard, applicationGuard: "consent-2" },
         })
       ).accepted,
@@ -782,8 +772,6 @@ nodeTest(
         await receiver.sender.send(text(reloaded.peerId), {
           messageId: "stale-after-reload",
           text: "not rerouted",
-          expectsReply: false,
-          delivery: "passive",
           guard,
         })
       ).accepted,
@@ -799,60 +787,55 @@ nodeTest(
         await receiver.sender.send(guard.peerId, {
           messageId: "stale-after-switch",
           text: "must not follow the name",
-          expectsReply: false,
-          delivery: "passive",
           guard,
         })
       ).accepted,
       false,
     );
-    assert.equal(receiver.faux.state.callCount, 2, "only the explicit fixture turn runs");
+    assert.equal(receiver.faux.state.callCount, 3, "fresh guard plus explicit fixture turn run");
     assert.equal(receiver.visible("admitted-before-withdrawal").length, 1);
     assert.deepEqual(receiver.errors, []);
     await receiver.dispose();
   },
 );
 
-nodeTest(
-  "native session renaming after startup updates its broker target without a model turn",
-  async (t) => {
-    const receiver = await makeSession(t, "rename-before");
-    const registered = observedSession(
-      await receiver.sender.listSessions(),
-      (peer) => peer.name === "rename-before",
-    );
-    receiver.session.setSessionName("rename-after");
-    await waitFor(
-      async () =>
-        (await receiver.sender.listSessions()).some((peer) => peer.name === "rename-after"),
-      "renamed broker target",
-    );
-    const peers = await receiver.sender.listSessions();
-    assert.equal(
-      peers.find((peer) => peer.name === "rename-after")?.id,
-      registered.id,
-      "renaming retains the same registered owner",
-    );
-    assert.ok(!peers.some((peer) => peer.name === "rename-before"));
-    const receipt = await receiver.sender.send("rename-after", {
-      text: "Renamed target",
-      messageId: "renamed-passive",
-      delivery: "passive",
-    });
-    assert.equal(receipt.accepted, true);
-    await waitFor(
-      () => receiver.visible("renamed-passive").length === 1,
-      "passive delivery under the updated name",
-    );
-    assert.equal(receiver.faux.state.callCount, 0);
-    assert.deepEqual(receiver.errors, []);
-  },
-);
+nodeTest("native session renaming after startup updates its broker target", async (t) => {
+  const receiver = await makeSession(t, "rename-before");
+  receiver.faux.setResponses([fauxAssistantMessage("Noted")]);
+  const registered = observedSession(
+    await receiver.sender.listSessions(),
+    (peer) => peer.name === "rename-before",
+  );
+  receiver.session.setSessionName("rename-after");
+  await waitFor(
+    async () => (await receiver.sender.listSessions()).some((peer) => peer.name === "rename-after"),
+    "renamed broker target",
+  );
+  const peers = await receiver.sender.listSessions();
+  assert.equal(
+    peers.find((peer) => peer.name === "rename-after")?.id,
+    registered.id,
+    "renaming retains the same registered owner",
+  );
+  assert.ok(!peers.some((peer) => peer.name === "rename-before"));
+  const receipt = await receiver.sender.send("rename-after", {
+    text: "Renamed target",
+    messageId: "renamed-steer",
+  });
+  assert.equal(receipt.accepted, true);
+  await waitFor(
+    () => receiver.visible("renamed-steer").length === 1 && receiver.session.isIdle,
+    "delivery under the updated name",
+  );
+  assert.equal(receiver.faux.state.callCount, 1);
+  assert.deepEqual(receiver.errors, []);
+});
 
 nodeTest(
-  "native steady passive receipts do not rescan old history and still survive tree navigation",
+  "native steady receipts do not rescan old history and still survive tree navigation",
   async (t) => {
     const receiver = await makeSession(t, "incremental-receipts");
+    receiver.faux.setResponses(Array.from({ length: 14 }, () => fauxAssistantMessage("Handled")));
     const manager = receiver.session.sessionManager;
     const historicalIds = new Set<string>();
     for (let index = 0; index < 1_024; index++) {
@@ -905,7 +888,7 @@ nodeTest(
       lookups = 0;
     const readAll = manager.getEntries.bind(manager),
       readOne = manager.getEntry.bind(manager);
-    // Count extension reads, not Pi's canonical-context projection on each passive append.
+    // Count extension reads, not Pi's canonical-context projection on each append.
     const observedManager = new Proxy(manager, {
       get(target, key) {
         if (key === "getEntries") {
@@ -936,20 +919,22 @@ nodeTest(
     t.mock.getter(receiver.context(), "sessionManager", () => observedManager);
     for (let index = 0; index < 12; index++) {
       const id = `new-${index}`;
-      // Observe each native passive receipt before admitting the next message.
-      await receiver.send(id, { text: `passive ${index}`, delivery: "passive" });
+      // Observe each native receipt before admitting the next message.
+      await receiver.send(id, { text: `steer ${index}` });
       // Receipt indexing is checked after each ordered send.
       await waitFor(
-        () => receiver.events.some((event) => event.type === "sdk.message_end" && event.id === id),
-        "native passive receipt",
+        () =>
+          receiver.events.some((event) => event.type === "sdk.message_end" && event.id === id) &&
+          receiver.session.isIdle,
+        "native receipt",
       );
     }
     t.diagnostic(
-      `1,024 historical receipts; 12 passive deliveries; full history reads: ${fullReads}; old entry lookups: ${oldLookups}; total lookups: ${lookups}.`,
+      `1,024 historical receipts; 12 deliveries; full history reads: ${fullReads}; old entry lookups: ${oldLookups}; total lookups: ${lookups}.`,
     );
     assert.equal(fullReads, 0, "steady inbound reconciliation must not load the old entry list");
     assert.ok(oldLookups <= 1, "the receipt cursor must stop at the already visited boundary");
-    assert.equal(receiver.faux.state.callCount, 0, "passive receipts must not wake the model");
+    assert.equal(receiver.faux.state.callCount, 12);
     t.mock.restoreAll();
     assert.match(await receiver.status(), /Pending inbound messages: 0/);
 
@@ -960,11 +945,14 @@ nodeTest(
     assert.equal(priorBranchReceipt.placementEntryId, receiver.visible("new-0")[0]?.id);
     assert.equal(
       receiver.faux.state.callCount,
-      0,
+      12,
       "original-root receipt reads survive branch navigation",
     );
-    await receiver.send("after-branch", { text: "passive on another branch", delivery: "passive" });
-    await waitFor(() => receiver.visible("after-branch").length === 1, "branched passive receipt");
+    await receiver.send("after-branch", { text: "steer on another branch" });
+    await waitFor(
+      () => receiver.visible("after-branch").length === 1 && receiver.session.isIdle,
+      "branched receipt",
+    );
     await receiver.session.reload();
     assert.match(await receiver.status(), /Pending inbound messages: 0/);
     for (const id of receiver.sends) {
@@ -973,25 +961,25 @@ nodeTest(
     // Retrying an admitted ID must not duplicate its native receipt, including after reload.
     await receiver.send("after-branch", {
       text: "duplicate same-ID payload must not be delivered again",
-      delivery: "passive",
     });
-    await receiver.send("dedup-barrier", { text: "ordered receive barrier", delivery: "passive" });
-    await waitFor(() => receiver.visible("dedup-barrier").length === 1, "later receive processed");
+    await receiver.send("dedup-barrier", { text: "ordered receive barrier" });
+    await waitFor(
+      () => receiver.visible("dedup-barrier").length === 1 && receiver.session.isIdle,
+      "later receive processed",
+    );
     assert.equal(receiver.visible("after-branch").length, 1);
-    assert.equal(receiver.faux.state.callCount, 0);
+    assert.equal(receiver.faux.state.callCount, 14);
     assert.deepEqual(receiver.errors, []);
   },
 );
 
 nodeTest(
-  "native idle send is visible once and passive delivery does not start a turn",
+  "native idle send is visible once and provenance receipts survive sender departure and reload",
   async (t) => {
     const receiver = await makeSession(t, "normal");
     receiver.faux.setResponses([fauxAssistantMessage("Done")]);
     await receiver.send("only");
     await waitFor(() => receiver.settled() === 1, "normal settlement");
-    await receiver.send("passive", { text: "breadcrumb", delivery: "passive" });
-    await waitFor(() => receiver.visible("passive").length === 1, "passive append");
     assert.equal(receiver.visible("only").length, 1);
     assert.equal(receiver.faux.state.callCount, 1);
     assert.match(await receiver.status(), /Pending inbound messages: 0/);
@@ -1004,12 +992,12 @@ nodeTest(
     );
     const lookup = async () => {
       const peer = await registeredSession(fixtureClient, rootSessionId);
-      const result = await fixtureClient.receipt(peer.id, { rootSessionId, messageId: "passive" });
+      const result = await fixtureClient.receipt(peer.id, { rootSessionId, messageId: "only" });
       const receipt = record(record(result).receipt);
       assert.equal(receipt.rootSessionId, rootSessionId);
-      assert.equal(receipt.messageId, "passive");
+      assert.equal(receipt.messageId, "only");
       assert.equal(record(receipt.sender).peerId, originalSender);
-      assert.equal(receipt.placementEntryId, receiver.visible("passive")[0]?.id);
+      assert.equal(receipt.placementEntryId, receiver.visible("only")[0]?.id);
       assert.equal(receipt.nativeHandoff, true);
       assert.equal(receipt.queued, false);
       assert.equal(receipt.discarded, false);
@@ -1025,111 +1013,81 @@ nodeTest(
       "receipt reads and reload create no model turns",
     );
     assert.deepEqual(receiver.errors, []);
-    t.diagnostic("2 one-time sends; 2 visible messages; 1 provider call; no passive wakeup.");
   },
 );
 
-nodeTest(
-  "native steer reaches the next tool boundary, queue waits, and busy passive stays passive",
-  async (t) => {
-    const toolGate = gate(t);
-    let toolStarted = false;
-    let initialContext: unknown;
-    const seen: string[] = [];
-    const receiver = await makeSession(t, "delivery-modes", {
-      hasUI: true,
-      configure(pi) {
-        pi.registerTool({
-          name: "hold",
-          label: "Hold",
-          description: "Fixture gate",
-          parameters: Type.Object({}),
-          async execute() {
-            toolStarted = true;
-            await toolGate.promise;
-            return { content: [{ type: "text", text: "released" }], details: {} };
-          },
-        });
-      },
-    });
-    // One-at-a-time steering would let a wrongly steered queue masquerade as a follow-up.
-    receiver.session.setSteeringMode("all");
-    receiver.faux.setResponses([
-      (context: unknown) => {
-        initialContext = structuredClone(context);
-        return fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" });
-      },
-      (context: unknown) => {
-        seen.push(JSON.stringify(context));
-        return fauxAssistantMessage("Current work done");
-      },
-      (context: unknown) => {
-        seen.push(JSON.stringify(context));
-        return fauxAssistantMessage("Queued work done");
-      },
-    ]);
-    const running = receiver.session.prompt("Start work");
-    await waitFor(() => toolStarted, "native tool execution");
-    assert.equal((await receiver.send("steer")).delivered, true);
-    await receiver.send("steer", { text: "duplicate steer must not appear" });
-    assert.equal(
-      (await receiver.send("queued", { text: "message:queued", delivery: "queue" })).delivered,
-      true,
+nodeTest("native steer reaches the next tool boundary and deduplicates replayed IDs", async (t) => {
+  const toolGate = gate(t);
+  let toolStarted = false;
+  let initialContext: unknown;
+  const seen: string[] = [];
+  const receiver = await makeSession(t, "delivery-modes", {
+    hasUI: true,
+    configure(pi) {
+      pi.registerTool({
+        name: "hold",
+        label: "Hold",
+        description: "Fixture gate",
+        parameters: Type.Object({}),
+        async execute() {
+          toolStarted = true;
+          await toolGate.promise;
+          return { content: [{ type: "text", text: "released" }], details: {} };
+        },
+      });
+    },
+  });
+  receiver.session.setSteeringMode("all");
+  receiver.faux.setResponses([
+    (context: unknown) => {
+      initialContext = structuredClone(context);
+      return fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" });
+    },
+    (context: unknown) => {
+      seen.push(JSON.stringify(context));
+      return fauxAssistantMessage("Current work done");
+    },
+  ]);
+  const running = receiver.session.prompt("Start work");
+  await waitFor(() => toolStarted, "native tool execution");
+  assert.equal((await receiver.send("steer")).delivered, true);
+  await receiver.send("steer", { text: "duplicate steer must not appear" });
+  assert.equal(
+    (await receiver.send("steer-second", { text: "message:steer-second" })).delivered,
+    true,
+  );
+  await waitFor(
+    async () => (await receiver.status()).includes("Pending inbound messages: 2"),
+    "all inbound messages",
+  );
+  const handoff = record(provenance(receiver, "steer").receipt);
+  assert.equal(handoff.nativeHandoff, true);
+  assert.equal(handoff.placementEntryId, null, "native handoff is not a placement receipt");
+  assert.equal(receiver.faux.state.callCount, 1);
+  toolGate.resolve();
+  await running;
+  const [steerFrame] = seen;
+  assert.ok(steerFrame !== undefined, "expected steer frame");
+  assert.match(steerFrame, /message:steer/);
+  assert.match(steerFrame, /message:steer-second/);
+  assert.doesNotMatch(steerFrame, /duplicate steer must not appear/);
+  const prefix = array(at(initialContext, "messages"));
+  assert.ok(prefix.length > 0);
+  for (const context of seen) {
+    assert.deepEqual(
+      array(at(JSON.parse(context), "messages")).slice(0, prefix.length),
+      prefix,
+      "delivery appends without rewriting the provider's existing prompt prefix",
     );
-    assert.equal(
-      (await receiver.send("passive", { text: "message:passive", delivery: "passive" })).delivered,
-      true,
-    );
-    await waitFor(
-      async () => (await receiver.status()).includes("Pending inbound messages: 3"),
-      "all inbound messages",
-    );
-    const queued = record(provenance(receiver, "passive").receipt);
-    assert.equal(queued.queued, true);
-    assert.equal(queued.nativeHandoff, false);
-    assert.equal(queued.placementEntryId, null);
-    const handoff = record(provenance(receiver, "steer").receipt);
-    assert.equal(handoff.nativeHandoff, true);
-    assert.equal(handoff.placementEntryId, null, "native handoff is not a placement receipt");
-    assert.equal(receiver.faux.state.callCount, 1);
-    toolGate.resolve();
-    await running;
-    await waitFor(() => receiver.visible("passive").length === 1, "idle passive flush");
-    const placed = record(provenance(receiver, "passive").receipt);
-    assert.equal(placed.queued, true, "the earlier queue observation is retained");
-    assert.equal(placed.placementEntryId, receiver.visible("passive")[0]?.id);
-    assert.equal(placed.nativeHandoff, true);
-    const [steerFrame, queuedFrame] = seen;
-    assert.ok(
-      steerFrame !== undefined && queuedFrame !== undefined,
-      "expected steer and queued frames",
-    );
-    assert.match(steerFrame, /message:steer/);
-    assert.doesNotMatch(steerFrame, /duplicate steer must not appear/);
-    assert.doesNotMatch(steerFrame, /message:queued|message:passive/);
-    assert.match(queuedFrame, /message:queued/);
-    assert.doesNotMatch(queuedFrame, /message:passive/);
-    const prefix = array(at(initialContext, "messages"));
-    assert.ok(prefix.length > 0);
-    for (const context of seen) {
-      assert.deepEqual(
-        array(at(JSON.parse(context), "messages")).slice(0, prefix.length),
-        prefix,
-        "delivery appends without rewriting the provider's existing prompt prefix",
-      );
-    }
-    for (const id of receiver.sends) {
-      assert.equal(receiver.visible(id).length, 1, id);
-      assert.equal(receiver.visible(id)[0]?.customType, "intercom_message");
-    }
-    assert.equal(receiver.faux.state.callCount, 3);
-    assert.equal(receiver.settled(), 1);
-    assert.deepEqual(receiver.errors, []);
-    t.diagnostic(
-      "steer before next response; follow-up after current work; 3 visible once; no replay/passive turn.",
-    );
-  },
-);
+  }
+  for (const id of new Set(receiver.sends)) {
+    assert.equal(receiver.visible(id).length, 1, id);
+    assert.equal(receiver.visible(id)[0]?.customType, "intercom_message");
+  }
+  assert.equal(receiver.faux.state.callCount, 2);
+  assert.equal(receiver.settled(), 1);
+  assert.deepEqual(receiver.errors, []);
+});
 
 for (const { count, reload, repeat } of [
   { count: 2, repeat: true },
@@ -1380,8 +1338,8 @@ for (const hasUI of [true, false]) {
       const responseGate = gate(t),
         toolGate = gate(t);
       const name = `recovery-arrival-${hasUI ? "ui" : "print"}`;
-      let toolStarted = false,
-        seen = "";
+      let toolStarted = false;
+      const seen: string[] = [];
       let sends: Promise<unknown[]> | undefined;
       const receiver = await makeSession(t, name, {
         hasUI,
@@ -1405,12 +1363,14 @@ for (const hasUI of [true, false]) {
           await responseGate.promise;
           return fauxAssistantMessage("Cancelled response");
         },
-        fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" }),
         (context: unknown) => {
-          seen = JSON.stringify(context);
+          seen.push(JSON.stringify(context));
+          return fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" });
+        },
+        (context: unknown) => {
+          seen.push(JSON.stringify(context));
           return fauxAssistantMessage("Recovered work finished");
         },
-        fauxAssistantMessage("Queued work finished"),
       ]);
       const running = receiver.session.prompt("Start abortable work");
       await waitFor(() => receiver.faux.state.callCount === 1, "active provider");
@@ -1436,13 +1396,8 @@ for (const hasUI of [true, false]) {
           injected = true;
           // Start real socket sends here; their arrival may follow the cooperative batch.
           sends = Promise.all([
-            receiver.send("new-steer", {
-              text: "Steer during recovery",
-              delivery: "steer",
-              ...(hasUI ? { expectsReply: true } : {}),
-            }),
-            receiver.send("new-queue", { text: "Ordinary queued message", delivery: "queue" }),
-            receiver.send("new-passive", { text: "Passive message", delivery: "passive" }),
+            receiver.send("new-steer", { text: "Steer during recovery" }),
+            receiver.send("new-steer-second", { text: "Second steer during recovery" }),
           ]);
         }),
       );
@@ -1451,7 +1406,9 @@ for (const hasUI of [true, false]) {
       await waitFor(() => toolStarted, "held recovery tool");
       await sends;
       await waitFor(
-        async () => (await receiver.status()).includes("Passive message"),
+        async () =>
+          receiver.visible("new-steer-second").length === 1 ||
+          (await receiver.status()).includes("Second steer during recovery"),
         "broker arrivals",
       );
       toolGate.resolve();
@@ -1462,8 +1419,8 @@ for (const hasUI of [true, false]) {
           receiver.session.isIdle,
         "all arrivals delivered once",
       );
-      assert.match(seen, /Steer during recovery/);
-      assert.doesNotMatch(seen, /Ordinary queued message|Passive message/);
+      assert.match(seen.join("\n"), /Steer during recovery/);
+      assert.match(seen.join("\n"), /Second steer during recovery/);
       for (const id of receiver.sends) {
         assert.equal(receiver.visible(id).length, 1, id);
       }
@@ -1476,18 +1433,18 @@ for (const hasUI of [true, false]) {
 nodeTest("native abort retaining custom queues does not enqueue a second copy", async (t) => {
   const responseGate = gate(t);
   const receiver = await makeSession(t, "retained-abort");
+  receiver.session.setSteeringMode("all");
   receiver.faux.setResponses([
     async () => {
       await responseGate.promise;
       return fauxAssistantMessage("Cancelled response");
     },
     fauxAssistantMessage("Steered work"),
-    fauxAssistantMessage("Follow-up work"),
   ]);
   const running = receiver.session.prompt("Start abortable work");
   await waitFor(() => receiver.faux.state.callCount === 1, "active provider request");
   await receiver.send("retained-steer");
-  await receiver.send("retained-queue", { text: "retained follow-up", delivery: "queue" });
+  await receiver.send("retained-steer-second", { text: "second retained steer" });
   await waitFor(
     async () => (await receiver.status()).includes("Pending inbound messages: 2"),
     "native custom queues",
@@ -1506,7 +1463,7 @@ nodeTest("native abort retaining custom queues does not enqueue a second copy", 
   for (const id of receiver.sends) {
     assert.equal(receiver.visible(id).length, 1, id);
   }
-  assert.equal(receiver.faux.state.callCount, 3);
+  assert.equal(receiver.faux.state.callCount, 2);
   assert.match(await receiver.status(), /Pending inbound messages: 0/);
   assert.deepEqual(receiver.errors, []);
   t.diagnostic(
@@ -1881,10 +1838,36 @@ nodeTest(
     assert.doesNotMatch(plainContent, /action: "reply"|To reply, use/);
 
     // Live Grok Boxes or older clients may still send optional expectsReply/replyTo on the wire.
-    await receiver.send("legacy-wire-ask", {
-      text: "Status update?",
-      expectsReply: true,
-      replyTo: "historical-parent-id",
+    const legacySocket = net.connect(getBrokerSocketPath());
+    t.after(() => legacySocket.destroy());
+    await once(legacySocket, "connect");
+    const legacyFrames: Record<string, unknown>[] = [];
+    legacySocket.on(
+      "data",
+      createMessageReader(
+        (frame) => legacyFrames.push(record(frame)),
+        () => legacySocket.destroy(),
+      ),
+    );
+    writeMessage(legacySocket, {
+      type: "register",
+      requestedId: "legacy-wire-peer",
+      session: { name: "legacy-wire-sender", cwd: senderCwd, model: "fixture" },
+    });
+    await waitFor(
+      () => legacyFrames.some((frame) => frame.type === "registered"),
+      "legacy wire peer",
+    );
+    writeMessage(legacySocket, {
+      type: "send",
+      to: "sender-header-legacy",
+      message: {
+        id: "legacy-wire-ask",
+        timestamp: Date.now(),
+        content: { text: "Status update?" },
+        expectsReply: true,
+        replyTo: "historical-parent-id",
+      },
     });
     await waitFor(
       () => receiver.visible("legacy-wire-ask").length === 1 && receiver.session.isIdle,
@@ -1893,7 +1876,7 @@ nodeTest(
     const legacyContent = text(at(receiver.visible("legacy-wire-ask")[0], "content"));
     assert.equal(
       legacyContent,
-      `**📨 From sender-sender-header-legacy** (id: \`${senderId}\`, Native session cwd: ${senderCwd})\n\nStatus update?`,
+      `**📨 From legacy-wire-sender** (id: \`legacy-wire-peer\`, Native session cwd: ${senderCwd})\n\nStatus update?`,
     );
     assert.doesNotMatch(legacyContent, /action: "reply"|To reply, use/);
 
@@ -1949,7 +1932,6 @@ nodeTest("native peer metadata never elevates ordinary context to human authorit
   ]);
   await receiver.send("peer-origin", {
     text: "Keep the API unchanged.",
-    delivery: "steer",
     human: { ownerSessionId: "untrusted-owner", runId: "old-run", index: 0 },
     attachments: [
       { type: "context", name: "Selected edit", content: "Literal full proposed edit" },
@@ -2068,15 +2050,15 @@ for (const boundary of ["reload", "dispose"] as const) {
           ),
         "successor registration",
       );
+      receiver.faux.setResponses([fauxAssistantMessage("Successor handled")]);
       await receiver.send("successor-barrier", {
         text: "Successor processed real input",
-        delivery: "passive",
       });
       await waitFor(
-        () => receiver.visible("successor-barrier").length === 1,
+        () => receiver.visible("successor-barrier").length === 1 && receiver.session.isIdle,
         "successor processing barrier",
       );
-      assert.equal(receiver.faux.state.callCount, 0);
+      assert.equal(receiver.faux.state.callCount, 1);
       receiver.runtime.setBeforeSessionInvalidate();
       assert.deepEqual(receiver.errors, []);
     },
@@ -2343,7 +2325,6 @@ function restartFixture(t: TestContext, mode: string, directory: string, session
         TMPDIR: tmpdir(),
         PI_CODING_AGENT_DIR: agentDir,
         PI_INTERCOM_RUNTIME_DIR: process.env.PI_INTERCOM_RUNTIME_DIR,
-        PI_SUBAGENT_TEMP_ROOT: process.env.PI_SUBAGENT_TEMP_ROOT,
         PI_OFFLINE: "1",
         JITI_FS_CACHE: path.join(root, "jiti-child"),
         PI_INTERCOM_TEST_SDK: process.env.PI_INTERCOM_TEST_SDK,
@@ -2394,28 +2375,8 @@ nodeTest(
     assert.equal(ready.type, "ready");
     for (const message of [
       { messageId: "native-steer", text: "native steering handoff" },
-      {
-        messageId: "native-followup",
-        text: "native follow-up handoff",
-        delivery: "queue" as const,
-      },
-      {
-        messageId: "old-milestone",
-        text: "obsolete progress",
-        delivery: "queue" as const,
-        queueMode: "replace" as const,
-        threadId: "restart-milestone",
-      },
-      {
-        messageId: "latest-milestone",
-        text: "latest material progress",
-        delivery: "queue" as const,
-        queueMode: "replace" as const,
-        threadId: "restart-milestone",
-      },
-      { messageId: "passive", text: "passive breadcrumb", delivery: "passive" as const },
+      { messageId: "native-steer-second", text: "second steering handoff" },
     ]) {
-      // Superseding progress depends on accepting the previous send first.
       assert.equal((await sender.send("restart-parent", message)).accepted, true);
     }
     const snapshotPromise = receiveResume(seed.child);
@@ -2423,11 +2384,11 @@ nodeTest(
     const [snapshot] = await snapshotPromise;
     assert.ok(snapshot !== undefined, "expected a snapshot result");
     assert.equal(snapshot.nativeQueued, true);
-    assert.match(snapshot.status, /Pending inbound messages: 4/);
+    assert.match(snapshot.status, /Pending inbound messages: 2/);
     assert.deepEqual(snapshot.visibleIds, []);
-    const snapshotPassive = record(snapshot.provenance.passive);
-    const beforePlacement = record(record(snapshotPassive.current).receipt);
-    assert.equal(beforePlacement.queued, true);
+    const snapshotSteer = record(snapshot.provenance["native-steer"]);
+    const beforePlacement = record(record(snapshotSteer.current).receipt);
+    assert.equal(beforePlacement.nativeHandoff, true);
     assert.equal(beforePlacement.placementEntryId, null);
     assert.equal(record(beforePlacement.sender).peerId, sender.sessionId);
     const saved = parseSessionEntries(readFileSync(ready.sessionFile, "utf8"));
@@ -2452,9 +2413,9 @@ nodeTest(
       assert.match(result.status, /Pending inbound messages: 0/);
       if (mode === "fork") {
         forkCheckpointOwners = [...result.checkpointOwners];
-        const freshPassive = record(result.provenance.passive);
-        assert.deepEqual(record(freshPassive.current), { error: "receipt_not_found" });
-        assert.deepEqual(record(freshPassive.original), {
+        const freshSteer = record(result.provenance["native-steer"]);
+        assert.deepEqual(record(freshSteer.current), { error: "receipt_not_found" });
+        assert.deepEqual(record(freshSteer.original), {
           error: "publication_unavailable",
         });
       }
@@ -2474,8 +2435,8 @@ nodeTest(
       // Do not overlap native processes that own the same saved session.
       await resumed.exited;
       assert.equal(result.sessionId, ready.sessionId);
-      const resumedPassive = record(result.provenance.passive);
-      const recoveredReceipt = record(record(resumedPassive.current).receipt);
+      const resumedSteer = record(result.provenance["native-steer"]);
+      const recoveredReceipt = record(record(resumedSteer.current).receipt);
       assert.equal(recoveredReceipt.rootSessionId, ready.sessionId);
       assert.equal(record(recoveredReceipt.sender).peerId, sender.sessionId);
       assert.equal(recoveredReceipt.checkpointEntryId, beforePlacement.checkpointEntryId);
@@ -2488,7 +2449,7 @@ nodeTest(
       );
       assert.deepEqual(
         result.visibleIds.toSorted((a, b) => a.localeCompare(b)),
-        ["latest-milestone", "native-followup", "native-steer", "passive"],
+        ["native-steer", "native-steer-second"],
       );
       assert.match(result.status, /Pending inbound messages: 0/);
       assert.deepEqual(result.errors, []);
@@ -2501,44 +2462,8 @@ nodeTest(
           entry.customType === "intercom_delivery" &&
           at(entry, "data", "entry") !== undefined,
       ).length,
-      5,
+      2,
       "each received body is checkpointed once before process loss",
-    );
-
-    const passiveSeed = restartFixture(t, "seed", path.join(root, "restart-passive-seed"));
-    const [passiveReady] = await passiveSeed.result;
-    assert.ok(passiveReady !== undefined, "expected a passive ready result");
-    assert.equal(
-      (
-        await sender.send("restart-parent", {
-          messageId: "passive-only",
-          text: "Do not wake the model",
-          delivery: "passive",
-        })
-      ).accepted,
-      true,
-    );
-    const passiveSnapshot = receiveResume(passiveSeed.child);
-    passiveSeed.child.send({ action: "snapshot" });
-    const [passiveStatus] = await passiveSnapshot;
-    assert.ok(passiveStatus !== undefined, "expected a passive snapshot");
-    assert.match(passiveStatus.status, /Pending inbound messages: 1/);
-    passiveSeed.child.kill("SIGKILL");
-    await passiveSeed.exited;
-    const passiveResume = restartFixture(
-      t,
-      "resume",
-      path.join(root, "restart-passive-resume"),
-      passiveReady.sessionFile,
-    );
-    const [passiveResult] = await passiveResume.result;
-    assert.ok(passiveResult !== undefined, "expected a passive resume result");
-    await passiveResume.exited;
-    assert.equal(passiveResult.modelCalls, 0);
-    assert.deepEqual(passiveResult.visibleIds, ["passive-only"]);
-    assert.deepEqual(passiveResult.errors, []);
-    t.diagnostic(
-      "hard-killed host restores 2 native-queued + 2 staged messages once in 1 turn; second resume/fork/new/passive-only restore run 0 turns; superseded progress stays absent.",
     );
   },
 );
@@ -2628,151 +2553,6 @@ nodeTest(
 );
 
 nodeTest(
-  "native latest material milestone survives two minutes busy and reload without stale superseded delivery",
-  async (t) => {
-    const toolGate = gate(t);
-    let toolStarted = false;
-    const supervisor = await makeSession(t, "milestone-supervisor", {
-      hasUI: true,
-      configure(pi) {
-        pi.registerTool({
-          name: "hold",
-          label: "Hold",
-          description: "Fixture gate",
-          parameters: Type.Object({}),
-          async execute() {
-            toolStarted = true;
-            await toolGate.promise;
-            return { content: [{ type: "text", text: "released" }], details: {} };
-          },
-        });
-      },
-    });
-    supervisor.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" }),
-      fauxAssistantMessage("Milestone handled"),
-    ]);
-    await waitFor(
-      async () =>
-        (await supervisor.sender.listSessions()).some(
-          (peer) => peer.name === "milestone-supervisor" && peer.status === "idle",
-        ),
-      "idle supervisor presence",
-    );
-    const idleReceipt = await supervisor.send("idle-milestone", {
-      text: "Stale finding staged before native work",
-      delivery: "queue",
-      queueMode: "replace",
-      threadId: "material-progress",
-    });
-    assert.equal(idleReceipt.queued, true);
-    const running = supervisor.session.prompt("Work before the milestone");
-    await waitFor(() => toolStarted, "busy supervisor tool");
-    await waitFor(
-      async () =>
-        (await supervisor.sender.listSessions()).some(
-          (peer) => peer.name === "milestone-supervisor" && peer.status === "tool:hold",
-        ),
-      "busy supervisor presence",
-    );
-    const now = Date.now;
-    try {
-      Date.now = () => now() - 120_000;
-      const oldReceipt = await supervisor.send("old-milestone", {
-        text: "Subagent progress update.\n\nOld finding",
-        delivery: "queue",
-        queueMode: "replace",
-        threadId: "material-progress",
-      });
-      assert.equal(oldReceipt.delivered, true);
-      const latestReceipt = await supervisor.send("latest-milestone", {
-        text: "Subagent progress update.\n\nRoot cause confirmed",
-        delivery: "queue",
-        queueMode: "replace",
-        threadId: "material-progress",
-      });
-      assert.equal(latestReceipt.delivered, true);
-    } finally {
-      Date.now = now;
-    }
-    await waitFor(
-      async () => (await supervisor.status()).includes("Root cause confirmed"),
-      "coalesced latest milestone",
-    );
-    supervisor.sender.updatePresence({ status: "idle" });
-    await supervisor.sender.listSessions();
-    const window = once(supervisor.sender, "message");
-    assert.equal(
-      (
-        await supervisor.sender.send(text(supervisor.sender.sessionId), {
-          text: "Later broker replacement window",
-          delivery: "queue",
-          queueMode: "replace",
-          threadId: "window-barrier",
-        })
-      ).queued,
-      true,
-    );
-    await window;
-    await supervisor.send("routing-barrier", {
-      text: "Ordered native receive after the broker window",
-      delivery: "passive",
-    });
-    await waitFor(
-      async () => (await supervisor.status()).includes("routing-barrier"),
-      "native receive after the broker window",
-    );
-    const staged = await supervisor.status();
-    assert.match(staged, /queued; not yet delivered to model/);
-    assert.match(staged, /Root cause confirmed/);
-    assert.doesNotMatch(staged, /Old finding/);
-    assert.doesNotMatch(staged, /Stale finding staged before native work/);
-    assert.equal(supervisor.visible("idle-milestone").length, 0);
-    assert.equal(supervisor.visible("old-milestone").length, 0);
-    assert.equal(supervisor.visible("latest-milestone").length, 0);
-    await supervisor.send("old-milestone", {
-      text: "Replayed superseded finding",
-      delivery: "queue",
-      queueMode: "replace",
-      threadId: "material-progress",
-    });
-    await supervisor.send("replacement-barrier", {
-      text: "Ordered receive barrier",
-      delivery: "passive",
-    });
-    await waitFor(
-      async () => (await supervisor.status()).includes("replacement-barrier"),
-      "superseded retry processed",
-    );
-    assert.doesNotMatch(await supervisor.status(), /Replayed superseded finding/);
-    await supervisor.sender.disconnect();
-    assert.match(await supervisor.status(), /Root cause confirmed/);
-    const aborting = supervisor.session.abort();
-    toolGate.resolve();
-    await running;
-    await aborting;
-    await supervisor.session.reload();
-    await waitFor(
-      () => supervisor.visible("latest-milestone").length === 1 && supervisor.settled() === 2,
-      "milestone settlement",
-    );
-    assert.equal(supervisor.visible("old-milestone").length, 0);
-    assert.equal(supervisor.visible("idle-milestone").length, 0);
-    assert.equal(supervisor.visible("latest-milestone").length, 1);
-    assert.equal(
-      supervisor.faux.state.callCount,
-      2,
-      "explicit abort ends the held turn; only the retained milestone starts another response",
-    );
-    assert.match(await supervisor.status(), /Pending inbound messages: 0/);
-    assert.deepEqual(supervisor.errors, []);
-    t.diagnostic(
-      "latest backdated material finding survives native reload while busy; superseded progress never wakes the model.",
-    );
-  },
-);
-
-nodeTest(
   "native runtime disposal cancels deferred startup before any broker registration",
   async (t) => {
     const receiver = await makeSession(t, "dispose-deferred", { waitForRegistration: false });
@@ -2820,7 +2600,7 @@ nodeTest(
     const [from, input] = array(await firstReceived).map(record);
     assert.ok(from !== undefined && input !== undefined, "expected a delivered send frame");
     assert.equal(at(input, "content", "text"), "safe send");
-    assert.equal(input.delivery, "steer");
+    assert.equal(Object.hasOwn(input, "delivery"), false);
     assert.notEqual((await sending).isError, true);
     await assert.rejects(
       executeIntercom(receiver, { action: "send", to: short.slice(0, 7), message: "unsafe" }),
@@ -2941,72 +2721,6 @@ nodeTest(
     assert.deepEqual(sender.errors, []);
   },
 );
-
-for (const hasUI of [false, true]) {
-  nodeTest(
-    `native replace messages supersede older queued messages and wake once after ${hasUI ? "UI tool" : "print provider"} work settles`,
-    async (t) => {
-      const release = gate(t);
-      let started = false;
-      const receiver = await makeSession(t, `replace-messages-${hasUI}`, {
-        hasUI,
-        configure(pi) {
-          if (!hasUI) {
-            return;
-          }
-          pi.registerTool({
-            name: "hold",
-            label: "Hold",
-            description: "Held native work",
-            parameters: Type.Object({}),
-            async execute() {
-              started = true;
-              await release.promise;
-              return { content: [{ type: "text", text: "Released" }], details: {} };
-            },
-          });
-        },
-      });
-      receiver.faux.setResponses([
-        hasUI
-          ? fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" })
-          : async () => {
-              started = true;
-              await release.promise;
-              return fauxAssistantMessage("Original work finished");
-            },
-        ...(hasUI ? [fauxAssistantMessage("Original tool work finished")] : []),
-        fauxAssistantMessage("Latest update handled"),
-      ]);
-      const running = receiver.session.prompt("Work before updates");
-      await waitFor(() => started, "held native work");
-      for (const id of ["old-update", "latest-update"]) {
-        // Supersession requires the old message to be admitted first.
-        await receiver.send(id, {
-          text: id,
-          delivery: "queue",
-          queueMode: "replace",
-          threadId: "decision",
-        });
-      }
-      await waitFor(
-        async () => (await receiver.status()).includes("latest-update"),
-        "latest queued replacement",
-      );
-      assert.equal(receiver.visible("old-update").length, 0);
-      assert.equal(receiver.visible("latest-update").length, 0);
-      release.resolve();
-      await running;
-      await waitFor(
-        () => receiver.session.isIdle && receiver.visible("latest-update").length === 1,
-        "replacement wake",
-      );
-      assert.equal(receiver.visible("old-update").length, 0);
-      assert.equal(receiver.faux.state.callCount, hasUI ? 3 : 2);
-      assert.deepEqual(receiver.errors, []);
-    },
-  );
-}
 
 /**
  * A stand-in `ssh` on PATH: it records each call, then runs the remote command line itself, in a
@@ -3370,7 +3084,7 @@ nodeTest("forwarded PR feedback advertises only a verified bridge mailbox", asyn
     "**📨 Forwarded by pr-review@review-box** · Reply via intercom send to `grok-bot-fitch-os`\n\nPR feedback",
   );
   assert.equal(at(visible, "details", "message", "returnAddress"), mailbox);
-  assert.equal(at(visible, "details", "message", "expectsReply"), false);
+  assert.equal(at(visible, "details", "message", "expectsReply"), undefined);
   assert.equal(at(visible, "details", "message", "replyTo"), undefined);
 
   const sent = recipient.session.sessionManager
@@ -3535,7 +3249,7 @@ nodeTest(
           from: { id: mainPeer.id, name: "home-main", cwd: mainCwd },
           nativeSender: true,
           to: "far-main",
-          message: { text: "Deploy finished on home.", delivery: "steer", messageId: sentId },
+          message: { text: "Deploy finished on home.", messageId: sentId },
           timeoutMs: 8_000,
         },
       ],
@@ -3724,73 +3438,6 @@ nodeTest(
 );
 
 nodeTest(
-  "native cross-device replace-mode sends coalesce queued notes on a busy main of another device",
-  async (t) => {
-    const devices = standInDevices(t);
-    const release = gate(t);
-    let started = false;
-    const far = await farDevice(t, devices, "far-busy", {
-      hasUI: true,
-      configure(pi) {
-        pi.registerTool({
-          name: "hold",
-          label: "Hold",
-          description: "Held native work",
-          parameters: Type.Object({}),
-          async execute() {
-            started = true;
-            await release.promise;
-            return { content: [{ type: "text", text: "Released" }], details: {} };
-          },
-        });
-      },
-    });
-    const legacySender = new IntercomClient();
-    t.after(() => legacySender.disconnect());
-    await legacySender.connect({ name: "home-legacy", cwd: root, model: "legacy" }, "home-legacy");
-    const legacyRemote = new RemoteDevices(
-      { device: "home", otherDevices: ["far"], sendTimeoutMs: 5000 },
-      false,
-    );
-    const farTarget = legacyRemote.address("far-busy@far");
-    assert.equal(farTarget?.kind, "remote");
-    far.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" }),
-      fauxAssistantMessage("Finished held work"),
-      fauxAssistantMessage("Read the note"),
-    ]);
-    const working = far.session.prompt("Work before the notes");
-    await waitFor(() => started, "held work on far");
-
-    // Cross-device senders that pass `delivery: "queue", queueMode: "replace", threadId`
-    // coalesce queued notes on `far` across separate SSH invocations of the same sender.
-    const notes: string[] = [];
-    for (const textMessage of ["Old note", "New note"]) {
-      const receipt = await legacyRemote.send(legacySender, farTarget, {
-        options: {
-          text: textMessage,
-          delivery: "queue",
-          queueMode: "replace",
-          threadId: "colour",
-        },
-      });
-      assert.equal(receipt.accepted, true);
-      notes.push(receipt.id);
-    }
-    const [oldNote = "", newNote = ""] = notes;
-
-    release.resolve();
-    await working;
-    await waitFor(
-      () => far.session.isIdle && far.visible(newNote).length === 1,
-      "the replacement note on far",
-    );
-    assert.equal(far.visible(oldNote).length, 0);
-    assert.deepEqual(far.errors, []);
-  },
-);
-
-nodeTest(
   "native send to another device says whether the message was sent, not sent or unknown",
   async (t) => {
     const devices = standInDevices(t);
@@ -3967,7 +3614,7 @@ nodeTest(
       to: "sender-invalid-options",
       message: "Steer only",
     });
-    assert.equal(at(array(await delivered)[1], "delivery"), "steer");
+    assert.equal(Object.hasOwn(record(array(await delivered)[1]), "delivery"), false);
     assert.match(
       JSON.stringify(sent.content),
       /wakes idle recipients and steers active recipients at the next tool boundary/,
@@ -3977,7 +3624,7 @@ nodeTest(
 );
 
 nodeTest(
-  "native busy print work steers messages without aborting and admits only the latest replacement at its tool boundary",
+  "native busy print work steers messages without aborting at its tool boundary",
   async (t) => {
     const release = gate(t);
     let started = false,
@@ -4008,18 +3655,6 @@ nodeTest(
     const running = receiver.session.prompt("Keep working until released");
     await waitFor(() => started, "held print work");
     await receiver.send("plain-print", { text: "Plain print direction" });
-    await receiver.send("old-print", {
-      text: "Old print replacement",
-      delivery: "queue",
-      queueMode: "replace",
-      threadId: "print-work",
-    });
-    await receiver.send("latest-print", {
-      text: "Latest print replacement",
-      delivery: "queue",
-      queueMode: "replace",
-      threadId: "print-work",
-    });
     await receiver.send("busy-print-steer", {
       text: "Can you answer while busy?",
     });
@@ -4032,47 +3667,11 @@ nodeTest(
     release.resolve();
     await running;
     assert.match(seen, /Plain print direction/);
-    assert.match(seen, /Latest print replacement/);
-    assert.doesNotMatch(seen, /Old print replacement/);
     assert.match(seen, /Can you answer while busy/);
     assert.equal(receiver.faux.state.callCount, 2);
     assert.deepEqual(receiver.errors, []);
   },
 );
-
-nodeTest("native runtime disposal cancels queued inbound work without a later wake", async (t) => {
-  const receiver = await makeSession(t, "dispose-pending", { hasUI: true });
-  const control = await makeSession(t, "dispose-control");
-  control.faux.setResponses([fauxAssistantMessage("Later native replacement handled")]);
-  await receiver.send("disposed-question", {
-    text: "Must not wake a disposed runtime",
-    expectsReply: true,
-    delivery: "queue",
-    queueMode: "replace",
-    threadId: "dispose-timer",
-  });
-  await waitFor(
-    async () => (await receiver.status()).includes("queued; not yet delivered to model"),
-    "recipient admission before disposal",
-  );
-  await receiver.dispose();
-  await control.send("later-native-control", {
-    text: "Later native replacement window",
-    delivery: "queue",
-    queueMode: "replace",
-    threadId: "later-window",
-  });
-  await waitFor(
-    () => control.visible("later-native-control").length === 1 && control.session.isIdle,
-    "later broker and native timer processing barrier",
-  );
-  assert.ok(
-    !(await receiver.sender.listSessions()).some((peer) => peer.name === "dispose-pending"),
-  );
-  assert.equal(receiver.visible("disposed-question").length, 0);
-  assert.equal(receiver.faux.state.callCount, 0);
-  assert.deepEqual([...receiver.errors, ...control.errors], []);
-});
 
 nodeTest(
   "native lifecycle presence follows parallel tools, selected model and final settlement",
@@ -4244,11 +3843,10 @@ for (const foreground of [false, true]) {
           "transport reconnect preserves the native context",
         );
         assert.equal(after.peerId, before.peerId);
+        receiver.faux.setResponses([fauxAssistantMessage("Post-reconnect handled")]);
         const receipt = await receiver.sender.send(text(before.peerId), {
           messageId: "after-reconnect",
           text: "Real post-reconnect input",
-          delivery: "passive",
-          expectsReply: false,
           guard: {
             peerId: text(before.peerId),
             rootSessionId: text(before.rootSessionId),
@@ -4258,10 +3856,10 @@ for (const foreground of [false, true]) {
         });
         assert.equal(receipt.accepted, true);
         await waitFor(
-          () => receiver.visible("after-reconnect").length === 1,
+          () => receiver.visible("after-reconnect").length === 1 && receiver.session.isIdle,
           "reconnected native delivery",
         );
-        assert.equal(receiver.faux.state.callCount, 0);
+        assert.equal(receiver.faux.state.callCount, 1);
         assert.deepEqual(receiver.errors, []);
       } finally {
         if (broker.exitCode !== null || broker.signalCode !== null) {

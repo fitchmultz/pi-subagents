@@ -1,21 +1,27 @@
 ---
 name: pi-intercom
-description: "Discover eligible local Pi sessions, send immediate steering messages, or read a peer's last completed response without waking it. Use for same-machine Pi coordination, not generic chat or unrelated remote messaging."
+description: "Discover eligible local, cross-device, and Antigravity sessions, send immediate steering messages, publish workingOn claims, or read a peer's last completed response without waking it. Ships in the unified pi-subagents extension."
 ---
 
 # Pi Intercom
 
-The `intercom` tool is eager. There is no loader, separate child supervisor tool,
-workflow UI, or topic registry.
+`intercom` ships together with `delegate` and `agent_runs` in the single unified
+`@fitchmultz/pi-subagents` extension—no additional package is needed for this
+tool (note: an unrelated third-party `npm:pi-intercom` package also registers an
+`intercom` tool and `pi-intercom` skill, so do not load both together). The
+`intercom` tool is eager on every Pi session (mains and children)
+and on Antigravity (`agy`) IDE sessions via the bundled MCP bridge. There is no
+loader, separate child supervisor tool, workflow UI, or topic registry.
 
 1. Use `intercom({action:"list"})` before choosing a peer. It prints the main
-   sessions first, then the child sessions of your group as one count line. A
-   child is a valid target by name or ID without its row; `children:true` prints
-   the rows. Rows include `git: <repo> (<branch>)` when the peer is inside a Git
+   sessions first (including connected Antigravity `agy-*` sessions and bridge
+   mailboxes), then the child sessions of your group as one count line. A child
+   is a valid target by name or ID without its row; `children:true` prints the
+   rows. Rows include `git: <repo> (<branch>)` when the peer is inside a Git
    repository (branch name or detached short SHA), `working_on:<note>` when the
    peer set a claim, `worker_started:<age>` (the current worker process age,
-   refreshed on `pi restart`), and `last_turn_error:<error>` when the peer's most
-   recent assistant turn failed. Default discovery spans projects and agent
+   refreshed on `pi restart`), and `last_turn_error:<error>` when the peer's
+   most recent assistant turn failed. Default discovery spans projects and agent
    directories under the
    same OS user; optional `scope:"project"` filters to this repository and its
    worktrees, and optional `to` keeps the sessions whose name or ID contains it,
@@ -26,11 +32,12 @@ workflow UI, or topic registry.
    acknowledgements, thanks or receipts. Send only what the peer must act on or
    must know to avoid a mistake. When a message you receive needs no action, do
    not reply and do not restate it.
-   - `send`: non-blocking guidance/corrections/blockers; wakes an idle peer
-     (a full model request for it) and steers a busy peer at its next tool boundary.
-     When you need an answer from a peer, send your question and end your turn (or
-     continue other work); the peer responds with `send` to the name or exact ID in
-     your inbound header.
+   - `send`: immediate fire-and-forget steering; wakes a dormant or idle peer
+     immediately (starting a model turn) and steers a busy peer right after its
+     active tool boundary. Every message has this single steering behavior. When
+     you need an answer from a peer, send your question and end your turn (or
+     continue other work); the peer responds with `send` to the name or exact ID
+     in your inbound header.
    - `last`: original last completed assistant text, without waking the peer;
      unpinned reads also report `Latest turn failed (<entryId>): <error>` when a
      newer assistant turn on the active branch failed.
@@ -72,9 +79,12 @@ configured, a `device` list names the file and the keys to set.
 
 ## Delivery and paging
 
-Every `send` steers a busy peer at its next tool boundary or wakes an
-idle peer. There is no queued or passive delivery mode on the tool—if an agent
-sends a message, the recipient sees it promptly.
+Every `send` across Intercom has one delivery behavior: immediate steering. It
+wakes dormant or idle recipients immediately and delivers to busy recipients at
+their next tool boundary. (Remote Intercom bridge mailboxes that gate container
+wakes on a quota still store every message in the durable mailbox, and suppress
+the remote wake webhook only when a non-question note starts with `ACK`,
+`DUP-ACK`, `FYI`, `NOTE`, `RECEIPT`, or `NOWAKE`.)
 
 `last` returns a stable entry ID and offsets. Follow its exact next-page call to
 retrieve all text; offsets are UTF-16 code units, not bytes. A read never sends a

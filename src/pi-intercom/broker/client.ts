@@ -3,9 +3,7 @@ import type net from "net";
 import { randomUUID } from "crypto";
 import { writeMessage } from "./framing.ts";
 import { SendError, sendPacket } from "./client-send.ts";
-import { BrokerConnection, connectBrokerSocket } from "./connection.ts";
-import { SnapshotReader } from "./snapshot-reader.ts";
-import { PendingRequests } from "./pending-requests.ts";
+import { BrokerConnection, connectBrokerSocket, PendingRequests } from "./connection.ts";
 import { LastMessageRequests, lastRequest } from "./client-last.ts";
 import { WakeMessages } from "./client-wake.ts";
 import { isNativeReadResult } from "./last.ts";
@@ -19,9 +17,6 @@ import {
   normalizeMessage,
   normalizeSessionInfo,
   type SessionInfo,
-  type TopicUpdate,
-  type TopicChange,
-  type SessionSnapshot,
   type SendResult,
   type LastMessageQuery,
   type LastMessageResult,
@@ -54,7 +49,6 @@ type ClientPhase =
 /** Everything one accepted registration negotiated; absent until `registered` arrives. */
 interface Registration {
   readonly sessionId: string;
-  readonly topics: boolean;
   readonly guardedDelivery: boolean;
   readonly lastMessages: boolean;
   readonly receiptReads: boolean;
@@ -103,6 +97,24 @@ class ParkRequests {
   }
 }
 
+function parseSessionsFrame(brokerMessage: UnknownRecord): {
+  readonly requestId: string;
+  readonly sessions: readonly unknown[];
+  readonly more: boolean;
+  readonly error: string | undefined;
+} {
+  const { requestId, sessions, more, error } = brokerMessage;
+  if (
+    typeof requestId !== "string" ||
+    !isUnknownArray(sessions) ||
+    (more !== undefined && typeof more !== "boolean") ||
+    (error !== undefined && typeof error !== "string")
+  ) {
+    throw new Error("Invalid sessions message");
+  }
+  return { requestId, sessions, more: more === true, error };
+}
+
 export class IntercomClient extends EventEmitter {
   private connection: BrokerConnection | null = null;
   private registration?: Registration | undefined;
@@ -114,9 +126,9 @@ export class IntercomClient extends EventEmitter {
     readonly reject: (e: Readonly<Error>) => void;
   }>();
   private readonly pendingLists = new PendingRequests<{
-    readonly resolve: (snapshot: SessionSnapshot) => void;
+    readonly resolve: (sessions: SessionInfo[]) => void;
     readonly reject: (e: Readonly<Error>) => void;
-    readonly reader: SnapshotReader;
+    readonly sessions: SessionInfo[];
   }>();
   private phase: ClientPhase = { kind: "idle" };
   private readonly sendTimeoutMs: number;
@@ -139,9 +151,6 @@ export class IntercomClient extends EventEmitter {
     return this.registration?.sessionId ?? null;
   }
 
-  get supportsTopics(): boolean {
-    return this.isConnected() && this.registration?.topics === true;
-  }
   get supportsGuardedDelivery(): boolean {
     return this.isConnected() && this.registration?.guardedDelivery === true;
   }
@@ -211,13 +220,11 @@ export class IntercomClient extends EventEmitter {
       await connection.disconnect();
       throw new Error("Client disconnecting");
     }
-    const { topics, subscriptions, ...identity } = session;
     try {
       await connection.start({
         type: "register",
-        session: identity,
+        session,
         requestedId,
-        topicFrames: true,
         lastMessages: true,
         parking: true,
         receiptReads: 1,
@@ -227,23 +234,6 @@ export class IntercomClient extends EventEmitter {
     } catch (error) {
       await connection.disconnect();
       throw error;
-    }
-    if (this.supportsTopics) {
-      await this.restoreTopics(topics, subscriptions);
-    }
-  }
-
-  private async restoreTopics(
-    topics: SessionInfo["topics"],
-    subscriptions: SessionInfo["subscriptions"],
-  ): Promise<void> {
-    for (const topic of topics ?? []) {
-      // Restore frames are individually acknowledged to preserve order and bound socket payloads.
-      await this.updateTopics({ action: "restore", topic });
-    }
-    for (const subscription of subscriptions ?? []) {
-      // Subscriptions are committed before connect resolves and subsequent messages can arrive.
-      await this.updateTopics({ action: "restore", subscription });
     }
   }
 
@@ -305,7 +295,6 @@ export class IntercomClient extends EventEmitter {
     }
     this.registration = {
       sessionId: msg.sessionId,
-      topics: msg.topicsSupported === true && msg.topicFrames === true,
       guardedDelivery: msg.guardedDelivery === 1,
       lastMessages: msg.lastMessages === true,
       receiptReads: msg.receiptReads === 1,
@@ -355,25 +344,24 @@ export class IntercomClient extends EventEmitter {
   }
 
   private receiveSessions(brokerMessage: UnknownRecord): void {
-    const { requestId, sessions, receipts, more, error } = brokerMessage;
-    if (
-      typeof requestId !== "string" ||
-      !isUnknownArray(sessions) ||
-      (more !== undefined && typeof more !== "boolean")
-    ) {
-      throw new Error("Invalid sessions message");
-    }
+    const { requestId, sessions, more, error } = parseSessionsFrame(brokerMessage);
     const pending = this.pendingLists.get(requestId);
     if (!pending) {
       return;
     }
-    if (typeof error === "string") {
+    if (error !== undefined) {
       this.pendingLists.take(requestId)?.reject(new Error(error));
       return;
     }
-    pending.reader.append(sessions, receipts);
-    if (more !== true) {
-      this.pendingLists.take(requestId)?.resolve(pending.reader.finish());
+    for (const row of sessions) {
+      const info = normalizeSessionInfo(row);
+      if (!info) {
+        throw new Error("Invalid session snapshot");
+      }
+      pending.sessions.push(info);
+    }
+    if (!more) {
+      this.pendingLists.take(requestId)?.resolve(pending.sessions);
     }
   }
 
@@ -412,7 +400,7 @@ export class IntercomClient extends EventEmitter {
   }
 
   listSessions(): Promise<SessionInfo[]> {
-    return this.requestSessions().then((snapshot) => [...snapshot.sessions]);
+    return this.requestSessions();
   }
 
   async last(to: string, query: LastMessageQuery = {}): Promise<LastMessageResult> {
@@ -438,20 +426,7 @@ export class IntercomClient extends EventEmitter {
     writeMessage(this.requireActiveSocket(), { type: "last_response", requestId, result });
   }
 
-  updateTopics(
-    change: TopicChange,
-    onAccepted?: (snapshot: SessionSnapshot) => void,
-  ): Promise<SessionSnapshot> {
-    if (!this.supportsTopics) {
-      return Promise.reject(new Error("This broker does not support topic snapshots."));
-    }
-    return this.requestSessions(change, onAccepted);
-  }
-
-  private requestSessions(
-    change?: TopicChange,
-    onAccepted?: (snapshot: SessionSnapshot) => void,
-  ): Promise<SessionSnapshot> {
+  private requestSessions(): Promise<SessionInfo[]> {
     let socket: net.Socket;
     try {
       socket = this.requireActiveSocket();
@@ -461,37 +436,18 @@ export class IntercomClient extends EventEmitter {
 
     return new Promise((resolve, reject) => {
       const requestId = randomUUID();
-      const reader = new SnapshotReader();
-      const wrappedResolve = (snapshot: SessionSnapshot) => {
-        try {
-          // Commit confirmed subscriptions before handling a following message in the same read.
-          onAccepted?.(snapshot);
-          resolve(snapshot);
-        } catch (error) {
-          reject(toError(error));
-        }
-      };
-      const wrappedReject = (error: Readonly<Error>) => {
-        reader.fail();
-        reject(error);
-      };
       this.pendingLists.set(
         requestId,
         {
-          resolve: wrappedResolve,
-          reject: wrappedReject,
-          reader,
+          resolve,
+          reject,
+          sessions: [],
         },
         this.listTimeoutMs,
         () => Object.assign(new Error("List sessions timeout"), { code: "list_timeout" }),
       );
       try {
-        writeMessage(socket, {
-          type: "list",
-          requestId,
-          stream: true,
-          ...(change ? { change } : {}),
-        });
+        writeMessage(socket, { type: "list", requestId, stream: true });
       } catch (error) {
         this.pendingLists.take(requestId)?.reject(toError(error));
       }
@@ -521,12 +477,7 @@ export class IntercomClient extends EventEmitter {
         new Error("Message ID already has a pending send"),
       );
     }
-    const packet = sendPacket({
-      to,
-      messageId,
-      options,
-      topicsSupported: this.registration?.topics === true,
-    });
+    const packet = sendPacket({ to, messageId, options });
     return await new Promise((resolve, reject) => {
       this.pendingSends.set(
         messageId,
@@ -559,8 +510,6 @@ export class IntercomClient extends EventEmitter {
     readonly gitRepo?: string | null | undefined;
     readonly gitBranch?: string | null | undefined;
     readonly workingOn?: string | null | undefined;
-    readonly subscriptions?: SessionInfo["subscriptions"] | undefined;
-    readonly topics?: readonly TopicUpdate[] | undefined;
   }): void {
     if (this.phase.kind === "closing") {
       return;

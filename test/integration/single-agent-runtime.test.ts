@@ -240,7 +240,6 @@ for (const phase of [
   "lineage",
   "queue-drop",
   "queue-drop-sessionless",
-  "legacy-sessionless",
   "queue-drop-two",
   "queue-retain",
   "queue-steer",
@@ -277,7 +276,6 @@ for (const phase of [
   "park-failed",
   "park-command",
   "dropped-hints",
-  "invalid-temp-root",
 ]) {
   nodeTest(`single-agent native ${phase}`, { timeout: 60000 }, async () => {
     const root = await nativeRoot("sa-native-");
@@ -468,21 +466,6 @@ nodeTest(
     try {
       run(root, "saved-single");
       run(root, "saved-reopen");
-    } finally {
-      await cleanup(root);
-    }
-  },
-);
-nodeTest(
-  "single-agent legacy-only native queued input survives SIGKILL without canonical storage or invented ownership",
-  { timeout: 60000 },
-  async () => {
-    const root = await nativeRoot("sa-legacy-");
-    try {
-      run(root, "legacy-queue", true);
-      run(root, "legacy-reopen");
-      run(root, "legacy-again");
-      run(root, "legacy-mutation");
     } finally {
       await cleanup(root);
     }

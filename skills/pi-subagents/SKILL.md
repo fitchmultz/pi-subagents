@@ -5,8 +5,11 @@ description: "Delegate one complete assignment to a native Pi child; inspect, co
 
 # Pi delegation
 
-Use the eager `delegate` and `agent_runs` tools. There is one agent type and no
-profile discovery, loader, role body, chain DSL, or nested delegation.
+Use the eager `delegate` and `agent_runs` tools from `@fitchmultz/pi-subagents`
+(which also bundles the eager `intercom` tool—no additional package is needed
+for Intercom; avoid loading the unrelated third-party `npm:pi-intercom` package
+alongside it). There is one agent type and no profile discovery,
+loader, role body, chain DSL, or nested delegation.
 
 ## Assignment
 
@@ -96,5 +99,7 @@ proof; a child-reported pass is evidence to inspect, not automatic sign-off.
 Normal child completion returns through the run, not a redundant intercom
 message. Use direct `send` for guidance, corrections, or blockers that affect live
 work.
-The [pi-intercom skill](../pi-intercom/SKILL.md) covers messaging operations.
+The [`pi-intercom` skill](../pi-intercom/SKILL.md) (bundled in this same
+`pi-subagents` package) covers peer-to-peer messaging across local,
+cross-device, and Antigravity sessions.
 See [tools and lifecycle](../../docs/reference.md) for the owning contracts.

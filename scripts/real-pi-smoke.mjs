@@ -90,7 +90,6 @@ function isolatedEnv(/** @type {string} */ root, /** @type {string} */ agentDir)
     XDG_CACHE_HOME: join(home, ".cache"),
     PI_CODING_AGENT_DIR: agentDir,
     PI_INTERCOM_RUNTIME_DIR: join(root, "ic"),
-    PI_SUBAGENT_TEMP_ROOT: join(root, "pi-subagents-runtime"),
     PI_OFFLINE: "1",
     PATH: process.env.PATH ?? "",
   };

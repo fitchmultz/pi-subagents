@@ -5,7 +5,6 @@ import type { InboundJournal } from "./inbound-journal.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { InboundMessageEntry } from "./runtime-types.ts";
 import type { Message, SessionInfo } from "./types.ts";
-import { requestedDelivery } from "./inbound-record.ts";
 import { formatAttachments } from "./message-format.ts";
 
 type Lifecycle = Readonly<
@@ -37,61 +36,20 @@ export class IntercomInbound {
       bodyText: `${message.content.text}${attachments !== undefined && attachments.length > 0 ? formatAttachments(attachments) : ""}`,
     };
   }
-  private queueAdmission(entry: InboundMessageEntry, ctx: ExtensionContext): boolean {
-    const delivery = requestedDelivery(entry.message);
-    if (this.owners.delivery.batching) {
-      let flush: "auto" | "passive" | "steer" = "auto";
-      if (delivery === "passive") {
-        flush = "passive";
-      }
-      if (delivery === "steer") {
-        flush = "steer";
-      }
-      this.owners.delivery.queue(entry, flush);
-      return true;
-    }
-    if (delivery !== "queue" || entry.message.queueMode !== "replace") {
-      return false;
-    }
-    if (!this.lifecycle.isIdle(ctx) && !ctx.hasUI) {
-      this.owners.delivery.queue(entry, "steer", 1600);
-    } else {
-      this.owners.delivery.queue(entry, "auto");
-    }
-    return true;
-  }
-  private async admit(
-    entry: InboundMessageEntry,
-    live: ExtensionContext,
-    generation: number,
-  ): Promise<void> {
+  private admit(entry: InboundMessageEntry, live: ExtensionContext, generation: number): void {
     const active = this.lifecycle.live(live, generation);
-    if (!active || this.queueAdmission(entry, active)) {
+    if (!active) {
       return;
     }
-    if (!this.lifecycle.isIdle(active)) {
-      this.busy(entry, generation);
+    if (this.owners.delivery.batching) {
+      this.owners.delivery.queue(entry);
       return;
     }
-    if (this.lifecycle.live(live, generation)) {
-      this.owners.delivery.send(
-        entry,
-        requestedDelivery(entry.message) === "passive" ? "passive" : "trigger",
-        generation,
-      );
-    }
-  }
-  private busy(entry: InboundMessageEntry, generation: number): void {
-    const delivery = requestedDelivery(entry.message);
-    if (delivery === "steer") {
-      this.owners.delivery.send(entry, "steer", generation);
-      return;
-    }
-    if (delivery === "queue") {
-      this.owners.delivery.send(entry, "followUp", generation);
-      return;
-    }
-    this.owners.delivery.queue(entry, "passive");
+    this.owners.delivery.send(
+      entry,
+      this.lifecycle.isIdle(active) ? "trigger" : "steer",
+      generation,
+    );
   }
   /** Counted synchronously so a parking fence observes frames received before its ack. */
   receiving = 0;
@@ -128,6 +86,6 @@ export class IntercomInbound {
     }
     this.lifecycle.markActivity();
     this.owners.connection.syncStatus();
-    await this.admit(entry, live, generation);
+    this.admit(entry, live, generation);
   }
 }

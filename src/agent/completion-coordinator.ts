@@ -3,7 +3,6 @@ import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
 import { notifications, deliver } from "./notifications.ts";
-import { legacyInputDirectories, reconcileLegacy } from "./legacy.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
@@ -86,8 +85,7 @@ export class CompletionCoordinator {
       return;
     }
     const { base, context, owner } = this.binding;
-    const legacy = legacyInputDirectories();
-    const inputs = () => [base, ...legacy, ...this.inputs];
+    const inputs = () => [base, ...this.inputs];
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
     let reconciled = true;
     try {
@@ -95,7 +93,6 @@ export class CompletionCoordinator {
       this.inputs = this.observer
         ? new Set([...awaited, ...observerInputs(base, unfinished)])
         : awaited;
-      notices.unshift(...reconcileLegacy(context, this.reporter));
       deliver(this.pi, context, notices);
       this.reporter.recover("completion-scan");
     } catch (error) {
@@ -106,7 +103,7 @@ export class CompletionCoordinator {
       );
     }
     this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
-    const next = this.watches.update(base, legacy, this.inputs);
+    const next = this.watches.update(base, this.inputs);
     if (!reconciled || next === "poll") {
       this.schedule.pollIn(200);
     } else if (next === "rescan") {

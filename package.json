@@ -1,7 +1,7 @@
 {
   "name": "@fitchmultz/pi-subagents",
   "version": "0.52.84",
-  "description": "Pi extension for subagent orchestration and local session coordination",
+  "description": "Unified Pi extension for subagent delegation and peer-to-peer Intercom messaging",
   "keywords": [
     "agents",
     "ai",

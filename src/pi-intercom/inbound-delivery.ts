@@ -6,14 +6,13 @@ import type {
   InboundMessageEntry,
   PendingInboundMessage,
 } from "./runtime-types.ts";
-import { requestedDelivery } from "./inbound-record.ts";
 import { runCooperatively } from "../shared/cooperative.ts";
 import { asError } from "./validation.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { formatForwardedNoticeHeader } from "./message-format.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
-type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "isIdle" | "live" | "toolCount">;
+type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "isIdle" | "live">;
 type Journal = Readonly<
   Pick<
     InboundJournal,
@@ -166,15 +165,11 @@ export class InboundDeliveryOwner {
     }, delayMs);
     this.timer.unref();
   }
-  queue(
-    entry: InboundMessageEntry,
-    flushDelivery: PendingInboundMessage["flushDelivery"] = "auto",
-    delayMs = 200,
-  ): void {
+  queue(entry: InboundMessageEntry, delayMs = 200): void {
     if (!this.journal.owns(entry)) {
       return;
     }
-    this.journal.remember(entry, "queued", flushDelivery);
+    this.journal.remember(entry, "queued");
     this.hooks.syncStatus();
     this.schedule(delayMs);
   }
@@ -212,48 +207,24 @@ export class InboundDeliveryOwner {
       });
     return task;
   }
-  private triggerIndex(entries: readonly PendingInboundMessage[]): number {
-    const canTrigger = (entry: PendingInboundMessage) =>
-      entry.flushDelivery !== "passive" && requestedDelivery(entry.message) !== "passive";
-    return entries.findLastIndex(canTrigger);
-  }
   private *sendTriggerLast(
     entries: readonly PendingInboundMessage[],
     generation: number,
   ): Generator<void, void> {
-    const passives = entries.filter((entry) => entry.flushDelivery === "passive");
-    const rest = entries.filter((entry) => entry.flushDelivery !== "passive");
-    yield* this.sendPassives(passives, generation);
-    if (!this.live(generation)) {
+    if (!this.live(generation) || entries.length === 0) {
       return;
     }
-    const index = this.triggerIndex(rest);
-    const trigger = index === -1 ? undefined : rest.splice(index, 1)[0];
+    const rest = entries.slice(0, -1);
+    const trigger = entries.at(-1);
     for (const entry of rest) {
       if (!this.live(generation)) {
         return;
       }
-      this.send(
-        entry,
-        requestedDelivery(entry.message) === "queue" ? "followUp" : "steer",
-        generation,
-      );
+      this.send(entry, "steer", generation);
       yield;
     }
     if (trigger) {
       this.send(trigger, "trigger", generation);
-    }
-  }
-  private *sendPassives(
-    entries: readonly PendingInboundMessage[],
-    generation: number,
-  ): Generator<void, void> {
-    for (const entry of entries) {
-      if (!this.live(generation)) {
-        return;
-      }
-      this.send(entry, "passive", generation);
-      yield;
     }
   }
   private live(generation: number): boolean {
@@ -289,29 +260,16 @@ export class InboundDeliveryOwner {
         generation,
       );
     }
-    const steers = entries.filter(
-      (entry) =>
-        entry.flushDelivery === "steer" &&
-        (requestedDelivery(entry.message) === "steer" ||
-          (!ctx.hasUI && this.lifecycle.toolCount === 0)),
-    );
-    if (steers.length === 0) {
-      this.schedule(500);
-      return;
-    }
-    return this.runBatch(() => runCooperatively(this.sendSteers(steers, generation)), generation);
+    return this.runBatch(() => runCooperatively(this.sendSteers(entries, generation)), generation);
   }
   private messageOptions(delivery: InboundDelivery): {
     readonly triggerTurn?: boolean;
-    readonly deliverAs?: "steer" | "followUp";
+    readonly deliverAs?: "steer";
   } {
     if (delivery === "trigger") {
       return { triggerTurn: true };
     }
-    if (delivery === "followUp" || delivery === "steer") {
-      return { deliverAs: delivery };
-    }
-    return { triggerTurn: false };
+    return { deliverAs: "steer" };
   }
   send(
     entry: InboundMessageEntry,
@@ -326,14 +284,10 @@ export class InboundDeliveryOwner {
     }
     this.trackNative(entry, delivery);
     this.pi.sendMessage(this.nativeMessage(entry), this.messageOptions(delivery));
-    const ctx = this.lifecycle.live();
-    if (delivery === "passive" && ctx) {
-      this.journal.reconcileConsumed(ctx);
-    }
   }
   private trackNative(entry: InboundMessageEntry, delivery: InboundDelivery): void {
-    this.journal.remember(entry, "native", delivery === "passive" ? "passive" : "auto");
-    if (delivery === "steer" || delivery === "followUp") {
+    this.journal.remember(entry, "native");
+    if (delivery === "steer") {
       this.journal.markNative(entry.message.id);
     }
   }

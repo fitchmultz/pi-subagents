@@ -20,7 +20,6 @@ export type {
   DeliveryGuard,
   LastMessageQuery,
   LastMessageResult,
-  MessageDelivery,
   NativeReceipt,
   PublicationReplyHint,
   ReceiptQuery,
@@ -29,22 +28,14 @@ export type {
   SessionInfo,
 } from "./pi-intercom/types.ts";
 
-export type GuardedSendOptions = Omit<
-  SendOptions,
-  "messageId" | "guard" | "expectsReply" | "replyTo" | "human" | "topic" | "passive" | "delivery"
-> & {
+export type GuardedSendOptions = Omit<SendOptions, "messageId" | "guard" | "human"> & {
   readonly messageId: string;
   readonly guard: DeliveryGuard;
-  readonly expectsReply: false;
-  readonly delivery: "queue" | "steer" | "passive";
 };
 
 export interface IntercomClientOptions extends BrokerOptions {
   readonly spawn: false;
-  readonly session: Omit<
-    SessionInfo,
-    "id" | "guardedDelivery" | "applicationGuard" | "topics" | "subscriptions"
-  >;
+  readonly session: Omit<SessionInfo, "id" | "guardedDelivery" | "applicationGuard">;
   readonly requestedId?: string;
   readonly onError?: (error: Readonly<Error>) => void;
 }
@@ -70,9 +61,7 @@ function guardedSend(to: string, input: unknown): boolean {
     isRecord(input) &&
     isDeliveryGuard(input.guard) &&
     to === input.guard.peerId &&
-    typeof input.messageId === "string" &&
-    input.expectsReply === false &&
-    input.delivery !== undefined
+    typeof input.messageId === "string"
   );
 }
 
