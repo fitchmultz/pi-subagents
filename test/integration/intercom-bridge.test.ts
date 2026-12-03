@@ -1677,10 +1677,10 @@ nodeTest(
             bytes INTEGER NOT NULL,
             receivedAt INTEGER NOT NULL,
             acked INTEGER NOT NULL DEFAULT 0,
-            ask INTEGER NOT NULL DEFAULT 0,
+            ask INTEGER NOT NULL,
             notified INTEGER NOT NULL DEFAULT 1
           );
-          CREATE INDEX asks ON mailbox(id) WHERE ask=1;
+          CREATE INDEX asks ON mailbox(ask) WHERE ask=1 AND acked=0;
           INSERT INTO mailbox(id,envelope,bytes,receivedAt,acked,ask,notified)
           VALUES('pre-psa-231','{"from":{"id":"saved-sender","cwd":"/fixture","model":"fixture"},"message":{"id":"pre-psa-231","timestamp":0,"expectsReply":true,"replyTo":"old","content":{"text":"migrated row"}}}',180,100,0,1,0);
         `);
@@ -1706,13 +1706,17 @@ nodeTest(
         const columns = migratedDb.prepare("PRAGMA table_info(mailbox)").all();
         assert.equal(
           columns.some((col) => col.name === "ask"),
-          false,
+          true,
+          "retains ask column so prior-release bridge rollback stays openable",
         );
-        const indexes = migratedDb.prepare("PRAGMA index_list(mailbox)").all();
-        assert.equal(
-          indexes.some((idx) => idx.name === "asks"),
-          false,
-        );
+        // Simulate rolling back to the prior compiled bridge release (`CREATE INDEX asks` + `INSERT ... ask`).
+        migratedDb.exec("CREATE INDEX IF NOT EXISTS asks ON mailbox(ask) WHERE ask=1 AND acked=0;");
+        migratedDb
+          .prepare(
+            'INSERT INTO mailbox(id,envelope,bytes,ask,receivedAt,notified) VALUES(\'rollback-probe\',\'{"from":{"id":"saved-sender","cwd":"/fixture","model":"fixture"},"message":{"id":"rollback-probe","timestamp":5,"content":{"text":"rollback"}}}\',140,1,200,1)',
+          )
+          .run();
+        migratedDb.prepare("DELETE FROM mailbox WHERE id='rollback-probe'").run();
       } finally {
         migratedDb.close();
       }
