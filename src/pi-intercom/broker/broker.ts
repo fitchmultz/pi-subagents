@@ -359,8 +359,10 @@ class IntercomBroker {
     };
     for (const key of [
       "name",
+      "cwd",
       "status",
       "model",
+      "projectId",
       "startedAt",
       "pendingAsks",
       "acceptsAsks",
@@ -377,7 +379,14 @@ class IntercomBroker {
         update[key] = msg[key];
       }
     }
-    for (const key of ["applicationGuard", "lastTurnError", "gitRepo", "gitBranch", "workingOn"]) {
+    for (const key of [
+      "applicationGuard",
+      "lastTurnError",
+      "projectId",
+      "gitRepo",
+      "gitBranch",
+      "workingOn",
+    ]) {
       if (msg[key] === null) {
         delete update[key];
       }

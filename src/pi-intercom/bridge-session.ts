@@ -145,7 +145,6 @@ export class Session {
     await this.client.connect(
       {
         name: this.identity.name,
-        cwd: this.identity.cwd,
         model: REMOTE_BRIDGE_MODEL,
         ...(this.inbox.persistent ? { durableMailbox: true } : {}),
         ...git,

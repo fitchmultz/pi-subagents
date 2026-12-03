@@ -14,6 +14,7 @@ export interface ProjectSessionIdentity extends TargetIdentity {
 }
 
 export interface SessionGitContext {
+  readonly cwd: string;
   readonly projectId: string;
   readonly gitRepo?: string | undefined;
   readonly gitBranch?: string | undefined;
@@ -117,11 +118,12 @@ export async function resolveSessionGitContext(
   const gitDirectory = await resolveGitCommonDirectory(cwd, signal);
   const projectId = projectIdFromGitCommonDirectory(cwd, gitDirectory);
   if (gitDirectory === undefined) {
-    return { projectId };
+    return { cwd, projectId };
   }
   const gitRepo = repoNameFromGitCommonDirectory(gitDirectory);
   const gitBranch = await resolveGitBranch(cwd, signal);
   return {
+    cwd,
     projectId,
     ...(gitRepo !== undefined ? { gitRepo } : {}),
     ...(gitBranch !== undefined ? { gitBranch } : {}),

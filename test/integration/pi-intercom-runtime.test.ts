@@ -222,6 +222,8 @@ nodeTest("invalid presence updates cannot poison peer session lists", async (t) 
         ?.lastTurnError === undefined,
   );
   healthy.updatePresence({
+    cwd: "/tmp/pi-subagents-switched",
+    projectId: "a".repeat(64),
     gitRepo: "pi-subagents",
     gitBranch: "feat/psa-203",
     workingOn: "PSA-203 session visibility",
@@ -229,16 +231,21 @@ nodeTest("invalid presence updates cannot poison peer session lists", async (t) 
   await waitFor(async () => {
     const peer = (await bad.listSessions()).find((entry) => entry.name === "healthy-presence-peer");
     return (
-      peer?.gitRepo === "pi-subagents" &&
+      peer?.cwd === "/tmp/pi-subagents-switched" &&
+      peer.projectId === "a".repeat(64) &&
+      peer.gitRepo === "pi-subagents" &&
       peer.gitBranch === "feat/psa-203" &&
       peer.workingOn === "PSA-203 session visibility"
     );
   });
-  healthy.updatePresence({ gitRepo: null, gitBranch: null, workingOn: null });
+  healthy.updatePresence({ projectId: null, gitRepo: null, gitBranch: null, workingOn: null });
   await waitFor(async () => {
     const peer = (await bad.listSessions()).find((entry) => entry.name === "healthy-presence-peer");
     return (
-      peer?.gitRepo === undefined && peer?.gitBranch === undefined && peer?.workingOn === undefined
+      peer?.projectId === undefined &&
+      peer?.gitRepo === undefined &&
+      peer?.gitBranch === undefined &&
+      peer?.workingOn === undefined
     );
   });
   const disconnected = once(bad, "disconnected");

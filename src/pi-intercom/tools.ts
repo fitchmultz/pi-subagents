@@ -38,7 +38,10 @@ function lastPage(result: Exclude<LastMessageResult, { readonly error: string }>
 
 interface ToolOwners {
   readonly connection: Readonly<
-    Pick<IntercomConnection, "ensure" | "setWorkingOn" | "syncIdentity">
+    Pick<
+      IntercomConnection,
+      "ensure" | "setWorkingOn" | "syncGitContextIfCwdChanged" | "syncIdentity"
+    >
   >;
   readonly outbound: Readonly<Pick<IntercomOutbound, "send" | "ask" | "reply">>;
   readonly inspection: Readonly<
@@ -90,6 +93,7 @@ export class IntercomTools {
     } catch (error) {
       return toolError(`Intercom not connected: ${errorMessage(error)}`);
     }
+    await this.owners.connection.syncGitContextIfCwdChanged(ctx);
     this.owners.connection.syncIdentity(ctx.sessionManager.getSessionId());
     const scope = params.scope ?? "all";
     switch (params.action) {

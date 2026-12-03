@@ -51,6 +51,7 @@ import {
   numberValue,
 } from "../support/assertions.ts";
 import { bridgeApi, exec, parseCredential, start, stop } from "../support/intercom-bridge.ts";
+import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
 
 const repo = fileURLToPath(new URL("../../", import.meta.url));
 const evidenceDir = process.env.PI_INTERCOM_TEST_EVIDENCE_DIR;
@@ -5583,5 +5584,113 @@ nodeTest(
       /'scope' is only valid for action='list' or action='status'/,
     );
     assert.deepEqual([...branchPeer.errors, ...detachedPeer.errors, ...plainPeer.errors], []);
+  },
+);
+
+nodeTest(
+  "intercom list scope=project tracks cwd, projectId, and git context across change_dir",
+  { timeout: 60_000 },
+  async (t) => {
+    const gitRoot = realpathSync(mkdtempSync(path.join(tmpdir(), "pi-intercom-chdir-")));
+    t.after(() => {
+      rmSync(gitRoot, { recursive: true, force: true });
+    });
+    const gitRepoDir = path.join(gitRoot, "alpha-repo");
+    const linkedWorktree = path.join(gitRoot, "alpha-worktree");
+    const nonGitDir = path.join(gitRoot, "plain-workspace");
+    const otherNonGitDir = path.join(gitRoot, "other-workspace");
+    mkdirSync(gitRepoDir, { recursive: true });
+    mkdirSync(nonGitDir, { recursive: true });
+    mkdirSync(otherNonGitDir, { recursive: true });
+    writeFileSync(path.join(gitRepoDir, "README.md"), "change_dir scope test\n");
+    execFileSync("git", ["init", "-q", "-b", "main", gitRepoDir], { stdio: "ignore" });
+    execFileSync("git", ["-C", gitRepoDir, "add", "."], { stdio: "ignore" });
+    execFileSync(
+      "git",
+      [
+        "-C",
+        gitRepoDir,
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "commit",
+        "-qm",
+        "initial",
+      ],
+      { stdio: "ignore" },
+    );
+    execFileSync(
+      "git",
+      ["-C", gitRepoDir, "worktree", "add", "-q", "-b", "feat/linked", linkedWorktree],
+      { stdio: "ignore" },
+    );
+
+    const repoPeer = await makeSession(t, "chdir-repo-peer", { cwd: gitRepoDir });
+    const worktreePeer = await makeSession(t, "chdir-worktree-peer", { cwd: linkedWorktree });
+    const unrelatedPeer = await makeSession(t, "chdir-unrelated-peer", { cwd: otherNonGitDir });
+    const mover = await makeSession(t, "chdir-mover", {
+      cwd: nonGitDir,
+      configure: registerNativeExecutionCwdOwner,
+    });
+
+    const projectList = async (peer: Awaited<ReturnType<typeof makeSession>>) =>
+      (await executeIntercom(peer, { action: "list", scope: "project" })).content[0]?.text ?? "";
+
+    const beforeSwitch = await projectList(mover);
+    assert.ok(beforeSwitch.includes(`Native session cwd: ${nonGitDir}`));
+    assert.doesNotMatch(beforeSwitch, /• chdir-repo-peer \(/);
+    assert.doesNotMatch(beforeSwitch, /• chdir-worktree-peer \(/);
+    assert.doesNotMatch(beforeSwitch, /• chdir-unrelated-peer \(/);
+
+    // Switch directory into the Git repository via change_dir.
+    mover.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("change_dir", { path: gitRepoDir })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Changed directory into alpha-repo."),
+    ]);
+    await mover.session.prompt("Enter alpha-repo");
+
+    await waitFor(async () => {
+      const listing = await projectList(repoPeer);
+      return (
+        listing.includes(`• chdir-mover (`) &&
+        listing.includes(`Native session cwd: ${gitRepoDir}`) &&
+        listing.includes("· git: alpha-repo (main) [")
+      );
+    }, "repo peer sees mover in project scope with updated cwd and git context");
+
+    const inRepoList = await projectList(mover);
+    assert.match(inRepoList, /• chdir-repo-peer \(/);
+    assert.match(inRepoList, /• chdir-worktree-peer \(/);
+    assert.doesNotMatch(inRepoList, /• chdir-unrelated-peer \(/);
+    assert.ok(inRepoList.includes(`Native session cwd: ${gitRepoDir}`));
+    assert.ok(inRepoList.includes("· git: alpha-repo (main) ["));
+    assert.doesNotMatch(inRepoList, new RegExp(`Native session cwd: ${nonGitDir}`));
+
+    // Switch back out to the non-Git directory and confirm project scope and git metadata clear.
+    mover.faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("change_dir", { path: nonGitDir })], {
+        stopReason: "toolUse",
+      }),
+      fauxAssistantMessage("Returned to plain workspace."),
+    ]);
+    await mover.session.prompt("Return to plain-workspace");
+
+    await waitFor(async () => {
+      const listing = await projectList(repoPeer);
+      return !listing.includes("• chdir-mover (");
+    }, "repo peer no longer matches mover in project scope after leaving repo");
+
+    const afterLeave = await projectList(mover);
+    assert.ok(afterLeave.includes(`Native session cwd: ${nonGitDir}`));
+    assert.doesNotMatch(afterLeave, /· git: alpha-repo/);
+    assert.doesNotMatch(afterLeave, /• chdir-repo-peer \(/);
+    assert.doesNotMatch(afterLeave, /• chdir-worktree-peer \(/);
+    assert.deepEqual(
+      [...repoPeer.errors, ...worktreePeer.errors, ...unrelatedPeer.errors, ...mover.errors],
+      [],
+    );
   },
 );

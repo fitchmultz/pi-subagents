@@ -116,6 +116,10 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
     const detachedContext = await resolveSessionGitContext(path.join(detachedWorktree, "src"));
     const nonGitContext = await resolveSessionGitContext(unrelated);
 
+    assert.equal(mainContext.cwd, path.join(repo, "src"));
+    assert.equal(branchContext.cwd, path.join(branchWorktree, "src"));
+    assert.equal(detachedContext.cwd, path.join(detachedWorktree, "src"));
+    assert.equal(nonGitContext.cwd, unrelated);
     assert.equal(mainContext.projectId, branchContext.projectId);
     assert.equal(mainContext.projectId, detachedContext.projectId);
     assert.equal(mainContext.gitRepo, "repo");

@@ -155,6 +155,7 @@ export class IntercomSessionEvents {
         lifecycle.syncTurnError(ctx);
         journal.reconcileConsumed(ctx, true);
         connection.syncStatus();
+        connection.refreshGitContext();
       }
     });
     this.pi.on("model_select", (event, ctx) => {
@@ -234,6 +235,11 @@ export class IntercomSessionEvents {
       lifecycle.toolEnd(event.toolCallId);
       connection.syncStatus();
       return delivery.flush();
+    });
+    this.pi.on("tool_result", (event, ctx) => {
+      if (event.toolName === "change_dir" && !event.isError && lifecycle.live(ctx)) {
+        connection.refreshGitContext();
+      }
     });
   }
 }

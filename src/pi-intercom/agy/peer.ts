@@ -83,7 +83,7 @@ export class AgyPeer {
   private status = "idle";
   private workingOn?: string | undefined;
   private lastIntercomActivity?: number | undefined;
-  private gitContext: SessionGitContext;
+  private gitContext?: SessionGitContext | undefined;
   private gitRefresh: AbortController | null = null;
 
   constructor(
@@ -100,7 +100,6 @@ export class AgyPeer {
     this.peerId = agyPeerId(conversationId);
     this.config = config;
     this.cwd = initial.cwd;
-    this.gitContext = { projectId: initial.cwd };
     this.transcriptPath = initial.transcriptPath;
     this.modelName = initial.modelName;
     this.title = normalizeLine(initial.title)?.slice(0, MAX_NAME_LENGTH);
@@ -135,11 +134,12 @@ export class AgyPeer {
   }
 
   private registration(): Omit<SessionInfo, "id"> {
+    const git = this.gitContext?.cwd === this.cwd ? this.gitContext : undefined;
     return {
       name: this.displayName(),
       cwd: this.cwd,
       model: formatModelLabel(this.modelName),
-      ...this.gitContext,
+      ...(git !== undefined ? git : {}),
       ...(this.workingOn !== undefined ? { workingOn: this.workingOn } : {}),
       status: this.status,
       startedAt: this.startedAt,
@@ -162,6 +162,19 @@ export class AgyPeer {
     this.lastIntercomActivity = Date.now();
   }
 
+  private gitPresence() {
+    const git = this.gitContext?.cwd === this.cwd ? this.gitContext : undefined;
+    if (git === undefined) {
+      return {};
+    }
+    return {
+      cwd: git.cwd,
+      projectId: git.projectId,
+      gitRepo: git.gitRepo ?? null,
+      gitBranch: git.gitBranch ?? null,
+    };
+  }
+
   private syncPresence(): void {
     if (this.closed || !this.client || !this.client.isConnected()) {
       return;
@@ -177,8 +190,7 @@ export class AgyPeer {
         ? { lastIntercomActivity: this.lastIntercomActivity }
         : {}),
       workingOn: this.workingOn ?? null,
-      gitRepo: this.gitContext.gitRepo ?? null,
-      gitBranch: this.gitContext.gitBranch ?? null,
+      ...this.gitPresence(),
     });
   }
 
@@ -186,16 +198,20 @@ export class AgyPeer {
     if (this.closed) {
       return;
     }
+    const cwd = this.cwd;
     this.gitRefresh?.abort();
     const controller = new AbortController();
     this.gitRefresh = controller;
-    void resolveSessionGitContext(this.cwd, controller.signal)
+    void resolveSessionGitContext(cwd, controller.signal)
       .then((git) => {
         if (this.closed || this.gitRefresh !== controller) {
           return;
         }
         const changed =
-          git.gitRepo !== this.gitContext.gitRepo || git.gitBranch !== this.gitContext.gitBranch;
+          git.cwd !== this.gitContext?.cwd ||
+          git.projectId !== this.gitContext.projectId ||
+          git.gitRepo !== this.gitContext.gitRepo ||
+          git.gitBranch !== this.gitContext.gitBranch;
         this.gitContext = git;
         if (changed) {
           this.syncPresence();
