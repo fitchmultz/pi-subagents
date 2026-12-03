@@ -6,6 +6,7 @@ import { compile } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
 import { isLastMessageResult } from "../../src/pi-intercom/broker/last.ts";
 import { getSanitizedAssistantError } from "../../src/pi-intercom/message-format.ts";
+import { sendFailure } from "../../src/pi-intercom/outbound-results.ts";
 import { intercomSchema } from "../../src/pi-intercom/tool-schemas.ts";
 import {
   isAttachment,
@@ -14,6 +15,7 @@ import {
   normalizeSessionInfo,
 } from "../../src/pi-intercom/types.ts";
 import { MAX_TURN_ERROR_LENGTH, MAX_WORKING_ON_LENGTH } from "../../src/pi-intercom/validation.ts";
+import { textAt } from "../support/assertions.ts";
 
 const message = { id: "m1", timestamp: 1, content: { text: "hello" } };
 
@@ -30,8 +32,6 @@ nodeDescribe("pi-intercom wire validation", () => {
         startedAt: 1,
         lastSeen: 1,
         lastIntercomActivity: 2,
-        pendingAsks: 0,
-        acceptsAsks: true,
         lastTurnError: "401 Unauthorized",
       }),
       true,
@@ -50,7 +50,6 @@ nodeDescribe("pi-intercom wire validation", () => {
       isSessionRegistration({ cwd: "/repo", model: "model", projectId: "not-a-project-id" }),
       false,
     );
-    assert.equal(isSessionRegistration({ cwd: "/repo", model: "model", pendingAsks: "0" }), false);
     assert.equal(isSessionRegistration({ cwd: "/repo", model: "model", startedAt: "1" }), false);
   });
 
@@ -105,7 +104,6 @@ nodeDescribe("pi-intercom wire validation", () => {
   });
 
   nodeIt("rejects invalid session counters and labels", () => {
-    assert.equal(isSessionRegistration({ cwd: "/tmp", model: "test", pendingAsks: -1 }), false);
     assert.equal(
       isSessionRegistration({ cwd: "/tmp", model: "test", lastSeen: Number.POSITIVE_INFINITY }),
       false,
@@ -279,10 +277,18 @@ nodeDescribe("intercomSchema strict property validation", () => {
       { action: "send", to: "worker", message: "Hi", delivery: "steer" },
       { action: "send", to: "worker", message: "Hi", passive: true },
       { action: "send", to: "worker", message: "Hi", queueMode: "replace", threadId: "t1" },
-      { action: "reply", message: "Hi", contract: { scope: ["src"] } },
+      { action: "send", to: "worker", message: "Hi", replyTo: "msg-1" },
+      { action: "ask", to: "worker", message: "Hi" },
+      { action: "reply", message: "Hi" },
+      { action: "pending" },
     ]) {
       assert.throws(() => assertValid(intercomValidator, removed));
     }
+
+    const failed = sendFailure(new Error("Connection closed"), { kind: "unconfirmed" });
+    assert.match(textAt(failed.content), /Run `intercom` with `action: "list"`/);
+    assert.match(textAt(failed.content), /Check the recipient before retrying.*may still arrive/);
+    assert.equal(failed.details?.deliveryUnknown, true);
 
     const attachmentExtra = {
       action: "send",

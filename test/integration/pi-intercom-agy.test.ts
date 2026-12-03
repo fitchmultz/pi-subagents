@@ -29,7 +29,6 @@ import {
 } from "../../src/pi-intercom/agy/paths.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
-import { RECIPIENT_TURN_FAILED_ATTACHMENT } from "../../src/pi-intercom/runtime-types.ts";
 import { intercomSchema } from "../../src/pi-intercom/tool-schemas.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { json, record, text } from "../support/assertions.ts";
@@ -260,7 +259,6 @@ nodeTest(
         cwd: workspace,
         model: "gpt-6.2",
         status: "idle",
-        acceptsAsks: true,
       },
       "pi-coord-11112222",
     );
@@ -360,27 +358,36 @@ nodeTest(
     });
     assert.deepEqual(idleStop, {});
 
-    // 5. Idle ask without wake credentials fails fast with RECIPIENT_TURN_FAILED_ATTACHMENT.
-    const unwakeableReplies: Message[] = [];
-    const onUnwakeable = (_from: SessionInfo, message: Message) => {
-      unwakeableReplies.push(message);
-    };
-    piPeer.on("message", onUnwakeable);
-    const unwakeableAsk = await piPeer.send(peerId, {
-      text: "Are you awake?",
-      expectsReply: true,
+    // 5. Idle send without wake credentials queues for the next hook turn without emitting an error reply.
+    const queuedSend = await piPeer.send(peerId, {
+      text: "Queued while idle without wake credentials",
     });
-    assert.equal(unwakeableAsk.accepted, true);
-    const fastFail = await waitFor(() =>
-      unwakeableReplies.find((msg) => msg.replyTo === unwakeableAsk.id),
-    );
-    piPeer.off("message", onUnwakeable);
-    assert.equal(
-      fastFail.content.attachments?.some((att) => att.name === RECIPIENT_TURN_FAILED_ATTACHMENT),
-      true,
-    );
+    assert.equal(queuedSend.accepted, true);
+    const drainedOnResume = await waitFor(async () => {
+      const response = await runHook({
+        hookEventName: "PreInvocation",
+        conversationId: convId,
+      });
+      const steps = response.injectSteps;
+      if (!Array.isArray(steps) || steps.length === 0) {
+        return;
+      }
+      const first = record(steps[0]);
+      const sys = record(first.systemMessage);
+      return text(sys.systemMessage);
+    });
+    assert.match(drainedOnResume, /Queued while idle without wake credentials/);
+    assert.match(drainedOnResume, /pi-coord-11112222/);
+    assert.match(drainedOnResume, /"action":"send"/);
+    assert.doesNotMatch(drainedOnResume, /"action":"reply"/);
 
-    // 6. Install wake credentials with a fake agentapi executable and test idle wake + ask/reply.
+    await runHook({
+      hookEventName: "Stop",
+      conversationId: convId,
+      terminationReason: "NO_TOOL_CALL",
+    });
+
+    // 6. Install wake credentials with a fake agentapi executable and test idle wake + send back.
     const wakeLog = path.join(workspace, "agentapi-calls.jsonl");
     const fakeAgy = path.join(workspace, "fake-agy.mjs");
     writeFileSync(
@@ -409,11 +416,10 @@ nodeTest(
     piPeer.on("message", (_from: SessionInfo, message: Message) => {
       replies.push(message);
     });
-    const askSend = await piPeer.send(peerId, {
+    const wakeSend = await piPeer.send(peerId, {
       text: "Check token rotation?",
-      expectsReply: true,
     });
-    assert.equal(askSend.accepted, true);
+    assert.equal(wakeSend.accepted, true);
 
     const wakeCall = await waitFor(() => {
       if (!existsSync(wakeLog)) {
@@ -430,20 +436,42 @@ nodeTest(
     assert.equal(argv[1], "send-message");
     assert.equal(argv[3], convId);
     assert.match(text(argv[4]), /Check token rotation\?/);
-    assert.match(text(argv[4]), new RegExp(askSend.id));
+    assert.match(text(argv[4]), /pi-coord-11112222/);
+    assert.match(text(argv[4]), /"action":"send"/);
+    assert.doesNotMatch(text(argv[4]), /"action":"reply"/);
 
-    // Agy answers the pending ask via MCP intercom(reply).
-    const replyResp = await mcp.call("tools/call", {
+    // Agy responds via MCP intercom(send) using the sender target.
+    const sendBackResp = await mcp.call("tools/call", {
       name: "intercom",
-      arguments: { action: "reply", replyTo: askSend.id, message: "Token rotation looks good." },
+      arguments: { action: "send", to: "pi-coordinator", message: "Token rotation looks good." },
       _meta: {
         "antigravity.google/conversation_id": convId,
         "antigravity.google/root_conversation_id": convId,
       },
     });
-    assert.match(mcpText(replyResp), /Reply sent to pi-coordinator/);
-    const receivedReply = await waitFor(() => replies.find((msg) => msg.replyTo === askSend.id));
+    assert.match(mcpText(sendBackResp), /Message sent to pi-coordinator/);
+    const receivedReply = await waitFor(() =>
+      replies.find((msg) => msg.content.text === "Token rotation looks good."),
+    );
     assert.equal(receivedReply.content.text, "Token rotation looks good.");
+
+    // Removed actions are rejected by MCP input validation.
+    for (const removed of [
+      { action: "ask", to: "pi-coordinator", message: "retired" },
+      { action: "reply", message: "retired" },
+      { action: "pending" },
+    ]) {
+      const resp = await mcp.call("tools/call", {
+        name: "intercom",
+        arguments: removed,
+        _meta: {
+          "antigravity.google/conversation_id": convId,
+          "antigravity.google/root_conversation_id": convId,
+        },
+      });
+      assert.equal(record(resp.result).isError, true);
+      assert.match(mcpText(resp), /Invalid intercom tool arguments/);
+    }
 
     // 7. Malformed attachments fail validation instead of silently dropping entries, and subagents are rejected.
     const badAttachResp = await mcp.call("tools/call", {

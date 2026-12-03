@@ -101,7 +101,7 @@ does not leak through duplicate-name ambiguity or disconnect notifications.
 
 ### Conditional native context targeting
 
-Ordinary `intercom` names and asks are unchanged. Integrations can negotiate
+Ordinary `intercom` targeting is unchanged. Integrations can negotiate
 guarded-delivery version 1 with the native broker client. Discovery then exposes
 `rootSessionId`, `incarnation`, `guardedDelivery:1` and the optional opaque
 `applicationGuard`. The lifecycle mints the incarnation on native startup, reload
@@ -151,8 +151,8 @@ Guarded nonblocking messages may include
 are immutable UUIDs supplied by the sender. An optional lowercase SHA-256
 `commandFingerprint` is opaque to Intercom; its caller owns the fingerprint
 contract. The native message renders a generic
-publication hint separately from an ordinary ask. No product-specific tool is
-hard-coded, no pending ask is created, and a hint does not prove a reply exists.
+publication hint. No product-specific tool is
+hard-coded, and a hint does not prove a reply exists.
 
 ## Main sessions on other devices
 
@@ -161,18 +161,17 @@ intercom({ action: "list", device: "all" });
 intercom({ action: "list", device: "laptop" });
 intercom({ action: "list", device: "laptop", to: "review" });
 intercom({ action: "send", to: "api-fix@laptop", message: "The schema change is merged." });
-intercom({ action: "ask", to: "api-fix@laptop", message: "Which port does the API use?" });
 ```
 
-A main session can list the main sessions on the owner's other devices, send a
-message to one of them, and ask one of them a question. For a list, `device` is
+A main session can list the main sessions on the owner's other devices and send a
+message to one of them. For a list, `device` is
 one configured device name, or `all` for every configured device. The answer has
 one block per device and no session of this device:
 
 ```text
 **Main sessions on laptop (2):**
-• api-fix@laptop (pi-7e8f9@laptop) — Native session cwd: /work/api (model-b) [idle, state:idle, accepts_asks:true, pending_asks:0, last_intercom_activity:none, last_seen:2h ago, worker_started:2h ago]
-• web-build@laptop (pi-0a1b2@laptop) — Native session cwd: /work/web (model-a) [tool:bash, state:busy, accepts_asks:false, pending_asks:0, last_intercom_activity:none, last_seen:5s ago, worker_started:20m ago]
+• api-fix@laptop (pi-7e8f9@laptop) — Native session cwd: /work/api (model-b) [idle, state:idle, last_intercom_activity:none, last_seen:2h ago, worker_started:2h ago]
+• web-build@laptop (pi-0a1b2@laptop) — Native session cwd: /work/web (model-a) [tool:bash, state:busy, last_intercom_activity:none, last_seen:5s ago, worker_started:20m ago]
 
 **Main sessions on desk (0):** no Pi session is connected there.
 
@@ -180,7 +179,7 @@ one block per device and no session of this device:
 
 **old-box:** not listed: its pi-subagents has no cross-device command; update pi-subagents there
 
-**Other devices:** send and ask reach a main there by its target above, which ends in @device. last reads only the sessions of this device.
+**Other devices:** send reaches a main there by its target above, which ends in @device. last reads only the sessions of this device.
 ```
 
 - A row has the fields of a local main row. Its name and its ID end in `@device`.
@@ -190,7 +189,7 @@ one block per device and no session of this device:
 - `to` keeps the sessions whose name or ID contains that text, as in a local
   list. A text copied from a row can keep its `@device` ending: it matches that
   row on that device. `scope` and `children` cannot be combined with `device`.
-- The name and the ID of a row are targets for `send` and `ask`. `last` reads
+- The name and the ID of a row are targets for `send`. `last` reads
   only the sessions of this device.
 - Only a main session can contact another device. A child can qualify a local
   target with this device's configured alias, subject to the usual group rules.
@@ -205,7 +204,7 @@ one block per device and no session of this device:
 | `not listed: node is not on the PATH of its SSH commands`  | The device answered. Its shell did not find `node` for a command that `ssh` runs without a terminal. |
 | `not listed: …`                                            | Any other failure, with the last line of its error text.                                             |
 
-### Send to and ask a main on another device
+### Send to a main on another device
 
 `to` is a name or an ID from a device list, with its `@device` ending. The text
 after the last `@` selects a configured device, ignoring letter case. This
@@ -216,11 +215,6 @@ recognized device suffix takes precedence over a local name containing `@`.
 
 ```text
 Message sent to api-fix@laptop (wakes idle recipients and steers active recipients at the next tool boundary)
-```
-
-```text
-**Reply from api-fix@laptop:**
-Port 8443.
 ```
 
 The recipient reads the sender as `<session name>@<sender's device>`, with the
@@ -236,14 +230,6 @@ The schema change is merged.
   delivered or queued (for a parked child), as for a local send. Attachments
   work as for a local target, and delivery always steers a busy recipient or
   wakes an idle one.
-- **Ask.** The tool waits for the reply up to the asker's `askTimeoutMs`. The
-  recipient answers with `reply`, or with `send` and `replyTo`, as for a local
-  ask. Both local and cross-device asks steer a busy recipient at its next tool
-  boundary and wait for the correlated reply.
-- **When nobody waits any more.** After the timeout, a cancelled tool call or a
-  lost connection, the question is retired on the recipient's device: `pending`
-  and the list stop counting it. A late `reply` then fails because no ask is
-  pending; `send` to the sender's name reaches it.
 - **What stays on the device.** Human origin, application guards and reply
   hints never cross a device.
 
@@ -253,18 +239,16 @@ A failure says whether the message left this device:
 | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `Not sent to <device>: unreachable (…)`                                                         | `ssh` could not connect or log in. Nothing was sent.                                                                              |
 | `Not sent to <device>: its pi-subagents has no cross-device command; update pi-subagents there` | The device answered. This package is not installed there, or it has no cross-device command. Nothing was sent.                    |
-| `Not sent to <device>: its pi-subagents is older than this command; update pi-subagents there`  | The device answered. Its package lists sessions and does not send or ask yet. Nothing was sent.                                   |
+| `Not sent to <device>: its pi-subagents is older than this command; update pi-subagents there`  | The device answered. Its package lists sessions and does not send yet. Nothing was sent.                                          |
 | `Not sent to <device>: no Pi session is connected there`                                        | The device answered. No broker runs there. Nothing was sent.                                                                      |
-| `Message to "<target>" was not delivered: …`, `Ask to "<target>" was not sent: …`               | The other device has no connected session for that target, or refused it. Nothing was sent.                                       |
+| `Message to "<target>" was not delivered: …`                                                    | The other device has no connected session for that target, or refused it. Nothing was sent.                                       |
 | `Target "<target>" is too short` or `matches multiple sessions`                                 | The other device found more than one session. The text lists the targets to use, each with its `@device` ending.                  |
-| `No reply from "<target>" within …`                                                             | The question arrived. No reply came before the timeout.                                                                           |
-| `The ask reached <device>, and the connection was lost before a reply came (…)`                 | The question arrived. The reply, if any, is lost.                                                                                 |
 | `Delivery unknown: <device> gave no answer after the request was handed over (…)`               | The connection was lost after the device had the request. The message may have arrived. Check the recipient before sending again. |
 | `Cancelled`                                                                                     | The tool call was cancelled. The details say whether the message was accepted, was not sent, or is unknown.                       |
 
 "Not sent" is certain: the device answers with one line before the request is
 written to it, and a device that did not answer received nothing.
-Failed `send`, `ask`, and `reply` tool calls that include structured recovery
+Failed `send` tool calls that include structured recovery
 actions append a second line with concrete guidance matching
 `details.nextActions`.
 
@@ -293,9 +277,8 @@ A session reads the file when it starts or reloads.
 
 ### How a device is reached
 
-For each list of a device, each send and each ask, the tool runs one `ssh`
-command. With `all`, the list commands run at the same time. An ask keeps its
-command open until the reply, the timeout or the cancellation.
+For each list of a device and each send, the tool runs one `ssh`
+command. With `all`, the list commands run at the same time.
 
 ```sh
 ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=2 <device> '<command>'
@@ -336,40 +319,33 @@ the last line on stdout. The replies are wrapped here for reading:
       "model": "model-b",
       "status": "idle",
       "startedAt": 1794343410000,
-      "acceptsAsks": true,
-      "pendingAsks": 0,
       "lastSeen": 1794343410543
     }
   ]
 }
 ```
 
-A send or an ask carries the sending main as its own broker lists it, the
+A send carries the sending main as its own broker lists it, the
 target without its `@device` ending, and the message:
 
 ```json
 {
   "version": 1,
-  "command": "ask",
+  "command": "send",
   "origin": "desk",
   "device": "laptop",
   "from": { "id": "pi-…", "name": "web-build", "cwd": "/work/web" },
+  "nativeSender": true,
   "to": "api-fix",
-  "message": { "text": "Which port does the API use?", "messageId": "…" },
-  "timeoutMs": 120000
+  "message": { "text": "The schema change is merged.", "messageId": "…" },
+  "timeoutMs": 8000
 }
 ```
 
 ```json
 {
   "version": 1,
-  "receipt": { "id": "…", "accepted": true, "delivered": true },
-  "reply": {
-    "id": "…",
-    "timestamp": 1794350611000,
-    "replyTo": "…",
-    "content": { "text": "Port 8443." }
-  }
+  "receipt": { "id": "…", "accepted": true, "delivered": true }
 }
 ```
 
@@ -391,15 +367,10 @@ listener, service or port is added on any device.
   fails before sending a message; wait for the connected command to finish.
   Device lists leave these command peers out and include authenticated bridge
   mailboxes.
-- A waiting ask first prints the receipt of its question as a line of its own,
-  then an empty line every second. The receipt tells the asker that the question
-  arrived, also when the connection is lost later. The empty lines tell the
-  command that its caller is gone: the next write fails, the command leaves, and
-  the recipient retires the question.
 
 For each listed main, these fields leave its device, inside the SSH connection:
 ID, name, cwd, model, project ID, `gitRepo`, `gitBranch`, `workingOn`, status,
-`startedAt`, `acceptsAsks`, `pendingAsks`, `lastSeen`, `lastIntercomActivity`
+`startedAt`, `lastSeen`, `lastIntercomActivity`
 and `lastTurnError`.
 
 ### Forward a notice with a return address
@@ -420,31 +391,25 @@ Use an unqualified name starting with a letter or digit and containing only
 letters, digits, `.`, `_`, or `-`. The command rejects the send if the name does
 not resolve to a connected [durable bridge mailbox](intercom-bridge.md).
 Pi and Antigravity recipients see `Reply via intercom send to …` and can send a
-new message to that mailbox. A return address does not create a pending ask and cannot be
-combined with `replyTo`. The receiving device's command, Pi extension, and
+new message to that mailbox. The receiving device's command, Pi extension, and
 bridge must support return addresses.
 
 Without that field, an unmarked send reads `Forwarded by … · no Intercom reply
 address`. Older native senders do not set `nativeSender`; update both ends to
-keep native sender labeling during cross-device sends. Correlated asks still
-use `reply` regardless of the sender version.
+keep native sender labeling during cross-device sends.
 
-## Send, ask, and reply
+## Sending messages
 
 ```js
 intercom({ action: "send", to: "reviewer", message: "Check refresh-token rotation." });
-intercom({ action: "ask", to: "reviewer", message: "Which invariant fails?" });
-intercom({ action: "pending" });
-intercom({
-  action: "reply",
-  replyTo: "<message-id>",
-  message: "The rotated token remains usable.",
-});
 ```
 
-Every `intercom` tool `send` and `ask` uses **steer** delivery: it wakes an idle
+Every `intercom` tool `send` uses **steer** delivery: it wakes an idle
 recipient or reaches busy work at the next tool boundary. Print-mode recipients
-use the same rule; they do not replace an ordinary ask with a canned busy reply.
+use the same rule. Inbound native messages display both the sender's name and
+exact peer ID (or `name@device` for cross-device sends) in the header so a peer
+that needs to respond can call `intercom({ action: "send", to: "...", message: "..." })`
+directly.
 The LLM tool does not expose `delivery`, `passive`, `queueMode`, or `threadId`
 (programmatic broker/bridge clients using `@fitchmultz/pi-subagents/intercom-client`
 retain explicit wire delivery modes).
@@ -452,9 +417,11 @@ retain explicit wire delivery modes).
 Do not send acknowledgements, thanks or receipts that need no action, and do not
 reply to a message that needs none. A send to an idle recipient costs it a full
 model request. Send only what the recipient must act on or must know to avoid a
-mistake. A sender that needs proof a message was read uses `ask`.
+mistake. When you need an answer from another session, send your question and end
+your turn (or continue independent work); the peer sends its answer back with
+`send`, waking or steering you when ready.
 
-An ordinary send is non-blocking. Its response means broker acceptance, not
+`send` is non-blocking. Its response means broker acceptance, not
 recipient journal persistence, model consumption, reply, or task completion. A
 lost transport response can be uncertain; do not blindly replay side effects.
 
@@ -462,27 +429,11 @@ When a local transport send loses its acknowledgement, the tool error retains th
 original `messageId` and reports `deliveryUnknown:true`. It omits `accepted` and
 `delivered` because neither outcome is confirmed. Local validation failures before
 dispatch report `deliveryUnknown:false`, `accepted:false`, and `delivered:false`.
-Neither path retries the message automatically. If an ask is acknowledged but its
-reply wait later times out, is cancelled, or loses its peer, the error preserves
-the broker's `accepted` and `delivered` fields and reports `deliveryUnknown:false`.
-A rejected concurrent ask that never reaches the transport is not sent.
-
-`ask` waits for a correlated reply and has a bounded timeout. Prefer `send` unless
-the sender genuinely must remain alive waiting for a decision. `reply` uses the
-active or sole pending ask when unambiguous; otherwise specify `replyTo` and the
-intended sender. Inspect `pending` for the exact correlation rather than guessing
-from text.
+Neither path retries the message automatically.
 
 Messages accepted for a parked child remain queued until it returns. If its
-owner reports a failed wake, a waiting ask returns the failure and says that the
-accepted question may still arrive later. Check the child before resending to
-avoid a duplicate question. A later active message requests another wake. Inspect
-the child's run for its last recorded wake failure. With older brokers or
-clients that cannot report wake outcomes, a waiting ask keeps its usual timeout.
-
-This ordinary request/reply mechanism does not recreate the retired durable
-supervisor approval/revival workflow. An expired wait is not an answered question
-or a completed delegated run.
+owner reports a failed wake, inspect the child's run for its last recorded wake
+failure before resending. A later active message requests another wake.
 
 ## Read the last response without waking
 
@@ -556,7 +507,7 @@ settlement and ordinary replies are not fabricated command publications.
 
 Receipt reads inspect the exact original session's journal, including its other
 branches. They retain the immutable original sender after ordinary departure,
-reload, compaction and cold reopen. They never depend on a live pending ask.
+reload, compaction and cold reopen.
 Copied history in a fork/new root cannot attest the original root's checkpoint.
 This is separate from `last`, which remains active-branch-only and keeps pinned
 entry paging semantics.
@@ -631,7 +582,7 @@ and the complete exact guard. Concurrent sends with one pending ID reject rather
 than replacing its acknowledgement waiter. Invalid inputs, old capability
 negotiation, stale consent/context and ambiguous roots never downgrade to an
 ordinary send. The generic hint and opaque fingerprint are optional native
-metadata, not an ordinary ask or a guaranteed reply.
+metadata, not a guaranteed reply.
 
 After any unconfirmed send, keep the original ID and target. Reconcile only with
 `receipt`; never generate another UUID, reroute or assume that missing means
@@ -639,8 +590,8 @@ unsent. A later explicit new operation is the caller's decision, not an automati
 retry. Receipt facts retain the original sender after departure. Unsupported old
 brokers or owners fail closed; `publication_unavailable` and `receipt_not_found`
 do not establish no effects. `last` is separately non-waking and pinned by entry
-ID; it is not a correlated command reply. Ordinary local Intercom name resolution,
-asks and topology are unchanged.
+ID; it is not a correlated command reply. Ordinary local Intercom name resolution
+and topology are unchanged.
 
 Only `./intercom-client` and `./package.json` are public package subpaths.
 Private transport, broker, extension and parser paths are not supported imports.
@@ -650,23 +601,17 @@ The Pi resource manifest still loads its compiled extension independently.
 
 Inbound state is checkpointed in the recipient's native session journal. Native
 publication/consumption receipts govern replay; broker writes alone do not.
-Queued, admitted, consumed, and replied are distinct states. Reload, compaction,
+Queued, admitted, and consumed are distinct states. Reload, compaction,
 branch changes, shutdown, and fresh-process recovery must not fabricate receipts
 or adopt another native session's pending messages.
 
-An already-admitted message ID cannot publish a second copy or revive an answered
-ask. The same applies to replies received by a blocking ask and to deliberately
+An already-admitted message ID cannot publish a second copy. The same applies to deliberately
 replaced/discarded queued messages, including native journal restoration. A new ID
 is a new input even if its text is identical. This recipient-side deduplication is
 not an end-to-end exactly-once guarantee for arbitrary tool side effects.
 
 Idle recovery preserves admission order within the non-passive backlog and wakes
 once on its last item; passive breadcrumbs are appended before that waking work.
-The first unresolved eligible ask remains the implicit reply target, independently
-of which message triggers the turn. Reply attribution refers to the unresolved
-ask by ID. Placing delayed input does not revive an already replied, expired, or
-retired reply obligation. A failed turn can retire only an ask whose input Pi has
-consumed; queued input remains answerable after abort recovery.
 A busy recipient's steer is handed to Pi's native
 queue and consumed at its next tool boundary; no extension probe asks another
 tool to give up the turn.
@@ -760,7 +705,7 @@ delegation to `agy`.
 
 - **MCP server (`dist/pi-intercom/agy/mcp-server.js`)**: Runs over stdio under
   the Antigravity Language Server, exposes the `intercom` tool (`list`,
-  `status`, `pending`, `send`, `ask`, `reply`, `last`, `claim`, including
+  `status`, `send`, `last`, `claim`, including
   cross-device `device` and `name@device`), identifies the caller from
   Antigravity's `_meta["antigravity.google/conversation_id"]`, and unregisters
   cleanly when `agy` exits.
@@ -776,13 +721,11 @@ delegation to `agy`.
   `${PI_CODING_AGENT_DIR:-~/.pi/agent}/intercom/agy-wake/<conversationId>.env`
   (containing loopback `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and
   optional `ANTIGRAVITY_AGENTAPI_EXE` from a shell `run_command`), inbound
-  `send` and `ask` messages call `agentapi send-message` to wake idle `agy`
+  `send` messages call `agentapi send-message` to wake idle `agy`
   sessions and steer active ones at the next tool boundary. The wake file is
   owned by the shell session, not the MCP server, so MCP restarts leave live
   wake credentials intact. Without wake
-  credentials, active turns still receive messages via hooks, and an `ask`
-  sent to an idle unwakeable session fast-fails with
-  `pi-intercom-recipient-turn-failure` instead of hanging until timeout.
+  credentials, messages queue for hook delivery on the session's next turn.
 - **Zero-turn `last`**: Answers `intercom({ action: "last", to: "<agy>" })`
   directly from `transcript.jsonl` (falling back to sibling
   `transcript_full.jsonl` when `truncated_fields` includes `"content"`), with

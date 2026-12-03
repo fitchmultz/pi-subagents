@@ -1,6 +1,6 @@
 ---
 name: pi-intercom
-description: "Discover eligible local Pi sessions, send guidance, ask/reply, or read a peer's last completed response without waking it. Use for same-machine Pi coordination, not generic chat or unrelated remote messaging."
+description: "Discover eligible local Pi sessions, send immediate steering messages, or read a peer's last completed response without waking it. Use for same-machine Pi coordination, not generic chat or unrelated remote messaging."
 ---
 
 # Pi Intercom
@@ -28,13 +28,12 @@ workflow UI, or topic registry.
    not reply and do not restate it.
    - `send`: non-blocking guidance/corrections/blockers; wakes an idle peer
      (a full model request for it) and steers a busy peer at its next tool boundary.
+     When you need an answer from a peer, send your question and end your turn (or
+     continue other work); the peer responds with `send` to the name or exact ID in
+     your inbound header.
    - `last`: original last completed assistant text, without waking the peer;
      unpinned reads also report `Latest turn failed (<entryId>): <error>` when a
      newer assistant turn on the active branch failed.
-   - `ask`: steers/wakes the peer and waits for a correlated reply; use only
-     when the sender must stay alive waiting for the answer.
-   - `reply`: answer the active/sole pending ask, or specify `replyTo` when ambiguous.
-   - `pending`: unresolved inbound asks and their correlation.
    - `status`: connection, peer health and inbound queue state.
    - `claim`: set or clear (`message:""`) a short 1-line `workingOn` note on
      your presence record in `list` without waking any peer. Notes over 256 UTF-16
@@ -59,10 +58,9 @@ block per device, with rows written `name@device`, and no session of this device
 A device can also be unreachable, have no Pi session, or lack the command; its
 block says which.
 
-The name and the ID of a row are targets: `send` and `ask` with
-`to:"name@device"` reach that main. Its reply to an ask comes back as the tool
-result. A native message from another device shows its sender as `name@device`;
-use that as `to` for a message back, and `reply` for an ask. For a forwarded
+The name and the ID of a row are targets: `send` with `to:"name@device"` reaches
+that main. A native message from another device shows its sender as `name@device`;
+use that as `to` for a message back. For a forwarded
 notice, send to the reply address shown in its header, if any. A failure says whether
 the message was not sent, or whether its delivery is unknown; check the
 recipient before sending an unknown one again. `last` reads only the sessions of
@@ -74,7 +72,7 @@ configured, a `device` list names the file and the keys to set.
 
 ## Delivery and paging
 
-Every `send` and `ask` steers a busy peer at its next tool boundary or wakes an
+Every `send` steers a busy peer at its next tool boundary or wakes an
 idle peer. There is no queued or passive delivery mode on the tool—if an agent
 sends a message, the recipient sees it promptly.
 
@@ -88,9 +86,7 @@ context. Use ordinary run completion for delegated handoff, not duplicate sends.
 
 ## Recovery
 
-If a target disappears, list again. A timeout is not a reply. Multiple pending
-asks require explicit correlation. Ordinary asks do not recreate the retired
-persistent supervisor question/approval workflow.
+If a target disappears, list again.
 
 Old agent-directory brokers may coexist during migration; updated sessions use
 the same-user broker. Do not kill another broker or change runtime configuration

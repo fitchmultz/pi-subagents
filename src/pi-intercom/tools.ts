@@ -43,10 +43,8 @@ interface ToolOwners {
       "ensure" | "setWorkingOn" | "syncGitContextIfCwdChanged" | "syncIdentity"
     >
   >;
-  readonly outbound: Readonly<Pick<IntercomOutbound, "send" | "ask" | "reply">>;
-  readonly inspection: Readonly<
-    Pick<IntercomInspection, "list" | "listDevices" | "status" | "pending">
-  >;
+  readonly outbound: Readonly<Pick<IntercomOutbound, "send">>;
+  readonly inspection: Readonly<Pick<IntercomInspection, "list" | "listDevices" | "status">>;
 }
 export class IntercomTools {
   private readonly owners: ToolOwners;
@@ -101,8 +99,6 @@ export class IntercomTools {
         return await this.list(active, params, signal);
       case "status":
         return await this.owners.inspection.status(active, scope, ctx);
-      case "pending":
-        return this.owners.inspection.pending();
       case "last": {
         if (params.to === undefined || params.to === "") {
           return toolError("Missing 'to' parameter");
@@ -124,10 +120,6 @@ export class IntercomTools {
       }
       case "send":
         return await this.owners.outbound.send(active, params, { ctx, signal });
-      case "ask":
-        return await this.owners.outbound.ask(active, params, signal);
-      case "reply":
-        return await this.owners.outbound.reply(active, params);
       case "claim":
         return this.claim(params);
     }

@@ -34,15 +34,11 @@ type Lifecycle = Pick<
 
 interface ConnectionHooks {
   readonly restoring: () => Promise<void> | undefined;
-  readonly pendingAsks: () => number;
   readonly receipt: (query: ReceiptQuery) => ReceiptResult;
   readonly incoming: (ctx: ExtensionContext, from: SessionInfo, message: Message) => Promise<void>;
-  readonly peerLeft: (id: string) => void;
-  readonly disconnected: (error: Readonly<Error>) => void;
   /** A main answers for and wakes its exited parked children. */
   readonly parkedHistory: (peer: SessionInfo) => Promise<NativeHistory | undefined>;
   readonly wake: (peer: string, signal?: AbortSignal) => Promise<WakeResult>;
-  readonly wakeFailed: (peer: string, messageId: string, reason: string) => void;
 }
 interface LastRequest {
   readonly requestId: string;
@@ -162,7 +158,7 @@ export class IntercomConnection {
     timer.unref();
   }
   private presenceState() {
-    const health = this.lifecycle.health(this.hooks.pendingAsks());
+    const health = this.lifecycle.health();
     const git = this.lifecycle.gitContext;
     return {
       status: this.lifecycle.status(),
@@ -376,22 +372,10 @@ export class IntercomConnection {
         this.wakes.get(requestId)?.abort();
       }
     });
-    next.on("wake_failed", (peer: string, messageId: string, reason: string) => {
-      if (this.client === next) {
-        this.hooks.wakeFailed(peer, messageId, reason);
-      }
-    });
-    next.on("session_left", (id: string) => {
+    next.on("disconnected", () => {
       if (this.client !== next) {
         return;
       }
-      this.hooks.peerLeft(id);
-    });
-    next.on("disconnected", (error: Readonly<Error>) => {
-      if (this.client !== next) {
-        return;
-      }
-      this.hooks.disconnected(error);
       this.cancelWakes();
       this.client = null;
       this.lifecycle.transport(null);
@@ -418,7 +402,7 @@ export class IntercomConnection {
             this.reporter.report("older-broker", message, "warning");
           }
         }),
-        this.lifecycle.registration(this.hooks.pendingAsks()),
+        this.lifecycle.registration(),
       ]);
       await next.connect(registration, nativePeerId(sessionId));
       if (!this.lifecycle.live(ctx, generation)) {

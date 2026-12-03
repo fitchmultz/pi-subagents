@@ -19,14 +19,11 @@ export class SendError extends Error {
   }
 }
 
-function messageDelivery(options: SendOptions): MessageDelivery | undefined {
+function messageDelivery(options: SendOptions): MessageDelivery {
   if (options.delivery !== undefined) {
     return options.delivery;
   }
-  if (options.passive === true) {
-    return "passive";
-  }
-  return options.expectsReply === true ? undefined : "steer";
+  return options.passive === true ? "passive" : "steer";
 }
 
 interface SendPacket {

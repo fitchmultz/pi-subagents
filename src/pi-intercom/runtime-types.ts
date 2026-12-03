@@ -3,7 +3,6 @@ import type { Attachment, Message, SessionInfo } from "./types.ts";
 export interface InboundMessageEntry {
   readonly from: SessionInfo;
   readonly message: Message;
-  readonly replyCommand?: string | undefined;
   readonly bodyText: string;
 }
 export interface PendingInboundMessage extends InboundMessageEntry {
@@ -25,17 +24,15 @@ export interface ToolResultLike {
   readonly details?: Readonly<Record<string, unknown>>;
 }
 export interface IntercomToolParams {
-  readonly action: "list" | "send" | "ask" | "reply" | "pending" | "status" | "last" | "claim";
+  readonly action: "list" | "send" | "status" | "last" | "claim";
   readonly scope?: IntercomSessionScope;
   readonly children?: boolean;
   readonly device?: string;
   readonly to?: string;
   readonly message?: string;
   readonly attachments?: readonly Attachment[];
-  readonly replyTo?: string;
   readonly entryId?: string;
   readonly offset?: number;
   readonly limit?: number;
 }
-export const RECIPIENT_TURN_FAILED_ATTACHMENT = "pi-intercom-recipient-turn-failure";
 export const INBOUND_CHECKPOINT_TYPE = "intercom_delivery";

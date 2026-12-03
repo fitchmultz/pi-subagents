@@ -150,6 +150,9 @@ ID to send a different instruction.
 `passive:true` is mailbox-only and never wakes. Acceptance means transport/broker
 admission, not native journal persistence, model start, reply completion or task
 completion. A bare `ok:true` is not an acceptance receipt.
+Optional legacy `replyTo` and `expectsReply` fields on `POST /v1/send` are
+accepted for backwards compatibility with existing remote helpers and delivered
+as ordinary steering sends (or passive when `passive:true`).
 
 The maintained client is `scripts/intercom-remote.mjs`. Copy it unchanged with
 only the CA, client certificate and private key to a private remote directory.

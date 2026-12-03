@@ -26,7 +26,7 @@ import {
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext, AgentSession } from "@earendil-works/pi-coding-agent";
-import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
+import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import type { ReadonlyDeep as ReadonlyInput } from "type-fest";
 import { Type } from "typebox";
 import {
@@ -1144,8 +1144,6 @@ for (const { count, reload, repeat } of [
   }
   const progressPrefix = repeat === true ? "Subagent progress update.\n\n" : "";
   const expectedRequests = repeat === true ? 3 : 2;
-  const questionBacklog = count === 101 && reload !== true;
-  const questionOptions = questionBacklog ? { expectsReply: true, delivery: "steer" as const } : {};
   nodeTest(`native clearQueue plus abort recovers ${count} messages once${suffix}`, async (t) => {
     const responseGate = gate(t);
     const secondResponseGate = gate(t);
@@ -1177,7 +1175,6 @@ for (const { count, reload, repeat } of [
         // Populate native handoffs in send order before the clear.
         await receiver.send(`cleared-${index}`, {
           text: `${progressPrefix}message:cleared-${index}`,
-          ...questionOptions,
         });
       }
     } finally {
@@ -1187,18 +1184,6 @@ for (const { count, reload, repeat } of [
       async () => (await receiver.status()).includes(`Pending inbound messages: ${count}`),
       "native handoffs",
     );
-    if (questionBacklog) {
-      const [pendingPage] = (await executeIntercom(receiver, { action: "pending" })).content;
-      assert.ok(pendingPage !== undefined, "expected a pending listing page");
-      const pending = pendingPage.text;
-      assert.match(pending, /replyTo: "cleared-0"/);
-      assert.match(pending, /replyTo: "cleared-100"/);
-      const peer = observedSession(
-        await receiver.sender.listSessions(),
-        (entry) => entry.name === "cleared-abort-101",
-      );
-      assert.equal(peer.pendingAsks, 101, "accepted questions are not capped at 100");
-    }
     if (repeat === true) {
       assert.match(await receiver.status(), /delivered to model queue; not yet consumed/);
       for (const id of receiver.sends) {
@@ -1527,268 +1512,6 @@ nodeTest("native abort retaining custom queues does not enqueue a second copy", 
   t.diagnostic(
     "retained native queues survive reload; next prompt delivers both once, without a recovery-only turn.",
   );
-});
-
-for (const recovery of [false, true]) {
-  nodeTest(
-    `native ${recovery ? "recovered plain/ask" : "explicit queued passive/plain/multi-ask"} batch keeps the selected ask as the default reply target`,
-    async (t) => {
-      const hold = gate(t);
-      let started = false,
-        replyContext = "";
-      const receiver = await makeSession(
-        t,
-        `ask-batch-priority-${recovery ? "recovery" : "idle"}`,
-        {
-          hasUI: true,
-          configure(pi) {
-            pi.registerTool({
-              name: "hold",
-              label: "Hold",
-              description: "Fixture gate",
-              parameters: Type.Object({}),
-              async execute() {
-                started = true;
-                await hold.promise;
-                return { content: [{ type: "text", text: "Released" }], details: {} };
-              },
-            });
-          },
-        },
-      );
-      const replies: { readonly replyTo: string; readonly text: string }[] = [];
-      receiver.sender.on(
-        "message",
-        (_from: ReadonlyInput<SessionInfo>, message: ReadonlyInput<Message>) => {
-          if (message.replyTo !== undefined) {
-            replies.push({ replyTo: message.replyTo, text: message.content.text });
-          }
-        },
-      );
-      receiver.faux.setResponses([
-        fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" }),
-        ...(recovery ? [] : [fauxAssistantMessage("Current work finished")]),
-        (context: unknown) => {
-          replyContext = JSON.stringify(context);
-          return fauxAssistantMessage(
-            fauxToolCall("intercom", { action: "reply", message: "Answer the selected first ask" }),
-            { stopReason: "toolUse" },
-          );
-        },
-        fauxAssistantMessage("Answer sent"),
-      ]);
-      const running = receiver.session.prompt("Hold before the ask batch");
-      await waitFor(() => started, "busy native tool");
-      if (!recovery) {
-        await receiver.send("passive-first", { text: "Passive breadcrumb.", delivery: "passive" });
-      }
-      await receiver.send("plain-before-ask", {
-        text: "Plain leftover.",
-        delivery: recovery ? "steer" : "queue",
-        ...(!recovery ? { queueMode: "replace", threadId: "plain-thread" } : {}),
-      });
-      for (const id of recovery ? ["first-ask"] : ["first-ask", "second-ask"]) {
-        // Establish each ask's admission before adding its successor.
-        await receiver.send(id, {
-          text: `Question ${id}`,
-          expectsReply: true,
-          ...(recovery
-            ? { delivery: "steer" }
-            : { delivery: "queue", queueMode: "replace", threadId: id }),
-        });
-        // Broker acknowledgement alone does not prove native staging.
-        await waitFor(
-          async () => (await receiver.status()).includes(`Question ${id}`),
-          "staged ask",
-        );
-      }
-      if (recovery) {
-        assert.equal(receiver.session.agent.hasQueuedMessages(), true);
-        receiver.session.clearQueue();
-        receiver.session.agent.abort();
-      }
-      hold.resolve();
-      await running;
-      await waitFor(
-        () => receiver.session.isIdle && replies.length === 1,
-        "default reply delivery",
-      );
-      if (!recovery) {
-        assert.match(replyContext, /Passive breadcrumb/);
-      }
-      assert.match(replyContext, /Plain leftover/);
-      assert.match(replyContext, /Question first-ask/);
-      const ids = receiver.session.sessionManager
-        .getEntries()
-        .filter((entry) => entry.type === "custom_message")
-        .map(inboundId);
-      if (!recovery) {
-        assert.ok(
-          ids.indexOf("passive-first") < ids.indexOf("first-ask"),
-          "passive publication precedes the selected ask",
-        );
-      }
-      assert.ok(
-        ids.indexOf("plain-before-ask") < ids.indexOf("first-ask"),
-        "plain follower publication precedes the selected ask",
-      );
-      assert.deepEqual(
-        replies,
-        [{ replyTo: "first-ask", text: "Answer the selected first ask" }],
-        "only the selected ask receives a reply, and unconsumed input receives no failure reply",
-      );
-      const intercom = registeredTool(receiver.session, "intercom");
-      const pending = await intercom.execute(
-        "remaining-ask",
-        { action: "pending" },
-        new AbortController().signal,
-      );
-      if (!recovery) {
-        assert.match(JSON.stringify(pending), /second-ask/);
-      }
-      assert.doesNotMatch(JSON.stringify(pending), /first-ask/);
-      for (const id of receiver.sends) {
-        assert.equal(receiver.visible(id).length, 1, id);
-        const [askEntry] = receiver.visible(id);
-        assert.ok(askEntry !== undefined, `expected one visible entry for ${id}`);
-        assert.equal(
-          JSON.stringify(askEntry.content).includes("To reply"),
-          ["first-ask", "second-ask"].includes(id),
-          id,
-        );
-      }
-      assert.equal(receiver.faux.state.callCount, recovery ? 3 : 4);
-      assert.match(await receiver.status(), /Pending inbound messages: 0/);
-      assert.deepEqual(receiver.errors, []);
-      receiver.events.push({ type: "fixture.default_reply", replies });
-      t.diagnostic(
-        "Actual provider context sees followers before the real intercom reply targets the selected ask; passive and multi-ask idle ordering stay distinct from abort recovery.",
-      );
-    },
-  );
-}
-
-nodeTest("native concurrent asks reserve one reply waiter after a completed ask", async (t) => {
-  const results: Array<{ toolCallId: string; isError: boolean; content: unknown }> = [];
-  const asker = await makeSession(t, "concurrent-asks", {
-    configure(pi) {
-      pi.on("tool_result", (event) => {
-        results.push(event);
-      });
-    },
-  });
-  const received: ReadonlyInput<Message>[] = [];
-  asker.sender.on(
-    "message",
-    (_from: ReadonlyInput<SessionInfo>, message: ReadonlyInput<Message>) => {
-      if (message.expectsReply === true) {
-        received.push(message);
-      }
-    },
-  );
-  const ask = (id: string) =>
-    fauxToolCall(
-      "intercom",
-      {
-        action: "ask",
-        to: "sender-concurrent-asks",
-        message: id,
-      },
-      { id },
-    );
-  const reply = async (question: ReadonlyInput<Message>) => {
-    const receipt = await asker.sender.send("concurrent-asks", {
-      text: `answer:${question.content.text}`,
-      replyTo: question.id,
-      messageId: `reply-${question.content.text}`,
-    });
-    assert.equal(receipt.accepted, true);
-  };
-  const completedAsk = async (id: string) => {
-    asker.faux.setResponses([
-      fauxAssistantMessage(ask(id), { stopReason: "toolUse" }),
-      fauxAssistantMessage("Reply received"),
-    ]);
-    const running = asker.session.prompt(id);
-    await waitFor(() => received.some((message) => message.content.text === id), id);
-    const question = received.find((message) => message.content.text === id);
-    assertDefined(question);
-    await reply(question);
-    await running;
-    assert.equal(results.find((result) => result.toolCallId === id)?.isError, false);
-    assert.match(
-      JSON.stringify(results.find((result) => result.toolCallId === id)?.content),
-      new RegExp(`answer:${id}`),
-    );
-  };
-  await completedAsk("before");
-
-  const intercom = asker.session.agent.state.tools.find((tool) => tool.name === "intercom");
-  assertDefined(intercom);
-  const executions = t.mock.method(intercom, "execute");
-  asker.faux.setResponses([
-    fauxAssistantMessage([ask("contender-a"), ask("contender-b")], { stopReason: "toolUse" }),
-    fauxAssistantMessage("Concurrent asks handled"),
-  ]);
-  const concurrent = asker.session.prompt("Ask both peers concurrently");
-  await waitFor(
-    () =>
-      received.length >= 2 &&
-      results.some((result) => result.toolCallId.startsWith("contender-") && result.isError),
-    "contender rejection",
-  );
-  const rejected = results.filter(
-    (result) => result.toolCallId.startsWith("contender-") && result.isError,
-  );
-  assert.equal(rejected.length, 1, "rejecting the contender must not reject the winning waiter");
-  const [rejectedAsk] = rejected;
-  assert.ok(rejectedAsk !== undefined, "expected the rejected contender result");
-  assert.match(JSON.stringify(rejectedAsk.content), /Already waiting for a reply/);
-  const rejection = executions.mock.calls.find(
-    (call) => call.arguments[0] === rejectedAsk.toolCallId,
-  );
-  assertDefined(rejection);
-  await assert.rejects(Promise.resolve(rejection.result), (error: unknown) => {
-    assert.equal(at(error, "details", "deliveryUnknown"), false);
-    assert.equal(at(error, "details", "accepted"), false);
-    assert.equal(at(error, "details", "delivered"), false);
-    return true;
-  });
-  assert.equal(received.length, 2, "only one concurrent ask may reach the peer");
-  const [firstReceived, winner] = received;
-  assert.ok(firstReceived !== undefined && winner !== undefined, "expected both concurrent asks");
-  assert.notEqual(winner.content.text, rejectedAsk.toolCallId);
-  await reply(winner);
-  await concurrent;
-  const winningResult: (typeof results)[number] | undefined = results.find(
-    (result) => result.toolCallId === winner.content.text,
-  );
-  assert.ok(winningResult !== undefined, "expected the winning ask result");
-  assert.equal(winningResult.isError, false);
-  assert.match(JSON.stringify(winningResult.content), new RegExp(`answer:${winner.content.text}`));
-
-  await completedAsk("after");
-  assert.deepEqual(
-    received.map((message) => message.content.text),
-    ["before", winner.content.text, "after"],
-  );
-  const calls = asker.faux.state.callCount;
-  for (const reload of [false, true]) {
-    if (reload) {
-      await asker.session.reload();
-    }
-    await asker.send("reply-before", {
-      text: "Duplicate answered reply",
-      replyTo: firstReceived.id,
-      delivery: "passive",
-    });
-    const barrier = `reply-dedup-${reload}`;
-    await asker.send(barrier, { text: "Ordered receive barrier", delivery: "passive" });
-    await waitFor(() => asker.visible(barrier).length === 1, "reply replay processed");
-    assert.equal(asker.visible("reply-before").length, 0);
-    assert.equal(asker.faux.state.callCount, calls);
-  }
-  assert.deepEqual(asker.errors, []);
 });
 
 nodeTest("native rejected input leaves the active intercom run and idle wait intact", async (t) => {
@@ -2135,132 +1858,83 @@ nodeTest(
 );
 
 nodeTest(
-  "native unresolved ordinary ask restores through recipient reload and replies with its correlation",
+  "native inbound header shows sender name and exact peer ID without reply hints and tolerates legacy wire and journal ask metadata",
   async (t) => {
-    const recipient = await makeSession(t, "reload-recipient");
-    recipient.faux.setResponses([fauxAssistantMessage("Question received")]);
-    await recipient.send("reload-question", {
-      text: "Which native path?",
-      expectsReply: true,
-      delivery: "steer",
-    });
+    const receiver = await makeSession(t, "sender-header-legacy");
+    receiver.faux.setResponses([
+      fauxAssistantMessage("Handled plain send"),
+      fauxAssistantMessage("Handled legacy wire ask"),
+      fauxAssistantMessage("Handled post-reload send"),
+    ]);
+    await receiver.send("plain-named-send", { text: "Check schema migration." });
     await waitFor(
-      async () =>
-        recipient.settled() === 1 &&
-        (await recipient.sender.listSessions()).find((peer) => peer.name === "reload-recipient")
-          ?.pendingAsks === 1,
-      "published correlated ask and presence",
+      () => receiver.visible("plain-named-send").length === 1 && receiver.session.isIdle,
+      "plain named send",
     );
-    await recipient.session.reload();
-    await waitFor(
-      async () =>
-        (await recipient.sender.listSessions()).some((peer) => peer.name === "reload-recipient"),
-      "reloaded recipient registration",
+    const plainContent = text(at(receiver.visible("plain-named-send")[0], "content"));
+    const senderId = text(receiver.sender.sessionId);
+    const senderCwd = path.join(root, "sender-header-legacy");
+    assert.equal(
+      plainContent,
+      `**📨 From sender-sender-header-legacy** (id: \`${senderId}\`, Native session cwd: ${senderCwd})\n\nCheck schema migration.`,
     );
-    const response = once(recipient.sender, "message");
-    await executeIntercom(recipient, {
-      action: "reply",
-      replyTo: "reload-question",
-      message: "Use the native receipt.",
-    });
-    const [, reply] = array(await response);
-    assert.equal(at(reply, "replyTo"), "reload-question");
-    assert.equal(at(reply, "content", "text"), "Use the native receipt.");
-    assert.equal(recipient.visible("reload-question").length, 1);
-    assert.equal(recipient.faux.state.callCount, 1);
-    assert.match(
-      JSON.stringify(await executeIntercom(recipient, { action: "pending" })),
-      /No unresolved inbound asks/,
-    );
-    const presence = (await recipient.sender.listSessions()).find(
-      (peer) => peer.name === "reload-recipient",
-    );
-    assert.equal(presence?.pendingAsks, 0);
-    await recipient.send("reload-question", {
-      text: "Retry of the answered ask",
-      expectsReply: true,
-    });
-    await recipient.send("answered-ask-barrier", {
-      text: "Ordered receive barrier",
-      delivery: "passive",
-    });
-    await waitFor(
-      () => recipient.visible("answered-ask-barrier").length === 1,
-      "answered ask retry processed",
-    );
-    assert.match(
-      JSON.stringify(await executeIntercom(recipient, { action: "pending" })),
-      /No unresolved inbound asks/,
-    );
-    assert.equal(recipient.visible("reload-question").length, 1);
-    assert.equal(recipient.faux.state.callCount, 1);
-    assert.deepEqual(recipient.errors, []);
-  },
-);
+    assert.doesNotMatch(plainContent, /action: "reply"|To reply, use/);
 
-nodeTest(
-  "native correlated steer reaches the native queue during a held tool and is answered after it",
-  async (t) => {
-    const release = gate(t);
-    let started = false,
-      sawQuestion = false;
-    const recipient = await makeSession(t, "busy-question-recipient", {
-      hasUI: true,
-      configure(pi) {
-        pi.registerTool({
-          name: "held_wait",
-          label: "Held wait",
-          description: "Controlled native wait",
-          parameters: Type.Object({}),
-          async execute() {
-            started = true;
-            await release.promise;
-            return { content: [{ type: "text", text: "Released" }], details: {} };
-          },
-        });
+    // Live Grok Boxes or older clients may still send optional expectsReply/replyTo on the wire.
+    await receiver.send("legacy-wire-ask", {
+      text: "Status update?",
+      expectsReply: true,
+      replyTo: "historical-parent-id",
+    });
+    await waitFor(
+      () => receiver.visible("legacy-wire-ask").length === 1 && receiver.session.isIdle,
+      "legacy wire ask delivered as plain steer",
+    );
+    const legacyContent = text(at(receiver.visible("legacy-wire-ask")[0], "content"));
+    assert.equal(
+      legacyContent,
+      `**📨 From sender-sender-header-legacy** (id: \`${senderId}\`, Native session cwd: ${senderCwd})\n\nStatus update?`,
+    );
+    assert.doesNotMatch(legacyContent, /action: "reply"|To reply, use/);
+
+    // Historical journal checkpoints containing replyCommand and reply-retired restore cleanly across reload.
+    const sessionId = receiver.session.sessionManager.getSessionId();
+    receiver.session.sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      entry: {
+        from: { id: senderId, name: "legacy-sender", cwd: root, model: "fixture" },
+        message: {
+          id: "historical-retired-ask",
+          timestamp: Date.now(),
+          expectsReply: true,
+          replyTo: "older-msg",
+          content: { text: "Historical ask" },
+        },
+        replyCommand: 'intercom({ action: "reply", message: "..." })',
+        bodyText: "Historical ask",
+        stage: "queued",
+        flushDelivery: "auto",
+        receivedAt: Date.now(),
       },
     });
-    const asker = await makeSession(t, "busy-question-asker");
-    recipient.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("held_wait", {}), { stopReason: "toolUse" }),
-      (context) => {
-        sawQuestion = JSON.stringify(context).includes("Choose the native path?");
-        return fauxAssistantMessage(
-          fauxToolCall("intercom", { action: "reply", message: "Use the native path." }),
-          { stopReason: "toolUse" },
-        );
-      },
-      fauxAssistantMessage("Recipient continued"),
-    ]);
-    asker.faux.setResponses([
-      fauxAssistantMessage(
-        fauxToolCall("intercom", {
-          action: "ask",
-          to: "busy-question-recipient",
-          message: "Choose the native path?",
-        }),
-        { stopReason: "toolUse" },
-      ),
-      fauxAssistantMessage("Asker continued"),
-    ]);
-    const receiving = recipient.session.prompt("Wait for an ordinary peer");
-    await waitFor(() => started, "controlled native tool");
-    const asking = asker.session.prompt("Ask before continuing");
-    await waitFor(() => {
-      const stages = recipient.session.sessionManager
-        .getEntries()
-        .filter((entry) => entry.type === "custom" && entry.customType === "intercom_delivery");
-      const last = at(stages.at(-1), "data");
-      return (at(last, "stage") ?? at(last, "entry", "stage")) === "native";
-    }, "correlated steer reaches the native queue while the tool is held");
-    assert.equal(recipient.faux.state.callCount, 1, "the busy tool still owns the turn");
-    release.resolve();
-    await Promise.all([receiving, asking]);
-    assert.equal(sawQuestion, true);
-    assert.equal(recipient.faux.state.callCount, 3);
-    assert.equal(asker.faux.state.callCount, 2);
-    assert.match(JSON.stringify(asker.session.messages), /Use the native path/);
-    assert.deepEqual([...recipient.errors, ...asker.errors], []);
+    receiver.session.sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "historical-retired-ask",
+      stage: "reply-retired",
+    });
+    receiver.session.sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "historical-retired-ask",
+      stage: "discarded",
+    });
+    await receiver.session.reload();
+    await receiver.send("after-legacy-reload", { text: "Still healthy after reload" });
+    await waitFor(
+      () => receiver.visible("after-legacy-reload").length === 1 && receiver.session.isIdle,
+      "post-reload send",
+    );
+    assert.equal(receiver.visible("historical-retired-ask").length, 0);
+    assert.deepEqual(receiver.errors, []);
   },
 );
 
@@ -3132,89 +2806,35 @@ nodeTest(
     );
     const peer = duplicates.find((client) => client.sessionId === target.id);
     assertDefined(peer);
-    const impostor = duplicates.find((client) => client !== peer);
-    assertDefined(impostor);
     const short = target.id.slice(0, 8);
     assert.match(
       JSON.stringify(await executeIntercom(receiver, { action: "list" })),
       new RegExp(`target:${short}`),
     );
-    for (const action of ["send", "ask"] as const) {
-      const received: Promise<unknown> = once(peer, "message");
-      let settled = false;
-      const sending = executeIntercom(receiver, {
-        action,
-        to: short,
-        message: `safe ${action}`,
-      }).finally(() => {
-        settled = true;
-      });
-      // Finish this delivered request before admitting the next action.
-      const [from, input] = array(await received).map(record);
-      assert.ok(from !== undefined && input !== undefined, "expected a delivered ask frame");
-      assert.equal(at(input, "content", "text"), `safe ${action}`);
-      if (action === "ask") {
-        assert.equal(input.expectsReply, true);
-        peer.updatePresence({ name: "renamed-duplicate" });
-        // The mutable name must not replace the broker identity pinned by the ask.
-        await waitFor(
-          async () =>
-            (await peer.listSessions()).some(
-              (session) => session.id === peer.sessionId && session.name === "renamed-duplicate",
-            ),
-          "renamed ask recipient",
-        );
-        await impostor.send(text(from.id), {
-          messageId: "wrong-ask-sender",
-          text: "Same display name is not the pinned sender",
-          replyTo: text(input.id),
-          passive: true,
-        });
-        await peer.send(text(from.id), {
-          messageId: "wrong-ask-correlation",
-          text: "Pinned sender but a different question",
-          replyTo: "another-question",
-          passive: true,
-        });
-        // Real native publication proves both guards processed their input before this negative.
-        await waitFor(
-          () =>
-            receiver.visible("wrong-ask-sender").length === 1 &&
-            receiver.visible("wrong-ask-correlation").length === 1,
-          "unmatched reply publication",
-        );
-        assert.equal(settled, false);
-        // The observed correlation is required before replying.
-        await peer.send(text(from.id), { text: "Exact correlated reply", replyTo: text(input.id) });
-        peer.updatePresence({ name: "duplicate" });
-      } else {
-        assert.equal(input.delivery, "steer");
-      }
-      // Do not overlap the next tool action with this reply waiter.
-      assert.notEqual((await sending).isError, true);
-    }
-    await waitFor(
-      async () =>
-        (await peer.listSessions()).filter((session) => session.name === "duplicate").length === 2,
-      "restored duplicate names",
+    const firstReceived: Promise<unknown> = once(peer, "message");
+    const sending = executeIntercom(receiver, {
+      action: "send",
+      to: short,
+      message: "safe send",
+    });
+    const [from, input] = array(await firstReceived).map(record);
+    assert.ok(from !== undefined && input !== undefined, "expected a delivered send frame");
+    assert.equal(at(input, "content", "text"), "safe send");
+    assert.equal(input.delivery, "steer");
+    assert.notEqual((await sending).isError, true);
+    await assert.rejects(
+      executeIntercom(receiver, { action: "send", to: short.slice(0, 7), message: "unsafe" }),
+      /too short/,
     );
-    for (const action of ["send", "ask"] as const) {
-      await assert.rejects(
-        executeIntercom(receiver, { action, to: short.slice(0, 7), message: "unsafe" }),
-        /too short/,
-      );
-      await assert.rejects(
-        executeIntercom(receiver, { action, to: "duplicate", message: "ambiguous" }),
-        /matches multiple sessions/,
-      );
-    }
+    await assert.rejects(
+      executeIntercom(receiver, { action: "send", to: "duplicate", message: "ambiguous" }),
+      /matches multiple sessions/,
+    );
     await collision.connect({ name: short, cwd: root, model: "fixture" });
-    for (const action of ["send", "ask"] as const) {
-      await assert.rejects(
-        executeIntercom(receiver, { action, to: short, message: "collision" }),
-        /matches multiple sessions/,
-      );
-    }
+    await assert.rejects(
+      executeIntercom(receiver, { action: "send", to: short, message: "collision" }),
+      /matches multiple sessions/,
+    );
     const safe = target.id.slice(0, 9);
     assert.match(
       JSON.stringify(await executeIntercom(receiver, { action: "list" })),
@@ -3224,141 +2844,6 @@ nodeTest(
     await executeIntercom(receiver, { action: "send", to: safe, message: "Longer safe target" });
     assert.equal(at(array(await received)[1], "content", "text"), "Longer safe target");
     assert.deepEqual(receiver.errors, []);
-  },
-);
-
-nodeTest(
-  "native named ask refuses a peer absent from discovery even when it registers before send",
-  async (t) => {
-    const asker = await makeSession(t, "late-registration-asker", {
-      config: { askTimeoutMs: 1000 },
-    });
-    const peer = new IntercomClient();
-    t.after(() => peer.disconnect());
-    let snapshotReady = false;
-    const originalWrite: unknown = Reflect.get(net.Socket.prototype, "write");
-    assert.ok(typeof originalWrite === "function");
-    let heldConnection: { readonly socket: net.Socket } | undefined;
-    let release: (() => void) | undefined;
-    const sends: unknown[] = [];
-    t.after(() => release?.());
-    t.mock.method(
-      net.Socket.prototype,
-      "write",
-      function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
-        const chunk = args[0];
-        if (
-          Buffer.isBuffer(chunk) &&
-          chunk.subarray(4).toString().includes('"type":"list"') &&
-          heldConnection === undefined
-        ) {
-          heldConnection = { socket: this };
-          const request = record(JSON.parse(chunk.subarray(4).toString()));
-          const originalEmit = this.emit.bind(this);
-          const held: Buffer[] = [];
-          let released = false;
-          const read = createMessageReader(
-            (value) => {
-              const frame = record(value);
-              if (
-                frame.type === "sessions" &&
-                frame.requestId === request.requestId &&
-                frame.more !== true
-              ) {
-                assert.ok(
-                  !records(frame.sessions).some((session) => session.name === "late-named-peer"),
-                );
-                snapshotReady = true;
-              }
-            },
-            (error) => {
-              throw new Error(error.message, { cause: error });
-            },
-          );
-          t.mock.method(this, "emit", (event: string | symbol, ...values: unknown[]) => {
-            if (!released && event === "data" && Buffer.isBuffer(values[0])) {
-              held.push(values[0]);
-              read(values[0]);
-              return true;
-            }
-            return Reflect.apply(originalEmit, this, [event, ...values]) === true;
-          });
-          release = () => {
-            released = true;
-            for (const data of held.splice(0)) {
-              originalEmit("data", data);
-            }
-          };
-        }
-        if (
-          this === heldConnection?.socket &&
-          Buffer.isBuffer(chunk) &&
-          chunk.subarray(4).toString().includes('"type":"send"')
-        ) {
-          sends.push(JSON.parse(chunk.subarray(4).toString()));
-        }
-        return Reflect.apply(originalWrite, this, args) === true;
-      },
-    );
-    const received: Message[] = [];
-    const replies: Promise<unknown>[] = [];
-    peer.on("message", (from: SessionInfo, message: Message) => {
-      received.push(message);
-      if (message.expectsReply === true) {
-        const reply = peer.send(from.id, {
-          messageId: "late-registration-answer",
-          text: "Answer from the registered broker ID",
-          replyTo: message.id,
-          passive: true,
-        });
-        reply.catch(() => {
-          // Join delivery failures below, after the ask settles.
-        });
-        replies.push(reply);
-      }
-    });
-    const asking = executeIntercom(asker, {
-      action: "ask",
-      to: "late-named-peer",
-      message: "Must not send an unresolved ask",
-    }).then(
-      (value) => ({ value }),
-      (error: unknown) => ({ error }),
-    );
-    await waitFor(() => snapshotReady, "discovery snapshot before peer registration");
-    await peer.connect({ name: "late-named-peer", cwd: root, model: "fixture" });
-    assert.ok((await peer.listSessions()).some((session) => session.id === peer.sessionId));
-    assertDefined(release);
-    release();
-    const result = await asking;
-    const replyReceipts = await Promise.all(replies);
-    assert.ok("error" in result);
-    const failure = record(result.error);
-    t.diagnostic(
-      JSON.stringify({
-        reasonCode: record(failure.details).reasonCode,
-        sends,
-        received,
-        replyReceipts,
-        publishedAnswers: asker.visible("late-registration-answer").length,
-      }),
-    );
-    assert.equal(record(failure.details).reasonCode, "delivery_failed");
-    assert.equal(record(failure.details).accepted, false);
-    assert.equal(record(failure.details).delivered, false);
-    assert.match(text(failure.message), /not sent.*not found/i);
-    assert.equal(sends.length, 0, "no unresolved target may reach the sender socket");
-    assert.deepEqual(received, []);
-    const retry = await executeIntercom(asker, {
-      action: "ask",
-      to: "late-named-peer",
-      message: "Retry after registration",
-    });
-    assert.match(JSON.stringify(retry.content), /Answer from the registered broker ID/);
-    assert.equal(record(sends[0]).to, peer.sessionId);
-    assert.equal(received.length, 1);
-    assert.equal(asker.faux.state.callCount, 0);
-    assert.deepEqual(asker.errors, []);
   },
 );
 
@@ -3457,375 +2942,13 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "native ordinary asks steer busy peers at the next tool boundary and wait for correlated replies",
-  async (t) => {
-    const asker = await makeSession(t, "busy-capability-asker");
-    asker.sender.updatePresence({ status: "thinking", acceptsAsks: false, pendingAsks: 2 });
-    await waitFor(
-      async () =>
-        (await asker.sender.listSessions()).find(
-          (peer) => peer.name === "sender-busy-capability-asker",
-        )?.acceptsAsks === false,
-      "busy peer presence",
-    );
-    const listing = JSON.stringify(await executeIntercom(asker, { action: "list" }));
-    const status = await asker.status();
-    for (const output of [listing, status]) {
-      assert.match(output, /state:busy/);
-      assert.match(output, /accepts_asks:false/);
-      assert.match(output, /pending_asks:2/);
-      assert.match(output, /self target unavailable/);
-    }
-    const request = once(asker.sender, "message");
-    let settled = false;
-    const asking = executeIntercom(asker, {
-      action: "ask",
-      to: "sender-busy-capability-asker",
-      message: "Steered busy ask",
-    }).finally(() => {
-      settled = true;
-    });
-    const [from, input] = array(await request).map(record);
-    assert.ok(from !== undefined && input !== undefined, "expected a delivered ask frame");
-    assert.equal(input.delivery, "steer");
-    assert.equal(input.expectsReply, true);
-    assert.equal(settled, false);
-    await asker.sender.send(text(from.id), {
-      text: "Answer steer",
-      replyTo: text(input.id),
-    });
-    assert.match(JSON.stringify((await asking).content), /Answer steer/);
-    assert.equal(asker.faux.state.callCount, 0);
-    assert.deepEqual(asker.errors, []);
-  },
-);
-
-function assertOrdinaryAskError(input: {
-  outcome: "timeout" | "disconnect" | "cancel" | "failure-marker";
-  error: unknown;
-  questionId: unknown;
-}): void {
-  const { outcome, questionId } = input;
-  const error = record(input.error);
-  const details = record(error.details);
-  if (outcome !== "failure-marker") {
-    assert.equal(details.deliveryUnknown, false);
-    assert.equal(details.accepted, true);
-    assert.equal(details.delivered, true);
-    assert.equal(details.messageId, questionId);
-  }
-  if (outcome === "timeout" || outcome === "failure-marker") {
-    assert.equal(
-      details.reasonCode,
-      outcome === "timeout" ? "reply_timeout" : "recipient_turn_failed",
-    );
-    assert.equal(outcome === "timeout" ? details.messageId : details.replyTo, questionId);
-    assert.deepEqual(
-      records(details.nextActions).map((action) => action.action),
-      outcome === "timeout" ? ["status", "list", "send"] : ["status", "send"],
-    );
-  } else {
-    assert.match(
-      text(error.message),
-      outcome === "cancel" ? /Cancelled/ : /Reply peer disconnected/,
-    );
-  }
-}
-
-for (const outcome of [
-  "timeout",
-  "disconnect",
-  "cancel",
-  "failure-marker",
-  "normal-prefix",
-] as const) {
-  nodeTest(
-    `native ordinary ask ${outcome} settles with its original correlation and releases the waiter`,
-    async (t) => {
-      const asker = await makeSession(t, `ask-outcome-${outcome}`, {
-        config: { askTimeoutMs: 1000 },
-      });
-      const controller = new AbortController();
-      const received = once(asker.sender, "message");
-      const asking = registeredTool(asker.session, "intercom").execute(
-        "ordinary-ask",
-        {
-          action: "ask",
-          to: `sender-ask-outcome-${outcome}`,
-          message: "Original ordinary question",
-        },
-        controller.signal,
-      );
-      // Join rejection now, before the external peer/timeout can settle it.
-      const result = asking.then(
-        (value) => ({ value }),
-        (error: unknown) => ({ error }),
-      );
-      const [from, question] = array(await received).map(record);
-      assert.ok(from !== undefined && question !== undefined, "expected an ordinary ask frame");
-      if (outcome === "disconnect") {
-        await asker.sender.disconnect();
-      } else if (outcome === "cancel") {
-        controller.abort();
-      } else if (outcome !== "timeout") {
-        await asker.sender.send(text(from.id), {
-          text: "Recipient turn failed: is only ordinary text without the marker",
-          replyTo: text(question.id),
-          ...(outcome === "failure-marker"
-            ? {
-                attachments: [
-                  {
-                    type: "context",
-                    name: "pi-intercom-recipient-turn-failure",
-                    content: "Provider unavailable",
-                  },
-                ],
-              }
-            : {}),
-        });
-      }
-      const settled = await result;
-      if (outcome === "normal-prefix") {
-        assert.ok("value" in settled);
-        assert.match(JSON.stringify(settled.value.content), /is only ordinary text/);
-      } else {
-        assert.ok("error" in settled);
-        assertOrdinaryAskError({ error: settled.error, outcome, questionId: question.id });
-      }
-      if (outcome === "disconnect") {
-        await asker.sender.connect({
-          name: `sender-ask-outcome-${outcome}`,
-          cwd: root,
-          model: "fixture",
-        });
-      }
-      const next = once(asker.sender, "message");
-      const retry = executeIntercom(asker, {
-        action: "ask",
-        to: `sender-ask-outcome-${outcome}`,
-        message: "Next ordinary question",
-      });
-      const [nextFrom, nextQuestion] = array(await next).map(record);
-      assert.ok(nextFrom !== undefined && nextQuestion !== undefined, "expected a retry ask frame");
-      await asker.sender.send(text(nextFrom.id), {
-        text: "Next answer",
-        replyTo: text(nextQuestion.id),
-      });
-      assert.match(JSON.stringify((await retry).content), /Next answer/);
-      assert.deepEqual(asker.errors, []);
-    },
-  );
-}
-
-for (const afterTool of [false, true]) {
-  nodeTest(
-    `native recipient provider failure ${afterTool ? "after a tool turn" : "on its first turn"} reaches the ordinary ask as an error`,
-    async (t) => {
-      const recipient = await makeSession(t, `provider-failure-${afterTool}`, {
-        configure(pi) {
-          pi.registerTool({
-            name: "noop",
-            label: "No-op",
-            description: "Native intervening tool",
-            parameters: Type.Object({}),
-            async execute() {
-              return {
-                content: [{ type: "text", text: "Intervening tool finished" }],
-                details: {},
-              };
-            },
-          });
-        },
-      });
-      const asker = await makeSession(t, `failure-asker-${afterTool}`);
-      recipient.faux.setResponses([
-        ...(afterTool
-          ? [fauxAssistantMessage(fauxToolCall("noop", {}), { stopReason: "toolUse" })]
-          : []),
-        fauxAssistantMessage("", {
-          stopReason: "error",
-          errorMessage: "Fixture provider unavailable",
-        }),
-      ]);
-      await assert.rejects(
-        executeIntercom(asker, {
-          action: "ask",
-          to: `provider-failure-${afterTool}`,
-          message: "Need a real answer",
-        }),
-        (error: unknown) => {
-          assert.match(
-            text(property(error, "message")),
-            /Recipient turn failed: Fixture provider unavailable\nRun `intercom` with `action: "status"`\. Send recovery context after the recipient is healthy\./,
-          );
-          assert.equal(at(error, "details", "reasonCode"), "recipient_turn_failed");
-          return true;
-        },
-      );
-      await recipient.session.waitForIdle();
-      assert.equal(recipient.faux.state.callCount, afterTool ? 2 : 1);
-      assert.match(
-        JSON.stringify(await executeIntercom(recipient, { action: "pending" })),
-        /No unresolved inbound asks/,
-      );
-      assert.deepEqual([...recipient.errors, ...asker.errors], []);
-    },
-  );
-}
-
-for (const scenario of ["already-replied", "agent-settled", "non-error"] as const) {
-  nodeTest(`native ${scenario} does not produce a spurious recipient-failure reply`, async (t) => {
-    const recipient = await makeSession(t, `no-spurious-${scenario}`);
-    const replies: ReadonlyInput<Message>[] = [];
-    recipient.sender.on(
-      "message",
-      (_from: ReadonlyInput<SessionInfo>, message: ReadonlyInput<Message>) => {
-        replies.push(message);
-      },
-    );
-    recipient.faux.setResponses([
-      ...(scenario === "already-replied"
-        ? [
-            fauxAssistantMessage(
-              fauxToolCall("intercom", {
-                action: "reply",
-                message: "Normal reply",
-                attachments: [
-                  { type: "context", name: "answer.txt", content: "Supporting context" },
-                ],
-              }),
-              { stopReason: "toolUse" },
-            ),
-          ]
-        : []),
-      fauxAssistantMessage(
-        scenario === "non-error" ? "Normal response" : "",
-        scenario === "agent-settled"
-          ? {}
-          : {
-              stopReason: scenario === "non-error" ? "stop" : "error",
-              errorMessage: "Later provider warning",
-            },
-      ),
-      fauxAssistantMessage("", {
-        stopReason: "error",
-        errorMessage: "Failure on unrelated later prompt",
-      }),
-    ]);
-    await recipient.send("spurious-question", { text: "Question", expectsReply: true });
-    await waitFor(() => recipient.settled() === 1, "original question settlement");
-    if (scenario === "agent-settled") {
-      await recipient.session.prompt("Unrelated later prompt");
-    }
-    // A later direct send from the same runtime drains earlier broker writes before the negative assertion.
-    const control = once(recipient.sender, "message");
-    await executeIntercom(recipient, {
-      action: "send",
-      to: `sender-no-spurious-${scenario}`,
-      message: "Failure-check barrier",
-    });
-    await control;
-    const correlated = replies.filter((reply) => reply.replyTo === "spurious-question");
-    assert.equal(correlated.length, scenario === "already-replied" ? 1 : 0);
-    if (scenario === "already-replied") {
-      const [correlatedReply] = correlated;
-      assert.ok(correlatedReply !== undefined, "expected the correlated reply");
-      assert.equal(correlatedReply.content.text, "Normal reply");
-      assert.deepEqual(correlatedReply.content.attachments, [
-        { type: "context", name: "answer.txt", content: "Supporting context" },
-      ]);
-    }
-    assert.deepEqual(recipient.errors, []);
-  });
-}
-
-nodeTest("native delayed input cannot revive an already-replied ask", async (t) => {
-  const releaseWork = gate(t);
-  const releaseQuestion = gate(t);
-  const recipient = await makeSession(t, "replied-before-delivery", { hasUI: true });
-  let working = false;
-  let questionStarted = false;
-  const replies: ReadonlyInput<Message>[] = [];
-  recipient.sender.on(
-    "message",
-    (_from: ReadonlyInput<SessionInfo>, message: ReadonlyInput<Message>) => {
-      replies.push(message);
-    },
-  );
-  recipient.faux.setResponses([
-    async () => {
-      working = true;
-      await releaseWork.promise;
-      return fauxAssistantMessage("Original work finished");
-    },
-    async () => {
-      questionStarted = true;
-      await releaseQuestion.promise;
-      return fauxAssistantMessage("", {
-        stopReason: "error",
-        errorMessage: "Failure after the question was already answered",
-      });
-    },
-  ]);
-  const running = recipient.session.prompt("Work before the question");
-  await waitFor(() => working, "held native work");
-  await recipient.send("retired-question", {
-    text: "A decision that can be answered before delivery",
-    expectsReply: true,
-    delivery: "queue",
-    queueMode: "replace",
-    threadId: "decision",
-  });
-  await waitFor(
-    () => at(provenance(recipient, "retired-question"), "receipt", "queued") === true,
-    "recipient staged the question",
-  );
-  assert.equal(recipient.visible("retired-question").length, 0);
-  await executeIntercom(recipient, {
-    action: "reply",
-    replyTo: "retired-question",
-    message: "Answer before native delivery",
-  });
-  await waitFor(() => replies.length === 1, "first correlated reply");
-  assert.match(
-    JSON.stringify(await executeIntercom(recipient, { action: "pending" })),
-    /No unresolved inbound asks/,
-  );
-  releaseWork.resolve();
-  await waitFor(() => questionStarted, "delayed question entered a native turn");
-  for (const target of [{}, { replyTo: "retired-question" }]) {
-    await assert.rejects(
-      executeIntercom(recipient, { action: "reply", message: "Duplicate answer", ...target }),
-      (error: unknown) => at(error, "details", "reasonCode") === "no_pending_reply",
-    );
-  }
-  releaseQuestion.resolve();
-  await running;
-  await recipient.session.waitForIdle();
-  const control = once(recipient.sender, "message");
-  await executeIntercom(recipient, {
-    action: "send",
-    to: "sender-replied-before-delivery",
-    message: "Reply-check barrier",
-  });
-  await control;
-  assert.deepEqual(
-    replies
-      .filter((reply) => reply.replyTo === "retired-question")
-      .map((reply) => reply.content.text),
-    ["Answer before native delivery"],
-  );
-  assert.deepEqual(recipient.errors, []);
-});
-
 for (const hasUI of [false, true]) {
   nodeTest(
-    `native replace asks retire superseded pending questions and wake once after ${hasUI ? "UI tool" : "print provider"} work settles`,
+    `native replace messages supersede older queued messages and wake once after ${hasUI ? "UI tool" : "print provider"} work settles`,
     async (t) => {
       const release = gate(t);
       let started = false;
-      const receiver = await makeSession(t, `replace-asks-${hasUI}`, {
+      const receiver = await makeSession(t, `replace-messages-${hasUI}`, {
         hasUI,
         configure(pi) {
           if (!hasUI) {
@@ -3853,42 +2976,32 @@ for (const hasUI of [false, true]) {
               return fauxAssistantMessage("Original work finished");
             },
         ...(hasUI ? [fauxAssistantMessage("Original tool work finished")] : []),
-        fauxAssistantMessage("Latest question handled"),
+        fauxAssistantMessage("Latest update handled"),
       ]);
-      const running = receiver.session.prompt("Work before questions");
+      const running = receiver.session.prompt("Work before updates");
       await waitFor(() => started, "held native work");
-      for (const id of ["old-question", "latest-question"]) {
-        // Supersession requires the old question to be admitted first.
+      for (const id of ["old-update", "latest-update"]) {
+        // Supersession requires the old message to be admitted first.
         await receiver.send(id, {
           text: id,
-          expectsReply: true,
           delivery: "queue",
           queueMode: "replace",
           threadId: "decision",
         });
       }
       await waitFor(
-        async () => (await receiver.status()).includes("latest-question"),
-        "latest pending ask",
+        async () => (await receiver.status()).includes("latest-update"),
+        "latest queued replacement",
       );
-      const pending = JSON.stringify(await executeIntercom(receiver, { action: "pending" }));
-      assert.match(pending, /latest-question/);
-      assert.doesNotMatch(pending, /old-question/);
-      const peer = observedSession(
-        await receiver.sender.listSessions(),
-        (entry) => entry.name === `replace-asks-${hasUI}`,
-      );
-      assert.equal(peer.pendingAsks, 1);
-      assert.equal(peer.acceptsAsks, false);
-      assert.equal(receiver.visible("old-question").length, 0);
-      assert.equal(receiver.visible("latest-question").length, 0);
+      assert.equal(receiver.visible("old-update").length, 0);
+      assert.equal(receiver.visible("latest-update").length, 0);
       release.resolve();
       await running;
       await waitFor(
-        () => receiver.session.isIdle && receiver.visible("latest-question").length === 1,
-        "replacement question wake",
+        () => receiver.session.isIdle && receiver.visible("latest-update").length === 1,
+        "replacement wake",
       );
-      assert.equal(receiver.visible("old-question").length, 0);
+      assert.equal(receiver.visible("old-update").length, 0);
       assert.equal(receiver.faux.state.callCount, hasUI ? 3 : 2);
       assert.deepEqual(receiver.errors, []);
     },
@@ -4073,7 +3186,7 @@ nodeTest(
     assert.match(
       mainRow,
       new RegExp(
-        `^• device-main@peer \\(pi-[0-9a-f]{5,}@peer\\) — Native session cwd: ${path.join(root, "device-main")} \\(\\S+\\) \\[idle, state:idle, accepts_asks:true, pending_asks:0, last_intercom_activity:none, last_seen:\\d+s ago, worker_started:\\d+[smh] ago\\]$`,
+        `^• device-main@peer \\(pi-[0-9a-f]{5,}@peer\\) — Native session cwd: ${path.join(root, "device-main")} \\(\\S+\\) \\[idle, state:idle, last_intercom_activity:none, last_seen:\\d+s ago, worker_started:\\d+[smh] ago\\]$`,
       ),
     );
     assert.ok(rows.some((row) => row.startsWith("• device-unset@peer (")));
@@ -4106,14 +3219,12 @@ nodeTest(
     assertDefined(sent);
     assert.ok(numberValue(sent.startedAt) <= listedAt && numberValue(sent.startedAt) > 0);
     assert.deepEqual(Object.keys(sent).toSorted(), [
-      "acceptsAsks",
       "cwd",
       "id",
       "lastIntercomActivity",
       "lastSeen",
       "model",
       "name",
-      "pendingAsks",
       "projectId",
       "startedAt",
       "status",
@@ -4130,7 +3241,7 @@ nodeTest(
     );
     assert.equal(
       footer,
-      "**Other devices:** send and ask reach a main there by its target above, which ends in @device. last reads only the sessions of this device.",
+      "**Other devices:** send reaches a main there by its target above, which ends in @device. last reads only the sessions of this device.",
     );
     const installed = (store: string) =>
       `~/.pi/agent/${store}/pi-subagents/dist/pi-intercom/remote-cli.js`;
@@ -4207,7 +3318,7 @@ nodeTest("forwarded PR feedback advertises only a verified bridge mailbox", asyn
   };
   assert.deepEqual(dispatch("invalid-ask", mailbox, "ask"), {
     status: 1,
-    reply: { version: 1, error: "returnAddress is only for forwarded sends." },
+    reply: { version: 1, error: 'Unsupported command "ask".' },
   });
   const unverified = dispatch("unverified-feedback", "review-recipient");
   assert.equal(unverified.status, 1);
@@ -4261,7 +3372,6 @@ nodeTest("forwarded PR feedback advertises only a verified bridge mailbox", asyn
   assert.equal(at(visible, "details", "message", "returnAddress"), mailbox);
   assert.equal(at(visible, "details", "message", "expectsReply"), false);
   assert.equal(at(visible, "details", "message", "replyTo"), undefined);
-  assert.equal(await noPendingAsk(recipient), true);
 
   const sent = recipient.session.sessionManager
     .getEntries()
@@ -4336,64 +3446,42 @@ async function failureOf(call: Promise<unknown>): Promise<{
   return assert.fail("expected the intercom call to fail");
 }
 
-const noPendingAsk = async (session: { readonly session: AgentSession }) =>
-  JSON.stringify(await executeIntercom(session, { action: "pending" })).includes(
-    "No unresolved inbound asks",
+nodeTest("native send resolves this device's qualified targets on the local broker", async (t) => {
+  const devices = standInDevices(t);
+  const config = { device: "home" };
+  const main = await makeSession(t, "local-sender", { config });
+  const peer = await makeSession(t, "local-peer", { config });
+  peer.faux.setResponses([fauxAssistantMessage("Noted")]);
+
+  const sent = await executeIntercom(main, {
+    action: "send",
+    to: "local-peer@HOME",
+    message: "Deploy finished.",
+  });
+  assert.match(text(sent.content[0]?.text), /^Message sent to local-peer@HOME /);
+  const sentId = text(at(sent, "details", "messageId"));
+  await waitFor(() => peer.visible(sentId).length === 1 && peer.session.isIdle, "the local send");
+  const duplicate = new IntercomClient();
+  t.after(() => duplicate.disconnect());
+  await duplicate.connect({ name: "local-peer", cwd: root, model: "fixture" }, "duplicate-peer");
+  const peerId = (await registeredSession(peer.sender, peer.session.sessionManager.getSessionId()))
+    .id;
+  const failure = await failureOf(
+    executeIntercom(main, { action: "send", to: "local-peer@HOME", message: "Ambiguous target" }),
   );
+  assert.equal(failure.details.reasonCode, "ambiguous_target");
+  assert.match(failure.message, /Target "local-peer@HOME" matches multiple sessions/);
+  const targets = [...failure.message.matchAll(/local-peer → ([\w-]+)@HOME/g)].map(([, target]) =>
+    text(target),
+  );
+  assert.equal(targets.length, 2);
+  assert.ok(targets.some((target) => peerId.startsWith(target)));
+  assert.ok(targets.some((target) => "duplicate-peer".startsWith(target)));
+  assert.deepEqual(devices.calls(), []);
+});
 
 nodeTest(
-  "native send and ask resolve this device's qualified targets on the local broker",
-  async (t) => {
-    const devices = standInDevices(t);
-    const config = { device: "home" };
-    const main = await makeSession(t, "local-sender", { config });
-    const peer = await makeSession(t, "local-peer", { config });
-    peer.faux.setResponses([
-      fauxAssistantMessage("Noted"),
-      fauxAssistantMessage(fauxToolCall("intercom", { action: "reply", message: "Port 8443." }), {
-        stopReason: "toolUse",
-      }),
-      fauxAssistantMessage("Answered"),
-    ]);
-
-    const sent = await executeIntercom(main, {
-      action: "send",
-      to: "local-peer@HOME",
-      message: "Deploy finished.",
-    });
-    assert.match(text(sent.content[0]?.text), /^Message sent to local-peer@HOME /);
-    const sentId = text(at(sent, "details", "messageId"));
-    await waitFor(() => peer.visible(sentId).length === 1 && peer.session.isIdle, "the local send");
-    const to = "local-peer@home";
-    const answer = await executeIntercom(main, { action: "ask", to, message: "Which port?" });
-    assert.equal(answer.content[0]?.text, `**Reply from ${to}:**\nPort 8443.`);
-    await peer.session.waitForIdle();
-    assert.equal(await noPendingAsk(peer), true);
-    const duplicate = new IntercomClient();
-    t.after(() => duplicate.disconnect());
-    await duplicate.connect({ name: "local-peer", cwd: root, model: "fixture" }, "duplicate-peer");
-    const peerId = (
-      await registeredSession(peer.sender, peer.session.sessionManager.getSessionId())
-    ).id;
-    for (const action of ["send", "ask"]) {
-      const failure = await failureOf(
-        executeIntercom(main, { action, to: "local-peer@HOME", message: "Ambiguous target" }),
-      );
-      assert.equal(failure.details.reasonCode, "ambiguous_target");
-      assert.match(failure.message, /Target "local-peer@HOME" matches multiple sessions/);
-      const targets = [...failure.message.matchAll(/local-peer → ([\w-]+)@HOME/g)].map(
-        ([, target]) => text(target),
-      );
-      assert.equal(targets.length, 2);
-      assert.ok(targets.some((target) => peerId.startsWith(target)));
-      assert.ok(targets.some((target) => "duplicate-peer".startsWith(target)));
-    }
-    assert.deepEqual(devices.calls(), []);
-  },
-);
-
-nodeTest(
-  "native send and ask reach a main of another device by its name@device target, in both directions",
+  "native send reaches a main of another device by its name@device target, in both directions",
   async (t) => {
     const devices = standInDevices(t);
     const far = await farDevice(t, devices, "far-main");
@@ -4405,36 +3493,7 @@ nodeTest(
       main.sender,
       main.session.sessionManager.getSessionId(),
     );
-    let question = "";
-    far.faux.setResponses([
-      fauxAssistantMessage("Noted"),
-      (context: unknown) => {
-        question = JSON.stringify(context);
-        return fauxAssistantMessage(
-          fauxToolCall("intercom", { action: "reply", message: "Port 8443." }),
-          { stopReason: "toolUse" },
-        );
-      },
-      fauxAssistantMessage("Answered"),
-      // An answer by send and replyTo names the asker as far read it: home-main@home.
-      () =>
-        fauxAssistantMessage(
-          fauxToolCall("intercom", {
-            action: "send",
-            to: "home-main@home",
-            replyTo: text(
-              inboundId(
-                far.session.sessionManager
-                  .getEntries()
-                  .findLast((entry) => entry.type === "custom_message"),
-              ),
-            ),
-            message: "Version 7.",
-          }),
-          { stopReason: "toolUse" },
-        ),
-      fauxAssistantMessage("Answered again"),
-    ]);
+    far.faux.setResponses([fauxAssistantMessage("Noted"), fauxAssistantMessage("Noted uppercase")]);
 
     const sent = await executeIntercom(main, {
       action: "send",
@@ -4477,34 +3536,22 @@ nodeTest(
           nativeSender: true,
           to: "far-main",
           message: { text: "Deploy finished on home.", delivery: "steer", messageId: sentId },
-          timeoutMs: 120_000,
+          timeoutMs: 8_000,
         },
       ],
     );
 
     // The device part matches in any letter case.
-    const answer = await executeIntercom(main, {
-      action: "ask",
+    const upper = await executeIntercom(main, {
+      action: "send",
       to: "far-main@FAR",
-      message: "Which port?",
+      message: "Case-insensitive device target.",
     });
-    assert.equal(answer.content[0]?.text, "**Reply from far-main@FAR:**\nPort 8443.");
-    assert.ok(question.includes("From home-main@home"), question);
-    assert.ok(question.includes("Which port?"), question);
-    await far.session.waitForIdle();
-    assert.equal(await noPendingAsk(far), true);
-    assert.equal(devices.calls().length, 2, "one ssh holds the question and the wait");
-    // The answer reaches the asker that waits on far. It is not sent to home as a new message.
-    const again = await executeIntercom(main, {
-      action: "ask",
-      to: "far-main@far",
-      message: "Which version?",
-    });
-    assert.equal(again.content[0]?.text, "**Reply from far-main@far:**\nVersion 7.");
-    await far.session.waitForIdle();
-    assert.equal(await noPendingAsk(far), true);
-    assert.equal(devices.calls().length, 3, "far ran no ssh for its answer");
-    // The sender's journal names the remote target, like a local one.
+    const upperId = text(at(upper, "details", "messageId"));
+    await waitFor(
+      () => far.visible(upperId).length === 1 && far.session.isIdle,
+      "the uppercase device send on far",
+    );
     const journal = main.session.sessionManager
       .getEntries()
       .filter((entry) => entry.type === "custom")
@@ -4514,9 +3561,6 @@ nodeTest(
     assert.deepEqual(journal, [
       ["intercom_sent", "far-main@far"],
       ["intercom_sent", "far-main@FAR"],
-      ["intercom_received", "far-main@FAR"],
-      ["intercom_sent", "far-main@far"],
-      ["intercom_received", "far-main@far"],
     ]);
 
     // The name that far read is the target for the way back.
@@ -4680,7 +3724,7 @@ nodeTest(
 );
 
 nodeTest(
-  "native ask of a busy main of another device steers while preserving legacy wire peer_busy and replace-key delivery",
+  "native cross-device replace-mode sends coalesce queued notes on a busy main of another device",
   async (t) => {
     const devices = standInDevices(t);
     const release = gate(t);
@@ -4701,49 +3745,25 @@ nodeTest(
         });
       },
     });
-    const main = await makeSession(t, "home-asker", {
-      config: { device: "home", otherDevices: ["far"] },
-    });
     const legacySender = new IntercomClient();
     t.after(() => legacySender.disconnect());
     await legacySender.connect({ name: "home-legacy", cwd: root, model: "legacy" }, "home-legacy");
     const legacyRemote = new RemoteDevices(
-      { device: "home", otherDevices: ["far"], askTimeoutMs: 5000 },
+      { device: "home", otherDevices: ["far"], sendTimeoutMs: 5000 },
       false,
     );
     const farTarget = legacyRemote.address("far-busy@far");
     assert.equal(farTarget?.kind, "remote");
     far.faux.setResponses([
       fauxAssistantMessage(fauxToolCall("hold", {}), { stopReason: "toolUse" }),
-      fauxAssistantMessage(fauxToolCall("intercom", { action: "reply", message: "Use blue." }), {
-        stopReason: "toolUse",
-      }),
-      fauxAssistantMessage("Answered"),
+      fauxAssistantMessage("Finished held work"),
       fauxAssistantMessage("Read the note"),
     ]);
-    const working = far.session.prompt("Work before the question");
+    const working = far.session.prompt("Work before the notes");
     await waitFor(() => started, "held work on far");
 
-    // Legacy cross-device senders that omit `delivery` still get the `peer_busy` refusal on `far`.
-    await assert.rejects(
-      legacyRemote.ask(legacySender, farTarget, {
-        options: { text: "Blue or green?" },
-        onSent() {
-          assert.fail("refused legacy ask must not report acceptance");
-        },
-      }),
-      (error: unknown) => {
-        assert.equal(
-          text(property(error, "message")),
-          'Ask to "far-busy@far" was not sent: the peer is busy and not accepting blocking asks (peer_busy). Use send, or ask with delivery "steer" to reach it at its next tool boundary and wait.',
-        );
-        return true;
-      },
-    );
-    assert.equal(await noPendingAsk(far), true);
-
-    // Legacy cross-device senders that pass `delivery: "queue", queueMode: "replace", threadId`
-    // still coalesce queued notes on `far` across separate SSH invocations of the same sender.
+    // Cross-device senders that pass `delivery: "queue", queueMode: "replace", threadId`
+    // coalesce queued notes on `far` across separate SSH invocations of the same sender.
     const notes: string[] = [];
     for (const textMessage of ["Old note", "New note"]) {
       const receipt = await legacyRemote.send(legacySender, farTarget, {
@@ -4759,60 +3779,33 @@ nodeTest(
     }
     const [oldNote = "", newNote = ""] = notes;
 
-    const asking = executeIntercom(main, {
-      action: "ask",
-      to: "far-busy@far",
-      message: "Blue or green?",
-    });
-    await waitFor(async () => !(await noPendingAsk(far)), "the steered question on far");
-    const overlap = await failureOf(
-      executeIntercom(main, {
-        action: "send",
-        to: "far-busy@far",
-        message: "Overlapping note",
-      }),
-    );
-    assert.match(overlap.message, /This remote sender already has a command connected/);
-    assert.deepEqual(
-      [overlap.details.accepted, overlap.details.delivered, overlap.details.deliveryUnknown],
-      [false, false, false],
-    );
     release.resolve();
-    assert.equal((await asking).content[0]?.text, "**Reply from far-busy@far:**\nUse blue.");
     await working;
     await waitFor(
       () => far.session.isIdle && far.visible(newNote).length === 1,
       "the replacement note on far",
     );
     assert.equal(far.visible(oldNote).length, 0);
-    assert.deepEqual([...main.errors, ...far.errors], []);
+    assert.deepEqual(far.errors, []);
   },
 );
 
 nodeTest(
-  "native send and ask to another device say whether the message was sent, not sent or unknown",
+  "native send to another device says whether the message was sent, not sent or unknown",
   async (t) => {
     const devices = standInDevices(t);
     const far = await farDevice(t, devices, "far-quiet");
     const config = {
       device: "home",
-      otherDevices: ["far", "down", "old", "older", "quiet", "drop", "fade"],
+      otherDevices: ["far", "down", "old", "older", "quiet", "drop"],
     };
     const main = await makeSession(t, "home-sender", { config });
-    const hasty = await makeSession(t, "home-hasty", {
-      config: { ...config, askTimeoutMs: 1000 },
-    });
     const rootSessionId = main.session.sessionManager.getSessionId();
     const child = await makeSession(t, "home-child", {
       config,
       lineage: { rootSessionId, parentSessionId: rootSessionId },
     });
-    // The pending asks of far as its broker lists them, which is what another device reads.
-    const listedAsks = async () =>
-      observedSession(await far.sender.listSessions(), (entry) => entry.name === "far-quiet")
-        .pendingAsks;
-    // far reads every message that reaches it and answers none.
-    far.faux.setResponses(Array.from({ length: 8 }, () => fauxAssistantMessage("Read")));
+    far.faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("Read")));
     const message = "Are you there?";
 
     // Refused here, before any ssh.
@@ -4824,25 +3817,22 @@ nodeTest(
             : `Run \`intercom\` with \`action: "${text(entry.action)}"\`.`,
         )
         .join(" ");
-    for (const action of ["send", "ask"]) {
-      // One call at a time: each must leave the call log empty.
-      const fromChild = await failureOf(
-        executeIntercom(child, { action, to: "far-quiet@far", message }),
-      );
-      assert.equal(
-        fromChild.message,
-        `${action === "send" ? "Failed to send" : "Failed"}: Only a main session reaches other devices. Ask your main to do it.\n${expectedGuidance(fromChild.details)}`,
-      );
-      const missing = await failureOf(
-        executeIntercom(main, { action, to: "pr-review@HOME", message }),
-      );
-      assert.equal(
-        missing.message.split("\n")[0],
-        `${action === "send" ? "Message" : "Ask"} to "pr-review@HOME" was not sent: connected session not found.`,
-      );
-      assert.doesNotMatch(missing.message, /Use the target/);
-      assert.equal(missing.details.reasonCode, "delivery_failed");
-    }
+    const fromChild = await failureOf(
+      executeIntercom(child, { action: "send", to: "far-quiet@far", message }),
+    );
+    assert.equal(
+      fromChild.message,
+      `Failed to send: Only a main session reaches other devices. Ask your main to do it.\n${expectedGuidance(fromChild.details)}`,
+    );
+    const missing = await failureOf(
+      executeIntercom(main, { action: "send", to: "pr-review@HOME", message }),
+    );
+    assert.equal(
+      missing.message.split("\n")[0],
+      'Message to "pr-review@HOME" was not sent: connected session not found.',
+    );
+    assert.doesNotMatch(missing.message, /Use the target/);
+    assert.equal(missing.details.reasonCode, "delivery_failed");
     assert.deepEqual(devices.calls(), []);
 
     // The device was reached or not, and the message was not sent.
@@ -4860,24 +3850,17 @@ nodeTest(
         "Not sent to older: its pi-subagents is older than this command; update pi-subagents there",
       ],
       ["x@quiet", "Not sent to quiet: no Pi session is connected there"],
-      ["nobody@far", 'Ask to "nobody@far" was not sent: connected session not found.'],
     ] as const) {
-      for (const action of ["send", "ask"]) {
-        if (to === "nobody@far" && action === "send") {
-          continue;
-        }
-        // One call at a time, so a failure names its own case.
-        const result = await failureOf(executeIntercom(main, { action, to, message }));
-        assert.equal(
-          result.message,
-          `${action === "send" ? "Failed to send" : "Failed"}: ${reason}\n${expectedGuidance(result.details)}`,
-        );
-        assert.deepEqual(
-          [result.details.accepted, result.details.delivered, result.details.deliveryUnknown],
-          [false, false, false],
-          `${action} ${to}`,
-        );
-      }
+      const result = await failureOf(executeIntercom(main, { action: "send", to, message }));
+      assert.equal(
+        result.message,
+        `Failed to send: ${reason}\n${expectedGuidance(result.details)}`,
+      );
+      assert.deepEqual(
+        [result.details.accepted, result.details.delivered, result.details.deliveryUnknown],
+        [false, false, false],
+        `send ${to}`,
+      );
     }
     assert.equal(existsSync(devices.quietRuntime), false, "the command starts no broker");
     // far's broker refuses a recipient that it does not have, and names it as the sender did.
@@ -4888,20 +3871,19 @@ nodeTest(
     assert.equal(nobody.details.reasonCode, "delivery_failed");
     // far's refusal spells its targets as this device does, and keeps its recovery code.
     const farPeer = await registeredSession(far.sender, far.session.sessionManager.getSessionId());
-    for (const action of ["send", "ask"]) {
-      // One call at a time, so a failure names its own case.
-      const short = await failureOf(executeIntercom(main, { action, to: "pi-@far", message }));
-      const [firstLine, guidanceLine, ...extraLines] = short.message.split("\n");
-      assert.deepEqual(extraLines, [], short.message);
-      const shown =
-        /^(?:Failed to send|Failed): Target "pi-@far" is too short\. Use the displayed target from intercom list, such as far-quiet → (pi-[0-9a-f]{5,})@far\.$/.exec(
-          firstLine ?? "",
-        );
-      assert.ok(shown !== null, short.message);
-      assert.ok(farPeer.id.startsWith(text(shown[1])), short.message);
-      assert.equal(guidanceLine, expectedGuidance(short.details));
-      assert.equal(short.details.reasonCode, "ambiguous_target");
-    }
+    const short = await failureOf(
+      executeIntercom(main, { action: "send", to: "pi-@far", message }),
+    );
+    const [firstLine, guidanceLine, ...extraLines] = short.message.split("\n");
+    assert.deepEqual(extraLines, [], short.message);
+    const shown =
+      /^Failed to send: Target "pi-@far" is too short\. Use the displayed target from intercom list, such as far-quiet → (pi-[0-9a-f]{5,})@far\.$/.exec(
+        firstLine ?? "",
+      );
+    assert.ok(shown !== null, short.message);
+    assert.ok(farPeer.id.startsWith(text(shown[1])), short.message);
+    assert.equal(guidanceLine, expectedGuidance(short.details));
+    assert.equal(short.details.reasonCode, "ambiguous_target");
     assert.equal(far.faux.state.callCount, 0, "nothing reached far");
 
     // The connection is lost after far has the request: the answer is unknown, never "not sent".
@@ -4917,64 +3899,7 @@ nodeTest(
     assert.equal(lostSend.details.deliveryUnknown, true);
     const lostId = text(lostSend.details.messageId);
     await waitFor(() => far.visible(lostId).length === 1, "the unconfirmed message on far");
-    const lostAsk = await failureOf(
-      executeIntercom(main, { action: "ask", to: "far-quiet@drop", message }),
-    );
-    assert.equal(lostAsk.message, `Failed: ${unknown}\n${expectedGuidance(lostAsk.details)}`);
-    assert.equal(lostAsk.details.deliveryUnknown, true);
-    assert.equal(far.visible(text(lostAsk.details.messageId)).length, 1);
-    // The command saw its caller leave and left too, which retires the question on far.
-    await waitFor(async () => (await listedAsks()) === 0, "the abandoned question retired on far");
-    // Lost during the wait: the device had already confirmed the question, so that is known.
-    const lostReply = await failureOf(
-      executeIntercom(main, { action: "ask", to: "far-quiet@fade", message }),
-    );
-    assert.equal(
-      lostReply.message,
-      `Failed: The ask reached fade, and the connection was lost before a reply came (Connection to fade closed by remote host.).\n${expectedGuidance(lostReply.details)}`,
-    );
-    assert.deepEqual(
-      [lostReply.details.accepted, lostReply.details.delivered, lostReply.details.deliveryUnknown],
-      [true, true, false],
-    );
-    assert.equal(far.visible(text(lostReply.details.messageId)).length, 1);
-    await waitFor(async () => (await listedAsks()) === 0, "the unanswered question retired on far");
-
-    // No reply in time: the ask was delivered, and far is told that nobody waits any more.
-    const late = await failureOf(
-      executeIntercom(hasty, { action: "ask", to: "far-quiet@far", message }),
-    );
-    assert.equal(
-      late.message,
-      `Failed: No reply from "far-quiet@far" within 1 minute(s)\n${expectedGuidance(late.details)}`,
-    );
-    assert.equal(late.details.reasonCode, "reply_timeout");
-    assert.deepEqual(
-      [late.details.accepted, late.details.delivered, late.details.deliveryUnknown],
-      [true, true, false],
-    );
-    assert.equal(far.visible(text(late.details.messageId)).length, 1);
-    await waitFor(async () => (await listedAsks()) === 0, "the timed-out question retired on far");
-
-    // Cancelling the tool call stops the ssh, and far learns of it the same way.
-    const controller = new AbortController();
-    const cancelled = failureOf(
-      registeredTool(main.session, "intercom").execute(
-        "cancelled-ask",
-        { action: "ask", to: "far-quiet@far", message },
-        controller.signal,
-      ),
-    );
-    await waitFor(async () => (await listedAsks()) === 1, "the question on far");
-    controller.abort();
-    const cancelledResult = await cancelled;
-    assert.equal(
-      cancelledResult.message,
-      `Failed: Cancelled\n${expectedGuidance(cancelledResult.details)}`,
-    );
-    await waitFor(async () => (await listedAsks()) === 0, "the cancelled question retired on far");
-    assert.equal(await noPendingAsk(far), true);
-    assert.deepEqual([...main.errors, ...hasty.errors, ...child.errors, ...far.errors], []);
+    assert.deepEqual([...main.errors, ...child.errors, ...far.errors], []);
   },
 );
 
@@ -5005,25 +3930,9 @@ nodeTest(
         reason: "delivery_failed",
       },
       {
-        params: { action: "ask", to: "not-connected", message: "Missing target" },
-        expected:
-          /Ask to "not-connected" was not sent: connected session not found\.\nRun `intercom` with `action: "list"`\. Retry with an exact active recipient target\./,
-        reason: "delivery_failed",
-      },
-      {
         params: { action: "send", to: shortTarget, message: "Ambiguous target" },
         reason: "ambiguous_target",
         actions: ["list", "send"],
-      },
-      {
-        params: { action: "ask", to: shortTarget, message: "Ambiguous target" },
-        reason: "ambiguous_target",
-        actions: ["status", "list", "send"],
-      },
-      {
-        params: { action: "reply", message: "No question" },
-        reason: "no_pending_reply",
-        actions: ["pending", "send"],
       },
     ]) {
       // Validate one public tool invocation before the next reuses its session.
@@ -5034,7 +3943,7 @@ nodeTest(
         if (reason !== undefined) {
           assert.equal(at(error, "details", "reasonCode"), reason);
           const nextActions = records(at(error, "details", "nextActions"));
-          if (reason === "ambiguous_target" || reason === "no_pending_reply") {
+          if (reason === "ambiguous_target") {
             assert.equal(at(error, "details", "accepted"), false);
             assert.equal(at(error, "details", "delivered"), false);
             assert.equal(at(error, "details", "deliveryUnknown"), false);
@@ -5068,81 +3977,7 @@ nodeTest(
 );
 
 nodeTest(
-  "native reply to several pending asks reports ambiguity and refuses a mismatched sender without sending",
-  async (t) => {
-    const receiver = await makeSession(t, "ambiguous-reply");
-    receiver.faux.setResponses([fauxAssistantMessage("Noted"), fauxAssistantMessage("Noted")]);
-    await receiver.send("first-pending", { text: "First question", expectsReply: true });
-    await receiver.send("second-pending", { text: "Second question", expectsReply: true });
-    await waitFor(
-      async () =>
-        receiver.settled() === 2 &&
-        (await receiver.sender.listSessions()).find((peer) => peer.name === "ambiguous-reply")
-          ?.pendingAsks === 2,
-      "two published pending asks",
-    );
-    for (const to of [
-      undefined,
-      "sender-ambiguous-reply",
-      text(receiver.sender.sessionId).slice(0, 3),
-    ]) {
-      // Each rejected reply must leave both asks pending for the next target form.
-      await assert.rejects(
-        executeIntercom(receiver, {
-          action: "reply",
-          message: "Which one?",
-          ...(to === undefined ? {} : { to }),
-        }),
-        (error: unknown) => {
-          assert.equal(at(error, "details", "reasonCode"), "ambiguous_reply_target");
-          assert.deepEqual(
-            records(at(error, "details", "nextActions")).map((action) => action.action),
-            ["pending", "list"],
-          );
-          return true;
-        },
-      );
-    }
-    const firstDelivered = once(receiver.sender, "message");
-    await assert.rejects(
-      executeIntercom(receiver, {
-        action: "reply",
-        replyTo: "first-pending",
-        to: "too short",
-        message: "Wrong sender",
-      }),
-      (error: unknown) => {
-        assert.equal(at(error, "details", "reasonCode"), "reply_failed");
-        assert.equal(at(error, "details", "deliveryUnknown"), false);
-        assert.equal(at(error, "details", "accepted"), false);
-        assert.equal(at(error, "details", "delivered"), false);
-        assert.deepEqual(
-          records(at(error, "details", "nextActions")).map((action) => action.action),
-          ["pending", "list"],
-        );
-        return true;
-      },
-    );
-    await executeIntercom(receiver, {
-      action: "reply",
-      replyTo: "first-pending",
-      to: "sender-ambiguous-reply",
-      message: "First answer",
-    });
-    const [, delivered] = array(await firstDelivered);
-    assert.equal(at(delivered, "replyTo"), "first-pending");
-    assert.equal(
-      at(delivered, "content", "text"),
-      "First answer",
-      "the refused reply was not delivered ahead of the valid reply",
-    );
-    assert.equal(receiver.faux.state.callCount, 2);
-    assert.deepEqual(receiver.errors, []);
-  },
-);
-
-nodeTest(
-  "native busy print work steers ordinary asks without aborting and admits only the latest replacement at its tool boundary",
+  "native busy print work steers messages without aborting and admits only the latest replacement at its tool boundary",
   async (t) => {
     const release = gate(t);
     let started = false,
@@ -5185,11 +4020,13 @@ nodeTest(
       queueMode: "replace",
       threadId: "print-work",
     });
-    await receiver.send("busy-print-ask", {
+    await receiver.send("busy-print-steer", {
       text: "Can you answer while busy?",
-      expectsReply: true,
     });
-    await waitFor(async () => (await receiver.status()).includes("busy-print-ask"), "ask admitted");
+    await waitFor(
+      async () => (await receiver.status()).includes("busy-print-steer"),
+      "steer admitted",
+    );
     assert.equal(receiver.session.isIdle, false);
     assert.equal(receiver.faux.state.callCount, 1);
     release.resolve();
@@ -5282,7 +4119,6 @@ nodeTest(
         (peer) => peer.name === "lifecycle-presence",
       );
     assert.equal((await presence()).status, "idle");
-    assert.equal((await presence()).acceptsAsks, true);
     const alternate = fauxProvider({
       provider: "alternate-presence-model",
       models: [{ id: "alternate-model" }],
@@ -5305,7 +4141,6 @@ nodeTest(
       async () => (await presence()).status === "tool:first",
       "first active tool presence",
     );
-    assert.equal((await presence()).acceptsAsks, false);
     first.resolve();
     await waitFor(
       async () => (await presence()).status === "tool:second",
@@ -5314,16 +4149,11 @@ nodeTest(
     assert.equal(receiver.session.isIdle, false);
     second.resolve();
     await running;
-    await waitFor(
-      async () => (await presence()).status === "idle" && (await presence()).acceptsAsks === true,
-      "final idle presence",
-    );
-    assert.equal((await presence()).pendingAsks, 0);
+    await waitFor(async () => (await presence()).status === "idle", "final idle presence");
     assert.equal(lowLevelEnds.length, 1);
     const [lowLevelEnd] = lowLevelEnds;
     assert.ok(lowLevelEnd !== undefined, "expected one low-level agent_end");
     assert.equal(lowLevelEnd.status, "thinking", "low-level agent_end is not final settlement");
-    assert.equal(lowLevelEnd.acceptsAsks, false);
     assert.deepEqual(receiver.errors, []);
   },
 );
@@ -5577,7 +4407,7 @@ nodeTest(
     );
     await assert.rejects(
       executeIntercom(branchPeer, { action: "claim", to: "plain-nongit-peer", message: "nope" }),
-      /'to', 'attachments', and 'replyTo' are not valid for action='claim'/,
+      /'to' and 'attachments' are not valid for action='claim'/,
     );
     await assert.rejects(
       executeIntercom(branchPeer, { action: "claim", scope: "project", message: "nope" }),

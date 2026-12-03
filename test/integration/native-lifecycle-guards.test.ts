@@ -118,7 +118,6 @@ nodeTest(
       cwd: root,
       model: "none",
       status: "idle",
-      acceptsAsks: true,
     });
     const receipt = await keeper.send("queue-loss", {
       text: "accepted only in broker memory",

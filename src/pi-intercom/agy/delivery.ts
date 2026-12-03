@@ -20,39 +20,24 @@ export interface ConversationLineage {
 export function formatAgyInboundMessage(
   from: SessionInfo,
   message: Message,
-  options: { readonly replyHint: boolean; readonly replyTarget?: string | undefined },
+  options: { readonly replyTarget?: string | undefined } = {},
 ): string {
   const body = `${message.content.text}${formatAttachments(message.content.attachments ?? [])}`;
   const forwarded = formatForwardedNoticeHeader(from, message);
   if (forwarded !== undefined) {
     return `${forwarded}\n\n${body}`;
   }
-  const sender = from.name !== undefined && from.name !== "" ? from.name : from.id.slice(0, 8);
-  const replyLine = buildReplyInstruction(from, message, options);
+  const sender = from.name !== undefined && from.name !== "" ? from.name : from.id;
+  const target = options.replyTarget ?? from.id;
+  const command = `intercom(${JSON.stringify({ action: "send", to: target, message: "..." })})`;
+  const replyLine = `\n\nTo respond (if needed), call the intercom MCP tool: ${command} (do not send acknowledgements: a send wakes an idle peer).`;
   const header = `**Intercom message from ${sender}** (peer: ${from.id}, cwd: ${from.cwd})${replyLine}`;
   return `${header}\n\n${body}`;
 }
 
-function buildReplyInstruction(
-  from: SessionInfo,
-  message: Message,
-  options: { readonly replyHint: boolean; readonly replyTarget?: string | undefined },
-): string {
-  if (message.expectsReply === true) {
-    const command = `intercom(${JSON.stringify({ action: "reply", replyTo: message.id, message: "..." })})`;
-    return `\n\nThis peer is waiting for your reply. Call the intercom MCP tool: ${command}`;
-  }
-  if (!options.replyHint) {
-    return "";
-  }
-  const target = options.replyTarget ?? from.id;
-  const command = `intercom(${JSON.stringify({ action: "send", to: target, message: "..." })})`;
-  return `\n\nTo reply, call the intercom MCP tool: ${command}`;
-}
-
-export function formatAgyInboundTitle(from: SessionInfo, expectsReply: boolean): string {
+export function formatAgyInboundTitle(from: SessionInfo): string {
   const sender = from.name !== undefined && from.name !== "" ? from.name : from.id.slice(0, 8);
-  return expectsReply ? `Intercom ask from ${sender}` : `Intercom from ${sender}`;
+  return `Intercom from ${sender}`;
 }
 
 export async function sendViaAgentApi(

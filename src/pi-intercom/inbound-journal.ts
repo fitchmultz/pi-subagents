@@ -1,7 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { hash } from "node:crypto";
 import { isContextRequest, type IntercomLifecycle } from "./lifecycle.ts";
-import type { ReplyTracker } from "./reply-tracker.ts";
 import {
   INBOUND_CHECKPOINT_TYPE,
   type InboundCheckpoint,
@@ -25,9 +24,6 @@ import { isRecord } from "./validation.ts";
 
 /** Owns durable delivery stages, receipts and completion tombstones. */
 type Lifecycle = Readonly<Pick<IntercomLifecycle, "currentSessionId" | "live">>;
-type Replies = Readonly<
-  Pick<ReplyTracker, "expireSender" | "listPending" | "markReplied" | "recordIncomingMessage">
->;
 
 type MessageState =
   | {
@@ -46,11 +42,9 @@ export class InboundJournal {
   private reconciledLeaf: string | null = null;
   private readonly pi: ExtensionAPI;
   private readonly lifecycle: Lifecycle;
-  private readonly replies: Replies;
-  constructor(pi: ExtensionAPI, lifecycle: Lifecycle, replies: Replies) {
+  constructor(pi: ExtensionAPI, lifecycle: Lifecycle) {
     this.pi = pi;
     this.lifecycle = lifecycle;
-    this.replies = replies;
     pi.events.on("pi-intercom:provenance-query", (request) => {
       if (!isContextRequest(request)) {
         return;
@@ -132,20 +126,6 @@ export class InboundJournal {
       discarded: receipt.discarded || data.stage === "discarded",
     };
   }
-  peerLeft(id: string): void {
-    for (const pending of this.replies.listPending()) {
-      if (pending.from.id === id && this.get(pending.message.id)?.stage !== "queued") {
-        this.retire(pending.message.id);
-      }
-    }
-    this.replies.expireSender(id);
-    for (const pending of this.queued()) {
-      if (pending.from.id === id && pending.message.expectsReply === true) {
-        this.consume(pending.message.id);
-        this.checkpoint({ messageId: pending.message.id, stage: "discarded" });
-      }
-    }
-  }
   get size(): number {
     return this.pendingCount;
   }
@@ -170,10 +150,6 @@ export class InboundJournal {
     if (sessionId !== null) {
       this.pi.appendEntry(INBOUND_CHECKPOINT_TYPE, { sessionId, ...update });
     }
-  }
-  retire(id: string, stage: "reply-retired" | "discarded" = "reply-retired"): void {
-    this.replies.markReplied(id);
-    this.checkpoint({ messageId: id, stage });
   }
   private transition(id: string, next: MessageState): void {
     const previous = this.messages.get(id);
@@ -234,7 +210,6 @@ export class InboundJournal {
   }
   private supersede(id: string): void {
     this.consume(id);
-    this.replies.markReplied(id);
   }
   setStage(entry: PendingInboundMessage, stage: PendingInboundMessage["stage"]): void {
     if (entry.stage === stage) {
@@ -285,23 +260,16 @@ export class InboundJournal {
       return;
     }
     if ("entry" in data) {
-      this.replies.recordIncomingMessage(
-        data.entry.from,
-        data.entry.message,
-        data.entry.receivedAt,
-      );
       if (this.messages.get(data.entry.message.id)?.kind !== "retired") {
         this.keep({ ...data.entry });
       }
       return;
     }
     if (data.stage === "reply-retired") {
-      this.replies.markReplied(data.messageId);
       return;
     }
     if (data.stage === "discarded") {
       this.consume(data.messageId);
-      this.replies.markReplied(data.messageId);
       return;
     }
     const pending = this.get(data.messageId);
@@ -324,25 +292,12 @@ export class InboundJournal {
       this.restoreCheckpoint(item.data);
       return;
     }
-    if (item.customType === "intercom_sent") {
-      this.restoreSent(item.data);
-    }
     if (
       item.customType === "intercom_received" &&
       isRecord(item.data) &&
       typeof item.data.messageId === "string"
     ) {
       this.consume(item.data.messageId);
-    }
-  }
-  private restoreSent(data: unknown): void {
-    if (
-      isRecord(data) &&
-      isRecord(data.message) &&
-      typeof data.message.replyTo === "string" &&
-      data.message.replyTo !== ""
-    ) {
-      this.replies.markReplied(data.message.replyTo);
     }
   }
   *restore(ctx: ExtensionContext, generation: number): Generator<void, void> {
@@ -372,7 +327,7 @@ export class InboundJournal {
       (entry.type === "custom_message" &&
         ["intercom_message", "subagent-human-message"].includes(entry.customType)) ||
       (entry.type === "custom" &&
-        [INBOUND_CHECKPOINT_TYPE, "intercom_sent", "intercom_received"].includes(entry.customType))
+        [INBOUND_CHECKPOINT_TYPE, "intercom_received"].includes(entry.customType))
     );
   }
   private recentEntries(ctx: ExtensionContext, fullScan: boolean): readonly SessionEntry[] {

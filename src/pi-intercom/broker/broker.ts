@@ -364,8 +364,6 @@ class IntercomBroker {
       "model",
       "projectId",
       "startedAt",
-      "pendingAsks",
-      "acceptsAsks",
       "lastIntercomActivity",
       "lastTurnError",
       "gitRepo",

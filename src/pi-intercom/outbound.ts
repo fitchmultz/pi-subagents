@@ -1,52 +1,26 @@
-import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SendResult } from "./broker/client.ts";
 import type { IntercomTransport } from "./transport.ts";
-import { resolveLocalTarget, resolveSendTarget } from "./outbound-target.ts";
+import { resolveSendTarget } from "./outbound-target.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
-import type { ReplyTracker } from "./reply-tracker.ts";
-import type { ReplyWait } from "./reply-wait.ts";
-import {
-  RECIPIENT_TURN_FAILED_ATTACHMENT,
-  type IntercomToolParams,
-  type ToolResultLike,
-} from "./runtime-types.ts";
-import type { Message } from "./types.ts";
+import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
 import { formatAttachments } from "./message-format.ts";
 import type { SendProgress } from "./tool-results.ts";
-import {
-  askFailure,
-  deliveryFailure,
-  missingLocalTarget,
-  outboundError,
-  replyDeliveryFailure,
-  replyFailure,
-  replySent,
-  sendFailure,
-  sendHint,
-} from "./outbound-results.ts";
-import type { DeviceTarget, LocalDeviceTarget, RemoteDevices } from "./devices.ts";
+import { deliveryFailure, missingLocalTarget, SEND_HINT, sendFailure } from "./outbound-results.ts";
+import type { RemoteDevices } from "./devices.ts";
 import { sendOptions, toolError, toolText } from "./tool-arguments.ts";
 
 type Lifecycle = Readonly<Pick<IntercomLifecycle, "markActivity">>;
 type Connection = Readonly<Pick<IntercomConnection, "syncStatus">>;
-type ReplyWaitHandle = Readonly<Pick<ReplyWait, "transact" | "waiting">>;
-type Replies = Readonly<Pick<ReplyTracker, "markReplied" | "resolveReplyTarget">>;
-type Devices = Readonly<Pick<RemoteDevices, "address" | "send" | "ask">>;
+type Devices = Readonly<Pick<RemoteDevices, "address" | "send">>;
 
 interface OutboundOwners {
   readonly pi: ExtensionAPI;
   readonly lifecycle: Lifecycle;
   readonly connection: Connection;
-  readonly replies: Replies;
-  readonly wait: ReplyWaitHandle;
   readonly devices: Devices;
-}
-interface AskTarget {
-  readonly to: string;
-  readonly local?: LocalDeviceTarget | undefined;
 }
 
 export class IntercomOutbound {
@@ -68,10 +42,6 @@ export class IntercomOutbound {
       timestamp: Date.now(),
     });
   }
-  private markActivity(): void {
-    this.owners.lifecycle.markActivity();
-    this.owners.connection.syncStatus();
-  }
   private messageTarget(params: IntercomToolParams): string | undefined {
     if ((params.to ?? "") === "" || (params.message ?? "") === "") {
       return;
@@ -79,7 +49,7 @@ export class IntercomOutbound {
     return params.to;
   }
   private async confirm(params: IntercomToolParams, ctx: ExtensionContext): Promise<boolean> {
-    if ((params.replyTo ?? "") !== "" || !this.config.confirmSend || !ctx.hasUI) {
+    if (!this.config.confirmSend || !ctx.hasUI) {
       return true;
     }
     const attachmentText = formatAttachments(params.attachments ?? []);
@@ -88,23 +58,14 @@ export class IntercomOutbound {
       `Send to "${params.to ?? ""}":\n\n${params.message ?? ""}${attachmentText}`,
     );
   }
-  /** `local` is false for a session of another device: its asks are not pending here. */
-  private sent(
-    to: string,
-    params: IntercomToolParams,
-    result: SendResult,
-    local: boolean,
-  ): ToolResultLike {
+  private sent(to: string, params: IntercomToolParams, result: SendResult): ToolResultLike {
     this.owners.lifecycle.markActivity();
     this.recordSent(to, sendOptions(params), result);
-    if (local && (params.replyTo ?? "") !== "") {
-      this.owners.replies.markReplied(params.replyTo ?? "");
-    }
     this.owners.connection.syncStatus();
     return toolText(
       result.queued === true
         ? `Message queued for ${to} (${result.reason ?? "queued"})`
-        : `Message sent to ${to}${sendHint(params)}`,
+        : `Message sent to ${to}${SEND_HINT}`,
       {
         messageId: result.id,
         accepted: result.accepted,
@@ -125,9 +86,9 @@ export class IntercomOutbound {
     }
     let progress: SendProgress = { kind: "not-sent" };
     try {
-      const target = await resolveSendTarget(active, this.owners.devices, to, params.replyTo);
+      const target = await resolveSendTarget(active, this.owners.devices, to);
       if (target === null) {
-        return missingLocalTarget("Message", to);
+        return missingLocalTarget(to);
       }
       if (target === active.sessionId) {
         return toolError("Cannot message the current session");
@@ -145,182 +106,9 @@ export class IntercomOutbound {
       if (!result.accepted) {
         return deliveryFailure(to, result);
       }
-      return this.sent(to, params, result, local);
+      return this.sent(to, params, result);
     } catch (error) {
       return sendFailure(error, progress);
-    }
-  }
-  private askReply(to: string, reply: Message, questionId: string): ToolResultLike {
-    const text = reply.content.text;
-    this.owners.pi.appendEntry("intercom_received", {
-      from: to,
-      message: { text, attachments: reply.content.attachments },
-      messageId: reply.id,
-      timestamp: reply.timestamp,
-    });
-    if (
-      reply.content.attachments?.some(
-        (attachment) => attachment.name === RECIPIENT_TURN_FAILED_ATTACHMENT,
-      ) === true
-    ) {
-      return outboundError(
-        text,
-        "recipient_turn_failed",
-        [
-          { action: "status" },
-          { action: "send", guidance: "Send recovery context after the recipient is healthy." },
-        ],
-        { error: true, recipientTurnFailed: true, messageId: reply.id, replyTo: questionId },
-      );
-    }
-    const attachments = reply.content.attachments;
-    return toolText(
-      `**Reply from ${to}:**\n${text}${attachments !== undefined && attachments.length > 0 ? formatAttachments(attachments) : ""}`,
-    );
-  }
-  private isCancelled(signal: AbortSignal | undefined): boolean {
-    return signal?.aborted === true;
-  }
-  private async prepareAsk(
-    active: IntercomTransport,
-    { to, local }: AskTarget,
-    signal: AbortSignal | undefined,
-  ): Promise<{ readonly target: string } | { readonly error: ToolResultLike }> {
-    const target = await resolveLocalTarget(active, to, local);
-    if (this.isCancelled(signal)) {
-      return { error: toolError("Cancelled") };
-    }
-    if (target === null) {
-      return { error: missingLocalTarget("Ask", to) };
-    }
-    if (target === active.sessionId) {
-      return { error: toolError("Cannot message the current session") };
-    }
-    return { target };
-  }
-  /**
-   * One `ssh` command holds the question and the wait, so no local reply waiter is reserved.
-   */
-  private async askDevice(
-    active: IntercomTransport,
-    target: Readonly<{ to: string; device: DeviceTarget }>,
-    params: IntercomToolParams,
-    signal: AbortSignal | undefined,
-  ): Promise<ToolResultLike> {
-    const { to, device } = target;
-    const questionId = randomUUID();
-    const options = sendOptions(params);
-    let progress: SendProgress = { kind: "not-sent" };
-    try {
-      const reply = await this.owners.devices.ask(active, device, {
-        options: { ...options, messageId: questionId },
-        signal,
-        onSent: (result) => {
-          progress = { kind: "acknowledged", result };
-          this.recordSent(to, options, result);
-          this.markActivity();
-        },
-      });
-      return this.askReply(to, reply, questionId);
-    } catch (error) {
-      return askFailure(error, { to, questionId, progress });
-    }
-  }
-  async ask(
-    active: IntercomTransport,
-    params: IntercomToolParams,
-    signal: AbortSignal | undefined,
-  ): Promise<ToolResultLike> {
-    const to = this.messageTarget(params);
-    if (to === undefined) {
-      return toolError("Missing 'to' or 'message' parameter");
-    }
-    let target: ReturnType<Devices["address"]>;
-    try {
-      target = this.owners.devices.address(to);
-    } catch (error) {
-      return askFailure(error, { to, progress: { kind: "not-sent" } });
-    }
-    return await (target?.kind === "remote"
-      ? this.askDevice(active, { to, device: target }, params, signal)
-      : this.askLocal(active, { to, local: target }, params, signal));
-  }
-  private async askLocal(
-    active: IntercomTransport,
-    address: AskTarget,
-    params: IntercomToolParams,
-    signal: AbortSignal | undefined,
-  ): Promise<ToolResultLike> {
-    const { to } = address;
-    let questionId: string | undefined;
-    let progress: SendProgress = { kind: "not-sent" };
-    try {
-      if (this.owners.wait.waiting) {
-        throw new Error("Already waiting for a reply");
-      }
-      if (this.isCancelled(signal)) {
-        throw new Error("Cancelled");
-      }
-      const prepared = await this.prepareAsk(active, address, signal);
-      if ("error" in prepared) {
-        return prepared.error;
-      }
-      const { target } = prepared;
-      questionId = randomUUID();
-      const options = sendOptions(params);
-      const record = (result: SendResult) => {
-        progress = { kind: "acknowledged", result };
-        this.recordSent(to, options, result);
-        this.owners.connection.syncStatus();
-      };
-      const reply = await this.owners.wait.transact(active, {
-        to: target,
-        questionId,
-        options,
-        signal,
-        onSending: () => {
-          progress = { kind: "unconfirmed" };
-        },
-        onSent: record,
-      });
-      return this.askReply(to, reply, questionId);
-    } catch (error) {
-      return askFailure(error, {
-        to,
-        ...(questionId === undefined ? {} : { questionId }),
-        progress,
-      });
-    }
-  }
-  async reply(active: IntercomTransport, params: IntercomToolParams): Promise<ToolResultLike> {
-    const { to, replyTo, attachments } = params;
-    const text = params.message ?? "";
-    if (text === "") {
-      return toolError("Missing 'message' parameter");
-    }
-    let progress: SendProgress = { kind: "not-sent" };
-    try {
-      const target = this.owners.replies.resolveReplyTarget({ to, replyTo });
-      if (target.from.id === active.sessionId) {
-        return toolError("Cannot message the current session");
-      }
-      progress = { kind: "unconfirmed" };
-      const result = await active.send(target.from.id, {
-        text,
-        attachments,
-        replyTo: target.message.id,
-      });
-      progress = { kind: "acknowledged", result };
-      const sender = target.from.name ?? target.from.id;
-      if (!result.accepted) {
-        return replyDeliveryFailure(sender, target.message.id, result);
-      }
-      this.owners.replies.markReplied(target.message.id);
-      this.markActivity();
-      this.recordSent(sender, { text, replyTo: target.message.id }, result);
-      return replySent(sender, target.message.id, result);
-    } catch (error) {
-      return replyFailure(error, replyTo, progress);
     }
   }
 }

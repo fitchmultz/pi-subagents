@@ -3,10 +3,7 @@ import type { IntercomLifecycle } from "./lifecycle.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
-import type { ReplyTracker } from "./reply-tracker.ts";
-import type { ReplyWait } from "./reply-wait.ts";
-import { RECIPIENT_TURN_FAILED_ATTACHMENT } from "./runtime-types.ts";
-import { getAssistantErrorMessage, inboundIdFromCustomMessage } from "./message-format.ts";
+import { inboundIdFromCustomMessage } from "./message-format.ts";
 // The native lifecycle orchestrator explicitly owns these transitions, not other owner operations.
 type Lifecycle = Readonly<
   Pick<
@@ -41,17 +38,13 @@ type Connection = Readonly<
   >
 >;
 type Journal = Readonly<
-  Pick<InboundJournal, "clearNative" | "consume" | "get" | "reconcileConsumed" | "reset" | "retire">
+  Pick<InboundJournal, "clearNative" | "consume" | "reconcileConsumed" | "reset">
 >;
-type ReplyWaitHandle = Readonly<Pick<ReplyWait, "reject">>;
 type InboundDeliveryHandle = Readonly<
   Pick<
     InboundDeliveryOwner,
     "clearTimer" | "drain" | "flush" | "redeliver" | "reset" | "schedule" | "start"
   >
->;
-type Replies = Readonly<
-  Pick<ReplyTracker, "beginTurn" | "currentTurn" | "endAgent" | "endTurn" | "reset">
 >;
 
 interface SessionOwners {
@@ -59,8 +52,6 @@ interface SessionOwners {
   readonly connection: Connection;
   readonly delivery: InboundDeliveryHandle;
   readonly journal: Journal;
-  readonly replies: Replies;
-  readonly wait: ReplyWaitHandle;
 }
 /** Native phase ordering is centralized here; each resource is cleaned by its owner. */
 export class IntercomSessionEvents {
@@ -80,16 +71,14 @@ export class IntercomSessionEvents {
     }
   }
   private async shutdown(): Promise<void> {
-    const { connection, delivery, wait, lifecycle, replies, journal } = this.owners;
+    const { connection, delivery, lifecycle, journal } = this.owners;
     connection.clearTimers();
     delivery.clearTimer();
-    wait.reject(new Error("Session shutting down"));
     // Reload keeps the outgoing runner valid until native handoff completes.
     await delivery.drain();
     lifecycle.invalidate();
     await connection.shutdown();
     delivery.reset();
-    replies.reset();
     journal.reset();
     lifecycle.clear();
   }
@@ -99,41 +88,11 @@ export class IntercomSessionEvents {
       this.owners.journal.consume(id);
     }
   }
-  private async messageEnd(message: unknown): Promise<void> {
+  private messageEnd(message: unknown): void {
     const { lifecycle, connection } = this.owners;
     this.consumeMessage(message);
     if (lifecycle.recordTurnOutcome(message) && lifecycle.live()) {
       connection.syncStatus();
-    }
-    await this.notifyFailedAsk(message);
-  }
-  private async notifyFailedAsk(message: unknown): Promise<void> {
-    const { journal, connection, replies } = this.owners;
-    const client = connection.active;
-    const context = replies.currentTurn();
-    const error = getAssistantErrorMessage(message);
-    if (
-      client?.isConnected() !== true ||
-      !context ||
-      context.message.expectsReply !== true ||
-      // A native turn can start without consuming its queued input after an abort.
-      journal.get(context.message.id) !== undefined ||
-      error === null ||
-      error === ""
-    ) {
-      return;
-    }
-    try {
-      const result = await client.send(context.from.id, {
-        text: `Recipient turn failed: ${error}`,
-        replyTo: context.message.id,
-        attachments: [{ type: "context", name: RECIPIENT_TURN_FAILED_ATTACHMENT, content: error }],
-      });
-      if (result.delivered) {
-        journal.retire(context.message.id);
-      }
-    } catch {
-      /* Best-effort propagation; the recipient's local error remains visible. */
     }
   }
   private registerSessionBoundaries(): void {
@@ -171,13 +130,12 @@ export class IntercomSessionEvents {
     });
   }
   private registerTurns(): void {
-    const { lifecycle, connection, replies, journal, delivery } = this.owners;
+    const { lifecycle, connection, journal, delivery } = this.owners;
     this.pi.on("turn_start", (_event, ctx) => {
       if (!lifecycle.live(ctx)) {
         return;
       }
       connection.syncIdentity(ctx.sessionManager.getSessionId());
-      replies.beginTurn();
     });
     this.pi.on("turn_end", (event) => {
       if (!lifecycle.live()) {
@@ -188,11 +146,10 @@ export class IntercomSessionEvents {
       if (event.context.pendingMessages.length === 0) {
         journal.clearNative();
       }
-      replies.endTurn();
       delivery.schedule(0);
     });
-    this.pi.on("message_end", async (event) => {
-      await this.messageEnd(event.message);
+    this.pi.on("message_end", (event) => {
+      this.messageEnd(event.message);
     });
     this.pi.on("agent_start", () => {
       if (!lifecycle.live()) {
@@ -208,7 +165,6 @@ export class IntercomSessionEvents {
       }
       const generation = lifecycle.generation;
       lifecycle.agentSettled();
-      replies.endAgent();
       connection.syncStatus();
       connection.refreshGitContext();
       await delivery.redeliver(ctx, generation);

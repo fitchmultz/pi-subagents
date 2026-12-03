@@ -355,26 +355,15 @@ export class Mailbox {
       storageError: this.persistent && lostMessages > 0,
     };
   }
-  presence(): { readonly pendingAsks: number; readonly acceptsAsks: boolean } {
+  presence(): { readonly status: "idle" | "degraded" } {
     this.requireOpen();
     const db = this.db;
     if (!db) {
       return {
-        pendingAsks: [...this.entries.values()].filter(
-          (entry) => entry.message.expectsReply === true,
-        ).length,
-        acceptsAsks: this.entries.size < INBOX_COUNT && this.bytes < INBOX_BYTES,
+        status: this.entries.size < INBOX_COUNT && this.bytes < INBOX_BYTES ? "idle" : "degraded",
       };
     }
-    return this.stored(() => {
-      const pendingAsks = db
-        .prepare("SELECT COUNT(*) AS count FROM mailbox WHERE ask=1 AND acked=0")
-        .get()?.count;
-      if (typeof pendingAsks !== "number") {
-        throw new Fault(507, "mailbox_storage_failed", "Stored ask counter is invalid.");
-      }
-      return { pendingAsks, acceptsAsks: this.phase.kind !== "degraded" };
-    });
+    return { status: this.phase.kind !== "degraded" ? "idle" : "degraded" };
   }
   close(): number {
     if (this.phase.kind === "closed") {

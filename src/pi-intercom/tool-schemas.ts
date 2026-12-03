@@ -3,16 +3,7 @@ import { Type } from "typebox";
 
 export const intercomSchema = Type.Object(
   {
-    action: StringEnum([
-      "list",
-      "send",
-      "ask",
-      "reply",
-      "pending",
-      "status",
-      "last",
-      "claim",
-    ] as const),
+    action: StringEnum(["list", "send", "status", "last", "claim"] as const),
     scope: Type.Optional(
       StringEnum(["project", "all"] as const, {
         description: "all (default) or project (repo and worktrees)",
@@ -28,7 +19,7 @@ export const intercomSchema = Type.Object(
     message: Type.Optional(
       Type.String({
         description:
-          "Text for send/ask/reply, or workingOn note for claim (one line, max 256 UTF-16 code units after normalization; empty clears)",
+          "Text for send, or workingOn note for claim (one line, max 256 UTF-16 code units after normalization; empty clears)",
       }),
     ),
     attachments: Type.Optional(
@@ -44,7 +35,6 @@ export const intercomSchema = Type.Object(
         ),
       ),
     ),
-    replyTo: Type.Optional(Type.String({ description: "Message ID to answer or thread" })),
     entryId: Type.Optional(Type.String()),
     offset: Type.Optional(Type.Integer({ minimum: 0, description: "UTF-16 characters" })),
     limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 16384 })),

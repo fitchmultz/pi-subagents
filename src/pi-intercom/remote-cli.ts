@@ -2,23 +2,11 @@ import { hash, randomUUID } from "node:crypto";
 import { text } from "node:stream/consumers";
 import { IntercomClient } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
-import { resolveConnectedTarget, resolvePeerHealth } from "./connected-target.ts";
+import { resolveConnectedTarget } from "./connected-target.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
-import { ReplyWait } from "./reply-wait.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
-import {
-  AskDeliveryError,
-  RecoveryError,
-  sendErrorFacts,
-  type SendProgress,
-} from "./tool-results.ts";
-import {
-  isMessage,
-  type Message,
-  type SendOptions,
-  type SendResult,
-  type SessionInfo,
-} from "./types.ts";
+import { RecoveryError, sendErrorFacts, type SendProgress } from "./tool-results.ts";
+import { isMessage, type SendOptions, type SendResult, type SessionInfo } from "./types.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
 import { errorMessage, hasErrorCode, isRecord } from "../shared/unknown.ts";
 
@@ -28,13 +16,13 @@ export interface RemoteRequest {
   readonly origin: string;
 }
 export interface RemoteMessage extends RemoteRequest {
-  readonly command: "send" | "ask";
+  readonly command: "send";
   readonly device: string;
   readonly from: { readonly id: string; readonly name: string; readonly cwd: string };
   readonly nativeSender?: true;
   readonly to: string;
   readonly message: SendOptions;
-  readonly timeoutMs: number;
+  readonly timeoutMs?: number;
 }
 export type RemoteSession = Pick<
   SessionInfo,
@@ -50,8 +38,6 @@ export type RemoteSession = Pick<
   | "startedAt"
   | "lastSeen"
   | "lastIntercomActivity"
-  | "pendingAsks"
-  | "acceptsAsks"
   | "lastTurnError"
 >;
 export type RemoteReply =
@@ -60,7 +46,7 @@ export type RemoteReply =
       readonly now: number;
       readonly sessions: readonly RemoteSession[];
     }
-  | { readonly version: 1; readonly receipt: SendResult; readonly reply?: Message }
+  | { readonly version: 1; readonly receipt: SendResult }
   | {
       readonly version: 1;
       readonly error: string;
@@ -70,7 +56,6 @@ export type RemoteReply =
     };
 
 const REMOTE_ID_PREFIX = "remote-";
-const HEARTBEAT_MS = 1000;
 
 async function joinBroker(
   session: Pick<SessionInfo, "name" | "cwd" | "model" | "nativeSender">,
@@ -115,8 +100,6 @@ function listed(session: SessionInfo): RemoteSession {
     startedAt: session.startedAt,
     lastSeen: session.lastSeen,
     lastIntercomActivity: session.lastIntercomActivity,
-    pendingAsks: session.pendingAsks,
-    acceptsAsks: session.acceptsAsks,
     lastTurnError: session.lastTurnError,
   };
 }
@@ -147,17 +130,17 @@ async function list(request: RemoteRequest): Promise<RemoteReply> {
   }
 }
 
-function sendOptions(value: unknown, expectsReply: boolean, nativeSender: boolean): SendOptions {
+function sendOptions(value: unknown, nativeSender: boolean): SendOptions {
   if (!isRecord(value)) {
     throw new Error("Invalid message format");
   }
-  if ((expectsReply || nativeSender) && value.returnAddress !== undefined) {
+  if (nativeSender && value.returnAddress !== undefined) {
     throw new Error("returnAddress is only for forwarded sends.");
   }
   const message = {
     id: value.messageId,
     timestamp: 0,
-    expectsReply,
+    expectsReply: false,
     replyTo: value.replyTo,
     returnAddress: value.returnAddress,
     delivery: value.delivery,
@@ -190,121 +173,27 @@ function senderOf(from: unknown): RemoteMessage["from"] | undefined {
 function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {
   const { device, to, timeoutMs, nativeSender } = input;
   const from = senderOf(input.from);
-  const ask = request.command === "ask";
   if (
     !isAddressName(device) ||
     from === undefined ||
     typeof to !== "string" ||
-    typeof timeoutMs !== "number"
+    (timeoutMs !== undefined && typeof timeoutMs !== "number")
   ) {
     throw new Error("Expected a device, a sender, a target and a message.");
   }
   return {
     ...request,
-    command: ask ? "ask" : "send",
+    command: "send",
     device,
     from,
     to,
-    message: sendOptions(input.message, ask, nativeSender === true),
+    message: sendOptions(input.message, nativeSender === true),
     ...(nativeSender === true ? { nativeSender } : {}),
-    timeoutMs,
+    ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
   };
 }
 
-// Over SSH, only writing to stdout detects a closed caller pipe.
-function callerGone(): AbortSignal {
-  const gone = new AbortController();
-  process.stdout.on("error", () => {
-    gone.abort();
-  });
-  setInterval(() => process.stdout.write("\n"), HEARTBEAT_MS).unref();
-  return gone.signal;
-}
-
-interface Dispatch {
-  readonly client: IntercomClient;
-  readonly request: RemoteMessage;
-  readonly peer: string | null;
-  readonly track: (progress: SendProgress) => void;
-}
-
-async function askHere({ client, request, peer, track }: Dispatch): Promise<RemoteReply> {
-  const { message } = request;
-  const shown = `${request.to}@${request.device}`;
-  if (peer === null) {
-    throw new Error(`Ask to "${shown}" was not sent: connected session not found.`);
-  }
-  const health = await resolvePeerHealth(client, peer);
-  if (health?.acceptsAsks === false && message.delivery === undefined) {
-    // A local asker stays connected for a later reply. This command cannot.
-    throw new Error(
-      `Ask to "${shown}" was not sent: the peer is busy and not accepting blocking asks (peer_busy). Use send, or ask with delivery "steer" to reach it at its next tool boundary and wait.`,
-    );
-  }
-  const wait = new ReplyWait(
-    {
-      markActivity: () => {
-        // A command has no presence to refresh.
-      },
-    },
-    request.timeoutMs,
-  );
-  client.on("message", (from: SessionInfo, reply: Message) => {
-    wait.receive(from, reply, () => {
-      // Nothing is journaled here: the caller records the reply.
-    });
-  });
-  client.on("session_left", (id: string) => {
-    wait.peerDisconnected(id);
-  });
-  client.on("disconnected", (error: Readonly<Error>) => {
-    wait.reject(new Error(`Disconnected while waiting for reply: ${error.message}`));
-  });
-  let receipt: SendResult | undefined;
-  const reply = await wait.transact(client, {
-    to: peer,
-    questionId: message.messageId ?? "",
-    options: message,
-    signal: callerGone(),
-    onSending: () => {
-      track({ kind: "unconfirmed" });
-    },
-    onSent: (result) => {
-      receipt = result;
-      track({ kind: "acknowledged", result });
-      // The caller learns of the delivery now. A connection that is lost during the wait
-      // then costs the reply, not the knowledge that the question arrived.
-      print({ version: 1, receipt: result });
-    },
-  });
-  if (receipt === undefined) {
-    throw new Error("The reply arrived without a receipt.");
-  }
-  return { version: 1, receipt, reply };
-}
-
-async function sendHere({ client, request, peer, track }: Dispatch): Promise<RemoteReply> {
-  const returnAddress = request.message.returnAddress;
-  if (returnAddress !== undefined) {
-    const { target } = resolveSessionTarget(await client.listSessions(), returnAddress);
-    if (
-      target?.model !== REMOTE_BRIDGE_MODEL ||
-      target.durableMailbox !== true ||
-      target.name?.toLowerCase() !== returnAddress.toLowerCase()
-    ) {
-      throw new Error(
-        `Return address "${returnAddress}" does not resolve to a connected durable bridge mailbox.`,
-      );
-    }
-  }
-  track({ kind: "unconfirmed" });
-  return { version: 1, receipt: await client.send(peer ?? request.to, request.message) };
-}
-
 function failed(error: unknown, progress: SendProgress, words: string): RemoteReply {
-  if (error instanceof AskDeliveryError) {
-    return { version: 1, receipt: error.result };
-  }
   return {
     version: 1,
     error: words,
@@ -312,6 +201,25 @@ function failed(error: unknown, progress: SendProgress, words: string): RemoteRe
     ...(sendErrorFacts(error, progress).deliveryUnknown ? { deliveryUnknown: true } : {}),
     ...(progress.kind === "acknowledged" ? { receipt: progress.result } : {}),
   };
+}
+
+async function validateReturnAddress(
+  client: IntercomClient,
+  returnAddress: string | undefined,
+): Promise<void> {
+  if (returnAddress === undefined) {
+    return;
+  }
+  const { target } = resolveSessionTarget(await client.listSessions(), returnAddress);
+  if (
+    target?.model !== REMOTE_BRIDGE_MODEL ||
+    target.durableMailbox !== true ||
+    target.name?.toLowerCase() !== returnAddress.toLowerCase()
+  ) {
+    throw new Error(
+      `Return address "${returnAddress}" does not resolve to a connected durable bridge mailbox.`,
+    );
+  }
 }
 
 // Stable sender identity lets later replace-mode messages supersede earlier ones on the same thread.
@@ -332,16 +240,14 @@ async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> 
     return { version: 1, error: `Not sent to ${device}: no Pi session is connected there` };
   }
   let progress: SendProgress = { kind: "not-sent" };
-  const track = (next: SendProgress) => {
-    progress = next;
-  };
   let peer: string | null = null;
   try {
     peer = await resolveConnectedTarget(client, to, `@${device}`);
-    return await (request.command === "ask" ? askHere : sendHere)({ client, request, peer, track });
+    await validateReturnAddress(client, request.message.returnAddress);
+    progress = { kind: "unconfirmed" };
+    return { version: 1, receipt: await client.send(peer ?? request.to, request.message) };
   } catch (error) {
     const words = errorMessage(error);
-    // A wait names its peer by the ID it has here. The caller knows it as `to@device`.
     return failed(
       error,
       progress,
@@ -358,7 +264,6 @@ const commands: ReadonlyMap<
 > = new Map([
   ["list", list],
   ["send", deliver],
-  ["ask", deliver],
 ]);
 
 function parseRequest(input: string): { readonly request: RemoteRequest; readonly body: Input } {

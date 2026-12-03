@@ -554,8 +554,6 @@ export class IntercomClient extends EventEmitter {
     readonly model?: string | undefined;
     readonly projectId?: string | null | undefined;
     readonly startedAt?: number | undefined;
-    readonly pendingAsks?: number | undefined;
-    readonly acceptsAsks?: boolean | undefined;
     readonly lastIntercomActivity?: number | undefined;
     readonly lastTurnError?: string | null | undefined;
     readonly gitRepo?: string | null | undefined;

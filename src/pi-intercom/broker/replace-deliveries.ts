@@ -57,10 +57,7 @@ export class ReplaceDeliveries {
 
   disconnected(sessionId: string): void {
     for (const [key, pending] of this.pending) {
-      if (
-        pending.toId === sessionId ||
-        (pending.fromId === sessionId && pending.message.expectsReply === true)
-      ) {
+      if (pending.toId === sessionId) {
         this.take(key);
       }
     }

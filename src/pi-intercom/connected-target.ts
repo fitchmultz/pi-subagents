@@ -1,7 +1,6 @@
 import { formatTargetOptions, resolveSessionTarget } from "./session-targets.ts";
 import { RecoveryError } from "./tool-results.ts";
 import type { IntercomTransport } from "./transport.ts";
-import type { SessionInfo } from "./types.ts";
 
 /** `at` is the `@device` ending that another device uses for this one's targets. */
 export async function resolveConnectedTarget(
@@ -27,14 +26,4 @@ export async function resolveConnectedTarget(
     );
   }
   return null;
-}
-export async function resolvePeerHealth(
-  active: IntercomTransport,
-  id: string,
-): Promise<SessionInfo | null> {
-  try {
-    return (await active.listSessions()).find((session) => session.id === id) ?? null;
-  } catch {
-    return null; /* Unknown health must not skip an ordinary blocking reply. */
-  }
 }

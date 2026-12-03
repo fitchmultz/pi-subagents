@@ -139,7 +139,7 @@ identity stays listed with no departure. Passive messages, topic updates and
 `last` reads do not wake it; the main answers `last` from the saved history, and
 without its main the read reports that history unavailable. Receipt reads also do
 not wake it and report `publication_unavailable`. A
-normal message, ask or continuation restores the exact saved state into a new
+normal message or continuation restores the exact saved state into a new
 process, which then receives retained messages in order. If the final save
 fails, the child records `park-failed.json` and nothing restarts implicitly;
 retained messages stay queued and continuing reports the failure. A failed wake
@@ -332,8 +332,8 @@ malformed records and unfinished publications stay in place.
 
 ## `intercom`
 
-Use `list`, `claim`, `send`, and `last` for normal coordination. `ask`, `reply`,
-`pending`, and `status` support request/reply and diagnosis. `list` rows
+Use `list`, `claim`, `send`, `last`, and `status` for normal coordination and
+diagnosis. `list` rows
 include Git repo/branch context when in a repository, optional `working_on`
 claims (set or cleared via `claim` without waking peers), and `worker_started` /
 `last_turn_error` health tags locally and across devices. Unpinned `last` reads
@@ -341,10 +341,10 @@ warn when a newer assistant turn failed after or
 without a completed response. See [local messaging](intercom.md)
 for topology, target resolution, native replay, and delivery distinctions.
 
-`send` and `ask` use local visibility rules for `name@this-device`, without SSH.
+`send` uses local visibility rules for `name@this-device`, without SSH.
 Device discovery includes bridge mailboxes. For an automated forward, use the
 [verified `returnAddress` field](intercom.md#forward-a-notice-with-a-return-address)
-to give the recipient a mailbox for a new `send`. Use `reply` for a pending `ask`.
+to give the recipient a mailbox for a new `send`.
 
 ### Usage accounting
 
@@ -493,8 +493,7 @@ prior package, native sessions, and durable state for rollback. Old profile file
 are left untouched but no longer configure delegation. Chain/fanout orchestration,
 acceptance loops, profile administration, canned output paths, custom workflow
 UI, and durable supervisor-question revival are retired, not silently translated
-into ordinary messaging. A regular `ask` timeout is not a persisted supervisor
-approval workflow.
+into ordinary messaging.
 
 No package update implicitly grants deployment, publication, a global model/auth
 change, or permission to restart a live bridge. Remote messaging requires the

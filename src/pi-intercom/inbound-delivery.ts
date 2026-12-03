@@ -1,7 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IntercomLifecycle } from "./lifecycle.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
-import type { ReplyTracker } from "./reply-tracker.ts";
 import type {
   InboundDelivery,
   InboundMessageEntry,
@@ -10,7 +9,7 @@ import type {
 import { requestedDelivery } from "./inbound-record.ts";
 import { runCooperatively } from "../shared/cooperative.ts";
 import { asError } from "./validation.ts";
-import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
+import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { formatForwardedNoticeHeader } from "./message-format.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
@@ -19,7 +18,6 @@ type Journal = Readonly<
   Pick<
     InboundJournal,
     | "freshRuntime"
-    | "get"
     | "markNative"
     | "owns"
     | "queued"
@@ -32,10 +30,8 @@ type Journal = Readonly<
     | "unconsumed"
   >
 >;
-type Replies = Readonly<Pick<ReplyTracker, "queueTurnContext" | "reset">>;
 
 interface DeliveryHooks {
-  readonly replies: Replies;
   readonly syncStatus: () => void;
   readonly reporter: BackgroundReporter;
 }
@@ -45,12 +41,17 @@ function senderHeader({ from, message }: InboundMessageEntry): string {
   if (forwarded !== undefined) {
     return forwarded;
   }
-  const sender = from.name ?? from.id.slice(0, 8);
+  const hasName = from.name !== undefined && from.name !== "";
+  const sender = hasName ? from.name : from.id;
+  if (from.model === REMOTE_CLI_MODEL && from.nativeSender === true) {
+    return `**📨 From ${sender}** (Native session cwd: ${from.cwd})`;
+  }
   const location =
     from.model === REMOTE_BRIDGE_MODEL
       ? "Intercom bridge mailbox"
       : `Native session cwd: ${from.cwd}`;
-  return `**📨 From ${sender}** (${location})`;
+  const identity = hasName ? `id: \`${from.id}\`, ` : "";
+  return `**📨 From ${sender}** (${identity}${location})`;
 }
 
 type TaskSlot =
@@ -122,7 +123,6 @@ export class InboundDeliveryOwner {
   }
   async start(ctx: ExtensionContext, reason: string, generation: number): Promise<void> {
     this.journal.reset();
-    this.hooks.replies.reset();
     const task = Promise.resolve().then(() => this.restore(ctx, generation));
     this.phase.restoration = { kind: "owned", task };
     await task;
@@ -229,10 +229,6 @@ export class InboundDeliveryOwner {
     }
     const index = this.triggerIndex(rest);
     const trigger = index === -1 ? undefined : rest.splice(index, 1)[0];
-    const replyTarget = entries.find((entry) => entry.message.expectsReply === true) ?? trigger;
-    if (replyTarget && this.journal.get(replyTarget.message.id) === replyTarget) {
-      this.hooks.replies.queueTurnContext(replyTarget.message.id);
-    }
     for (const entry of rest) {
       if (!this.live(generation)) {
         return;
@@ -340,20 +336,15 @@ export class InboundDeliveryOwner {
     if (delivery === "steer" || delivery === "followUp") {
       this.journal.markNative(entry.message.id);
     }
-    if (delivery !== "passive") {
-      this.hooks.replies.queueTurnContext(entry.message.id);
-    }
   }
   private nativeMessage(entry: InboundMessageEntry): Parameters<ExtensionAPI["sendMessage"]>[0] {
-    const command = entry.replyCommand ?? "";
-    const reply = command === "" ? "" : `\n\nTo reply, use the intercom tool: ${command}`;
     const hint = entry.message.replyHint;
     const publication = hint
-      ? `\n\nTo publish a correlated reply, use ${hint.tool} with commandId ${hint.commandId}. This is not an intercom ask.`
+      ? `\n\nTo publish a correlated reply, use ${hint.tool} with commandId ${hint.commandId}.`
       : "";
     return {
       customType: "intercom_message",
-      content: `${senderHeader(entry)}${reply}${publication}\n\n${entry.bodyText}`,
+      content: `${senderHeader(entry)}${publication}\n\n${entry.bodyText}`,
       display: true,
       details: { ...entry, bodyText: entry.bodyText },
     };
