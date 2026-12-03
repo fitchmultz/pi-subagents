@@ -373,3 +373,146 @@ export function extractInlineScript(cmd: string, args: readonly string[]): strin
   }
   return undefined;
 }
+
+/** Fold POSIX unquoted backslash-newline continuations (`\\\r?\n` outside `'...'`). */
+export function foldLineContinuations(command: string): string {
+  let out = "";
+  let inSingle = false;
+  let i = 0;
+  while (i < command.length) {
+    const ch = command[i] ?? "";
+    if (inSingle) {
+      if (ch === "'") {
+        inSingle = false;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "\\") {
+      if (command[i + 1] === "\n") {
+        i += 2;
+        continue;
+      }
+      if (command[i + 1] === "\r" && command[i + 2] === "\n") {
+        i += 3;
+        continue;
+      }
+      out += command.slice(i, i + 2);
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+const FALLBACK_SEPARATORS = new Set([";", "|", "&", "(", ")"]);
+
+interface FallbackLexerState {
+  readonly segments: readonly (readonly string[])[];
+  readonly current: readonly string[];
+  readonly token: string;
+  readonly hasToken: boolean;
+  readonly quote: "'" | '"' | null;
+}
+
+function flushFallbackToken(state: FallbackLexerState): FallbackLexerState {
+  if (!state.hasToken) {
+    return state;
+  }
+  return {
+    ...state,
+    current: [...state.current, state.token],
+    token: "",
+    hasToken: false,
+  };
+}
+
+function flushFallbackSegment(state: FallbackLexerState): FallbackLexerState {
+  const flushed = flushFallbackToken(state);
+  if (flushed.current.length === 0) {
+    return flushed;
+  }
+  return {
+    ...flushed,
+    segments: [...flushed.segments, flushed.current],
+    current: [],
+  };
+}
+
+function consumeQuotedChar(
+  line: string,
+  index: number,
+  state: FallbackLexerState,
+): { readonly nextIndex: number; readonly nextState: FallbackLexerState } {
+  const ch = line[index] ?? "";
+  if (ch === state.quote) {
+    return { nextIndex: index + 1, nextState: { ...state, quote: null } };
+  }
+  if (state.quote === '"' && ch === "\\" && index + 1 < line.length) {
+    return {
+      nextIndex: index + 2,
+      nextState: { ...state, token: `${state.token}${line[index + 1] ?? ""}` },
+    };
+  }
+  return { nextIndex: index + 1, nextState: { ...state, token: `${state.token}${ch}` } };
+}
+
+function consumeUnquotedChar(
+  line: string,
+  index: number,
+  state: FallbackLexerState,
+): { readonly nextIndex: number; readonly nextState: FallbackLexerState } {
+  const ch = line[index] ?? "";
+  if (ch === "'" || ch === '"') {
+    return { nextIndex: index + 1, nextState: { ...state, quote: ch, hasToken: true } };
+  }
+  if (ch === "\\" && index + 1 < line.length) {
+    return {
+      nextIndex: index + 2,
+      nextState: { ...state, token: `${state.token}${line[index + 1] ?? ""}`, hasToken: true },
+    };
+  }
+  if (/\s/u.test(ch)) {
+    return { nextIndex: index + 1, nextState: flushFallbackToken(state) };
+  }
+  if (FALLBACK_SEPARATORS.has(ch)) {
+    return { nextIndex: index + 1, nextState: flushFallbackSegment(state) };
+  }
+  return {
+    nextIndex: index + 1,
+    nextState: { ...state, token: `${state.token}${ch}`, hasToken: true },
+  };
+}
+
+/** Split an unparseable logical line into quote/comment-aware command segments. */
+export function tokenizeFallbackSegments(line: string): readonly (readonly string[])[] {
+  let state: FallbackLexerState = {
+    segments: [],
+    current: [],
+    token: "",
+    hasToken: false,
+    quote: null,
+  };
+  let i = 0;
+  while (i < line.length) {
+    if (state.quote === null && line[i] === "#" && !state.hasToken) {
+      break;
+    }
+    const step =
+      state.quote === null
+        ? consumeUnquotedChar(line, i, state)
+        : consumeQuotedChar(line, i, state);
+    i = step.nextIndex;
+    state = step.nextState;
+  }
+  return flushFallbackSegment(state).segments;
+}

@@ -5,7 +5,9 @@ import {
   MAX_SHELL_NESTING,
   SHELL_COMMANDS,
   extractInlineScript,
+  foldLineContinuations,
   parseShellRunnerArgs,
+  tokenizeFallbackSegments,
   unwrapCommandTokens,
 } from "./overseer-bash-wrappers.ts";
 
@@ -25,12 +27,10 @@ interface ParsedShell {
 interface ScanContext {
   readonly depth: number;
   readonly matcher: CommandMatcher;
-  readonly onUnparseable: (raw: string) => boolean;
+  readonly failClosedOnUnparseable: boolean;
 }
 
 const LEADING_SHELL_OPERATORS = /^\s*(?:&&|\|\||[|;&])+\s*/u;
-const UNPARSEABLE_BYPASS_TOKEN =
-  /(?:^|[\s;|&()])(?:--no-verify|--admin)(?=$|[\s;|&()])|\bgit\b[^\n;|&]*\bcommit\b[^\n;|&]*\s-[A-Za-z]*n(?=$|\s)/u;
 
 const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree"]);
 const GH_VALUE_FLAGS = new Set(["-R", "--repo", "-H", "--hostname"]);
@@ -474,22 +474,51 @@ async function inspectShellRedirs(
   return false;
 }
 
+async function scanFallbackLine(
+  sh: ShSyntax,
+  line: string,
+  context: ScanContext,
+): Promise<boolean> {
+  if (context.failClosedOnUnparseable) {
+    return true;
+  }
+  for (const rawTokens of tokenizeFallbackSegments(line)) {
+    const cmdTokens = await unwrapCommandTokens(rawTokens, context.depth, (raw) =>
+      splitEnvString(sh, raw),
+    );
+    const rawCmd = cmdTokens[0];
+    if (rawCmd !== undefined && context.matcher(path.posix.basename(rawCmd), cmdTokens)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 async function scanUnparseableLines(
   sh: ShSyntax,
   command: string,
   context: ScanContext,
 ): Promise<boolean> {
-  for (const line of command.split(/\r?\n/u)) {
+  const folded = foldLineContinuations(command);
+  let sawLine = false;
+  for (const line of folded.split(/\r?\n/u)) {
     const trimmed = line.trim();
     if (trimmed === "" || trimmed.startsWith("#")) {
       continue;
     }
+    sawLine = true;
     const parsed = await parseShellAst(sh, trimmed);
-    if (parsed !== undefined && (await scanParsedAst(sh, parsed, context))) {
+    if (parsed !== undefined) {
+      if (await scanParsedAst(sh, parsed, context)) {
+        return true;
+      }
+      continue;
+    }
+    if (await scanFallbackLine(sh, trimmed, context)) {
       return true;
     }
   }
-  return context.onUnparseable(command);
+  return !sawLine && context.failClosedOnUnparseable;
 }
 
 async function scanParsedAst(
@@ -533,7 +562,7 @@ export async function isHighImpactBash(command: string): Promise<boolean> {
   return await scanBash(await loadShSyntax(), command, {
     depth: 0,
     matcher: matchHighImpactCommand,
-    onUnparseable: () => true,
+    failClosedOnUnparseable: true,
   });
 }
 
@@ -549,6 +578,6 @@ export async function hasProtectionBypassFlag(command: string): Promise<boolean>
   return await scanBash(await loadShSyntax(), command, {
     depth: 0,
     matcher: matchProtectionBypassCommand,
-    onUnparseable: (raw) => UNPARSEABLE_BYPASS_TOKEN.test(raw),
+    failClosedOnUnparseable: false,
   });
 }

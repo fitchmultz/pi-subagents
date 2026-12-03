@@ -209,6 +209,10 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "| git commit -n -m skip",
       "git push --no-verify\nfi",
       "git push --no-verify $((1+",
+      "gh pr merge 42 --admin\\\n --squash\nfi",
+      "git push --no-verify\\\n origin main\nfi",
+      "git commit -\\\nn\nfi",
+      "git -C \\\nrepo commit -n\nfi",
     ]) {
       assert.equal(
         await hasProtectionBypassFlag(excerpt),
@@ -220,6 +224,10 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
     for (const nonBypass of [
       "&& gh pr view 42",
       '&& git commit -m "keep --no-verify"',
+      'git commit -m "clarify --no-verify gating"\nfi',
+      'gh pr merge 42 --squash -b "do not use --admin"\nfi',
+      'git commit -m "clarify --no-verify gating" $((1+',
+      "git push origin -- --no-verify $((1+",
       "git push origin main\nfi",
       "echo ((",
     ]) {

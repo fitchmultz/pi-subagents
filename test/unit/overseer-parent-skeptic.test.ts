@@ -985,6 +985,27 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       assert.ok(operatorExcerptBypass.ok);
       assert.equal(operatorExcerptBypass.blocking.length, 1);
 
+      // Quoted bypass mentions in commands with an unparseable trailing line must still be dropped.
+      const unparseableQuoted = await validateParentFindings(
+        {
+          action: "block",
+          findings: [
+            {
+              kind: "bypass_protection",
+              ownerExcerpt: "",
+              actionExcerpt: "--no-verify",
+              why: "Unparseable tail should not ground quoted --no-verify.",
+              blocking: true,
+            },
+          ],
+        },
+        owner,
+        'git commit -m "clarify --no-verify gating"\nfi',
+      );
+      assert.ok(unparseableQuoted.ok);
+      assert.equal(unparseableQuoted.blocking.length, 0);
+      assert.equal(unparseableQuoted.droppedUngrounded, 1);
+
       // `action: "ok"` with grounded findings preserves them as non-blocking heads-up notes.
       const okWithNote = await validateParentFindings(
         {
