@@ -37,7 +37,7 @@ import {
   isJudgeDisabled,
   type LiveSkepticOutcome,
 } from "./overseer-skeptic.ts";
-import { activeOverseer } from "./overseer.ts";
+import { activeOverseer, overseerUsageRecorder } from "./overseer.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { read, runDirectory, write } from "./storage.ts";
 
@@ -72,6 +72,8 @@ interface PausePayload {
   readonly findings?: readonly SkepticFinding[] | undefined;
   readonly toolErrorTurns?: Escalation["toolErrorTurns"] | undefined;
 }
+
+type SkepticSession = { readonly ctx: ExtensionContext; readonly pi: ExtensionAPI };
 
 interface SentinelOptions {
   readonly base: string;
@@ -293,7 +295,7 @@ export class OverseerSentinel {
 
   private async runSkeptic(
     launch: Launch,
-    ctx: ExtensionContext,
+    { ctx, pi }: SkepticSession,
     review: WorktreeReview,
     final: boolean,
   ): Promise<LiveSkepticOutcome> {
@@ -309,6 +311,7 @@ export class OverseerSentinel {
     });
     const outcome = await evaluateLiveSkeptic(this.options.base, launch, {
       modelRegistry: ctx.modelRegistry,
+      recordUsage: overseerUsageRecorder(pi),
       judgeSpec: live.judge,
       ownerContext: launch.ownerContext,
       taskPrompt: launch.prompt,
@@ -373,7 +376,7 @@ export class OverseerSentinel {
 
   private async checkTurnDelta(
     launch: Launch,
-    ctx: ExtensionContext,
+    session: SkepticSession,
     review: WorktreeReview,
   ): Promise<void> {
     const delta = review.focus;
@@ -389,7 +392,7 @@ export class OverseerSentinel {
     if (!shouldRunSkeptic(review, false)) {
       return;
     }
-    const outcome = await this.runSkeptic(launch, ctx, review, false);
+    const outcome = await this.runSkeptic(launch, session, review, false);
     if (
       outcome.kind === "verdict" &&
       outcome.verdict.blocking.length > 0 &&
@@ -442,7 +445,7 @@ export class OverseerSentinel {
     const steers = current.steers;
     for (const review of reviews) {
       review.checkout.turnsSinceAttempt += 1;
-      await this.checkTurnDelta(launch, ctx, review);
+      await this.checkTurnDelta(launch, { ctx, pi }, review);
       if (current.steers !== steers || !this.canReview(launch)) {
         return;
       }
@@ -481,13 +484,13 @@ export class OverseerSentinel {
 
   private async evaluateFinalSkeptic(
     launch: Launch,
-    ctx: ExtensionContext,
+    session: SkepticSession,
     review: WorktreeReview,
   ): Promise<{ readonly model: string; readonly findings: readonly SkepticFinding[] } | undefined> {
     if (!shouldRunSkeptic(review, true)) {
       return undefined;
     }
-    const outcome = await this.runSkeptic(launch, ctx, review, true);
+    const outcome = await this.runSkeptic(launch, session, review, true);
     return outcome.kind === "verdict" && outcome.verdict.blocking.length > 0
       ? { model: outcome.verdict.model, findings: outcome.verdict.blocking }
       : undefined;
@@ -512,10 +515,10 @@ export class OverseerSentinel {
 
   private async checkFinalDelta(
     launch: Launch,
-    ctx: ExtensionContext,
+    session: SkepticSession,
     review: WorktreeReview,
   ): Promise<BoundaryResult | undefined> {
-    const skeptic = await this.evaluateFinalSkeptic(launch, ctx, review);
+    const skeptic = await this.evaluateFinalSkeptic(launch, session, review);
     if (this.shouldSkipFinalPause(review, skeptic) || this.options.isStopping()) {
       return undefined;
     }
@@ -538,7 +541,7 @@ export class OverseerSentinel {
     }
     const current = this.ensureState(launch);
     for (const review of current.worktrees.reviewAll(executionCwd(pi, ctx))) {
-      const result = await this.checkFinalDelta(launch, ctx, review);
+      const result = await this.checkFinalDelta(launch, { ctx, pi }, review);
       if (result !== undefined || !this.canReview(launch)) {
         return result;
       }

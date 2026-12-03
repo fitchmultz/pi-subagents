@@ -76,14 +76,14 @@
     "typecheck:declarations": "node quality/declarations.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-schema": "1.7.0",
+    "@earendil-works/pi-schema": "1.8.0",
     "sh-syntax": "0.8.7"
   },
   "devDependencies": {
-    "@earendil-works/pi-agent-core": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-coding-agent": "1.7.0",
-    "@earendil-works/pi-tui": "1.7.0",
+    "@earendil-works/pi-agent-core": "1.8.0",
+    "@earendil-works/pi-ai": "1.8.0",
+    "@earendil-works/pi-coding-agent": "1.8.0",
+    "@earendil-works/pi-tui": "1.8.0",
     "@types/node": "24.19.2",
     "@types/semver": "7.8.0",
     "@types/sinon": "22.0.2",

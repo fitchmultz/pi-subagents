@@ -47,16 +47,20 @@ const failureReason = (
   (message ? undefined : "Native run produced no terminal assistant message.");
 
 function response(session: AgentSession, baseline: ReadonlySet<string>) {
-  const terminal = session.sessionManager
-    .getBranch()
-    .findLast(
-      (entry) =>
-        !baseline.has(entry.id) && entry.type === "message" && entry.message.role === "assistant",
-    );
+  const branch = session.sessionManager.getBranch();
+  const index = branch.findLastIndex(
+    (entry) =>
+      !baseline.has(entry.id) && entry.type === "message" && entry.message.role === "assistant",
+  );
+  const terminal = branch[index];
   if (terminal?.type !== "message" || terminal.message.role !== "assistant") {
     return;
   }
-  return { id: terminal.id, message: terminal.message };
+  // The settled branch can record Overseer or cache warming usage after the final reply.
+  const trailingUsage = branch
+    .slice(index + 1)
+    .flatMap((entry) => (entry.type === "usage" ? [entry.id] : []));
+  return { id: terminal.id, message: terminal.message, trailingUsage };
 }
 
 function output(message: AssistantMessage | undefined): string {
@@ -77,11 +81,13 @@ interface EndedRun {
   readonly changedFiles?: string[] | undefined;
 }
 
-function usage(launch: Launch, run: EndedRun, terminal: string | undefined): AccountingState {
+function usage(launch: Launch, run: EndedRun, reply: ReturnType<typeof response>): AccountingState {
+  const terminal = reply?.id;
+  const trailingUsage = reply?.trailingUsage ?? [];
   try {
     return {
       kind: "verified",
-      contributions: run.accounting.read(launch, run.baseline, terminal),
+      contributions: run.accounting.read(launch, run.baseline, terminal, trailingUsage),
       terminalEntryId: terminal,
     };
   } catch (error) {
@@ -90,7 +96,11 @@ function usage(launch: Launch, run: EndedRun, terminal: string | undefined): Acc
       : {
           kind: "pending",
           error: errorText(error),
-          pending: { terminalCandidate: terminal, baseline: [...run.baseline] },
+          pending: {
+            terminalCandidate: terminal,
+            baseline: [...run.baseline],
+            ...(trailingUsage.length > 0 ? { trailingUsage } : {}),
+          },
         };
   }
 }
@@ -122,7 +132,7 @@ function saveResult(base: string, launch: Launch, run: EndedRun): void {
     owner: launch.owner,
     status: completionStatus(run.stopping, message, run.error),
     endedAt: Date.now(),
-    ...accountingFields(usage(launch, run, terminal?.id)),
+    ...accountingFields(usage(launch, run, terminal)),
     ...(failure !== undefined ? { error: failure } : {}),
     ...(changedFiles !== undefined ? { changedFiles } : {}),
   };

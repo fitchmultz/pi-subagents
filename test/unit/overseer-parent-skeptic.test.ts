@@ -512,6 +512,39 @@ nodeDescribe("parent skeptic verification evidence", () => {
   });
 
   nodeIt(
+    "reads a watcher log beside getSessionFile when reopened via SessionManager.open",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });
+      const root = manager.getSessionDir();
+      const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+      const head = "43f3ba73698c1051d313b9b992fd62c1c7e3db08";
+      const url = "https://github.com/fitchmultz/pi-oracle/pull/112";
+      const logFile = path.join(
+        root,
+        "background-commands",
+        manager.getSessionId(),
+        id,
+        "output.log",
+      );
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(logFile, `${readyVerdict(url, head)}\n`);
+      appendWatcherNotice(manager, { url, head, jobId: id, logFile, cwd: root });
+      const sessionFile = manager.getSessionFile();
+      assert.ok(sessionFile !== undefined);
+      const reopened = SessionManager.open(sessionFile);
+      assert.notEqual(reopened.getSessionDir(), root);
+      const prompt = await evidencePrompt(
+        t,
+        reopened,
+        "gh-personal pr merge 112 --repo fitchmultz/pi-oracle",
+      );
+      assert.match(prompt, /READY/u);
+      assert.doesNotMatch(prompt, /process finished; verdict\/head unknown/u);
+    },
+  );
+
+  nodeIt(
     "uses the commit printed by watch-run and reports an inconclusive log as unknown",
     async (t) => {
       const manager = replaySession(t);
@@ -1244,6 +1277,19 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
         native.context,
       );
       assert.equal(allowedBash, undefined);
+      const usageRecords = manager.getEntries().filter((entry) => entry.type === "usage");
+      assert.equal(usageRecords.length, 3, "each completed judge call enters the session journal");
+      for (const { kind, provider, model, usage } of usageRecords) {
+        assert.deepEqual(
+          { kind, provider, model, usage },
+          {
+            kind: "overseer_parent_skeptic",
+            provider: "fixture",
+            model: "fixture",
+            usage: fakeAssistant([]).usage,
+          },
+        );
+      }
 
       // 5. When overseer or judge is off, the gate skips completely.
       const beforeOff = calls;

@@ -202,7 +202,11 @@ export class Parking {
       source: parked ? { kind: "parked", ...parked } : { kind: "journal" },
     };
     if (!parked || !restore) {
-      return sdk.SessionManager.open(launch.sessionFile, undefined, launch.cwd);
+      return sdk.SessionManager.open(
+        launch.sessionFile,
+        path.dirname(launch.sessionFile),
+        launch.cwd,
+      );
     }
     return restore(parked.saved);
   }

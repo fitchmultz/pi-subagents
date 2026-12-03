@@ -323,6 +323,7 @@ export const resultSchema = obj(
         {
           terminalCandidate: str(),
           baseline: arr(str()),
+          trailingUsage: opt(arr(str())),
         },
         { open: true },
       ),

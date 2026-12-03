@@ -5,7 +5,8 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import { readOutputPage } from "../shared/output-page.ts";
 import { isRecord } from "../shared/unknown.ts";
 
-type WatcherSession = Pick<ExtensionContext["sessionManager"], "getSessionDir" | "getSessionId">;
+type WatcherSession = Pick<ExtensionContext["sessionManager"], "getSessionDir" | "getSessionId"> &
+  Partial<Pick<ExtensionContext["sessionManager"], "getSessionFile">>;
 
 const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
 const WATCHER_COMMAND =
@@ -197,7 +198,9 @@ export function readWatcherVerdict(
     return undefined;
   }
   const parts = ["background-commands", sessionId, id, "output.log"];
-  const sessionDir = session.getSessionDir();
+  const sessionFile = session.getSessionFile?.();
+  const sessionDir =
+    sessionFile !== undefined ? path.dirname(sessionFile) : session.getSessionDir();
   const expected = path.resolve(sessionDir, ...parts);
   if (logFile !== expected || receiptLogFile !== expected) {
     return undefined;

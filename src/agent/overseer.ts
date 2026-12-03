@@ -5,6 +5,7 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
+  UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import {
@@ -21,6 +22,12 @@ export const OVERSEER_ENTRY_TYPE = "subagents-overseer";
 export const OVERSEER_STATE_FILE = "overseer.json";
 export const DEFAULT_OVERSEER_MODEL = "inherit";
 export const DEFAULT_OVERSEER_JUDGE = "auto";
+
+export function overseerUsageRecorder(
+  pi: Partial<Pick<ExtensionAPI, "appendUsage">>,
+): (record: UsageRecord) => void {
+  return (record) => pi.appendUsage?.(record);
+}
 
 /** Live parent overseer state, shared with running children via `<base>/overseer.json`. */
 export interface ActiveOverseer {

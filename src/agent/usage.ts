@@ -81,8 +81,11 @@ function attribution(message: UnknownRecord, launch: Launch) {
       ? message.responseModel
       : message.model;
   return {
-    provider: typeof message.provider === "string" ? message.provider : launch.provider,
-    model: typeof model === "string" ? model : launch.model,
+    provider:
+      typeof message.provider === "string" && message.provider.trim().length > 0
+        ? message.provider
+        : launch.provider,
+    model: typeof model === "string" && model.trim().length > 0 ? model : launch.model,
   };
 }
 interface Entry {
@@ -115,11 +118,20 @@ function reusable(cached: Prefix | undefined, stat: fs.BigIntStats): Prefix {
  */
 export class UsageIndex {
   private prefix?: Prefix | undefined;
-  read(launch: Launch, baseline: ReadonlySet<string>, terminal?: string): Contribution[] {
+  read(
+    launch: Launch,
+    baseline: ReadonlySet<string>,
+    terminal?: string,
+    trailingUsage: readonly string[] = [],
+  ): Contribution[] {
     const values: unknown[] = [];
-    const reachedTerminal = new Error("Native terminal boundary reached.");
+    const reachedBoundary = new Error("Native usage boundary reached.");
+    const remainingUsage = new Set(trailingUsage);
+    let pastAssistant = false;
     const charge = (entry: Entry): void => {
-      const billed = baseline.has(entry.id) ? undefined : entry.billing;
+      // Bill the physical prefix through the reply, then only usage on the settled branch.
+      const inCut = !pastAssistant || remainingUsage.delete(entry.id);
+      const billed = inCut && !baseline.has(entry.id) ? entry.billing : undefined;
       if (billed === "missing") {
         throw new Error("Required native usage is unavailable.");
       }
@@ -130,8 +142,9 @@ export class UsageIndex {
           usage: billed.usage,
         });
       }
-      if (entry.id === terminal) {
-        throw reachedTerminal;
+      pastAssistant ||= entry.id === terminal;
+      if (pastAssistant && remainingUsage.size === 0) {
+        throw reachedBoundary;
       }
     };
     const cached = this.prefix;
@@ -170,7 +183,7 @@ export class UsageIndex {
           { policy: "live", requireNewline: true, start: prefix.end },
         );
       } catch (error) {
-        if (error !== reachedTerminal) {
+        if (error !== reachedBoundary) {
           throw error;
         }
         ended = true;
@@ -195,8 +208,9 @@ export function childUsage(
   launch: Launch,
   baseline: ReadonlySet<string>,
   terminal?: string,
+  trailingUsage?: readonly string[],
 ): Contribution[] {
-  return new UsageIndex().read(launch, baseline, terminal);
+  return new UsageIndex().read(launch, baseline, terminal, trailingUsage);
 }
 export function readCanonicalResult(base: string, launch: Launch): Result | undefined {
   const file = path.join(runDirectory(base, launch.id), "result.json");
@@ -218,7 +232,12 @@ export function readResult(base: string, launch: Launch): Result | undefined {
   const { pending } = accounting;
   let contributions;
   try {
-    contributions = childUsage(launch, new Set(pending.baseline), pending.terminalCandidate);
+    contributions = childUsage(
+      launch,
+      new Set(pending.baseline),
+      pending.terminalCandidate,
+      pending.trailingUsage,
+    );
   } catch {
     // Execution and output remain canonical while native billing publication is incomplete.
     return result;

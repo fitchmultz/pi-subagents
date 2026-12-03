@@ -7,6 +7,7 @@ import type {
   ThinkingLevel,
   Tool,
 } from "@earendil-works/pi-ai";
+import type { UsageRecord } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj } from "@earendil-works/pi-schema";
 import { stringEnum } from "../shared/schema.ts";
 import {
@@ -71,6 +72,7 @@ export interface SkepticCandidate {
 
 export interface SkepticEvaluationInput {
   readonly modelRegistry: SkepticModelRegistry;
+  readonly recordUsage?: (record: UsageRecord) => void;
   readonly judgeSpec: string | undefined;
   readonly ownerContext: string | undefined;
   readonly taskPrompt: string;
@@ -362,6 +364,20 @@ async function askSkeptic(
   if (message.stopReason === "error") {
     return { failure: { model: label, reason: nonEmpty(message.errorMessage, "model error") } };
   }
+  input.recordUsage?.({
+    kind: "overseer_skeptic",
+    provider: message.provider,
+    model: message.responseModel ?? message.model,
+    usage: message.usage,
+  });
+  return readSkepticVerdict(message, input, label);
+}
+
+function readSkepticVerdict(
+  message: AssistantMessage,
+  input: SkepticEvaluationInput,
+  label: string,
+): AskOutcome {
   const extracted = extractSkepticPayload(message);
   if (!extracted.ok) {
     return { failure: { model: label, reason: extracted.reason } };
