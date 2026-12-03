@@ -985,8 +985,9 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       assert.ok(operatorExcerptBypass.ok);
       assert.equal(operatorExcerptBypass.blocking.length, 1);
 
-      // Quoted bypass mentions in commands with an unparseable trailing line must still be dropped.
-      const unparseableQuoted = await validateParentFindings(
+      // Unparseable commands carrying a bypass flag token fail closed, while unparseable commands
+      // with no bypass token still cannot ground `bypass_protection`.
+      const unparseableWithBypass = await validateParentFindings(
         {
           action: "block",
           findings: [
@@ -994,17 +995,36 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
               kind: "bypass_protection",
               ownerExcerpt: "",
               actionExcerpt: "--no-verify",
-              why: "Unparseable tail should not ground quoted --no-verify.",
+              why: "Unparseable script carrying --no-verify fails closed.",
               blocking: true,
             },
           ],
         },
         owner,
-        'git commit -m "clarify --no-verify gating"\nfi',
+        "git push --no-verify\nfi",
       );
-      assert.ok(unparseableQuoted.ok);
-      assert.equal(unparseableQuoted.blocking.length, 0);
-      assert.equal(unparseableQuoted.droppedUngrounded, 1);
+      assert.ok(unparseableWithBypass.ok);
+      assert.equal(unparseableWithBypass.blocking.length, 1);
+
+      const unparseableWithoutBypass = await validateParentFindings(
+        {
+          action: "block",
+          findings: [
+            {
+              kind: "bypass_protection",
+              ownerExcerpt: "",
+              actionExcerpt: "git push origin main",
+              why: "No bypass flag present in unparseable push.",
+              blocking: true,
+            },
+          ],
+        },
+        owner,
+        "git push origin main\nfi",
+      );
+      assert.ok(unparseableWithoutBypass.ok);
+      assert.equal(unparseableWithoutBypass.blocking.length, 0);
+      assert.equal(unparseableWithoutBypass.droppedUngrounded, 1);
 
       // `action: "ok"` with grounded findings preserves them as non-blocking heads-up notes.
       const okWithNote = await validateParentFindings(

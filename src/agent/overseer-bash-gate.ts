@@ -1,15 +1,6 @@
 import * as path from "node:path";
 import type * as shSyntax from "sh-syntax";
-import type {
-  CallExpr,
-  File,
-  IParseError,
-  Redirect,
-  ShOptions,
-  Stmt,
-  Word,
-  WordPart,
-} from "sh-syntax";
+import type { CallExpr, File, Redirect, ShOptions, Stmt, Word, WordPart } from "sh-syntax";
 import {
   MAX_SHELL_NESTING,
   SHELL_COMMANDS,
@@ -17,14 +8,6 @@ import {
   parseShellRunnerArgs,
   unwrapCommandTokens,
 } from "./overseer-bash-wrappers.ts";
-import {
-  hasUnconsumedHeredoc,
-  stripLeadingShellPreamble,
-  takeUnparseableChunk,
-  tokenizeUnparseableStatement,
-  topLevelPrefixBoundaries,
-  type UnparseableChunk,
-} from "./overseer-bash-fallback.ts";
 
 type ShSyntax = typeof shSyntax;
 
@@ -42,10 +25,11 @@ interface ParsedShell {
 interface ScanContext {
   readonly depth: number;
   readonly matcher: CommandMatcher;
-  readonly failClosedOnUnparseable: boolean;
+  readonly onUnparseable: (command: string) => boolean;
 }
 
 const LEADING_SHELL_OPERATORS = /^\s*(?:&&|\|\||[|;&])+\s*/u;
+const RAW_BYPASS_TOKEN = /(?:^|[\s;|&()"'=])(?:--admin|--no-verify|-[A-Za-z]*n\b)/u;
 
 const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree"]);
 const GH_VALUE_FLAGS = new Set(["-R", "--repo", "-H", "--hostname"]);
@@ -430,13 +414,14 @@ function collectAstNodes(
   return { calls, redirStmts };
 }
 
-async function inspectCommandTokens(
+async function inspectCallExpr(
   sh: ShSyntax,
-  rawTokens: readonly string[],
+  call: CallExpr,
+  reader: SourceReader,
   context: ScanContext,
 ): Promise<boolean> {
-  const stripped = stripLeadingShellPreamble(rawTokens);
-  const cmdTokens = await unwrapCommandTokens(stripped, context.depth, (raw) =>
+  const rawTokens = call.args.map((word) => wordText(word, reader));
+  const cmdTokens = await unwrapCommandTokens(rawTokens, context.depth, (raw) =>
     splitEnvString(sh, raw),
   );
   const rawCmd = cmdTokens[0];
@@ -454,16 +439,6 @@ async function inspectCommandTokens(
     );
   }
   return context.matcher(cmd, cmdTokens);
-}
-
-async function inspectCallExpr(
-  sh: ShSyntax,
-  call: CallExpr,
-  reader: SourceReader,
-  context: ScanContext,
-): Promise<boolean> {
-  const rawTokens = call.args.map((word) => wordText(word, reader));
-  return await inspectCommandTokens(sh, rawTokens, context);
 }
 
 async function inspectShellRedirs(
@@ -498,117 +473,6 @@ async function inspectShellRedirs(
   return false;
 }
 
-function isParseErrorWithOffset(error: unknown): error is IParseError & {
-  readonly pos: { readonly offset: number };
-} {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "pos" in error &&
-    typeof error.pos === "object" &&
-    error.pos !== null &&
-    "offset" in error.pos &&
-    typeof error.pos.offset === "number"
-  );
-}
-
-interface PrefixRecovery {
-  readonly parsed?: ParsedShell;
-  readonly consumedEnd: number;
-}
-
-function prefixCandidateSlices(source: string, charOffset: number): readonly string[] {
-  if (charOffset <= 0) {
-    return [];
-  }
-  const directSlice = source.slice(0, charOffset);
-  const wordBoundaryLen = directSlice.replace(/\S+$/u, "").length;
-  const ends = [charOffset, wordBoundaryLen, ...topLevelPrefixBoundaries(directSlice).toReversed()];
-  const tried = new Set<number>();
-  const slices: string[] = [];
-  for (const end of ends) {
-    if (end <= 0 || tried.has(end)) {
-      continue;
-    }
-    tried.add(end);
-    const candidate = directSlice.slice(0, end);
-    if (candidate.trim() !== "" && (end >= source.length || !hasUnconsumedHeredoc(candidate))) {
-      slices.push(candidate);
-    }
-  }
-  return slices;
-}
-
-async function recoverValidPrefix(sh: ShSyntax, source: string): Promise<PrefixRecovery> {
-  let charOffset = 0;
-  try {
-    const ast = await sh.parse(source, { variant: sh.LangVariant.LangBash });
-    return { parsed: { ast, source }, consumedEnd: source.length };
-  } catch (error) {
-    if (isParseErrorWithOffset(error) && error.pos.offset > 0) {
-      charOffset = sh.createSourceIndex(source)(error.pos.offset);
-    }
-  }
-  for (const candidate of prefixCandidateSlices(source, charOffset)) {
-    const parsed = await parseShellAst(sh, candidate);
-    if (parsed !== undefined) {
-      return { parsed, consumedEnd: candidate.length };
-    }
-  }
-  return { consumedEnd: 0 };
-}
-
-async function scanFallbackChunk(
-  sh: ShSyntax,
-  chunk: UnparseableChunk,
-  context: ScanContext,
-): Promise<boolean> {
-  for (const rawTokens of tokenizeUnparseableStatement(chunk.statement)) {
-    if (await inspectCommandTokens(sh, rawTokens, context)) {
-      return true;
-    }
-  }
-  if (context.depth >= MAX_SHELL_NESTING) {
-    return false;
-  }
-  for (const subshell of chunk.subshells) {
-    if (await scanBash(sh, subshell, { ...context, depth: context.depth + 1 })) {
-      return true;
-    }
-  }
-  return false;
-}
-
-async function scanUnparseableScript(
-  sh: ShSyntax,
-  command: string,
-  context: ScanContext,
-): Promise<boolean> {
-  if (context.failClosedOnUnparseable) {
-    return true;
-  }
-  let remaining = command;
-  while (remaining.trim() !== "") {
-    const prefix = await recoverValidPrefix(sh, remaining);
-    if (prefix.parsed !== undefined) {
-      if (await scanParsedAst(sh, prefix.parsed, context)) {
-        return true;
-      }
-      remaining = remaining.slice(prefix.consumedEnd);
-      continue;
-    }
-    const chunk = takeUnparseableChunk(remaining);
-    if (await scanFallbackChunk(sh, chunk, context)) {
-      return true;
-    }
-    if (chunk.consumedEnd <= 0 || chunk.consumedEnd >= remaining.length) {
-      break;
-    }
-    remaining = remaining.slice(chunk.consumedEnd);
-  }
-  return false;
-}
-
 async function scanParsedAst(
   sh: ShSyntax,
   parsed: ParsedShell,
@@ -638,7 +502,7 @@ async function scanBash(sh: ShSyntax, command: string, context: ScanContext): Pr
   }
   const parsed = await parseShellAst(sh, command);
   if (parsed === undefined) {
-    return await scanUnparseableScript(sh, command, context);
+    return context.onUnparseable(command);
   }
   return await scanParsedAst(sh, parsed, context);
 }
@@ -650,14 +514,15 @@ export async function isHighImpactBash(command: string): Promise<boolean> {
   return await scanBash(await loadShSyntax(), command, {
     depth: 0,
     matcher: matchHighImpactCommand,
-    failClosedOnUnparseable: true,
+    onUnparseable: () => true,
   });
 }
 
 /**
  * Reports whether a shell command invokes a real protection-bypass flag (`gh pr merge --admin`,
  * `git commit --no-verify` / `-n`, or `git push --no-verify`), ignoring quoted commit/PR bodies
- * and operands after `--`.
+ * and operands after `--` on valid Bash commands and failing closed when an unparseable command
+ * contains a bypass flag token.
  */
 export async function hasProtectionBypassFlag(command: string): Promise<boolean> {
   if (command.trim() === "") {
@@ -666,6 +531,6 @@ export async function hasProtectionBypassFlag(command: string): Promise<boolean>
   return await scanBash(await loadShSyntax(), command, {
     depth: 0,
     matcher: matchProtectionBypassCommand,
-    failClosedOnUnparseable: false,
+    onUnparseable: (raw) => RAW_BYPASS_TOKEN.test(raw.replace(/\\\r?\n/gu, "")),
   });
 }
