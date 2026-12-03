@@ -6,8 +6,10 @@ description: "Discover eligible local, cross-device, and Antigravity sessions, s
 # Pi Intercom
 
 `intercom` ships together with `delegate` and `agent_runs` in the single unified
-`pi-subagents` extension—do not look for or install a separate `pi-intercom`
-package. The `intercom` tool is eager on every Pi session (mains and children)
+`@fitchmultz/pi-subagents` extension—no additional package is needed for this
+tool (note: an unrelated third-party `npm:pi-intercom` package also registers an
+`intercom` tool and `pi-intercom` skill, so do not load both together). The
+`intercom` tool is eager on every Pi session (mains and children)
 and on Antigravity (`agy`) IDE sessions via the bundled MCP bridge. There is no
 loader, separate child supervisor tool, workflow UI, or topic registry.
 

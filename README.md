@@ -3,7 +3,7 @@
 One unified Pi extension for child delegation (`delegate`, `agent_runs`) and
 steering-only peer-to-peer messaging (`intercom`) across local Pi sessions,
 other devices, and Google Antigravity (`agy`). Three tools, one agent type, no
-profile bodies, and no separate `pi-intercom` package to install.
+profile bodies, and no additional package needed for `intercom`.
 
 ```bash
 pi install npm:@fitchmultz/pi-subagents
@@ -134,7 +134,9 @@ standalone main peers via the bundled stdio MCP server
 
 This single `pi-subagents` extension ships all three tools (`delegate`,
 `agent_runs`, and `intercom`) together with two skills that match tool
-availability—there is no separate `pi-intercom` package:
+availability (do not install the unrelated third-party `npm:pi-intercom`
+package alongside `@fitchmultz/pi-subagents`, as both claim the `intercom` tool
+and `pi-intercom` skill names):
 [`pi-subagents`](skills/pi-subagents/SKILL.md) covers `delegate` and `agent_runs`,
 which only main sessions receive. [`pi-intercom`](skills/pi-intercom/SKILL.md)
 covers peer-to-peer `intercom` messaging across local, cross-device, and

@@ -75,7 +75,6 @@ for (const key of Object.keys(process.env)) {
 process.env.HOME = path.join(root, "home");
 process.env.USERPROFILE = process.env.HOME;
 process.env.PI_CODING_AGENT_DIR = agentDir;
-process.env.PI_SUBAGENT_TEMP_ROOT = path.join(root, "pi-subagents-runtime");
 process.env.PI_OFFLINE = "1";
 process.env.JITI_FS_CACHE = path.join(root, "jiti");
 
@@ -128,7 +127,6 @@ function launchBroker(
       TMPDIR: tmpdir(),
       PI_CODING_AGENT_DIR: agentDir,
       PI_INTERCOM_RUNTIME_DIR: runtime,
-      PI_SUBAGENT_TEMP_ROOT: process.env.PI_SUBAGENT_TEMP_ROOT,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
@@ -2327,7 +2325,6 @@ function restartFixture(t: TestContext, mode: string, directory: string, session
         TMPDIR: tmpdir(),
         PI_CODING_AGENT_DIR: agentDir,
         PI_INTERCOM_RUNTIME_DIR: process.env.PI_INTERCOM_RUNTIME_DIR,
-        PI_SUBAGENT_TEMP_ROOT: process.env.PI_SUBAGENT_TEMP_ROOT,
         PI_OFFLINE: "1",
         JITI_FS_CACHE: path.join(root, "jiti-child"),
         PI_INTERCOM_TEST_SDK: process.env.PI_INTERCOM_TEST_SDK,

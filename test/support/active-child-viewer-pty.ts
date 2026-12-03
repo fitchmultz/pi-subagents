@@ -170,7 +170,6 @@ class Proof {
       PI_CODING_AGENT_DIR: agentDir,
       PI_PACKAGE_DIR: opts.host,
       PI_INTERCOM_RUNTIME_DIR: path.join(this.runtime, "ipc"),
-      PI_SUBAGENT_TEMP_ROOT: path.join(opts.output, "pi-subagents-temp"),
       PI_OFFLINE: "1",
       PI_SKIP_VERSION_CHECK: "1",
       OBSERVE_TEST_ROOT: opts.output,

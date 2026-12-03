@@ -48,7 +48,6 @@ Object.assign(process.env, {
   SINGLE_AGENT_TEST_ROOT: root,
   PI_OFFLINE: "1",
   PI_INTERCOM_RUNTIME_DIR: path.join(root, "ic"),
-  PI_SUBAGENT_TEMP_ROOT: path.join(root, "pi-subagents-runtime"),
 });
 for (const directory of [cwd, agentDir, path.join(cwd, ".pi/agents")]) {
   fs.mkdirSync(directory, { recursive: true });

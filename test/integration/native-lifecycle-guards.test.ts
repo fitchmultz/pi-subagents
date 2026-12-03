@@ -28,7 +28,6 @@ for (const key of Object.keys(process.env)) {
 Object.assign(process.env, {
   HOME: path.join(root, "home"),
   PI_CODING_AGENT_DIR: agentDir,
-  PI_SUBAGENT_TEMP_ROOT: path.join(root, "pi-subagents-runs"),
   PI_OFFLINE: "1",
 });
 const { IntercomClient } = await import("../../src/pi-intercom/broker/client.ts");

@@ -98,7 +98,7 @@ def sample(root, repo, sdk, profile=False, count=1000):
     manifest = json.loads((sdk / "package.json").read_text())
     cli = sdk / manifest["bin"]["pi"]
     env = {key: os.environ[key] for key in ("PATH", "LANG") if key in os.environ}
-    env.update(HOME=str(root / "home"), TMPDIR=str(root / "tmp"), PI_CODING_AGENT_DIR=str(agent), PI_OFFLINE="1", PI_SUBAGENT_TEMP_ROOT=str(root / "pi-subagents-runtime"), BENCH_REPO=str(repo), BENCH_PROFILE="1" if profile else "0")
+    env.update(HOME=str(root / "home"), TMPDIR=str(root / "tmp"), PI_CODING_AGENT_DIR=str(agent), PI_OFFLINE="1", BENCH_REPO=str(repo), BENCH_PROFILE="1" if profile else "0")
     command = ["node"]
     if profile:
         command += ["--cpu-prof", "--cpu-prof-dir=" + str(root)]

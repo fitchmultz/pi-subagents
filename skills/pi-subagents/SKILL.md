@@ -5,9 +5,10 @@ description: "Delegate one complete assignment to a native Pi child; inspect, co
 
 # Pi delegation
 
-Use the eager `delegate` and `agent_runs` tools from the unified `pi-subagents`
-extension (which also provides the eager `intercom` tool—there is no separate
-`pi-intercom` package). There is one agent type and no profile discovery,
+Use the eager `delegate` and `agent_runs` tools from `@fitchmultz/pi-subagents`
+(which also bundles the eager `intercom` tool—no additional package is needed
+for Intercom; avoid loading the unrelated third-party `npm:pi-intercom` package
+alongside it). There is one agent type and no profile discovery,
 loader, role body, chain DSL, or nested delegation.
 
 ## Assignment
