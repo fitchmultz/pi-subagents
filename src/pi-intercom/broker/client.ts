@@ -549,8 +549,10 @@ export class IntercomClient extends EventEmitter {
   updatePresence(updates: {
     readonly applicationGuard?: string | null | undefined;
     readonly name?: string | undefined;
+    readonly cwd?: string | undefined;
     readonly status?: string | undefined;
     readonly model?: string | undefined;
+    readonly projectId?: string | null | undefined;
     readonly startedAt?: number | undefined;
     readonly pendingAsks?: number | undefined;
     readonly acceptsAsks?: boolean | undefined;

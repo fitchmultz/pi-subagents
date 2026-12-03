@@ -8,12 +8,17 @@ import type { Message, SessionInfo, ReceiptQuery, ReceiptResult } from "./types.
 import type { NativeReadQuery } from "./broker/last.ts";
 import { readLastMessage, type NativeHistory } from "./last-message.ts";
 import { asError } from "./validation.ts";
-import { nativePeerId, resolveSessionGitContext } from "./session-targets.ts";
+import {
+  nativePeerId,
+  resolveSessionGitContext,
+  type SessionGitContext,
+} from "./session-targets.ts";
 import type { WakeResult } from "../shared/parking.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
 type Lifecycle = Pick<
   Readonly<IntercomLifecycle>,
+  | "currentCwd"
   | "currentSessionId"
   | "generation"
   | "gitContext"
@@ -67,7 +72,11 @@ export class IntercomConnection {
   private readonly config: IntercomConfig;
   private readonly hooks: ConnectionHooks;
   private readonly wakes = new Map<string, AbortController>();
-  private gitRefresh: AbortController | null = null;
+  private gitRefresh: {
+    readonly cwd: string;
+    readonly controller: AbortController;
+    readonly promise: Promise<void>;
+  } | null = null;
   private readonly reporter: BackgroundReporter;
   constructor(
     lifecycle: Lifecycle,
@@ -154,13 +163,15 @@ export class IntercomConnection {
   }
   private presenceState() {
     const health = this.lifecycle.health(this.hooks.pendingAsks());
+    const git = this.lifecycle.gitContext;
     return {
       status: this.lifecycle.status(),
       ...health,
       lastTurnError: health.lastTurnError ?? null,
       workingOn: this.lifecycle.workingOn ?? null,
-      gitRepo: this.lifecycle.gitContext.gitRepo ?? null,
-      gitBranch: this.lifecycle.gitContext.gitBranch ?? null,
+      ...(git !== undefined ? { cwd: git.cwd, projectId: git.projectId } : {}),
+      gitRepo: git?.gitRepo ?? null,
+      gitBranch: git?.gitBranch ?? null,
     };
   }
   syncIdentity(sessionId: string): void {
@@ -186,43 +197,71 @@ export class IntercomConnection {
     }
   }
   refreshGitContext(): void {
-    const ctx = this.lifecycle.live();
-    if (!this.client || !ctx || this.gitRefresh !== null) {
+    this.startGitRefresh().catch(() => {
+      /* Git context refresh is best-effort and never interrupts session work. */
+    });
+  }
+  private publishGitContext(git: SessionGitContext): void {
+    if (!this.lifecycle.updateGitContext(git)) {
       return;
     }
+    this.client?.updatePresence({
+      cwd: git.cwd,
+      projectId: git.projectId,
+      gitRepo: git.gitRepo ?? null,
+      gitBranch: git.gitBranch ?? null,
+    });
+  }
+  private async runGitRefresh(
+    ctx: ExtensionContext,
+    generation: number,
+    cwd: string,
+    controller: AbortController,
+  ): Promise<void> {
+    try {
+      const git = await resolveSessionGitContext(cwd, controller.signal);
+      if (this.gitRefresh?.controller === controller && this.lifecycle.live(ctx, generation)) {
+        this.publishGitContext(git);
+      }
+    } catch {
+      /* Git context refresh is best-effort and never interrupts session work. */
+    } finally {
+      if (this.gitRefresh?.controller === controller) {
+        this.gitRefresh = null;
+      }
+    }
+  }
+  private startGitRefresh(): Promise<void> {
+    const ctx = this.lifecycle.live();
+    if (!this.client || !ctx) {
+      return Promise.resolve();
+    }
     const generation = this.lifecycle.generation;
+    const cwd = this.lifecycle.currentCwd(ctx);
+    this.gitRefresh?.controller.abort();
     const controller = new AbortController();
-    this.gitRefresh = controller;
-    void resolveSessionGitContext(ctx.cwd, controller.signal)
-      .then((git) => {
-        if (
-          this.gitRefresh !== controller ||
-          !this.lifecycle.live(ctx, generation) ||
-          !this.lifecycle.updateGitContext(git)
-        ) {
-          return;
-        }
-        this.client?.updatePresence({
-          gitRepo: git.gitRepo ?? null,
-          gitBranch: git.gitBranch ?? null,
-        });
-      })
-      .catch(() => {
-        /* Git context refresh is best-effort and never interrupts session work. */
-      })
-      .finally(() => {
-        if (this.gitRefresh === controller) {
-          this.gitRefresh = null;
-        }
-      });
+    const promise = this.runGitRefresh(ctx, generation, cwd, controller);
+    this.gitRefresh = { cwd, controller, promise };
+    return promise;
+  }
+  syncGitContextIfCwdChanged(ctx: ExtensionContext): Promise<void> {
+    const cwd = this.lifecycle.currentCwd(ctx);
+    if (this.lifecycle.gitContext?.cwd === cwd) {
+      return Promise.resolve();
+    }
+    if (this.gitRefresh?.cwd === cwd) {
+      return this.gitRefresh.promise;
+    }
+    return this.startGitRefresh();
   }
   private liveSession(id: string, ctx: ExtensionContext): SessionInfo {
+    const git = this.lifecycle.gitContext;
     return {
       id,
       ...this.lifecycle.identity(ctx.sessionManager.getSessionId()),
-      cwd: ctx.cwd,
+      cwd: git?.cwd ?? this.lifecycle.currentCwd(ctx),
       model: ctx.model?.id ?? "unknown",
-      ...this.lifecycle.gitContext,
+      ...(git !== undefined ? git : {}),
       ...(this.lifecycle.workingOn !== undefined ? { workingOn: this.lifecycle.workingOn } : {}),
       status: this.lifecycle.status(),
       ...(this.lifecycle.lastTurnError !== undefined
@@ -455,7 +494,7 @@ export class IntercomConnection {
   async shutdown(): Promise<void> {
     this.clearTimers();
     this.cancelWakes();
-    this.gitRefresh?.abort();
+    this.gitRefresh?.controller.abort();
     this.gitRefresh = null;
     const task =
       this.acquisition.kind === "connecting" || this.acquisition.kind === "shutdown"

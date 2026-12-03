@@ -49,7 +49,7 @@ export class IntercomLifecycle {
   private applicationGuard: string | undefined;
   private turnError: string | undefined;
   private workingOnText: string | undefined;
-  private git: Pick<SessionGitContext, "gitRepo" | "gitBranch"> = {};
+  private git: SessionGitContext | undefined;
   private running = false;
   private activity = 0;
   private readonly tools = new Map<string, string>();
@@ -79,14 +79,36 @@ export class IntercomLifecycle {
   setWorkingOn(value: string | undefined): void {
     this.workingOnText = value;
   }
-  get gitContext(): Pick<SessionGitContext, "gitRepo" | "gitBranch"> {
+  currentCwd(ctx: ExtensionContext): string {
+    const request: {
+      sessionManager: ExtensionContext["sessionManager"];
+      result?: { readonly cwd?: unknown; readonly error?: unknown };
+    } = { sessionManager: ctx.sessionManager };
+    this.pi.events.emit("pi-change-working-dir:resolve-execution-cwd", request);
+    if (
+      request.result?.error === undefined &&
+      typeof request.result?.cwd === "string" &&
+      safeLabel(request.result.cwd)
+    ) {
+      return request.result.cwd;
+    }
+    return ctx.cwd;
+  }
+  get gitContext(): SessionGitContext | undefined {
     return this.git;
   }
-  updateGitContext(next: Pick<SessionGitContext, "gitRepo" | "gitBranch">): boolean {
-    if (this.git.gitRepo === next.gitRepo && this.git.gitBranch === next.gitBranch) {
+  updateGitContext(next: SessionGitContext): boolean {
+    if (
+      this.git?.cwd === next.cwd &&
+      this.git.projectId === next.projectId &&
+      this.git.gitRepo === next.gitRepo &&
+      this.git.gitBranch === next.gitBranch
+    ) {
       return false;
     }
     this.git = {
+      cwd: next.cwd,
+      projectId: next.projectId,
       ...(next.gitRepo !== undefined ? { gitRepo: next.gitRepo } : {}),
       ...(next.gitBranch !== undefined ? { gitBranch: next.gitBranch } : {}),
     };
@@ -180,7 +202,7 @@ export class IntercomLifecycle {
     };
     this.applicationGuard = undefined;
     this.workingOnText = undefined;
-    this.git = {};
+    this.git = undefined;
     this.model = ctx.model?.id ?? "unknown";
     this.syncTurnError(ctx);
     this.running = false;
@@ -221,7 +243,7 @@ export class IntercomLifecycle {
     this.state = { kind: "inactive", epoch: this.state.epoch };
     this.turnError = undefined;
     this.workingOnText = undefined;
-    this.git = {};
+    this.git = undefined;
   }
   live(
     ctx: ExtensionContext | null = this.state.kind === "live" ? this.state.context : null,
@@ -313,7 +335,7 @@ export class IntercomLifecycle {
       throw new Error("Intercom runtime not initialized");
     }
     const generation = this.state.epoch;
-    const git = await resolveSessionGitContext(live.cwd);
+    const git = await resolveSessionGitContext(this.currentCwd(live));
     if (this.live(live, generation)) {
       this.updateGitContext(git);
     }
@@ -322,11 +344,8 @@ export class IntercomLifecycle {
       incarnation: this.state.incarnation,
       guardedDelivery: 1,
       applicationGuard: this.applicationGuard,
-      cwd: live.cwd,
+      ...git,
       model: this.model,
-      projectId: git.projectId,
-      ...(git.gitRepo !== undefined ? { gitRepo: git.gitRepo } : {}),
-      ...(git.gitBranch !== undefined ? { gitBranch: git.gitBranch } : {}),
       ...(this.workingOnText !== undefined ? { workingOn: this.workingOnText } : {}),
       lastSeen: Date.now(),
       status: this.status(),
