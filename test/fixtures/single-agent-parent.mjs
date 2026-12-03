@@ -5348,6 +5348,9 @@ try {
       "the child with the native file-trigger extension enters its prompt",
     );
     const actor = readActorIdentity(runDir(id));
+    // Intercom shutdown joins the actor's bounded broker startup connect, which can outlast the
+    // 3000 ms Stop escalation on a slow host. Graceful exit is the contract once it registered.
+    await childRegistered(id);
     await call("agent_runs", { action: "stop", id }, "extension-stop");
     await settled(id);
     await until(
