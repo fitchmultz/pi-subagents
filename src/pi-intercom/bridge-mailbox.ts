@@ -51,7 +51,6 @@ function database(stateDir: string, fingerprint: string): DatabaseSync {
         notified INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS unread ON mailbox(sequence) WHERE acked=0;
-      CREATE INDEX IF NOT EXISTS asks ON mailbox(ask) WHERE ask=1 AND acked=0;
       CREATE INDEX IF NOT EXISTS notifications ON mailbox(sequence) WHERE notified=0;
       CREATE TABLE IF NOT EXISTS wake_rejections(id TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS losses (
@@ -62,11 +61,9 @@ function database(stateDir: string, fingerprint: string): DatabaseSync {
     `);
     const columns = db.prepare("PRAGMA table_info(mailbox)").all();
     if (!columns.some((column) => isRecord(column) && column.name === "ask")) {
-      db.exec(`
-        ALTER TABLE mailbox ADD COLUMN ask INTEGER NOT NULL DEFAULT 0;
-        CREATE INDEX IF NOT EXISTS asks ON mailbox(ask) WHERE ask=1 AND acked=0;
-      `);
+      db.exec("ALTER TABLE mailbox ADD COLUMN ask INTEGER NOT NULL DEFAULT 0;");
     }
+    db.exec("CREATE INDEX IF NOT EXISTS asks ON mailbox(ask) WHERE ask=1 AND acked=0;");
     return db;
   } catch (error) {
     db.close();

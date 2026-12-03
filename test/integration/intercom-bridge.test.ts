@@ -1720,6 +1720,48 @@ nodeTest(
       } finally {
         migratedDb.close();
       }
+      // Also verify an intermediate database lacking `ask` restores the column and `asks` index on open.
+      const asklessDbPath = join(root, `${"B".repeat(64)}.sqlite`);
+      const asklessDb = new DatabaseSync(asklessDbPath);
+      try {
+        asklessDb.exec(`
+          CREATE TABLE mailbox(
+            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+            id TEXT NOT NULL UNIQUE,
+            envelope TEXT,
+            bytes INTEGER NOT NULL,
+            receivedAt INTEGER NOT NULL,
+            acked INTEGER NOT NULL DEFAULT 0,
+            notified INTEGER NOT NULL DEFAULT 1
+          );
+        `);
+      } finally {
+        asklessDb.close();
+      }
+      chmodSync(asklessDbPath, 0o600);
+      await exec(process.execPath, [
+        "--input-type=module",
+        "-e",
+        `import { Mailbox } from ${JSON.stringify(module)};
+           const mb = new Mailbox(${JSON.stringify(root)}, ${JSON.stringify("B".repeat(64))}, true);
+           mb.add({from:{id:"s",cwd:"/f",model:"m"},message:{id:"restored",timestamp:1,content:{text:"ok"}}});
+           mb.close();`,
+      ]);
+      const restoredDb = new DatabaseSync(asklessDbPath);
+      try {
+        const cols = restoredDb.prepare("PRAGMA table_info(mailbox)").all();
+        assert.equal(
+          cols.some((col) => col.name === "ask"),
+          true,
+        );
+        const idxs = restoredDb.prepare("PRAGMA index_list(mailbox)").all();
+        assert.equal(
+          idxs.some((idx) => idx.name === "asks"),
+          true,
+        );
+      } finally {
+        restoredDb.close();
+      }
       assert.deepEqual(record(first.ack).acked, ["pre-psa-231", "notice", "ask"]);
       assert.deepEqual(messages(record(first.inbox)), []);
       assert.deepEqual(record(first.wake).messages, []);
