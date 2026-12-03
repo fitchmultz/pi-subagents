@@ -95,10 +95,22 @@ function testFiles(/** @type {string} */ dir) {
 function sanitizedEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (key.startsWith("PI_SUBAGENT_") || key.startsWith("PI_INTERCOM_")) {
+    if (
+      key.startsWith("PI_SUBAGENT_") ||
+      key.startsWith("PI_INTERCOM_") ||
+      key.endsWith("_API_KEY") ||
+      key === "ANTHROPIC_AUTH_TOKEN" ||
+      key === "HF_TOKEN"
+    ) {
       delete env[key];
     }
   }
+  delete env.PI_PROVIDER;
+  delete env.PI_MODEL;
+  delete env.PI_REASONING_LEVEL;
+  delete env.PI_SESSION_ID;
+  delete env.PI_SESSION_FILE;
+  delete env.PI_RESTART_SOCKET;
   return env;
 }
 

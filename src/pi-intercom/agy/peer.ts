@@ -1,9 +1,13 @@
 import { basename } from "node:path";
+import type { Completion } from "../../agent/notifications.ts";
+import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
+import type { WakeResult } from "../../shared/parking.ts";
 import { IntercomClient } from "../broker/client.ts";
 import type { NativeReadQuery } from "../broker/last.ts";
 import { spawnBrokerIfNeeded } from "../broker/spawn.ts";
 import type { IntercomConfig } from "../config.ts";
 import { RemoteDevices } from "../devices.ts";
+import { readLastMessage } from "../last-message.ts";
 import { normalizeLine } from "../message-format.ts";
 import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
@@ -15,7 +19,13 @@ import {
 import type { IntercomTransport } from "../transport.ts";
 import type { Message, SessionInfo } from "../types.ts";
 import { asError } from "../validation.ts";
-import { formatAgyInboundMessage, formatAgyInboundTitle, sendViaAgentApi } from "./delivery.ts";
+import { AgyAgentOwner, type AgyNoticeCallbacks } from "./agent-runs.ts";
+import {
+  formatAgyAgentNotice,
+  formatAgyInboundMessage,
+  formatAgyInboundTitle,
+  sendViaAgentApi,
+} from "./delivery.ts";
 import {
   AgyInboundQueue,
   applyHookTransition,
@@ -34,6 +44,7 @@ const MAX_NAME_LENGTH = 64;
 interface LastRequest {
   readonly requestId: string;
   readonly query: NativeReadQuery;
+  readonly parked?: SessionInfo | undefined;
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -62,6 +73,8 @@ export class AgyPeer {
   private readonly config: IntercomConfig;
   private readonly devices: RemoteDevices;
   private readonly inboundQueue = new AgyInboundQueue();
+  private readonly agents: AgyAgentOwner;
+  private readonly wakes = new Map<string, AbortController>();
   private readonly startedAt = Date.now();
   private client: IntercomClient | null = null;
   private connecting: Promise<IntercomTransport> | null = null;
@@ -96,6 +109,11 @@ export class AgyPeer {
     this.modelName = initial.modelName;
     this.title = normalizeLine(initial.title)?.slice(0, MAX_NAME_LENGTH);
     this.devices = new RemoteDevices(config, false);
+    this.agents = new AgyAgentOwner({
+      owner: this.peerId,
+      cwd: () => this.cwd,
+      deliverNotice: (notice, callbacks) => this.deliverAgentNotice(notice, callbacks),
+    });
   }
 
   get currentStatus(): string {
@@ -106,10 +124,19 @@ export class AgyPeer {
     return this.status === "idle";
   }
 
+  get canRetireWhenIdle(): boolean {
+    return this.isIdle && !this.agents.hasActiveWork();
+  }
+
+  private isClosed(): boolean {
+    return this.closed;
+  }
+
   start(): void {
     if (this.closed) {
       return;
     }
+    this.agents.resumeIfPresent();
     void this.ensureConnected().catch(() => {
       this.scheduleReconnect();
     });
@@ -123,6 +150,7 @@ export class AgyPeer {
     const git = this.gitContext?.cwd === this.cwd ? this.gitContext : undefined;
     return {
       name: this.displayName(),
+      rootSessionId: this.peerId,
       cwd: this.cwd,
       model: formatModelLabel(this.modelName),
       ...(git !== undefined ? git : {}),
@@ -248,10 +276,26 @@ export class AgyPeer {
     next.on("last_request", (request: LastRequest) => {
       this.handleLastRequest(next, request);
     });
+    next.on("wake", (peer: string) => {
+      if (this.client === next) {
+        void this.agents.wakeParked(peer).catch(() => {
+          // Old brokers cannot receive wake outcomes.
+        });
+      }
+    });
+    next.on("wake_request", (peer: string, requestId: string) => {
+      this.handleWakeRequest(next, peer, requestId);
+    });
+    next.on("wake_registered", (requestId: string) => {
+      if (this.client === next) {
+        this.wakes.get(requestId)?.abort();
+      }
+    });
     next.on("disconnected", () => {
       if (this.client !== next) {
         return;
       }
+      this.cancelWakes();
       this.client = null;
       this.scheduleReconnect();
     });
@@ -259,6 +303,40 @@ export class AgyPeer {
       // Disconnected event owns reconnect recovery.
     });
     return next;
+  }
+
+  private cancelWakes(): void {
+    for (const wake of this.wakes.values()) {
+      wake.abort();
+    }
+    this.wakes.clear();
+  }
+
+  private handleWakeRequest(next: IntercomClient, peer: string, requestId: string): void {
+    if (this.client !== next) {
+      return;
+    }
+    const registered = new AbortController();
+    this.wakes.set(requestId, registered);
+    void this.agents
+      .wakeParked(peer, registered.signal)
+      .catch((error: unknown): WakeResult => ({
+        status: "failed",
+        reason: asError(error).message,
+      }))
+      .then((result) => {
+        if (this.client === next && !registered.signal.aborted) {
+          next.respondWake(requestId, result);
+        }
+      })
+      .finally(() => {
+        if (this.wakes.get(requestId) === registered) {
+          this.wakes.delete(requestId);
+        }
+      })
+      .catch(() => {
+        // A lost broker transport retains the input for the next registration.
+      });
   }
 
   async ensureConnected(): Promise<IntercomTransport> {
@@ -342,6 +420,68 @@ export class AgyPeer {
     this.inboundQueue.enqueue(message.id, formatted);
   }
 
+  private async deliverAgentNotice(
+    notice: Completion,
+    callbacks: AgyNoticeCallbacks,
+  ): Promise<void> {
+    if (this.isClosed()) {
+      callbacks.release();
+      return;
+    }
+    const key = `agent-notice:${notice.id}`;
+    if (!this.inboundQueue.remember(key)) {
+      callbacks.release();
+      return;
+    }
+    const formatted = formatAgyAgentNotice(notice);
+    if (notice.wake !== false) {
+      const credentials = readWakeCredentials(this.conversationId);
+      if (credentials) {
+        const delivery = await sendViaAgentApi(
+          credentials,
+          this.conversationId,
+          formatted.title,
+          formatted.text,
+        );
+        if (delivery.ok) {
+          callbacks.commit();
+          return;
+        }
+      }
+      if (this.isClosed()) {
+        this.inboundQueue.forget(key);
+        callbacks.release();
+        return;
+      }
+    }
+    this.inboundQueue.enqueue(key, formatted.text, {
+      onDrain: callbacks.commit,
+      onEvict: callbacks.release,
+    });
+  }
+
+  private respondParkedLast(
+    active: IntercomClient,
+    requestId: string,
+    parked: SessionInfo,
+    query: Exclude<NativeReadQuery, { readonly messageId: string }>,
+  ): void {
+    void this.agents
+      .parkedHistory(parked)
+      .then((history) =>
+        history
+          ? readLastMessage(history, parked, query)
+          : { error: "Parked session history is unavailable." },
+      )
+      .catch((error: unknown) => ({ error: asError(error).message }))
+      .then((result) => {
+        active.respondLast(requestId, result);
+      })
+      .catch(() => {
+        // The requester's broker timeout reports a lost transport.
+      });
+  }
+
   private handleLastRequest(active: IntercomClient, request: LastRequest): void {
     if (this.closed || this.client !== active) {
       active.respondLast(request.requestId, { error: "Intercom runtime no longer active" });
@@ -349,6 +489,10 @@ export class AgyPeer {
     }
     if ("messageId" in request.query) {
       active.respondLast(request.requestId, { error: "publication_unavailable" });
+      return;
+    }
+    if (request.parked) {
+      this.respondParkedLast(active, request.requestId, request.parked, request.query);
       return;
     }
     try {
@@ -361,7 +505,12 @@ export class AgyPeer {
     }
   }
 
-  updateTitle(title: string | undefined): void {
+  updateTitle(title: string | undefined, cwd?: string): void {
+    const nextCwd = nonEmpty(cwd);
+    if (nextCwd !== undefined && nextCwd !== this.cwd) {
+      this.cwd = nextCwd;
+      this.refreshGitContext();
+    }
     const normalized = normalizeLine(title)?.slice(0, MAX_NAME_LENGTH);
     if (normalized === undefined || normalized === this.title) {
       return;
@@ -409,17 +558,30 @@ export class AgyPeer {
     return await executeAgyIntercomTool(toolPeer, params, signal);
   }
 
+  async executeDelegate(
+    params: DelegateInput,
+    signal: AbortSignal | undefined,
+  ): Promise<ToolResultLike> {
+    return await this.agents.delegate(params, signal);
+  }
+
+  async executeAgentRuns(params: RunsInput): Promise<ToolResultLike> {
+    return await this.agents.runs(params);
+  }
+
   async close(): Promise<void> {
     if (this.closed) {
       return;
     }
     this.closed = true;
     this.clearReconnectTimer();
+    this.cancelWakes();
+    this.inboundQueue.clear();
     this.gitRefresh?.abort();
     this.gitRefresh = null;
     const connecting = this.connecting;
     this.connecting = null;
-    await Promise.allSettled([connecting]);
+    await Promise.allSettled([connecting, this.agents.close()]);
     if (this.client) {
       await this.client.disconnect().catch(() => {
         // Ignore broker disconnect errors on shutdown.

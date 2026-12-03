@@ -128,13 +128,30 @@ function hostSettings(
   }
 }
 
-function defaults(pi: Pick<ExtensionAPI, "getFlag" | "getSettings">): OverseerState {
-  const cfg = recordAt(recordAt(hostSettings(pi), "subagents"), "overseer");
+export function overseerFromSettings(
+  settings: UnknownRecord | undefined,
+  flagEnabled = false,
+): OverseerState {
+  const cfg = recordAt(recordAt(settings, "subagents"), "overseer");
   return {
-    enabled: typeof cfg?.enabled === "boolean" ? cfg.enabled : pi.getFlag("overseer") === true,
+    enabled: typeof cfg?.enabled === "boolean" ? cfg.enabled : flagEnabled,
     model: normModel(cfg?.model ?? cfg?.worker, DEFAULT_OVERSEER_MODEL),
     judge: strOr(cfg?.judge, DEFAULT_OVERSEER_JUDGE),
   };
+}
+
+export function prepareOverseerFromState(state: OverseerState): PreparedOverseerDelegation {
+  if (!state.enabled) {
+    return {};
+  }
+  return {
+    ...splitModelSpec(state.model),
+    overseer: { enabled: true, judge: state.judge },
+  };
+}
+
+function defaults(pi: Pick<ExtensionAPI, "getFlag" | "getSettings">): OverseerState {
+  return overseerFromSettings(hostSettings(pi), pi.getFlag("overseer") === true);
 }
 
 function branchState(
@@ -323,13 +340,7 @@ export class OverseerController {
   }
 
   prepareDelegation(_input: DelegateInput): PreparedOverseerDelegation {
-    if (!this.state.enabled) {
-      return {};
-    }
-    return {
-      ...splitModelSpec(this.state.model),
-      overseer: { enabled: true, judge: this.state.judge },
-    };
+    return prepareOverseerFromState(this.state);
   }
 
   register(): void {

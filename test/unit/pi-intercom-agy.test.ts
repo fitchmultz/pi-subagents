@@ -1,8 +1,11 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
+import type { Completion } from "../../src/agent/notifications.ts";
+import { AgyAgentOwner } from "../../src/pi-intercom/agy/agent-runs.ts";
+import { formatAgyAgentNotice } from "../../src/pi-intercom/agy/delivery.ts";
 import { AgyInboundQueue, applyHookTransition } from "../../src/pi-intercom/agy/inbound-queue.ts";
 import { agyPeerId, parseWakeCredentials } from "../../src/pi-intercom/agy/paths.ts";
 import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
@@ -171,5 +174,124 @@ nodeTest(
     assert.equal(stopCanceled.status, "idle");
     assert.deepEqual(stopCanceled.response, {});
     assert.equal(queue.length, 1);
+  },
+);
+
+nodeTest("AgyInboundQueue invokes onDrain on drain and onEvict on overflow or clear", () => {
+  const queue = new AgyInboundQueue();
+  const drained: string[] = [];
+  const evicted: string[] = [];
+
+  for (let index = 0; index < 65; index += 1) {
+    const id = `notice-${index}`;
+    assert.equal(queue.remember(id), true);
+    queue.enqueue(id, `Body ${index}`, {
+      onDrain: () => drained.push(id),
+      onEvict: () => evicted.push(id),
+    });
+  }
+  assert.deepEqual(evicted, ["notice-0"]);
+  assert.equal(drained.length, 0);
+  // Evicted notice-0 is forgotten so the scanner can re-enqueue it, while active notice-1 remains remembered.
+  assert.equal(queue.remember("notice-1"), false);
+  assert.equal(queue.remember("notice-0"), true);
+  queue.forget("notice-0");
+
+  const batch = queue.drain();
+  assert.ok(batch !== undefined);
+  assert.match(batch, /Body 1/);
+  assert.match(batch, /Body 64/);
+  assert.equal(drained.length, 64);
+  assert.equal(drained[0], "notice-1");
+  assert.equal(drained[63], "notice-64");
+  assert.deepEqual(evicted, ["notice-0"]);
+  // Drained items stay remembered against duplicate delivery.
+  assert.equal(queue.remember("notice-1"), false);
+
+  assert.equal(queue.remember("notice-clear"), true);
+  queue.enqueue("notice-clear", "Pending at shutdown", {
+    onDrain: () => drained.push("notice-clear"),
+    onEvict: () => evicted.push("notice-clear"),
+  });
+  queue.clear();
+  assert.equal(queue.length, 0);
+  assert.deepEqual(evicted, ["notice-0", "notice-clear"]);
+  assert.equal(queue.remember("notice-clear"), true);
+});
+
+nodeTest("formatAgyAgentNotice formats completions, checkpoints, and heads-up notes", () => {
+  const completion: Completion = {
+    id: "run-12345678-aaaa",
+    owner: "agy-conv-1",
+    message: {
+      customType: "agent-completion",
+      content: "Child finished auditing auth routes.",
+      display: true,
+      details: { id: "run-12345678-aaaa", result: { status: "completed" } },
+    },
+  };
+  const formattedCompletion = formatAgyAgentNotice(completion);
+  assert.equal(formattedCompletion.title, "Child run completed (run-1234)");
+  assert.match(formattedCompletion.text, /Child run completed.*run-12345678-aaaa/);
+  assert.match(formattedCompletion.text, /agent_runs/);
+  assert.match(formattedCompletion.text, /Child finished auditing auth routes\./);
+
+  const escalation: Completion = {
+    id: "escalation:run-87654321-bbbb:turn-2",
+    owner: "agy-conv-1",
+    message: {
+      customType: "agent-escalation",
+      content: "Paused before deleting fixture directory.",
+      display: true,
+      details: { id: "run-87654321-bbbb" },
+    },
+  };
+  const formattedEscalation = formatAgyAgentNotice(escalation);
+  assert.equal(formattedEscalation.title, "Overseer checkpoint (run-8765)");
+  assert.match(formattedEscalation.text, /Overseer checkpoint paused child run/);
+  assert.match(formattedEscalation.text, /run-87654321-bbbb/);
+
+  const note: Completion = {
+    id: "note:run-87654321-bbbb:1",
+    owner: "agy-conv-1",
+    wake: false,
+    message: {
+      customType: "overseer-note",
+      content: "Child adjusted test helper scope.",
+      display: true,
+      details: { id: "run-87654321-bbbb" },
+    },
+  };
+  const formattedNote = formatAgyAgentNotice(note);
+  assert.equal(formattedNote.title, "Overseer heads-up (run-8765)");
+  assert.match(formattedNote.text, /Overseer non-blocking heads-up/);
+});
+
+nodeTest(
+  "AgyAgentOwner rejects context:fork without creating owner storage and lists empty inventory cleanly",
+  async (t) => {
+    const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-owner-unit-"));
+    const owner = new AgyAgentOwner({
+      owner: agyPeerId("conv-unit-owner"),
+      cwd: () => cwd,
+      deliverNotice: () => Promise.resolve(),
+    });
+    t.after(async () => {
+      await owner.close();
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    const emptyList = await owner.runs({ action: "list" });
+    assert.notEqual(emptyList.isError, true);
+    assert.equal(existsSync(owner.base), false);
+
+    const forkResult = await owner.delegate(
+      { prompt: "Audit token scope", context: "fork" },
+      undefined,
+    );
+    assert.equal(forkResult.isError, true);
+    assert.match(text(forkResult.content[0]?.text), /native Pi session journal to fork/);
+    assert.match(text(forkResult.content[0]?.text), /context: "fresh"/);
+    assert.equal(existsSync(owner.base), false);
   },
 );

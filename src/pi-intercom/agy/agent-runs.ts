@@ -1,0 +1,447 @@
+import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { arr, lit, obj, str } from "@earendil-works/pi-schema";
+import { publishAttachment } from "../../agent/attachment.ts";
+import { CompletionSchedule } from "../../agent/completion-schedule.ts";
+import { CompletionWatches } from "../../agent/completion-watches.ts";
+import { attachmentSchema, type Launch } from "../../agent/contracts.ts";
+import { errorText } from "../../agent/host.ts";
+import { subscribeInventory } from "../../agent/inventory-events.ts";
+import { prepareHeadlessLaunch } from "../../agent/launch.ts";
+import {
+  hold,
+  notifications,
+  release,
+  type Completion,
+  type ReceiptSource,
+} from "../../agent/notifications.ts";
+import { activeOverseer } from "../../agent/overseer.ts";
+import { ParkedChildren } from "../../agent/parking.ts";
+import { ensureActor, ownIdentity } from "../../agent/process.ts";
+import { executeOwnerRuns } from "../../agent/run-controls.ts";
+import { stopChildren } from "../../agent/shutdown.ts";
+import { enqueue, ownerDirectory, read, write } from "../../agent/storage.ts";
+import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
+import { renderInventory, renderReceipt, type ToolReply } from "../../agent/view.ts";
+import { pathStamp } from "../../agent/wake.ts";
+import { BackgroundReporter } from "../../shared/background-reporting.ts";
+import type { WakeResult } from "../../shared/parking.ts";
+import { isRecord } from "../../shared/unknown.ts";
+import { getPiAgentDir } from "../agent-dir.ts";
+import type { NativeHistory } from "../last-message.ts";
+import type { ToolResultLike } from "../runtime-types.ts";
+import { toolError } from "../tool-arguments.ts";
+import type { SessionInfo } from "../types.ts";
+
+const AGY_RECEIPTS_FILE = "agy-receipts.json";
+
+const agyReceiptsSchema = obj(
+  {
+    version: lit(1),
+    completions: arr(str()),
+    escalations: arr(str()),
+    notes: arr(str()),
+  },
+  { open: true },
+);
+
+class AgyReceiptLedger implements ReceiptSource {
+  readonly where = "file";
+  private readonly file: string;
+  private readonly completionMap = new Map<string, string | undefined>();
+  private readonly escalationSet = new Set<string>();
+  private readonly noteSet = new Set<string>();
+  private loaded = false;
+
+  constructor(base: string) {
+    this.file = path.join(base, AGY_RECEIPTS_FILE);
+  }
+
+  private ensureLoaded(): void {
+    if (this.loaded) {
+      return;
+    }
+    const saved = read(this.file, agyReceiptsSchema);
+    if (saved) {
+      for (const id of saved.completions) {
+        this.completionMap.set(id, "agy");
+      }
+      for (const id of saved.escalations) {
+        this.escalationSet.add(id);
+      }
+      for (const id of saved.notes) {
+        this.noteSet.add(id);
+      }
+    }
+    this.loaded = true;
+  }
+
+  completions(): ReadonlyMap<string, string | undefined> {
+    this.ensureLoaded();
+    return this.completionMap;
+  }
+
+  escalations(): ReadonlySet<string> {
+    this.ensureLoaded();
+    return this.escalationSet;
+  }
+
+  notes(): ReadonlySet<string> {
+    this.ensureLoaded();
+    return this.noteSet;
+  }
+
+  record(noticeId: string): void {
+    this.ensureLoaded();
+    if (noticeId.startsWith("escalation:")) {
+      this.escalationSet.add(noticeId.slice("escalation:".length));
+    } else if (noticeId.startsWith("note:")) {
+      this.noteSet.add(noticeId.slice("note:".length));
+    } else {
+      this.completionMap.set(noticeId, "agy");
+    }
+    write(this.file, {
+      version: 1 as const,
+      completions: [...this.completionMap.keys()],
+      escalations: [...this.escalationSet],
+      notes: [...this.noteSet],
+    });
+  }
+}
+
+export interface AgyNoticeCallbacks {
+  readonly commit: () => void;
+  readonly release: () => void;
+}
+
+export type AgyNoticeDeliverer = (
+  notice: Completion,
+  callbacks: AgyNoticeCallbacks,
+) => Promise<void>;
+
+function refuseIfAborted(signal: AbortSignal | undefined, message: string): void {
+  if (signal?.aborted === true) {
+    throw new Error(message);
+  }
+}
+
+function toToolResult(reply: ToolReply): ToolResultLike {
+  return {
+    content: reply.content,
+    ...(isRecord(reply.details) ? { details: reply.details } : {}),
+    ...(reply.isError === true ? { isError: true } : {}),
+  };
+}
+
+export class AgyAgentOwner {
+  readonly owner: string;
+  readonly base: string;
+  private readonly agentDir: string;
+  private readonly cwd: () => string;
+  private readonly deliverNotice: AgyNoticeDeliverer;
+  private readonly reporter = new BackgroundReporter(() => undefined);
+  private readonly receipts: AgyReceiptLedger;
+  private readonly watches: CompletionWatches;
+  private readonly schedule: CompletionSchedule;
+  private readonly shutdown = new AbortController();
+  private readonly parked: ParkedChildren;
+  private readonly heldIds = new Set<string>();
+  private inputs: ReadonlySet<string> = new Set();
+  private observed = new Map<string, string>();
+  private generation: string | null = null;
+  private attaching: Promise<void> | null = null;
+  private unsubscribeInventory?: (() => void) | undefined;
+  private inflightDeliveries = 0;
+
+  constructor(options: {
+    readonly owner: string;
+    readonly cwd: () => string;
+    readonly deliverNotice: AgyNoticeDeliverer;
+  }) {
+    this.owner = options.owner;
+    this.cwd = options.cwd;
+    this.deliverNotice = options.deliverNotice;
+    this.agentDir = path.resolve(getPiAgentDir());
+    this.base = ownerDirectory(this.agentDir, this.owner);
+    this.receipts = new AgyReceiptLedger(this.base);
+    this.watches = new CompletionWatches(this.reporter, this.wake);
+    this.schedule = new CompletionSchedule(
+      () => this.scan(),
+      () => this.recover(),
+    );
+    this.parked = new ParkedChildren(
+      () =>
+        this.generation !== null && !this.shutdown.signal.aborted
+          ? { base: this.base, owner: this.owner }
+          : undefined,
+      this.shutdown.signal,
+    );
+  }
+
+  private isStopping(): boolean {
+    return this.shutdown.signal.aborted;
+  }
+
+  hasActiveWork(): boolean {
+    return (
+      !this.isStopping() &&
+      this.generation !== null &&
+      (this.inputs.size > 0 || this.inflightDeliveries > 0)
+    );
+  }
+
+  resumeIfPresent(): void {
+    if (this.isStopping() || !fs.existsSync(this.base)) {
+      return;
+    }
+    void this.ensureAttached().catch((error: unknown) => {
+      this.reporter.report("agy-attach", `Antigravity agent attachment: ${errorText(error)}`);
+    });
+  }
+
+  private readonly wake = (): void => {
+    if (!this.isStopping() && this.generation !== null) {
+      this.schedule.wake();
+    }
+  };
+
+  private refreshProbe(): void {
+    this.schedule.probeIn(this.inputs.size > 0 ? 1000 : 15_000);
+  }
+
+  private recover(): void {
+    for (const [file, seen] of this.observed) {
+      if (pathStamp(file) !== seen) {
+        this.wake();
+        return;
+      }
+    }
+  }
+
+  private dispatchNotice(notice: Completion): void {
+    hold(notice.owner, notice.id);
+    this.heldIds.add(notice.id);
+    this.inflightDeliveries += 1;
+    let settled = false;
+    const clearHold = () => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      this.heldIds.delete(notice.id);
+      release(notice.owner, notice.id);
+    };
+    const callbacks: AgyNoticeCallbacks = {
+      commit: () => {
+        if (settled) {
+          return;
+        }
+        try {
+          this.receipts.record(notice.id);
+        } catch (error) {
+          this.reporter.report(
+            "agy-receipt",
+            `Antigravity completion receipt save failed: ${errorText(error)}`,
+          );
+        } finally {
+          clearHold();
+        }
+      },
+      release: clearHold,
+    };
+    void this.deliverNotice(notice, callbacks)
+      .catch((error: unknown) => {
+        clearHold();
+        this.reporter.report(
+          "agy-delivery",
+          `Antigravity completion delivery failed: ${errorText(error)}`,
+        );
+      })
+      .finally(() => {
+        this.inflightDeliveries = Math.max(0, this.inflightDeliveries - 1);
+      });
+  }
+
+  readonly scan = (): void => {
+    this.schedule.cancelPoll();
+    if (this.isStopping() || this.generation === null) {
+      return;
+    }
+    const tracked = () => [this.base, ...this.inputs];
+    const before = new Map(tracked().map((file) => [file, pathStamp(file)]));
+    let reconciled = true;
+    try {
+      const { notices, awaited } = notifications(this.receipts, this.base, this.owner);
+      this.inputs = awaited;
+      for (const notice of notices) {
+        this.dispatchNotice(notice);
+      }
+      this.reporter.recover("agy-completion-scan");
+    } catch (error) {
+      reconciled = false;
+      this.reporter.report(
+        "agy-completion-scan",
+        `Antigravity completion reconciliation: ${errorText(error)}`,
+      );
+    }
+    this.observed = new Map(tracked().map((file) => [file, before.get(file) ?? ""]));
+    const next = this.watches.update(this.base, this.inputs);
+    if (!reconciled || next === "poll") {
+      this.schedule.pollIn(200);
+    } else if (next === "rescan") {
+      this.wake();
+    }
+    this.refreshProbe();
+  };
+
+  private async attachOnce(): Promise<void> {
+    if (this.isStopping()) {
+      throw new Error("Antigravity session is closing.");
+    }
+    this.reporter.start();
+    const nextGeneration = randomUUID();
+    await fs.promises.mkdir(this.base, { recursive: true, mode: 0o700 });
+    publishAttachment(this.base, ownIdentity(), nextGeneration, false);
+    if (this.isStopping()) {
+      throw new Error("Antigravity session is closing.");
+    }
+    this.generation = nextGeneration;
+    this.unsubscribeInventory = subscribeInventory(this.base, () => this.wake());
+    this.schedule.pollIn(200);
+  }
+
+  private async ensureAttached(): Promise<void> {
+    if (this.isStopping()) {
+      throw new Error("Antigravity session is closing.");
+    }
+    if (this.generation !== null) {
+      return;
+    }
+    if (this.attaching) {
+      await this.attaching;
+      return;
+    }
+    const task = this.attachOnce();
+    this.attaching = task;
+    try {
+      await task;
+    } finally {
+      if (this.attaching === task) {
+        this.attaching = null;
+      }
+    }
+  }
+
+  private activeOverseerFor(launch: Launch) {
+    const live = activeOverseer(this.base, launch);
+    return live.enabled ? { enabled: true as const, judge: live.judge } : null;
+  }
+
+  async delegate(input: DelegateInput, signal: AbortSignal | undefined): Promise<ToolResultLike> {
+    try {
+      if (input.context === "fork") {
+        return toolError(
+          'Antigravity sessions do not have a native Pi session journal to fork. Pass context: "fresh" (or omit context) when calling delegate from Antigravity.',
+        );
+      }
+      await this.ensureAttached();
+      refuseIfAborted(signal, "Delegation cancelled before launch.");
+      const launch = await prepareHeadlessLaunch({
+        input,
+        base: this.base,
+        owner: this.owner,
+        agentDir: this.agentDir,
+        executionCwd: this.cwd(),
+      });
+      if (this.isStopping() || this.generation === null) {
+        throw new Error("Antigravity agent runtime is not attached.");
+      }
+      enqueue(this.base, launch, { action: "run" });
+      refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
+      await ensureActor(this.base, launch, this.shutdown.signal);
+      this.wake();
+      return toToolResult(
+        renderReceipt(this.base, launch, undefined, {
+          receipt: "launch",
+          note: "Launch accepted, not completion or native receipt publication. Completion arrives as a notification; do other work or end the turn instead of polling.",
+        }),
+      );
+    } catch (error) {
+      return toolError(errorText(error));
+    }
+  }
+
+  async runs(input: RunsInput): Promise<ToolResultLike> {
+    try {
+      if (input.action === "list" && this.generation === null && !fs.existsSync(this.base)) {
+        return toToolResult(await renderInventory(this.base, [], undefined, input));
+      }
+      await this.ensureAttached();
+      return toToolResult(
+        await executeOwnerRuns(
+          {
+            base: this.base,
+            owner: this.owner,
+            shutdown: this.shutdown.signal,
+            activeOverseer: (launch) => this.activeOverseerFor(launch),
+            scanCompletions: () => this.scan(),
+            report: (message) => this.reporter.report(undefined, message),
+          },
+          input,
+        ),
+      );
+    } catch (error) {
+      return toolError(errorText(error));
+    }
+  }
+
+  wakeParked(peer: string, registered?: AbortSignal): Promise<WakeResult> {
+    return this.parked.wake(peer, registered);
+  }
+
+  parkedHistory(peer: SessionInfo): Promise<NativeHistory | undefined> {
+    return this.parked.history(peer.id);
+  }
+
+  private stopTracking(): void {
+    this.reporter.shutdown();
+    this.schedule.cancel();
+    this.observed.clear();
+    this.watches.close();
+    this.inputs = new Set();
+    this.unsubscribeInventory?.();
+    this.unsubscribeInventory = undefined;
+    for (const id of this.heldIds) {
+      release(this.owner, id);
+    }
+    this.heldIds.clear();
+  }
+
+  async close(): Promise<void> {
+    if (this.isStopping()) {
+      return;
+    }
+    this.shutdown.abort();
+    const inflightAttach = this.attaching;
+    await Promise.allSettled([inflightAttach]);
+    const currentGen = this.generation;
+    this.generation = null;
+    this.stopTracking();
+    if (currentGen === null) {
+      return;
+    }
+    const file = path.join(this.base, "attachment.json");
+    const attachment = read(file, attachmentSchema);
+    if (attachment?.generation === currentGen) {
+      write(file, {
+        ...ownIdentity(),
+        generation: attachment.generation,
+        attached: false,
+      });
+      await stopChildren(this.base, this.owner, (message) =>
+        this.reporter.report(undefined, message),
+      );
+    }
+  }
+}

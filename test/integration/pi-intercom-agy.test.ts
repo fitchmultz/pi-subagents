@@ -1,6 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs, {
   chmodSync,
@@ -8,6 +8,7 @@ import fs, {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
   type WatchListener,
@@ -20,6 +21,9 @@ import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as nodeTest, type TestContext } from "node:test";
 import { promisify } from "node:util";
+import { fileURLToPath } from "node:url";
+import { packageRoot } from "../../src/agent/host.ts";
+import { delegateSchema, runsSchema } from "../../src/agent/tool-schemas.ts";
 import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import {
   agyPeerId,
@@ -34,6 +38,7 @@ import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { json, record, text } from "../support/assertions.ts";
 
 const execFileAsync = promisify(execFile);
+const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
 
 function isolatedAgent(t: TestContext): string {
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -76,9 +81,13 @@ interface McpHarness {
   readonly close: () => Promise<void>;
 }
 
-async function startMcpServer(t: TestContext): Promise<McpHarness> {
+async function startMcpServer(
+  t: TestContext,
+  extraEnv?: Readonly<Record<string, string>>,
+): Promise<McpHarness> {
   const proc = spawn(process.execPath, ["src/pi-intercom/agy/mcp-server.ts"], {
     stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, ...extraEnv },
   });
   const exited = once(proc, "exit");
   const pending = new Map<number, (msg: Readonly<Record<string, unknown>>) => void>();
@@ -108,7 +117,7 @@ async function startMcpServer(t: TestContext): Promise<McpHarness> {
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`MCP request ${method} timed out`));
-      }, 8000);
+      }, 20_000);
       timer.unref();
       pending.set(id, (msg) => {
         clearTimeout(timer);
@@ -161,6 +170,99 @@ function mcpText(response: Readonly<Record<string, unknown>>): string {
   return text(record(content[0]).text);
 }
 
+function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void {
+  const tools = record(toolsList.result).tools;
+  assert.ok(Array.isArray(tools) && tools.length === 3);
+  const byName = new Map(
+    tools.map((entry) => {
+      const parsed = record(entry);
+      return [text(parsed.name), parsed] as const;
+    }),
+  );
+  const intercomTool = record(byName.get("intercom"));
+  const intercomWire = record(intercomTool.inputSchema);
+  const intercomProps = record(intercomWire.properties);
+  assert.deepEqual(
+    Object.keys(intercomProps).sort(),
+    Object.keys(intercomSchema.properties).sort(),
+  );
+  assert.deepEqual(intercomWire.required, intercomSchema.required);
+  assert.equal(intercomWire.additionalProperties, false);
+  assert.equal(
+    record(intercomProps.offset).minimum,
+    record(intercomSchema.properties.offset).minimum,
+  );
+  assert.equal(
+    record(intercomProps.limit).minimum,
+    record(intercomSchema.properties.limit).minimum,
+  );
+  assert.equal(
+    record(intercomProps.limit).maximum,
+    record(intercomSchema.properties.limit).maximum,
+  );
+
+  const delegateTool = record(byName.get("delegate"));
+  const delegateWire = record(delegateTool.inputSchema);
+  assert.deepEqual(
+    Object.keys(record(delegateWire.properties)).sort(),
+    Object.keys(delegateSchema.properties).sort(),
+  );
+  assert.deepEqual(delegateWire.required, delegateSchema.required);
+  assert.equal(delegateWire.additionalProperties, false);
+
+  const runsTool = record(byName.get("agent_runs"));
+  const runsWire = record(runsTool.inputSchema);
+  assert.deepEqual(
+    Object.keys(record(runsWire.properties)).sort(),
+    Object.keys(runsSchema.properties).sort(),
+  );
+  assert.deepEqual(runsWire.required, runsSchema.required);
+  assert.equal(runsWire.additionalProperties, false);
+}
+
+function readJsonLines(filePath: string): Readonly<Record<string, unknown>>[] {
+  if (!existsSync(filePath)) {
+    return [];
+  }
+  return readFileSync(filePath, "utf8")
+    .split("\n")
+    .filter((line) => line.trim() !== "")
+    .map((line) => record(json(line)));
+}
+
+function installFakeAgentApiWake(
+  workspace: string,
+  convId: string,
+): {
+  readonly wakeLog: string;
+  readonly wakePath: string;
+} {
+  const wakeLog = path.join(workspace, "agentapi-calls.jsonl");
+  const fakeAgy = path.join(workspace, "fake-agy.mjs");
+  writeFileSync(
+    fakeAgy,
+    [
+      `#!${process.execPath}`,
+      'import { appendFileSync } from "node:fs";',
+      `appendFileSync(${JSON.stringify(wakeLog)}, JSON.stringify({ argv: process.argv.slice(2), ls: process.env.ANTIGRAVITY_LS_ADDRESS, csrf: process.env.ANTIGRAVITY_CSRF_TOKEN }) + "\\n");`,
+      'process.stdout.write(JSON.stringify({ response: { sendMessage: { ok: true } } }) + "\\n");',
+    ].join("\n"),
+  );
+  chmodSync(fakeAgy, 0o755);
+  mkdirSync(agyWakeDir(), { recursive: true, mode: 0o700 });
+  const wakePath = agyWakeFilePath(convId);
+  writeFileSync(
+    wakePath,
+    [
+      "ANTIGRAVITY_LS_ADDRESS=localhost:54321",
+      "ANTIGRAVITY_CSRF_TOKEN=secret-csrf-token",
+      `ANTIGRAVITY_AGENTAPI_EXE=${fakeAgy}`,
+    ].join("\n") + "\n",
+    { mode: 0o600 },
+  );
+  return { wakeLog, wakePath };
+}
+
 nodeTest("agy offers a return route after a native cross-device sender exits", async (t) => {
   const cwd = isolatedAgent(t);
   await startMcpServer(t);
@@ -205,23 +307,7 @@ nodeTest(
 
     // Start real broker via a Pi peer client after MCP server boots (or let MCP spawn it).
     const mcp = await startMcpServer(t);
-    const toolsList = await mcp.call("tools/list");
-    const tools = record(toolsList.result).tools;
-    assert.ok(Array.isArray(tools) && tools.length === 1);
-    const tool = record(tools[0]);
-    assert.equal(tool.name, "intercom");
-    const wireSchema = record(tool.inputSchema);
-    const wireProps = record(wireSchema.properties);
-    const piKeys = Object.keys(intercomSchema.properties).sort();
-    assert.deepEqual(Object.keys(wireProps).sort(), piKeys);
-    assert.deepEqual(wireSchema.required, intercomSchema.required);
-    assert.equal(wireSchema.additionalProperties, false);
-    assert.equal(
-      record(wireProps.offset).minimum,
-      record(intercomSchema.properties.offset).minimum,
-    );
-    assert.equal(record(wireProps.limit).minimum, record(intercomSchema.properties.limit).minimum);
-    assert.equal(record(wireProps.limit).maximum, record(intercomSchema.properties.limit).maximum);
+    assertMcpToolsList(await mcp.call("tools/list"));
 
     const convId = "conv-main-11112222";
     const peerId = agyPeerId(convId);
@@ -486,16 +572,22 @@ nodeTest(
     assert.equal(record(badAttachResp.result).isError, true);
     assert.match(mcpText(badAttachResp), /Invalid intercom tool arguments/);
 
-    const subagentResp = await mcp.call("tools/call", {
-      name: "intercom",
-      arguments: { action: "list" },
-      _meta: {
-        "antigravity.google/conversation_id": "conv-sub-99998888",
-        "antigravity.google/root_conversation_id": convId,
-      },
-    });
-    assert.equal(record(subagentResp.result).isError, true);
-    assert.match(mcpText(subagentResp), /only to main agy sessions/);
+    for (const [toolName, toolArgs] of [
+      ["intercom", { action: "list" }],
+      ["delegate", { prompt: "Subagent forbidden" }],
+      ["agent_runs", { action: "list" }],
+    ] as const) {
+      const subagentResp = await mcp.call("tools/call", {
+        name: toolName,
+        arguments: toolArgs,
+        _meta: {
+          "antigravity.google/conversation_id": "conv-sub-99998888",
+          "antigravity.google/root_conversation_id": convId,
+        },
+      });
+      assert.equal(record(subagentResp.result).isError, true);
+      assert.match(mcpText(subagentResp), /only to main agy sessions/);
+    }
 
     // 8. Closing MCP server unregisters agy, removes its socket, and preserves shell-owned wake file.
     await mcp.close();
@@ -606,6 +698,7 @@ nodeTest(
     );
     syncBuiltinESMExports();
     t.after(() => {
+      t.mock.timers.reset();
       watchMock.mock.restore();
       syncBuiltinESMExports();
     });
@@ -634,5 +727,355 @@ nodeTest(
     );
     emitChange();
     await waitFor(() => (hub.controlSocketPath === socketPath ? true : undefined));
+  },
+);
+
+nodeTest(
+  "agy MCP server delegates native Pi child runs, delivers wake and hook completions without duplicates, and manages runs via agent_runs",
+  async (t) => {
+    const agentDir = isolatedAgent(t);
+    const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-delegate-root-"));
+    const workspace = path.join(testRoot, "workspace");
+    const subWorkspace = path.join(testRoot, "sub-workspace");
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(subWorkspace, { recursive: true });
+    t.after(() => rmSync(testRoot, { recursive: true, force: true }));
+
+    writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({
+        defaultProvider: "single-agent-fixture",
+        defaultModel: "literal-model",
+        defaultThinkingLevel: "medium",
+        extensions: [path.join(repoRoot, "test/fixtures/single-agent-provider.mjs")],
+        defaultProjectTrust: "always",
+        retry: { enabled: false },
+        compaction: { enabled: false },
+      }),
+    );
+
+    const extraEnv = {
+      PI_CODING_AGENT_DIR: agentDir,
+      PI_PACKAGE_DIR: packageRoot(),
+      SINGLE_AGENT_TEST_ROOT: testRoot,
+      PI_OFFLINE: "1",
+    };
+    const mcp = await startMcpServer(t, extraEnv);
+    const convId = "conv-delegate-11112222";
+    const peerId = agyPeerId(convId);
+    const meta = {
+      "antigravity.google/conversation_id": convId,
+      "antigravity.google/root_conversation_id": convId,
+    };
+
+    await runHook({ hookEventName: "SessionStart", conversationId: convId, cwd: workspace });
+
+    // Empty inventory before any delegation, and honest rejection of context: "fork".
+    const initialList = await mcp.call("tools/call", {
+      name: "agent_runs",
+      arguments: { action: "list" },
+      _meta: meta,
+    });
+    assert.notEqual(record(initialList.result).isError, true);
+    assert.equal(mcpText(initialList), "No saved agent runs.");
+
+    const forkResp = await mcp.call("tools/call", {
+      name: "delegate",
+      arguments: { prompt: "MUST_NOT_FORK", context: "fork" },
+      _meta: meta,
+    });
+    assert.equal(record(forkResp.result).isError, true);
+    assert.match(mcpText(forkResp), /native Pi session journal to fork/);
+    assert.match(mcpText(forkResp), /context: "fresh"/);
+
+    // Spawn a real held child run with readOnly: true, explicit cwd, thinking, and null optional fields.
+    const delegateResp = await mcp.call("tools/call", {
+      name: "delegate",
+      arguments: {
+        prompt: "HOLD:first",
+        name: "readonly-auditor",
+        cwd: subWorkspace,
+        readOnly: true,
+        context: null,
+        model: "null",
+        thinking: "high",
+      },
+      _meta: meta,
+    });
+    assert.notEqual(record(delegateResp.result).isError, true, mcpText(delegateResp));
+    const launchReceipt = record(json(mcpText(delegateResp)));
+    const run1Id = text(launchReceipt.id);
+    assert.equal(launchReceipt.receipt, "launch");
+    assert.equal(launchReceipt.readOnly, true);
+    assert.equal(launchReceipt.thinking, "high");
+    assert.equal(launchReceipt.model, "single-agent-fixture/literal-model");
+
+    // Observe the real native child provider request on disk.
+    const requestsPath = path.join(testRoot, "requests.jsonl");
+    const firstReq = await waitFor(
+      () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:first"),
+      15_000,
+    );
+    assert.equal(firstReq.cwd, realpathSync(subWorkspace));
+    assert.equal(firstReq.root, peerId);
+    assert.equal(firstReq.parent, peerId);
+    assert.equal(firstReq.thinking, "high");
+    assert.equal(firstReq.model, "literal-model");
+
+    // Intercom lists the running child under the agy main session's group, and switching active main does not retire it.
+    const intercomWithChildren = await waitFor(async () => {
+      const resp = await mcp.call("tools/call", {
+        name: "intercom",
+        arguments: { action: "list", children: true },
+        _meta: meta,
+      });
+      const body = mcpText(resp);
+      return body.includes("readonly-auditor") ? body : undefined;
+    }, 10_000);
+    assert.match(intercomWithChildren, /readonly-auditor/);
+
+    await runHook({
+      hookEventName: "SessionStart",
+      conversationId: "conv-other-33334444",
+      cwd: workspace,
+    });
+    const runsWhileRunning = await mcp.call("tools/call", {
+      name: "agent_runs",
+      arguments: { action: "list" },
+      _meta: meta,
+    });
+    assert.match(mcpText(runsWhileRunning), new RegExp(`${run1Id} running`));
+    assert.match(mcpText(runsWhileRunning), /\[read-only\]/);
+
+    // Install wake credentials, release the child, and verify idle wake via agentapi without duplicate hook delivery.
+    const { wakeLog, wakePath } = installFakeAgentApiWake(workspace, convId);
+    writeFileSync(path.join(testRoot, "release-first"), "ok");
+
+    const wakeEntry = await waitFor(() => readJsonLines(wakeLog)[0], 15_000);
+    const wakeArgv = wakeEntry.argv;
+    assert.ok(Array.isArray(wakeArgv));
+    assert.equal(wakeArgv[0], "agentapi");
+    assert.equal(wakeArgv[1], "send-message");
+    assert.equal(wakeArgv[3], convId);
+    assert.match(text(wakeArgv[2]), /^--title=Child run completed/);
+    assert.match(text(wakeArgv[4]), new RegExp(run1Id));
+    assert.match(text(wakeArgv[4]), /CHILD_LITERAL_RESULT:HOLD:first/);
+    assert.match(text(wakeArgv[4]), /agent_runs/);
+
+    // Durable receipt prevents duplicate hook delivery after agentapi succeeded.
+    const stopAfterWake = await runHook({
+      hookEventName: "Stop",
+      conversationId: convId,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.deepEqual(stopAfterWake, {});
+
+    // Inspect output, then remove wake credentials and verify continue delivers completion at the Stop hook boundary once.
+    const inspectRun1 = await mcp.call("tools/call", {
+      name: "agent_runs",
+      arguments: { action: "inspect", id: run1Id, offset: 0, length: 128 },
+      _meta: meta,
+    });
+    assert.match(mcpText(inspectRun1), /CHILD_LITERAL_RESULT:HOLD:first/);
+
+    rmSync(wakePath, { force: true });
+    const continueResp = await mcp.call("tools/call", {
+      name: "agent_runs",
+      arguments: { action: "continue", id: run1Id, prompt: "SECOND_TURN_AUDIT" },
+      _meta: meta,
+    });
+    assert.notEqual(record(continueResp.result).isError, true, mcpText(continueResp));
+    const run2Id = text(record(json(mcpText(continueResp))).id);
+    assert.notEqual(run2Id, run1Id);
+
+    const hookDelivered = await waitFor(async () => {
+      const resp = await runHook({
+        hookEventName: "Stop",
+        conversationId: convId,
+        terminationReason: "NO_TOOL_CALL",
+      });
+      return resp.decision === "continue" ? text(resp.reason) : undefined;
+    }, 15_000);
+    assert.match(hookDelivered, new RegExp(run2Id));
+    assert.match(hookDelivered, /CHILD_LITERAL_RESULT:SECOND_TURN_AUDIT/);
+
+    const duplicateCheck = await runHook({
+      hookEventName: "Stop",
+      conversationId: convId,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.deepEqual(duplicateCheck, {});
+
+    // Spawn another held run and stop it cleanly via agent_runs({ action: "stop" }).
+    await mcp.call("tools/call", {
+      name: "agent_runs",
+      arguments: { action: "stop", id: run1Id },
+      _meta: meta,
+    });
+    const stopTargetResp = await mcp.call("tools/call", {
+      name: "delegate",
+      arguments: { prompt: "HOLD:stopme", context: "fresh" },
+      _meta: meta,
+    });
+    const run3Id = text(record(json(mcpText(stopTargetResp))).id);
+    await waitFor(
+      () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:stopme"),
+      15_000,
+    );
+    const stopCall = await mcp.call("tools/call", {
+      name: "agent_runs",
+      arguments: { action: "stop", id: run3Id },
+      _meta: meta,
+    });
+    assert.notEqual(record(stopCall.result).isError, true, mcpText(stopCall));
+    await waitFor(async () => {
+      const inspectStopped = await mcp.call("tools/call", {
+        name: "agent_runs",
+        arguments: { action: "inspect", id: run3Id },
+        _meta: meta,
+      });
+      const body = mcpText(inspectStopped);
+      return /^Agent run \S+: (?:stopped|cancelled)\b/m.test(body) ? body : undefined;
+    }, 15_000);
+
+    // Drain the stop completion notice if queued, then close MCP server and verify reconnect preserves saved runs without redelivering.
+    await runHook({
+      hookEventName: "Stop",
+      conversationId: convId,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    await mcp.close();
+
+    const mcp2 = await startMcpServer(t, extraEnv);
+    await runHook({ hookEventName: "SessionStart", conversationId: convId, cwd: workspace });
+    const reconnectedList = await mcp2.call("tools/call", {
+      name: "agent_runs",
+      arguments: { action: "list" },
+      _meta: meta,
+    });
+    assert.match(mcpText(reconnectedList), new RegExp(run2Id));
+    assert.match(mcpText(reconnectedList), new RegExp(run3Id));
+    const afterReconnectStop = await runHook({
+      hookEventName: "Stop",
+      conversationId: convId,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.deepEqual(afterReconnectStop, {});
+    await mcp2.close();
+  },
+);
+
+nodeTest(
+  "agy MCP server enforces readOnly write-blocking and delivers Overseer checkpoints for agent_runs approval",
+  async (t) => {
+    const agentDir = isolatedAgent(t);
+    const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-overseer-root-"));
+    const gitRepo = path.join(testRoot, "repo");
+    const skepticLog = path.join(testRoot, "skeptic.log");
+    mkdirSync(path.join(gitRepo, "src"), { recursive: true });
+    t.after(() => rmSync(testRoot, { recursive: true, force: true }));
+
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: gitRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: gitRepo });
+    writeFileSync(path.join(gitRepo, "src", "timer.ts"), "export const INTERVAL_MS = 0;\n");
+    execFileSync("git", ["add", "."], { cwd: gitRepo });
+    execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: gitRepo });
+
+    writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({
+        defaultProvider: "overseer-fixture",
+        defaultModel: "native-overseer",
+        defaultThinkingLevel: "off",
+        extensions: [path.join(repoRoot, "test/fixtures/overseer-steer-provider.ts")],
+        defaultProjectTrust: "always",
+        retry: { enabled: false },
+        compaction: { enabled: false },
+        subagents: {
+          overseer: {
+            enabled: true,
+            judge: "overseer-skeptic-fixture/grounded-skeptic",
+          },
+        },
+      }),
+    );
+
+    const mcp = await startMcpServer(t, {
+      OVERSEER_TEST_REPO: gitRepo,
+      OVERSEER_TEST_SKEPTIC_LOG: skepticLog,
+      PI_OFFLINE: "1",
+    });
+    const convId = "conv-overseer-22223333";
+    const meta = {
+      "antigravity.google/conversation_id": convId,
+      "antigravity.google/root_conversation_id": convId,
+    };
+    await runHook({ hookEventName: "SessionStart", conversationId: convId, cwd: gitRepo });
+    const { wakeLog } = installFakeAgentApiWake(testRoot, convId);
+
+    // 1. Real readOnly write tool_call is blocked in the child without creating src/blocked.ts.
+    const roResp = await mcp.call("tools/call", {
+      name: "delegate",
+      arguments: { prompt: "READ_ONLY_TRY_WRITE", readOnly: true },
+      _meta: meta,
+    });
+    const roRunId = text(record(json(mcpText(roResp))).id);
+    const roWake = await waitFor(
+      () =>
+        readJsonLines(wakeLog).find((entry) => {
+          const argv = entry.argv;
+          return Array.isArray(argv) && text(argv[4]).includes(roRunId);
+        }),
+      15_000,
+    );
+    assert.ok(Array.isArray(roWake.argv));
+    assert.match(text(roWake.argv[4]), /BLOCKED_AS_EXPECTED/);
+    assert.equal(existsSync(path.join(gitRepo, "src", "blocked.ts")), false);
+
+    // 2. Real Overseer checkpoint pause wakes agy via agentapi, and agent_runs continue (without prompt) approves and resumes.
+    const loopResp = await mcp.call("tools/call", {
+      name: "delegate",
+      arguments: { prompt: "TOOL_ERROR_LOOP" },
+      _meta: meta,
+    });
+    const loopRunId = text(record(json(mcpText(loopResp))).id);
+    const checkpointWake = await waitFor(
+      () =>
+        readJsonLines(wakeLog).find((entry) => {
+          const argv = entry.argv;
+          return (
+            Array.isArray(argv) &&
+            text(argv[2]).startsWith("--title=Overseer checkpoint") &&
+            text(argv[4]).includes(loopRunId)
+          );
+        }),
+      15_000,
+    );
+    assert.ok(Array.isArray(checkpointWake.argv));
+    assert.match(text(checkpointWake.argv[4]), /Overseer checkpoint paused child run/);
+
+    const approveResp = await mcp.call("tools/call", {
+      name: "agent_runs",
+      arguments: { action: "continue", id: loopRunId },
+      _meta: meta,
+    });
+    assert.notEqual(record(approveResp.result).isError, true, mcpText(approveResp));
+    assert.equal(record(json(mcpText(approveResp))).receipt, "checkpoint-approved");
+
+    const settledWake = await waitFor(
+      () =>
+        readJsonLines(wakeLog).find((entry) => {
+          const argv = entry.argv;
+          return (
+            Array.isArray(argv) &&
+            text(argv[2]).startsWith("--title=Child run completed") &&
+            text(argv[4]).includes(loopRunId)
+          );
+        }),
+      15_000,
+    );
+    assert.ok(Array.isArray(settledWake.argv));
+    assert.match(text(settledWake.argv[4]), /RECOVERED_AFTER_ERROR_STEER/);
   },
 );

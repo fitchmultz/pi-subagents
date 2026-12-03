@@ -2,13 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-  inspectActorClaim,
-  possiblyLive,
-  ensureActor,
-  ownIdentity,
-  parkFailure,
-} from "./process.ts";
+import { ensureActor, ownIdentity } from "./process.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
   publishAttachment,
@@ -18,39 +12,23 @@ import {
 } from "./attachment.ts";
 import { isChild, errorText, managedHost, retainsChildren } from "./host.ts";
 import { serveParked } from "./parking.ts";
-import { attachmentSchema, commandSchema, type Launch } from "./contracts.ts";
+import { attachmentSchema, type Launch } from "./contracts.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
-import {
-  enqueue,
-  latest,
-  launchAt,
-  list,
-  read,
-  runDirectory,
-  ownerDirectory,
-  conversation,
-  successor,
-  write,
-} from "./storage.ts";
+import { enqueue, ownerDirectory, read, write } from "./storage.ts";
 import { settle } from "./notifications.ts";
 import { prepareLaunch } from "./launch.ts";
-import { renderReceipt, renderInventory, renderInspection } from "./view.ts";
+import { renderReceipt } from "./view.ts";
 import { CompletionCoordinator } from "./completion-coordinator.ts";
 import { savedContinuation } from "./saved.ts";
-import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
+import { executeOwnerRuns } from "./run-controls.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
 import { executionCwd } from "./cwd.ts";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
-import { notifyInventory } from "./inventory-events.ts";
 import { OverseerController } from "./overseer.ts";
 import { attachParentSkeptic } from "./overseer-parent-skeptic.ts";
-import { resolveActiveEscalation } from "./overseer-pause.ts";
 import type { Observer } from "./observe.ts";
-
-const CONTINUE_PROMPT_REQUIRED =
-  'continue requires the entire new prompt. Pass prompt or use action: "inspect" to check whether the run is paused at a checkpoint.';
 
 export interface AgentUI {
   readonly Observer?: typeof Observer;
@@ -237,104 +215,10 @@ class AgentRuntime {
       note: "Launch accepted, not completion or native receipt publication. Completion arrives as a notification; do other work or end the turn instead of polling.",
     });
   }
-  private async retryContinuation(launch: Launch, input: RunsInput) {
-    const claim = inspectActorClaim(this.base, launch);
-    const command = read(
-      path.join(conversation(this.base, launch), "commands", `${launch.id}.json`),
-      commandSchema,
-    );
-    if (
-      input.prompt !== launch.prompt ||
-      possiblyLive(claim) ||
-      command?.id !== launch.id ||
-      command.runId !== launch.id ||
-      command.action !== "run"
-    ) {
-      throw new Error(
-        `Run ${launch.id} is awaiting native admission. Retry requires the exact saved prompt, its existing queued Run command, and no live actor. Missing commands or ambiguous process claims require inspection. Admission or a canonical result arrives without polling: end the turn or do other work until the completion notification, then inspect once before sending another prompt. No new continuation was launched.`,
-      );
-    }
-    await ensureActor(this.base, launch, this.shutdown.signal);
-    return renderReceipt(this.base, launch, this.ctx, { receipt: "continuation" });
-  }
   private activeOverseerLaunch() {
     return this.overseer.current.enabled
       ? { enabled: true as const, judge: this.overseer.current.judge }
       : undefined;
-  }
-  private continuePausedCheckpoint(launch: Launch, prompt: string | undefined) {
-    const trimmed = prompt?.trim();
-    const steer =
-      trimmed !== undefined && trimmed.length > 0
-        ? { id: randomUUID(), prompt: trimmed }
-        : undefined;
-    const released = resolveActiveEscalation(this.base, launch, "approved", steer);
-    if (released === undefined) {
-      return;
-    }
-    if (steer !== undefined) {
-      enqueue(this.base, launch, { action: "steer", prompt: steer.prompt, id: steer.id });
-    }
-    notifyInventory(this.base, launch.id);
-    if (steer !== undefined) {
-      return renderReceipt(this.base, launch, this.ctx, {
-        receipt: "guidance",
-        command: steer.id,
-        note: "Checkpoint released with steering correction queued (queue acceptance is not actual completion or model consumption).",
-      });
-    }
-    return renderReceipt(this.base, launch, this.ctx, {
-      receipt: "checkpoint-approved",
-      note: "Checkpoint approved; child released to continue.",
-    });
-  }
-  private continueLiveGuidance(launch: Launch, prompt: string | undefined) {
-    if (runEscalation(this.base, launch, "running") !== undefined) {
-      const receipt = this.continuePausedCheckpoint(launch, prompt);
-      if (receipt !== undefined) {
-        return receipt;
-      }
-    }
-    if (prompt === undefined) {
-      throw new Error(CONTINUE_PROMPT_REQUIRED);
-    }
-    const command = enqueue(this.base, launch, { action: "steer", prompt });
-    return renderReceipt(this.base, launch, this.ctx, {
-      receipt: "guidance",
-      command,
-      note: "Guidance queued, not actual completion or model consumption.",
-    });
-  }
-  private async continue(launch: Launch, input: RunsInput) {
-    if (!fs.existsSync(launch.sessionFile)) {
-      throw new Error("Missing saved native session; no process was launched.");
-    }
-    const state = readRunState(this.base, launch);
-    if (state.kind === "saved-unadmitted") {
-      if (input.prompt === undefined) {
-        throw new Error(CONTINUE_PROMPT_REQUIRED);
-      }
-      return this.retryContinuation(launch, input);
-    }
-    const claim = state.kind === "admitted" ? inspectActorClaim(this.base, launch) : undefined;
-    if (continuationDecision(state, possiblyLive(claim)) === "guidance") {
-      return this.continueLiveGuidance(launch, input.prompt);
-    }
-    if (input.prompt === undefined) {
-      throw new Error(CONTINUE_PROMPT_REQUIRED);
-    }
-    parkFailure(this.base, launch);
-    const next = successor(this.base, launch, input.prompt, {
-      overseer: this.activeOverseerLaunch() ?? null,
-    });
-    if (!next) {
-      return renderReceipt(this.base, latest(this.base, launch), this.ctx, {
-        receipt: "existing-successor",
-      });
-    }
-    enqueue(this.base, next, { action: "run" });
-    await ensureActor(this.base, next, this.shutdown.signal);
-    return renderReceipt(this.base, next, this.ctx, { receipt: "continuation" });
   }
   private async continueSaved(input: RunsInput & { id: string }, context: ExtensionContext) {
     if (input.prompt === undefined) {
@@ -358,29 +242,19 @@ class AgentRuntime {
   }
   private async runs(input: RunsInput, context: ExtensionContext) {
     await this.attachedOwner();
-    if (input.action === "list") {
-      const all = list(this.base).map((id) => launchAt(this.base, id, this.owner));
-      return renderInventory(this.base, all, this.ctx, input);
-    }
-    this.completion.scan();
-    if (input.id === undefined) {
-      throw new Error("id is required.");
-    }
-    if (
-      input.action === "continue" &&
-      !fs.existsSync(path.join(runDirectory(this.base, input.id), "launch.json"))
-    ) {
-      return this.continueSaved({ ...input, id: input.id }, context);
-    }
-    const original = launchAt(this.base, input.id, this.owner);
-    if (input.action === "inspect") {
-      return renderInspection(this.base, original, this.ctx, input);
-    }
-    const launch = latest(this.base, original);
-    if (input.action === "stop") {
-      return this.stop(launch);
-    }
-    return this.continue(launch, input);
+    return executeOwnerRuns(
+      {
+        base: this.base,
+        owner: this.owner,
+        shutdown: this.shutdown.signal,
+        ctx: this.ctx,
+        activeOverseer: () => this.activeOverseerLaunch() ?? null,
+        scanCompletions: () => this.completion.scan(),
+        report: (message) => this.reporter.report(undefined, message),
+        continueSaved: (savedInput) => this.continueSaved(savedInput, context),
+      },
+      input,
+    );
   }
   register(): void {
     if (!this.child) {

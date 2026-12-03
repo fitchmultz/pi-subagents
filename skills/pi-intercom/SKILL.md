@@ -10,7 +10,8 @@ description: "Discover eligible local, cross-device, and Antigravity sessions, s
 tool (note: an unrelated third-party `npm:pi-intercom` package also registers an
 `intercom` tool and `pi-intercom` skill, so do not load both together). The
 `intercom` tool is eager on every Pi session (mains and children)
-and on Antigravity (`agy`) IDE sessions via the bundled MCP bridge. There is no
+and on Antigravity (`agy`) IDE sessions via the bundled MCP bridge (which also
+exposes `delegate` and `agent_runs` to main Antigravity sessions). There is no
 loader, separate child supervisor tool, workflow UI, or topic registry.
 
 1. Use `intercom({action:"list"})` before choosing a peer. It prints the main

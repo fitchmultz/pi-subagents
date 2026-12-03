@@ -49,6 +49,9 @@ Fresh context is the default. Fork uses the native conversation, including
 historical tool calls and results; restricting a child's authority does not erase
 the parent's evidence. Native Pi system/tool instructions and applicable project
 resources still apply. Forking does not authorize nested delegation.
+Antigravity (`agy`) MCP sessions have no native Pi `.jsonl` journal to fork, so
+they accept `context: "fresh"` (or an omitted/`null` `context`) and reject
+`context: "fork"` explicitly; see [Antigravity (`agy`) peer adapter](intercom.md#antigravity-agy-peer-adapter).
 
 A fork child has its own session id. Its session header also records, as
 `cacheSessionId`, the session id under which the copied conversation was sent to
@@ -74,10 +77,15 @@ its final turn and stops any remaining children; it does not wait for their resu
 
 Only a main may delegate. Children cannot bypass the restriction through a hidden
 tool or programmatic invocation of `delegate` or `agent_runs`.
+Main Antigravity (`agy`) sessions receive `delegate` and `agent_runs` alongside
+`intercom` over the bundled MCP server, with runs owned by `agy-<conversationId>`
+and completions/checkpoints delivered through the same `agentapi` wake and hook
+queue path as inbound Intercom messages.
 
 ## `agent_runs`
 
-Saved runs belong to the native main session that launched them, not its cwd,
+Saved runs belong to the main session that launched them (`sessionId` on Pi or
+`agy-<conversationId>` on Antigravity), not its cwd,
 project, display name, or a different session forked from its history.
 Live guidance and saved-run successors keep the child's saved effort even if the
 parent's effort has changed.

@@ -127,8 +127,12 @@ export class ParkedSessions<T extends ParkablePeer> {
   registered(id: string, previous?: T): void {
     this.registeredWake(previous);
     this.flush(id, previous?.parked?.retained ?? []);
+    const current = this.sessions.get(id);
+    if (!current || current.info.parentSessionId !== undefined) {
+      return;
+    }
     for (const child of this.sessions.values()) {
-      if (nativePeerId(child.info.rootSessionId ?? "") === id) {
+      if (this.main(child) === current) {
         this.wake(child);
       }
     }
@@ -262,7 +266,16 @@ export class ParkedSessions<T extends ParkablePeer> {
     );
   }
   private main(child: T): T | undefined {
-    const main = this.sessions.get(nativePeerId(child.info.rootSessionId ?? ""));
-    return main?.parking === true && main.parked === undefined ? main : undefined;
+    const rootId = child.info.rootSessionId;
+    if (rootId === undefined || rootId === "") {
+      return undefined;
+    }
+    const main = this.sessions.get(nativePeerId(rootId)) ?? this.sessions.get(rootId);
+    return main?.parking === true &&
+      main.parked === undefined &&
+      main.info.parentSessionId === undefined &&
+      (main.info.rootSessionId ?? main.info.id) === rootId
+      ? main
+      : undefined;
   }
 }
