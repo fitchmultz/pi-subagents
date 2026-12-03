@@ -7,11 +7,7 @@ import { publishAttachment } from "../../src/agent/attachment.ts";
 import type { Launch, Result } from "../../src/agent/contracts.ts";
 import type { Completion } from "../../src/agent/notifications.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
-import {
-  executeOwnerDelegate,
-  refuseIfAborted,
-  releaseOwnerAttachment,
-} from "../../src/agent/run-controls.ts";
+import { executeOwnerDelegate, releaseOwnerAttachment } from "../../src/agent/run-controls.ts";
 import { write } from "../../src/agent/storage.ts";
 import { AgyAgentOwner } from "../../src/pi-intercom/agy/agent-runs.ts";
 import { formatAgyAgentNotice } from "../../src/pi-intercom/agy/delivery.ts";
@@ -515,7 +511,6 @@ nodeTest(
 
     const preAborted = new AbortController();
     preAborted.abort();
-    assert.throws(() => refuseIfAborted(preAborted.signal, "Stopped early."), /Stopped early\./);
 
     let prepareCalled = false;
     await assert.rejects(

@@ -39,7 +39,7 @@ const CONTINUE_PROMPT_REQUIRED =
 const LAUNCH_ACCEPTED_NOTE =
   "Launch accepted, not completion or native receipt publication. Completion arrives as a notification; do other work or end the turn instead of polling.";
 
-export function refuseIfAborted(signal: AbortSignal | undefined, message: string): void {
+function refuseIfAborted(signal: AbortSignal | undefined, message: string): void {
   if (signal?.aborted === true) {
     throw new Error(message);
   }
