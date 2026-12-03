@@ -1,13 +1,21 @@
 import * as path from "node:path";
 import type * as shSyntax from "sh-syntax";
-import type { CallExpr, File, Redirect, ShOptions, Stmt, Word, WordPart } from "sh-syntax";
+import type {
+  CallExpr,
+  File,
+  IParseError,
+  Redirect,
+  ShOptions,
+  Stmt,
+  Word,
+  WordPart,
+} from "sh-syntax";
 import {
   MAX_SHELL_NESTING,
   SHELL_COMMANDS,
   extractInlineScript,
-  foldLineContinuations,
   parseShellRunnerArgs,
-  tokenizeFallbackSegments,
+  tokenizeUnparseableStatement,
   unwrapCommandTokens,
 } from "./overseer-bash-wrappers.ts";
 
@@ -474,15 +482,59 @@ async function inspectShellRedirs(
   return false;
 }
 
-async function scanFallbackLine(
+function isParseErrorWithOffset(error: unknown): error is IParseError & {
+  readonly pos: { readonly offset: number };
+} {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    "pos" in error &&
+    typeof error.pos === "object" &&
+    error.pos !== null &&
+    "offset" in error.pos &&
+    typeof error.pos.offset === "number"
+  );
+}
+
+interface PrefixRecovery {
+  readonly parsed?: ParsedShell;
+  readonly consumedEnd: number;
+}
+
+async function recoverValidPrefix(sh: ShSyntax, source: string): Promise<PrefixRecovery> {
+  let charOffset = 0;
+  try {
+    const ast = await sh.parse(source, { variant: sh.LangVariant.LangBash });
+    return { parsed: { ast, source }, consumedEnd: source.length };
+  } catch (error) {
+    if (isParseErrorWithOffset(error) && error.pos.offset > 0) {
+      charOffset = sh.createSourceIndex(source)(error.pos.offset);
+    }
+  }
+  if (charOffset <= 0) {
+    return { consumedEnd: 0 };
+  }
+  const directSlice = source.slice(0, charOffset);
+  const directParsed = directSlice.trim() === "" ? undefined : await parseShellAst(sh, directSlice);
+  if (directParsed !== undefined) {
+    return { parsed: directParsed, consumedEnd: charOffset };
+  }
+  const wordBoundarySlice = directSlice.replace(/\S+$/u, "");
+  if (wordBoundarySlice.trim() === "") {
+    return { consumedEnd: 0 };
+  }
+  const boundaryParsed = await parseShellAst(sh, wordBoundarySlice);
+  return boundaryParsed === undefined
+    ? { consumedEnd: 0 }
+    : { parsed: boundaryParsed, consumedEnd: wordBoundarySlice.length };
+}
+
+async function scanFallbackTokens(
   sh: ShSyntax,
-  line: string,
+  fragment: string,
   context: ScanContext,
 ): Promise<boolean> {
-  if (context.failClosedOnUnparseable) {
-    return true;
-  }
-  for (const rawTokens of tokenizeFallbackSegments(line)) {
+  for (const rawTokens of tokenizeUnparseableStatement(fragment)) {
     const cmdTokens = await unwrapCommandTokens(rawTokens, context.depth, (raw) =>
       splitEnvString(sh, raw),
     );
@@ -494,31 +546,39 @@ async function scanFallbackLine(
   return false;
 }
 
-async function scanUnparseableLines(
+async function scanUnparseableScript(
   sh: ShSyntax,
   command: string,
   context: ScanContext,
 ): Promise<boolean> {
-  const folded = foldLineContinuations(command);
-  let sawLine = false;
-  for (const line of folded.split(/\r?\n/u)) {
-    const trimmed = line.trim();
-    if (trimmed === "" || trimmed.startsWith("#")) {
-      continue;
+  if (context.failClosedOnUnparseable) {
+    return true;
+  }
+  let remaining = command;
+  while (remaining.trim() !== "") {
+    const whole = await parseShellAst(sh, remaining);
+    if (whole !== undefined) {
+      return await scanParsedAst(sh, whole, context);
     }
-    sawLine = true;
-    const parsed = await parseShellAst(sh, trimmed);
-    if (parsed !== undefined) {
-      if (await scanParsedAst(sh, parsed, context)) {
+    const prefix = await recoverValidPrefix(sh, remaining);
+    if (prefix.parsed !== undefined) {
+      if (await scanParsedAst(sh, prefix.parsed, context)) {
         return true;
       }
+      remaining = remaining.slice(prefix.consumedEnd);
       continue;
     }
-    if (await scanFallbackLine(sh, trimmed, context)) {
+    const newlineIndex = remaining.indexOf("\n");
+    const brokenLine = newlineIndex === -1 ? remaining : remaining.slice(0, newlineIndex);
+    if (await scanFallbackTokens(sh, brokenLine, context)) {
       return true;
     }
+    if (newlineIndex === -1) {
+      break;
+    }
+    remaining = remaining.slice(newlineIndex + 1);
   }
-  return !sawLine && context.failClosedOnUnparseable;
+  return false;
 }
 
 async function scanParsedAst(
@@ -550,7 +610,7 @@ async function scanBash(sh: ShSyntax, command: string, context: ScanContext): Pr
   }
   const parsed = await parseShellAst(sh, command);
   if (parsed === undefined) {
-    return await scanUnparseableLines(sh, command, context);
+    return await scanUnparseableScript(sh, command, context);
   }
   return await scanParsedAst(sh, parsed, context);
 }

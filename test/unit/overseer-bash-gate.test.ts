@@ -213,6 +213,16 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "git push --no-verify\\\n origin main\nfi",
       "git commit -\\\nn\nfi",
       "git -C \\\nrepo commit -n\nfi",
+      'gh pr merge 42 -b "line1\nline2" --admin\nfi',
+      'git commit -m "line1\nline2" --no-verify\nfi',
+      "# note \\\ngh pr merge 42 --admin\nfi",
+      'gh pr merge 42 -b "don\'t" \\\n--admin\nfi',
+      'git commit -m "don\'t" \\\n--no-verify\nfi',
+      'gh pr merge 42 -b "line1\nline2" --admin $((1+',
+      'FOO=1 git commit -n -m "a;b" && gh pr merge 42 --admin $((1+',
+      'git commit -m "" --no-verify $((1+',
+      "git push --no-verify ${unclosed",
+      "fi\ngit push --no-verify",
     ]) {
       assert.equal(
         await hasProtectionBypassFlag(excerpt),
@@ -230,6 +240,8 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "git push origin -- --no-verify $((1+",
       "git push origin main\nfi",
       "echo ((",
+      'echo "line1\ngit push --no-verify\nline3"\nfi',
+      'echo "line1\ngit push --no-verify\nline3" $((1+',
     ]) {
       assert.equal(
         await hasProtectionBypassFlag(nonBypass),
