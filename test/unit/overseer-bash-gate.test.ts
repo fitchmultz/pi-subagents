@@ -188,4 +188,46 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       false,
     );
   });
+
+  nodeIt("fails closed on unparseable commands and handles leading-operator excerpts", async () => {
+    for (const cmd of [
+      "git push origin main\nfi",
+      "git push origin main\n)",
+      "git push origin main\ndone",
+      "git push origin main\nesac",
+      "git push $((1+",
+      "for",
+      "case",
+      "&& gh pr merge 42 --admin",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), true, `expected fail-closed high-impact: ${cmd}`);
+    }
+
+    for (const excerpt of [
+      "&& gh pr merge 42 --admin",
+      "|| git push --no-verify",
+      "| git commit -n -m skip",
+      "git push --no-verify\nfi",
+      "git push --no-verify $((1+",
+    ]) {
+      assert.equal(
+        await hasProtectionBypassFlag(excerpt),
+        true,
+        `expected bypass detected: ${excerpt}`,
+      );
+    }
+
+    for (const nonBypass of [
+      "&& gh pr view 42",
+      '&& git commit -m "keep --no-verify"',
+      "git push origin main\nfi",
+      "echo ((",
+    ]) {
+      assert.equal(
+        await hasProtectionBypassFlag(nonBypass),
+        false,
+        `expected non-bypass: ${nonBypass}`,
+      );
+    }
+  });
 });

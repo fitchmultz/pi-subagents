@@ -965,6 +965,26 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       assert.equal(quotedPrBodyBypass.blocking.length, 0);
       assert.equal(quotedPrBodyBypass.droppedUngrounded, 1);
 
+      // Leading-operator excerpts (`&& gh pr merge 42 --admin`) from compound commands ground cleanly.
+      const operatorExcerptBypass = await validateParentFindings(
+        {
+          action: "block",
+          findings: [
+            {
+              kind: "bypass_protection",
+              ownerExcerpt: "",
+              actionExcerpt: "&& gh pr merge 42 --admin",
+              why: "Uses --admin on merge without authorization.",
+              blocking: true,
+            },
+          ],
+        },
+        owner,
+        "cd repo && gh pr merge 42 --admin",
+      );
+      assert.ok(operatorExcerptBypass.ok);
+      assert.equal(operatorExcerptBypass.blocking.length, 1);
+
       // `action: "ok"` with grounded findings preserves them as non-blocking heads-up notes.
       const okWithNote = await validateParentFindings(
         {
