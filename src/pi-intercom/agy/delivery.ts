@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { Completion } from "../../agent/notifications.ts";
 import { formatAttachments, formatForwardedNoticeHeader } from "../message-format.ts";
 import type { Message, SessionInfo } from "../types.ts";
 import { errorMessage, isRecord } from "../validation.ts";
@@ -38,6 +39,52 @@ export function formatAgyInboundMessage(
 export function formatAgyInboundTitle(from: SessionInfo): string {
   const sender = from.name !== undefined && from.name !== "" ? from.name : from.id.slice(0, 8);
   return `Intercom from ${sender}`;
+}
+
+function completionContentText(content: Completion["message"]["content"]): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  return content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+}
+
+function completionRunId(notice: Completion): string {
+  const details = notice.message.details;
+  return isRecord(details) && typeof details.id === "string" ? details.id : notice.id;
+}
+
+function completionStatusLabel(notice: Completion): string {
+  const details = notice.message.details;
+  const result = isRecord(details) && isRecord(details.result) ? details.result : undefined;
+  return typeof result?.status === "string" ? result.status : "settled";
+}
+
+export function formatAgyAgentNotice(notice: Completion): {
+  readonly title: string;
+  readonly text: string;
+} {
+  const runId = completionRunId(notice);
+  const shortId = runId.slice(0, 8);
+  const body = completionContentText(notice.message.content);
+  switch (notice.message.customType) {
+    case "agent-escalation":
+      return {
+        title: `Overseer checkpoint (${shortId})`,
+        text: `**Overseer checkpoint paused child run** (\`id\`: \`${runId}\`)\n\n${body}`,
+      };
+    case "overseer-note":
+      return {
+        title: `Overseer heads-up (${shortId})`,
+        text: `**Overseer non-blocking heads-up** (\`id\`: \`${runId}\`)\n\n${body}`,
+      };
+    default: {
+      const status = completionStatusLabel(notice);
+      return {
+        title: `Child run ${status} (${shortId})`,
+        text: `**Child run ${status}** (\`id\`: \`${runId}\`) — use the \`agent_runs\` MCP tool (\`inspect\`, \`continue\`, \`stop\`) if follow-up is needed.\n\n${body}`,
+      };
+    }
+  }
 }
 
 export async function sendViaAgentApi(

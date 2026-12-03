@@ -8,7 +8,9 @@ description: "Delegate one complete assignment to a native Pi child; inspect, co
 Use the eager `delegate` and `agent_runs` tools from `@fitchmultz/pi-subagents`
 (which also bundles the eager `intercom` tool—no additional package is needed
 for Intercom; avoid loading the unrelated third-party `npm:pi-intercom` package
-alongside it). There is one agent type and no profile discovery,
+alongside it). Main Antigravity (`agy`) IDE sessions also receive
+`delegate` and `agent_runs` alongside `intercom` via the bundled `agy` MCP
+bridge. There is one agent type and no profile discovery,
 loader, role body, chain DSL, or nested delegation.
 
 ## Assignment
@@ -26,7 +28,9 @@ readable references, scope and files, authority and non-goals, verification venu
 expected result, and stop boundary. Do not rely on a hidden profile to add them.
 
 Fresh context is default; `context:"fork"` preserves the native conversation,
-including prior tool results. A forked child still cannot delegate. Optional
+including prior tool results (Pi main sessions only—Antigravity sessions have no
+native Pi journal to fork, so pass `context:"fresh"` or omit `context` from
+Antigravity). A forked child still cannot delegate. Optional
 `cwd`, `model`, and `thinking` are explicit launch overrides; do not change global
 auth/model settings to implement an override. `thinking` accepts `off`, `minimal`,
 `low`, `medium`, `high`, `xhigh`, or `max`. Omit it to inherit the parent's effort.
@@ -71,7 +75,8 @@ invocation exits after its final turn and stops any remaining children.
 - `stop` requests termination (and releases any active checkpoint pause). Inspect
   actual process evidence; request acceptance does not prove actor or command exit.
 
-Use IDs returned by the tools. Runs belong to their native main session, not a
+Use IDs returned by the tools. Runs belong to their main session (`sessionId`
+in Pi or `agy-<conversationId>` in Antigravity), not a
 cwd, project, name, or forked copy of its transcript. Resume the same main for
 ownership. Do not delete ambiguous launch state to force another attempt.
 

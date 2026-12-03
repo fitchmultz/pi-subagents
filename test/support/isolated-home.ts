@@ -22,5 +22,16 @@ process.env.HOME = root;
 process.env.PI_INTERCOM_RUNTIME_DIR =
   suiteRoot === undefined ? join(root, "ic") : join(suiteRoot, `i${root.slice(-6)}`);
 delete process.env.PI_CODING_AGENT_DIR;
+delete process.env.PI_PROVIDER;
+delete process.env.PI_MODEL;
+delete process.env.PI_REASONING_LEVEL;
+delete process.env.PI_SESSION_ID;
+delete process.env.PI_SESSION_FILE;
+delete process.env.PI_RESTART_SOCKET;
 delete process.env.PI_INTERCOM_ROOT_SESSION_ID;
 delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+for (const key of Object.keys(process.env)) {
+  if (key.endsWith("_API_KEY") || key === "ANTHROPIC_AUTH_TOKEN" || key === "HF_TOKEN") {
+    delete process.env[key];
+  }
+}

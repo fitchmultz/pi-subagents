@@ -3,11 +3,17 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import type { Launch, OverseerLaunch } from "./contracts.ts";
+import { overseerLiveStateSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
-import { captureOwnerContext } from "./overseer.ts";
-import { runDirectory, write } from "./storage.ts";
+import {
+  OVERSEER_STATE_FILE,
+  captureOwnerContext,
+  overseerFromSettings,
+  prepareOverseerFromState,
+} from "./overseer.ts";
+import { read, runDirectory, write } from "./storage.ts";
+import { isRecord } from "../shared/unknown.ts";
 
 export interface LaunchContext {
   readonly cwd: string;
@@ -22,6 +28,8 @@ export interface LaunchContext {
     "getSessionId" | "getSessionFile" | "getHeader" | "getBranch"
   >;
 }
+
+type ModelRegistryView = LaunchContext["modelRegistry"];
 
 function selectedThinking(
   requested: ThinkingLevel | undefined,
@@ -48,7 +56,7 @@ function modelRecoveryHint(registry: LaunchContext["modelRegistry"], provider: s
 
 function resolveExplicitModel(
   spec: string,
-  context: LaunchContext,
+  registry: ModelRegistryView,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
 ) {
   const slash = spec.indexOf("/");
@@ -57,25 +65,25 @@ function resolveExplicitModel(
   }
   const provider = spec.slice(0, slash);
   const rest = spec.slice(slash + 1);
-  const direct = context.modelRegistry.find(provider, rest);
+  const direct = registry.find(provider, rest);
   if (direct) {
     return { model: direct, suffix: undefined };
   }
   if (typeof sdk.resolveModelReference === "function") {
     const resolved = sdk.resolveModelReference(
       { text: spec, provider, thinkingSuffix: "strict", fuzzy: false },
-      context.modelRegistry.getAll(),
+      registry.getAll(),
       () => true,
     );
     if (resolved.status !== "resolved") {
       throw new Error(
-        `Model ${spec} is unavailable; no fallback was used. ${modelRecoveryHint(context.modelRegistry, provider)}`,
+        `Model ${spec} is unavailable; no fallback was used. ${modelRecoveryHint(registry, provider)}`,
       );
     }
     return { model: resolved.model, suffix: resolved.thinkingLevel };
   }
   throw new Error(
-    `Model ${spec} is unavailable; no fallback was used. ${modelRecoveryHint(context.modelRegistry, provider)} This host supports literal IDs only. If you intended a thinking suffix, update Pi for native thinking-suffix support.`,
+    `Model ${spec} is unavailable; no fallback was used. ${modelRecoveryHint(registry, provider)} This host supports literal IDs only. If you intended a thinking suffix, update Pi for native thinking-suffix support.`,
   );
 }
 
@@ -86,13 +94,13 @@ function selectedModel(
     defaultThinking?: ThinkingLevel | undefined;
     thinking: ThinkingLevel;
   },
-  context: LaunchContext,
+  context: Pick<LaunchContext, "model" | "modelRegistry">,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
 ) {
   const { input, defaultModel, defaultThinking, thinking } = options;
   if (input.model === undefined) {
     if (defaultModel !== undefined) {
-      const resolved = resolveExplicitModel(defaultModel, context, sdk);
+      const resolved = resolveExplicitModel(defaultModel, context.modelRegistry, sdk);
       return {
         model: resolved.model,
         thinking: input.thinking ?? resolved.suffix ?? defaultThinking ?? thinking,
@@ -103,11 +111,27 @@ function selectedModel(
     }
     return { model: context.model, thinking: selectedThinking(input.thinking, thinking) };
   }
-  const resolved = resolveExplicitModel(input.model, context, sdk);
+  const resolved = resolveExplicitModel(input.model, context.modelRegistry, sdk);
   return {
     model: resolved.model,
     thinking: selectedThinking(input.thinking, thinking, resolved.suffix),
   };
+}
+
+function unattachedTrust(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  cwd: string,
+  agentDir: string,
+): boolean {
+  if (!sdk.hasTrustRequiringProjectResources(cwd)) {
+    return true;
+  }
+  const remembered = new sdk.ProjectTrustStore(agentDir).get(cwd);
+  if (remembered !== null) {
+    return remembered;
+  }
+  const settings = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: false });
+  return settings.getDefaultProjectTrust() === "always";
 }
 
 function targetTrust(
@@ -119,15 +143,7 @@ function targetTrust(
   if (fs.realpathSync(cwd) === fs.realpathSync(context.cwd)) {
     return context.isProjectTrusted();
   }
-  if (!sdk.hasTrustRequiringProjectResources(cwd)) {
-    return true;
-  }
-  const remembered = new sdk.ProjectTrustStore(agentDir).get(cwd);
-  if (remembered !== null) {
-    return remembered;
-  }
-  const settings = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: false });
-  return settings.getDefaultProjectTrust() === "always";
+  return unattachedTrust(sdk, cwd, agentDir);
 }
 
 function cacheSessionId(
@@ -238,6 +254,138 @@ export async function prepareLaunch(options: {
       readOnly: input.readOnly,
       ownerContext,
       overseer: options.overseer,
+    }),
+    createdAt: Date.now(),
+  };
+  write(path.join(directory, "launch.json"), launch, true);
+  return launch;
+}
+
+function resolveHeadlessOverseer(base: string, rawSettings: unknown) {
+  const fromSettings = overseerFromSettings(isRecord(rawSettings) ? rawSettings : undefined);
+  const live = read(path.join(base, OVERSEER_STATE_FILE), overseerLiveStateSchema);
+  return prepareOverseerFromState(
+    live === undefined
+      ? fromSettings
+      : { ...fromSettings, enabled: live.enabled, judge: live.judge },
+  );
+}
+
+async function resolveHeadlessSelection(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  services: Awaited<ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>>,
+  input: DelegateInput,
+  prepared: ReturnType<typeof prepareOverseerFromState>,
+) {
+  const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
+  const fallbackThinking = services.settingsManager.getDefaultThinkingLevel() ?? "medium";
+  if (input.model !== undefined || prepared.defaultModel !== undefined) {
+    const chosen = selectedModel(
+      {
+        input,
+        defaultModel: prepared.defaultModel,
+        defaultThinking: prepared.defaultThinking,
+        thinking: fallbackThinking,
+      },
+      { model: undefined, modelRegistry },
+      sdk,
+    );
+    const perModel = services.settingsManager.getModelThinkingLevel(
+      chosen.model.provider,
+      chosen.model.id,
+    );
+    const explicit = input.thinking !== undefined || chosen.thinking !== fallbackThinking;
+    return {
+      model: chosen.model,
+      thinking: explicit ? chosen.thinking : (perModel ?? fallbackThinking),
+    };
+  }
+  const probe = await sdk.createAgentSessionFromServices({
+    services,
+    sessionManager: sdk.SessionManager.inMemory(services.cwd),
+    noTools: "all",
+  });
+  try {
+    return selectedModel(
+      { input, thinking: probe.session.thinkingLevel },
+      { model: probe.session.model, modelRegistry },
+      sdk,
+    );
+  } finally {
+    probe.session.dispose();
+  }
+}
+
+export async function prepareHeadlessLaunch(options: {
+  input: DelegateInput;
+  base: string;
+  owner: string;
+  agentDir: string;
+  executionCwd: string;
+}): Promise<Launch> {
+  const { input, base, owner, agentDir } = options;
+  if (input.context === "fork") {
+    throw new Error(
+      'Antigravity sessions do not have a native Pi session journal to fork. Pass context: "fresh" (or omit context) when calling delegate from Antigravity.',
+    );
+  }
+  const cwd = path.resolve(options.executionCwd, input.cwd ?? ".");
+  if (fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory() !== true) {
+    throw new Error("Delegation cwd is not a directory.");
+  }
+  const sdkRoot = packageRoot();
+  const sdk = await loadSDK(sdkRoot);
+  const trusted = unattachedTrust(sdk, cwd, agentDir);
+  const settingsManager = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: trusted });
+  const services = await sdk.createAgentSessionServices({
+    cwd,
+    agentDir,
+    settingsManager,
+    resourceLoaderOptions: {
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    },
+  });
+  let selection: Awaited<ReturnType<typeof resolveHeadlessSelection>>;
+  const prepared = resolveHeadlessOverseer(base, settingsManager.getSettings());
+  try {
+    selection = await resolveHeadlessSelection(sdk, services, input, prepared);
+  } finally {
+    await services.modelRuntime.settleCredentialWrites();
+  }
+  const id = randomUUID();
+  const directory = runDirectory(base, id);
+  fs.mkdirSync(directory, { mode: 0o700 });
+  const manager = sdk.SessionManager.create(cwd, directory);
+  const sessionFile = manager.getSessionFile();
+  const header = manager.getHeader();
+  if (sessionFile === undefined || !header) {
+    throw new Error("Native session did not allocate a durable identity.");
+  }
+  fs.writeFileSync(sessionFile, `${JSON.stringify(header)}\n`, { flag: "wx", mode: 0o600 });
+  const launch: Launch = {
+    version: 1,
+    id,
+    rootId: id,
+    owner,
+    cwd,
+    agentDir,
+    sdk: sdkRoot,
+    entry: runtimeEntry(),
+    sessionFile,
+    sessionId: manager.getSessionId(),
+    prompt: input.prompt,
+    context: "fresh",
+    provider: selection.model.provider,
+    model: selection.model.id,
+    thinking: selection.thinking,
+    trusted,
+    ...optionalLaunchFields({
+      name: input.name,
+      readOnly: input.readOnly,
+      overseer: prepared.overseer,
     }),
     createdAt: Date.now(),
   };

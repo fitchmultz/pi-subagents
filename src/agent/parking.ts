@@ -375,13 +375,13 @@ async function rollbackParking(
     errors.push(errorText(error));
   }
 }
-interface Runs {
+export interface OwnedRuns {
   readonly base: string;
   readonly owner: string;
 }
 
 /** The broker names a parked child by native peer ID; only this owner's conversations match. */
-function ownedRun(runs: Runs | undefined, peer: unknown): Launch | undefined {
+function ownedRun(runs: OwnedRuns | undefined, peer: unknown): Launch | undefined {
   const launch =
     runs && typeof peer === "string"
       ? list(runs.base)
@@ -404,7 +404,10 @@ function branchOf(state: WorkingState): ReturnType<NativeHistory["getBranch"]> {
   }
   return branch;
 }
-async function history(runs: Runs | undefined, peer: string): Promise<NativeHistory | undefined> {
+async function history(
+  runs: OwnedRuns | undefined,
+  peer: string,
+): Promise<NativeHistory | undefined> {
   const launch = ownedRun(runs, peer);
   const restore = launch && (await loadSDK(launch.sdk)).readWorkingSession;
   const state =
@@ -464,7 +467,7 @@ async function awaitWake(
 }
 
 function wakeFailed(
-  current: Runs | undefined,
+  current: OwnedRuns | undefined,
   launch: Launch | undefined,
   error: unknown,
 ): WakeResult {
@@ -486,22 +489,23 @@ function wakeFailed(
   return { status: "failed", reason };
 }
 
-/**
- * Wakes this owner's parked children for broker input and reads their saved history.
- * `runs` is undefined while this session owns no children.
- */
-export function serveParked(
-  pi: ExtensionAPI,
-  runs: () => Runs | undefined,
-  signal: AbortSignal,
-): void {
-  const pending = new Map<string, Promise<WakeResult>>();
-  const attempt = async (peer: string, registered?: AbortSignal): Promise<WakeResult> => {
-    let current: Runs | undefined;
+/** Serialized wake and captured-history reader for an owner's parked children. */
+export class ParkedChildren {
+  private readonly pending = new Map<string, Promise<WakeResult>>();
+  private readonly runs: () => OwnedRuns | undefined;
+  private readonly signal: AbortSignal;
+
+  constructor(runs: () => OwnedRuns | undefined, signal: AbortSignal) {
+    this.runs = runs;
+    this.signal = signal;
+  }
+
+  private async attempt(peer: string, registered?: AbortSignal): Promise<WakeResult> {
+    let current: OwnedRuns | undefined;
     let launch: Launch | undefined;
-    const cancelled = registered ? AbortSignal.any([signal, registered]) : signal;
+    const cancelled = registered ? AbortSignal.any([this.signal, registered]) : this.signal;
     try {
-      current = runs();
+      current = this.runs();
       launch = ownedRun(current, peer);
       if (!current || !launch) {
         throw new Error("No active agent runtime owns this parked child.");
@@ -515,34 +519,54 @@ export function serveParked(
       }
       return wakeFailed(current, launch, error);
     }
-  };
+  }
+
+  wake(peer: string, registered?: AbortSignal): Promise<WakeResult> {
+    const previous = this.pending.get(peer);
+    const result = previous
+      ? previous.then((outcome) =>
+          outcome.status === "requested" ? outcome : this.attempt(peer, registered),
+        )
+      : this.attempt(peer, registered);
+    this.pending.set(peer, result);
+    const clear = () => {
+      if (this.pending.get(peer) === result) {
+        this.pending.delete(peer);
+      }
+    };
+    void result.then(clear, clear);
+    return result;
+  }
+
+  history(peer: string): Promise<NativeHistory | undefined> {
+    return history(this.runs(), peer);
+  }
+}
+
+/**
+ * Wakes this owner's parked children for broker input and reads their saved history.
+ * `runs` is undefined while this session owns no children.
+ */
+export function serveParked(
+  pi: ExtensionAPI,
+  runs: () => OwnedRuns | undefined,
+  signal: AbortSignal,
+): void {
+  const parked = new ParkedChildren(runs, signal);
   pi.events.on(WAKE, (request) => {
     const peer = isWakeRequest(request) ? request.peer : request;
     if (typeof peer !== "string") {
       return;
     }
-    // Serialize wake requests; a successful in-flight wake already serves queued requests.
-    const previous = pending.get(peer);
     const registered = isWakeRequest(request) ? request.signal : undefined;
-    const result = previous
-      ? previous.then((outcome) =>
-          outcome.status === "requested" ? outcome : attempt(peer, registered),
-        )
-      : attempt(peer, registered);
-    pending.set(peer, result);
-    const clear = () => {
-      if (pending.get(peer) === result) {
-        pending.delete(peer);
-      }
-    };
-    void result.then(clear, clear);
+    const result = parked.wake(peer, registered);
     if (isWakeRequest(request)) {
       request.reply(result);
     }
   });
   pi.events.on(PARKED_HISTORY, (request) => {
     if (isHistoryRequest(request)) {
-      request.reply(history(runs(), request.peer));
+      request.reply(parked.history(request.peer));
     }
   });
 }

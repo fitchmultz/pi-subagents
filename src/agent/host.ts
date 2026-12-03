@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { createRequire, findPackageJSON } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -8,7 +9,13 @@ import type * as SDK from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readIntercomLineage } from "../pi-intercom/identity.ts";
-import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
+import {
+  hasErrorCode,
+  isRecord,
+  isUnknownArray,
+  recordAt,
+  type UnknownRecord,
+} from "../shared/unknown.ts";
 
 export { errorMessage as errorText } from "../shared/unknown.ts";
 
@@ -85,11 +92,7 @@ function packageManifest(root: string): UnknownRecord | undefined {
   const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
   return isRecord(value) && value.name === PACKAGE_NAME ? value : undefined;
 }
-function launcherPackage(): string | undefined {
-  const entry = process.argv.at(1);
-  if (entry === undefined) {
-    return;
-  }
+function packageEntryRoot(entry: string): string | undefined {
   let directory = path.dirname(fs.realpathSync(entry));
   while (directory !== path.dirname(directory)) {
     if (packageManifest(directory) !== undefined) {
@@ -98,6 +101,52 @@ function launcherPackage(): string | undefined {
     directory = path.dirname(directory);
   }
   return undefined;
+}
+function launcherPackage(): string | undefined {
+  const entry = process.argv.at(1);
+  return entry === undefined ? undefined : packageEntryRoot(entry);
+}
+function candidateLauncherDirs(): string[] {
+  const home = os.homedir();
+  const prefix = process.env.PREFIX;
+  return [
+    ...(process.env.PATH ?? "").split(path.delimiter),
+    ...(prefix !== undefined && prefix !== "" ? [path.join(prefix, "bin")] : []),
+    path.join(home, ".local", "bin"),
+    path.join(home, ".local", "share", "npm-global", "bin"),
+  ];
+}
+function pathLauncherPackage(): string | undefined {
+  for (const dir of candidateLauncherDirs()) {
+    if (dir === "") {
+      continue;
+    }
+    const candidate = path.join(dir, "pi");
+    try {
+      if (fs.statSync(candidate, { throwIfNoEntry: false })?.isFile() !== true) {
+        continue;
+      }
+      fs.accessSync(candidate, fs.constants.X_OK);
+      const root = packageEntryRoot(candidate);
+      if (root !== undefined) {
+        return root;
+      }
+    } catch {
+      // Unreadable or non-executable candidates cannot supply the host SDK.
+    }
+  }
+  return undefined;
+}
+function bundledPackage(): string | undefined {
+  try {
+    const manifest = findPackageJSON(PACKAGE_NAME, import.meta.url);
+    return manifest === undefined ? undefined : path.dirname(manifest);
+  } catch (error) {
+    if (hasErrorCode(error, "ERR_MODULE_NOT_FOUND")) {
+      return undefined;
+    }
+    throw error;
+  }
 }
 export function packageRoot(): string {
   const configured = process.env.PI_PACKAGE_DIR;
@@ -111,11 +160,15 @@ export function packageRoot(): string {
   if (launcher !== undefined) {
     return launcher;
   }
-  const manifest = findPackageJSON(PACKAGE_NAME, import.meta.url);
-  if (manifest === undefined) {
-    throw new Error("Cannot locate the native Pi SDK.");
+  const bundled = bundledPackage();
+  if (bundled !== undefined) {
+    return bundled;
   }
-  return path.dirname(manifest);
+  const fromPath = pathLauncherPackage();
+  if (fromPath !== undefined) {
+    return fromPath;
+  }
+  throw new Error("Cannot locate the native Pi SDK.");
 }
 // Pi's resolution of this extension's SDK import: the running host in production installs,
 // possibly a package-local copy in development checkouts.

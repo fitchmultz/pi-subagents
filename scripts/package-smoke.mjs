@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
@@ -9,6 +10,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -253,6 +255,23 @@ async function verifyRuntime(
 }
 
 function verifyDetachedValidation(/** @type {string} */ packageRoot) {
+  const probeRoot = mkdtempSync(join(root, "detached-"));
+  const fakeBin = join(probeRoot, "fake-bin");
+  const fakeSdk = join(probeRoot, "fake-pi-sdk");
+  mkdirSync(fakeBin, { recursive: true });
+  mkdirSync(fakeSdk, { recursive: true });
+  writeFileSync(
+    join(fakeSdk, "package.json"),
+    JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.8.0" }),
+  );
+  const fakeCli = join(fakeSdk, "cli.js");
+  writeFileSync(fakeCli, "#!/usr/bin/env node\n", { mode: 0o755 });
+  chmodSync(fakeCli, 0o755);
+  symlinkSync(fakeCli, join(fakeBin, "pi"));
+  const expectedSdk = realpathSync(fakeSdk);
+  const smokeEnv = { ...process.env };
+  delete smokeEnv.PI_PACKAGE_DIR;
+  delete smokeEnv.PREFIX;
   run(
     process.execPath,
     [
@@ -268,23 +287,28 @@ const hook = registerHooks({
   },
 });
 try {
-  const [contracts, schema] = await Promise.all([
+  const [contracts, schema, host] = await Promise.all([
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/contracts.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/shared/schema.js")).href)}),
+    import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/host.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/storage.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/usage.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/overseer-pause.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/overseer-skeptic.js")).href)}),
+    import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/agy/mcp-server.js")).href)}),
   ]);
   schema.assertValid(contracts.readySchema, { token: "smoke", extra: true });
   assert.throws(() => schema.assertValid(contracts.readySchema, { token: 123 }), /\\/token:/);
+  assert.equal(host.packageRoot(), ${JSON.stringify(expectedSdk)});
 } finally {
   hook.deregister();
 }`,
     ],
     root,
     {
-      ...process.env,
+      ...smokeEnv,
+      HOME: root,
+      PATH: `${fakeBin}:${dirname(process.execPath)}`,
       PI_INTERCOM_ROOT_SESSION_ID: "package-smoke",
       PI_INTERCOM_PARENT_SESSION_ID: "package-smoke",
     },

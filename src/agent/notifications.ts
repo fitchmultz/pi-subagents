@@ -42,12 +42,36 @@ function queuedAdmissions(): Set<string> {
   return queued;
 }
 const admissions = queuedAdmissions();
-function hold(owner: string, id: string): void {
+export function hold(owner: string, id: string): void {
   admissions.add(`${owner}/${id}`);
 }
 export function release(owner: string, id: string): void {
   admissions.delete(`${owner}/${id}`);
 }
+
+export interface ReceiptSource {
+  readonly where: "file" | "memory";
+  readonly completions: () => ReadonlyMap<string, string | undefined>;
+  readonly escalations: () => ReadonlySet<string>;
+  readonly notes: () => ReadonlySet<string>;
+}
+
+function resolveReceiptSource(
+  source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
+  owner: string,
+): ReceiptSource {
+  if ("where" in source) {
+    return source;
+  }
+  const { sessionManager } = source;
+  return {
+    where: sessionManager.getSessionFile() === undefined ? "memory" : "file",
+    completions: () => completionReceipts(sessionManager, owner),
+    escalations: () => escalationReceipts(sessionManager, owner),
+    notes: () => noteReceipts(sessionManager, owner),
+  };
+}
+
 type DeliveryDecision =
   | { readonly kind: "published"; readonly where: "file" | "memory" }
   | { readonly kind: "held" | "deliverable" };
@@ -295,7 +319,7 @@ function pendingNotesForRun(input: {
 }
 
 function pendingOverseerNotices(
-  ctx: Pick<ExtensionContext, "sessionManager">,
+  receipts: ReceiptSource,
   options: { base: string; owner: string; unfinished: readonly Launch[]; awaited: Set<string> },
 ): Completion[] {
   const { base, owner, unfinished, awaited } = options;
@@ -305,15 +329,15 @@ function pendingOverseerNotices(
   let seenEsc: ReadonlySet<string> | undefined;
   let seenNotes: ReadonlySet<string> | undefined;
   const getSeenNotes = (): ReadonlySet<string> => {
-    seenNotes ??= noteReceipts(ctx.sessionManager, owner);
+    seenNotes ??= receipts.notes();
     return seenNotes;
   };
-  const where = ctx.sessionManager.getSessionFile() === undefined ? "memory" : "file";
+  const { where } = receipts;
   const notices: Completion[] = [];
   for (const launch of unfinished) {
     const found = inspectRunEscalation(base, launch, awaited);
     if (found !== undefined) {
-      seenEsc ??= escalationReceipts(ctx.sessionManager, owner);
+      seenEsc ??= receipts.escalations();
       const notice = collectEscalationNotice({ found, owner, where, seen: seenEsc });
       if (notice !== undefined) {
         notices.push(notice);
@@ -466,17 +490,18 @@ export interface Reconciliation {
   readonly unfinished: readonly Launch[];
 }
 export function notifications(
-  ctx: Pick<ExtensionContext, "sessionManager">,
+  source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
   base: string,
   owner: string,
 ): Reconciliation {
+  const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
   const awaited = new Set<string>();
   const unfinished: Launch[] = [];
   const runs = completed(base, owner, awaited, unfinished);
-  notices.push(...pendingOverseerNotices(ctx, { base, owner, unfinished, awaited }));
-  const receipts = runs.length === 0 ? undefined : completionReceipts(ctx.sessionManager, owner);
-  const where = ctx.sessionManager.getSessionFile() === undefined ? "memory" : "file";
+  notices.push(...pendingOverseerNotices(receiptSource, { base, owner, unfinished, awaited }));
+  const receipts = runs.length === 0 ? undefined : receiptSource.completions();
+  const { where } = receiptSource;
   for (const run of runs) {
     const state = completionDelivery(
       owner,

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import net from "node:net";
 import { basename, dirname } from "node:path";
+import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { loadConfig, type IntercomConfig } from "../config.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
@@ -414,7 +415,7 @@ export class AgyBridgeHub {
     }
     if (this.activeMainId !== null && this.activeMainId !== conversationId) {
       const previous = this.peers.get(this.activeMainId);
-      if (previous?.isIdle === true) {
+      if (previous?.canRetireWhenIdle === true) {
         this.retirePeer(this.activeMainId);
       }
     }
@@ -466,7 +467,7 @@ export class AgyBridgeHub {
       modelName: request.modelName,
       title: request.title,
     });
-    peer.updateTitle(request.title);
+    peer.updateTitle(request.title, request.cwd);
   }
 
   private resolveToolConversation(context: AgyToolCallContext): string | undefined {
@@ -479,11 +480,10 @@ export class AgyBridgeHub {
     return this.peers.size === 1 ? this.peers.keys().next().value : undefined;
   }
 
-  async executeTool(
-    params: IntercomToolParams,
+  private resolveMainPeerForTool(
+    toolName: string,
     context: AgyToolCallContext,
-    signal: AbortSignal | undefined,
-  ): Promise<ToolResultLike> {
+  ): AgyPeer | ToolResultLike {
     if (
       isValidConversationId(context.conversationId) &&
       isValidConversationId(context.rootConversationId) &&
@@ -491,17 +491,48 @@ export class AgyBridgeHub {
     ) {
       this.subagentIds.add(context.conversationId);
       return toolError(
-        "Intercom is available only to main agy sessions. Ask the main session to coordinate.",
+        `${toolName} is available only to main agy sessions. Ask the main session to coordinate.`,
       );
     }
     const conversationId = this.resolveToolConversation(context);
     if (conversationId === undefined) {
-      return toolError("Could not determine Antigravity conversation ID for intercom.");
+      return toolError(`Could not determine Antigravity conversation ID for ${toolName}.`);
     }
-    const peer = this.ensureMainPeer(conversationId, {
+    return this.ensureMainPeer(conversationId, {
       transcriptPath: inferTranscriptPath(context.artifactsDir),
     });
-    return await peer.executeTool(params, signal);
+  }
+
+  async executeTool(
+    params: IntercomToolParams,
+    context: AgyToolCallContext,
+    signal: AbortSignal | undefined,
+  ): Promise<ToolResultLike> {
+    const resolved = this.resolveMainPeerForTool("intercom", context);
+    if (!(resolved instanceof AgyPeer)) {
+      return resolved;
+    }
+    return await resolved.executeTool(params, signal);
+  }
+
+  async executeDelegate(
+    params: DelegateInput,
+    context: AgyToolCallContext,
+    signal: AbortSignal | undefined,
+  ): Promise<ToolResultLike> {
+    const resolved = this.resolveMainPeerForTool("delegate", context);
+    if (!(resolved instanceof AgyPeer)) {
+      return resolved;
+    }
+    return await resolved.executeDelegate(params, signal);
+  }
+
+  async executeAgentRuns(params: RunsInput, context: AgyToolCallContext): Promise<ToolResultLike> {
+    const resolved = this.resolveMainPeerForTool("agent_runs", context);
+    if (!(resolved instanceof AgyPeer)) {
+      return resolved;
+    }
+    return await resolved.executeAgentRuns(params);
   }
 
   async close(): Promise<void> {

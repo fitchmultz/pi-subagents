@@ -1,14 +1,32 @@
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
-import { arr, bool, compile, int, lit, obj, opt, str, union } from "@earendil-works/pi-schema";
-import type { IntercomToolParams } from "../runtime-types.ts";
+import {
+  arr,
+  bool,
+  compile,
+  int,
+  lit,
+  obj,
+  opt,
+  str,
+  union,
+  type Validator,
+} from "@earendil-works/pi-schema";
+import { THINKING_LEVELS } from "../../agent/contracts.ts";
+import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
+import { stringEnum } from "../../shared/schema.ts";
+import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { errorMessage, isRecord } from "../validation.ts";
 import { AgyBridgeHub, type AgyToolCallContext } from "./hub.ts";
 
 const SUPPORTED_MCP_PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"] as const;
 const DEFAULT_MCP_PROTOCOL = SUPPORTED_MCP_PROTOCOLS[0];
 const SERVER_NAME = "pi-intercom";
+const INTERCOM_REQUIRED_KEYS: ReadonlySet<string> = new Set(["action"]);
+const DELEGATE_REQUIRED_KEYS: ReadonlySet<string> = new Set(["prompt"]);
+const DELEGATE_STRING_NULL_KEYS: ReadonlySet<string> = new Set(["model", "thinking"]);
+const AGENT_RUNS_REQUIRED_KEYS: ReadonlySet<string> = new Set(["action"]);
 
 const AGY_INTERCOM_INPUT_SCHEMA = obj({
   action: union([lit("list"), lit("send"), lit("status"), lit("last"), lit("claim")]),
@@ -41,7 +59,53 @@ const AGY_INTERCOM_INPUT_SCHEMA = obj({
   limit: opt(int({ minimum: 1, maximum: 16384 })),
 });
 
+const AGY_DELEGATE_INPUT_SCHEMA = obj({
+  prompt: str({
+    minLength: 1,
+    description:
+      "Required complete assignment for the child: what to accomplish, settled product decisions, non-goals, and stop boundary so the child does not invent design choices or extra scope.",
+  }),
+  name: opt(str({ minLength: 1 })),
+  cwd: opt(str({ minLength: 1 })),
+  model: opt(
+    str({
+      minLength: 1,
+      description:
+        "Exact provider/model ID (:thinking and any case need host support); no fuzzy match or fallback.",
+    }),
+  ),
+  thinking: opt(stringEnum(THINKING_LEVELS)),
+  context: opt(
+    stringEnum(["fresh", "fork"] as const, {
+      description:
+        'Antigravity sessions have no native Pi journal to fork; pass "fresh" or omit context.',
+    }),
+  ),
+  readOnly: opt(
+    bool({
+      description:
+        "When true, disable file-editing tools for this child (use for research, audits, or review; shell commands are not OS-sandboxed).",
+    }),
+  ),
+});
+
+const AGY_AGENT_RUNS_INPUT_SCHEMA = obj({
+  action: stringEnum(["list", "inspect", "continue", "stop"] as const),
+  id: opt(str()),
+  prompt: opt(
+    str({
+      minLength: 1,
+      description:
+        "Complete prompt for continue. Omit when approving a paused overseer checkpoint without extra steering; include to steer a live/paused child or resume a settled conversation.",
+    }),
+  ),
+  offset: opt(int({ minimum: 0 })),
+  length: opt(int({ minimum: 4, maximum: 262144 })),
+});
+
 const intercomValidator = compile(AGY_INTERCOM_INPUT_SCHEMA);
+const delegateValidator = compile(AGY_DELEGATE_INPUT_SCHEMA);
+const agentRunsValidator = compile(AGY_AGENT_RUNS_INPUT_SCHEMA);
 
 const INTERCOM_TOOL_DEFINITION = {
   name: "intercom",
@@ -49,6 +113,26 @@ const INTERCOM_TOOL_DEFINITION = {
     "Communicate with other local or cross-device Pi and Antigravity (agy) agent sessions on pi-intercom. Actions: list, status, send (immediate steering message; wakes idle peers, do not send acknowledgements), last (read a peer's latest completed response without waking it), claim (publish or clear your workingOn summary).",
   inputSchema: AGY_INTERCOM_INPUT_SCHEMA,
 } as const;
+
+const DELEGATE_TOOL_DEFINITION = {
+  name: "delegate",
+  description:
+    'Spawn a native Pi child run on this complete assignment; main Antigravity sessions only. Antigravity has no native Pi journal to fork, so pass context: "fresh" or omit context. Pass readOnly: true to disable file-editing tools for research, audits, or review. Returns a launch receipt immediately; completion and overseer checkpoints wake or steer this session automatically—do other work or end the turn instead of polling.',
+  inputSchema: AGY_DELEGATE_INPUT_SCHEMA,
+} as const;
+
+const AGENT_RUNS_TOOL_DEFINITION = {
+  name: "agent_runs",
+  description:
+    "Manage this Antigravity session's native Pi child runs without waiting; completions and overseer checkpoints wake or steer this session automatically. Inspect pages output by byte offset without interrupting. Continue steers a live/paused child, approves a paused overseer checkpoint when prompt is omitted, or resumes a settled conversation as a successor. Stop requests termination and releases any active checkpoint pause.",
+  inputSchema: AGY_AGENT_RUNS_INPUT_SCHEMA,
+} as const;
+
+const AGY_TOOL_DEFINITIONS = [
+  INTERCOM_TOOL_DEFINITION,
+  DELEGATE_TOOL_DEFINITION,
+  AGENT_RUNS_TOOL_DEFINITION,
+] as const;
 
 type JsonRpcId = string | number | null;
 
@@ -73,15 +157,36 @@ function negotiateProtocolVersion(params: Readonly<Record<string, unknown>>): st
   return DEFAULT_MCP_PROTOCOL;
 }
 
-function validateToolParams(
+function stripNullOptionals(
   raw: unknown,
-):
-  | { readonly ok: true; readonly value: IntercomToolParams }
-  | { readonly ok: false; readonly message: string } {
-  const validated = intercomValidator.validate(raw);
+  requiredKeys: ReadonlySet<string>,
+  stripStringNullKeys?: ReadonlySet<string>,
+): unknown {
+  if (!isRecord(raw)) {
+    return raw;
+  }
+  let copied: Record<string, unknown> | undefined;
+  for (const [key, value] of Object.entries(raw)) {
+    if (requiredKeys.has(key)) {
+      continue;
+    }
+    if (value === null || (stripStringNullKeys?.has(key) === true && value === "null")) {
+      copied ??= { ...raw };
+      delete copied[key];
+    }
+  }
+  return copied ?? raw;
+}
+
+function validateWith<T>(
+  toolName: string,
+  validator: Validator<T>,
+  raw: unknown,
+): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string } {
+  const validated = validator.validate(raw);
   if (!validated.ok) {
     const detail = validated.errors.map((error) => `${error.path}: ${error.message}`).join("; ");
-    return { ok: false, message: `Invalid intercom tool arguments: ${detail}` };
+    return { ok: false, message: `Invalid ${toolName} tool arguments: ${detail}` };
   }
   return { ok: true, value: validated.value };
 }
@@ -126,6 +231,51 @@ function parseJsonRpcId(value: unknown): JsonRpcId | undefined {
   return;
 }
 
+type ParsedAgyToolCall =
+  | { readonly ok: true; readonly tool: "intercom"; readonly value: IntercomToolParams }
+  | { readonly ok: true; readonly tool: "delegate"; readonly value: DelegateInput }
+  | { readonly ok: true; readonly tool: "agent_runs"; readonly value: RunsInput }
+  | { readonly ok: false; readonly kind: "unknown"; readonly name: string }
+  | { readonly ok: false; readonly kind: "invalid"; readonly message: string };
+
+function parseAgyToolCall(params: Readonly<Record<string, unknown>>): ParsedAgyToolCall {
+  const name = typeof params.name === "string" ? params.name : "";
+  switch (name) {
+    case "intercom": {
+      const checked = validateWith(
+        "intercom",
+        intercomValidator,
+        stripNullOptionals(params.arguments, INTERCOM_REQUIRED_KEYS),
+      );
+      return checked.ok
+        ? { ok: true, tool: "intercom", value: checked.value }
+        : { ok: false, kind: "invalid", message: checked.message };
+    }
+    case "delegate": {
+      const checked = validateWith(
+        "delegate",
+        delegateValidator,
+        stripNullOptionals(params.arguments, DELEGATE_REQUIRED_KEYS, DELEGATE_STRING_NULL_KEYS),
+      );
+      return checked.ok
+        ? { ok: true, tool: "delegate", value: checked.value }
+        : { ok: false, kind: "invalid", message: checked.message };
+    }
+    case "agent_runs": {
+      const checked = validateWith(
+        "agent_runs",
+        agentRunsValidator,
+        stripNullOptionals(params.arguments, AGENT_RUNS_REQUIRED_KEYS),
+      );
+      return checked.ok
+        ? { ok: true, tool: "agent_runs", value: checked.value }
+        : { ok: false, kind: "invalid", message: checked.message };
+    }
+    default:
+      return { ok: false, kind: "unknown", name };
+  }
+}
+
 export class AgyMcpServer {
   private readonly hub: AgyBridgeHub;
   private readonly version = packageVersion();
@@ -146,16 +296,31 @@ export class AgyMcpServer {
     this.inflight.get(String(id))?.abort();
   }
 
+  private executeParsedTool(
+    parsed: Extract<ParsedAgyToolCall, { readonly ok: true }>,
+    context: AgyToolCallContext,
+    signal: AbortSignal,
+  ): Promise<ToolResultLike> {
+    switch (parsed.tool) {
+      case "intercom":
+        return this.hub.executeTool(parsed.value, context, signal);
+      case "delegate":
+        return this.hub.executeDelegate(parsed.value, context, signal);
+      case "agent_runs":
+        return this.hub.executeAgentRuns(parsed.value, context);
+    }
+  }
+
   private async handleToolCall(
     id: JsonRpcId,
     params: Readonly<Record<string, unknown>>,
   ): Promise<void> {
-    if (params.name !== "intercom") {
-      writeError(id, -32602, `Unknown tool: ${typeof params.name === "string" ? params.name : ""}`);
-      return;
-    }
-    const parsed = validateToolParams(params.arguments);
+    const parsed = parseAgyToolCall(params);
     if (!parsed.ok) {
+      if (parsed.kind === "unknown") {
+        writeError(id, -32602, `Unknown tool: ${parsed.name}`);
+        return;
+      }
       writeResult(id, {
         content: [{ type: "text", text: parsed.message }],
         isError: true,
@@ -168,8 +333,8 @@ export class AgyMcpServer {
       this.inflight.set(key, controller);
     }
     try {
-      const result = await this.hub.executeTool(
-        parsed.value,
+      const result = await this.executeParsedTool(
+        parsed,
         parseMetaContext(params),
         controller.signal,
       );
@@ -179,7 +344,7 @@ export class AgyMcpServer {
       });
     } catch (error) {
       writeResult(id, {
-        content: [{ type: "text", text: `Intercom tool failed: ${errorMessage(error)}` }],
+        content: [{ type: "text", text: `${parsed.tool} tool failed: ${errorMessage(error)}` }],
         isError: true,
       });
     } finally {
@@ -206,7 +371,7 @@ export class AgyMcpServer {
         writeResult(id, {});
         return;
       case "tools/list":
-        writeResult(id, { tools: [INTERCOM_TOOL_DEFINITION] });
+        writeResult(id, { tools: AGY_TOOL_DEFINITIONS });
         return;
       case "tools/call":
         await this.handleToolCall(id, params);

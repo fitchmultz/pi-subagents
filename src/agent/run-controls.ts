@@ -1,0 +1,183 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { randomUUID } from "node:crypto";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { commandSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
+import { notifyInventory } from "./inventory-events.ts";
+import { resolveActiveEscalation } from "./overseer-pause.ts";
+import { ensureActor, inspectActorClaim, parkFailure, possiblyLive } from "./process.ts";
+import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
+import { stopRun } from "./shutdown.ts";
+import {
+  conversation,
+  enqueue,
+  latest,
+  launchAt,
+  list,
+  read,
+  runDirectory,
+  successor,
+} from "./storage.ts";
+import type { RunsInput } from "./tool-schemas.ts";
+import { renderInspection, renderInventory, renderReceipt, type ToolReply } from "./view.ts";
+
+const CONTINUE_PROMPT_REQUIRED =
+  'continue requires the entire new prompt. Pass prompt or use action: "inspect" to check whether the run is paused at a checkpoint.';
+
+export interface OwnerRunContext {
+  readonly base: string;
+  readonly owner: string;
+  readonly shutdown: AbortSignal;
+  readonly ctx?: ExtensionContext | undefined;
+  readonly activeOverseer: (launch: Launch) => OverseerLaunch | null | undefined;
+  readonly scanCompletions: () => void;
+  readonly report: (message: string) => void;
+  readonly continueSaved?: ((input: RunsInput & { id: string }) => Promise<ToolReply>) | undefined;
+}
+
+async function retryContinuation(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  input: RunsInput,
+): Promise<ToolReply> {
+  const { base, shutdown, ctx } = ownerCtx;
+  const claim = inspectActorClaim(base, launch);
+  const command = read(
+    path.join(conversation(base, launch), "commands", `${launch.id}.json`),
+    commandSchema,
+  );
+  if (
+    input.prompt !== launch.prompt ||
+    possiblyLive(claim) ||
+    command?.id !== launch.id ||
+    command.runId !== launch.id ||
+    command.action !== "run"
+  ) {
+    throw new Error(
+      `Run ${launch.id} is awaiting native admission. Retry requires the exact saved prompt, its existing queued Run command, and no live actor. Missing commands or ambiguous process claims require inspection. Admission or a canonical result arrives without polling: end the turn or do other work until the completion notification, then inspect once before sending another prompt. No new continuation was launched.`,
+    );
+  }
+  await ensureActor(base, launch, shutdown);
+  return renderReceipt(base, launch, ctx, { receipt: "continuation" });
+}
+
+function continuePausedCheckpoint(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  prompt: string | undefined,
+): ToolReply | undefined {
+  const { base, ctx } = ownerCtx;
+  const trimmed = prompt?.trim();
+  const steer =
+    trimmed !== undefined && trimmed.length > 0 ? { id: randomUUID(), prompt: trimmed } : undefined;
+  const released = resolveActiveEscalation(base, launch, "approved", steer);
+  if (released === undefined) {
+    return undefined;
+  }
+  if (steer !== undefined) {
+    enqueue(base, launch, { action: "steer", prompt: steer.prompt, id: steer.id });
+  }
+  notifyInventory(base, launch.id);
+  if (steer !== undefined) {
+    return renderReceipt(base, launch, ctx, {
+      receipt: "guidance",
+      command: steer.id,
+      note: "Checkpoint released with steering correction queued (queue acceptance is not actual completion or model consumption).",
+    });
+  }
+  return renderReceipt(base, launch, ctx, {
+    receipt: "checkpoint-approved",
+    note: "Checkpoint approved; child released to continue.",
+  });
+}
+
+function continueLiveGuidance(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  prompt: string | undefined,
+): ToolReply {
+  const { base, ctx } = ownerCtx;
+  if (runEscalation(base, launch, "running") !== undefined) {
+    const receipt = continuePausedCheckpoint(ownerCtx, launch, prompt);
+    if (receipt !== undefined) {
+      return receipt;
+    }
+  }
+  if (prompt === undefined) {
+    throw new Error(CONTINUE_PROMPT_REQUIRED);
+  }
+  const command = enqueue(base, launch, { action: "steer", prompt });
+  return renderReceipt(base, launch, ctx, {
+    receipt: "guidance",
+    command,
+    note: "Guidance queued, not actual completion or model consumption.",
+  });
+}
+
+async function continueRun(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  input: RunsInput,
+): Promise<ToolReply> {
+  const { base, shutdown, ctx } = ownerCtx;
+  if (!fs.existsSync(launch.sessionFile)) {
+    throw new Error("Missing saved native session; no process was launched.");
+  }
+  const state = readRunState(base, launch);
+  if (state.kind === "saved-unadmitted") {
+    if (input.prompt === undefined) {
+      throw new Error(CONTINUE_PROMPT_REQUIRED);
+    }
+    return retryContinuation(ownerCtx, launch, input);
+  }
+  const claim = state.kind === "admitted" ? inspectActorClaim(base, launch) : undefined;
+  if (continuationDecision(state, possiblyLive(claim)) === "guidance") {
+    return continueLiveGuidance(ownerCtx, launch, input.prompt);
+  }
+  if (input.prompt === undefined) {
+    throw new Error(CONTINUE_PROMPT_REQUIRED);
+  }
+  parkFailure(base, launch);
+  const next = successor(base, launch, input.prompt, {
+    overseer: ownerCtx.activeOverseer(launch),
+  });
+  if (!next) {
+    return renderReceipt(base, latest(base, launch), ctx, {
+      receipt: "existing-successor",
+    });
+  }
+  enqueue(base, next, { action: "run" });
+  await ensureActor(base, next, shutdown);
+  return renderReceipt(base, next, ctx, { receipt: "continuation" });
+}
+
+export async function executeOwnerRuns(
+  ownerCtx: OwnerRunContext,
+  input: RunsInput,
+): Promise<ToolReply> {
+  const { base, owner, ctx } = ownerCtx;
+  if (input.action === "list") {
+    const all = list(base).map((id) => launchAt(base, id, owner));
+    return renderInventory(base, all, ctx, input);
+  }
+  ownerCtx.scanCompletions();
+  if (input.id === undefined) {
+    throw new Error("id is required.");
+  }
+  if (
+    input.action === "continue" &&
+    ownerCtx.continueSaved !== undefined &&
+    !fs.existsSync(path.join(runDirectory(base, input.id), "launch.json"))
+  ) {
+    return ownerCtx.continueSaved({ ...input, id: input.id });
+  }
+  const original = launchAt(base, input.id, owner);
+  if (input.action === "inspect") {
+    return renderInspection(base, original, ctx, input);
+  }
+  const launch = latest(base, original);
+  if (input.action === "stop") {
+    return stopRun(base, launch, ctx, ownerCtx.report);
+  }
+  return continueRun(ownerCtx, launch, input);
+}

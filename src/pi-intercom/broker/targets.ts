@@ -12,10 +12,12 @@ export function assertMainParent(
   session: Omit<SessionInfo, "id">,
   sessions: ReadonlyMap<string, { readonly info: SessionInfo }>,
 ): void {
-  if (
-    session.parentSessionId !== undefined &&
-    sessions.get(nativePeerId(session.parentSessionId))?.info.parentSessionId !== undefined
-  ) {
+  if (session.parentSessionId === undefined) {
+    return;
+  }
+  const parent =
+    sessions.get(nativePeerId(session.parentSessionId)) ?? sessions.get(session.parentSessionId);
+  if (parent?.info.parentSessionId !== undefined) {
     throw new Error("Nested child sessions are not supported.");
   }
 }

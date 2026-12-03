@@ -28,6 +28,13 @@ export type AgyHookResponse =
 interface QueuedInbound {
   readonly id: string;
   readonly text: string;
+  readonly onDrain?: (() => void) | undefined;
+  readonly onEvict?: (() => void) | undefined;
+}
+
+export interface InboundQueueCallbacks {
+  readonly onDrain?: (() => void) | undefined;
+  readonly onEvict?: (() => void) | undefined;
 }
 
 export class AgyInboundQueue {
@@ -52,11 +59,16 @@ export class AgyInboundQueue {
     return true;
   }
 
-  enqueue(id: string, text: string): void {
+  enqueue(id: string, text: string, callbacks?: InboundQueueCallbacks): void {
     if (this.items.length >= MAX_QUEUED_INBOUND) {
-      this.items.shift();
+      this.items.shift()?.onEvict?.();
     }
-    this.items.push({ id, text });
+    this.items.push({
+      id,
+      text,
+      onDrain: callbacks?.onDrain,
+      onEvict: callbacks?.onEvict,
+    });
   }
 
   drain(): string | undefined {
@@ -64,7 +76,17 @@ export class AgyInboundQueue {
       return;
     }
     const drained = this.items.splice(0, this.items.length);
+    for (const item of drained) {
+      item.onDrain?.();
+    }
     return drained.map((item) => item.text).join("\n\n---\n\n");
+  }
+
+  clear(): void {
+    const remaining = this.items.splice(0, this.items.length);
+    for (const item of remaining) {
+      item.onEvict?.();
+    }
   }
 }
 

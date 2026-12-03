@@ -39,7 +39,7 @@ interface Guidance {
   at: number;
 }
 
-interface ToolReply {
+export interface ToolReply {
   content: { type: "text"; text: string }[];
   details: unknown;
   structuredContent?: string;

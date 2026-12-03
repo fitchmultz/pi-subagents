@@ -697,16 +697,25 @@ Remote authenticated mail is separate. A rejected bridge webhook can stop waking
 
 ## Antigravity (`agy`) peer adapter
 
-Main Antigravity CLI sessions can join the same local `pi-intercom` broker as
-standalone main peers (`agy-<conversationId>`) without adding Pi subagent
-delegation to `agy`.
+Main Antigravity sessions join the same local `pi-intercom` broker as main
+peers (`agy-<conversationId>`) and receive `intercom`, `delegate`, and
+`agent_runs` through the bundled MCP server.
 
 - **MCP server (`dist/pi-intercom/agy/mcp-server.js`)**: Runs over stdio under
-  the Antigravity Language Server, exposes the `intercom` tool (`list`,
-  `status`, `send`, `last`, `claim`, including
-  cross-device `device` and `name@device`), identifies the caller from
-  Antigravity's `_meta["antigravity.google/conversation_id"]`, and unregisters
-  cleanly when `agy` exits.
+  the Antigravity Language Server, exposes `intercom` (`list`, `status`,
+  `send`, `last`, `claim`, including cross-device `device` and `name@device`),
+  `delegate`, and `agent_runs` (`list`, `inspect`, `continue`, `stop`),
+  identifies the caller from Antigravity's
+  `_meta["antigravity.google/conversation_id"]`, and stops owned child runs and
+  unregisters cleanly when `agy` exits.
+- **Native Pi delegation (`delegate` and `agent_runs`)**: Spawns real native Pi
+  child runs scoped to `owner = agy-<conversationId>` (same run storage, IDs,
+  `readOnly`, `cwd` defaulting to the Antigravity workspace directory, `model`,
+  `thinking`, `name`, Overseer checkpoints when configured in Pi settings, and
+  Intercom group membership so `intercom({ action: "list" })` counts and lists
+  the session's children). Because Antigravity sessions are external IDE
+  conversations without a native Pi `.jsonl` journal, `context: "fork"` is
+  refused with an explicit error; pass `context: "fresh"` or omit `context`.
 - **Lifecycle hooks (`dist/pi-intercom/agy/hook-cli.js`)**: Connects over a
   private per-Language-Server Unix socket (`ls-<ppid>.sock` under the
   `-agy` sibling of the Intercom runtime directory) to auto-register on
@@ -719,11 +728,15 @@ delegation to `agy`.
   `${PI_CODING_AGENT_DIR:-~/.pi/agent}/intercom/agy-wake/<conversationId>.env`
   (containing loopback `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and
   optional `ANTIGRAVITY_AGENTAPI_EXE` from a shell `run_command`), inbound
-  `send` messages call `agentapi send-message` to wake idle `agy`
-  sessions and steer active ones at the next tool boundary. The wake file is
+  `send` messages, child-run completions, and Overseer checkpoint pauses call
+  `agentapi send-message` to wake idle `agy` sessions and steer active ones at
+  the next tool boundary. Non-blocking Overseer heads-up notes queue without
+  waking an idle session. The wake file is
   owned by the shell session, not the MCP server, so MCP restarts leave live
   wake credentials intact. Without wake
-  credentials, messages queue for hook delivery on the session's next turn.
+  credentials, messages and child notifications queue for hook delivery on the
+  session's next turn boundary, with durable receipts under the owner directory
+  preventing duplicate delivery across scans and MCP reconnects.
 - **Zero-turn `last`**: Answers `intercom({ action: "last", to: "<agy>" })`
   directly from `transcript.jsonl` (falling back to sibling
   `transcript_full.jsonl` when `truncated_fields` includes `"content"`), with
