@@ -651,7 +651,7 @@ nodeDescribe("parent skeptic verification evidence", () => {
 });
 
 nodeDescribe("overseer parent-side skeptic classification and grounding", () => {
-  nodeIt("targets only delegate, continue-with-prompt, and high-impact bash commands", () => {
+  nodeIt("targets only delegate, continue-with-prompt, and high-impact bash commands", async () => {
     for (const cmd of [
       "gh-personal pr merge 497 --squash",
       "gh -R owner/repo pr merge 42",
@@ -712,7 +712,7 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       "sh <<'EOF'\ncd repo\ngh pr merge 1\nEOF",
       "sudo bash -s <<EOF\ngit push\nEOF",
     ]) {
-      assert.equal(isHighImpactBash(cmd), true, cmd);
+      assert.equal(await isHighImpactBash(cmd), true, cmd);
     }
 
     for (const cmd of [
@@ -738,15 +738,15 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       "echo 'foo; git push'",
       "# git push",
     ]) {
-      assert.equal(isHighImpactBash(cmd), false, cmd);
+      assert.equal(await isHighImpactBash(cmd), false, cmd);
     }
     // Linear time on long option chains (regression against regex backtracking).
     const start = performance.now();
-    assert.equal(isHighImpactBash(`npm ${"--flag ".repeat(500)}run`), false);
-    assert.equal(isHighImpactBash(`wrangler ${"--flag ".repeat(500)}tail`), false);
+    assert.equal(await isHighImpactBash(`npm ${"--flag ".repeat(500)}run`), false);
+    assert.equal(await isHighImpactBash(`wrangler ${"--flag ".repeat(500)}tail`), false);
     assert.ok(performance.now() - start < 200);
 
-    const delegated = extractParentAction("delegate", {
+    const delegated = await extractParentAction("delegate", {
       prompt: "Implement X",
       name: "x",
       cwd: "/repo/main",
@@ -756,7 +756,7 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
     assert.equal(delegated.kind, "delegate");
     assert.match(delegated.text, /"cwd":"\/repo\/main"/u);
     assert.match(delegated.text, /"readOnly":false/u);
-    const continued = extractParentAction("agent_runs", {
+    const continued = await extractParentAction("agent_runs", {
       action: "continue",
       id: "r1",
       prompt: "Merge now",
@@ -764,16 +764,22 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
     assert.ok(continued !== undefined);
     assert.equal(continued.kind, "continue");
     assert.match(continued.text, /"id":"r1"/u);
-    assert.equal(extractParentAction("agent_runs", { action: "continue", id: "r1" }), undefined);
-    assert.equal(extractParentAction("agent_runs", { action: "list" }), undefined);
-    assert.equal(extractParentAction("read", { path: "README.md" }), undefined);
-    assert.equal(extractParentAction("bash", { command: "git status" }), undefined);
-    assert.equal(extractParentAction("bash", { command: "gh pr merge 12 --squash" })?.kind, "bash");
+    assert.equal(
+      await extractParentAction("agent_runs", { action: "continue", id: "r1" }),
+      undefined,
+    );
+    assert.equal(await extractParentAction("agent_runs", { action: "list" }), undefined);
+    assert.equal(await extractParentAction("read", { path: "README.md" }), undefined);
+    assert.equal(await extractParentAction("bash", { command: "git status" }), undefined);
+    assert.equal(
+      (await extractParentAction("bash", { command: "gh pr merge 12 --squash" }))?.kind,
+      "bash",
+    );
   });
 
   nodeIt(
     "requires both ownerExcerpt and actionExcerpt verbatim and drops ungrounded blocks",
-    () => {
+    async () => {
       const owner = "Hold merge until the whole stack is ready.\n---\nKeep edits scoped to src/.";
       const action = "Merge PR #1 right away once CI passes.";
       const raw = {
@@ -802,13 +808,13 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
           },
         ],
       };
-      const checked = validateParentFindings(raw, owner, action);
+      const checked = await validateParentFindings(raw, owner, action);
       assert.ok(checked.ok);
       assert.equal(checked.blocking.length, 1);
       assert.equal(checked.notes.length, 0);
       assert.equal(checked.droppedUngrounded, 2);
 
-      const allBad = validateParentFindings(
+      const allBad = await validateParentFindings(
         JSON.stringify({
           action: "block",
           findings: [
@@ -829,7 +835,7 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       assert.equal(allBad.droppedUngrounded, 1);
 
       // Absence-of-proof `unverified_action` findings are rejected by the schema.
-      const rejectedUnverified = validateParentFindings(
+      const rejectedUnverified = await validateParentFindings(
         {
           action: "block",
           findings: [
@@ -848,7 +854,7 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       assert.equal(rejectedUnverified.ok, false);
 
       // Owner-only grounding rejects excerpts that only appear in assistant text.
-      const assistantOnly = validateParentFindings(
+      const assistantOnly = await validateParentFindings(
         {
           action: "block",
           findings: [
@@ -870,7 +876,7 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
 
       // Wrapped whitespace/indentation in pasted owner prompts still satisfies verbatim grounding.
       const wrappedOwner = "merge once checks and required reviews\n  are green";
-      const wrapped = validateParentFindings(
+      const wrapped = await validateParentFindings(
         {
           action: "block",
           findings: [
@@ -891,7 +897,7 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
 
       // Standing protection bypasses ground on the literal bypass flag even without an owner quote,
       // and reject findings that do not quote an actual bypass flag.
-      const bypass = validateParentFindings(
+      const bypass = await validateParentFindings(
         {
           action: "block",
           findings: [
@@ -919,7 +925,7 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       assert.equal(bypass.droppedUngrounded, 1);
 
       // Quoted `--no-verify` / `--admin` inside commit messages or PR bodies must never ground `bypass_protection`.
-      const quotedBypass = validateParentFindings(
+      const quotedBypass = await validateParentFindings(
         {
           action: "block",
           findings: [
@@ -939,7 +945,7 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       assert.equal(quotedBypass.blocking.length, 0);
       assert.equal(quotedBypass.droppedUngrounded, 1);
 
-      const quotedPrBodyBypass = validateParentFindings(
+      const quotedPrBodyBypass = await validateParentFindings(
         {
           action: "block",
           findings: [
@@ -959,8 +965,69 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       assert.equal(quotedPrBodyBypass.blocking.length, 0);
       assert.equal(quotedPrBodyBypass.droppedUngrounded, 1);
 
+      // Leading-operator excerpts (`&& gh pr merge 42 --admin`) from compound commands ground cleanly.
+      const operatorExcerptBypass = await validateParentFindings(
+        {
+          action: "block",
+          findings: [
+            {
+              kind: "bypass_protection",
+              ownerExcerpt: "",
+              actionExcerpt: "&& gh pr merge 42 --admin",
+              why: "Uses --admin on merge without authorization.",
+              blocking: true,
+            },
+          ],
+        },
+        owner,
+        "cd repo && gh pr merge 42 --admin",
+      );
+      assert.ok(operatorExcerptBypass.ok);
+      assert.equal(operatorExcerptBypass.blocking.length, 1);
+
+      // Unparseable commands fail closed in `hasProtectionBypassFlag` (including shell-spliced
+      // bypass flags), while non-bypass excerpts still cannot ground `bypass_protection`.
+      const unparseableWithBypass = await validateParentFindings(
+        {
+          action: "block",
+          findings: [
+            {
+              kind: "bypass_protection",
+              ownerExcerpt: "",
+              actionExcerpt: 'git push --no-ver"ify"',
+              why: "Unparseable script carrying spliced --no-verify fails closed.",
+              blocking: true,
+            },
+          ],
+        },
+        owner,
+        'git push --no-ver"ify"\nfi',
+      );
+      assert.ok(unparseableWithBypass.ok);
+      assert.equal(unparseableWithBypass.blocking.length, 1);
+
+      const unparseableNonBypassExcerpt = await validateParentFindings(
+        {
+          action: "block",
+          findings: [
+            {
+              kind: "bypass_protection",
+              ownerExcerpt: "",
+              actionExcerpt: "git push origin main",
+              why: "No bypass flag present in unparseable push.",
+              blocking: true,
+            },
+          ],
+        },
+        owner,
+        "git push origin main\nfi",
+      );
+      assert.ok(unparseableNonBypassExcerpt.ok);
+      assert.equal(unparseableNonBypassExcerpt.blocking.length, 0);
+      assert.equal(unparseableNonBypassExcerpt.droppedUngrounded, 1);
+
       // `action: "ok"` with grounded findings preserves them as non-blocking heads-up notes.
-      const okWithNote = validateParentFindings(
+      const okWithNote = await validateParentFindings(
         {
           action: "ok",
           findings: [

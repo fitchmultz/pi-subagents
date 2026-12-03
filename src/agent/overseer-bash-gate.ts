@@ -1,5 +1,33 @@
 import * as path from "node:path";
-import { ShellLineScanner, tokenizeShellSegment } from "./overseer-bash-lexer.ts";
+import type * as shSyntax from "sh-syntax";
+import type { CallExpr, File, Redirect, ShOptions, Stmt, Word, WordPart } from "sh-syntax";
+import {
+  MAX_SHELL_NESTING,
+  SHELL_COMMANDS,
+  extractInlineScript,
+  parseShellRunnerArgs,
+  unwrapCommandTokens,
+} from "./overseer-bash-wrappers.ts";
+
+type ShSyntax = typeof shSyntax;
+
+interface SourceReader {
+  readonly source: string;
+  readonly charIndex: (byteOffset: number) => number;
+}
+
+type CommandMatcher = (cmd: string, cmdTokens: readonly string[]) => boolean;
+type CommitArgOutcome = "stop" | "bypass" | "consume_next" | "skip";
+interface ParsedShell {
+  readonly ast: File;
+  readonly source: string;
+}
+interface ScanContext {
+  readonly depth: number;
+  readonly matcher: CommandMatcher;
+}
+
+const LEADING_SHELL_OPERATORS = /^\s*(?:&&|\|\||[|;&])+\s*/u;
 
 const GIT_VALUE_FLAGS = new Set(["-C", "-c", "--git-dir", "--work-tree"]);
 const GH_VALUE_FLAGS = new Set(["-R", "--repo", "-H", "--hostname"]);
@@ -34,21 +62,6 @@ const GH_MERGE_VALUE_FLAGS = new Set([
   "--match-head-commit",
   "--author-email",
 ]);
-const SHELL_PREFIX_WORDS = new Set(["if", "then", "elif", "else", "do", "!"]);
-const COMMAND_WRAPPERS = new Set([
-  "sudo",
-  "env",
-  "command",
-  "exec",
-  "time",
-  "nohup",
-  "xargs",
-  "npx",
-  "bunx",
-]);
-const SHELL_COMMANDS = new Set(["sh", "bash", "zsh"]);
-const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/u;
-const MAX_SHELL_NESTING = 2;
 
 const CLI_GATED_SUBCOMMANDS = new Map<string, string>([
   ["npm", "publish"],
@@ -58,8 +71,130 @@ const CLI_GATED_SUBCOMMANDS = new Map<string, string>([
   ["chezmoi", "apply"],
 ]);
 
-type CommandMatcher = (cmd: string, cmdTokens: readonly string[]) => boolean;
-type CommitArgOutcome = "stop" | "bypass" | "consume_next" | "skip";
+const ANSI_C_ESCAPES: Readonly<Record<string, string>> = {
+  a: "\u0007",
+  b: "\b",
+  e: "\u001b",
+  E: "\u001b",
+  f: "\f",
+  n: "\n",
+  r: "\r",
+  t: "\t",
+  v: "\v",
+  "\\": "\\",
+  "'": "'",
+  '"': '"',
+};
+
+let shSyntaxPromise: Promise<ShSyntax> | undefined;
+
+function loadShSyntax(): Promise<ShSyntax> {
+  shSyntaxPromise ??= import("sh-syntax");
+  return shSyntaxPromise;
+}
+
+async function tryParseAttempts(sh: ShSyntax, source: string): Promise<File | undefined> {
+  const attempts: readonly ShOptions[] = [
+    {},
+    { recoverErrors: 16 },
+    { variant: sh.LangVariant.LangZsh },
+    { variant: sh.LangVariant.LangZsh, recoverErrors: 16 },
+  ];
+  for (const options of attempts) {
+    try {
+      return await sh.parse(source, options);
+    } catch {
+      continue;
+    }
+  }
+  return undefined;
+}
+
+async function parseShellAst(sh: ShSyntax, command: string): Promise<ParsedShell | undefined> {
+  const direct = await tryParseAttempts(sh, command);
+  if (direct !== undefined) {
+    return { ast: direct, source: command };
+  }
+  const stripped = command.replace(LEADING_SHELL_OPERATORS, "");
+  if (stripped !== command && stripped.trim() !== "") {
+    const recovered = await tryParseAttempts(sh, stripped);
+    if (recovered !== undefined) {
+      return { ast: recovered, source: stripped };
+    }
+  }
+  return undefined;
+}
+
+function decodeAnsiCEscapes(value: string): string {
+  return value.replace(
+    /\\(?:x([0-9a-fA-F]{1,2})|([abeEfnrtv\\'"]))/gu,
+    (_match, hex: string | undefined, simple: string | undefined) => {
+      if (hex !== undefined) {
+        return String.fromCodePoint(Number.parseInt(hex, 16));
+      }
+      return simple === undefined ? "" : (ANSI_C_ESCAPES[simple] ?? simple);
+    },
+  );
+}
+
+function unescapeLit(value: string, inDoubleQuotes: boolean): string {
+  return inDoubleQuotes
+    ? value.replace(/\\(["$`\\\n])/gu, (_match, ch: string) => (ch === "\n" ? "" : ch))
+    : value.replace(/\\([\s\S])/gu, (_match, ch: string) => (ch === "\n" ? "" : ch));
+}
+
+function wordPartText(part: WordPart, reader: SourceReader, inDoubleQuotes: boolean): string {
+  if (part.type === "Lit") {
+    return unescapeLit(part.value, inDoubleQuotes);
+  }
+  if (part.type === "SglQuoted") {
+    return part.dollar ? decodeAnsiCEscapes(part.value) : part.value;
+  }
+  if (part.type === "DblQuoted") {
+    return part.parts.map((inner) => wordPartText(inner, reader, true)).join("");
+  }
+  return reader.source.slice(reader.charIndex(part.start), reader.charIndex(part.end));
+}
+
+function wordText(word: Word, reader: SourceReader): string {
+  return word.parts.map((part) => wordPartText(part, reader, false)).join("");
+}
+
+function isQuotedDelimiter(word: Word | null): boolean {
+  if (word === null) {
+    return false;
+  }
+  return word.parts.some(
+    (part) =>
+      part.type === "SglQuoted" ||
+      part.type === "DblQuoted" ||
+      (part.type === "Lit" && part.value.includes("\\")),
+  );
+}
+
+function heredocPartText(part: WordPart, reader: SourceReader, quoted: boolean): string {
+  if (part.type === "Lit") {
+    return quoted
+      ? part.value
+      : part.value.replace(/\\([$`\\\n])/gu, (_match, ch: string) => (ch === "\n" ? "" : ch));
+  }
+  return reader.source.slice(reader.charIndex(part.start), reader.charIndex(part.end));
+}
+
+function extractShellStdinBody(
+  sh: ShSyntax,
+  redir: Redirect,
+  reader: SourceReader,
+): string | undefined {
+  if (redir.hdoc !== null) {
+    const quoted = isQuotedDelimiter(redir.word);
+    return redir.hdoc.parts.map((part) => heredocPartText(part, reader, quoted)).join("");
+  }
+  if (redir.op === sh.RedirOperator.WordHdoc && redir.word !== null) {
+    return wordText(redir.word, reader);
+  }
+  return undefined;
+}
 
 function nextSubcommand(
   tokens: readonly string[],
@@ -97,6 +232,11 @@ function hasGatedSubcommand(tokens: readonly string[], target: string): boolean 
     i += takesValue ? 2 : 1;
   }
   return false;
+}
+
+function argsBeforeDoubleDash(args: readonly string[]): readonly string[] {
+  const stop = args.indexOf("--");
+  return stop === -1 ? args : args.slice(0, stop);
 }
 
 function scanGitCommitShortCluster(arg: string): CommitArgOutcome {
@@ -175,17 +315,18 @@ function isHighImpactGit(tokens: readonly string[]): boolean {
   if (sub === "commit") {
     return hasGitCommitNoVerify(rest);
   }
+  const flags = argsBeforeDoubleDash(rest);
   if (sub === "reset") {
-    return rest.includes("--hard");
+    return flags.includes("--hard");
   }
   if (sub === "clean") {
-    return rest.some(
+    return flags.some(
       (arg) =>
         arg === "--force" || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("f")),
     );
   }
   if (sub === "branch") {
-    return rest.includes("-D") || (rest.includes("--delete") && rest.includes("--force"));
+    return flags.includes("-D") || (flags.includes("--delete") && flags.includes("--force"));
   }
   return false;
 }
@@ -200,39 +341,23 @@ function isHighImpactGh(tokens: readonly string[]): boolean {
   );
 }
 
-function skipWrapperOptions(tokens: readonly string[], start: number): number {
-  let i = start;
-  while (i < tokens.length && (tokens[i]?.startsWith("-") ?? false)) {
-    i += 1;
+async function splitEnvString(sh: ShSyntax, raw: string): Promise<readonly string[]> {
+  if (raw.trim() === "") {
+    return [];
   }
-  return i;
-}
-
-function unwrapCommandTokens(tokens: readonly string[]): readonly string[] {
-  let i = 0;
-  while (i < tokens.length) {
-    const tok = tokens[i] ?? "";
-    if (SHELL_PREFIX_WORDS.has(tok) || ENV_ASSIGNMENT.test(tok)) {
-      i += 1;
-      continue;
-    }
-    if (COMMAND_WRAPPERS.has(path.posix.basename(tok))) {
-      i = skipWrapperOptions(tokens, i + 1);
-      continue;
-    }
-    break;
+  const parsed = await parseShellAst(sh, raw);
+  if (parsed === undefined) {
+    return [];
   }
-  return i === 0 ? tokens : tokens.slice(i);
-}
-
-function segmentIsShell(rawSegment: string): boolean {
-  const rawCmd = unwrapCommandTokens(tokenizeShellSegment(rawSegment))[0];
-  return rawCmd !== undefined && SHELL_COMMANDS.has(path.posix.basename(rawCmd));
-}
-
-function extractShellDashCPayload(rawSegment: string): string | undefined {
-  const match = /\s-[a-zA-Z]*c\s+(?:'([^']*)'|"([^"]*)"|(\S+))/u.exec(rawSegment);
-  return match?.[1] ?? match?.[2] ?? match?.[3];
+  const firstCall = parsed.ast.stmts.find((stmt) => stmt.cmd?.type === "CallExpr")?.cmd;
+  if (firstCall?.type !== "CallExpr") {
+    return [];
+  }
+  const reader: SourceReader = {
+    source: parsed.source,
+    charIndex: sh.createSourceIndex(parsed.source),
+  };
+  return firstCall.args.map((word) => wordText(word, reader));
 }
 
 function matchHighImpactCommand(cmd: string, cmdTokens: readonly string[]): boolean {
@@ -271,43 +396,137 @@ function matchProtectionBypassCommand(cmd: string, cmdTokens: readonly string[])
   return false;
 }
 
-function matchSegment(rawSegment: string, depth: number, matcher: CommandMatcher): boolean {
-  const trimmed = rawSegment.trim();
-  if (trimmed === "" || trimmed.startsWith("#")) {
-    return false;
-  }
-  const cmdTokens = unwrapCommandTokens(tokenizeShellSegment(trimmed));
+function collectAstNodes(
+  sh: ShSyntax,
+  ast: File,
+): { readonly calls: readonly CallExpr[]; readonly redirStmts: readonly Stmt[] } {
+  const calls: CallExpr[] = [];
+  const redirStmts: Stmt[] = [];
+  sh.walk(ast, (node) => {
+    if (node.type === "CallExpr") {
+      calls.push(node);
+    } else if (node.type === "Stmt" && node.redirs.length > 0 && node.cmd?.type === "CallExpr") {
+      redirStmts.push(node);
+    }
+  });
+  return { calls, redirStmts };
+}
+
+async function inspectCallExpr(
+  sh: ShSyntax,
+  call: CallExpr,
+  reader: SourceReader,
+  context: ScanContext,
+): Promise<boolean> {
+  const rawTokens = call.args.map((word) => wordText(word, reader));
+  const cmdTokens = await unwrapCommandTokens(rawTokens, context.depth, (raw) =>
+    splitEnvString(sh, raw),
+  );
   const rawCmd = cmdTokens[0];
   if (rawCmd === undefined) {
     return false;
   }
   const cmd = path.posix.basename(rawCmd);
-  if (SHELL_COMMANDS.has(cmd) && depth < MAX_SHELL_NESTING) {
-    const payload = extractShellDashCPayload(trimmed);
-    return payload !== undefined && scanBash(payload, depth + 1, matcher);
+  if (SHELL_COMMANDS.has(cmd) || cmd === "eval") {
+    if (context.depth >= MAX_SHELL_NESTING) {
+      return false;
+    }
+    const script = extractInlineScript(cmd, cmdTokens.slice(1));
+    return (
+      script !== undefined && (await scanBash(sh, script, { ...context, depth: context.depth + 1 }))
+    );
   }
-  return matcher(cmd, cmdTokens);
+  return context.matcher(cmd, cmdTokens);
 }
 
-function scanBash(command: string, depth: number, matcher: CommandMatcher): boolean {
-  const { segments, shellBodies } = new ShellLineScanner(segmentIsShell).scan(command);
-  if (segments.some((segment) => matchSegment(segment, depth, matcher))) {
+async function inspectShellRedirs(
+  sh: ShSyntax,
+  stmt: Stmt,
+  reader: SourceReader,
+  context: ScanContext,
+): Promise<boolean> {
+  if (stmt.cmd?.type !== "CallExpr" || context.depth >= MAX_SHELL_NESTING) {
+    return false;
+  }
+  const rawTokens = stmt.cmd.args.map((word) => wordText(word, reader));
+  const cmdTokens = await unwrapCommandTokens(rawTokens, context.depth, (raw) =>
+    splitEnvString(sh, raw),
+  );
+  const rawCmd = cmdTokens[0];
+  if (rawCmd === undefined || !SHELL_COMMANDS.has(path.posix.basename(rawCmd))) {
+    return false;
+  }
+  if (!parseShellRunnerArgs(cmdTokens.slice(1)).readsStdin) {
+    return false;
+  }
+  for (const redir of stmt.redirs) {
+    const body = extractShellStdinBody(sh, redir, reader);
+    if (
+      body !== undefined &&
+      (await scanBash(sh, body, { ...context, depth: context.depth + 1 }))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function scanParsedAst(
+  sh: ShSyntax,
+  parsed: ParsedShell,
+  context: ScanContext,
+): Promise<boolean> {
+  const reader: SourceReader = {
+    source: parsed.source,
+    charIndex: sh.createSourceIndex(parsed.source),
+  };
+  const { calls, redirStmts } = collectAstNodes(sh, parsed.ast);
+  for (const call of calls) {
+    if (await inspectCallExpr(sh, call, reader, context)) {
+      return true;
+    }
+  }
+  for (const stmt of redirStmts) {
+    if (await inspectShellRedirs(sh, stmt, reader, context)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function scanBash(sh: ShSyntax, command: string, context: ScanContext): Promise<boolean> {
+  if (command.trim() === "") {
+    return false;
+  }
+  const parsed = await parseShellAst(sh, command);
+  if (parsed === undefined) {
     return true;
   }
-  return (
-    depth < MAX_SHELL_NESTING && shellBodies.some((body) => scanBash(body, depth + 1, matcher))
-  );
+  return await scanParsedAst(sh, parsed, context);
 }
 
-export function isHighImpactBash(command: string): boolean {
-  return scanBash(command, 0, matchHighImpactCommand);
+export async function isHighImpactBash(command: string): Promise<boolean> {
+  if (command.trim() === "") {
+    return false;
+  }
+  return await scanBash(await loadShSyntax(), command, {
+    depth: 0,
+    matcher: matchHighImpactCommand,
+  });
 }
 
 /**
  * Reports whether a shell command invokes a real protection-bypass flag (`gh pr merge --admin`,
  * `git commit --no-verify` / `-n`, or `git push --no-verify`), ignoring quoted commit/PR bodies
- * and operands after `--`.
+ * and operands after `--` on valid Bash commands and failing closed (`true`) when the command
+ * cannot be parsed as Bash.
  */
-export function hasProtectionBypassFlag(command: string): boolean {
-  return scanBash(command, 0, matchProtectionBypassCommand);
+export async function hasProtectionBypassFlag(command: string): Promise<boolean> {
+  if (command.trim() === "") {
+    return false;
+  }
+  return await scanBash(await loadShSyntax(), command, {
+    depth: 0,
+    matcher: matchProtectionBypassCommand,
+  });
 }

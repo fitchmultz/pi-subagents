@@ -76,7 +76,8 @@
     "typecheck:declarations": "node quality/declarations.ts"
   },
   "dependencies": {
-    "@earendil-works/pi-schema": "1.7.0"
+    "@earendil-works/pi-schema": "1.7.0",
+    "sh-syntax": "0.8.7"
   },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "1.7.0",

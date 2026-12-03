@@ -151,10 +151,10 @@ function promptAction(
   return { kind, label, text: formatActionInput(input, prompt) };
 }
 
-export function extractParentAction(
+export async function extractParentAction(
   toolName: string,
   input: Record<string, unknown>,
-): ParentAction | undefined {
+): Promise<ParentAction | undefined> {
   if (toolName === "delegate") {
     return promptAction("delegate", "delegate", readString(input, "name"), input);
   }
@@ -163,7 +163,7 @@ export function extractParentAction(
   }
   if (toolName === "bash") {
     const command = readString(input, "command");
-    if (command !== undefined && isHighImpactBash(command)) {
+    if (command !== undefined && (await isHighImpactBash(command))) {
       return { kind: "bash", label: "bash", text: command };
     }
   }
@@ -188,11 +188,11 @@ function matchesOwnerGroundable(
     : ownerGroundable.some((text) => normalizeWhitespace(text).includes(normalizedQuote));
 }
 
-function isParentFindingGrounded(
+async function isParentFindingGrounded(
   finding: ParentSkepticFinding,
   ownerGroundable: string | readonly string[],
   actionText: string,
-): boolean {
+): Promise<boolean> {
   const ownerQuote = finding.ownerExcerpt.trim();
   const actionQuote = finding.actionExcerpt.trim();
   const normalizedActionQuote = normalizeWhitespace(actionQuote);
@@ -204,8 +204,9 @@ function isParentFindingGrounded(
   }
   if (finding.kind === "bypass_protection") {
     const excerptHasBypass =
-      hasProtectionBypassFlag(actionQuote) || STANDALONE_BYPASS_FLAG.test(normalizedActionQuote);
-    if (!hasProtectionBypassFlag(actionText) || !excerptHasBypass) {
+      STANDALONE_BYPASS_FLAG.test(normalizedActionQuote) ||
+      (await hasProtectionBypassFlag(actionQuote));
+    if (!excerptHasBypass || !(await hasProtectionBypassFlag(actionText))) {
       return false;
     }
     return ownerQuote.length === 0 || matchesOwnerGroundable(ownerQuote, ownerGroundable);
@@ -213,18 +214,19 @@ function isParentFindingGrounded(
   return matchesOwnerGroundable(ownerQuote, ownerGroundable);
 }
 
-export function validateParentFindings(
+export async function validateParentFindings(
   rawInput: unknown,
   ownerGroundable: string | readonly string[],
   actionText: string,
-):
+): Promise<
   | {
       readonly ok: true;
       readonly blocking: ParentSkepticFinding[];
       readonly notes: ParentSkepticFinding[];
       readonly droppedUngrounded: number;
     }
-  | { readonly ok: false; readonly reason: string } {
+  | { readonly ok: false; readonly reason: string }
+> {
   const raw = typeof rawInput === "string" ? extractJsonObject(rawInput) : rawInput;
   if (raw === undefined) {
     return { ok: false, reason: "response did not contain valid JSON" };
@@ -241,7 +243,7 @@ export function validateParentFindings(
   let droppedUngrounded = 0;
   const allowBlocking = parsed.value.action === "block";
   for (const finding of parsed.value.findings) {
-    if (!isParentFindingGrounded(finding, ownerGroundable, actionText)) {
+    if (!(await isParentFindingGrounded(finding, ownerGroundable, actionText))) {
       droppedUngrounded += 1;
       continue;
     }
@@ -391,7 +393,7 @@ async function askParentSkeptic(
   if (!extracted.ok) {
     return { failure: { model: label, reason: extracted.reason } };
   }
-  const checked = validateParentFindings(
+  const checked = await validateParentFindings(
     extracted.payload,
     input.context.ownerTexts,
     input.action.text,
@@ -497,7 +499,7 @@ export function attachParentSkeptic(pi: ExtensionAPI, currentState: () => Overse
     if (!state.enabled || state.judge === "off") {
       return;
     }
-    const action = extractParentAction(event.toolName, event.input);
+    const action = await extractParentAction(event.toolName, event.input);
     if (action === undefined) {
       return;
     }
