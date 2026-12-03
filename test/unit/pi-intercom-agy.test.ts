@@ -1,16 +1,25 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
+import { publishAttachment } from "../../src/agent/attachment.ts";
+import type { Launch, Result } from "../../src/agent/contracts.ts";
 import type { Completion } from "../../src/agent/notifications.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
+import {
+  executeOwnerDelegate,
+  refuseIfAborted,
+  releaseOwnerAttachment,
+} from "../../src/agent/run-controls.ts";
+import { write } from "../../src/agent/storage.ts";
 import { AgyAgentOwner } from "../../src/pi-intercom/agy/agent-runs.ts";
 import { formatAgyAgentNotice } from "../../src/pi-intercom/agy/delivery.ts";
 import { AgyInboundQueue, applyHookTransition } from "../../src/pi-intercom/agy/inbound-queue.ts";
 import { agyPeerId, parseWakeCredentials } from "../../src/pi-intercom/agy/paths.ts";
 import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
-import { text } from "../support/assertions.ts";
+import { readJson, record, strings, text } from "../support/assertions.ts";
 
 function sampleSession(): SessionInfo {
   return {
@@ -293,5 +302,281 @@ nodeTest(
     assert.match(text(forkResult.content[0]?.text), /native Pi session journal to fork/);
     assert.match(text(forkResult.content[0]?.text), /context: "fresh"/);
     assert.equal(existsSync(owner.base), false);
+  },
+);
+
+function buildTestLaunch(options: {
+  readonly id: string;
+  readonly owner: string;
+  readonly cwd: string;
+  readonly agentDir: string;
+  readonly createdAt: number;
+}): Launch {
+  const sessionFile = path.join(options.cwd, `${options.id}.jsonl`);
+  writeFileSync(sessionFile, "");
+  return {
+    version: 1,
+    id: options.id,
+    rootId: options.id,
+    owner: options.owner,
+    cwd: options.cwd,
+    agentDir: options.agentDir,
+    sdk: options.cwd,
+    entry: path.join(options.cwd, "entry.js"),
+    sessionFile,
+    sessionId: `sess-${options.id}`,
+    prompt: `Task ${options.id}`,
+    context: "fresh",
+    provider: "anthropic",
+    model: "claude-sonnet-4-5",
+    thinking: "low",
+    trusted: true,
+    createdAt: options.createdAt,
+  };
+}
+
+function seedStoredRun(
+  base: string,
+  launch: Launch,
+  endedAt?: number,
+): { readonly runDir: string; readonly resultFile: string } {
+  const runDir = path.join(base, launch.id);
+  mkdirSync(runDir, { recursive: true });
+  write(path.join(runDir, "launch.json"), launch);
+  const resultFile = path.join(runDir, "result.json");
+  if (endedAt !== undefined) {
+    const result: Result = {
+      id: launch.id,
+      owner: launch.owner,
+      status: "completed",
+      endedAt,
+    };
+    write(resultFile, result);
+  }
+  return { runDir, resultFile };
+}
+
+nodeTest(
+  "AgyAgentOwner prunes agy-receipts.json entries when completion files are gone while retaining live ones",
+  async (t) => {
+    const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-prune-cwd-"));
+    const agentDir = text(
+      process.env.PI_CODING_AGENT_DIR ?? path.join(text(process.env.HOME), ".pi", "agent"),
+    );
+    const ownerId = agyPeerId("conv-unit-prune");
+    const delivered: string[] = [];
+    const makeOwner = () =>
+      new AgyAgentOwner({
+        owner: ownerId,
+        cwd: () => cwd,
+        deliverNotice: (notice, callbacks) => {
+          delivered.push(notice.id);
+          callbacks.commit();
+          return Promise.resolve();
+        },
+      });
+
+    const owner = makeOwner();
+    t.after(async () => {
+      await owner.close();
+      rmSync(owner.base, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true });
+    });
+
+    const keepLaunch = buildTestLaunch({
+      id: "run-keep",
+      owner: ownerId,
+      cwd,
+      agentDir,
+      createdAt: 1000,
+    });
+    const dropFileLaunch = buildTestLaunch({
+      id: "run-drop-file",
+      owner: ownerId,
+      cwd,
+      agentDir,
+      createdAt: 1001,
+    });
+    const dropDirLaunch = buildTestLaunch({
+      id: "run-drop-dir",
+      owner: ownerId,
+      cwd,
+      agentDir,
+      createdAt: 1002,
+    });
+    const settlingLaunch = buildTestLaunch({
+      id: "run-settling",
+      owner: ownerId,
+      cwd,
+      agentDir,
+      createdAt: 1003,
+    });
+
+    const keepStored = seedStoredRun(owner.base, keepLaunch, 2000);
+    const dropFileStored = seedStoredRun(owner.base, dropFileLaunch, 2001);
+    const dropDirStored = seedStoredRun(owner.base, dropDirLaunch, 2002);
+    const settlingStored = seedStoredRun(owner.base, settlingLaunch);
+    write(path.join(settlingStored.runDir, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-settling-1",
+          runId: settlingLaunch.id,
+          owner: ownerId,
+          at: 1500,
+          model: "judge-model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/index.ts",
+              excerpt: "const x = 1;",
+              why: "Check variable scope.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+
+    await owner.runs({ action: "list" });
+    owner.scan();
+
+    const receiptsFile = path.join(owner.base, "agy-receipts.json");
+    assert.deepEqual(delivered, [
+      "note:note-settling-1",
+      "run-keep",
+      "run-drop-file",
+      "run-drop-dir",
+    ]);
+    const initialReceipts = record(readJson(receiptsFile));
+    assert.deepEqual(strings(initialReceipts.completions), [
+      "run-keep",
+      "run-drop-file",
+      "run-drop-dir",
+    ]);
+    assert.deepEqual(strings(initialReceipts.notes), ["note-settling-1"]);
+
+    // Re-scanning while completion files remain keeps them deduplicated and retained.
+    owner.scan();
+    assert.equal(delivered.length, 4);
+    assert.deepEqual(strings(record(readJson(receiptsFile)).completions), [
+      "run-keep",
+      "run-drop-file",
+      "run-drop-dir",
+    ]);
+
+    // Removing completion files (or entire run dirs) and finishing the unfinished run prunes stale IDs.
+    rmSync(dropFileStored.resultFile);
+    rmSync(dropDirStored.runDir, { recursive: true, force: true });
+    write(settlingStored.resultFile, {
+      id: settlingLaunch.id,
+      owner: ownerId,
+      status: "completed",
+      endedAt: 2003,
+    });
+    owner.scan();
+
+    assert.deepEqual(delivered, [
+      "note:note-settling-1",
+      "run-keep",
+      "run-drop-file",
+      "run-drop-dir",
+      "run-settling",
+    ]);
+    const prunedReceipts = record(readJson(receiptsFile));
+    assert.deepEqual(strings(prunedReceipts.completions), ["run-keep", "run-settling"]);
+    assert.deepEqual(strings(prunedReceipts.notes), []);
+
+    // Reconnecting after all remaining completion files are gone prunes the ledger to empty.
+    await owner.close();
+    assert.equal(record(readJson(path.join(owner.base, "attachment.json"))).attached, false);
+    rmSync(keepStored.runDir, { recursive: true, force: true });
+    rmSync(settlingStored.runDir, { recursive: true, force: true });
+    rmSync(dropFileStored.runDir, { recursive: true, force: true });
+
+    const owner2 = makeOwner();
+    t.after(() => owner2.close());
+    await owner2.runs({ action: "list" });
+    owner2.scan();
+    const emptyReceipts = record(readJson(receiptsFile));
+    assert.deepEqual(strings(emptyReceipts.completions), []);
+    assert.deepEqual(strings(emptyReceipts.escalations), []);
+    assert.deepEqual(strings(emptyReceipts.notes), []);
+  },
+);
+
+nodeTest(
+  "shared owner controls preserve distinct pre/post-queue abort messages and generation-scoped attachment release",
+  async (t) => {
+    const dir = mkdtempSync(path.join(text(process.env.HOME), "owner-controls-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const base = path.join(dir, "owner-base");
+    mkdirSync(base, { recursive: true });
+
+    const preAborted = new AbortController();
+    preAborted.abort();
+    assert.throws(() => refuseIfAborted(preAborted.signal, "Stopped early."), /Stopped early\./);
+
+    let prepareCalled = false;
+    await assert.rejects(
+      () =>
+        executeOwnerDelegate({
+          base,
+          shutdown: new AbortController().signal,
+          signal: preAborted.signal,
+          prepareLaunch: () => {
+            prepareCalled = true;
+            return Promise.reject(new Error("unreachable"));
+          },
+          assertAttached: () => undefined,
+        }),
+      /Delegation cancelled before launch\./,
+    );
+    assert.equal(prepareCalled, false);
+
+    const postAbort = new AbortController();
+    const launch = buildTestLaunch({
+      id: "run-post-abort",
+      owner: "owner-1",
+      cwd: dir,
+      agentDir: dir,
+      createdAt: 1000,
+    });
+    seedStoredRun(base, launch);
+    await assert.rejects(
+      () =>
+        executeOwnerDelegate({
+          base,
+          shutdown: new AbortController().signal,
+          signal: postAbort.signal,
+          prepareLaunch: () => {
+            postAbort.abort();
+            return Promise.resolve(launch);
+          },
+          assertAttached: () => undefined,
+        }),
+      /Delegation cancelled after preparation; no run was started\./,
+    );
+    assert.equal(existsSync(path.join(base, launch.id, "commands", `${launch.id}.json`)), true);
+
+    publishAttachment(base, ownIdentity(), "gen-active", false);
+    const attachmentFile = path.join(base, "attachment.json");
+    await releaseOwnerAttachment({
+      base,
+      owner: "owner-1",
+      matches: (attachment) => attachment.generation === "gen-other",
+      report: () => undefined,
+    });
+    assert.equal(record(readJson(attachmentFile)).attached, true);
+
+    await releaseOwnerAttachment({
+      base,
+      owner: "owner-1",
+      matches: (attachment) => attachment.generation === "gen-active",
+      report: () => undefined,
+    });
+    const released = record(readJson(attachmentFile));
+    assert.equal(released.attached, false);
+    assert.equal(released.generation, "gen-active");
   },
 );
