@@ -13,8 +13,10 @@ export interface LaunchContext {
   readonly cwd: string;
   readonly isProjectTrusted: () => boolean;
   readonly model: ExtensionContext["model"];
-  readonly modelRegistry: Pick<ExtensionContext["modelRegistry"], "find" | "getAll"> &
-    Partial<Pick<ExtensionContext["modelRegistry"], "getAvailable">>;
+  readonly modelRegistry: Pick<
+    ExtensionContext["modelRegistry"],
+    "find" | "getAll" | "getAvailable"
+  >;
   readonly sessionManager: Pick<
     ExtensionContext["sessionManager"],
     "getSessionId" | "getSessionFile" | "getHeader" | "getBranch"
@@ -33,7 +35,7 @@ function selectedThinking(
 }
 
 function modelRecoveryHint(registry: LaunchContext["modelRegistry"], provider: string): string {
-  const available = registry.getAvailable?.() ?? [];
+  const available = registry.getAvailable();
   const sameProvider = available.filter((model) => model.provider === provider);
   const suggestions = (sameProvider.length > 0 ? sameProvider : available)
     .slice(0, 6)
