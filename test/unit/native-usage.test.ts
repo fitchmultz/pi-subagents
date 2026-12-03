@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { childUsage, UsageIndex } from "../../src/agent/usage.ts";
+import { childUsage, readResult, UsageIndex } from "../../src/agent/usage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { observeReads } from "../support/runtime-fs.ts";
 
@@ -49,6 +49,7 @@ nodeTest(
         { type: "compaction", id: "summary", usage },
         { type: "branch_summary", id: "branch", usage },
         { type: "usage", id: "native-usage", provider: "other", model: "small", usage },
+        { type: "usage", id: "background", provider: "", model: "", usage },
         assistant("review"),
       ]
         .map((entry) => JSON.stringify(entry))
@@ -57,7 +58,7 @@ nodeTest(
     const contributions = childUsage(usageLaunch(file), new Set(["inherited"]), "review");
     assert.deepEqual(
       contributions.map((part) => part.usage),
-      Array.from({ length: 6 }, () => usage),
+      Array.from({ length: 7 }, () => usage),
       "each native entry keeps its exact usage, including optional subset counters",
     );
     assert.deepEqual(
@@ -68,6 +69,7 @@ nodeTest(
         "child:summary",
         "child:branch",
         "child:native-usage",
+        "child:background",
         "child:review",
       ],
     );
@@ -88,15 +90,83 @@ nodeTest(
       model: "small",
       usage,
     });
+    assert.deepEqual(contributions[5], {
+      id: "child:background",
+      provider: "p",
+      model: "selected",
+      usage,
+    });
     assert.deepEqual(
       childUsage(
         usageLaunch(file),
-        new Set(["inherited", "first", "nested", "summary", "branch", "native-usage", "review"]),
+        new Set([
+          "inherited",
+          "first",
+          "nested",
+          "summary",
+          "branch",
+          "native-usage",
+          "background",
+          "review",
+        ]),
       ),
       [],
     );
   },
 );
+
+nodeTest("the settled cut includes active standalone usage after the final assistant only", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-settled-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const manager = SessionManager.create(dir, dir);
+  const terminal = manager.appendMessage({
+    role: "assistant",
+    content: [],
+    api: "faux",
+    provider: "p",
+    model: "m",
+    usage,
+    stopReason: "stop",
+    timestamp: 1,
+  });
+  manager.appendUsage("overseer_skeptic", "p", "abandoned", usage);
+  manager.branch(terminal);
+  manager.appendCustomEntry("checkpoint", {});
+  const skeptic = manager.appendUsage("overseer_skeptic", "p", "judge", usage);
+  manager.appendCustomEntry("settled", {});
+  const trailingUsage = manager
+    .getBranch()
+    .filter((entry) => entry.type === "usage")
+    .map((entry) => entry.id);
+  manager.appendUsage("cache_warming", "p", "after-settle", usage);
+
+  const file = manager.getSessionFile();
+  assert.ok(file !== undefined, "expected a persisted child journal");
+  const launch = { ...usageLaunch(file), sessionId: manager.getSessionId() };
+  const expected = [
+    { id: `${launch.sessionId}:${terminal}`, provider: "p", model: "m", usage },
+    { id: `${launch.sessionId}:${skeptic.id}`, provider: "p", model: "judge", usage },
+  ];
+  assert.deepEqual(new UsageIndex().read(launch, new Set(), terminal, trailingUsage), expected);
+
+  const resultDir = path.join(dir, launch.id);
+  fs.mkdirSync(resultDir);
+  fs.writeFileSync(
+    path.join(resultDir, "result.json"),
+    JSON.stringify({
+      id: launch.id,
+      owner: launch.owner,
+      status: "completed",
+      endedAt: 2,
+      accountingPending: { terminalCandidate: terminal, baseline: [], trailingUsage },
+    }),
+  );
+  const repaired = readResult(dir, launch);
+  assert.ok(repaired !== undefined, "expected the repaired result");
+  assert.equal(repaired.terminalEntryId, terminal, "the receipt still points to the final reply");
+  assert.equal(repaired.accountingPending, undefined);
+  assert.deepEqual(repaired.contributions, expected);
+});
 
 nodeTest("missing, foreign and malformed journals cannot authorize native accounting", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-"));

@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
-import type { TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import type { TurnEndEvent, UsageRecord } from "@earendil-works/pi-coding-agent";
 import {
   escalationResolutionSchema,
   escalationSchema,
@@ -287,6 +287,13 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
     const gatewayLuna = makeModel("cloudflare-ai-gateway", "gpt-6-luna", true);
     const luna = makeModel("openai", "gpt-6-luna", true);
     const asked: string[] = [];
+    const recorded: UsageRecord[] = [];
+    const malformed = {
+      ...fakeAssistant('{"action":"ok","findings":[]}}'),
+      provider: gatewayLuna.provider,
+      model: gatewayLuna.id,
+      responseModel: "gpt-6-luna-actual",
+    };
     const models = [haiku, directHaiku, gatewayLuna, luna];
     const registry: SkepticModelRegistry = {
       getAvailable: () => models,
@@ -301,7 +308,7 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
             return streamMalformedAnthropicVerdict(directHaiku, context, "report_findings");
           }
           if (model === gatewayLuna) {
-            return fakeAssistant('{"action":"ok","findings":[]}}');
+            return malformed;
           }
           return fakeAssistant(
             JSON.stringify({
@@ -325,6 +332,9 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
     const failed = new Set<string>();
     const outcome = await evaluateLiveSkeptic(base, launch, {
       modelRegistry: registry,
+      recordUsage: (usage) => {
+        recorded.push(usage);
+      },
       judgeSpec: "auto",
       ownerContext: "Never drop both checkpoint and notes.",
       taskPrompt: launch.prompt,
@@ -349,6 +359,13 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
     assert.equal(outcome.verdict.blocking.length, 1);
     assert.equal(outcome.checkpoint.outcome, "flagged");
     assert.equal(outcome.checkpoint.failed?.length, 3);
+    assert.equal(recorded.length, 3, "count malformed completions but skip transport errors");
+    assert.deepEqual(recorded[1], {
+      kind: "overseer_skeptic",
+      provider: "cloudflare-ai-gateway",
+      model: "gpt-6-luna-actual",
+      usage: malformed.usage,
+    });
     assert.equal(outcome.checkpoint.failed[0]?.reason, "rate limited");
     assert.match(outcome.checkpoint.failed[1]?.reason ?? "", /Received arguments:/u);
     assert.equal(outcome.checkpoint.failed[2]?.reason, "response did not contain valid JSON");

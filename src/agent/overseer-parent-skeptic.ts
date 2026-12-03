@@ -3,6 +3,7 @@ import type {
   ExtensionAPI,
   ExtensionContext,
   ToolCallEventResult,
+  UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { arr, bool, compile, obj, str, type Static } from "@earendil-works/pi-schema";
 import { stringEnum } from "../shared/schema.ts";
@@ -10,6 +11,7 @@ import type { JudgeFailure } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import {
   captureOwnerBranchContext,
+  overseerUsageRecorder,
   type OwnerBranchContext,
   type OverseerState,
 } from "./overseer.ts";
@@ -90,6 +92,7 @@ export type ParentSkepticOutcome =
 
 export interface ParentSkepticInput {
   readonly modelRegistry: SkepticModelRegistry;
+  readonly recordUsage?: (record: UsageRecord) => void;
   readonly judgeSpec: string;
   readonly context: OwnerBranchContext;
   readonly evidence: ReturnType<typeof captureParentEvidence>;
@@ -389,6 +392,12 @@ async function askParentSkeptic(
   if (message.stopReason === "error") {
     return { failure: { model: label, reason: nonEmpty(message.errorMessage, "model error") } };
   }
+  input.recordUsage?.({
+    kind: "overseer_parent_skeptic",
+    provider: message.provider,
+    model: message.responseModel ?? message.model,
+    usage: message.usage,
+  });
   const extracted = extractParentPayload(message);
   if (!extracted.ok) {
     return { failure: { model: label, reason: extracted.reason } };
@@ -494,6 +503,7 @@ function handleParentOutcome(
 
 export function attachParentSkeptic(pi: ExtensionAPI, currentState: () => OverseerState): void {
   const failed = new Set<string>();
+  const recordUsage = overseerUsageRecorder(pi);
   pi.on("tool_call", async (event, ctx) => {
     const state = currentState();
     if (!state.enabled || state.judge === "off") {
@@ -509,6 +519,7 @@ export function attachParentSkeptic(pi: ExtensionAPI, currentState: () => Overse
     }
     const outcome = await evaluateParentAction({
       modelRegistry: ctx.modelRegistry,
+      recordUsage,
       judgeSpec: state.judge,
       context,
       evidence: captureParentEvidence(ctx.sessionManager),

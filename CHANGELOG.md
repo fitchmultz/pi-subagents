@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Reopen saved child sessions in their original run directory.
+- Include final-turn Overseer and cache warming usage in child results. Attribute background usage that has no model or provider to the child's launch model and provider.
+
+- Require Pi 1.8.0 or later, and record in-process Overseer skeptic and parent-skeptic model usage on the active session through `pi.appendUsage()` while keeping delegated child runs on their own session journals (PEA-241).
 - Forwarded Intercom messages can advertise a verified durable bridge mailbox for replies.
   One-way notices say when they have no reply address. Device lists show bridge mailboxes,
   and `send` and `ask` resolve a target qualified with this device locally (PSA-220).
