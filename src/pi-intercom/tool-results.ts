@@ -30,22 +30,18 @@ export function sendErrorFacts(error: unknown, progress: SendProgress): SendErro
     ? { ...identity, deliveryUnknown: false, accepted: false, delivered: false }
     : { ...identity, deliveryUnknown: true };
 }
-export function sendRecoveryGuidance(facts: SendErrorFacts, noun: "message" | "ask"): string {
+export function sendRecoveryGuidance(facts: SendErrorFacts): string {
   if (facts.deliveryUnknown) {
-    return `Check the recipient before retrying; the original ${noun} may still arrive.`;
+    return "Check the recipient before retrying; the original message may still arrive.";
   }
   return facts.accepted
-    ? `The original ${noun} was accepted. Check the recipient before sending it again.`
+    ? "The original message was accepted. Check the recipient before sending it again."
     : "Retry with an exact active recipient target.";
 }
 
-type RecoveryCode =
-  | "ambiguous_target"
-  | "reply_timeout"
-  | "no_pending_reply"
-  | "ambiguous_reply_target";
+type RecoveryCode = "ambiguous_target";
 export interface RecoveryAction {
-  readonly action: "list" | "pending" | "send" | "status";
+  readonly action: "list" | "send" | "status";
   readonly guidance?: string;
 }
 export function failureDetails(
@@ -83,14 +79,6 @@ export class ToolExecutionFailure extends Error {
     this.details = details;
   }
 }
-export class AskDeliveryError extends Error {
-  readonly result: SendResult;
-  constructor(result: SendResult) {
-    super(result.reason ?? "Session may not exist or has disconnected.");
-    this.result = result;
-  }
-}
-export class WakeFailedError extends Error {}
 export function throwIfToolError(result: ToolResultLike): ToolResultLike {
   if (result.isError !== true) {
     return result;

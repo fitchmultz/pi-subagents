@@ -39,8 +39,6 @@ export interface SessionInfo {
   readonly startedAt?: number | undefined;
   readonly lastSeen?: number | undefined;
   readonly lastIntercomActivity?: number | undefined;
-  readonly pendingAsks?: number | undefined;
-  readonly acceptsAsks?: boolean | undefined;
   readonly lastTurnError?: string | undefined;
   readonly subscriptions?: readonly TopicSubscription[] | undefined;
   readonly topics?: readonly TopicUpdate[] | undefined;
@@ -301,13 +299,7 @@ function validSessionHealth(session: Readonly<Record<string, unknown>>): boolean
   return (
     [session.startedAt, session.lastSeen, session.lastIntercomActivity].every(
       optionalFiniteNumber,
-    ) &&
-    optionalBoolean(session.acceptsAsks) &&
-    optionalTurnError(session.lastTurnError) &&
-    (session.pendingAsks === undefined ||
-      (finiteNumber(session.pendingAsks) &&
-        Number.isInteger(session.pendingAsks) &&
-        session.pendingAsks >= 0))
+    ) && optionalTurnError(session.lastTurnError)
   );
 }
 

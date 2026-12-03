@@ -1,7 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IntercomTransport } from "./transport.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
-import type { ReplyTracker } from "./reply-tracker.ts";
 import type { IntercomSessionScope, ToolResultLike } from "./runtime-types.ts";
 import {
   formatDeviceListings,
@@ -10,41 +9,17 @@ import {
   type SessionListView,
 } from "./ui/session-format.ts";
 import type { RemoteDevices } from "./devices.ts";
-import { formatSessionTarget } from "./session-targets.ts";
-import { pendingAskPreview } from "./message-format.ts";
 import { toolError, toolText } from "./tool-arguments.ts";
 import { errorMessage } from "./validation.ts";
 type Journal = Readonly<Pick<InboundJournal, "entries" | "reconcileConsumed">>;
-type Replies = Readonly<Pick<ReplyTracker, "listPending">>;
 type Devices = Readonly<Pick<RemoteDevices, "list">>;
 
 export class IntercomInspection {
   private readonly journal: Journal;
-  private readonly replies: Replies;
   private readonly devices: Devices;
-  constructor(journal: Journal, replies: Replies, devices: Devices) {
+  constructor(journal: Journal, devices: Devices) {
     this.journal = journal;
-    this.replies = replies;
     this.devices = devices;
-  }
-  pending(): ToolResultLike {
-    const asks = this.replies.listPending();
-    if (asks.length === 0) {
-      return toolText("No unresolved inbound asks.");
-    }
-    const now = Date.now();
-    const lines = asks.map(({ from, message, receivedAt }) => {
-      const sender =
-        from.name !== undefined && from.name !== ""
-          ? `${from.name} (${formatSessionTarget(
-              from,
-              asks.map((ask) => ask.from),
-            )})`
-          : from.id;
-      const replyTo = JSON.stringify(message.id);
-      return `- ${sender} · replyTo: ${replyTo} · ${Math.max(0, Math.floor((now - receivedAt) / 1000))}s ago · ${pendingAskPreview(message)}\n  Reply: intercom({ action: "reply", replyTo: ${replyTo}, message: "..." })`;
-    });
-    return toolText(`**Pending asks:**\n${lines.join("\n")}`);
   }
   async list(active: IntercomTransport, view: SessionListView): Promise<ToolResultLike> {
     try {

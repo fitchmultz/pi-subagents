@@ -13,10 +13,6 @@ export interface IntercomConfig {
   readonly confirmSend: boolean;
   /** Optional custom status suffix shown after automatic lifecycle status. */
   readonly status?: string | undefined;
-  /** Show reply hint in incoming messages (default: true). */
-  readonly replyHint: boolean;
-  /** Ordinary ask reply timeout, in milliseconds (default: 120000 = 2 minutes). */
-  readonly askTimeoutMs: number;
   /** Broker delivery acknowledgement timeout, in milliseconds (default: 8000). */
   readonly sendTimeoutMs: number;
   /** Session list response timeout, in milliseconds (default: 5000). */
@@ -30,8 +26,6 @@ const defaults: IntercomConfig = {
   brokerCommand: process.execPath,
   brokerArgs: [],
   confirmSend: false,
-  replyHint: true,
-  askTimeoutMs: 2 * 60 * 1000,
   sendTimeoutMs: 8000,
   listTimeoutMs: 5000,
   otherDevices: [],
@@ -72,10 +66,7 @@ function configuredArgs(parsed: Readonly<Record<string, unknown>>): readonly str
     return arg;
   });
 }
-function configuredBoolean(
-  parsed: Readonly<Record<string, unknown>>,
-  key: "confirmSend" | "replyHint",
-): boolean {
+function configuredBoolean(parsed: Readonly<Record<string, unknown>>, key: "confirmSend"): boolean {
   if (!Object.hasOwn(parsed, key)) {
     return defaults[key];
   }
@@ -87,13 +78,13 @@ function configuredBoolean(
 }
 function configuredTimeout(
   parsed: Readonly<Record<string, unknown>>,
-  key: "askTimeoutMs" | "sendTimeoutMs" | "listTimeoutMs",
+  key: "sendTimeoutMs" | "listTimeoutMs",
 ): number {
   if (!Object.hasOwn(parsed, key)) {
     return defaults[key];
   }
   const value = parsed[key];
-  const min = key === "askTimeoutMs" ? 1000 : 500;
+  const min = 500;
   if (typeof value !== "number" || !Number.isFinite(value) || value < min) {
     throw new Error(`"${key}" must be a finite number >= ${min}`);
   }
@@ -142,9 +133,7 @@ export function loadConfig(report: (message: string) => void = console.error): I
       brokerCommand: brokerCommand(parsed),
       brokerArgs: configuredArgs(parsed),
       confirmSend: configuredBoolean(parsed, "confirmSend"),
-      replyHint: configuredBoolean(parsed, "replyHint"),
       status: configuredString(parsed, "status"),
-      askTimeoutMs: configuredTimeout(parsed, "askTimeoutMs"),
       sendTimeoutMs: configuredTimeout(parsed, "sendTimeoutMs"),
       listTimeoutMs: configuredTimeout(parsed, "listTimeoutMs"),
       device,

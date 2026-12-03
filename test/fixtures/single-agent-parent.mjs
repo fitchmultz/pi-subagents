@@ -462,9 +462,12 @@ await session.bindExtensions({
     errors.push(error);
   },
 });
-const until = async (/** @type {() => boolean} */ predicate, /** @type {string} */ why) => {
+const until = async (
+  /** @type {() => boolean | Promise<boolean>} */ predicate,
+  /** @type {string} */ why,
+) => {
   const deadline = Date.now() + 15000;
-  while (!predicate()) {
+  while (!(await predicate())) {
     assert.ok(Date.now() < deadline, why);
     // Poll an actual native/filesystem publication, never elapsed time as proof.
     await delay(20);
@@ -782,7 +785,7 @@ const RunResultDetailsSchema = obj(
     note: opt(str()),
     flag: opt(str()),
     completed: opt(bool()),
-    lastWakeFailure: opt(obj({ reason: opt(str()) }, { open: true })),
+    lastWakeFailure: opt(obj({ at: opt(num()), reason: opt(str()) }, { open: true })),
     contributions: opt(arr(obj({ id: str(), usage: unknown() }, { open: true }))),
     output: opt(obj({ text: str(), nextOffset: opt(int()) }, { open: true })),
     nativeReceipt: opt(nullable(str())),
@@ -1248,16 +1251,35 @@ async function failedWake(
   const unavailable = `${childCwd}-unavailable`;
   fs.renameSync(childCwd, unavailable);
   try {
+    let previousFailureAt = 0;
     for (const id of ["first", "second"]) {
-      // Each ask must finish before the next explicit wake.
-      const failure = await call(
+      // Each send must record its failed wake before the next explicit wake.
+      const sent = await call(
         "intercom",
-        { action: "ask", to: peer, message: `wake-outcome-${id}` },
+        { action: "send", to: peer, message: `wake-outcome-${id}` },
         `wake-outcome-${id}`,
       );
-      assert.equal(failure.isError, true, JSON.stringify(failure));
-      assert.match(contentText(failure), /saved working directory.*unavailable/i);
-      assert.match(contentText(failure), /still queued.*may arrive/i);
+      assert.equal(sent.isError, false, JSON.stringify(sent));
+      let observedFailureAt = previousFailureAt;
+      await until(async () => {
+        const inspection = await runsTool().execute(
+          `wake-inspect-${id}`,
+          { action: "inspect", id: runId },
+          new AbortController().signal,
+        );
+        const failure = runDetails(inspection).lastWakeFailure;
+        if (
+          failure !== undefined &&
+          typeof failure.at === "number" &&
+          failure.at > previousFailureAt &&
+          /saved working directory.*unavailable/i.test(failure.reason ?? "")
+        ) {
+          observedFailureAt = failure.at;
+          return true;
+        }
+        return false;
+      }, `wake failure recorded for ${id}`);
+      previousFailureAt = observedFailureAt;
     }
     const inspection = await runsTool().execute(
       "wake-inspect",
@@ -1300,14 +1322,20 @@ async function failedSdkWake(/** @type {string} */ parked, /** @type {string} */
     JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
   );
   try {
-    const failure = await call(
+    const sent = await call(
       "intercom",
-      { action: "ask", to: peer, message: "wake-sdk-original" },
-      "wake-sdk-ask",
+      { action: "send", to: peer, message: "wake-sdk-original" },
+      "wake-sdk-send",
     );
-    assert.equal(failure.isError, true, JSON.stringify(failure));
-    assert.match(contentText(failure), /selected-sdk/);
-    assert.match(contentText(failure), /still queued.*may arrive/i);
+    assert.equal(sent.isError, false, JSON.stringify(sent));
+    await until(async () => {
+      const inspection = await runsTool().execute(
+        "wake-sdk-wait",
+        { action: "inspect", id: runId },
+        new AbortController().signal,
+      );
+      return /selected-sdk/.test(runDetails(inspection).lastWakeFailure?.reason ?? "");
+    }, "SDK wake failure recorded");
     const inspection = await runsTool().execute(
       "wake-sdk-inspect",
       { action: "inspect", id: runId },

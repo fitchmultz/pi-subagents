@@ -25,13 +25,21 @@ function configFile(t: TestContext, content: Readonly<Record<string, unknown>>):
 }
 
 nodeTest("retired UI and enabled settings do not disable ordinary messaging", (t) => {
-  configFile(t, { enabled: false, shortcut: "ctrl+shift+k", confirmSend: true });
+  configFile(t, {
+    enabled: false,
+    shortcut: "ctrl+shift+k",
+    replyHint: false,
+    askTimeoutMs: 120000,
+    confirmSend: true,
+  });
   const config = loadConfig();
   assert.equal(config.brokerCommand, process.execPath);
   assert.deepEqual(config.brokerArgs, []);
   assert.equal(config.confirmSend, true);
   assert.equal("enabled" in config, false);
   assert.equal("shortcut" in config, false);
+  assert.equal("replyHint" in config, false);
+  assert.equal("askTimeoutMs" in config, false);
   assert.equal(config.device, undefined);
   assert.deepEqual(config.otherDevices, [], "no device is reachable until one is configured");
 });

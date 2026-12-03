@@ -1,11 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { loadConfig } from "./config.ts";
 import { readIntercomLineage } from "./identity.ts";
-import { ReplyTracker } from "./reply-tracker.ts";
 import { IntercomLifecycle } from "./lifecycle.ts";
 import { InboundJournal } from "./inbound-journal.ts";
 import { InboundDeliveryOwner } from "./inbound-delivery.ts";
-import { ReplyWait } from "./reply-wait.ts";
 import { IntercomConnection } from "./connection.ts";
 import { IntercomInbound } from "./inbound.ts";
 import { IntercomOutbound } from "./outbound.ts";
@@ -76,12 +74,10 @@ function registerParkingHooks(
     readonly connection: IntercomConnection;
     readonly inbound: IntercomInbound;
     readonly journal: InboundJournal;
-    readonly replies: ReplyTracker;
-    readonly wait: ReplyWait;
     readonly delivery: InboundDeliveryOwner;
   },
 ): void {
-  const { connection, inbound, journal, replies, wait, delivery } = owners;
+  const { connection, inbound, journal, delivery } = owners;
   pi.events.on(PARK, (request) => {
     if (isParkRequest(request)) {
       request.reply(request.park ? connection.park() : connection.unpark());
@@ -97,8 +93,6 @@ function registerParkingHooks(
             blockers: [
               inbound.receiving > 0 && "intercom is receiving a message",
               journal.size > 0 && "intercom inbound messages await delivery",
-              replies.listPending().length > 0 && "intercom asks await replies",
-              wait.waiting && "intercom is waiting for a reply",
               (delivery.restoring !== undefined || delivery.batching) &&
                 "intercom delivery is restoring",
               connection.reconnectedWhileParking && "intercom reconnected while parking",
@@ -109,45 +103,27 @@ function registerParkingHooks(
 
 export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: CompactCards): void {
   const { config, lifecycle, reporter, child } = setupReporting(pi);
-  const replies = new ReplyTracker(config.askTimeoutMs);
-  const journal = new InboundJournal(pi, lifecycle, replies);
-  const wait = new ReplyWait(lifecycle, config.askTimeoutMs);
+  const journal = new InboundJournal(pi, lifecycle);
   const connection = new IntercomConnection(
     lifecycle,
     config,
     {
       restoring: () => delivery.restoring,
-      pendingAsks: () => replies.listPending().length,
       receipt: (query) => journal.receipt(query),
       incoming: (ctx, from, message) => inbound.receive(ctx, from, message),
-      peerLeft: (id) => {
-        wait.peerDisconnected(id);
-        journal.peerLeft(id);
-        // Its questions are retired: a list must stop counting them as pending.
-        connection.syncStatus();
-      },
-      disconnected: (error) => {
-        wait.reject(
-          new Error(`Disconnected while waiting for reply: ${error.message}`, { cause: error }),
-        );
-      },
       parkedHistory: (peer) => parkedHistory(pi, peer.id),
       wake: (peer, signal) => wakeParked(pi, peer, signal),
-      wakeFailed: (peer, messageId, reason) => wait.wakeFailed(peer, messageId, reason),
     },
     reporter,
   );
   const delivery = new InboundDeliveryOwner(pi, lifecycle, journal, {
-    replies,
     syncStatus: () => connection.syncStatus(),
     reporter,
   });
   lifecycle.registerContextEvents(() => connection.syncStatus());
-  const inbound = new IntercomInbound(lifecycle, config, {
+  const inbound = new IntercomInbound(lifecycle, {
     delivery,
     journal,
-    replies,
-    wait,
     connection,
   });
   const devices = new RemoteDevices(config, child);
@@ -156,25 +132,21 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
       pi,
       lifecycle,
       connection,
-      replies,
-      wait,
       devices,
     },
     config,
   );
-  const inspection = new IntercomInspection(journal, replies, devices);
+  const inspection = new IntercomInspection(journal, devices);
   new IntercomSessionEvents(pi, {
     lifecycle,
     connection,
     delivery,
     journal,
-    replies,
-    wait,
   }).register();
   registerIntercomTools(
     pi,
     new IntercomTools({ connection, outbound, inspection }),
     child ? undefined : compactCards,
   );
-  registerParkingHooks(pi, { connection, inbound, journal, replies, wait, delivery });
+  registerParkingHooks(pi, { connection, inbound, journal, delivery });
 }

@@ -267,9 +267,9 @@ nodeTest(
     // Broker order: mains and children interleaved, as registration left them.
     const group = [
       peer("lead0000-1", "lead", "/work/api", { projectId: project, rootSessionId: "lead-root" }),
-      peer("kid10000-1", "kid-idle", "/work/api", { ...child, acceptsAsks: true }),
+      peer("kid10000-1", "kid-idle", "/work/api", { ...child, status: "idle" }),
       peer("zeta0000-1", "zeta", "/work/web", { projectId: "b".repeat(64) }),
-      peer("kid20000-1", "kid-busy", "/work/web", { ...child, acceptsAsks: false }),
+      peer("kid20000-1", "kid-busy", "/work/web", { ...child, status: "thinking" }),
       peer("beta0000-1", "Beta", "/worktrees/api-fix", { projectId: project }),
       peer("remote-0001", "bridge-bot", "/work"),
       peer("kid30000-1", "kid-unknown", "/work/api", child),
@@ -322,8 +322,6 @@ nodeTest(
           cwd: "/repo",
           model: "fixture",
           status: "idle",
-          acceptsAsks: true,
-          pendingAsks: 0,
           startedAt: now - 45_000,
           lastSeen: now - 2_000,
           lastIntercomActivity: 0,
@@ -334,8 +332,6 @@ nodeTest(
           cwd: "/repo",
           model: "fixture",
           status: "idle",
-          acceptsAsks: true,
-          pendingAsks: 0,
           startedAt: now - 7_200_000,
           lastSeen: now - 5_000,
           lastIntercomActivity: now - 120_000,
@@ -354,11 +350,11 @@ nodeTest(
 
     assert.match(
       listing,
-      /• restarted-main \(aaaaaaaa\) — .*\[self, idle, state:idle, accepts_asks:true, pending_asks:0, last_intercom_activity:none, last_seen:2s ago, worker_started:45s ago\]/,
+      /• restarted-main \(aaaaaaaa\) — .*\[self, idle, state:idle, last_intercom_activity:none, last_seen:2s ago, worker_started:45s ago\]/,
     );
     assert.match(
       listing,
-      /• older-worker \(bbbbbbbb\) — .*\[same native session cwd, idle, state:idle, accepts_asks:true, pending_asks:0, last_intercom_activity:2m ago, last_seen:5s ago, worker_started:2h ago, last_turn_error:401 Unauthorized\]/,
+      /• older-worker \(bbbbbbbb\) — .*\[same native session cwd, idle, state:idle, last_intercom_activity:2m ago, last_seen:5s ago, worker_started:2h ago, last_turn_error:401 Unauthorized\]/,
     );
     assert.doesNotMatch(listing, /• legacy-peer[^\n]*worker_started:/);
     assert.doesNotMatch(listing, /• restarted-main[^\n]*last_turn_error:/);
@@ -381,8 +377,6 @@ nodeTest(
           gitBranch: "feat/psa-203",
           workingOn: "PSA-203 session visibility",
           status: "idle",
-          acceptsAsks: true,
-          pendingAsks: 0,
           lastSeen: now - 2_000,
           lastIntercomActivity: 0,
         },
@@ -394,8 +388,6 @@ nodeTest(
           gitRepo: "pi-subagents",
           gitBranch: "a1b2c3d",
           status: "idle",
-          acceptsAsks: true,
-          pendingAsks: 0,
           lastSeen: now - 3_000,
           lastIntercomActivity: 0,
         },
@@ -405,8 +397,6 @@ nodeTest(
           cwd: "/tmp/scratch",
           model: "fixture",
           status: "idle",
-          acceptsAsks: true,
-          pendingAsks: 0,
           lastSeen: now - 4_000,
           lastIntercomActivity: 0,
         },
@@ -442,8 +432,6 @@ nodeTest(
     });
     const busy = {
       status: "tool:bash",
-      acceptsAsks: false,
-      pendingAsks: 0,
       lastSeen: now - 5_000,
       lastIntercomActivity: 0,
     };
@@ -454,8 +442,6 @@ nodeTest(
         peer("pi-bbbbbbbb1", "web-build", "/work/web", busy),
         peer("pi-aaaaaaaa1", "api-fix", "/work/api", {
           status: "idle",
-          acceptsAsks: true,
-          pendingAsks: 1,
           startedAt: now - 1_800_000,
           lastSeen: now - 7_200_000,
           lastIntercomActivity: now - 120_000,
@@ -469,15 +455,14 @@ nodeTest(
       { device: "phone", failure: "unreachable (connect to host phone port 22: timed out)" },
       { device: "old-box", failure: "not listed: its pi-subagents has no cross-device command" },
     ];
-    const busyTags =
-      "state:busy, accepts_asks:false, pending_asks:0, last_intercom_activity:none, last_seen:5s ago";
+    const busyTags = "state:busy, last_intercom_activity:none, last_seen:5s ago";
     const footer =
-      "**Other devices:** send and ask reach a main there by its target above, which ends in @device. last reads only the sessions of this device.";
+      "**Other devices:** send reaches a main there by its target above, which ends in @device. last reads only the sessions of this device.";
     assert.equal(
       formatDeviceListings(listings),
       [
         "**Main sessions on laptop (3):**",
-        "• api-fix@laptop (pi-aaaaa@laptop) — Native session cwd: /work/api (fixture) [idle, state:idle, accepts_asks:true, pending_asks:1, last_intercom_activity:2m ago, last_seen:2h ago, worker_started:30m ago]",
+        "• api-fix@laptop (pi-aaaaa@laptop) — Native session cwd: /work/api (fixture) [idle, state:idle, last_intercom_activity:2m ago, last_seen:2h ago, worker_started:30m ago]",
         `• web-build@laptop (pi-bbbbb@laptop) — Native session cwd: /work/web (fixture) [tool:bash, target:pi-bbbbb@laptop, ${busyTags}]`,
         `• Web-Build@laptop (pi-ccccc@laptop) — Native session cwd: /work/web (fixture) [tool:bash, target:pi-ccccc@laptop, ${busyTags}]`,
         "",
@@ -494,7 +479,7 @@ nodeTest(
       formatDeviceListings(listings.slice(0, 2), " API "),
       [
         '**Main sessions on laptop matching "API" (1 of 3):**',
-        "• api-fix@laptop (pi-aaaaa@laptop) — Native session cwd: /work/api (fixture) [idle, state:idle, accepts_asks:true, pending_asks:1, last_intercom_activity:2m ago, last_seen:2h ago, worker_started:30m ago]",
+        "• api-fix@laptop (pi-aaaaa@laptop) — Native session cwd: /work/api (fixture) [idle, state:idle, last_intercom_activity:2m ago, last_seen:2h ago, worker_started:30m ago]",
         "",
         "**Main sessions on desk (0):** no Pi session is connected there.",
         "",
@@ -507,7 +492,7 @@ nodeTest(
         formatDeviceListings([laptop, { ...laptop, device: "desk" }], copied),
         [
           `**Main sessions on laptop matching ${JSON.stringify(copied)} (1 of 3):**`,
-          "• api-fix@laptop (pi-aaaaa@laptop) — Native session cwd: /work/api (fixture) [idle, state:idle, accepts_asks:true, pending_asks:1, last_intercom_activity:2m ago, last_seen:2h ago, worker_started:30m ago]",
+          "• api-fix@laptop (pi-aaaaa@laptop) — Native session cwd: /work/api (fixture) [idle, state:idle, last_intercom_activity:2m ago, last_seen:2h ago, worker_started:30m ago]",
           "",
           `**Main sessions on desk matching ${JSON.stringify(copied)} (0 of 3):**`,
           "",

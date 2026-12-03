@@ -314,22 +314,14 @@ export class IntercomLifecycle {
       ? `${status} · ${this.config.status}`
       : status;
   }
-  health(
-    pendingAsks: number,
-  ): Pick<
-    SessionInfo,
-    "startedAt" | "pendingAsks" | "acceptsAsks" | "lastIntercomActivity" | "lastTurnError"
-  > {
-    const live = this.live();
+  health(): Pick<SessionInfo, "startedAt" | "lastIntercomActivity" | "lastTurnError"> {
     return {
       startedAt: WORKER_STARTED_AT,
-      pendingAsks,
-      acceptsAsks: live ? this.isIdle(live) : false,
       lastIntercomActivity: this.activity,
       ...(this.turnError !== undefined ? { lastTurnError: this.turnError } : {}),
     };
   }
-  async registration(pendingAsks: number): Promise<Omit<SessionInfo, "id">> {
+  async registration(): Promise<Omit<SessionInfo, "id">> {
     const live = this.live();
     if (!live || this.state.kind !== "live") {
       throw new Error("Intercom runtime not initialized");
@@ -349,7 +341,7 @@ export class IntercomLifecycle {
       ...(this.workingOnText !== undefined ? { workingOn: this.workingOnText } : {}),
       lastSeen: Date.now(),
       status: this.status(),
-      ...this.health(pendingAsks),
+      ...this.health(),
     };
   }
 }

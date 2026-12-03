@@ -32,8 +32,8 @@ function claimError(params: IntercomToolParams): ToolResultLike | undefined {
   if (params.action !== "claim") {
     return;
   }
-  if (params.to !== undefined || params.attachments !== undefined || params.replyTo !== undefined) {
-    return toolError("'to', 'attachments', and 'replyTo' are not valid for action='claim'");
+  if (params.to !== undefined || params.attachments !== undefined) {
+    return toolError("'to' and 'attachments' are not valid for action='claim'");
   }
   if (params.message === undefined) {
     return toolError(
@@ -54,13 +54,11 @@ export function validateIntercomArguments(params: IntercomToolParams): ToolResul
 export function sendOptions(params: IntercomToolParams): {
   readonly text: string;
   readonly attachments: IntercomToolParams["attachments"];
-  readonly replyTo: string | undefined;
   readonly delivery: "steer";
 } {
   return {
     text: params.message ?? "",
     attachments: params.attachments,
-    replyTo: params.replyTo,
     delivery: "steer",
   };
 }

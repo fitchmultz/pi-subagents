@@ -120,7 +120,6 @@ nodeTest(
         cwd: root,
         model: "fixture",
         status: "idle",
-        acceptsAsks: true,
       });
       return client;
     };
@@ -549,8 +548,8 @@ nodeTest(
           assert.equal(full.body.overflow, true);
           assert.equal(full.body.lostMessages, 1);
           assert.equal(
-            (await peer.listSessions()).find((row) => row.id === remoteId)?.acceptsAsks,
-            false,
+            (await peer.listSessions()).find((row) => row.id === remoteId)?.status,
+            "degraded",
           );
           const offset = activeBridge.output().length;
           const waiting = api(`inbox?after=${text(full.body.nextCursor)}&waitMs=10000`, undefined, {
@@ -1260,8 +1259,8 @@ nodeTest(
           );
           assert.equal(messages((await api("inbox")).body).length, 0);
           assert.equal(
-            (await peer.listSessions()).find((row) => row.id === remoteId)?.acceptsAsks,
-            true,
+            (await peer.listSessions()).find((row) => row.id === remoteId)?.status,
+            "idle",
           );
         },
       );
@@ -1322,9 +1321,22 @@ nodeTest(
           assert.deepEqual(messages((await api("inbox")).body), beforeLease);
           await api("register", {});
           assert.equal(
-            (await peer.listSessions()).find((row) => row.id === remoteId)?.pendingAsks,
-            1,
+            (await peer.listSessions()).find((row) => row.id === remoteId)?.status,
+            "idle",
           );
+          // Legacy remote helpers may still send optional expectsReply/replyTo on POST /v1/send;
+          // the bridge accepts them without error and delivers a plain steering message.
+          const incomingLegacy = nextMessage(peer);
+          const legacySend = await api("send", {
+            to: peer.sessionId,
+            message: "legacy-grok-box-steer",
+            expectsReply: true,
+            replyTo: "legacy-ask-id",
+          });
+          assert.equal(legacySend.status, 200);
+          const { message: deliveredLegacy } = await incomingLegacy;
+          assert.equal(deliveredLegacy.content.text, "legacy-grok-box-steer");
+          assert.equal(deliveredLegacy.delivery, "steer");
           assert.equal((await api("inbox?after=9007199254740991&waitMs=5")).status, 200);
           const beforeDisconnect = bridge.output().length;
           assertDefined(broker);
@@ -1553,8 +1565,8 @@ nodeTest(
             assert.equal(messages(failed).length, 0);
             assert.deepEqual((await api("inbox")).body.messages, failed.messages);
             assert.equal(
-              (await peer.listSessions()).find((row) => row.id === remoteId)?.acceptsAsks,
-              false,
+              (await peer.listSessions()).find((row) => row.id === remoteId)?.status,
+              "degraded",
             );
             assert.ok(!bridge.output().includes("BODY_SENTINEL_NOT_FOR_LOGS"));
             const exitedAgain = once(bridge.child, "close");

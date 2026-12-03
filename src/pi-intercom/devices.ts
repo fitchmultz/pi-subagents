@@ -4,15 +4,9 @@ import { SendError } from "./broker/client-send.ts";
 import { MAX_FRAME_SIZE_BYTES } from "./broker/framing.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
 import type { RemoteMessage, RemoteRequest } from "./remote-cli.ts";
-import { AskDeliveryError, RecoveryError } from "./tool-results.ts";
+import { RecoveryError } from "./tool-results.ts";
 import type { IntercomTransport } from "./transport.ts";
-import {
-  normalizeMessage,
-  normalizeSessionInfo,
-  type Message,
-  type SendResult,
-  type SessionInfo,
-} from "./types.ts";
+import { normalizeSessionInfo, type SendResult, type SessionInfo } from "./types.ts";
 import { finiteNumber, isRecord, isUnknownArray } from "./validation.ts";
 
 const NOT_INSTALLED = 44;
@@ -179,9 +173,7 @@ function receiptOf(value: unknown): SendResult | undefined {
 type Exchange =
   | { readonly kind: "not-sent"; readonly error: Error }
   | { readonly kind: "unknown"; readonly error: Error }
-  | { readonly kind: "answered"; readonly receipt: SendResult; readonly reply: Message }
-  | { readonly kind: "accepted"; readonly receipt: SendResult }
-  | { readonly kind: "unanswered"; readonly receipt: SendResult; readonly reason: Error };
+  | { readonly kind: "accepted"; readonly receipt: SendResult };
 
 function notSent(messageId: string, cause: Readonly<Error>): SendError {
   return new SendError({ kind: "not-sent", messageId }, cause);
@@ -219,23 +211,7 @@ function unanswered(
       };
 }
 
-function lostReply(device: string, exit: Exit, signal?: AbortSignal): Error {
-  return new Error(
-    signal?.aborted === true
-      ? "Cancelled"
-      : `The ask reached ${device}, and the connection was lost before a reply came (${noReply(exit).reason}).`,
-  );
-}
-
-function exchange(options: {
-  readonly device: string;
-  readonly messageId: string;
-  readonly expectsReply: boolean;
-  readonly exit: Exit;
-  readonly signal: AbortSignal | undefined;
-  readonly reply: Reply;
-}): Exchange {
-  const { device, messageId, expectsReply, exit, signal, reply } = options;
+function exchange(device: string, messageId: string, reply: Reply): Exchange {
   const receipt = receiptOf(reply.receipt);
   if (typeof reply.error !== "string") {
     if (receipt === undefined) {
@@ -247,18 +223,10 @@ function exchange(options: {
         ),
       };
     }
-    const message = normalizeMessage(reply.reply) ?? undefined;
-    if (message !== undefined) {
-      return { kind: "answered", receipt, reply: message };
-    }
-    return expectsReply
-      ? { kind: "unanswered", receipt, reason: lostReply(device, exit, signal) }
-      : { kind: "accepted", receipt };
+    return { kind: "accepted", receipt };
   }
   if (receipt !== undefined) {
-    return expectsReply
-      ? { kind: "unanswered", receipt, reason: refusal(reply.error, reply.code) }
-      : { kind: "accepted", receipt };
+    return { kind: "accepted", receipt };
   }
   if (reply.deliveryUnknown === true) {
     return {
@@ -281,15 +249,13 @@ function exchange(options: {
 }
 
 function refusal(words: string, code: unknown): Error {
-  return code === "ambiguous_target" || code === "reply_timeout"
-    ? new RecoveryError(code, words)
-    : new Error(words);
+  return code === "ambiguous_target" ? new RecoveryError(code, words) : new Error(words);
 }
 
 type Access =
   | { readonly self: string; readonly others: readonly string[] }
   | { readonly refusal: string };
-type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices" | "askTimeoutMs">;
+type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices" | "sendTimeoutMs">;
 
 function access(config: DeviceConfig, child: boolean): Access {
   if (child) {
@@ -356,16 +322,12 @@ export class RemoteDevices {
     }
     return { kind: "remote", origin: this.access.self, device, name };
   }
-  private async deliver(
-    command: "send" | "ask",
-    input: {
-      readonly sender: Sender;
-      readonly target: DeviceTarget;
-      readonly options: Options;
-      readonly signal?: AbortSignal | undefined;
-    },
-  ): Promise<Exchange> {
-    const { sender, target, options, signal } = input;
+  async send(
+    sender: Sender,
+    target: DeviceTarget,
+    message: { readonly options: Options; readonly signal?: AbortSignal | undefined },
+  ): Promise<SendResult> {
+    const { options, signal } = message;
     const messageId = options.messageId ?? randomUUID();
     let from: SessionInfo | undefined;
     try {
@@ -379,68 +341,27 @@ export class RemoteDevices {
         error instanceof Error ? error : new Error("Unknown sender"),
       );
     }
-    const message: RemoteMessage = {
+    const request: RemoteMessage = {
       version: 1,
-      command,
+      command: "send",
       origin: target.origin,
       device: target.device,
       from: { id: from.id, name: from.name ?? from.id, cwd: from.cwd },
-      ...(command === "send" ? { nativeSender: true } : {}),
+      nativeSender: true,
       to: target.name,
       message: { ...options, messageId },
-      timeoutMs: this.config.askTimeoutMs,
+      // Older remote-cli builds still validate numeric timeoutMs on send requests.
+      timeoutMs: this.config.sendTimeoutMs,
     };
-    const exit = await run(target.device, message, signal);
+    const exit = await run(target.device, request, signal);
     const reply = replyOf(exit);
-    return reply === undefined
-      ? unanswered(target.device, messageId, exit, signal)
-      : exchange({
-          device: target.device,
-          messageId,
-          expectsReply: command === "ask",
-          exit,
-          signal,
-          reply,
-        });
-  }
-  async send(
-    sender: Sender,
-    target: DeviceTarget,
-    message: { readonly options: Options; readonly signal?: AbortSignal | undefined },
-  ): Promise<SendResult> {
-    const result = await this.deliver("send", { sender, target, ...message });
+    const result =
+      reply === undefined
+        ? unanswered(target.device, messageId, exit, signal)
+        : exchange(target.device, messageId, reply);
     if (result.kind === "not-sent" || result.kind === "unknown") {
       throw result.error;
     }
     return result.receipt;
-  }
-  async ask(
-    sender: Sender,
-    target: DeviceTarget,
-    request: {
-      readonly options: Options;
-      readonly signal?: AbortSignal | undefined;
-      readonly onSent: (receipt: SendResult) => void;
-    },
-  ): Promise<Message> {
-    const result = await this.deliver("ask", {
-      sender,
-      target,
-      options: request.options,
-      signal: request.signal,
-    });
-    if (result.kind === "not-sent" || result.kind === "unknown") {
-      throw result.error;
-    }
-    if (!result.receipt.accepted) {
-      throw new AskDeliveryError(result.receipt);
-    }
-    request.onSent(result.receipt);
-    if (result.kind === "answered") {
-      return result.reply;
-    }
-    throw result.kind === "unanswered"
-      ? result.reason
-      : new Error(`The ask to ${target.device} was accepted without a reply or a reason.`);
   }
 }

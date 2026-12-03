@@ -1,10 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { IntercomConfig } from "./config.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
 import type { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
-import type { ReplyTracker } from "./reply-tracker.ts";
-import type { ReplyWait } from "./reply-wait.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { InboundMessageEntry } from "./runtime-types.ts";
 import type { Message, SessionInfo } from "./types.ts";
@@ -17,25 +14,19 @@ type Lifecycle = Readonly<
 type InboundDeliveryHandle = Readonly<
   Pick<InboundDeliveryOwner, "batching" | "queue" | "restoring" | "send">
 >;
-type ReplyWaitHandle = Readonly<Pick<ReplyWait, "receive">>;
 type Connection = Readonly<Pick<IntercomConnection, "syncStatus">>;
-type Replies = Readonly<Pick<ReplyTracker, "recordIncomingMessage">>;
 
 interface InboundOwners {
   readonly delivery: InboundDeliveryHandle;
-  readonly journal: Readonly<Pick<InboundJournal, "consume" | "owns">>;
-  readonly replies: Replies;
-  readonly wait: ReplyWaitHandle;
+  readonly journal: Readonly<Pick<InboundJournal, "owns">>;
   readonly connection: Connection;
 }
 /** Validates origin and chooses admission; state/resources remain in their owners. */
 export class IntercomInbound {
   private readonly lifecycle: Lifecycle;
-  private readonly config: IntercomConfig;
   private readonly owners: InboundOwners;
-  constructor(lifecycle: Lifecycle, config: IntercomConfig, owners: InboundOwners) {
+  constructor(lifecycle: Lifecycle, owners: InboundOwners) {
     this.lifecycle = lifecycle;
-    this.config = config;
     this.owners = owners;
   }
   private entry(from: SessionInfo, message: Message): InboundMessageEntry {
@@ -43,10 +34,6 @@ export class IntercomInbound {
     return {
       from,
       message,
-      replyCommand:
-        this.config.replyHint && message.expectsReply === true
-          ? 'intercom({ action: "reply", message: "..." })'
-          : undefined,
       bodyText: `${message.content.text}${attachments !== undefined && attachments.length > 0 ? formatAttachments(attachments) : ""}`,
     };
   }
@@ -139,16 +126,6 @@ export class IntercomInbound {
     if (!this.owners.journal.owns(entry)) {
       return;
     }
-    if (
-      this.owners.wait.receive(from, message, () => {
-        this.owners.journal.consume(message.id);
-        this.lifecycle.markActivity();
-        this.owners.connection.syncStatus();
-      })
-    ) {
-      return;
-    }
-    this.owners.replies.recordIncomingMessage(from, message);
     this.lifecycle.markActivity();
     this.owners.connection.syncStatus();
     await this.admit(entry, live, generation);

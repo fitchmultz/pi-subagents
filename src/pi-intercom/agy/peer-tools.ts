@@ -1,32 +1,18 @@
-import { randomUUID } from "node:crypto";
 import { resolveConnectedTarget } from "../connected-target.ts";
-import { resolveLocalTarget, resolveSendTarget } from "../outbound-target.ts";
-import type { IntercomConfig } from "../config.ts";
-import type { DeviceTarget, LocalDeviceTarget, RemoteDevices } from "../devices.ts";
-import { formatAttachments, normalizeLine, pendingAskPreview } from "../message-format.ts";
+import { resolveSendTarget } from "../outbound-target.ts";
+import type { RemoteDevices } from "../devices.ts";
+import { normalizeLine } from "../message-format.ts";
 import {
-  askFailure,
   deliveryFailure,
   missingLocalTarget,
-  outboundError,
-  replyDeliveryFailure,
-  replyFailure,
-  replySent,
+  SEND_HINT,
   sendFailure,
-  sendHint,
 } from "../outbound-results.ts";
-import type { ReplyTracker } from "../reply-tracker.ts";
-import type { ReplyWait } from "../reply-wait.ts";
-import {
-  RECIPIENT_TURN_FAILED_ATTACHMENT,
-  type IntercomToolParams,
-  type ToolResultLike,
-} from "../runtime-types.ts";
-import { formatSessionTarget } from "../session-targets.ts";
+import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { sendOptions, toolError, toolText, validateIntercomArguments } from "../tool-arguments.ts";
 import type { SendProgress } from "../tool-results.ts";
 import type { IntercomTransport } from "../transport.ts";
-import type { LastMessageResult, Message, SendResult } from "../types.ts";
+import type { LastMessageResult, SendResult } from "../types.ts";
 import {
   formatDeviceListings,
   formatSessionListSections,
@@ -36,10 +22,7 @@ import { errorMessage, MAX_WORKING_ON_LENGTH } from "../validation.ts";
 
 export interface AgyToolPeer {
   readonly ensureConnected: () => Promise<IntercomTransport>;
-  readonly replies: ReplyTracker;
-  readonly wait: ReplyWait;
   readonly devices: RemoteDevices;
-  readonly config: IntercomConfig;
   readonly wakeReady: () => boolean;
   readonly queuedInboundCount: () => number;
   readonly setWorkingOn: (value: string | undefined) => void;
@@ -73,48 +56,6 @@ function formatLastPage(
     ],
     details: { ...result },
   };
-}
-
-function formatAskReply(to: string, reply: Message, questionId: string): ToolResultLike {
-  const text = reply.content.text;
-  if (
-    reply.content.attachments?.some(
-      (attachment) => attachment.name === RECIPIENT_TURN_FAILED_ATTACHMENT,
-    ) === true
-  ) {
-    return outboundError(
-      text,
-      "recipient_turn_failed",
-      [
-        { action: "status" },
-        { action: "send", guidance: "Send recovery context after the recipient is healthy." },
-      ],
-      { error: true, recipientTurnFailed: true, messageId: reply.id, replyTo: questionId },
-    );
-  }
-  const attachments = reply.content.attachments;
-  const attachmentText =
-    attachments !== undefined && attachments.length > 0 ? formatAttachments(attachments) : "";
-  return toolText(`**Reply from ${to}:**\n${text}${attachmentText}`);
-}
-
-function formatPendingAsks(replies: ReplyTracker): ToolResultLike {
-  const asks = replies.listPending();
-  if (asks.length === 0) {
-    return toolText("No unresolved inbound asks.");
-  }
-  const now = Date.now();
-  const senders = asks.map((ask) => ask.from);
-  const lines = asks.map(({ from, message, receivedAt }) => {
-    const sender =
-      from.name !== undefined && from.name !== ""
-        ? `${from.name} (${formatSessionTarget(from, senders)})`
-        : from.id;
-    const replyTo = JSON.stringify(message.id);
-    const elapsed = Math.max(0, Math.floor((now - receivedAt) / 1000));
-    return `- ${sender} · replyTo: ${replyTo} · ${elapsed}s ago · ${pendingAskPreview(message)}\n  Reply: intercom({ action: "reply", replyTo: ${replyTo}, message: "..." })`;
-  });
-  return toolText(`**Pending asks:**\n${lines.join("\n")}`);
 }
 
 async function executeList(
@@ -214,25 +155,13 @@ function executeClaim(peer: AgyToolPeer, params: IntercomToolParams): ToolResult
   return toolText(`Updated workingOn claim: ${normalized}`, { workingOn: normalized });
 }
 
-function formatSentResult(
-  peer: AgyToolPeer,
-  sent: {
-    readonly to: string;
-    readonly params: IntercomToolParams;
-    readonly result: SendResult;
-    readonly local: boolean;
-  },
-): ToolResultLike {
-  const { to, params, result, local } = sent;
+function formatSentResult(peer: AgyToolPeer, to: string, result: SendResult): ToolResultLike {
   peer.markActivity();
-  if (local && (params.replyTo ?? "") !== "") {
-    peer.replies.markReplied(params.replyTo ?? "");
-  }
   peer.syncPresence();
   return toolText(
     result.queued === true
       ? `Message queued for ${to} (${result.reason ?? "queued"})`
-      : `Message sent to ${to}${sendHint(params)}`,
+      : `Message sent to ${to}${SEND_HINT}`,
     {
       messageId: result.id,
       accepted: result.accepted,
@@ -255,9 +184,9 @@ async function executeSend(
   }
   let progress: SendProgress = { kind: "not-sent" };
   try {
-    const target = await resolveSendTarget(active, peer.devices, to, params.replyTo);
+    const target = await resolveSendTarget(active, peer.devices, to);
     if (target === null) {
-      return missingLocalTarget("Message", to);
+      return missingLocalTarget(to);
     }
     if (target === active.sessionId) {
       return toolError("Cannot message the current session");
@@ -272,156 +201,9 @@ async function executeSend(
     if (!result.accepted) {
       return deliveryFailure(to, result);
     }
-    return formatSentResult(peer, { to, params, result, local });
+    return formatSentResult(peer, to, result);
   } catch (error) {
     return sendFailure(error, progress);
-  }
-}
-
-async function executeAskDevice(
-  peer: AgyToolPeer,
-  active: IntercomTransport,
-  input: { readonly params: IntercomToolParams; readonly device: DeviceTarget },
-  signal: AbortSignal | undefined,
-): Promise<ToolResultLike> {
-  const { params, device } = input;
-  const to = params.to ?? "";
-  const questionId = randomUUID();
-  const options = sendOptions(params);
-  let progress: SendProgress = { kind: "not-sent" };
-  try {
-    const reply = await peer.devices.ask(active, device, {
-      options: { ...options, messageId: questionId },
-      signal,
-      onSent: (result) => {
-        progress = { kind: "acknowledged", result };
-        peer.markActivity();
-        peer.syncPresence();
-      },
-    });
-    return formatAskReply(to, reply, questionId);
-  } catch (error) {
-    return askFailure(error, { to, questionId, progress });
-  }
-}
-
-async function prepareLocalAskTarget(
-  active: IntercomTransport,
-  to: string,
-  signal: AbortSignal | undefined,
-  local: LocalDeviceTarget | undefined,
-): Promise<{ readonly target: string } | { readonly error: ToolResultLike }> {
-  const target = await resolveLocalTarget(active, to, local);
-  if (signal?.aborted === true) {
-    return { error: toolError("Cancelled") };
-  }
-  if (target === null) {
-    return { error: missingLocalTarget("Ask", to) };
-  }
-  if (target === active.sessionId) {
-    return { error: toolError("Cannot message the current session") };
-  }
-  return { target };
-}
-
-async function executeAskLocal(
-  peer: AgyToolPeer,
-  active: IntercomTransport,
-  input: { readonly params: IntercomToolParams; readonly device?: LocalDeviceTarget | undefined },
-  signal: AbortSignal | undefined,
-): Promise<ToolResultLike> {
-  const { params, device } = input;
-  const to = params.to ?? "";
-  let questionId: string | undefined;
-  let progress: SendProgress = { kind: "not-sent" };
-  try {
-    if (peer.wait.waiting) {
-      throw new Error("Already waiting for a reply");
-    }
-    if (signal?.aborted === true) {
-      throw new Error("Cancelled");
-    }
-    const prepared = await prepareLocalAskTarget(active, to, signal, device);
-    if ("error" in prepared) {
-      return prepared.error;
-    }
-    questionId = randomUUID();
-    const reply = await peer.wait.transact(active, {
-      to: prepared.target,
-      questionId,
-      options: sendOptions(params),
-      signal,
-      onSending: () => {
-        progress = { kind: "unconfirmed" };
-      },
-      onSent: (result) => {
-        progress = { kind: "acknowledged", result };
-        peer.syncPresence();
-      },
-    });
-    return formatAskReply(to, reply, questionId);
-  } catch (error) {
-    return askFailure(error, {
-      to,
-      ...(questionId === undefined ? {} : { questionId }),
-      progress,
-    });
-  }
-}
-
-async function executeAsk(
-  peer: AgyToolPeer,
-  active: IntercomTransport,
-  params: IntercomToolParams,
-  signal: AbortSignal | undefined,
-): Promise<ToolResultLike> {
-  const to = params.to ?? "";
-  if (to === "" || (params.message ?? "") === "") {
-    return toolError("Missing 'to' or 'message' parameter");
-  }
-  let device: ReturnType<RemoteDevices["address"]>;
-  try {
-    device = peer.devices.address(to);
-  } catch (error) {
-    return askFailure(error, { to, progress: { kind: "not-sent" } });
-  }
-  return await (device?.kind === "remote"
-    ? executeAskDevice(peer, active, { params, device }, signal)
-    : executeAskLocal(peer, active, { params, device }, signal));
-}
-
-async function executeReply(
-  peer: AgyToolPeer,
-  active: IntercomTransport,
-  params: IntercomToolParams,
-): Promise<ToolResultLike> {
-  const body = params.message ?? "";
-  if (body === "") {
-    return toolError("Missing 'message' parameter");
-  }
-  let progress: SendProgress = { kind: "not-sent" };
-  try {
-    const target = peer.replies.resolveReplyTarget({ to: params.to, replyTo: params.replyTo });
-    if (target.from.id === active.sessionId) {
-      return toolError("Cannot message the current session");
-    }
-    progress = { kind: "unconfirmed" };
-    const result = await active.send(target.from.id, {
-      text: body,
-      attachments: params.attachments,
-      replyTo: target.message.id,
-    });
-    progress = { kind: "acknowledged", result };
-    const sender = target.from.name ?? target.from.id;
-    if (!result.accepted) {
-      return replyDeliveryFailure(sender, target.message.id, result);
-    }
-    peer.replies.markReplied(target.message.id);
-    peer.markActivity();
-    peer.syncPresence();
-    return replySent(sender, target.message.id, result);
-  } catch (error) {
-    return replyFailure(error, params.replyTo, progress);
   }
 }
 
@@ -445,16 +227,10 @@ export async function executeAgyIntercomTool(
       return await executeList(peer, active, params, signal);
     case "status":
       return await executeStatus(peer, active, params);
-    case "pending":
-      return formatPendingAsks(peer.replies);
     case "last":
       return await executeLast(active, params);
     case "send":
       return await executeSend(peer, active, params, signal);
-    case "ask":
-      return await executeAsk(peer, active, params, signal);
-    case "reply":
-      return await executeReply(peer, active, params);
     case "claim":
       return executeClaim(peer, params);
   }

@@ -6,13 +6,7 @@ import type { IntercomConfig } from "../config.ts";
 import { RemoteDevices } from "../devices.ts";
 import { normalizeLine } from "../message-format.ts";
 import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
-import { ReplyTracker } from "../reply-tracker.ts";
-import { ReplyWait } from "../reply-wait.ts";
-import {
-  RECIPIENT_TURN_FAILED_ATTACHMENT,
-  type IntercomToolParams,
-  type ToolResultLike,
-} from "../runtime-types.ts";
+import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import {
   formatSessionTarget,
   resolveSessionGitContext,
@@ -66,8 +60,6 @@ export class AgyPeer {
   readonly conversationId: string;
   readonly peerId: string;
   private readonly config: IntercomConfig;
-  private readonly replies: ReplyTracker;
-  private readonly wait: ReplyWait;
   private readonly devices: RemoteDevices;
   private readonly inboundQueue = new AgyInboundQueue();
   private readonly startedAt = Date.now();
@@ -103,8 +95,6 @@ export class AgyPeer {
     this.transcriptPath = initial.transcriptPath;
     this.modelName = initial.modelName;
     this.title = normalizeLine(initial.title)?.slice(0, MAX_NAME_LENGTH);
-    this.replies = new ReplyTracker(Math.max(config.askTimeoutMs, 10 * 60 * 1000));
-    this.wait = new ReplyWait({ markActivity: () => this.markActivity() }, config.askTimeoutMs);
     this.devices = new RemoteDevices(config, false);
   }
 
@@ -129,10 +119,6 @@ export class AgyPeer {
     return this.title ?? defaultSessionName(this.cwd);
   }
 
-  private acceptsAsks(): boolean {
-    return this.status === "idle";
-  }
-
   private registration(): Omit<SessionInfo, "id"> {
     const git = this.gitContext?.cwd === this.cwd ? this.gitContext : undefined;
     return {
@@ -143,8 +129,6 @@ export class AgyPeer {
       ...(this.workingOn !== undefined ? { workingOn: this.workingOn } : {}),
       status: this.status,
       startedAt: this.startedAt,
-      pendingAsks: this.replies.listPending().length,
-      acceptsAsks: this.acceptsAsks(),
       ...(this.lastIntercomActivity !== undefined
         ? { lastIntercomActivity: this.lastIntercomActivity }
         : {}),
@@ -184,8 +168,6 @@ export class AgyPeer {
       model: formatModelLabel(this.modelName),
       status: this.status,
       startedAt: this.startedAt,
-      pendingAsks: this.replies.listPending().length,
-      acceptsAsks: this.acceptsAsks(),
       ...(this.lastIntercomActivity !== undefined
         ? { lastIntercomActivity: this.lastIntercomActivity }
         : {}),
@@ -266,17 +248,10 @@ export class AgyPeer {
     next.on("last_request", (request: LastRequest) => {
       this.handleLastRequest(next, request);
     });
-    next.on("session_left", (id: string) => {
-      this.wait.peerDisconnected(id);
-      if (this.replies.expireSender(id) > 0) {
-        this.syncPresence();
-      }
-    });
-    next.on("disconnected", (error: Readonly<Error>) => {
+    next.on("disconnected", () => {
       if (this.client !== next) {
         return;
       }
-      this.wait.reject(error);
       this.client = null;
       this.scheduleReconnect();
     });
@@ -346,88 +321,23 @@ export class AgyPeer {
     }
   }
 
-  private async notifyUnwakeableAsk(
-    from: SessionInfo,
-    message: Message,
-    detail: string,
-  ): Promise<void> {
-    this.replies.markReplied(message.id);
-    this.syncPresence();
-    if (!this.client || !this.client.isConnected()) {
-      return;
-    }
-    try {
-      await this.client.send(from.id, {
-        text: detail,
-        replyTo: message.id,
-        attachments: [
-          {
-            type: "context",
-            name: RECIPIENT_TURN_FAILED_ATTACHMENT,
-            content: detail,
-          },
-        ],
-      });
-    } catch {
-      // Best-effort fast-fail so the caller does not wait until ask timeout.
-    }
-  }
-
   private async handleIncomingMessage(from: SessionInfo, message: Message): Promise<void> {
     if (this.closed) {
-      return;
-    }
-    const matchedWait = this.wait.receive(from, message, () => {
-      this.markActivity();
-      this.syncPresence();
-    });
-    if (matchedWait) {
       return;
     }
     if (!this.inboundQueue.remember(message.id)) {
       return;
     }
     this.markActivity();
-    if (message.expectsReply === true) {
-      this.replies.recordIncomingMessage(from, message);
-      this.syncPresence();
-    }
     const replyTarget = await this.resolveReplyTargetLabel(from);
-    const formatted = formatAgyInboundMessage(from, message, {
-      replyHint: this.config.replyHint,
-      replyTarget,
-    });
+    const formatted = formatAgyInboundMessage(from, message, { replyTarget });
     const credentials = readWakeCredentials(this.conversationId);
     if (credentials) {
-      const title = formatAgyInboundTitle(from, message.expectsReply === true);
+      const title = formatAgyInboundTitle(from);
       const delivery = await sendViaAgentApi(credentials, this.conversationId, title, formatted);
       if (delivery.ok) {
         return;
       }
-      await this.handleFallbackDelivery(from, message, formatted, delivery.reason);
-      return;
-    }
-    await this.handleFallbackDelivery(from, message, formatted);
-  }
-
-  private async handleFallbackDelivery(
-    from: SessionInfo,
-    message: Message,
-    formatted: string,
-    wakeError?: string,
-  ): Promise<void> {
-    if (message.expectsReply === true && this.isIdle) {
-      const reason =
-        wakeError !== undefined
-          ? `This agy session could not be woken via agentapi (${wakeError}).`
-          : "This agy session is idle and has not run a shell command yet, so Antigravity's wake endpoint is not available yet.";
-      const note = `${reason} The message was queued for its next turn; send again once it is active or after it runs any shell command.`;
-      await this.notifyUnwakeableAsk(from, message, note);
-      this.inboundQueue.enqueue(
-        message.id,
-        `${formatted}\n\n_(Note: the sender's ask failed immediately because this session could not be woken while idle. Use intercom action="send" if you still want to respond.)_`,
-      );
-      return;
     }
     this.inboundQueue.enqueue(message.id, formatted);
   }
@@ -486,10 +396,7 @@ export class AgyPeer {
   ): Promise<ToolResultLike> {
     const toolPeer: AgyToolPeer = {
       ensureConnected: () => this.ensureConnected(),
-      replies: this.replies,
-      wait: this.wait,
       devices: this.devices,
-      config: this.config,
       wakeReady: () => readWakeCredentials(this.conversationId) !== undefined,
       queuedInboundCount: () => this.inboundQueue.length,
       setWorkingOn: (value) => {
@@ -510,7 +417,6 @@ export class AgyPeer {
     this.clearReconnectTimer();
     this.gitRefresh?.abort();
     this.gitRefresh = null;
-    this.wait.reject(new Error("Antigravity session exited."));
     const connecting = this.connecting;
     this.connecting = null;
     await Promise.allSettled([connecting]);

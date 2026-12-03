@@ -16,11 +16,7 @@ export function formatForwardedNoticeHeader(
   from: SessionInfo,
   message: Message,
 ): string | undefined {
-  if (
-    from.model !== REMOTE_CLI_MODEL ||
-    from.nativeSender === true ||
-    message.expectsReply === true
-  ) {
+  if (from.model !== REMOTE_CLI_MODEL || from.nativeSender === true) {
     return;
   }
   const sender = from.name ?? from.id.slice(0, 8);
@@ -73,7 +69,4 @@ export function previewText(value: unknown, maxLength = 72): string | undefined 
   }
   const head = normalized.slice(0, maxLength - 1);
   return `${head.isWellFormed() ? head : head.slice(0, -1)}…`;
-}
-export function pendingAskPreview(message: Message): string {
-  return previewText(message.content.text, 180) ?? message.content.text;
 }

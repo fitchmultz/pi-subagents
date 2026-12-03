@@ -249,7 +249,7 @@ nodeTest("invalid presence updates cannot poison peer session lists", async (t) 
     );
   });
   const disconnected = once(bad, "disconnected");
-  bad.updatePresence({ name: "bad\u0001name", pendingAsks: 0.5 });
+  bad.updatePresence({ name: "bad\u0001name", startedAt: Number.NaN });
   await disconnected;
   assert.equal(bad.isConnected(), false);
   assert.deepEqual(
@@ -265,7 +265,6 @@ nodeTest(
     const sender = await fixture.client("replace-sender");
     const receiver = await fixture.client("replace-receiver", {
       status: "idle",
-      acceptsAsks: true,
     });
     const received: string[] = [];
     receiver.on("message", (_from: SessionInfo, message: Message) => {
@@ -290,69 +289,57 @@ nodeTest(
   },
 );
 
-for (const expectsReply of [false, true]) {
-  nodeTest(
-    `broker-staged replace ${expectsReply ? "asks are dropped" : "delivery survives"} when sender disconnects`,
-    async (t) => {
-      const fixture = await brokerFixture(t);
-      const sender = await fixture.client("departing-sender");
-      const receiver = await fixture.client("disconnect-receiver", {
-        status: "idle",
-        acceptsAsks: true,
-      });
-      const control = await fixture.client("surviving-sender");
-      const received: string[] = [];
-      receiver.on("message", (_from: SessionInfo, message: Message) => {
-        received.push(message.id);
-      });
-      assert.equal(
-        (
-          await sender.send("disconnect-receiver", {
-            messageId: "superseded-message",
-            text: "Old idle update",
-            expectsReply,
-            delivery: "queue",
-            queueMode: "replace",
-            threadId: "disconnect-window",
-          })
-        ).queued,
-        true,
-      );
-      assert.equal(
-        (
-          await sender.send("disconnect-receiver", {
-            messageId: "departing-message",
-            text: "Accepted before departure",
-            expectsReply,
-            delivery: "queue",
-            queueMode: "replace",
-            threadId: "disconnect-window",
-          })
-        ).queued,
-        true,
-      );
-      await sender.disconnect();
-      await waitFor(
-        async () =>
-          !(await control.listSessions()).some((peer) => peer.name === "departing-sender"),
-      );
-      assert.equal(
-        (
-          await control.send("disconnect-receiver", {
-            messageId: "surviving-control",
-            text: "Later replace window processed",
-            delivery: "queue",
-            queueMode: "replace",
-            threadId: "disconnect-window",
-          })
-        ).queued,
-        true,
-      );
-      await waitFor(() => received.includes("surviving-control"));
-      assert.deepEqual(
-        received,
-        expectsReply ? ["surviving-control"] : ["departing-message", "surviving-control"],
-      );
-    },
+nodeTest("broker-staged replace delivery survives when sender disconnects", async (t) => {
+  const fixture = await brokerFixture(t);
+  const sender = await fixture.client("departing-sender");
+  const receiver = await fixture.client("disconnect-receiver", {
+    status: "idle",
+  });
+  const control = await fixture.client("surviving-sender");
+  const received: string[] = [];
+  receiver.on("message", (_from: SessionInfo, message: Message) => {
+    received.push(message.id);
+  });
+  assert.equal(
+    (
+      await sender.send("disconnect-receiver", {
+        messageId: "superseded-message",
+        text: "Old idle update",
+        delivery: "queue",
+        queueMode: "replace",
+        threadId: "disconnect-window",
+      })
+    ).queued,
+    true,
   );
-}
+  assert.equal(
+    (
+      await sender.send("disconnect-receiver", {
+        messageId: "departing-message",
+        text: "Accepted before departure",
+        delivery: "queue",
+        queueMode: "replace",
+        threadId: "disconnect-window",
+      })
+    ).queued,
+    true,
+  );
+  await sender.disconnect();
+  await waitFor(
+    async () => !(await control.listSessions()).some((peer) => peer.name === "departing-sender"),
+  );
+  assert.equal(
+    (
+      await control.send("disconnect-receiver", {
+        messageId: "surviving-control",
+        text: "Later replace window processed",
+        delivery: "queue",
+        queueMode: "replace",
+        threadId: "disconnect-window",
+      })
+    ).queued,
+    true,
+  );
+  await waitFor(() => received.includes("surviving-control"));
+  assert.deepEqual(received, ["departing-message", "surviving-control"]);
+});

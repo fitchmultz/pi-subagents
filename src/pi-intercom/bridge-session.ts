@@ -149,8 +149,6 @@ export class Session {
         ...(this.inbox.persistent ? { durableMailbox: true } : {}),
         ...git,
         status: "idle",
-        acceptsAsks: true,
-        pendingAsks: 0,
       },
       id,
     );

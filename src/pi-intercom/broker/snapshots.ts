@@ -397,10 +397,7 @@ export function shouldReplaceDelivery(message: Message, info: SessionInfo): bool
     return false;
   }
   const status = info.status ?? "";
-  return (
-    message.expectsReply === true ||
-    ((status === "idle" || status.startsWith("idle ")) && info.acceptsAsks !== false)
-  );
+  return status === "idle" || status.startsWith("idle ");
 }
 
 export function publicationMessage(publication: TopicUpdate, awaitRelease: boolean): Message {

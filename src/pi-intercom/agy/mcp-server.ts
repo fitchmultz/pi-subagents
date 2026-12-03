@@ -11,16 +11,7 @@ const DEFAULT_MCP_PROTOCOL = SUPPORTED_MCP_PROTOCOLS[0];
 const SERVER_NAME = "pi-intercom";
 
 const AGY_INTERCOM_INPUT_SCHEMA = obj({
-  action: union([
-    lit("list"),
-    lit("send"),
-    lit("ask"),
-    lit("reply"),
-    lit("pending"),
-    lit("status"),
-    lit("last"),
-    lit("claim"),
-  ]),
+  action: union([lit("list"), lit("send"), lit("status"), lit("last"), lit("claim")]),
   scope: opt(
     union([lit("project"), lit("all")], {
       description: "all (default) or project (repo and worktrees)",
@@ -32,7 +23,7 @@ const AGY_INTERCOM_INPUT_SCHEMA = obj({
   message: opt(
     str({
       description:
-        "Text for send/ask/reply, or workingOn note for claim (one line, max 256 UTF-16 code units after normalization; empty clears)",
+        "Text for send, or workingOn note for claim (one line, max 256 UTF-16 code units after normalization; empty clears)",
     }),
   ),
   attachments: opt(
@@ -45,7 +36,6 @@ const AGY_INTERCOM_INPUT_SCHEMA = obj({
       }),
     ),
   ),
-  replyTo: opt(str({ description: "Message ID to answer or thread" })),
   entryId: opt(str()),
   offset: opt(int({ minimum: 0, description: "UTF-16 characters" })),
   limit: opt(int({ minimum: 1, maximum: 16384 })),
@@ -56,7 +46,7 @@ const intercomValidator = compile(AGY_INTERCOM_INPUT_SCHEMA);
 const INTERCOM_TOOL_DEFINITION = {
   name: "intercom",
   description:
-    "Communicate with other local or cross-device Pi and Antigravity (agy) agent sessions on pi-intercom. Actions: list, status, pending, send (fire-and-forget), ask (send and wait for correlated reply), reply (answer a pending ask), last (read a peer's latest completed response without waking it), claim (publish or clear your workingOn summary).",
+    "Communicate with other local or cross-device Pi and Antigravity (agy) agent sessions on pi-intercom. Actions: list, status, send (immediate steering message; wakes idle peers, do not send acknowledgements), last (read a peer's latest completed response without waking it), claim (publish or clear your workingOn summary).",
   inputSchema: AGY_INTERCOM_INPUT_SCHEMA,
 } as const;
 

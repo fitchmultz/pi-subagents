@@ -33,12 +33,6 @@ export function formatDuration(seconds: number): string {
   return seconds < 3600 ? `${Math.floor(seconds / 60)}m` : `${Math.floor(seconds / 3600)}h`;
 }
 export function sessionBusyState(session: SessionInfo): "idle" | "busy" | "unknown" {
-  if (session.acceptsAsks === true) {
-    return "idle";
-  }
-  if (session.acceptsAsks === false) {
-    return "busy";
-  }
   const status = session.status ?? "";
   if (status === "idle" || ["idle ", "idle ·"].some((prefix) => status.startsWith(prefix))) {
     return "idle";
@@ -56,11 +50,10 @@ function age(timestamp: number | undefined, now: number): string {
     ? `${formatDuration(Math.max(0, Math.floor((now - timestamp) / 1000)))} ago`
     : "none";
 }
-const SELF_HINT =
-  "self target unavailable; choose a peer below; use pending/reply for inbound asks";
+const SELF_HINT = "self target unavailable; choose a peer below";
 function deliveryLegend(peers: readonly SessionInfo[]): string {
   return [
-    "**Delivery:** send wakes an idle peer (a full model request for it) and steers a busy peer at its next tool boundary. ask also steers/wakes and waits for a correlated reply; use ask only if you must stay alive for the answer.",
+    "**Delivery:** send wakes an idle peer (a full model request for it) and steers a busy peer at its next tool boundary. Do not send acknowledgements.",
     ...(peers.some((peer) => sessionBusyState(peer) === "unknown")
       ? ["A state:unknown peer is a valid target."]
       : []),
@@ -69,8 +62,6 @@ function deliveryLegend(peers: readonly SessionInfo[]): string {
 function healthTags(session: SessionInfo, now: number): readonly string[] {
   const tags = [
     `state:${sessionBusyState(session)}`,
-    `accepts_asks:${session.acceptsAsks === undefined ? "unknown" : String(session.acceptsAsks)}`,
-    `pending_asks:${typeof session.pendingAsks === "number" ? session.pendingAsks : "unknown"}`,
     `last_intercom_activity:${age(session.lastIntercomActivity, now)}`,
   ];
   if (typeof session.lastSeen === "number") {
@@ -324,6 +315,6 @@ function deviceBlock(listing: DeviceListing, query: string): string {
 export function formatDeviceListings(listings: readonly DeviceListing[], query = ""): string {
   return [
     ...listings.map((listing) => deviceBlock(listing, query.trim())),
-    "**Other devices:** send and ask reach a main there by its target above, which ends in @device. last reads only the sessions of this device.",
+    "**Other devices:** send reaches a main there by its target above, which ends in @device. last reads only the sessions of this device.",
   ].join("\n\n");
 }
