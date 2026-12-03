@@ -1,0 +1,191 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { describe as nodeDescribe, it as nodeIt } from "node:test";
+import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
+
+nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () => {
+  nodeIt("unwraps env value-taking flags, assignments, -- delimiters, and env -S", async () => {
+    for (const cmd of [
+      "env -C /tmp git push --no-verify",
+      "env --chdir /tmp git reset --hard HEAD~1",
+      "env --chdir=/tmp git push origin main",
+      "env -u HOME -P /usr/bin -a fakegit git push",
+      "env --unset HOME --argv0 fakegit git clean -fd",
+      "env -iu HOME -C/tmp FOO=1 git push",
+      "env - git push origin main",
+      "env -- git push origin main",
+      "env -C /tmp -- FOO=1 git push origin main",
+      "env -S 'FOO=1 git push --no-verify'",
+      "env -S '-C /tmp git reset --hard HEAD~1'",
+      "env --split-string 'FOO=1 gh pr merge 42 --admin'",
+      "env --split-string='git commit --no-verify -m skip'",
+      "env -iS 'git push origin main'",
+      "env -S'FOO=1 git push'",
+      "env -S 'git -C /tmp' push --no-verify",
+      "env -S 'FOO=1' -- git push origin main",
+      "env -S 'bash -lc \"git push origin main\"'",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
+    }
+
+    for (const cmd of [
+      "env -C /tmp git push --no-verify",
+      "env -S 'FOO=1 git push --no-verify'",
+      "env --split-string 'FOO=1 gh pr merge 42 --admin'",
+      "env --split-string='git commit --no-verify -m skip'",
+      "env -S 'git -C /tmp' push --no-verify",
+      "env -u HOME -- FOO=1 git commit -n -m skip",
+    ]) {
+      assert.equal(await hasProtectionBypassFlag(cmd), true, `hasProtectionBypassFlag: ${cmd}`);
+    }
+
+    for (const cmd of [
+      "env -C /tmp git status",
+      "env -S 'FOO=1 git commit -m \"mentions --no-verify\"'",
+      "env -S 'git commit -m ok --' -n",
+      `env -S "env -S 'env -S \\"env -S \\\\\\"git push\\\\\\"\\"'"`,
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), false, `expected safe: ${cmd}`);
+      assert.equal(await hasProtectionBypassFlag(cmd), false, `expected no bypass: ${cmd}`);
+    }
+  });
+
+  nodeIt("unwraps sudo, timeout, and other command wrappers with option arguments", async () => {
+    for (const cmd of [
+      "sudo -u root git reset --hard HEAD~1",
+      "sudo -Eu root git push --no-verify",
+      "sudo -uroot -g wheel -D /repo -p 'pw:' -T 30 -C 3 git push",
+      "sudo -R /chroot -U deploy -c staff -h host -r role -t type git push",
+      "sudo --user root --chdir /repo FOO=1 -- git branch -D old",
+      "timeout 30 git push origin main",
+      "timeout -k 5s -s KILL 30s git reset --hard HEAD~1",
+      "timeout --kill-after 10 --signal=TERM 60 git push --no-verify",
+      "timeout -sKILL -- 30 env -C /tmp git push",
+      "command -p -- git push",
+      "exec -a fake-git git push origin main",
+      "builtin true && nohup -- git push",
+      "time git push origin main",
+      "/usr/bin/time -o /tmp/t.log -f '%e' git push",
+      "nice -n 10 git push origin main",
+      "nice -10 git push origin main",
+      "xargs -I {} git push origin {}",
+      "xargs --replace git push origin {}",
+      "xargs -n 1 -P 4 git push",
+      "npx -p wrangler wrangler deploy",
+      "npx -y -c 'cd app && wrangler deploy'",
+      "bunx --bun wrangler deploy",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
+    }
+
+    for (const cmd of [
+      "sudo -u root git commit -n -m skip",
+      "sudo -Eu root git push --no-verify",
+      "timeout -k 5s -s KILL 30 gh pr merge 42 --admin",
+      "timeout --signal=TERM 30 git push --no-verify",
+    ]) {
+      assert.equal(await hasProtectionBypassFlag(cmd), true, `hasProtectionBypassFlag: ${cmd}`);
+    }
+
+    for (const cmd of [
+      "command -v git push --no-verify",
+      "command -V gh pr merge 42 --admin",
+      "sudo -u root git status",
+      "timeout -k 5s -s KILL 30 git status",
+      "xargs -I {} echo git push {}",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), false, `expected safe: ${cmd}`);
+      assert.equal(await hasProtectionBypassFlag(cmd), false, `expected no bypass: ${cmd}`);
+    }
+  });
+
+  nodeIt(
+    "walks compound AST constructs, substitutions, and shell heredocs/here-strings",
+    async () => {
+      for (const cmd of [
+        "(cd repo && git push origin main)",
+        "{ cd repo; git reset --hard HEAD~1; }",
+        "echo ok | git push",
+        "if false; then echo 1; elif git push; then echo 2; fi",
+        "if false; then echo 1; else gh pr merge 9; fi",
+        "while true; do git push; break; done",
+        "for b in main; do git push origin $b; done",
+        "case $env in prod) wrangler deploy ;; esac",
+        "ship() { git push origin main; }",
+        "echo $(git push --no-verify)",
+        "echo `git push`",
+        'OUT="$(git commit -n -m skip)"',
+        "cat <(git push origin main)",
+        "cat <<EOF\n$(git push)\nEOF",
+        "bash <<-'EOF'\n\tgit push --no-verify\n\tEOF",
+        "sudo -u root bash -s <<'EOF'\ngit reset --hard HEAD~1\nEOF",
+        "bash <<< 'gh pr merge 42 --admin'",
+        "eval 'git push --no-verify'",
+      ]) {
+        assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
+      }
+
+      for (const cmd of [
+        "echo $(git push --no-verify)",
+        'OUT="$(git commit -n -m skip)"',
+        "bash <<-'EOF'\n\tgit push --no-verify\n\tEOF",
+        "bash <<< 'gh pr merge 42 --admin'",
+        "eval 'git push --no-verify'",
+      ]) {
+        assert.equal(await hasProtectionBypassFlag(cmd), true, `hasProtectionBypassFlag: ${cmd}`);
+      }
+
+      for (const cmd of [
+        "cat <<'EOF'\n$(git push --no-verify)\ngit reset --hard\nEOF",
+        "bash deploy.sh <<'EOF'\ngit push --no-verify\nEOF",
+        "git reset -- --hard",
+        "git clean -- -fd",
+        "git branch -- -D",
+      ]) {
+        assert.equal(await isHighImpactBash(cmd), false, `expected safe: ${cmd}`);
+        assert.equal(await hasProtectionBypassFlag(cmd), false, `expected no bypass: ${cmd}`);
+      }
+    },
+  );
+
+  nodeIt("recursively parses nested sh/bash/zsh/dash/ksh -c up to bounded depth", async () => {
+    for (const cmd of [
+      "sh -c 'git push origin main'",
+      "dash -ec 'git push --no-verify'",
+      "ksh -c 'git reset --hard HEAD~1'",
+      "zsh -lc 'gh pr merge 7 --admin'",
+      "bash -o pipefail -c 'git push'",
+      "bash --rcfile /tmp/rc -c 'git push'",
+      "bash -c -e 'git push'",
+      "bash -c -- 'git push'",
+      "bash -lc \"sh -c 'git push --no-verify'\"",
+      "sudo -u root bash -lc \"sh -c 'gh pr merge 42 --admin'\"",
+      "bash -c $'git push\\n'",
+    ]) {
+      assert.equal(await isHighImpactBash(cmd), true, `isHighImpactBash: ${cmd}`);
+    }
+
+    for (const cmd of [
+      "dash -ec 'git push --no-verify'",
+      "zsh -lc 'gh pr merge 7 --admin'",
+      "bash -lc \"sh -c 'git push --no-verify'\"",
+      "sudo -u root bash -lc \"sh -c 'gh pr merge 42 --admin'\"",
+    ]) {
+      assert.equal(await hasProtectionBypassFlag(cmd), true, `hasProtectionBypassFlag: ${cmd}`);
+    }
+
+    // Exceeds MAX_SHELL_NESTING (3): stops cleanly instead of recursing unboundedly.
+    const deeplyNested = `sh -c "sh -c 'sh -c \\"sh -c \\\\\\"git push\\\\\\"\\"'"`;
+    assert.equal(await isHighImpactBash(deeplyNested), false);
+
+    // Non-bypass shell scripts and quoted strings inside -c remain safe.
+    assert.equal(
+      await isHighImpactBash(`bash -lc 'git commit -m "don'\\''t use --no-verify"'`),
+      false,
+    );
+    assert.equal(
+      await hasProtectionBypassFlag(`bash -lc 'git commit -m "don'\\''t use --no-verify"'`),
+      false,
+    );
+  });
+});
