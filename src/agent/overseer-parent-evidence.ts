@@ -70,7 +70,7 @@ interface ParentEvidence {
 
 type ParentSession = Pick<
   ExtensionContext["sessionManager"],
-  "buildSessionProjection" | "getBranch" | "getSessionDir" | "getSessionId"
+  "buildSessionProjection" | "getBranch" | "getSessionDir" | "getSessionFile" | "getSessionId"
 >;
 type ProjectedMessage = ProjectedSessionEntry["messages"][number];
 type ToolResult = Extract<ProjectedMessage, { role: "toolResult" }>;
