@@ -44,11 +44,11 @@ const UNSAFE_LABEL_CONTROLS = /[\u0000-\u001f\u007f-\u009f]/;
 export const MAX_TURN_ERROR_LENGTH = 256;
 export const MAX_WORKING_ON_LENGTH = 256;
 
-export function safeText(value: unknown): boolean {
+export function safeText(value: unknown): value is string {
   return typeof value === "string" && !UNSAFE_TEXT_CONTROLS.test(value);
 }
 
-export function safeLabel(value: unknown): boolean {
+export function safeLabel(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !UNSAFE_LABEL_CONTROLS.test(value);
 }
 
@@ -85,10 +85,6 @@ export function isLatestTurnError(
   value: unknown,
 ): value is { readonly entryId: string; readonly error: string } {
   return isRecord(value) && safeLabel(value.entryId) && validTurnError(value.error);
-}
-
-export function optionalBoolean(value: unknown): boolean {
-  return value === undefined || typeof value === "boolean";
 }
 
 export function finiteNumber(value: unknown): value is number {

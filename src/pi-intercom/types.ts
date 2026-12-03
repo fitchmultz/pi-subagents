@@ -4,7 +4,6 @@ import {
   isRecord,
   isUnknownArray,
   nonNegativeInteger,
-  optionalBoolean,
   optionalFiniteNumber,
   optionalLabel,
   optionalProjectId,
@@ -40,63 +39,8 @@ export interface SessionInfo {
   readonly lastSeen?: number | undefined;
   readonly lastIntercomActivity?: number | undefined;
   readonly lastTurnError?: string | undefined;
-  readonly subscriptions?: readonly TopicSubscription[] | undefined;
-  readonly topics?: readonly TopicUpdate[] | undefined;
 }
 
-export interface TopicSubscription {
-  readonly topic: string;
-  readonly awaitRelease?: boolean;
-}
-export interface TopicUpdate {
-  readonly topic: string;
-  readonly text: string;
-  readonly event: "update" | "blocker" | "decision" | "release";
-  readonly resource?: string;
-  readonly ownership?: "held" | "released";
-  readonly revision: number;
-  readonly updatedAt: number;
-}
-
-export function isTopicSubscription(value: unknown): value is TopicSubscription {
-  return (
-    isRecord(value) &&
-    typeof value.topic === "string" &&
-    safeLabel(value.topic.trim()) &&
-    optionalBoolean(value.awaitRelease)
-  );
-}
-
-function validTopicOwnership(item: Readonly<Record<string, unknown>>): boolean {
-  if (!optionalLabel(item.resource)) {
-    return false;
-  }
-  if (item.ownership === undefined) {
-    return true;
-  }
-  return (
-    typeof item.resource === "string" &&
-    (item.ownership === "held" || (item.ownership === "released" && item.event === "release"))
-  );
-}
-
-export function isTopicUpdate(value: unknown): value is TopicUpdate {
-  if (!isRecord(value) || typeof value.topic !== "string" || !safeLabel(value.topic.trim())) {
-    return false;
-  }
-  return (
-    safeText(value.text) &&
-    typeof value.event === "string" &&
-    ["update", "blocker", "decision", "release"].includes(value.event) &&
-    nonNegativeInteger(value.revision) &&
-    value.revision > 0 &&
-    finiteNumber(value.updatedAt) &&
-    validTopicOwnership(value)
-  );
-}
-
-export type MessageDelivery = "queue" | "steer" | "passive";
-export type QueueMode = "stack" | "replace";
 export interface ContextTarget {
   readonly rootSessionId: string;
   readonly peerId: string;
@@ -154,17 +98,10 @@ export function isHumanMessageOrigin(value: unknown): value is HumanMessageOrigi
 export interface Message {
   readonly id: string;
   readonly timestamp: number;
-  readonly replyTo?: string | undefined;
-  readonly expectsReply?: boolean | undefined;
   /** Local bridge mailbox target for a forwarded send; never a reply correlation. */
   readonly returnAddress?: string | undefined;
   /** Recipients verify parent ownership before elevating human origin. */
   readonly human?: HumanMessageOrigin | undefined;
-  readonly topic?: TopicUpdate | undefined;
-  readonly delivery?: MessageDelivery | undefined;
-  readonly queueMode?: QueueMode | undefined;
-  readonly threadId?: string | undefined;
-  readonly passive?: boolean | undefined;
   readonly guard?: DeliveryGuard | undefined;
   readonly replyHint?: PublicationReplyHint | undefined;
   readonly content: {
@@ -192,18 +129,7 @@ function validMessageOrigin(message: Readonly<Record<string, unknown>>): boolean
   if (!validMessageGuard(message) || !validReturnAddress(message)) {
     return false;
   }
-  if (message.human !== undefined && !isHumanMessageOrigin(message.human)) {
-    return false;
-  }
-  if (message.topic === undefined) {
-    return true;
-  }
-  return (
-    isTopicUpdate(message.topic) &&
-    message.human === undefined &&
-    (message.expectsReply === undefined || message.expectsReply === false) &&
-    message.replyTo === undefined
-  );
+  return message.human === undefined || isHumanMessageOrigin(message.human);
 }
 
 function validMessageGuard(message: Readonly<Record<string, unknown>>): boolean {
@@ -212,61 +138,8 @@ function validMessageGuard(message: Readonly<Record<string, unknown>>): boolean 
   }
   return (
     isDeliveryGuard(message.guard) &&
-    message.expectsReply === false &&
-    message.replyTo === undefined &&
     message.human === undefined &&
-    message.topic === undefined &&
     (message.replyHint === undefined || isPublicationReplyHint(message.replyHint))
-  );
-}
-
-function validDelivery(message: Readonly<Record<string, unknown>>): boolean {
-  if (
-    message.delivery !== undefined &&
-    message.delivery !== "queue" &&
-    message.delivery !== "steer" &&
-    message.delivery !== "passive"
-  ) {
-    return false;
-  }
-  if (
-    message.passive === true &&
-    message.delivery !== undefined &&
-    message.delivery !== "passive"
-  ) {
-    return false;
-  }
-  return !(
-    (message.passive === true || message.delivery === "passive") &&
-    message.expectsReply === true
-  );
-}
-
-function validQueue(message: Readonly<Record<string, unknown>>): boolean {
-  if (
-    message.queueMode !== undefined &&
-    message.queueMode !== "stack" &&
-    message.queueMode !== "replace"
-  ) {
-    return false;
-  }
-  if (message.queueMode !== undefined && message.delivery !== "queue") {
-    return false;
-  }
-  if (message.queueMode === "replace" && typeof message.threadId !== "string") {
-    return false;
-  }
-  if (message.threadId === undefined) {
-    return true;
-  }
-  return validThread(message);
-}
-
-function validThread(message: Readonly<Record<string, unknown>>): boolean {
-  return (
-    typeof message.threadId === "string" &&
-    safeLabel(message.threadId.trim()) &&
-    message.queueMode === "replace"
   );
 }
 
@@ -284,15 +157,7 @@ export function isMessage(value: unknown): value is Message {
   if (!isRecord(value) || !safeLabel(value.id) || !finiteNumber(value.timestamp)) {
     return false;
   }
-  return (
-    optionalLabel(value.replyTo) &&
-    optionalBoolean(value.expectsReply) &&
-    optionalBoolean(value.passive) &&
-    validMessageOrigin(value) &&
-    validDelivery(value) &&
-    validQueue(value) &&
-    validContent(value.content)
-  );
+  return validMessageOrigin(value) && validContent(value.content);
 }
 
 function validSessionHealth(session: Readonly<Record<string, unknown>>): boolean {
@@ -300,16 +165,6 @@ function validSessionHealth(session: Readonly<Record<string, unknown>>): boolean
     [session.startedAt, session.lastSeen, session.lastIntercomActivity].every(
       optionalFiniteNumber,
     ) && optionalTurnError(session.lastTurnError)
-  );
-}
-
-function validSessionTopics(session: Readonly<Record<string, unknown>>): boolean {
-  return (
-    (session.subscriptions === undefined ||
-      (isUnknownArray(session.subscriptions) &&
-        session.subscriptions.every(isTopicSubscription))) &&
-    (session.topics === undefined ||
-      (isUnknownArray(session.topics) && session.topics.every(isTopicUpdate)))
   );
 }
 
@@ -336,23 +191,23 @@ export function isSessionRegistration(value: unknown): value is Omit<SessionInfo
     validSessionLineage(value) &&
     optionalProjectId(value.projectId) &&
     validRemoteSessionMetadata(value) &&
-    validSessionHealth(value) &&
-    validSessionTopics(value)
+    validSessionHealth(value)
   );
 }
 
 export function normalizeSessionInfo(value: unknown): SessionInfo | null {
-  if (!isRecord(value) || typeof value.id !== "string") {
+  if (!isRecord(value) || !safeLabel(value.id)) {
     return null;
   }
   const id = value.id;
-  if (isSessionRegistration(value)) {
-    return { ...value, id };
+  const { topics: _topics, subscriptions: _subscriptions, ...clean } = value;
+  if (isSessionRegistration(clean)) {
+    return { ...clean, id };
   }
-  if (!("projectId" in value)) {
+  if (!("projectId" in clean)) {
     return null;
   }
-  const { projectId: _projectId, ...withoutProjectId } = value;
+  const { projectId: _projectId, ...withoutProjectId } = clean;
   return isSessionRegistration(withoutProjectId) ? { ...withoutProjectId, id } : null;
 }
 
@@ -363,64 +218,25 @@ export interface SendResult {
   readonly queued?: boolean;
   readonly reason?: string;
 }
-export type TopicChange =
-  | { readonly action: "publish" | "restore"; readonly topic: TopicUpdate }
-  | { readonly action: "subscribe" | "restore"; readonly subscription: TopicSubscription }
-  | { readonly action: "unsubscribe"; readonly topic: string };
-export interface SessionSnapshot {
-  readonly sessions: readonly SessionInfo[];
-  readonly receipts: readonly (SendResult & { readonly to: string })[];
-}
-
-type CompactTopicMessage = Omit<Message, "topic"> & {
-  readonly topic?: (Omit<TopicUpdate, "text"> & { readonly text?: string | undefined }) | undefined;
-};
-/** Topic text and the standard coalescing key need only one copy on the wire. */
-export function compactTopicMessage(message: Message): CompactTopicMessage {
-  if (!message.topic) {
-    return message;
-  }
-  const { threadId, ...rest } = message;
-  const dropThreadId =
-    message.queueMode === "replace" && threadId === `topic:${message.topic.topic}`;
-  return {
-    ...rest,
-    topic:
-      message.topic.text === message.content.text ? withoutTopicText(message.topic) : message.topic,
-    ...(dropThreadId || threadId === undefined ? {} : { threadId }),
-  };
-}
-
-function withoutTopicText(
-  topic: TopicUpdate,
-): Omit<TopicUpdate, "text"> & { readonly text?: string | undefined } {
-  const { text: _duplicate, ...rest } = topic;
-  return rest;
-}
 
 export function normalizeMessage(value: unknown): Message | null {
-  if (isMessage(value)) {
-    return value;
-  }
-  if (
-    !isRecord(value) ||
-    !isRecord(value.topic) ||
-    !isRecord(value.content) ||
-    typeof value.topic.topic !== "string"
-  ) {
+  if (!isMessage(value)) {
     return null;
   }
-  const restored = {
-    ...value,
-    topic: {
-      ...value.topic,
-      text: value.topic.text === undefined ? value.content.text : value.topic.text,
+  return {
+    id: value.id,
+    timestamp: value.timestamp,
+    ...(value.returnAddress !== undefined ? { returnAddress: value.returnAddress } : {}),
+    ...(value.human !== undefined ? { human: value.human } : {}),
+    ...(value.guard !== undefined ? { guard: value.guard } : {}),
+    ...(value.replyHint !== undefined ? { replyHint: value.replyHint } : {}),
+    content: {
+      text: value.content.text,
+      ...(value.content.attachments !== undefined
+        ? { attachments: value.content.attachments }
+        : {}),
     },
-    ...(value.queueMode === "replace" && value.threadId === undefined
-      ? { threadId: `topic:${value.topic.topic}` }
-      : {}),
   };
-  return isMessage(restored) ? restored : null;
 }
 
 export interface LastMessageQuery {
@@ -473,7 +289,6 @@ export interface NativeReceipt extends ReceiptQuery {
     readonly incarnation?: string | undefined;
   };
   readonly textSha256: string;
-  readonly delivery: MessageDelivery;
   readonly guard?: DeliveryGuard | undefined;
   readonly replyHint?: PublicationReplyHint | undefined;
   readonly checkpointEntryId: string;
@@ -490,8 +305,6 @@ export type BrokerMessage =
   | {
       readonly type: "registered";
       readonly sessionId: string;
-      readonly topicsSupported?: true;
-      readonly topicFrames?: true;
       readonly lastMessages?: true;
       readonly receiptReads?: 1;
       readonly guardedDelivery?: 1;
@@ -499,15 +312,14 @@ export type BrokerMessage =
   | {
       readonly type: "sessions";
       readonly requestId: string;
-      readonly sessions: readonly (Partial<SessionInfo> & Pick<SessionInfo, "id">)[];
+      readonly sessions: readonly SessionInfo[];
       readonly more?: boolean;
-      readonly receipts?: SessionSnapshot["receipts"];
       readonly error?: string;
     }
   | {
       readonly type: "message";
       readonly from: SessionInfo;
-      readonly message: Message | CompactTopicMessage;
+      readonly message: Message;
     }
   | {
       readonly type: "last_request";

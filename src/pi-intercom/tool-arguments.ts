@@ -54,11 +54,9 @@ export function validateIntercomArguments(params: IntercomToolParams): ToolResul
 export function sendOptions(params: IntercomToolParams): {
   readonly text: string;
   readonly attachments: IntercomToolParams["attachments"];
-  readonly delivery: "steer";
 } {
   return {
     text: params.message ?? "",
     attachments: params.attachments,
-    delivery: "steer",
   };
 }

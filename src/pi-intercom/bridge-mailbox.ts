@@ -45,13 +45,11 @@ function database(stateDir: string, fingerprint: string): DatabaseSync {
         id TEXT NOT NULL UNIQUE,
         envelope TEXT,
         bytes INTEGER NOT NULL,
-        ask INTEGER NOT NULL,
         receivedAt INTEGER NOT NULL,
         acked INTEGER NOT NULL DEFAULT 0,
         notified INTEGER NOT NULL DEFAULT 1
       );
       CREATE INDEX IF NOT EXISTS unread ON mailbox(sequence) WHERE acked=0;
-      CREATE INDEX IF NOT EXISTS asks ON mailbox(ask) WHERE ask=1 AND acked=0;
       CREATE INDEX IF NOT EXISTS notifications ON mailbox(sequence) WHERE notified=0;
       CREATE TABLE IF NOT EXISTS wake_rejections(id TEXT PRIMARY KEY, attempts INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS losses (
@@ -60,6 +58,13 @@ function database(stateDir: string, fingerprint: string): DatabaseSync {
       );
       INSERT OR IGNORE INTO losses VALUES(1, 0);
     `);
+    const columns = db.prepare("PRAGMA table_info(mailbox)").all();
+    if (columns.some((column) => isRecord(column) && column.name === "ask")) {
+      db.exec(`
+        DROP INDEX IF EXISTS asks;
+        ALTER TABLE mailbox DROP COLUMN ask;
+      `);
+    }
     return db;
   } catch (error) {
     db.close();
@@ -145,13 +150,12 @@ export class Mailbox {
         const payload = JSON.stringify(envelope);
         const inserted = db
           .prepare(
-            "INSERT OR IGNORE INTO mailbox(id,envelope,bytes,ask,receivedAt,notified) VALUES(?,?,?,?,?,?)",
+            "INSERT OR IGNORE INTO mailbox(id,envelope,bytes,receivedAt,notified) VALUES(?,?,?,?,?)",
           )
           .run(
             envelope.message.id,
             payload,
             Buffer.byteLength(payload),
-            envelope.message.expectsReply === true ? 1 : 0,
             Date.now(),
             this.notifications ? 0 : 1,
           );

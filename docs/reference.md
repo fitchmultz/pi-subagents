@@ -384,7 +384,7 @@ Closing the connection or process exit releases the OS lock.
 
 Completion delivery and the interactive inventory share non-recursive directory
 watches. The main watches its owner directory and the directories that hold
-unfinished run metadata, pending-accounting journals, and retired legacy results.
+unfinished run metadata and pending-accounting journals.
 Child exits, settlement, and `agent_runs` controls can also trigger reconciliation.
 Change hints trigger fresh reads; canonical results, admissions, and journal
 receipts decide delivery. A required watch or reconciliation that fails falls
@@ -402,7 +402,7 @@ Without a watch, actors poll every 100 ms as before.
 
 Completion notices use steering, not follow-up delivery. A busy parent receives
 results at the next native tool boundary; it need not finish its task first.
-An idle backlog, including retained legacy results, is published before one wakeup.
+An idle backlog is published before one wakeup.
 This avoids separately deferred settlement wakeups replaying the same result.
 New-runtime backlogs are sorted by completion time, then launch time and ID—not
 directory order. A later scan cannot reorder messages already admitted to Pi.
@@ -410,8 +410,8 @@ directory order. A later scan cannot reorder messages already admitted to Pi.
 Admission is still not publication or model consumption. Native physical receipts
 suppress redelivery across reload/resume, and dropped queues can recover. A
 `--no-session` parent has no session file, so Pi's in-memory transcript holds its
-receipts for the life of that process; such a receipt never removes a retained
-legacy result file. Receipt polling reuses unchanged verified journal metadata.
+receipts for the life of that process. Receipt polling reuses unchanged verified
+journal metadata.
 When a current-format journal grows on the same device and inode, polling retains
 the cached prefix and parses only appended records; it does not reread that prefix.
 Other file changes rebuild the index. Native current-format writers append;

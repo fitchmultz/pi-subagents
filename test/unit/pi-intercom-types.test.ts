@@ -12,6 +12,7 @@ import {
   isAttachment,
   isMessage,
   isSessionRegistration,
+  normalizeMessage,
   normalizeSessionInfo,
 } from "../../src/pi-intercom/types.ts";
 import { MAX_TURN_ERROR_LENGTH, MAX_WORKING_ON_LENGTH } from "../../src/pi-intercom/validation.ts";
@@ -86,21 +87,37 @@ nodeDescribe("pi-intercom wire validation", () => {
     assert.equal(isMessage({ ...message, id: "m\n1" }), false);
     assert.equal(isMessage({ ...message, timestamp: Number.NaN }), false);
     assert.equal(isMessage({ ...message, content: { text: "bad\u0000text" } }), false);
-    assert.equal(
-      isMessage({ ...message, delivery: "queue", queueMode: "replace", threadId: "bad\nthread" }),
-      false,
-    );
     assert.equal(isAttachment({ type: "file", name: "bad\nname", content: "ok" }), false);
   });
 
-  nodeIt("accepts a local mailbox address only on an uncorrelated send", () => {
-    const notice = { ...message, returnAddress: "grok-bot-fitch-os", expectsReply: false };
+  nodeIt("accepts valid returnAddress and strips legacy wire fields during normalization", () => {
+    const notice = { ...message, returnAddress: "grok-bot-fitch-os" };
     assert.equal(isMessage(notice), true);
     for (const returnAddress of ["", "grok-bot@desk", "grok-bot\nreply", " grok-bot", 1]) {
       assert.equal(isMessage({ ...notice, returnAddress }), false);
     }
-    assert.equal(isMessage({ ...notice, expectsReply: true }), false);
-    assert.equal(isMessage({ ...notice, replyTo: "some-ask" }), false);
+    assert.deepEqual(
+      normalizeMessage({
+        ...notice,
+        expectsReply: true,
+        replyTo: "some-ask",
+        passive: true,
+        delivery: "queue",
+        queueMode: "replace",
+        threadId: "legacy-thread",
+      }),
+      notice,
+    );
+    assert.deepEqual(
+      normalizeSessionInfo({
+        id: "session-1",
+        cwd: "/repo",
+        model: "model",
+        topics: [{ topic: "old" }],
+        subscriptions: [{ topic: "old" }],
+      }),
+      { id: "session-1", cwd: "/repo", model: "model" },
+    );
   });
 
   nodeIt("rejects invalid session counters and labels", () => {
@@ -276,6 +293,7 @@ nodeDescribe("intercomSchema strict property validation", () => {
       { action: "send", to: "worker", message: "Hi", delivery: "passive" },
       { action: "send", to: "worker", message: "Hi", delivery: "steer" },
       { action: "send", to: "worker", message: "Hi", passive: true },
+      { action: "send", to: "worker", message: "Hi", expectsReply: true },
       { action: "send", to: "worker", message: "Hi", queueMode: "replace", threadId: "t1" },
       { action: "send", to: "worker", message: "Hi", replyTo: "msg-1" },
       { action: "ask", to: "worker", message: "Hi" },

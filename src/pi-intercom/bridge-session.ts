@@ -16,7 +16,7 @@ const IDLE_TIMEOUT = 5 * 60 * 1000;
 const SEND_TIMEOUT = 8000;
 const LIST_TIMEOUT = 5000;
 
-interface SendOptions extends Pick<Message, "replyTo" | "expectsReply" | "delivery"> {
+interface SendOptions {
   readonly messageId?: string | undefined;
 }
 export interface SessionOwner {
@@ -349,7 +349,7 @@ export class Session {
     let result: SendResult;
     try {
       result = await wait(
-        this.client.send(peer, { text: message, delivery: "steer", ...options, messageId: id }),
+        this.client.send(peer, { text: message, ...options, messageId: id }),
         signal,
       );
     } catch {
@@ -455,9 +455,6 @@ export class Session {
         const peer = await this.target(operation.to, context.signal);
         const receipt = await this.send(peer.id, operation.message, context, {
           messageId: operation.messageId,
-          replyTo: operation.replyTo,
-          expectsReply: operation.expectsReply,
-          delivery: operation.passive === true ? "passive" : "steer",
         });
         return { ...receipt };
       }

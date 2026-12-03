@@ -422,7 +422,7 @@ nodeTest(
         `
 		import assert from 'node:assert/strict'; import {createHash} from 'node:crypto'; import {createReadStream} from 'node:fs';
 		import {childUsage} from ${JSON.stringify(nativeModule)};
-		import {receiptId} from ${JSON.stringify(receiptModule)};
+		import {completionReceipts} from ${JSON.stringify(receiptModule)};
 		import {NativeJournal} from ${JSON.stringify(journalModule)};
 		import {scanJournal} from ${JSON.stringify(framesModule)};
 		const file=process.argv[1]; const launch=${JSON.stringify(launch(file))};
@@ -438,7 +438,7 @@ nodeTest(
 		const message=journal.byId.get('terminal').value.message;
 		assert.deepEqual([message.provider,message.model],['p','selected']);
 		assert.equal(journal.body(journal.byId.get('terminal')).message.content[0].text,'Final 🦄 answer');
-		assert.equal(receiptId(file,'child',entry=>entry.customType==='agent-completion'&&entry.details?.owner==='child'&&entry.details?.completed===true),'completion');
+		assert.equal(completionReceipts({getSessionFile:()=>file,getHeader:()=>undefined,getEntries:()=>[]},'child').get('run'),'completion');
 		const hash=createHash('sha256'); for await(const bytes of createReadStream(file)) hash.update(bytes);
 		assert.equal(hash.digest('hex'),process.argv[2]); console.log('bounded native storage: exact counters/IDs/configuration/body, source unchanged, heap limit 96 MiB');
 	`,

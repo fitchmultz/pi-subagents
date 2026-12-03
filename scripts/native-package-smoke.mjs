@@ -135,6 +135,7 @@ Object.assign(process.env, {
   PI_INTERCOM_RUNTIME_DIR: join(root, "ic"),
   PI_OFFLINE: "1",
   PI_PACKAGE_DIR: hostRoot,
+  ...(consumerScript !== undefined ? { PI_SMOKE_EXPECT_STEER: "1" } : {}),
 });
 let networkAttempts = 0;
 globalThis.fetch = async () => {
@@ -212,7 +213,13 @@ export default function(pi) {
       assert.ok(text.includes(": completed. \\nPACKED_NATIVE_COMPLETE\\n"), text);
       observe({ consumedCompletion: true, calls: faux.state.callCount });
       return fauxAssistantMessage("PACKED_PARENT_COMPLETE");
-    }])
+    }, ...(process.env.PI_SMOKE_EXPECT_STEER === "1" ? [(context) => {
+      const steered = context.messages.at(-1);
+      const text = typeof steered.content === "string" ? steered.content : steered.content.map(part => part.text ?? "").join("");
+      assert.ok(text.includes("Original sender"), text);
+      observe({ consumedSteer: true, calls: faux.state.callCount });
+      return fauxAssistantMessage("PACKED_STEERED_INTERCOM_SEEN");
+    }] : [])])
   ]);
   pi.registerProvider(faux.provider);
 }
@@ -465,7 +472,9 @@ try {
       );
       process.stdout.write(stdout);
       process.stderr.write(stderr);
-      assert.equal(events.filter((event) => event.type === "turn_start").length, turns);
+      await session.waitForIdle();
+      assert.equal(events.filter((event) => event.type === "turn_start").length, turns + 1);
+      assert.equal(session.getLastAssistantText(), "PACKED_STEERED_INTERCOM_SEEN");
     } finally {
       // The consumer's failure/timeout must never leave this fixture's broker stopped.
       process.kill(brokerPid, "SIGCONT");

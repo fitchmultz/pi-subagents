@@ -121,9 +121,6 @@ if (phase === "usage") {
 if (phase.startsWith("park")) {
   process.env.SINGLE_AGENT_PARK_CLOCK = phase;
 }
-if (phase === "invalid-temp-root") {
-  process.env.PI_SUBAGENT_TEMP_ROOT = path.join(root, "not-a-dedicated-root");
-}
 // Every native change notification is lost: only bounded recovery can observe publication.
 const lostHints = { watches: 0 };
 if (phase === "dropped-hints") {
@@ -137,12 +134,6 @@ if (phase === "dropped-hints") {
     });
   };
   syncBuiltinESMExports();
-}
-if (phase.startsWith("legacy-")) {
-  // Retired releases created their result directory when their session started.
-  fs.mkdirSync(path.join(root, "pi-subagents-runtime/async-subagent-results"), {
-    recursive: true,
-  });
 }
 const sdk = await loadSDK(sdkRoot);
 const { fauxProvider, fauxAssistantMessage, InMemoryCredentialStore } = await loadNativeAI(sdkRoot);
@@ -186,7 +177,6 @@ const SeedSchema = obj(
     childPid: opt(int()),
     family: opt(FamilySchema),
     nativeHeader: opt(str()),
-    legacyResult: opt(unknown()),
     legacyId: opt(str()),
     contributions: opt(unknown()),
     bystanderPid: opt(int()),
@@ -288,9 +278,6 @@ if (sessionless) {
   const identity = (/** @type {string} */ type, /** @type {unknown} */ details) => {
     if (isCompletionIdentity(details) && type === "agent-completion") {
       return details.id;
-    }
-    if (isCompletionIdentity(details) && type === "subagent-notify") {
-      return details.completion?.key;
     }
     return;
   };
@@ -404,8 +391,6 @@ if (phase === "cwd" || phase === "cwd-reopen" || phase.startsWith("cwd-invalid-"
 }
 /** @type {{ events: { emit: (event: string, payload: unknown) => void } } | undefined} */
 let agentAPI;
-/** @type {(() => void) | undefined} */
-let publishLegacyAtSettlement;
 /** @type {{ toolCallId: string, isError?: boolean, result?: { content?: unknown, details?: unknown } }[]} */
 const toolEnds = [];
 const services = await sdk.createAgentSessionServices({
@@ -421,7 +406,6 @@ const services = await sdk.createAgentSessionServices({
     extensionFactories: [
       (pi) => {
         agentAPI = pi;
-        pi.on("agent_settled", () => publishLegacyAtSettlement?.());
         agents(pi);
         intercom?.(pi);
         pi.on("tool_execution_end", (event) => {
@@ -1030,23 +1014,6 @@ const JournalEntrySchema = obj(
     parentSession: opt(str()),
     cacheSessionId: opt(str()),
     message: opt(obj({ role: opt(str()) }, { open: true })),
-  },
-  { open: true },
-);
-/** Subagent notify entries in a physical journal. */
-const NotifyEntrySchema = obj(
-  {
-    type: opt(str()),
-    customType: opt(str()),
-    details: obj(
-      {
-        id: opt(str()),
-        owner: opt(str()),
-        completed: opt(bool()),
-        completion: obj({ ownerSessionId: str() }, { open: true }),
-      },
-      { open: true },
-    ),
   },
   { open: true },
 );
@@ -1659,8 +1626,6 @@ async function stopBackgroundWork(/** @type {string} */ id, /** @type {string} *
   console.log(JSON.stringify({ stopElapsedMs: elapsed, actorExit: exit }));
 }
 let runId = seed?.runId;
-/** @type {Promise<void> | undefined} */
-let heldLegacyPrompt;
 try {
   if (phase.startsWith("launch-preparation-")) {
     const faultFile = path.join(root, "preparation-fault.json");
@@ -2047,19 +2012,6 @@ try {
     assert.equal(
       readValidated(ExitSchema, path.join(directory, `exit-${coldActor.token}.json`)).code,
       1,
-    );
-  } else if (phase === "invalid-temp-root") {
-    const receipt = await settled(
-      await call(
-        "delegate",
-        { prompt: "INVALID_ROOT_LITERAL", model: "single-agent-fixture/literal-model" },
-        "invalid-root-launch",
-      ),
-      "an invalid legacy result root does not stop native completion delivery",
-    );
-    assert.equal(
-      runDetails(receipt).output?.text ?? "",
-      "CHILD_LITERAL_RESULT:INVALID_ROOT_LITERAL",
     );
   } else if (phase === "dropped-hints") {
     const first = await settled(
@@ -4053,35 +4005,6 @@ try {
     } else if (phase.startsWith("queue-drop")) {
       session.clearQueue();
       assert.equal(session.agent.hasQueuedMessages(), false);
-      if (phase === "queue-drop-two") {
-        // Publish before the completion owner's settled scan, never into the busy queue.
-        publishLegacyAtSettlement = () => {
-          publishLegacyAtSettlement = undefined;
-          assert.equal(session.isIdle, true);
-          const legacy = path.join(
-            root,
-            "pi-subagents-runtime/async-subagent-results/settled-legacy.json",
-          );
-          fs.mkdirSync(path.dirname(legacy), { recursive: true });
-          fs.writeFileSync(
-            legacy,
-            JSON.stringify({
-              runId: "settled-legacy",
-              sessionId: manager.getSessionId(),
-              mode: "single",
-              timestamp: 1,
-              output: "LEGACY_SETTLED_RESULT",
-            }),
-          );
-        };
-      } else {
-        const legacy = path.join(
-          root,
-          "pi-subagents-runtime/async-subagent-results/corrupt-legacy.json",
-        );
-        fs.mkdirSync(path.dirname(legacy), { recursive: true });
-        fs.writeFileSync(legacy, '{"incomplete":');
-      }
       inspected = await observe();
       assert.equal(runDetails(inspected).nativeReceipt, null);
       assert.equal(
@@ -4095,17 +4018,9 @@ try {
         assert.equal(
           faux.state.callCount,
           callsBeforeHeld + 2,
-          "mixed legacy/native idle backlog starts exactly one recovery request",
+          "idle backlog starts exactly one recovery request",
         );
         assert.equal(notices().length, 2, "settled backlog never requeues another deferred wakeup");
-        assert.equal(
-          manager
-            .getEntries()
-            .filter(
-              (entry) => entry.type === "custom_message" && entry.customType === "subagent-notify",
-            ).length,
-          1,
-        );
       }
     } else {
       const otherFaux = fauxProvider({
@@ -4230,162 +4145,6 @@ try {
         "each independent completion is physically published once without duplicates",
       );
     }
-  } else if (
-    [
-      "legacy-queue",
-      "legacy-reopen",
-      "legacy-again",
-      "legacy-mutation",
-      "legacy-sessionless",
-    ].includes(phase)
-  ) {
-    const hint = path.join(root, "pi-subagents-runtime/async-subagent-results", "legacy-7391.json");
-    const result = seed?.legacyResult ?? {
-      id: "legacy-7391",
-      sessionId: manager.getSessionId(),
-      mode: "single",
-      state: "complete",
-      success: true,
-      timestamp: 123456789,
-      ...(sessionless ? { completionId: "f07bd49a-fd91-4453-85ab-b60fc43f7391" } : {}),
-      summary: "LEGACY_COLD_RESULT",
-      results: [
-        { agent: "legacy-worker", success: true, output: "LEGACY_COLD_RESULT_FULL_OUTPUT_7391" },
-      ],
-    };
-    const legacyNotices = () =>
-      manager
-        .getEntries()
-        .filter(isCustomMessageEntry)
-        .filter((entry) => entry.customType === "subagent-notify");
-    if (phase === "legacy-mutation") {
-      const file = manager.getSessionFile() ?? "";
-      const stat = fs.statSync(file);
-      const before = fs.readFileSync(file, "utf8");
-      const entries = before.trimEnd().split("\n").map(parseJournalLine);
-      const notice = entries.find(
-        (entry) => entry.type === "custom_message" && entry.customType === "subagent-notify",
-      );
-      assert.ok(notice !== undefined, "expected the subagent-notify entry");
-      const validatedNotice = parseValidated(NotifyEntrySchema, notice);
-      validatedNotice.details.completion.ownerSessionId = "0".repeat(manager.getSessionId().length);
-      const changed = entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n";
-      assert.equal(Buffer.byteLength(changed), Buffer.byteLength(before));
-      fs.writeFileSync(file, changed);
-      fs.utimesSync(file, stat.atime, stat.mtime);
-    }
-    if (phase === "legacy-again" || phase === "legacy-mutation" || sessionless) {
-      fs.mkdirSync(path.dirname(hint), { recursive: true });
-      fs.writeFileSync(hint, JSON.stringify(result));
-    }
-    if (phase === "legacy-queue") {
-      /** @type {{ promise: Promise<void>, resolve: () => void }} */
-      const entered = Promise.withResolvers();
-      faux.setResponses([
-        async (_context, /** @type {{ signal?: AbortSignal } | undefined} */ options) => {
-          entered.resolve();
-          await new Promise((resolve) => {
-            options?.signal?.addEventListener("abort", resolve, { once: true });
-          });
-          return fauxAssistantMessage("PARENT_ABORTED");
-        },
-      ]);
-      // The parent prompt is intentionally held pending for the whole phase.
-      heldLegacyPrompt = session.prompt("Hold native parent before legacy queue consumption");
-      await entered.promise;
-      fs.mkdirSync(path.dirname(hint), { recursive: true });
-      fs.writeFileSync(hint, JSON.stringify(result));
-      await until(
-        () => session.agent.hasQueuedMessages(),
-        "sole legacy input enters real native custom queue",
-      );
-      assert.equal(fs.existsSync(hint), true);
-      assert.equal(legacyNotices().length, 0);
-      assert.equal(
-        fs
-          .readdirSync(path.dirname(runDir("legacy-7391")), { withFileTypes: true })
-          .filter((entry) => entry.isDirectory()).length,
-        0,
-        "no canonical owned-run was invented",
-      );
-      fs.writeFileSync(
-        seedFile,
-        JSON.stringify({
-          runId: "legacy-7391",
-          sessionId: manager.getSessionId(),
-          sessionFile: manager.getSessionFile(),
-          legacyResult: result,
-        }),
-      );
-      fs.writeFileSync(
-        path.join(root, "legacy-queue-proof.json"),
-        JSON.stringify({
-          hintExists: true,
-          notices: 0,
-          calls: faux.state.callCount,
-          owners: manager
-            .getEntries()
-            .filter((entry) => entry.type === "custom" && entry.customType === "subagent-run")
-            .length,
-        }),
-      );
-      process.kill(process.pid, "SIGKILL");
-    }
-    if (sessionless) {
-      await until(() => legacyNotices().length === 1, "the legacy input publishes in memory");
-      await session.waitForIdle();
-      const answered = await call("agent_runs", { action: "list" }, "legacy-list-after-receipt");
-      assert.equal(answered.isError, false, JSON.stringify(answered));
-      assert.equal(
-        fs.existsSync(hint),
-        true,
-        "an in-memory receipt never retires the saved legacy input",
-      );
-    } else {
-      await until(
-        () => !fs.existsSync(hint),
-        "only an actual LF-published native notice retires the sole legacy hint",
-      );
-      await session.waitForIdle();
-    }
-    assert.equal(legacyNotices().length, phase === "legacy-mutation" ? 2 : 1);
-    assert.equal(legacyNotices().at(-1)?.content, JSON.stringify(result));
-    if (sessionless) {
-      const legacyFirst = legacyNotices()[0];
-      assert.ok(
-        legacyFirst !== undefined && isCompletionIdentity(legacyFirst.details),
-        "expected the first subagent-notify entry",
-      );
-      assert.equal(
-        legacyFirst.details.completion?.key,
-        "completion:f07bd49a-fd91-4453-85ab-b60fc43f7391",
-      );
-    }
-    // Legacy-again finds its earlier receipt; sessionless adds one completed user turn.
-    /** @type {Record<string, number>} */
-    const calls = { "legacy-again": 0, "legacy-sessionless": 3 };
-    assert.equal(faux.state.callCount, calls[phase] ?? 1);
-    assert.equal(
-      manager
-        .getEntries()
-        .filter((entry) => entry.type === "custom" && entry.customType === "subagent-run").length,
-      0,
-    );
-    assert.equal(
-      fs
-        .readdirSync(path.dirname(runDir("legacy-7391")), { withFileTypes: true })
-        .filter((entry) => entry.isDirectory()).length,
-      0,
-    );
-    fs.writeFileSync(
-      path.join(root, `${phase}-proof.json`),
-      JSON.stringify({
-        hintExists: fs.existsSync(hint),
-        notices: legacyNotices().length,
-        calls: faux.state.callCount,
-        owners: 0,
-      }),
-    );
   } else if (phase.startsWith("cwd-invalid-")) {
     const target = path.join(root, "different-child-cwd");
     fs.mkdirSync(target);
@@ -6553,7 +6312,6 @@ try {
 } finally {
   try {
     await session.abort();
-    await heldLegacyPrompt;
   } finally {
     await runtime.dispose();
   }

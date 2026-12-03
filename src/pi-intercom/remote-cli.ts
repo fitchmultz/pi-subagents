@@ -140,13 +140,7 @@ function sendOptions(value: unknown, nativeSender: boolean): SendOptions {
   const message = {
     id: value.messageId,
     timestamp: 0,
-    expectsReply: false,
-    replyTo: value.replyTo,
     returnAddress: value.returnAddress,
-    delivery: value.delivery,
-    queueMode: value.queueMode,
-    threadId: value.threadId,
-    passive: value.passive,
     content: { text: value.text, attachments: value.attachments },
   };
   if (!isMessage(message)) {
@@ -222,7 +216,7 @@ async function validateReturnAddress(
   }
 }
 
-// Stable sender identity lets later replace-mode messages supersede earlier ones on the same thread.
+// Stable sender identity keeps concurrent commands from the same remote sender serialized.
 async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> {
   const request = parseMessage(base, input);
   const { origin, device, from, to } = request;

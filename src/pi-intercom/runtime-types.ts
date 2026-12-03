@@ -6,7 +6,6 @@ export interface InboundMessageEntry {
   readonly bodyText: string;
 }
 export interface PendingInboundMessage extends InboundMessageEntry {
-  readonly flushDelivery: "auto" | "passive" | "steer";
   readonly stage: "queued" | "native";
   readonly receivedAt: number;
 }
@@ -16,7 +15,7 @@ export type InboundCheckpoint =
       readonly messageId: string;
       readonly stage: PendingInboundMessage["stage"] | "discarded" | "reply-retired";
     };
-export type InboundDelivery = "trigger" | "followUp" | "steer" | "passive";
+export type InboundDelivery = "trigger" | "steer";
 export type IntercomSessionScope = "project" | "all";
 export interface ToolResultLike {
   readonly content: readonly { readonly type: "text"; readonly text: string }[];

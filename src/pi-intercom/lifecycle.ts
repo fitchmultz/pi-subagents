@@ -67,9 +67,6 @@ export class IntercomLifecycle {
   get currentSessionId(): string | null {
     return this.state.kind === "inactive" ? null : this.state.sessionId;
   }
-  get toolCount(): number {
-    return this.tools.size;
-  }
   get lastTurnError(): string | undefined {
     return this.turnError;
   }

@@ -10,12 +10,13 @@ Environment: INTERCOM_BRIDGE_CA, INTERCOM_BRIDGE_CERT, INTERCOM_BRIDGE_KEY
 (owned private regular key, mode 0600), INTERCOM_BRIDGE_URL (HTTPS origin;
 default https://127.0.0.1:9443).
 
-send --to PEER --message TEXT [--id ID] [--passive] [--expects-reply] [--reply-to ID]
-  Exact peer IDs or existing unambiguous resolver names. --id is preserved unchanged.
-  --passive is mailbox-only, never a wake. Replies are ordinary correlated sends.
+send --to PEER --message TEXT [--id ID]
+  Exact peer IDs or existing unambiguous resolver names. Every send is immediate
+  steering (wakes dormant/idle peers; delivers at the next tool boundary when busy).
+  --id is preserved unchanged.
 inbox [--after CURSOR] [--limit 1..256] [--wait-ms 0..10000]
 ack ID [ID...] (at most 256)
-  ACK transfers durable intake ownership, including any reply obligation.
+  ACK transfers durable intake ownership.
   Persist the complete sender/message envelope before ACK.
 
 JSON output. Exit: 0 success, 1 API/TLS/transport failure, 2 invalid arguments.
@@ -29,7 +30,7 @@ const actions = {
   list: [],
   ack: [],
   inbox: ["after", "limit", "wait-ms"],
-  send: ["to", "message", "id", "passive", "expects-reply", "reply-to"],
+  send: ["to", "message", "id"],
 };
 function messageId(/** @type {string | undefined} */ id) {
   const controls = /[\u0000-\u001f\u007f-\u009f]/;
@@ -63,9 +64,6 @@ function requestBody(
       to,
       message,
       messageId: messageId(typeof options.id === "string" ? options.id : undefined),
-      passive: options.passive,
-      expectsReply: options["expects-reply"],
-      replyTo: messageId(typeof options["reply-to"] === "string" ? options["reply-to"] : undefined),
     };
   }
   if (action === "ack") {
@@ -135,9 +133,6 @@ try {
       to: { type: "string" },
       message: { type: "string" },
       id: { type: "string" },
-      passive: { type: "boolean" },
-      "expects-reply": { type: "boolean" },
-      "reply-to": { type: "string" },
       after: { type: "string" },
       "wait-ms": { type: "string" },
       limit: { type: "string" },

@@ -230,13 +230,11 @@ nodeTest(
         `${credential.fingerprint256.replaceAll(":", "").toUpperCase()}.sqlite`,
       );
       const passive: { readonly id: string; readonly text: string }[] = [];
-      const modes = [{ delivery: "passive" as const }, { passive: true }];
       for (let index = 0; index < 257; index++) {
-        const body = `passive ${index}: exact\nmailbox text`;
-        // Cross the notification count boundary through the real broker, using both native forms.
+        const body = `FYI: ${index}: exact\nmailbox text`;
+        // Cross the notification count boundary through the real broker with a suppressed prefix.
         const sent = await peer.send(remoteId, {
           text: body,
-          ...modes[index % 2],
         });
         passive.push({ id: sent.id, text: body });
       }
@@ -259,7 +257,7 @@ nodeTest(
       } finally {
         suppressed.close();
       }
-      const coldBody = "passive intake just before crash";
+      const coldBody = "FYI: intake just before crash";
       // Older senders emitted only passive:true; the current SDK also adds delivery:"passive".
       const legacy = createConnection({ path: getBrokerSocketPath() });
       t.after(() => legacy.destroy());
@@ -334,19 +332,17 @@ nodeTest(
       first = await bridgeApi(bridge, credential);
       assert.deepEqual((await first.api("inbox")).body.messages, []);
 
-      // An active message behind another full passive page still gets prompt event-driven fallback.
+      // An active message behind another full non-waking FYI page still gets prompt event-driven fallback.
       const largePassive: string[] = [];
       for (let index = 0; index < 6; index++) {
         const sent = await peer.send(remoteId, {
-          text: `${index}:${"x".repeat(850000)}`,
-          delivery: "passive",
+          text: `FYI: ${index}:${"x".repeat(850000)}`,
         });
         largePassive.push(sent.id);
       }
       const notice = await peer.send(remoteId, { text: "fallback payload" });
       const ask = await peer.send(remoteId, {
-        text: "already durably consumed ask",
-        expectsReply: true,
+        text: "Can you check this already durably consumed ask?",
       });
       await bridge.wait(new RegExp(`"messageId":"${ask.id}"`));
       assert.deepEqual((await first.api("ack", { ids: [ask.id] })).body.acked, [ask.id]);
@@ -479,7 +475,7 @@ nodeTest(
       await audited(/"event":"listening"/);
       await advanceClock(bridge, "SIGALRM");
       await audited(/"event":"registered"/);
-      const rejected = await peer.send(remoteId, { text: "rejected question", expectsReply: true });
+      const rejected = await peer.send(remoteId, { text: "rejected question" });
       const following = await peer.send(remoteId, { text: "still addressable without box polls" });
       await audited(new RegExp(`"messageId":"${following.id}".*"result":"stored"`));
       await advanceClock(bridge, "SIGWINCH");
@@ -526,7 +522,6 @@ nodeTest(
       const [question, followingMail] = records((await afterRenewal.api("inbox")).body.messages);
       assert.equal(record(record(question).from).id, peer.sessionId);
       assert.equal(record(record(question).message).id, rejected.id);
-      assert.equal(record(record(question).message).expectsReply, true);
       assert.equal(record(record(record(question).message).content).text, "rejected question");
       assert.equal(record(record(followingMail).message).id, following.id);
       const answer = once(peer, "message", { signal: t.signal });
@@ -542,7 +537,7 @@ nodeTest(
       );
       const answerEvent: readonly unknown[] = await answer;
       const reply = answerEvent[1];
-      assert.equal(record(reply).replyTo, rejected.id);
+      assert.equal(record(record(reply).content).text, "answer");
       assert.deepEqual(
         (await afterRenewal.api("ack", { ids: [rejected.id, following.id] })).body.acked,
         [rejected.id, following.id],

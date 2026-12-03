@@ -24,15 +24,15 @@ type DeliveryPhase =
   | { readonly kind: "running" | "running-dirty"; readonly task: Promise<void> }
   | { readonly kind: "stopped"; readonly task: Promise<void> };
 
+const NO_WAKE_PREFIX = /^\s*\[?(?:ACK|DUP-ACK|FYI|NOTE|RECEIPT|NOWAKE)(?:\]|:|\s|$)/i;
+const ACTIONABLE_REQUEST = /\?|\bplease\b|\bcan you\b/i;
+
 function actionable(entry: PendingNotification): boolean {
-  const message = entry.message;
-  if (entry.acknowledged || message.passive === true || message.delivery === "passive") {
+  if (entry.acknowledged) {
     return false;
   }
-  return (
-    message.expectsReply === true ||
-    !/^(?:ACK|DUP-ACK|FYI|NOTE|RECEIPT|NOWAKE)(?=$|[\s:])/.test(message.content.text)
-  );
+  const text = entry.message.content.text;
+  return !NO_WAKE_PREFIX.test(text) || ACTIONABLE_REQUEST.test(text);
 }
 
 /** Mailbox commits and durable retry/quota deadlines drive wakes; there is no intake scan timer. */
@@ -279,7 +279,7 @@ export class WakeDeliveries {
           from_id: entry.from.id,
           to: delivery.identity.name,
           message_id: entry.message.id,
-          ask_id: entry.message.expectsReply === true ? entry.message.id : null,
+          ask_id: null,
           text: entry.message.content.text,
         }),
         signal: AbortSignal.any([

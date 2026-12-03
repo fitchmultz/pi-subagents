@@ -1,11 +1,5 @@
 import { errorMessage } from "../../shared/unknown.ts";
-import {
-  compactTopicMessage,
-  normalizeMessage,
-  type Message,
-  type MessageDelivery,
-  type SendOptions,
-} from "../types.ts";
+import { normalizeMessage, type Message, type SendOptions } from "../types.ts";
 import { validateIntercomMessageSize } from "./framing.ts";
 
 export class SendError extends Error {
@@ -19,41 +13,26 @@ export class SendError extends Error {
   }
 }
 
-function messageDelivery(options: SendOptions): MessageDelivery {
-  if (options.delivery !== undefined) {
-    return options.delivery;
-  }
-  return options.passive === true ? "passive" : "steer";
-}
-
 interface SendPacket {
   readonly type: "send";
   readonly to: string;
-  readonly message: ReturnType<typeof compactTopicMessage>;
+  readonly message: Message;
 }
 
 export function sendPacket(input: {
   readonly to: string;
   readonly messageId: string;
   readonly options: SendOptions;
-  readonly topicsSupported: boolean;
 }): SendPacket {
-  const { to, messageId, options, topicsSupported } = input;
+  const { to, messageId, options } = input;
   try {
     const message: Message = {
       id: messageId,
       timestamp: Date.now(),
-      replyTo: options.replyTo,
-      expectsReply: options.expectsReply,
       returnAddress: options.returnAddress,
       guard: options.guard,
       replyHint: options.replyHint,
       ...(options.human ? { human: options.human } : {}),
-      ...(options.topic ? { topic: options.topic } : {}),
-      delivery: messageDelivery(options),
-      queueMode: options.queueMode,
-      threadId: options.threadId,
-      passive: options.passive,
       content: { text: options.text, attachments: options.attachments },
     };
     if ((options.guard || options.replyHint) && normalizeMessage(message) === null) {
@@ -62,7 +41,7 @@ export function sendPacket(input: {
     const packet: SendPacket = {
       type: "send",
       to,
-      message: topicsSupported ? compactTopicMessage(message) : message,
+      message,
     };
     const invalid = validateIntercomMessageSize(packet);
     if (invalid !== null) {

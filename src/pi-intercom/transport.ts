@@ -3,13 +3,6 @@ import type { IntercomClient } from "./broker/client.ts";
 export type IntercomTransport = Readonly<
   Pick<
     IntercomClient,
-    | "send"
-    | "last"
-    | "isConnected"
-    | "sessionId"
-    | "supportsTopics"
-    | "listSessions"
-    | "updatePresence"
-    | "updateTopics"
+    "send" | "last" | "isConnected" | "sessionId" | "listSessions" | "updatePresence"
   >
 >;

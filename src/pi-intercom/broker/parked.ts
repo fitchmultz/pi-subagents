@@ -176,7 +176,7 @@ export class ParkedSessions<T extends ParkablePeer> {
   }
   retain(target: T | undefined, from: SessionInfo, message: Message): boolean {
     target?.parked?.retained.push({ from, message, sender: this.sessions.get(from.id)?.socket });
-    if (target && this.waking(message)) {
+    if (target) {
       this.wake(target);
     }
     return target?.parked !== undefined;
@@ -196,15 +196,10 @@ export class ParkedSessions<T extends ParkablePeer> {
     const child = this.sessions.get(id);
     return child?.parked?.kind === "parked" ? this.main(child) : undefined;
   }
-  // Passive breadcrumbs and topic updates wait for a genuine wake; they never spawn the child.
   private wake(child: T): void {
     const main = this.main(child);
     const parked = child.parked;
-    if (
-      !reachable(main) ||
-      parked?.kind !== "parked" ||
-      !parked.retained.some(({ message }) => this.waking(message))
-    ) {
+    if (!reachable(main) || parked?.kind !== "parked" || parked.retained.length === 0) {
       return;
     }
     if (!main.wakeResults) {
@@ -224,11 +219,6 @@ export class ParkedSessions<T extends ParkablePeer> {
     };
     parked.wake = { kind: "waking", attempt };
     writeMessage(main.socket, { type: "wake", sessionId: child.info.id, requestId: attempt.id });
-  }
-  private waking(message: Message): boolean {
-    return (
-      message.passive !== true && message.delivery !== "passive" && message.topic === undefined
-    );
   }
   /** Only the main sent this request can report it, and only while that child stays parked. */
   private respond(owner: T, msg: UnknownRecord): void {
@@ -255,12 +245,7 @@ export class ParkedSessions<T extends ParkablePeer> {
   }
   private notify(child: T, { from, sender, message }: Retained[number], reason: string): void {
     const origin = this.sessions.get(from.id);
-    if (
-      message.expectsReply !== true ||
-      origin?.wakeNotices !== true ||
-      origin.socket !== sender ||
-      !reachable(origin)
-    ) {
+    if (origin?.wakeNotices !== true || origin.socket !== sender || !reachable(origin)) {
       return;
     }
     const frame = {

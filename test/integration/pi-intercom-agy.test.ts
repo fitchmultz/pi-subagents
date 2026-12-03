@@ -330,11 +330,7 @@ nodeTest(
       ["grok-bot-fitch-os", "Reply via intercom send to `grok-bot-fitch-os`"],
     ] as const) {
       const notice = returnAddress === undefined ? "One-way review notice" : "Replyable review";
-      assert.equal(
-        (await forwarder.send(peerId, { text: notice, expectsReply: false, returnAddress }))
-          .accepted,
-        true,
-      );
+      assert.equal((await forwarder.send(peerId, { text: notice, returnAddress })).accepted, true);
       const forwarded = await waitFor(async () => {
         const response = await runHook({
           hookEventName: "Stop",
