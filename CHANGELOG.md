@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## 0.52.88 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- ci: standardize fleet automation refs and Node tooling (#538) ([5ee88ab](https://github.com/fitchmultz/pi-subagents/commit/5ee88abf8a7cd9c26acdd0ba2f77bc2b867a278c))
+
+### What's Changed
+
+- ci: standardize fleet automation refs and workflow naming by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/538
+- feat(intercom): upgrade running broker in place with instant client cutover by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/539
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.87...v0.52.88
+
 ## 0.52.87 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
