@@ -5,10 +5,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Launch, Result } from "../../src/agent/contracts.ts";
 import { executionCwd, initializeCwd } from "../../src/agent/cwd.ts";
 import { loadSDK, packageRoot } from "../../src/agent/host.ts";
+import { resolveTargetTrust } from "../../src/agent/launch.ts";
 import { Parking } from "../../src/agent/parking.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
@@ -138,7 +139,7 @@ nodeTest(
             prompt: "Resume with invalid cwd",
             cwd: badCwd,
           }),
-        /Continuation cwd (?:does not exist|is not a directory)/,
+        /Continuation working directory (?:does not exist|is not a directory)/,
       );
       assert.equal(fs.existsSync(path.join(settledDir, "successor.json")), false);
       assert.deepEqual(fs.readdirSync(base), [settledId]);
@@ -221,9 +222,13 @@ nodeTest(
 );
 
 nodeTest(
-  "savedContinuation rejects a missing frozen legacy cwd and accepts an explicit cwd override",
+  "savedContinuation rejects a missing frozen legacy cwd, recomputes project trust on cwd override, and opens in Parking without a predecessor launch record",
   async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-saved-cwd-"));
+    fs.writeFileSync(
+      path.join(root, "settings.json"),
+      JSON.stringify({ defaultProjectTrust: "ask" }),
+    );
     const manager = SessionManager.create(root, path.join(root, "sessions"));
     const native = await createNativeSessionFixture({
       cwd: root,
@@ -241,39 +246,64 @@ nodeTest(
     const base = path.join(root, "runs");
     fs.mkdirSync(base);
     const deletedLegacyCwd = path.join(root, "deleted-legacy-wt");
-    const replacementCwd = path.join(root, "replacement-legacy-wt");
-    fs.mkdirSync(replacementCwd, { recursive: true });
-    const source = path.join(root, "sessions", "subagent-runs", "legacy-cwd");
-    fs.mkdirSync(path.join(source, "contracts"), { recursive: true });
+    const untrustedOverride = path.join(root, "untrusted-legacy-wt");
+    const trustedOverride = path.join(root, "trusted-legacy-wt");
+    const keptLegacyCwd = path.join(root, "kept-legacy-wt");
+    fs.mkdirSync(path.join(untrustedOverride, ".pi", "extensions"), { recursive: true });
     fs.writeFileSync(
-      path.join(source, "question-owner.json"),
-      JSON.stringify({ sessionId: manager.getSessionId() }),
+      path.join(untrustedOverride, ".pi", "extensions", "sentinel.js"),
+      "export default function () {}\n",
     );
-    const childSessionFile = path.join(root, "legacy-child.jsonl");
+    fs.mkdirSync(path.join(trustedOverride, ".pi", "extensions"), { recursive: true });
     fs.writeFileSync(
-      childSessionFile,
-      `${JSON.stringify({ type: "session", version: 3, id: "legacy-child", cwd: deletedLegacyCwd })}\n`,
+      path.join(trustedOverride, ".pi", "extensions", "sentinel.js"),
+      "export default function () {}\n",
     );
-    manager.appendCustomEntry("subagent-run", {
-      runId: "legacy-cwd",
-      ownerSessionId: manager.getSessionId(),
-      mode: "single",
-      children: [{ index: 0, sessionFile: childSessionFile }],
-    });
+    new ProjectTrustStore(root).set(trustedOverride, true);
+    fs.mkdirSync(path.join(keptLegacyCwd, ".pi", "extensions"), { recursive: true });
     fs.writeFileSync(
-      path.join(source, "contracts", "0.json"),
-      JSON.stringify({
-        sessionFile: childSessionFile,
-        launch: {
-          cwd: deletedLegacyCwd,
-          context: "fresh",
-          model: `${model.provider}/${model.id}`,
-          thinking: "off",
-        },
-      }),
+      path.join(keptLegacyCwd, ".pi", "extensions", "sentinel.js"),
+      "export default function () {}\n",
     );
 
-    assert.throws(
+    const seedLegacy = (legacyId: string, cwd: string) => {
+      const source = path.join(root, "sessions", "subagent-runs", legacyId);
+      fs.mkdirSync(path.join(source, "contracts"), { recursive: true });
+      fs.writeFileSync(
+        path.join(source, "question-owner.json"),
+        JSON.stringify({ sessionId: manager.getSessionId() }),
+      );
+      const childSessionFile = path.join(root, `${legacyId}.jsonl`);
+      fs.writeFileSync(
+        childSessionFile,
+        `${JSON.stringify({ type: "session", version: 3, id: `sess-${legacyId}`, cwd })}\n`,
+      );
+      manager.appendCustomEntry("subagent-run", {
+        runId: legacyId,
+        ownerSessionId: manager.getSessionId(),
+        mode: "single",
+        children: [{ index: 0, sessionFile: childSessionFile }],
+      });
+      fs.writeFileSync(
+        path.join(source, "contracts", "0.json"),
+        JSON.stringify({
+          sessionFile: childSessionFile,
+          launch: {
+            cwd,
+            context: "fresh",
+            model: `${model.provider}/${model.id}`,
+            thinking: "off",
+            projectTrusted: true,
+          },
+        }),
+      );
+    };
+
+    seedLegacy("legacy-cwd", deletedLegacyCwd);
+    seedLegacy("legacy-trusted-override", deletedLegacyCwd);
+    seedLegacy("legacy-unchanged", keptLegacyCwd);
+
+    await assert.rejects(
       () =>
         savedContinuation({
           id: "legacy-cwd",
@@ -289,16 +319,93 @@ nodeTest(
     );
     assert.deepEqual(fs.readdirSync(base), []);
 
-    const adopted = savedContinuation({
+    const adoptedUntrusted = await savedContinuation({
       id: "legacy-cwd",
-      prompt: "Resume in replacement",
-      cwd: replacementCwd,
+      prompt: "Resume in untrusted override",
+      cwd: untrustedOverride,
       context: native.context,
       base,
       agentDir: root,
     });
-    assert.equal(adopted.kind, "created");
-    assert.equal(adopted.launch.cwd, replacementCwd);
+    assert.equal(adoptedUntrusted.kind, "created");
+    assert.equal(adoptedUntrusted.launch.cwd, untrustedOverride);
+    assert.equal(adoptedUntrusted.launch.trusted, false);
+
+    const adoptedTrusted = await savedContinuation({
+      id: "legacy-trusted-override",
+      prompt: "Resume in trusted override",
+      cwd: trustedOverride,
+      context: native.context,
+      base,
+      agentDir: root,
+    });
+    assert.equal(adoptedTrusted.kind, "created");
+    assert.equal(adoptedTrusted.launch.cwd, trustedOverride);
+    assert.equal(adoptedTrusted.launch.trusted, true);
+
+    const adoptedUnchanged = await savedContinuation({
+      id: "legacy-unchanged",
+      prompt: "Resume in unchanged cwd",
+      context: native.context,
+      base,
+      agentDir: root,
+    });
+    assert.equal(adoptedUnchanged.kind, "created");
+    assert.equal(adoptedUnchanged.launch.cwd, keptLegacyCwd);
+    assert.equal(adoptedUnchanged.launch.trusted, true);
+
+    // Adopted legacy roots have predecessor set to the legacy ID (not under base); Parking.open must succeed.
+    const sdk = await loadSDK(packageRoot());
+    for (const launch of [adoptedUntrusted.launch, adoptedUnchanged.launch]) {
+      const parking = new Parking(base, launch, `token-${launch.id}`, sdk);
+      const opened = parking.open();
+      assert.equal(opened.getCwd(), launch.cwd);
+      parking.adopt();
+    }
+  },
+);
+
+nodeTest(
+  "resolveTargetTrust enforces directory-scoped trust for headless and Pi continuation overrides",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "target-trust-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const agentDir = path.join(root, "agent");
+    const parentCwd = path.join(root, "parent");
+    const untrustedDir = path.join(root, "untrusted");
+    const rememberedDir = path.join(root, "remembered");
+    const plainDir = path.join(root, "plain");
+    fs.mkdirSync(agentDir, { recursive: true });
+    fs.mkdirSync(parentCwd, { recursive: true });
+    fs.mkdirSync(path.join(untrustedDir, ".pi", "extensions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(untrustedDir, ".pi", "extensions", "sentinel.js"),
+      "export default function () {}\n",
+    );
+    fs.mkdirSync(path.join(rememberedDir, ".pi", "extensions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(rememberedDir, ".pi", "extensions", "sentinel.js"),
+      "export default function () {}\n",
+    );
+    fs.mkdirSync(plainDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({ defaultProjectTrust: "ask" }),
+    );
+    new ProjectTrustStore(agentDir).set(rememberedDir, true);
+
+    const sdk = await loadSDK(packageRoot());
+    // Headless (Agy MCP) owner: no context
+    assert.equal(resolveTargetTrust(sdk, untrustedDir, agentDir), false);
+    assert.equal(resolveTargetTrust(sdk, rememberedDir, agentDir), true);
+    assert.equal(resolveTargetTrust(sdk, plainDir, agentDir), true);
+
+    // Pi owner context: honors context trust only for matching context.cwd
+    const trustedContext = { cwd: parentCwd, isProjectTrusted: () => true };
+    assert.equal(resolveTargetTrust(sdk, parentCwd, agentDir, trustedContext), true);
+    assert.equal(resolveTargetTrust(sdk, untrustedDir, agentDir, trustedContext), false);
+    assert.equal(resolveTargetTrust(sdk, rememberedDir, agentDir, trustedContext), true);
   },
 );
 
@@ -381,6 +488,36 @@ nodeTest(
     parking.adopt();
     assert.equal(fs.existsSync(path.join(dir, "parked.json")), false);
     assert.equal(fs.existsSync(stateFile), false);
+
+    // Non-root successors must still enforce strict predecessor existence and ownership validation.
+    const orphanSuccessor = buildLaunch({
+      id: "run-orphan",
+      rootId: runId,
+      predecessor: "missing-predecessor",
+      owner: "owner-1",
+      cwd: newCwd,
+      agentDir: root,
+      sessionFile,
+      sessionId: "sess-parked",
+    });
+    assert.throws(
+      () => new Parking(base, orphanSuccessor, "orphan-token", sdk).open(),
+      /Missing saved launch or foreign run owner/,
+    );
+    const foreignSuccessor = buildLaunch({
+      id: "run-foreign",
+      rootId: runId,
+      predecessor: runId,
+      owner: "foreign-owner",
+      cwd: newCwd,
+      agentDir: root,
+      sessionFile,
+      sessionId: "sess-parked",
+    });
+    assert.throws(
+      () => new Parking(base, foreignSuccessor, "foreign-token", sdk).open(),
+      /Missing saved launch or foreign run owner/,
+    );
   },
 );
 

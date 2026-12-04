@@ -75,7 +75,7 @@ nodeTest(
                 },
         }),
       );
-      assert.throws(
+      await assert.rejects(
         () =>
           savedContinuation({
             id: "legacy",

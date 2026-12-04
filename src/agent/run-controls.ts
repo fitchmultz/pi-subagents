@@ -9,7 +9,9 @@ import {
   type Launch,
   type OverseerLaunch,
 } from "./contracts.ts";
+import { loadSDK } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
+import { resolveTargetTrust } from "./launch.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
 import {
   ensureActor,
@@ -32,7 +34,7 @@ import {
   successor,
   write,
 } from "./storage.ts";
-import { resolveCwd, resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
+import { assertSpawnCwd, resolveCwd, resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import type { RunsInput } from "./tool-schemas.ts";
 import { renderInspection, renderInventory, renderReceipt, type ToolReply } from "./view.ts";
 
@@ -122,17 +124,7 @@ function resolveContinuationCwd(
   if (input.cwd !== undefined) {
     return resolveDelegatedCwd(parentExecutionCwd(ownerCtx), input.cwd, "Continuation");
   }
-  const stat = fs.statSync(launch.cwd, { throwIfNoEntry: false });
-  if (stat === undefined) {
-    throw new Error(
-      `Saved child working directory no longer exists: ${launch.cwd}. Pass an existing directory via cwd on agent_runs({ action: "continue", id, prompt, cwd }) to resume it.`,
-    );
-  }
-  if (!stat.isDirectory()) {
-    throw new Error(
-      `Saved child working directory is not a directory: ${launch.cwd}. Pass an existing directory via cwd on agent_runs({ action: "continue", id, prompt, cwd }) to resume it.`,
-    );
-  }
+  assertSpawnCwd(launch.cwd, "Saved child");
   return launch.cwd;
 }
 
@@ -247,9 +239,12 @@ async function continueSettled(
   const targetCwd = resolveContinuationCwd(ownerCtx, launch, input);
   parkFailure(base, launch);
   const cwdChanged = !sameDirectory(targetCwd, launch.cwd);
+  const trusted = cwdChanged
+    ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
+    : undefined;
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
-    ...(cwdChanged ? { cwd: targetCwd } : {}),
+    ...(cwdChanged ? { cwd: targetCwd, trusted } : {}),
   });
   if (!next) {
     return renderReceipt(base, latest(base, launch), ctx, {

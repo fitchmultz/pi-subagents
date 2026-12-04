@@ -11,6 +11,8 @@ type Request = {
 };
 
 const cwdInitializedSchema = obj({ cwd: str({ minLength: 1 }) }, { open: true });
+const CONTINUE_CWD_HINT =
+  'Pass an existing directory via cwd on agent_runs({ action: "continue", id, prompt, cwd }) to resume a settled run.';
 
 export function resolveCwd(baseCwd: string, requestedCwd?: string): string {
   return path.resolve(baseCwd, requestedCwd ?? ".");
@@ -29,42 +31,47 @@ export function sameDirectory(a: string, b: string): boolean {
   }
 }
 
+function unavailableCwdError(error: unknown, cwd: string, label: string, hint: string): Error {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  const detail = error instanceof Error ? error.message : String(error);
+  const problem =
+    code === "ENOENT"
+      ? `${label} working directory does not exist: ${cwd}.`
+      : `${label} working directory is unavailable (${cwd}): ${detail}.`;
+  return Object.assign(
+    new Error(`${problem}${hint}`, { cause: error }),
+    typeof code === "string" ? { code } : {},
+  );
+}
+
+export function assertSpawnCwd(
+  cwd: string,
+  label = "Child",
+  options?: { readonly continueHint?: boolean | undefined },
+): void {
+  const hint = options?.continueHint === false ? "" : ` ${CONTINUE_CWD_HINT}`;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(cwd);
+  } catch (error) {
+    throw unavailableCwdError(error, cwd, label, hint);
+  }
+  if (!stat.isDirectory()) {
+    throw Object.assign(
+      new Error(`${label} working directory is not a directory: ${cwd}.${hint}`),
+      { code: "ENOTDIR" },
+    );
+  }
+}
+
 export function resolveDelegatedCwd(
   baseCwd: string,
   requestedCwd?: string,
   label = "Delegation",
 ): string {
   const cwd = resolveCwd(baseCwd, requestedCwd);
-  const stat = fs.statSync(cwd, { throwIfNoEntry: false });
-  if (stat === undefined) {
-    throw new Error(`${label} cwd does not exist: ${cwd}`);
-  }
-  if (!stat.isDirectory()) {
-    throw new Error(`${label} cwd is not a directory: ${cwd}`);
-  }
+  assertSpawnCwd(cwd, label, { continueHint: false });
   return cwd;
-}
-
-export function assertSpawnCwd(cwd: string): void {
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(cwd);
-  } catch (error) {
-    const code = error instanceof Error && "code" in error ? error.code : undefined;
-    const detail = error instanceof Error ? error.message : String(error);
-    throw Object.assign(
-      new Error(
-        `Child working directory is unavailable (${cwd}): ${detail}. Pass an existing directory via cwd on agent_runs({ action: "continue", id, prompt, cwd }) if resuming a settled run.`,
-        { cause: error },
-      ),
-      typeof code === "string" ? { code } : {},
-    );
-  }
-  if (!stat.isDirectory()) {
-    throw Object.assign(new Error(`Child working directory is not a directory: ${cwd}.`), {
-      code: "ENOTDIR",
-    });
-  }
 }
 
 export function localCwdOwner(source: { source: string; path: string }): boolean {

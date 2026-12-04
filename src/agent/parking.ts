@@ -195,7 +195,7 @@ export class Parking {
   }
   /** Parked authority is exact state or nothing; never a journal-only reopen. */
   private cwdChanged(): boolean {
-    if (this.launch.predecessor === undefined) {
+    if (this.launch.predecessor === undefined || this.launch.rootId === this.launch.id) {
       return false;
     }
     return !sameDirectory(

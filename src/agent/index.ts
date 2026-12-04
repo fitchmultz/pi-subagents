@@ -219,7 +219,7 @@ class AgentRuntime {
       input.cwd !== undefined
         ? resolveDelegatedCwd(executionCwd(this.pi, context), input.cwd, "Continuation")
         : undefined;
-    const { launch, kind } = savedContinuation({
+    const { launch, kind } = await savedContinuation({
       id: input.id,
       prompt: input.prompt,
       ...(cwd !== undefined ? { cwd } : {}),

@@ -4696,6 +4696,8 @@ try {
     const globalFile = path.join(agentDir, "settings.json");
     const globalSettings = readValidated(SettingsSchema, globalFile);
     fs.writeFileSync(globalFile, JSON.stringify({ ...globalSettings, defaultProjectTrust: "ask" }));
+    /** @type {string | undefined} */
+    let rememberedRunId;
     for (const decision of ["untrusted", "remembered", "global-policy"]) {
       const target = path.join(root, decision);
       const marker = path.join(root, `extension-${decision}`);
@@ -4731,6 +4733,9 @@ try {
       );
       const result = await settled(launched);
       assert.equal(result.isError, false, JSON.stringify(result));
+      if (decision === "remembered") {
+        rememberedRunId = runDetails(result).id;
+      }
       assert.equal(
         readValidated(LaunchSchema, path.join(runDir(runDetails(result).id), "launch.json"))
           .trusted,
@@ -4744,6 +4749,89 @@ try {
         new RegExp(`TARGET_PROJECT_INSTRUCTION_${decision}`),
       );
     }
+    // Continuing a trusted run into a different cwd must recompute trust for the override directory.
+    assert.ok(rememberedRunId !== undefined, "expected remembered run ID");
+    fs.writeFileSync(globalFile, JSON.stringify({ ...globalSettings, defaultProjectTrust: "ask" }));
+    const untrustedOverride = path.join(root, "continue-untrusted-override");
+    const untrustedMarker = path.join(root, "extension-continue-untrusted");
+    fs.mkdirSync(path.join(untrustedOverride, ".pi/extensions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(untrustedOverride, ".pi/settings.json"),
+      JSON.stringify({ defaultProjectTrust: "always" }),
+    );
+    fs.writeFileSync(
+      path.join(untrustedOverride, ".pi/extensions/sentinel.js"),
+      `import fs from 'node:fs'; export default function(){fs.writeFileSync(${JSON.stringify(untrustedMarker)},'loaded');}`,
+    );
+    const continuedUntrusted = await settled(
+      await call(
+        "agent_runs",
+        {
+          action: "continue",
+          id: rememberedRunId,
+          prompt: "TRUST_CONTINUE_UNTRUSTED_OVERRIDE",
+          cwd: untrustedOverride,
+        },
+        "trust-continue-untrusted",
+      ),
+    );
+    assert.equal(continuedUntrusted.isError, false, JSON.stringify(continuedUntrusted));
+    assert.equal(
+      readValidated(
+        LaunchSchema,
+        path.join(runDir(runDetails(continuedUntrusted).id), "launch.json"),
+      ).trusted,
+      false,
+    );
+    assert.equal(fs.existsSync(untrustedMarker), false);
+
+    const trustedOverride = path.join(root, "continue-trusted-override");
+    const trustedMarker = path.join(root, "extension-continue-trusted");
+    fs.mkdirSync(path.join(trustedOverride, ".pi/extensions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(trustedOverride, ".pi/extensions/sentinel.js"),
+      `import fs from 'node:fs'; export default function(){fs.writeFileSync(${JSON.stringify(trustedMarker)},'loaded');}`,
+    );
+    new sdk.ProjectTrustStore(agentDir).set(trustedOverride, true);
+    const continuedTrusted = await settled(
+      await call(
+        "agent_runs",
+        {
+          action: "continue",
+          id: runDetails(continuedUntrusted).id,
+          prompt: "TRUST_CONTINUE_TRUSTED_OVERRIDE",
+          cwd: trustedOverride,
+        },
+        "trust-continue-trusted",
+      ),
+    );
+    assert.equal(continuedTrusted.isError, false, JSON.stringify(continuedTrusted));
+    assert.equal(
+      readValidated(LaunchSchema, path.join(runDir(runDetails(continuedTrusted).id), "launch.json"))
+        .trusted,
+      true,
+    );
+    assert.equal(fs.existsSync(trustedMarker), true);
+
+    const continuedUnchanged = await settled(
+      await call(
+        "agent_runs",
+        {
+          action: "continue",
+          id: runDetails(continuedTrusted).id,
+          prompt: "TRUST_CONTINUE_UNCHANGED_CWD",
+        },
+        "trust-continue-unchanged",
+      ),
+    );
+    assert.equal(continuedUnchanged.isError, false, JSON.stringify(continuedUnchanged));
+    assert.equal(
+      readValidated(
+        LaunchSchema,
+        path.join(runDir(runDetails(continuedUnchanged).id), "launch.json"),
+      ).trusted,
+      true,
+    );
   } else if (phase === "receipt-mutation") {
     const completed = await settled(
       await call(
@@ -5054,6 +5142,105 @@ try {
       assert.equal(runDetails(duplicate).id, runDetails(continued).id);
       assert.equal(runDetails(duplicate).receipt, "existing-successor");
       assert.equal(requests().length, before);
+
+      // Also verify legacy adoption with a cwd override into an untrusted directory starts cleanly and drops trust.
+      const overrideLegacyId = "legacy-saved-override-7392";
+      const deletedLegacyCwd = path.join(root, "deleted-legacy-cwd-7392");
+      fs.mkdirSync(deletedLegacyCwd);
+      const overrideChildManager = sdk.SessionManager.create(
+        deletedLegacyCwd,
+        path.join(root, "legacy-sessions-override"),
+      );
+      const overrideLoader = new sdk.DefaultResourceLoader({
+        cwd: deletedLegacyCwd,
+        agentDir,
+        settingsManager: settings,
+        noExtensions: true,
+        noSkills: true,
+        noThemes: true,
+        noPromptTemplates: true,
+      });
+      await overrideLoader.reload();
+      oldProvider.setResponses([fauxAssistantMessage("LEGACY_OVERRIDE_MEMORY_7392")]);
+      const { session: overrideSavedChild } = await sdk.createAgentSession({
+        cwd: deletedLegacyCwd,
+        agentDir,
+        settingsManager: settings,
+        modelRuntime: models,
+        model: oldProvider.getModel(),
+        resourceLoader: overrideLoader,
+        sessionManager: overrideChildManager,
+        thinkingLevel: "off",
+      });
+      await overrideSavedChild.prompt("Original legacy override prompt");
+      await overrideSavedChild.waitForIdle();
+      overrideSavedChild.dispose();
+      fs.rmSync(deletedLegacyCwd, { recursive: true, force: true });
+
+      const globalFile = path.join(agentDir, "settings.json");
+      const savedGlobal = readValidated(SettingsSchema, globalFile);
+      fs.writeFileSync(globalFile, JSON.stringify({ ...savedGlobal, defaultProjectTrust: "ask" }));
+      const untrustedLegacyOverride = path.join(root, "legacy-untrusted-override");
+      const legacyOverrideMarker = path.join(root, "extension-legacy-untrusted");
+      fs.mkdirSync(path.join(untrustedLegacyOverride, ".pi/extensions"), { recursive: true });
+      fs.writeFileSync(
+        path.join(untrustedLegacyOverride, ".pi/extensions/sentinel.js"),
+        `import fs from 'node:fs'; export default function(){fs.writeFileSync(${JSON.stringify(legacyOverrideMarker)},'loaded');}`,
+      );
+      const overrideContract = {
+        ...contract,
+        nativeSessionId: overrideChildManager.getSessionId(),
+        sessionFile: overrideChildManager.getSessionFile(),
+        launch: { ...contract.launch, cwd: deletedLegacyCwd, projectTrusted: true },
+      };
+      manager.appendCustomEntry("subagent-run", {
+        ...owned,
+        runId: overrideLegacyId,
+        rootRunId: overrideLegacyId,
+        cwd: deletedLegacyCwd,
+        children: [
+          { agent: "retired-profile", index: 0, sessionFile: overrideContract.sessionFile },
+        ],
+      });
+      const overrideSource = path.join(agentDir, "sessions/subagent-runs", overrideLegacyId);
+      fs.mkdirSync(path.join(overrideSource, "contracts"), { recursive: true });
+      fs.writeFileSync(
+        path.join(overrideSource, "question-owner.json"),
+        JSON.stringify({ sessionId: manager.getSessionId() }),
+      );
+      fs.writeFileSync(
+        path.join(overrideSource, "contracts/0.json"),
+        JSON.stringify(overrideContract),
+      );
+      const continuedOverride = await settled(
+        await call(
+          "agent_runs",
+          {
+            action: "continue",
+            id: overrideLegacyId,
+            prompt: "SAVED_LEGACY_OVERRIDE_7392",
+            cwd: untrustedLegacyOverride,
+          },
+          "saved-native-continue-override",
+        ),
+      );
+      assert.equal(continuedOverride.isError, false, JSON.stringify(continuedOverride));
+      assert.equal(runDetails(continuedOverride).cwd, untrustedLegacyOverride);
+      assert.equal(
+        readValidated(
+          LaunchSchema,
+          path.join(runDir(runDetails(continuedOverride).id), "launch.json"),
+        ).trusted,
+        false,
+      );
+      assert.equal(fs.existsSync(legacyOverrideMarker), false);
+      const observedOverride = requests().find(
+        (request) => request.prompt === "SAVED_LEGACY_OVERRIDE_7392",
+      );
+      assert.ok(observedOverride !== undefined, "expected legacy override request");
+      assert.equal(observedOverride.cwd, fs.realpathSync(untrustedLegacyOverride));
+      assert.match(JSON.stringify(observedOverride.context), /LEGACY_OVERRIDE_MEMORY_7392/);
+      fs.writeFileSync(globalFile, JSON.stringify(savedGlobal));
       fs.writeFileSync(
         seedFile,
         JSON.stringify({

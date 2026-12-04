@@ -6,7 +6,7 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { overseerLiveStateSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
-import { resolveDelegatedCwd } from "./cwd.ts";
+import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import {
   OVERSEER_STATE_FILE,
   captureOwnerContext,
@@ -128,11 +128,15 @@ function selectedModel(
   };
 }
 
-function unattachedTrust(
+export function resolveTargetTrust(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   cwd: string,
   agentDir: string,
+  context?: Pick<LaunchContext, "cwd" | "isProjectTrusted">,
 ): boolean {
+  if (context !== undefined && sameDirectory(cwd, context.cwd)) {
+    return context.isProjectTrusted();
+  }
   if (!sdk.hasTrustRequiringProjectResources(cwd)) {
     return true;
   }
@@ -142,18 +146,6 @@ function unattachedTrust(
   }
   const settings = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: false });
   return settings.getDefaultProjectTrust() === "always";
-}
-
-function targetTrust(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
-  cwd: string,
-  context: LaunchContext,
-  agentDir: string,
-): boolean {
-  if (fs.realpathSync(cwd) === fs.realpathSync(context.cwd)) {
-    return context.isProjectTrusted();
-  }
-  return unattachedTrust(sdk, cwd, agentDir);
 }
 
 function cacheSessionId(
@@ -220,7 +212,7 @@ export async function prepareLaunch(options: {
     context,
     sdk,
   );
-  const trusted = targetTrust(sdk, cwd, context, agentDir);
+  const trusted = resolveTargetTrust(sdk, cwd, agentDir, context);
   const id = randomUUID();
   const directory = runDirectory(base, id);
   fs.mkdirSync(directory, { mode: 0o700 });
@@ -410,7 +402,7 @@ export async function prepareHeadlessLaunch(options: {
   const cwd = resolveDelegatedCwd(options.executionCwd, input.cwd);
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
-  const trusted = unattachedTrust(sdk, cwd, agentDir);
+  const trusted = resolveTargetTrust(sdk, cwd, agentDir);
   const settingsManager = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: trusted });
   const services = await sdk.createAgentSessionServices({
     cwd,
