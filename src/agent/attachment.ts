@@ -159,11 +159,8 @@ interface AttachmentHandoff {
 
 const FILELESS_HANDOFFS_KEY = Symbol.for("@fitchmultz/pi-subagents/fileless-handoffs");
 
-function filelessHandoffs(): Map<string, string | number> {
-  return processMap(
-    FILELESS_HANDOFFS_KEY,
-    (value): value is string | number => typeof value === "string" || typeof value === "number",
-  );
+function filelessHandoffs(): Map<string, string> {
+  return processMap(FILELESS_HANDOFFS_KEY, (value): value is string => typeof value === "string");
 }
 
 // Pi replaces the extension instance on a switch. Both events identify the same
@@ -207,15 +204,7 @@ export function beginRetainedHandoff(
     return;
   }
   const handoffs = filelessHandoffs();
-  const pending = handoffs.get(handoff.key);
-  // The SDK supplies no IDs for fileless endpoints. Overlapping switches are
-  // ambiguous. Count their remaining starts without claiming any of their
-  // previous owners.
-  if (pending === undefined) {
-    handoffs.set(handoff.key, runtime);
-  } else {
-    handoffs.set(handoff.key, typeof pending === "string" ? 2 : pending + 1);
-  }
+  handoffs.set(handoff.key, runtime);
 }
 
 export function claimRetainedHandoff(
@@ -231,12 +220,8 @@ export function claimRetainedHandoff(
   }
   const handoffs = filelessHandoffs();
   const pending = handoffs.get(handoff.key);
-  if (typeof pending === "number" && pending > 1) {
-    handoffs.set(handoff.key, pending - 1);
-  } else {
-    handoffs.delete(handoff.key);
-  }
-  if (typeof pending === "string") {
+  handoffs.delete(handoff.key);
+  if (pending !== undefined) {
     transferRetainedOwners(pending, runtime);
   }
 }
