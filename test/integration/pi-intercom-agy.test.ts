@@ -224,7 +224,13 @@ function readJsonLines(filePath: string): Readonly<Record<string, unknown>>[] {
   if (!existsSync(filePath)) {
     return [];
   }
-  return readFileSync(filePath, "utf8")
+  const raw = readFileSync(filePath, "utf8");
+  const end = raw.lastIndexOf("\n");
+  if (end < 0) {
+    return [];
+  }
+  return raw
+    .slice(0, end)
     .split("\n")
     .filter((line) => line.trim() !== "")
     .map((line) => record(json(line)));
@@ -503,13 +509,7 @@ nodeTest(
     });
     assert.equal(wakeSend.accepted, true);
 
-    const wakeCall = await waitFor(() => {
-      if (!existsSync(wakeLog)) {
-        return;
-      }
-      const lines = readFileSync(wakeLog, "utf8").trim().split("\n");
-      return lines.length > 0 ? record(json(text(lines[0]))) : undefined;
-    });
+    const wakeCall = await waitFor(() => readJsonLines(wakeLog)[0]);
     assert.equal(wakeCall.ls, "localhost:54321");
     assert.equal(wakeCall.csrf, "secret-csrf-token");
     const argv = wakeCall.argv;

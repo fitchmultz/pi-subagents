@@ -275,10 +275,11 @@ type SessionServices = Awaited<
   ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>
 >;
 
-// In @earendil-works/pi-coding-agent@1.8.0, `createAgentSessionServices` registers pending
-// extension providers (`dist/core/agent-session-services.js:70-108`), and each registration fires
-// an unawaited `void this.refresh(...)` (`dist/core/model-runtime.js:645,679`) that can bump
-// `availabilityRefreshSeq` (`model-runtime.js:178,191`) before the awaited refresh commits
+// In published @earendil-works/pi-coding-agent@1.8.0 (earendil-works/pi#8810; fixed in
+// fitchmultz/pi `agent-session-services.ts:178`), `createAgentSessionServices` registers pending
+// extension providers (`dist/core/agent-session-services.js:70-111`), and each registration fires
+// an unawaited `void this.refresh(...)` (`dist/core/model-runtime.js:654,693`) that can bump
+// `availabilityRefreshSeq` (`model-runtime.js:199,216,231`) before the awaited refresh commits
 // `snapshot.configuredProviders`. `ModelRuntime.refresh` records rather than rethrows unrelated
 // provider availability errors (`model-runtime.js:637-641`).
 async function refreshDefaultProviderIfPending(services: SessionServices): Promise<void> {
@@ -295,6 +296,29 @@ async function refreshDefaultProviderIfPending(services: SessionServices): Promi
   }
 }
 
+async function runHeadlessProbe(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  services: SessionServices,
+) {
+  const probe = await sdk.createAgentSessionFromServices({
+    services,
+    sessionManager: sdk.SessionManager.inMemory(services.cwd),
+    noTools: "all",
+  });
+  try {
+    // Agent initializes missing models to DEFAULT_MODEL ("unknown"/"unknown",
+    // @earendil-works/pi-agent-core dist/agent.js:18-40); verify against ModelRuntime.
+    const candidate = probe.session.model;
+    const model =
+      candidate === undefined
+        ? undefined
+        : services.modelRuntime.getModel(candidate.provider, candidate.id);
+    return { model, thinking: probe.session.thinkingLevel };
+  } finally {
+    probe.session.dispose();
+  }
+}
+
 async function probeHeadlessDefaultModel(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   services: SessionServices,
@@ -302,32 +326,18 @@ async function probeHeadlessDefaultModel(
   modelRegistry: ModelRegistryView,
 ) {
   await refreshDefaultProviderIfPending(services);
-  for (let attempt = 0; ; attempt += 1) {
-    const probe = await sdk.createAgentSessionFromServices({
-      services,
-      sessionManager: sdk.SessionManager.inMemory(services.cwd),
-      noTools: "all",
-    });
-    try {
-      // Agent initializes missing models to DEFAULT_MODEL ("unknown"/"unknown",
-      // @earendil-works/pi-agent-core dist/agent.js:18-40); verify against ModelRuntime.
-      const candidate = probe.session.model;
-      const verifiedModel =
-        candidate === undefined
-          ? undefined
-          : services.modelRuntime.getModel(candidate.provider, candidate.id);
-      if (verifiedModel !== undefined || attempt >= 2) {
-        return selectedModel(
-          { input, thinking: probe.session.thinkingLevel },
-          { model: verifiedModel, modelRegistry },
-          sdk,
-        );
-      }
-    } finally {
-      probe.session.dispose();
-    }
+  let probed = await runHeadlessProbe(sdk, services);
+  if (probed.model === undefined) {
+    // One refresh after the synchronous extension-registration batch settles any stale snapshot
+    // left behind when `createAgentSessionServices`'s single awaited refresh lost `availabilityRefreshSeq`.
     await services.modelRuntime.refresh({ allowNetwork: false });
+    probed = await runHeadlessProbe(sdk, services);
   }
+  return selectedModel(
+    { input, thinking: probed.thinking },
+    { model: probed.model, modelRegistry },
+    sdk,
+  );
 }
 
 async function resolveHeadlessSelection(
