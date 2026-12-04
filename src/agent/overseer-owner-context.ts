@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 
 const NON_ANSWER_ASK_QUESTION =
@@ -178,7 +179,7 @@ export function captureOwnerBranchContext(
   sessionManager: Pick<ExtensionContext["sessionManager"], "getBranch">,
 ): OwnerBranchContext | undefined {
   const builder = new OwnerTimelineBuilder();
-  for (const entry of sessionManager.getBranch()) {
+  for (const entry of getDeferredBranch(sessionManager)) {
     builder.visit(entry);
   }
   return builder.build();

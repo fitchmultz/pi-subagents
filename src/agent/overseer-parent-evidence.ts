@@ -7,6 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { normalizeSessionInfo } from "../pi-intercom/types.ts";
 import { safeLabel } from "../pi-intercom/validation.ts";
+import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
 import {
   evidenceExcerpt,
@@ -421,7 +422,7 @@ class EvidenceCollector {
   }
 
   private archivedWatcher(entryId: string, jobId: string): WatcherJob | undefined {
-    this.branch ??= this.session.getBranch();
+    this.branch ??= getDeferredBranch(this.session);
     return findArchivedWatcher(this.branch, entryId, jobId);
   }
 }

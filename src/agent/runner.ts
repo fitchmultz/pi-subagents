@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
 import {
   commandSchema,
   STOP_ESCALATION_TIMEOUT_MS,
@@ -48,7 +49,7 @@ const failureReason = (
   (message ? undefined : "Native run produced no terminal assistant message.");
 
 function response(session: AgentSession, baseline: ReadonlySet<string>) {
-  const branch = session.sessionManager.getBranch();
+  const branch = getDeferredBranch(session.sessionManager);
   const index = branch.findLastIndex(
     (entry) =>
       !baseline.has(entry.id) && entry.type === "message" && entry.message.role === "assistant",
@@ -260,7 +261,9 @@ class Actor {
   }
   private run(launch: Launch): void {
     const actor = this.requireActor();
-    const baseline = new Set(actor.session.sessionManager.getEntries().map((entry) => entry.id));
+    const baseline = new Set(
+      getDeferredEntries(actor.session.sessionManager).map((entry) => entry.id),
+    );
     const task = Promise.resolve().then(() => this.executeRun(launch, actor, baseline));
     // executeRun saves its own failures; only a failing save rejects past it. That
     // rejection stays observed here even after the work slot returns to idle.

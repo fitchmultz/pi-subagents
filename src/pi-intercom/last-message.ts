@@ -1,4 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getDeferredBranch } from "../shared/session-entries.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
 import {
   isLastMessageQuery,
@@ -65,7 +66,7 @@ export function readLastMessage(
       error: "Invalid last response page: offset must be non-negative and limit must be 1–16384.",
     };
   }
-  const entries = manager.getBranch().toReversed();
+  const entries = getDeferredBranch(manager).toReversed();
   const response = completedResponse(entries, query.entryId);
   const latestTurnError = latestTurnFailure(entries, query.entryId, response?.id);
   const errorMeta = latestTurnError ? { latestTurnError } : {};

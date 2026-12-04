@@ -7,6 +7,7 @@ import type {
   ExtensionContext,
   UsageRecord,
 } from "@earendil-works/pi-coding-agent";
+import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import {
   overseerLiveStateSchema,
@@ -156,15 +157,12 @@ function defaults(pi: Pick<ExtensionAPI, "getFlag" | "getSettings">): OverseerSt
 
 function branchState(
   pi: Pick<ExtensionAPI, "getFlag" | "getSettings">,
-  ctx: { readonly sessionManager: { readonly getBranch?: () => readonly unknown[] } },
+  { sessionManager }: Pick<ExtensionContext, "sessionManager">,
 ): OverseerState {
   let cur = defaults(pi);
-  const raw: unknown =
-    typeof ctx.sessionManager.getBranch === "function" ? ctx.sessionManager.getBranch() : [];
-  if (!Array.isArray(raw)) {
-    return cur;
-  }
-  for (const e of raw) {
+  const entries =
+    typeof sessionManager.getBranch === "function" ? getDeferredBranch(sessionManager) : [];
+  for (const e of entries) {
     if (isRecord(e) && e.type === "custom" && e.customType === OVERSEER_ENTRY_TYPE) {
       const d = e.data;
       if (isRecord(d) && typeof d.enabled === "boolean") {

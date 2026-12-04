@@ -1,6 +1,7 @@
 import type { UserMessage } from "@earendil-works/pi-ai";
 import type { CustomMessageEntry, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isInboundEntry } from "../pi-intercom/inbound-record.ts";
+import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
 import type { Launch } from "./contracts.ts";
 import { OVERSEER_CORRECTION } from "./overseer-pause.ts";
@@ -68,7 +69,7 @@ export function checkpointGuidance(
   const guidance: string[] = [];
   const corrections = new Map(admittedCorrections);
   let sawPrompt = false;
-  for (const entry of journal.getBranch()) {
+  for (const entry of getDeferredBranch(journal)) {
     if (baseline.has(entry.id)) {
       continue;
     }

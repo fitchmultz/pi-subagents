@@ -3,6 +3,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { scanJournal } from "../shared/journal-frames.ts";
 import { journalStamp, nativeAppend } from "../shared/native-journal.ts";
 import type { Projection } from "../shared/json-projection.ts";
+import { getDeferredEntries } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 
 const detailFields = new Set([
@@ -184,7 +185,7 @@ function remembered(
     escalations: new Set(),
     notes: new Set(),
   };
-  for (const entry of [header, ...manager.getEntries()]) {
+  for (const entry of [header, ...getDeferredEntries(manager)]) {
     if (isRecord(entry)) {
       addEntry(journal, entry);
     }
