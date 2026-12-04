@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.89 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf(agent,intercom): make extension factory synchronous and defer heavy execution submodules (PSA-236) (#540) ([5786e9a](https://github.com/fitchmultz/pi-subagents/commit/5786e9a3dd3634c9277a662a2d19ab6eb1573e85))
+
+### What's Changed
+
+- perf(agent,intercom): make extension factory synchronous and defer heavy execution submodules (PSA-236) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/540
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.88...v0.52.89
+
 ## 0.52.88 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
