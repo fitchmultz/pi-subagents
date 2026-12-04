@@ -109,7 +109,7 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
       process.exit(0);
     }
   } else if (role === "child") {
-    // Beyond the 5-second command deadline and 3-second SIGKILL escalation.
+    // Beyond the 5-second command deadline and 5-second STOP_ESCALATION_TIMEOUT_MS SIGKILL ceiling.
     const writeDelayMs = 10_000;
     const writeAt = Date.now() + writeDelayMs;
     save(join(evidence, "child-ready"), { writeAt });

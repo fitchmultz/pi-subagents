@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { ensureActor, ownIdentity } from "./process.ts";
-import { stopChildren, stopRun } from "./shutdown.ts";
+import { stopRun } from "./shutdown.ts";
 import {
   publishAttachment,
   releasesAttachment,
@@ -12,15 +12,15 @@ import {
 } from "./attachment.ts";
 import { isChild, errorText, managedHost, retainsChildren } from "./host.ts";
 import { serveParked } from "./parking.ts";
-import { attachmentSchema, type Launch } from "./contracts.ts";
+import type { Launch } from "./contracts.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
-import { enqueue, ownerDirectory, read, write } from "./storage.ts";
+import { enqueue, ownerDirectory } from "./storage.ts";
 import { settle } from "./notifications.ts";
 import { prepareLaunch } from "./launch.ts";
 import { renderReceipt } from "./view.ts";
 import { CompletionCoordinator } from "./completion-coordinator.ts";
 import { savedContinuation } from "./saved.ts";
-import { executeOwnerRuns } from "./run-controls.ts";
+import { executeOwnerDelegate, executeOwnerRuns, releaseOwnerAttachment } from "./run-controls.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
 import { executionCwd } from "./cwd.ts";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
@@ -89,11 +89,6 @@ class AgentRuntime {
     await this.attachmentTail;
     this.checkMain();
     return { base: this.base, owner: this.owner };
-  }
-  private refuseIfAborted(signal: AbortSignal | undefined, message: string): void {
-    if (signal?.aborted === true) {
-      throw new Error(message);
-    }
   }
   private start(context: ExtensionContext): Promise<void> | undefined {
     if (this.stopping) {
@@ -165,19 +160,15 @@ class AgentRuntime {
     this.shutdown.abort();
     try {
       await this.attachmentTail;
-      if (!retain && !this.child && this.attachment.kind !== "detached") {
-        const file = path.join(this.base, "attachment.json");
-        const attachment = read(file, attachmentSchema);
-        if (attachment !== undefined && releasesAttachment(this.attachment, attachment)) {
-          write(file, {
-            ...ownIdentity(this.binding.host?.owner.pid),
-            generation: attachment.generation,
-            attached: false,
-          });
-          await stopChildren(this.base, this.owner, (message) =>
-            this.reporter.report(undefined, message),
-          );
-        }
+      const state = this.attachment;
+      if (!retain && !this.child && state.kind !== "detached") {
+        await releaseOwnerAttachment({
+          base: state.binding.base,
+          owner: state.binding.owner,
+          ownerPid: state.binding.host?.owner.pid,
+          matches: (attachment) => releasesAttachment(state, attachment),
+          report: (message) => this.reporter.report(undefined, message),
+        });
       }
     } finally {
       this.attachment = { kind: "detached" };
@@ -194,25 +185,25 @@ class AgentRuntime {
     context: ExtensionContext,
   ) {
     await this.attachedOwner();
-    this.refuseIfAborted(signal, "Delegation cancelled before launch.");
-    const prepared = this.overseer.prepareDelegation(input);
-    const launch = await prepareLaunch({
-      input,
-      context,
+    return executeOwnerDelegate({
       base: this.base,
-      owner: this.owner,
-      agentDir: this.agentDir,
-      thinking: context.thinkingLevel ?? this.pi.getThinkingLevel(),
-      executionCwd: executionCwd(this.pi, context),
-      ...prepared,
-    });
-    this.checkMain();
-    enqueue(this.base, launch, { action: "run" });
-    this.refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
-    await ensureActor(this.base, launch, this.shutdown.signal);
-    return renderReceipt(this.base, launch, this.ctx, {
-      receipt: "launch",
-      note: "Launch accepted, not completion or native receipt publication. Completion arrives as a notification; do other work or end the turn instead of polling.",
+      shutdown: this.shutdown.signal,
+      signal,
+      ctx: this.ctx,
+      prepareLaunch: () => {
+        const prepared = this.overseer.prepareDelegation(input);
+        return prepareLaunch({
+          input,
+          context,
+          base: this.base,
+          owner: this.owner,
+          agentDir: this.agentDir,
+          thinking: context.thinkingLevel ?? this.pi.getThinkingLevel(),
+          executionCwd: executionCwd(this.pi, context),
+          ...prepared,
+        });
+      },
+      assertAttached: () => this.checkMain(),
     });
   }
   private activeOverseerLaunch() {

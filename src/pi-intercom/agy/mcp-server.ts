@@ -455,8 +455,12 @@ export async function runAgyMcpServer(): Promise<void> {
 const isMain =
   process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
 if (isMain) {
-  await runAgyMcpServer().catch((error: unknown) => {
+  try {
+    await runAgyMcpServer();
+  } catch (error: unknown) {
     process.stderr.write(`pi-intercom agy MCP server failed: ${errorMessage(error)}\n`);
     process.exitCode = 1;
-  });
+  }
+  // Hub and child owner disposal have completed; retained SDK handles do not own MCP stdio lifetime.
+  process.exit(process.exitCode ?? 0);
 }

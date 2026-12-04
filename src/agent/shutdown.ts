@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { Launch, ProcessIdentity } from "./contracts.ts";
+import { STOP_ESCALATION_TIMEOUT_MS, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { alive, requestStop, signalProcess } from "./process.ts";
@@ -34,7 +34,7 @@ export function stopRun(
     } catch (error) {
       report(`Agent stop escalation ${launch.id}: ${errorText(error)}`);
     }
-  }, 3000);
+  }, STOP_ESCALATION_TIMEOUT_MS);
   escalation.unref();
   notifyInventory(base, launch.id);
   return renderReceipt(base, launch, ctx, {
@@ -66,7 +66,7 @@ export async function stopChildren(
       report(`Child shutdown ${id}: ${errorText(error)}`);
     }
   }
-  await waitForExit(targets, 3000);
+  await waitForExit(targets, STOP_ESCALATION_TIMEOUT_MS);
   for (const target of targets) {
     try {
       signalProcess(target, "SIGKILL");
