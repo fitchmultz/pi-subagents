@@ -117,6 +117,9 @@ creates an immutable successor in the same conversation. Original handles can
 find the latest successor for controls, while inspection preserves predecessor
 results. A retained ambiguous launch claim prevents accidental duplicate launch;
 missing session state is an error, not permission to start a different chat.
+When resuming a settled run whose original directory no longer exists (for example,
+after deleting a temporary worktree), pass `cwd` on `agent_runs({ action: "continue", id, prompt, cwd })`
+to resume it in an existing directory (`cwd` is valid only with `action: "continue"` on settled runs).
 If a handoff saved a run but failed before admission, retry `continue` with the
 exact same prompt after its actor and owned shells have exited. This resumes the
 saved run and queued command, not another successor. A different prompt is refused

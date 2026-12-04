@@ -1,13 +1,79 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { obj, str } from "@earendil-works/pi-schema";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { write } from "./storage.ts";
+import { read, write } from "./storage.ts";
 
 type Request = {
   sessionManager: ExtensionContext["sessionManager"];
   path?: string;
   result?: { cwd?: string; error?: string };
 };
+
+const cwdInitializedSchema = obj({ cwd: str({ minLength: 1 }) }, { open: true });
+const CONTINUE_CWD_HINT =
+  'Pass an existing directory via cwd on agent_runs({ action: "continue", id, prompt, cwd }) to resume a settled run.';
+
+export function resolveCwd(baseCwd: string, requestedCwd?: string): string {
+  return path.resolve(baseCwd, requestedCwd ?? ".");
+}
+
+export function sameDirectory(a: string, b: string): boolean {
+  const resolvedA = path.resolve(a);
+  const resolvedB = path.resolve(b);
+  if (resolvedA === resolvedB) {
+    return true;
+  }
+  try {
+    return fs.realpathSync(resolvedA) === fs.realpathSync(resolvedB);
+  } catch {
+    return false;
+  }
+}
+
+function unavailableCwdError(error: unknown, cwd: string, label: string, hint: string): Error {
+  const code = error instanceof Error && "code" in error ? error.code : undefined;
+  const detail = error instanceof Error ? error.message : String(error);
+  const problem =
+    code === "ENOENT"
+      ? `${label} working directory does not exist: ${cwd}.`
+      : `${label} working directory is unavailable (${cwd}): ${detail}.`;
+  return Object.assign(
+    new Error(`${problem}${hint}`, { cause: error }),
+    typeof code === "string" ? { code } : {},
+  );
+}
+
+export function assertSpawnCwd(
+  cwd: string,
+  label = "Child",
+  options?: { readonly continueHint?: boolean | undefined },
+): void {
+  const hint = options?.continueHint === false ? "" : ` ${CONTINUE_CWD_HINT}`;
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(cwd);
+  } catch (error) {
+    throw unavailableCwdError(error, cwd, label, hint);
+  }
+  if (!stat.isDirectory()) {
+    throw Object.assign(
+      new Error(`${label} working directory is not a directory: ${cwd}.${hint}`),
+      { code: "ENOTDIR" },
+    );
+  }
+}
+
+export function resolveDelegatedCwd(
+  baseCwd: string,
+  requestedCwd?: string,
+  label = "Delegation",
+): string {
+  const cwd = resolveCwd(baseCwd, requestedCwd);
+  assertSpawnCwd(cwd, label, { continueHint: false });
+  return cwd;
+}
+
 export function localCwdOwner(source: { source: string; path: string }): boolean {
   return /(?:^|[/\\:@])(?:pi-)?change-working-dir(?:[/\\@:.>]|$)/.test(
     `${source.source}/${source.path}`,
@@ -52,7 +118,8 @@ export function initializeCwd(
   // A saved continuation restores its owner's latest selection, not its frozen launch directory.
   const current = executionCwd(pi, ctx);
   const marker = path.join(directory, "cwd-initialized.json");
-  if (fs.existsSync(marker)) {
+  const existing = read(marker, cwdInitializedSchema);
+  if (existing !== undefined && sameDirectory(existing.cwd, cwd)) {
     return;
   }
   if (hasOwner(pi) || fs.realpathSync(current) !== fs.realpathSync(ctx.cwd)) {
@@ -65,5 +132,5 @@ export function initializeCwd(
   } else if (fs.realpathSync(ctx.cwd) !== fs.realpathSync(cwd)) {
     throw new Error("Native child directory does not match launch cwd.");
   }
-  write(marker, { cwd }, true);
+  write(marker, { cwd });
 }

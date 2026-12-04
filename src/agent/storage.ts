@@ -126,6 +126,10 @@ export function launchAt(base: string, id: string, owner: string): Launch {
 export interface SuccessorOptions {
   /** Overrides inherited overseer config on the successor (`null` clears it). */
   readonly overseer?: OverseerLaunch | null | undefined;
+  /** Overrides inherited working directory on the successor. */
+  readonly cwd?: string | undefined;
+  /** Overrides inherited project trust on the successor when `cwd` changes. */
+  readonly trusted?: boolean | undefined;
 }
 
 function buildSuccessorLaunch(input: {
@@ -143,6 +147,8 @@ function buildSuccessorLaunch(input: {
     id,
     predecessor: launch.id,
     prompt,
+    ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
+    ...(options?.trusted !== undefined ? { trusted: options.trusted } : {}),
     ...(overseer !== undefined ? { overseer } : {}),
     createdAt: Date.now(),
   };

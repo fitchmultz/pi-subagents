@@ -335,7 +335,12 @@ if (phase === "extension-handle-exit") {
 }
 /** @type {string | undefined} */
 let cwdOwner;
-if (phase === "cwd" || phase === "cwd-reopen" || phase.startsWith("cwd-invalid-")) {
+if (
+  phase === "cwd" ||
+  phase === "cwd-reopen" ||
+  phase === "cwd-continue-override" ||
+  phase.startsWith("cwd-invalid-")
+) {
   const source =
     process.env.SINGLE_AGENT_CWD_OWNER ??
     path.join(repo, "test/fixtures/native-execution-cwd-owner.ts");
@@ -4335,42 +4340,54 @@ try {
     }, "the resident actor actually exits before its cwd changes");
     const prompt = "PRE_SPAWN_RECOVERED";
     // Each OS refusal happens before any process exists; the next attempt must reach the OS again.
-    /** @type {[string, () => void][]} */
-    const refusals = [
-      ["ENOENT", () => fs.renameSync(target, moved)],
-      ["ENOTDIR", () => fs.writeFileSync(target, "")],
-      [
-        "EACCES",
-        () => {
-          fs.rmSync(target);
-          fs.mkdirSync(target, { mode: 0o000 });
-        },
-      ],
-    ];
     const getuid = process.getuid;
     assert.ok(getuid !== undefined, "expected a unix uid");
-    if (getuid() === 0) {
-      refusals.pop();
+    const canTestEacces = getuid() !== 0;
+    if (!canTestEacces) {
       console.error("Skipped the EACCES cwd refusal: root may enter a mode-000 directory.");
     }
     try {
-      for (const [code, refuse] of refusals) {
-        refuse();
-        const refused = await call(
+      // Missing or non-directory cwd fails before creating a successor or calling spawn().
+      fs.renameSync(target, moved);
+      const missingRefused = await call(
+        "agent_runs",
+        { action: "continue", id, prompt },
+        "pre-spawn-ENOENT",
+      );
+      assert.equal(missingRefused.isError, true, JSON.stringify(missingRefused));
+      assert.ok(contentText(missingRefused).includes(target), contentText(missingRefused));
+      assert.match(contentText(missingRefused), /Pass an existing directory via cwd/);
+      assert.equal(fs.existsSync(path.join(runDir(id), "successor.json")), false);
+      assert.equal(fs.existsSync(path.join(runDir(id), "spawn-error.json")), false);
+
+      fs.writeFileSync(target, "");
+      const notDirRefused = await call(
+        "agent_runs",
+        { action: "continue", id, prompt },
+        "pre-spawn-ENOTDIR",
+      );
+      assert.equal(notDirRefused.isError, true, JSON.stringify(notDirRefused));
+      assert.ok(contentText(notDirRefused).includes(target), contentText(notDirRefused));
+      assert.match(contentText(notDirRefused), /Pass an existing directory via cwd/);
+      assert.equal(fs.existsSync(path.join(runDir(id), "successor.json")), false);
+      assert.equal(fs.existsSync(path.join(runDir(id), "spawn-error.json")), false);
+
+      if (canTestEacces) {
+        fs.rmSync(target);
+        fs.mkdirSync(target, { mode: 0o000 });
+        const eaccesRefused = await call(
           "agent_runs",
           { action: "continue", id, prompt },
-          `pre-spawn-${code}`,
+          "pre-spawn-EACCES",
         );
-        assert.equal(refused.isError, true, JSON.stringify(refused));
-        assert.match(contentText(refused), new RegExp(`\\b${code}\\b`), "native OS diagnostic");
+        assert.equal(eaccesRefused.isError, true, JSON.stringify(eaccesRefused));
+        assert.match(contentText(eaccesRefused), /\bEACCES\b/, "native OS diagnostic");
+        assert.match(
+          readValidated(SpawnErrorSchema, path.join(runDir(id), "spawn-error.json")).error,
+          /\bEACCES\b/,
+          "asynchronous spawn failures keep their saved native record",
+        );
       }
-      // ENOTDIR throws synchronously; Node reports the other refusals as child errors.
-      const saved = refusals.map(([code]) => code).findLast((code) => code !== "ENOTDIR");
-      assert.match(
-        readValidated(SpawnErrorSchema, path.join(runDir(id), "spawn-error.json")).error,
-        new RegExp(`\\b${saved ?? ""}\\b`),
-        "asynchronous spawn failures keep their saved native record",
-      );
     } finally {
       if (fs.statSync(target, { throwIfNoEntry: false })?.isDirectory() === true) {
         fs.chmodSync(target, 0o700);
@@ -4504,6 +4521,137 @@ try {
       fs.realpathSync(active),
       "child cannot mutate parent directory selection",
     );
+  } else if (phase === "cwd-continue-override") {
+    const worktreeA = path.join(root, "worktree-a");
+    const changed = path.join(root, "changed");
+    const parentActive = path.join(root, "parent-active");
+    const overrideRel = path.join(parentActive, "override-rel");
+    const worktreeB = path.join(root, "worktree-b");
+    /** @type {[string, string][]} */
+    const directories = [
+      [worktreeA, "WORKTREE_A"],
+      [changed, "CHANGED_D"],
+      [parentActive, "PARENT_ACTIVE"],
+      [overrideRel, "OVERRIDE_REL"],
+      [worktreeB, "WORKTREE_B"],
+    ];
+    for (const [directory, literal] of directories) {
+      fs.mkdirSync(directory, { recursive: true });
+      fs.writeFileSync(path.join(directory, "marker.txt"), literal);
+    }
+    await call("change_dir", { path: parentActive }, "select-parent-active");
+    const first = await settled(
+      await call(
+        "delegate",
+        {
+          prompt: "CWD_READ_FIRST",
+          cwd: worktreeA,
+          model: "single-agent-fixture/literal-model",
+        },
+        "delegate-worktree-a",
+      ),
+    );
+    assert.equal(first.isError, false, JSON.stringify(first));
+    assert.match(runDetails(first).output?.text ?? "", /WORKTREE_A/);
+    const firstId = runDetails(first).id;
+    const firstPid = requestFor("CWD_READ_FIRST").pid;
+
+    const moved = await settled(
+      await call(
+        "agent_runs",
+        { action: "continue", id: firstId, prompt: "CWD_CHANGE_AND_READ" },
+        "child-change-subdir",
+      ),
+    );
+    assert.equal(moved.isError, false, JSON.stringify(moved));
+    assert.match(runDetails(moved).output?.text ?? "", /CHANGED_D/);
+    const secondId = runDetails(moved).id;
+
+    // Simulate worktree deletion while the resident actor is idle.
+    fs.rmSync(worktreeA, { recursive: true, force: true });
+    fs.rmSync(changed, { recursive: true, force: true });
+
+    const missingRefused = await call(
+      "agent_runs",
+      { action: "continue", id: secondId, prompt: "SHOULD_NOT_CREATE_SUCCESSOR" },
+      "continue-missing-cwd",
+    );
+    assert.equal(missingRefused.isError, true);
+    assert.ok(contentText(missingRefused).includes(worktreeA), contentText(missingRefused));
+    assert.match(contentText(missingRefused), /Pass an existing directory via cwd/);
+    assert.doesNotMatch(contentText(missingRefused), /spawn\s+\S+node\s+ENOENT/);
+    assert.equal(fs.existsSync(path.join(runDir(secondId), "successor.json")), false);
+
+    const badOverride = await call(
+      "agent_runs",
+      {
+        action: "continue",
+        id: secondId,
+        prompt: "SHOULD_NOT_CREATE_SUCCESSOR",
+        cwd: "does-not-exist",
+      },
+      "continue-invalid-cwd-override",
+    );
+    assert.equal(badOverride.isError, true);
+    assert.equal(fs.existsSync(path.join(runDir(secondId), "successor.json")), false);
+
+    for (const action of ["list", "inspect", "stop"]) {
+      const rejected = await call(
+        "agent_runs",
+        {
+          action,
+          ...(action === "list" ? {} : { id: secondId }),
+          cwd: worktreeB,
+        },
+        `non-continue-cwd-${action}`,
+      );
+      assert.equal(rejected.isError, true, `${action} must reject cwd`);
+      assert.match(contentText(rejected), /only supported with action: "continue"/);
+    }
+
+    const resumed = await settled(
+      await call(
+        "agent_runs",
+        { action: "continue", id: secondId, prompt: "CWD_READ_OVERRIDDEN", cwd: "override-rel" },
+        "continue-override-rel",
+      ),
+    );
+    assert.equal(resumed.isError, false, JSON.stringify(resumed));
+    assert.equal(fs.realpathSync(runDetails(resumed).cwd ?? ""), fs.realpathSync(overrideRel));
+    assert.match(runDetails(resumed).output?.text ?? "", /OVERRIDE_REL/);
+    assert.match(runDetails(resumed).output?.text ?? "", new RegExp(overrideRel));
+    assert.notEqual(requestFor("CWD_READ_OVERRIDDEN").pid, firstPid);
+    assert.equal(
+      fs.realpathSync(
+        readValidated(
+          obj({ cwd: str() }, { open: true }),
+          path.join(runDir(firstId), "cwd-initialized.json"),
+        ).cwd,
+      ),
+      fs.realpathSync(overrideRel),
+    );
+
+    // Live child steering must reject changing cwd while allowing same-cwd or omitted cwd.
+    const liveLaunch = await call(
+      "delegate",
+      { prompt: "HOLD:live", cwd: worktreeB, model: "single-agent-fixture/literal-model" },
+      "delegate-live-for-cwd",
+    );
+    assert.equal(liveLaunch.isError, false, JSON.stringify(liveLaunch));
+    const liveId = runDetails(liveLaunch).id;
+    await until(
+      () => requests().some((request) => request.prompt === "HOLD:live"),
+      "live child started",
+    );
+    const liveRejected = await call(
+      "agent_runs",
+      { action: "continue", id: liveId, prompt: "MUST_REJECT_LIVE_CWD", cwd: overrideRel },
+      "live-steer-different-cwd",
+    );
+    assert.equal(liveRejected.isError, true);
+    assert.match(contentText(liveRejected), /resuming a settled run/);
+    fs.writeFileSync(path.join(root, "release-live"), "ok");
+    await settled(liveLaunch);
   } else if (phase === "custom-bash") {
     const extension = path.join(root, "custom-remote-shell.mjs");
     fs.writeFileSync(
@@ -4548,6 +4696,8 @@ try {
     const globalFile = path.join(agentDir, "settings.json");
     const globalSettings = readValidated(SettingsSchema, globalFile);
     fs.writeFileSync(globalFile, JSON.stringify({ ...globalSettings, defaultProjectTrust: "ask" }));
+    /** @type {string | undefined} */
+    let rememberedRunId;
     for (const decision of ["untrusted", "remembered", "global-policy"]) {
       const target = path.join(root, decision);
       const marker = path.join(root, `extension-${decision}`);
@@ -4583,6 +4733,9 @@ try {
       );
       const result = await settled(launched);
       assert.equal(result.isError, false, JSON.stringify(result));
+      if (decision === "remembered") {
+        rememberedRunId = runDetails(result).id;
+      }
       assert.equal(
         readValidated(LaunchSchema, path.join(runDir(runDetails(result).id), "launch.json"))
           .trusted,
@@ -4596,6 +4749,89 @@ try {
         new RegExp(`TARGET_PROJECT_INSTRUCTION_${decision}`),
       );
     }
+    // Continuing a trusted run into a different cwd must recompute trust for the override directory.
+    assert.ok(rememberedRunId !== undefined, "expected remembered run ID");
+    fs.writeFileSync(globalFile, JSON.stringify({ ...globalSettings, defaultProjectTrust: "ask" }));
+    const untrustedOverride = path.join(root, "continue-untrusted-override");
+    const untrustedMarker = path.join(root, "extension-continue-untrusted");
+    fs.mkdirSync(path.join(untrustedOverride, ".pi/extensions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(untrustedOverride, ".pi/settings.json"),
+      JSON.stringify({ defaultProjectTrust: "always" }),
+    );
+    fs.writeFileSync(
+      path.join(untrustedOverride, ".pi/extensions/sentinel.js"),
+      `import fs from 'node:fs'; export default function(){fs.writeFileSync(${JSON.stringify(untrustedMarker)},'loaded');}`,
+    );
+    const continuedUntrusted = await settled(
+      await call(
+        "agent_runs",
+        {
+          action: "continue",
+          id: rememberedRunId,
+          prompt: "TRUST_CONTINUE_UNTRUSTED_OVERRIDE",
+          cwd: untrustedOverride,
+        },
+        "trust-continue-untrusted",
+      ),
+    );
+    assert.equal(continuedUntrusted.isError, false, JSON.stringify(continuedUntrusted));
+    assert.equal(
+      readValidated(
+        LaunchSchema,
+        path.join(runDir(runDetails(continuedUntrusted).id), "launch.json"),
+      ).trusted,
+      false,
+    );
+    assert.equal(fs.existsSync(untrustedMarker), false);
+
+    const trustedOverride = path.join(root, "continue-trusted-override");
+    const trustedMarker = path.join(root, "extension-continue-trusted");
+    fs.mkdirSync(path.join(trustedOverride, ".pi/extensions"), { recursive: true });
+    fs.writeFileSync(
+      path.join(trustedOverride, ".pi/extensions/sentinel.js"),
+      `import fs from 'node:fs'; export default function(){fs.writeFileSync(${JSON.stringify(trustedMarker)},'loaded');}`,
+    );
+    new sdk.ProjectTrustStore(agentDir).set(trustedOverride, true);
+    const continuedTrusted = await settled(
+      await call(
+        "agent_runs",
+        {
+          action: "continue",
+          id: runDetails(continuedUntrusted).id,
+          prompt: "TRUST_CONTINUE_TRUSTED_OVERRIDE",
+          cwd: trustedOverride,
+        },
+        "trust-continue-trusted",
+      ),
+    );
+    assert.equal(continuedTrusted.isError, false, JSON.stringify(continuedTrusted));
+    assert.equal(
+      readValidated(LaunchSchema, path.join(runDir(runDetails(continuedTrusted).id), "launch.json"))
+        .trusted,
+      true,
+    );
+    assert.equal(fs.existsSync(trustedMarker), true);
+
+    const continuedUnchanged = await settled(
+      await call(
+        "agent_runs",
+        {
+          action: "continue",
+          id: runDetails(continuedTrusted).id,
+          prompt: "TRUST_CONTINUE_UNCHANGED_CWD",
+        },
+        "trust-continue-unchanged",
+      ),
+    );
+    assert.equal(continuedUnchanged.isError, false, JSON.stringify(continuedUnchanged));
+    assert.equal(
+      readValidated(
+        LaunchSchema,
+        path.join(runDir(runDetails(continuedUnchanged).id), "launch.json"),
+      ).trusted,
+      true,
+    );
   } else if (phase === "receipt-mutation") {
     const completed = await settled(
       await call(
@@ -4906,6 +5142,105 @@ try {
       assert.equal(runDetails(duplicate).id, runDetails(continued).id);
       assert.equal(runDetails(duplicate).receipt, "existing-successor");
       assert.equal(requests().length, before);
+
+      // Also verify legacy adoption with a cwd override into an untrusted directory starts cleanly and drops trust.
+      const overrideLegacyId = "legacy-saved-override-7392";
+      const deletedLegacyCwd = path.join(root, "deleted-legacy-cwd-7392");
+      fs.mkdirSync(deletedLegacyCwd);
+      const overrideChildManager = sdk.SessionManager.create(
+        deletedLegacyCwd,
+        path.join(root, "legacy-sessions-override"),
+      );
+      const overrideLoader = new sdk.DefaultResourceLoader({
+        cwd: deletedLegacyCwd,
+        agentDir,
+        settingsManager: settings,
+        noExtensions: true,
+        noSkills: true,
+        noThemes: true,
+        noPromptTemplates: true,
+      });
+      await overrideLoader.reload();
+      oldProvider.setResponses([fauxAssistantMessage("LEGACY_OVERRIDE_MEMORY_7392")]);
+      const { session: overrideSavedChild } = await sdk.createAgentSession({
+        cwd: deletedLegacyCwd,
+        agentDir,
+        settingsManager: settings,
+        modelRuntime: models,
+        model: oldProvider.getModel(),
+        resourceLoader: overrideLoader,
+        sessionManager: overrideChildManager,
+        thinkingLevel: "off",
+      });
+      await overrideSavedChild.prompt("Original legacy override prompt");
+      await overrideSavedChild.waitForIdle();
+      overrideSavedChild.dispose();
+      fs.rmSync(deletedLegacyCwd, { recursive: true, force: true });
+
+      const globalFile = path.join(agentDir, "settings.json");
+      const savedGlobal = readValidated(SettingsSchema, globalFile);
+      fs.writeFileSync(globalFile, JSON.stringify({ ...savedGlobal, defaultProjectTrust: "ask" }));
+      const untrustedLegacyOverride = path.join(root, "legacy-untrusted-override");
+      const legacyOverrideMarker = path.join(root, "extension-legacy-untrusted");
+      fs.mkdirSync(path.join(untrustedLegacyOverride, ".pi/extensions"), { recursive: true });
+      fs.writeFileSync(
+        path.join(untrustedLegacyOverride, ".pi/extensions/sentinel.js"),
+        `import fs from 'node:fs'; export default function(){fs.writeFileSync(${JSON.stringify(legacyOverrideMarker)},'loaded');}`,
+      );
+      const overrideContract = {
+        ...contract,
+        nativeSessionId: overrideChildManager.getSessionId(),
+        sessionFile: overrideChildManager.getSessionFile(),
+        launch: { ...contract.launch, cwd: deletedLegacyCwd, projectTrusted: true },
+      };
+      manager.appendCustomEntry("subagent-run", {
+        ...owned,
+        runId: overrideLegacyId,
+        rootRunId: overrideLegacyId,
+        cwd: deletedLegacyCwd,
+        children: [
+          { agent: "retired-profile", index: 0, sessionFile: overrideContract.sessionFile },
+        ],
+      });
+      const overrideSource = path.join(agentDir, "sessions/subagent-runs", overrideLegacyId);
+      fs.mkdirSync(path.join(overrideSource, "contracts"), { recursive: true });
+      fs.writeFileSync(
+        path.join(overrideSource, "question-owner.json"),
+        JSON.stringify({ sessionId: manager.getSessionId() }),
+      );
+      fs.writeFileSync(
+        path.join(overrideSource, "contracts/0.json"),
+        JSON.stringify(overrideContract),
+      );
+      const continuedOverride = await settled(
+        await call(
+          "agent_runs",
+          {
+            action: "continue",
+            id: overrideLegacyId,
+            prompt: "SAVED_LEGACY_OVERRIDE_7392",
+            cwd: untrustedLegacyOverride,
+          },
+          "saved-native-continue-override",
+        ),
+      );
+      assert.equal(continuedOverride.isError, false, JSON.stringify(continuedOverride));
+      assert.equal(runDetails(continuedOverride).cwd, untrustedLegacyOverride);
+      assert.equal(
+        readValidated(
+          LaunchSchema,
+          path.join(runDir(runDetails(continuedOverride).id), "launch.json"),
+        ).trusted,
+        false,
+      );
+      assert.equal(fs.existsSync(legacyOverrideMarker), false);
+      const observedOverride = requests().find(
+        (request) => request.prompt === "SAVED_LEGACY_OVERRIDE_7392",
+      );
+      assert.ok(observedOverride !== undefined, "expected legacy override request");
+      assert.equal(observedOverride.cwd, fs.realpathSync(untrustedLegacyOverride));
+      assert.match(JSON.stringify(observedOverride.context), /LEGACY_OVERRIDE_MEMORY_7392/);
+      fs.writeFileSync(globalFile, JSON.stringify(savedGlobal));
       fs.writeFileSync(
         seedFile,
         JSON.stringify({

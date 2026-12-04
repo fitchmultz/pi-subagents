@@ -18,7 +18,9 @@ import { NativeJournal } from "../shared/native-journal.ts";
 import { assertValid } from "../shared/schema.ts";
 import { isRecord } from "../shared/unknown.ts";
 import { thinkingSchema, successorSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
-import { packageRoot, runtimeEntry } from "./host.ts";
+import { assertSpawnCwd, sameDirectory } from "./cwd.ts";
+import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
+import { resolveTargetTrust } from "./launch.ts";
 import { launchAt, read, runDirectory, safeId, write } from "./storage.ts";
 
 const configuration = obj(
@@ -159,11 +161,25 @@ function nativeSession(contract: Contract) {
   return { sessionFile: contract.sessionFile, sessionId };
 }
 
-function frozenSnapshot(
-  source: string,
-  context: ExtensionContext,
-  owned: Static<typeof singleSchema>,
-) {
+function frozenCwd(contractCwd: string, cwdOverride: string | undefined): string {
+  const cwd = cwdOverride ?? contractCwd;
+  const label = cwdOverride !== undefined ? "Continuation" : "Frozen legacy";
+  if (!path.isAbsolute(cwd)) {
+    throw new Error(`${label} working directory must be an absolute path: ${cwd}.`);
+  }
+  assertSpawnCwd(cwd, label, { continueHint: cwdOverride === undefined });
+  return cwd;
+}
+
+async function frozenSnapshot(options: {
+  readonly source: string;
+  readonly context: ExtensionContext;
+  readonly owned: Static<typeof singleSchema>;
+  readonly agentDir: string;
+  readonly sdkRoot: string;
+  readonly cwdOverride?: string | undefined;
+}) {
+  const { source, context, owned, agentDir, sdkRoot, cwdOverride } = options;
   const contract = read(path.join(source, "contracts", "0.json"), contractSchema);
   if (!contract) {
     throw new Error("Missing frozen legacy launch; nothing was launched.");
@@ -177,18 +193,21 @@ function frozenSnapshot(
   ) {
     throw new Error("Ambiguous legacy child journal or multistep contract; nothing was launched.");
   }
-  const cwd = contract.launch.cwd;
-  if (!path.isAbsolute(cwd) || !fs.statSync(cwd).isDirectory()) {
-    throw new Error("Missing frozen legacy cwd; nothing was launched.");
-  }
+  const cwd = frozenCwd(contract.launch.cwd, cwdOverride);
   requireExited(owned.pid);
   requireExited(contract.pid);
+  const model = frozenModel(contract, context);
+  const session = nativeSession(contract);
+  const cwdChanged = cwdOverride !== undefined && !sameDirectory(cwdOverride, contract.launch.cwd);
+  const trusted = cwdChanged
+    ? resolveTargetTrust(await loadSDK(sdkRoot), cwd, agentDir, context)
+    : contract.launch.projectTrusted === true;
   return {
-    ...frozenModel(contract, context),
-    ...nativeSession(contract),
+    ...model,
+    ...session,
     cwd,
     context: contract.launch.context,
-    trusted: contract.launch.projectTrusted === true,
+    trusted,
   };
 }
 
@@ -227,14 +246,36 @@ function savedOverseerFields(
   return overseer === undefined ? {} : { overseer };
 }
 
-export function savedContinuation(options: {
+function adoptedContinuation(options: {
+  readonly base: string;
+  readonly mapping: string;
+  readonly id: string;
+  readonly owner: string;
+  readonly cwd?: string | undefined;
+}): Launch | undefined {
+  const { base, mapping, id, owner, cwd } = options;
+  const adopted = read(mapping, successorSchema);
+  if (!adopted) {
+    return undefined;
+  }
+  const existing = launchAt(base, adopted.id, owner);
+  if (cwd !== undefined && !sameDirectory(cwd, existing.cwd)) {
+    throw new Error(
+      `Legacy run ${id} was already adopted as ${existing.id}; pass cwd on agent_runs({ action: "continue", id: "${existing.id}", prompt, cwd }) instead.`,
+    );
+  }
+  return existing;
+}
+
+export async function savedContinuation(options: {
   id: string;
   prompt: string;
+  cwd?: string | undefined;
   overseer?: OverseerLaunch | undefined;
   context: ExtensionContext;
   base: string;
   agentDir: string;
-}): { launch: Launch; kind: "created" | "existing" } {
+}): Promise<{ launch: Launch; kind: "created" | "existing" }> {
   const { id, prompt, context, base, agentDir } = options;
   safeId(id);
   const owner = context.sessionManager.getSessionId();
@@ -244,11 +285,19 @@ export function savedContinuation(options: {
     throw new Error("Missing or foreign legacy owner; nothing was launched.");
   }
   const mapping = path.join(base, `legacy-${id}.json`);
-  const adopted = read(mapping, successorSchema);
+  const adopted = adoptedContinuation({ base, mapping, id, owner, cwd: options.cwd });
   if (adopted) {
-    return { launch: launchAt(base, adopted.id, owner), kind: "existing" };
+    return { launch: adopted, kind: "existing" };
   }
-  const snapshot = frozenSnapshot(source, context, owned);
+  const sdkRoot = packageRoot();
+  const snapshot = await frozenSnapshot({
+    source,
+    context,
+    owned,
+    agentDir,
+    sdkRoot,
+    cwdOverride: options.cwd,
+  });
   const nextId = randomUUID();
   const launch: Launch = {
     version: 1,
@@ -257,7 +306,7 @@ export function savedContinuation(options: {
     predecessor: id,
     owner,
     agentDir,
-    sdk: packageRoot(),
+    sdk: sdkRoot,
     entry: runtimeEntry(),
     prompt,
     ...savedOverseerFields(options.overseer),

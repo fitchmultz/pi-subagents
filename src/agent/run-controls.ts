@@ -9,7 +9,9 @@ import {
   type Launch,
   type OverseerLaunch,
 } from "./contracts.ts";
+import { loadSDK } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
+import { resolveTargetTrust } from "./launch.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
 import {
   ensureActor,
@@ -17,6 +19,7 @@ import {
   ownIdentity,
   parkFailure,
   possiblyLive,
+  requestStop,
 } from "./process.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
@@ -31,6 +34,7 @@ import {
   successor,
   write,
 } from "./storage.ts";
+import { assertSpawnCwd, resolveCwd, resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import type { RunsInput } from "./tool-schemas.ts";
 import { renderInspection, renderInventory, renderReceipt, type ToolReply } from "./view.ts";
 
@@ -101,10 +105,27 @@ export interface OwnerRunContext {
   readonly owner: string;
   readonly shutdown: AbortSignal;
   readonly ctx?: ExtensionContext | undefined;
+  readonly executionCwd?: (() => string) | undefined;
   readonly activeOverseer: (launch: Launch) => OverseerLaunch | null | undefined;
   readonly scanCompletions: () => void;
   readonly report: (message: string) => void;
   readonly continueSaved?: ((input: RunsInput & { id: string }) => Promise<ToolReply>) | undefined;
+}
+
+function parentExecutionCwd(ownerCtx: OwnerRunContext): string {
+  return ownerCtx.executionCwd?.() ?? ownerCtx.ctx?.cwd ?? process.cwd();
+}
+
+function resolveContinuationCwd(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  input: RunsInput,
+): string {
+  if (input.cwd !== undefined) {
+    return resolveDelegatedCwd(parentExecutionCwd(ownerCtx), input.cwd, "Continuation");
+  }
+  assertSpawnCwd(launch.cwd, "Saved child");
+  return launch.cwd;
 }
 
 async function retryContinuation(
@@ -113,6 +134,14 @@ async function retryContinuation(
   input: RunsInput,
 ): Promise<ToolReply> {
   const { base, shutdown, ctx } = ownerCtx;
+  if (
+    input.cwd !== undefined &&
+    !sameDirectory(resolveCwd(parentExecutionCwd(ownerCtx), input.cwd), launch.cwd)
+  ) {
+    throw new Error(
+      `Run ${launch.id} is awaiting native admission in ${launch.cwd}; cwd cannot be changed while retrying an unadmitted run.`,
+    );
+  }
   const claim = inspectActorClaim(base, launch);
   const command = read(
     path.join(conversation(base, launch), "commands", `${launch.id}.json`),
@@ -186,12 +215,56 @@ function continueLiveGuidance(
   });
 }
 
+function rejectGuidanceCwdChange(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  cwd: string | undefined,
+): void {
+  if (
+    cwd !== undefined &&
+    !sameDirectory(resolveCwd(parentExecutionCwd(ownerCtx), cwd), launch.cwd)
+  ) {
+    throw new Error(
+      `Cannot change cwd while steering a live or paused child run (${launch.id}). cwd can only be changed when resuming a settled run.`,
+    );
+  }
+}
+
+async function continueSettled(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  input: RunsInput & { prompt: string },
+): Promise<ToolReply> {
+  const { base, shutdown, ctx } = ownerCtx;
+  const targetCwd = resolveContinuationCwd(ownerCtx, launch, input);
+  parkFailure(base, launch);
+  const cwdChanged = !sameDirectory(targetCwd, launch.cwd);
+  const trusted = cwdChanged
+    ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
+    : undefined;
+  const next = successor(base, launch, input.prompt, {
+    overseer: ownerCtx.activeOverseer(launch),
+    ...(cwdChanged ? { cwd: targetCwd, trusted } : {}),
+  });
+  if (!next) {
+    return renderReceipt(base, latest(base, launch), ctx, {
+      receipt: "existing-successor",
+    });
+  }
+  enqueue(base, next, { action: "run" });
+  if (cwdChanged && possiblyLive(inspectActorClaim(base, launch))) {
+    requestStop(base, launch);
+  }
+  await ensureActor(base, next, shutdown);
+  return renderReceipt(base, next, ctx, { receipt: "continuation" });
+}
+
 async function continueRun(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   input: RunsInput,
 ): Promise<ToolReply> {
-  const { base, shutdown, ctx } = ownerCtx;
+  const { base } = ownerCtx;
   if (!fs.existsSync(launch.sessionFile)) {
     throw new Error("Missing saved native session; no process was launched.");
   }
@@ -204,23 +277,13 @@ async function continueRun(
   }
   const claim = state.kind === "admitted" ? inspectActorClaim(base, launch) : undefined;
   if (continuationDecision(state, possiblyLive(claim)) === "guidance") {
+    rejectGuidanceCwdChange(ownerCtx, launch, input.cwd);
     return continueLiveGuidance(ownerCtx, launch, input.prompt);
   }
   if (input.prompt === undefined) {
     throw new Error(CONTINUE_PROMPT_REQUIRED);
   }
-  parkFailure(base, launch);
-  const next = successor(base, launch, input.prompt, {
-    overseer: ownerCtx.activeOverseer(launch),
-  });
-  if (!next) {
-    return renderReceipt(base, latest(base, launch), ctx, {
-      receipt: "existing-successor",
-    });
-  }
-  enqueue(base, next, { action: "run" });
-  await ensureActor(base, next, shutdown);
-  return renderReceipt(base, next, ctx, { receipt: "continuation" });
+  return continueSettled(ownerCtx, launch, { ...input, prompt: input.prompt });
 }
 
 export async function executeOwnerRuns(
@@ -228,6 +291,9 @@ export async function executeOwnerRuns(
   input: RunsInput,
 ): Promise<ToolReply> {
   const { base, owner, ctx } = ownerCtx;
+  if (input.action !== "continue" && input.cwd !== undefined) {
+    throw new Error('cwd is only supported with action: "continue".');
+  }
   if (input.action === "list") {
     const all = list(base).map((id) => launchAt(base, id, owner));
     return renderInventory(base, all, ctx, input);

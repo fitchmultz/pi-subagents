@@ -71,7 +71,8 @@ invocation exits after its final turn and stops any remaining children.
 - `continue` steers a live/paused child or resumes a completed child conversation
   as an immutable successor (keeping its saved effort). On a paused overseer
   checkpoint, omit `prompt` to approve and resume cleanly, or supply `prompt` to
-  steer with corrections before the child's next turn.
+  steer with corrections before the child's next turn. When resuming a settled run
+  whose original directory was deleted, pass `cwd` to resume in an existing directory.
 - `stop` requests termination (and releases any active checkpoint pause). Inspect
   actual process evidence; request acceptance does not prove actor or command exit.
 

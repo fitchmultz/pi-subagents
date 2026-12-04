@@ -16,7 +16,7 @@ import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadSDK, rememberSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, UsageIndex } from "./usage.ts";
-import { initializeCwd } from "./cwd.ts";
+import { initializeCwd, sameDirectory } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
@@ -352,6 +352,9 @@ class Actor {
     const launch = launchAt(this.base, command.runId, this.initial.owner);
     if (launch.rootId !== this.initial.rootId || launch.sessionFile !== this.initial.sessionFile) {
       throw new Error("Foreign conversation command.");
+    }
+    if (command.action === "run" && !sameDirectory(launch.cwd, this.initial.cwd)) {
+      return undefined;
     }
     return launch;
   }

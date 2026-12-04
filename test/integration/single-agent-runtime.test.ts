@@ -263,6 +263,7 @@ for (const phase of [
   "cwd-invalid-wrong-owner",
   "cwd-invalid-wrong-directory",
   "cwd-invalid-error",
+  "cwd-continue-override",
   "delegate-read-only",
   "launch-pre-spawn",
   "launch-preparation-failure",
@@ -640,11 +641,20 @@ nodeTest(
       assert.ok(probe.error && "code" in probe.error);
       assert.equal(probe.error.code, code);
       const launch = { ...usageLaunch(path.join(directory, "child.jsonl")), cwd };
+      const matchesBoundary = (error: unknown): boolean => {
+        if (!(error instanceof Error) || !("code" in error) || error.code !== code) {
+          return false;
+        }
+        if (code === "ENOENT" || code === "ENOTDIR") {
+          return error.message.includes(cwd) && !error.message.includes(process.execPath);
+        }
+        return true;
+      };
       await Promise.all([
-        assert.rejects(ensureActor(base, launch), { code }),
-        assert.rejects(ensureActor(base, launch), { code }),
+        assert.rejects(ensureActor(base, launch), matchesBoundary),
+        assert.rejects(ensureActor(base, launch), matchesBoundary),
       ]);
-      await assert.rejects(ensureActor(base, launch), { code });
+      await assert.rejects(ensureActor(base, launch), matchesBoundary);
       assert.equal(fs.existsSync(path.join(directory, "actor.lock")), false);
     }
     fs.mkdirSync(path.join(directory, "actor.lock"));

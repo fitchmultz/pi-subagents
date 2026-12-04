@@ -6,6 +6,7 @@ import type { Launch, Parked } from "./contracts.ts";
 import { errorText, loadSDK, type WorkingState } from "./host.ts";
 import { conversation, latest, launchAt, list, runDirectory, write } from "./storage.ts";
 import { actor as claimedActor, alive, shell, shells, wakeActor } from "./process.ts";
+import { sameDirectory } from "./cwd.ts";
 import {
   generation,
   parkedAuthority,
@@ -32,7 +33,7 @@ export type Runtime = Awaited<ReturnType<SDK["createAgentSessionRuntime"]>>;
 export type ParkOutcome = "resident" | "exit-parked" | "exit-failed";
 type SessionManager = Parameters<SDK["createAgentSessionRuntime"]>[1]["sessionManager"];
 type OpenSource =
-  | { readonly kind: "journal" }
+  | { readonly kind: "journal"; readonly obsoleteParked?: Parked | undefined }
   | { readonly kind: "parked"; readonly state: string; readonly saved: WorkingState };
 type RestorePhase =
   | { readonly kind: "unopened" }
@@ -193,13 +194,27 @@ export class Parking {
     return this.restore.kind !== "unopened";
   }
   /** Parked authority is exact state or nothing; never a journal-only reopen. */
+  private cwdChanged(): boolean {
+    if (this.launch.predecessor === undefined || this.launch.rootId === this.launch.id) {
+      return false;
+    }
+    return !sameDirectory(
+      launchAt(this.base, this.launch.predecessor, this.launch.owner).cwd,
+      this.launch.cwd,
+    );
+  }
   open(): SessionManager {
     const { sdk, launch } = this;
     const { openWorkingSession: restore } = sdk;
-    const parked = parkedState(this.dir, launch, restore && sdk.readWorkingSession);
+    const changed = this.cwdChanged();
+    const parked = changed
+      ? undefined
+      : parkedState(this.dir, launch, restore && sdk.readWorkingSession);
     this.restore = {
       kind: "opening",
-      source: parked ? { kind: "parked", ...parked } : { kind: "journal" },
+      source: parked
+        ? { kind: "parked", ...parked }
+        : { kind: "journal", ...(changed ? { obsoleteParked: parkedAuthority(this.dir) } : {}) },
     };
     if (!parked || !restore) {
       return sdk.SessionManager.open(
@@ -219,6 +234,9 @@ export class Parking {
     if (source.kind === "parked") {
       fs.rmSync(this.file);
       fs.rmSync(source.state, { force: true });
+    } else if (source.obsoleteParked !== undefined) {
+      fs.rmSync(this.file, { force: true });
+      fs.rmSync(source.obsoleteParked.state, { force: true });
     }
     this.restore = { kind: "adopted", source };
   }
