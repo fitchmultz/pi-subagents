@@ -9,9 +9,11 @@ import { pathToFileURL } from "node:url";
 import {
   CustomMessageComponent,
   DefaultResourceLoader,
+  type ExtensionAPI,
   initTheme,
   keyHint,
   keyText,
+  type MessageRenderer,
   SessionManager,
   SettingsManager,
   type Theme,
@@ -51,11 +53,20 @@ function makeTempSessionDir(t: TestContext, prefix: string): string {
 
 nodeDescribe("lazy extension factory startup", () => {
   nodeIt(
-    "registers --resume renderers, /agents, and --overseer / /overseer* synchronously before session_start",
+    "uses native CustomMessageComponent before session_start and upgrades to compact cards on session_start",
     async (t) => {
       assert.equal(extension.constructor.name, "Function");
       const theme = resolveTheme();
       const cwd = makeTempSessionDir(t, "ps-lazy-resume-");
+      const messageTypes = [
+        "agent-completion",
+        "agent-escalation",
+        "overseer-note",
+        "subagent-notify",
+        "intercom_message",
+        "subagent-human-message",
+      ];
+      let syncChecked = false;
       const loader = new DefaultResourceLoader({
         cwd,
         agentDir: getPiAgentDir(),
@@ -65,9 +76,70 @@ nodeDescribe("lazy extension factory startup", () => {
         noPromptTemplates: true,
         noThemes: true,
         noContextFiles: true,
-        extensionFactories: [extension],
+        extensionFactories: [
+          (pi: ExtensionAPI) => {
+            const syncMessageRenderers = new Map<string, MessageRenderer>();
+            extension({
+              ...pi,
+              registerMessageRenderer(customType, renderer) {
+                syncMessageRenderers.set(customType, (message, options, renderTheme) =>
+                  renderer(
+                    {
+                      role: "custom",
+                      customType: message.customType,
+                      content: message.content,
+                      display: message.display,
+                      timestamp: message.timestamp,
+                    },
+                    options,
+                    renderTheme,
+                  ),
+                );
+                pi.registerMessageRenderer(customType, renderer);
+              },
+            });
+
+            // Synchronously before import("./shared/compact-cards.ts") can resolve, every
+            // registered delegate returns undefined so CustomMessageComponent uses native rendering.
+            for (const type of messageTypes) {
+              const renderer = syncMessageRenderers.get(type);
+              assert.ok(renderer !== undefined, `missing synchronous message renderer ${type}`);
+              assert.equal(
+                renderer(
+                  {
+                    role: "custom",
+                    customType: type,
+                    content: Array.from({ length: 7 }, (_, i) => `line-${i + 1}`).join("\n"),
+                    display: true,
+                    timestamp: 1,
+                  },
+                  { expanded: false, outputPad: 1, keyHint, keyText },
+                  theme,
+                ),
+                undefined,
+                `expected pre-load message renderer for ${type} to return undefined`,
+              );
+            }
+
+            const preLoadCard = new CustomMessageComponent(
+              {
+                role: "custom",
+                customType: "agent-completion",
+                content: Array.from({ length: 7 }, (_, i) => `line-${i + 1}`).join("\n"),
+                display: true,
+                timestamp: 1,
+              },
+              syncMessageRenderers.get("agent-completion"),
+            );
+            const preLoadText = preLoadCard.render(80).map(stripTerminalSequences).join("\n");
+            assert.match(preLoadText, /\[agent-completion\]/);
+            assert.match(preLoadText, /line-7/);
+            syncChecked = true;
+          },
+        ],
       });
       await loader.reload();
+      assert.equal(syncChecked, true);
       const loaded = loader.getExtensions();
       assert.deepEqual(loaded.errors, []);
       const registered = loaded.extensions.at(0);
@@ -78,14 +150,7 @@ nodeDescribe("lazy extension factory startup", () => {
       for (const command of ["agents", "overseer", "overseer-model", "overseer-judge"]) {
         assert.ok(registered.commands.has(command), `missing synchronous command ${command}`);
       }
-      for (const type of [
-        "agent-completion",
-        "agent-escalation",
-        "overseer-note",
-        "subagent-notify",
-        "intercom_message",
-        "subagent-human-message",
-      ]) {
+      for (const type of messageTypes) {
         assert.ok(
           registered.messageRenderers.has(type),
           `missing synchronous message renderer ${type}`,
@@ -94,21 +159,6 @@ nodeDescribe("lazy extension factory startup", () => {
       for (const tool of ["delegate", "agent_runs", "intercom"]) {
         assert.ok(registered.tools.has(tool), `missing synchronous tool ${tool}`);
       }
-
-      // Before compact-cards resolves, the registered delegate returns undefined so Pi's native CustomMessageComponent default renders cleanly.
-      const preStartCard = new CustomMessageComponent(
-        {
-          role: "custom",
-          customType: "agent-completion",
-          content: Array.from({ length: 7 }, (_, i) => `line-${i + 1}`).join("\n"),
-          display: true,
-          timestamp: 1,
-        },
-        registered.messageRenderers.get("agent-completion"),
-      );
-      const preStartText = preStartCard.render(80).map(stripTerminalSequences).join("\n");
-      assert.match(preStartText, /\[agent-completion\]/);
-      assert.match(preStartText, /line-1/);
 
       const delegateTool = registered.tools.get("delegate");
       assert.ok(delegateTool?.definition.renderResult !== undefined);

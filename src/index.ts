@@ -27,6 +27,9 @@ function textContent(
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
+// InteractiveMode awaits session_start (ensureLoaded()) before renderInitialMessages(), so
+// wrapPlainLines only serves direct SDK/unit renderResult calls invoked before session_start,
+// trading wide-grapheme column accuracy there to avoid eager @earendil-works/pi-tui startup cost.
 function wrapPlainLines(text: string, width: number): string[] {
   const maxWidth = Math.max(1, width);
   const lines: string[] = [];
