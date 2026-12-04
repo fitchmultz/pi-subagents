@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.87 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(smoke): pass --allow-net under --permission when Node supports it (#537) ([e6b4ffe](https://github.com/fitchmultz/pi-subagents/commit/e6b4ffe40b274d889dc7726f5f0706bba62d1e6f))
+
+### What's Changed
+
+- Pass --allow-net under --permission on Node 26 in native package smoke by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/537
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.86...v0.52.87
+
 ## 0.52.86 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
