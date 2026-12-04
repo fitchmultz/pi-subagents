@@ -10,6 +10,7 @@ import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
 import { backgroundCommands } from "../../src/agent/background-work.ts";
 import { childRuntime } from "../../src/agent/child-runtime.ts";
+import { changeWorkingDirExtension } from "../../src/agent/cwd.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import { assertValid } from "../../src/shared/schema.ts";
@@ -26,6 +27,7 @@ const capturedRequestValidator = compile(
     {
       prompt: str(),
       declared: arr(str()),
+      askDeclaration: opt(obj({ name: str(), description: str() }, { open: true })),
       nativeToolSupport: opt(str()),
       systemMessages: arr(
         obj(
@@ -67,6 +69,7 @@ export default function fixture(pi) {
       JSON.stringify({
         prompt,
         declared: getCurrentTools(context.messages).map((t) => t.name),
+        askDeclaration: getCurrentTools(context.messages).find((t) => t.name === "ask_question"),
         nativeToolSupport: piAi.getMidConvoToolSupport?.(model),
         systemMessages,
       }) + "\\n",
@@ -77,7 +80,42 @@ export default function fixture(pi) {
         [
           fauxToolCall("delegate", { prompt: "UNAUTHORIZED_CHILD" }, { id: "tc-delegate" }),
           fauxToolCall("agent_runs", { action: "list" }, { id: "tc-runs" }),
+          fauxToolCall(
+            "ask_question",
+            { questions: [{ question: "Which?", options: ["A", "B"] }] },
+            { id: "tc-ask" },
+          ),
         ],
+        { stopReason: "toolUse" },
+      );
+    }
+    if (prompt === "TRY_NOTES_READONLY" && results.length === 0) {
+      return fauxAssistantMessage(
+        [
+          fauxToolCall("notes", { op: "list" }, { id: "tc-notes-list" }),
+          fauxToolCall("notes", { op: "read", path: "task.md" }, { id: "tc-notes-read" }),
+          fauxToolCall("notes", { op: "search", query: "goal" }, { id: "tc-notes-search" }),
+          fauxToolCall(
+            "notes",
+            { op: "write", path: "task.md", content: "MUTATED" },
+            { id: "tc-notes-write" },
+          ),
+          fauxToolCall(
+            "notes",
+            { op: "append", path: "task.md", content: "APPENDED" },
+            { id: "tc-notes-append" },
+          ),
+          fauxToolCall("notes", { op: "delete", path: "task.md" }, { id: "tc-notes-delete" }),
+        ],
+        { stopReason: "toolUse" },
+      );
+    }
+    if (
+      prompt === "CHANGE_DIR" && results.length === 0 &&
+      getCurrentTools(context.messages).some((tool) => tool.name === "change_dir")
+    ) {
+      return fauxAssistantMessage(
+        [fauxToolCall("change_dir", { path: ".." }, { id: "tc-cwd" })],
         { stopReason: "toolUse" },
       );
     }
@@ -167,6 +205,62 @@ export default function fixture(pi) {
       execute: () => Promise.resolve({ content: [{ type: "text", text: name }], details: undefined }),
     });
   }
+
+  const askTool = {
+    name: "ask_question",
+    label: "Ask Question",
+    description: "Ask the user a structured question",
+    parameters: {
+      type: "object",
+      properties: { questions: { type: "array" } },
+      additionalProperties: false,
+    },
+    execute: () =>
+      Promise.resolve({ content: [{ type: "text", text: "UNBLOCKED_ASK" }], details: undefined }),
+  };
+  const askMode = process.env.PI_TEST_ASK_EXPOSURE_MODE;
+  if (askMode !== "parent-only" || !process.env.PI_INTERCOM_PARENT_SESSION_ID) {
+    pi.registerTool(askTool);
+    pi.on("input", (event) => {
+      if (event.text === "PARENT_REVISED_ASK") {
+        pi.registerTool({ ...askTool, description: "Ask a revised question" });
+      }
+    });
+    if (askMode !== "always-direct") {
+      let askExposure = "direct";
+      const reconcileAsk = (_event, ctx) => {
+        const next = ctx.hasUI ? "direct" : "hidden";
+        if (next !== askExposure) {
+          askExposure = next;
+          pi.registerTool({ ...askTool, exposure: askExposure });
+        }
+      };
+      pi.on("session_start", reconcileAsk);
+      pi.on("before_agent_start", reconcileAsk);
+    }
+  }
+
+  pi.registerTool({
+    name: "notes",
+    label: "Notes",
+    description: "Durable task notes",
+    parameters: {
+      type: "object",
+      properties: {
+        op: { type: "string", enum: ["list", "read", "write", "append", "search", "delete"] },
+        path: { type: "string" },
+        content: { type: "string" },
+        query: { type: "string" },
+      },
+      required: ["op"],
+      additionalProperties: false,
+    },
+    execute: (_id, input) =>
+      Promise.resolve({
+        content: [{ type: "text", text: "NOTES_OK:" + String(input.op) }],
+        details: undefined,
+      }),
+  });
 }
 `;
   fs.writeFileSync(file, source, "utf8");
@@ -223,6 +317,8 @@ async function runParentTurn(
     readonly parentDir: string;
     readonly provider: string;
     readonly model: string;
+    readonly parentHasUI?: boolean | undefined;
+    readonly reviseParentAsk?: boolean | undefined;
   },
 ) {
   const prevRoot = process.env.PI_INTERCOM_ROOT_SESSION_ID;
@@ -234,6 +330,7 @@ async function runParentTurn(
       projectTrusted: true,
     });
     const jobs = backgroundCommands(sdk);
+    const cwdExtension = changeWorkingDirExtension(sdk);
     const services = await sdk.createAgentSessionServices({
       cwd: options.cwd,
       agentDir: options.agentDir,
@@ -249,6 +346,16 @@ async function runParentTurn(
           { name: "tool_search", builtin: true, factory: sdk.createToolSearchExtension() },
           { name: "mcp", builtin: true, factory: sdk.createMcpExtension() },
           ...(jobs ? [{ name: "background-command", builtin: true, factory: jobs }] : []),
+          ...(cwdExtension
+            ? [
+                {
+                  name: "change-working-dir",
+                  replaceable: true,
+                  builtin: true,
+                  factory: cwdExtension,
+                },
+              ]
+            : []),
         ],
       },
     });
@@ -262,8 +369,20 @@ async function runParentTurn(
       thinkingLevel: "off",
     });
     try {
-      await session.bindExtensions({ mode: "print" });
+      const uiContext =
+        options.parentHasUI === false
+          ? undefined
+          : {
+              ...session.extensionRunner.getUIContext(),
+              select: () => Promise.resolve(undefined),
+            };
+      await session.bindExtensions(
+        uiContext === undefined ? { mode: "print" } : { mode: "rpc", uiContext },
+      );
       await session.prompt("PARENT_TURN", { expandPromptTemplates: false });
+      if (options.reviseParentAsk === true) {
+        await session.prompt("PARENT_REVISED_ASK", { expandPromptTemplates: false });
+      }
       await session.waitForIdle();
       return {
         sessionId: sessionManager.getSessionId(),
@@ -290,8 +409,25 @@ async function runChildScenario(
     readonly provider: string;
     readonly model: string;
     readonly prompt: string;
+    readonly readOnly?: boolean | undefined;
+    readonly parentHasUI?: boolean | undefined;
+    readonly askExposureMode?: "dynamic-ui" | "always-direct" | "parent-only" | undefined;
+    readonly reviseParentAsk?: boolean | undefined;
   },
 ) {
+  const prevAskMode = process.env.PI_TEST_ASK_EXPOSURE_MODE;
+  if (options.askExposureMode !== undefined) {
+    process.env.PI_TEST_ASK_EXPOSURE_MODE = options.askExposureMode;
+  } else {
+    delete process.env.PI_TEST_ASK_EXPOSURE_MODE;
+  }
+  t.after(() => {
+    if (prevAskMode === undefined) {
+      delete process.env.PI_TEST_ASK_EXPOSURE_MODE;
+    } else {
+      process.env.PI_TEST_ASK_EXPOSURE_MODE = prevAskMode;
+    }
+  });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-cache-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "project");
@@ -333,6 +469,8 @@ async function runChildScenario(
       parentDir,
       provider: options.provider,
       model: options.model,
+      parentHasUI: options.parentHasUI,
+      reviseParentAsk: options.reviseParentAsk,
     });
     owner = parent.sessionId;
     inherited = parent.branch;
@@ -367,6 +505,7 @@ async function runChildScenario(
     model: options.model,
     thinking: "off",
     trusted: true,
+    ...(options.readOnly === true ? { readOnly: true } : {}),
     createdAt: Date.now(),
   };
 
@@ -400,8 +539,16 @@ async function runChildScenario(
   const requests = readCapturedRequests(logFile);
   return {
     hostExposes,
+    hasBuiltinCwd: typeof sdk.createChangeWorkingDirExtension === "function",
+    cwdOwners: runtime.services.resourceLoader
+      .getExtensions()
+      .extensions.filter((extension) => extension.tools.has("change_dir"))
+      .map((extension) => extension.path),
+    root,
     settingsManager: runtime.services.settingsManager,
-    parentRequest: requests.find((r) => r.prompt === "PARENT_TURN"),
+    parentRequest: requests.findLast(
+      (r) => r.prompt === "PARENT_TURN" || r.prompt === "PARENT_REVISED_ASK",
+    ),
     childRequests: requests.filter((r) => r.prompt === options.prompt),
     toolResults: runtime.session.messages.filter(isToolResult),
   };
@@ -425,6 +572,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       assert.deepEqual(firstRequest.declared, expectedDeclared);
       assert.equal(firstRequest.declared.includes("delegate"), true);
       assert.equal(firstRequest.declared.includes("agent_runs"), true);
+      assert.equal(firstRequest.declared.includes("ask_question"), true);
       assert.equal(firstRequest.declared.includes("exposure_probe"), true);
 
       const laterSystems = firstRequest.systemMessages.slice(1);
@@ -442,9 +590,13 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
 
       const delegateResult = result.toolResults.find((m) => m.toolName === "delegate");
       const runsResult = result.toolResults.find((m) => m.toolName === "agent_runs");
-      assert.ok(delegateResult !== undefined && runsResult !== undefined);
+      const askResult = result.toolResults.find((m) => m.toolName === "ask_question");
+      assert.ok(
+        delegateResult !== undefined && runsResult !== undefined && askResult !== undefined,
+      );
       assert.equal(delegateResult.isError, true);
       assert.equal(runsResult.isError, true);
+      assert.equal(askResult.isError, true);
       assert.match(
         JSON.stringify(delegateResult.content),
         /Only (?:a main session|main sessions) may delegate/u,
@@ -453,6 +605,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
         JSON.stringify(runsResult.content),
         /Only (?:a main session|main sessions) may delegate/u,
       );
+      assert.match(JSON.stringify(askResult.content), /ask_question/u);
     });
   }
 
@@ -477,13 +630,14 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       const removesTools = parentRequest.nativeToolSupport === "changes";
       assert.equal(firstRequest.declared.includes("delegate"), !removesTools);
       assert.equal(firstRequest.declared.includes("agent_runs"), !removesTools);
+      assert.equal(firstRequest.declared.includes("ask_question"), !removesTools);
       const removed = firstRequest.systemMessages
         .slice(1)
         .flatMap((message) => message.toolsRemoved ?? [])
         .map((tool) => tool.name)
-        .filter((name) => name === "delegate" || name === "agent_runs")
+        .filter((name) => name === "delegate" || name === "agent_runs" || name === "ask_question")
         .sort();
-      assert.deepEqual(removed, removesTools ? ["agent_runs", "delegate"] : []);
+      assert.deepEqual(removed, removesTools ? ["agent_runs", "ask_question", "delegate"] : []);
       if (removesTools && result.hostExposes) {
         assert.equal(readToolExposureSetting(result.settingsManager, "exposure_probe"), "deferred");
         assert.equal(readToolExposureSetting(result.settingsManager, "hidden_probe"), "hidden");
@@ -536,22 +690,59 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
   );
 
   nodeIt(
-    "preserves parent delegate/agent_runs on additions-only models whose tool removals cannot stay cached",
+    "preserves parent tools, including a revised ask_question, on additions-only forks",
     async (t) => {
       const result = await runChildScenario(t, {
         context: "fork",
         provider: "fork-cache-responses-additions",
         model: "gpt-additions-only",
         prompt: "TRY_DELEGATE_AND_RUNS",
+        reviseParentAsk: true,
       });
       const firstRequest = result.childRequests[0];
       assert.ok(firstRequest !== undefined, "expected Turn 1 provider request");
       assert.equal(firstRequest.declared.includes("delegate"), true);
       assert.equal(firstRequest.declared.includes("agent_runs"), true);
+      assert.equal(
+        result.parentRequest?.systemMessages
+          .slice(1)
+          .flatMap((message) => message.toolsAdded ?? [])
+          .some((tool) => tool.name === "ask_question"),
+        true,
+        "the parent revised ask_question after its first turn",
+      );
+      assert.equal(firstRequest.askDeclaration?.description, "Ask a revised question");
       const delegateResult = result.toolResults.find((m) => m.toolName === "delegate");
       assert.equal(delegateResult?.isError, true);
     },
   );
+
+  nodeIt("replays and blocks ask_question when only the parent registered it", async (t) => {
+    const result = await runChildScenario(t, {
+      context: "fork",
+      provider: "fork-cache-google-generative-ai",
+      model: "gemini-4-neon",
+      prompt: "TRY_DELEGATE_AND_RUNS",
+      askExposureMode: "parent-only",
+    });
+    const firstChild = result.childRequests[0];
+    const parentAsk = result.parentRequest?.askDeclaration;
+    assert.ok(firstChild !== undefined && parentAsk !== undefined);
+    assert.deepEqual(firstChild.askDeclaration, parentAsk);
+    assert.equal(
+      firstChild.systemMessages
+        .slice(1)
+        .some(
+          ({ toolsAdded, toolsRemoved }) =>
+            toolsAdded?.some(({ name }) => name === "ask_question") === true ||
+            toolsRemoved?.some(({ name }) => name === "ask_question") === true,
+        ),
+      false,
+    );
+    const askResult = result.toolResults.find((message) => message.toolName === "ask_question");
+    assert.equal(askResult?.isError, true);
+    assert.match(JSON.stringify(askResult.content), /run headless without a user dialog UI/u);
+  });
 
   nodeIt(
     "keeps forked children on OpenAI Responses models with supportsAdditionalTools hiding delegate/agent_runs",
@@ -566,6 +757,94 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       assert.ok(firstRequest !== undefined, "expected Turn 1 provider request");
       assert.equal(firstRequest.declared.includes("delegate"), false);
       assert.equal(firstRequest.declared.includes("agent_runs"), false);
+      assert.equal(firstRequest.declared.includes("ask_question"), false);
     },
   );
+
+  nodeIt(
+    "hides ask_question on fresh children and mid-convo-capable forks even when ask-question registers direct in headless children",
+    async (t) => {
+      const fresh = await runChildScenario(t, {
+        context: "fresh",
+        provider: "fork-cache-google-generative-ai",
+        model: "gemini-4-neon",
+        prompt: "FRESH_ALWAYS_DIRECT_ASK",
+        askExposureMode: "always-direct",
+      });
+      assert.equal(fresh.childRequests[0]?.declared.includes("ask_question"), false);
+
+      const claudeFork = await runChildScenario(t, {
+        context: "fork",
+        provider: "fork-cache-anthropic",
+        model: "claude-mid-convo",
+        prompt: "CLAUDE_FORK_ALWAYS_DIRECT_ASK",
+        askExposureMode: "always-direct",
+      });
+      assert.equal(claudeFork.parentRequest?.declared.includes("ask_question"), true);
+      assert.equal(claudeFork.childRequests[0]?.declared.includes("ask_question"), false);
+    },
+  );
+
+  nodeIt(
+    "does not add ask_question to a non-mid-convo fork when a headless parent never declared it",
+    async (t) => {
+      const result = await runChildScenario(t, {
+        context: "fork",
+        provider: "fork-cache-google-generative-ai",
+        model: "gemini-4-neon",
+        prompt: "HEADLESS_PARENT_FORK",
+        parentHasUI: false,
+      });
+      const firstChild = result.childRequests[0];
+      assert.ok(firstChild !== undefined);
+      assert.equal(result.parentRequest?.declared.includes("ask_question"), false);
+      assert.equal(firstChild.declared.includes("ask_question"), false);
+      for (const sys of firstChild.systemMessages.slice(1)) {
+        assert.deepEqual(sys.toolsAdded ?? [], []);
+      }
+    },
+  );
+
+  for (const context of ["fresh", "fork"] as const) {
+    nodeIt(`loads the host's built-in change_dir once in a ${context} child`, async (t) => {
+      const result = await runChildScenario(t, {
+        context,
+        provider: "fork-cache-google-generative-ai",
+        model: "gemini-4-neon",
+        prompt: "CHANGE_DIR",
+      });
+      assert.deepEqual(
+        result.cwdOwners,
+        result.hasBuiltinCwd ? ["builtin:change-working-dir"] : [],
+      );
+      const call = result.toolResults.find((message) => message.toolName === "change_dir");
+      if (result.hasBuiltinCwd) {
+        assert.equal(call?.isError, false);
+        assert.deepEqual(call.details, { cwd: fs.realpathSync(result.root) });
+      } else {
+        assert.equal(call, undefined);
+      }
+    });
+    nodeIt(`allows only notes list/read/search in readOnly ${context} children`, async (t) => {
+      const result = await runChildScenario(t, {
+        context,
+        provider: "fork-cache-google-generative-ai",
+        model: "gemini-4-neon",
+        prompt: "TRY_NOTES_READONLY",
+        readOnly: true,
+      });
+      const notesResults = result.toolResults.filter((m) => m.toolName === "notes");
+      assert.equal(notesResults.length, 6);
+      const byId = new Map(notesResults.map((m) => [m.toolCallId, m]));
+      assert.equal(byId.get("tc-notes-list")?.isError, false);
+      assert.equal(byId.get("tc-notes-read")?.isError, false);
+      assert.equal(byId.get("tc-notes-search")?.isError, false);
+      assert.equal(byId.get("tc-notes-write")?.isError, true);
+      assert.equal(byId.get("tc-notes-append")?.isError, true);
+      assert.equal(byId.get("tc-notes-delete")?.isError, true);
+      assert.match(JSON.stringify(byId.get("tc-notes-delete")?.content), /readOnly: true.*notes/u);
+      assert.match(JSON.stringify(byId.get("tc-notes-write")?.content), /readOnly: true.*notes/u);
+      assert.match(JSON.stringify(byId.get("tc-notes-append")?.content), /readOnly: true.*notes/u);
+    });
+  }
 });

@@ -26,7 +26,7 @@ export const delegateSchema = Type.Object(
     readOnly: Type.Optional(
       Type.Boolean({
         description:
-          "When true, disable file-editing tools for this child (use for research, audits, or review; shell commands are not OS-sandboxed).",
+          "When true, disable file-editing tools and limit notes to list, read, and search (use for research, audits, or review; shell commands are not OS-sandboxed).",
       }),
     ),
   },

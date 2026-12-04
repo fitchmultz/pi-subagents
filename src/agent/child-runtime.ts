@@ -2,25 +2,29 @@ import * as fs from "node:fs";
 import { findPackageJSON } from "node:module";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type * as PiAI from "@earendil-works/pi-ai";
+import type { Api, Model, Tool } from "@earendil-works/pi-ai";
 import type {
   CreateAgentSessionRuntimeFactory,
   Extension,
   ExtensionAPI,
   ExtensionContext,
+  SessionEntry,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "./contracts.ts";
 import type { loadSDK, WorkingState } from "./host.ts";
 import { shellCommand } from "./process.ts";
-import { localCwdOwner } from "./cwd.ts";
+import { changeWorkingDirExtension, localCwdOwner } from "./cwd.ts";
 import type { ToolEvent } from "./observation-state.ts";
 import { backgroundCommands } from "./background-work.ts";
 import type { OverseerSentinel } from "./overseer-sentinel.ts";
-import { recordAt, type UnknownRecord } from "../shared/unknown.ts";
+import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 
 const EDIT_TOOLS = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
-const CHILD_GUARDED_TOOLS = new Set(["delegate", "agent_runs"]);
+const CHILD_GUARDED_TOOLS = new Set(["delegate", "agent_runs", "ask_question"]);
+const ASK_QUESTION_BLOCKED =
+  "Delegated subagents run headless without a user dialog UI and cannot call ask_question; report any open decision back to the parent session.";
 const NON_MID_CONVO_TOOL_APIS = new Set([
   "google-generative-ai",
   "google-interactions",
@@ -34,42 +38,34 @@ const RESPONSES_TOOL_APIS = new Set([
 ]);
 
 type MidConvoToolSupportFn = (model: Model<Api>) => unknown;
-const hostToolSupportCache = new Map<string, Promise<MidConvoToolSupportFn | undefined>>();
+type HostTools = Pick<typeof PiAI, "getCurrentTools" | "declarationsEqual"> & {
+  readonly getMidConvoToolSupport?: MidConvoToolSupportFn;
+};
 
-async function loadHostMidConvoToolSupport(
-  sdkRoot: string,
-): Promise<MidConvoToolSupportFn | undefined> {
-  const cached = hostToolSupportCache.get(sdkRoot);
-  if (cached !== undefined) {
-    return cached;
+function isHostTools(value: unknown): value is HostTools {
+  return (
+    isRecord(value) &&
+    typeof value.getCurrentTools === "function" &&
+    typeof value.declarationsEqual === "function" &&
+    (value.getMidConvoToolSupport === undefined ||
+      typeof value.getMidConvoToolSupport === "function")
+  );
+}
+
+async function loadHostTools(sdkRoot: string): Promise<HostTools> {
+  const manifest = findPackageJSON(
+    "@earendil-works/pi-ai",
+    pathToFileURL(path.join(sdkRoot, "dist/index.js")),
+  );
+  if (manifest === undefined) {
+    throw new Error(`Cannot locate @earendil-works/pi-ai for Pi host ${sdkRoot}`);
   }
-  const loader = (async (): Promise<MidConvoToolSupportFn | undefined> => {
-    try {
-      const manifest = findPackageJSON(
-        "@earendil-works/pi-ai",
-        pathToFileURL(path.join(sdkRoot, "dist/index.js")),
-      );
-      if (manifest === undefined) {
-        return undefined;
-      }
-      const entry = pathToFileURL(path.join(path.dirname(manifest), "dist/index.js")).href;
-      const mod: unknown = await import(entry);
-      const fn: unknown =
-        typeof mod === "object" && mod !== null
-          ? Reflect.get(mod, "getMidConvoToolSupport")
-          : undefined;
-      return typeof fn === "function"
-        ? (model): unknown => {
-            const result: unknown = Reflect.apply(fn, mod, [model]);
-            return result;
-          }
-        : undefined;
-    } catch {
-      return undefined;
-    }
-  })();
-  hostToolSupportCache.set(sdkRoot, loader);
-  return loader;
+  const entry = pathToFileURL(path.join(path.dirname(manifest), "dist/index.js")).href;
+  const tools: unknown = await import(entry);
+  if (!isHostTools(tools)) {
+    throw new Error(`Missing native tool declaration helpers at ${entry}`);
+  }
+  return tools;
 }
 
 function supportsMidConvoToolChanges(
@@ -101,18 +97,98 @@ function shouldPreserveParentTools(
   return launch.context === "fork" && !supportsMidConvoToolChanges(model, sharedSupport);
 }
 
-function exposeGuardedTools(extensions: readonly Extension[]): void {
-  for (const extension of extensions) {
-    for (const name of CHILD_GUARDED_TOOLS) {
-      const registered = extension.tools.get(name);
-      if (registered?.definition.exposure === "hidden") {
-        extension.tools.set(name, {
-          ...registered,
-          definition: { ...registered.definition, exposure: "direct" },
-        });
-      }
+type BranchReader = {
+  readonly getBranch: (
+    fromId?: string,
+    options?: { readonly images: "defer" },
+  ) => readonly SessionEntry[];
+};
+
+function parentToolDeclarations(
+  sessionManager: BranchReader,
+  { getCurrentTools }: HostTools,
+): ReadonlyMap<string, Tool | undefined> {
+  const messages = sessionManager
+    .getBranch(undefined, { images: "defer" })
+    .flatMap((entry) =>
+      entry.type === "message" && entry.message.role === "system" ? [entry.message] : [],
+    );
+  return messages.length === 0
+    ? new Map([...CHILD_GUARDED_TOOLS].map((name) => [name, undefined]))
+    : new Map(getCurrentTools(messages).map((tool) => [tool.name, tool]));
+}
+
+function reconcileExtensionTools(
+  extension: Extension,
+  preserved: ReadonlyMap<string, Tool | undefined>,
+  { declarationsEqual }: HostTools,
+): boolean {
+  let changed = false;
+  for (const [name, registered] of extension.tools) {
+    const current = registered.definition.exposure ?? "direct";
+    let target = current;
+    if (CHILD_GUARDED_TOOLS.has(name)) {
+      target = preserved.has(name) ? "direct" : "hidden";
+    }
+    const parent = preserved.get(name);
+    if (
+      current !== target ||
+      (parent !== undefined && !declarationsEqual(registered.definition, parent))
+    ) {
+      const { constrainedSampling: _sampling, ...local } = registered.definition;
+      extension.tools.set(name, {
+        ...registered,
+        definition: {
+          ...(parent === undefined ? registered.definition : { ...local, ...parent }),
+          exposure: target,
+        },
+      });
+      changed = true;
     }
   }
+  return changed;
+}
+
+function reconcileForkTools(
+  extensions: readonly Extension[],
+  preserved: ReadonlyMap<string, Tool | undefined>,
+  tools: HostTools,
+  refresh?: () => void,
+): void {
+  let changed = false;
+  for (const extension of extensions) {
+    if (reconcileExtensionTools(extension, preserved, tools)) {
+      changed = true;
+    }
+  }
+  if (changed) {
+    refresh?.();
+  }
+}
+
+function registerMissingAskQuestion(
+  pi: ExtensionAPI | undefined,
+  extensions: readonly Extension[],
+  parentAsk: Tool | undefined,
+): (() => void) | undefined {
+  if (
+    pi === undefined ||
+    parentAsk === undefined ||
+    extensions.some((extension) => extension.tools.has(parentAsk.name))
+  ) {
+    return undefined;
+  }
+  pi.registerTool({
+    ...parentAsk,
+    label: "Ask Question",
+    execute: () => Promise.reject(new Error(ASK_QUESTION_BLOCKED)),
+  });
+  return () => {
+    const active = pi.getActiveTools();
+    if (!active.includes(parentAsk.name)) {
+      pi.setActiveTools([...active, parentAsk.name]);
+    }
+  };
 }
 
 function rewriteLocalBash(
@@ -135,6 +211,7 @@ interface GuardOptions {
   readonly activeLaunch: () => Launch;
   readonly directory: string;
   readonly token: string;
+  readonly reconcileTools: () => void;
 }
 
 const CHILD_ROLE_SECTION = [
@@ -143,11 +220,38 @@ const CHILD_ROLE_SECTION = [
 ].join("\n");
 
 const READ_ONLY_SECTION =
-  "This child is read-only (`readOnly: true`): repository file-editing tools are disabled. Do not edit files.";
+  "This child is read-only (`readOnly: true`). Do not edit files. Only `list`, `read`, and `search` are allowed on `notes`.";
+
+function blockedChildToolReason(
+  toolName: string,
+  input: UnknownRecord,
+  readOnly: boolean,
+): string | undefined {
+  if (toolName === "delegate" || toolName === "agent_runs") {
+    return "Only a main session may delegate or control children.";
+  }
+  if (toolName === "ask_question") {
+    return ASK_QUESTION_BLOCKED;
+  }
+  if (!readOnly) {
+    return undefined;
+  }
+  if (EDIT_TOOLS.has(toolName)) {
+    return "This child is read-only (readOnly: true); file-editing tools are disabled.";
+  }
+  if (toolName === "notes" && input.op !== "list" && input.op !== "read" && input.op !== "search") {
+    return 'This child is read-only (readOnly: true); only "list", "read", and "search" are allowed on notes.';
+  }
+  return undefined;
+}
 
 function guard(pi: ExtensionAPI, options: GuardOptions): void {
-  const { activeLaunch, directory, token } = options;
+  const { activeLaunch, directory, token, reconcileTools } = options;
+  pi.on("session_start", () => {
+    reconcileTools();
+  });
   pi.on("before_agent_start", (event) => {
+    reconcileTools();
     const { sections } = event.systemPromptOptions;
     sections.delegation_role =
       activeLaunch().readOnly === true
@@ -155,14 +259,13 @@ function guard(pi: ExtensionAPI, options: GuardOptions): void {
         : CHILD_ROLE_SECTION;
   });
   pi.on("tool_call", (event) => {
-    if (event.toolName === "delegate" || event.toolName === "agent_runs") {
-      return { block: true, reason: "Only a main session may delegate or control children." };
-    }
-    if (activeLaunch().readOnly === true && EDIT_TOOLS.has(event.toolName)) {
-      return {
-        block: true,
-        reason: "This child is read-only (readOnly: true); file-editing tools are disabled.",
-      };
+    const blocked = blockedChildToolReason(
+      event.toolName,
+      event.input,
+      activeLaunch().readOnly === true,
+    );
+    if (blocked !== undefined) {
+      return { block: true, reason: blocked };
     }
     rewriteLocalBash(pi, event, directory, token);
     return;
@@ -212,6 +315,8 @@ export function childRuntime(
       projectTrusted: launch.trusted,
     });
     const jobs = backgroundCommands(sdk);
+    const cwdExtension = changeWorkingDirExtension(sdk);
+    const guardedTools: { api?: ExtensionAPI; reconcile?: () => void } = {};
     const services = await sdk.createAgentSessionServices({
       ...restore,
       cwd: launch.cwd,
@@ -228,11 +333,25 @@ export function childRuntime(
           { name: "tool_search", builtin: true, factory: sdk.createToolSearchExtension() },
           { name: "mcp", builtin: true, factory: sdk.createMcpExtension() },
           ...(jobs ? [{ name: "background-command", builtin: true, factory: jobs }] : []),
+          ...(cwdExtension
+            ? [
+                {
+                  name: "change-working-dir",
+                  replaceable: true,
+                  builtin: true,
+                  factory: cwdExtension,
+                },
+              ]
+            : []),
           (pi) => {
+            guardedTools.api = pi;
             guard(pi, {
               activeLaunch: hooks.activeLaunch ?? (() => launch),
               directory: hooks.directory,
               token: hooks.token,
+              reconcileTools: () => {
+                guardedTools.reconcile?.();
+              },
             });
             hooks.sentinel?.attach(pi);
             pi.on("session_start", (_event, ctx) => {
@@ -245,7 +364,8 @@ export function childRuntime(
         ],
       },
     });
-    const diagnostics = services.resourceLoader.getExtensions().errors;
+    const loadedExtensions = services.resourceLoader.getExtensions();
+    const diagnostics = loadedExtensions.errors;
     if (diagnostics.length > 0) {
       throw new Error(`Child extension load failed: ${JSON.stringify(diagnostics)}`);
     }
@@ -256,11 +376,22 @@ export function childRuntime(
       );
     }
     exposeChildTools(services.settingsManager);
-    const sharedToolSupport =
-      launch.context === "fork" ? await loadHostMidConvoToolSupport(launch.sdk) : undefined;
-    if (shouldPreserveParentTools(launch, model, sharedToolSupport)) {
-      exposeGuardedTools(services.resourceLoader.getExtensions().extensions);
-    }
+    const tools = await loadHostTools(launch.sdk);
+    const preservedTools = shouldPreserveParentTools(launch, model, tools.getMidConvoToolSupport)
+      ? parentToolDeclarations(sessionManager, tools)
+      : new Map<string, Tool>();
+    const activateAskQuestion = registerMissingAskQuestion(
+      guardedTools.api,
+      loadedExtensions.extensions,
+      preservedTools.get("ask_question"),
+    );
+    reconcileForkTools(loadedExtensions.extensions, preservedTools, tools);
+    guardedTools.reconcile = () => {
+      reconcileForkTools(loadedExtensions.extensions, preservedTools, tools, () => {
+        loadedExtensions.runtime.refreshTools();
+      });
+      activateAskQuestion?.();
+    };
     return {
       ...(await sdk.createAgentSessionFromServices({
         ...restore,

@@ -252,9 +252,21 @@ nodeTest(
     await abandoned;
     assert.equal(stops, 1, "a check settling after its loop ended no longer acts");
 
+    write(file, { ...adopter, generation: "switched", attached: false, retainsChildren: true });
+    await check.check();
+    assert.equal(
+      stops,
+      1,
+      "a switched-away live parent retaining children keeps the child running",
+    );
+
+    write(file, { ...gone, generation: "switched-gone", attached: false, retainsChildren: true });
+    await check.check();
+    assert.equal(stops, 2, "a switched-away parent that has exited stops the retained child");
+
     attach(adopter, "new", false);
     const released = check.check();
-    assert.equal(stops, 2, "a released attachment detaches at once");
+    assert.equal(stops, 3, "a released attachment detaches at once");
     await released;
   },
 );

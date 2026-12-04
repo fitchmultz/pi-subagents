@@ -41,12 +41,34 @@ function queuedAdmissions(): Set<string> {
   store.__pi_single_agent_admissions__ = queued;
   return queued;
 }
+function bufferedCustomAdmissions(): Set<string> {
+  const store = globalThis as Record<string, unknown>;
+  const existing = store.__pi_single_agent_buffered_custom__;
+  if (isStringSet(existing)) {
+    return existing;
+  }
+  const buffered = new Set<string>();
+  store.__pi_single_agent_buffered_custom__ = buffered;
+  return buffered;
+}
 const admissions = queuedAdmissions();
+const bufferedCustom = bufferedCustomAdmissions();
 export function hold(owner: string, id: string): void {
   admissions.add(`${owner}/${id}`);
 }
 export function release(owner: string, id: string): void {
-  admissions.delete(`${owner}/${id}`);
+  const key = `${owner}/${id}`;
+  admissions.delete(key);
+  bufferedCustom.delete(key);
+}
+export function flushBuffered(owner: string): void {
+  const prefix = `${owner}/`;
+  for (const key of bufferedCustom) {
+    if (key.startsWith(prefix)) {
+      bufferedCustom.delete(key);
+      admissions.delete(key);
+    }
+  }
 }
 
 export interface ReceiptSource {
@@ -95,8 +117,9 @@ export function settle(owner: string, pending: boolean): boolean {
     return false;
   }
   let released = false;
+  const prefix = `${owner}/`;
   for (const key of admissions) {
-    if (key.startsWith(`${owner}/`)) {
+    if (key.startsWith(prefix) && !bufferedCustom.has(key)) {
       admissions.delete(key);
       released = true;
     }
@@ -124,7 +147,11 @@ export function deliver(
   const idle = ctx.isIdle();
   const lastWake = notices.findLastIndex((notice) => notice.wake !== false);
   for (const [index, notice] of notices.entries()) {
+    const key = `${notice.owner}/${notice.id}`;
     hold(notice.owner, notice.id);
+    if (!idle && notice.wake === false) {
+      bufferedCustom.add(key);
+    }
     try {
       const options =
         notice.wake === false

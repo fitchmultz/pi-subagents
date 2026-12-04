@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { attachmentSchema, type Attachment, type ProcessIdentity } from "./contracts.ts";
 import type { ManagedHost } from "./host.ts";
-import { alive, published } from "./process.ts";
+import { alive, ownIdentity, published } from "./process.ts";
 import { read, write } from "./storage.ts";
 import { OwnershipLock } from "./ownership-lock.ts";
 
@@ -36,6 +36,232 @@ export function releasesAttachment(state: AttachmentState, attachment: Attachmen
   }
 }
 
+export interface RetainedOwner {
+  readonly runtime: string;
+  readonly base: string;
+  readonly owner: string;
+  readonly ownerPid: number | undefined;
+  readonly generation: string;
+}
+
+const RETAINED_OWNERS_KEY = Symbol.for("@fitchmultz/pi-subagents/retained-owners");
+
+function isRetainedOwner(value: unknown): value is RetainedOwner {
+  if (typeof value !== "object" || value === null) {
+    return false;
+  }
+  const base: unknown = Reflect.get(value, "base");
+  const owner: unknown = Reflect.get(value, "owner");
+  const ownerPid: unknown = Reflect.get(value, "ownerPid");
+  const generation: unknown = Reflect.get(value, "generation");
+  return (
+    typeof Reflect.get(value, "runtime") === "string" &&
+    typeof base === "string" &&
+    typeof owner === "string" &&
+    (ownerPid === undefined || typeof ownerPid === "number") &&
+    typeof generation === "string"
+  );
+}
+
+function isStringMap<T>(
+  value: unknown,
+  matches: (item: unknown) => item is T,
+): value is Map<string, T> {
+  if (!(value instanceof Map)) {
+    return false;
+  }
+  const entries: Map<unknown, unknown> = value;
+  return [...entries].every(([key, item]) => typeof key === "string" && matches(item));
+}
+
+function processMap<T>(key: symbol, matches: (item: unknown) => item is T): Map<string, T> {
+  const host: Record<symbol, unknown> = globalThis;
+  const existing = host[key];
+  if (isStringMap(existing, matches)) {
+    return existing;
+  }
+  const map = new Map<string, T>();
+  host[key] = map;
+  return map;
+}
+
+function retainedOwners(): Map<string, RetainedOwner> {
+  return processMap(RETAINED_OWNERS_KEY, isRetainedOwner);
+}
+
+function updateOwnedAttachment(
+  base: string,
+  matches: (attachment: Attachment) => boolean,
+  next: (attachment: Attachment) => Attachment,
+): Attachment | undefined {
+  const attachmentFile = path.join(base, "attachment.json");
+  if (read(attachmentFile, attachmentSchema) === undefined) {
+    return undefined;
+  }
+  const lock = new OwnershipLock(base);
+  try {
+    const current = read(attachmentFile, attachmentSchema);
+    if (current === undefined || !matches(current)) {
+      return undefined;
+    }
+    const updated = next(current);
+    write(attachmentFile, updated);
+    return updated;
+  } finally {
+    lock.close();
+  }
+}
+
+/** Detach session ownership across `/new`, `/resume`, or `/fork` while keeping children running. */
+export function detachAttachment(options: {
+  readonly runtime: string;
+  readonly base: string;
+  readonly owner: string;
+  readonly ownerPid?: number | undefined;
+  readonly matches: (attachment: Attachment) => boolean;
+}): void {
+  const updated = updateOwnedAttachment(options.base, options.matches, (current) => ({
+    ...ownIdentity(options.ownerPid),
+    generation: current.generation,
+    attached: false,
+    retainsChildren: true,
+    ...(current.lifetime !== undefined ? { lifetime: current.lifetime } : {}),
+  }));
+  if (updated !== undefined) {
+    retainedOwners().set(path.resolve(options.base), {
+      base: options.base,
+      runtime: options.runtime,
+      owner: options.owner,
+      ownerPid: options.ownerPid,
+      generation: updated.generation,
+    });
+  }
+}
+
+/** Retire ownership before stopping children on quit. */
+export function retireAttachment(options: {
+  readonly base: string;
+  readonly ownerPid?: number | undefined;
+  readonly matches: (attachment: Attachment) => boolean;
+}): boolean {
+  const retired = updateOwnedAttachment(options.base, options.matches, (current) => ({
+    ...ownIdentity(options.ownerPid),
+    generation: current.generation,
+    attached: false,
+  }));
+  return retired !== undefined;
+}
+
+interface AttachmentHandoff {
+  readonly key: string;
+  readonly fileless: boolean;
+}
+
+const FILELESS_HANDOFFS_KEY = Symbol.for("@fitchmultz/pi-subagents/fileless-handoffs");
+
+function filelessHandoffs(): Map<string, string | number> {
+  return processMap(
+    FILELESS_HANDOFFS_KEY,
+    (value): value is string | number => typeof value === "string" || typeof value === "number",
+  );
+}
+
+// Pi replaces the extension instance on a switch. Both events identify the same
+// source/destination pair when a journal exists; an independent startup never
+// claims the handoff.
+export function attachmentHandoff({
+  ownerPid,
+  owner,
+  reason,
+  previous,
+  next,
+}: {
+  readonly ownerPid: number | undefined;
+  readonly owner: string;
+  readonly reason: string;
+  readonly previous: string | undefined;
+  readonly next: string | undefined;
+}): AttachmentHandoff | undefined {
+  if (reason === "startup" || reason === "quit") {
+    return undefined;
+  }
+  if (reason === "reload") {
+    const current = previous ?? next ?? owner;
+    return { key: JSON.stringify([ownerPid ?? process.pid, reason, current]), fileless: false };
+  }
+  return {
+    key: JSON.stringify([ownerPid ?? process.pid, reason, previous, next]),
+    fileless: previous === undefined && next === undefined,
+  };
+}
+
+export function beginRetainedHandoff(
+  runtime: string,
+  handoff: AttachmentHandoff | undefined,
+): void {
+  if (handoff === undefined) {
+    return;
+  }
+  if (!handoff.fileless) {
+    transferRetainedOwners(runtime, handoff.key);
+    return;
+  }
+  const handoffs = filelessHandoffs();
+  const pending = handoffs.get(handoff.key);
+  // The SDK supplies no IDs for fileless endpoints. Overlapping switches are
+  // ambiguous. Count their remaining starts without claiming any of their
+  // previous owners.
+  if (pending === undefined) {
+    handoffs.set(handoff.key, runtime);
+  } else {
+    handoffs.set(handoff.key, typeof pending === "string" ? 2 : pending + 1);
+  }
+}
+
+export function claimRetainedHandoff(
+  handoff: AttachmentHandoff | undefined,
+  runtime: string,
+): void {
+  if (handoff === undefined) {
+    return;
+  }
+  if (!handoff.fileless) {
+    transferRetainedOwners(handoff.key, runtime);
+    return;
+  }
+  const handoffs = filelessHandoffs();
+  const pending = handoffs.get(handoff.key);
+  if (typeof pending === "number" && pending > 1) {
+    handoffs.set(handoff.key, pending - 1);
+  } else {
+    handoffs.delete(handoff.key);
+  }
+  if (typeof pending === "string") {
+    transferRetainedOwners(pending, runtime);
+  }
+}
+
+function transferRetainedOwners(from: string, to: string): void {
+  const owners = retainedOwners();
+  for (const [key, entry] of owners) {
+    if (entry.runtime === from) {
+      owners.set(key, { ...entry, runtime: to });
+    }
+  }
+}
+
+export function retainedForRuntime(runtime: string): RetainedOwner[] {
+  return [...retainedOwners().values()].filter((entry) => entry.runtime === runtime);
+}
+
+export function forgetRetainedOwner(entry: RetainedOwner): void {
+  const owners = retainedOwners();
+  const key = path.resolve(entry.base);
+  if (owners.get(key) === entry) {
+    owners.delete(key);
+  }
+}
+
 /** Refuse a foreign live main before publishing this attachment's generation. */
 export function publishAttachment(
   base: string,
@@ -60,6 +286,7 @@ export function publishAttachment(
       attached: true,
       ...(!managed && { lifetime: localLifetime() }),
     });
+    retainedOwners().delete(path.resolve(base));
   } finally {
     lock.close();
   }

@@ -46,7 +46,7 @@ export class ParentCheck {
 
   async check(): Promise<void> {
     const attachment = read(this.file, attachmentSchema);
-    if (attachment === undefined || !attachment.attached) {
+    if (attachment === undefined || (!attachment.attached && attachment.retainsChildren !== true)) {
       this.detached();
       return;
     }

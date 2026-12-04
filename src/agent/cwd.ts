@@ -1,7 +1,12 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { obj, str } from "@earendil-works/pi-schema";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  ExtensionFactory,
+} from "@earendil-works/pi-coding-agent";
+import type { loadSDK } from "./host.ts";
 import { read, write } from "./storage.ts";
 
 type Request = {
@@ -78,6 +83,15 @@ export function localCwdOwner(source: { source: string; path: string }): boolean
   return /(?:^|[/\\:@])(?:pi-)?change-working-dir(?:[/\\@:.>]|$)/.test(
     `${source.source}/${source.path}`,
   );
+}
+
+/** Built-in session cwd extension when the selected Pi host exports it. */
+export function changeWorkingDirExtension(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+): ExtensionFactory | undefined {
+  return typeof sdk.createChangeWorkingDirExtension === "function"
+    ? sdk.createChangeWorkingDirExtension()
+    : undefined;
 }
 function hasOwner(pi: ExtensionAPI): boolean {
   return (

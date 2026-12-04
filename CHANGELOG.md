@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+- Preserve `ask_question` in `context: "fork"` child tool declarations when the parent declared it and the model cannot remove tools mid-conversation without invalidating the prompt cache, while blocking child `ask_question` execution and keeping `fresh` and mid-convo-capable fork children filtered (PSA-237).
+- Limit `notes` to `list`, `read`, and `search` in `readOnly: true` children (PSA-237).
+- Detach session ownership without killing active background child runs across `/new`, `/resume`, and `/fork`, and keep buffered `overseer-note` receipts isolated from dropped steering completions at `turn_end` (PSA-237).
+
 ## 0.52.91 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->

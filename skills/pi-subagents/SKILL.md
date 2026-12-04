@@ -27,16 +27,18 @@ Supply the complete prompt: relevant original requirements, settled decisions or
 readable references, scope and files, authority and non-goals, verification venue,
 expected result, and stop boundary. Do not rely on a hidden profile to add them.
 
-Fresh context is default; `context:"fork"` preserves the native conversation,
-including prior tool results (Pi main sessions only—Antigravity sessions have no
-native Pi journal to fork, so pass `context:"fresh"` or omit `context` from
-Antigravity). A forked child still cannot delegate. Optional
+Use `context: "fresh"` (the default) for independent work, especially multi-turn loops:
+each turn of a fork carries the parent transcript again. Use `context: "fork"` for a
+short follow-up that needs the parent's active conversation and can reuse its prompt
+cache before it expires. Antigravity has no native Pi journal to fork; use fresh context.
+A forked child still cannot delegate or ask interactive user questions. Optional
 `cwd`, `model`, and `thinking` are explicit launch overrides; do not change global
 auth/model settings to implement an override. `thinking` accepts `off`, `minimal`,
 `low`, `medium`, `high`, `xhigh`, or `max`. Omit it to inherit the parent's effort.
 Pass `readOnly: true` for research, audits, or review children to disable file-editing
-tools (`edit`, `write`, `replace_text`, `write_files`, `apply_patch`; shell commands
-are not OS-sandboxed). When `/overseer` mode is active, no delegation contract is
+tools (`edit`, `write`, `replace_text`, `write_files`, `apply_patch`) and limit `notes`
+to `list`, `read`, and `search`. Shell commands are not OS-sandboxed.
+When `/overseer` mode is active, no delegation contract is
 required: editing children work freely in plain English (prefer isolated worktrees),
 pause at natural checkpoints (early shape check, grounded skeptic findings with quoted
 hunks, tool-error loops, and pre-ship final diff), and send non-blocking heads-up notes
@@ -82,7 +84,10 @@ cwd, project, name, or forked copy of its transcript. Resume the same main for
 ownership. Do not delete ambiguous launch state to force another attempt.
 
 Escape aborts the parent's reply, not already-launched children; `stop` ends one
-run. Children terminate when their parent exits. Resume the same parent and explicitly
+run. Switching or forking sessions in place (`/new`, `/resume`, `/fork`) detaches the
+previous session while keeping its active background children running until they settle
+or the parent process exits; resuming that session re-attaches and delivers completed
+results. Children terminate when their parent process exits. Resume the same parent and explicitly
 continue a saved child conversation; the child inspects the interrupted work
 rather than automatically replaying tool calls. Ordinary `/reload` is not exit.
 Under a fork launcher that provides `ctx.managedHost`, `pi restart` or `/restart`
