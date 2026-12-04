@@ -2,12 +2,24 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { commandSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
+import {
+  attachmentSchema,
+  commandSchema,
+  type Attachment,
+  type Launch,
+  type OverseerLaunch,
+} from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
-import { ensureActor, inspectActorClaim, parkFailure, possiblyLive } from "./process.ts";
+import {
+  ensureActor,
+  inspectActorClaim,
+  ownIdentity,
+  parkFailure,
+  possiblyLive,
+} from "./process.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
-import { stopRun } from "./shutdown.ts";
+import { stopChildren, stopRun } from "./shutdown.ts";
 import {
   conversation,
   enqueue,
@@ -17,12 +29,68 @@ import {
   read,
   runDirectory,
   successor,
+  write,
 } from "./storage.ts";
 import type { RunsInput } from "./tool-schemas.ts";
 import { renderInspection, renderInventory, renderReceipt, type ToolReply } from "./view.ts";
 
 const CONTINUE_PROMPT_REQUIRED =
   'continue requires the entire new prompt. Pass prompt or use action: "inspect" to check whether the run is paused at a checkpoint.';
+const LAUNCH_ACCEPTED_NOTE =
+  "Launch accepted, not completion or native receipt publication. Completion arrives as a notification; do other work or end the turn instead of polling.";
+
+function refuseIfAborted(signal: AbortSignal | undefined, message: string): void {
+  if (signal?.aborted === true) {
+    throw new Error(message);
+  }
+}
+
+export interface OwnerDelegateContext {
+  readonly base: string;
+  readonly shutdown: AbortSignal;
+  readonly signal: AbortSignal | undefined;
+  readonly ctx?: ExtensionContext | undefined;
+  readonly prepareLaunch: () => Promise<Launch>;
+  readonly assertAttached: () => void;
+  readonly onLaunched?: (() => void) | undefined;
+}
+
+export async function executeOwnerDelegate(ownerCtx: OwnerDelegateContext): Promise<ToolReply> {
+  const { base, shutdown, signal, ctx } = ownerCtx;
+  refuseIfAborted(signal, "Delegation cancelled before launch.");
+  const launch = await ownerCtx.prepareLaunch();
+  ownerCtx.assertAttached();
+  enqueue(base, launch, { action: "run" });
+  refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
+  await ensureActor(base, launch, shutdown);
+  ownerCtx.onLaunched?.();
+  return renderReceipt(base, launch, ctx, {
+    receipt: "launch",
+    note: LAUNCH_ACCEPTED_NOTE,
+  });
+}
+
+export interface OwnerAttachmentRelease {
+  readonly base: string;
+  readonly owner: string;
+  readonly matches: (attachment: Attachment) => boolean;
+  readonly report: (message: string) => void;
+  readonly ownerPid?: number | undefined;
+}
+
+export async function releaseOwnerAttachment(options: OwnerAttachmentRelease): Promise<void> {
+  const file = path.join(options.base, "attachment.json");
+  const attachment = read(file, attachmentSchema);
+  if (attachment === undefined || !options.matches(attachment)) {
+    return;
+  }
+  write(file, {
+    ...ownIdentity(options.ownerPid),
+    generation: attachment.generation,
+    attached: false,
+  });
+  await stopChildren(options.base, options.owner, options.report);
+}
 
 export interface OwnerRunContext {
   readonly base: string;

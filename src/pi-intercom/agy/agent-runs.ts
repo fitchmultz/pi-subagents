@@ -5,7 +5,7 @@ import { arr, lit, obj, str } from "@earendil-works/pi-schema";
 import { publishAttachment } from "../../agent/attachment.ts";
 import { CompletionSchedule } from "../../agent/completion-schedule.ts";
 import { CompletionWatches } from "../../agent/completion-watches.ts";
-import { attachmentSchema, type Launch } from "../../agent/contracts.ts";
+import type { Launch } from "../../agent/contracts.ts";
 import { errorText } from "../../agent/host.ts";
 import { subscribeInventory } from "../../agent/inventory-events.ts";
 import { prepareHeadlessLaunch } from "../../agent/launch.ts";
@@ -15,15 +15,19 @@ import {
   release,
   type Completion,
   type ReceiptSource,
+  type Reconciliation,
 } from "../../agent/notifications.ts";
 import { activeOverseer } from "../../agent/overseer.ts";
 import { ParkedChildren } from "../../agent/parking.ts";
-import { ensureActor, ownIdentity } from "../../agent/process.ts";
-import { executeOwnerRuns } from "../../agent/run-controls.ts";
-import { stopChildren } from "../../agent/shutdown.ts";
-import { enqueue, ownerDirectory, read, write } from "../../agent/storage.ts";
+import { ownIdentity } from "../../agent/process.ts";
+import {
+  executeOwnerDelegate,
+  executeOwnerRuns,
+  releaseOwnerAttachment,
+} from "../../agent/run-controls.ts";
+import { ownerDirectory, read, write } from "../../agent/storage.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
-import { renderInventory, renderReceipt, type ToolReply } from "../../agent/view.ts";
+import { renderInventory, type ToolReply } from "../../agent/view.ts";
 import { pathStamp } from "../../agent/wake.ts";
 import { BackgroundReporter } from "../../shared/background-reporting.ts";
 import type { WakeResult } from "../../shared/parking.ts";
@@ -77,6 +81,15 @@ class AgyReceiptLedger implements ReceiptSource {
     this.loaded = true;
   }
 
+  private save(): void {
+    write(this.file, {
+      version: 1,
+      completions: [...this.completionMap.keys()],
+      escalations: [...this.escalationSet],
+      notes: [...this.noteSet],
+    });
+  }
+
   completions(): ReadonlyMap<string, string | undefined> {
     this.ensureLoaded();
     return this.completionMap;
@@ -101,12 +114,42 @@ class AgyReceiptLedger implements ReceiptSource {
     } else {
       this.completionMap.set(noticeId, "agy");
     }
+    this.save();
+  }
+
+  prune(live: Pick<Reconciliation, "completedIds" | "liveEscalations" | "liveNotes">): void {
+    this.ensureLoaded();
+    if (this.completionMap.size === 0 && this.escalationSet.size === 0 && this.noteSet.size === 0) {
+      return;
+    }
+    const completions = [...this.completionMap.keys()].filter((id) => live.completedIds.has(id));
+    const escalations = [...this.escalationSet].filter((id) => live.liveEscalations.has(id));
+    const notes = [...this.noteSet].filter((id) => live.liveNotes.has(id));
+    if (
+      completions.length === this.completionMap.size &&
+      escalations.length === this.escalationSet.size &&
+      notes.length === this.noteSet.size
+    ) {
+      return;
+    }
     write(this.file, {
-      version: 1 as const,
-      completions: [...this.completionMap.keys()],
-      escalations: [...this.escalationSet],
-      notes: [...this.noteSet],
+      version: 1,
+      completions,
+      escalations,
+      notes,
     });
+    this.completionMap.clear();
+    for (const id of completions) {
+      this.completionMap.set(id, "agy");
+    }
+    this.escalationSet.clear();
+    for (const id of escalations) {
+      this.escalationSet.add(id);
+    }
+    this.noteSet.clear();
+    for (const id of notes) {
+      this.noteSet.add(id);
+    }
   }
 }
 
@@ -119,12 +162,6 @@ export type AgyNoticeDeliverer = (
   notice: Completion,
   callbacks: AgyNoticeCallbacks,
 ) => Promise<void>;
-
-function refuseIfAborted(signal: AbortSignal | undefined, message: string): void {
-  if (signal?.aborted === true) {
-    throw new Error(message);
-  }
-}
 
 function toToolResult(reply: ToolReply): ToolResultLike {
   return {
@@ -271,10 +308,11 @@ export class AgyAgentOwner {
     const tracked = () => [this.base, ...this.inputs];
     const before = new Map(tracked().map((file) => [file, pathStamp(file)]));
     let reconciled = true;
+    let reconciliation: Reconciliation | undefined;
     try {
-      const { notices, awaited } = notifications(this.receipts, this.base, this.owner);
-      this.inputs = awaited;
-      for (const notice of notices) {
+      reconciliation = notifications(this.receipts, this.base, this.owner);
+      this.inputs = reconciliation.awaited;
+      for (const notice of reconciliation.notices) {
         this.dispatchNotice(notice);
       }
       this.reporter.recover("agy-completion-scan");
@@ -284,6 +322,17 @@ export class AgyAgentOwner {
         "agy-completion-scan",
         `Antigravity completion reconciliation: ${errorText(error)}`,
       );
+    }
+    if (reconciliation !== undefined) {
+      try {
+        this.receipts.prune(reconciliation);
+        this.reporter.recover("agy-receipt");
+      } catch (error) {
+        this.reporter.report(
+          "agy-receipt",
+          `Antigravity completion receipt prune failed: ${errorText(error)}`,
+        );
+      }
     }
     this.observed = new Map(tracked().map((file) => [file, before.get(file) ?? ""]));
     const next = this.watches.update(this.base, this.inputs);
@@ -346,27 +395,26 @@ export class AgyAgentOwner {
         );
       }
       await this.ensureAttached();
-      refuseIfAborted(signal, "Delegation cancelled before launch.");
-      const launch = await prepareHeadlessLaunch({
-        input,
+      const reply = await executeOwnerDelegate({
         base: this.base,
-        owner: this.owner,
-        agentDir: this.agentDir,
-        executionCwd: this.cwd(),
+        shutdown: this.shutdown.signal,
+        signal,
+        prepareLaunch: () =>
+          prepareHeadlessLaunch({
+            input,
+            base: this.base,
+            owner: this.owner,
+            agentDir: this.agentDir,
+            executionCwd: this.cwd(),
+          }),
+        assertAttached: () => {
+          if (this.isStopping() || this.generation === null) {
+            throw new Error("Antigravity agent runtime is not attached.");
+          }
+        },
+        onLaunched: () => this.wake(),
       });
-      if (this.isStopping() || this.generation === null) {
-        throw new Error("Antigravity agent runtime is not attached.");
-      }
-      enqueue(this.base, launch, { action: "run" });
-      refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
-      await ensureActor(this.base, launch, this.shutdown.signal);
-      this.wake();
-      return toToolResult(
-        renderReceipt(this.base, launch, undefined, {
-          receipt: "launch",
-          note: "Launch accepted, not completion or native receipt publication. Completion arrives as a notification; do other work or end the turn instead of polling.",
-        }),
-      );
+      return toToolResult(reply);
     } catch (error) {
       return toolError(errorText(error));
     }
@@ -431,17 +479,11 @@ export class AgyAgentOwner {
     if (currentGen === null) {
       return;
     }
-    const file = path.join(this.base, "attachment.json");
-    const attachment = read(file, attachmentSchema);
-    if (attachment?.generation === currentGen) {
-      write(file, {
-        ...ownIdentity(),
-        generation: attachment.generation,
-        attached: false,
-      });
-      await stopChildren(this.base, this.owner, (message) =>
-        this.reporter.report(undefined, message),
-      );
-    }
+    await releaseOwnerAttachment({
+      base: this.base,
+      owner: this.owner,
+      matches: (attachment) => attachment.generation === currentGen,
+      report: (message) => this.reporter.report(undefined, message),
+    });
   }
 }

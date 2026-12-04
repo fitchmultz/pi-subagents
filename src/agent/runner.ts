@@ -4,6 +4,7 @@ import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-wor
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   commandSchema,
+  STOP_ESCALATION_TIMEOUT_MS,
   type AccountingState,
   type Command,
   type Launch,
@@ -241,7 +242,7 @@ class Actor {
     ending.deadline = setTimeout(() => {
       this.stopShells("SIGKILL");
       process.exit(1);
-    }, 3000);
+    }, STOP_ESCALATION_TIMEOUT_MS);
     ending.deadline.unref();
   };
   private stopShells(signal: NodeJS.Signals): void {

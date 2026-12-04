@@ -5348,8 +5348,8 @@ try {
       "the child with the native file-trigger extension enters its prompt",
     );
     const actor = readActorIdentity(runDir(id));
-    // Intercom shutdown joins the actor's bounded broker startup connect, which can outlast the
-    // 3000 ms Stop escalation on a slow host. Graceful exit is the contract once it registered.
+    // Intercom shutdown joins the actor's bounded broker startup connect before the
+    // 5000 ms Stop escalation ceiling. Graceful exit is the contract once it registered.
     await childRegistered(id);
     await call("agent_runs", { action: "stop", id }, "extension-stop");
     await settled(id);
@@ -5747,7 +5747,7 @@ try {
       const patchedTimeout = (callback, ms, ...args) =>
         originalTimeout(() => {
           callback(...args);
-          if (ms === 3000) {
+          if (ms === 5000) {
             fs.writeFileSync(path.join(root, "escalation-processed"), "done");
           }
         }, ms);
@@ -5768,8 +5768,8 @@ try {
         ActorIdentitySchema,
         path.join(runDir(id), "actor.lock/process.json"),
       );
-      // Intercom shutdown joins the actor's bounded broker startup connect, which can outlast the
-      // 3000 ms Stop escalation on a slow host. Graceful exit is the contract once it registered.
+      // Intercom shutdown joins the actor's bounded broker startup connect before the
+      // 5000 ms Stop escalation ceiling. Graceful exit is the contract once it registered.
       await childRegistered(id);
       const link = fs.linkSync;
       /** @type {{ file: string, destination: string } | undefined} */

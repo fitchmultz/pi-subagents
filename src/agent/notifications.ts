@@ -307,22 +307,33 @@ function pendingNotesForRun(input: {
   readonly where: "file" | "memory";
   readonly getSeen: () => ReadonlySet<string>;
   readonly awaited: Set<string>;
+  readonly liveNotes: Set<string>;
 }): Completion[] {
-  const { base, launch, where, getSeen, awaited } = input;
+  const { base, launch, where, getSeen, awaited, liveNotes } = input;
   const { id } = launch;
   awaited.add(path.join(runDirectory(base, id), "overseer-notes.json"));
   const notes = readOverseerNotes(base, id);
   if (notes.length === 0) {
     return [];
   }
+  for (const note of notes) {
+    liveNotes.add(note.id);
+  }
   return collectNoteNotices({ launch, notes, where, seen: getSeen() });
 }
 
 function pendingOverseerNotices(
   receipts: ReceiptSource,
-  options: { base: string; owner: string; unfinished: readonly Launch[]; awaited: Set<string> },
+  options: {
+    base: string;
+    owner: string;
+    unfinished: readonly Launch[];
+    awaited: Set<string>;
+    liveEscalations: Set<string>;
+    liveNotes: Set<string>;
+  },
 ): Completion[] {
-  const { base, owner, unfinished, awaited } = options;
+  const { base, owner, unfinished, awaited, liveEscalations, liveNotes } = options;
   if (unfinished.length === 0) {
     return [];
   }
@@ -337,6 +348,7 @@ function pendingOverseerNotices(
   for (const launch of unfinished) {
     const found = inspectRunEscalation(base, launch, awaited);
     if (found !== undefined) {
+      liveEscalations.add(found.escalation.id);
       seenEsc ??= receipts.escalations();
       const notice = collectEscalationNotice({ found, owner, where, seen: seenEsc });
       if (notice !== undefined) {
@@ -350,6 +362,7 @@ function pendingOverseerNotices(
         where,
         getSeen: getSeenNotes,
         awaited,
+        liveNotes,
       }),
     );
   }
@@ -488,6 +501,9 @@ export interface Reconciliation {
   readonly notices: Completion[];
   readonly awaited: ReadonlySet<string>;
   readonly unfinished: readonly Launch[];
+  readonly completedIds: ReadonlySet<string>;
+  readonly liveEscalations: ReadonlySet<string>;
+  readonly liveNotes: ReadonlySet<string>;
 }
 export function notifications(
   source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
@@ -498,8 +514,20 @@ export function notifications(
   const notices: Completion[] = [];
   const awaited = new Set<string>();
   const unfinished: Launch[] = [];
+  const liveEscalations = new Set<string>();
+  const liveNotes = new Set<string>();
   const runs = completed(base, owner, awaited, unfinished);
-  notices.push(...pendingOverseerNotices(receiptSource, { base, owner, unfinished, awaited }));
+  const completedIds = new Set(runs.map((run) => run.id));
+  notices.push(
+    ...pendingOverseerNotices(receiptSource, {
+      base,
+      owner,
+      unfinished,
+      awaited,
+      liveEscalations,
+      liveNotes,
+    }),
+  );
   const receipts = runs.length === 0 ? undefined : receiptSource.completions();
   const { where } = receiptSource;
   for (const run of runs) {
@@ -522,5 +550,5 @@ export function notifications(
       notices.push(notification(base, loaded.launch, loaded.result));
     }
   }
-  return { notices, awaited, unfinished };
+  return { notices, awaited, unfinished, completedIds, liveEscalations, liveNotes };
 }

@@ -3,6 +3,8 @@ import { errorMessage } from "../../shared/unknown.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./paths.ts";
 import { createMessageReader, writeMessage } from "./framing.ts";
 
+export const BROKER_DISCONNECT_TIMEOUT_MS = 2000;
+
 function connectSocket(socketPath: string, timeoutMs = 500): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const socket = net.connect(socketPath);
@@ -217,7 +219,7 @@ export class BrokerConnection {
       };
       const timeout = setTimeout(() => {
         this.socket.destroy();
-      }, 2000);
+      }, BROKER_DISCONNECT_TIMEOUT_MS);
       this.socket.once("close", finish);
       this.socket.once("error", onError);
     });
