@@ -1,9 +1,4 @@
-import type {
-  ExtensionAPI,
-  MessageRenderOptions,
-  Theme,
-  ToolDefinition,
-} from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import agents from "./agent/index.ts";
 import { hasRememberedSDK, isChild, rememberSDK } from "./agent/host.ts";
@@ -25,16 +20,17 @@ function textContent(
     .join("\n");
 }
 
-function wrapFallbackLines(text: string, width: number): string[] {
+function wrapPlainLines(text: string, width: number): string[] {
   const maxWidth = Math.max(1, width);
   const lines: string[] = [];
   for (const rawLine of text.split("\n")) {
-    if (rawLine.length <= maxWidth) {
+    const chars = [...rawLine];
+    if (chars.length <= maxWidth) {
       lines.push(rawLine);
       continue;
     }
-    for (let offset = 0; offset < rawLine.length; offset += maxWidth) {
-      lines.push(rawLine.slice(offset, offset + maxWidth));
+    for (let offset = 0; offset < chars.length; offset += maxWidth) {
+      lines.push(chars.slice(offset, offset + maxWidth).join(""));
     }
   }
   return lines;
@@ -57,14 +53,11 @@ function createCompactCardsBridge(pi: ExtensionAPI): {
         const cards = await import("./shared/compact-cards.ts");
         loaded = cards;
         if (registeredTypes.length > 0) {
-          try {
-            cards.registerCompactMessages(pi, registeredTypes);
-          } catch {
-            // Short-lived loader instances may already be invalidated before preload completes.
-          }
+          cards.registerCompactMessages(pi, registeredTypes);
         }
-      } catch {
+      } catch (error) {
         loading = undefined;
+        throw error;
       }
     })();
     return loading;
@@ -92,7 +85,9 @@ function createCompactCardsBridge(pi: ExtensionAPI): {
         if (component !== undefined) {
           return component.render(width);
         }
-        return wrapFallbackLines(theme.fg("toolOutput", textContent(result.content)), width);
+        return wrapPlainLines(textContent(result.content), width).map((line) =>
+          theme.fg("toolOutput", line),
+        );
       },
       invalidate() {
         resolve()?.invalidate();
@@ -101,25 +96,14 @@ function createCompactCardsBridge(pi: ExtensionAPI): {
   };
 
   const registerCompactMessages: CompactCards["registerCompactMessages"] = (targetPi, types) => {
+    if (loaded !== undefined) {
+      loaded.registerCompactMessages(targetPi, types);
+      return;
+    }
     for (const type of types) {
       if (!registeredTypes.includes(type)) {
         registeredTypes.push(type);
       }
-      targetPi.registerMessageRenderer(
-        type,
-        (message, _options: MessageRenderOptions, theme: Theme): Component => {
-          const header = theme.fg("customMessageLabel", theme.bold(`[${type}]`));
-          const body = theme.fg("customMessageText", textContent(message.content));
-          return {
-            render(width) {
-              return [header, ...wrapFallbackLines(body, width)];
-            },
-            invalidate() {
-              // Stateless fallback until compact-cards finishes preloading.
-            },
-          };
-        },
-      );
     }
   };
 
@@ -139,11 +123,9 @@ export default function extension(pi: ExtensionAPI): void {
     return;
   }
   const { compactCards, ensureLoaded } = createCompactCardsBridge(pi);
-  // Start loading compact-cards in the background while keeping extension() synchronous,
-  // and await completion on session_start so initial --resume / --working-session renders use full cards.
-  ensureLoaded().catch(() => {
-    // Fallback text renderer remains functional if preload fails.
-  });
+  // Start preloading compact-cards in the background while keeping extension() synchronous;
+  // session_start awaits ensureLoaded() so initial renders get full preview cards and load errors surface natively.
+  void ensureLoaded().catch(() => undefined);
   pi.on("session_start", () => {
     if (!hasRememberedSDK()) {
       rememberSDK(import("@earendil-works/pi-coding-agent"));

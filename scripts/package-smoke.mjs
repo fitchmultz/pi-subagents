@@ -96,7 +96,18 @@ function installProduction(/** @type {{ filename?: string, files?: { path: strin
   const installed = join(installDir, "node_modules", packageName);
   const standalone = join(root, "standalone");
   cpSync(installed, standalone, { recursive: true });
-  run("npm", ["install", "--ignore-scripts", "--omit=dev", "--legacy-peer-deps"], standalone);
+  const standaloneManifestPath = join(standalone, "package.json");
+  const rawStandaloneManifest = readFileSync(standaloneManifestPath, "utf8");
+  /** @type {unknown} */
+  const parsedStandaloneManifest = JSON.parse(rawStandaloneManifest);
+  assert.ok(isRecord(parsedStandaloneManifest));
+  const { devDependencies: _devDeps, ...runtimeStandaloneManifest } = parsedStandaloneManifest;
+  writeFileSync(standaloneManifestPath, `${JSON.stringify(runtimeStandaloneManifest, null, 2)}\n`);
+  try {
+    run("npm", ["install", "--ignore-scripts", "--omit=dev", "--legacy-peer-deps"], standalone);
+  } finally {
+    writeFileSync(standaloneManifestPath, rawStandaloneManifest);
+  }
   for (const directory of [join(installDir, "node_modules"), join(standalone, "node_modules")]) {
     for (const name of [
       "typescript",

@@ -1,9 +1,5 @@
 import * as path from "node:path";
-import {
-  SettingsManager,
-  type ExtensionAPI,
-  type ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container } from "@earendil-works/pi-tui";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import { errorText } from "./host.ts";
@@ -16,7 +12,6 @@ import { pauseLabel, runEscalation, runStatusOf } from "./run-state.ts";
 import { ObservationClient, type Watch } from "./observe-client.ts";
 import { adoptedJournal } from "./saved.ts";
 import type { ObserverRow } from "./observe-chrome.ts";
-import { registerAgentsCommand } from "./observe-command.ts";
 import { populateStrip, type WidgetSnapshot } from "./observe-strip.ts";
 
 const STATUS_KEY = "agent-observer";
@@ -420,8 +415,5 @@ export class Observer {
         overlayOptions: { width: "100%", maxHeight: "100%", anchor: "top-left", margin: 0 },
       },
     );
-  }
-  static register(pi: ExtensionAPI, current: () => Observer | undefined): void {
-    registerAgentsCommand(pi, current);
   }
 }

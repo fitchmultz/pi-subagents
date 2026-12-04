@@ -78,27 +78,12 @@ nodeDescribe("lazy extension factory startup", () => {
       for (const command of ["agents", "overseer", "overseer-model", "overseer-judge"]) {
         assert.ok(registered.commands.has(command), `missing synchronous command ${command}`);
       }
-      for (const type of [
-        "agent-completion",
-        "agent-escalation",
-        "overseer-note",
-        "subagent-notify",
-        "intercom_message",
-        "subagent-human-message",
-      ]) {
-        assert.ok(
-          registered.messageRenderers.has(type),
-          `missing synchronous message renderer ${type}`,
-        );
-      }
       for (const tool of ["delegate", "agent_runs", "intercom"]) {
         assert.ok(registered.tools.has(tool), `missing synchronous tool ${tool}`);
       }
 
-      // Synchronous --resume message and tool rendering works immediately after factory load.
-      const preStartRenderer = registered.messageRenderers.get("agent-completion");
-      assert.ok(preStartRenderer !== undefined);
-      const preStartCard = preStartRenderer(
+      // Before compact-cards resolves, Pi's native CustomMessageComponent default renders custom messages without a degraded shadow renderer.
+      const preStartCard = new CustomMessageComponent(
         {
           role: "custom",
           customType: "agent-completion",
@@ -106,10 +91,8 @@ nodeDescribe("lazy extension factory startup", () => {
           display: true,
           timestamp: 1,
         },
-        { expanded: false, outputPad: 1, keyHint, keyText },
-        theme,
+        registered.messageRenderers.get("agent-completion"),
       );
-      assert.ok(preStartCard !== undefined);
       const preStartText = preStartCard.render(80).map(stripTerminalSequences).join("\n");
       assert.match(preStartText, /\[agent-completion\]/);
       assert.match(preStartText, /line-1/);
