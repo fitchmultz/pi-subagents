@@ -201,12 +201,32 @@ export class OverseerController {
     model: DEFAULT_OVERSEER_MODEL,
     judge: DEFAULT_OVERSEER_JUDGE,
   };
+  private skepticAttached = false;
+  private skepticPromise: Promise<void> | undefined;
   private readonly pi: ExtensionAPI;
   private readonly attachedBase: (() => string | undefined) | undefined;
 
   constructor(pi: ExtensionAPI, attachedBase?: () => string | undefined) {
     this.pi = pi;
     this.attachedBase = attachedBase;
+  }
+
+  private ensureParentSkeptic(): Promise<void> {
+    if (this.skepticAttached || !this.state.enabled || this.state.judge === "off") {
+      return Promise.resolve();
+    }
+    this.skepticPromise ??= (async () => {
+      try {
+        const { attachParentSkeptic } = await import("./overseer-parent-skeptic.ts");
+        if (!this.skepticAttached) {
+          this.skepticAttached = true;
+          attachParentSkeptic(this.pi, () => this.state);
+        }
+      } finally {
+        this.skepticPromise = undefined;
+      }
+    })();
+    return this.skepticPromise;
   }
 
   get current(): OverseerState {
@@ -252,10 +272,14 @@ export class OverseerController {
     );
   }
 
-  private sync(ctx: ExtensionContext): void {
+  private sync(ctx: ExtensionContext): Promise<void> | undefined {
     this.state = branchState(this.pi, ctx);
     this.render(ctx);
     this.publishIfAttached({ force: false, notify: false });
+    if (this.state.enabled && this.state.judge !== "off") {
+      return this.ensureParentSkeptic();
+    }
+    return undefined;
   }
 
   private save(next: OverseerState, ctx: ExtensionContext): void {
@@ -271,18 +295,19 @@ export class OverseerController {
       : `Overseer mode: off (configured model: ${this.state.model}, judge: ${this.state.judge})`;
   }
 
-  private onToggle(args: string, ctx: ExtensionCommandContext): void {
+  private onToggle(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const tok = args.trim().toLowerCase();
     if (tok === "status") {
       ctx.ui.notify(this.line(), "info");
-      return;
+      return Promise.resolve();
     }
     if (tok !== "" && tok !== "on" && tok !== "off") {
       ctx.ui.notify("Usage: /overseer [on|off|status]", "warning");
-      return;
+      return Promise.resolve();
     }
     this.save({ ...this.state, enabled: tok === "" ? !this.state.enabled : tok === "on" }, ctx);
     ctx.ui.notify(this.line(), "info");
+    return this.ensureParentSkeptic();
   }
 
   private onModel(args: string, ctx: ExtensionCommandContext): void {
@@ -314,29 +339,30 @@ export class OverseerController {
     ctx.ui.notify(`Overseer model set to ${s}`, "info");
   }
 
-  private onJudge(args: string, ctx: ExtensionCommandContext): void {
+  private onJudge(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const s = args.trim();
     const low = s.toLowerCase();
     if (s === "" || low === "status") {
       ctx.ui.notify(`Overseer judge: ${this.state.judge}`, "info");
-      return;
+      return Promise.resolve();
     }
     if (low === "reset") {
       const judge = defaults(this.pi).judge;
       this.save({ ...this.state, judge }, ctx);
       ctx.ui.notify(`Overseer judge reset to ${judge}`, "info");
-      return;
+      return this.ensureParentSkeptic();
     }
     if (low !== "auto" && low !== "off" && !validSpec(s)) {
       ctx.ui.notify(
         "Judge must be 'auto', 'off', provider/model[:thinking], 'reset', or 'status'.",
         "warning",
       );
-      return;
+      return Promise.resolve();
     }
     const judge = low === "auto" || low === "off" ? low : s;
     this.save({ ...this.state, judge }, ctx);
     ctx.ui.notify(`Overseer judge set to ${judge}`, "info");
+    return this.ensureParentSkeptic();
   }
 
   prepareDelegation(_input: DelegateInput): PreparedOverseerDelegation {
@@ -351,10 +377,13 @@ export class OverseerController {
     });
     this.pi.on("session_start", (_e, ctx) => this.sync(ctx));
     this.pi.on("session_tree", (_e, ctx) => this.sync(ctx));
-    this.pi.on("before_agent_start", (event) => {
+    this.pi.on("before_agent_start", async (event) => {
       const { sections } = event.systemPromptOptions;
       if (this.state.enabled) {
         sections.overseer = PROMPT_SECTION;
+        if (this.state.judge !== "off") {
+          await this.ensureParentSkeptic();
+        }
       } else {
         delete sections.overseer;
       }
@@ -362,10 +391,7 @@ export class OverseerController {
     this.pi.registerCommand("overseer", {
       description: "Toggle or inspect overseer mode (/overseer [on|off|status])",
       getArgumentCompletions: (p) => completions(p, ["on", "off", "status"]),
-      handler: (args, ctx) => {
-        this.onToggle(args, ctx);
-        return Promise.resolve();
-      },
+      handler: (args, ctx) => this.onToggle(args, ctx),
     });
     this.pi.registerCommand("overseer-model", {
       description:
@@ -390,10 +416,7 @@ export class OverseerController {
           "google/gemini-3.8-flash:medium",
           "google/gemini-4-hydrogen:medium",
         ]),
-      handler: (args, ctx) => {
-        this.onJudge(args, ctx);
-        return Promise.resolve();
-      },
+      handler: (args, ctx) => this.onJudge(args, ctx),
     });
   }
 }

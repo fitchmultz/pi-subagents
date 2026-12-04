@@ -6,10 +6,7 @@ import { InboundJournal } from "./inbound-journal.ts";
 import { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import { IntercomConnection } from "./connection.ts";
 import { IntercomInbound } from "./inbound.ts";
-import { IntercomOutbound } from "./outbound.ts";
-import { IntercomInspection } from "./inspection.ts";
-import { RemoteDevices } from "./devices.ts";
-import { IntercomTools } from "./tools.ts";
+import type { IntercomTools } from "./tools.ts";
 import { IntercomSessionEvents } from "./session-events.ts";
 import { registerIntercomTools } from "./tool-registration.ts";
 import { isParkRequest, PARK, PARKED_HISTORY, WAKE, type WakeResult } from "../shared/parking.ts";
@@ -126,17 +123,36 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     journal,
     connection,
   });
-  const devices = new RemoteDevices(config, child);
-  const outbound = new IntercomOutbound(
-    {
-      pi,
-      lifecycle,
-      connection,
-      devices,
-    },
-    config,
-  );
-  const inspection = new IntercomInspection(journal, devices);
+  let toolsPromise: Promise<IntercomTools> | undefined;
+  const loadTools = (): Promise<IntercomTools> => {
+    toolsPromise ??= Promise.all([
+      import("./devices.ts"),
+      import("./outbound.ts"),
+      import("./inspection.ts"),
+      import("./tools.ts"),
+    ])
+      .then(
+        ([{ RemoteDevices }, { IntercomOutbound }, { IntercomInspection }, { IntercomTools }]) => {
+          const devices = new RemoteDevices(config, child);
+          const outbound = new IntercomOutbound(
+            {
+              pi,
+              lifecycle,
+              connection,
+              devices,
+            },
+            config,
+          );
+          const inspection = new IntercomInspection(journal, devices);
+          return new IntercomTools({ connection, outbound, inspection });
+        },
+      )
+      .catch((error: unknown) => {
+        toolsPromise = undefined;
+        throw error;
+      });
+    return toolsPromise;
+  };
   new IntercomSessionEvents(pi, {
     lifecycle,
     connection,
@@ -145,7 +161,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
   }).register();
   registerIntercomTools(
     pi,
-    new IntercomTools({ connection, outbound, inspection }),
+    {
+      execute: async (params, signal, ctx) => (await loadTools()).execute(params, signal, ctx),
+    },
     child ? undefined : compactCards,
   );
   registerParkingHooks(pi, { connection, inbound, journal, delivery });

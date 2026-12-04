@@ -16,6 +16,7 @@ import { pauseLabel, runEscalation, runStatusOf } from "./run-state.ts";
 import { ObservationClient, type Watch } from "./observe-client.ts";
 import { adoptedJournal } from "./saved.ts";
 import type { ObserverRow } from "./observe-chrome.ts";
+import { registerAgentsCommand } from "./observe-command.ts";
 import { populateStrip, type WidgetSnapshot } from "./observe-strip.ts";
 
 const STATUS_KEY = "agent-observer";
@@ -421,17 +422,6 @@ export class Observer {
     );
   }
   static register(pi: ExtensionAPI, current: () => Observer | undefined): void {
-    pi.registerCommand("agents", {
-      description:
-        "List this parent's children; /agents <run-id or unique 8+ prefix> watches native activity read-only",
-      handler: async (args, ctx) => {
-        const observer = current();
-        if (!observer) {
-          ctx.ui.notify("/agents is a read-only interactive main-session view.", "info");
-          return;
-        }
-        await observer.show(args, ctx);
-      },
-    });
+    registerAgentsCommand(pi, current);
   }
 }

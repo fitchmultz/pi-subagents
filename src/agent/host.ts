@@ -173,8 +173,41 @@ export function packageRoot(): string {
 // Pi's resolution of this extension's SDK import: the running host in production installs,
 // possibly a package-local copy in development checkouts.
 let resolvedSDK: HostSDK | undefined;
-export function rememberSDK(sdk: HostSDK): void {
+let pendingSDK: Promise<void> | undefined;
+let pendingTicket = 0;
+export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
+  const ticket = ++pendingTicket;
+  if (sdk instanceof Promise) {
+    pendingSDK = (async () => {
+      try {
+        const loaded = await sdk;
+        if (pendingTicket === ticket) {
+          resolvedSDK = loaded;
+        }
+      } catch {
+        // Fall back to explicit sdkSpecifier resolution if preloading fails.
+      } finally {
+        if (pendingTicket === ticket) {
+          pendingSDK = undefined;
+        }
+      }
+    })();
+    return;
+  }
+  pendingSDK = undefined;
   resolvedSDK = sdk;
+}
+export function hasRememberedSDK(): boolean {
+  return resolvedSDK !== undefined || pendingSDK !== undefined;
+}
+export function preloadSDK(): Promise<void> {
+  if (resolvedSDK !== undefined) {
+    return Promise.resolve();
+  }
+  if (pendingSDK === undefined) {
+    rememberSDK(import("@earendil-works/pi-coding-agent"));
+  }
+  return pendingSDK ?? Promise.resolve();
 }
 function isWithinRoot(root: string, target: string): boolean {
   const rel = path.relative(root, fs.realpathSync(target));
@@ -239,6 +272,9 @@ async function sdkSpecifier(root: string): Promise<string> {
 }
 export async function loadSDK(root: string): Promise<HostSDK> {
   const selected = fs.realpathSync(root);
+  if ((process.env.PI_PACKAGE_DIR ?? "") === "" && pendingSDK !== undefined) {
+    await pendingSDK;
+  }
   // Reuse it only as the selected root. PI_PACKAGE_DIR replaces getPackageDir()'s own
   // location, so only an unset override proves that identity.
   if (
