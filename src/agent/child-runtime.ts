@@ -249,9 +249,6 @@ export function childRuntime(
     if (diagnostics.length > 0) {
       throw new Error(`Child extension load failed: ${JSON.stringify(diagnostics)}`);
     }
-    if (services.modelRuntime.getRegisteredProviderIds().length > 0) {
-      await services.modelRuntime.getAvailable();
-    }
     const model = services.modelRuntime.getModel(launch.provider, launch.model);
     if (!model) {
       throw new Error(

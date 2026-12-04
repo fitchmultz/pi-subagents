@@ -309,6 +309,17 @@ async function resolveHeadlessSelection(
       thinking: explicit ? chosen.thinking : (perModel ?? fallbackThinking),
     };
   }
+  const registeredProviders = services.modelRuntime.getRegisteredProviderIds();
+  if (registeredProviders.length > 0) {
+    try {
+      await services.modelRuntime.refresh({
+        allowNetwork: false,
+        providers: [...registeredProviders],
+      });
+    } catch {
+      // Unrelated extension provider auth errors must not block healthy providers.
+    }
+  }
   const probe = await sdk.createAgentSessionFromServices({
     services,
     sessionManager: sdk.SessionManager.inMemory(services.cwd),
@@ -360,9 +371,6 @@ export async function prepareHeadlessLaunch(options: {
   let selection: Awaited<ReturnType<typeof resolveHeadlessSelection>>;
   const prepared = resolveHeadlessOverseer(base, settingsManager.getSettings());
   try {
-    if (services.modelRuntime.getRegisteredProviderIds().length > 0) {
-      await services.modelRuntime.getAvailable();
-    }
     selection = await resolveHeadlessSelection(sdk, services, input, prepared);
   } finally {
     await services.modelRuntime.settleCredentialWrites();
