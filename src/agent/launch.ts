@@ -42,6 +42,15 @@ function selectedThinking(
   return suffix ?? requested ?? inherited;
 }
 
+function isPlaceholderModel(model: ExtensionContext["model"]): boolean {
+  return (
+    model !== undefined &&
+    model.provider === "unknown" &&
+    model.id === "unknown" &&
+    model.api === "unknown"
+  );
+}
+
 function modelRecoveryHint(registry: LaunchContext["modelRegistry"], provider: string): string {
   const available = registry.getAvailable();
   const sameProvider = available.filter((model) => model.provider === provider);
@@ -106,7 +115,7 @@ function selectedModel(
         thinking: input.thinking ?? resolved.suffix ?? defaultThinking ?? thinking,
       };
     }
-    if (!context.model) {
+    if (!context.model || isPlaceholderModel(context.model)) {
       throw new Error("No selected model; no fallback was used.");
     }
     return { model: context.model, thinking: selectedThinking(input.thinking, thinking) };
@@ -299,6 +308,17 @@ async function resolveHeadlessSelection(
       model: chosen.model,
       thinking: explicit ? chosen.thinking : (perModel ?? fallbackThinking),
     };
+  }
+  const registeredProviders = services.modelRuntime.getRegisteredProviderIds();
+  if (registeredProviders.length > 0) {
+    try {
+      await services.modelRuntime.refresh({
+        allowNetwork: false,
+        providers: [...registeredProviders],
+      });
+    } catch {
+      // Unrelated extension provider auth errors must not block healthy providers.
+    }
   }
   const probe = await sdk.createAgentSessionFromServices({
     services,

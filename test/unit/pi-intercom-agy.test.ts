@@ -1,8 +1,11 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
+import { fileURLToPath } from "node:url";
+import { packageRoot } from "../../src/agent/host.ts";
+import { prepareHeadlessLaunch } from "../../src/agent/launch.ts";
 import type { Completion } from "../../src/agent/notifications.ts";
 import { AgyAgentOwner } from "../../src/pi-intercom/agy/agent-runs.ts";
 import { formatAgyAgentNotice } from "../../src/pi-intercom/agy/delivery.ts";
@@ -268,7 +271,7 @@ nodeTest("formatAgyAgentNotice formats completions, checkpoints, and heads-up no
 });
 
 nodeTest(
-  "AgyAgentOwner rejects context:fork without creating owner storage and lists empty inventory cleanly",
+  "AgyAgentOwner rejects context:fork and unconfigured headless models cleanly and lists empty inventory",
   async (t) => {
     const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-owner-unit-"));
     const owner = new AgyAgentOwner({
@@ -293,5 +296,80 @@ nodeTest(
     assert.match(text(forkResult.content[0]?.text), /native Pi session journal to fork/);
     assert.match(text(forkResult.content[0]?.text), /context: "fresh"/);
     assert.equal(existsSync(owner.base), false);
+
+    const noModelResult = await owner.delegate({ prompt: "Audit token scope" }, undefined);
+    assert.equal(noModelResult.isError, true);
+    assert.match(text(noModelResult.content[0]?.text), /No selected model; no fallback was used\./);
+  },
+);
+
+nodeTest(
+  "prepareHeadlessLaunch settles healthy extension providers without failing on an unrelated broken provider",
+  async (t) => {
+    const root = mkdtempSync(path.join(text(process.env.HOME), "agy-broken-provider-"));
+    const agentDir = path.join(root, "agent");
+    const workspace = path.join(root, "ws");
+    const base = path.join(root, "runs");
+    const extFile = path.join(root, "mixed-providers.mjs");
+    mkdirSync(agentDir, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(base, { recursive: true });
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+
+    const loadNativeAiPath = fileURLToPath(new URL("../support/native-host.ts", import.meta.url));
+    writeFileSync(
+      extFile,
+      [
+        `import { loadNativeAI } from ${JSON.stringify(loadNativeAiPath)};`,
+        "export default async function mixedProviders(pi) {",
+        `  const { fauxProvider } = await loadNativeAI(${JSON.stringify(packageRoot())});`,
+        '  const healthy = fauxProvider({ provider: "healthy-ext", models: [{ id: "good-model", reasoning: true }] });',
+        "  pi.registerProvider(healthy.provider);",
+        "  const broken = {",
+        "    ...healthy.provider,",
+        '    id: "broken-ext",',
+        '    getModels: () => healthy.provider.getModels().map((m) => ({ ...m, provider: "broken-ext" })),',
+        "    auth: {",
+        "      apiKey: {",
+        "        resolve() {",
+        '          throw new Error("secret command failed");',
+        "        },",
+        "      },",
+        "    },",
+        "  };",
+        "  pi.registerProvider(broken);",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({
+        defaultProvider: "healthy-ext",
+        defaultModel: "good-model",
+        defaultThinkingLevel: "medium",
+        extensions: [extFile],
+        defaultProjectTrust: "always",
+      }),
+    );
+
+    const explicit = await prepareHeadlessLaunch({
+      input: { prompt: "Explicit model check", model: "healthy-ext/good-model" },
+      base,
+      owner: agyPeerId("conv-mixed-providers"),
+      agentDir,
+      executionCwd: workspace,
+    });
+    assert.equal(explicit.provider, "healthy-ext");
+    assert.equal(explicit.model, "good-model");
+
+    const implicit = await prepareHeadlessLaunch({
+      input: { prompt: "Implicit model check" },
+      base,
+      owner: agyPeerId("conv-mixed-providers"),
+      agentDir,
+      executionCwd: workspace,
+    });
+    assert.equal(implicit.provider, "healthy-ext");
+    assert.equal(implicit.model, "good-model");
   },
 );

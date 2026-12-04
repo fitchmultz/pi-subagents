@@ -29,6 +29,7 @@ import {
   write,
 } from "../../src/agent/storage.ts";
 import { notifications } from "../../src/agent/notifications.ts";
+import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import { nativeSdkRoot } from "../support/native-sdk.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -52,7 +53,7 @@ async function until<T>(
 
 function makeGitRepo(t: TestContext): string {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-int-"));
-  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  deferCleanup(t, () => removeTempDir(repo));
   execFileSync("git", ["init", "-q", "-b", "main"], { cwd: repo });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: repo });
   execFileSync("git", ["config", "user.name", "Test"], { cwd: repo });
@@ -146,7 +147,7 @@ async function launchChild(
   write(path.join(dir, "launch.json"), launch, true);
   enqueue(base, launch, { action: "run" });
   const controller = new AbortController();
-  t.after(async () => {
+  deferCleanup(t, async () => {
     controller.abort();
     const notices: string[] = [];
     try {
@@ -157,7 +158,7 @@ async function launchChild(
       // Child already stopped or cleaned up.
     }
     await delay(100);
-    fs.rmSync(agentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+    removeTempDir(agentDir);
   });
   await ensureActor(base, launch, controller.signal);
 
@@ -196,7 +197,7 @@ nodeTest(
     const worktree = `${repo}-child`;
     execFileSync("git", ["worktree", "add", "-qb", "topic", worktree], { cwd: repo });
     fs.writeFileSync(path.join(worktree, "preexisting.md"), "Already here on entry\n");
-    t.after(() => fs.rmSync(worktree, { recursive: true, force: true }));
+    deferCleanup(t, () => removeTempDir(worktree));
     const run = await launchChild(t, {
       repo,
       worktree,

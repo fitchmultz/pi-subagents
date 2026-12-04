@@ -15,13 +15,18 @@ import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import { assertValid } from "../../src/shared/schema.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 
-const GEMINI_APIS = ["google-generative-ai", "google-interactions"];
+const GEMINI_PRESERVING_PROVIDERS = [
+  { api: "google-generative-ai", provider: "fork-cache-google-generative-ai" },
+  { api: "google-vertex", provider: "fork-cache-google-vertex" },
+  { api: "google-interactions", provider: "google-ai-plan" },
+];
 
 const capturedRequestValidator = compile(
   obj(
     {
       prompt: str(),
       declared: arr(str()),
+      nativeToolSupport: opt(str()),
       systemMessages: arr(
         obj(
           {
@@ -45,10 +50,12 @@ function writeFixtureExtension(file: string, sdkRoot: string, logFile: string): 
   const aiEntry = pathToFileURL(path.join(path.dirname(aiManifest), "dist/index.js")).href;
   const source = `
 import fs from "node:fs";
-import { createFauxCore, createProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools } from ${JSON.stringify(aiEntry)};
+import * as piAi from ${JSON.stringify(aiEntry)};
+
+const { createFauxCore, createProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools } = piAi;
 
 export default function fixture(pi) {
-  const makeResponder = () => (context) => {
+  const makeResponder = () => (context, _options, _state, model) => {
     const systemMessages = context.messages.filter((m) => m.role === "system");
     const user = context.messages.findLast((m) => m.role === "user");
     const prompt =
@@ -60,6 +67,7 @@ export default function fixture(pi) {
       JSON.stringify({
         prompt,
         declared: getCurrentTools(context.messages).map((t) => t.name),
+        nativeToolSupport: piAi.getMidConvoToolSupport?.(model),
         systemMessages,
       }) + "\\n",
     );
@@ -76,20 +84,23 @@ export default function fixture(pi) {
     return fauxAssistantMessage("DONE");
   };
 
-  for (const api of ${JSON.stringify(GEMINI_APIS)}) {
+  for (const { api, provider } of ${JSON.stringify([
+    ...GEMINI_PRESERVING_PROVIDERS,
+    { api: "google-interactions", provider: "fork-cache-google-interactions" },
+  ])}) {
     const geminiCore = createFauxCore({
       api,
-      provider: "fork-cache-" + api,
+      provider,
       models: [{ id: "gemini-4-neon", reasoning: true }],
     });
     const geminiProvider = createProvider({
       id: geminiCore.provider,
       auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
-      // These flags would allow inline changes in the fallback if the API weren't excluded.
-      models: geminiCore.models.map((m) => ({
-        ...m,
-        compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
-      })),
+      models: geminiCore.models.map((m) =>
+        provider === "google-ai-plan"
+          ? m
+          : { ...m, compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true } },
+      ),
       api: { stream: geminiCore.stream, streamSimple: geminiCore.streamSimple },
     });
     geminiCore.setResponses([makeResponder(), makeResponder(), makeResponder()]);
@@ -397,11 +408,11 @@ async function runChildScenario(
 }
 
 nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
-  for (const api of GEMINI_APIS) {
-    nodeIt(`preserves parent tools and blocks guarded calls on a ${api} fork`, async (t) => {
+  for (const { provider } of GEMINI_PRESERVING_PROVIDERS) {
+    nodeIt(`preserves and guards parent tools on a ${provider} fork`, async (t) => {
       const result = await runChildScenario(t, {
         context: "fork",
-        provider: `fork-cache-${api}`,
+        provider,
         model: "gemini-4-neon",
         prompt: "TRY_DELEGATE_AND_RUNS",
       });
@@ -444,6 +455,42 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       );
     });
   }
+
+  nodeIt(
+    "removes guarded tools on a Gemini Interactions fork only when the host reports native tool changes",
+    async (t) => {
+      const result = await runChildScenario(t, {
+        context: "fork",
+        provider: "fork-cache-google-interactions",
+        model: "gemini-4-neon",
+        prompt: "GEMINI_INTERACTIONS_FORK_TURN",
+      });
+      const { parentRequest, childRequests } = result;
+      const firstRequest = childRequests[0];
+      assert.ok(parentRequest !== undefined && firstRequest !== undefined);
+      assert.ok(parentRequest.declared.includes("delegate"));
+      assert.ok(parentRequest.declared.includes("agent_runs"));
+
+      // Official Pi lacks getMidConvoToolSupport and has no google-interactions system_input adapter,
+      // so NON_MID_CONVO_TOOL_APIS preserves the parent's cached tool prefix even when compat flags are set.
+      // Updated Fitch Pi reports "changes" via getMidConvoToolSupport and removes guarded tools natively.
+      const removesTools = parentRequest.nativeToolSupport === "changes";
+      assert.equal(firstRequest.declared.includes("delegate"), !removesTools);
+      assert.equal(firstRequest.declared.includes("agent_runs"), !removesTools);
+      const removed = firstRequest.systemMessages
+        .slice(1)
+        .flatMap((message) => message.toolsRemoved ?? [])
+        .map((tool) => tool.name)
+        .filter((name) => name === "delegate" || name === "agent_runs")
+        .sort();
+      assert.deepEqual(removed, removesTools ? ["agent_runs", "delegate"] : []);
+      if (removesTools && result.hostExposes) {
+        assert.equal(readToolExposureSetting(result.settingsManager, "exposure_probe"), "deferred");
+        assert.equal(readToolExposureSetting(result.settingsManager, "hidden_probe"), "hidden");
+        assert.equal(firstRequest.declared.includes("hidden_probe"), false);
+      }
+    },
+  );
 
   nodeIt(
     "keeps fresh children hiding delegate/agent_runs and applying subagents.toolExposure",

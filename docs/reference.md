@@ -264,15 +264,21 @@ skipped, and an entry whose value is not an exposure sets none.
   `context: "fork"` child keeps the tools its main's conversation declared, and
   a child that `continue` starts again keeps the tools it declared or loaded
   before. The map decides the tools that conversation never declared.
-- For a `context: "fork"` child whose target model does not support
-  cache-preserving mid-conversation tool changes (such as models using
-  `google-generative-ai`, `google-interactions`, `google-vertex`, or
-  `bedrock-converse-stream`, and models that support only tool additions),
-  the child keeps `delegate`/`agent_runs` declared
-  (while still blocking calls in `tool_call`) so Turn 1 preserves the parent's
-  cached tool prefix. `subagents.toolExposure` still applies: explicit `hidden`
-  entries continue to deny/remove tools, while `deferred`, `codemode`, and
-  `direct` entries leave already-declared parent tools intact.
+- On Fitch Pi hosts whose `getMidConvoToolSupport` reports `"changes"`,
+  `context: "fork"` children using Gemini 4 or later on `google-interactions`
+  (except `google-ai-plan`) remove `delegate` and `agent_runs` through
+  `removed_tools` in `system_input` while keeping the cached parent prefix
+  intact. Hosts without `getMidConvoToolSupport` (such as official Pi) have no
+  `google-interactions` `system_input` adapter and preserve the parent's
+  declared tools instead.
+- A `context: "fork"` child keeps the parent's `delegate` and `agent_runs`
+  declarations when the target model cannot remove tools without rewriting the
+  cached prefix. This includes `google-generative-ai`, `google-vertex`,
+  `google-ai-plan`, `bedrock-converse-stream`, and models that only support
+  tool additions. The child still blocks calls to both tools.
+  `subagents.toolExposure` still applies: explicit `hidden` entries deny and
+  remove tools. `deferred`, `codemode`, and `direct` entries leave the parent's
+  declared tools intact.
 - A parked child wakes with the settings it was saved with, the map included.
 - If a child reloads its settings, Pi drops the map for that child and declares
   the tools the map deferred. No tool becomes unreachable.
