@@ -457,22 +457,24 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
   }
 
   nodeIt(
-    "removes guarded tools on a stamped Gemini Interactions fork when supported",
+    "removes guarded tools on a Gemini Interactions fork only when the host reports native tool changes",
     async (t) => {
-      const { parentRequest, childRequests } = await runChildScenario(t, {
+      const result = await runChildScenario(t, {
         context: "fork",
         provider: "fork-cache-google-interactions",
         model: "gemini-4-neon",
         prompt: "GEMINI_INTERACTIONS_FORK_TURN",
       });
+      const { parentRequest, childRequests } = result;
       const firstRequest = childRequests[0];
       assert.ok(parentRequest !== undefined && firstRequest !== undefined);
       assert.ok(parentRequest.declared.includes("delegate"));
       assert.ok(parentRequest.declared.includes("agent_runs"));
 
-      // Without the host helper, the stamped model takes the extension's compatibility path.
-      // An older Fitch Pi with the helper can still report that this API lacks support.
-      const removesTools = (parentRequest.nativeToolSupport ?? "changes") === "changes";
+      // Official Pi lacks getMidConvoToolSupport and has no google-interactions system_input adapter,
+      // so NON_MID_CONVO_TOOL_APIS preserves the parent's cached tool prefix even when compat flags are set.
+      // Updated Fitch Pi reports "changes" via getMidConvoToolSupport and removes guarded tools natively.
+      const removesTools = parentRequest.nativeToolSupport === "changes";
       assert.equal(firstRequest.declared.includes("delegate"), !removesTools);
       assert.equal(firstRequest.declared.includes("agent_runs"), !removesTools);
       const removed = firstRequest.systemMessages
@@ -482,6 +484,11 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
         .filter((name) => name === "delegate" || name === "agent_runs")
         .sort();
       assert.deepEqual(removed, removesTools ? ["agent_runs", "delegate"] : []);
+      if (removesTools && result.hostExposes) {
+        assert.equal(readToolExposureSetting(result.settingsManager, "exposure_probe"), "deferred");
+        assert.equal(readToolExposureSetting(result.settingsManager, "hidden_probe"), "hidden");
+        assert.equal(firstRequest.declared.includes("hidden_probe"), false);
+      }
     },
   );
 

@@ -264,10 +264,13 @@ skipped, and an entry whose value is not an exposure sets none.
   `context: "fork"` child keeps the tools its main's conversation declared, and
   a child that `continue` starts again keeps the tools it declared or loaded
   before. The map decides the tools that conversation never declared.
-- On Pi hosts with native tool removal, `context: "fork"` children using
-  Gemini 4 or later on `google-interactions` remove `delegate` and `agent_runs`
-  through `removed_tools` in `system_input`. The cached parent prefix stays
-  intact. This does not apply to the `google-ai-plan` provider.
+- On Fitch Pi hosts whose `getMidConvoToolSupport` reports `"changes"`,
+  `context: "fork"` children using Gemini 4 or later on `google-interactions`
+  (except `google-ai-plan`) remove `delegate` and `agent_runs` through
+  `removed_tools` in `system_input` while keeping the cached parent prefix
+  intact. Hosts without `getMidConvoToolSupport` (such as official Pi) have no
+  `google-interactions` `system_input` adapter and preserve the parent's
+  declared tools instead.
 - A `context: "fork"` child keeps the parent's `delegate` and `agent_runs`
   declarations when the target model cannot remove tools without rewriting the
   cached prefix. This includes `google-generative-ai`, `google-vertex`,
