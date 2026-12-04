@@ -20,17 +20,19 @@ function textContent(
     .join("\n");
 }
 
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
 function wrapPlainLines(text: string, width: number): string[] {
   const maxWidth = Math.max(1, width);
   const lines: string[] = [];
   for (const rawLine of text.split("\n")) {
-    const chars = [...rawLine];
-    if (chars.length <= maxWidth) {
+    const graphemes = Array.from(graphemeSegmenter.segment(rawLine), (part) => part.segment);
+    if (graphemes.length <= maxWidth) {
       lines.push(rawLine);
       continue;
     }
-    for (let offset = 0; offset < chars.length; offset += maxWidth) {
-      lines.push(chars.slice(offset, offset + maxWidth).join(""));
+    for (let offset = 0; offset < graphemes.length; offset += maxWidth) {
+      lines.push(graphemes.slice(offset, offset + maxWidth).join(""));
     }
   }
   return lines;
