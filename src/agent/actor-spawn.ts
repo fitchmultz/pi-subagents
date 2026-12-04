@@ -2,12 +2,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ChildProcess, spawn } from "node:child_process";
 import { Socket } from "node:net";
-import { fileURLToPath } from "node:url";
 import {
   readChildProcessIdentity,
   readProcessClock,
   trySignalChildTree,
 } from "../shared/post-exit-stdio-guard.ts";
+import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { attachmentSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { assertSpawnCwd } from "./cwd.ts";
 import { conversation, read, write } from "./storage.ts";
@@ -98,9 +98,7 @@ function startRunner(
   const log = fs.openSync(path.join(dir, "runner.log"), "a", 0o600);
   let child: ChildProcess;
   try {
-    const runner = fileURLToPath(
-      new URL(import.meta.url.endsWith(".ts") ? "./runner.ts" : "./runner.js", import.meta.url),
-    );
+    const runner = resolveRuntimeModulePath(import.meta.url, "./runner");
     child = spawn(
       process.execPath,
       [runner, base, launch.rootId, token, launch.id, ...(control === undefined ? [] : [control])],

@@ -9,6 +9,7 @@ import type * as SDK from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readIntercomLineage } from "../pi-intercom/identity.ts";
+import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import {
   hasErrorCode,
   isRecord,
@@ -291,9 +292,7 @@ export async function loadSDK(root: string): Promise<HostSDK> {
   return sdk;
 }
 export function runtimeEntry(): string {
-  return fileURLToPath(
-    new URL(import.meta.url.endsWith(".ts") ? "../index.ts" : "../index.js", import.meta.url),
-  );
+  return resolveRuntimeModulePath(import.meta.url, "../index");
 }
 export function isChild(): boolean {
   return readIntercomLineage() !== undefined;

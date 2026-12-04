@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   isChildProcessReplaced,
@@ -12,6 +11,7 @@ import {
   trySignalChildTree,
 } from "../shared/post-exit-stdio-guard.ts";
 import { agentObservationSocketPath } from "../pi-intercom/broker/paths.ts";
+import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { processSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { conversation, enqueue, exclusivePublication, missing, read, write } from "./storage.ts";
@@ -523,9 +523,7 @@ function quote(value: string): string {
   return `'${value.replaceAll("'", "'\\''")}'`;
 }
 export function shellCommand(command: string, directory: string, token: string): string {
-  const helper = fileURLToPath(
-    new URL(import.meta.url.endsWith(".ts") ? "./shell.ts" : "./shell.js", import.meta.url),
-  );
+  const helper = resolveRuntimeModulePath(import.meta.url, "./shell");
   const register = [process.execPath, helper, directory, token].map(quote).join(" ");
   return `if ! ${register} "$$"; then exit 125; fi\n${command}`;
 }
