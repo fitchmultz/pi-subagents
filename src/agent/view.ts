@@ -79,7 +79,11 @@ interface RunView extends Omit<RunSummary, "result"> {
 }
 
 type Receipt =
-  | { readonly receipt: "launch"; readonly note: string }
+  | {
+      readonly receipt: "launch";
+      readonly note: string;
+      readonly diagnostics?: readonly string[] | undefined;
+    }
   | { readonly receipt: "continuation" | "existing-successor" }
   | { readonly receipt: "guidance"; readonly command: string; readonly note: string }
   | { readonly receipt: "checkpoint-approved"; readonly note: string }

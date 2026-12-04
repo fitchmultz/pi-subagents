@@ -367,15 +367,90 @@ nodeTest(
     assert.equal(explicit.provider, "healthy-ext");
     assert.equal(explicit.model, "good-model");
 
+    const implicitDiagnostics: string[] = [];
     const implicit = await prepareHeadlessLaunch({
       input: { prompt: "Implicit model check" },
       base,
       owner: agyPeerId("conv-mixed-providers"),
       agentDir,
       executionCwd: workspace,
+      onDiagnostic: (message) => implicitDiagnostics.push(message),
     });
     assert.equal(implicit.provider, "healthy-ext");
     assert.equal(implicit.model, "good-model");
+    assert.ok(
+      implicitDiagnostics.some(
+        (message) =>
+          message.includes('Provider "broken-ext"') && message.includes("secret command failed"),
+      ),
+      `expected broken-ext diagnostic, got ${JSON.stringify(implicitDiagnostics)}`,
+    );
+
+    writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({
+        extensions: [extFile],
+        defaultProjectTrust: "always",
+      }),
+    );
+    const fallbackDiagnostics: string[] = [];
+    const fallback = await prepareHeadlessLaunch({
+      input: { prompt: "Available fallback check" },
+      base,
+      owner: agyPeerId("conv-mixed-providers"),
+      agentDir,
+      executionCwd: workspace,
+      onDiagnostic: (message) => fallbackDiagnostics.push(message),
+    });
+    assert.equal(fallback.provider, "healthy-ext");
+    assert.equal(fallback.model, "good-model");
+    assert.ok(
+      fallbackDiagnostics.some(
+        (message) =>
+          message.includes('Provider "broken-ext"') && message.includes("secret command failed"),
+      ),
+      `expected fallback diagnostic, got ${JSON.stringify(fallbackDiagnostics)}`,
+    );
+
+    const brokenOnlyExt = path.join(root, "broken-only.mjs");
+    writeFileSync(
+      brokenOnlyExt,
+      [
+        `import { loadNativeAI } from ${JSON.stringify(loadNativeAiPath)};`,
+        "export default async function brokenOnly(pi) {",
+        `  const { fauxProvider } = await loadNativeAI(${JSON.stringify(packageRoot())});`,
+        '  const template = fauxProvider({ provider: "broken-only", models: [{ id: "good-model", reasoning: true }] });',
+        "  pi.registerProvider({",
+        "    ...template.provider,",
+        "    auth: {",
+        "      apiKey: {",
+        "        resolve() {",
+        '          throw new Error("vault locked");',
+        "        },",
+        "      },",
+        "    },",
+        "  });",
+        "}",
+      ].join("\n"),
+    );
+    writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({
+        extensions: [brokenOnlyExt],
+        defaultProjectTrust: "always",
+      }),
+    );
+    await assert.rejects(
+      () =>
+        prepareHeadlessLaunch({
+          input: { prompt: "Broken only check" },
+          base,
+          owner: agyPeerId("conv-broken-only"),
+          agentDir,
+          executionCwd: workspace,
+        }),
+      /No selected model; no fallback was used\..*Provider "broken-only".*vault locked/,
+    );
   },
 );
 
