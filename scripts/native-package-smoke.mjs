@@ -464,6 +464,7 @@ try {
           "--permission",
           "--allow-fs-read=*",
           "--allow-fs-write=*",
+          ...(process.allowedNodeEnvironmentFlags.has("--allow-net") ? ["--allow-net"] : []),
           "--input-type=module-typescript",
           "-e",
           readFileSync(consumerScript, "utf8"),
