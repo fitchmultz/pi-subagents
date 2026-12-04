@@ -1,9 +1,5 @@
 import * as path from "node:path";
-import {
-  SettingsManager,
-  type ExtensionAPI,
-  type ExtensionContext,
-} from "@earendil-works/pi-coding-agent";
+import { SettingsManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container } from "@earendil-works/pi-tui";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import { errorText } from "./host.ts";
@@ -419,19 +415,5 @@ export class Observer {
         overlayOptions: { width: "100%", maxHeight: "100%", anchor: "top-left", margin: 0 },
       },
     );
-  }
-  static register(pi: ExtensionAPI, current: () => Observer | undefined): void {
-    pi.registerCommand("agents", {
-      description:
-        "List this parent's children; /agents <run-id or unique 8+ prefix> watches native activity read-only",
-      handler: async (args, ctx) => {
-        const observer = current();
-        if (!observer) {
-          ctx.ui.notify("/agents is a read-only interactive main-session view.", "info");
-          return;
-        }
-        await observer.show(args, ctx);
-      },
-    });
   }
 }

@@ -36,15 +36,6 @@ export class CompletionCoordinator {
     this.watches = new CompletionWatches(reporter, this.wake);
   }
 
-  registerView(): void {
-    this.ObserverView?.register(this.pi, () => this.observer);
-    this.pi.on("tool_execution_end", (event) => {
-      if (this.observer && (event.toolName === "delegate" || event.toolName === "agent_runs")) {
-        this.wake();
-      }
-    });
-  }
-
   start(binding: AttachmentBinding): void {
     this.binding = binding;
     if (binding.context.mode === "tui" && this.ObserverView !== undefined) {

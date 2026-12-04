@@ -219,9 +219,12 @@ journal from byte 0 in the same test on both hosts.
 ### Host SDK reuse on first delegation
 
 In a production-only install, Pi's loader gives the parent extension the running
-host's SDK. The parent entry keeps that module when its factory runs. The SDK
-adapter returns it for the selected Pi package when the module's `getPackageDir()`
-resolves to that package and `PI_PACKAGE_DIR` is unset. The first delegation,
+host's SDK. The parent entry starts preloading and retaining that module at
+`session_start` (`rememberSDK(import("@earendil-works/pi-coding-agent"))` when no
+SDK promise is recorded yet), and `loadSDK()` awaits the in-flight promise (or
+falls back to resolving the selected host's `./sdk` / `dist/index.js` if called
+earlier). The SDK adapter returns it for the selected Pi package when the module's
+`getPackageDir()` resolves to that package and `PI_PACKAGE_DIR` is unset. The first delegation,
 `/agents` and parked-history restore therefore no longer import a second, unbundled
 copy of the same SDK from disk. Before, each parent process paid that load once,
 and later calls reused the second copy. Everywhere else—including a set
@@ -291,6 +294,42 @@ adapter must return the host's `SessionManager`, the class delegation uses to cr
 the child session. The baseline adapter returned a separate class on both hosts. This
 is a first-call and memory measurement on one machine. It is not a cold-cache,
 interactive TUI, model-latency or fleet claim.
+
+### Synchronous factory and deferred runtime startup (#540)
+
+The parent extension factory now registers flags, commands, and tool stubs
+synchronously without awaiting `Promise.all(import(...))` at factory time. Heavy
+execution, observer, overseer, and intercom runtime modules defer to
+`session_start` or first tool/command activation, while `compact-cards` starts
+preloading in the background and settles on `session_start` (leaving Pi's native
+`CustomMessageComponent` default active until `compact-cards` resolves or on load
+error).
+
+On macOS arm64 with Node v26.14.0 (busy host, load averages 56.6–74.7 across 18
+logical CPUs), one warmup pair and seven alternating A/B pairs per host compared
+compiled `dist/index.js` at `main` (`5ee88abf8a7cd9c26acdd0ba2f77bc2b867a278c`)
+against `#540`. Each fresh process used an empty private `HOME`,
+`PI_CODING_AGENT_DIR`, and `PI_INTERCOM_RUNTIME_DIR`, `PI_OFFLINE=1`,
+`PI_TIMING=1`, and `--mode rpc --no-session -ne -ns -np -nc --no-themes --approve
+--offline --tools delegate,agent_runs,intercom -e <snapshot>/dist/index.js -e
+<observer.mjs>`. The observer verified `delegate`, `agent_runs`, and `intercom`
+were registered and shut down at `session_start`. All 28 timed runs exited 0 with
+zero extension errors.
+
+| Host                                  | Metric (median; observed range)   | Before `5ee88abf`       | After `#540`            |
+| ------------------------------------- | --------------------------------- | ----------------------- | ----------------------- |
+| Fork `1d737005`                       | `dist/index.js` module import, ms | 119 (81–168)            | 97 (33–202)             |
+| Fork `1d737005`                       | `dist/index.js` factory, ms       | 22 (4–92)               | 4 (3–53)                |
+| Fork `1d737005`                       | Whole-process wall clock, ms      | 879.26 (618.63–1098.9)  | 788.94 (477.1–987.28)   |
+| Official Pi 1.8.0 (`e79626f2dd6f94a`) | `dist/index.js` module import, ms | 437 (268–548)           | 308 (180–478)           |
+| Official Pi 1.8.0 (`e79626f2dd6f94a`) | `dist/index.js` factory, ms       | 1181 (848–1776)         | 1215 (942–1423)         |
+| Official Pi 1.8.0 (`e79626f2dd6f94a`) | Whole-process wall clock, ms      | 2232.15 (1955.8–2913.5) | 2009.47 (1829.8–2579.0) |
+
+Because the observer shuts down at `session_start` (which awaits `compact-cards`
+and kicks off the host-SDK preload), whole-process ranges overlap under heavy host
+load; the structural gain is making factory registration synchronous (`22 ms -> 4 ms`
+median on the fork) and removing eager module imports before non-session CLI paths
+or pre-`session_start` registration complete.
 
 ## Necessary costs
 
