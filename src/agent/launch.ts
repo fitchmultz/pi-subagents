@@ -5,7 +5,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { overseerLiveStateSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
-import { loadSDK, packageRoot, runtimeEntry, settleModelAvailability } from "./host.ts";
+import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
 import {
   OVERSEER_STATE_FILE,
   captureOwnerContext,
@@ -271,9 +271,68 @@ function resolveHeadlessOverseer(base: string, rawSettings: unknown) {
   );
 }
 
+type SessionServices = Awaited<
+  ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>
+>;
+
+// In @earendil-works/pi-coding-agent@1.8.0, `createAgentSessionServices` registers pending
+// extension providers (`dist/core/agent-session-services.js:70-108`), and each registration fires
+// an unawaited `void this.refresh(...)` (`dist/core/model-runtime.js:645,679`) that can bump
+// `availabilityRefreshSeq` (`model-runtime.js:178,191`) before the awaited refresh commits
+// `snapshot.configuredProviders`. `ModelRuntime.refresh` records rather than rethrows unrelated
+// provider availability errors (`model-runtime.js:637-641`).
+async function refreshDefaultProviderIfPending(services: SessionServices): Promise<void> {
+  const defaultProvider = services.settingsManager.getDefaultProvider();
+  const defaultModel = services.settingsManager.getDefaultModel();
+  if (defaultProvider === undefined || defaultModel === undefined) {
+    return;
+  }
+  if (
+    services.modelRuntime.getModel(defaultProvider, defaultModel) !== undefined &&
+    !services.modelRuntime.hasConfiguredAuth(defaultProvider)
+  ) {
+    await services.modelRuntime.refresh({ providers: [defaultProvider], allowNetwork: false });
+  }
+}
+
+async function probeHeadlessDefaultModel(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  services: SessionServices,
+  input: DelegateInput,
+  modelRegistry: ModelRegistryView,
+) {
+  await refreshDefaultProviderIfPending(services);
+  for (let attempt = 0; ; attempt += 1) {
+    const probe = await sdk.createAgentSessionFromServices({
+      services,
+      sessionManager: sdk.SessionManager.inMemory(services.cwd),
+      noTools: "all",
+    });
+    try {
+      // Agent initializes missing models to DEFAULT_MODEL ("unknown"/"unknown",
+      // @earendil-works/pi-agent-core dist/agent.js:18-40); verify against ModelRuntime.
+      const candidate = probe.session.model;
+      const verifiedModel =
+        candidate === undefined
+          ? undefined
+          : services.modelRuntime.getModel(candidate.provider, candidate.id);
+      if (verifiedModel !== undefined || attempt >= 2) {
+        return selectedModel(
+          { input, thinking: probe.session.thinkingLevel },
+          { model: verifiedModel, modelRegistry },
+          sdk,
+        );
+      }
+    } finally {
+      probe.session.dispose();
+    }
+    await services.modelRuntime.refresh({ allowNetwork: false });
+  }
+}
+
 async function resolveHeadlessSelection(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
-  services: Awaited<ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>>,
+  services: SessionServices,
   input: DelegateInput,
   prepared: ReturnType<typeof prepareOverseerFromState>,
 ) {
@@ -300,27 +359,7 @@ async function resolveHeadlessSelection(
       thinking: explicit ? chosen.thinking : (perModel ?? fallbackThinking),
     };
   }
-  const probe = await sdk.createAgentSessionFromServices({
-    services,
-    sessionManager: sdk.SessionManager.inMemory(services.cwd),
-    noTools: "all",
-  });
-  try {
-    // Agent initializes missing models to DEFAULT_MODEL ("unknown"/"unknown",
-    // @earendil-works/pi-agent-core dist/agent.js:18-40); verify against ModelRuntime.
-    const candidate = probe.session.model;
-    const verifiedModel =
-      candidate !== undefined
-        ? services.modelRuntime.getModel(candidate.provider, candidate.id)
-        : undefined;
-    return selectedModel(
-      { input, thinking: probe.session.thinkingLevel },
-      { model: verifiedModel, modelRegistry },
-      sdk,
-    );
-  } finally {
-    probe.session.dispose();
-  }
+  return probeHeadlessDefaultModel(sdk, services, input, modelRegistry);
 }
 
 export async function prepareHeadlessLaunch(options: {
@@ -366,7 +405,6 @@ export async function prepareHeadlessLaunch(options: {
     if (serviceErrors.length > 0) {
       throw new Error(`Extension registration failed: ${JSON.stringify(serviceErrors)}`);
     }
-    await settleModelAvailability(services.modelRuntime);
     selection = await resolveHeadlessSelection(sdk, services, input, prepared);
   } finally {
     await services.modelRuntime.settleCredentialWrites();

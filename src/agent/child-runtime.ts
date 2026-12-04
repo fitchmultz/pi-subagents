@@ -11,7 +11,7 @@ import type {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "./contracts.ts";
-import { settleModelAvailability, type loadSDK, type WorkingState } from "./host.ts";
+import type { loadSDK, WorkingState } from "./host.ts";
 import { shellCommand } from "./process.ts";
 import { localCwdOwner } from "./cwd.ts";
 import type { ToolEvent } from "./observation-state.ts";
@@ -249,7 +249,6 @@ export function childRuntime(
     if (diagnostics.length > 0) {
       throw new Error(`Child extension load failed: ${JSON.stringify(diagnostics)}`);
     }
-    await settleModelAvailability(services.modelRuntime);
     const model = services.modelRuntime.getModel(launch.provider, launch.model);
     if (!model) {
       throw new Error(

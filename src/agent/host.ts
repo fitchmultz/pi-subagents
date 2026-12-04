@@ -262,27 +262,3 @@ export function runtimeEntry(): string {
 export function isChild(): boolean {
   return readIntercomLineage() !== undefined;
 }
-
-/**
- * In @earendil-works/pi-coding-agent@1.8.0, `createAgentSessionServices` registers pending
- * extension providers (`dist/core/agent-session-services.js:70-108`), and each registration fires
- * an unawaited `void this.refresh(...)` (`dist/core/model-runtime.js:645,679`) that races the
- * awaited `modelRuntime.refresh({ allowNetwork: false })`. When an unawaited refresh finishes
- * `ModelConfig.load` second and increments `availabilityRefreshSeq` (`model-runtime.js:178,191`),
- * `createAgentSessionServices` resolves before `snapshot.configuredProviders` includes the
- * newly registered provider. Re-run `refresh({ allowNetwork: false })` when a live-authenticated
- * provider is still missing from the synchronous snapshot.
- */
-export async function settleModelAvailability(modelRuntime: {
-  readonly getAvailable: () => Promise<readonly { readonly provider: string }[]>;
-  readonly hasConfiguredAuth: (provider: string) => boolean;
-  readonly refresh: (options?: { allowNetwork?: boolean }) => Promise<unknown>;
-}): Promise<void> {
-  for (let attempt = 0; attempt < 3; attempt += 1) {
-    const live = await modelRuntime.getAvailable();
-    if (live.every((model) => modelRuntime.hasConfiguredAuth(model.provider))) {
-      return;
-    }
-    await modelRuntime.refresh({ allowNetwork: false });
-  }
-}
