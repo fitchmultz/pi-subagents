@@ -1,11 +1,22 @@
 import net from "net";
-import { unlinkSync } from "fs";
+import { chmodSync, rmSync } from "node:fs";
+import { parseArgs } from "node:util";
+import { once } from "node:events";
+import { readChildProcessIdentity } from "../../shared/post-exit-stdio-guard.ts";
+import { brokerPackageVersion, compareVersions, isBrokerVersion } from "./version.ts";
+import { prepareHandoff, sendParked } from "./handoff.ts";
 import { join } from "path";
 import { randomUUID } from "crypto";
 import { writeMessage, validateIntercomMessageSize } from "./framing.ts";
 import { getBrokerRuntimeDir, prepareBrokerSocketPath } from "./paths.ts";
-import { BrokerPublication } from "./pid.ts";
-import { assertBrokerCanStart, waitForBroker } from "./spawn.ts";
+import { BrokerPublication, candidatePaths, reapCandidates } from "./pid.ts";
+import {
+  assertBrokerCanStart,
+  takeoverOwner,
+  upgradeRunningBroker,
+  waitForBroker,
+  waitForOwnerExit,
+} from "./spawn.ts";
 import { acquireSpawnClaim } from "./spawn-claim.ts";
 import { LastMessageRelay } from "./last.ts";
 import { canSeeSession, findSessions } from "./targets.ts";
@@ -24,6 +35,40 @@ import {
 import { errorMessage, isRecord, type UnknownRecord } from "../../shared/unknown.ts";
 
 const PID_PATH = join(getBrokerRuntimeDir(), "broker.pid");
+
+async function publishWithoutHandoff(
+  publication: BrokerPublication,
+  previous?: Awaited<ReturnType<typeof takeoverOwner>>,
+): Promise<void> {
+  if (previous === undefined) {
+    publication.publish();
+    return;
+  }
+  const confirmed = await takeoverOwner(previous.pid);
+  if (confirmed.identity !== previous.identity || confirmed.version !== undefined) {
+    throw new Error("Broker changed before legacy upgrade");
+  }
+  if (readChildProcessIdentity(previous.pid) !== previous.identity) {
+    throw new Error("Legacy broker identity changed before shutdown");
+  }
+  process.kill(previous.pid, "SIGTERM");
+  if (!(await waitForOwnerExit(previous, 5000))) {
+    throw new Error("Legacy broker has not exited; refusing to publish");
+  }
+  publication.publish();
+}
+
+function upgradeCandidatePid(msg: UnknownRecord): number {
+  const { pid } = msg;
+  if (typeof pid !== "number" || !Number.isSafeInteger(pid) || pid <= 0) {
+    throw new Error("Invalid upgrade candidate PID");
+  }
+  const candidate = candidatePaths(PID_PATH, pid);
+  if (msg.socketPath !== candidate.socketPath || msg.pidTempPath !== candidate.pidTempPath) {
+    throw new Error("Invalid upgrade candidate paths");
+  }
+  return pid;
+}
 
 function sessionListFrames(
   requestId: string,
@@ -68,58 +113,109 @@ function deliveryAcknowledgement(receipt: SendResult): BrokerMessage {
   return { type: "delivered", messageId: receipt.id };
 }
 
-interface ConnectedSession extends ParkablePeer {
-  info: SessionInfo;
-  readonly lastMessages: boolean;
-  readonly receiptReads: boolean;
+interface UpgradeControl {
+  readonly socket: net.Socket;
+  readonly pid: number;
+  readonly version: string;
+  readonly phase: "prepared" | "switched" | "published";
 }
 
 class IntercomBroker {
-  private readonly sessions = new Map<string, ConnectedSession>();
+  private readonly sessions = new Map<string, ParkablePeer>();
+  private readonly sockets = new Set<net.Socket>();
+  private control: UpgradeControl | undefined;
+  private serving = false;
+  private stopping = false;
   private readonly lastMessages = new LastMessageRelay(this.sessions);
   private readonly parking = new ParkedSessions(this.sessions, this.deliverMessage.bind(this));
   private readonly server: net.Server;
   private shutdownTimer: NodeJS.Timeout | null = null;
   private readonly socketPath: string;
-  private readonly publication = new BrokerPublication(PID_PATH);
+  private publication?: BrokerPublication;
 
   constructor() {
     this.socketPath = prepareBrokerSocketPath();
-    try {
-      unlinkSync(this.socketPath);
-    } catch {
-      // A clean startup has no stale socket to remove.
-    }
     this.server = net.createServer(this.handleConnection.bind(this));
-    this.server.on("error", (error) => {
-      console.error(`Intercom broker failed: ${error.message}`);
-      process.exitCode = 1;
-    });
   }
 
-  start(): Promise<void> {
+  async start(replacePid?: number): Promise<void> {
+    const previous = replacePid === undefined ? undefined : await takeoverOwner(replacePid);
+    const candidate = candidatePaths(PID_PATH, process.pid);
+    const path = candidate.socketPath;
+    rmSync(path, { force: true });
+    rmSync(candidate.pidTempPath, { force: true });
+    const listening = once(this.server, "listening");
+    this.server.listen(path);
+    await listening;
+    try {
+      chmodSync(path, 0o600);
+      this.publication = new BrokerPublication(PID_PATH, this.socketPath, path);
+      if (previous?.version !== undefined) {
+        await prepareHandoff(this.sessions, candidate, this.publication, previous);
+      } else {
+        await publishWithoutHandoff(this.publication, previous);
+      }
+    } catch (error) {
+      for (const socket of this.sockets) {
+        socket.destroy();
+      }
+      this.server.close();
+      this.publication?.remove();
+      throw error;
+    }
+    this.serving = true;
+    for (const socket of this.sockets) {
+      socket.resume();
+    }
     process.on("SIGTERM", () => this.shutdown());
     process.on("SIGINT", () => this.shutdown());
-    return new Promise((resolve, reject) => {
-      this.server.once("error", reject);
-      this.server.listen(this.socketPath, () => {
-        try {
-          this.publication.publish(this.socketPath);
-          console.log(`Intercom broker started (pid: ${process.pid})`);
-          // A broker whose starter exited still owns its idle shutdown.
-          this.scheduleShutdownCheck();
-          resolve();
-        } catch (error) {
-          this.publication.remove();
-          this.server.unref();
-          reject(error);
-        }
-      });
-    });
+    console.log(`Intercom broker started (pid: ${process.pid})`);
+    this.scheduleShutdownCheck();
   }
 
   private handleConnection(socket: net.Socket): void {
+    if (this.stopping) {
+      writeMessage(socket, { type: "reconnect" });
+      socket.end();
+      return;
+    }
+    this.sockets.add(socket);
+    socket.once("close", () => this.sockets.delete(socket));
+    if (!this.serving || this.control !== undefined) {
+      socket.pause();
+    }
     acceptBrokerConnection(socket, this.handleMessage.bind(this), this.removeSession.bind(this));
+  }
+
+  private prepareUpgrade(socket: net.Socket, msg: UnknownRecord): void {
+    const { version } = msg;
+    if (
+      this.control ||
+      !isBrokerVersion(version) ||
+      compareVersions(version, brokerPackageVersion()) <= 0
+    ) {
+      socket.end();
+      return;
+    }
+    this.control = { socket, pid: upgradeCandidatePid(msg), version, phase: "prepared" };
+    for (const peer of this.sockets) {
+      if (peer !== socket) {
+        peer.pause();
+      }
+    }
+    socket.setTimeout(5000, () => socket.destroy());
+    socket.once("close", () => {
+      if (this.stopping) {
+        return;
+      }
+      this.publication?.rollback();
+      this.control = undefined;
+      for (const peer of this.sockets) {
+        peer.resume();
+      }
+      this.scheduleShutdownCheck();
+    });
+    sendParked(socket, this.sessions.values());
   }
 
   private scheduleShutdownCheck(): void {
@@ -129,7 +225,7 @@ class IntercomBroker {
 
     this.shutdownTimer = setTimeout(() => {
       this.shutdownTimer = null;
-      if (this.parking.exited) {
+      if (!this.control && this.parking.exited) {
         console.log("No sessions connected, shutting down");
         this.shutdown();
       }
@@ -145,20 +241,14 @@ class IntercomBroker {
     if (!isRecord(msg) || typeof msg.type !== "string") {
       throw new Error("Invalid client message");
     }
-    if (currentId === null && msg.type !== "register") {
-      throw new Error(`Received ${msg.type} before register`);
-    }
-    this.touchActivity(currentId, false);
-    if (msg.type === "register") {
-      if (currentId !== null) {
-        throw new Error("Received duplicate register message");
-      }
-      this.register(socket, msg, setId);
+    if (currentId === null) {
+      this.beforeRegistration(socket, msg, setId);
       return;
     }
-    if (currentId === null) {
-      throw new Error("Sender session not found");
+    if (msg.type === "register") {
+      throw new Error("Received duplicate register message");
     }
+    this.touchActivity(currentId, false);
     switch (msg.type) {
       case "unregister":
         this.removeSession(currentId, socket);
@@ -190,6 +280,45 @@ class IntercomBroker {
     }
   }
 
+  private beforeRegistration(
+    socket: net.Socket,
+    msg: UnknownRecord,
+    setId: (id: string) => void,
+  ): void {
+    if (msg.type === "prepare_upgrade") {
+      this.prepareUpgrade(socket, msg);
+      return;
+    }
+    if (this.control?.socket === socket) {
+      this.advanceUpgrade(this.control, msg.type);
+      return;
+    }
+    if (msg.type !== "register") {
+      throw new Error(`Received ${String(msg.type)} before register`);
+    }
+    this.register(socket, msg, setId);
+  }
+
+  private advanceUpgrade(control: UpgradeControl, type: unknown): void {
+    if (control.socket.destroyed || this.publication === undefined || this.stopping) {
+      throw new Error("Broker no longer owns publication");
+    }
+    if (type === "ready_to_commit" && control.phase === "prepared") {
+      this.publication.switchListener(control.pid, control.version);
+      this.control = { ...control, phase: "switched" };
+      writeMessage(control.socket, { type: "upgrade_committed" });
+    } else if (type === "upgrade_ack" && control.phase === "switched") {
+      this.publication.commit(control.pid);
+      this.control = { ...control, phase: "published" };
+      writeMessage(control.socket, { type: "upgrade_published" });
+    } else if (type === "publication_ack" && control.phase === "published") {
+      writeMessage(control.socket, { type: "upgrade_finished" });
+      this.shutdown(true);
+    } else {
+      throw new Error("Unexpected broker upgrade phase");
+    }
+  }
+
   private register(socket: net.Socket, msg: UnknownRecord, setId: (id: string) => void): void {
     const registered = registeredSessionInfo(msg, this.sessions);
     const { id, resumed } = this.parking.claim(msg.requestedId, registered);
@@ -210,6 +339,7 @@ class IntercomBroker {
     writeMessage(socket, {
       type: "registered",
       sessionId: id,
+      brokerVersion: brokerPackageVersion(),
       lastMessages: true,
       parking: msg.parking === true,
       ...this.parking.capabilities(msg),
@@ -407,36 +537,85 @@ class IntercomBroker {
 
   private broadcast(msg: BrokerMessage, from: SessionInfo): void {
     for (const [id, session] of this.sessions) {
-      if (id !== from.id && canSeeSession(session.info, from)) {
+      if (id !== from.id && reachable(session) && canSeeSession(session.info, from)) {
         writeMessage(session.socket, msg);
       }
     }
   }
 
-  private shutdown(): void {
+  private shutdown(reconnect = false): void {
+    if (this.stopping) {
+      return;
+    }
+    this.stopping = true;
     console.log("Broker shutting down");
-
-    for (const session of this.sessions.values()) {
-      session.socket.end();
+    const flushed: Promise<void>[] = [];
+    for (const socket of this.sockets) {
+      if (!socket.writable || socket.writableEnded) {
+        continue;
+      }
+      if (!reconnect) {
+        socket.end();
+        continue;
+      }
+      if (socket !== this.control?.socket) {
+        writeMessage(socket, { type: "reconnect" });
+      }
+      socket.setTimeout(5000, () => socket.destroy());
+      flushed.push(
+        new Promise((resolve) => {
+          socket.once("close", resolve);
+          socket.end(resolve);
+        }),
+      );
     }
     this.sessions.clear();
-    this.publication.remove();
+    this.publication?.remove();
     // Exit closes the listener without net.Server.close unlinking a successor socket.
-    process.exit(0);
+    void Promise.all(flushed).then(
+      () => process.exit(0),
+      () => process.exit(1),
+    );
   }
 }
 
 // Only the process that can publish endpoints owns the startup claim. Delayed
 // candidates must acquire it too, even if the starter has timed out or exited.
-prepareBrokerSocketPath();
-const release = acquireSpawnClaim(join(getBrokerRuntimeDir(), "broker.spawn.lock"));
-if (release === undefined) {
-  await waitForBroker();
-} else {
+async function startDaemon(pid: string | undefined): Promise<void> {
+  prepareBrokerSocketPath();
+  const release = acquireSpawnClaim(join(getBrokerRuntimeDir(), "broker.spawn.lock"));
+  if (release === undefined) {
+    if (pid !== undefined) {
+      throw new Error("Another broker holds the spawn claim");
+    }
+    await waitForBroker();
+    return;
+  }
   try {
-    await assertBrokerCanStart();
-    await new IntercomBroker().start();
+    reapCandidates(getBrokerRuntimeDir());
+    if (pid === undefined) {
+      await assertBrokerCanStart();
+    }
+    await new IntercomBroker().start(pid === undefined ? undefined : Number(pid));
   } finally {
     release();
   }
+}
+
+const { values } = parseArgs({
+  args: import.meta.main ? process.argv.slice(2) : [],
+  options: {
+    upgrade: { type: "boolean" },
+    help: { type: "boolean", short: "h" },
+    "replace-pid": { type: "string" },
+  },
+});
+if (values.help === true) {
+  console.log(
+    "Usage: node broker.js [--upgrade]\nUpgrade an older running broker in place; print a JSON receipt without starting an idle broker.",
+  );
+} else if (values.upgrade === true) {
+  console.log(JSON.stringify(await upgradeRunningBroker()));
+} else {
+  await startDaemon(values["replace-pid"]);
 }

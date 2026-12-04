@@ -3,7 +3,12 @@ import type net from "net";
 import { randomUUID } from "crypto";
 import { writeMessage } from "./framing.ts";
 import { SendError, sendPacket } from "./client-send.ts";
-import { BrokerConnection, connectBrokerSocket, PendingRequests } from "./connection.ts";
+import {
+  BROKER_REGISTRATION_TIMEOUT_MS,
+  BrokerConnection,
+  connectBrokerSocket,
+  PendingRequests,
+} from "./connection.ts";
 import { LastMessageRequests, lastRequest } from "./client-last.ts";
 import { WakeMessages } from "./client-wake.ts";
 import { isNativeReadResult } from "./last.ts";
@@ -48,6 +53,7 @@ type ClientPhase =
   | { readonly kind: "connecting" | "closing"; readonly task: Promise<void> };
 /** Everything one accepted registration negotiated; absent until `registered` arrives. */
 interface Registration {
+  readonly brokerVersion: string | null;
   readonly sessionId: string;
   readonly guardedDelivery: boolean;
   readonly lastMessages: boolean;
@@ -118,6 +124,7 @@ function parseSessionsFrame(brokerMessage: UnknownRecord): {
 export class IntercomClient extends EventEmitter {
   private connection: BrokerConnection | null = null;
   private registration?: Registration | undefined;
+  private reconnectRequested = false;
   private readonly parking = new ParkRequests();
   readonly wakes = new WakeMessages(this, () => this.requireActiveSocket());
   private readonly lastRequests: LastMessageRequests;
@@ -147,6 +154,10 @@ export class IntercomClient extends EventEmitter {
     this.pendingLists.fail(error);
   }
 
+  get brokerVersion(): string | null {
+    return this.registration?.brokerVersion ?? null;
+  }
+
   get sessionId(): string | null {
     return this.registration?.sessionId ?? null;
   }
@@ -157,6 +168,7 @@ export class IntercomClient extends EventEmitter {
   isConnected(): boolean {
     return (
       this.registration !== undefined &&
+      !this.reconnectRequested &&
       this.phase.kind !== "closing" &&
       this.connection?.isActive() === true
     );
@@ -170,7 +182,7 @@ export class IntercomClient extends EventEmitter {
     if (!connection || this.registration === undefined) {
       throw new Error("Not connected");
     }
-    if (!connection.isActive()) {
+    if (this.reconnectRequested || !connection.isActive()) {
       throw new Error("Client disconnected");
     }
     return connection.socket;
@@ -180,6 +192,7 @@ export class IntercomClient extends EventEmitter {
     if (this.connection || this.phase.kind !== "idle") {
       throw new Error("Already connected");
     }
+    this.reconnectRequested = false;
     const task = this.establish(session, requestedId);
     this.phase = { kind: "connecting", task };
     try {
@@ -191,7 +204,12 @@ export class IntercomClient extends EventEmitter {
     }
   }
 
-  private async establish(session: Omit<SessionInfo, "id">, requestedId?: string): Promise<void> {
+  private async establish(
+    session: Omit<SessionInfo, "id">,
+    requestedId?: string,
+    remainingRedirects = 8,
+    deadline = Date.now() + BROKER_REGISTRATION_TIMEOUT_MS,
+  ): Promise<void> {
     const socket = await connectBrokerSocket();
     const connection = new BrokerConnection(socket, {
       message: (message) => this.handleBrokerMessage(message),
@@ -211,7 +229,7 @@ export class IntercomClient extends EventEmitter {
         }
         this.failPending(error);
         if (established && !expected) {
-          this.emit("disconnected", error);
+          this.emit("disconnected", error, this.reconnectRequested);
         }
       },
     });
@@ -221,16 +239,30 @@ export class IntercomClient extends EventEmitter {
       throw new Error("Client disconnecting");
     }
     try {
-      await connection.start({
-        type: "register",
-        session,
-        requestedId,
-        lastMessages: true,
-        parking: true,
-        receiptReads: 1,
-        guardedDelivery: 1,
-        ...this.wakes.registration(),
-      });
+      const result = await connection.start(
+        {
+          type: "register",
+          session,
+          requestedId,
+          lastMessages: true,
+          parking: true,
+          receiptReads: 1,
+          guardedDelivery: 1,
+          ...this.wakes.registration(),
+        },
+        deadline - Date.now(),
+      );
+      if (result === "reconnect") {
+        await connection.disconnect();
+        if (
+          remainingRedirects === 0 ||
+          Date.now() >= deadline ||
+          this.phase.kind !== "connecting"
+        ) {
+          throw new Error("Broker registration interrupted during upgrade");
+        }
+        await this.establish(session, requestedId, remainingRedirects - 1, deadline);
+      }
     } catch (error) {
       await connection.disconnect();
       throw error;
@@ -242,11 +274,24 @@ export class IntercomClient extends EventEmitter {
       throw new Error("Invalid broker message");
     }
 
-    if (this.registration === undefined && msg.type !== "registered") {
-      throw new Error(`Received ${msg.type} before registered`);
+    if (this.registration === undefined) {
+      if (msg.type === "reconnect") {
+        this.connection?.redirectRegistration();
+        return;
+      }
+      if (msg.type !== "registered") {
+        throw new Error(`Received ${msg.type} before registered`);
+      }
     }
 
     switch (msg.type) {
+      case "reconnect":
+        this.reconnectRequested = true;
+        this.emit("reconnect");
+        // The old broker has frozen admissions. All completed sends and lists on
+        // this socket were acknowledged before this frame.
+        this.failPending(new Error("Broker upgraded before accepting the request"));
+        break;
       case "registered":
         this.receiveRegistration(msg);
         break;
@@ -294,6 +339,7 @@ export class IntercomClient extends EventEmitter {
       throw new Error("Received duplicate registered message");
     }
     this.registration = {
+      brokerVersion: typeof msg.brokerVersion === "string" ? msg.brokerVersion : null,
       sessionId: msg.sessionId,
       guardedDelivery: msg.guardedDelivery === 1,
       lastMessages: msg.lastMessages === true,

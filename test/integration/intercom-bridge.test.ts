@@ -2,8 +2,10 @@ import "../support/isolated-home.ts";
 import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { spawn } from "node:child_process";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   mkdirSync,
   renameSync,
@@ -17,12 +19,17 @@ import {
   truncateSync,
   watch,
 } from "node:fs";
-import { connect as connectTcp, type Socket } from "node:net";
+import { connect as connectTcp, createServer, type Socket } from "node:net";
 import { join, resolve } from "node:path";
 import { connect as connectTls, type ConnectionOptions } from "node:tls";
 import { DatabaseSync } from "node:sqlite";
 import { X509Certificate } from "node:crypto";
+import { Session } from "../../src/pi-intercom/bridge-session.ts";
+import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
+import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { AgyPeer } from "../../src/pi-intercom/agy/peer.ts";
+import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { getBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { normalizeMessage, normalizeSessionInfo } from "../../src/pi-intercom/types.ts";
 import { hasErrorCode, errorMessage, type UnknownRecord } from "../../src/shared/unknown.ts";
@@ -63,6 +70,236 @@ function firstMessage(body: UnknownRecord) {
   return first;
 }
 const repo = resolve(import.meta.dirname, "../..");
+
+nodeTest(
+  "broker upgrade transfers parked mail and preserves a pending bridge inbox",
+  { timeout: 20000 },
+  async (t) => {
+    const root = mkdtempSync("/tmp/pib-upgrade-");
+    const env = { ...process.env };
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const run = async (...args: string[]) =>
+      json((await exec(process.execPath, args, { env })).stdout);
+    const entry = "src/pi-intercom/broker/broker.ts";
+    const manifest = record(readJson(join(repo, "package.json")));
+    const version = text(manifest.version);
+    assert.deepEqual(await run(entry, "--upgrade"), { status: "not-running", version });
+    const keys = join(root, "keys");
+    const credential = parseCredential(
+      await run(
+        join(repo, "scripts/intercom-bridge-credentials.mjs"),
+        "init",
+        keys,
+        "--port",
+        "0",
+        "--cwd",
+        root,
+      ),
+    );
+    const staged = join(root, "package");
+    cpSync(join(repo, "src"), join(staged, "src"), { recursive: true });
+    writeFileSync(
+      join(staged, "package.json"),
+      JSON.stringify({ ...manifest, version: "0.52.80" }),
+    );
+    symlinkSync(join(repo, "node_modules"), join(staged, "node_modules"));
+    const old = spawn(process.execPath, [join(staged, entry)], {
+      env,
+      detached: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const exited = once(old, "exit");
+    t.after(async () => {
+      await stop(old);
+    });
+    await once(old.stdout, "data");
+    const bridge = start(
+      "test/fixtures/intercom-bridge-inbox.ts",
+      ["--config", join(keys, "config.json")],
+      env,
+    );
+    t.after(async () => {
+      await stop(bridge.child);
+    });
+    const { api } = await bridgeApi(bridge, credential);
+    const remoteId = text((await api("register", {})).body.sessionId);
+    const main = new IntercomClient();
+    const child = new IntercomClient();
+    t.after(async () => {
+      await Promise.all([main.disconnect(), child.disconnect()]);
+    });
+    const registration = { cwd: root, model: "fixture", rootSessionId: "main-upgrade" };
+    const childRegistration = { ...registration, parentSessionId: "main-upgrade" };
+    await main.connect(registration, "main-upgrade");
+    assert.equal(main.brokerVersion, "0.52.80");
+    // A custom launcher attaches to the old broker without initiating the rollout.
+    const agy = new AgyPeer(
+      "conv-upgrade",
+      { ...loadConfig(), brokerCommand: "node" },
+      { cwd: root },
+    );
+    t.after(() => agy.close());
+    await agy.ensureConnected();
+    await child.connect(childRegistration, "child-upgrade");
+    assert.equal(await child.park(), true);
+    await child.disconnect();
+    const retained = await main.send("child-upgrade", { text: "resume after upgrade" });
+    assert.equal(retained.queued, true);
+    // The aggregate cannot fit in a single handoff frame.
+    const large = "q".repeat(570000);
+    const queued = [];
+    for (let i = 0; i < 2; i++) {
+      const result = await main.send("child-upgrade", { text: large });
+      assert.equal(result.queued, true);
+      queued.push(result.id);
+    }
+    const inbox = api("inbox?waitMs=5000");
+    await bridge.wait(/"event":"fixture_inbox"/);
+    const reconnect = once(main, "reconnect");
+    const disconnected = once(main, "disconnected");
+    const restored = (async () => {
+      await reconnect;
+      const since = performance.now();
+      await disconnected;
+      const owed = once(main, "wake");
+      await main.connect(registration, "main-upgrade");
+      assert.equal(main.brokerVersion, version);
+      assert.deepEqual(await owed, ["child-upgrade"]);
+      await waitFor(
+        async () => (await main.listSessions()).some((row) => row.id === agy.peerId),
+        "Antigravity automatic re-registration",
+        250,
+      );
+      assert.ok(performance.now() - since < 250, "re-register without the crash backoff");
+    })();
+    const [receipt] = await Promise.all([run(entry, "--upgrade"), restored]);
+    assert.deepEqual(await exited, [0, null]);
+    const pid = numberValue(receipt.pid);
+    t.after(() => {
+      process.kill(pid, "SIGTERM");
+    });
+    assert.deepEqual(receipt, { status: "upgraded", previousVersion: "0.52.80", version, pid });
+    const pidPath = join(text(env.PI_INTERCOM_RUNTIME_DIR), "broker.pid");
+    assert.equal(Number.parseInt(readFileSync(pidPath, "utf8"), 10), pid);
+    for (const endpoint of [pidPath, getBrokerSocketPath()]) {
+      assert.equal(statSync(endpoint).mode & 0o777, 0o600);
+    }
+    const current = { status: "up-to-date", previousVersion: version, version, pid };
+    assert.deepEqual(await run(entry, "--upgrade"), current);
+    assert.deepEqual(await run(join(staged, entry), "--upgrade"), current);
+    assert.equal(main.sessionId, "main-upgrade");
+    const list = await api("list");
+    assert.equal(list.status, 200);
+    assert.ok(records(list.body.sessions).some((session) => session.id === "main-upgrade"));
+    const sent = await main.send(remoteId, { text: "new broker to same inbox" });
+    const delivered = await inbox;
+    assert.equal(delivered.status, 200);
+    assert.equal(firstMessage(delivered.body).message.id, sent.id);
+    const reply = nextMessage(main);
+    assert.equal(
+      (await api("send", { to: "main-upgrade", message: "still connected" })).status,
+      200,
+    );
+    assert.equal((await reply).from.id, remoteId);
+    assert.doesNotMatch(bridge.output(), /"event":"session_closed"/);
+    const resumed: string[] = [];
+    child.on("message", (from: unknown, message: unknown) =>
+      resumed.push(envelope({ from, message }).message.id),
+    );
+    await child.connect(childRegistration, "child-upgrade");
+    assert.equal(child.sessionId, "child-upgrade");
+    await child.listSessions(); // All retained deliveries precede this reply.
+    assert.deepEqual(resumed, [retained.id, ...queued]);
+  },
+);
+
+for (const phase of ["registering", "registered"] as const) {
+  nodeTest(
+    `bridge follows a handoff while ${phase} and joins the retiring transport`,
+    { timeout: 12000 },
+    async (t) => {
+      const path = getBrokerSocketPath();
+      const standby = join(text(process.env.PI_INTERCOM_RUNTIME_DIR), "standby");
+      const successor = start("src/pi-intercom/broker/broker.ts", [], process.env);
+      t.after(() => stop(successor.child));
+      await successor.wait(/broker started/);
+      const observer = new IntercomClient();
+      await observer.connect({ cwd: repo, model: "observer" });
+      t.after(() => observer.disconnect());
+      renameSync(path, standby);
+      const first = Promise.withResolvers<Socket>();
+      let redirects = 0;
+      const old = createServer({ allowHalfOpen: true }, (socket) => {
+        first.resolve(socket);
+        socket.on(
+          "data",
+          createMessageReader(
+            (value) => {
+              const request = record(value);
+              if (request.type === "register") {
+                redirects++;
+                if (phase === "registered" || redirects === 2) {
+                  renameSync(standby, path);
+                }
+                socket.cork();
+                if (phase === "registered") {
+                  writeMessage(socket, { type: "registered", sessionId: request.requestedId });
+                }
+                writeMessage(socket, { type: "reconnect" });
+                socket.uncork();
+                if (phase === "registering") {
+                  socket.end();
+                }
+              }
+            },
+            (err) => socket.destroy(err),
+          ),
+        );
+      });
+      old.listen(path);
+      await once(old, "listening");
+      t.after(() => old.close());
+      let retired = false;
+      const session = new Session(
+        {
+          allowed: () => true,
+          losses: () => 0,
+          lost: (_fp, count) => {
+            assert.equal(count, 0);
+          },
+          retired: () => {
+            retired = true;
+          },
+        },
+        { name: "remote", fingerprint256: "ab".repeat(32), cwd: repo },
+        Date.now() + 60000,
+      );
+      const closing = new Fault(503, "shutdown", "Bridge shutdown");
+      t.after(async () => {
+        session.close(closing);
+        await session.settled();
+      });
+      const connected = session.connect();
+      const oldSocket = await first.promise;
+      const oldFin = once(oldSocket, "end");
+      t.after(() => oldSocket.destroy());
+      await connected;
+      assert.equal(redirects, phase === "registering" ? 2 : 1);
+      const id = `remote-${"ab".repeat(32)}`;
+      assert.ok((await observer.listSessions()).some((peer) => peer.id === id));
+      const removed = once(observer, "session_left");
+      session.close(closing);
+      assert.deepEqual(await removed, [id]);
+      await oldFin;
+      if (phase === "registered") {
+        assert.equal(retired, false, "the successor closed, but the old broker still owes FIN");
+      }
+      oldSocket.end();
+      assert.deepEqual(await session.settled(), { kind: "retired" });
+      assert.equal(retired, true);
+    },
+  );
+}
 
 function nextMessage(client: Readonly<IntercomClient>) {
   return once(client, "message").then((args: readonly unknown[]) =>

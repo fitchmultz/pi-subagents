@@ -120,10 +120,17 @@ stop the shared broker.
 SIGHUP reloads client/wake policy. Listener/TLS/stateDir changes require restart.
 KeepAlive restarts a terminated helper; boot out the service to stay stopped.
 
-Durable presence safely acquires the existing broker after reboot/crash. It
-never restarts/replaces a live or uncertain unhealthy owner. Legacy volatile
-messaging does not start a broker. The existing native PID/spawn lock owner
-retains that safety boundary.
+Ordinary session startup and durable presence start a missing broker. They upgrade an
+older **versioned** broker (0.52.88 and later) in place when its PID record proves
+its native identity. Parked children and queued messages transfer before clients
+reconnect. Current, newer, unhealthy, and uncertain owners are never replaced.
+
+Startup leaves a pre-version broker (0.52.87 and earlier) running. It cannot transfer
+parked children or queued messages. Drain that work first, then explicitly run
+`node dist/pi-intercom/broker/broker.js --upgrade`. This command also upgrades
+older versioned brokers without starting an idle broker. Its JSON receipt reports
+`upgraded`, `up-to-date`, or `not-running`. Legacy volatile messaging does not
+start a broker.
 
 ## Protocol and maintained client
 

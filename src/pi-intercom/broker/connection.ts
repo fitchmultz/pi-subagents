@@ -3,6 +3,7 @@ import { errorMessage } from "../../shared/unknown.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./paths.ts";
 import { createMessageReader, writeMessage } from "./framing.ts";
 
+export const BROKER_REGISTRATION_TIMEOUT_MS = 10000;
 export const BROKER_DISCONNECT_TIMEOUT_MS = 2000;
 
 function connectSocket(socketPath: string, timeoutMs = 500): Promise<net.Socket> {
@@ -87,7 +88,7 @@ type ConnectionPhase =
   | { readonly kind: "acquired" | "active" | "failed" | "closed" }
   | {
       readonly kind: "registering";
-      readonly resolve: () => void;
+      readonly resolve: (result: "registered" | "reconnect") => void;
       readonly reject: (error: Readonly<Error>) => void;
       readonly timer: NodeJS.Timeout;
     }
@@ -111,9 +112,12 @@ export class BrokerConnection {
     socket.on("close", this.onClose);
   }
 
-  start(registration: unknown): Promise<void> {
+  start(registration: unknown, timeoutMs: number): Promise<"registered" | "reconnect"> {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => this.failRegistration(new Error("Connection timeout")), 10000);
+      const timer = setTimeout(
+        () => this.failRegistration(new Error("Connection timeout")),
+        timeoutMs,
+      );
       timer.unref();
       this.phase = { kind: "registering", resolve, reject, timer };
       try {
@@ -128,8 +132,12 @@ export class BrokerConnection {
     const pending = this.takeRegistration();
     if (pending !== undefined) {
       this.phase = { kind: "active" };
-      pending.resolve();
+      pending.resolve("registered");
     }
+  }
+
+  redirectRegistration(): void {
+    this.takeRegistration()?.resolve("reconnect");
   }
 
   private takeRegistration() {

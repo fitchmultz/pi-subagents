@@ -132,7 +132,7 @@ export class IntercomConnection {
     this.acquisition = { kind: "deferred", generation, timer };
     timer.unref();
   }
-  private scheduleReconnect(): void {
+  private scheduleReconnect(immediate = false): void {
     if (
       this.acquisition.kind === "backoff" ||
       this.acquisition.kind === "connecting" ||
@@ -143,7 +143,10 @@ export class IntercomConnection {
     this.clearTimers();
     const generation = this.lifecycle.generation;
     const delays = [1000, 2000, 5000, 10000, 30000];
-    const delay = delays[Math.min(this.attempt, delays.length - 1)] ?? 30000;
+    if (immediate) {
+      this.attempt = 0;
+    }
+    const delay = immediate ? 0 : (delays[Math.min(this.attempt, delays.length - 1)] ?? 30000);
     const timer = setTimeout(() => {
       this.acquisition = { kind: "idle" };
       if (this.lifecycle.generation !== generation || !this.lifecycle.live()) {
@@ -372,7 +375,7 @@ export class IntercomConnection {
         this.wakes.get(requestId)?.abort();
       }
     });
-    next.on("disconnected", () => {
+    next.on("disconnected", (_error: Error, planned: boolean) => {
       if (this.client !== next) {
         return;
       }
@@ -380,7 +383,7 @@ export class IntercomConnection {
       this.client = null;
       this.lifecycle.transport(null);
       this.clearTimers();
-      this.scheduleReconnect();
+      this.scheduleReconnect(planned);
     });
     next.on("error", () => {
       /* Disconnect owns recovery; suppress socket noise in the TUI. */

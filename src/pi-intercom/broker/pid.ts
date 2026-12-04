@@ -1,13 +1,21 @@
+import { dirname, join } from "node:path";
 import { isLinuxProcessReplaced } from "../../shared/linux-process.ts";
+import { brokerPackageVersion, isBrokerVersion } from "./version.ts";
+import { errorMessage, hasErrorCode } from "../../shared/unknown.ts";
 import {
-  chmodSync,
   closeSync,
   fstatSync,
   lstatSync,
+  linkSync,
   openSync,
+  readFileSync,
+  readdirSync,
+  rmSync,
+  renameSync,
   unlinkSync,
   writeFileSync,
   type BigIntStats,
+  type Dirent,
 } from "node:fs";
 import {
   isChildProcessReplaced,
@@ -21,7 +29,7 @@ export function brokerPidRecord(): string {
   const clock = readProcessClock();
   return `${process.pid}\n${identity !== undefined ? `${identity}\n` : ""}${
     clock === undefined ? "" : `clock ${clock.boot} ${clock.namespace} ${clock.at}\n`
-  }`;
+  }version ${brokerPackageVersion()}\n`;
 }
 
 export function isBrokerPidReused(pid: number, record: string, published?: number): boolean {
@@ -30,57 +38,253 @@ export function isBrokerPidReused(pid: number, record: string, published?: numbe
 
 /** Publication is the observed file mtime, not an untrusted wall-clock field in the record. */
 export function isBrokerProcessReplaced(pid: number, record: string, published?: number): boolean {
+  const [identity = "", savedClock = "", ...remaining] = record.trim().split("\n");
   if (process.platform === "linux") {
-    return isLinuxProcessReplaced(pid, record);
+    // Older or unknown multiline formats do not establish a comparable Linux birth.
+    if (remaining.length !== 0 || (savedClock !== "" && !savedClock.startsWith("version "))) {
+      return false;
+    }
+    return isLinuxProcessReplaced(pid, identity);
   }
-  const [identity = "", savedClock = ""] = record.trim().split("\n");
+  return isChildProcessReplaced(pid, identity, published, parseClock(savedClock));
+}
+
+function parseClock(savedClock: string) {
   const matched = /^clock ([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}) (time:\[\d+\]) (\d+)$/.exec(
     savedClock,
   );
   const [, boot, namespace, at] = matched ?? [];
-  const clock =
-    boot !== undefined && namespace !== undefined && at !== undefined
-      ? { boot, namespace, at }
-      : undefined;
-  return isChildProcessReplaced(pid, identity, published, clock);
+  return boot !== undefined && namespace !== undefined && at !== undefined
+    ? { boot, namespace, at }
+    : undefined;
 }
 
-/** Holds the published endpoint identities until this broker exits. */
-export class BrokerPublication {
-  private socket: { path: string; identity: BigIntStats } | undefined;
-  private pidFd: number | undefined;
-  private readonly pidPath: string;
+type BrokerOwner =
+  | { readonly kind: "absent" }
+  | {
+      readonly kind: "live";
+      readonly pid: number;
+      readonly identity: string;
+      readonly hasNativeIdentity: boolean;
+      readonly version?: string;
+    }
+  | { readonly kind: "uncertain"; readonly reason: string };
 
-  constructor(pidPath: string) {
+export function readBrokerOwner(pidPath: string): BrokerOwner {
+  let raw: string;
+  let published: number;
+  try {
+    const fd = openSync(pidPath, "r");
+    try {
+      raw = readFileSync(fd, "utf-8");
+      published = fstatSync(fd).mtimeMs;
+    } finally {
+      closeSync(fd);
+    }
+  } catch (error) {
+    return hasErrorCode(error, "ENOENT")
+      ? { kind: "absent" }
+      : { kind: "uncertain", reason: `Cannot read broker PID record: ${errorMessage(error)}` };
+  }
+  return recordOwner(raw, published);
+}
+
+function recordOwner(raw: string, published: number): BrokerOwner {
+  const [first = ""] = raw.trim().split("\n");
+  const pid = Number(first);
+  if (!/^[1-9]\d*$/.test(first) || !Number.isSafeInteger(pid)) {
+    return { kind: "uncertain", reason: "Broker PID record is invalid" };
+  }
+  try {
+    process.kill(pid, 0);
+  } catch (error) {
+    return hasErrorCode(error, "ESRCH")
+      ? { kind: "absent" }
+      : { kind: "uncertain", reason: `Cannot establish broker PID ${pid}: ${errorMessage(error)}` };
+  }
+  if (isBrokerPidReused(pid, raw, published)) {
+    return { kind: "absent" };
+  }
+  return liveOwner(raw, pid);
+}
+
+function liveOwner(raw: string, pid: number): BrokerOwner {
+  const identity = raw.split("\n")[1] ?? "";
+  const versions = raw.split("\n").filter((line) => /^version\b/.test(line));
+  const version = versions[0]?.slice("version ".length);
+  if (versions.length > 1 || (version !== undefined && !isBrokerVersion(version))) {
+    return { kind: "uncertain", reason: "Invalid broker version record" };
+  }
+  return {
+    kind: "live",
+    pid,
+    identity,
+    hasNativeIdentity: identity !== "" && readChildProcessIdentity(pid) === identity,
+    ...(version === undefined ? {} : { version }),
+  };
+}
+
+/** Candidate paths are derived locally. No frame can nominate a rename source. */
+export function candidatePaths(
+  pidPath: string,
+  pid: number,
+): { socketPath: string; pidTempPath: string } {
+  // Even a ten-digit PID fits the public broker.sock path budget.
+  return { socketPath: join(dirname(pidPath), `c${pid}`), pidTempPath: `${pidPath}.${pid}.tmp` };
+}
+
+function exitedPid(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return hasErrorCode(error, "ESRCH");
+  }
+}
+
+function candidatePid(entry: Dirent): number {
+  if (entry.isSocket()) {
+    return Number(/^c?([1-9]\d*)$/.exec(entry.name)?.[1]);
+  }
+  return entry.isFile() ? Number(/^broker\.pid\.([1-9]\d*)\.tmp$/.exec(entry.name)?.[1]) : NaN;
+}
+
+/** Only the startup claim holder may reap a previous candidate's private files. */
+export function reapCandidates(directory: string): void {
+  const files = readdirSync(directory, { withFileTypes: true });
+  const stale = new Set<number>();
+  const paths = new Map<string, number>();
+  for (const entry of files) {
+    const file = join(directory, entry.name);
+    const pid = candidatePid(entry);
+    if (!Number.isSafeInteger(pid) || pid === process.pid) {
+      continue;
+    }
+    paths.set(file, pid);
+    if (
+      entry.isFile() &&
+      isBrokerPidReused(pid, readFileSync(file, "utf8"), lstatSync(file).mtimeMs)
+    ) {
+      stale.add(pid);
+    }
+  }
+  for (const [file, pid] of paths) {
+    if (stale.has(pid) || exitedPid(pid)) {
+      rmSync(file, { force: true });
+    }
+  }
+}
+
+function ownsEndpoint(path: string, owned: BigIntStats): boolean {
+  const current = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return current?.dev === owned.dev && current.ino === owned.ino;
+}
+
+/** Retains both inode identities across rename, including loss of the commit acknowledgement. */
+export class BrokerPublication {
+  private readonly pidPath: string;
+  readonly socketPath: string;
+  private readonly boundPath: string;
+  private readonly identity: BigIntStats;
+  private readonly temp: string;
+  private readonly pidFd: number;
+
+  constructor(pidPath: string, socketPath: string, boundPath: string) {
     this.pidPath = pidPath;
+    this.socketPath = socketPath;
+    this.boundPath = boundPath;
+    this.identity = lstatSync(boundPath, { bigint: true });
+    this.temp = candidatePaths(pidPath, process.pid).pidTempPath;
+    this.pidFd = this.stagePid();
   }
 
-  publish(socketPath: string): void {
-    this.socket = { path: socketPath, identity: lstatSync(socketPath, { bigint: true }) };
-    chmodSync(socketPath, 0o600);
-    this.pidFd = openSync(this.pidPath, "w", 0o600);
-    writeFileSync(this.pidFd, brokerPidRecord());
+  private stagePid(): number {
+    const fd = openSync(this.temp, "wx", 0o600);
+    try {
+      writeFileSync(fd, brokerPidRecord());
+      return fd;
+    } catch (error) {
+      closeSync(fd);
+      unlinkSync(this.temp);
+      throw error;
+    }
+  }
+
+  isSocketPublished(): boolean {
+    return ownsEndpoint(this.socketPath, this.identity);
+  }
+
+  isPublished(): boolean {
+    return (
+      this.isSocketPublished() &&
+      ownsEndpoint(this.pidPath, fstatSync(this.pidFd, { bigint: true }))
+    );
+  }
+
+  /** Also finishes an interrupted incumbent commit while this process still owns the claim. */
+  publish(): void {
+    if (!this.isSocketPublished()) {
+      renameSync(this.boundPath, this.socketPath);
+    }
+    if (!this.isPublished()) {
+      renameSync(this.temp, this.pidPath);
+    }
+  }
+
+  /** Keep the incumbent listener reachable for rollback until the candidate acknowledges. */
+  switchListener(pid: number, version: string): void {
+    const candidate = candidatePaths(this.pidPath, pid);
+    const owner = readBrokerOwner(candidate.pidTempPath);
+    if (
+      owner.kind !== "live" ||
+      !owner.hasNativeIdentity ||
+      owner.pid !== pid ||
+      owner.version !== version ||
+      !lstatSync(candidate.socketPath).isSocket()
+    ) {
+      throw new Error("Broker upgrade candidate changed");
+    }
+    linkSync(this.socketPath, this.boundPath);
+    renameSync(candidate.socketPath, this.socketPath);
+  }
+
+  rollback(): void {
+    restoreEndpoint(this.boundPath, this.socketPath, this.identity);
+    restoreEndpoint(this.temp, this.pidPath, fstatSync(this.pidFd, { bigint: true }));
+  }
+
+  commit(pid: number): void {
+    const { pidTempPath } = candidatePaths(this.pidPath, pid);
+    if (readBrokerOwner(pidTempPath).kind !== "live") {
+      throw new Error("Broker upgrade candidate exited");
+    }
+    linkSync(this.pidPath, this.temp);
+    renameSync(pidTempPath, this.pidPath);
   }
 
   remove(): void {
-    if (this.socket !== undefined) {
-      removeEndpoint(this.socket.path, this.socket.identity);
-    }
-    if (this.pidFd !== undefined) {
-      try {
-        removeEndpoint(this.pidPath, fstatSync(this.pidFd, { bigint: true }));
-      } finally {
-        closeSync(this.pidFd);
-        this.pidFd = undefined;
-      }
+    const pid = fstatSync(this.pidFd, { bigint: true });
+    removeEndpoint(this.socketPath, this.identity);
+    removeEndpoint(this.boundPath, this.identity);
+    removeEndpoint(this.pidPath, pid);
+    removeEndpoint(this.temp, pid);
+    closeSync(this.pidFd);
+  }
+}
+
+function restoreEndpoint(backup: string, file: string, owned: BigIntStats): void {
+  if (ownsEndpoint(backup, owned)) {
+    if (ownsEndpoint(file, owned)) {
+      unlinkSync(backup);
+    } else {
+      renameSync(backup, file);
     }
   }
 }
 
 function removeEndpoint(file: string, owned: BigIntStats): void {
   try {
-    const current = lstatSync(file, { bigint: true, throwIfNoEntry: false });
-    if (current?.dev === owned.dev && current.ino === owned.ino) {
+    if (ownsEndpoint(file, owned)) {
       unlinkSync(file);
     }
   } catch {
