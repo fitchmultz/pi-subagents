@@ -17,13 +17,11 @@ import {
 } from "./paths.ts";
 import { readBrokerOwner } from "./pid.ts";
 import { isSpawnClaimActive } from "./spawn-claim.ts";
+import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
 import { errorMessage, hasErrorCode } from "../../shared/unknown.ts";
 
 const EXTENSION_DIR = join(import.meta.dirname, "..", "..", "..");
-const BROKER_PATH = join(
-  import.meta.dirname,
-  import.meta.url.endsWith(".ts") ? "broker.ts" : "broker.js",
-);
+const BROKER_PATH = resolveRuntimeModulePath(import.meta.url, "./broker");
 
 function brokerPidPath(): string {
   return join(getBrokerRuntimeDir(), "broker.pid");
