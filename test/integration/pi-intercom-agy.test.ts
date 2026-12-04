@@ -36,6 +36,7 @@ import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { intercomSchema } from "../../src/pi-intercom/tool-schemas.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { json, record, text } from "../support/assertions.ts";
+import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
@@ -44,13 +45,13 @@ function isolatedAgent(t: TestContext): string {
   const previous = process.env.PI_CODING_AGENT_DIR;
   const directory = mkdtempSync(path.join(text(process.env.HOME), "agy-agent-"));
   process.env.PI_CODING_AGENT_DIR = directory;
-  t.after(() => {
+  deferCleanup(t, () => {
     if (previous === undefined) {
       delete process.env.PI_CODING_AGENT_DIR;
     } else {
       process.env.PI_CODING_AGENT_DIR = previous;
     }
-    rmSync(directory, { recursive: true, force: true });
+    removeTempDir(directory);
   });
   return directory;
 }
@@ -128,13 +129,23 @@ async function startMcpServer(
   };
 
   const close = async () => {
+    rl.close();
     if (proc.exitCode === null && proc.signalCode === null) {
       proc.stdin.end();
-      await exited;
+      const killTimer = setTimeout(() => {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          proc.kill("SIGKILL");
+        }
+      }, 5_000);
+      killTimer.unref();
+      try {
+        await exited;
+      } finally {
+        clearTimeout(killTimer);
+      }
     }
-    rl.close();
   };
-  t.after(close);
+  deferCleanup(t, close);
 
   // Wait until the control socket is published and MCP initialize negotiates protocol version.
   const initResp = await call("initialize", {
@@ -303,7 +314,7 @@ nodeTest(
   async (t) => {
     isolatedAgent(t);
     const workspace = mkdtempSync(path.join(text(process.env.HOME), "agy-ws-"));
-    t.after(() => rmSync(workspace, { recursive: true, force: true }));
+    deferCleanup(t, () => removeTempDir(workspace));
 
     // Start real broker via a Pi peer client after MCP server boots (or let MCP spawn it).
     const mcp = await startMcpServer(t);
@@ -338,7 +349,7 @@ nodeTest(
     piPeer.on("error", () => {
       // Disconnects are handled in test teardown.
     });
-    t.after(() => piPeer.disconnect());
+    deferCleanup(t, () => piPeer.disconnect());
     await piPeer.connect(
       {
         name: "pi-coordinator",
@@ -406,7 +417,7 @@ nodeTest(
     assert.match(text(stopResp.reason), /Queued while active/);
 
     const forwarder = new IntercomClient();
-    t.after(() => forwarder.disconnect());
+    deferCleanup(t, () => forwarder.disconnect());
     await forwarder.connect(
       { name: "pr-review@desk", cwd: workspace, model: "remote-cli" },
       "forward-command",
@@ -607,7 +618,7 @@ nodeTest(
     const socketPath = agyControlSocketPath(sharedLsPid);
     const hubA = new AgyBridgeHub(sharedLsPid);
     const hubB = new AgyBridgeHub(sharedLsPid);
-    t.after(async () => {
+    deferCleanup(t, async () => {
       await hubB.close();
       await hubA.close();
     });
@@ -623,7 +634,9 @@ nodeTest(
     // Hub A's control socket remains live while Hub B waits to reclaim.
     assert.equal(existsSync(socketPath), true);
     const probeA = net.createConnection(socketPath);
-    t.after(() => probeA.destroy());
+    deferCleanup(t, () => {
+      probeA.destroy();
+    });
     await once(probeA, "connect");
     probeA.end();
 
@@ -652,7 +665,8 @@ nodeTest(
 
     // If a successor binds a fresh inode at the path after an external replace, Hub B's close must not remove it.
     const successor = net.createServer();
-    t.after(
+    deferCleanup(
+      t,
       () =>
         new Promise<void>((resolve) => {
           successor.close(() => resolve());
@@ -667,7 +681,9 @@ nodeTest(
     await hubB.close();
     assert.equal(existsSync(socketPath), true);
     const probeSuccessor = net.createConnection(socketPath);
-    t.after(() => probeSuccessor.destroy());
+    deferCleanup(t, () => {
+      probeSuccessor.destroy();
+    });
     await once(probeSuccessor, "connect");
     probeSuccessor.end();
   },
@@ -680,7 +696,7 @@ nodeTest(
     const lsPid = process.pid + 100_000;
     const socketPath = prepareAgyControlSocketPath(lsPid);
     const owner = net.createServer();
-    t.after(() => {
+    deferCleanup(t, () => {
       owner.close();
     });
     owner.listen(socketPath);
@@ -697,7 +713,7 @@ nodeTest(
       },
     );
     syncBuiltinESMExports();
-    t.after(() => {
+    deferCleanup(t, () => {
       t.mock.timers.reset();
       watchMock.mock.restore();
       syncBuiltinESMExports();
@@ -705,7 +721,7 @@ nodeTest(
     // Only the watcher may trigger a retry in this test; the fallback clock never advances.
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const hub = new AgyBridgeHub(lsPid);
-    t.after(() => hub.close());
+    deferCleanup(t, () => hub.close());
     assert.equal(await hub.start(), null);
     assert.ok(notify);
     const emitChange = notify;
@@ -739,7 +755,7 @@ nodeTest(
     const subWorkspace = path.join(testRoot, "sub-workspace");
     mkdirSync(workspace, { recursive: true });
     mkdirSync(subWorkspace, { recursive: true });
-    t.after(() => rmSync(testRoot, { recursive: true, force: true }));
+    deferCleanup(t, () => removeTempDir(testRoot));
 
     writeFileSync(
       path.join(agentDir, "settings.json"),
@@ -973,7 +989,7 @@ nodeTest(
     const gitRepo = path.join(testRoot, "repo");
     const skepticLog = path.join(testRoot, "skeptic.log");
     mkdirSync(path.join(gitRepo, "src"), { recursive: true });
-    t.after(() => rmSync(testRoot, { recursive: true, force: true }));
+    deferCleanup(t, () => removeTempDir(testRoot));
 
     execFileSync("git", ["init", "-q", "-b", "main"], { cwd: gitRepo });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRepo });

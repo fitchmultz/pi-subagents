@@ -2,7 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync } from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -15,6 +15,7 @@ import {
 } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { array, assertDefined, json, record, text } from "../support/assertions.ts";
+import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import type { LastMessageQuery, Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 
@@ -22,13 +23,13 @@ function isolatedAgent(t: TestContext): void {
   const previous = process.env.PI_CODING_AGENT_DIR;
   const directory = mkdtempSync(path.join(text(process.env.HOME), "broker-"));
   process.env.PI_CODING_AGENT_DIR = directory;
-  t.after(() => {
+  deferCleanup(t, () => {
     if (previous === undefined) {
       delete process.env.PI_CODING_AGENT_DIR;
     } else {
       process.env.PI_CODING_AGENT_DIR = previous;
     }
-    rmSync(directory, { recursive: true, force: true });
+    removeTempDir(directory);
   });
 }
 
@@ -37,9 +38,21 @@ async function startBroker(t: TestContext): Promise<ChildProcess> {
     stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = once(broker, "exit");
-  t.after(async () => {
-    broker.kill("SIGTERM");
-    await exited;
+  deferCleanup(t, async () => {
+    if (broker.exitCode === null && broker.signalCode === null) {
+      broker.kill("SIGTERM");
+      const killTimer = setTimeout(() => {
+        if (broker.exitCode === null && broker.signalCode === null) {
+          broker.kill("SIGKILL");
+        }
+      }, 5_000);
+      killTimer.unref();
+      try {
+        await exited;
+      } finally {
+        clearTimeout(killTimer);
+      }
+    }
   });
   await new Promise<void>((resolve, reject) => {
     broker.once("error", reject);
@@ -109,7 +122,7 @@ for (const outcome of ["complete", "broker-error", "identity", "disconnect", "ti
     client.on("error", (error: Error) => {
       errors.push(error);
     });
-    t.after(async () => {
+    deferCleanup(t, async () => {
       await client.disconnect();
       socket?.destroy();
       await new Promise<void>((resolve) => {
@@ -257,7 +270,7 @@ nodeTest(
     client.on("error", () => {
       // This case deliberately closes acquisition before registration.
     });
-    t.after(async () => {
+    deferCleanup(t, async () => {
       await client.disconnect();
       for (const socket of sockets) {
         socket.destroy();
@@ -844,9 +857,11 @@ nodeTest(
   { timeout: 30000 },
   async (t) => {
     isolatedAgent(t);
-    const clients: IntercomClient[] = [];
-    t.after(() => Promise.all(clients.map((client) => client.disconnect())));
     await startBroker(t);
+    const clients: IntercomClient[] = [];
+    deferCleanup(t, async () => {
+      await Promise.all(clients.map((client) => client.disconnect()));
+    });
     const main = new IntercomClient();
     const child = new IntercomClient();
     const sender = new IntercomClient();
