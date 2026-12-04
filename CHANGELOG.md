@@ -2,9 +2,23 @@
 
 ## [Unreleased]
 
+## 0.52.92 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+
 - Preserve `ask_question` in `context: "fork"` child tool declarations when the parent declared it and the model cannot remove tools mid-conversation without invalidating the prompt cache, while blocking child `ask_question` execution and keeping `fresh` and mid-convo-capable fork children filtered (PSA-237).
 - Limit `notes` to `list`, `read`, and `search` in `readOnly: true` children (PSA-237).
 - Detach session ownership without killing active background child runs across `/new`, `/resume`, and `/fork`, and keep buffered `overseer-note` receipts isolated from dropped steering completions at `turn_end` (PSA-237).
+
+<!-- npm-release:unreleased:end -->
+
+- fix(agent): preserve fork tool declarations and retained child ownership (#542) ([b81d2cb](https://github.com/fitchmultz/pi-subagents/commit/b81d2cb52096d4709a05fac64c673008c416a79e))
+
+### What's Changed
+
+- fix(agent): preserve fork tool cache, guard readOnly notes, and retain runs across session switches (PSA-237) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/542
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.91...v0.52.92
 
 ## 0.52.91 - 2026-12-04
 
