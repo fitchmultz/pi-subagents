@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## 0.52.91 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.90 from bec4b215d3220dbd1a65618a54c51557ad8ca520. Includes all changes since v0.52.88; the original release records remain unchanged.
+
+- fix(agent): keep child SIGTERM/SIGINT handlers installed through runtime disposal (PSA-239) (#544) ([e6ae0b8](https://github.com/fitchmultz/pi-subagents/commit/e6ae0b8c0c04beb2b93c4ea1db3419607421a059))
+
+### What's Changed
+
+- perf(agent,intercom): make extension factory synchronous and defer heavy execution submodules (PSA-236) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/540
+- fix(agent,intercom): resolve source runtime entry paths via fileURLToPath (PSA-238) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/543
+- perf: read session entry metadata without hydrating archived images by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/541
+- fix(agent): keep child SIGTERM/SIGINT handlers installed through runtime disposal (PSA-239) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/544
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.88...v0.52.91
+
 ## 0.52.90 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
