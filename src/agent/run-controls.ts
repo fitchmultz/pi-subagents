@@ -53,6 +53,7 @@ export interface OwnerDelegateContext {
   readonly prepareLaunch: () => Promise<Launch>;
   readonly assertAttached: () => void;
   readonly onLaunched?: (() => void) | undefined;
+  readonly diagnostics?: readonly string[] | undefined;
 }
 
 export async function executeOwnerDelegate(ownerCtx: OwnerDelegateContext): Promise<ToolReply> {
@@ -67,6 +68,9 @@ export async function executeOwnerDelegate(ownerCtx: OwnerDelegateContext): Prom
   return renderReceipt(base, launch, ctx, {
     receipt: "launch",
     note: LAUNCH_ACCEPTED_NOTE,
+    ...(ownerCtx.diagnostics !== undefined && ownerCtx.diagnostics.length > 0
+      ? { diagnostics: ownerCtx.diagnostics }
+      : {}),
   });
 }
 

@@ -280,16 +280,59 @@ function resolveHeadlessOverseer(base: string, rawSettings: unknown) {
   );
 }
 
-async function resolveHeadlessSelection(
+type HeadlessServices = Awaited<
+  ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>
+>;
+
+function collectHeadlessDiagnostics(
+  services: HeadlessServices,
+  refreshErrors?: ReadonlyMap<string, Error>,
+): string[] {
+  const seen = new Set<string>();
+  const add = (text: string) => {
+    const trimmed = text.trim();
+    if (trimmed.length > 0) {
+      seen.add(trimmed);
+    }
+  };
+  for (const diagnostic of services.diagnostics) {
+    add(diagnostic.message);
+  }
+  if (refreshErrors !== undefined) {
+    for (const [providerId, error] of refreshErrors) {
+      add(`Provider "${providerId}": ${error.message}`);
+    }
+  }
+  const runtimeError = services.modelRuntime.getError();
+  if (runtimeError !== undefined) {
+    for (const part of runtimeError.split("\n\n")) {
+      add(part);
+    }
+  }
+  return [...seen];
+}
+
+function withHeadlessDiagnostics(error: unknown, diagnostics: readonly string[]): Error {
+  const base = error instanceof Error ? error : new Error(String(error));
+  const missing = diagnostics.filter((item) => !base.message.includes(item));
+  if (missing.length === 0) {
+    return base;
+  }
+  return new Error(`${base.message} ${missing.join(" ")}`, { cause: base });
+}
+
+function resolveExplicitHeadlessSelection(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
-  services: Awaited<ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>>,
+  services: HeadlessServices,
   input: DelegateInput,
   prepared: ReturnType<typeof prepareOverseerFromState>,
 ) {
   const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
   const fallbackThinking = services.settingsManager.getDefaultThinkingLevel() ?? "medium";
-  if (input.model !== undefined || prepared.defaultModel !== undefined) {
-    const chosen = selectedModel(
+  const diagnostics = collectHeadlessDiagnostics(services);
+  let chosen: ReturnType<typeof selectedModel>;
+  try {
+    chosen = selectedModel(
       {
         input,
         defaultModel: prepared.defaultModel,
@@ -299,38 +342,54 @@ async function resolveHeadlessSelection(
       { model: undefined, modelRegistry },
       sdk,
     );
-    const perModel = services.settingsManager.getModelThinkingLevel(
-      chosen.model.provider,
-      chosen.model.id,
-    );
-    const explicit = input.thinking !== undefined || chosen.thinking !== fallbackThinking;
-    return {
-      model: chosen.model,
-      thinking: explicit ? chosen.thinking : (perModel ?? fallbackThinking),
-    };
+  } catch (error) {
+    throw withHeadlessDiagnostics(error, diagnostics);
   }
+  const perModel = services.settingsManager.getModelThinkingLevel(
+    chosen.model.provider,
+    chosen.model.id,
+  );
+  const explicit = input.thinking !== undefined || chosen.thinking !== fallbackThinking;
+  return {
+    model: chosen.model,
+    thinking: explicit ? chosen.thinking : (perModel ?? fallbackThinking),
+    diagnostics,
+  };
+}
+
+async function resolveHeadlessSelection(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  services: HeadlessServices,
+  input: DelegateInput,
+  prepared: ReturnType<typeof prepareOverseerFromState>,
+) {
+  if (input.model !== undefined || prepared.defaultModel !== undefined) {
+    return resolveExplicitHeadlessSelection(sdk, services, input, prepared);
+  }
+  const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
   const registeredProviders = services.modelRuntime.getRegisteredProviderIds();
-  if (registeredProviders.length > 0) {
-    try {
-      await services.modelRuntime.refresh({
-        allowNetwork: false,
-        providers: [...registeredProviders],
-      });
-    } catch {
-      // Unrelated extension provider auth errors must not block healthy providers.
-    }
-  }
+  const refreshed =
+    registeredProviders.length > 0
+      ? await services.modelRuntime.refresh({
+          allowNetwork: false,
+          providers: [...registeredProviders],
+        })
+      : undefined;
+  const diagnostics = collectHeadlessDiagnostics(services, refreshed?.errors);
   const probe = await sdk.createAgentSessionFromServices({
     services,
     sessionManager: sdk.SessionManager.inMemory(services.cwd),
     noTools: "all",
   });
   try {
-    return selectedModel(
+    const chosen = selectedModel(
       { input, thinking: probe.session.thinkingLevel },
       { model: probe.session.model, modelRegistry },
       sdk,
     );
+    return { ...chosen, diagnostics };
+  } catch (error) {
+    throw withHeadlessDiagnostics(error, diagnostics);
   } finally {
     probe.session.dispose();
   }
@@ -342,6 +401,7 @@ export async function prepareHeadlessLaunch(options: {
   owner: string;
   agentDir: string;
   executionCwd: string;
+  onDiagnostic?: ((message: string) => void) | undefined;
 }): Promise<Launch> {
   const { input, base, owner, agentDir } = options;
   if (input.context === "fork") {
@@ -374,6 +434,9 @@ export async function prepareHeadlessLaunch(options: {
     selection = await resolveHeadlessSelection(sdk, services, input, prepared);
   } finally {
     await services.modelRuntime.settleCredentialWrites();
+  }
+  for (const diagnostic of selection.diagnostics) {
+    options.onDiagnostic?.(diagnostic);
   }
   const id = randomUUID();
   const directory = runDirectory(base, id);

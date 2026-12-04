@@ -395,10 +395,12 @@ export class AgyAgentOwner {
         );
       }
       await this.ensureAttached();
+      const diagnostics: string[] = [];
       const reply = await executeOwnerDelegate({
         base: this.base,
         shutdown: this.shutdown.signal,
         signal,
+        diagnostics,
         prepareLaunch: () =>
           prepareHeadlessLaunch({
             input,
@@ -406,6 +408,10 @@ export class AgyAgentOwner {
             owner: this.owner,
             agentDir: this.agentDir,
             executionCwd: this.cwd(),
+            onDiagnostic: (message) => {
+              diagnostics.push(message);
+              this.reporter.report(`agy-launch:${message}`, message, "warning");
+            },
           }),
         assertAttached: () => {
           if (this.isStopping() || this.generation === null) {
