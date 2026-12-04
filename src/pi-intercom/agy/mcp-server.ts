@@ -99,6 +99,13 @@ const AGY_AGENT_RUNS_INPUT_SCHEMA = obj({
         "Complete prompt for continue. Omit when approving a paused overseer checkpoint without extra steering; include to steer a live/paused child or resume a settled conversation.",
     }),
   ),
+  cwd: opt(
+    str({
+      minLength: 1,
+      description:
+        'Optional working directory override for action: "continue" when resuming a settled run (for example after its original worktree was deleted).',
+    }),
+  ),
   offset: opt(int({ minimum: 0 })),
   length: opt(int({ minimum: 4, maximum: 262144 })),
 });

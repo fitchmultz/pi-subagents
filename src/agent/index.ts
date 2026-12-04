@@ -22,7 +22,7 @@ import { CompletionCoordinator } from "./completion-coordinator.ts";
 import { savedContinuation } from "./saved.ts";
 import { executeOwnerDelegate, executeOwnerRuns, releaseOwnerAttachment } from "./run-controls.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
-import { executionCwd } from "./cwd.ts";
+import { executionCwd, resolveDelegatedCwd } from "./cwd.ts";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
@@ -215,9 +215,14 @@ class AgentRuntime {
     if (input.prompt === undefined) {
       throw new Error("continue requires the entire new prompt.");
     }
+    const cwd =
+      input.cwd !== undefined
+        ? resolveDelegatedCwd(executionCwd(this.pi, context), input.cwd, "Continuation")
+        : undefined;
     const { launch, kind } = savedContinuation({
       id: input.id,
       prompt: input.prompt,
+      ...(cwd !== undefined ? { cwd } : {}),
       overseer: this.activeOverseerLaunch(),
       context,
       base: this.base,
@@ -239,6 +244,7 @@ class AgentRuntime {
         owner: this.owner,
         shutdown: this.shutdown.signal,
         ctx: this.ctx,
+        executionCwd: () => executionCwd(this.pi, context),
         activeOverseer: () => this.activeOverseerLaunch() ?? null,
         scanCompletions: () => this.completion.scan(),
         report: (message) => this.reporter.report(undefined, message),

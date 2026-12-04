@@ -438,6 +438,7 @@ export class AgyAgentOwner {
             base: this.base,
             owner: this.owner,
             shutdown: this.shutdown.signal,
+            executionCwd: this.cwd,
             activeOverseer: (launch) => this.activeOverseerFor(launch),
             scanCompletions: () => this.scan(),
             report: (message) => this.reporter.report(undefined, message),

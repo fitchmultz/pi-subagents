@@ -1,0 +1,460 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test as nodeTest } from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import type { Launch, Result } from "../../src/agent/contracts.ts";
+import { executionCwd, initializeCwd } from "../../src/agent/cwd.ts";
+import { loadSDK, packageRoot } from "../../src/agent/host.ts";
+import { Parking } from "../../src/agent/parking.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
+import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
+import { savedContinuation } from "../../src/agent/saved.ts";
+import { write } from "../../src/agent/storage.ts";
+import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
+import { text } from "../support/assertions.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
+
+function buildLaunch(options: {
+  readonly id: string;
+  readonly rootId?: string;
+  readonly predecessor?: string;
+  readonly owner: string;
+  readonly cwd: string;
+  readonly agentDir: string;
+  readonly sessionFile: string;
+  readonly sessionId?: string;
+}): Launch {
+  return {
+    version: 1,
+    id: options.id,
+    rootId: options.rootId ?? options.id,
+    ...(options.predecessor !== undefined ? { predecessor: options.predecessor } : {}),
+    owner: options.owner,
+    cwd: options.cwd,
+    agentDir: options.agentDir,
+    sdk: options.agentDir,
+    entry: path.join(options.agentDir, "entry.js"),
+    sessionFile: options.sessionFile,
+    sessionId: options.sessionId ?? `sess-${options.id}`,
+    prompt: `Task ${options.id}`,
+    context: "fresh",
+    provider: "anthropic",
+    model: "claude-sonnet-4-5",
+    thinking: "low",
+    trusted: true,
+    createdAt: 1000,
+  };
+}
+
+function ownerCtx(base: string, owner: string, currentCwd: string) {
+  return {
+    base,
+    owner,
+    shutdown: new AbortController().signal,
+    executionCwd: () => currentCwd,
+    activeOverseer: () => null,
+    scanCompletions: () => undefined,
+    report: () => undefined,
+  };
+}
+
+nodeTest(
+  "executeOwnerRuns validates cwd across actions, settled deletion, live guidance, and unadmitted retries before creating successors",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "agent-continue-cwd-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const base = path.join(root, "runs");
+    const owner = "owner-1";
+    const originalCwd = path.join(root, "worktree-deleted");
+    const parentCwd = path.join(root, "parent-cwd");
+    const existingRel = path.join(parentCwd, "replacement");
+    const regularFile = path.join(root, "not-a-dir");
+    fs.mkdirSync(originalCwd, { recursive: true });
+    fs.mkdirSync(existingRel, { recursive: true });
+    fs.writeFileSync(regularFile, "file");
+
+    const settledId = "run-settled";
+    const settledDir = path.join(base, settledId);
+    fs.mkdirSync(settledDir, { recursive: true });
+    const sessionFile = path.join(settledDir, "child.jsonl");
+    fs.writeFileSync(
+      sessionFile,
+      `${JSON.stringify({ type: "session", version: 3, id: "sess-1", timestamp: "2026-01-01T00:00:00.000Z", cwd: originalCwd })}\n`,
+    );
+    const launch = buildLaunch({
+      id: settledId,
+      owner,
+      cwd: originalCwd,
+      agentDir: root,
+      sessionFile,
+      sessionId: "sess-1",
+    });
+    write(path.join(settledDir, "launch.json"), launch);
+    const result: Result = { id: settledId, owner, status: "completed", endedAt: 2000 };
+    write(path.join(settledDir, "result.json"), result);
+
+    for (const action of ["list", "inspect", "stop"] as const) {
+      await assert.rejects(
+        () =>
+          executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+            action,
+            ...(action === "list" ? {} : { id: settledId }),
+            cwd: existingRel,
+          }),
+        /cwd is only supported with action: "continue"/,
+      );
+    }
+
+    // Delete the original worktree and verify continue fails BEFORE creating any successor files.
+    fs.rmSync(originalCwd, { recursive: true, force: true });
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: settledId,
+          prompt: "Resume without cwd",
+        }),
+      (error: unknown) =>
+        error instanceof Error &&
+        error.message.includes(originalCwd) &&
+        error.message.includes('agent_runs({ action: "continue", id, prompt, cwd })') &&
+        !error.message.includes(process.execPath),
+    );
+    assert.equal(fs.existsSync(path.join(settledDir, "successor.json")), false);
+    assert.deepEqual(fs.readdirSync(base), [settledId]);
+
+    // Invalid cwd override (missing or file) also fails before creating a successor.
+    for (const badCwd of ["missing-rel", regularFile]) {
+      await assert.rejects(
+        () =>
+          executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+            action: "continue",
+            id: settledId,
+            prompt: "Resume with invalid cwd",
+            cwd: badCwd,
+          }),
+        /Continuation cwd (?:does not exist|is not a directory)/,
+      );
+      assert.equal(fs.existsSync(path.join(settledDir, "successor.json")), false);
+      assert.deepEqual(fs.readdirSync(base), [settledId]);
+    }
+
+    // Live/paused run rejects a different cwd override when steering, while allowing same cwd.
+    const liveId = "run-live";
+    const liveDir = path.join(base, liveId);
+    fs.mkdirSync(path.join(liveDir, "admissions"), { recursive: true });
+    fs.mkdirSync(path.join(liveDir, "actor.lock"), { recursive: true });
+    const liveSessionFile = path.join(liveDir, "live.jsonl");
+    fs.writeFileSync(liveSessionFile, "");
+    write(
+      path.join(liveDir, "launch.json"),
+      buildLaunch({
+        id: liveId,
+        owner,
+        cwd: parentCwd,
+        agentDir: root,
+        sessionFile: liveSessionFile,
+      }),
+    );
+    write(path.join(liveDir, "admissions", `${liveId}.json`), {
+      id: liveId,
+      action: "run",
+      runId: liveId,
+      state: "accepted",
+      at: 1001,
+    });
+    write(path.join(liveDir, "actor.lock", "process.json"), {
+      ...ownIdentity(process.pid),
+      token: "live-token",
+    });
+
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: liveId,
+          prompt: "Steer with different cwd",
+          cwd: "replacement",
+        }),
+      /Cannot change cwd while steering a live or paused child run/,
+    );
+    const sameCwdSteer = await executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+      action: "continue",
+      id: liveId,
+      prompt: "Steer with matching cwd",
+      cwd: ".",
+    });
+    assert.notEqual(sameCwdSteer.isError, true);
+
+    // Saved-unadmitted retry rejects a different cwd override.
+    const unadmittedId = "run-unadmitted";
+    const unadmittedDir = path.join(base, unadmittedId);
+    fs.mkdirSync(path.join(unadmittedDir, "commands"), { recursive: true });
+    const unadmittedSession = path.join(unadmittedDir, "child.jsonl");
+    fs.writeFileSync(unadmittedSession, "");
+    write(
+      path.join(unadmittedDir, "launch.json"),
+      buildLaunch({
+        id: unadmittedId,
+        owner,
+        cwd: parentCwd,
+        agentDir: root,
+        sessionFile: unadmittedSession,
+      }),
+    );
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: unadmittedId,
+          prompt: `Task ${unadmittedId}`,
+          cwd: "replacement",
+        }),
+      /cwd cannot be changed while retrying an unadmitted run/,
+    );
+  },
+);
+
+nodeTest(
+  "savedContinuation rejects a missing frozen legacy cwd and accepts an explicit cwd override",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-saved-cwd-"));
+    const manager = SessionManager.create(root, path.join(root, "sessions"));
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir: root,
+      sessionManager: manager,
+    });
+    t.after(async () => {
+      await native.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    await native.session.prompt("Publish owner");
+    const model = native.context.model;
+    assert.ok(model);
+
+    const base = path.join(root, "runs");
+    fs.mkdirSync(base);
+    const deletedLegacyCwd = path.join(root, "deleted-legacy-wt");
+    const replacementCwd = path.join(root, "replacement-legacy-wt");
+    fs.mkdirSync(replacementCwd, { recursive: true });
+    const source = path.join(root, "sessions", "subagent-runs", "legacy-cwd");
+    fs.mkdirSync(path.join(source, "contracts"), { recursive: true });
+    fs.writeFileSync(
+      path.join(source, "question-owner.json"),
+      JSON.stringify({ sessionId: manager.getSessionId() }),
+    );
+    const childSessionFile = path.join(root, "legacy-child.jsonl");
+    fs.writeFileSync(
+      childSessionFile,
+      `${JSON.stringify({ type: "session", version: 3, id: "legacy-child", cwd: deletedLegacyCwd })}\n`,
+    );
+    manager.appendCustomEntry("subagent-run", {
+      runId: "legacy-cwd",
+      ownerSessionId: manager.getSessionId(),
+      mode: "single",
+      children: [{ index: 0, sessionFile: childSessionFile }],
+    });
+    fs.writeFileSync(
+      path.join(source, "contracts", "0.json"),
+      JSON.stringify({
+        sessionFile: childSessionFile,
+        launch: {
+          cwd: deletedLegacyCwd,
+          context: "fresh",
+          model: `${model.provider}/${model.id}`,
+          thinking: "off",
+        },
+      }),
+    );
+
+    assert.throws(
+      () =>
+        savedContinuation({
+          id: "legacy-cwd",
+          prompt: "Must fail without override",
+          context: native.context,
+          base,
+          agentDir: root,
+        }),
+      (error: unknown) =>
+        error instanceof Error &&
+        error.message.includes(deletedLegacyCwd) &&
+        error.message.includes('agent_runs({ action: "continue", id, prompt, cwd })'),
+    );
+    assert.deepEqual(fs.readdirSync(base), []);
+
+    const adopted = savedContinuation({
+      id: "legacy-cwd",
+      prompt: "Resume in replacement",
+      cwd: replacementCwd,
+      context: native.context,
+      base,
+      agentDir: root,
+    });
+    assert.equal(adopted.kind, "created");
+    assert.equal(adopted.launch.cwd, replacementCwd);
+  },
+);
+
+nodeTest(
+  "Parking.open skips obsolete parked state when launch cwd changed from predecessor and cleans it up on adopt",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "parking-cwd-override-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const base = path.join(root, "runs");
+    const runId = "run-root";
+    const nextId = "run-next";
+    const dir = path.join(base, runId);
+    const oldCwd = path.join(root, "old-cwd");
+    const newCwd = path.join(root, "new-cwd");
+    fs.mkdirSync(dir, { recursive: true });
+    fs.mkdirSync(newCwd, { recursive: true });
+
+    const sessionFile = path.join(dir, "child.jsonl");
+    fs.writeFileSync(
+      sessionFile,
+      `${JSON.stringify({ type: "session", version: 3, id: "sess-parked", timestamp: "2026-01-01T00:00:00.000Z", cwd: oldCwd })}\n`,
+    );
+    const prevLaunch = buildLaunch({
+      id: runId,
+      owner: "owner-1",
+      cwd: oldCwd,
+      agentDir: root,
+      sessionFile,
+      sessionId: "sess-parked",
+    });
+    const nextLaunch = buildLaunch({
+      id: nextId,
+      rootId: runId,
+      predecessor: runId,
+      owner: "owner-1",
+      cwd: newCwd,
+      agentDir: root,
+      sessionFile,
+      sessionId: "sess-parked",
+    });
+    write(path.join(dir, "launch.json"), prevLaunch);
+    write(path.join(base, nextId, "launch.json"), nextLaunch);
+
+    const stateFile = path.join(fs.realpathSync(dir), "working-old-token.json");
+    const stateBytes = Buffer.from(
+      JSON.stringify({
+        header: { type: "session", version: 3, id: "sess-parked", cwd: oldCwd },
+        sessionFile,
+        leafId: null,
+        entries: [],
+      }),
+    );
+    fs.writeFileSync(stateFile, stateBytes);
+    write(path.join(dir, "parked.json"), {
+      token: "old-token",
+      state: stateFile,
+      digest: createHash("sha256").update(stateBytes).digest("hex"),
+      sessionId: "sess-parked",
+      leafId: null,
+    });
+
+    const sdk = await loadSDK(packageRoot());
+    let openWorkingCalled = false;
+    const parking = new Parking(base, nextLaunch, "new-token", {
+      ...sdk,
+      readWorkingSession: () => {
+        throw new Error("should not read obsolete parked state when cwd changed");
+      },
+      openWorkingSession: () => {
+        openWorkingCalled = true;
+        return SessionManager.inMemory(oldCwd);
+      },
+    });
+    const manager = parking.open();
+    assert.equal(openWorkingCalled, false);
+    assert.equal(manager.getCwd(), newCwd);
+    assert.equal(fs.existsSync(path.join(dir, "parked.json")), true);
+
+    parking.adopt();
+    assert.equal(fs.existsSync(path.join(dir, "parked.json")), false);
+    assert.equal(fs.existsSync(stateFile), false);
+  },
+);
+
+nodeTest(
+  "initializeCwd preserves selection when marker matches and re-initializes when target cwd changes",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "init-cwd-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const oldCwd = path.join(root, "old-wt");
+    const newCwd = path.join(root, "new-wt");
+    const childSelected = path.join(root, "child-selected");
+    const dir = path.join(root, "run-dir");
+    fs.mkdirSync(oldCwd, { recursive: true });
+    fs.mkdirSync(newCwd, { recursive: true });
+    fs.mkdirSync(childSelected, { recursive: true });
+    fs.mkdirSync(dir, { recursive: true });
+
+    const initialManager = SessionManager.create(oldCwd, dir);
+    const recordedFile = initialManager.getSessionFile();
+    assert.ok(recordedFile !== undefined);
+    const native1 = await createNativeSessionFixture({
+      cwd: oldCwd,
+      agentDir: root,
+      sessionManager: initialManager,
+      configure: registerNativeExecutionCwdOwner,
+    });
+    initializeCwd(native1.pi, native1.context, oldCwd, dir);
+    assert.equal(
+      fs.realpathSync(executionCwd(native1.pi, native1.context)),
+      fs.realpathSync(oldCwd),
+    );
+
+    // Child calls change_dir to childSelected, persisting the selection in its journal.
+    native1.pi.events.emit("pi-change-working-dir:set-execution-cwd", {
+      sessionManager: native1.context.sessionManager,
+      path: childSelected,
+    });
+    await native1.session.prompt("Flush custom cwd entry to journal");
+    assert.equal(
+      fs.realpathSync(executionCwd(native1.pi, native1.context)),
+      fs.realpathSync(childSelected),
+    );
+    await native1.dispose();
+
+    // Continuing WITHOUT changing launch cwd preserves childSelected.
+    const reopenedSame = SessionManager.open(recordedFile, dir, oldCwd);
+    const native2 = await createNativeSessionFixture({
+      cwd: oldCwd,
+      agentDir: root,
+      sessionManager: reopenedSame,
+      configure: registerNativeExecutionCwdOwner,
+    });
+    initializeCwd(native2.pi, native2.context, oldCwd, dir);
+    assert.equal(
+      fs.realpathSync(executionCwd(native2.pi, native2.context)),
+      fs.realpathSync(childSelected),
+    );
+    await native2.dispose();
+
+    // Delete oldCwd and continue WITH cwd overridden to newCwd: must re-initialize to newCwd!
+    fs.rmSync(oldCwd, { recursive: true, force: true });
+    const reopenedOverride = SessionManager.open(recordedFile, dir, newCwd);
+    const native3 = await createNativeSessionFixture({
+      cwd: newCwd,
+      agentDir: root,
+      sessionManager: reopenedOverride,
+      configure: registerNativeExecutionCwdOwner,
+    });
+    t.after(() => native3.dispose());
+    initializeCwd(native3.pi, native3.context, newCwd, dir);
+    assert.equal(
+      fs.realpathSync(executionCwd(native3.pi, native3.context)),
+      fs.realpathSync(newCwd),
+    );
+  },
+);

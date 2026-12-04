@@ -45,6 +45,13 @@ export const runsSchema = Type.Object(
           "Complete prompt for continue. Omit when approving a paused overseer checkpoint without extra steering; include to steer a live/paused child or resume a settled conversation.",
       }),
     ),
+    cwd: Type.Optional(
+      Type.String({
+        minLength: 1,
+        description:
+          'Optional working directory override for action: "continue" when resuming a settled run (for example after its original worktree was deleted).',
+      }),
+    ),
     offset: Type.Optional(Type.Integer({ minimum: 0 })),
     length: Type.Optional(Type.Integer({ minimum: 4, maximum: 262144 })),
   },

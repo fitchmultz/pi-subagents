@@ -9,6 +9,7 @@ import {
   trySignalChildTree,
 } from "../shared/post-exit-stdio-guard.ts";
 import { attachmentSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
+import { assertSpawnCwd } from "./cwd.ts";
 import { conversation, read, write } from "./storage.ts";
 import { errorText } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
@@ -86,6 +87,7 @@ function startRunner(
   token: string,
   claim: LaunchClaim,
 ): SpawnOutcome {
+  assertSpawnCwd(launch.cwd);
   const dir = conversation(base, launch);
   const owner = read(path.join(base, "attachment.json"), attachmentSchema);
   // A managed launcher's lifetime must never depend on a worker's file descriptors.

@@ -18,6 +18,7 @@ import { NativeJournal } from "../shared/native-journal.ts";
 import { assertValid } from "../shared/schema.ts";
 import { isRecord } from "../shared/unknown.ts";
 import { thinkingSchema, successorSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
+import { sameDirectory } from "./cwd.ts";
 import { packageRoot, runtimeEntry } from "./host.ts";
 import { launchAt, read, runDirectory, safeId, write } from "./storage.ts";
 
@@ -163,6 +164,7 @@ function frozenSnapshot(
   source: string,
   context: ExtensionContext,
   owned: Static<typeof singleSchema>,
+  cwdOverride?: string,
 ) {
   const contract = read(path.join(source, "contracts", "0.json"), contractSchema);
   if (!contract) {
@@ -177,9 +179,16 @@ function frozenSnapshot(
   ) {
     throw new Error("Ambiguous legacy child journal or multistep contract; nothing was launched.");
   }
-  const cwd = contract.launch.cwd;
-  if (!path.isAbsolute(cwd) || !fs.statSync(cwd).isDirectory()) {
-    throw new Error("Missing frozen legacy cwd; nothing was launched.");
+  const cwd = cwdOverride ?? contract.launch.cwd;
+  if (
+    !path.isAbsolute(cwd) ||
+    fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory() !== true
+  ) {
+    throw new Error(
+      cwdOverride !== undefined
+        ? `Continuation cwd is not a directory: ${cwd}`
+        : `Missing frozen legacy cwd: ${cwd}. Pass an existing directory via cwd on agent_runs({ action: "continue", id, prompt, cwd }) to resume it.`,
+    );
   }
   requireExited(owned.pid);
   requireExited(contract.pid);
@@ -227,9 +236,31 @@ function savedOverseerFields(
   return overseer === undefined ? {} : { overseer };
 }
 
+function adoptedContinuation(options: {
+  readonly base: string;
+  readonly mapping: string;
+  readonly id: string;
+  readonly owner: string;
+  readonly cwd?: string | undefined;
+}): Launch | undefined {
+  const { base, mapping, id, owner, cwd } = options;
+  const adopted = read(mapping, successorSchema);
+  if (!adopted) {
+    return undefined;
+  }
+  const existing = launchAt(base, adopted.id, owner);
+  if (cwd !== undefined && !sameDirectory(cwd, existing.cwd)) {
+    throw new Error(
+      `Legacy run ${id} was already adopted as ${existing.id}; pass cwd on agent_runs({ action: "continue", id: "${existing.id}", prompt, cwd }) instead.`,
+    );
+  }
+  return existing;
+}
+
 export function savedContinuation(options: {
   id: string;
   prompt: string;
+  cwd?: string | undefined;
   overseer?: OverseerLaunch | undefined;
   context: ExtensionContext;
   base: string;
@@ -244,11 +275,11 @@ export function savedContinuation(options: {
     throw new Error("Missing or foreign legacy owner; nothing was launched.");
   }
   const mapping = path.join(base, `legacy-${id}.json`);
-  const adopted = read(mapping, successorSchema);
+  const adopted = adoptedContinuation({ base, mapping, id, owner, cwd: options.cwd });
   if (adopted) {
-    return { launch: launchAt(base, adopted.id, owner), kind: "existing" };
+    return { launch: adopted, kind: "existing" };
   }
-  const snapshot = frozenSnapshot(source, context, owned);
+  const snapshot = frozenSnapshot(source, context, owned, options.cwd);
   const nextId = randomUUID();
   const launch: Launch = {
     version: 1,
