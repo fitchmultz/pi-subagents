@@ -42,6 +42,15 @@ function selectedThinking(
   return suffix ?? requested ?? inherited;
 }
 
+function isPlaceholderModel(model: ExtensionContext["model"]): boolean {
+  return (
+    model !== undefined &&
+    model.provider === "unknown" &&
+    model.id === "unknown" &&
+    model.api === "unknown"
+  );
+}
+
 function modelRecoveryHint(registry: LaunchContext["modelRegistry"], provider: string): string {
   const available = registry.getAvailable();
   const sameProvider = available.filter((model) => model.provider === provider);
@@ -106,7 +115,7 @@ function selectedModel(
         thinking: input.thinking ?? resolved.suffix ?? defaultThinking ?? thinking,
       };
     }
-    if (!context.model) {
+    if (!context.model || isPlaceholderModel(context.model)) {
       throw new Error("No selected model; no fallback was used.");
     }
     return { model: context.model, thinking: selectedThinking(input.thinking, thinking) };
@@ -351,6 +360,9 @@ export async function prepareHeadlessLaunch(options: {
   let selection: Awaited<ReturnType<typeof resolveHeadlessSelection>>;
   const prepared = resolveHeadlessOverseer(base, settingsManager.getSettings());
   try {
+    if (services.modelRuntime.getRegisteredProviderIds().length > 0) {
+      await services.modelRuntime.getAvailable();
+    }
     selection = await resolveHeadlessSelection(sdk, services, input, prepared);
   } finally {
     await services.modelRuntime.settleCredentialWrites();

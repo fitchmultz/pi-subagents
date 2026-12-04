@@ -268,7 +268,7 @@ nodeTest("formatAgyAgentNotice formats completions, checkpoints, and heads-up no
 });
 
 nodeTest(
-  "AgyAgentOwner rejects context:fork without creating owner storage and lists empty inventory cleanly",
+  "AgyAgentOwner rejects context:fork and unconfigured headless models cleanly and lists empty inventory",
   async (t) => {
     const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-owner-unit-"));
     const owner = new AgyAgentOwner({
@@ -293,5 +293,9 @@ nodeTest(
     assert.match(text(forkResult.content[0]?.text), /native Pi session journal to fork/);
     assert.match(text(forkResult.content[0]?.text), /context: "fresh"/);
     assert.equal(existsSync(owner.base), false);
+
+    const noModelResult = await owner.delegate({ prompt: "Audit token scope" }, undefined);
+    assert.equal(noModelResult.isError, true);
+    assert.match(text(noModelResult.content[0]?.text), /No selected model; no fallback was used\./);
   },
 );
