@@ -241,7 +241,7 @@ nodeTest("native spawn failure releases both the launch claim and ownership lock
   const { a, b, directory } = await setup(t);
   const failed = await a.request("spawn-failure");
   assert.equal(failed.ok, false);
-  assert.match(text(failed.error), /ENOENT/);
+  assert.match(text(failed.error), /working directory does not exist:.*missing/i);
   assert.equal(fs.existsSync(path.join(directory, "actor.lock")), false);
   const result = await b.request("ensure");
   assert.equal(result.ok, true, JSON.stringify(result));
