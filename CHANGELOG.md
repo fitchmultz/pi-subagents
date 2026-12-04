@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## 0.52.86 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+
 - Reopen saved child sessions in their original run directory.
 - Include final-turn Overseer and cache warming usage in child results. Attribute background usage that has no model or provider to the child's launch model and provider.
 
@@ -16,6 +20,40 @@
   or tests. Restacked branches use their configured comparison base (PSA-219).
 - Overseer requests strict tool arguments for child and parent verdicts on supported routes.
   Malformed verdicts still fall back to the next judge (PSA-217).
+
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.84 from a658cbd46ef865826665d1abe37dd494136c5f55. Includes all changes since v0.52.83; the original release records remain unchanged.
+
+- fix(agent): validate and allow cwd override on agent_runs continue (PSA-234) (#536) ([29332b2](https://github.com/fitchmultz/pi-subagents/commit/29332b24b64c27b5c32a1c5d8d05e9ae26654933))
+
+### What's Changed
+
+- feat(host): load bundled ./sdk export and skip TUI cards in child runs (PIF-304) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/512
+- fix(host): preserve pi-virtual: ./sdk URLs and keep resolved paths within root by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/513
+- chore(smoke): use direct host package.json oracle in package-smoke by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/514
+- Review the child’s active worktree and full intended change (PSA-219) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/516
+- fix(overseer): give parent skeptic current check evidence (PSA-218) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/515
+- Request strict tool inputs for Overseer verdicts (PSA-217) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/517
+- Stop repeating rejected Intercom wakes without consuming mail (PSA-216) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/519
+- fix(intercom): give forwarded PR feedback a return address (PSA-220) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/518
+- Adopt Strict Oxlint and Oxfmt Standard v5.8 by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/520
+- fix(overseer): stop mid-turn pause loops during merge/rebase resolution and skip no-op commit amends (PSA-226) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/521
+- fix: honor PI_PACKAGE_DIR SDK overrides, track overseer across change_dir, and preserve agy reply target by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/522
+- fix(intercom): sync cwd, projectId, and git context across change_dir (PSA-229) (1/2) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/524
+- refactor(intercom): remove blocking ask/reply/pending actions (PSA-227) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/525
+- refactor(overseer): parse bash commands with sh-syntax AST and accurate wrapper unwrapping (PSA-228) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/523
+- chore: bump Pi floor to 1.8.0 (PEA-241) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/526
+- chore: call 1.8.0 appendUsage and getSessionFile directly (PEA-241) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/528
+- chore: call modelRegistry.getAvailable() directly in launch.ts (PEA-241) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/529
+- feat(intercom): enforce steering-only delivery and retire legacy temp scanner (PSA-231) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/527
+- feat(agy): expose delegate and agent_runs over MCP for Antigravity sessions (PSA-232) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/530
+- feat(agent): remove guarded parent tools on supported google-interactions forks (PSA-233) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/532
+- refactor(agy,agent): share owner controls, isolate receipt pruning, and derive stop escalation budget (PSA-232) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/534
+- fix(agent): surface headless provider refresh diagnostics without empty catch (PSA-233) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/535
+- fix(agent): validate and allow cwd override on agent_runs continue (PSA-234) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/536
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.83...v0.52.86
 
 ## 0.52.84 - 2026-12-02
 
