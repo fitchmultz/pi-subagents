@@ -425,6 +425,14 @@ export const wakeFailureSchema = obj(
 export type WakeFailure = Static<typeof wakeFailureSchema>;
 
 export const readySchema = obj({ token: str() }, { open: true });
+export const stopAcknowledgedSchema = obj(
+  {
+    at: num(),
+    token: opt(str()),
+    id: opt(str()),
+  },
+  { open: true },
+);
 export const exitSchema = obj(
   {
     pid: int(),

@@ -16,6 +16,10 @@ import { assertValid } from "../../src/shared/schema.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 
 const GEMINI_APIS = ["google-generative-ai", "google-interactions"];
+const NON_MID_CONVO_GEMINI_FORK_CASES = [
+  { api: "google-generative-ai", model: "gemini-4-neon" },
+  { api: "google-interactions", model: "gemini-3-pro" },
+] as const;
 
 const capturedRequestValidator = compile(
   obj(
@@ -80,16 +84,23 @@ export default function fixture(pi) {
     const geminiCore = createFauxCore({
       api,
       provider: "fork-cache-" + api,
-      models: [{ id: "gemini-4-neon", reasoning: true }],
+      models: [
+        { id: "gemini-4-neon", reasoning: true },
+        { id: "gemini-3-pro", reasoning: true },
+      ],
     });
     const geminiProvider = createProvider({
       id: geminiCore.provider,
       auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
       // These flags would allow inline changes in the fallback if the API weren't excluded.
-      models: geminiCore.models.map((m) => ({
-        ...m,
-        compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
-      })),
+      models: geminiCore.models.map((m) =>
+        m.id === "gemini-4-neon"
+          ? {
+              ...m,
+              compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
+            }
+          : m,
+      ),
       api: { stream: geminiCore.stream, streamSimple: geminiCore.streamSimple },
     });
     geminiCore.setResponses([makeResponder(), makeResponder(), makeResponder()]);
@@ -383,12 +394,47 @@ async function runChildScenario(
 
   const hostExposes =
     typeof Reflect.get(sdk.SettingsManager.prototype, "getToolExposure") === "function";
+  const aiManifest = findPackageJSON(
+    "@earendil-works/pi-ai",
+    pathToFileURL(path.join(sdkRoot, "dist/index.js")),
+  );
+  assert.ok(aiManifest !== undefined, "expected companion pi-ai package");
+  const aiMod: unknown = await import(
+    pathToFileURL(path.join(path.dirname(aiManifest), "dist/index.js")).href
+  );
+  const getMidConvoToolSupport: unknown =
+    typeof aiMod === "object" && aiMod !== null
+      ? Reflect.get(aiMod, "getMidConvoToolSupport")
+      : undefined;
+  const hostSupportsInteractionsGemini4MidConvo =
+    typeof getMidConvoToolSupport === "function" &&
+    Reflect.apply(getMidConvoToolSupport, aiMod, [
+      {
+        id: "gemini-4-neon",
+        name: "gemini-4-neon",
+        api: "google-interactions",
+        provider: "fork-cache-google-interactions",
+        baseUrl: "https://example.invalid",
+        reasoning: true,
+        input: ["text"],
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+        contextWindow: 128000,
+        maxTokens: 8192,
+        compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
+      },
+    ]) === "changes";
   if (process.env.PI_COMPAT_HOST === "fork") {
     assert.equal(hostExposes, true, "the qualified fork has the toolExposure setting");
+    assert.equal(
+      hostSupportsInteractionsGemini4MidConvo,
+      true,
+      "the qualified fork supports Gemini 4 mid-convo tool changes on google-interactions",
+    );
   }
   const requests = readCapturedRequests(logFile);
   return {
     hostExposes,
+    hostSupportsInteractionsGemini4MidConvo,
     settingsManager: runtime.services.settingsManager,
     parentRequest: requests.find((r) => r.prompt === "PARENT_TURN"),
     childRequests: requests.filter((r) => r.prompt === options.prompt),
@@ -397,53 +443,88 @@ async function runChildScenario(
 }
 
 nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
-  for (const api of GEMINI_APIS) {
-    nodeIt(`preserves parent tools and blocks guarded calls on a ${api} fork`, async (t) => {
+  for (const { api, model } of NON_MID_CONVO_GEMINI_FORK_CASES) {
+    nodeIt(
+      `preserves parent tools and blocks guarded calls on a ${api} (${model}) fork`,
+      async (t) => {
+        const result = await runChildScenario(t, {
+          context: "fork",
+          provider: `fork-cache-${api}`,
+          model,
+          prompt: "TRY_DELEGATE_AND_RUNS",
+        });
+        const parentRequest = result.parentRequest;
+        const firstRequest = result.childRequests[0];
+        assert.ok(parentRequest !== undefined && firstRequest !== undefined);
+        const expectedDeclared = result.hostExposes
+          ? parentRequest.declared.filter((name) => name !== "hidden_probe")
+          : parentRequest.declared;
+        assert.deepEqual(firstRequest.declared, expectedDeclared);
+        assert.equal(firstRequest.declared.includes("delegate"), true);
+        assert.equal(firstRequest.declared.includes("agent_runs"), true);
+        assert.equal(firstRequest.declared.includes("exposure_probe"), true);
+
+        const laterSystems = firstRequest.systemMessages.slice(1);
+        for (const sys of laterSystems) {
+          assert.deepEqual(sys.toolsAdded ?? [], []);
+          const removedNames = (sys.toolsRemoved ?? []).map((tool) => tool.name);
+          assert.deepEqual(removedNames, result.hostExposes ? ["hidden_probe"] : []);
+        }
+
+        if (result.hostExposes) {
+          assert.equal(
+            readToolExposureSetting(result.settingsManager, "exposure_probe"),
+            "deferred",
+          );
+          assert.equal(readToolExposureSetting(result.settingsManager, "hidden_probe"), "hidden");
+          assert.equal(firstRequest.declared.includes("hidden_probe"), false);
+        }
+
+        const delegateResult = result.toolResults.find((m) => m.toolName === "delegate");
+        const runsResult = result.toolResults.find((m) => m.toolName === "agent_runs");
+        assert.ok(delegateResult !== undefined && runsResult !== undefined);
+        assert.equal(delegateResult.isError, true);
+        assert.equal(runsResult.isError, true);
+        assert.match(
+          JSON.stringify(delegateResult.content),
+          /Only (?:a main session|main sessions) may delegate/u,
+        );
+        assert.match(
+          JSON.stringify(runsResult.content),
+          /Only (?:a main session|main sessions) may delegate/u,
+        );
+      },
+    );
+  }
+
+  nodeIt(
+    "matches host google-interactions Gemini 4 mid-convo tool-change capability on forks",
+    async (t) => {
       const result = await runChildScenario(t, {
         context: "fork",
-        provider: `fork-cache-${api}`,
+        provider: "fork-cache-google-interactions",
         model: "gemini-4-neon",
         prompt: "TRY_DELEGATE_AND_RUNS",
       });
-      const parentRequest = result.parentRequest;
       const firstRequest = result.childRequests[0];
-      assert.ok(parentRequest !== undefined && firstRequest !== undefined);
-      const expectedDeclared = result.hostExposes
-        ? parentRequest.declared.filter((name) => name !== "hidden_probe")
-        : parentRequest.declared;
-      assert.deepEqual(firstRequest.declared, expectedDeclared);
-      assert.equal(firstRequest.declared.includes("delegate"), true);
-      assert.equal(firstRequest.declared.includes("agent_runs"), true);
-      assert.equal(firstRequest.declared.includes("exposure_probe"), true);
-
-      const laterSystems = firstRequest.systemMessages.slice(1);
-      for (const sys of laterSystems) {
-        assert.deepEqual(sys.toolsAdded ?? [], []);
-        const removedNames = (sys.toolsRemoved ?? []).map((tool) => tool.name);
-        assert.deepEqual(removedNames, result.hostExposes ? ["hidden_probe"] : []);
+      assert.ok(firstRequest !== undefined, "expected Turn 1 provider request");
+      if (result.hostSupportsInteractionsGemini4MidConvo) {
+        assert.equal(firstRequest.declared.includes("delegate"), false);
+        assert.equal(firstRequest.declared.includes("agent_runs"), false);
+        if (result.hostExposes) {
+          assert.equal(firstRequest.declared.includes("hidden_probe"), false);
+        }
+      } else {
+        assert.equal(firstRequest.declared.includes("delegate"), true);
+        assert.equal(firstRequest.declared.includes("agent_runs"), true);
       }
-
-      if (result.hostExposes) {
-        assert.equal(readToolExposureSetting(result.settingsManager, "exposure_probe"), "deferred");
-        assert.equal(readToolExposureSetting(result.settingsManager, "hidden_probe"), "hidden");
-        assert.equal(firstRequest.declared.includes("hidden_probe"), false);
-      }
-
       const delegateResult = result.toolResults.find((m) => m.toolName === "delegate");
       const runsResult = result.toolResults.find((m) => m.toolName === "agent_runs");
       assert.ok(delegateResult !== undefined && runsResult !== undefined);
       assert.equal(delegateResult.isError, true);
       assert.equal(runsResult.isError, true);
-      assert.match(
-        JSON.stringify(delegateResult.content),
-        /Only (?:a main session|main sessions) may delegate/u,
-      );
-      assert.match(
-        JSON.stringify(runsResult.content),
-        /Only (?:a main session|main sessions) may delegate/u,
-      );
-    });
-  }
+    },
+  );
 
   nodeIt(
     "keeps fresh children hiding delegate/agent_runs and applying subagents.toolExposure",

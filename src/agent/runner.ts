@@ -226,6 +226,7 @@ class Actor {
     write(path.join(this.dir, `stopping-${this.token}.json`), { at: Date.now() });
     write(path.join(this.dir, "stop-acknowledged.json"), {
       at: Date.now(),
+      token: this.token,
       id: work.kind === "running" ? work.launch.id : undefined,
     });
     if (work.kind === "running") {
@@ -631,6 +632,15 @@ class Actor {
     // handlers stay until then: the stopping parent's SIGTERM must not end this process first.
     const actor = this.actor;
     await (this.stopPhase.kind === "stopping" ? this.stopPhase.ended : undefined);
+    if (this.stopPhase.kind === "stopping") {
+      // Session abort is complete; give runtime.dispose() its own budget past the 2000 ms broker close window.
+      clearTimeout(this.stopPhase.deadline);
+      this.stopPhase.deadline = setTimeout(() => {
+        this.stopShells("SIGKILL");
+        process.exit(1);
+      }, 3000);
+      this.stopPhase.deadline.unref();
+    }
     process.off("SIGTERM", this.stop);
     process.off("SIGINT", this.stop);
     const observation: ObservationStats | undefined = actor?.observation.close();

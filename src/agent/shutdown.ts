@@ -1,12 +1,29 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { Launch, ProcessIdentity } from "./contracts.ts";
+import { stopAcknowledgedSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { alive, requestStop, signalProcess } from "./process.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
-import { launchAt, list } from "./storage.ts";
+import { conversation, launchAt, list, read, runDirectory } from "./storage.ts";
 import { renderReceipt } from "./view.ts";
+
+function actorDisposingSettledTurn(base: string, launch: Launch, actor: ProcessIdentity): boolean {
+  const dir = conversation(base, launch);
+  if (fs.existsSync(path.join(dir, `shutdown-${actor.token}.json`))) {
+    return false;
+  }
+  const acknowledged = read(path.join(dir, "stop-acknowledged.json"), stopAcknowledgedSchema);
+  if (acknowledged?.token !== actor.token) {
+    return false;
+  }
+  return (
+    acknowledged.id === undefined ||
+    fs.existsSync(path.join(runDirectory(base, acknowledged.id), "result.json"))
+  );
+}
 
 export function stopRun(
   base: string,
@@ -26,9 +43,22 @@ export function stopRun(
       note: "No matching live actor or owned shell; process exit code remains unknown.",
     });
   }
+  const actor = id === undefined ? undefined : live[0];
   const escalation = setTimeout(() => {
     try {
       for (const target of live) {
+        if (target === actor && actorDisposingSettledTurn(base, launch, target)) {
+          // Allow BrokerConnection.disconnect's 2000 ms close window to finish cleanly once the turn settled.
+          const disposeEscalation = setTimeout(() => {
+            try {
+              signalProcess(target, "SIGKILL");
+            } catch (error) {
+              report(`Agent stop escalation ${launch.id}: ${errorText(error)}`);
+            }
+          }, 2500);
+          disposeEscalation.unref();
+          continue;
+        }
         signalProcess(target, "SIGKILL");
       }
     } catch (error) {
@@ -66,7 +96,7 @@ export async function stopChildren(
       report(`Child shutdown ${id}: ${errorText(error)}`);
     }
   }
-  await waitForExit(targets, 3000);
+  await waitForExit(targets, 5000);
   for (const target of targets) {
     try {
       signalProcess(target, "SIGKILL");
