@@ -64,6 +64,17 @@ export function readChildProcessIdentity(pid: number, requireGroup?: "leader"): 
   return groupLeader(pid, readPsFields(pid, BIRTH_FIELDS));
 }
 
+/** True only when the OS reports an exited, unreaped zombie/dead process. */
+export function isChildProcessZombie(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return false;
+  }
+  if (process.platform === "linux") {
+    return readLinuxProcess(pid)?.zombie === true;
+  }
+  return readPsFields(pid, ["state="])?.startsWith("Z") === true;
+}
+
 function groupLeader(pid: number, birth: string | undefined): string | undefined {
   return Number(birth?.split(" ").at(-1)) === pid ? birth : undefined;
 }

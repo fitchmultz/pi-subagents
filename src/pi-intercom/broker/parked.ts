@@ -31,15 +31,19 @@ function wakeAttempt(parked: Parked | undefined): WakeAttempt | undefined {
     : undefined;
 }
 export interface ParkablePeer {
-  readonly socket: net.Socket;
-  readonly info: SessionInfo;
+  readonly lastMessages: boolean;
+  readonly receiptReads: boolean;
+  readonly socket: net.Socket | undefined;
+  info: SessionInfo;
   /** This client can park itself, or wake and answer for its parked children. */
   readonly parking: boolean;
   readonly wakeResults: boolean;
   readonly wakeNotices: boolean;
   parked?: Parked | undefined;
 }
-export function reachable<T extends ParkablePeer>(target?: T): target is T {
+export function reachable<T extends ParkablePeer>(
+  target?: T,
+): target is T & { readonly socket: net.Socket } {
   const socket = target?.socket;
   return socket !== undefined && !socket.destroyed && socket.writable && !socket.writableEnded;
 }
@@ -100,7 +104,11 @@ export class ParkedSessions<T extends ParkablePeer> {
   private flush(id: string, retained: Retained): void {
     for (const [index, { from, message }] of retained.entries()) {
       const session = this.sessions.get(id);
-      if (this.deliver(id, from, message) !== null && session?.socket.writable === false) {
+      if (
+        this.deliver(id, from, message) !== null &&
+        session !== undefined &&
+        !reachable(session)
+      ) {
         session.parked = { kind: "fenced", retained: retained.slice(index) };
         return;
       }
@@ -120,8 +128,8 @@ export class ParkedSessions<T extends ParkablePeer> {
     if (id === undefined || (previous && !resumes)) {
       return { id: randomUUID() };
     }
-    previous?.socket.destroy();
-    return { id, ...(previous !== undefined ? { resumed: previous } : {}) };
+    previous?.socket?.destroy();
+    return { id, resumed: previous };
   }
   /** Flushes a restored child's input and re-sends wakes owed to a (re)registered main. */
   registered(id: string, previous?: T): void {

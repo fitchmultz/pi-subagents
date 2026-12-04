@@ -100,7 +100,7 @@ export function isLastMessageResult(value: unknown): value is LastMessageResult 
   );
 }
 interface LastPeer {
-  readonly socket: net.Socket;
+  readonly socket: net.Socket | undefined;
   readonly info: SessionInfo;
   readonly lastMessages: boolean;
   readonly receiptReads: boolean;
@@ -219,7 +219,7 @@ export class LastMessageRelay {
     const message = lastRequest(input);
     const targets = findSessions(this.sessions, message.to, fromId);
     const from = this.sessions.get(fromId);
-    if (!from) {
+    if (from?.socket === undefined) {
       return;
     }
     const token = randomUUID();
@@ -287,7 +287,11 @@ export class LastMessageRelay {
       timer,
     });
     try {
-      writeMessage((via ?? recipient).socket, frame);
+      const socket = (via ?? recipient).socket;
+      if (socket === undefined) {
+        throw new Error("Recipient disconnected");
+      }
+      writeMessage(socket, frame);
     } catch {
       this.finish(wait.token, { error: "Recipient disconnected before last-message read" });
     }
@@ -339,7 +343,7 @@ export class LastMessageRelay {
     clearTimeout(pending.timer);
     this.pending.delete(token);
     const from = this.sessions.get(pending.fromId);
-    if (!from) {
+    if (from?.socket === undefined) {
       return;
     }
     const frame = { type: "last_response" as const, requestId: pending.requestId, result };

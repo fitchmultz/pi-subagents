@@ -1,8 +1,18 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import { EventEmitter, once } from "node:events";
-import { mkdtempSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -14,10 +24,564 @@ import {
   writeMessage,
 } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { waitFor } from "../support/native-readiness.ts";
+import { spawnBrokerIfNeeded, upgradeRunningBroker } from "../../src/pi-intercom/broker/spawn.ts";
 import { array, assertDefined, json, record, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import type { LastMessageQuery, Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
+
+const entry = "src/pi-intercom/broker/broker.ts";
+const runNode = promisify(execFile);
+
+function release(t: TestContext, version: string): string {
+  const root = mkdtempSync(path.join(text(process.env.HOME), "broker-release-"));
+  deferCleanup(t, () => removeTempDir(root));
+  cpSync("src", path.join(root, "src"), { recursive: true });
+  symlinkSync(path.resolve("node_modules"), path.join(root, "node_modules"));
+  writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module", version }));
+  return path.join(root, entry);
+}
+
+function pidPath(): string {
+  return path.join(path.dirname(prepareBrokerSocketPath()), "broker.pid");
+}
+
+function stopReplacement(t: TestContext, pid: number): void {
+  deferCleanup(t, async () => {
+    process.kill(pid, "SIGTERM");
+    await waitFor(() => !existsSync(pidPath()), "replacement broker shutdown");
+  });
+}
+
+async function parkedPair(t: TestContext) {
+  const root = "main-upgrade";
+  const id = "child-upgrade";
+  const main = new IntercomClient({ sendTimeoutMs: 12000 });
+  const child = new IntercomClient();
+  deferCleanup(t, async () => {
+    await Promise.all([main.disconnect(), child.disconnect()]);
+  });
+  const session = { cwd: process.cwd(), model: "test", rootSessionId: root };
+  const registration = { ...session, parentSessionId: root };
+  await main.connect(session, root);
+  await child.connect(registration, id);
+  assert.equal(await child.park(), true);
+  await child.disconnect();
+  return {
+    queue: async () => {
+      const receipt = await main.send(id, { text: "retained mail" });
+      assert.equal(receipt.queued, true);
+      return receipt.id;
+    },
+    resume: async (expected: string) => {
+      const received: unknown[] = [];
+      child.on("message", (_sender: unknown, message: unknown) =>
+        received.push(record(message).id),
+      );
+      await child.connect(registration, id);
+      await child.listSessions(); // All retained messages precede this response.
+      assert.deepEqual(received, [expected]);
+      await child.disconnect();
+    },
+  };
+}
+
+nodeTest(
+  "ordinary startup preserves pre-version parked mail; explicit upgrade replaces the drained broker",
+  async (t) => {
+    isolatedAgent(t);
+    const old = await startBroker(t);
+    const exited = once(old, "exit");
+    const file = pidPath();
+    const legacy = readFileSync(file, "utf8").replace(/^version .*\n/m, "");
+    writeFileSync(file, legacy);
+    assert.doesNotMatch(legacy, /^version /m);
+    const peers = await parkedPair(t);
+    const mail = await peers.queue();
+    await Promise.all([
+      spawnBrokerIfNeeded(process.execPath, []),
+      spawnBrokerIfNeeded(process.execPath, []),
+    ]);
+    assert.equal(readFileSync(file, "utf8"), legacy);
+    await peers.resume(mail);
+    const result = json((await runNode(process.execPath, [entry, "--upgrade"])).stdout);
+    assert.equal(result.status, "upgraded");
+    assert.equal(result.previousVersion, null);
+    stopReplacement(t, Number.parseInt(readFileSync(file, "utf8"), 10));
+    assert.deepEqual(await exited, [0, null]);
+  },
+);
+
+function preloadFlags(script: string): string[] {
+  return ["--import", `data:text/javascript,${encodeURIComponent(script)}`];
+}
+
+function observeContendedClaim(marker: string): string {
+  return `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+    const open = fs.openSync; fs.openSync = (...args) => {
+      try {return open(...args)} catch (e) {
+        if (String(args[0]).endsWith('/broker.spawn.lock') && e.code === 'EEXIST') fs.writeFileSync(${JSON.stringify(marker)}, '');
+        throw e;
+      }
+    }; syncBuiltinESMExports();`;
+}
+
+for (const boundary of ["before termination", "after listener switch"] as const) {
+  nodeTest(`interrupted legacy upgrade ${boundary} leaves one recoverable owner`, async (t) => {
+    isolatedAgent(t);
+    const old = await startBroker(t);
+    const file = pidPath();
+    writeFileSync(file, readFileSync(file, "utf8").replace(/^version .*\n/m, ""));
+    const socket = prepareBrokerSocketPath();
+    const preload = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      const kill = process.kill.bind(process), rename = fs.renameSync;
+      process.kill = (pid, signal) => {
+        if (${JSON.stringify(boundary)} === 'before termination' && signal === 'SIGTERM') kill(process.pid, 'SIGKILL');
+        return kill(pid, signal);
+      };
+      fs.renameSync = (from, to) => {
+        rename(from, to);
+        if (${JSON.stringify(boundary)} === 'after listener switch' && to === ${JSON.stringify(socket)}) kill(process.pid, 'SIGKILL');
+      }; syncBuiltinESMExports();`;
+    const exited = once(old, "exit");
+    const candidate = spawn(
+      process.execPath,
+      [...preloadFlags(preload), entry, "--replace-pid", String(old.pid)],
+      { detached: true, stdio: "ignore" },
+    );
+    assert.deepEqual(await once(candidate, "exit"), [null, "SIGKILL"]);
+    assertDefined(candidate.pid);
+    const temp = `${file}.${candidate.pid}.tmp`;
+    const privateSocket = path.join(path.dirname(file), `c${candidate.pid}`);
+    assert.ok(existsSync(temp));
+    if (boundary === "before termination") {
+      assert.equal(Number.parseInt(readFileSync(file, "utf8"), 10), old.pid);
+      assert.ok(statSync(privateSocket).isSocket());
+      const client = new IntercomClient();
+      await client.connect({ cwd: process.cwd(), model: "legacy" });
+      await client.disconnect();
+      old.kill("SIGTERM");
+    }
+    assert.deepEqual(await exited, [0, null]);
+    assert.ok(!existsSync(file));
+    await spawnBrokerIfNeeded(process.execPath, []);
+    stopReplacement(t, Number.parseInt(readFileSync(file, "utf8"), 10));
+    assert.ok(!existsSync(temp));
+    assert.ok(!existsSync(privateSocket));
+  });
+}
+
+// Suspend a real candidate after importing the snapshot, immediately before its commit request.
+async function holdCandidate(
+  t: TestContext,
+  candidate: string,
+  previous: { readonly pid?: number | undefined },
+) {
+  const marker = path.join(text(process.env.PI_CODING_AGENT_DIR), "prepared");
+  const gate = `${marker}.fifo`;
+  await runNode("mkfifo", [gate]);
+  const preload = `import { Socket } from 'node:net';
+    import { readFileSync, writeFileSync } from 'node:fs';
+    const write = Socket.prototype.write;
+    Socket.prototype.write = function(frame, ...args) {
+      if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"ready_to_commit"}') {
+        writeFileSync(${JSON.stringify(marker)}, '');
+        readFileSync(${JSON.stringify(gate)});
+      }
+      return write.call(this, frame, ...args);
+    };`;
+  const child = spawn(
+    process.execPath,
+    [
+      "--import",
+      `data:text/javascript,${encodeURIComponent(preload)}`,
+      candidate,
+      "--replace-pid",
+      String(previous.pid),
+    ],
+    { detached: true, stdio: "ignore" },
+  );
+  const exited = once(child, "exit");
+  deferCleanup(t, async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+    }
+    await exited;
+  });
+  await waitFor(() => existsSync(marker), "candidate received complete parked snapshot");
+  return { child, exited, resume: () => writeFileSync(gate, "resume") };
+}
+
+nodeTest("invalid replacement launcher fails fast without spawning a retry storm", async (t) => {
+  isolatedAgent(t);
+  await startBroker(t, release(t, "0.52.80"));
+  const dir = text(process.env.PI_CODING_AGENT_DIR);
+  const configDir = path.join(dir, "intercom");
+  mkdirSync(configDir, { recursive: true });
+  const counter = path.join(dir, "launch-count.txt");
+  const wrapper = path.join(dir, "bad-launcher.mjs");
+  writeFileSync(
+    wrapper,
+    `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(counter)}, "1\\n");
+process.exit(9);
+`,
+  );
+  await assert.rejects(spawnBrokerIfNeeded(process.execPath, [wrapper]), /exited before takeover/);
+  assert.equal(readFileSync(counter, "utf8").trim().split("\n").length, 2);
+});
+
+nodeTest("zombie incumbent death after snapshot preserves parked mail", async (t) => {
+  isolatedAgent(t);
+  const dir = text(process.env.PI_CODING_AGENT_DIR);
+  const oldEntry = release(t, "0.52.80");
+  const pidMarker = path.join(dir, "zombie-old-pid");
+  const script = [
+    'import { spawn } from "node:child_process";',
+    'import { writeFileSync } from "node:fs";',
+    `const child = spawn(process.execPath, [${JSON.stringify(oldEntry)}], { detached: true, stdio: ["ignore", "pipe", "pipe"] });`,
+    `child.stdout.once("data", () => writeFileSync(${JSON.stringify(pidMarker)}, String(child.pid)));`,
+    "setInterval(() => {}, 60000);",
+  ].join("\n");
+  const parent = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: process.env,
+    stdio: "ignore",
+  });
+  assertDefined(parent.pid);
+  const parentPid = parent.pid;
+  deferCleanup(t, () => {
+    try {
+      process.kill(parentPid, "SIGCONT");
+    } catch {
+      // Parent may already have exited.
+    }
+    parent.kill("SIGKILL");
+  });
+  await waitFor(() => existsSync(pidMarker), "paused parent started old broker");
+  const oldPid = Number(readFileSync(pidMarker, "utf8"));
+  const peers = await parkedPair(t);
+  const mail = await peers.queue();
+  const candidate = await holdCandidate(t, entry, { pid: oldPid });
+  process.kill(parentPid, "SIGSTOP");
+  process.kill(oldPid, "SIGKILL");
+  candidate.resume();
+  await waitFor(
+    () => Number.parseInt(readFileSync(pidPath(), "utf8"), 10) === candidate.child.pid,
+    "candidate published after zombie incumbent exit",
+  );
+  assertDefined(candidate.child.pid);
+  stopReplacement(t, candidate.child.pid);
+  await peers.resume(mail);
+});
+
+nodeTest(
+  "upgrade waits on uncommitted publication_ack claim and recovers after rollback",
+  async (t) => {
+    isolatedAgent(t);
+    const old = await startBroker(t, release(t, "0.52.80"));
+    const dir = text(process.env.PI_CODING_AGENT_DIR);
+    const marker = path.join(dir, "before-puback");
+    const gate = path.join(dir, "puback.fifo");
+    await runNode("mkfifo", [gate]);
+    const preload = [
+      'import { Socket } from "node:net";',
+      'import { readFileSync, writeFileSync } from "node:fs";',
+      "const write = Socket.prototype.write;",
+      "Socket.prototype.write = function(frame, ...args) {",
+      `  if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"publication_ack"}') {`,
+      `    writeFileSync(${JSON.stringify(marker)}, "");`,
+      `    readFileSync(${JSON.stringify(gate)});`,
+      "  }",
+      "  return write.call(this, frame, ...args);",
+      "};",
+    ].join("\n");
+    const candidate = spawn(
+      process.execPath,
+      [...preloadFlags(preload), entry, "--replace-pid", String(old.pid)],
+      { detached: true, stdio: "ignore" },
+    );
+    const exited = once(candidate, "exit");
+    deferCleanup(t, async () => {
+      if (candidate.exitCode === null && candidate.signalCode === null) {
+        candidate.kill("SIGKILL");
+      }
+      await exited;
+    });
+    await waitFor(() => existsSync(marker), "candidate paused before publication_ack");
+    let settled = false;
+    const job = upgradeRunningBroker().then((receipt) => {
+      settled = true;
+      return receipt;
+    });
+    await delay(250);
+    assert.equal(settled, false);
+    candidate.kill("SIGKILL");
+    const receipt = await job;
+    assert.equal(receipt.status, "upgraded");
+    assert.notEqual(receipt.pid, old.pid);
+    assert.notEqual(receipt.pid, candidate.pid);
+    stopReplacement(t, receipt.pid);
+  },
+);
+
+for (const failure of ["timeout", "crash"] as const) {
+  nodeTest(
+    `candidate ${failure} before commit preserves both old endpoints and accepted mail`,
+    async (t) => {
+      isolatedAgent(t);
+      const old = await startBroker(t, release(t, "0.52.80"));
+      const peers = await parkedPair(t);
+      const file = pidPath();
+      const endpoints = [file, prepareBrokerSocketPath()];
+      const before = endpoints.map((p) => statSync(p).ino);
+      const candidate = await holdCandidate(t, entry, old);
+      if (failure === "crash") {
+        candidate.child.kill("SIGKILL");
+      }
+      const mail = await peers.queue(); // Only the resumed incumbent can acknowledge.
+      if (failure === "timeout") {
+        candidate.resume();
+      }
+      assert.deepEqual(await candidate.exited, failure === "crash" ? [null, "SIGKILL"] : [1, null]);
+      assert.deepEqual(
+        endpoints.map((p) => statSync(p).ino),
+        before,
+      );
+      await peers.resume(mail);
+    },
+  );
+}
+
+for (const failure of [
+  "incumbent death",
+  "candidate death",
+  "candidate death before PID rename",
+  "rename failure",
+] as const) {
+  nodeTest(`${failure} at listener switch preserves acknowledged parked mail`, async (t) => {
+    isolatedAgent(t);
+    const file = pidPath();
+    const socket = prepareBrokerSocketPath();
+    const marker = path.join(text(process.env.PI_CODING_AGENT_DIR), "switch");
+    const gate = `${marker}.fifo`;
+    await runNode("mkfifo", [gate]);
+    const preload = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        const atPid = ${JSON.stringify(failure)} === 'candidate death before PID rename';
+        if (atPid ? to !== ${JSON.stringify(file)} || from.endsWith('.' + process.pid + '.tmp') : to !== ${JSON.stringify(socket)} || from.endsWith('/c' + process.pid)) return rename(from, to);
+        if (!atPid && ${JSON.stringify(failure)} !== 'rename failure') rename(from, to);
+        fs.writeFileSync(${JSON.stringify(marker)}, fs.readFileSync(${JSON.stringify(file)}));
+        fs.readFileSync(${JSON.stringify(gate)});
+        if (atPid) rename(from, to);
+        if (${JSON.stringify(failure)} === 'rename failure') throw new Error('socket rename failed');
+      }; syncBuiltinESMExports();`;
+    const old = await startBroker(t, release(t, "0.52.80"), [
+      "--import",
+      `data:text/javascript,${encodeURIComponent(preload)}`,
+    ]);
+    const before = [file, socket].map((p) => statSync(p).ino);
+    const peers = await parkedPair(t);
+    const mail = await peers.queue();
+    const candidate = await holdCandidate(t, entry, old);
+    candidate.resume();
+    await waitFor(() => existsSync(marker), "incumbent reached the socket rename");
+    assert.equal(Number.parseInt(readFileSync(marker, "utf8"), 10), old.pid);
+    if (failure === "incumbent death") {
+      const contended = `${marker}.contended`;
+      const cli = runNode(process.execPath, [entry, "--upgrade"], {
+        env: {
+          ...process.env,
+          NODE_OPTIONS: preloadFlags(observeContendedClaim(contended)).join("="),
+        },
+      });
+      await waitFor(
+        () => existsSync(contended),
+        "concurrent --upgrade saw an uncommitted listener and waited",
+      );
+      const exited = once(old, "exit");
+      old.kill("SIGKILL");
+      await exited;
+      await waitFor(
+        () => Number.parseInt(readFileSync(file, "utf8"), 10) === candidate.child.pid,
+        "candidate finished the interrupted publication",
+      );
+      const receipt = json((await cli).stdout);
+      assert.equal(receipt.status, "upgraded");
+      assert.equal(receipt.pid, candidate.child.pid);
+    } else {
+      if (failure.startsWith("candidate death")) {
+        candidate.child.kill("SIGKILL");
+        await candidate.exited;
+      }
+      writeFileSync(gate, "resume");
+      await candidate.exited;
+      await waitFor(() => statSync(socket).ino === before[1], "incumbent restored its listener");
+      assert.equal(statSync(file).ino, before[0]);
+    }
+    await peers.resume(mail);
+    if (failure === "incumbent death") {
+      candidate.child.kill("SIGTERM");
+      await candidate.exited;
+    }
+  });
+}
+
+nodeTest("a socket registering on the frozen listener is redirected at commit", async (t) => {
+  isolatedAgent(t);
+  const old = await startBroker(t, release(t, "0.52.80"));
+  const candidate = await holdCandidate(t, entry, old);
+  const socket = net.connect(prepareBrokerSocketPath());
+  deferCleanup(t, () => {
+    socket.destroy();
+  });
+  await once(socket, "connect");
+  const reply = Promise.withResolvers<unknown>();
+  socket.on("data", createMessageReader(reply.resolve, reply.reject));
+  socket.once("close", () => reply.reject(new Error("Closed before redirect")));
+  writeMessage(socket, { type: "register", session: { cwd: process.cwd(), model: "frozen" } });
+  candidate.resume();
+  assert.deepEqual(await reply.promise, { type: "reconnect" });
+  const client = new IntercomClient();
+  try {
+    await client.connect({ cwd: process.cwd(), model: "redirected" });
+    assert.equal(client.brokerVersion, json(readFileSync("package.json", "utf8")).version);
+  } finally {
+    await client.disconnect();
+  }
+  assertDefined(candidate.child.pid);
+  stopReplacement(t, candidate.child.pid);
+});
+
+nodeTest(
+  "competing version upgrades preserve Node flags and converge on the newest owner",
+  async (t) => {
+    isolatedAgent(t);
+    const old = await startBroker(t, release(t, "0.52.80"));
+    const intermediate = await holdCandidate(t, release(t, "0.52.81"), old);
+    const dir = text(process.env.PI_CODING_AGENT_DIR);
+    const flag = "--max-old-space-size=256";
+    const preload = `import {writeFileSync} from "node:fs";
+    writeFileSync(${JSON.stringify(path.join(dir, "candidate-"))} + process.pid, JSON.stringify(process.execArgv));
+    process.on("exit", code => { if (code !== 0) writeFileSync(${JSON.stringify(path.join(dir, "lost-claim"))}, ""); });`;
+    const upgrading = spawnBrokerIfNeeded(process.execPath, [
+      flag,
+      "--import",
+      `data:text/javascript,${encodeURIComponent(preload)}`,
+    ]);
+    await waitFor(
+      () => existsSync(path.join(dir, "lost-claim")),
+      "newest candidate lost the intermediate owner's spawn claim",
+    );
+    intermediate.resume();
+    await upgrading;
+    assert.deepEqual(await intermediate.exited, [0, null]);
+    const pid = Number.parseInt(readFileSync(pidPath(), "utf8"), 10);
+    stopReplacement(t, pid);
+    assert.ok(
+      array(JSON.parse(readFileSync(path.join(dir, `candidate-${pid}`), "utf8"))).includes(flag),
+    );
+    const client = new IntercomClient();
+    try {
+      await client.connect({ cwd: dir, model: "test" });
+      assert.equal(client.brokerVersion, json(readFileSync("package.json", "utf8")).version);
+    } finally {
+      await client.disconnect();
+    }
+  },
+);
+
+nodeTest(
+  "custom brokerCommand warns on older versioned broker and --upgrade honors config brokerArgs",
+  async (t) => {
+    isolatedAgent(t);
+    const old = await startBroker(t, release(t, "0.52.80"));
+    const exited = once(old, "exit");
+    const dir = text(process.env.PI_CODING_AGENT_DIR);
+    const marker = path.join(dir, "upgrade-arg.marker");
+    const configDir = path.join(dir, "intercom");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      path.join(configDir, "config.json"),
+      JSON.stringify({
+        brokerArgs: preloadFlags(
+          `import {writeFileSync} from "node:fs"; writeFileSync(${JSON.stringify(marker)}, String(process.pid));`,
+        ),
+      }),
+    );
+    const warnings: Array<string | undefined> = [];
+    await spawnBrokerIfNeeded("node", [], (message) => warnings.push(message));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? "", /automatic in-place upgrade is disabled/);
+    assert.equal(Number.parseInt(readFileSync(pidPath(), "utf8"), 10), old.pid);
+
+    const receipt = await runNode(process.execPath, [entry, "--upgrade"]);
+    const parsed = json(receipt.stdout);
+    assert.equal(parsed.status, "upgraded");
+    await exited;
+    const pid = Number.parseInt(readFileSync(pidPath(), "utf8"), 10);
+    stopReplacement(t, pid);
+    assert.equal(readFileSync(marker, "utf8"), String(pid));
+
+    const cleared: Array<string | undefined> = [];
+    await spawnBrokerIfNeeded("node", [], (message) => cleared.push(message));
+    assert.deepEqual(cleared, [undefined]);
+  },
+);
+
+nodeTest("a newer cold starter waits for PID publication and upgrades the winner", async (t) => {
+  isolatedAgent(t);
+  const dir = text(process.env.PI_CODING_AGENT_DIR);
+  const marker = path.join(dir, "publication");
+  const lost = path.join(dir, "lost-claim");
+  const socketGate = path.join(dir, "socket.fifo");
+  const pidGate = path.join(dir, "pid.fifo");
+  await runNode("mkfifo", [socketGate, pidGate]);
+  const file = pidPath();
+  const socket = prepareBrokerSocketPath();
+  const preload = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (to !== ${JSON.stringify(socket)} || !from.endsWith('/c' + process.pid)) return rename(from, to);
+      fs.writeFileSync(${JSON.stringify(marker)}, '');
+      fs.readFileSync(${JSON.stringify(socketGate)});
+      rename(from, to);
+      fs.readFileSync(${JSON.stringify(pidGate)});
+    }; syncBuiltinESMExports();`;
+  const startup = startBroker(t, release(t, "0.52.80"), preloadFlags(preload));
+  await waitFor(() => existsSync(marker), "older starter owns claim before publication");
+  const contender = spawnBrokerIfNeeded(
+    process.execPath,
+    preloadFlags(observeContendedClaim(lost)),
+  );
+  await waitFor(() => existsSync(lost), "newer cold starter lost the claim");
+  writeFileSync(socketGate, "resume");
+  await waitFor(() => existsSync(socket), "listener switch before PID publication");
+  const observed = path.join(dir, "observed-unpublished");
+  const probe = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+    const open = fs.openSync; fs.openSync = (...args) => { try { return open(...args); } catch(e) {
+      if (args[0] === ${JSON.stringify(file)} && e.code === 'ENOENT') fs.writeFileSync(${JSON.stringify(observed)}, ''); throw e;
+    } }; syncBuiltinESMExports();`;
+  const waiter = runNode(process.execPath, [
+    ...preloadFlags(probe),
+    "--input-type=module",
+    "-e",
+    `import {waitForBroker} from './src/pi-intercom/broker/spawn.ts'; import {readFileSync} from 'node:fs'; await waitForBroker(); console.log(readFileSync(${JSON.stringify(file)}, 'utf8'));`,
+  ]);
+  await waitFor(() => existsSync(observed), "waiter checked the unpublished PID after connecting");
+  writeFileSync(pidGate, "resume");
+  const old = await startup;
+  const exited = once(old, "exit");
+  assert.match((await waiter).stdout, /^\d+\n/);
+  await contender;
+  const owner = readFileSync(file, "utf8");
+  stopReplacement(t, Number.parseInt(owner, 10));
+  assert.deepEqual(await exited, [0, null]);
+  assert.ok(
+    owner.includes(`version ${text(json(readFileSync("package.json", "utf8")).version)}\n`),
+  );
+});
 
 function isolatedAgent(t: TestContext): void {
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -33,8 +597,13 @@ function isolatedAgent(t: TestContext): void {
   });
 }
 
-async function startBroker(t: TestContext): Promise<ChildProcess> {
-  const broker = spawn(process.execPath, ["src/pi-intercom/broker/broker.ts"], {
+async function startBroker(
+  t: TestContext,
+  brokerEntry = entry,
+  flags: string[] = [],
+): Promise<ChildProcess> {
+  const broker = spawn(process.execPath, [...flags, brokerEntry], {
+    detached: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
   const exited = once(broker, "exit");

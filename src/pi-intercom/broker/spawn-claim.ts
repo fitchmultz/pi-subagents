@@ -9,6 +9,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { hasErrorCode } from "../../shared/unknown.ts";
+import { isChildProcessZombie } from "../../shared/post-exit-stdio-guard.ts";
 import { brokerPidRecord, isBrokerProcessReplaced } from "./pid.ts";
 
 type OwnerState = "live" | "exited" | "uncertain";
@@ -22,11 +23,29 @@ function ownerState(fd: number): OwnerState {
       return "uncertain";
     }
     process.kill(pid, 0);
+    if (isChildProcessZombie(pid)) {
+      return "exited";
+    }
     return isBrokerProcessReplaced(pid, lines.slice(2).join("\n"), fstatSync(fd).mtimeMs)
       ? "exited"
       : "live";
   } catch (error) {
     return hasErrorCode(error, "ESRCH") ? "exited" : "uncertain";
+  }
+}
+
+/** True when a live or uncertain process currently owns the startup claim file. */
+export function isSpawnClaimActive(file: string): boolean {
+  let fd: number;
+  try {
+    fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    return !hasErrorCode(error, "ENOENT");
+  }
+  try {
+    return ownerState(fd) !== "exited";
+  } finally {
+    closeSync(fd);
   }
 }
 
