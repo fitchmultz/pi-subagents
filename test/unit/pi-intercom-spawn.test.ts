@@ -14,7 +14,11 @@ import { fork, spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
 import { brokerPidRecord, isBrokerPidReused } from "../../src/pi-intercom/broker/pid.ts";
-import { compareVersions, isBrokerVersion } from "../../src/pi-intercom/broker/version.ts";
+import {
+  brokerPackageVersion,
+  compareVersions,
+  isBrokerVersion,
+} from "../../src/pi-intercom/broker/version.ts";
 import { acquireSpawnClaim } from "../../src/pi-intercom/broker/spawn-claim.ts";
 import { fileURLToPath } from "node:url";
 import { assertRecord } from "../support/assertions.ts";
@@ -290,7 +294,7 @@ nodeTest(
         );
         syncBuiltinESMExports();
         assert.equal(isBrokerPidReused(process.pid, record), false);
-        assert.equal(brokerPidRecord(), `${process.pid}\n`);
+        assert.equal(brokerPidRecord(), `${process.pid}\nversion ${brokerPackageVersion()}\n`);
         mocked.mock.restore();
       }
     } finally {
