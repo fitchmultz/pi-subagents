@@ -5,7 +5,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { overseerLiveStateSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
-import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
+import { loadSDK, packageRoot, runtimeEntry, settleModelAvailability } from "./host.ts";
 import {
   OVERSEER_STATE_FILE,
   captureOwnerContext,
@@ -306,9 +306,16 @@ async function resolveHeadlessSelection(
     noTools: "all",
   });
   try {
+    // Agent initializes missing models to DEFAULT_MODEL ("unknown"/"unknown",
+    // @earendil-works/pi-agent-core dist/agent.js:18-40); verify against ModelRuntime.
+    const candidate = probe.session.model;
+    const verifiedModel =
+      candidate !== undefined
+        ? services.modelRuntime.getModel(candidate.provider, candidate.id)
+        : undefined;
     return selectedModel(
       { input, thinking: probe.session.thinkingLevel },
-      { model: probe.session.model, modelRegistry },
+      { model: verifiedModel, modelRegistry },
       sdk,
     );
   } finally {
@@ -351,6 +358,15 @@ export async function prepareHeadlessLaunch(options: {
   let selection: Awaited<ReturnType<typeof resolveHeadlessSelection>>;
   const prepared = resolveHeadlessOverseer(base, settingsManager.getSettings());
   try {
+    const extensionErrors = services.resourceLoader.getExtensions().errors;
+    if (extensionErrors.length > 0) {
+      throw new Error(`Extension load failed: ${JSON.stringify(extensionErrors)}`);
+    }
+    const serviceErrors = services.diagnostics.filter((diag) => diag.type === "error");
+    if (serviceErrors.length > 0) {
+      throw new Error(`Extension registration failed: ${JSON.stringify(serviceErrors)}`);
+    }
+    await settleModelAvailability(services.modelRuntime);
     selection = await resolveHeadlessSelection(sdk, services, input, prepared);
   } finally {
     await services.modelRuntime.settleCredentialWrites();

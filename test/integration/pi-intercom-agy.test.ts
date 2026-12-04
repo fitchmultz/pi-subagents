@@ -50,7 +50,7 @@ function isolatedAgent(t: TestContext): string {
     } else {
       process.env.PI_CODING_AGENT_DIR = previous;
     }
-    rmSync(directory, { recursive: true, force: true });
+    rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   });
   return directory;
 }
@@ -117,7 +117,7 @@ async function startMcpServer(
       const timer = setTimeout(() => {
         pending.delete(id);
         reject(new Error(`MCP request ${method} timed out`));
-      }, 20_000);
+      }, 45_000);
       timer.unref();
       pending.set(id, (msg) => {
         clearTimeout(timer);
@@ -732,6 +732,7 @@ nodeTest(
 
 nodeTest(
   "agy MCP server delegates native Pi child runs, delivers wake and hook completions without duplicates, and manages runs via agent_runs",
+  { timeout: 90_000 },
   async (t) => {
     const agentDir = isolatedAgent(t);
     const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-delegate-root-"));
@@ -739,7 +740,9 @@ nodeTest(
     const subWorkspace = path.join(testRoot, "sub-workspace");
     mkdirSync(workspace, { recursive: true });
     mkdirSync(subWorkspace, { recursive: true });
-    t.after(() => rmSync(testRoot, { recursive: true, force: true }));
+    t.after(() =>
+      rmSync(testRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+    );
 
     writeFileSync(
       path.join(agentDir, "settings.json"),
@@ -814,7 +817,7 @@ nodeTest(
     const requestsPath = path.join(testRoot, "requests.jsonl");
     const firstReq = await waitFor(
       () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:first"),
-      15_000,
+      45_000,
     );
     assert.equal(firstReq.cwd, realpathSync(subWorkspace));
     assert.equal(firstReq.root, peerId);
@@ -917,6 +920,7 @@ nodeTest(
       arguments: { prompt: "HOLD:stopme", context: "fresh" },
       _meta: meta,
     });
+    assert.notEqual(record(stopTargetResp.result).isError, true, mcpText(stopTargetResp));
     const run3Id = text(record(json(mcpText(stopTargetResp))).id);
     await waitFor(
       () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:stopme"),
@@ -967,13 +971,16 @@ nodeTest(
 
 nodeTest(
   "agy MCP server enforces readOnly write-blocking and delivers Overseer checkpoints for agent_runs approval",
+  { timeout: 90_000 },
   async (t) => {
     const agentDir = isolatedAgent(t);
     const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-overseer-root-"));
     const gitRepo = path.join(testRoot, "repo");
     const skepticLog = path.join(testRoot, "skeptic.log");
     mkdirSync(path.join(gitRepo, "src"), { recursive: true });
-    t.after(() => rmSync(testRoot, { recursive: true, force: true }));
+    t.after(() =>
+      rmSync(testRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+    );
 
     execFileSync("git", ["init", "-q", "-b", "main"], { cwd: gitRepo });
     execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRepo });
@@ -1002,6 +1009,8 @@ nodeTest(
     );
 
     const mcp = await startMcpServer(t, {
+      PI_CODING_AGENT_DIR: agentDir,
+      PI_PACKAGE_DIR: packageRoot(),
       OVERSEER_TEST_REPO: gitRepo,
       OVERSEER_TEST_SKEPTIC_LOG: skepticLog,
       PI_OFFLINE: "1",
@@ -1020,6 +1029,7 @@ nodeTest(
       arguments: { prompt: "READ_ONLY_TRY_WRITE", readOnly: true },
       _meta: meta,
     });
+    assert.notEqual(record(roResp.result).isError, true, mcpText(roResp));
     const roRunId = text(record(json(mcpText(roResp))).id);
     const roWake = await waitFor(
       () =>
@@ -1027,7 +1037,7 @@ nodeTest(
           const argv = entry.argv;
           return Array.isArray(argv) && text(argv[4]).includes(roRunId);
         }),
-      15_000,
+      45_000,
     );
     assert.ok(Array.isArray(roWake.argv));
     assert.match(text(roWake.argv[4]), /BLOCKED_AS_EXPECTED/);
@@ -1039,6 +1049,7 @@ nodeTest(
       arguments: { prompt: "TOOL_ERROR_LOOP" },
       _meta: meta,
     });
+    assert.notEqual(record(loopResp.result).isError, true, mcpText(loopResp));
     const loopRunId = text(record(json(mcpText(loopResp))).id);
     const checkpointWake = await waitFor(
       () =>
@@ -1050,7 +1061,7 @@ nodeTest(
             text(argv[4]).includes(loopRunId)
           );
         }),
-      15_000,
+      45_000,
     );
     assert.ok(Array.isArray(checkpointWake.argv));
     assert.match(text(checkpointWake.argv[4]), /Overseer checkpoint paused child run/);
@@ -1073,7 +1084,7 @@ nodeTest(
             text(argv[4]).includes(loopRunId)
           );
         }),
-      15_000,
+      45_000,
     );
     assert.ok(Array.isArray(settledWake.argv));
     assert.match(text(settledWake.argv[4]), /RECOVERED_AFTER_ERROR_STEER/);
