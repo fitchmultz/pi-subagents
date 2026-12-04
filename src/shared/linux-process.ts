@@ -8,6 +8,7 @@ const IDENTITY =
 interface LinuxBirth {
   readonly identity: string;
   readonly pgid: number;
+  readonly zombie: boolean;
 }
 
 export function isLinuxBirth(identity: string): boolean {
@@ -21,6 +22,7 @@ function processBirth(base: string, pid: number): LinuxBirth | undefined {
     return;
   }
   const fields = stat.slice(stat.lastIndexOf(")") + 2).split(/\s+/);
+  const state = fields[0];
   const pgid = Number(fields[2]); // field 5, from the same pinned read as field 22
   const startTicks = fields[19];
   if (startTicks === undefined || !Number.isSafeInteger(pgid)) {
@@ -31,7 +33,8 @@ function processBirth(base: string, pid: number): LinuxBirth | undefined {
   // Linux applies the reader's time-namespace offset to stat.starttime.
   const timeNamespace = readlinkSync("/proc/self/ns/time");
   const identity = `linux-v1 ${bootId} ${pidNamespace} ${timeNamespace} ${startTicks}`;
-  return isLinuxBirth(identity) ? { identity, pgid } : undefined;
+  const zombie = state === "Z" || state === "X";
+  return isLinuxBirth(identity) ? { identity, pgid, zombie } : undefined;
 }
 
 function threadGroupLeader(status: string, pid: number): number | undefined {

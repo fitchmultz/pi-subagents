@@ -302,8 +302,10 @@ export interface NativeReceipt extends ReceiptQuery {
 export type ReceiptResult = { readonly receipt: NativeReceipt } | { readonly error: string };
 
 export type BrokerMessage =
+  | { readonly type: "reconnect" }
   | {
       readonly type: "registered";
+      readonly brokerVersion: string;
       readonly sessionId: string;
       readonly lastMessages?: true;
       readonly receiptReads?: 1;

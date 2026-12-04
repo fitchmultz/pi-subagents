@@ -10,10 +10,15 @@ import fs, {
   type ReadFileSyncOptions,
 } from "node:fs";
 import { once } from "node:events";
-import { fork } from "node:child_process";
+import { fork, spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
 import { brokerPidRecord, isBrokerPidReused } from "../../src/pi-intercom/broker/pid.ts";
+import {
+  brokerPackageVersion,
+  compareVersions,
+  isBrokerVersion,
+} from "../../src/pi-intercom/broker/version.ts";
 import { acquireSpawnClaim } from "../../src/pi-intercom/broker/spawn-claim.ts";
 import { fileURLToPath } from "node:url";
 import { assertRecord } from "../support/assertions.ts";
@@ -21,11 +26,45 @@ import {
   getBrokerLaunchSpec,
   getBrokerSpawnOptions,
   stopUnhealthyBrokerBeforeSpawn,
+  upgradeRunningBroker,
 } from "../../src/pi-intercom/broker/spawn.ts";
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const pidDir = process.env.PI_INTERCOM_RUNTIME_DIR;
 assert.ok(pidDir !== undefined && pidDir !== "");
+
+nodeTest("broker PID records keep the PID first and append the installed version", () => {
+  const manifest: unknown = JSON.parse(
+    readFileSync(path.join(projectRoot, "package.json"), "utf8"),
+  );
+  assertRecord(manifest);
+  const record = brokerPidRecord();
+  assert.equal(record.split("\n")[0], String(process.pid));
+  assert.equal(record.trimEnd().split("\n").at(-1), `version ${String(manifest.version)}`);
+  assert.equal(isBrokerPidReused(process.pid, record), false);
+});
+
+nodeTest("broker release ordering is numeric and follows semver prerelease precedence", () => {
+  const ordered = [
+    "1.9.11",
+    "1.10.0-0",
+    "1.10.0-alpha",
+    "1.10.0-alpha.1",
+    "1.10.0-alpha.10",
+    "1.10.0-alpha.a",
+    "1.10.0-rc-1",
+    "1.10.0",
+    "2.0.0",
+  ];
+  for (const [i, left] of ordered.entries()) {
+    for (const [j, right] of ordered.entries()) {
+      assert.equal(Math.sign(compareVersions(left, right)), Math.sign(i - j));
+    }
+  }
+  for (const invalid of ["1.2", "1.2.03", "1.2.3-", "1.2.3-a..1", "1.2.3-01", "v1.2.3"]) {
+    assert.equal(isBrokerVersion(invalid), false);
+  }
+});
 
 nodeTest(
   "legacy PID alias to a real Linux thread cannot be a broker process",
@@ -141,7 +180,7 @@ nodeTest(
       assert.equal(
         isBrokerPidReused(
           process.pid,
-          `${pid}\nlinux-v1 ${boot} ${namespace} ${clock} ${BigInt(start) + 1n}\n`,
+          record.replace(`${clock} ${start}\n`, `${clock} ${BigInt(start) + 1n}\n`),
         ),
         true,
       );
@@ -199,7 +238,7 @@ nodeTest(
   () => {
     // A stale-looking record still cannot override an unreadable native identity.
     const record = brokerPidRecord().replace(
-      /(\d+)\n$/,
+      /(\d+)\n(?=version )/,
       (_match: string, ticks: string) => `${BigInt(ticks) + 1n}\n`,
     );
     const read = fs.readFileSync;
@@ -234,7 +273,7 @@ nodeTest(
         );
         syncBuiltinESMExports();
         assert.equal(isBrokerPidReused(process.pid, record), false);
-        assert.equal(brokerPidRecord(), `${process.pid}\n`);
+        assert.equal(brokerPidRecord(), `${process.pid}\nversion ${brokerPackageVersion()}\n`);
         mocked.mock.restore();
       }
     } finally {
@@ -319,6 +358,28 @@ nodeTest(
     }
   },
 );
+
+nodeTest("upgrade receipt identifies the newer running owner", async () => {
+  const child = spawn(process.execPath, ["src/pi-intercom/broker/broker.ts"], {
+    detached: true,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = once(child, "exit");
+  try {
+    await once(child.stdout, "data");
+    const file = path.join(pidDir, "broker.pid");
+    writeFileSync(file, readFileSync(file, "utf8").replace(/^version .*$/m, "version 0.52.99"));
+    assert.deepEqual(await upgradeRunningBroker(), {
+      status: "up-to-date",
+      version: "0.52.99",
+      previousVersion: "0.52.99",
+      pid: child.pid,
+    });
+  } finally {
+    child.kill("SIGTERM");
+    await exited;
+  }
+});
 
 nodeTest("getBrokerLaunchSpec maps the legacy tsx default to native Node", () => {
   const spec = getBrokerLaunchSpec("/repo/broker.ts", "npx", ["--no-install", "tsx"]);

@@ -244,12 +244,17 @@ export class AgyPeer {
     }
   }
 
-  private scheduleReconnect(): void {
+  private scheduleReconnect(immediate = false): void {
     if (this.closed || this.reconnectTimer !== null || this.connecting !== null) {
       return;
     }
-    const delayMs =
-      RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ?? 30000;
+    if (immediate) {
+      this.reconnectAttempt = 0;
+    }
+    const delayMs = immediate
+      ? 0
+      : (RECONNECT_DELAYS_MS[Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)] ??
+        30000);
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       if (this.closed) {
@@ -291,13 +296,13 @@ export class AgyPeer {
         this.wakes.get(requestId)?.abort();
       }
     });
-    next.on("disconnected", () => {
+    next.on("disconnected", (_error: Error, planned: boolean) => {
       if (this.client !== next) {
         return;
       }
       this.cancelWakes();
       this.client = null;
-      this.scheduleReconnect();
+      this.scheduleReconnect(planned);
     });
     next.on("error", () => {
       // Disconnected event owns reconnect recovery.

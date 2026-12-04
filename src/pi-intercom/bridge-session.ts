@@ -45,10 +45,8 @@ export class Session {
   readonly identity: Identity;
   private readonly owner: SessionOwner;
   private readonly expires: number;
-  private readonly client = new IntercomClient({
-    sendTimeoutMs: SEND_TIMEOUT,
-    listTimeoutMs: LIST_TIMEOUT,
-  });
+  private client: IntercomClient;
+  private readonly retiringClients = new Set<Promise<void>>();
   private readonly requests = new Set<AbortController>();
   private readonly inbox: Mailbox;
   private inboxChanged = new AbortController();
@@ -62,14 +60,43 @@ export class Session {
     this.identity = identity;
     this.expires = expires;
     this.inbox = new Mailbox(owner.stateDir, identity.fingerprint256, owner.notifications);
-    this.client.on("error", () =>
-      this.close(new Fault(503, "broker_unavailable", "Broker connection failed.")),
-    );
-    this.client.on("disconnected", () =>
-      this.close(new Fault(503, "broker_disconnected", "Broker disconnected.")),
-    );
-    this.client.on("message", (from: SessionInfo, message: Message) => this.receive(from, message));
+    this.client = this.createClient();
     this.touch();
+  }
+
+  private createClient(): IntercomClient {
+    const client = new IntercomClient({ sendTimeoutMs: SEND_TIMEOUT, listTimeoutMs: LIST_TIMEOUT });
+    client.on("error", () => {
+      if (this.client === client) {
+        this.close(new Fault(503, "broker_unavailable", "Broker connection failed."));
+      }
+    });
+    client.on("disconnected", () => {
+      if (this.client === client) {
+        this.close(new Fault(503, "broker_disconnected", "Broker disconnected."));
+      }
+    });
+    client.on("reconnect", () => {
+      if (this.client !== client || this.closeReason) {
+        return;
+      }
+      this.client = this.createClient();
+      const closing = client.disconnect();
+      this.retiringClients.add(closing);
+      void closing.then(
+        () => this.retiringClients.delete(closing),
+        () => this.close(new Fault(503, "broker_disconnected", "Broker disconnect failed.")),
+      );
+      if (this.phase.kind === "connecting") {
+        return;
+      }
+      this.phase = { kind: "new" };
+      void this.connect(undefined, true).catch(() => {
+        /* connect owns retirement on failure. */
+      });
+    });
+    client.on("message", (from: SessionInfo, message: Message) => this.receive(from, message));
+    return client;
   }
 
   guard(signal?: AbortSignal): void {
@@ -138,11 +165,11 @@ export class Session {
     return { name: this.identity.name, fingerprint: this.identity.fingerprint256 };
   }
 
-  private async establish(): Promise<void> {
+  private async establish(client: IntercomClient): Promise<void> {
     const git = await resolveSessionGitContext(this.identity.cwd);
     this.guard();
     const id = `remote-${this.identity.fingerprint256.toLowerCase()}`;
-    await this.client.connect(
+    await client.connect(
       {
         name: this.identity.name,
         model: REMOTE_BRIDGE_MODEL,
@@ -153,7 +180,11 @@ export class Session {
       id,
     );
     this.guard();
-    if (this.client.sessionId !== id) {
+    if (this.client !== client) {
+      await this.establish(this.client);
+      return;
+    }
+    if (client.sessionId !== id) {
       const fault = new Fault(
         409,
         "identity_in_use",
@@ -168,11 +199,11 @@ export class Session {
   get needsConnection(): boolean {
     return this.phase.kind === "new";
   }
-  async connect(signal?: AbortSignal): Promise<void> {
+  async connect(signal?: AbortSignal, handoff = false): Promise<void> {
     this.guard(signal);
     if (this.phase.kind === "new") {
       const task = Promise.resolve()
-        .then(() => this.establish())
+        .then(() => this.establish(this.client))
         .then(() => {
           if (this.phase.kind === "connecting" && this.phase.task === task) {
             this.phase = { kind: "active" };
@@ -181,9 +212,12 @@ export class Session {
         })
         .catch((error: unknown) => {
           if (this.phase.kind === "connecting" && this.phase.task === task) {
+            const failure = handoff
+              ? new Fault(503, "broker_disconnected", "Broker disconnected.")
+              : error;
             this.close(
-              error instanceof Fault
-                ? error
+              failure instanceof Fault
+                ? failure
                 : new Fault(
                     503,
                     "broker_unavailable",
@@ -209,8 +243,12 @@ export class Session {
     reason: Readonly<Fault>,
   ): Promise<void> {
     // The transport owns late socket acquisition; join it once alongside bridge setup.
-    const [, disconnected] = await Promise.allSettled([connecting, this.client.disconnect()]);
-    if (disconnected.status === "rejected") {
+    const [, ...disconnected] = await Promise.allSettled([
+      connecting,
+      this.client.disconnect(),
+      ...this.retiringClients,
+    ]);
+    if (disconnected.some((result) => result.status === "rejected")) {
       throw new Error("Broker disconnect failed.");
     }
     this.owner.lost(this.identity.fingerprint256, this.inbox.close());
@@ -316,11 +354,29 @@ export class Session {
     }
     this.client.updatePresence(this.inbox.presence());
   }
+  private async brokerRequest<T>(
+    signal: AbortSignal,
+    request: (client: IntercomClient) => Promise<T>,
+  ): Promise<T> {
+    await this.connect(signal);
+    const client = this.client;
+    try {
+      return await wait(request(client), signal);
+    } catch (error) {
+      // Only the ordered reconnect frame replaces this client. All accepted sends
+      // precede that barrier; a socket failure with unknown delivery never retries.
+      if (this.client === client) {
+        throw error;
+      }
+      await this.connect(signal);
+      return await wait(request(this.client), signal);
+    }
+  }
   private async peers(signal: AbortSignal): Promise<SessionInfo[]> {
     this.guard(signal);
     let peers: SessionInfo[];
     try {
-      peers = await wait(this.client.listSessions(), signal);
+      peers = await this.brokerRequest(signal, (client) => client.listSessions());
     } catch (error) {
       cancelled(signal);
       if (hasErrorCode(error, "list_timeout")) {
@@ -348,9 +404,8 @@ export class Session {
     log("send", { ...this.fields(), requestId, peer, messageId: id, result: "attempt" });
     let result: SendResult;
     try {
-      result = await wait(
-        this.client.send(peer, { text: message, ...options, messageId: id }),
-        signal,
+      result = await this.brokerRequest(signal, (client) =>
+        client.send(peer, { text: message, ...options, messageId: id }),
       );
     } catch {
       cancelled(signal);
