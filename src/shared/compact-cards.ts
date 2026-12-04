@@ -2,6 +2,7 @@ import {
   getMarkdownTheme,
   truncateToVisualLines,
   type ExtensionAPI,
+  type MessageRenderer,
   type Theme,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
@@ -82,10 +83,13 @@ export const renderCompactResult: NonNullable<ToolDefinition["renderResult"]> = 
     context.keyHint("app.tools.expand", "to expand"),
   );
 
-export function registerCompactMessages(pi: ExtensionAPI, types: readonly string[]): void {
+export function createCompactMessageRenderers(
+  types: readonly string[],
+): Map<string, MessageRenderer> {
   const expandedByMessage = new WeakMap<object, { global: boolean; expanded: boolean }>();
+  const renderers = new Map<string, MessageRenderer>();
   for (const type of types) {
-    pi.registerMessageRenderer(type, (message, options, theme) => {
+    renderers.set(type, (message, options, theme) => {
       const { outputPad } = options;
       const compactView: unknown = Reflect.get(options, "compactView");
       const nativeClick = compactView !== undefined;
@@ -144,6 +148,13 @@ export function registerCompactMessages(pi: ExtensionAPI, types: readonly string
       box.addChild(body);
       return box;
     });
+  }
+  return renderers;
+}
+
+export function registerCompactMessages(pi: ExtensionAPI, types: readonly string[]): void {
+  for (const [type, renderer] of createCompactMessageRenderers(types)) {
+    pi.registerMessageRenderer(type, renderer);
   }
 }
 

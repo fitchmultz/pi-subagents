@@ -1,8 +1,13 @@
-import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  MessageRenderer,
+  ToolDefinition,
+} from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import agents from "./agent/index.ts";
 import { hasRememberedSDK, isChild, rememberSDK } from "./agent/host.ts";
 import intercom from "./pi-intercom/index.ts";
+import type * as CompactCardsMod from "./shared/compact-cards.ts";
 import type { CompactCards } from "./shared/compact-cards.ts";
 
 function textContent(
@@ -38,13 +43,20 @@ function wrapPlainLines(text: string, width: number): string[] {
   return lines;
 }
 
-function createCompactCardsBridge(pi: ExtensionAPI): {
+function createCompactCardsBridge(): {
   readonly compactCards: CompactCards;
   readonly ensureLoaded: () => Promise<void>;
 } {
-  let loaded: CompactCards | undefined;
+  let loaded: typeof CompactCardsMod | undefined;
   let loading: Promise<void> | undefined;
   const registeredTypes: string[] = [];
+  const delegatedRenderers = new Map<string, MessageRenderer>();
+
+  const populateRenderers = (cards: typeof CompactCardsMod, types: readonly string[]): void => {
+    for (const [type, renderer] of cards.createCompactMessageRenderers(types)) {
+      delegatedRenderers.set(type, renderer);
+    }
+  };
 
   const ensureLoaded = (): Promise<void> => {
     if (loaded !== undefined) {
@@ -55,7 +67,7 @@ function createCompactCardsBridge(pi: ExtensionAPI): {
         const cards = await import("./shared/compact-cards.ts");
         loaded = cards;
         if (registeredTypes.length > 0) {
-          cards.registerCompactMessages(pi, registeredTypes);
+          populateRenderers(cards, registeredTypes);
         }
       } catch (error) {
         loading = undefined;
@@ -98,14 +110,16 @@ function createCompactCardsBridge(pi: ExtensionAPI): {
   };
 
   const registerCompactMessages: CompactCards["registerCompactMessages"] = (targetPi, types) => {
-    if (loaded !== undefined) {
-      loaded.registerCompactMessages(targetPi, types);
-      return;
-    }
     for (const type of types) {
       if (!registeredTypes.includes(type)) {
         registeredTypes.push(type);
       }
+      targetPi.registerMessageRenderer(type, (message, options, theme) =>
+        delegatedRenderers.get(type)?.(message, options, theme),
+      );
+    }
+    if (loaded !== undefined) {
+      populateRenderers(loaded, types);
     }
   };
 
@@ -124,7 +138,7 @@ export default function extension(pi: ExtensionAPI): void {
     intercom(pi);
     return;
   }
-  const { compactCards, ensureLoaded } = createCompactCardsBridge(pi);
+  const { compactCards, ensureLoaded } = createCompactCardsBridge();
   // Start preloading compact-cards in the background while keeping extension() synchronous;
   // session_start awaits ensureLoaded() so initial renders get full preview cards and load errors surface natively.
   void ensureLoaded().catch(() => undefined);

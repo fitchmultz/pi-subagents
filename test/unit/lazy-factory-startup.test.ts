@@ -78,11 +78,24 @@ nodeDescribe("lazy extension factory startup", () => {
       for (const command of ["agents", "overseer", "overseer-model", "overseer-judge"]) {
         assert.ok(registered.commands.has(command), `missing synchronous command ${command}`);
       }
+      for (const type of [
+        "agent-completion",
+        "agent-escalation",
+        "overseer-note",
+        "subagent-notify",
+        "intercom_message",
+        "subagent-human-message",
+      ]) {
+        assert.ok(
+          registered.messageRenderers.has(type),
+          `missing synchronous message renderer ${type}`,
+        );
+      }
       for (const tool of ["delegate", "agent_runs", "intercom"]) {
         assert.ok(registered.tools.has(tool), `missing synchronous tool ${tool}`);
       }
 
-      // Before compact-cards resolves, Pi's native CustomMessageComponent default renders custom messages without a degraded shadow renderer.
+      // Before compact-cards resolves, the registered delegate returns undefined so Pi's native CustomMessageComponent default renders cleanly.
       const preStartCard = new CustomMessageComponent(
         {
           role: "custom",
