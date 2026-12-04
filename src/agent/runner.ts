@@ -169,6 +169,7 @@ class Actor {
       } = { kind: "idle" };
   private phase: ActorPhase = { kind: "unopened" };
   private stopPhase: StopPhase = { kind: "active" };
+  private disposing = false;
   private nextParentCheck = 0;
   private parkOutcome: ParkOutcome = "resident";
   private readonly parent: ParentCheck;
@@ -233,11 +234,12 @@ class Actor {
     if (work.kind === "running") {
       work.wait?.end();
     }
-    ending.ended = actor
-      ? endSession(actor.session, (error) => {
-          this.errors.push(errorText(error));
-        })
-      : undefined;
+    ending.ended =
+      actor && !this.disposing
+        ? endSession(actor.session, (error) => {
+            this.errors.push(errorText(error));
+          })
+        : undefined;
     this.stopShells("SIGTERM");
     // Parent death leaves no parent-side escalation timer to stop an uncooperative tool.
     ending.deadline = setTimeout(() => {
@@ -613,6 +615,8 @@ class Actor {
     let runtime: Runtime | undefined;
     let parked: Parking | undefined;
     let parkedBeforeOpen: string | undefined;
+    process.on("SIGTERM", this.stop);
+    process.on("SIGINT", this.stop);
     try {
       // Capture the old generation before SDK import or any native working-state operation.
       parkedBeforeOpen = parkedToken(this.dir);
@@ -620,8 +624,6 @@ class Actor {
       rememberSDK(sdk);
       parked = new Parking(this.base, this.initial, this.token, sdk);
       runtime = await this.start(sdk, parked);
-      process.on("SIGTERM", this.stop);
-      process.on("SIGINT", this.stop);
       this.parent.watch(control);
       await this.admitCommands(runtime, parked);
       if (this.work.kind === "running") {
@@ -634,12 +636,12 @@ class Actor {
     }
   }
   private async finish(runtime: Runtime | undefined): Promise<void> {
-    // Stop's cancellations need the session's job monitor, which disposal ends. The signal
-    // handlers stay until then: the stopping parent's SIGTERM must not end this process first.
+    // Stop's cancellations need the session's job monitor, which disposal ends. Keep signal
+    // handlers installed through runtime.dispose() and shutdown publication so a delayed
+    // requestStop SIGTERM cannot terminate the actor mid-disposal.
     const actor = this.actor;
     await (this.stopPhase.kind === "stopping" ? this.stopPhase.ended : undefined);
-    process.off("SIGTERM", this.stop);
-    process.off("SIGINT", this.stop);
+    this.disposing = true;
     const observation: ObservationStats | undefined = actor?.observation.close();
     if (this.parkOutcome === "resident") {
       // A rejecting disposal is recorded and the actor-owned remainder still runs:
@@ -656,6 +658,8 @@ class Actor {
       ...(observation === undefined ? {} : { observation }),
     });
     this.phase = { kind: "finished" };
+    process.off("SIGTERM", this.stop);
+    process.off("SIGINT", this.stop);
     // Native disposal and shutdown publication are complete. Extension handles do not
     // own this actor's lifetime; preserve its exit code and leave its claim as evidence.
     process.exit();

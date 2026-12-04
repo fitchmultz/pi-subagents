@@ -321,6 +321,12 @@ if (phase === "extension-handle-exit") {
       .readFileSync(path.join(sdkRoot, "examples/extensions/file-trigger.ts"), "utf8")
       .replace('"/tmp/agent-trigger.txt"', JSON.stringify(trigger)),
   );
+  // Simulate requestStop's delayed SIGTERM arriving while runtime.dispose() runs session_shutdown.
+  const lateSigterm = path.join(root, "late-sigterm.mjs");
+  fs.writeFileSync(
+    lateSigterm,
+    'export default function (pi) { pi.on("session_shutdown", async () => { process.kill(process.pid, "SIGTERM"); await new Promise((resolve) => setTimeout(resolve, 25)); }); }\n',
+  );
   const file = path.join(agentDir, "settings.json");
   /** @type {unknown} */
   const configured = JSON.parse(fs.readFileSync(file, "utf8"));
@@ -329,7 +335,7 @@ if (phase === "extension-handle-exit") {
     file,
     JSON.stringify({
       ...configured,
-      extensions: [...configured.extensions, extension],
+      extensions: [...configured.extensions, extension, lateSigterm],
     }),
   );
 }
