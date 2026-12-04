@@ -19,6 +19,7 @@ import {
 } from "node:fs";
 import {
   isChildProcessReplaced,
+  isChildProcessZombie,
   readChildProcessIdentity,
   readProcessClock,
 } from "../../shared/post-exit-stdio-guard.ts";
@@ -102,7 +103,7 @@ function recordOwner(raw: string, published: number): BrokerOwner {
       ? { kind: "absent" }
       : { kind: "uncertain", reason: `Cannot establish broker PID ${pid}: ${errorMessage(error)}` };
   }
-  if (isBrokerPidReused(pid, raw, published)) {
+  if (isChildProcessZombie(pid) || isBrokerPidReused(pid, raw, published)) {
     return { kind: "absent" };
   }
   return liveOwner(raw, pid);
@@ -136,7 +137,7 @@ export function candidatePaths(
 function exitedPid(pid: number): boolean {
   try {
     process.kill(pid, 0);
-    return false;
+    return isChildProcessZombie(pid);
   } catch (error) {
     return hasErrorCode(error, "ESRCH");
   }

@@ -60,6 +60,27 @@ nodeTest("broker release ordering is numeric and follows semver prerelease prece
   for (const invalid of ["1.2", "1.2.03", "1.2.3-", "1.2.3-a..1", "1.2.3-01", "v1.2.3"]) {
     assert.equal(isBrokerVersion(invalid), false);
   }
+  assert.equal(isBrokerVersion("1.2.3+fleet.1"), true);
+  assert.equal(compareVersions("1.2.4", "1.2.3+fleet.1"), 1);
+});
+
+nodeTest("version.ts defers loading semver modules until comparison or validation", async () => {
+  const probe = [
+    'import { createRequire } from "node:module";',
+    "const req = createRequire(import.meta.url);",
+    'await import("./src/pi-intercom/broker/version.ts");',
+    'console.log(Object.keys(req.cache).filter((key) => key.includes("semver")).length);',
+  ].join("\n");
+  const child = spawn(process.execPath, ["--input-type=module", "-e", probe], {
+    cwd: projectRoot,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let out = "";
+  child.stdout.on("data", (chunk: Buffer) => {
+    out += chunk.toString();
+  });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  assert.equal(out.trim(), "0");
 });
 
 nodeTest(

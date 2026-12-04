@@ -146,7 +146,7 @@ export async function prepareHandoff(
     if (result === "finished") {
       return;
     }
-    if (result === "prepared" && (await waitForOwnerExit(previous, 200))) {
+    if (result === "prepared" && (await waitForOwnerExit(previous, 1000))) {
       // The only other copy of the frozen snapshot died. We still own the spawn claim.
       publication.publish();
       return;

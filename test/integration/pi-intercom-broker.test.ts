@@ -25,7 +25,7 @@ import {
 } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { waitFor } from "../support/native-readiness.ts";
-import { spawnBrokerIfNeeded } from "../../src/pi-intercom/broker/spawn.ts";
+import { spawnBrokerIfNeeded, upgradeRunningBroker } from "../../src/pi-intercom/broker/spawn.ts";
 import { array, assertDefined, json, record, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import type { LastMessageQuery, Message, SessionInfo } from "../../src/pi-intercom/types.ts";
@@ -173,7 +173,11 @@ for (const boundary of ["before termination", "after listener switch"] as const)
 }
 
 // Suspend a real candidate after importing the snapshot, immediately before its commit request.
-async function holdCandidate(t: TestContext, candidate: string, previous: ChildProcess) {
+async function holdCandidate(
+  t: TestContext,
+  candidate: string,
+  previous: { readonly pid?: number | undefined },
+) {
   const marker = path.join(text(process.env.PI_CODING_AGENT_DIR), "prepared");
   const gate = `${marker}.fifo`;
   await runNode("mkfifo", [gate]);
@@ -208,6 +212,118 @@ async function holdCandidate(t: TestContext, candidate: string, previous: ChildP
   await waitFor(() => existsSync(marker), "candidate received complete parked snapshot");
   return { child, exited, resume: () => writeFileSync(gate, "resume") };
 }
+
+nodeTest("invalid replacement launcher fails fast without spawning a retry storm", async (t) => {
+  isolatedAgent(t);
+  await startBroker(t, release(t, "0.52.80"));
+  const dir = text(process.env.PI_CODING_AGENT_DIR);
+  const configDir = path.join(dir, "intercom");
+  mkdirSync(configDir, { recursive: true });
+  const counter = path.join(dir, "launch-count.txt");
+  const wrapper = path.join(dir, "bad-launcher.mjs");
+  writeFileSync(
+    wrapper,
+    `import { appendFileSync } from "node:fs";
+appendFileSync(${JSON.stringify(counter)}, "1\\n");
+process.exit(9);
+`,
+  );
+  await assert.rejects(spawnBrokerIfNeeded(process.execPath, [wrapper]), /exited before takeover/);
+  assert.equal(readFileSync(counter, "utf8").trim().split("\n").length, 2);
+});
+
+nodeTest("zombie incumbent death after snapshot preserves parked mail", async (t) => {
+  isolatedAgent(t);
+  const dir = text(process.env.PI_CODING_AGENT_DIR);
+  const oldEntry = release(t, "0.52.80");
+  const pidMarker = path.join(dir, "zombie-old-pid");
+  const script = [
+    'import { spawn } from "node:child_process";',
+    'import { writeFileSync } from "node:fs";',
+    `const child = spawn(process.execPath, [${JSON.stringify(oldEntry)}], { detached: true, stdio: ["ignore", "pipe", "pipe"] });`,
+    `child.stdout.once("data", () => writeFileSync(${JSON.stringify(pidMarker)}, String(child.pid)));`,
+    "setInterval(() => {}, 60000);",
+  ].join("\n");
+  const parent = spawn(process.execPath, ["--input-type=module", "-e", script], {
+    env: process.env,
+    stdio: "ignore",
+  });
+  assertDefined(parent.pid);
+  const parentPid = parent.pid;
+  deferCleanup(t, () => {
+    try {
+      process.kill(parentPid, "SIGCONT");
+    } catch {
+      // Parent may already have exited.
+    }
+    parent.kill("SIGKILL");
+  });
+  await waitFor(() => existsSync(pidMarker), "paused parent started old broker");
+  const oldPid = Number(readFileSync(pidMarker, "utf8"));
+  const peers = await parkedPair(t);
+  const mail = await peers.queue();
+  const candidate = await holdCandidate(t, entry, { pid: oldPid });
+  process.kill(parentPid, "SIGSTOP");
+  process.kill(oldPid, "SIGKILL");
+  candidate.resume();
+  await waitFor(
+    () => Number.parseInt(readFileSync(pidPath(), "utf8"), 10) === candidate.child.pid,
+    "candidate published after zombie incumbent exit",
+  );
+  assertDefined(candidate.child.pid);
+  stopReplacement(t, candidate.child.pid);
+  await peers.resume(mail);
+});
+
+nodeTest(
+  "upgrade waits on uncommitted publication_ack claim and recovers after rollback",
+  async (t) => {
+    isolatedAgent(t);
+    const old = await startBroker(t, release(t, "0.52.80"));
+    const dir = text(process.env.PI_CODING_AGENT_DIR);
+    const marker = path.join(dir, "before-puback");
+    const gate = path.join(dir, "puback.fifo");
+    await runNode("mkfifo", [gate]);
+    const preload = [
+      'import { Socket } from "node:net";',
+      'import { readFileSync, writeFileSync } from "node:fs";',
+      "const write = Socket.prototype.write;",
+      "Socket.prototype.write = function(frame, ...args) {",
+      `  if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"publication_ack"}') {`,
+      `    writeFileSync(${JSON.stringify(marker)}, "");`,
+      `    readFileSync(${JSON.stringify(gate)});`,
+      "  }",
+      "  return write.call(this, frame, ...args);",
+      "};",
+    ].join("\n");
+    const candidate = spawn(
+      process.execPath,
+      [...preloadFlags(preload), entry, "--replace-pid", String(old.pid)],
+      { detached: true, stdio: "ignore" },
+    );
+    const exited = once(candidate, "exit");
+    deferCleanup(t, async () => {
+      if (candidate.exitCode === null && candidate.signalCode === null) {
+        candidate.kill("SIGKILL");
+      }
+      await exited;
+    });
+    await waitFor(() => existsSync(marker), "candidate paused before publication_ack");
+    let settled = false;
+    const job = upgradeRunningBroker().then((receipt) => {
+      settled = true;
+      return receipt;
+    });
+    await delay(250);
+    assert.equal(settled, false);
+    candidate.kill("SIGKILL");
+    const receipt = await job;
+    assert.equal(receipt.status, "upgraded");
+    assert.notEqual(receipt.pid, old.pid);
+    assert.notEqual(receipt.pid, candidate.pid);
+    stopReplacement(t, receipt.pid);
+  },
+);
 
 for (const failure of ["timeout", "crash"] as const) {
   nodeTest(

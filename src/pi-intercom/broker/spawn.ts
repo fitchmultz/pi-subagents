@@ -1,6 +1,8 @@
 import { spawn } from "child_process";
-import { existsSync } from "node:fs";
-import { readChildProcessIdentity } from "../../shared/post-exit-stdio-guard.ts";
+import {
+  isChildProcessZombie,
+  readChildProcessIdentity,
+} from "../../shared/post-exit-stdio-guard.ts";
 import { brokerPackageVersion, compareVersions } from "./version.ts";
 import { join } from "path";
 import net from "net";
@@ -14,18 +16,25 @@ import {
   prepareBrokerSocketPath,
 } from "./paths.ts";
 import { readBrokerOwner } from "./pid.ts";
+import { isSpawnClaimActive } from "./spawn-claim.ts";
 import { errorMessage, hasErrorCode } from "../../shared/unknown.ts";
 
 const EXTENSION_DIR = join(import.meta.dirname, "..", "..", "..");
-const BROKER_PID = join(getBrokerRuntimeDir(), "broker.pid");
-const BROKER_SPAWN_LOCK = join(getBrokerRuntimeDir(), "broker.spawn.lock");
 const BROKER_PATH = join(
   import.meta.dirname,
   import.meta.url.endsWith(".ts") ? "broker.ts" : "broker.js",
 );
 
+function brokerPidPath(): string {
+  return join(getBrokerRuntimeDir(), "broker.pid");
+}
+
+function brokerSpawnLockPath(): string {
+  return join(getBrokerRuntimeDir(), "broker.spawn.lock");
+}
+
 function runningOwner() {
-  return readBrokerOwner(BROKER_PID);
+  return readBrokerOwner(brokerPidPath());
 }
 type LiveOwner = Extract<ReturnType<typeof runningOwner>, { kind: "live" }>;
 function older(owner: LiveOwner): boolean {
@@ -59,6 +68,9 @@ type UpgradeReceipt =
 function hasExited(owner: LiveOwner): boolean {
   try {
     process.kill(owner.pid, 0);
+    if (isChildProcessZombie(owner.pid)) {
+      return true;
+    }
     const current = readChildProcessIdentity(owner.pid);
     return current !== undefined && current !== owner.identity;
   } catch (error) {
@@ -82,7 +94,30 @@ export async function waitForOwnerExit(owner: LiveOwner, timeoutMs: number): Pro
 
 type Launch = ReturnType<typeof getBrokerLaunchSpec>;
 
-async function replaceOwner(owner: LiveOwner, launch: Launch, deadline: number): Promise<void> {
+type ReplaceOutcome = "progressed" | { readonly failed: string };
+
+function replacementExitOutcome(replacement: ReturnType<typeof spawn>): ReplaceOutcome | undefined {
+  if (replacement.exitCode === null && replacement.signalCode === null) {
+    return undefined;
+  }
+  if (
+    (replacement.exitCode === 0 && replacement.signalCode === null) ||
+    isSpawnClaimActive(brokerSpawnLockPath())
+  ) {
+    return "progressed";
+  }
+  const exit =
+    replacement.signalCode === null
+      ? `code ${replacement.exitCode ?? "unknown"}`
+      : `signal ${replacement.signalCode}`;
+  return { failed: exit };
+}
+
+async function replaceOwner(
+  owner: LiveOwner,
+  launch: Launch,
+  deadline: number,
+): Promise<ReplaceOutcome> {
   const replacement = spawn(
     launch.command,
     [...launch.args, "--replace-pid", String(owner.pid)],
@@ -99,14 +134,15 @@ async function replaceOwner(owner: LiveOwner, launch: Launch, deadline: number):
       throw failed;
     }
     const next = runningOwner();
-    if (
-      replacement.exitCode !== null ||
-      replacement.signalCode !== null ||
-      (next.kind === "live" && next.pid !== owner.pid)
-    ) {
-      return;
+    if (next.kind === "live" && next.pid !== owner.pid) {
+      return "progressed";
+    }
+    const exited = replacementExitOutcome(replacement);
+    if (exited !== undefined) {
+      return exited;
     }
   }
+  return "progressed";
 }
 
 function receipt(initial: LiveOwner, owner: LiveOwner): UpgradeReceipt {
@@ -118,18 +154,53 @@ function receipt(initial: LiveOwner, owner: LiveOwner): UpgradeReceipt {
   };
 }
 
+function isSettledLive(
+  owner: ReturnType<typeof runningOwner>,
+  claiming: boolean,
+  sawActiveClaim: boolean,
+): owner is LiveOwner {
+  return owner.kind === "live" && (!claiming || (!sawActiveClaim && older(owner)));
+}
+
+async function waitForSettledOwner(deadline: number): Promise<LiveOwner | undefined> {
+  let sawActiveClaim = false;
+  let rollbackDeadline: number | undefined;
+  while (Date.now() < deadline) {
+    const owner = runningOwner();
+    const claiming = isSpawnClaimActive(brokerSpawnLockPath());
+    if (isSettledLive(owner, claiming, sawActiveClaim)) {
+      return owner;
+    }
+    if (claiming) {
+      sawActiveClaim = true;
+      rollbackDeadline = undefined;
+    } else if (owner.kind === "uncertain" || !sawActiveClaim) {
+      return undefined;
+    } else {
+      // A candidate can exit just before the incumbent restores broker.pid during rollback.
+      rollbackDeadline ??= Math.min(deadline, Date.now() + 250);
+      if (Date.now() >= rollbackDeadline) {
+        return undefined;
+      }
+    }
+    await sleep(25);
+  }
+  throw new Error("Broker upgrade did not settle within timeout.");
+}
+
 async function upgradeHealthyBroker(
   launch: Launch,
   explicit = false,
 ): Promise<UpgradeReceipt | undefined> {
-  const initial = runningOwner();
-  if (initial.kind !== "live") {
+  const deadline = Date.now() + 8000;
+  const initial = await waitForSettledOwner(deadline);
+  if (initial === undefined) {
     return;
   }
   if (!older(initial)) {
     return receipt(initial, initial);
   }
-  return await upgradeFrom(initial, launch, explicit);
+  return await upgradeFrom(initial, launch, explicit, deadline);
 }
 
 function nextUpgradeOwner(): LiveOwner | "settling" {
@@ -137,33 +208,49 @@ function nextUpgradeOwner(): LiveOwner | "settling" {
   if (next.kind === "live") {
     return next;
   }
-  if (next.kind === "absent" && existsSync(BROKER_SPAWN_LOCK)) {
+  if (next.kind === "absent" && isSpawnClaimActive(brokerSpawnLockPath())) {
     return "settling";
   }
   throw new Error("Broker ownership changed during upgrade");
+}
+
+async function recordFailure(outcome: ReplaceOutcome, failures: number): Promise<number> {
+  if (outcome === "progressed") {
+    await sleep(25);
+    return 0;
+  }
+  if (failures + 1 >= 2) {
+    throw new Error(`Intercom broker upgrade launcher exited before takeover (${outcome.failed}).`);
+  }
+  await sleep(100);
+  return failures + 1;
 }
 
 async function upgradeFrom(
   initial: LiveOwner,
   launch: Launch,
   explicit: boolean,
+  deadline: number,
 ): Promise<UpgradeReceipt | undefined> {
-  const deadline = Date.now() + 8000;
   let owner = initial;
+  let failures = 0;
   do {
     if (!older(owner)) {
-      if (hasExited(initial) && (await isBrokerRunning())) {
+      if (
+        !isSpawnClaimActive(brokerSpawnLockPath()) &&
+        hasExited(initial) &&
+        (await isBrokerRunning())
+      ) {
         return receipt(initial, owner);
       }
       await sleep(25);
     } else if (!owner.hasNativeIdentity || (!explicit && owner.version === undefined)) {
       return;
     } else {
-      await replaceOwner(owner, launch, deadline);
+      failures = await recordFailure(await replaceOwner(owner, launch, deadline), failures);
     }
     const next = nextUpgradeOwner();
     if (next === "settling") {
-      await sleep(25);
       continue;
     }
     owner = next;
@@ -263,7 +350,7 @@ export async function spawnBrokerIfNeeded(
 
   const launch = getBrokerLaunchSpec(BROKER_PATH, brokerCommand, brokerArgs);
   if (await isBrokerRunning()) {
-    if (runningOwner().kind === "absent" && existsSync(BROKER_SPAWN_LOCK)) {
+    if (runningOwner().kind === "absent" && isSpawnClaimActive(brokerSpawnLockPath())) {
       await waitForBroker();
     }
     if (launch.command === process.execPath) {
@@ -363,7 +450,7 @@ export async function stopUnhealthyBrokerBeforeSpawn(): Promise<void> {
   if (await checkSocketConnectable()) {
     return;
   }
-  const owner = readBrokerOwner(BROKER_PID);
+  const owner = readBrokerOwner(brokerPidPath());
   switch (owner.kind) {
     case "absent":
       return;
@@ -413,6 +500,6 @@ export async function waitForBroker(timeoutMs = 5000): Promise<void> {
     await sleep(100);
   }
   throw new Error(
-    `Broker failed to start within timeout. Startup claim: ${BROKER_SPAWN_LOCK}. Live or uncertain owners are not reclaimed.`,
+    `Broker failed to start within timeout. Startup claim: ${brokerSpawnLockPath()}. Live or uncertain owners are not reclaimed.`,
   );
 }
