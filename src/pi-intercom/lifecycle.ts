@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
+import { getDeferredBranch } from "../shared/session-entries.ts";
 import type { IntercomConfig } from "./config.ts";
 import { buildPresenceIdentity, WORKER_STARTED_AT, type IntercomLineage } from "./identity.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
@@ -209,9 +210,9 @@ export class IntercomLifecycle {
     return this.state.epoch;
   }
   syncTurnError(ctx: Pick<ExtensionContext, "sessionManager">): void {
-    const latest = ctx.sessionManager
-      .getBranch()
-      .findLast((entry) => entry.type === "message" && entry.message.role === "assistant");
+    const latest = getDeferredBranch(ctx.sessionManager).findLast(
+      (entry) => entry.type === "message" && entry.message.role === "assistant",
+    );
     this.turnError =
       latest?.type === "message" ? getSanitizedAssistantError(latest.message) : undefined;
   }

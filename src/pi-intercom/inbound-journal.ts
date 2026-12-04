@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { hash } from "node:crypto";
+import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
 import { isContextRequest, type IntercomLifecycle } from "./lifecycle.ts";
 import {
   INBOUND_CHECKPOINT_TYPE,
@@ -57,7 +58,7 @@ export class InboundJournal {
       return { error: "publication_unavailable" };
     }
     let receipt: NativeReceipt | undefined;
-    for (const item of ctx.sessionManager.getEntries()) {
+    for (const item of getDeferredEntries(ctx.sessionManager)) {
       receipt = this.receiptEntry(receipt, query, item);
     }
     return receipt ? { receipt } : { error: "receipt_not_found" };
@@ -278,7 +279,7 @@ export class InboundJournal {
       }
     }
     const leaf = ctx.sessionManager.getLeafId();
-    for (const metadata of ctx.sessionManager.getEntries()) {
+    for (const metadata of getDeferredEntries(ctx.sessionManager)) {
       yield;
       if (!this.lifecycle.live(ctx, generation)) {
         return;
@@ -301,34 +302,45 @@ export class InboundJournal {
         [INBOUND_CHECKPOINT_TYPE, "intercom_received"].includes(entry.customType))
     );
   }
-  private recentEntries(ctx: ExtensionContext, fullScan: boolean): readonly SessionEntry[] {
+  private recentEntries(
+    ctx: ExtensionContext,
+    fullScan: boolean,
+    leaf: string | null,
+  ): readonly SessionEntry[] {
     if (fullScan) {
-      return ctx.sessionManager.getEntries();
+      return getDeferredEntries(ctx.sessionManager);
+    }
+    if (leaf === this.reconciledLeaf) {
+      return [];
+    }
+    const branch = getDeferredBranch(ctx.sessionManager);
+    if (this.reconciledLeaf === null) {
+      return [...branch].reverse();
     }
     const entries: SessionEntry[] = [];
-    let id = ctx.sessionManager.getLeafId();
-    while (id !== this.reconciledLeaf) {
-      const entry = id === null ? undefined : ctx.sessionManager.getEntry(id);
+    for (let i = branch.length - 1; i >= 0; i--) {
+      const entry = branch[i];
       if (!entry) {
-        return ctx.sessionManager.getEntries();
+        continue;
+      }
+      if (entry.id === this.reconciledLeaf) {
+        return entries;
       }
       entries.push(entry);
-      id = entry.parentId;
     }
-    return entries;
+    return getDeferredEntries(ctx.sessionManager);
   }
   reconcileConsumed(ctx: ExtensionContext, fullScan = false): void {
     const leaf = ctx.sessionManager.getLeafId();
     if (this.size > 0) {
-      for (const metadata of this.recentEntries(ctx, fullScan)) {
+      for (const metadata of this.recentEntries(ctx, fullScan, leaf)) {
         if (
           metadata.type !== "custom_message" ||
           !["intercom_message", "subagent-human-message"].includes(metadata.customType)
         ) {
           continue;
         }
-        const entry = ctx.sessionManager.getEntry(metadata.id) ?? metadata;
-        const id = inboundIdFromCustomMessage(entry);
+        const id = inboundIdFromCustomMessage(metadata);
         if (id !== undefined) {
           this.consume(id);
         }
