@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.90 - 2026-12-04
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.89 from 739cde24f1d4b1ade9139a02fd52369281af8689. Includes all changes since v0.52.88; the original release records remain unchanged.
+
+- fix(agent,intercom): resolve source runtime entry paths via fileURLToPath (PSA-238) (#543) ([a528699](https://github.com/fitchmultz/pi-subagents/commit/a528699c9ee6ee5074acb89f4b2ff33fb6b6b73d))
+
+### What's Changed
+
+- perf(agent,intercom): make extension factory synchronous and defer heavy execution submodules (PSA-236) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/540
+- fix(agent,intercom): resolve source runtime entry paths via fileURLToPath (PSA-238) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/543
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.88...v0.52.90
+
 ## 0.52.89 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
