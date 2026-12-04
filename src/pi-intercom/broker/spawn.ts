@@ -1,9 +1,11 @@
 import { spawn } from "child_process";
+import { existsSync } from "node:fs";
 import { readChildProcessIdentity } from "../../shared/post-exit-stdio-guard.ts";
 import { brokerPackageVersion, compareVersions } from "./version.ts";
 import { join } from "path";
 import net from "net";
 import { getPiAgentDir } from "../agent-dir.ts";
+import { loadConfig } from "../config.ts";
 import {
   getBrokerRuntimeDir,
   getBrokerSocketPath,
@@ -130,6 +132,17 @@ async function upgradeHealthyBroker(
   return await upgradeFrom(initial, launch, explicit);
 }
 
+function nextUpgradeOwner(): LiveOwner | "settling" {
+  const next = runningOwner();
+  if (next.kind === "live") {
+    return next;
+  }
+  if (next.kind === "absent" && existsSync(BROKER_SPAWN_LOCK)) {
+    return "settling";
+  }
+  throw new Error("Broker ownership changed during upgrade");
+}
+
 async function upgradeFrom(
   initial: LiveOwner,
   launch: Launch,
@@ -143,15 +156,15 @@ async function upgradeFrom(
         return receipt(initial, owner);
       }
       await sleep(25);
+    } else if (!owner.hasNativeIdentity || (!explicit && owner.version === undefined)) {
+      return;
     } else {
-      if (!owner.hasNativeIdentity || (!explicit && owner.version === undefined)) {
-        return;
-      }
       await replaceOwner(owner, launch, deadline);
     }
-    const next = runningOwner();
-    if (next.kind !== "live") {
-      throw new Error("Broker ownership changed during upgrade");
+    const next = nextUpgradeOwner();
+    if (next === "settling") {
+      await sleep(25);
+      continue;
     }
     owner = next;
   } while (Date.now() < deadline);
@@ -163,8 +176,9 @@ export async function upgradeRunningBroker(): Promise<UpgradeReceipt> {
     await stopUnhealthyBrokerBeforeSpawn();
     return { status: "not-running", version: brokerPackageVersion() };
   }
+  const config = loadConfig();
   const result = await upgradeHealthyBroker(
-    getBrokerLaunchSpec(BROKER_PATH, process.execPath, []),
+    getBrokerLaunchSpec(BROKER_PATH, config.brokerCommand, config.brokerArgs),
     true,
   );
   if (result === undefined) {
@@ -224,6 +238,17 @@ function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(errorMessage(error));
 }
 
+function skippedUpgradeWarning(launch: Launch): string | undefined {
+  if (launch.command === process.execPath) {
+    return undefined;
+  }
+  const owner = runningOwner();
+  if (owner.kind !== "live" || owner.version === undefined || !older(owner)) {
+    return undefined;
+  }
+  return `Intercom broker PID ${owner.pid} is running v${owner.version} (installed v${brokerPackageVersion()}), and automatic in-place upgrade is disabled for custom brokerCommand "${launch.command}". Run "node dist/pi-intercom/broker/broker.js --upgrade" to upgrade it in place.`;
+}
+
 export async function spawnBrokerIfNeeded(
   brokerCommand: string,
   brokerArgs: readonly string[],
@@ -234,19 +259,21 @@ export async function spawnBrokerIfNeeded(
   },
 ): Promise<void> {
   prepareBrokerSocketPath();
-  warning(await previousBrokerWarning());
+  const migrationWarning = await previousBrokerWarning();
 
   const launch = getBrokerLaunchSpec(BROKER_PATH, brokerCommand, brokerArgs);
   if (await isBrokerRunning()) {
-    if (runningOwner().kind === "absent") {
+    if (runningOwner().kind === "absent" && existsSync(BROKER_SPAWN_LOCK)) {
       await waitForBroker();
     }
     if (launch.command === process.execPath) {
       await upgradeHealthyBroker(launch);
     }
+    warning(migrationWarning ?? skippedUpgradeWarning(launch));
     return;
   }
 
+  warning(migrationWarning);
   await stopUnhealthyBrokerBeforeSpawn();
 
   const child = spawn(launch.command, launch.args, getBrokerSpawnOptions());
@@ -293,6 +320,11 @@ export async function spawnBrokerIfNeeded(
   });
   if (launch.command === process.execPath) {
     await upgradeHealthyBroker(launch);
+  } else {
+    const deferredWarning = skippedUpgradeWarning(launch);
+    if (deferredWarning !== undefined) {
+      warning(deferredWarning);
+    }
   }
 }
 

@@ -15,6 +15,7 @@ import { reply, replyFault } from "./bridge-http.ts";
 import { PersistentPresence } from "./bridge-presence.ts";
 import { WakeDeliveries } from "./bridge-wake.ts";
 import { spawnBrokerIfNeeded } from "./broker/spawn.ts";
+import { loadConfig as loadIntercomConfig } from "./config.ts";
 
 const MAX_CONNECTIONS = 128;
 
@@ -96,7 +97,8 @@ class Bridge {
             return;
           }
           if (this.sessions.get(identity.fingerprint256)?.needsConnection !== false) {
-            await spawnBrokerIfNeeded(process.execPath, []);
+            const intercom = loadIntercomConfig();
+            await spawnBrokerIfNeeded(intercom.brokerCommand, intercom.brokerArgs);
             if (!this.allowed(identity) || expires <= Date.now()) {
               return;
             }

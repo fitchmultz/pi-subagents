@@ -6,6 +6,7 @@ import { EventEmitter, once } from "node:events";
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   statSync,
@@ -372,6 +373,44 @@ nodeTest(
     } finally {
       await client.disconnect();
     }
+  },
+);
+
+nodeTest(
+  "custom brokerCommand warns on older versioned broker and --upgrade honors config brokerArgs",
+  async (t) => {
+    isolatedAgent(t);
+    const old = await startBroker(t, release(t, "0.52.80"));
+    const exited = once(old, "exit");
+    const dir = text(process.env.PI_CODING_AGENT_DIR);
+    const marker = path.join(dir, "upgrade-arg.marker");
+    const configDir = path.join(dir, "intercom");
+    mkdirSync(configDir, { recursive: true });
+    writeFileSync(
+      path.join(configDir, "config.json"),
+      JSON.stringify({
+        brokerArgs: preloadFlags(
+          `import {writeFileSync} from "node:fs"; writeFileSync(${JSON.stringify(marker)}, String(process.pid));`,
+        ),
+      }),
+    );
+    const warnings: Array<string | undefined> = [];
+    await spawnBrokerIfNeeded("node", [], (message) => warnings.push(message));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0] ?? "", /automatic in-place upgrade is disabled/);
+    assert.equal(Number.parseInt(readFileSync(pidPath(), "utf8"), 10), old.pid);
+
+    const receipt = await runNode(process.execPath, [entry, "--upgrade"]);
+    const parsed = json(receipt.stdout);
+    assert.equal(parsed.status, "upgraded");
+    await exited;
+    const pid = Number.parseInt(readFileSync(pidPath(), "utf8"), 10);
+    stopReplacement(t, pid);
+    assert.equal(readFileSync(marker, "utf8"), String(pid));
+
+    const cleared: Array<string | undefined> = [];
+    await spawnBrokerIfNeeded("node", [], (message) => cleared.push(message));
+    assert.deepEqual(cleared, [undefined]);
   },
 );
 

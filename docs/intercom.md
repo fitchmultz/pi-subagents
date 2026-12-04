@@ -693,6 +693,32 @@ device/inode, leaving a replacement claim untouched. Shutdown likewise removes
 only the socket inode it bound and the PID inode it published; a successor's
 endpoint files remain intact.
 
+Broker PID records end with `version <semver>` (0.52.88 and later). All starters
+(Pi sessions, `agy` peers, durable bridge presence, and `--upgrade`) read
+`brokerCommand` and `brokerArgs` from `<PI_CODING_AGENT_DIR>/intercom/config.json`.
+When the configured `brokerCommand` resolves to the running Node binary
+(`process.execPath`), session startup and durable presence automatically upgrade
+an older versioned broker in place, preserving `brokerArgs`. When a custom
+`brokerCommand` is configured, automatic startup attaches to the existing broker
+and emits a one-time warning instead of overriding the configured launcher;
+run `node dist/pi-intercom/broker/broker.js --upgrade` to upgrade explicitly
+under the configured `brokerCommand` and `brokerArgs`. Pre-version brokers
+(0.52.87 and earlier) lack live handoff support, so automatic startup leaves
+them running until idle or drained and replaced via `--upgrade`.
+
+In-place versioned upgrades bind a candidate socket (`c<pid>`) and stage a PID
+record (`broker.pid.<pid>.tmp`) under `broker.spawn.lock`, ask the incumbent to
+freeze admissions (`prepare_upgrade`), stream parked children and queued mail
+over the local socket, atomically `rename` `c<pid>` onto `broker.sock` and
+`broker.pid.<pid>.tmp` onto `broker.pid` (rolling back via hardlink backups if
+commit fails), and only then broadcast `{ type: "reconnect" }` so native, `agy`,
+and bridge clients cut over in 0 ms without backoff. A plain stop-then-restart
+with a shutdown disk dump is deliberately avoided: unlinking `broker.sock`
+before a replacement listener is bound causes `bridge-session.ts` to fail active
+`/v1/inbox` long-polls and in-flight requests with `503 broker_disconnected`,
+and lets any connected session still running an older extension win
+`broker.spawn.lock` during the `ENOENT` gap and respawn the older broker.
+
 Remote authenticated mail is separate. A rejected bridge webhook can stop waking a receiver without removing the message from its inbox. See [rejected wake requests and re-arm](intercom-bridge.md#rejected-wake-requests).
 
 ## Antigravity (`agy`) peer adapter
