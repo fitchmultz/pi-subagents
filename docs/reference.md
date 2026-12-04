@@ -170,7 +170,11 @@ native shells, allowing native abort a short grace period before escalation. Swi
 or forking sessions in place (`/new`, `/resume`, `/fork`) detaches the previous session's
 live-main lock while keeping its active children running until they settle, another main
 resumes that session, or the parent process exits.
-SDK runtime disposal also stops children retained across session switches.
+SDK runtime disposal also stops children retained across session switches. When
+using multiple in-memory SDK runtimes in one process, bind each replacement
+before starting another switch: Pi does not identify the source or destination
+of simultaneous fileless switches, so disposal cannot safely reclaim those
+retained children.
 Actors also watch for parent death, including a hard kill. When the spawner
 owns the child, the operating system closes a control pipe as soon as the
 spawner exits. The child rereads the current attachment before stopping.

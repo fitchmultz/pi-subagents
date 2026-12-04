@@ -584,58 +584,65 @@ nodeTest(
   },
 );
 
+async function startSdkRuntime(t: TestContext, storage: "file-backed" | "in-memory") {
+  const cwd = process.cwd();
+  const agentDir = getPiAgentDir();
+  const runtime = await createAgentSessionRuntime(
+    async (options) => {
+      const services = await createAgentSessionServices({
+        cwd,
+        agentDir,
+        settingsManager: SettingsManager.inMemory(),
+        resourceLoaderOptions: { noExtensions: true, extensionFactories: [agents] },
+      });
+      return {
+        ...(await createAgentSessionFromServices({ ...options, services })),
+        services,
+        diagnostics: [],
+      };
+    },
+    {
+      cwd,
+      agentDir,
+      sessionManager:
+        storage === "in-memory"
+          ? SessionManager.inMemory(cwd)
+          : SessionManager.create(cwd, agentDir),
+    },
+  );
+  runtime.setRebindSession((session) => session.bindExtensions({ mode: "print" }));
+  await runtime.session.bindExtensions({ mode: "print" });
+  t.after(() => runtime.dispose());
+  return runtime;
+}
+
+function spawnSdkChild(t: TestContext, owner: string) {
+  const base = ownerDirectory(getPiAgentDir(), owner);
+  const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+    detached: true,
+    stdio: "ignore",
+  });
+  t.after(() => {
+    if (sleeper.exitCode === null && sleeper.signalCode === null) {
+      sleeper.kill("SIGKILL");
+    }
+  });
+  const pid = sleeper.pid;
+  assert.ok(pid !== undefined);
+  const launch = writeLaunch(base, owner, "sdk-detached");
+  write(path.join(conversation(base, launch), "actor.lock", "process.json"), {
+    ...ownIdentity(pid),
+    token: "sdk-detached",
+  });
+  return { sleeper, pid };
+}
+
 for (const storage of ["file-backed", "in-memory"] as const) {
   nodeTest(`disposing a ${storage} SDK runtime stops only its own detached children`, async (t) => {
-    const cwd = process.cwd();
-    const agentDir = getPiAgentDir();
-    async function startRuntime() {
-      const runtime = await createAgentSessionRuntime(
-        async (options) => {
-          const services = await createAgentSessionServices({
-            cwd,
-            agentDir,
-            settingsManager: SettingsManager.inMemory(),
-            resourceLoaderOptions: { noExtensions: true, extensionFactories: [agents] },
-          });
-          return {
-            ...(await createAgentSessionFromServices({ ...options, services })),
-            services,
-            diagnostics: [],
-          };
-        },
-        {
-          cwd,
-          agentDir,
-          sessionManager:
-            storage === "in-memory"
-              ? SessionManager.inMemory(cwd)
-              : SessionManager.create(cwd, agentDir),
-        },
-      );
-      runtime.setRebindSession((session) => session.bindExtensions({ mode: "print" }));
-      await runtime.session.bindExtensions({ mode: "print" });
-      t.after(() => runtime.dispose());
-      return runtime;
-    }
-    const switching = await startRuntime();
-    const other = await startRuntime();
+    const switching = await startSdkRuntime(t, storage);
+    const other = await startSdkRuntime(t, storage);
     const owner = switching.session.sessionManager.getSessionId();
-    const base = ownerDirectory(agentDir, owner);
-    const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-      detached: true,
-      stdio: "ignore",
-    });
-    t.after(() => {
-      if (sleeper.exitCode === null && sleeper.signalCode === null) {
-        sleeper.kill("SIGKILL");
-      }
-    });
-    assert.ok(sleeper.pid !== undefined);
-    const launch = writeLaunch(base, owner, "sdk-detached");
-    write(path.join(conversation(base, launch), "actor.lock", "process.json"), {
-      ...ownIdentity(sleeper.pid),
-      token: "sdk-detached",
-    });
+    const { sleeper } = spawnSdkChild(t, owner);
     await switching.newSession();
     assert.equal(attachment(owner)?.retainsChildren, true);
     await switching.newSession();
@@ -648,6 +655,46 @@ for (const storage of ["file-backed", "in-memory"] as const) {
     assert.equal(sleeper.signalCode, "SIGTERM");
   });
 }
+
+nodeTest("overlapping in-memory SDK switches do not cross-claim detached children", async (t) => {
+  const first = await startSdkRuntime(t, "in-memory");
+  const second = await startSdkRuntime(t, "in-memory");
+  const firstOwner = first.session.sessionManager.getSessionId();
+  const secondOwner = second.session.sessionManager.getSessionId();
+  const { sleeper, pid } = spawnSdkChild(t, secondOwner);
+  const firstAtRebind = Promise.withResolvers<undefined>();
+  const bindFirst = Promise.withResolvers<undefined>();
+  first.setRebindSession(async (session) => {
+    firstAtRebind.resolve(undefined);
+    await bindFirst.promise;
+    await session.bindExtensions({ mode: "print" });
+  });
+  const firstSwitch = first.newSession();
+  try {
+    await Promise.race([firstAtRebind.promise, firstSwitch]);
+    second.setRebindSession(async (session) => {
+      // Both shutdowns have finished; bind the first replacement before the second.
+      assert.equal(attachment(firstOwner)?.retainsChildren, true);
+      assert.equal(attachment(secondOwner)?.retainsChildren, true);
+      bindFirst.resolve(undefined);
+      await firstSwitch;
+      await session.bindExtensions({ mode: "print" });
+    });
+    assert.deepEqual(await second.newSession(), { cancelled: false });
+  } finally {
+    bindFirst.resolve(undefined);
+    await firstSwitch;
+  }
+
+  await first.dispose();
+  assert.equal(
+    attachment(secondOwner)?.retainsChildren,
+    true,
+    "disposing the first runtime leaves the second runtime's detached attachment intact",
+  );
+  assert.equal(sleeper.signalCode, null);
+  assert.doesNotThrow(() => process.kill(pid, 0));
+});
 
 for (const busy of ["locked-retained", "current-session"] as const) {
   nodeTest(

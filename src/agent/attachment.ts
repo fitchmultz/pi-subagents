@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "../shared/unknown.ts";
 import { attachmentSchema, type Attachment, type ProcessIdentity } from "./contracts.ts";
 import type { ManagedHost } from "./host.ts";
 import { alive, ownIdentity, published } from "./process.ts";
@@ -157,10 +158,29 @@ interface AttachmentHandoff {
   readonly fileless: boolean;
 }
 
+type FilelessHandoffState =
+  | { readonly kind: "single"; readonly runtime: string }
+  | { readonly kind: "ambiguous"; readonly remaining: number };
+
 const FILELESS_HANDOFFS_KEY = Symbol.for("@fitchmultz/pi-subagents/fileless-handoffs");
 
-function filelessHandoffs(): Map<string, string> {
-  return processMap(FILELESS_HANDOFFS_KEY, (value): value is string => typeof value === "string");
+function isFilelessHandoffState(value: unknown): value is FilelessHandoffState {
+  if (!isRecord(value)) {
+    return false;
+  }
+  if (value.kind === "single") {
+    return typeof value.runtime === "string";
+  }
+  return (
+    value.kind === "ambiguous" &&
+    typeof value.remaining === "number" &&
+    Number.isInteger(value.remaining) &&
+    value.remaining > 0
+  );
+}
+
+function filelessHandoffs(): Map<string, FilelessHandoffState> {
+  return processMap(FILELESS_HANDOFFS_KEY, isFilelessHandoffState);
 }
 
 // Pi replaces the extension instance on a switch. Both events identify the same
@@ -204,7 +224,15 @@ export function beginRetainedHandoff(
     return;
   }
   const handoffs = filelessHandoffs();
-  handoffs.set(handoff.key, runtime);
+  const pending = handoffs.get(handoff.key);
+  // The SDK provides no IDs to match overlapping fileless switches to their replacements.
+  if (pending === undefined) {
+    handoffs.set(handoff.key, { kind: "single", runtime });
+  } else if (pending.kind === "single") {
+    handoffs.set(handoff.key, { kind: "ambiguous", remaining: 2 });
+  } else {
+    handoffs.set(handoff.key, { kind: "ambiguous", remaining: pending.remaining + 1 });
+  }
 }
 
 export function claimRetainedHandoff(
@@ -220,9 +248,16 @@ export function claimRetainedHandoff(
   }
   const handoffs = filelessHandoffs();
   const pending = handoffs.get(handoff.key);
-  handoffs.delete(handoff.key);
-  if (pending !== undefined) {
-    transferRetainedOwners(pending, runtime);
+  if (pending === undefined) {
+    return;
+  }
+  if (pending.kind === "single") {
+    handoffs.delete(handoff.key);
+    transferRetainedOwners(pending.runtime, runtime);
+  } else if (pending.remaining <= 1) {
+    handoffs.delete(handoff.key);
+  } else {
+    handoffs.set(handoff.key, { kind: "ambiguous", remaining: pending.remaining - 1 });
   }
 }
 
