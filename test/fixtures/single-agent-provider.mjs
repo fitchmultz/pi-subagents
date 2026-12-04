@@ -7,6 +7,92 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mock } from "node:test";
 import { traceReadSync, traceReaddirSync } from "../support/strict-fixture-fs.ts";
 
+/** @param {unknown} value */
+function utf8Text(value) {
+  if (typeof value === "string") {
+    return value;
+  }
+  if (Buffer.isBuffer(value)) {
+    return value.toString("utf8");
+  }
+  return;
+}
+
+/** @param {string | Uint8Array} value */
+function withoutTrailingLf(value) {
+  return typeof value === "string" ? value.slice(0, -1) : value.subarray(0, -1);
+}
+
+/** @param {string} root */
+function withholdTerminalLf(root) {
+  const append = fs.appendFileSync;
+  const open = fs.openSync;
+  const write = fs.writeFileSync;
+  const close = fs.closeSync;
+  /** @type {Map<number, string>} */
+  const journals = new Map();
+  const restore = () => {
+    fs.appendFileSync = append;
+    fs.openSync = open;
+    fs.writeFileSync = write;
+    fs.closeSync = close;
+    syncBuiltinESMExports();
+  };
+  /** @type {typeof fs.appendFileSync} */
+  const delayedAppend = (target, data, options) => {
+    const text = utf8Text(data);
+    if (
+      typeof target === "string" &&
+      text !== undefined &&
+      text.includes("CHILD_LITERAL_RESULT:DELAYED_LF_LITERAL") &&
+      text.endsWith("\n") &&
+      (typeof data === "string" || Buffer.isBuffer(data))
+    ) {
+      append(target, withoutTrailingLf(data), options);
+      restore();
+      write(path.join(root, "delayed-lf.json"), JSON.stringify({ file: target }));
+      return;
+    }
+    append(target, data, options);
+  };
+  /** @type {typeof fs.openSync} */
+  const trackedOpen = (file, flags, mode) => {
+    const fd = open(file, flags, mode);
+    if (typeof file === "string" && file.endsWith(".jsonl")) {
+      journals.set(fd, file);
+    }
+    return fd;
+  };
+  /** @type {typeof fs.closeSync} */
+  const trackedClose = (fd) => {
+    journals.delete(fd);
+    close(fd);
+  };
+  /** @type {typeof fs.writeFileSync} */
+  const delayedWrite = (target, data, options) => {
+    const file = typeof target === "number" ? journals.get(target) : undefined;
+    const text = utf8Text(data);
+    if (
+      file !== undefined &&
+      text !== undefined &&
+      text.includes("CHILD_LITERAL_RESULT:DELAYED_LF_LITERAL") &&
+      text.endsWith("\n") &&
+      (typeof data === "string" || Buffer.isBuffer(data))
+    ) {
+      write(target, withoutTrailingLf(data), options);
+      restore();
+      write(path.join(root, "delayed-lf.json"), JSON.stringify({ file }));
+      return;
+    }
+    write(target, data, options);
+  };
+  fs.appendFileSync = delayedAppend;
+  fs.openSync = trackedOpen;
+  fs.writeFileSync = delayedWrite;
+  fs.closeSync = trackedClose;
+  syncBuiltinESMExports();
+}
+
 // Observe the actual runner's synchronous command scans, not a replacement Actor.
 function commandIO(/** @type {string} */ root) {
   const original = { open: fs.openSync, close: fs.closeSync };
@@ -327,23 +413,7 @@ export default async function fixture(
     );
     const hold = /^HOLD:([a-z]+)/.exec(prompt ?? "");
     if (prompt === "DELAYED_LF_LITERAL") {
-      const append = fs.appendFileSync;
-      /** @param {Parameters<typeof fs.appendFileSync>} args */
-      const delayedAppend = (...args) => {
-        if (
-          typeof args[1] === "string" &&
-          args[1].includes("CHILD_LITERAL_RESULT:DELAYED_LF_LITERAL")
-        ) {
-          append(args[0], args[1].slice(0, -1), args[2]);
-          fs.appendFileSync = append;
-          syncBuiltinESMExports();
-          fs.writeFileSync(path.join(root, "delayed-lf.json"), JSON.stringify({ file: args[0] }));
-          return;
-        }
-        append(...args);
-      };
-      fs.appendFileSync = delayedAppend;
-      syncBuiltinESMExports();
+      withholdTerminalLf(root);
     }
     if (hold) {
       while (!fs.existsSync(path.join(root, `release-${hold[1] ?? ""}`))) {
