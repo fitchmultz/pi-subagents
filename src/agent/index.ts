@@ -2,32 +2,24 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { ensureActor, ownIdentity } from "./process.ts";
-import { stopRun } from "./shutdown.ts";
 import {
   publishAttachment,
   releasesAttachment,
   type AttachmentBinding,
   type AttachmentState,
 } from "./attachment.ts";
-import { isChild, errorText, managedHost, retainsChildren } from "./host.ts";
+import { isChild, errorText, managedHost, retainsChildren, preloadSDK } from "./host.ts";
 import { serveParked } from "./parking.ts";
 import type { Launch } from "./contracts.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
-import { enqueue, ownerDirectory } from "./storage.ts";
-import { settle } from "./notifications.ts";
-import { prepareLaunch } from "./launch.ts";
-import { renderReceipt } from "./view.ts";
-import { CompletionCoordinator } from "./completion-coordinator.ts";
-import { savedContinuation } from "./saved.ts";
-import { executeOwnerDelegate, executeOwnerRuns, releaseOwnerAttachment } from "./run-controls.ts";
+import { ownerDirectory } from "./storage.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
-import { executionCwd, resolveDelegatedCwd } from "./cwd.ts";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import { OverseerController } from "./overseer.ts";
-import { attachParentSkeptic } from "./overseer-parent-skeptic.ts";
+import { registerAgentsCommand } from "./observe-command.ts";
+import type { CompletionCoordinator } from "./completion-coordinator.ts";
 import type { Observer } from "./observe.ts";
 
 export interface AgentUI {
@@ -38,18 +30,29 @@ export interface AgentUI {
 class AgentRuntime {
   private attachment: AttachmentState = { kind: "detached" };
   private readonly reporter = new BackgroundReporter(() => this.ctx);
-  private readonly completion: CompletionCoordinator;
+  private completion: CompletionCoordinator | undefined;
+  private activeObserver: Observer | undefined;
+  private settleRun: ((owner: string, hasPending: boolean) => boolean) | undefined;
+  private stopLoadedRun:
+    | ((
+        base: string,
+        launch: Launch,
+        ctx: ExtensionContext | undefined,
+        report: (message: string) => void,
+      ) => unknown)
+    | undefined;
   private attachmentTail: Promise<void> = Promise.resolve();
   private readonly shutdown = new AbortController();
   private readonly child = isChild();
   private readonly agentDir = path.resolve(getPiAgentDir());
   private readonly pi: ExtensionAPI;
   private readonly overseer: OverseerController;
+  private readonly uiObserver: typeof Observer | undefined;
   private readonly compactCards: CompactCards | undefined;
   constructor(pi: ExtensionAPI, ui?: AgentUI) {
     this.pi = pi;
+    this.uiObserver = ui?.Observer;
     this.compactCards = ui?.compactCards;
-    this.completion = new CompletionCoordinator(pi, this.reporter, ui?.Observer);
     this.overseer = new OverseerController(pi, () =>
       this.attachment.kind === "attached" ? this.base : undefined,
     );
@@ -95,6 +98,11 @@ class AgentRuntime {
       return;
     }
     this.reporter.start();
+    if (!this.child) {
+      preloadSDK().catch(() => {
+        // loadSDK() falls back to explicit package resolution if background preload fails.
+      });
+    }
     const owner = context.sessionManager.getSessionId();
     const host = managedHost(context);
     const binding = { context, owner, base: ownerDirectory(this.agentDir, owner), host };
@@ -127,8 +135,18 @@ class AgentRuntime {
     });
     return attempt;
   }
+  private loadObserverBase(mode: ExtensionContext["mode"]): Promise<typeof Observer | undefined> {
+    if (this.uiObserver !== undefined) {
+      return Promise.resolve(this.uiObserver);
+    }
+    if (mode !== "tui") {
+      return Promise.resolve(undefined);
+    }
+    return import("./observe.ts").then((module) => module.Observer);
+  }
   private async attach(binding: AttachmentBinding): Promise<void> {
-    this.completion.close();
+    this.completion?.close();
+    this.activeObserver = undefined;
     const attaching: AttachmentState = { kind: "attaching", binding, generation: randomUUID() };
     this.attachment = attaching;
     try {
@@ -136,7 +154,15 @@ class AgentRuntime {
         this.attachment = { ...attaching, kind: "attached" };
         return;
       }
-      await fs.promises.mkdir(binding.base, { recursive: true, mode: 0o700 });
+      const [, { ownIdentity }, { CompletionCoordinator }, { settle }, { stopRun }, ObserverBase] =
+        await Promise.all([
+          fs.promises.mkdir(binding.base, { recursive: true, mode: 0o700 }),
+          import("./process.ts"),
+          import("./completion-coordinator.ts"),
+          import("./notifications.ts"),
+          import("./shutdown.ts"),
+          this.loadObserverBase(binding.context.mode),
+        ]);
       publishAttachment(
         binding.base,
         ownIdentity(binding.host?.owner.pid),
@@ -146,6 +172,25 @@ class AgentRuntime {
       if (this.stopping) {
         return;
       }
+      this.settleRun = settle;
+      this.stopLoadedRun = stopRun;
+      const setObserver = (observer: Observer | undefined): void => {
+        this.activeObserver = observer;
+      };
+      const ObserverView =
+        ObserverBase === undefined
+          ? undefined
+          : class TrackedObserver extends ObserverBase {
+              constructor(ctx: ExtensionContext, base: string, changed: () => void) {
+                super(ctx, base, changed);
+                setObserver(this);
+              }
+              override dispose(): void {
+                setObserver(undefined);
+                super.dispose();
+              }
+            };
+      this.completion = new CompletionCoordinator(this.pi, this.reporter, ObserverView);
       this.attachment = { ...attaching, kind: "attached" };
       this.overseer.publishLive(binding.base);
       this.completion.start(binding);
@@ -156,12 +201,14 @@ class AgentRuntime {
   }
   private async dispose(retain: boolean): Promise<void> {
     this.reporter.shutdown();
-    this.completion.close();
+    this.activeObserver = undefined;
+    this.completion?.close();
     this.shutdown.abort();
     try {
       await this.attachmentTail;
       const state = this.attachment;
       if (!retain && !this.child && state.kind !== "detached") {
+        const { releaseOwnerAttachment } = await import("./run-controls.ts");
         await releaseOwnerAttachment({
           base: state.binding.base,
           owner: state.binding.owner,
@@ -175,7 +222,10 @@ class AgentRuntime {
     }
   }
   private stop(launch: Launch) {
-    return stopRun(this.base, launch, this.ctx, (message) =>
+    if (this.stopLoadedRun === undefined) {
+      throw new Error("Agent runtime is not attached.");
+    }
+    return this.stopLoadedRun(this.base, launch, this.ctx, (message) =>
       this.reporter.report(undefined, message),
     );
   }
@@ -185,6 +235,11 @@ class AgentRuntime {
     context: ExtensionContext,
   ) {
     await this.attachedOwner();
+    const [{ executeOwnerDelegate }, { prepareLaunch }, { executionCwd }] = await Promise.all([
+      import("./run-controls.ts"),
+      import("./launch.ts"),
+      import("./cwd.ts"),
+    ]);
     return executeOwnerDelegate({
       base: this.base,
       shutdown: this.shutdown.signal,
@@ -215,6 +270,19 @@ class AgentRuntime {
     if (input.prompt === undefined) {
       throw new Error("continue requires the entire new prompt.");
     }
+    const [
+      { ensureActor },
+      { executionCwd, resolveDelegatedCwd },
+      { savedContinuation },
+      { enqueue },
+      { renderReceipt },
+    ] = await Promise.all([
+      import("./process.ts"),
+      import("./cwd.ts"),
+      import("./saved.ts"),
+      import("./storage.ts"),
+      import("./view.ts"),
+    ]);
     const cwd =
       input.cwd !== undefined
         ? resolveDelegatedCwd(executionCwd(this.pi, context), input.cwd, "Continuation")
@@ -238,6 +306,10 @@ class AgentRuntime {
   }
   private async runs(input: RunsInput, context: ExtensionContext) {
     await this.attachedOwner();
+    const [{ executeOwnerRuns }, { executionCwd }] = await Promise.all([
+      import("./run-controls.ts"),
+      import("./cwd.ts"),
+    ]);
     return executeOwnerRuns(
       {
         base: this.base,
@@ -246,7 +318,7 @@ class AgentRuntime {
         ctx: this.ctx,
         executionCwd: () => executionCwd(this.pi, context),
         activeOverseer: () => this.activeOverseerLaunch() ?? null,
-        scanCompletions: () => this.completion.scan(),
+        scanCompletions: () => this.completion?.scan(),
         report: (message) => this.reporter.report(undefined, message),
         continueSaved: (savedInput) => this.continueSaved(savedInput, context),
       },
@@ -262,8 +334,18 @@ class AgentRuntime {
         "subagent-notify",
       ]);
       this.overseer.register();
-      attachParentSkeptic(this.pi, () => this.overseer.current);
-      this.completion.registerView();
+      registerAgentsCommand(this.pi, async () => {
+        await this.attachmentTail;
+        return this.activeObserver;
+      });
+      this.pi.on("tool_execution_end", (event) => {
+        if (
+          this.activeObserver !== undefined &&
+          (event.toolName === "delegate" || event.toolName === "agent_runs")
+        ) {
+          this.completion?.wake();
+        }
+      });
     }
     serveParked(
       this.pi,
@@ -274,12 +356,15 @@ class AgentRuntime {
     this.pi.on("turn_end", (event, context) => {
       if (
         this.attachment.kind === "attached" &&
-        settle(this.owner, context.hasPendingMessages() || event.context.pendingMessages.length > 0)
+        this.settleRun?.(
+          this.owner,
+          context.hasPendingMessages() || event.context.pendingMessages.length > 0,
+        ) === true
       ) {
-        this.completion.wake();
+        this.completion?.wake();
       }
     });
-    this.pi.on("agent_settled", () => this.completion.scan());
+    this.pi.on("agent_settled", () => this.completion?.scan());
     this.pi.on("session_shutdown", (event) =>
       this.dispose(event.reason === "reload" || retainsChildren(event)),
     );

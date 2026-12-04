@@ -26,6 +26,7 @@ import { usageLaunch } from "../support/agent-launch.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { notifyInventory } from "../../src/agent/inventory-events.ts";
 import { Observer } from "../../src/agent/observe.ts";
+import { registerAgentsCommand } from "../../src/agent/observe-command.ts";
 import { write } from "../../src/agent/storage.ts";
 import type { ObserverTranscript } from "../../src/agent/observe-transcript.ts";
 import type { ObservationClient } from "../../src/agent/observe-client.ts";
@@ -1469,7 +1470,7 @@ nodeTest(
         noPromptTemplates: true,
         extensionFactories: [
           (pi) => {
-            Observer.register(pi, () => observer);
+            registerAgentsCommand(pi, () => observer);
             pi.on("session_start", (_event, ctx) => {
               // Drive the view directly here to count its reads separately from completion delivery.
               observer = new Observer(ctx, base, () => {

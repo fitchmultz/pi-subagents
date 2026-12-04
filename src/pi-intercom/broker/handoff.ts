@@ -1,0 +1,158 @@
+import net from "node:net";
+import { isRecord } from "../../shared/unknown.ts";
+import { normalizeMessage, normalizeSessionInfo } from "../types.ts";
+import { createMessageReader, writeMessage } from "./framing.ts";
+import type { BrokerPublication, candidatePaths } from "./pid.ts";
+import type { ParkablePeer } from "./parked.ts";
+import { waitForOwnerExit, type takeoverOwner } from "./spawn.ts";
+import { brokerPackageVersion } from "./version.ts";
+
+/** Keep each frame within its original admission bound, including full-sized deliveries. */
+export function sendParked(socket: net.Socket, peers: Iterable<ParkablePeer>): void {
+  for (const peer of peers) {
+    const parked = peer.parked;
+    if (!parked) {
+      continue;
+    }
+    const { parking, lastMessages, receiptReads, wakeResults, wakeNotices } = peer;
+    writeMessage(socket, { type: "upgrade_parked", info: peer.info });
+    writeMessage(socket, {
+      type: "features",
+      parking,
+      lastMessages,
+      receiptReads,
+      wakeResults,
+      wakeNotices,
+    });
+    if (parked.lastFailure !== undefined) {
+      writeMessage(socket, { type: "failure", reason: parked.lastFailure });
+    }
+    for (const { from, message } of parked.retained) {
+      writeMessage(socket, { type: "message", from, message });
+    }
+  }
+  writeMessage(socket, { type: "upgrade_prepared" });
+}
+
+function retainedDelivery(frame: Record<string, unknown>) {
+  const from = normalizeSessionInfo(frame.from);
+  const message = normalizeMessage(frame.message);
+  if (!from || !message) {
+    throw new Error("Invalid retained delivery");
+  }
+  return { from, message, sender: undefined };
+}
+
+/** Unpublished until upgrade_prepared; all sockets and wake attempts belong to the old process. */
+function importer(peers: Map<string, ParkablePeer>) {
+  let current: ParkablePeer | undefined;
+  return (frame: Record<string, unknown>) => {
+    if (frame.type === "upgrade_parked") {
+      const info = normalizeSessionInfo(frame.info);
+      if (!info || peers.has(info.id)) {
+        throw new Error("Invalid parked identity");
+      }
+      current = {
+        socket: undefined,
+        info,
+        lastMessages: false,
+        receiptReads: false,
+        parking: false,
+        wakeNotices: false,
+        wakeResults: false,
+        parked: { kind: "parked", retained: [], wake: { kind: "idle" } },
+      };
+      peers.set(info.id, current);
+      return;
+    }
+    if (current?.parked === undefined) {
+      throw new Error("Expected parked identity");
+    }
+    if (frame.type === "features") {
+      current = {
+        ...current,
+        parking: frame.parking === true,
+        lastMessages: frame.lastMessages === true,
+        receiptReads: frame.receiptReads === true,
+        wakeNotices: frame.wakeNotices === true,
+        wakeResults: frame.wakeResults === true,
+      };
+      peers.set(current.info.id, current);
+    } else if (frame.type === "failure" && typeof frame.reason === "string") {
+      current.parked.lastFailure = frame.reason;
+    } else if (frame.type === "message") {
+      current.parked.retained.push(retainedDelivery(frame));
+    } else {
+      throw new Error("Unexpected upgrade frame");
+    }
+  };
+}
+
+export async function prepareHandoff(
+  peers: Map<string, ParkablePeer>,
+  candidate: ReturnType<typeof candidatePaths>,
+  publication: BrokerPublication,
+  previous: Awaited<ReturnType<typeof takeoverOwner>>,
+): Promise<void> {
+  const socket = net.connect(publication.socketPath);
+  const receive = importer(peers);
+  let failure: Error | undefined;
+  try {
+    const result = await new Promise<"incomplete" | "prepared" | "finished">((resolve) => {
+      let prepared = false;
+      socket.setTimeout(5000, () =>
+        socket.destroy(new Error("Broker upgrade preparation timed out")),
+      );
+      socket.once("connect", () =>
+        writeMessage(socket, {
+          type: "prepare_upgrade",
+          version: brokerPackageVersion(),
+          pid: process.pid,
+          ...candidate,
+        }),
+      );
+      socket.once("error", (error) => {
+        failure = error;
+      });
+      socket.once("close", () => resolve(prepared ? "prepared" : "incomplete"));
+      socket.on(
+        "data",
+        createMessageReader(
+          (frame) => {
+            if (!isRecord(frame)) {
+              throw new Error("Invalid broker upgrade response");
+            }
+            if (frame.type === "upgrade_prepared") {
+              prepared = true;
+              socket.setTimeout(0);
+              writeMessage(socket, { type: "ready_to_commit" });
+            } else if (frame.type === "upgrade_committed") {
+              if (!prepared || !publication.isSocketPublished()) {
+                throw new Error("Broker socket was not published");
+              }
+              writeMessage(socket, { type: "upgrade_ack" });
+            } else if (frame.type === "upgrade_published" && publication.isPublished()) {
+              writeMessage(socket, { type: "publication_ack" });
+            } else if (frame.type === "upgrade_finished" && publication.isPublished()) {
+              resolve("finished");
+            } else {
+              receive(frame);
+            }
+          },
+          (error) => socket.destroy(error),
+        ),
+      );
+    });
+    if (result === "finished") {
+      return;
+    }
+    if (result === "prepared" && (await waitForOwnerExit(previous, 1000))) {
+      // The only other copy of the frozen snapshot died. We still own the spawn claim.
+      publication.publish();
+      return;
+    }
+    throw failure ?? new Error("Broker closed before committing upgrade");
+  } finally {
+    socket.destroy();
+  }
+}

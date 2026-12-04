@@ -1,8 +1,13 @@
 import { spawn } from "child_process";
-import { closeSync, fstatSync, openSync, readFileSync } from "fs";
+import {
+  isChildProcessZombie,
+  readChildProcessIdentity,
+} from "../../shared/post-exit-stdio-guard.ts";
+import { brokerPackageVersion, compareVersions } from "./version.ts";
 import { join } from "path";
 import net from "net";
 import { getPiAgentDir } from "../agent-dir.ts";
+import { loadConfig } from "../config.ts";
 import {
   getBrokerRuntimeDir,
   getBrokerSocketPath,
@@ -10,12 +15,264 @@ import {
   isOwnedBrokerSocket,
   prepareBrokerSocketPath,
 } from "./paths.ts";
-import { isBrokerPidReused } from "./pid.ts";
+import { readBrokerOwner } from "./pid.ts";
+import { isSpawnClaimActive } from "./spawn-claim.ts";
 import { errorMessage, hasErrorCode } from "../../shared/unknown.ts";
 
 const EXTENSION_DIR = join(import.meta.dirname, "..", "..", "..");
-const BROKER_PID = join(getBrokerRuntimeDir(), "broker.pid");
-const BROKER_SPAWN_LOCK = join(getBrokerRuntimeDir(), "broker.spawn.lock");
+const BROKER_PATH = join(
+  import.meta.dirname,
+  import.meta.url.endsWith(".ts") ? "broker.ts" : "broker.js",
+);
+
+function brokerPidPath(): string {
+  return join(getBrokerRuntimeDir(), "broker.pid");
+}
+
+function brokerSpawnLockPath(): string {
+  return join(getBrokerRuntimeDir(), "broker.spawn.lock");
+}
+
+function runningOwner() {
+  return readBrokerOwner(brokerPidPath());
+}
+type LiveOwner = Extract<ReturnType<typeof runningOwner>, { kind: "live" }>;
+function older(owner: LiveOwner): boolean {
+  return owner.version === undefined || compareVersions(brokerPackageVersion(), owner.version) > 0;
+}
+
+/** Recheck the socket and the native birth while the replacement owns the spawn claim. */
+export async function takeoverOwner(pid: number): Promise<LiveOwner> {
+  const owner = runningOwner();
+  if (
+    owner.kind !== "live" ||
+    owner.pid !== pid ||
+    !owner.hasNativeIdentity ||
+    !older(owner) ||
+    !(await isBrokerRunning())
+  ) {
+    throw new Error("Broker ownership or version changed; refusing takeover.");
+  }
+  return owner;
+}
+
+type UpgradeReceipt =
+  | { status: "not-running"; version: string }
+  | {
+      status: "upgraded" | "up-to-date";
+      previousVersion: string | null;
+      version: string;
+      pid: number;
+    };
+
+function hasExited(owner: LiveOwner): boolean {
+  try {
+    process.kill(owner.pid, 0);
+    if (isChildProcessZombie(owner.pid)) {
+      return true;
+    }
+    const current = readChildProcessIdentity(owner.pid);
+    return current !== undefined && current !== owner.identity;
+  } catch (error) {
+    if (hasErrorCode(error, "ESRCH")) {
+      return true;
+    }
+    throw error;
+  }
+}
+
+export async function waitForOwnerExit(owner: LiveOwner, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (!hasExited(owner)) {
+    if (Date.now() >= deadline) {
+      return false;
+    }
+    await sleep(20);
+  }
+  return true;
+}
+
+type Launch = ReturnType<typeof getBrokerLaunchSpec>;
+
+type ReplaceOutcome = "progressed" | { readonly failed: string };
+
+function replacementExitOutcome(replacement: ReturnType<typeof spawn>): ReplaceOutcome | undefined {
+  if (replacement.exitCode === null && replacement.signalCode === null) {
+    return undefined;
+  }
+  if (
+    (replacement.exitCode === 0 && replacement.signalCode === null) ||
+    isSpawnClaimActive(brokerSpawnLockPath())
+  ) {
+    return "progressed";
+  }
+  const exit =
+    replacement.signalCode === null
+      ? `code ${replacement.exitCode ?? "unknown"}`
+      : `signal ${replacement.signalCode}`;
+  return { failed: exit };
+}
+
+async function replaceOwner(
+  owner: LiveOwner,
+  launch: Launch,
+  deadline: number,
+): Promise<ReplaceOutcome> {
+  const replacement = spawn(
+    launch.command,
+    [...launch.args, "--replace-pid", String(owner.pid)],
+    getBrokerSpawnOptions(),
+  );
+  replacement.unref();
+  let failed: Error | undefined;
+  replacement.once("error", (error) => {
+    failed = error;
+  });
+  while (Date.now() < deadline) {
+    await sleep(25);
+    if (failed !== undefined) {
+      throw failed;
+    }
+    const next = runningOwner();
+    if (next.kind === "live" && next.pid !== owner.pid) {
+      return "progressed";
+    }
+    const exited = replacementExitOutcome(replacement);
+    if (exited !== undefined) {
+      return exited;
+    }
+  }
+  return "progressed";
+}
+
+function receipt(initial: LiveOwner, owner: LiveOwner): UpgradeReceipt {
+  return {
+    status: owner.pid === initial.pid ? "up-to-date" : "upgraded",
+    previousVersion: initial.version ?? null,
+    version: owner.version ?? brokerPackageVersion(),
+    pid: owner.pid,
+  };
+}
+
+function isSettledLive(
+  owner: ReturnType<typeof runningOwner>,
+  claiming: boolean,
+  sawActiveClaim: boolean,
+): owner is LiveOwner {
+  return owner.kind === "live" && (!claiming || (!sawActiveClaim && older(owner)));
+}
+
+async function waitForSettledOwner(deadline: number): Promise<LiveOwner | undefined> {
+  let sawActiveClaim = false;
+  let rollbackDeadline: number | undefined;
+  while (Date.now() < deadline) {
+    const owner = runningOwner();
+    const claiming = isSpawnClaimActive(brokerSpawnLockPath());
+    if (isSettledLive(owner, claiming, sawActiveClaim)) {
+      return owner;
+    }
+    if (claiming) {
+      sawActiveClaim = true;
+      rollbackDeadline = undefined;
+    } else if (owner.kind === "uncertain" || !sawActiveClaim) {
+      return undefined;
+    } else {
+      // A candidate can exit just before the incumbent restores broker.pid during rollback.
+      rollbackDeadline ??= Math.min(deadline, Date.now() + 250);
+      if (Date.now() >= rollbackDeadline) {
+        return undefined;
+      }
+    }
+    await sleep(25);
+  }
+  throw new Error("Broker upgrade did not settle within timeout.");
+}
+
+async function upgradeHealthyBroker(
+  launch: Launch,
+  explicit = false,
+): Promise<UpgradeReceipt | undefined> {
+  const deadline = Date.now() + 8000;
+  const initial = await waitForSettledOwner(deadline);
+  if (initial === undefined) {
+    return;
+  }
+  if (!older(initial)) {
+    return receipt(initial, initial);
+  }
+  return await upgradeFrom(initial, launch, explicit, deadline);
+}
+
+function nextUpgradeOwner(): LiveOwner | "settling" {
+  const next = runningOwner();
+  if (next.kind === "live") {
+    return next;
+  }
+  if (next.kind === "absent" && isSpawnClaimActive(brokerSpawnLockPath())) {
+    return "settling";
+  }
+  throw new Error("Broker ownership changed during upgrade");
+}
+
+async function recordFailure(outcome: ReplaceOutcome, failures: number): Promise<number> {
+  if (outcome === "progressed") {
+    await sleep(25);
+    return 0;
+  }
+  if (failures + 1 >= 2) {
+    throw new Error(`Intercom broker upgrade launcher exited before takeover (${outcome.failed}).`);
+  }
+  await sleep(100);
+  return failures + 1;
+}
+
+async function upgradeFrom(
+  initial: LiveOwner,
+  launch: Launch,
+  explicit: boolean,
+  deadline: number,
+): Promise<UpgradeReceipt | undefined> {
+  let owner = initial;
+  let failures = 0;
+  do {
+    if (!older(owner)) {
+      if (
+        !isSpawnClaimActive(brokerSpawnLockPath()) &&
+        hasExited(initial) &&
+        (await isBrokerRunning())
+      ) {
+        return receipt(initial, owner);
+      }
+      await sleep(25);
+    } else if (!owner.hasNativeIdentity || (!explicit && owner.version === undefined)) {
+      return;
+    } else {
+      failures = await recordFailure(await replaceOwner(owner, launch, deadline), failures);
+    }
+    const next = nextUpgradeOwner();
+    if (next === "settling") {
+      continue;
+    }
+    owner = next;
+  } while (Date.now() < deadline);
+  throw new Error(`Broker upgrade did not complete for PID ${initial.pid} within timeout.`);
+}
+
+export async function upgradeRunningBroker(): Promise<UpgradeReceipt> {
+  if (!(await isBrokerRunning())) {
+    await stopUnhealthyBrokerBeforeSpawn();
+    return { status: "not-running", version: brokerPackageVersion() };
+  }
+  const config = loadConfig();
+  const result = await upgradeHealthyBroker(
+    getBrokerLaunchSpec(BROKER_PATH, config.brokerCommand, config.brokerArgs),
+    true,
+  );
+  if (result === undefined) {
+    throw new Error("Live broker ownership is uncertain; refusing takeover.");
+  }
+  return result;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => {
@@ -68,6 +325,17 @@ function toError(error: unknown): Error {
   return error instanceof Error ? error : new Error(errorMessage(error));
 }
 
+function skippedUpgradeWarning(launch: Launch): string | undefined {
+  if (launch.command === process.execPath) {
+    return undefined;
+  }
+  const owner = runningOwner();
+  if (owner.kind !== "live" || owner.version === undefined || !older(owner)) {
+    return undefined;
+  }
+  return `Intercom broker PID ${owner.pid} is running v${owner.version} (installed v${brokerPackageVersion()}), and automatic in-place upgrade is disabled for custom brokerCommand "${launch.command}". Run "node dist/pi-intercom/broker/broker.js --upgrade" to upgrade it in place.`;
+}
+
 export async function spawnBrokerIfNeeded(
   brokerCommand: string,
   brokerArgs: readonly string[],
@@ -78,19 +346,23 @@ export async function spawnBrokerIfNeeded(
   },
 ): Promise<void> {
   prepareBrokerSocketPath();
-  warning(await previousBrokerWarning());
+  const migrationWarning = await previousBrokerWarning();
 
+  const launch = getBrokerLaunchSpec(BROKER_PATH, brokerCommand, brokerArgs);
   if (await isBrokerRunning()) {
+    if (runningOwner().kind === "absent" && isSpawnClaimActive(brokerSpawnLockPath())) {
+      await waitForBroker();
+    }
+    if (launch.command === process.execPath) {
+      await upgradeHealthyBroker(launch);
+    }
+    warning(migrationWarning ?? skippedUpgradeWarning(launch));
     return;
   }
 
+  warning(migrationWarning);
   await stopUnhealthyBrokerBeforeSpawn();
 
-  const brokerPath = join(
-    import.meta.dirname,
-    import.meta.url.endsWith(".ts") ? "broker.ts" : "broker.js",
-  );
-  const launch = getBrokerLaunchSpec(brokerPath, brokerCommand, brokerArgs);
   const child = spawn(launch.command, launch.args, getBrokerSpawnOptions());
   child.unref();
 
@@ -106,7 +378,7 @@ export async function spawnBrokerIfNeeded(
     // An already-published competitor counts as success when our candidate exits.
     // Otherwise fail promptly so the connection owner can retry a failed launch.
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      isBrokerRunning()
+      isBrokerReady()
         .then((running) => {
           cleanup();
           if (running) {
@@ -133,6 +405,18 @@ export async function spawnBrokerIfNeeded(
         reject(toError(error));
       });
   });
+  if (launch.command === process.execPath) {
+    await upgradeHealthyBroker(launch);
+  } else {
+    const deferredWarning = skippedUpgradeWarning(launch);
+    if (deferredWarning !== undefined) {
+      warning(deferredWarning);
+    }
+  }
+}
+
+async function isBrokerReady(): Promise<boolean> {
+  return (await checkSocketConnectable()) && runningOwner().kind === "live";
 }
 
 export async function isBrokerRunning(): Promise<boolean> {
@@ -144,42 +428,6 @@ export async function assertBrokerCanStart(): Promise<void> {
     throw new Error("Intercom broker is already running; refusing to replace its socket.");
   }
   await stopUnhealthyBrokerBeforeSpawn();
-}
-
-type BrokerOwner =
-  | { readonly kind: "absent" }
-  | { readonly kind: "live"; readonly pid: number }
-  | { readonly kind: "uncertain"; readonly reason: string };
-
-function readBrokerOwner(pidPath: string): BrokerOwner {
-  let raw: string;
-  let published: number;
-  try {
-    const fd = openSync(pidPath, "r");
-    try {
-      raw = readFileSync(fd, "utf-8");
-      published = fstatSync(fd).mtimeMs;
-    } finally {
-      closeSync(fd);
-    }
-  } catch (error) {
-    return hasErrorCode(error, "ENOENT")
-      ? { kind: "absent" }
-      : { kind: "uncertain", reason: `Cannot read broker PID record: ${errorMessage(error)}` };
-  }
-  const first = raw.trim().split("\n")[0] ?? "";
-  const pid = Number(first);
-  if (!/^[1-9]\d*$/.test(first) || !Number.isSafeInteger(pid)) {
-    return { kind: "uncertain", reason: "Broker PID record is invalid" };
-  }
-  try {
-    process.kill(pid, 0);
-  } catch (error) {
-    return hasErrorCode(error, "ESRCH")
-      ? { kind: "absent" }
-      : { kind: "uncertain", reason: `Cannot establish broker PID ${pid}: ${errorMessage(error)}` };
-  }
-  return isBrokerPidReused(pid, raw, published) ? { kind: "absent" } : { kind: "live", pid };
 }
 
 async function previousBrokerWarning(): Promise<string | undefined> {
@@ -202,7 +450,7 @@ export async function stopUnhealthyBrokerBeforeSpawn(): Promise<void> {
   if (await checkSocketConnectable()) {
     return;
   }
-  const owner = readBrokerOwner(BROKER_PID);
+  const owner = readBrokerOwner(brokerPidPath());
   switch (owner.kind) {
     case "absent":
       return;
@@ -245,13 +493,13 @@ export async function waitForBroker(timeoutMs = 5000): Promise<void> {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     // Each probe must finish before the next to avoid parallel socket attempts.
-    if (await checkSocketConnectable()) {
+    if (await isBrokerReady()) {
       return;
     }
     // Polling waits between probes rather than starting an unbounded batch.
     await sleep(100);
   }
   throw new Error(
-    `Broker failed to start within timeout. Startup claim: ${BROKER_SPAWN_LOCK}. Live or uncertain owners are not reclaimed.`,
+    `Broker failed to start within timeout. Startup claim: ${brokerSpawnLockPath()}. Live or uncertain owners are not reclaimed.`,
   );
 }

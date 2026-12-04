@@ -120,10 +120,23 @@ stop the shared broker.
 SIGHUP reloads client/wake policy. Listener/TLS/stateDir changes require restart.
 KeepAlive restarts a terminated helper; boot out the service to stay stopped.
 
-Durable presence safely acquires the existing broker after reboot/crash. It
-never restarts/replaces a live or uncertain unhealthy owner. Legacy volatile
-messaging does not start a broker. The existing native PID/spawn lock owner
-retains that safety boundary.
+Ordinary session startup and durable presence read `brokerCommand` and `brokerArgs`
+from `<PI_CODING_AGENT_DIR>/intercom/config.json` and start a missing broker. When
+`brokerCommand` resolves to `process.execPath`, they upgrade an older **versioned**
+broker (0.52.88 and later) in place once its PID record proves native identity;
+custom `brokerCommand` launchers attach with a warning until `--upgrade` is run.
+Because the successor binds `c<pid>`, receives parked children and queued messages,
+and atomically renames onto `broker.sock` before `{ type: "reconnect" }` is sent,
+`bridge-session.ts` cuts over in 0 ms without dropping active `/v1/inbox` waits or
+exposing an `ENOENT` window where older sessions could respawn an older broker.
+Current, newer, unhealthy, and uncertain owners are never replaced.
+
+Startup leaves a pre-version broker (0.52.87 and earlier) running. It cannot transfer
+parked children or queued messages. Drain that work first, then explicitly run
+`node dist/pi-intercom/broker/broker.js --upgrade` (which honors `intercom/config.json`'s
+`brokerCommand` and `brokerArgs`). This command also upgrades older versioned brokers
+without starting an idle broker. Its JSON receipt reports `upgraded`, `up-to-date`,
+or `not-running`. Legacy volatile messaging does not start a broker.
 
 ## Protocol and maintained client
 

@@ -227,6 +227,56 @@ nodeDescribe("loadSDK", () => {
     assert.equal(await loadSDK(pkgRoot), wrapped);
   });
 
+  nodeIt("awaits an in-flight rememberSDK() promise instead of racing into diskSDK", async (t) => {
+    const pkgRoot = createFakePackage(
+      t,
+      JSON.stringify({
+        name: "@earendil-works/pi-coding-agent",
+        type: "module",
+        exports: { "./sdk": "./dist/bundle/index.js" },
+      }),
+      { includeBundle: true },
+    );
+    const previousDir = process.env.PI_PACKAGE_DIR;
+    t.after(() => {
+      if (previousDir !== undefined) {
+        process.env.PI_PACKAGE_DIR = previousDir;
+      } else {
+        delete process.env.PI_PACKAGE_DIR;
+      }
+    });
+    process.env.PI_PACKAGE_DIR = pkgRoot;
+    const baseSdk = await loadSDK(pkgRoot);
+    delete process.env.PI_PACKAGE_DIR;
+    const wrapped = { ...baseSdk, getPackageDir: () => pkgRoot };
+    const deferred = Promise.withResolvers<typeof baseSdk>();
+    rememberSDK(deferred.promise);
+    const pendingLoad = loadSDK(pkgRoot);
+    const raced = await Promise.race([
+      pendingLoad.then(() => "resolved" as const),
+      new Promise<"pending">((resolve) => {
+        setTimeout(() => resolve("pending"), 25);
+      }),
+    ]);
+    assert.equal(raced, "pending", "loadSDK must await in-flight rememberSDK before diskSDK");
+    deferred.resolve(wrapped);
+    assert.equal(await pendingLoad, wrapped);
+
+    // Failed preload falls back cleanly to explicit disk/specifier resolution.
+    const fallbackRoot = createFakePackage(
+      t,
+      JSON.stringify({
+        name: "@earendil-works/pi-coding-agent",
+        type: "module",
+        exports: { "./sdk": "./dist/bundle/index.js" },
+      }),
+      { includeBundle: true },
+    );
+    rememberSDK(Promise.reject(new Error("simulated preload failure")));
+    const fallbackSdk = await loadSDK(fallbackRoot);
+    assert.equal(Reflect.get(fallbackSdk, "source"), "bundled-sdk");
+  });
+
   nodeIt(
     "uses a virtual SDK only for the running host and resolves SDK overrides from their own package",
     (t) => {
