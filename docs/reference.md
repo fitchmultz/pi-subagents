@@ -67,9 +67,14 @@ elsewhere and read less from the cache.
 The response acknowledges launch only. It does not claim a model response or
 completion, and no tool waits for child completion: the parent continues other
 work or ends its turn, and the completion notice resumes it. Aborting a parent reply
-with Escape does not stop already-launched children; use `stop` for one run. Exiting
-or replacing the parent session stops its children, including active work, and
-preserves their saved conversations.
+with Escape does not stop already-launched children; use `stop` for one run. Switching
+or forking sessions in place (`/new`, `/resume`, `/fork`) detaches the previous
+session while keeping its active background children running; exiting the parent
+process stops its children, including active work, and preserves their saved conversations.
+
+`readOnly: true` disables repository file-editing tools (`edit`, `write`, `replace_text`,
+`write_files`, `apply_patch`) and limits `notes` to `list`, `read`, and `search`.
+Shell commands are not OS-sandboxed.
 
 Completion notifications need a running main session. Ending a turn in a persistent
 TUI, RPC or SDK session is not parent exit. A one-shot print invocation exits after
@@ -160,8 +165,16 @@ This is a historical failure, not a claim about the child's current state. A
 later active message requests another wake. The saved working directory must be
 available; no other directory is substituted. A pre-existing ambiguous actor
 claim still requires inspection and is not removed automatically. Official Pi
-keeps idle children resident. Parent exit or session replacement stops its actors and verified owned
-native shells, allowing native abort a short grace period before escalation.
+keeps idle children resident. Parent process exit stops its actors and verified owned
+native shells, allowing native abort a short grace period before escalation. Switching
+or forking sessions in place (`/new`, `/resume`, `/fork`) detaches the previous session's
+live-main lock while keeping its active children running until they settle, another main
+resumes that session, or the parent process exits.
+SDK runtime disposal also stops children retained across session switches. When
+using multiple in-memory SDK runtimes in one process, bind each replacement
+before starting another switch: Pi does not identify the source or destination
+of simultaneous fileless switches, so disposal cannot safely reclaim those
+retained children.
 Actors also watch for parent death, including a hard kill. When the spawner
 owns the child, the operating system closes a control pipe as soon as the
 spawner exits. The child rereads the current attachment before stopping.
@@ -269,16 +282,17 @@ skipped, and an entry whose value is not an exposure sets none.
   before. The map decides the tools that conversation never declared.
 - On Fitch Pi hosts whose `getMidConvoToolSupport` reports `"changes"`,
   `context: "fork"` children using Gemini 4 or later on `google-interactions`
-  (except `google-ai-plan`) remove `delegate` and `agent_runs` through
+  (except `google-ai-plan`) remove `delegate`, `agent_runs`, and `ask_question` through
   `removed_tools` in `system_input` while keeping the cached parent prefix
   intact. Hosts without `getMidConvoToolSupport` (such as official Pi) have no
   `google-interactions` `system_input` adapter and preserve the parent's
   declared tools instead.
-- A `context: "fork"` child keeps the parent's `delegate` and `agent_runs`
+- A `context: "fork"` child keeps the parent's declared `delegate`, `agent_runs`,
+  and `ask_question`
   declarations when the target model cannot remove tools without rewriting the
   cached prefix. This includes `google-generative-ai`, `google-vertex`,
   `google-ai-plan`, `bedrock-converse-stream`, and models that only support
-  tool additions. The child still blocks calls to both tools.
+  tool additions. The child still blocks calls to those guarded tools.
   `subagents.toolExposure` still applies: explicit `hidden` entries deny and
   remove tools. `deferred`, `codemode`, and `direct` entries leave the parent's
   declared tools intact.

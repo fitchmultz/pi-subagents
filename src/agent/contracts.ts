@@ -271,6 +271,7 @@ export const attachmentSchema = obj(
     generation: str(),
     attached: bool(),
     lifetime: opt(str()),
+    retainsChildren: opt(bool()),
   },
   { open: true },
 );

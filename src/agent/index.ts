@@ -1,16 +1,25 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  SessionShutdownEvent,
+  SessionStartEvent,
+} from "@earendil-works/pi-coding-agent";
 import {
+  attachmentHandoff,
+  beginRetainedHandoff,
+  claimRetainedHandoff,
+  detachAttachment,
   publishAttachment,
   releasesAttachment,
   type AttachmentBinding,
   type AttachmentState,
 } from "./attachment.ts";
-import { isChild, errorText, managedHost, retainsChildren, preloadSDK } from "./host.ts";
+import { isChild, errorText, managedHost, preloadSDK, shutdownMode } from "./host.ts";
 import { serveParked } from "./parking.ts";
-import type { Launch } from "./contracts.ts";
+import type { Attachment, Launch } from "./contracts.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
 import { ownerDirectory } from "./storage.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
@@ -28,6 +37,7 @@ export interface AgentUI {
 }
 
 class AgentRuntime {
+  private readonly runtime = randomUUID();
   private attachment: AttachmentState = { kind: "detached" };
   private readonly reporter = new BackgroundReporter(() => this.ctx);
   private completion: CompletionCoordinator | undefined;
@@ -93,7 +103,7 @@ class AgentRuntime {
     this.checkMain();
     return { base: this.base, owner: this.owner };
   }
-  private start(context: ExtensionContext): Promise<void> | undefined {
+  private start(context: ExtensionContext, event: SessionStartEvent): Promise<void> | undefined {
     if (this.stopping) {
       return;
     }
@@ -105,6 +115,14 @@ class AgentRuntime {
     }
     const owner = context.sessionManager.getSessionId();
     const host = managedHost(context);
+    const handoff = attachmentHandoff({
+      ownerPid: host?.owner.pid,
+      owner,
+      reason: event.reason,
+      previous: event.previousSessionFile,
+      next: context.sessionManager.getSessionFile(),
+    });
+    claimRetainedHandoff(handoff, this.runtime);
     const binding = { context, owner, base: ownerDirectory(this.agentDir, owner), host };
     if (
       host === undefined ||
@@ -199,26 +217,75 @@ class AgentRuntime {
       throw error;
     }
   }
-  private async dispose(retain: boolean): Promise<void> {
+  private async leaveAttachment(
+    state: Exclude<AttachmentState, { kind: "detached" }>,
+    event: SessionShutdownEvent,
+  ): Promise<void> {
+    const { base, owner, host, context } = state.binding;
+    const ownerPid = host?.owner.pid;
+    const options = {
+      base,
+      owner,
+      ownerPid,
+      matches: (attachment: Attachment) => releasesAttachment(state, attachment),
+    };
+    const mode = shutdownMode(event);
+    if (mode === "release") {
+      const { releaseOwnerAttachment } = await import("./run-controls.ts");
+      await releaseOwnerAttachment({
+        ...options,
+        report: (message) => this.reporter.report(undefined, message),
+      });
+      return;
+    }
+    const handoff = attachmentHandoff({
+      ownerPid,
+      owner,
+      reason: event.reason,
+      previous: context.sessionManager.getSessionFile(),
+      next: event.targetSessionFile,
+    });
+    try {
+      if (mode === "detach") {
+        detachAttachment({ ...options, runtime: this.runtime });
+      }
+    } finally {
+      beginRetainedHandoff(this.runtime, handoff);
+    }
+  }
+  private async dispose(event: SessionShutdownEvent): Promise<void> {
     this.reporter.shutdown();
     this.activeObserver = undefined;
     this.completion?.close();
     this.shutdown.abort();
-    try {
-      await this.attachmentTail;
-      const state = this.attachment;
-      if (!retain && !this.child && state.kind !== "detached") {
-        const { releaseOwnerAttachment } = await import("./run-controls.ts");
-        await releaseOwnerAttachment({
-          base: state.binding.base,
-          owner: state.binding.owner,
-          ownerPid: state.binding.host?.owner.pid,
-          matches: (attachment) => releasesAttachment(state, attachment),
-          report: (message) => this.reporter.report(undefined, message),
-        });
-      }
-    } finally {
+    await this.attachmentTail;
+    const state = this.attachment;
+    if (this.child) {
       this.attachment = { kind: "detached" };
+      return;
+    }
+    const releaseCurrent = async (): Promise<void> => {
+      if (state.kind !== "detached") {
+        await this.leaveAttachment(state, event);
+        this.attachment = { kind: "detached" };
+      }
+    };
+    if (shutdownMode(event) !== "release") {
+      await releaseCurrent();
+      return;
+    }
+    const { releaseRetainedAttachments } = await import("./run-controls.ts");
+    const results = await Promise.allSettled([
+      releaseCurrent(),
+      releaseRetainedAttachments(this.runtime, (message) =>
+        this.reporter.report(undefined, message),
+      ),
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") {
+        const error: unknown = result.reason;
+        throw error instanceof Error ? error : new Error(errorText(error), { cause: error });
+      }
     }
   }
   private stop(launch: Launch) {
@@ -352,22 +419,24 @@ class AgentRuntime {
       () => (this.child || !this.ctx ? undefined : { base: this.base, owner: this.owner }),
       this.shutdown.signal,
     );
-    this.pi.on("session_start", (_event, context) => this.start(context));
+    this.pi.on("session_start", (event, context) => this.start(context, event));
     this.pi.on("turn_end", (event, context) => {
       if (
         this.attachment.kind === "attached" &&
         this.settleRun?.(
           this.owner,
-          context.hasPendingMessages() || event.context.pendingMessages.length > 0,
+          context.hasPendingMessages() ||
+            event.context.pendingMessages.some(
+              // Context-only overseer notes wait for the turn-end flush; queued steering still holds admissions.
+              (message) => message.role !== "custom" || message.customType !== "overseer-note",
+            ),
         ) === true
       ) {
         this.completion?.wake();
       }
     });
-    this.pi.on("agent_settled", () => this.completion?.scan());
-    this.pi.on("session_shutdown", (event) =>
-      this.dispose(event.reason === "reload" || retainsChildren(event)),
-    );
+    this.pi.on("agent_settled", () => this.completion?.settled());
+    this.pi.on("session_shutdown", (event) => this.dispose(event));
     registerSubagentBackgroundWork(this.pi, () => {
       if (
         this.child ||
@@ -394,6 +463,13 @@ class AgentRuntime {
       this.pi.on("tool_call", (event) => {
         if (event.toolName === "delegate" || event.toolName === "agent_runs") {
           return { block: true, reason: "Only main sessions may delegate or control agent runs." };
+        }
+        if (event.toolName === "ask_question") {
+          return {
+            block: true,
+            reason:
+              "Delegated subagents run headless without a user dialog UI and cannot call ask_question; report any open decision back to the parent session.",
+          };
         }
         return;
       });

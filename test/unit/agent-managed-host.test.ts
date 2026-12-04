@@ -12,6 +12,7 @@ import {
 } from "@earendil-works/pi-ai";
 import {
   createAgentSessionFromServices,
+  createAgentSessionRuntime,
   createAgentSessionServices,
   DefaultResourceLoader,
   SessionManager,
@@ -21,6 +22,7 @@ import agents from "../../src/agent/index.ts";
 import type { BackgroundWork } from "../../src/agent/background-work.ts";
 import { attachmentSchema, type Launch, type Result } from "../../src/agent/contracts.ts";
 import { prepareLaunch, type LaunchContext } from "../../src/agent/launch.ts";
+import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import {
   conversation,
@@ -96,13 +98,20 @@ async function worker(
   });
   return {
     sessionFile,
-    start: () => {
+    start: (previousSessionFile?: string, reason: "new" | "resume" | "fork" = "new") => {
       open = true;
-      return emit("session_start", { reason: "startup" });
+      return emit("session_start", {
+        reason: previousSessionFile !== undefined ? reason : "startup",
+        previousSessionFile,
+      });
     },
     shutdown: (disposition?: string) => {
       open = false;
       return emit("session_shutdown", { reason: "quit", disposition });
+    },
+    switchShutdown: (reason: "new" | "resume" | "fork", targetSessionFile?: string) => {
+      open = false;
+      return emit("session_shutdown", { reason, targetSessionFile });
     },
     backgroundWork: async (): Promise<BackgroundWork[]> => {
       const results = await emit("background_work", {});
@@ -574,3 +583,186 @@ nodeTest(
     await host.shutdown();
   },
 );
+
+for (const storage of ["file-backed", "in-memory"] as const) {
+  nodeTest(`disposing a ${storage} SDK runtime stops only its own detached children`, async (t) => {
+    const cwd = process.cwd();
+    const agentDir = getPiAgentDir();
+    async function startRuntime() {
+      const runtime = await createAgentSessionRuntime(
+        async (options) => {
+          const services = await createAgentSessionServices({
+            cwd,
+            agentDir,
+            settingsManager: SettingsManager.inMemory(),
+            resourceLoaderOptions: { noExtensions: true, extensionFactories: [agents] },
+          });
+          return {
+            ...(await createAgentSessionFromServices({ ...options, services })),
+            services,
+            diagnostics: [],
+          };
+        },
+        {
+          cwd,
+          agentDir,
+          sessionManager:
+            storage === "in-memory"
+              ? SessionManager.inMemory(cwd)
+              : SessionManager.create(cwd, agentDir),
+        },
+      );
+      runtime.setRebindSession((session) => session.bindExtensions({ mode: "print" }));
+      await runtime.session.bindExtensions({ mode: "print" });
+      t.after(() => runtime.dispose());
+      return runtime;
+    }
+    const switching = await startRuntime();
+    const other = await startRuntime();
+    const owner = switching.session.sessionManager.getSessionId();
+    const base = ownerDirectory(agentDir, owner);
+    const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      detached: true,
+      stdio: "ignore",
+    });
+    t.after(() => {
+      if (sleeper.exitCode === null && sleeper.signalCode === null) {
+        sleeper.kill("SIGKILL");
+      }
+    });
+    assert.ok(sleeper.pid !== undefined);
+    const launch = writeLaunch(base, owner, "sdk-detached");
+    write(path.join(conversation(base, launch), "actor.lock", "process.json"), {
+      ...ownIdentity(sleeper.pid),
+      token: "sdk-detached",
+    });
+    await switching.newSession();
+    assert.equal(attachment(owner)?.retainsChildren, true);
+    await switching.newSession();
+    await other.dispose();
+    assert.equal(attachment(owner)?.retainsChildren, true);
+    assert.equal(sleeper.signalCode, null, "the child survives /new and unrelated disposal");
+    await switching.dispose();
+    assert.equal(attachment(owner)?.retainsChildren, undefined);
+    await until(() => sleeper.signalCode !== null, "detached child receives a signal", 5_000);
+    assert.equal(sleeper.signalCode, "SIGTERM");
+  });
+}
+
+for (const busy of ["locked-retained", "current-session"] as const) {
+  nodeTest(
+    `busy ownership for ${busy} does not skip other releases or discard the retry`,
+    async (t) => {
+      const first = await worker(t, "locked-retained");
+      const second = await worker(t, "other-retained");
+      const final = await worker(t, "current-session");
+      await first.start();
+      await first.switchShutdown("new", second.sessionFile);
+      await second.start(first.sessionFile);
+      await second.switchShutdown("new", final.sessionFile);
+      await final.start(second.sessionFile);
+      const lock = new OwnershipLock(ownerDirectory(getPiAgentDir(), busy));
+      try {
+        await assert.rejects(final.shutdown(), (error: unknown) => {
+          if (busy === "locked-retained") {
+            assert.ok(error instanceof AggregateError);
+            assert.equal(error.errors.length, 1);
+            assert.match(String(error.errors[0]), /ownership is changing/);
+          } else {
+            assert.match(String(error), /ownership is changing/);
+          }
+          return true;
+        });
+        assert.equal(
+          attachment("locked-retained")?.retainsChildren,
+          busy === "locked-retained" ? true : undefined,
+        );
+        assert.equal(attachment("other-retained")?.retainsChildren, undefined);
+        assert.equal(attachment("current-session")?.attached, busy === "current-session");
+      } finally {
+        lock.close();
+      }
+      await final.shutdown();
+      assert.equal(attachment("locked-retained")?.retainsChildren, undefined);
+      assert.equal(attachment("current-session")?.attached, false);
+    },
+  );
+}
+
+for (const reason of ["new", "resume", "fork"] as const) {
+  nodeTest(
+    `session_shutdown (${reason}) detaches ownership without killing running child actors, allows foreign-main resume, and stops un-adopted children on host quit`,
+    async (t) => {
+      const sessionId = `retain-on-${reason}`;
+      const base = ownerDirectory(getPiAgentDir(), sessionId);
+      const original = await worker(t, sessionId);
+      await original.start();
+      fs.writeFileSync(
+        original.sessionFile,
+        `${JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: "2026-01-01T00:00:00.000Z", cwd: process.cwd() })}\n`,
+      );
+      const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        detached: true,
+        stdio: "ignore",
+      });
+      t.after(() => {
+        if (sleeper.exitCode === null && sleeper.signalCode === null) {
+          sleeper.kill("SIGKILL");
+        }
+      });
+      assert.ok(sleeper.pid !== undefined);
+      const running = writeLaunch(base, sessionId, `run-${reason}`);
+      write(path.join(conversation(base, running), "actor.lock", "process.json"), {
+        ...ownIdentity(sleeper.pid),
+        token: `tok-${reason}`,
+      });
+
+      await original.switchShutdown(reason);
+
+      assert.equal(sleeper.exitCode, null, `child actor must survive /${reason}`);
+      assert.equal(sleeper.signalCode, null, `child actor must not be signaled on /${reason}`);
+      const detached = attachment(sessionId);
+      assert.equal(detached?.attached, false, "switched-away session is no longer live-attached");
+
+      // Another process (such as a second terminal running /resume) can attach without conflict.
+      const foreignOwner = { pid: process.ppid };
+      const adopter = await worker(t, sessionId, {
+        owner: foreignOwner,
+        ready: Promise.resolve(true),
+      });
+      await adopter.start();
+      await until(
+        () => attachment(sessionId)?.pid === foreignOwner.pid,
+        "foreign main adopts",
+        5_000,
+      );
+      assert.equal(attachment(sessionId)?.attached, true);
+      await adopter.switchShutdown("new");
+
+      // Re-attach as the local process, switch to a new session, then quit: un-adopted retained children stop cleanly.
+      const localResumed = await worker(t, sessionId);
+      await localResumed.start();
+      const nextSession = await worker(t, `${sessionId}-next`);
+      await localResumed.switchShutdown(reason, nextSession.sessionFile);
+      assert.equal(sleeper.exitCode, null);
+
+      // An unready foreign worker quitting never owned this retained generation.
+      const unready = await worker(t, sessionId, {
+        owner: foreignOwner,
+        ready: Promise.resolve(false),
+      });
+      await unready.start();
+      await unready.shutdown("release");
+
+      await nextSession.start(localResumed.sessionFile, reason);
+      await nextSession.shutdown();
+
+      await until(
+        () => sleeper.exitCode !== null || sleeper.signalCode !== null,
+        "retained child actor stops when the host finally quits",
+        5_000,
+      );
+      assert.equal(attachment(sessionId)?.attached, false);
+    },
+  );
+}

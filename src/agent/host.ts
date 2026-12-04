@@ -49,6 +49,18 @@ export function retainsChildren(event: object): boolean {
   return disposition === "handoff" || disposition === "provisional";
 }
 
+export type ShutdownMode = "retain" | "detach" | "release";
+
+export function shutdownMode(event: { readonly reason: string }): ShutdownMode {
+  if (event.reason === "reload" || retainsChildren(event)) {
+    return "retain";
+  }
+  if (event.reason === "new" || event.reason === "resume" || event.reason === "fork") {
+    return "detach";
+  }
+  return "release";
+}
+
 /** Fork-only exact native working state; official Pi lacks it, so its children stay resident. */
 interface LocalWorkingState {
   readonly header: { readonly id: string };
@@ -71,11 +83,13 @@ type HostSDK = Omit<
   | "writeWorkingSession"
   | "openWorkingSession"
   | "createBackgroundCommandExtension"
+  | "createChangeWorkingDirExtension"
 > & {
   readWorkingSession?: (file: string) => WorkingState;
   writeWorkingSession?: (file: string, state: WorkingState) => void;
   openWorkingSession?: (state: WorkingState) => SDK.SessionManager;
   createBackgroundCommandExtension?: (options: { hostWaits: boolean }) => SDK.ExtensionFactory;
+  createChangeWorkingDirExtension?: () => SDK.ExtensionFactory;
   resolveModelReference?: (
     request: { text: string; provider: string; thinkingSuffix: "strict"; fuzzy: false },
     models: readonly Model<Api>[],

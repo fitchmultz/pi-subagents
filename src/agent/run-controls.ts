@@ -2,13 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import {
-  attachmentSchema,
-  commandSchema,
-  type Attachment,
-  type Launch,
-  type OverseerLaunch,
-} from "./contracts.ts";
+import { commandSchema, type Attachment, type Launch, type OverseerLaunch } from "./contracts.ts";
+import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
 import { loadSDK } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { resolveTargetTrust } from "./launch.ts";
@@ -16,7 +11,6 @@ import { resolveActiveEscalation } from "./overseer-pause.ts";
 import {
   ensureActor,
   inspectActorClaim,
-  ownIdentity,
   parkFailure,
   possiblyLive,
   requestStop,
@@ -32,7 +26,6 @@ import {
   read,
   runDirectory,
   successor,
-  write,
 } from "./storage.ts";
 import { assertSpawnCwd, resolveCwd, resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import type { RunsInput } from "./tool-schemas.ts";
@@ -87,17 +80,35 @@ export interface OwnerAttachmentRelease {
 }
 
 export async function releaseOwnerAttachment(options: OwnerAttachmentRelease): Promise<void> {
-  const file = path.join(options.base, "attachment.json");
-  const attachment = read(file, attachmentSchema);
-  if (attachment === undefined || !options.matches(attachment)) {
+  if (!retireAttachment(options)) {
     return;
   }
-  write(file, {
-    ...ownIdentity(options.ownerPid),
-    generation: attachment.generation,
-    attached: false,
-  });
   await stopChildren(options.base, options.owner, options.report);
+}
+
+export async function releaseRetainedAttachments(
+  runtime: string,
+  report: (message: string) => void,
+): Promise<void> {
+  const errors: unknown[] = [];
+  for (const retained of retainedForRuntime(runtime)) {
+    try {
+      await releaseOwnerAttachment({
+        base: retained.base,
+        owner: retained.owner,
+        ownerPid: retained.ownerPid,
+        matches: (attachment) =>
+          attachment.generation === retained.generation && !attachment.attached,
+        report,
+      });
+      forgetRetainedOwner(retained);
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length > 0) {
+    throw new AggregateError(errors, "Could not release retained child sessions.");
+  }
 }
 
 export interface OwnerRunContext {

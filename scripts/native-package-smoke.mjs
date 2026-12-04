@@ -116,7 +116,8 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
 const packageRoot = realpathSync(resolve(process.argv[2] ?? "."));
 const consumerDir = process.argv[3];
 const consumerScript = process.argv[4];
-const root = mkdtempSync(join(tmpdir(), "ps-native-"));
+// The nested consumer creates Unix sockets; macOS TMPDIR can exhaust their path limit.
+const root = mkdtempSync(join(process.platform === "darwin" ? "/tmp" : tmpdir(), "ps-native-"));
 const agentDir = join(root, "agent");
 mkdirSync(join(agentDir, "extensions"), { recursive: true });
 for (const key of Object.keys(process.env)) {

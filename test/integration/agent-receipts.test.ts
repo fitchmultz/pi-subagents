@@ -3,13 +3,29 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { test as nodeTest, type TestContext } from "node:test";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { createFauxCore, createProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import {
+  createAgentSessionFromServices,
+  createAgentSessionServices,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
 import { spy, stub } from "sinon";
-import { deliver, notifications, published, settle } from "../../src/agent/notifications.ts";
-import { write } from "../../src/agent/storage.ts";
+import agents from "../../src/agent/index.ts";
+import {
+  completionDelivery,
+  deliver,
+  notifications,
+  published,
+  settle,
+} from "../../src/agent/notifications.ts";
+import { ownerDirectory, write } from "../../src/agent/storage.ts";
+import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { record } from "../support/assertions.ts";
 
@@ -112,6 +128,177 @@ nodeTest(
     const notice = h.manager.getEntries().find((entry) => entry.id === receipt);
     assert.ok(notice?.type === "custom_message" && typeof notice.content === "string");
     assert.doesNotMatch(notice.content, /Overseer review required|approved.*changes_requested/u);
+  },
+);
+
+nodeTest(
+  "streaming overseer-note stays deduplicated across async turn_end while dropped steering completions still recover",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(tmpdir(), "pi-agent-note-race-"));
+    const agentDir = getPiAgentDir();
+    const manager = SessionManager.create(root, path.join(root, "sessions"));
+    const owner = manager.getSessionId();
+    const base = ownerDirectory(agentDir, owner);
+    const noteRunId = "overseen-child-race";
+    const doneRunId = "completed-child-dropped";
+    write(path.join(base, noteRunId, "launch.json"), {
+      ...usageLaunch(path.join(root, "unused-note-child.jsonl")),
+      id: noteRunId,
+      rootId: noteRunId,
+      owner,
+      overseer: { enabled: true as const, judge: "auto" as const },
+    });
+    write(path.join(base, doneRunId, "launch.json"), {
+      ...usageLaunch(path.join(root, "unused-done-child.jsonl")),
+      id: doneRunId,
+      rootId: doneRunId,
+      owner,
+    });
+
+    const streamStarted = Promise.withResolvers<undefined>();
+    const releaseStream = Promise.withResolvers<undefined>();
+    let asyncTurnEndRan = false;
+    const faux = createFauxCore({
+      api: "anthropic-messages",
+      provider: "note-race-provider",
+      models: [{ id: "race-model" }],
+    });
+    const [model] = faux.models;
+    faux.setResponses([
+      async () => {
+        streamStarted.resolve(undefined);
+        await releaseStream.promise;
+        return fauxAssistantMessage("Parent turn complete.");
+      },
+      fauxAssistantMessage("Handled recovered completion."),
+    ]);
+
+    const services = await createAgentSessionServices({
+      cwd: root,
+      agentDir,
+      settingsManager: SettingsManager.inMemory({
+        compaction: { enabled: false },
+        retry: { enabled: false },
+      }),
+      resourceLoaderOptions: {
+        noExtensions: true,
+        noSkills: true,
+        noPromptTemplates: true,
+        noThemes: true,
+        noContextFiles: true,
+        extensionFactories: [
+          (pi) => {
+            pi.registerProvider(
+              createProvider({
+                id: faux.provider,
+                auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
+                models: faux.models,
+                api: { stream: faux.stream, streamSimple: faux.streamSimple },
+              }),
+            );
+          },
+          agents,
+          (pi) => {
+            // Later extension (like pi-posthorse) awaiting async I/O in turn_end before _flushPendingCustomMessages.
+            pi.on("turn_end", async () => {
+              await delay(40);
+              asyncTurnEndRan = true;
+            });
+          },
+        ],
+      },
+    });
+    const { session } = await createAgentSessionFromServices({
+      services,
+      sessionManager: manager,
+      model,
+      noTools: "builtin",
+    });
+    t.after(async () => {
+      releaseStream.resolve(undefined);
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      await session.abort();
+      session.dispose();
+      fs.rmSync(base, { recursive: true, force: true });
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    await session.bindExtensions({ mode: "print" });
+    const promptPromise = session.prompt("Run streaming parent turn", {
+      expandPromptTemplates: false,
+    });
+    await streamStarted.promise;
+    assert.equal(session.isIdle, false, "parent must be mid-stream when notices arrive");
+
+    write(path.join(base, noteRunId, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-race-1",
+          runId: noteRunId,
+          owner,
+          at: Date.now(),
+          model: "cloudflare-ai-gateway/claude-haiku-5-5",
+          findings: [
+            {
+              kind: "invented_constraint",
+              file: "src/race.ts",
+              excerpt: "const x = 1;",
+              why: "Buffered while parent is streaming.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    write(path.join(base, doneRunId, "result.json"), {
+      id: doneRunId,
+      owner,
+      status: "completed",
+      endedAt: Date.now(),
+    });
+    fs.writeFileSync(path.join(base, doneRunId, "output.txt"), "Completed output");
+
+    await waitFor(
+      () =>
+        completionDelivery(owner, doneRunId, undefined).kind === "held" &&
+        completionDelivery(owner, "note:note-race-1", undefined).kind === "held" &&
+        session.agent
+          .peekQueuedMessages()
+          .some(
+            (message) =>
+              message.role === "custom" &&
+              message.customType === "agent-completion" &&
+              record(message.details).id === doneRunId,
+          ),
+      "both notices admitted and the child completion queued for steering",
+    );
+    // Drop the steering completion while the context-only note waits for the turn-end flush.
+    session.clearQueue();
+
+    releaseStream.resolve(undefined);
+    await promptPromise;
+    await session.waitForIdle();
+    assert.equal(asyncTurnEndRan, true);
+
+    const noteEntries = manager
+      .getEntries()
+      .filter((entry) => entry.type === "custom_message" && entry.customType === "overseer-note");
+    assert.equal(noteEntries.length, 1, "overseer-note must be journaled exactly once");
+
+    const completionEntries = manager
+      .getEntries()
+      .filter(
+        (entry) =>
+          entry.type === "custom_message" &&
+          entry.customType === "agent-completion" &&
+          record(entry.details).id === doneRunId,
+      );
+    assert.equal(
+      completionEntries.length,
+      1,
+      "dropped steering completion must still recover when _pendingCustomMessages holds an overseer-note",
+    );
   },
 );
 

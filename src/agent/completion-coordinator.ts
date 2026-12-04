@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
-import { notifications, deliver } from "./notifications.ts";
+import { notifications, deliver, flushBuffered } from "./notifications.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
@@ -103,7 +103,16 @@ export class CompletionCoordinator {
     this.observer?.scan();
     this.refreshProbe();
   };
+  readonly settled = (): void => {
+    if (this.binding !== undefined) {
+      flushBuffered(this.binding.owner);
+    }
+    this.scan();
+  };
   close(): void {
+    if (this.binding !== undefined) {
+      flushBuffered(this.binding.owner);
+    }
     this.binding = undefined;
     this.schedule.cancel();
     this.observed.clear();
