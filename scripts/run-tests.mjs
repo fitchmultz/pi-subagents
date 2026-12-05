@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { availableParallelism, tmpdir } from "node:os";
-import { join } from "node:path";
+import { delimiter, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
+import { isRecord } from "../src/shared/unknown.ts";
 
 // ponytail: integration is sized for the 3-vCPU macOS hosted runner, where the suite takes
 // about 840-910 s; lower it once the test campaign shrinks the suite.
@@ -10,7 +13,7 @@ const DEFAULT_TIMEOUT_MS = { unit: 300_000, integration: 1_200_000 };
 
 function usage() {
   console.log(
-    `Usage: node scripts/run-tests.mjs [unit|integration|all] [--timeout-ms <ms>]\n\nRuns the local TypeScript test suites through Node's test runner.\n\nModes:\n  unit         Run test/unit/*.test.ts\n  integration  Run test/integration/*.test.ts\n  all          Run unit, then integration\n\nOptions:\n  --timeout-ms <ms>  Per-suite watchdog timeout in milliseconds\n  -h, --help         Show this help\n\nEnvironment:\n  PI_TEST_TIMEOUT_MS  Per-suite timeout when --timeout-ms is omitted (default: unit 300000, integration 1200000)\n\nExit codes:\n  0  selected suite(s) passed\n  1  tests failed, timed out, or could not start\n  2  invalid arguments`,
+    `Usage: node scripts/run-tests.mjs [unit|integration|all] [options] [test files...]\n\nRuns the local TypeScript test suites through Node's test runner.\n\nModes:\n  unit         Run test/unit/*.test.ts by default\n  integration  Run test/integration/*.test.ts by default\n  all          Run unit, then integration (no explicit files)\n\nOptions:\n  --timeout-ms <ms>  Per-suite watchdog timeout in milliseconds\n  --fork             Run unit tests against Fitch Pi instead of the project dependencies\n  --fork-dir <path>  Select a built Fitch Pi checkout or package directory (implies --fork)\n  -h, --help         Show this help\n\nEnvironment:\n  PI_FORK_DIR         Fork directory when --fork-dir is omitted (default: pi --build-info)\n  PI_TEST_TIMEOUT_MS  Per-suite timeout when --timeout-ms is omitted (default: unit 300000, integration 1200000)\n\nExit codes:\n  0  selected suite(s) passed\n  1  tests failed, timed out, or could not start\n  2  invalid arguments`,
   );
 }
 
@@ -31,16 +34,23 @@ function parsePositiveInteger(/** @type {string} */ value, /** @type {string} */
 
 /**
  * @param {string[]} argv
- * @param {number} index
- * @returns {string}
  */
-function requiredValue(argv, index) {
-  const value = argv[index];
-  if (value === undefined || value === "") {
-    console.error("--timeout-ms requires a value");
+function parseCommandLine(argv) {
+  try {
+    return parseArgs({
+      args: argv,
+      allowPositionals: true,
+      options: {
+        help: { type: "boolean", short: "h" },
+        "timeout-ms": { type: "string" },
+        fork: { type: "boolean" },
+        "fork-dir": { type: "string" },
+      },
+    });
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
     process.exit(2);
   }
-  return value;
 }
 
 function initialTimeout() {
@@ -50,42 +60,120 @@ function initialTimeout() {
     : undefined;
 }
 
-function parseArgs(/** @type {string[]} */ argv) {
-  let mode = "unit";
-  let timeoutMs = initialTimeout();
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index] ?? "";
-    if (arg === "--help" || arg === "-h") {
-      usage();
-      process.exit(0);
+function parseBuildInfo(/** @type {string} */ stdout) {
+  try {
+    /** @type {unknown} */
+    const info = JSON.parse(stdout);
+    if (
+      isRecord(info) &&
+      isRecord(info.package) &&
+      info.package.name === "@earendil-works/pi-coding-agent" &&
+      typeof info.package.path === "string" &&
+      "fork" in info
+    ) {
+      const commit =
+        isRecord(info.fork) && typeof info.fork.commit === "string" && info.fork.commit !== ""
+          ? info.fork.commit
+          : null;
+      return { root: info.package.path, commit };
     }
-    if (arg === "--timeout-ms") {
-      timeoutMs = parsePositiveInteger(requiredValue(argv, index + 1), "--timeout-ms");
-      index += 1;
-      continue;
-    }
-    if (arg.startsWith("--timeout-ms=")) {
-      timeoutMs = parsePositiveInteger(arg.slice("--timeout-ms=".length), "--timeout-ms");
-      continue;
-    }
-    if (arg.startsWith("-")) {
-      console.error(`Unknown option: ${arg}`);
-      process.exit(2);
-    }
-    mode = arg;
+  } catch {
+    // Official Pi or non-Pi binaries do not emit Fitch Pi's JSON --build-info payload.
   }
-
-  if (!["unit", "integration", "all"].includes(mode)) {
-    console.error(`Unknown mode: ${mode}`);
-    usage();
-    process.exit(2);
-  }
-
-  return { mode, timeoutMs };
+  return null;
 }
 
-function testFiles(/** @type {string} */ dir) {
+function installedFork() {
+  // npm prepends the project's official Pi binary. Discover Pi on the rest of PATH.
+  const localBin = fileURLToPath(new URL("../node_modules/.bin", import.meta.url));
+  const path = process.env.PATH?.split(delimiter)
+    .filter((directory) => resolve(directory) !== localBin)
+    .join(delimiter);
+  const result = spawnSync("pi", ["--build-info"], {
+    encoding: "utf8",
+    env: { ...process.env, PATH: path },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  if (result.status !== 0) {
+    return null;
+  }
+  const parsed = parseBuildInfo(result.stdout);
+  return parsed !== null && parsed.commit !== null ? parsed : null;
+}
+
+function builtFork(/** @type {string} */ dir) {
+  const workspacePackage = join(dir, "packages/coding-agent");
+  const root = realpathSync(
+    existsSync(join(workspacePackage, "package.json")) ? workspacePackage : dir,
+  );
+  const index = join(root, "dist/index.js");
+  /** @type {unknown} */
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  if (
+    !isRecord(manifest) ||
+    manifest.name !== "@earendil-works/pi-coding-agent" ||
+    typeof manifest.version !== "string" ||
+    !isRecord(manifest.bin) ||
+    typeof manifest.bin.pi !== "string" ||
+    !existsSync(index)
+  ) {
+    throw new Error(`Not a built pi-coding-agent package: ${root}`);
+  }
+  const cli = realpathSync(join(root, manifest.bin.pi));
+  // Official Pi rejects --build-info; Fitch Pi releases and built checkouts emit JSON build info.
+  const probe = spawnSync(process.execPath, [cli, "--build-info"], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const buildInfo = probe.status === 0 ? parseBuildInfo(probe.stdout) : null;
+  if (buildInfo === null) {
+    throw new Error(`Selected package is not a Fitch Pi build (--build-info failed): ${root}`);
+  }
+  return { root, index, cli, version: manifest.version, commit: buildInfo.commit };
+}
+
+function resolveForkTarget(/** @type {string | undefined} */ forkDir) {
+  if (forkDir === "") {
+    throw new Error("--fork-dir must be a non-empty path.");
+  }
+  if (forkDir !== undefined) {
+    return { dir: forkDir, installedCommit: null };
+  }
+  const installed = installedFork();
+  if (installed === null) {
+    throw new Error("No Fitch Pi package found through `pi --build-info`.");
+  }
+  return { dir: installed.root, installedCommit: installed.commit };
+}
+
+function forkTestEnv(/** @type {string | undefined} */ forkDir) {
+  try {
+    const { dir, installedCommit } = resolveForkTarget(forkDir);
+    const { root, index, cli, version, commit } = builtFork(dir);
+    const hook = new URL("./fork-host-hook.mjs", import.meta.url);
+    const resolvedCommit = commit ?? installedCommit;
+    const revision = resolvedCommit === null ? "" : ` (${resolvedCommit})`;
+    console.log(`Fitch Pi ${version}${revision} at ${root}`);
+    return {
+      PI_COMPAT_HOST: "fork",
+      PI_HOST_INDEX: index,
+      PI_HOST_CLI: cli,
+      PI_PACKAGE_DIR: root,
+      PI_FORK_DIR: root,
+      NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${hook.href}`.trim(),
+    };
+  } catch (error) {
+    console.error(
+      `Cannot run tests with Fitch Pi: ${error instanceof Error ? error.message : String(error)}\nInstall Fitch Pi or select a built checkout or package with --fork-dir or PI_FORK_DIR.`,
+    );
+    process.exit(1);
+  }
+}
+
+function testFiles(/** @type {string} */ dir, /** @type {string[]} */ files) {
+  if (files.length > 0) {
+    return files.map((file) => resolve(file));
+  }
   return readdirSync(dir)
     .filter((name) => name.endsWith(".test.ts"))
     .sort()
@@ -117,10 +205,9 @@ function sanitizedEnv() {
 /**
  * @param {string} label
  * @param {string[]} files
- * @param {number} timeoutMs
- * @param {number} [concurrency]
+ * @param {{ timeoutMs: number, hostEnv: NodeJS.ProcessEnv, concurrency?: number }} options
  */
-function runNodeTest(label, files, timeoutMs, concurrency) {
+function runNodeTest(label, files, { timeoutMs, hostEnv, concurrency }) {
   const args = [
     ...(concurrency !== undefined && concurrency !== 0
       ? [`--test-concurrency=${concurrency}`]
@@ -132,7 +219,7 @@ function runNodeTest(label, files, timeoutMs, concurrency) {
   const tempRoot = mkdtempSync(
     join(process.platform === "android" ? tmpdir() : "/tmp", "pi-subagents-"),
   );
-  const env = sanitizedEnv();
+  const env = { ...sanitizedEnv(), ...hostEnv };
   env.PI_SUBAGENTS_TEST_SUITE_HOME = tempRoot;
   env.PI_INTERCOM_RUNTIME_DIR = join(tempRoot, "ic");
   env.HOME = tempRoot;
@@ -176,16 +263,44 @@ function runNodeTest(label, files, timeoutMs, concurrency) {
   return result.status ?? 1;
 }
 
-const { mode, timeoutMs } = parseArgs(process.argv.slice(2));
-const unit = () =>
-  runNodeTest("unit tests", testFiles("test/unit"), timeoutMs ?? DEFAULT_TIMEOUT_MS.unit);
-const integration = () =>
-  runNodeTest(
-    "integration tests",
-    testFiles("test/integration"),
-    timeoutMs ?? DEFAULT_TIMEOUT_MS.integration,
-    Math.min(4, Math.max(1, availableParallelism())),
+const {
+  values,
+  positionals: [mode = "unit", ...files],
+} = parseCommandLine(process.argv.slice(2));
+if (values.help === true) {
+  usage();
+  process.exit(0);
+}
+if (mode !== "unit" && mode !== "integration" && mode !== "all") {
+  console.error(`Unknown mode: ${mode}`);
+  process.exit(2);
+}
+if (mode === "all" && files.length > 0) {
+  console.error("Select unit or integration when passing test files.");
+  process.exit(2);
+}
+const useFork = values.fork === true || values["fork-dir"] !== undefined;
+if (useFork && mode !== "unit") {
+  console.error(
+    "Local --fork runs unit tests only; use `npm run check:compat` or hosted CI for full fork qualification.",
   );
+  process.exit(2);
+}
+const timeout = values["timeout-ms"];
+const timeoutMs =
+  timeout === undefined ? initialTimeout() : parsePositiveInteger(timeout, "--timeout-ms");
+const hostEnv = useFork ? forkTestEnv(values["fork-dir"] ?? process.env.PI_FORK_DIR) : {};
+const unit = () =>
+  runNodeTest("unit tests", testFiles("test/unit", files), {
+    timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.unit,
+    hostEnv,
+  });
+const integration = () =>
+  runNodeTest("integration tests", testFiles("test/integration", files), {
+    timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.integration,
+    hostEnv,
+    concurrency: Math.min(4, Math.max(1, availableParallelism())),
+  });
 
 let status;
 switch (mode) {

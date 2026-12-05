@@ -543,19 +543,23 @@ try {
     }
     assert.ok(
       agentErrors.some(
-        (line) => line.includes("boom-launch-warmup") && line.includes("Restart Pi to retry."),
+        (line) =>
+          line.includes("boom-launch-warmup") &&
+          line.includes("Try /reload in interactive Pi, or restart Pi to retry."),
       ),
       "expected agent warmup failure to be reported, got: " + JSON.stringify(agentErrors),
     );
     assert.ok(
       agentErrors.some(
-        (line) => line.includes("boom-intercom-warmup") && line.includes("Restart Pi to retry."),
+        (line) =>
+          line.includes("boom-intercom-warmup") &&
+          line.includes("Try /reload in interactive Pi, or restart Pi to retry."),
       ),
       "expected intercom warmup failure to be reported, got: " + JSON.stringify(agentErrors),
     );
 
-    // Repair the files on disk; retained rejection must still fail closed with the original error
-    // rather than retrying into Jiti's partially evaluated module (unjs/jiti#487).
+    // Before /reload, repairing files on disk does not clear the retained rejection.
+    // Tool calls must still fail with the original error, not use Jiti's partial modules.
     fs.writeFileSync(modulePath("agent/launch.ts"), originalLaunch);
     fs.writeFileSync(modulePath("pi-intercom/tools.ts"), originalTools);
 
