@@ -417,8 +417,10 @@ for (const failure of [
       }
       writeFileSync(gate, "resume");
       await candidate.exited;
-      await waitFor(() => statSync(socket).ino === before[1], "incumbent restored its listener");
-      assert.equal(statSync(file).ino, before[0]);
+      await waitFor(
+        () => statSync(socket).ino === before[1] && statSync(file).ino === before[0],
+        "incumbent restored its listener and PID file",
+      );
     }
     await peers.resume(mail);
     if (failure === "incumbent death") {
