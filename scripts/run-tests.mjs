@@ -83,21 +83,38 @@ function parseBuildInfo(/** @type {string} */ stdout) {
   return null;
 }
 
+function probeBuildInfo(
+  /** @type {string} */ command,
+  /** @type {string[]} */ args,
+  /** @type {NodeJS.ProcessEnv} */ baseEnv,
+) {
+  const probeRoot = mkdtempSync(
+    join(process.platform === "android" ? tmpdir() : "/tmp", "pi-fork-probe-"),
+  );
+  try {
+    const result = spawnSync(command, args, {
+      encoding: "utf8",
+      env: {
+        ...baseEnv,
+        PI_CODING_AGENT_DIR: join(probeRoot, "agent"),
+        PI_INTERCOM_RUNTIME_DIR: join(probeRoot, "ic"),
+        PI_OFFLINE: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return result.status === 0 ? parseBuildInfo(result.stdout) : null;
+  } finally {
+    rmSync(probeRoot, { recursive: true, force: true });
+  }
+}
+
 function installedFork() {
   // npm prepends the project's official Pi binary. Discover Pi on the rest of PATH.
   const localBin = fileURLToPath(new URL("../node_modules/.bin", import.meta.url));
   const path = process.env.PATH?.split(delimiter)
     .filter((directory) => resolve(directory) !== localBin)
     .join(delimiter);
-  const result = spawnSync("pi", ["--build-info"], {
-    encoding: "utf8",
-    env: { ...process.env, PATH: path },
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  if (result.status !== 0) {
-    return null;
-  }
-  const parsed = parseBuildInfo(result.stdout);
+  const parsed = probeBuildInfo("pi", ["--build-info"], { ...process.env, PATH: path });
   return parsed !== null && parsed.commit !== null ? parsed : null;
 }
 
@@ -121,11 +138,7 @@ function builtFork(/** @type {string} */ dir) {
   }
   const cli = realpathSync(join(root, manifest.bin.pi));
   // Official Pi rejects --build-info; Fitch Pi releases and built checkouts emit JSON build info.
-  const probe = spawnSync(process.execPath, [cli, "--build-info"], {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"],
-  });
-  const buildInfo = probe.status === 0 ? parseBuildInfo(probe.stdout) : null;
+  const buildInfo = probeBuildInfo(process.execPath, [cli, "--build-info"], sanitizedEnv());
   if (buildInfo === null) {
     throw new Error(`Selected package is not a Fitch Pi build (--build-info failed): ${root}`);
   }

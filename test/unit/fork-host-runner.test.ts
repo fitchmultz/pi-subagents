@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { it as nodeIt } from "node:test";
@@ -117,17 +117,42 @@ assert.equal(child.status, 0, child.stderr);
   assert.equal(result.status, 0, result.stdout + result.stderr);
   assert.match(result.stdout, /Fitch Pi 0\.0\.0 \(deadbeef\)/);
 
-  // Official Pi (no --build-info support) must be rejected by --fork-dir.
-  const officialDir = fileURLToPath(
-    new URL("../../node_modules/@earendil-works/pi-coding-agent", import.meta.url),
+  // Official Pi (no --build-info support) must be rejected regardless of what node_modules holds,
+  // and probing it must not write into the caller's PI_CODING_AGENT_DIR.
+  const officialDir = join(checkout, "official-host");
+  mkdirSync(join(officialDir, "dist"), { recursive: true });
+  writeFileSync(
+    join(officialDir, "package.json"),
+    JSON.stringify({
+      name: "@earendil-works/pi-coding-agent",
+      version: "1.8.0",
+      type: "module",
+      exports: "./dist/index.js",
+      bin: { pi: "dist/cli.js" },
+    }),
   );
+  writeFileSync(join(officialDir, "dist/index.js"), "export default 'official SDK';");
+  writeFileSync(
+    join(officialDir, "dist/cli.js"),
+    `import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+const agentDir = process.env.PI_CODING_AGENT_DIR;
+if (agentDir) {
+  mkdirSync(agentDir, { recursive: true });
+  writeFileSync(join(agentDir, "auth.json"), "{}");
+}
+console.error("Error: Unknown option: --build-info");
+process.exit(1);`,
+  );
+  const callerAgentDir = join(checkout, "caller-agent");
   const officialRejected = spawnSync(
     process.execPath,
     [runner, "unit", "--fork-dir", officialDir, probe],
-    { cwd: checkout, encoding: "utf8", env },
+    { cwd: checkout, encoding: "utf8", env: { ...env, PI_CODING_AGENT_DIR: callerAgentDir } },
   );
   assert.equal(officialRejected.status, 1);
   assert.match(officialRejected.stderr, /not a Fitch Pi build/);
+  assert.equal(existsSync(callerAgentDir), false);
 
   // --fork-dir without --fork must still take effect and reject invalid directories.
   const missingDir = spawnSync(
