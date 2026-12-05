@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.94 - 2026-12-05
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(agent): preserve child tool schemas and avoid duplicate Codemode hints on forks (#546) ([c5fbbe3](https://github.com/fitchmultz/pi-subagents/commit/c5fbbe3b8104890b189374ec627ee4362501d11f))
+
+### What's Changed
+
+- fix(agent): preserve child tool schemas and avoid duplicate Codemode hints on forks by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/546
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.93...v0.52.94
+
 ## 0.52.93 - 2026-12-05
 
 <!-- npm-release:unreleased:start -->
