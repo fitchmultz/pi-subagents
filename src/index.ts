@@ -93,16 +93,13 @@ function createCompactCardsBridge(): {
     if (loaded !== undefined) {
       return Promise.resolve();
     }
+    // Retain rejected promises instead of retrying: under Jiti's moduleCache:false loader,
+    // re-importing a module that threw mid-evaluation can return an empty `{}` namespace.
     loading ??= (async () => {
-      try {
-        const cards = await import("./shared/compact-cards.ts");
-        loaded = cards;
-        if (registeredTypes.length > 0) {
-          populateRenderers(cards, registeredTypes);
-        }
-      } catch (error) {
-        loading = undefined;
-        throw error;
+      const cards = await import("./shared/compact-cards.ts");
+      loaded = cards;
+      if (registeredTypes.length > 0) {
+        populateRenderers(cards, registeredTypes);
       }
     })();
     return loading;

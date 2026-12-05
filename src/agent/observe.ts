@@ -13,6 +13,7 @@ import { ObservationClient, type Watch } from "./observe-client.ts";
 import { adoptedJournal } from "./saved.ts";
 import type { ObserverRow } from "./observe-chrome.ts";
 import { populateStrip, type WidgetSnapshot } from "./observe-strip.ts";
+import type * as ObserveScreenMod from "./observe-screen.ts";
 
 const STATUS_KEY = "agent-observer";
 type Roots = Map<string, ReturnType<typeof actor>>;
@@ -34,6 +35,7 @@ export class Observer {
   private readonly rows = new Map<string, ObserverRow>();
   private readonly peers = new Map<string, { token: string; client: ObservationClient }>();
   private readonly changed: () => void;
+  private readonly loadScreen: () => Promise<typeof ObserveScreenMod>;
   private widgetCache?:
     | {
         signature: string;
@@ -44,11 +46,17 @@ export class Observer {
   private readonly finished = new Set<string>();
   private pending: string[] = [];
   private total = 0;
-  constructor(ctx: ExtensionContext, base: string, changed: () => void) {
+  constructor(
+    ctx: ExtensionContext,
+    base: string,
+    changed: () => void,
+    loadScreen: () => Promise<typeof ObserveScreenMod> = () => import("./observe-screen.ts"),
+  ) {
     this.ctx = ctx;
     this.owner = ctx.sessionManager.getSessionId();
     this.base = base;
     this.changed = changed;
+    this.loadScreen = loadScreen;
   }
   dispose(): void {
     if (this.phase.kind === "disposed") {
@@ -378,7 +386,7 @@ export class Observer {
       ctx.ui.notify("/agents is a read-only interactive main-session view.", "info");
       return;
     }
-    const { ObserverScreen } = await import("./observe-screen.ts");
+    const { ObserverScreen } = await this.loadScreen();
     if (ctx.sessionManager.getSessionId() !== this.owner || this.phase.kind === "disposed") {
       return;
     }

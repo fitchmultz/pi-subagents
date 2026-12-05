@@ -451,4 +451,146 @@ try {
       assert.deepEqual(lazyImports("src/pi-intercom/index.ts"), warmedIntercomImports);
     },
   );
+
+  nodeIt(
+    "reports warmup failures and retains rejected lazy imports instead of retrying into Jiti empty namespaces",
+    () => {
+      const probeScript = `
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { createFauxCore, createProvider } from "@earendil-works/pi-ai";
+import {
+  createAgentSessionFromServices,
+  createAgentSessionServices,
+  SessionManager,
+  SettingsManager,
+} from "@earendil-works/pi-coding-agent";
+
+const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ps-warmup-reject-"));
+const source = path.join(tempDir, "src");
+const modulePath = (file) => path.join(source, file);
+const agentErrors = [];
+const originalConsoleError = console.error;
+console.error = (...args) => {
+  agentErrors.push(args.map(String).join(" "));
+};
+try {
+  fs.cpSync(path.join(process.cwd(), "src"), source, { recursive: true });
+  fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(tempDir, "node_modules"));
+  const originalLaunch = fs.readFileSync(modulePath("agent/launch.ts"), "utf8");
+  const originalTools = fs.readFileSync(modulePath("pi-intercom/tools.ts"), "utf8");
+  fs.writeFileSync(modulePath("agent/launch.ts"), 'throw new Error("boom-launch-warmup");\\n');
+  fs.writeFileSync(modulePath("pi-intercom/tools.ts"), 'throw new Error("boom-intercom-warmup");\\n');
+
+  const core = createFauxCore({
+    api: "anthropic-messages",
+    provider: "lazy-reject-probe",
+    models: [{ id: "probe-model", reasoning: false }],
+  });
+  const [model] = core.models;
+  const services = await createAgentSessionServices({
+    cwd: tempDir,
+    agentDir: tempDir,
+    settingsManager: SettingsManager.inMemory(),
+    resourceLoaderOptions: {
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+      additionalExtensionPaths: [modulePath("index.ts")],
+      extensionFactories: [
+        (pi) => {
+          pi.registerProvider(
+            createProvider({
+              id: core.provider,
+              auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
+              models: core.models,
+              api: { stream: core.stream, streamSimple: core.streamSimple },
+            }),
+          );
+        },
+      ],
+    },
+  });
+  const loaded = services.resourceLoader.getExtensions();
+  assert.deepEqual(loaded.errors, []);
+  const ext = loaded.extensions.find((entry) => entry.tools.has("delegate"));
+  assert.ok(ext !== undefined, "expected extension loaded via resource loader");
+
+  const sessionManager = SessionManager.inMemory(tempDir);
+  const { session } = await createAgentSessionFromServices({ services, sessionManager, model });
+  try {
+    await session.bindExtensions({ mode: "print" });
+    const deadline = Date.now() + 5000;
+    while (
+      Date.now() < deadline &&
+      !(
+        agentErrors.some((line) => line.includes("boom-launch-warmup")) &&
+        agentErrors.some((line) => line.includes("boom-intercom-warmup"))
+      )
+    ) {
+      await delay(25);
+    }
+    assert.ok(
+      agentErrors.some((line) => line.includes("boom-launch-warmup")),
+      "expected agent warmup failure to be reported, got: " + JSON.stringify(agentErrors),
+    );
+    assert.ok(
+      agentErrors.some((line) => line.includes("boom-intercom-warmup")),
+      "expected intercom warmup failure to be reported, got: " + JSON.stringify(agentErrors),
+    );
+
+    // Repair the files on disk; retained rejection must still fail closed with the original error
+    // rather than retrying into Jiti's empty {} module namespace.
+    fs.writeFileSync(modulePath("agent/launch.ts"), originalLaunch);
+    fs.writeFileSync(modulePath("pi-intercom/tools.ts"), originalTools);
+
+    const delegateTool = ext.tools.get("delegate");
+    const intercomTool = ext.tools.get("intercom");
+    assert.ok(delegateTool && intercomTool);
+    const ctx = {
+      mode: "print",
+      hasUI: false,
+      cwd: tempDir,
+      isIdle: () => true,
+      hasPendingMessages: () => false,
+      sessionManager,
+    };
+    await assert.rejects(
+      () => delegateTool.definition.execute("tc-del", { prompt: "hi" }, undefined, undefined, ctx),
+      /boom-launch-warmup/,
+    );
+    await assert.rejects(
+      () => intercomTool.definition.execute("tc-ic", { action: "status" }, undefined, undefined, ctx),
+      /boom-intercom-warmup/,
+    );
+  } finally {
+    await session.abort();
+    session.dispose();
+  }
+} finally {
+  console.error = originalConsoleError;
+  fs.rmSync(tempDir, { recursive: true, force: true });
+}
+`;
+      const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+        cwd: REPO_ROOT,
+        env: {
+          ...process.env,
+          PI_INTERCOM_RUNTIME_DIR: path.join(os.tmpdir(), `ps-ic-reject-${process.pid}`),
+        },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(
+        result.status,
+        0,
+        `warmup rejection probe failed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+      );
+    },
+  );
 });

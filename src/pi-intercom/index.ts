@@ -125,37 +125,40 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
   });
   let toolsPromise: Promise<IntercomTools> | undefined;
   const loadTools = (): Promise<IntercomTools> => {
+    // Retain rejected promises instead of resetting toolsPromise: under Jiti's moduleCache:false
+    // host loader, retrying a module that threw mid-evaluation can resolve to an empty `{}`
+    // namespace instead of rethrowing the original import error.
     toolsPromise ??= Promise.all([
       import("./devices.ts"),
       import("./outbound.ts"),
       import("./inspection.ts"),
       import("./tools.ts"),
-    ])
-      .then(
-        ([{ RemoteDevices }, { IntercomOutbound }, { IntercomInspection }, { IntercomTools }]) => {
-          const devices = new RemoteDevices(config, child);
-          const outbound = new IntercomOutbound(
-            {
-              pi,
-              lifecycle,
-              connection,
-              devices,
-            },
-            config,
-          );
-          const inspection = new IntercomInspection(journal, devices);
-          return new IntercomTools({ connection, outbound, inspection });
-        },
-      )
-      .catch((error: unknown) => {
-        toolsPromise = undefined;
-        throw error;
-      });
+    ]).then(
+      ([{ RemoteDevices }, { IntercomOutbound }, { IntercomInspection }, { IntercomTools }]) => {
+        const devices = new RemoteDevices(config, child);
+        const outbound = new IntercomOutbound(
+          {
+            pi,
+            lifecycle,
+            connection,
+            devices,
+          },
+          config,
+        );
+        const inspection = new IntercomInspection(journal, devices);
+        return new IntercomTools({ connection, outbound, inspection });
+      },
+    );
     return toolsPromise;
   };
   pi.on("session_start", () => {
     // Pin the current package's tool modules without connecting to Intercom.
-    void loadTools().catch(() => undefined);
+    void loadTools().catch((error: unknown) => {
+      reporter.report(
+        "intercom-tool-warmup",
+        `Intercom tool warmup: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
   });
   new IntercomSessionEvents(pi, {
     lifecycle,

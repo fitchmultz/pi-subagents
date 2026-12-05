@@ -38,22 +38,15 @@ export interface AgentUI {
   readonly compactCards?: CompactCards;
 }
 
-// Memoize lazy imports so session_start warmup and concurrent runtime calls share one in-flight
-// promise (preventing Jiti moduleCache:false concurrent-import races) while retrying on rejection.
+// Memoize lazy imports so session_start warmup and concurrent runtime calls share one promise
+// (preventing Jiti moduleCache:false concurrent-import races). Retain rejected promises instead
+// of retrying: after a mid-evaluation throw, Jiti's moduleCache:false parent cache can return an
+// empty `{}` namespace on a second import rather than rethrowing the original error.
 function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
   let pending: Promise<T> | undefined;
   return () => {
-    if (pending !== undefined) {
-      return pending;
-    }
-    const next = load().catch((error: unknown) => {
-      if (pending === next) {
-        pending = undefined;
-      }
-      throw error;
-    });
-    pending = next;
-    return next;
+    pending ??= load();
+    return pending;
   };
 }
 
@@ -76,12 +69,19 @@ const tuiAgentModules = {
   observeScreen: lazyModule(() => import("./observe-screen.ts")),
 };
 
-function warmAgentModules(mode: ExtensionContext["mode"]): void {
-  const loaders: ReadonlyArray<() => Promise<unknown>> = [
-    ...Object.values(agentModules),
-    ...(mode === "tui" ? Object.values(tuiAgentModules) : []),
+function warmAgentModules(mode: ExtensionContext["mode"], reporter: BackgroundReporter): void {
+  const entries: ReadonlyArray<readonly [string, () => Promise<unknown>]> = [
+    ...Object.entries(agentModules),
+    ...(mode === "tui" ? Object.entries(tuiAgentModules) : []),
   ];
-  void Promise.all(loaders.map((load) => load())).catch(() => undefined);
+  for (const [name, load] of entries) {
+    void load().catch((error: unknown) => {
+      reporter.report(
+        `agent-module-warmup:${name}`,
+        `Agent module warmup (${name}): ${errorText(error)}`,
+      );
+    });
+  }
 }
 
 class AgentRuntime {
@@ -103,8 +103,10 @@ class AgentRuntime {
     this.pi = pi;
     this.uiObserver = ui?.Observer;
     this.compactCards = ui?.compactCards;
-    this.overseer = new OverseerController(pi, () =>
-      this.attachment.kind === "attached" ? this.base : undefined,
+    this.overseer = new OverseerController(
+      pi,
+      () => (this.attachment.kind === "attached" ? this.base : undefined),
+      () => agentModules.overseerParentSkeptic(),
     );
   }
   private get binding(): AttachmentBinding {
@@ -153,7 +155,7 @@ class AgentRuntime {
         // loadSDK() falls back to explicit package resolution if background preload fails.
       });
       // Cache this session's modules before an in-place package update can replace them.
-      warmAgentModules(context.mode);
+      warmAgentModules(context.mode, this.reporter);
     }
     const owner = context.sessionManager.getSessionId();
     const host = managedHost(context);
@@ -238,7 +240,7 @@ class AgentRuntime {
           ? undefined
           : class TrackedObserver extends ObserverBase {
               constructor(ctx: ExtensionContext, base: string, changed: () => void) {
-                super(ctx, base, changed);
+                super(ctx, base, changed, () => tuiAgentModules.observeScreen());
                 setObserver(this);
               }
               override dispose(): void {
