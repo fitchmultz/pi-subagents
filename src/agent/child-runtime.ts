@@ -104,7 +104,7 @@ type BranchReader = {
   ) => readonly SessionEntry[];
 };
 
-function parentToolDeclarations(
+function parentGuardedToolDeclarations(
   sessionManager: BranchReader,
   { getCurrentTools }: HostTools,
 ): ReadonlyMap<string, Tool | undefined> {
@@ -115,33 +115,45 @@ function parentToolDeclarations(
     );
   return messages.length === 0
     ? new Map([...CHILD_GUARDED_TOOLS].map((name) => [name, undefined]))
-    : new Map(getCurrentTools(messages).map((tool) => [tool.name, tool]));
+    : new Map(
+        getCurrentTools(messages)
+          .filter(({ name }) => CHILD_GUARDED_TOOLS.has(name))
+          .map((tool) => [tool.name, tool]),
+      );
 }
 
-function reconcileExtensionTools(
+function unannotatedGuardedDescription({ name, description }: Tool): string {
+  // The transcript contains the final declaration. Pi's Codemode loadout adds this
+  // footer again when it prepares the child's registered tools.
+  const footer = description.lastIndexOf(`\n\nCodemode: \`tools.${name}(args)\` resolves to `);
+  return footer < 0 ? description : description.slice(0, footer);
+}
+
+function reconcileGuardedTools(
   extension: Extension,
   preserved: ReadonlyMap<string, Tool | undefined>,
   { declarationsEqual }: HostTools,
 ): boolean {
   let changed = false;
-  for (const [name, registered] of extension.tools) {
-    const current = registered.definition.exposure ?? "direct";
-    let target = current;
-    if (CHILD_GUARDED_TOOLS.has(name)) {
-      target = preserved.has(name) ? "direct" : "hidden";
+  // Leave runnable tools alone. Pi's loadout regenerates matching declarations
+  // without a delta and publishes the child's actual declaration when it differs.
+  for (const name of CHILD_GUARDED_TOOLS) {
+    const registered = extension.tools.get(name);
+    if (registered === undefined) {
+      continue;
     }
+    const definition = registered.definition;
+    const exposure = preserved.has(name) ? "direct" : "hidden";
     const parent = preserved.get(name);
-    if (
-      current !== target ||
-      (parent !== undefined && !declarationsEqual(registered.definition, parent))
-    ) {
-      const { constrainedSampling: _sampling, ...local } = registered.definition;
+    const description =
+      parent !== undefined &&
+      declarationsEqual({ ...definition, description: parent.description }, parent)
+        ? unannotatedGuardedDescription(parent)
+        : definition.description;
+    if ((definition.exposure ?? "direct") !== exposure || definition.description !== description) {
       extension.tools.set(name, {
         ...registered,
-        definition: {
-          ...(parent === undefined ? registered.definition : { ...local, ...parent }),
-          exposure: target,
-        },
+        definition: { ...definition, description, exposure },
       });
       changed = true;
     }
@@ -157,7 +169,7 @@ function reconcileForkTools(
 ): void {
   let changed = false;
   for (const extension of extensions) {
-    if (reconcileExtensionTools(extension, preserved, tools)) {
+    if (reconcileGuardedTools(extension, preserved, tools)) {
       changed = true;
     }
   }
@@ -181,6 +193,7 @@ function registerMissingAskQuestion(
   pi.registerTool({
     ...parentAsk,
     label: "Ask Question",
+    description: unannotatedGuardedDescription(parentAsk),
     execute: () => Promise.reject(new Error(ASK_QUESTION_BLOCKED)),
   });
   return () => {
@@ -378,7 +391,7 @@ export function childRuntime(
     exposeChildTools(services.settingsManager);
     const tools = await loadHostTools(launch.sdk);
     const preservedTools = shouldPreserveParentTools(launch, model, tools.getMidConvoToolSupport)
-      ? parentToolDeclarations(sessionManager, tools)
+      ? parentGuardedToolDeclarations(sessionManager, tools)
       : new Map<string, Tool>();
     const activateAskQuestion = registerMissingAskQuestion(
       guardedTools.api,
