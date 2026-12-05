@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.97 - 2026-12-05
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(dev): mention /reload in warmup errors and add local test:fork runner (PSA-241) (#550) ([fc4535c](https://github.com/fitchmultz/pi-subagents/commit/fc4535c806c03f0b801bc21be0f558ca7656ca50))
+
+### What's Changed
+
+- feat(dev): mention /reload in warmup errors and add local test:fork runner (PSA-241) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/550
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.96...v0.52.97
+
 ## 0.52.96 - 2026-12-05
 
 <!-- npm-release:unreleased:start -->
