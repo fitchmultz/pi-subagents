@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## 0.52.96 - 2026-12-05
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.95 from da1ca16213f5c7678ed6202b5099f6409634f6d8. Includes all changes since v0.52.94; the original release records remain unchanged.
+
+- fix(intercom-broker): restore PID file before socket on rollback and await both inodes (#549) ([72c6816](https://github.com/fitchmultz/pi-subagents/commit/72c68162b7e80cedbac430109d0615511c969325))
+
+### What's Changed
+
+- test(single-agent): register change_dir in invalid cwd owner fixture by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/548
+- fix: harden pre-readiness cancel, warm session modules, and bound fallback card preview (PSA-240) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/547
+- fix(intercom-broker): restore PID file before socket on rollback and await both inodes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/549
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.94...v0.52.96
+
 ## 0.52.95 - 2026-12-05
 
 <!-- npm-release:unreleased:start -->
