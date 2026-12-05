@@ -482,8 +482,14 @@ try {
   fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(tempDir, "node_modules"));
   const originalLaunch = fs.readFileSync(modulePath("agent/launch.ts"), "utf8");
   const originalTools = fs.readFileSync(modulePath("pi-intercom/tools.ts"), "utf8");
-  fs.writeFileSync(modulePath("agent/launch.ts"), 'throw new Error("boom-launch-warmup");\\n');
-  fs.writeFileSync(modulePath("pi-intercom/tools.ts"), 'throw new Error("boom-intercom-warmup");\\n');
+  fs.writeFileSync(
+    modulePath("agent/launch.ts"),
+    originalLaunch + '\\nthrow new Error("boom-launch-warmup");\\n',
+  );
+  fs.writeFileSync(
+    modulePath("pi-intercom/tools.ts"),
+    originalTools + '\\nthrow new Error("boom-intercom-warmup");\\n',
+  );
 
   const core = createFauxCore({
     api: "anthropic-messages",
