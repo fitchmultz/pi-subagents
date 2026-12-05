@@ -295,7 +295,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 
-const mode = process.argv[1];
+const mode = process.env.PROBE_MODE;
 const deferred = [
   "agent/completion-coordinator.ts",
   "agent/launch.ts",
@@ -401,25 +401,54 @@ try {
 }
 `;
       for (const mode of ["rpc", "tui"]) {
-        const result = spawnSync(
-          process.execPath,
-          ["--input-type=module", "-e", probeScript, mode],
-          {
-            cwd: REPO_ROOT,
-            env: {
-              ...process.env,
-              PI_INTERCOM_RUNTIME_DIR: path.join(os.tmpdir(), `ps-ic-${process.pid}`),
-            },
-            encoding: "utf8",
-            timeout: 30_000,
+        const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+          cwd: REPO_ROOT,
+          env: {
+            ...process.env,
+            PROBE_MODE: mode,
+            PI_INTERCOM_RUNTIME_DIR: path.join(os.tmpdir(), `ps-ic-${process.pid}`),
           },
-        );
+          encoding: "utf8",
+          timeout: 30_000,
+        });
         assert.equal(
           result.status,
           0,
           `${mode} lazy factory probe failed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
         );
       }
+    },
+  );
+
+  nodeIt(
+    "keeps every lazy local import in agent and intercom entrypoints inside session warmup",
+    () => {
+      const lazyImports = (file: string): string[] => {
+        const source = fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
+        return [...source.matchAll(/\bimport\("\.\/([^"]+)"\)/g)].map((match) => match[1] ?? "");
+      };
+      const agentSource = fs.readFileSync(path.join(REPO_ROOT, "src/agent/index.ts"), "utf8");
+      const agentTables = agentSource.match(
+        /const agentModules = \{[\s\S]*?\};\s*const tuiAgentModules = \{[\s\S]*?\};/,
+      );
+      assert.ok(agentTables !== null, "expected agentModules and tuiAgentModules tables");
+      const warmedAgentImports = [...agentTables[0].matchAll(/\bimport\("\.\/([^"]+)"\)/g)].map(
+        (match) => match[1] ?? "",
+      );
+      assert.deepEqual(lazyImports("src/agent/index.ts"), warmedAgentImports);
+
+      const intercomSource = fs.readFileSync(
+        path.join(REPO_ROOT, "src/pi-intercom/index.ts"),
+        "utf8",
+      );
+      const intercomLoader = intercomSource.match(
+        /const loadTools = \(\)[\s\S]*?return toolsPromise;\s*\};/,
+      );
+      assert.ok(intercomLoader !== null, "expected intercom loadTools loader");
+      const warmedIntercomImports = [
+        ...intercomLoader[0].matchAll(/\bimport\("\.\/([^"]+)"\)/g),
+      ].map((match) => match[1] ?? "");
+      assert.deepEqual(lazyImports("src/pi-intercom/index.ts"), warmedIntercomImports);
     },
   );
 });

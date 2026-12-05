@@ -38,6 +38,52 @@ export interface AgentUI {
   readonly compactCards?: CompactCards;
 }
 
+// Memoize lazy imports so session_start warmup and concurrent runtime calls share one in-flight
+// promise (preventing Jiti moduleCache:false concurrent-import races) while retrying on rejection.
+function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
+  let pending: Promise<T> | undefined;
+  return () => {
+    if (pending !== undefined) {
+      return pending;
+    }
+    const next = load().catch((error: unknown) => {
+      if (pending === next) {
+        pending = undefined;
+      }
+      throw error;
+    });
+    pending = next;
+    return next;
+  };
+}
+
+const agentModules = {
+  completionCoordinator: lazyModule(() => import("./completion-coordinator.ts")),
+  cwd: lazyModule(() => import("./cwd.ts")),
+  launch: lazyModule(() => import("./launch.ts")),
+  notifications: lazyModule(() => import("./notifications.ts")),
+  overseerParentSkeptic: lazyModule(() => import("./overseer-parent-skeptic.ts")),
+  process: lazyModule(() => import("./process.ts")),
+  runControls: lazyModule(() => import("./run-controls.ts")),
+  saved: lazyModule(() => import("./saved.ts")),
+  shutdown: lazyModule(() => import("./shutdown.ts")),
+  storage: lazyModule(() => import("./storage.ts")),
+  view: lazyModule(() => import("./view.ts")),
+};
+
+const tuiAgentModules = {
+  observe: lazyModule(() => import("./observe.ts")),
+  observeScreen: lazyModule(() => import("./observe-screen.ts")),
+};
+
+function warmAgentModules(mode: ExtensionContext["mode"]): void {
+  const loaders: ReadonlyArray<() => Promise<unknown>> = [
+    ...Object.values(agentModules),
+    ...(mode === "tui" ? Object.values(tuiAgentModules) : []),
+  ];
+  void Promise.all(loaders.map((load) => load())).catch(() => undefined);
+}
+
 class AgentRuntime {
   private readonly runtime = randomUUID();
   private attachment: AttachmentState = { kind: "detached" };
@@ -107,17 +153,7 @@ class AgentRuntime {
         // loadSDK() falls back to explicit package resolution if background preload fails.
       });
       // Cache this session's modules before an in-place package update can replace them.
-      void Promise.all([
-        import("./completion-coordinator.ts"),
-        import("./cwd.ts"),
-        import("./run-controls.ts"),
-        import("./launch.ts"),
-        import("./saved.ts"),
-        import("./shutdown.ts"),
-        import("./overseer-parent-skeptic.ts"),
-        this.loadObserverBase(context.mode),
-        ...(context.mode === "tui" ? [import("./observe-screen.ts")] : []),
-      ]).catch(() => undefined);
+      warmAgentModules(context.mode);
     }
     const owner = context.sessionManager.getSessionId();
     const host = managedHost(context);
@@ -166,7 +202,7 @@ class AgentRuntime {
     if (mode !== "tui") {
       return Promise.resolve(undefined);
     }
-    return import("./observe.ts").then((module) => module.Observer);
+    return tuiAgentModules.observe().then((module) => module.Observer);
   }
   private async attach(binding: AttachmentBinding): Promise<void> {
     this.completion?.close();
@@ -180,8 +216,8 @@ class AgentRuntime {
       }
       const [, { CompletionCoordinator }, { settle }, ObserverBase] = await Promise.all([
         fs.promises.mkdir(binding.base, { recursive: true, mode: 0o700 }),
-        import("./completion-coordinator.ts"),
-        import("./notifications.ts"),
+        agentModules.completionCoordinator(),
+        agentModules.notifications(),
         this.loadObserverBase(binding.context.mode),
       ]);
       publishAttachment(
@@ -233,7 +269,7 @@ class AgentRuntime {
     };
     const mode = shutdownMode(event);
     if (mode === "release") {
-      const { releaseOwnerAttachment } = await import("./run-controls.ts");
+      const { releaseOwnerAttachment } = await agentModules.runControls();
       await releaseOwnerAttachment({
         ...options,
         report: (message) => this.reporter.report(undefined, message),
@@ -276,7 +312,7 @@ class AgentRuntime {
       await releaseCurrent();
       return;
     }
-    const { releaseRetainedAttachments } = await import("./run-controls.ts");
+    const { releaseRetainedAttachments } = await agentModules.runControls();
     const results = await Promise.allSettled([
       releaseCurrent(),
       releaseRetainedAttachments(this.runtime, (message) =>
@@ -291,7 +327,7 @@ class AgentRuntime {
     }
   }
   private async stop(binding: AttachmentBinding, launch: Launch): Promise<void> {
-    const { stopRun } = await import("./shutdown.ts");
+    const { stopRun } = await agentModules.shutdown();
     if (
       this.stopping ||
       this.attachment.kind === "detached" ||
@@ -316,9 +352,9 @@ class AgentRuntime {
   ) {
     await this.attachedOwner();
     const [{ executeOwnerDelegate }, { prepareLaunch }, { executionCwd }] = await Promise.all([
-      import("./run-controls.ts"),
-      import("./launch.ts"),
-      import("./cwd.ts"),
+      agentModules.runControls(),
+      agentModules.launch(),
+      agentModules.cwd(),
     ]);
     return executeOwnerDelegate({
       base: this.base,
@@ -357,11 +393,11 @@ class AgentRuntime {
       { renderReceipt },
       { executionCwd, resolveDelegatedCwd },
     ] = await Promise.all([
-      import("./process.ts"),
-      import("./saved.ts"),
-      import("./storage.ts"),
-      import("./view.ts"),
-      import("./cwd.ts"),
+      agentModules.process(),
+      agentModules.saved(),
+      agentModules.storage(),
+      agentModules.view(),
+      agentModules.cwd(),
     ]);
     const cwd =
       input.cwd !== undefined
@@ -387,8 +423,8 @@ class AgentRuntime {
   private async runs(input: RunsInput, context: ExtensionContext) {
     await this.attachedOwner();
     const [{ executeOwnerRuns }, { executionCwd }] = await Promise.all([
-      import("./run-controls.ts"),
-      import("./cwd.ts"),
+      agentModules.runControls(),
+      agentModules.cwd(),
     ]);
     return executeOwnerRuns(
       {
