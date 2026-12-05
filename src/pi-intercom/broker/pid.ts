@@ -250,8 +250,10 @@ export class BrokerPublication {
   }
 
   rollback(): void {
-    restoreEndpoint(this.boundPath, this.socketPath, this.identity);
+    // Restore the PID file before the socket (LIFO inverse of switchListener -> commit)
+    // so a concurrent starter never observes a dead candidate PID alongside the restored live socket.
     restoreEndpoint(this.temp, this.pidPath, fstatSync(this.pidFd, { bigint: true }));
+    restoreEndpoint(this.boundPath, this.socketPath, this.identity);
   }
 
   commit(pid: number): void {
