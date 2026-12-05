@@ -108,6 +108,9 @@ function packageManifest(root: string): UnknownRecord | undefined {
   return isRecord(value) && value.name === PACKAGE_NAME ? value : undefined;
 }
 function packageEntryRoot(entry: string): string | undefined {
+  if (!fs.existsSync(entry)) {
+    return undefined;
+  }
   let directory = path.dirname(fs.realpathSync(entry));
   while (directory !== path.dirname(directory)) {
     if (packageManifest(directory) !== undefined) {

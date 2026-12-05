@@ -193,6 +193,10 @@ const validSpec = (s: string): boolean => {
   return i > 0 && i < s.length - 1 && !/\s/u.test(s);
 };
 
+type ParentSkepticModule = {
+  readonly attachParentSkeptic: (pi: ExtensionAPI, getState: () => OverseerState) => void;
+};
+
 export class OverseerController {
   private state: OverseerState = {
     enabled: false,
@@ -203,10 +207,17 @@ export class OverseerController {
   private skepticPromise: Promise<void> | undefined;
   private readonly pi: ExtensionAPI;
   private readonly attachedBase: (() => string | undefined) | undefined;
+  private readonly loadParentSkeptic: () => Promise<ParentSkepticModule>;
 
-  constructor(pi: ExtensionAPI, attachedBase?: () => string | undefined) {
+  constructor(
+    pi: ExtensionAPI,
+    attachedBase?: () => string | undefined,
+    loadParentSkeptic: () => Promise<ParentSkepticModule> = () =>
+      import("./overseer-parent-skeptic.ts"),
+  ) {
     this.pi = pi;
     this.attachedBase = attachedBase;
+    this.loadParentSkeptic = loadParentSkeptic;
   }
 
   private ensureParentSkeptic(): Promise<void> {
@@ -214,14 +225,10 @@ export class OverseerController {
       return Promise.resolve();
     }
     this.skepticPromise ??= (async () => {
-      try {
-        const { attachParentSkeptic } = await import("./overseer-parent-skeptic.ts");
-        if (!this.skepticAttached) {
-          this.skepticAttached = true;
-          attachParentSkeptic(this.pi, () => this.state);
-        }
-      } finally {
-        this.skepticPromise = undefined;
+      const { attachParentSkeptic } = await this.loadParentSkeptic();
+      if (!this.skepticAttached) {
+        this.skepticAttached = true;
+        attachParentSkeptic(this.pi, () => this.state);
       }
     })();
     return this.skepticPromise;

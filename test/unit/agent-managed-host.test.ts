@@ -20,7 +20,12 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
 import type { BackgroundWork } from "../../src/agent/background-work.ts";
-import { attachmentSchema, type Launch, type Result } from "../../src/agent/contracts.ts";
+import {
+  attachmentSchema,
+  commandSchema,
+  type Launch,
+  type Result,
+} from "../../src/agent/contracts.ts";
 import { prepareLaunch, type LaunchContext } from "../../src/agent/launch.ts";
 import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
@@ -499,17 +504,16 @@ nodeTest(
 );
 
 nodeTest(
-  "background_work marks subagent runs survivesRestart: true under a managed fork host",
+  "background_work lets a restarting launcher cancel before readiness, but refuses a foreign live launcher",
   async (t) => {
     const sessionId = "bg-work-managed";
     const base = ownerDirectory(getPiAgentDir(), sessionId);
     const ready = Promise.withResolvers<boolean>();
-    const managed = await worker(t, sessionId, {
-      owner: { pid: process.ppid },
-      ready: ready.promise,
-    });
+    const owner = { pid: process.ppid };
+    const first = await worker(t, sessionId, { owner, ready: Promise.resolve(true) });
+    fs.mkdirSync(path.dirname(first.sessionFile), { recursive: true });
     fs.writeFileSync(
-      managed.sessionFile,
+      first.sessionFile,
       `${JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: "2026-01-01T00:00:00.000Z", cwd: process.cwd() })}\n`,
     );
     const sleeper = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
@@ -528,10 +532,34 @@ nodeTest(
       token: "tok-managed",
     });
 
-    await managed.start();
-    // Even before readiness resolves, a managed host retains children across restart handoff.
+    await first.start();
+    await until(() => attachment(sessionId)?.attached === true, "first main attachment", 5_000);
+    const original = attachment(sessionId);
+    assert.equal(original?.pid, owner.pid);
+    const foreign = await worker(t, sessionId, {
+      owner: { pid: process.pid },
+      ready: Promise.withResolvers<boolean>().promise,
+    });
+    await foreign.start();
+    const [foreignItem] = await foreign.backgroundWork();
+    assert.ok(foreignItem !== undefined);
+    await assert.rejects(foreignItem.cancel(), /Another live main is attached to this session/);
+    const commands = path.join(conversation(base, running), "commands");
+    assert.equal(fs.existsSync(commands), false, "foreign worker must not queue a stop");
     assert.deepEqual(
-      (await managed.backgroundWork()).map(({ id, description, survivesRestart }) => ({
+      (await first.backgroundWork()).map(({ id }) => id),
+      [running.id],
+    );
+    assert.deepEqual(attachment(sessionId), original);
+    await foreign.shutdown("handoff");
+    await first.shutdown("handoff");
+
+    const managed = await worker(t, sessionId, { owner, ready: ready.promise });
+    await managed.start(first.sessionFile, "resume");
+    assert.deepEqual(attachment(sessionId), original, "replacement has not yet attached");
+    const inherited = await managed.backgroundWork();
+    assert.deepEqual(
+      inherited.map(({ id, description, survivesRestart }) => ({
         id,
         description,
         survivesRestart,
@@ -539,12 +567,29 @@ nodeTest(
       [{ id: "run-managed", description: "Subagent run-managed", survivesRestart: true }],
     );
 
-    ready.resolve(true);
-    await until(() => attachment(sessionId) !== undefined, "managed attachment", 5_000);
-    assert.deepEqual(
-      (await managed.backgroundWork()).map(({ id, survivesRestart }) => ({ id, survivesRestart })),
-      [{ id: "run-managed", survivesRestart: true }],
+    const [inheritedItem] = inherited;
+    assert.ok(inheritedItem !== undefined);
+    await inheritedItem.cancel();
+    const [stopFile, ...otherCommands] = fs.readdirSync(commands);
+    assert.ok(stopFile !== undefined);
+    assert.deepEqual(otherCommands, []);
+    const command = read(path.join(commands, stopFile), commandSchema);
+    assert.equal(command?.action, "stop");
+    assert.equal(command.actorToken, "tok-managed");
+    await until(
+      () => sleeper.exitCode !== null || sleeper.signalCode !== null,
+      "inherited actor exits before readiness",
+      5_000,
     );
+
+    ready.resolve(true);
+    await until(
+      () => attachment(sessionId)?.generation !== original.generation,
+      "replacement attachment",
+      5_000,
+    );
+    assert.equal(attachment(sessionId)?.attached, true);
+    assert.deepEqual(await managed.backgroundWork(), []);
 
     await managed.shutdown("handoff");
   },

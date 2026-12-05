@@ -151,7 +151,7 @@ async function launchChild(
     controller.abort();
     const notices: string[] = [];
     try {
-      stopRun(base, launch, undefined, (message) => {
+      stopRun(base, launch, (message) => {
         notices.push(message);
       });
     } catch {

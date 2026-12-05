@@ -15,6 +15,7 @@ import {
   truncateToWidth,
   type Component,
 } from "@earendil-works/pi-tui";
+import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.ts";
 import { actionText } from "./tui-action.ts";
 
 function preview(
@@ -36,15 +37,12 @@ function preview(
       if (cache?.width !== width) {
         const { visualLines, skippedCount } = truncateToVisualLines(
           content.render(width).join("\n"),
-          4,
+          COMPACT_PREVIEW_LINES,
           width,
           0,
           "start",
         );
-        const hint = theme.fg(
-          "dim",
-          `… ${skippedCount} more lines${expandHint === undefined ? "" : ` · ${expandHint}`}`,
-        );
+        const hint = theme.fg("dim", omittedLinesHint(skippedCount, expandHint));
         cache = {
           width,
           lines: skippedCount > 0 ? [...visualLines, truncateToWidth(hint, width)] : visualLines,
@@ -123,7 +121,7 @@ export function createCompactMessageRenderers(
           override render(width: number): readonly string[] {
             this.clear();
             const label = theme.fg("customMessageLabel", theme.bold(`[${type}]`));
-            if (markdown.render(width).length <= 4) {
+            if (markdown.render(width).length <= COMPACT_PREVIEW_LINES) {
               this.addChild(new Text(label, 0, 0));
             } else {
               const expanded = isExpanded();
