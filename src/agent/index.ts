@@ -42,6 +42,7 @@ export interface AgentUI {
 // (preventing Jiti moduleCache:false concurrent-import races). Retain rejected promises instead
 // of retrying: after a mid-evaluation throw, Jiti's moduleCache:false cache returns a partially
 // evaluated module with undefined exports instead of rethrowing (unjs/jiti#487).
+// /reload creates a fresh loader. A failed native ESM dependency may still need a restart.
 function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
   let pending: Promise<T> | undefined;
   return () => {
@@ -78,7 +79,7 @@ function warmAgentModules(mode: ExtensionContext["mode"], reporter: BackgroundRe
     void load().catch((error: unknown) => {
       reporter.report(
         `agent-module-warmup:${name}`,
-        `Agent module warmup (${name}): ${errorText(error)}. Restart Pi to retry.`,
+        `Agent module warmup (${name}): ${errorText(error)}. Try /reload in interactive Pi, or restart Pi to retry.`,
       );
     });
   }

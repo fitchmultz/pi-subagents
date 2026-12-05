@@ -22,6 +22,17 @@ Run narrow owner-boundary tests locally through `scripts/run-tests.mjs`. Full
 `npm run ci` belongs in hosted CI and includes package/install smokes and the
 complete suites. Keep the strict Oxlint/Oxfmt rules; see [code quality](code-quality.md).
 
+Bare `@earendil-works/*` and `typebox` imports default to the lockfile's official
+Pi dependencies (unless a test reads an inherited `PI_PACKAGE_DIR`). Use
+`npm run test:fork` to run the unit suite against Fitch Pi without changing
+`node_modules`, redirecting `@earendil-works/pi-*` and `typebox` to the fork build.
+To run one file, use
+`npm run test:fork -- test/unit/lazy-factory-startup.test.ts`.
+The runner uses the Fitch Pi installation reported by `pi --build-info`.
+To select a different build, pass `--fork-dir <path>` after `--` or set
+`PI_FORK_DIR` to a built Fitch Pi checkout or its `pi-coding-agent` package directory.
+Full fork integration qualification belongs to `npm run check:compat` and hosted CI.
+
 Builds compile into process-owned staging before replacing `dist`. If a publisher
 exits after retiring the previous build, later builds preserve its complete
 `.previous` tree until a new complete build publishes. A failed build reports

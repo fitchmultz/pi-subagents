@@ -128,6 +128,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     // Retain rejected promises instead of resetting toolsPromise: under Jiti's moduleCache:false
     // host loader, retrying a module that threw mid-evaluation returns a partially evaluated
     // module with undefined exports instead of rethrowing (unjs/jiti#487).
+    // /reload creates a fresh loader. A failed native ESM dependency may still need a restart.
     toolsPromise ??= Promise.all([
       import("./devices.ts"),
       import("./outbound.ts"),
@@ -156,7 +157,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     void loadTools().catch((error: unknown) => {
       reporter.report(
         "intercom-tool-warmup",
-        `Intercom tool warmup: ${error instanceof Error ? error.message : String(error)}. Restart Pi to retry.`,
+        `Intercom tool warmup: ${error instanceof Error ? error.message : String(error)}. Try /reload in interactive Pi, or restart Pi to retry.`,
       );
     });
   });
