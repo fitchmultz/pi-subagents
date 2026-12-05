@@ -153,6 +153,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
       });
     return toolsPromise;
   };
+  pi.on("session_start", () => {
+    // Pin the current package's tool modules without connecting to Intercom.
+    void loadTools().catch(() => undefined);
+  });
   new IntercomSessionEvents(pi, {
     lifecycle,
     connection,

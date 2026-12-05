@@ -297,6 +297,19 @@ async function continueRun(
   return continueSettled(ownerCtx, launch, { ...input, prompt: input.prompt });
 }
 
+function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {
+  const { base, ctx, report } = ownerCtx;
+  const { targets, command } = stopRun(base, launch, report);
+  return renderReceipt(base, launch, ctx, {
+    stopRequest: command,
+    stopAcknowledged: false,
+    note:
+      targets.length === 0
+        ? "No matching live actor or owned shell; process exit code remains unknown."
+        : "Stop requested; neither native admission nor process exit is implied.",
+  });
+}
+
 export async function executeOwnerRuns(
   ownerCtx: OwnerRunContext,
   input: RunsInput,
@@ -326,7 +339,7 @@ export async function executeOwnerRuns(
   }
   const launch = latest(base, original);
   if (input.action === "stop") {
-    return stopRun(base, launch, ctx, ownerCtx.report);
+    return stopOwnerRun(ownerCtx, launch);
   }
   return continueRun(ownerCtx, launch, input);
 }

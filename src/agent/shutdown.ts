@@ -1,47 +1,35 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { STOP_ESCALATION_TIMEOUT_MS, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { alive, requestStop, signalProcess } from "./process.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { launchAt, list } from "./storage.ts";
-import { renderReceipt } from "./view.ts";
 
 export function stopRun(
   base: string,
   launch: Launch,
-  ctx: ExtensionContext | undefined,
   report: (message: string) => void,
-): ReturnType<typeof renderReceipt> {
-  const { targets: live, command: id } = requestStop(base, launch);
+): ReturnType<typeof requestStop> {
+  const stop = requestStop(base, launch);
   // Only the live actor releases its pause on stop, after suppressing further model work.
-  if (id === undefined) {
+  if (stop.command === undefined) {
     resolveActiveEscalation(base, launch, "stopped");
   }
-  if (live.length === 0) {
-    notifyInventory(base, launch.id);
-    return renderReceipt(base, launch, ctx, {
-      stopAcknowledged: false,
-      note: "No matching live actor or owned shell; process exit code remains unknown.",
-    });
-  }
-  const escalation = setTimeout(() => {
-    try {
-      for (const target of live) {
-        signalProcess(target, "SIGKILL");
+  if (stop.targets.length > 0) {
+    const escalation = setTimeout(() => {
+      try {
+        for (const target of stop.targets) {
+          signalProcess(target, "SIGKILL");
+        }
+      } catch (error) {
+        report(`Agent stop escalation ${launch.id}: ${errorText(error)}`);
       }
-    } catch (error) {
-      report(`Agent stop escalation ${launch.id}: ${errorText(error)}`);
-    }
-  }, STOP_ESCALATION_TIMEOUT_MS);
-  escalation.unref();
+    }, STOP_ESCALATION_TIMEOUT_MS);
+    escalation.unref();
+  }
   notifyInventory(base, launch.id);
-  return renderReceipt(base, launch, ctx, {
-    stopRequest: id,
-    stopAcknowledged: false,
-    note: "Stop requested; neither native admission nor process exit is implied.",
-  });
+  return stop;
 }
 
 export async function stopChildren(

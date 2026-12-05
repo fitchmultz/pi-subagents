@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type {
   ExtensionAPI,
   MessageRenderer,
@@ -7,6 +8,7 @@ import type { Component } from "@earendil-works/pi-tui";
 import agents from "./agent/index.ts";
 import { hasRememberedSDK, isChild, rememberSDK } from "./agent/host.ts";
 import intercom from "./pi-intercom/index.ts";
+import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./shared/compact-card-preview.ts";
 import type * as CompactCardsMod from "./shared/compact-cards.ts";
 import type { CompactCards } from "./shared/compact-cards.ts";
 
@@ -25,23 +27,49 @@ function textContent(
     .join("\n");
 }
 
-const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+let graphemeSegmenter: Intl.Segmenter | undefined;
 
-// InteractiveMode awaits session_start (ensureLoaded()) before renderInitialMessages(), so
-// wrapPlainLines only serves direct SDK/unit renderResult calls invoked before session_start,
-// trading wide-grapheme column accuracy there to avoid eager @earendil-works/pi-tui startup cost.
+function upperBoundColumns(grapheme: string): number {
+  if (/^\p{RGI_Emoji}$/v.test(grapheme)) {
+    return 2;
+  }
+  // Pi can charge for several code points in one cluster (e.g. Indic conjuncts).
+  // Outside RGI emoji, each code point contributes at most two columns.
+  let columns = 0;
+  for (const char of grapheme) {
+    const code = char.charCodeAt(0);
+    if (code > 0x7f) {
+      columns += 2;
+    } else if (code >= 0x20 && code < 0x7f) {
+      columns += 1;
+    }
+  }
+  return columns;
+}
+
+// Direct SDK renders can run before session_start loads Pi's TUI components.
 function wrapPlainLines(text: string, width: number): string[] {
-  const maxWidth = Math.max(1, width);
+  if (width < 1) {
+    return [];
+  }
+  graphemeSegmenter ??= new Intl.Segmenter(undefined, { granularity: "grapheme" });
   const lines: string[] = [];
-  for (const rawLine of text.split("\n")) {
-    const graphemes = Array.from(graphemeSegmenter.segment(rawLine), (part) => part.segment);
-    if (graphemes.length <= maxWidth) {
-      lines.push(rawLine);
-      continue;
+  for (const rawLine of stripVTControlCharacters(text).replaceAll("\t", "   ").split("\n")) {
+    let line = "";
+    let columns = 0;
+    for (const { segment } of graphemeSegmenter.segment(rawLine)) {
+      const segmentWidth = upperBoundColumns(segment);
+      const fits = segmentWidth <= width;
+      const cells = fits ? segmentWidth : 1;
+      if (columns + cells > width) {
+        lines.push(line);
+        line = "";
+        columns = 0;
+      }
+      line += fits ? segment : "…";
+      columns += cells;
     }
-    for (let offset = 0; offset < graphemes.length; offset += maxWidth) {
-      lines.push(graphemes.slice(offset, offset + maxWidth).join(""));
-    }
+    lines.push(line);
   }
   return lines;
 }
@@ -102,9 +130,17 @@ function createCompactCardsBridge(): {
         if (component !== undefined) {
           return component.render(width);
         }
-        return wrapPlainLines(textContent(result.content), width).map((line) =>
-          theme.fg("toolOutput", line),
+        const lines = wrapPlainLines(textContent(result.content), width);
+        const preview = (options.expanded ? lines : lines.slice(0, COMPACT_PREVIEW_LINES)).map(
+          (line) => theme.fg("toolOutput", line),
         );
+        if (preview.length < lines.length) {
+          const hint = omittedLinesHint(lines.length - preview.length);
+          preview.push(
+            theme.fg("dim", hint.length > width ? `${hint.slice(0, width - 1)}…` : hint),
+          );
+        }
+        return preview;
       },
       invalidate() {
         resolve()?.invalidate();

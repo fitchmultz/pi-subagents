@@ -299,11 +299,13 @@ interactive TUI, model-latency or fleet claim.
 
 The parent extension factory now registers flags, commands, and tool stubs
 synchronously without awaiting `Promise.all(import(...))` at factory time. Heavy
-execution, observer, overseer, and intercom runtime modules defer to
-`session_start` or first tool/command activation, while `compact-cards` starts
-preloading in the background and settles on `session_start` (leaving Pi's native
-`CustomMessageComponent` default active until `compact-cards` resolves or on load
-error).
+execution, overseer, and Intercom tool modules warm in the background at
+`session_start`, as does the observer screen in TUI sessions. Warming these
+modules keeps later tool calls on the running session's version after an in-place
+upgrade. `compact-cards` starts preloading in the background and settles on
+`session_start`. Until it resolves, messages use Pi's default
+`CustomMessageComponent` and direct SDK tool results use a plain-text preview
+with a conservative column budget and no extra dependency.
 
 On macOS arm64 with Node v26.14.0 (busy host, load averages 56.6–74.7 across 18
 logical CPUs), one warmup pair and seven alternating A/B pairs per host compared

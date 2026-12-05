@@ -9,7 +9,7 @@ import type { Launch, Waiting } from "./contracts.ts";
 import type { loadSDK } from "./host.ts";
 import { actor, observeAlive } from "./process.ts";
 import { completionReceipts } from "./receipts.ts";
-import { readRunState, runStatus, type RunState } from "./run-state.ts";
+import type { readRunState as readState, RunState } from "./run-state.ts";
 import { latest, launchAt, list, write } from "./storage.ts";
 import { Wake } from "./wake.ts";
 
@@ -25,7 +25,7 @@ export interface SubagentBackgroundWorkInput {
   readonly owner: string;
   readonly sessionManager: ExtensionContext["sessionManager"];
   readonly survivesRestart: boolean;
-  readonly stop: (launch: Launch) => void;
+  readonly stop: (launch: Launch) => void | Promise<void>;
 }
 type PendingCandidate =
   | { readonly kind: "settled"; readonly launch: Launch }
@@ -38,7 +38,7 @@ type PendingCandidate =
 function toBackgroundWorkItem(
   launch: Launch,
   survivesRestart: boolean,
-  stop: (launch: Launch) => void,
+  stop: SubagentBackgroundWorkInput["stop"],
 ): BackgroundWork {
   const description =
     launch.name !== undefined && launch.name !== ""
@@ -52,11 +52,11 @@ function toBackgroundWorkItem(
   };
 }
 function collectPendingCandidates(
-  base: string,
-  owner: string,
+  { base, owner, sessionManager }: SubagentBackgroundWorkInput,
   ids: readonly string[],
-  receipts: ReadonlyMap<string, string | undefined>,
+  readRunState: typeof readState,
 ): PendingCandidate[] {
+  const receipts = completionReceipts(sessionManager, owner);
   const candidates: PendingCandidate[] = [];
   for (const id of ids) {
     // Skip already-published runs before touching launch.json or result.json on disk.
@@ -85,12 +85,13 @@ function collectPendingCandidates(
 export async function subagentBackgroundWork(
   input: SubagentBackgroundWorkInput,
 ): Promise<BackgroundWork[]> {
-  const ids = list(input.base);
+  const { base } = input;
+  const ids = list(base);
   if (ids.length === 0) {
     return [];
   }
-  const receipts = completionReceipts(input.sessionManager, input.owner);
-  const candidates = collectPendingCandidates(input.base, input.owner, ids, receipts);
+  const { readRunState, runStatus } = await import("./run-state.ts");
+  const candidates = collectPendingCandidates(input, ids, readRunState);
   const active = candidates.filter((candidate) => candidate.kind === "active");
   const live =
     active.length === 0 ? [] : await observeAlive(active.map((candidate) => candidate.claim));
@@ -99,7 +100,7 @@ export async function subagentBackgroundWork(
   for (const candidate of candidates) {
     const include =
       candidate.kind === "settled" ||
-      runStatus(input.base, candidate.launch, candidate.state, live[activeIndex++] === true) ===
+      runStatus(base, candidate.launch, candidate.state, live[activeIndex++] === true) ===
         "running";
     if (include) {
       work.push(toBackgroundWorkItem(candidate.launch, input.survivesRestart, input.stop));

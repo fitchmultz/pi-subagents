@@ -14,12 +14,14 @@ import {
   detachAttachment,
   publishAttachment,
   releasesAttachment,
+  withAttachmentOwner,
   type AttachmentBinding,
   type AttachmentState,
 } from "./attachment.ts";
 import { isChild, errorText, managedHost, preloadSDK, shutdownMode } from "./host.ts";
 import { serveParked } from "./parking.ts";
 import type { Attachment, Launch } from "./contracts.ts";
+import { ownIdentity } from "./process.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
 import { ownerDirectory } from "./storage.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
@@ -43,14 +45,6 @@ class AgentRuntime {
   private completion: CompletionCoordinator | undefined;
   private activeObserver: Observer | undefined;
   private settleRun: ((owner: string, hasPending: boolean) => boolean) | undefined;
-  private stopLoadedRun:
-    | ((
-        base: string,
-        launch: Launch,
-        ctx: ExtensionContext | undefined,
-        report: (message: string) => void,
-      ) => unknown)
-    | undefined;
   private attachmentTail: Promise<void> = Promise.resolve();
   private readonly shutdown = new AbortController();
   private readonly child = isChild();
@@ -112,6 +106,18 @@ class AgentRuntime {
       preloadSDK().catch(() => {
         // loadSDK() falls back to explicit package resolution if background preload fails.
       });
+      // Cache this session's modules before an in-place package update can replace them.
+      void Promise.all([
+        import("./completion-coordinator.ts"),
+        import("./cwd.ts"),
+        import("./run-controls.ts"),
+        import("./launch.ts"),
+        import("./saved.ts"),
+        import("./shutdown.ts"),
+        import("./overseer-parent-skeptic.ts"),
+        this.loadObserverBase(context.mode),
+        ...(context.mode === "tui" ? [import("./observe-screen.ts")] : []),
+      ]).catch(() => undefined);
     }
     const owner = context.sessionManager.getSessionId();
     const host = managedHost(context);
@@ -172,15 +178,12 @@ class AgentRuntime {
         this.attachment = { ...attaching, kind: "attached" };
         return;
       }
-      const [, { ownIdentity }, { CompletionCoordinator }, { settle }, { stopRun }, ObserverBase] =
-        await Promise.all([
-          fs.promises.mkdir(binding.base, { recursive: true, mode: 0o700 }),
-          import("./process.ts"),
-          import("./completion-coordinator.ts"),
-          import("./notifications.ts"),
-          import("./shutdown.ts"),
-          this.loadObserverBase(binding.context.mode),
-        ]);
+      const [, { CompletionCoordinator }, { settle }, ObserverBase] = await Promise.all([
+        fs.promises.mkdir(binding.base, { recursive: true, mode: 0o700 }),
+        import("./completion-coordinator.ts"),
+        import("./notifications.ts"),
+        this.loadObserverBase(binding.context.mode),
+      ]);
       publishAttachment(
         binding.base,
         ownIdentity(binding.host?.owner.pid),
@@ -191,7 +194,6 @@ class AgentRuntime {
         return;
       }
       this.settleRun = settle;
-      this.stopLoadedRun = stopRun;
       const setObserver = (observer: Observer | undefined): void => {
         this.activeObserver = observer;
       };
@@ -288,13 +290,24 @@ class AgentRuntime {
       }
     }
   }
-  private stop(launch: Launch) {
-    if (this.stopLoadedRun === undefined) {
-      throw new Error("Agent runtime is not attached.");
+  private async stop(binding: AttachmentBinding, launch: Launch): Promise<void> {
+    const { stopRun } = await import("./shutdown.ts");
+    if (
+      this.stopping ||
+      this.attachment.kind === "detached" ||
+      this.attachment.kind === "failed" ||
+      this.attachment.binding !== binding
+    ) {
+      return;
     }
-    return this.stopLoadedRun(this.base, launch, this.ctx, (message) =>
-      this.reporter.report(undefined, message),
-    );
+    const stop = (): void => {
+      stopRun(binding.base, launch, (message) => this.reporter.report(undefined, message));
+    };
+    if (this.attachment.kind === "attached") {
+      stop();
+    } else {
+      withAttachmentOwner(binding.base, ownIdentity(binding.host?.owner.pid), stop);
+    }
   }
   private async delegate(
     input: DelegateInput,
@@ -339,16 +352,16 @@ class AgentRuntime {
     }
     const [
       { ensureActor },
-      { executionCwd, resolveDelegatedCwd },
       { savedContinuation },
       { enqueue },
       { renderReceipt },
+      { executionCwd, resolveDelegatedCwd },
     ] = await Promise.all([
       import("./process.ts"),
-      import("./cwd.ts"),
       import("./saved.ts"),
       import("./storage.ts"),
       import("./view.ts"),
+      import("./cwd.ts"),
     ]);
     const cwd =
       input.cwd !== undefined
@@ -446,17 +459,14 @@ class AgentRuntime {
       ) {
         return;
       }
-      const { base, owner, context, host } = this.attachment.binding;
+      const binding = this.attachment.binding;
+      const { base, owner, context, host } = binding;
       return {
         base,
         owner,
         sessionManager: context.sessionManager,
         survivesRestart: host !== undefined,
-        stop: (launch) => {
-          if (!this.stopping && this.attachment.kind !== "detached") {
-            this.stop(launch);
-          }
-        },
+        stop: (launch) => this.stop(binding, launch),
       };
     });
     if (this.child) {

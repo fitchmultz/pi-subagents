@@ -282,12 +282,11 @@ export function forgetRetainedOwner(entry: RetainedOwner): void {
   }
 }
 
-/** Refuse a foreign live main before publishing this attachment's generation. */
-export function publishAttachment(
+/** Run a synchronous operation only while no other live main owns this attachment. */
+export function withAttachmentOwner(
   base: string,
   identity: Omit<ProcessIdentity, "token">,
-  generation: string,
-  managed: boolean,
+  operation: () => void,
 ): void {
   const lock = new OwnershipLock(base);
   try {
@@ -298,18 +297,29 @@ export function publishAttachment(
       (previous.pid !== identity.pid || previous.identity !== identity.identity) &&
       alive(previous)
     ) {
-      throw new Error("Another live main is attached to this session; this main did not attach.");
+      throw new Error("Another live main is attached to this session.");
     }
-    write(file, {
+    operation();
+  } finally {
+    lock.close();
+  }
+}
+
+export function publishAttachment(
+  base: string,
+  identity: Omit<ProcessIdentity, "token">,
+  generation: string,
+  managed: boolean,
+): void {
+  withAttachmentOwner(base, identity, () => {
+    write(path.join(base, "attachment.json"), {
       ...identity,
       generation,
       attached: true,
       ...(!managed && { lifetime: localLifetime() }),
     });
     retainedOwners().delete(path.resolve(base));
-  } finally {
-    lock.close();
-  }
+  });
 }
 
 const LIFETIME_KEY = Symbol.for("@fitchmultz/pi-subagents/attachment-lifetime");
