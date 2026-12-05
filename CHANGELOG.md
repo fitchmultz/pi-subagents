@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.93 - 2026-12-05
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor(agent): simplify fileless session handoffs (#545) ([3546260](https://github.com/fitchmultz/pi-subagents/commit/3546260241fdbdadab8c1014700d454bab62a160))
+
+### What's Changed
+
+- refactor(agent): simplify fileless session handoffs by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/545
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.92...v0.52.93
+
 ## 0.52.92 - 2026-12-04
 
 <!-- npm-release:unreleased:start -->
