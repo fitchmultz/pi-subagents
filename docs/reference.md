@@ -279,7 +279,9 @@ skipped, and an entry whose value is not an exposure sets none.
 - A child keeps the tools its conversation already declared. A
   `context: "fork"` child keeps the tools its main's conversation declared, and
   a child that `continue` starts again keeps the tools it declared or loaded
-  before. The map decides the tools that conversation never declared.
+  before. The map decides the tools that conversation never declared. If a
+  tool is registered differently in the child's project, Pi sends the child's
+  declaration so the model can call it with the correct arguments.
 - On Fitch Pi hosts whose `getMidConvoToolSupport` reports `"changes"`,
   `context: "fork"` children using Gemini 4 or later on `google-interactions`
   (except `google-ai-plan`) remove `delegate`, `agent_runs`, and `ask_question` through

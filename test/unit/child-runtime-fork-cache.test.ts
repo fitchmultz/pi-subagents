@@ -28,11 +28,12 @@ const capturedRequestValidator = compile(
       prompt: str(),
       declared: arr(str()),
       askDeclaration: opt(obj({ name: str(), description: str() }, { open: true })),
+      projectProbeInput: opt(str()),
       nativeToolSupport: opt(str()),
       systemMessages: arr(
         obj(
           {
-            toolsAdded: opt(arr(obj({ name: str() }, { open: true }))),
+            toolsAdded: opt(arr(obj({ name: str(), description: str() }, { open: true }))),
             toolsRemoved: opt(arr(obj({ name: str() }, { open: true }))),
           },
           { open: true },
@@ -64,12 +65,15 @@ export default function fixture(pi) {
       typeof user?.content === "string"
         ? user.content
         : (user?.content ?? []).map((block) => (block.type === "text" ? block.text : "")).join("");
+    const declarations = getCurrentTools(context.messages);
+    const projectProbeInput = declarations.find(({ name }) => name === "project_probe")?.parameters.required[0];
     fs.appendFileSync(
       ${JSON.stringify(logFile)},
       JSON.stringify({
         prompt,
-        declared: getCurrentTools(context.messages).map((t) => t.name),
-        askDeclaration: getCurrentTools(context.messages).find((t) => t.name === "ask_question"),
+        declared: declarations.map((t) => t.name),
+        askDeclaration: declarations.find((t) => t.name === "ask_question"),
+        projectProbeInput,
         nativeToolSupport: piAi.getMidConvoToolSupport?.(model),
         systemMessages,
       }) + "\\n",
@@ -110,9 +114,15 @@ export default function fixture(pi) {
         { stopReason: "toolUse" },
       );
     }
+    if (prompt === "TRY_PROJECT_TOOL" && results.length === 0) {
+      return fauxAssistantMessage(
+        [fauxToolCall("project_probe", { [projectProbeInput]: "tested" }, { id: "tc-project" })],
+        { stopReason: "toolUse" },
+      );
+    }
     if (
       prompt === "CHANGE_DIR" && results.length === 0 &&
-      getCurrentTools(context.messages).some((tool) => tool.name === "change_dir")
+      declarations.some((tool) => tool.name === "change_dir")
     ) {
       return fauxAssistantMessage(
         [fauxToolCall("change_dir", { path: ".." }, { id: "tc-cwd" })],
@@ -266,6 +276,32 @@ export default function fixture(pi) {
   fs.writeFileSync(file, source, "utf8");
 }
 
+function writeProjectTool(cwd: string, argument: "parentInput" | "childInput"): void {
+  const extensions = path.join(cwd, ".pi", "extensions");
+  fs.mkdirSync(extensions, { recursive: true });
+  fs.writeFileSync(
+    path.join(extensions, "project-probe.js"),
+    `
+const argument = ${JSON.stringify(argument)};
+export default (pi) => pi.registerTool({
+  name: "project_probe",
+  label: "Project probe",
+  description: "Use the current project's input",
+  parameters: {
+    type: "object",
+    properties: { [argument]: { type: "string" } },
+    required: [argument],
+    additionalProperties: false,
+  },
+  execute: async (_id, input) => {
+    if (typeof input[argument] !== "string") throw new Error("Missing project input: " + argument);
+    return { content: [{ type: "text", text: argument + ":" + input[argument] }], details: undefined };
+  },
+});
+`,
+  );
+}
+
 function readCapturedRequests(logFile: string) {
   const raw = fs.readFileSync(logFile, "utf8").trim();
   if (raw === "") {
@@ -413,6 +449,8 @@ async function runChildScenario(
     readonly parentHasUI?: boolean | undefined;
     readonly askExposureMode?: "dynamic-ui" | "always-direct" | "parent-only" | undefined;
     readonly reviseParentAsk?: boolean | undefined;
+    readonly codemode?: boolean | undefined;
+    readonly differentProject?: boolean | undefined;
   },
 ) {
   const prevAskMode = process.env.PI_TEST_ASK_EXPOSURE_MODE;
@@ -431,11 +469,16 @@ async function runChildScenario(
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-cache-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "project");
+  const parentCwd = options.differentProject === true ? path.join(root, "parent-project") : cwd;
   const agentDir = path.join(root, "agent");
   const parentDir = path.join(root, "parent");
   const runDir = path.join(root, "run");
   for (const dir of [cwd, agentDir, parentDir, runDir]) {
     fs.mkdirSync(dir, { recursive: true });
+  }
+  if (parentCwd !== cwd) {
+    writeProjectTool(parentCwd, "parentInput");
+    writeProjectTool(cwd, "childInput");
   }
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
@@ -450,7 +493,7 @@ async function runChildScenario(
       defaultProjectTrust: "always",
       retry: { enabled: false },
       compaction: { enabled: false },
-      defaultTools: ["+tool_search"],
+      defaultTools: options.codemode === true ? ["+tool_search", "+codemode"] : ["+tool_search"],
       subagents: {
         toolExposure: {
           exposure_probe: "deferred",
@@ -464,7 +507,7 @@ async function runChildScenario(
   let inherited: readonly unknown[] = [];
   if (options.context === "fork") {
     const parent = await runParentTurn(sdk, {
-      cwd,
+      cwd: parentCwd,
       agentDir,
       parentDir,
       provider: options.provider,
@@ -555,6 +598,64 @@ async function runChildScenario(
 }
 
 nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
+  nodeIt("keeps matching Codemode declarations without appending their hints again", async (t) => {
+    const { parentRequest, childRequests } = await runChildScenario(t, {
+      context: "fork",
+      provider: "fork-cache-google-generative-ai",
+      model: "gemini-4-neon",
+      prompt: "CODEMODE_FORK_TURN",
+      codemode: true,
+      reviseParentAsk: true,
+    });
+    const firstChild = childRequests[0];
+    assert.ok(parentRequest !== undefined && firstChild !== undefined);
+    assert.ok(
+      parentRequest.declared.includes("codemode") && firstChild.declared.includes("codemode"),
+    );
+    const parentTools = parentRequest.systemMessages.flatMap(({ toolsAdded }) => toolsAdded ?? []);
+    const childTools = firstChild.systemMessages.flatMap(({ toolsAdded }) => toolsAdded ?? []);
+    const delta = childTools.slice(parentTools.length);
+    for (const name of ["notes", "delegate", "agent_runs", "ask_question"]) {
+      const declaration = childTools.findLast((tool) => tool.name === name);
+      assert.ok(declaration !== undefined);
+      assert.equal(
+        [...declaration.description.matchAll(/\n\nCodemode: /gu)].length,
+        1,
+        `${name} must have exactly one Codemode hint`,
+      );
+      assert.deepEqual(
+        delta.filter((tool) => tool.name === name),
+        [],
+        `${name} must retain its parent declaration`,
+      );
+    }
+  });
+
+  nodeIt("advertises and executes the child project's schema for a same-name tool", async (t) => {
+    const { parentRequest, childRequests, toolResults } = await runChildScenario(t, {
+      context: "fork",
+      provider: "fork-cache-google-generative-ai",
+      model: "gemini-4-neon",
+      prompt: "TRY_PROJECT_TOOL",
+      differentProject: true,
+    });
+    assert.ok(parentRequest !== undefined);
+    assert.equal(parentRequest.projectProbeInput, "parentInput");
+    const firstChild = childRequests[0];
+    assert.ok(firstChild !== undefined);
+    const result = toolResults.find(({ toolCallId }) => toolCallId === "tc-project");
+    assert.equal(result?.isError, false, JSON.stringify(result?.content));
+    assert.equal(firstChild.projectProbeInput, "childInput");
+    assert.deepEqual(result.content, [{ type: "text", text: "childInput:tested" }]);
+    assert.ok(
+      firstChild.systemMessages
+        .slice(parentRequest.systemMessages.length)
+        .flatMap(({ toolsAdded }) => toolsAdded ?? [])
+        .some(({ name }) => name === "project_probe"),
+      "the child redeclares the conflicting inherited tool",
+    );
+  });
+
   for (const { provider } of GEMINI_PRESERVING_PROVIDERS) {
     nodeIt(`preserves and guards parent tools on a ${provider} fork`, async (t) => {
       const result = await runChildScenario(t, {
@@ -724,6 +825,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       model: "gemini-4-neon",
       prompt: "TRY_DELEGATE_AND_RUNS",
       askExposureMode: "parent-only",
+      codemode: true,
     });
     const firstChild = result.childRequests[0];
     const parentAsk = result.parentRequest?.askDeclaration;
