@@ -360,6 +360,13 @@ if (
       export default function(pi) {
         let ctx; pi.on('session_start',(_,c)=>{ctx=c;});
         pi.registerCommand('cwd',{handler:async()=>{}});
+        pi.registerTool({
+          name: 'change_dir',
+          label: 'change_dir',
+          description: 'change_dir',
+          parameters: { type: 'object', properties: {} },
+          async execute() { return { content: [], details: {} }; },
+        });
         for(const event of ['resolve','set']) pi.events.on('pi-change-working-dir:'+event+'-execution-cwd',r=>{
           if(!ctx || r.sessionManager!==ctx.sessionManager || ${JSON.stringify(invalid)}==='missing-resolver' || ${JSON.stringify(invalid)}==='wrong-owner') return;
           if(event==='set' && ${JSON.stringify(invalid)}==='missing-setter') return;
