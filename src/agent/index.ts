@@ -40,8 +40,8 @@ export interface AgentUI {
 
 // Memoize lazy imports so session_start warmup and concurrent runtime calls share one promise
 // (preventing Jiti moduleCache:false concurrent-import races). Retain rejected promises instead
-// of retrying: after a mid-evaluation throw, Jiti's moduleCache:false parent cache can return an
-// empty `{}` namespace on a second import rather than rethrowing the original error.
+// of retrying: after a mid-evaluation throw, Jiti's moduleCache:false cache returns a partially
+// evaluated module with undefined exports instead of rethrowing (unjs/jiti#487).
 function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
   let pending: Promise<T> | undefined;
   return () => {
@@ -78,7 +78,7 @@ function warmAgentModules(mode: ExtensionContext["mode"], reporter: BackgroundRe
     void load().catch((error: unknown) => {
       reporter.report(
         `agent-module-warmup:${name}`,
-        `Agent module warmup (${name}): ${errorText(error)}`,
+        `Agent module warmup (${name}): ${errorText(error)}. Restart Pi to retry.`,
       );
     });
   }

@@ -94,7 +94,8 @@ function createCompactCardsBridge(): {
       return Promise.resolve();
     }
     // Retain rejected promises instead of retrying: under Jiti's moduleCache:false loader,
-    // re-importing a module that threw mid-evaluation can return an empty `{}` namespace.
+    // re-importing a module that threw mid-evaluation returns a partially evaluated module
+    // with undefined exports instead of rethrowing (unjs/jiti#487).
     loading ??= (async () => {
       const cards = await import("./shared/compact-cards.ts");
       loaded = cards;

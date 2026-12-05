@@ -453,7 +453,7 @@ try {
   );
 
   nodeIt(
-    "reports warmup failures and retains rejected lazy imports instead of retrying into Jiti empty namespaces",
+    "reports warmup failures and retains rejected lazy imports instead of retrying into Jiti partial modules",
     () => {
       const probeScript = `
 import assert from "node:assert/strict";
@@ -542,16 +542,20 @@ try {
       await delay(25);
     }
     assert.ok(
-      agentErrors.some((line) => line.includes("boom-launch-warmup")),
+      agentErrors.some(
+        (line) => line.includes("boom-launch-warmup") && line.includes("Restart Pi to retry."),
+      ),
       "expected agent warmup failure to be reported, got: " + JSON.stringify(agentErrors),
     );
     assert.ok(
-      agentErrors.some((line) => line.includes("boom-intercom-warmup")),
+      agentErrors.some(
+        (line) => line.includes("boom-intercom-warmup") && line.includes("Restart Pi to retry."),
+      ),
       "expected intercom warmup failure to be reported, got: " + JSON.stringify(agentErrors),
     );
 
     // Repair the files on disk; retained rejection must still fail closed with the original error
-    // rather than retrying into Jiti's empty {} module namespace.
+    // rather than retrying into Jiti's partially evaluated module (unjs/jiti#487).
     fs.writeFileSync(modulePath("agent/launch.ts"), originalLaunch);
     fs.writeFileSync(modulePath("pi-intercom/tools.ts"), originalTools);
 

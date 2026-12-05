@@ -126,8 +126,8 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
   let toolsPromise: Promise<IntercomTools> | undefined;
   const loadTools = (): Promise<IntercomTools> => {
     // Retain rejected promises instead of resetting toolsPromise: under Jiti's moduleCache:false
-    // host loader, retrying a module that threw mid-evaluation can resolve to an empty `{}`
-    // namespace instead of rethrowing the original import error.
+    // host loader, retrying a module that threw mid-evaluation returns a partially evaluated
+    // module with undefined exports instead of rethrowing (unjs/jiti#487).
     toolsPromise ??= Promise.all([
       import("./devices.ts"),
       import("./outbound.ts"),
@@ -156,7 +156,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     void loadTools().catch((error: unknown) => {
       reporter.report(
         "intercom-tool-warmup",
-        `Intercom tool warmup: ${error instanceof Error ? error.message : String(error)}`,
+        `Intercom tool warmup: ${error instanceof Error ? error.message : String(error)}. Restart Pi to retry.`,
       );
     });
   });
