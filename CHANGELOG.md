@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## 0.52.95 - 2026-12-05
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- test(single-agent): register change_dir in invalid cwd owner fixture (#548) ([2818d7c](https://github.com/fitchmultz/pi-subagents/commit/2818d7cc5bd285729f36b7921d41b2048ddfa97a))
+
+### What's Changed
+
+- test(single-agent): register change_dir in invalid cwd owner fixture by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/548
+- fix: harden pre-readiness cancel, warm session modules, and bound fallback card preview (PSA-240) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/547
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.94...v0.52.95
+
 ## 0.52.94 - 2026-12-05
 
 <!-- npm-release:unreleased:start -->
