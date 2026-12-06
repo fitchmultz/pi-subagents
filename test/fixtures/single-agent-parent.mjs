@@ -1471,7 +1471,7 @@ function backgroundRun(/** @type {string} */ id) {
       .split("\n")
       .find((line) => line.startsWith(`${id} `)) ?? "";
   const escaped = (/** @type {string} */ text) => text.replaceAll(/[()[\]$.*|\\]/g, "\\$&");
-  const running = escaped(`${id} running - ${model} (unnamed) [waiting on `);
+  const running = `${escaped(`${id} running - ${model} (unnamed)`)}(?: \\[\\d+ turns?, \\d+ compactions?, \\$\\d+\\.\\d{2}\\])? ${escaped("[waiting on ")}`;
   const waitingRow =
     phase === "background-script"
       ? new RegExp(`^${running}"[^"\\n]+"\\]$`)
