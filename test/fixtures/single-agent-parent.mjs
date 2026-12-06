@@ -1566,15 +1566,16 @@ async function backgroundWork() {
   const [item] = first.work;
   assert.ok(item !== undefined);
   assert.equal(requestFor(prompt).tools?.includes("background_command"), true);
-  assert.deepEqual(
-    replyText(await run.inspect())
-      .split("\n")
-      .slice(4, 6),
-    [
-      `Waiting since ${new Date(first.since).toISOString().slice(0, 19)}Z on the child's own background work; the run ends when it does, and stop cancels it:`,
-      `  ${item.id}: ${JSON.stringify(item.description)}`,
-    ],
+  const inspectedLines = replyText(await run.inspect()).split("\n");
+  const waitingStart = inspectedLines.findIndex((line) => line.startsWith("Waiting since "));
+  assert.ok(
+    waitingStart >= 4,
+    `expected waiting header in inspect output:\n${inspectedLines.join("\n")}`,
   );
+  assert.deepEqual(inspectedLines.slice(waitingStart, waitingStart + 2), [
+    `Waiting since ${new Date(first.since).toISOString().slice(0, 19)}Z on the child's own background work; the run ends when it does, and stop cancels it:`,
+    `  ${item.id}: ${JSON.stringify(item.description)}`,
+  ]);
   if (phase === "background-stop") {
     await stopBackgroundWork(id, item.id);
     return;
