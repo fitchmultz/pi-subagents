@@ -12,6 +12,7 @@ import {
   contributionsSchema,
   resultSchema,
   telemetrySchema,
+  usageSchema,
   type AccountingState,
   type Contribution,
   type Launch,
@@ -22,6 +23,7 @@ import { read, runDirectory, write } from "./storage.ts";
 import { DirectoryWatch } from "./wake.ts";
 
 const contributionsValidator = compile(contributionsSchema);
+const usageValidator = compile(usageSchema);
 const emptyTelemetry: RunTelemetry = { turns: 0, compactions: 0, costUsd: 0 };
 
 /** The final reply and the active branch entries that still belong to its run. */
@@ -143,13 +145,85 @@ interface Entry {
 interface Prefix {
   stat: fs.BigIntStats;
   end: number;
-  header?: UnknownRecord;
+  header?: UnknownRecord | undefined;
   readonly entries: Entry[];
 }
 function identify(header: UnknownRecord, launch: Launch): void {
   if (header.type !== "session" || header.id !== launch.sessionId) {
     throw new Error("Foreign native usage journal identity.");
   }
+}
+/** Per-run incremental live telemetry state over validated prefix entries. */
+interface LiveAggregate {
+  readonly prefix?: Prefix | undefined;
+  readonly count: number;
+  readonly turns: number;
+  readonly compactions: number;
+  readonly costUsd: number;
+}
+function scanNewEntries(
+  fd: number,
+  initial: { readonly header?: UnknownRecord | undefined; readonly end: number },
+  launch: Launch,
+  callbacks: {
+    readonly onHeader: (header: UnknownRecord, end: number) => void;
+    readonly onEntry: (entry: Entry, end: number) => void;
+  },
+): void {
+  let hasHeader = initial.header !== undefined;
+  scanJournal(
+    fd,
+    (keys, root) =>
+      keys[0] !== "content" &&
+      keys[0] !== "details" &&
+      keys[0] !== "summary" &&
+      !(keys[0] === "message" && keys[1] === "content") &&
+      nativeProjection(keys, root),
+    ({ value, end }) => {
+      if (!hasHeader) {
+        identify(value, launch);
+        hasHeader = true;
+        callbacks.onHeader(value, end);
+        return;
+      }
+      if (typeof value.id !== "string" || typeof value.type !== "string") {
+        throw new Error("Missing native usage entry identity.");
+      }
+      const entry: Entry = {
+        id: value.id,
+        billing: billing(value),
+        turn:
+          value.type === "message" && isRecord(value.message) && value.message.role === "assistant",
+        compaction: value.type === "compaction",
+      };
+      callbacks.onEntry(entry, end);
+    },
+    { policy: "live", requireNewline: true, start: initial.end },
+  );
+}
+function accumulateLive(
+  entries: readonly Entry[],
+  start: number,
+  baseline: ReadonlySet<string>,
+  seed: RunTelemetry,
+): RunTelemetry {
+  let { turns, compactions, costUsd } = seed;
+  for (let i = start; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry === undefined || baseline.has(entry.id)) {
+      continue;
+    }
+    if (entry.billing === "missing") {
+      throw new Error("Required native usage is unavailable.");
+    }
+    if (entry.billing !== undefined) {
+      assertValid(usageValidator, entry.billing.usage);
+      costUsd += entry.billing.usage.cost.total;
+    }
+    turns += Number(entry.turn);
+    compactions += Number(entry.compaction);
+  }
+  return { turns, compactions, costUsd };
 }
 /** An unchanged or native v3 appended journal keeps its prefix; any other change rebuilds it. */
 function reusable(cached: Prefix | undefined, stat: fs.BigIntStats): Prefix {
@@ -216,39 +290,17 @@ export class UsageIndex {
         for (const entry of prefix.entries) {
           charge(entry);
         }
-        scanJournal(
-          fd,
-          (keys, root) =>
-            keys[0] !== "content" &&
-            keys[0] !== "details" &&
-            keys[0] !== "summary" &&
-            !(keys[0] === "message" && keys[1] === "content") &&
-            nativeProjection(keys, root),
-          ({ value, end }) => {
-            if (prefix.header === undefined) {
-              identify(value, launch);
-              prefix.header = value;
-              prefix.end = end;
-              return;
-            }
-            if (typeof value.id !== "string" || typeof value.type !== "string") {
-              throw new Error("Missing native usage entry identity.");
-            }
-            const entry = {
-              id: value.id,
-              billing: billing(value),
-              turn:
-                value.type === "message" &&
-                isRecord(value.message) &&
-                value.message.role === "assistant",
-              compaction: value.type === "compaction",
-            };
+        scanNewEntries(fd, prefix, launch, {
+          onHeader(header, end) {
+            prefix.header = header;
+            prefix.end = end;
+          },
+          onEntry(entry, end) {
             prefix.entries.push(entry);
             prefix.end = end;
             charge(entry);
           },
-          { policy: "live", requireNewline: true, start: prefix.end },
-        );
+        });
       } catch (error) {
         if (error !== reachedBoundary) {
           throw error;
@@ -277,9 +329,60 @@ export class UsageIndex {
     }
   }
 
+  /** Incrementally advance live telemetry over newly appended entries without rebuilding the billing ledger. */
+  private syncLive(
+    launch: Launch,
+    baseline: ReadonlySet<string>,
+    live: LiveAggregate,
+  ): { telemetry: RunTelemetry; live: LiveAggregate } {
+    const cached = this.prefix;
+    this.prefix = undefined;
+    const fd = fs.openSync(launch.sessionFile, "r");
+    try {
+      const stat = fs.fstatSync(fd, { bigint: true });
+      const prefix = reusable(cached, stat);
+      if (prefix.header !== undefined) {
+        identify(prefix.header, launch);
+      }
+      scanNewEntries(fd, prefix, launch, {
+        onHeader(header, end) {
+          prefix.header = header;
+          prefix.end = end;
+        },
+        onEntry(entry, end) {
+          prefix.entries.push(entry);
+          prefix.end = end;
+        },
+      });
+      if (journalStamp(fs.fstatSync(fd, { bigint: true })) !== journalStamp(stat)) {
+        throw new Error("Native usage journal changed while reading.");
+      }
+      if (prefix.header === undefined) {
+        throw new Error("Native terminal or session identity is not LF-published.");
+      }
+      const samePrefix = live.prefix === prefix;
+      const start = samePrefix ? live.count : 0;
+      const telemetry = accumulateLive(
+        prefix.entries,
+        start,
+        baseline,
+        samePrefix ? live : emptyTelemetry,
+      );
+      prefix.stat = stat;
+      this.prefix = prefix;
+      return {
+        telemetry,
+        live: { prefix, count: prefix.entries.length, ...telemetry },
+      };
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+
   /** Publish a small live snapshot from the same incremental index used at settlement. */
   watch(base: string, launch: Launch, baseline: ReadonlySet<string>): () => void {
     const file = telemetryFile(base, launch);
+    let live: LiveAggregate = { count: 0, turns: 0, compactions: 0, costUsd: 0 };
     let last: RunTelemetry | undefined;
     let stamp: string | undefined;
     const publish = (telemetry: RunTelemetry): void => {
@@ -302,7 +405,9 @@ export class UsageIndex {
         if (stamp === next) {
           return;
         }
-        publish(this.read(launch, baseline).telemetry);
+        const synced = this.syncLive(launch, baseline, live);
+        live = synced.live;
+        publish(synced.telemetry);
         stamp = next;
       } catch {
         // Passive telemetry must not change execution or settled accounting.

@@ -169,6 +169,25 @@ nodeTest(
       compactions: 1,
       costUsd: 10,
     });
+    const liveReply = manager.appendMessage({
+      role: "assistant",
+      content: [],
+      api: "faux",
+      provider: "p",
+      model: "m",
+      usage,
+      stopReason: "stop",
+      timestamp: 1.5,
+    });
+    await waitFor(
+      () => runTelemetry(dir, launch, undefined)?.turns === 1,
+      "the incremental live assistant turn snapshot",
+    );
+    assert.deepEqual(runTelemetry(dir, launch, undefined), {
+      turns: 1,
+      compactions: 1,
+      costUsd: 20,
+    });
     stop();
     const terminal = manager.appendMessage({
       role: "assistant",
@@ -203,11 +222,12 @@ nodeTest(
 
     const expected = [
       { id: `${launch.sessionId}:${compaction}`, provider: "p", model: "selected", usage },
+      { id: `${launch.sessionId}:${liveReply}`, provider: "p", model: "m", usage },
       { id: `${launch.sessionId}:${terminal}`, provider: "p", model: "m", usage },
       { id: `${launch.sessionId}:${postReply}`, provider: "p", model: "selected", usage },
       { id: `${launch.sessionId}:${skeptic.id}`, provider: "p", model: "judge", usage },
     ];
-    const telemetry = { turns: 1, compactions: 3, costUsd: 40 };
+    const telemetry = { turns: 2, compactions: 3, costUsd: 50 };
     assert.deepEqual(index.read(launch, baseline, terminal, trailingUsage), {
       contributions: expected,
       telemetry,
