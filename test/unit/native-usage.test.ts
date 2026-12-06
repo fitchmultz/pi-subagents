@@ -465,3 +465,16 @@ nodeTest(
     );
   },
 );
+
+nodeTest("runTelemetry ignores damaged or schema-invalid telemetry snapshots", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-corrupt-telemetry-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const launch = usageLaunch(path.join(dir, "session.jsonl"));
+  const runDir = path.join(dir, "runs", launch.id);
+  fs.mkdirSync(runDir, { recursive: true });
+  const file = path.join(runDir, "telemetry.json");
+  fs.writeFileSync(file, "{invalid-json");
+  assert.equal(runTelemetry(dir, launch, undefined), undefined);
+  fs.writeFileSync(file, JSON.stringify({ turns: -1, compactions: "bad" }));
+  assert.equal(runTelemetry(dir, launch, undefined), undefined);
+});

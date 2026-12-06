@@ -331,9 +331,14 @@ export function runTelemetry(
   launch: Launch,
   result: Result | undefined,
 ): RunTelemetry | undefined {
-  return result === undefined
-    ? read(telemetryFile(base, launch), telemetrySchema)
-    : result.telemetry;
+  if (result !== undefined) {
+    return result.telemetry;
+  }
+  try {
+    return read(telemetryFile(base, launch), telemetrySchema);
+  } catch {
+    return undefined;
+  }
 }
 
 export function telemetryText(telemetry: RunTelemetry): string {
