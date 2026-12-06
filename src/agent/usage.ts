@@ -54,6 +54,13 @@ export function accountingFields(
   }
 }
 
+export function withoutContributions<T extends Pick<Result, "contributions">>(
+  result: T,
+): Omit<T, "contributions"> {
+  const { contributions: _contributions, ...metadata } = result;
+  return metadata;
+}
+
 /** Billing evidence of one native entry. Missing required usage is an error only outside a baseline. */
 function billing(entry: UnknownRecord): UnknownRecord | "missing" | undefined {
   if (entry.checkpoint === true) {

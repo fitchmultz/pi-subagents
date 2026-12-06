@@ -386,11 +386,13 @@ child result records its own native contributions exactly once, and continuation
 add only newly published entries. Completion notices, inspection, reload and
 metadata inventory do not charge the parent. Explicit inspection can reconcile
 pending child accounting. Per-entry `result.contributions` remain in canonical
-results and native tool details. JSON receipt text (including `stop`) selects
-execution and accounting-status metadata; it does not automatically serialize
-per-entry contributions or additional saved diagnostics. Process/stop evidence
-and output/paging fields remain available in the text. Inventory, receipts,
-inspection and completion notices each have an explicit model-facing renderer.
+`result.json` files and native `agent_runs` tool details. Parent journals omit
+`details.result.contributions` from new `agent-completion` custom messages.
+JSON receipt text (including `stop`) selects execution and accounting-status
+metadata; it does not automatically serialize per-entry contributions or
+additional saved diagnostics. Process/stop evidence and output/paging fields
+remain available in the text. Inventory, receipts, inspection and completion
+notices each have an explicit model-facing renderer.
 
 Historical foreground and `wait` charges already recorded in a parent's journal
 remain in its native totals. For workflow totals, count shared continuation

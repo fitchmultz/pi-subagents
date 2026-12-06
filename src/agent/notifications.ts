@@ -21,7 +21,7 @@ import {
 import { readEscalation } from "./overseer-pause.ts";
 import { readOverseerNotes } from "./overseer-sentinel.ts";
 import { launchAt, list, read, runDirectory } from "./storage.ts";
-import { accountingState, readCanonicalResult, readResult } from "./usage.ts";
+import { accountingState, readCanonicalResult, readResult, withoutContributions } from "./usage.ts";
 
 function isStringSet(value: unknown): value is Set<string> {
   if (!(value instanceof Set)) {
@@ -192,7 +192,7 @@ function notification(base: string, launch: Launch, result: Result): Completion 
         owner: launch.owner,
         id: launch.id,
         completed: true,
-        result,
+        result: withoutContributions(result),
         outputFile: file,
         page,
       },

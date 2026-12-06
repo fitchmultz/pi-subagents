@@ -20,7 +20,13 @@ import type { RunsInput } from "./tool-schemas.ts";
 import { conversation, read, runDirectory } from "./storage.ts";
 import { published } from "./notifications.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
-import { accountingFields, accountingState, readCanonicalResult, readResult } from "./usage.ts";
+import {
+  accountingFields,
+  accountingState,
+  readCanonicalResult,
+  readResult,
+  withoutContributions,
+} from "./usage.ts";
 import {
   pauseLabel,
   runAdmission,
@@ -105,9 +111,6 @@ function receiptResult(result: Result | undefined) {
   if (result === undefined) {
     return;
   }
-  const { contributions: _contributions, ...accounting } = accountingFields(
-    accountingState(result),
-  );
   return {
     id: result.id,
     owner: result.owner,
@@ -115,7 +118,7 @@ function receiptResult(result: Result | undefined) {
     endedAt: result.endedAt,
     error: result.error,
     ...(result.changedFiles !== undefined ? { changedFiles: result.changedFiles } : {}),
-    ...accounting,
+    ...withoutContributions(accountingFields(accountingState(result))),
   };
 }
 
