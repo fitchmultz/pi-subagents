@@ -313,6 +313,13 @@ export const contributionsSchema = arr(
 );
 export type Contribution = Static<typeof contributionsSchema>[number];
 
+export const telemetrySchema = obj({
+  turns: int({ minimum: 0 }),
+  compactions: int({ minimum: 0 }),
+  costUsd: num({ minimum: 0 }),
+});
+export type RunTelemetry = Static<typeof telemetrySchema>;
+
 export const resultSchema = obj(
   {
     id: str(),
@@ -323,6 +330,7 @@ export const resultSchema = obj(
     error: opt(str()),
     changedFiles: opt(arr(str())),
     contributions: opt(contributionsSchema),
+    telemetry: opt(telemetrySchema),
     accountingError: opt(str()),
     accountingPending: opt(
       obj(
@@ -344,6 +352,7 @@ export type AccountingState =
   | {
       readonly kind: "verified";
       readonly contributions: Contribution[];
+      readonly telemetry?: RunTelemetry | undefined;
       readonly terminalEntryId: string | undefined;
     }
   | {

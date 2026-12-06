@@ -211,7 +211,7 @@ export default function(pi) {
     ...(child ? [] : [(context) => {
       const notice = context.messages.at(-1);
       const text = typeof notice.content === "string" ? notice.content : notice.content.map(part => part.text ?? "").join("");
-      assert.ok(text.includes(": completed. \\nPACKED_NATIVE_COMPLETE\\n"), text);
+      assert.match(text, /: completed\\. \\[\\d+ turns?, \\d+ compactions?, \\$\\d+\\.\\d{2}\\] \\nPACKED_NATIVE_COMPLETE\\n/, text);
       observe({ consumedCompletion: true, calls: faux.state.callCount });
       return fauxAssistantMessage("PACKED_PARENT_COMPLETE");
     }, ...(process.env.PI_SMOKE_EXPECT_STEER === "1" ? [(context) => {

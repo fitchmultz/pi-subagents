@@ -388,6 +388,17 @@ metadata inventory do not charge the parent. Explicit inspection can reconcile
 pending child accounting. Per-entry `result.contributions` remain in canonical
 `result.json` files and native `agent_runs` tool details. Parent journals omit
 `details.result.contributions` from new `agent-completion` custom messages.
+
+`agent_runs list` and `inspect` show `telemetry` with `turns`, `compactions`,
+and `costUsd`. Completion notices show the settled totals and retain them in
+`details.result.telemetry`. A turn is one native assistant message, including
+one that calls a tool. Cost is the sum of the run's native contribution costs
+in US dollars. The totals include compactions on the settled branch after the
+final reply and exclude inherited or predecessor work. While a
+child runs, the tools show the latest snapshot from its published journal
+entries. Runs without recorded telemetry omit these fields. Telemetry does not
+change how a child runs or when it pauses.
+
 JSON receipt text (including `stop`) selects execution and accounting-status
 metadata; it does not automatically serialize per-entry contributions or
 additional saved diagnostics. Process/stop evidence and output/paging fields
