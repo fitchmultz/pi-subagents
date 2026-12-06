@@ -14,6 +14,7 @@ import {
   type JudgeCheckpoint,
   type Launch,
   type Result,
+  type RunTelemetry,
   type Waiting,
 } from "./contracts.ts";
 import type { RunsInput } from "./tool-schemas.ts";
@@ -25,6 +26,8 @@ import {
   accountingState,
   readCanonicalResult,
   readResult,
+  runTelemetry,
+  telemetryText,
   withoutContributions,
 } from "./usage.ts";
 import {
@@ -66,6 +69,7 @@ interface RunSummary {
   admission: string;
   status: RunStatus;
   completed: boolean;
+  telemetry?: RunTelemetry | undefined;
   result?: Pick<Result, "status" | "endedAt" | "error"> | undefined;
   waiting?: Waiting | undefined;
   escalation?: Escalation | undefined;
@@ -111,6 +115,7 @@ function receiptResult(result: Result | undefined) {
   if (result === undefined) {
     return;
   }
+  const { telemetry: _telemetry, ...accounting } = accountingFields(accountingState(result));
   return {
     id: result.id,
     owner: result.owner,
@@ -118,7 +123,7 @@ function receiptResult(result: Result | undefined) {
     endedAt: result.endedAt,
     error: result.error,
     ...(result.changedFiles !== undefined ? { changedFiles: result.changedFiles } : {}),
-    ...withoutContributions(accountingFields(accountingState(result))),
+    ...withoutContributions(accounting),
   };
 }
 
@@ -260,6 +265,7 @@ async function summaries(
     });
     return {
       ...view,
+      telemetry: runTelemetry(base, launch, view.result),
       name: view.name?.slice(0, 256),
       result: view.result
         ? {
@@ -338,6 +344,7 @@ function inventoryRow(run: RunSummary): string {
     run.result ? utc(run.result.endedAt) : "-",
     run.model,
     run.name === undefined ? "(unnamed)" : JSON.stringify(run.name),
+    ...(run.telemetry === undefined ? [] : [`[${telemetryText(run.telemetry)}]`]),
     ...(run.readOnly === true ? ["[read-only]"] : []),
     ...(run.waiting ? [waitingMark(run.waiting)] : []),
     ...(run.escalation ? [`[paused: ${pauseLabel(run.escalation)}]`] : []),
@@ -458,10 +465,15 @@ export function renderInspection(
   const judge = inspectJudgeCheckpoints(base, launch.id, utc);
   const details: RunView = {
     ...view,
+    telemetry: runTelemetry(base, launch, view.result),
     ...(judge.checkpoints !== undefined ? { judgeCheckpoints: judge.checkpoints } : {}),
   };
+  const lines =
+    details.telemetry === undefined
+      ? judge.lines
+      : [`Usage: ${telemetryText(details.telemetry)}.`, ...judge.lines];
   return {
-    ...toolResult(details, resultText(details, judge.lines)),
+    ...toolResult(details, resultText(details, lines)),
     isError: details.result?.status === "failed",
   };
 }

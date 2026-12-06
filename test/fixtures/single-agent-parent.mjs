@@ -767,8 +767,11 @@ const ShellRecordSchema = obj(
   { open: true },
 );
 /** Use the owning launch contract after clearing inherited child-host environment. */
-const { attachmentSchema: AttachmentSchema, launchSchema: LaunchSchema } =
-  await import("../../src/agent/contracts.ts");
+const {
+  attachmentSchema: AttachmentSchema,
+  launchSchema: LaunchSchema,
+  telemetrySchema: TelemetrySchema,
+} = await import("../../src/agent/contracts.ts");
 /** The agent_runs tool records run inventories in its result details. */
 const RunResultDetailsSchema = obj(
   {
@@ -786,6 +789,7 @@ const RunResultDetailsSchema = obj(
     note: opt(str()),
     flag: opt(str()),
     completed: opt(bool()),
+    telemetry: opt(TelemetrySchema),
     lastWakeFailure: opt(obj({ at: opt(num()), reason: opt(str()) }, { open: true })),
     contributions: opt(arr(obj({ id: str(), usage: unknown() }, { open: true }))),
     output: opt(obj({ text: str(), nextOffset: opt(int()) }, { open: true })),
@@ -855,6 +859,7 @@ const RunsInventorySchema = obj(
           id: str(),
           sessionId: str(),
           completed: bool(),
+          telemetry: opt(TelemetrySchema),
           status: opt(str()),
           guidance: opt(arr(obj({ state: opt(str()) }, { open: true }))),
         },
@@ -2231,7 +2236,7 @@ try {
       [
         `Agent runs 1-50 of 52: ${columns}`,
         `Next page: agent_runs list offset=50. ${inspectHint}`,
-        `${heldId} running - single-agent-fixture/literal-model "held inventory"`,
+        `${heldId} running - single-agent-fixture/literal-model "held inventory" [0 turns, 0 compactions, $0.00]`,
         ...Array.from({ length: 49 }, (_, position) => settledRow(50 - position)),
       ].join("\n"),
       "the model reads one line per run",
@@ -5288,6 +5293,35 @@ try {
       "usage-launch",
     );
     runId = runDetails(receipt).id;
+    const liveId = runId;
+    const childFile = runDetails(receipt).sessionFile;
+    assert.ok(childFile !== undefined, "the launch points to the native child journal");
+    await until(
+      () =>
+        fs.existsSync(childFile) &&
+        sdk.SessionManager.open(childFile).getEntries().some(isAssistantEntry),
+      "the held child has published its first assistant turn",
+    );
+    const liveTelemetry = { turns: 1, compactions: 0, costUsd: 0.25 };
+    await until(() => {
+      const file = path.join(runDir(liveId), "telemetry.json");
+      return fs.existsSync(file) && readValidated(TelemetrySchema, file).turns === 1;
+    }, "the held actor has published its first usage snapshot");
+    const liveList = await call("agent_runs", { action: "list" }, "usage-live-list");
+    const liveInspect = await call(
+      "agent_runs",
+      { action: "inspect", id: liveId },
+      "usage-live-inspect",
+    );
+    assert.equal(runDetails(liveInspect).completed, false);
+    assert.deepEqual(runDetails(liveInspect).telemetry, liveTelemetry);
+    assert.deepEqual(
+      runsDetails(liveList).runs.find((run) => run.id === liveId)?.telemetry,
+      liveTelemetry,
+    );
+    assert.match(contentText(liveList), /1 turn, 0 compactions, \$0\.25/);
+    assert.match(contentText(liveInspect), /1 turn, 0 compactions, \$0\.25/);
+    fs.writeFileSync(path.join(root, "release-usage"), "");
     const first = await settled(receipt, "background child completion is physically published");
     assert.equal(notices().length, 1);
     assert.equal(session.getSessionStats().cost, 0, "a completion notice is not a parent charge");
@@ -5310,11 +5344,21 @@ try {
     const canonicalFile = path.join(runDir(currentRunId()), "result.json");
     const stored = readValidated(UsageResultSchema, canonicalFile);
     assert.deepEqual(stored, usageDetails(first).result);
+    const finalTelemetry = { turns: 35, compactions: 0, costUsd: 8.75 };
+    assert.deepEqual(runDetails(first).telemetry, finalTelemetry);
+    assert.match(contentText(first), /35 turns, 0 compactions, \$8\.75/);
+    const finalList = await call("agent_runs", { action: "list" }, "usage-settled-list");
+    assert.deepEqual(
+      runsDetails(finalList).runs.find((run) => run.id === liveId)?.telemetry,
+      finalTelemetry,
+    );
+    assert.match(contentText(finalList), /35 turns, 0 compactions, \$8\.75/);
     const usageNotice = sdk.SessionManager.open(manager.getSessionFile() ?? "")
       .getEntries()
       .filter(isCustomMessageEntry)
       .find((entry) => entry.customType === "agent-completion");
     assert.ok(usageNotice !== undefined, "expected the usage notice");
+    assert.match(completionNotice(liveId), /35 turns, 0 compactions, \$8\.75/);
     const noticeResult = parseValidated(CompletionNoticeSchema, usageNotice).details.result;
     assert.ok(noticeResult !== undefined, "expected completion result metadata");
     assert.equal(

@@ -5,8 +5,16 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
-import { childUsage, readResult, UsageIndex } from "../../src/agent/usage.ts";
+import {
+  childUsage,
+  readResult,
+  runTelemetry,
+  settledReply,
+  UsageIndex,
+} from "../../src/agent/usage.ts";
+import { getDeferredBranch } from "../../src/shared/session-entries.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { observeReads } from "../support/runtime-fs.ts";
 
 const usage = {
@@ -55,7 +63,12 @@ nodeTest(
         .map((entry) => JSON.stringify(entry))
         .join("\n") + "\n",
     );
-    const contributions = childUsage(usageLaunch(file), new Set(["inherited"]), "review");
+    const { contributions, telemetry } = new UsageIndex().read(
+      usageLaunch(file),
+      new Set(["inherited"]),
+      "review",
+    );
+    assert.deepEqual(telemetry, { turns: 3, compactions: 1, costUsd: 70 });
     assert.deepEqual(
       contributions.map((part) => part.usage),
       Array.from({ length: 7 }, () => usage),
@@ -115,58 +128,131 @@ nodeTest(
   },
 );
 
-nodeTest("the settled cut includes active standalone usage after the final assistant only", (t) => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-settled-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const manager = SessionManager.create(dir, dir);
-  const terminal = manager.appendMessage({
-    role: "assistant",
-    content: [],
-    api: "faux",
-    provider: "p",
-    model: "m",
-    usage,
-    stopReason: "stop",
-    timestamp: 1,
-  });
-  manager.appendUsage("overseer_skeptic", "p", "abandoned", usage);
-  manager.branch(terminal);
-  manager.appendCustomEntry("checkpoint", {});
-  const skeptic = manager.appendUsage("overseer_skeptic", "p", "judge", usage);
-  manager.appendCustomEntry("settled", {});
-  const trailingUsage = manager
-    .getBranch()
-    .filter((entry) => entry.type === "usage")
-    .map((entry) => entry.id);
-  manager.appendUsage("cache_warming", "p", "after-settle", usage);
+nodeTest(
+  "settlement includes post-reply compactions and usage on the active branch only",
+  async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-settled-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const manager = SessionManager.create(dir, dir);
+    const inherited = manager.appendMessage({
+      role: "assistant",
+      content: [],
+      api: "faux",
+      provider: "p",
+      model: "m",
+      usage,
+      stopReason: "stop",
+      timestamp: 1,
+    });
+    const file = manager.getSessionFile();
+    assert.ok(file !== undefined, "expected a persisted child journal");
+    const launch = { ...usageLaunch(file), sessionId: manager.getSessionId() };
+    const index = new UsageIndex();
+    const baseline = new Set([inherited]);
+    const stop = index.watch(dir, launch, baseline);
+    t.after(stop);
+    const compaction = manager.appendCompaction(
+      "native summary",
+      inherited,
+      100,
+      undefined,
+      false,
+      usage,
+    );
+    await waitFor(
+      () => runTelemetry(dir, launch, undefined)?.compactions === 1,
+      "the live compaction snapshot",
+    );
+    assert.deepEqual(runTelemetry(dir, launch, undefined), {
+      turns: 0,
+      compactions: 1,
+      costUsd: 10,
+    });
+    stop();
+    const terminal = manager.appendMessage({
+      role: "assistant",
+      content: [],
+      api: "faux",
+      provider: "p",
+      model: "m",
+      usage,
+      stopReason: "stop",
+      timestamp: 2,
+    });
+    manager.appendUsage("overseer_skeptic", "p", "abandoned", usage);
+    manager.appendCompaction("abandoned summary", terminal, 100, undefined, false, usage);
+    manager.branch(terminal);
+    manager.appendCustomEntry("checkpoint", {});
+    const postReply = manager.appendCompaction(
+      "post-reply summary",
+      terminal,
+      100,
+      undefined,
+      false,
+      usage,
+    );
+    manager.appendCompaction("unbilled post-reply summary", terminal, 100);
+    const skeptic = manager.appendUsage("overseer_skeptic", "p", "judge", usage);
+    manager.appendCustomEntry("settled", {});
+    const reply = settledReply(getDeferredBranch(manager), baseline);
+    assert.ok(reply !== undefined, "expected the actual final assistant reply");
+    assert.equal(reply.id, terminal);
+    const { trailingUsage } = reply;
+    manager.appendUsage("cache_warming", "p", "after-settle", usage);
 
-  const file = manager.getSessionFile();
-  assert.ok(file !== undefined, "expected a persisted child journal");
-  const launch = { ...usageLaunch(file), sessionId: manager.getSessionId() };
-  const expected = [
-    { id: `${launch.sessionId}:${terminal}`, provider: "p", model: "m", usage },
-    { id: `${launch.sessionId}:${skeptic.id}`, provider: "p", model: "judge", usage },
-  ];
-  assert.deepEqual(new UsageIndex().read(launch, new Set(), terminal, trailingUsage), expected);
+    const expected = [
+      { id: `${launch.sessionId}:${compaction}`, provider: "p", model: "selected", usage },
+      { id: `${launch.sessionId}:${terminal}`, provider: "p", model: "m", usage },
+      { id: `${launch.sessionId}:${postReply}`, provider: "p", model: "selected", usage },
+      { id: `${launch.sessionId}:${skeptic.id}`, provider: "p", model: "judge", usage },
+    ];
+    const telemetry = { turns: 1, compactions: 3, costUsd: 40 };
+    assert.deepEqual(index.read(launch, baseline, terminal, trailingUsage), {
+      contributions: expected,
+      telemetry,
+    });
 
-  const resultDir = path.join(dir, launch.id);
-  fs.mkdirSync(resultDir);
-  fs.writeFileSync(
-    path.join(resultDir, "result.json"),
-    JSON.stringify({
-      id: launch.id,
-      owner: launch.owner,
-      status: "completed",
-      endedAt: 2,
-      accountingPending: { terminalCandidate: terminal, baseline: [], trailingUsage },
-    }),
-  );
-  const repaired = readResult(dir, launch);
-  assert.ok(repaired !== undefined, "expected the repaired result");
-  assert.equal(repaired.terminalEntryId, terminal, "the receipt still points to the final reply");
-  assert.equal(repaired.accountingPending, undefined);
-  assert.deepEqual(repaired.contributions, expected);
-});
+    const resultDir = path.join(dir, launch.id);
+    fs.writeFileSync(
+      path.join(resultDir, "result.json"),
+      JSON.stringify({
+        id: launch.id,
+        owner: launch.owner,
+        status: "completed",
+        endedAt: 2,
+        accountingPending: { terminalCandidate: terminal, baseline: [inherited], trailingUsage },
+      }),
+    );
+    const repaired = readResult(dir, launch);
+    assert.ok(repaired !== undefined, "expected the repaired result");
+    assert.equal(repaired.terminalEntryId, terminal, "the receipt still points to the final reply");
+    assert.equal(repaired.accountingPending, undefined);
+    assert.deepEqual(repaired.contributions, expected);
+    assert.deepEqual(repaired.telemetry, telemetry);
+
+    const nextBaseline = new Set(manager.getEntries().map((entry) => entry.id));
+    const next = manager.appendMessage({
+      role: "assistant",
+      content: [],
+      api: "faux",
+      provider: "p",
+      model: "m",
+      usage,
+      stopReason: "stop",
+      timestamp: 3,
+    });
+    const continuation = settledReply(getDeferredBranch(manager), nextBaseline);
+    assert.ok(continuation !== undefined, "expected the continuation reply");
+    assert.equal(continuation.id, next);
+    assert.deepEqual(
+      index.read(launch, nextBaseline, continuation.id, continuation.trailingUsage),
+      {
+        contributions: [{ id: `${launch.sessionId}:${next}`, provider: "p", model: "m", usage }],
+        telemetry: { turns: 1, compactions: 0, costUsd: 10 },
+      },
+    );
+  },
+);
 
 nodeTest("missing, foreign and malformed journals cannot authorize native accounting", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-"));
@@ -244,7 +330,7 @@ function residentIndex(t: TestContext, file: string) {
     interference = whileReading;
     const inputs = index
       .read(usageLaunch(file), new Set(baseline), terminal)
-      .map((part) => [part.id, part.usage.input]);
+      .contributions.map((part) => [part.id, part.usage.input]);
     return { inputs, ranges: ranges.map(([start, end]) => [start, end]) };
   };
 }

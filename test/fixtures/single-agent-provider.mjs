@@ -383,6 +383,17 @@ export default async function fixture(
       fs.appendFileSync(path.join(root, "requests.jsonl"), body + "\n");
     }
   };
+  const heldResponse = (
+    /** @type {string | undefined} */ prompt,
+    /** @type {import("@earendil-works/pi-ai").TranscriptContext} */ context,
+  ) =>
+    /^HOLD:([a-z]+)/.exec(prompt ?? "")?.[1] ??
+    (prompt === "USAGE_LITERAL" &&
+    context.messages.some(
+      (message) => message.role === "toolResult" && message.toolCallId === "usage-step-0",
+    )
+      ? "usage"
+      : undefined);
   const respond = async (
     /** @type {import("@earendil-works/pi-ai").TranscriptContext} */ context,
     /** @type {import("@earendil-works/pi-ai").SimpleStreamOptions | undefined} */ options,
@@ -411,12 +422,12 @@ export default async function fixture(
       },
       options?.signal,
     );
-    const hold = /^HOLD:([a-z]+)/.exec(prompt ?? "");
+    const hold = heldResponse(prompt, context);
     if (prompt === "DELAYED_LF_LITERAL") {
       withholdTerminalLf(root);
     }
-    if (hold) {
-      while (!fs.existsSync(path.join(root, `release-${hold[1] ?? ""}`))) {
+    if (hold !== undefined) {
+      while (!fs.existsSync(path.join(root, `release-${hold}`))) {
         if (options?.signal?.aborted === true) {
           return fauxAssistantMessage("PARTIAL_BEFORE_ABORT", { stopReason: "aborted" });
         }

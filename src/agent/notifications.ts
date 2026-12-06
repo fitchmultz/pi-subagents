@@ -21,7 +21,13 @@ import {
 import { readEscalation } from "./overseer-pause.ts";
 import { readOverseerNotes } from "./overseer-sentinel.ts";
 import { launchAt, list, read, runDirectory } from "./storage.ts";
-import { accountingState, readCanonicalResult, readResult, withoutContributions } from "./usage.ts";
+import {
+  accountingState,
+  readCanonicalResult,
+  readResult,
+  telemetryText,
+  withoutContributions,
+} from "./usage.ts";
 
 function isStringSet(value: unknown): value is Set<string> {
   if (!(value instanceof Set)) {
@@ -181,13 +187,14 @@ function notification(base: string, launch: Launch, result: Result): Completion 
     page?.nextOffset !== undefined
       ? `\n[More output: agent_runs inspect id=${launch.id} offset=${page.nextOffset}; ${page.size} bytes total.]`
       : "";
+  const telemetry = result.telemetry === undefined ? "" : ` [${telemetryText(result.telemetry)}]`;
   return {
     owner: launch.owner,
     id: launch.id,
     message: {
       customType: "agent-completion",
       display: true,
-      content: `Agent run ${launch.id}: ${result.status}. ${result.error ?? ""}\n${page?.text ?? ""}${more}${judgeUnavailableHint(base, launch)}\nNative journal: ${launch.sessionFile}`,
+      content: `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n${page?.text ?? ""}${more}${judgeUnavailableHint(base, launch)}\nNative journal: ${launch.sessionFile}`,
       details: {
         owner: launch.owner,
         id: launch.id,

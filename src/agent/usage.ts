@@ -1,5 +1,7 @@
 import * as path from "node:path";
 import * as fs from "node:fs";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { compile } from "@earendil-works/pi-schema";
 import { journalStamp, nativeAppend } from "../shared/native-journal.ts";
 import { nativeProjection } from "../shared/journal-projections.ts";
@@ -9,14 +11,38 @@ import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 import {
   contributionsSchema,
   resultSchema,
+  telemetrySchema,
   type AccountingState,
   type Contribution,
   type Launch,
   type Result,
+  type RunTelemetry,
 } from "./contracts.ts";
 import { read, runDirectory, write } from "./storage.ts";
+import { DirectoryWatch } from "./wake.ts";
 
 const contributionsValidator = compile(contributionsSchema);
+const emptyTelemetry: RunTelemetry = { turns: 0, compactions: 0, costUsd: 0 };
+
+/** The final reply and the active branch entries that still belong to its run. */
+export function settledReply(
+  branch: readonly SessionEntry[],
+  baseline: ReadonlySet<string>,
+): { id: string; message: AssistantMessage; trailingUsage: string[] } | undefined {
+  const index = branch.findLastIndex(
+    (entry) =>
+      !baseline.has(entry.id) && entry.type === "message" && entry.message.role === "assistant",
+  );
+  const terminal = branch[index];
+  if (terminal?.type !== "message" || terminal.message.role !== "assistant") {
+    return;
+  }
+  // Pi can compact after a successful reply without starting another turn.
+  const trailingUsage = branch
+    .slice(index + 1)
+    .flatMap((entry) => (entry.type === "usage" || entry.type === "compaction" ? [entry.id] : []));
+  return { id: terminal.id, message: terminal.message, trailingUsage };
+}
 
 /** Pending repair remains authoritative until its native terminal is published and validated. */
 export function accountingState(result: Result | undefined): AccountingState {
@@ -25,7 +51,12 @@ export function accountingState(result: Result | undefined): AccountingState {
   }
   const terminalEntryId = result?.terminalEntryId;
   if (result?.contributions !== undefined) {
-    return { kind: "verified", contributions: result.contributions, terminalEntryId };
+    return {
+      kind: "verified",
+      contributions: result.contributions,
+      telemetry: result.telemetry,
+      terminalEntryId,
+    };
   }
   return result?.accountingError === undefined
     ? { kind: "unrecorded", terminalEntryId }
@@ -34,7 +65,10 @@ export function accountingState(result: Result | undefined): AccountingState {
 
 export function accountingFields(
   state: AccountingState,
-): Pick<Result, "contributions" | "accountingPending" | "accountingError" | "terminalEntryId"> {
+): Pick<
+  Result,
+  "contributions" | "telemetry" | "accountingPending" | "accountingError" | "terminalEntryId"
+> {
   const terminal =
     state.kind !== "pending" && state.terminalEntryId !== undefined
       ? { terminalEntryId: state.terminalEntryId }
@@ -43,7 +77,11 @@ export function accountingFields(
     case "unrecorded":
       return terminal;
     case "verified":
-      return { contributions: state.contributions, ...terminal };
+      return {
+        contributions: state.contributions,
+        ...(state.telemetry === undefined ? {} : { telemetry: state.telemetry }),
+        ...terminal,
+      };
     case "pending":
       return {
         accountingPending: state.pending,
@@ -98,6 +136,8 @@ function attribution(message: UnknownRecord, launch: Launch) {
 interface Entry {
   readonly id: string;
   readonly billing: UnknownRecord | "missing" | undefined;
+  readonly turn: boolean;
+  readonly compaction: boolean;
 }
 /** Accounting metadata of the validated LF-published journal records before `end`. */
 interface Prefix {
@@ -130,15 +170,22 @@ export class UsageIndex {
     baseline: ReadonlySet<string>,
     terminal?: string,
     trailingUsage: readonly string[] = [],
-  ): Contribution[] {
+  ): { contributions: Contribution[]; telemetry: RunTelemetry } {
     const values: unknown[] = [];
+    let turns = 0;
+    let compactions = 0;
     const reachedBoundary = new Error("Native usage boundary reached.");
     const remainingUsage = new Set(trailingUsage);
     let pastAssistant = false;
     const charge = (entry: Entry): void => {
-      // Bill the physical prefix through the reply, then only usage on the settled branch.
+      // Count the physical prefix through the reply, then only selected settled branch entries.
       const inCut = !pastAssistant || remainingUsage.delete(entry.id);
-      const billed = inCut && !baseline.has(entry.id) ? entry.billing : undefined;
+      const current = inCut && !baseline.has(entry.id);
+      if (current) {
+        turns += Number(entry.turn);
+        compactions += Number(entry.compaction);
+      }
+      const billed = current ? entry.billing : undefined;
       if (billed === "missing") {
         throw new Error("Required native usage is unavailable.");
       }
@@ -171,7 +218,12 @@ export class UsageIndex {
         }
         scanJournal(
           fd,
-          nativeProjection,
+          (keys, root) =>
+            keys[0] !== "content" &&
+            keys[0] !== "details" &&
+            keys[0] !== "summary" &&
+            !(keys[0] === "message" && keys[1] === "content") &&
+            nativeProjection(keys, root),
           ({ value, end }) => {
             if (prefix.header === undefined) {
               identify(value, launch);
@@ -182,7 +234,15 @@ export class UsageIndex {
             if (typeof value.id !== "string" || typeof value.type !== "string") {
               throw new Error("Missing native usage entry identity.");
             }
-            const entry = { id: value.id, billing: billing(value) };
+            const entry = {
+              id: value.id,
+              billing: billing(value),
+              turn:
+                value.type === "message" &&
+                isRecord(value.message) &&
+                value.message.role === "assistant",
+              compaction: value.type === "compaction",
+            };
             prefix.entries.push(entry);
             prefix.end = end;
             charge(entry);
@@ -204,11 +264,81 @@ export class UsageIndex {
       assertValid(contributionsValidator, values);
       prefix.stat = stat;
       this.prefix = prefix;
-      return values;
+      return {
+        contributions: values,
+        telemetry: {
+          turns,
+          compactions,
+          costUsd: values.reduce((cost, entry) => cost + entry.usage.cost.total, 0),
+        },
+      };
     } finally {
       fs.closeSync(fd);
     }
   }
+
+  /** Publish a small live snapshot from the same incremental index used at settlement. */
+  watch(base: string, launch: Launch, baseline: ReadonlySet<string>): () => void {
+    const file = telemetryFile(base, launch);
+    let last: RunTelemetry | undefined;
+    let stamp: string | undefined;
+    const publish = (telemetry: RunTelemetry): void => {
+      if (
+        last?.turns !== telemetry.turns ||
+        last.compactions !== telemetry.compactions ||
+        last.costUsd !== telemetry.costUsd
+      ) {
+        write(file, telemetry);
+        last = telemetry;
+      }
+    };
+    const refresh = (): void => {
+      try {
+        const stat = fs.statSync(launch.sessionFile, { bigint: true, throwIfNoEntry: false });
+        if (stat === undefined) {
+          return;
+        }
+        const next = journalStamp(stat);
+        if (stamp === next) {
+          return;
+        }
+        publish(this.read(launch, baseline).telemetry);
+        stamp = next;
+      } catch {
+        // Passive telemetry must not change execution or settled accounting.
+      }
+    };
+    const watcher = new DirectoryWatch(
+      path.dirname(launch.sessionFile),
+      (name) => name === null || name === path.basename(launch.sessionFile),
+      refresh,
+    );
+    try {
+      watcher.ensure();
+      publish(emptyTelemetry);
+    } catch {
+      // Settlement still reads the journal if filesystem watch is unavailable.
+    }
+    return () => watcher.close();
+  }
+}
+function telemetryFile(base: string, launch: Launch): string {
+  return path.join(runDirectory(base, launch.id), "telemetry.json");
+}
+
+export function runTelemetry(
+  base: string,
+  launch: Launch,
+  result: Result | undefined,
+): RunTelemetry | undefined {
+  return result === undefined
+    ? read(telemetryFile(base, launch), telemetrySchema)
+    : result.telemetry;
+}
+
+export function telemetryText(telemetry: RunTelemetry): string {
+  const { turns, compactions, costUsd } = telemetry;
+  return `${turns} ${turns === 1 ? "turn" : "turns"}, ${compactions} ${compactions === 1 ? "compaction" : "compactions"}, $${costUsd.toFixed(2)}`;
 }
 /** A fresh read for callers without an owner lifetime. */
 export function childUsage(
@@ -217,7 +347,7 @@ export function childUsage(
   terminal?: string,
   trailingUsage?: readonly string[],
 ): Contribution[] {
-  return new UsageIndex().read(launch, baseline, terminal, trailingUsage);
+  return new UsageIndex().read(launch, baseline, terminal, trailingUsage).contributions;
 }
 export function readCanonicalResult(base: string, launch: Launch): Result | undefined {
   const file = path.join(runDirectory(base, launch.id), "result.json");
@@ -237,9 +367,9 @@ export function readResult(base: string, launch: Launch): Result | undefined {
     return result;
   }
   const { pending } = accounting;
-  let contributions;
+  let usage;
   try {
-    contributions = childUsage(
+    usage = new UsageIndex().read(
       launch,
       new Set(pending.baseline),
       pending.terminalCandidate,
@@ -255,7 +385,7 @@ export function readResult(base: string, launch: Launch): Result | undefined {
     ...accountingFields({
       kind: "verified",
       terminalEntryId: pending.terminalCandidate,
-      contributions,
+      ...usage,
     }),
   };
   write(path.join(runDirectory(base, launch.id), "result.json"), repaired);

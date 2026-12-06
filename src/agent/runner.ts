@@ -16,7 +16,7 @@ import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadSDK, rememberSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
-import { accountingFields, UsageIndex } from "./usage.ts";
+import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
@@ -48,23 +48,6 @@ const failureReason = (
   message?.errorMessage ??
   (message ? undefined : "Native run produced no terminal assistant message.");
 
-function response(session: AgentSession, baseline: ReadonlySet<string>) {
-  const branch = getDeferredBranch(session.sessionManager);
-  const index = branch.findLastIndex(
-    (entry) =>
-      !baseline.has(entry.id) && entry.type === "message" && entry.message.role === "assistant",
-  );
-  const terminal = branch[index];
-  if (terminal?.type !== "message" || terminal.message.role !== "assistant") {
-    return;
-  }
-  // The settled branch can record Overseer or cache warming usage after the final reply.
-  const trailingUsage = branch
-    .slice(index + 1)
-    .flatMap((entry) => (entry.type === "usage" ? [entry.id] : []));
-  return { id: terminal.id, message: terminal.message, trailingUsage };
-}
-
 function output(message: AssistantMessage | undefined): string {
   return (
     message?.content
@@ -83,13 +66,17 @@ interface EndedRun {
   readonly changedFiles?: string[] | undefined;
 }
 
-function usage(launch: Launch, run: EndedRun, reply: ReturnType<typeof response>): AccountingState {
+function usage(
+  launch: Launch,
+  run: EndedRun,
+  reply: ReturnType<typeof settledReply>,
+): AccountingState {
   const terminal = reply?.id;
   const trailingUsage = reply?.trailingUsage ?? [];
   try {
     return {
       kind: "verified",
-      contributions: run.accounting.read(launch, run.baseline, terminal, trailingUsage),
+      ...run.accounting.read(launch, run.baseline, terminal, trailingUsage),
       terminalEntryId: terminal,
     };
   } catch (error) {
@@ -125,7 +112,7 @@ function saveTerminalResult(base: string, launch: Launch, stopping: boolean, err
 }
 
 function saveResult(base: string, launch: Launch, run: EndedRun): void {
-  const terminal = response(run.session, run.baseline);
+  const terminal = settledReply(getDeferredBranch(run.session.sessionManager), run.baseline);
   const message = terminal?.message;
   const failure = failureReason(run.error, message);
   const { changedFiles } = run;
@@ -303,6 +290,7 @@ class Actor {
     { session, context }: LiveActor,
     baseline: ReadonlySet<string>,
   ): Promise<void> {
+    const stopTelemetry = this.accounting.watch(this.base, launch, baseline);
     const save = (error?: string): void =>
       saveResult(this.base, launch, {
         session,
@@ -338,6 +326,7 @@ class Actor {
     } catch (error) {
       save(errorText(error));
     } finally {
+      stopTelemetry();
       this.work = { kind: "idle" };
       this.actor?.observation.working(false);
     }
