@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.98 - 2026-12-06
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(agent): omit details.result.contributions from agent-completion notices (PSA-242) (#551) ([ecb39a5](https://github.com/fitchmultz/pi-subagents/commit/ecb39a5aa36e91ea1d408c9eebc7d2f5d2694d37))
+
+### What's Changed
+
+- fix(agent): omit contributions from agent-completion notices (PSA-242) (1/2) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/551
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.97...v0.52.98
+
 ## 0.52.97 - 2026-12-05
 
 <!-- npm-release:unreleased:start -->
