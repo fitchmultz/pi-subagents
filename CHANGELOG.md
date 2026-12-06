@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.99 - 2026-12-06
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(subagents): surface passive turns, compactions, and costUsd telemetry (2/2) (#552) ([83a6adf](https://github.com/fitchmultz/pi-subagents/commit/83a6adf696bac5272328b0265b899bfb0c2de889))
+
+### What's Changed
+
+- feat(subagents): surface passive turns, compactions, and costUsd telemetry (2/2) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/552
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.98...v0.52.99
+
 ## 0.52.98 - 2026-12-06
 
 <!-- npm-release:unreleased:start -->
