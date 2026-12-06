@@ -1533,7 +1533,13 @@ async function finishedBackgroundWork(
   assert.equal(done.waiting, undefined);
   assert.equal(fs.existsSync(path.join(runDir(id), "waiting.json")), false);
   assert.equal(notices().length, 1, "one completion for the run");
-  assert.ok(completionNotice(id).startsWith(`Agent run ${id}: completed. \n${output}`));
+  assert.match(
+    completionNotice(id),
+    new RegExp(
+      `^Agent run ${id}: completed\\. \\[\\d+ turns?, \\d+ compactions?, \\$\\d+\\.\\d{2}\\] \\n`,
+    ),
+  );
+  assert.ok(completionNotice(id).includes(`\n${output}`));
   const published = childAssistants(id);
   assert.deepEqual(
     published.map((entry) => entry.text),
@@ -2655,7 +2661,10 @@ try {
       fs.writeFileSync(path.join(root, "release-first"), "release");
       await until(() => notices().length === 1, "actual native completion publishes");
       await session.waitForIdle();
-      assert.match(noticeContent(), /: completed\. \nCHILD_LITERAL_RESULT:HOLD:first/);
+      assert.match(
+        noticeContent(),
+        /: completed\. \[\d+ turns?, \d+ compactions?, \$\d+\.\d{2}\] \nCHILD_LITERAL_RESULT:HOLD:first/,
+      );
       assert.equal(resultEntries("launch-original").length, 1);
       assert.equal(session.getSessionStats().cost, 0);
       // Inspection scans completions before rendering; a duplicate would steer this turn.
