@@ -897,7 +897,7 @@ const runsDetails = (/** @type {{ details?: unknown }} */ receipt) => {
   assertValid(RunsInventoryValidator, receipt.details);
   return receipt.details;
 };
-/** Usage and continuation accounting recorded in a completion notice's details. */
+/** Canonical usage and continuation accounting retained in saved results and tool details. */
 const UsageResultSchema = obj(
   {
     contributions: arr(obj({ id: str(), usage: unknown() }, { open: true })),
@@ -1075,7 +1075,7 @@ const IntercomJournalEntrySchema = obj(
   },
   { open: true },
 );
-/** Published completion notice entries in a physical child journal. */
+/** Completion notice entries published in a native session journal. */
 const CompletionNoticeSchema = obj(
   {
     type: opt(str()),
@@ -1085,7 +1085,9 @@ const CompletionNoticeSchema = obj(
         id: str(),
         owner: opt(str()),
         completed: opt(bool()),
-        result: opt(UsageResultSchema),
+        result: opt(
+          obj({ id: str(), owner: str(), status: str(), endedAt: num() }, { open: true }),
+        ),
       },
       { open: true },
     ),
@@ -5308,11 +5310,23 @@ try {
     const canonicalFile = path.join(runDir(currentRunId()), "result.json");
     const stored = readValidated(UsageResultSchema, canonicalFile);
     assert.deepEqual(stored, usageDetails(first).result);
-    const usageNotice = notices()[0];
+    const usageNotice = sdk.SessionManager.open(manager.getSessionFile() ?? "")
+      .getEntries()
+      .filter(isCustomMessageEntry)
+      .find((entry) => entry.customType === "agent-completion");
     assert.ok(usageNotice !== undefined, "expected the usage notice");
+    const noticeResult = parseValidated(CompletionNoticeSchema, usageNotice).details.result;
+    assert.ok(noticeResult !== undefined, "expected completion result metadata");
+    assert.equal(
+      Object.hasOwn(noticeResult, "contributions"),
+      false,
+      "the parent journal does not store per-entry contributions in the completion notice",
+    );
+    const { contributions: _contributions, ...noticeMetadata } = stored;
     assert.deepEqual(
-      parseValidated(CompletionNoticeSchema, usageNotice).details.result,
-      usageDetails(first).result,
+      noticeResult,
+      noticeMetadata,
+      "the notice preserves the remaining canonical result metadata",
     );
     const extended = {
       ...stored,
