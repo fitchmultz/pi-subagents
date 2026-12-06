@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { runDirectory } from "../../src/agent/storage.ts";
 import {
   childUsage,
   readResult,
@@ -470,9 +471,15 @@ nodeTest("runTelemetry ignores damaged or schema-invalid telemetry snapshots", (
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-corrupt-telemetry-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const launch = usageLaunch(path.join(dir, "session.jsonl"));
-  const runDir = path.join(dir, "runs", launch.id);
+  const runDir = runDirectory(dir, launch.id);
   fs.mkdirSync(runDir, { recursive: true });
   const file = path.join(runDir, "telemetry.json");
+  fs.writeFileSync(file, JSON.stringify({ turns: 2, compactions: 1, costUsd: 0.5 }));
+  assert.deepEqual(runTelemetry(dir, launch, undefined), {
+    turns: 2,
+    compactions: 1,
+    costUsd: 0.5,
+  });
   fs.writeFileSync(file, "{invalid-json");
   assert.equal(runTelemetry(dir, launch, undefined), undefined);
   fs.writeFileSync(file, JSON.stringify({ turns: -1, compactions: "bad" }));
