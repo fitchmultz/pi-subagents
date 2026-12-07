@@ -77,4 +77,13 @@ export function checkConfiguration(root: string, files: readonly string[]): void
     ],
     "Review nested configuration and compiler coverage explicitly",
   );
+  const fileSet = new Set(files);
+  const shadowedClaude = files.filter((file) => {
+    if (!(file === "CLAUDE.md" || file.endsWith("/CLAUDE.md"))) {
+      return false;
+    }
+    const prefix = file.slice(0, -"CLAUDE.md".length);
+    return fileSet.has(`${prefix}AGENTS.md`);
+  });
+  assert.deepEqual(shadowedClaude, [], "Shadowed CLAUDE.md alongside AGENTS.md");
 }

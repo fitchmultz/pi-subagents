@@ -84,9 +84,6 @@ export function checkMembership(
     encoding: "utf8",
   });
   assert.ok(ignored.status === 0 || ignored.status === 1, ignored.stderr);
-  // Captured command logs under docs/evidence retain the command's original bytes.
-  const hidden = ignored.stdout
-    .split("\0")
-    .filter((file) => file !== "" && !/^docs\/evidence\/.*\.log$/.test(file));
+  const hidden = ignored.stdout.split("\0").filter((file) => file !== "");
   assert.deepEqual(hidden, [], "Maintained files must not be hidden from formatting by .gitignore");
 }

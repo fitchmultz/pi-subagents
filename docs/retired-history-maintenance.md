@@ -226,27 +226,3 @@ No backup, purge, real-data inspection, install or restart is run by repository
 verification. Synthetic command tests exercise these archive/retry guards and
 recover disposable copies; they do not certify operator quiescence, private-data
 provenance, off-device durability or permission to purge.
-
-## Historical source inventory
-
-All 16 public tags from v0.44.0 through v0.49.1 retain generation, ingest and timing
-owners. The earliest tagged owner is
-[`v0.44.0` at `4f288484`](https://github.com/fitchmultz/pi-subagents/tree/4f288484d98488286fe137604c45ed49ac6b995d):
-[database](https://github.com/fitchmultz/pi-subagents/blob/4f288484d98488286fe137604c45ed49ac6b995d/src/history/database.ts#L6-L28),
-[manifest/generation/ingest store](https://github.com/fitchmultz/pi-subagents/blob/4f288484d98488286fe137604c45ed49ac6b995d/src/history/store.ts#L43-L78),
-and [timing writer](https://github.com/fitchmultz/pi-subagents/blob/4f288484d98488286fe137604c45ed49ac6b995d/src/runs/shared/run-history.ts#L58-L80).
-The last is
-[`v0.49.1` at `f757ed05`](https://github.com/fitchmultz/pi-subagents/tree/f757ed054e7d819fd590a3da346be8a03aefe2d4):
-[generation](https://github.com/fitchmultz/pi-subagents/blob/f757ed054e7d819fd590a3da346be8a03aefe2d4/src/history/database-generation.ts#L52-L80),
-[ingest](https://github.com/fitchmultz/pi-subagents/blob/f757ed054e7d819fd590a3da346be8a03aefe2d4/src/history/store.ts#L275-L299),
-[detached timing writer](https://github.com/fitchmultz/pi-subagents/blob/f757ed054e7d819fd590a3da346be8a03aefe2d4/src/runs/background/runner-step.ts#L143-L149),
-and [history worker](https://github.com/fitchmultz/pi-subagents/blob/f757ed054e7d819fd590a3da346be8a03aefe2d4/src/history/index.ts#L112-L127).
-These old owners do not honor a new maintenance marker.
-
-The earlier execution sample remains specifically **v0.48.0 at
-`d4caa1351c6dbc181276860123b5b00c969de56b`**, not a runtime test of all releases.
-The maintained main baseline for this source candidate is
-`64f7e91d278006622dd2d7f12fc81271a1caffb2`;
-its runtime/startup/install paths have no retired history owner. The original
-measurements remain bound to admitted baseline `4906e67e3a6701a753df3af112304dea2246aeb1`
-and original PR head, not relabeled as measurements after integration.
