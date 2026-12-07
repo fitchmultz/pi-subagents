@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.100 - 2026-12-07
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore(docs): audit, enforce, and ablate unstructured agent docs (#553) ([96c4bae](https://github.com/fitchmultz/pi-subagents/commit/96c4baee5b46a89c346825868042f6bcbdc5df6a))
+
+### What's Changed
+
+- chore(docs): audit, enforce, and ablate unstructured agent docs by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/553
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.99...v0.52.100
+
 ## 0.52.99 - 2026-12-06
 
 <!-- npm-release:unreleased:start -->
