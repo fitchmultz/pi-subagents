@@ -360,6 +360,10 @@ nodeTest(
 );
 
 nodeTest("upgrade receipt identifies the newer running owner", async () => {
+  const currentVersion = brokerPackageVersion();
+  const [major = "0"] = currentVersion.split(".");
+  const newerVersion = `${String(Number(major) + 1)}.0.0`;
+  assert.equal(compareVersions(newerVersion, currentVersion), 1);
   const child = spawn(process.execPath, ["src/pi-intercom/broker/broker.ts"], {
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
@@ -368,11 +372,14 @@ nodeTest("upgrade receipt identifies the newer running owner", async () => {
   try {
     await once(child.stdout, "data");
     const file = path.join(pidDir, "broker.pid");
-    writeFileSync(file, readFileSync(file, "utf8").replace(/^version .*$/m, "version 0.52.99"));
+    writeFileSync(
+      file,
+      readFileSync(file, "utf8").replace(/^version .*$/m, `version ${newerVersion}`),
+    );
     assert.deepEqual(await upgradeRunningBroker(), {
       status: "up-to-date",
-      version: "0.52.99",
-      previousVersion: "0.52.99",
+      version: newerVersion,
+      previousVersion: newerVersion,
       pid: child.pid,
     });
   } finally {
