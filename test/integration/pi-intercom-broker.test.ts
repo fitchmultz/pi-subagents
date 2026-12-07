@@ -362,15 +362,15 @@ nodeTest(
     );
     await losingLauncher.reached();
     const winner = await holdCandidate(t, entry, old);
-    deferCleanup(t, async () => {
-      winner.child.kill("SIGTERM");
-      await winner.exited;
-    });
     losingLauncher.resume();
     await claimRead.reached();
     assert.equal(Number.parseInt(readFileSync(file, "utf8"), 10), old.pid);
     assert.ok(existsSync(lock));
     winner.resume();
+    deferCleanup(t, async () => {
+      winner.child.kill("SIGTERM");
+      await winner.exited;
+    });
     assert.deepEqual(await exited, [0, null]);
     await waitFor(() => !existsSync(lock), "winning candidate released the claim");
     assert.equal(Number.parseInt(readFileSync(file, "utf8"), 10), winner.child.pid);
