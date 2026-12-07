@@ -1,23 +1,35 @@
 # Quality exceptions
 
-`quality/directives.ts` binds every `oxlint-disable-next-line` directive to its exact file, rule, enclosing owner, and AST operation (`npm run check:quality`); no range or file disables are permitted. This note records only why each exception preserves a real runtime contract rather than using a naive workaround.
+Decisions follow Section 2 of the [Strict Oxlint and Oxfmt Engineering Standard v5.8](https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md) (`oxlint 1.96.0`, `tsrs 7.1.0-beta.tsrs8`, `typescript 7.0.2`). [`quality/directives.ts`](../quality/directives.ts) (`npm run check:quality`) and [`test/unit/strict-oxlint-policy.test.ts`](../test/unit/strict-oxlint-policy.test.ts) bind each `oxlint-disable-next-line` directive to its exact file, rule, enclosing owner, and AST operation, with zero range or file disables.
 
 ## QX-003 Shared native event mutation (`no-param-reassign`)
 
 `test/fixtures/native-execution-cwd-owner.ts` mutates `event.systemPromptOptions.cwd` (`before_agent_start`), `event.input.path` (`tool_call`), and `request.result` (execution-cwd bus) in place because Pi and the event-bus caller read those exact mutated objects rather than a returned shallow copy.
 
+- **Remaining protection, lost detection, and verification:** Only those three AST assignments are exempted; all other parameter and property mutations remain checked. Native execution-cwd integration tests verify shared-object behavior against the real host, and `quality/directives.ts` rejects moved or copied directives. Revisit if the SDK or directory-owner protocol introduces a returned-value API.
+
 ## QX-004 Selected-runtime and built-artifact dynamic imports (`typescript/no-unsafe-assignment`)
 
-Computed `await import(url)` returns `any` in TypeScript. Static specifiers would resolve the checkout's `devDependencies` and TypeScript source instead of the caller-selected Pi host (`src/agent/host.ts`, `src/agent/observe-layout.ts`, `test/support/native-host.ts`), workflow-pinned CI automation (`.github/scripts/ci-host.mjs`), or packed emitted `dist/` modules (`scripts/package-smoke.mjs`, `test/fixtures/single-agent-*.mjs`). Each site assigns directly into the authoritative module interface while keeping downstream `no-unsafe-*` rules active.
+Computed `await import(url)` returns `any` in TypeScript. Static specifiers would resolve the checkout's `devDependencies` and TypeScript source instead of the caller-selected Pi host (`src/agent/host.ts`, `src/agent/observe-layout.ts`, `test/support/native-host.ts`), workflow-pinned CI automation (`.github/scripts/ci-host.mjs`), or packed emitted `dist/` modules (`scripts/package-smoke.mjs`, `test/fixtures/single-agent-*.mjs`).
+
+- **Remaining protection:** Each site assigns immediately into the authoritative SDK or module interface while keeping downstream `no-unsafe-call`, `no-unsafe-member-access`, `no-unsafe-argument`, `no-unsafe-return`, and `no-unsafe-type-assertion` rules active, and `quality/directives.ts` rejects moving a directive to any other computed import.
+- **Lost detection and unverified safety assumptions:** Assigning to a typed interface does not prove at compile time that the dynamically loaded module implements that ABI (including class private brands, overloads, generics, or return contracts) or guard against substituted code at `url`. Safety assumes trusted installed/emitted artifacts, validated caller-selected Pi host roots, and workflow-pinned CI automation (`1f78bd6585d8a5570f0226cca0b6877c9f4dd9c2`).
+- **Compensating verification:** `packageRoot` validates SDK package identity before companion resolution (`src/agent/host.ts`, `test/support/native-host.ts`); [`scripts/package-smoke.mjs`](../scripts/package-smoke.mjs) and [`scripts/check-compat.mjs`](../scripts/check-compat.mjs) (`npm run smoke:package`, `npm run check:compat`) verify exact host/SDK identity, detached runtime validation on `@earendil-works/pi-schema` without loading `typebox`, and real emitted `dist/` consumers; hosted CI qualification exercises `.github/scripts/ci-host.mjs` across official Pi and `fitchmultz/pi`. Revisit on module-path, SDK ABI, build-output, automation-revision, or native computed-import typing changes.
 
 ## QX-005 Pre-import home isolation (`import/no-unassigned-import`)
 
-Tests side-effect import `../support/isolated-home.ts` / `./isolated-home.ts` first so `HOME`, runtime socket directories, and child environment variables are isolated before static production imports evaluate. `quality/directives.ts` verifies the resolved target is `test/support/isolated-home.ts`.
+Tests side-effect import `../support/isolated-home.ts` / `./isolated-home.ts` first so `HOME`, runtime socket directories, and child environment variables are isolated before static production imports evaluate (calling an initializer later can touch the real user home, and dummy exports add noise without changing the side-effect contract).
+
+- **Remaining protection, lost detection, and verification:** Other unassigned imports remain errors; `quality/directives.ts` resolves relative specifiers to require the exact owner `test/support/isolated-home.ts`, and isolated filesystem/process tests plus `test/unit/strict-oxlint-policy.test.ts` verify runtime isolation and wrong-origin rejection. Revisit if a native runner preloader covers direct test execution.
 
 ## QX-006 Fork `working_session_save` event registration (`typescript/no-unsafe-type-assertion`)
 
-`test/fixtures/single-agent-provider.mjs` casts bound `pi.on` only to register `working_session_save`, which exists on `fitchmultz/pi` (parking) and is absent from official Pi's `ExtensionAPI` event overloads.
+`test/fixtures/single-agent-provider.mjs` casts bound `pi.on` only to register `working_session_save`, which exists on `fitchmultz/pi` (parking) and is absent from official Pi's `ExtensionAPI` event overloads (`pi.events.on` uses a separate bus).
+
+- **Remaining protection, lost detection, and verification:** Only that bound `pi.on` registration is exempted; all other SDK calls remain type-checked. Safety assumes the fork emits `{ signal, boundary, ... }` matching the fixture's compatibility shape while official Pi never emits `working_session_save` and keeps actors resident. Fork native park/orphan/saved-generation tests and official resident-fallback tests verify both hosts. Revisit when official Pi declares `working_session_save` or the fork changes its contract.
 
 ## QX-007 Native SQLite prototype forwarding (`typescript/unbound-method`)
 
 `test/fixtures/intercom-wake-window.ts` captures `DatabaseSync.prototype.exec` and invokes it exclusively via `nativeExec.call(this, sql)` inside a real instance method to pause exclusive-lock tests after publication without exposing private production `DatabaseSync` handles (`bind(DatabaseSync.prototype)` throws `Illegal invocation`).
+
+- **Remaining protection, lost detection, and verification:** `checkNativeReceiver` in `quality/directives.ts` enforces one `FunctionExpression` replacement and one `nativeExec.call(this, sql)` call with zero escape, while all other unbound methods remain errors; native wake-window integration tests and `test/unit/strict-oxlint-policy.test.ts` verify lock behavior and receiver bounds. Revisit if Node's `DatabaseSync` declarations or fixture interception change.
