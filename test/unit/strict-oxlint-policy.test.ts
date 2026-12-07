@@ -29,6 +29,11 @@ nodeTest("source configuration requires reviewed compiler projects and formatter
     () => checkConfiguration(directory, [...files, "tools/oxlint.config.ts"]),
     /nested configuration/,
   );
+  assert.throws(
+    () => checkConfiguration(directory, [...files, "AGENTS.md", "CLAUDE.md"]),
+    /Shadowed CLAUDE\.md/,
+  );
+  checkConfiguration(directory, [...files, "AGENTS.md", "nested/CLAUDE.md"]);
   writeFileSync(
     join(directory, ".oxfmtrc.json"),
     JSON.stringify({ ...formatter, ignorePatterns: ["src/**"] }),

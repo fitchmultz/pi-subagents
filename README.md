@@ -200,7 +200,6 @@ It never runs during startup/install, deletes data, or reclaims disk space.
 - [Local messaging and broker migration](docs/intercom.md)
 - [Authenticated remote messaging / Grok companion](docs/intercom-bridge.md)
 - [Development and qualification](docs/development.md)
-- [Diagnosis, baseline, and measurable rebuild gates](docs/single-agent-rebuild.md)
 
 Supports official Pi and the maintained `fitchmultz/pi` fork at 1.8.0 or later;
 the two hosts are qualified separately, including native Android/Termux. Node.js
