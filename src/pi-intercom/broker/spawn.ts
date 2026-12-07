@@ -94,6 +94,16 @@ type Launch = ReturnType<typeof getBrokerLaunchSpec>;
 
 type ReplaceOutcome = "progressed" | { readonly failed: string };
 
+function readClaimOrderedOwner(): {
+  readonly claiming: boolean;
+  readonly owner: ReturnType<typeof runningOwner>;
+} {
+  // Candidates write broker.pid before releasing broker.spawn.lock, so readers
+  // must inspect the claim first and broker.pid second.
+  const claiming = isSpawnClaimActive(brokerSpawnLockPath());
+  return { claiming, owner: runningOwner() };
+}
+
 function replacementExitOutcome(
   replacement: ReturnType<typeof spawn>,
   owner: LiveOwner,
@@ -101,12 +111,11 @@ function replacementExitOutcome(
   if (replacement.exitCode === null && replacement.signalCode === null) {
     return undefined;
   }
-  if (replacement.exitCode === 0 || isSpawnClaimActive(brokerSpawnLockPath())) {
+  if (replacement.exitCode === 0) {
     return "progressed";
   }
-  // A competitor publishes broker.pid before releasing the claim.
-  const after = runningOwner();
-  if (after.kind !== "live" || after.pid !== owner.pid || !older(after)) {
+  const { claiming, owner: after } = readClaimOrderedOwner();
+  if (claiming || after.kind !== "live" || after.pid !== owner.pid || !older(after)) {
     return "progressed";
   }
   const exit =
@@ -173,8 +182,7 @@ async function waitForSettledOwner(deadline: number): Promise<LiveOwner | undefi
   let sawActiveClaim = false;
   let rollbackDeadline: number | undefined;
   while (Date.now() < deadline) {
-    const owner = runningOwner();
-    const claiming = isSpawnClaimActive(brokerSpawnLockPath());
+    const { claiming, owner } = readClaimOrderedOwner();
     if (isSettledLive(owner, claiming, sawActiveClaim)) {
       return owner;
     }
@@ -214,28 +222,29 @@ async function nextUpgradeOwner(
   deadline: number,
   initialPid: number,
 ): Promise<LiveOwner | "not-running"> {
-  const lock = brokerSpawnLockPath();
   while (Date.now() < deadline) {
-    if (isSpawnClaimActive(lock)) {
+    const initialRead = readClaimOrderedOwner();
+    if (initialRead.claiming) {
       await sleep(25);
       continue;
     }
-    let next = runningOwner();
-    let connectable: boolean | undefined;
-    if (next.kind === "absent") {
-      connectable = await isBrokerRunning();
-      // A cold starter can claim or publish while the socket probe is in flight.
-      if (isSpawnClaimActive(lock)) {
+    if (initialRead.owner.kind === "live") {
+      return initialRead.owner;
+    }
+    if (initialRead.owner.kind === "absent") {
+      const connectable = await isBrokerRunning();
+      // A cold starter can claim and publish while the async socket probe is in flight.
+      const afterProbe = readClaimOrderedOwner();
+      if (afterProbe.claiming) {
         await sleep(25);
         continue;
       }
-      next = runningOwner();
-    }
-    if (next.kind === "live") {
-      return next;
-    }
-    if (next.kind === "absent" && connectable === false) {
-      return "not-running";
+      if (afterProbe.owner.kind === "live") {
+        return afterProbe.owner;
+      }
+      if (afterProbe.owner.kind === "absent" && !connectable) {
+        return "not-running";
+      }
     }
     throw new Error("Broker ownership changed during upgrade");
   }
@@ -254,6 +263,17 @@ async function recordFailure(outcome: ReplaceOutcome, failures: number): Promise
   return failures + 1;
 }
 
+async function isUpgradeComplete(initial: LiveOwner, owner: LiveOwner): Promise<boolean> {
+  const settled = readClaimOrderedOwner();
+  return (
+    !settled.claiming &&
+    settled.owner.kind === "live" &&
+    settled.owner.pid === owner.pid &&
+    hasExited(initial) &&
+    (await isBrokerRunning())
+  );
+}
+
 async function upgradeFrom(
   initial: LiveOwner,
   launch: Launch,
@@ -264,11 +284,7 @@ async function upgradeFrom(
   let failures = 0;
   for (;;) {
     if (!older(owner)) {
-      if (
-        !isSpawnClaimActive(brokerSpawnLockPath()) &&
-        hasExited(initial) &&
-        (await isBrokerRunning())
-      ) {
+      if (await isUpgradeComplete(initial, owner)) {
         return receipt(initial, owner);
       }
       await sleep(25);
@@ -364,7 +380,8 @@ function skippedUpgradeWarning(launch: Launch): string | undefined {
 }
 
 async function upgradeConnectedBroker(launch: Launch): Promise<UpgradeReceipt | undefined> {
-  if (runningOwner().kind === "absent" && isSpawnClaimActive(brokerSpawnLockPath())) {
+  const { claiming, owner } = readClaimOrderedOwner();
+  if (claiming && owner.kind === "absent") {
     await waitForBroker();
   }
   if (launch.command === process.execPath) {
