@@ -225,6 +225,16 @@ export default function fixture(pi) {
       properties: { questions: { type: "array" } },
       additionalProperties: false,
     },
+    ...(process.env.PI_TEST_ASK_STRUCTURED === "1"
+      ? {
+          outputSchema: {
+            type: "object",
+            properties: { answer: { type: "string" } },
+            required: ["answer"],
+            additionalProperties: false,
+          },
+        }
+      : {}),
     execute: () =>
       Promise.resolve({ content: [{ type: "text", text: "UNBLOCKED_ASK" }], details: undefined }),
   };
@@ -449,21 +459,33 @@ async function runChildScenario(
     readonly parentHasUI?: boolean | undefined;
     readonly askExposureMode?: "dynamic-ui" | "always-direct" | "parent-only" | undefined;
     readonly reviseParentAsk?: boolean | undefined;
+    readonly structuredAsk?: boolean | undefined;
     readonly codemode?: boolean | undefined;
     readonly differentProject?: boolean | undefined;
   },
 ) {
   const prevAskMode = process.env.PI_TEST_ASK_EXPOSURE_MODE;
+  const prevAskStructured = process.env.PI_TEST_ASK_STRUCTURED;
   if (options.askExposureMode !== undefined) {
     process.env.PI_TEST_ASK_EXPOSURE_MODE = options.askExposureMode;
   } else {
     delete process.env.PI_TEST_ASK_EXPOSURE_MODE;
+  }
+  if (options.structuredAsk === true) {
+    process.env.PI_TEST_ASK_STRUCTURED = "1";
+  } else {
+    delete process.env.PI_TEST_ASK_STRUCTURED;
   }
   t.after(() => {
     if (prevAskMode === undefined) {
       delete process.env.PI_TEST_ASK_EXPOSURE_MODE;
     } else {
       process.env.PI_TEST_ASK_EXPOSURE_MODE = prevAskMode;
+    }
+    if (prevAskStructured === undefined) {
+      delete process.env.PI_TEST_ASK_STRUCTURED;
+    } else {
+      process.env.PI_TEST_ASK_STRUCTURED = prevAskStructured;
     }
   });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-cache-"));
@@ -606,6 +628,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       prompt: "CODEMODE_FORK_TURN",
       codemode: true,
       reviseParentAsk: true,
+      structuredAsk: true,
     });
     const firstChild = childRequests[0];
     assert.ok(parentRequest !== undefined && firstChild !== undefined);
@@ -616,13 +639,18 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
     const childTools = firstChild.systemMessages.flatMap(({ toolsAdded }) => toolsAdded ?? []);
     const delta = childTools.slice(parentTools.length);
     for (const name of ["notes", "delegate", "agent_runs", "ask_question"]) {
+      const parentDeclaration = parentTools.findLast((tool) => tool.name === name);
       const declaration = childTools.findLast((tool) => tool.name === name);
-      assert.ok(declaration !== undefined);
-      assert.equal(
-        [...declaration.description.matchAll(/\n\nCodemode: /gu)].length,
-        1,
-        `${name} must have exactly one Codemode hint`,
-      );
+      assert.ok(parentDeclaration !== undefined && declaration !== undefined);
+      const parentHints = [...parentDeclaration.description.matchAll(/\n\nCodemode: /gu)].length;
+      const childHints = [...declaration.description.matchAll(/\n\nCodemode: /gu)].length;
+      if (name === "ask_question") {
+        assert.equal(childHints, 1, "structured ask_question must have exactly one Codemode hint");
+      } else {
+        assert.equal(childHints, parentHints, `${name} must not append another Codemode hint`);
+        assert.ok(childHints <= 1, `${name} must have at most one Codemode hint`);
+      }
+      assert.equal(declaration.description, parentDeclaration.description);
       assert.deepEqual(
         delta.filter((tool) => tool.name === name),
         [],
