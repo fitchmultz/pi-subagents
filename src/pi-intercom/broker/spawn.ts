@@ -94,14 +94,19 @@ type Launch = ReturnType<typeof getBrokerLaunchSpec>;
 
 type ReplaceOutcome = "progressed" | { readonly failed: string };
 
-function replacementExitOutcome(replacement: ReturnType<typeof spawn>): ReplaceOutcome | undefined {
+function replacementExitOutcome(
+  replacement: ReturnType<typeof spawn>,
+  owner: LiveOwner,
+): ReplaceOutcome | undefined {
   if (replacement.exitCode === null && replacement.signalCode === null) {
     return undefined;
   }
-  if (
-    (replacement.exitCode === 0 && replacement.signalCode === null) ||
-    isSpawnClaimActive(brokerSpawnLockPath())
-  ) {
+  if (replacement.exitCode === 0 || isSpawnClaimActive(brokerSpawnLockPath())) {
+    return "progressed";
+  }
+  // A competitor publishes broker.pid before releasing the claim.
+  const after = runningOwner();
+  if (after.kind !== "live" || after.pid !== owner.pid || !older(after)) {
     return "progressed";
   }
   const exit =
@@ -135,7 +140,7 @@ async function replaceOwner(
     if (next.kind === "live" && next.pid !== owner.pid) {
       return "progressed";
     }
-    const exited = replacementExitOutcome(replacement);
+    const exited = replacementExitOutcome(replacement, owner);
     if (exited !== undefined) {
       return exited;
     }
@@ -150,6 +155,10 @@ function receipt(initial: LiveOwner, owner: LiveOwner): UpgradeReceipt {
     version: owner.version ?? brokerPackageVersion(),
     pid: owner.pid,
   };
+}
+
+function notRunningReceipt(): UpgradeReceipt {
+  return { status: "not-running", version: brokerPackageVersion() };
 }
 
 function isSettledLive(
@@ -201,15 +210,36 @@ async function upgradeHealthyBroker(
   return await upgradeFrom(initial, launch, explicit, deadline);
 }
 
-function nextUpgradeOwner(): LiveOwner | "settling" {
-  const next = runningOwner();
-  if (next.kind === "live") {
-    return next;
+async function nextUpgradeOwner(
+  deadline: number,
+  initialPid: number,
+): Promise<LiveOwner | "not-running"> {
+  const lock = brokerSpawnLockPath();
+  while (Date.now() < deadline) {
+    if (isSpawnClaimActive(lock)) {
+      await sleep(25);
+      continue;
+    }
+    let next = runningOwner();
+    let connectable: boolean | undefined;
+    if (next.kind === "absent") {
+      connectable = await isBrokerRunning();
+      // A cold starter can claim or publish while the socket probe is in flight.
+      if (isSpawnClaimActive(lock)) {
+        await sleep(25);
+        continue;
+      }
+      next = runningOwner();
+    }
+    if (next.kind === "live") {
+      return next;
+    }
+    if (next.kind === "absent" && connectable === false) {
+      return "not-running";
+    }
+    throw new Error("Broker ownership changed during upgrade");
   }
-  if (next.kind === "absent" && isSpawnClaimActive(brokerSpawnLockPath())) {
-    return "settling";
-  }
-  throw new Error("Broker ownership changed during upgrade");
+  throw new Error(`Broker upgrade did not complete for PID ${initialPid} within timeout.`);
 }
 
 async function recordFailure(outcome: ReplaceOutcome, failures: number): Promise<number> {
@@ -232,7 +262,7 @@ async function upgradeFrom(
 ): Promise<UpgradeReceipt | undefined> {
   let owner = initial;
   let failures = 0;
-  do {
+  for (;;) {
     if (!older(owner)) {
       if (
         !isSpawnClaimActive(brokerSpawnLockPath()) &&
@@ -247,19 +277,18 @@ async function upgradeFrom(
     } else {
       failures = await recordFailure(await replaceOwner(owner, launch, deadline), failures);
     }
-    const next = nextUpgradeOwner();
-    if (next === "settling") {
-      continue;
+    const next = await nextUpgradeOwner(deadline, initial.pid);
+    if (next === "not-running") {
+      return notRunningReceipt();
     }
     owner = next;
-  } while (Date.now() < deadline);
-  throw new Error(`Broker upgrade did not complete for PID ${initial.pid} within timeout.`);
+  }
 }
 
 export async function upgradeRunningBroker(): Promise<UpgradeReceipt> {
   if (!(await isBrokerRunning())) {
     await stopUnhealthyBrokerBeforeSpawn();
-    return { status: "not-running", version: brokerPackageVersion() };
+    return notRunningReceipt();
   }
   const config = loadConfig();
   const result = await upgradeHealthyBroker(
@@ -334,6 +363,16 @@ function skippedUpgradeWarning(launch: Launch): string | undefined {
   return `Intercom broker PID ${owner.pid} is running v${owner.version} (installed v${brokerPackageVersion()}), and automatic in-place upgrade is disabled for custom brokerCommand "${launch.command}". Run "node dist/pi-intercom/broker/broker.js --upgrade" to upgrade it in place.`;
 }
 
+async function upgradeConnectedBroker(launch: Launch): Promise<UpgradeReceipt | undefined> {
+  if (runningOwner().kind === "absent" && isSpawnClaimActive(brokerSpawnLockPath())) {
+    await waitForBroker();
+  }
+  if (launch.command === process.execPath) {
+    return await upgradeHealthyBroker(launch);
+  }
+  return undefined;
+}
+
 export async function spawnBrokerIfNeeded(
   brokerCommand: string,
   brokerArgs: readonly string[],
@@ -348,14 +387,11 @@ export async function spawnBrokerIfNeeded(
 
   const launch = getBrokerLaunchSpec(BROKER_PATH, brokerCommand, brokerArgs);
   if (await isBrokerRunning()) {
-    if (runningOwner().kind === "absent" && isSpawnClaimActive(brokerSpawnLockPath())) {
-      await waitForBroker();
+    const upgrade = await upgradeConnectedBroker(launch);
+    if (upgrade?.status !== "not-running") {
+      warning(migrationWarning ?? skippedUpgradeWarning(launch));
+      return;
     }
-    if (launch.command === process.execPath) {
-      await upgradeHealthyBroker(launch);
-    }
-    warning(migrationWarning ?? skippedUpgradeWarning(launch));
-    return;
   }
 
   warning(migrationWarning);
