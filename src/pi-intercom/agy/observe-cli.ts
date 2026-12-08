@@ -6,7 +6,7 @@ import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import { successorSchema, type Launch } from "../../agent/contracts.ts";
 import { subscribeInventory } from "../../agent/inventory-events.ts";
 import { ObserverStore } from "../../agent/observe-store.ts";
-import { actor, observeAlive } from "../../agent/process.ts";
+import { inspectActorClaim } from "../../agent/process.ts";
 import { launchAt, ownerDirectory, read, runDirectory } from "../../agent/storage.ts";
 import { readCanonicalResult } from "../../agent/usage.ts";
 import { isRecord } from "../../shared/unknown.ts";
@@ -116,45 +116,34 @@ function isFinishedRun(base: string, launch: Launch): boolean {
   );
 }
 
-function collectCandidateClaims(
-  agentDir: string,
-  status: AgySubagentsStatus,
-): NonNullable<ReturnType<typeof actor>>[] {
+function hasVerifiedLiveActor(agentDir: string, status: AgySubagentsStatus): boolean {
   const owner = agyPeerId(status.conversationId);
   if (status.owner !== owner) {
-    return [];
+    return false;
   }
   const base = ownerDirectory(agentDir, owner);
-  const claims: NonNullable<ReturnType<typeof actor>>[] = [];
   const seenRoots = new Set<string>();
   for (const entry of status.active) {
-    let launch: Launch;
     try {
-      launch = launchAt(base, entry.id, owner);
+      const launch = launchAt(base, entry.id, owner);
+      if (seenRoots.has(launch.rootId) || isFinishedRun(base, launch)) {
+        continue;
+      }
+      seenRoots.add(launch.rootId);
+      if (inspectActorClaim(base, launch).kind === "actor-live") {
+        return true;
+      }
     } catch {
-      continue;
-    }
-    if (seenRoots.has(launch.rootId) || isFinishedRun(base, launch)) {
-      continue;
-    }
-    seenRoots.add(launch.rootId);
-    const identity = actor(base, launch);
-    if (identity !== undefined) {
-      claims.push(identity);
+      // Corrupted or foreign run records cannot prove a live actor for fallback selection.
     }
   }
-  return claims;
+  return false;
 }
 
-async function findActiveStatusConversation(): Promise<string | undefined> {
+function findActiveStatusConversation(): string | undefined {
   const agentDir = path.resolve(getPiAgentDir());
   for (const status of listAgySubagentsStatuses()) {
-    const claims = collectCandidateClaims(agentDir, status);
-    if (claims.length === 0) {
-      continue;
-    }
-    const verdicts = await observeAlive(claims);
-    if (verdicts.some(Boolean)) {
+    if (hasVerifiedLiveActor(agentDir, status)) {
       return status.conversationId;
     }
   }
@@ -179,13 +168,13 @@ function resolvePaneTarget(
   return conversationId !== undefined ? { conversationId, source: "pane" } : undefined;
 }
 
-export async function resolveAgyObserverTarget(
+export function resolveAgyObserverTarget(
   args: Pick<ObserveCliArgs, "conversationId" | "paneId">,
   options: {
     readonly env?: NodeJS.ProcessEnv | undefined;
     readonly home?: string | undefined;
   } = {},
-): Promise<ResolvedObserverTarget | undefined> {
+): ResolvedObserverTarget | undefined {
   if (args.conversationId !== undefined) {
     return resolveFlagConversation(args.conversationId);
   }
@@ -196,7 +185,7 @@ export async function resolveAgyObserverTarget(
   if (fromPane !== undefined) {
     return fromPane;
   }
-  const fromStatus = await findActiveStatusConversation();
+  const fromStatus = findActiveStatusConversation();
   return fromStatus !== undefined
     ? { conversationId: fromStatus, source: "active-status" }
     : undefined;
@@ -348,7 +337,7 @@ export async function runAgyObserveCli(
     process.stdout.write(`${usageText()}\n`);
     return 0;
   }
-  const target = await resolveAgyObserverTarget(args);
+  const target = resolveAgyObserverTarget(args);
   if (target === undefined) {
     const message =
       "No active Antigravity conversation found for this pane.\n" +

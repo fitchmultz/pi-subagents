@@ -893,7 +893,7 @@ nodeTest(
 
 nodeTest(
   "observe-cli parses arguments and resolves target conversation from flag or tmux pane",
-  async (t) => {
+  (t) => {
     const fakeHome = mkdtempSync(path.join(text(process.env.HOME), "agy-obs-cli-"));
     const convPane = "conv-pane-11112222";
     const convFlag = "conv-flag-33334444";
@@ -925,21 +925,18 @@ nodeTest(
     assert.equal(readPaneConversationId("invalid", fakeHome), undefined);
 
     assert.deepEqual(
-      await resolveAgyObserverTarget(
-        { conversationId: convFlag, paneId: "%42" },
-        { home: fakeHome },
-      ),
+      resolveAgyObserverTarget({ conversationId: convFlag, paneId: "%42" }, { home: fakeHome }),
       { conversationId: convFlag, source: "flag" },
     );
-    assert.deepEqual(
-      await resolveAgyObserverTarget({ paneId: "%42" }, { home: fakeHome, env: {} }),
-      { conversationId: convPane, source: "pane" },
-    );
+    assert.deepEqual(resolveAgyObserverTarget({ paneId: "%42" }, { home: fakeHome, env: {} }), {
+      conversationId: convPane,
+      source: "pane",
+    });
   },
 );
 
 nodeTest(
-  "observe-cli active-status fallback verifies durable actor birth identity and rejects reused PIDs",
+  "observe-cli active-status fallback requires verified live actor identity and rejects reused or unverified PIDs",
   { skip: process.platform === "android" && "Android replacement needs a native clock bound" },
   async (t) => {
     const fakeHome = mkdtempSync(path.join(text(process.env.HOME), "agy-obs-fallback-"));
@@ -947,10 +944,11 @@ nodeTest(
       text(process.env.PI_CODING_AGENT_DIR ?? path.join(text(process.env.HOME), ".pi", "agent")),
     );
     const convNoActor = "conv-noactor-1111";
+    const convUnverified = "conv-unverified-1555";
     const convReused = "conv-reused-2222";
     const convFinished = "conv-finished-3333";
     const convLive = "conv-live-4444";
-    const convs = [convNoActor, convReused, convFinished, convLive];
+    const convs = [convNoActor, convUnverified, convReused, convFinished, convLive];
     const children = [0, 1].map(() =>
       spawn("/bin/sleep", ["600"], { detached: true, stdio: "ignore" }),
     );
@@ -1034,7 +1032,15 @@ nodeTest(
     // 1. Stale snapshot whose recorded PID belongs to a live unrelated process, with no actor lock.
     seedSnapshot(convNoActor, "run-no-actor", reusedChild.pid, 6000);
 
-    // 2. Stale snapshot AND stale actor.lock whose PID was reassigned to another process.
+    // 2. Stale snapshot whose durable actor claim has identity "unverified" on a live PID.
+    const unverifiedStored = seedSnapshot(convUnverified, "run-unverified", reusedChild.pid, 5500);
+    write(path.join(unverifiedStored.runDir, "actor.lock", "process.json"), {
+      pid: reusedChild.pid,
+      identity: "unverified",
+      token: "tok-unverified-stale",
+    });
+
+    // 3. Stale snapshot AND stale actor.lock whose PID was reassigned to another process.
     const reusedStored = seedSnapshot(convReused, "run-reused", reusedChild.pid, 5000);
     const reusedProcessFile = path.join(reusedStored.runDir, "actor.lock", "process.json");
     write(reusedProcessFile, {
@@ -1044,22 +1050,22 @@ nodeTest(
     });
     utimesSync(reusedProcessFile, new Date(0), new Date(0));
 
-    // 3. Stale snapshot for a run that already wrote result.json even while a live actor exists.
+    // 4. Stale snapshot for a run that already wrote result.json even while a live actor exists.
     const finishedStored = seedSnapshot(convFinished, "run-finished", liveChild.pid, 4500, 4400);
     write(path.join(finishedStored.runDir, "actor.lock", "process.json"), {
       ...liveIdentity,
       token: "tok-finished",
     });
 
-    // 4. Genuine live actor matching its durable birth identity.
+    // 5. Genuine live actor matching its durable birth identity.
     const liveStored = seedSnapshot(convLive, "run-live", liveChild.pid, 3000);
     write(path.join(liveStored.runDir, "actor.lock", "process.json"), {
       ...liveIdentity,
       token: "tok-live",
     });
 
-    assert.equal(listAgySubagentsStatuses().length >= 4, true);
-    assert.deepEqual(await resolveAgyObserverTarget({}, { home: fakeHome, env: {} }), {
+    assert.equal(listAgySubagentsStatuses().length >= 5, true);
+    assert.deepEqual(resolveAgyObserverTarget({}, { home: fakeHome, env: {} }), {
       conversationId: convLive,
       source: "active-status",
     });
@@ -1068,6 +1074,6 @@ nodeTest(
     process.kill(-liveChild.pid, "SIGKILL");
     await exited;
 
-    assert.equal(await resolveAgyObserverTarget({}, { home: fakeHome, env: {} }), undefined);
+    assert.equal(resolveAgyObserverTarget({}, { home: fakeHome, env: {} }), undefined);
   },
 );
