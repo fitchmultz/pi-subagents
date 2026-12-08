@@ -3,13 +3,21 @@ import { homedir } from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
+import { successorSchema, type Launch } from "../../agent/contracts.ts";
 import { subscribeInventory } from "../../agent/inventory-events.ts";
 import { ObserverStore } from "../../agent/observe-store.ts";
-import { ownerDirectory } from "../../agent/storage.ts";
-import { hasErrorCode, isRecord } from "../../shared/unknown.ts";
+import { actor, observeAlive } from "../../agent/process.ts";
+import { launchAt, ownerDirectory, read, runDirectory } from "../../agent/storage.ts";
+import { readCanonicalResult } from "../../agent/usage.ts";
+import { isRecord } from "../../shared/unknown.ts";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { errorMessage } from "../validation.ts";
-import { agyPeerId, isValidConversationId, listAgySubagentsStatuses } from "./paths.ts";
+import {
+  agyPeerId,
+  isValidConversationId,
+  listAgySubagentsStatuses,
+  type AgySubagentsStatus,
+} from "./paths.ts";
 
 const PANE_ID_RE = /^%(\d+)$/;
 const REFRESH_INTERVAL_MS = 1000;
@@ -25,18 +33,6 @@ export interface ObserveCliArgs {
 export interface ResolvedObserverTarget {
   readonly conversationId: string;
   readonly source: "flag" | "pane" | "active-status";
-}
-
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) {
-    return false;
-  }
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return hasErrorCode(error, "EPERM");
-  }
 }
 
 function readNextFlagValue(argv: readonly string[], index: number, flag: string): string {
@@ -113,9 +109,52 @@ export function readPaneConversationId(paneId: string, home = homedir()): string
   }
 }
 
-function findActiveStatusConversation(checkLive: (pid: number) => boolean): string | undefined {
+function isFinishedRun(base: string, launch: Launch): boolean {
+  return (
+    readCanonicalResult(base, launch) !== undefined ||
+    read(path.join(runDirectory(base, launch.id), "successor.json"), successorSchema) !== undefined
+  );
+}
+
+function collectCandidateClaims(
+  agentDir: string,
+  status: AgySubagentsStatus,
+): NonNullable<ReturnType<typeof actor>>[] {
+  const owner = agyPeerId(status.conversationId);
+  if (status.owner !== owner) {
+    return [];
+  }
+  const base = ownerDirectory(agentDir, owner);
+  const claims: NonNullable<ReturnType<typeof actor>>[] = [];
+  const seenRoots = new Set<string>();
+  for (const entry of status.active) {
+    let launch: Launch;
+    try {
+      launch = launchAt(base, entry.id, owner);
+    } catch {
+      continue;
+    }
+    if (seenRoots.has(launch.rootId) || isFinishedRun(base, launch)) {
+      continue;
+    }
+    seenRoots.add(launch.rootId);
+    const identity = actor(base, launch);
+    if (identity !== undefined) {
+      claims.push(identity);
+    }
+  }
+  return claims;
+}
+
+async function findActiveStatusConversation(): Promise<string | undefined> {
+  const agentDir = path.resolve(getPiAgentDir());
   for (const status of listAgySubagentsStatuses()) {
-    if (status.active.some((entry) => checkLive(entry.pid))) {
+    const claims = collectCandidateClaims(agentDir, status);
+    if (claims.length === 0) {
+      continue;
+    }
+    const verdicts = await observeAlive(claims);
+    if (verdicts.some(Boolean)) {
       return status.conversationId;
     }
   }
@@ -140,14 +179,13 @@ function resolvePaneTarget(
   return conversationId !== undefined ? { conversationId, source: "pane" } : undefined;
 }
 
-export function resolveAgyObserverTarget(
+export async function resolveAgyObserverTarget(
   args: Pick<ObserveCliArgs, "conversationId" | "paneId">,
   options: {
     readonly env?: NodeJS.ProcessEnv | undefined;
     readonly home?: string | undefined;
-    readonly isLivePid?: ((pid: number) => boolean) | undefined;
   } = {},
-): ResolvedObserverTarget | undefined {
+): Promise<ResolvedObserverTarget | undefined> {
   if (args.conversationId !== undefined) {
     return resolveFlagConversation(args.conversationId);
   }
@@ -158,7 +196,7 @@ export function resolveAgyObserverTarget(
   if (fromPane !== undefined) {
     return fromPane;
   }
-  const fromStatus = findActiveStatusConversation(options.isLivePid ?? isPidAlive);
+  const fromStatus = await findActiveStatusConversation();
   return fromStatus !== undefined
     ? { conversationId: fromStatus, source: "active-status" }
     : undefined;
@@ -310,7 +348,7 @@ export async function runAgyObserveCli(
     process.stdout.write(`${usageText()}\n`);
     return 0;
   }
-  const target = resolveAgyObserverTarget(args);
+  const target = await resolveAgyObserverTarget(args);
   if (target === undefined) {
     const message =
       "No active Antigravity conversation found for this pane.\n" +
