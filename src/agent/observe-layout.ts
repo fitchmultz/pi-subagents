@@ -27,7 +27,19 @@ const [tui, layout, dispatch, sdk] = await Promise.all([
   dispatchPromise,
   loadSDK(sdkRoot),
 ]);
-export const { Container, HStack, ScrollView, setKeybindings, Text, TruncatedText, VStack } = tui;
+export const {
+  Container,
+  HStack,
+  KeybindingsManager,
+  ProcessTerminal,
+  ScrollView,
+  setKeybindings,
+  Text,
+  TruncatedText,
+  TUI_KEYBINDINGS,
+  TuiAltScreen,
+  VStack,
+} = tui;
 export const {
   AssistantMessageComponent,
   ToolExecutionComponent,
@@ -39,7 +51,10 @@ export const {
   createPowerShellToolDefinition,
   createReadToolDefinition,
   createWriteToolDefinition,
+  getMarkdownTheme,
+  initTheme,
   rawKeyHint,
+  SettingsManager,
 } = sdk;
 export const { renderLayoutFrame, getLayoutBoxesAt, getScrollViewsAt } = layout;
 export const { dispatchMouseEvent } = dispatch;

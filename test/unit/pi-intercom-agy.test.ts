@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { publishAttachment } from "../../src/agent/attachment.ts";
 import type { Launch, Result } from "../../src/agent/contracts.ts";
@@ -15,7 +16,19 @@ import { write } from "../../src/agent/storage.ts";
 import { AgyAgentOwner } from "../../src/pi-intercom/agy/agent-runs.ts";
 import { formatAgyAgentNotice } from "../../src/pi-intercom/agy/delivery.ts";
 import { AgyInboundQueue, applyHookTransition } from "../../src/pi-intercom/agy/inbound-queue.ts";
-import { agyPeerId, parseWakeCredentials } from "../../src/pi-intercom/agy/paths.ts";
+import {
+  agyPeerId,
+  agySubagentsStatusPath,
+  listAgySubagentsStatuses,
+  parseWakeCredentials,
+  readAgySubagentsStatus,
+  writeAgySubagentsStatus,
+} from "../../src/pi-intercom/agy/paths.ts";
+import {
+  parseObserveCliArgs,
+  readPaneConversationId,
+  resolveAgyObserverTarget,
+} from "../../src/pi-intercom/agy/observe-cli.ts";
 import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { readJson, record, strings, text } from "../support/assertions.ts";
@@ -763,5 +776,209 @@ nodeTest(
     const released = record(readJson(attachmentFile));
     assert.equal(released.attached, false);
     assert.equal(released.generation, "gen-active");
+  },
+);
+
+nodeTest(
+  "AgyAgentOwner publishes active subagent metadata with provider/model/thinking and preserves successor status inodes on close",
+  async (t) => {
+    const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-status-cwd-"));
+    const agentDir = text(
+      process.env.PI_CODING_AGENT_DIR ?? path.join(text(process.env.HOME), ".pi", "agent"),
+    );
+    const convId = "conv-status-unit-1234";
+    const ownerId = agyPeerId(convId);
+    const owner = new AgyAgentOwner({
+      conversationId: convId,
+      owner: ownerId,
+      cwd: () => cwd,
+      deliverNotice: (_notice, callbacks) => {
+        callbacks.commit();
+        return Promise.resolve();
+      },
+    });
+    const statusPath = agySubagentsStatusPath(convId);
+    t.after(async () => {
+      await owner.close();
+      rmSync(owner.base, { recursive: true, force: true });
+      rmSync(cwd, { recursive: true, force: true });
+      rmSync(statusPath, { force: true });
+    });
+
+    const activeLaunch: Launch = {
+      ...buildTestLaunch({
+        id: "run-active-1",
+        owner: ownerId,
+        cwd,
+        agentDir,
+        createdAt: 2000,
+      }),
+      name: "auth-audit",
+      provider: "openai-codex",
+      model: "gpt-6.2-sol",
+      thinking: "high",
+      readOnly: true,
+    };
+    const supersededLaunch = buildTestLaunch({
+      id: "run-superseded-1",
+      owner: ownerId,
+      cwd,
+      agentDir,
+      createdAt: 1500,
+    });
+    const activeStored = seedStoredRun(owner.base, activeLaunch);
+    const supersededStored = seedStoredRun(owner.base, supersededLaunch);
+    // Point actor lock at this live test process so real OS liveness resolves true.
+    write(path.join(activeStored.runDir, "actor.lock", "process.json"), {
+      ...ownIdentity(),
+      token: "tok-active-1",
+    });
+    write(path.join(activeStored.runDir, "waiting.json"), {
+      since: 2010,
+      work: [{ id: "bg-1", description: "watch CI checks" }],
+    });
+    write(path.join(supersededStored.runDir, "actor.lock", "process.json"), {
+      ...ownIdentity(),
+      token: "tok-superseded-1",
+    });
+    write(path.join(supersededStored.runDir, "successor.json"), { id: "run-active-1" });
+
+    await owner.runs({ action: "list" });
+    owner.scan();
+
+    let published = readAgySubagentsStatus(convId);
+    for (let attempt = 0; attempt < 50 && published === undefined; attempt += 1) {
+      await delay(20);
+      published = readAgySubagentsStatus(convId);
+    }
+    assert.ok(published !== undefined, "expected subagents status file to be published");
+    assert.equal(published.activeCount, 1);
+    assert.equal(published.conversationId, convId);
+    assert.equal(published.owner, ownerId);
+    assert.equal(published.mcpPid, process.pid);
+    assert.equal(published.active.length, 1);
+    const [row] = published.active;
+    assert.ok(row !== undefined);
+    assert.equal(row.id, "run-active-1");
+    assert.equal(row.name, "auth-audit");
+    assert.equal(row.provider, "openai-codex");
+    assert.equal(row.model, "gpt-6.2-sol");
+    assert.equal(row.thinking, "high");
+    assert.equal(row.readOnly, true);
+    assert.equal(row.pid, process.pid);
+    assert.equal(row.waiting, "watch CI checks");
+
+    // A successor MCP server replacing the status file inode must survive the old owner's close().
+    writeAgySubagentsStatus(convId, {
+      ...published,
+      mcpPid: process.pid + 1,
+      updatedAt: published.updatedAt + 1000,
+    });
+    await owner.close();
+    const retained = readAgySubagentsStatus(convId);
+    assert.ok(retained !== undefined, "successor status inode must not be deleted on close");
+    assert.equal(retained.mcpPid, process.pid + 1);
+  },
+);
+
+nodeTest(
+  "observe-cli parses arguments and resolves target conversation from flag, tmux pane, or live active status",
+  (t) => {
+    const fakeHome = mkdtempSync(path.join(text(process.env.HOME), "agy-obs-cli-"));
+    const convPane = "conv-pane-11112222";
+    const convLive = "conv-live-33334444";
+    const convDead = "conv-dead-55556666";
+    t.after(() => {
+      rmSync(fakeHome, { recursive: true, force: true });
+      rmSync(agySubagentsStatusPath(convLive), { force: true });
+      rmSync(agySubagentsStatusPath(convDead), { force: true });
+    });
+
+    assert.deepEqual(parseObserveCliArgs(["--pane", "%42", "--wait-on-empty", "run-abc12345"]), {
+      paneId: "%42",
+      runId: "run-abc12345",
+      waitOnEmpty: true,
+      help: false,
+    });
+    assert.deepEqual(parseObserveCliArgs(["-c", convPane]), {
+      conversationId: convPane,
+      waitOnEmpty: false,
+      help: false,
+    });
+    assert.throws(() => parseObserveCliArgs(["--unknown"]), /Unknown option/);
+    assert.throws(() => parseObserveCliArgs(["--pane"]), /Missing value/);
+
+    const paneDir = path.join(fakeHome, ".cache", "pocketmux", "agy");
+    mkdirSync(paneDir, { recursive: true });
+    writeFileSync(
+      path.join(paneDir, "pane_42.json"),
+      JSON.stringify({ conversation_id: convPane, agent_state: "working" }),
+    );
+    assert.equal(readPaneConversationId("%42", fakeHome), convPane);
+    assert.equal(readPaneConversationId("invalid", fakeHome), undefined);
+
+    writeAgySubagentsStatus(convDead, {
+      version: 1,
+      conversationId: convDead,
+      owner: agyPeerId(convDead),
+      mcpPid: 999999,
+      updatedAt: 5000,
+      activeCount: 1,
+      active: [
+        {
+          id: "run-dead",
+          provider: "google",
+          model: "gemini-4-hydrogen",
+          thinking: "xhigh",
+          status: "running",
+          pid: 999998,
+          createdAt: 4000,
+        },
+      ],
+    });
+    writeAgySubagentsStatus(convLive, {
+      version: 1,
+      conversationId: convLive,
+      owner: agyPeerId(convLive),
+      mcpPid: process.pid,
+      updatedAt: 3000,
+      activeCount: 1,
+      active: [
+        {
+          id: "run-live",
+          provider: "openai-codex",
+          model: "gpt-6.2-sol",
+          thinking: "high",
+          status: "running",
+          pid: process.pid,
+          createdAt: 2000,
+        },
+      ],
+    });
+    assert.equal(listAgySubagentsStatuses().length >= 2, true);
+
+    assert.deepEqual(
+      resolveAgyObserverTarget({ conversationId: convLive, paneId: "%42" }, { home: fakeHome }),
+      { conversationId: convLive, source: "flag" },
+    );
+    assert.deepEqual(resolveAgyObserverTarget({ paneId: "%42" }, { home: fakeHome, env: {} }), {
+      conversationId: convPane,
+      source: "pane",
+    });
+    assert.deepEqual(
+      resolveAgyObserverTarget(
+        {},
+        {
+          home: fakeHome,
+          env: {},
+          isLivePid: (pid) => pid === process.pid,
+        },
+      ),
+      { conversationId: convLive, source: "active-status" },
+    );
+    assert.equal(
+      resolveAgyObserverTarget({}, { home: fakeHome, env: {}, isLivePid: () => false }),
+      undefined,
+    );
   },
 );

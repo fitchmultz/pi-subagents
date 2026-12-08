@@ -1,40 +1,19 @@
-import * as path from "node:path";
 import { SettingsManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container } from "@earendil-works/pi-tui";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import { errorText } from "./host.ts";
-import { launchAt, list, runDirectory, read } from "./storage.ts";
-import { successorSchema, type Launch } from "./contracts.ts";
-import { readCanonicalResult } from "./usage.ts";
-import { actor, observeAlive } from "./process.ts";
-import { plainText } from "./journal-tail.ts";
-import { pauseLabel, runEscalation, runStatusOf } from "./run-state.ts";
-import { ObservationClient, type Watch } from "./observe-client.ts";
-import { adoptedJournal } from "./saved.ts";
-import type { ObserverRow } from "./observe-chrome.ts";
+import { ObserverStore } from "./observe-store.ts";
 import { populateStrip, type WidgetSnapshot } from "./observe-strip.ts";
 import type * as ObserveScreenMod from "./observe-screen.ts";
 
 const STATUS_KEY = "agent-observer";
-type Roots = Map<string, ReturnType<typeof actor>>;
-type Commit = (live: ReadonlyMap<string, boolean>) => void;
-
-type InventoryPhase =
-  | { readonly kind: "checking" | "ready" | "disposed" }
-  | { readonly kind: "error"; readonly message: string };
-type ScanPhase = { readonly kind: "idle" } | { readonly kind: "running"; rescan: boolean };
 
 export class Observer {
   private readonly ctx: ExtensionContext;
   private readonly owner: string;
-  private readonly base: string;
-  private phase: InventoryPhase = { kind: "checking" };
-  private scanning: ScanPhase = { kind: "idle" };
+  private readonly store: ObserverStore;
   /** The open overlay, or undefined while no screen reads this inventory. */
   private screen?: { readonly close: () => void; readonly refresh: () => void } | undefined;
-  private readonly rows = new Map<string, ObserverRow>();
-  private readonly peers = new Map<string, { token: string; client: ObservationClient }>();
-  private readonly changed: () => void;
   private readonly loadScreen: () => Promise<typeof ObserveScreenMod>;
   private widgetCache?:
     | {
@@ -42,10 +21,7 @@ export class Observer {
         readonly render: (snapshot: WidgetSnapshot) => void;
       }
     | undefined;
-  private readonly launches = new Map<string, Launch>();
-  private readonly finished = new Set<string>();
-  private pending: string[] = [];
-  private total = 0;
+
   constructor(
     ctx: ExtensionContext,
     base: string,
@@ -54,214 +30,54 @@ export class Observer {
   ) {
     this.ctx = ctx;
     this.owner = ctx.sessionManager.getSessionId();
-    this.base = base;
-    this.changed = changed;
     this.loadScreen = loadScreen;
+    this.store = new ObserverStore({
+      owner: this.owner,
+      base,
+      onUpdate: () => {
+        this.widget();
+        this.screen?.refresh();
+        changed();
+      },
+      onError: () => {
+        this.widget();
+      },
+      onActivity: () => {
+        this.widget();
+      },
+    });
   }
+
   dispose(): void {
-    if (this.phase.kind === "disposed") {
+    if (this.store.disposed) {
       return;
     }
-    this.phase = { kind: "disposed" };
-    this.scanning = { kind: "idle" };
-    for (const peer of this.peers.values()) {
-      peer.client.close();
-    }
-    this.peers.clear();
+    this.store.dispose();
     this.widgetCache = undefined;
     this.screen?.close();
     this.screen = undefined;
     this.ctx.ui.setWidget(STATUS_KEY, undefined);
-    this.rows.clear();
-    this.launches.clear();
-    this.finished.clear();
-    this.pending = [];
-    this.total = 0;
   }
-  private launch(id: string): Launch {
-    const launch = this.launches.get(id) ?? launchAt(this.base, id, this.owner);
-    this.launches.set(id, launch);
-    return launch;
-  }
-  /** Reads durable metadata now; unfinished rows commit after their root's batched liveness. */
-  private load(id: string, roots: Roots): Commit | undefined {
-    if (this.finished.has(id)) {
-      return undefined;
-    }
-    const launch = this.launch(id);
-    const result = readCanonicalResult(this.base, launch);
-    const finished = result !== undefined || this.hasSuccessor(id);
-    if (finished) {
-      this.finished.add(id);
-    } else if (!roots.has(launch.rootId)) {
-      roots.set(launch.rootId, actor(this.base, launch));
-    }
-    return (live) => {
-      const status = runStatusOf(result, live.get(launch.rootId) === true, finished);
-      const escalation = runEscalation(this.base, launch, status);
-      this.rows.set(id, {
-        id,
-        name: plainText(launch.name ?? id, 120),
-        status,
-        live: status === "running",
-        createdAt: launch.createdAt,
-        activity: this.peers.get(id)?.client.activity,
-        paused: escalation === undefined ? undefined : `paused: ${pauseLabel(escalation)}`,
-      });
-    };
-  }
-  private hasSuccessor(id: string): boolean {
-    return (
-      read(path.join(runDirectory(this.base, id), "successor.json"), successorSchema) !== undefined
-    );
-  }
-  private loadVisible(id: string, roots: Roots): Commit | undefined {
-    try {
-      return this.load(id, roots);
-    } catch (error) {
-      this.rows.set(id, { id, name: id, status: "unavailable", live: false, createdAt: 0 });
-      this.phase = { kind: "error", message: plainText(errorText(error)) };
-      return undefined;
-    }
-  }
-  private loadBatch(roots: Roots): Commit[] {
-    try {
-      const ids = list(this.base);
-      const present = new Set(ids);
-      for (const id of this.rows.keys()) {
-        if (!present.has(id)) {
-          this.rows.delete(id);
-          this.launches.delete(id);
-          this.finished.delete(id);
-        }
-      }
-      this.total = ids.length;
-      this.pending = this.pending.filter((id) => present.has(id) && !this.finished.has(id));
-      const newIds = ids.filter((id) => !this.rows.has(id) && !this.pending.includes(id));
-      this.pending.unshift(...newIds);
-      if (this.pending.length === 0) {
-        this.pending = ids.filter((id) => !this.finished.has(id));
-      }
-      this.phase = { kind: this.rows.size < this.total ? "checking" : "ready" };
-      return this.pending.splice(0, 50).flatMap((id) => this.loadVisible(id, roots) ?? []);
-    } catch (error) {
-      this.phase = { kind: "error", message: plainText(errorText(error)) };
-      return [];
-    }
-  }
+
   prioritize(runId: string): void {
-    if (this.phase.kind === "disposed") {
-      return;
-    }
-    if (!this.finished.has(runId)) {
-      this.pending = [runId, ...this.pending.filter((id) => id !== runId)];
-    }
+    this.store.prioritize(runId);
   }
+
   get needsRefresh(): boolean {
-    return this.pending.length > 0 || [...this.rows.values()].some((row) => row.live);
+    return this.store.needsRefresh;
   }
-  /** One scan at a time; triggers during a scan coalesce into one follow-up. */
+
   scan(): void {
-    if (this.phase.kind === "disposed") {
-      return;
-    }
-    if (this.scanning.kind === "running") {
-      this.scanning.rescan = true;
-      return;
-    }
-    const scanning: Extract<ScanPhase, { kind: "running" }> = { kind: "running", rescan: false };
-    this.scanning = scanning;
-    void this.update()
-      .catch((error: unknown) => {
-        if (this.phase.kind === "disposed") {
-          return;
-        }
-        this.phase = { kind: "error", message: plainText(errorText(error)) };
-        this.widget();
-      })
-      .finally(() => {
-        if (this.scanning !== scanning) {
-          return;
-        }
-        this.scanning = { kind: "idle" };
-        if (scanning.rescan) {
-          this.scan();
-        }
-      });
+    this.store.scan();
   }
-  private async update(): Promise<void> {
-    const roots: Roots = new Map();
-    const commits = this.loadBatch(roots);
-    const claims = [...roots].flatMap(([root, identity]) => (identity ? [{ root, identity }] : []));
-    const verdicts = await observeAlive(claims.map(({ identity }) => identity));
-    if (this.phase.kind === "disposed") {
-      return;
-    }
-    const live = new Map(
-      claims.flatMap(({ root }, index) => {
-        const verdict = verdicts[index];
-        return verdict === undefined ? [] : ([[root, verdict]] as const);
-      }),
-    );
-    for (const commit of commits) {
-      commit(live);
-    }
-    if (this.phase.kind !== "error") {
-      this.phase = { kind: this.rows.size < this.total ? "checking" : "ready" };
-    }
-    this.activity();
-    this.widget();
-    this.screen?.refresh();
-    this.changed();
-  }
-  private activity(): void {
-    const visible = this.strip()
-      .filter((entry) => entry.live)
-      .slice(0, 4);
-    const ids = new Set(visible.map((entry) => entry.id));
-    for (const [id, peer] of this.peers) {
-      if (!ids.has(id) || peer.client.closed) {
-        peer.client.close();
-        this.peers.delete(id);
-      }
-    }
-    for (const row of visible) {
-      if (this.peers.has(row.id)) {
-        continue;
-      }
-      try {
-        const launch = this.launch(row.id);
-        const identity = actor(this.base, launch);
-        if (!identity) {
-          continue;
-        }
-        const client = new ObservationClient(
-          { token: identity.token, rootId: launch.rootId, sessionId: launch.sessionId },
-          "activity",
-          () => {
-            if (this.peers.get(row.id)?.client !== client) {
-              return;
-            }
-            const current = this.rows.get(row.id);
-            if (current) {
-              current.activity = client.connected ? client.activity : "Reconnecting";
-            }
-            this.widget();
-          },
-        );
-        this.peers.set(row.id, { token: identity.token, client });
-      } catch {
-        // Older or not-yet-ready actors still have a known run status, but no live phase.
-      }
-    }
-  }
+
   private widget(): void {
     const ctx = this.ctx;
-    if (this.phase.kind === "disposed") {
+    if (this.store.disposed) {
       return;
     }
-    const rows = this.strip();
-    if (rows.length === 0 && this.phase.kind === "ready") {
+    const rows = this.store.strip();
+    if (rows.length === 0 && this.store.ready) {
       if (this.widgetCache) {
         ctx.ui.setWidget(STATUS_KEY, undefined);
       }
@@ -270,7 +86,12 @@ export class Observer {
     }
     const visible = rows.slice(0, 4);
     const more = rows.length - visible.length;
-    const snapshot = { status: this.status(), rows: visible, more, error: this.error() };
+    const snapshot = {
+      status: this.store.status(),
+      rows: visible,
+      more,
+      error: this.store.error(),
+    };
     const signature = JSON.stringify(snapshot);
     if (signature === this.widgetCache?.signature) {
       return;
@@ -286,7 +107,7 @@ export class Observer {
         const content = new Container();
         let shown: WidgetSnapshot = snapshot;
         const open = (id: string) => {
-          if (this.phase.kind === "disposed") {
+          if (this.store.disposed) {
             return;
           }
           void this.show(id, ctx).catch((error: unknown) => {
@@ -314,80 +135,14 @@ export class Observer {
       { placement: "aboveEditor" },
     );
   }
-  private status(): string {
-    const active = [...this.rows.values()].filter((row) => row.live).length;
-    const checking = this.checking();
-    const error = this.phase.kind === "error" ? " · inventory error" : "";
-    return `Agents: ${active}${checking ? "+" : ""} active${checking ? " (checking…)" : ""} · ${this.total} runs${error} · /agents`;
-  }
-  private checking(): boolean {
-    return this.phase.kind === "checking" || this.rows.size < this.total;
-  }
-  private error(): string {
-    return this.phase.kind === "error" ? this.phase.message : "";
-  }
-  private inventory(): ObserverRow[] {
-    return [...this.rows.values()]
-      .filter((row) => row.status !== "completed")
-      .sort((a, b) => {
-        const order = Number(b.live) - Number(a.live);
-        if (order !== 0) {
-          return order;
-        }
-        const created = b.createdAt - a.createdAt;
-        return created !== 0 ? created : a.id.localeCompare(b.id);
-      });
-  }
-  /** The always-visible strip shows active work and unreadable runs; /agents keeps history. */
-  private strip(): ObserverRow[] {
-    return this.inventory().filter((row) => row.live || row.status === "unavailable");
-  }
-  private watch(id: string): Watch {
-    const matches = list(this.base).filter((candidate) => candidate.startsWith(id));
-    const exact = matches.includes(id);
-    if (!exact && id.length < 8) {
-      throw new Error("Use a full child run ID or a unique prefix of at least 8 characters.");
-    }
-    if (!exact && matches.length > 1) {
-      throw new Error("Ambiguous child run prefix; use a longer ID from this parent session.");
-    }
-    const resolved = exact ? id : matches.at(0);
-    if (resolved === undefined) {
-      throw new Error("No child run matches that ID in this parent session.");
-    }
-    return this.openJournal(resolved);
-  }
-  private openJournal(id: string): Watch {
-    let launch: Launch;
-    try {
-      launch = this.launch(id);
-    } catch {
-      throw new Error("Saved child metadata is unavailable or belongs to another parent.");
-    }
-    const directory = runDirectory(this.base, launch.rootId);
-    if (
-      path.dirname(path.resolve(launch.sessionFile)) !== path.resolve(directory) &&
-      !adoptedJournal(this.base, launch)
-    ) {
-      throw new Error("Child journal path is outside its saved conversation.");
-    }
-    const identity = actor(this.base, launch);
-    return {
-      launch,
-      identity: identity && {
-        token: identity.token,
-        rootId: launch.rootId,
-        sessionId: launch.sessionId,
-      },
-    };
-  }
+
   async show(args: string, ctx: ExtensionContext): Promise<void> {
     if (ctx.mode !== "tui") {
       ctx.ui.notify("/agents is a read-only interactive main-session view.", "info");
       return;
     }
     const { ObserverScreen } = await this.loadScreen();
-    if (ctx.sessionManager.getSessionId() !== this.owner || this.phase.kind === "disposed") {
+    if (ctx.sessionManager.getSessionId() !== this.owner || this.store.disposed) {
       return;
     }
     this.screen?.close();
@@ -396,12 +151,12 @@ export class Observer {
       (tui, theme, keys, done) => {
         const screen = new ObserverScreen({
           data: {
-            inventory: () => this.inventory(),
-            checking: () => this.checking(),
-            row: (id) => this.rows.get(id),
-            status: () => this.status(),
-            error: () => this.error(),
-            watch: (id) => this.watch(id),
+            inventory: () => this.store.inventory(),
+            checking: () => this.store.checking(),
+            row: (id) => this.store.row(id),
+            status: () => this.store.status(),
+            error: () => this.store.error(),
+            watch: (id) => this.store.watch(id),
           },
           tui,
           theme,

@@ -1,5 +1,4 @@
-import type { KeybindingsManager } from "@earendil-works/pi-coding-agent";
-import type { Component } from "@earendil-works/pi-tui";
+import type { Component, KeybindingsManager } from "@earendil-works/pi-tui";
 import { actionHints, actionText } from "../shared/tui-action.ts";
 import {
   Container,

@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { arr, compile, int, lit, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { agyControlSocketPath, preparePrivateSocketPath } from "../broker/paths.ts";
 import { isRecord } from "../validation.ts";
@@ -18,6 +19,30 @@ export interface AgyConversationIndex {
   readonly socketPath: string;
   readonly lsPid: number;
   readonly mcpPid: number;
+}
+
+export interface AgyActiveSubagent {
+  readonly id: string;
+  readonly name?: string | undefined;
+  readonly provider: string;
+  readonly model: string;
+  readonly thinking: string;
+  readonly readOnly?: true | undefined;
+  readonly status: "running";
+  readonly pid: number;
+  readonly createdAt: number;
+  readonly paused?: string | undefined;
+  readonly waiting?: string | undefined;
+}
+
+export interface AgySubagentsStatus {
+  readonly version: 1;
+  readonly conversationId: string;
+  readonly owner: string;
+  readonly mcpPid: number;
+  readonly updatedAt: number;
+  readonly activeCount: number;
+  readonly active: readonly AgyActiveSubagent[];
 }
 
 export interface OwnedEndpoint {
@@ -40,6 +65,14 @@ export function agyPeerId(conversationId: string): string {
     throw new Error(`Invalid Antigravity conversation ID: ${conversationId}`);
   }
   return `agy-${conversationId}`;
+}
+
+export function conversationIdFromAgyPeerId(owner: string): string | undefined {
+  if (!owner.startsWith("agy-")) {
+    return;
+  }
+  const conversationId = owner.slice("agy-".length);
+  return isValidConversationId(conversationId) ? conversationId : undefined;
 }
 
 export function preparePrivateDir(directory: string): string {
@@ -73,6 +106,13 @@ export function agyConversationIndexPath(conversationId: string): string {
     throw new Error(`Invalid Antigravity conversation ID: ${conversationId}`);
   }
   return join(agyStateDir(), `conv-${conversationId}.json`);
+}
+
+export function agySubagentsStatusPath(conversationId: string): string {
+  if (!CONVERSATION_ID_RE.test(conversationId)) {
+    throw new Error(`Invalid Antigravity conversation ID: ${conversationId}`);
+  }
+  return join(agyStateDir(), `subagents-${conversationId}.json`);
 }
 
 export function prepareAgyControlSocketPath(lsPid: number): string {
@@ -205,6 +245,108 @@ export function readConversationIndex(conversationId: string): AgyConversationIn
   } catch {
     return;
   }
+}
+
+const agyActiveSubagentSchema = obj(
+  {
+    id: str({ minLength: 1 }),
+    name: opt(str()),
+    provider: str(),
+    model: str(),
+    thinking: str(),
+    readOnly: opt(lit(true)),
+    status: lit("running"),
+    pid: int({ minimum: 1 }),
+    createdAt: num(),
+    paused: opt(str()),
+    waiting: opt(str()),
+  },
+  { open: true },
+);
+
+const agySubagentsStatusSchema = obj(
+  {
+    version: lit(1),
+    conversationId: str({ minLength: 4 }),
+    owner: str({ minLength: 1 }),
+    mcpPid: int({ minimum: 1 }),
+    updatedAt: num(),
+    activeCount: int({ minimum: 0 }),
+    active: arr(agyActiveSubagentSchema),
+  },
+  { open: true },
+);
+
+const agySubagentsStatusValidator = compile(agySubagentsStatusSchema);
+
+function parseAgySubagentsStatus(raw: unknown): AgySubagentsStatus | undefined {
+  const checked = agySubagentsStatusValidator.validate(raw);
+  if (!checked.ok || !isValidConversationId(checked.value.conversationId)) {
+    return;
+  }
+  return {
+    ...checked.value,
+    activeCount: checked.value.active.length,
+  };
+}
+
+export function writeAgySubagentsStatus(
+  conversationId: string,
+  entry: AgySubagentsStatus,
+): OwnedEndpoint | undefined {
+  const dir = preparePrivateDir(agyStateDir());
+  const target = agySubagentsStatusPath(conversationId);
+  const tmp = join(dir, `.subagents-${conversationId}.${process.pid}.tmp`);
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    const identity = captureEndpointIdentity(tmp);
+    fs.renameSync(tmp, target);
+    return identity ? { path: target, dev: identity.dev, ino: identity.ino } : undefined;
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup errors if temp file was not created.
+    }
+    throw error;
+  }
+}
+
+export function readAgySubagentsStatus(conversationId: string): AgySubagentsStatus | undefined {
+  if (!isValidConversationId(conversationId)) {
+    return;
+  }
+  const filePath = agySubagentsStatusPath(conversationId);
+  if (!isOwnedRegularFile(filePath)) {
+    return;
+  }
+  try {
+    return parseAgySubagentsStatus(JSON.parse(fs.readFileSync(filePath, "utf8")));
+  } catch {
+    return;
+  }
+}
+
+export function listAgySubagentsStatuses(): AgySubagentsStatus[] {
+  const dir = agyStateDir();
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const statuses: AgySubagentsStatus[] = [];
+  for (const entry of entries) {
+    if (!entry.name.startsWith("subagents-") || !entry.name.endsWith(".json")) {
+      continue;
+    }
+    const conversationId = entry.name.slice("subagents-".length, -".json".length);
+    const parsed = readAgySubagentsStatus(conversationId);
+    if (parsed !== undefined) {
+      statuses.push(parsed);
+    }
+  }
+  return statuses.sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 export function resolveAgentApiCommand(agentApiExe?: string): AgentApiInvocation {

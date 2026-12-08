@@ -770,3 +770,13 @@ peers (`agy-<conversationId>`) and receive `intercom`, `delegate`, and
 - **Title sync**: Passing `agy`'s `title` hook JSON into
   `node dist/pi-intercom/agy/hook-cli.js title` updates the peer's Intercom
   display name when Antigravity generates a title or the user runs `/rename`.
+- **Active subagent status & read-only live viewer**: While an Antigravity
+  session has active native Pi child runs, `AgyAgentOwner` atomically writes
+  `${PI_CODING_AGENT_DIR:-~/.pi/agent}/intercom/agy/subagents-<conversationId>.json`
+  (`0600`) with `activeCount` and each active run's `id`, `name`, `provider`,
+  `model`, `thinking`, `pid`, and optional `paused` / `waiting` labels, removing
+  the inode-owned file when active work reaches `0` or the session closes.
+  `node dist/pi-intercom/agy/observe-cli.js [--conversation <id> | --pane <%id>] [run-id]`
+  opens Pi's read-only `/agents` live transcript viewer against that session's
+  child runs (falling back to the current tmux pane's AGY state or the latest
+  active AGY status file).
