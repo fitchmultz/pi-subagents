@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import type * as Tui from "@earendil-works/pi-tui";
 import type * as Layout from "@earendil-works/pi-tui/dist/layout.js";
 import type * as Dispatch from "@earendil-works/pi-tui/dist/tui.js";
+import { createTuiActions } from "../shared/tui-action-factory.ts";
 import { loadSDK, packageRoot } from "./host.ts";
 
 // Runtime values in lazy-only viewer modules come from the selected host's files.
@@ -56,6 +57,7 @@ export const {
   rawKeyHint,
   SettingsManager,
 } = sdk;
+export const { actionText, actionHints } = createTuiActions(tui);
 export const { renderLayoutFrame, getLayoutBoxesAt, getScrollViewsAt } = layout;
 export const { dispatchMouseEvent } = dispatch;
 export type { LayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";

@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import { CompletionSchedule } from "../../agent/completion-schedule.ts";
 import { successorSchema, type Launch } from "../../agent/contracts.ts";
@@ -395,9 +395,18 @@ export async function runAgyObserveCli(
   return 0;
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+function isMainEntry(moduleUrl: string, argvEntry: string | undefined): boolean {
+  if (argvEntry === undefined) {
+    return false;
+  }
+  try {
+    return fs.realpathSync(fileURLToPath(moduleUrl)) === fs.realpathSync(argvEntry);
+  } catch {
+    return moduleUrl === pathToFileURL(argvEntry).href;
+  }
+}
+
+if (isMainEntry(import.meta.url, process.argv[1])) {
   try {
     process.exitCode = await runAgyObserveCli();
   } catch (error: unknown) {

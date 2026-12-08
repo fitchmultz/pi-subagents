@@ -1,6 +1,7 @@
 import type { Component, KeybindingsManager } from "@earendil-works/pi-tui";
-import { actionHints, actionText } from "../shared/tui-action.ts";
 import {
+  actionHints,
+  actionText,
   Container,
   HStack,
   rawKeyHint,
