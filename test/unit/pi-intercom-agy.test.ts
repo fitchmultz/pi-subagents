@@ -808,12 +808,31 @@ nodeTest(
       },
     });
     const statusPath = agySubagentsStatusPath(convId);
+    const children = [0, 1].map(() =>
+      spawn(process.execPath, ["-e", "setInterval(() => {}, 60_000)"], {
+        detached: true,
+        stdio: "ignore",
+      }),
+    );
     t.after(async () => {
       await owner.close();
+      for (const { pid } of children) {
+        if (pid === undefined || pid <= 0) {
+          continue;
+        }
+        try {
+          process.kill(-pid, "SIGKILL");
+        } catch {
+          // Already reaped.
+        }
+      }
       rmSync(owner.base, { recursive: true, force: true });
       rmSync(cwd, { recursive: true, force: true });
       rmSync(statusPath, { force: true });
     });
+    await Promise.all(children.map((child) => once(child, "spawn")));
+    const [activeChild, supersededChild] = children;
+    assert.ok(activeChild?.pid !== undefined && supersededChild?.pid !== undefined);
 
     const activeLaunch: Launch = {
       ...buildTestLaunch({
@@ -838,9 +857,9 @@ nodeTest(
     });
     const activeStored = seedStoredRun(owner.base, activeLaunch);
     const supersededStored = seedStoredRun(owner.base, supersededLaunch);
-    // Point actor lock at this live test process so real OS liveness resolves true.
+    // Point actor locks at dedicated detached children so owner.close() never signals the test runner.
     write(path.join(activeStored.runDir, "actor.lock", "process.json"), {
-      ...ownIdentity(),
+      ...ownIdentity(activeChild.pid),
       token: "tok-active-1",
     });
     write(path.join(activeStored.runDir, "waiting.json"), {
@@ -848,7 +867,7 @@ nodeTest(
       work: [{ id: "bg-1", description: "watch CI checks" }],
     });
     write(path.join(supersededStored.runDir, "actor.lock", "process.json"), {
-      ...ownIdentity(),
+      ...ownIdentity(supersededChild.pid),
       token: "tok-superseded-1",
     });
     write(path.join(supersededStored.runDir, "successor.json"), { id: "run-active-1" });
@@ -875,7 +894,7 @@ nodeTest(
     assert.equal(row.model, "gpt-6.2-sol");
     assert.equal(row.thinking, "high");
     assert.equal(row.readOnly, true);
-    assert.equal(row.pid, process.pid);
+    assert.equal(row.pid, activeChild.pid);
     assert.equal(row.waiting, "watch CI checks");
 
     // A successor MCP server replacing the status file inode must survive the old owner's close().
