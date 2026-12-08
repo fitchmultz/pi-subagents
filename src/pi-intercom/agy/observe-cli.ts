@@ -3,12 +3,13 @@ import { homedir } from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
+import { CompletionSchedule } from "../../agent/completion-schedule.ts";
 import { successorSchema, type Launch } from "../../agent/contracts.ts";
-import { subscribeInventory } from "../../agent/inventory-events.ts";
 import { ObserverStore } from "../../agent/observe-store.ts";
 import { inspectActorClaim } from "../../agent/process.ts";
 import { launchAt, ownerDirectory, read, runDirectory } from "../../agent/storage.ts";
 import { readCanonicalResult } from "../../agent/usage.ts";
+import { DirectoryWatch, type WatchState } from "../../agent/wake.ts";
 import { isRecord } from "../../shared/unknown.ts";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { errorMessage } from "../validation.ts";
@@ -20,7 +21,8 @@ import {
 } from "./paths.ts";
 
 const PANE_ID_RE = /^%(\d+)$/;
-const REFRESH_INTERVAL_MS = 1000;
+const ACTIVE_PROBE_MS = 1000;
+const IDLE_PROBE_MS = 15_000;
 
 export interface ObserveCliArgs {
   readonly conversationId?: string | undefined;
@@ -235,6 +237,15 @@ function createStandaloneTheme(heading: (text: string) => string): {
   };
 }
 
+function ensureWatch(watch: DirectoryWatch): WatchState {
+  try {
+    return watch.ensure();
+  } catch {
+    watch.close();
+    return "unwatched";
+  }
+}
+
 async function openObserverScreen(
   conversationId: string,
   runId: string | undefined,
@@ -250,11 +261,18 @@ async function openObserverScreen(
   layout.initTheme(settings.getTheme(), false);
 
   let screen: InstanceType<typeof ObserverScreen> | undefined;
+  let refreshProbe: (() => void) | undefined;
   const store = new ObserverStore({
     owner,
     base,
-    onUpdate: () => screen?.update(),
-    onError: () => screen?.update(),
+    onUpdate: () => {
+      screen?.update();
+      refreshProbe?.();
+    },
+    onError: () => {
+      screen?.update();
+      refreshProbe?.();
+    },
     onActivity: () => screen?.update(),
   });
   await store.scanNow();
@@ -270,19 +288,42 @@ async function openObserverScreen(
 
   await new Promise<void>((resolve) => {
     let closed = false;
-    const unsubscribe = subscribeInventory(base, () => store.scan());
-    const interval = setInterval(() => store.scan(), REFRESH_INTERVAL_MS);
-    interval.unref();
+    const schedule = new CompletionSchedule(
+      () => store.scan(),
+      () => {
+        ensureWatch(dirWatch);
+        store.scan();
+      },
+    );
+    const dirWatch = new DirectoryWatch(
+      base,
+      () => true,
+      () => schedule.wake(),
+    );
+    refreshProbe = (): void => {
+      if (closed) {
+        return;
+      }
+      const state = ensureWatch(dirWatch);
+      if (state === "armed" || state === "changed") {
+        schedule.wake();
+      }
+      schedule.probeIn(
+        store.needsRefresh || state === "unwatched" ? ACTIVE_PROBE_MS : IDLE_PROBE_MS,
+      );
+    };
+    refreshProbe();
 
     const close = (): void => {
       if (closed) {
         return;
       }
       closed = true;
+      refreshProbe = undefined;
       process.off("SIGINT", close);
       process.off("SIGTERM", close);
-      clearInterval(interval);
-      unsubscribe();
+      schedule.cancel();
+      dirWatch.close();
       screen?.dispose();
       store.dispose();
       tui.stop();
