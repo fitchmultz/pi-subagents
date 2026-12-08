@@ -110,6 +110,7 @@ export class AgyPeer {
     this.title = normalizeLine(initial.title)?.slice(0, MAX_NAME_LENGTH);
     this.devices = new RemoteDevices(config, false);
     this.agents = new AgyAgentOwner({
+      conversationId: this.conversationId,
       owner: this.peerId,
       cwd: () => this.cwd,
       deliverNotice: (notice, callbacks) => this.deliverAgentNotice(notice, callbacks),

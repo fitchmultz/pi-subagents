@@ -27,9 +27,11 @@ import { delegateSchema, runsSchema } from "../../src/agent/tool-schemas.ts";
 import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import {
   agyPeerId,
+  agySubagentsStatusPath,
   agyWakeDir,
   agyWakeFilePath,
   prepareAgyControlSocketPath,
+  readAgySubagentsStatus,
 } from "../../src/pi-intercom/agy/paths.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
@@ -826,6 +828,19 @@ nodeTest(
     assert.equal(launchReceipt.thinking, "high");
     assert.equal(launchReceipt.model, "single-agent-fixture/literal-model");
 
+    // Active status snapshot is immediately published for AGY statusline consumers before completion.
+    const liveStatus = readAgySubagentsStatus(convId);
+    assert.ok(liveStatus !== undefined, "expected active status snapshot right after delegate");
+    assert.equal(liveStatus.activeCount, 1);
+    const [liveRun] = liveStatus.active;
+    assert.ok(liveRun !== undefined);
+    assert.equal(liveRun.id, run1Id);
+    assert.equal(liveRun.name, "readonly-auditor");
+    assert.equal(liveRun.provider, "single-agent-fixture");
+    assert.equal(liveRun.model, "literal-model");
+    assert.equal(liveRun.thinking, "high");
+    assert.equal(liveRun.readOnly, true);
+
     // Observe the real native child provider request on disk.
     const requestsPath = path.join(testRoot, "requests.jsonl");
     const firstReq = await waitFor(
@@ -877,6 +892,8 @@ nodeTest(
     assert.match(text(wakeArgv[4]), new RegExp(run1Id));
     assert.match(text(wakeArgv[4]), /CHILD_LITERAL_RESULT:HOLD:first/);
     assert.match(text(wakeArgv[4]), /agent_runs/);
+    // Status snapshot is removed once active runs drop to zero.
+    assert.equal(existsSync(agySubagentsStatusPath(convId)), false);
 
     // Durable receipt prevents duplicate hook delivery after agentapi succeeded.
     const stopAfterWake = await runHook({
@@ -934,6 +951,7 @@ nodeTest(
       _meta: meta,
     });
     const run3Id = text(record(json(mcpText(stopTargetResp))).id);
+    assert.equal(readAgySubagentsStatus(convId)?.activeCount, 1);
     await waitFor(
       () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:stopme"),
       15_000,
@@ -953,6 +971,7 @@ nodeTest(
       const body = mcpText(inspectStopped);
       return /^Agent run \S+: (?:stopped|cancelled)\b/m.test(body) ? body : undefined;
     }, 15_000);
+    await waitFor(() => (!existsSync(agySubagentsStatusPath(convId)) ? true : undefined), 5_000);
 
     // Drain the stop completion notice if queued, then close MCP server and verify reconnect preserves saved runs without redelivering.
     await runHook({
@@ -1070,6 +1089,16 @@ nodeTest(
     );
     assert.ok(Array.isArray(checkpointWake.argv));
     assert.match(text(checkpointWake.argv[4]), /Overseer checkpoint paused child run/);
+    const pausedStatus = readAgySubagentsStatus(convId);
+    assert.ok(pausedStatus !== undefined, "expected active status snapshot at Overseer checkpoint");
+    assert.equal(pausedStatus.activeCount, 1);
+    const [pausedRun] = pausedStatus.active;
+    assert.ok(pausedRun !== undefined);
+    assert.equal(pausedRun.id, loopRunId);
+    assert.ok(
+      typeof pausedRun.paused === "string" && pausedRun.paused.length > 0,
+      "expected active status snapshot to carry Overseer checkpoint pause label",
+    );
 
     const approveResp = await mcp.call("tools/call", {
       name: "agent_runs",
@@ -1093,5 +1122,6 @@ nodeTest(
     );
     assert.ok(Array.isArray(settledWake.argv));
     assert.match(text(settledWake.argv[4]), /RECOVERED_AFTER_ERROR_STEER/);
+    assert.equal(existsSync(agySubagentsStatusPath(convId)), false);
   },
 );

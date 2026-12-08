@@ -1,5 +1,5 @@
-import type { KeybindingsManager, Theme } from "@earendil-works/pi-coding-agent";
-import type { Container, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import type { Theme } from "@earendil-works/pi-coding-agent";
+import type { Container, KeybindingsManager, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import {
   renderLayoutFrame,
   dispatchLayoutMouse,
@@ -34,7 +34,7 @@ export interface ObserverData {
 interface ScreenOptions {
   data: ObserverData;
   tui: TUI;
-  theme: Theme;
+  theme: Pick<Theme, "fg">;
   keys: KeybindingsManager;
   done: () => void;
   selected: string;
@@ -415,13 +415,23 @@ export class ObserverScreen extends VStack {
     }
   }
   private conversation(reading: Reading): void {
-    const configuration = this.client ?? reading.watch.launch;
+    const launch = reading.watch.launch;
+    const rawModel =
+      this.client !== undefined && this.client.model.length > 0 ? this.client.model : launch.model;
+    const model =
+      rawModel === launch.model && !rawModel.includes("/") && launch.provider.length > 0
+        ? `${launch.provider}/${rawModel}`
+        : rawModel;
+    const thinking =
+      this.client !== undefined && this.client.thinking.length > 0
+        ? this.client.thinking
+        : launch.thinking;
     appendHeader(this, {
-      launch: reading.watch.launch,
-      model: configuration.model,
-      thinking: configuration.thinking,
+      launch,
+      model,
+      thinking,
       activity: activityLabel({
-        row: this.options.data.row(reading.watch.launch.id),
+        row: this.options.data.row(launch.id),
         client: this.client,
         connecting: this.connection.connecting,
       }),

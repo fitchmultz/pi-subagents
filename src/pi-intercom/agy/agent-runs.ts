@@ -37,6 +37,8 @@ import type { NativeHistory } from "../last-message.ts";
 import type { ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
 import type { SessionInfo } from "../types.ts";
+import { conversationIdFromAgyPeerId } from "./paths.ts";
+import { AgySubagentsStatusPublisher } from "./subagents-status.ts";
 
 const AGY_RECEIPTS_FILE = "agy-receipts.json";
 
@@ -181,6 +183,7 @@ export class AgyAgentOwner {
   private readonly receipts: AgyReceiptLedger;
   private readonly watches: CompletionWatches;
   private readonly schedule: CompletionSchedule;
+  private readonly statusPublisher: AgySubagentsStatusPublisher;
   private readonly shutdown = new AbortController();
   private readonly parked: ParkedChildren;
   private readonly heldIds = new Set<string>();
@@ -192,6 +195,7 @@ export class AgyAgentOwner {
   private inflightDeliveries = 0;
 
   constructor(options: {
+    readonly conversationId?: string | undefined;
     readonly owner: string;
     readonly cwd: () => string;
     readonly deliverNotice: AgyNoticeDeliverer;
@@ -206,6 +210,11 @@ export class AgyAgentOwner {
     this.schedule = new CompletionSchedule(
       () => this.scan(),
       () => this.recover(),
+    );
+    this.statusPublisher = new AgySubagentsStatusPublisher(
+      options.conversationId ?? conversationIdFromAgyPeerId(this.owner),
+      this.owner,
+      this.base,
     );
     this.parked = new ParkedChildren(
       () =>
@@ -248,6 +257,10 @@ export class AgyAgentOwner {
   }
 
   private recover(): void {
+    if (this.statusPublisher.hasStaleState()) {
+      this.wake();
+      return;
+    }
     for (const [file, seen] of this.observed) {
       if (pathStamp(file) !== seen) {
         this.wake();
@@ -305,13 +318,14 @@ export class AgyAgentOwner {
     if (this.isStopping() || this.generation === null) {
       return;
     }
-    const tracked = () => [this.base, ...this.inputs];
+    const tracked = () => [this.base, ...this.inputs, ...this.statusPublisher.extraObservedPaths()];
     const before = new Map(tracked().map((file) => [file, pathStamp(file)]));
     let reconciled = true;
     let reconciliation: Reconciliation | undefined;
     try {
       reconciliation = notifications(this.receipts, this.base, this.owner);
       this.inputs = reconciliation.awaited;
+      this.statusPublisher.sync(reconciliation.unfinished);
       for (const notice of reconciliation.notices) {
         this.dispatchNotice(notice);
       }
@@ -418,7 +432,7 @@ export class AgyAgentOwner {
             throw new Error("Antigravity agent runtime is not attached.");
           }
         },
-        onLaunched: () => this.wake(),
+        onLaunched: () => this.scan(),
       });
       return toToolResult(reply);
     } catch (error) {
@@ -432,20 +446,22 @@ export class AgyAgentOwner {
         return toToolResult(await renderInventory(this.base, [], undefined, input));
       }
       await this.ensureAttached();
-      return toToolResult(
-        await executeOwnerRuns(
-          {
-            base: this.base,
-            owner: this.owner,
-            shutdown: this.shutdown.signal,
-            executionCwd: this.cwd,
-            activeOverseer: (launch) => this.activeOverseerFor(launch),
-            scanCompletions: () => this.scan(),
-            report: (message) => this.reporter.report(undefined, message),
-          },
-          input,
-        ),
+      const reply = await executeOwnerRuns(
+        {
+          base: this.base,
+          owner: this.owner,
+          shutdown: this.shutdown.signal,
+          executionCwd: this.cwd,
+          activeOverseer: (launch) => this.activeOverseerFor(launch),
+          scanCompletions: () => this.scan(),
+          report: (message) => this.reporter.report(undefined, message),
+        },
+        input,
       );
+      if (input.action === "continue" || input.action === "stop") {
+        this.scan();
+      }
+      return toToolResult(reply);
     } catch (error) {
       return toolError(errorText(error));
     }
@@ -462,6 +478,7 @@ export class AgyAgentOwner {
   private stopTracking(): void {
     this.reporter.shutdown();
     this.schedule.cancel();
+    this.statusPublisher.close();
     this.observed.clear();
     this.watches.close();
     this.inputs = new Set();
