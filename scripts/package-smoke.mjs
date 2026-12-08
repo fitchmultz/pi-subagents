@@ -241,6 +241,7 @@ async function verifyRuntime(
     root,
   );
   assert.match(maintenanceHelp, /Offline-only opt-in maintenance/);
+  verifyAgyObserverRuntime(packageRoot);
   process.stdout.write(
     run(
       process.execPath,
@@ -262,6 +263,42 @@ async function verifyRuntime(
             : "/usr/bin:/bin",
       },
     ),
+  );
+}
+
+function verifyAgyObserverRuntime(/** @type {string} */ packageRoot) {
+  const observeCli = join(packageRoot, "dist/pi-intercom/agy/observe-cli.js");
+  const linkDir = mkdtempSync(join(root, "observe-link-"));
+  const observeLink = join(linkDir, "observe-cli.js");
+  symlinkSync(observeCli, observeLink);
+  const directHelp = run(process.execPath, [observeCli, "--help"], root);
+  assert.match(directHelp, /Usage: observe-cli/);
+  const linkedHelp = run(process.execPath, [observeLink, "--help"], root);
+  assert.match(linkedHelp, /Usage: observe-cli/);
+  // Load the standalone viewer modules against only the runtime-only production install
+  // plus the selected host Pi SDK so bare dev-only @earendil-works/pi-tui imports fail fast.
+  run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `import assert from "node:assert/strict";
+import { pathToFileURL } from "node:url";
+const [cli, layout, screen] = await Promise.all([
+  import(${JSON.stringify(pathToFileURL(observeCli).href)}),
+  import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/observe-layout.js")).href)}),
+  import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/observe-screen.js")).href)}),
+]);
+assert.equal(typeof cli.runAgyObserveCli, "function");
+assert.equal(typeof layout.actionText, "function");
+assert.equal(typeof layout.actionHints, "function");
+assert.equal(typeof screen.ObserverScreen, "function");`,
+    ],
+    root,
+    {
+      ...process.env,
+      PI_PACKAGE_DIR: hostRoot,
+    },
   );
 }
 
@@ -380,6 +417,7 @@ try {
     "dist/pi-intercom/broker/broker.js",
     "dist/pi-intercom/bridge.js",
     "dist/pi-intercom/remote-cli.js",
+    "dist/pi-intercom/agy/observe-cli.js",
     "src/index.ts",
     "src/agent/index.ts",
     "scripts/prepare.mjs",
