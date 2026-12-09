@@ -72,10 +72,6 @@ function supportsMidConvoToolChanges(
   model: Model<Api>,
   sharedSupport: MidConvoToolSupportFn | undefined,
 ): boolean {
-  // The Ultra subscription uses stateless Interactions, not the API-key delta route.
-  if (model.api === "google-interactions" && model.provider === "google-ai-ultra") {
-    return false;
-  }
   if (sharedSupport !== undefined) {
     return sharedSupport(model) === "changes";
   }
