@@ -87,6 +87,8 @@ async function worker(
     sessionManager: {
       getSessionId: () => sessionId,
       getSessionFile: () => sessionFile,
+      getBranch: () => [],
+      getLeafId: () => null,
     },
   };
   const emit = async (name: string, event: object) => {
