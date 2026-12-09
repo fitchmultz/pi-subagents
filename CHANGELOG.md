@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Require Pi 1.9.0 or later and preserve parent tool declarations in forked conversations on Google AI Ultra (PEA-243).
+
 ## 0.52.100 - 2026-12-07
 
 <!-- npm-release:unreleased:start -->

@@ -125,7 +125,7 @@ assert.equal(child.status, 0, child.stderr);
     join(officialDir, "package.json"),
     JSON.stringify({
       name: "@earendil-works/pi-coding-agent",
-      version: "1.8.0",
+      version: "1.9.0",
       type: "module",
       exports: "./dist/index.js",
       bin: { pi: "dist/cli.js" },

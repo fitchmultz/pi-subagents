@@ -34,7 +34,10 @@ assert.ok(process.argv.length <= 3, "Expected at most one package tarball; use -
 const packageJson = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"));
 assert.ok(isRecord(packageJson));
 assert.ok(typeof packageJson.name === "string" && typeof packageJson.version === "string");
+assert.ok(isRecord(packageJson.devDependencies));
 const packageName = packageJson.name;
+const piFloor = packageJson.devDependencies["@earendil-works/pi-coding-agent"];
+assert.ok(typeof piFloor === "string");
 const candidate = process.argv[2] !== undefined ? resolve(process.argv[2]) : undefined;
 const root = mkdtempSync(join(tmpdir(), "ps-package-"));
 const packDir = join(root, "pack");
@@ -310,7 +313,10 @@ function verifyDetachedValidation(/** @type {string} */ packageRoot) {
   mkdirSync(fakeSdk, { recursive: true });
   writeFileSync(
     join(fakeSdk, "package.json"),
-    JSON.stringify({ name: "@earendil-works/pi-coding-agent", version: "1.8.0" }),
+    JSON.stringify({
+      name: "@earendil-works/pi-coding-agent",
+      version: piFloor,
+    }),
   );
   const fakeCli = join(fakeSdk, "cli.js");
   writeFileSync(fakeCli, "#!/usr/bin/env node\n", { mode: 0o755 });
@@ -420,17 +426,25 @@ try {
     "dist/pi-intercom/agy/observe-cli.js",
     "src/index.ts",
     "src/agent/index.ts",
-    "scripts/prepare.mjs",
-    "scripts/build.mjs",
-    "scripts/real-pi-smoke.mjs",
-    "scripts/intercom-remote.mjs",
-    "scripts/archive-retired-history.mjs",
     "docs/retired-history-maintenance.md",
     "skills/pi-subagents/SKILL.md",
     "skills/pi-intercom/SKILL.md",
   ]) {
     assert.ok(paths.has(path), `npm pack is missing ${path}`);
   }
+  assert.deepEqual(
+    [...paths].filter((path) => path.startsWith("scripts/")).sort(),
+    [
+      "scripts/archive-retired-history.mjs",
+      "scripts/build.mjs",
+      "scripts/intercom-bridge-credentials.mjs",
+      "scripts/intercom-bridge-wake-preflight.mjs",
+      "scripts/intercom-remote.mjs",
+      "scripts/prepare.mjs",
+      "scripts/typescript.mjs",
+    ],
+    "npm pack ships only install and operator scripts",
+  );
   for (const path of paths) {
     assert.doesNotMatch(
       path,

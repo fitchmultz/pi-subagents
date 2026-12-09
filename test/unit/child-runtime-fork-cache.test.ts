@@ -19,7 +19,7 @@ import { isRecord } from "../../src/shared/unknown.ts";
 const GEMINI_PRESERVING_PROVIDERS = [
   { api: "google-generative-ai", provider: "fork-cache-google-generative-ai" },
   { api: "google-vertex", provider: "fork-cache-google-vertex" },
-  { api: "google-interactions", provider: "google-ai-plan" },
+  { api: "google-interactions", provider: "google-ai-ultra" },
 ];
 
 const capturedRequestValidator = compile(
@@ -145,7 +145,7 @@ export default function fixture(pi) {
       id: geminiCore.provider,
       auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
       models: geminiCore.models.map((m) =>
-        provider === "google-ai-plan"
+        provider === "google-ai-ultra"
           ? m
           : { ...m, compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true } },
       ),
@@ -753,7 +753,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       assert.ok(parentRequest.declared.includes("delegate"));
       assert.ok(parentRequest.declared.includes("agent_runs"));
 
-      // Official Pi lacks getMidConvoToolSupport and has no google-interactions system_input adapter,
+      // Official Pi lacks getMidConvoToolSupport and only supports stateless Ultra Interactions,
       // so NON_MID_CONVO_TOOL_APIS preserves the parent's cached tool prefix even when compat flags are set.
       // Updated Fitch Pi reports "changes" via getMidConvoToolSupport and removes guarded tools natively.
       const removesTools = parentRequest.nativeToolSupport === "changes";

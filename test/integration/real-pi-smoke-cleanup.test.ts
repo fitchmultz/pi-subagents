@@ -157,7 +157,7 @@ function assertSmokeResult(
 // Eight negative cases each retain the ten-second post-launch orphan-write observation.
 nodeTest(
   "real smoke stops its owned detached processes before deleting credentials and artifacts",
-  { skip: process.platform === "win32", timeout: 150_000 },
+  { timeout: 150_000 },
   async (t) => {
     for (const name of [
       "timeout",
