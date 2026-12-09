@@ -6,6 +6,7 @@ import type * as PiAI from "@earendil-works/pi-ai";
 import type { Api, Model, Tool } from "@earendil-works/pi-ai";
 import type {
   CreateAgentSessionRuntimeFactory,
+  ContextWithSystemEvent,
   Extension,
   ExtensionAPI,
   ExtensionContext,
@@ -102,32 +103,104 @@ function shouldPreserveParentTools(
 }
 
 type BranchReader = {
+  readonly getHeader: ExtensionContext["sessionManager"]["getHeader"];
+  readonly getEntries: (options?: { readonly images: "defer" }) => readonly SessionEntry[];
   readonly getBranch: (
     fromId?: string,
     options?: { readonly images: "defer" },
   ) => readonly SessionEntry[];
 };
 
-function parentGuardedToolDeclarations(
+function legacyForkLeaf(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sessionManager: BranchReader,
+  owner: string,
+): string | undefined {
+  const parentFile = sessionManager.getHeader()?.parentSession;
+  if (parentFile === undefined) {
+    return undefined;
+  }
+  try {
+    const [header, ...parent] = sdk.parseSessionEntries(fs.readFileSync(parentFile, "utf8"));
+    if (header?.type !== "session" || header.id !== owner) {
+      return undefined;
+    }
+    const byId = new Map(parent.map((entry) => [entry.id, entry]));
+    // The launcher copies the original parent branch as the initial entries in file order.
+    // Verify that prefix against the owner journal, even if its current leaf has since moved.
+    let leaf: string | undefined;
+    for (const entry of sessionManager.getEntries({ images: "defer" })) {
+      const source = byId.get(entry.id);
+      if (
+        source === undefined ||
+        source.type === "session" ||
+        source.type !== entry.type ||
+        source.timestamp !== entry.timestamp ||
+        source.parentId !== entry.parentId ||
+        entry.parentId !== (leaf ?? null)
+      ) {
+        break;
+      }
+      leaf = entry.id;
+    }
+    return leaf;
+  } catch {
+    return undefined;
+  }
+}
+
+function parentToolDeclarations(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
   sessionManager: BranchReader,
   { getCurrentTools }: HostTools,
-  forkParentEntryId: Launch["forkParentEntryId"],
-): ReadonlyMap<string, Tool | undefined> {
-  // The child's later tool deltas are not part of the parent's declaration set.
-  const branch =
-    forkParentEntryId === null
-      ? []
-      : sessionManager.getBranch(forkParentEntryId, { images: "defer" });
-  const messages = branch.flatMap((entry) =>
-    entry.type === "message" && entry.message.role === "system" ? [entry.message] : [],
+  launch: Launch,
+): readonly Tool[] {
+  if (launch.context !== "fork") {
+    return [];
+  }
+  const leaf =
+    launch.forkParentEntryId === undefined
+      ? legacyForkLeaf(sdk, sessionManager, launch.owner)
+      : launch.forkParentEntryId;
+  if (leaf === undefined || leaf === null) {
+    return [];
+  }
+  const branch = sessionManager.getBranch(leaf, { images: "defer" });
+  const messages = sdk.buildSessionContext([...branch], leaf).messages;
+  return getCurrentTools(messages.filter((message) => message.role === "system"));
+}
+
+/** GenerateContent serializes the final tool list, including its order, as a request prefix. */
+function orderedGenerateContentDeclarations(
+  messages: ContextWithSystemEvent["messages"],
+  parent: readonly Tool[],
+  { getCurrentTools }: HostTools,
+): ContextWithSystemEvent["messages"] | undefined {
+  const updates = messages.filter((message) => message.role === "system");
+  const current = getCurrentTools(updates);
+  const byName = new Map(current.map((tool) => [tool.name, tool]));
+  const inherited = parent.flatMap(({ name }) => {
+    const tool = byName.get(name);
+    byName.delete(name);
+    return tool === undefined ? [] : [tool];
+  });
+  const ordered = [...inherited, ...byName.values()];
+  if (ordered.every((tool, index) => tool === current[index])) {
+    return undefined;
+  }
+  const index = messages.findLastIndex(
+    (message) => message.role === "system" && (message.toolsAdded || message.toolsRemoved),
   );
-  return messages.length === 0
-    ? new Map([...CHILD_GUARDED_TOOLS].map((name) => [name, undefined]))
-    : new Map(
-        getCurrentTools(messages)
-          .filter(({ name }) => CHILD_GUARDED_TOOLS.has(name))
-          .map((tool) => [tool.name, tool]),
-      );
+  const update = messages[index];
+  if (update?.role !== "system") {
+    return undefined;
+  }
+  // Rewrite this delta in the request copy only. The executable loadout and journal stay intact.
+  const before = getCurrentTools(
+    messages.slice(0, index).filter((message) => message.role === "system"),
+  );
+  const toolsRemoved = before.map(({ name }) => ({ name }));
+  return messages.with(index, { ...update, toolsRemoved, toolsAdded: ordered });
 }
 
 function unannotatedGuardedDescription({ name, description }: Tool): string {
@@ -212,10 +285,14 @@ function activatePreservedTools(
 ): void {
   const active = pi.getActiveTools();
   const missing = [...preserved.keys()].filter((name) => !active.includes(name));
-  if (missing.length === 0) return;
+  if (missing.length === 0) {
+    return;
+  }
   const registered = new Set(pi.getAllTools().map(({ name }) => name));
   const restored = missing.filter((name) => registered.has(name));
-  if (restored.length > 0) pi.setActiveTools([...active, ...restored]);
+  if (restored.length > 0) {
+    pi.setActiveTools([...active, ...restored]);
+  }
 }
 
 function rewriteLocalBash(
@@ -347,7 +424,13 @@ export function childRuntime(
     });
     const jobs = backgroundCommands(sdk);
     const cwdExtension = changeWorkingDirExtension(sdk);
-    const guardedTools: { api?: ExtensionAPI; reconcile?: GuardOptions["reconcileTools"] } = {};
+    const guardedTools: {
+      api?: ExtensionAPI;
+      reconcile?: GuardOptions["reconcileTools"];
+      project?: (
+        messages: ContextWithSystemEvent["messages"],
+      ) => ContextWithSystemEvent["messages"] | undefined;
+    } = {};
     const services = await sdk.createAgentSessionServices({
       ...restore,
       cwd: launch.cwd,
@@ -384,6 +467,12 @@ export function childRuntime(
                 await guardedTools.reconcile?.(ctx);
               },
             });
+            pi.on("context_with_system", (event) => {
+              const messages = guardedTools.project?.(event.messages);
+              if (messages !== undefined) {
+                return { messages };
+              }
+            });
             hooks.sentinel?.attach(pi);
             pi.on("session_start", (_event, ctx) => {
               hooks.started(pi, ctx);
@@ -408,16 +497,23 @@ export function childRuntime(
     }
     exposeChildTools(services.settingsManager);
     const tools = await loadHostTools(launch.sdk);
-    const parentTools =
-      launch.context === "fork"
-        ? parentGuardedToolDeclarations(sessionManager, tools, launch.forkParentEntryId)
-        : new Map<string, Tool>();
+    const parent = parentToolDeclarations(sdk, sessionManager, tools, launch);
+    const parentTools = new Map(
+      parent.filter(({ name }) => CHILD_GUARDED_TOOLS.has(name)).map((tool) => [tool.name, tool]),
+    );
     const empty = new Map<string, Tool>();
+    let orderGenerateContentTools = false;
+    guardedTools.project = (messages) =>
+      orderGenerateContentTools && parent.length > 0
+        ? orderedGenerateContentDeclarations(messages, parent, tools)
+        : undefined;
     const reconcile = async (selected: Model<Api>, signal?: AbortSignal, refresh?: () => void) => {
       const effective =
         launch.context === "fork"
           ? ((await sdk.resolveRequestModel?.(selected, services.agentDir, signal)) ?? selected)
           : selected;
+      orderGenerateContentTools =
+        effective.provider === "google" && effective.api === "google-generative-ai";
       const preserved = shouldPreserveParentTools(launch, effective, tools.getMidConvoToolSupport)
         ? parentTools
         : empty;

@@ -14,6 +14,7 @@ import { childRuntime } from "../../src/agent/child-runtime.ts";
 import { changeWorkingDirExtension } from "../../src/agent/cwd.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { loadSDK, packageRoot, runtimeEntry, type WorkingState } from "../../src/agent/host.ts";
+import { parkable } from "../../src/agent/parking.ts";
 import { assertValid } from "../../src/shared/schema.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 
@@ -50,7 +51,7 @@ function writeFixtureExtension(
   file: string,
   sdkRoot: string,
   logFile: string,
-  switchDuringTool?: string,
+  googleSwitch?: { readonly switchDuringTool: string | null },
 ): void {
   const aiManifest = findPackageJSON(
     "@earendil-works/pi-ai",
@@ -63,17 +64,38 @@ import fs from "node:fs";
 import * as piAi from ${JSON.stringify(aiEntry)};
 
 const { createFauxCore, createProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools } = piAi;
-const switchDuringTool = ${JSON.stringify(switchDuringTool ?? null)};
+const googleSwitch = ${JSON.stringify(googleSwitch ?? null)};
 
 export default function fixture(pi) {
-  if (switchDuringTool !== null) {
+  const declarationProbe = (name) => ({
+    name,
+    label: name,
+    description: "Tool order probe " + name,
+    parameters: { type: "object", properties: {}, additionalProperties: false },
+    execute: async () => ({ content: [{ type: "text", text: name }], details: undefined }),
+  });
+  if (googleSwitch && process.env.PI_INTERCOM_PARENT_SESSION_ID) {
+    for (const name of ["fork_order_anchor", "child_extra_first", "child_extra_second"]) {
+      pi.registerTool(declarationProbe(name));
+    }
+  } else if (googleSwitch) {
+    pi.on("input", (event) => {
+      if (event.text === "PARENT_REVISED_ASK") {
+        pi.registerTool(declarationProbe("fork_order_anchor"));
+        if (!pi.getActiveTools().includes("fork_order_anchor")) {
+          pi.setActiveTools([...pi.getActiveTools(), "fork_order_anchor"]);
+        }
+      }
+    });
+  }
+  if (googleSwitch?.switchDuringTool && process.env.PI_INTERCOM_PARENT_SESSION_ID) {
     pi.registerTool({
       name: "switch_fixture_api",
       label: "Switch fixture API",
       description: "Change the simulated device route during tool execution",
       parameters: { type: "object", properties: {}, additionalProperties: false },
       execute: async () => {
-        await fs.promises.writeFile(switchDuringTool, '{"api":"generate-content"}\\n');
+        await fs.promises.writeFile(googleSwitch.switchDuringTool, '{"api":"generate-content"}\\n');
         return { content: [{ type: "text", text: "switched" }], details: undefined };
       },
     });
@@ -296,6 +318,9 @@ export default function fixture(pi) {
       if (event.text === "PARENT_REVISED_ASK") {
         pi.registerTool({ ...askTool, description: "Ask a revised question" });
       }
+      if (event.text === "PARENT_LATER") {
+        pi.registerTool({ ...askTool, description: "Ask a later question" });
+      }
     });
     if (askMode !== "always-direct") {
       let askExposure = "direct";
@@ -416,6 +441,7 @@ async function runParentTurn(
     readonly model: string;
     readonly parentHasUI?: boolean | undefined;
     readonly reviseParentAsk?: boolean | undefined;
+    readonly advanceAfterFork?: boolean | undefined;
   },
 ) {
   const prevRoot = process.env.PI_INTERCOM_ROOT_SESSION_ID;
@@ -481,10 +507,18 @@ async function runParentTurn(
         await session.prompt("PARENT_REVISED_ASK", { expandPromptTemplates: false });
       }
       await session.waitForIdle();
-      return {
+      const sessionFile = sessionManager.getSessionFile();
+      assert.ok(sessionFile !== undefined);
+      const fork = {
+        sessionFile,
         sessionId: sessionManager.getSessionId(),
         branch: sessionManager.getBranch(),
       };
+      if (options.advanceAfterFork === true) {
+        await session.prompt("PARENT_LATER", { expandPromptTemplates: false });
+        await session.waitForIdle();
+      }
+      return fork;
     } finally {
       await session.abort();
       session.dispose();
@@ -499,23 +533,75 @@ async function runParentTurn(
   }
 }
 
-async function runChildScenario(
-  t: TestContext,
-  options: {
-    readonly context: "fresh" | "fork";
-    readonly provider: string;
-    readonly model: string;
-    readonly prompt: string;
-    readonly switchGoogleApi?: "between-runs" | "during-tool" | "parked" | undefined;
-    readonly readOnly?: boolean | undefined;
-    readonly parentHasUI?: boolean | undefined;
-    readonly askExposureMode?: "dynamic-ui" | "always-direct" | "parent-only" | undefined;
-    readonly reviseParentAsk?: boolean | undefined;
-    readonly structuredAsk?: boolean | undefined;
-    readonly codemode?: boolean | undefined;
-    readonly differentProject?: boolean | undefined;
-  },
-) {
+type FixtureSDK = Awaited<ReturnType<typeof loadSDK>>;
+type FixtureRuntime = Awaited<ReturnType<FixtureSDK["createAgentSessionRuntime"]>>;
+
+async function openChildFixture(
+  sdk: FixtureSDK,
+  launch: Launch,
+  directory: string,
+  saved?: WorkingState,
+): Promise<FixtureRuntime> {
+  const { openWorkingSession } = sdk;
+  const manager =
+    saved === undefined ? sdk.SessionManager.open(launch.sessionFile) : openWorkingSession?.(saved);
+  assert.ok(manager !== undefined);
+  const runtime = await sdk.createAgentSessionRuntime(
+    childRuntime(sdk, launch, {
+      directory,
+      token: "test-token",
+      saved,
+      started: () => {
+        // Session readiness observed via bindExtensions below.
+      },
+      tool: () => {
+        // Tool execution events are not under test here.
+      },
+    }),
+    { cwd: launch.cwd, agentDir: launch.agentDir, sessionManager: manager },
+  );
+  await runtime.session.bindExtensions({ mode: "print" });
+  return runtime;
+}
+
+async function captureParkedFixture(
+  sdk: FixtureSDK,
+  runtime: FixtureRuntime,
+  directory: string,
+): Promise<WorkingState> {
+  const { session } = runtime;
+  const { writeWorkingSession, readWorkingSession } = sdk;
+  assert.ok(parkable(session));
+  assert.ok(writeWorkingSession !== undefined && readWorkingSession !== undefined);
+  const stateFile = path.join(fs.realpathSync(directory), "working.json");
+  const hold = await session.acquireWorkingSession({ boundary: "settled" });
+  try {
+    assert.equal(hold.sleepReady, true, hold.blockers.join("; "));
+    writeWorkingSession(stateFile, hold.state);
+  } finally {
+    await hold.release();
+  }
+  await runtime.dispose();
+  return readWorkingSession(stateFile);
+}
+
+interface ScenarioOptions {
+  readonly context: "fresh" | "fork";
+  readonly provider: string;
+  readonly model: string;
+  readonly prompt: string;
+  readonly switchGoogleApi?: "between-runs" | "during-tool" | "parked" | undefined;
+  readonly forkProvenance?: "legacy" | "missing" | undefined;
+  readonly readOnly?: boolean | undefined;
+  readonly parentHasUI?: boolean | undefined;
+  readonly askExposureMode?: "dynamic-ui" | "always-direct" | "parent-only" | undefined;
+  readonly reviseParentAsk?: boolean | undefined;
+  readonly structuredAsk?: boolean | undefined;
+  readonly codemode?: boolean | undefined;
+  readonly differentProject?: boolean | undefined;
+}
+
+function fixtureEnvironment(t: TestContext, options: ScenarioOptions): void {
   const prevAskMode = process.env.PI_TEST_ASK_EXPOSURE_MODE;
   const prevAskStructured = process.env.PI_TEST_ASK_STRUCTURED;
   if (options.askExposureMode !== undefined) {
@@ -540,6 +626,45 @@ async function runChildScenario(
       process.env.PI_TEST_ASK_STRUCTURED = prevAskStructured;
     }
   });
+}
+
+async function runChildPrompts(
+  t: TestContext,
+  sdk: FixtureSDK,
+  launch: Launch,
+  paths: { readonly run: string; readonly googleApi: string; readonly parent: string | undefined },
+  options: ScenarioOptions,
+) {
+  if (options.switchGoogleApi === "between-runs") {
+    fs.writeFileSync(paths.googleApi, '{"api":"generate-content"}\n');
+  }
+  let runtime = await openChildFixture(sdk, launch, paths.run);
+  t.after(() => runtime.dispose());
+  await runtime.session.prompt(options.prompt, { expandPromptTemplates: false });
+  await runtime.session.waitForIdle();
+  if (options.switchGoogleApi === "parked") {
+    const saved = await captureParkedFixture(sdk, runtime, paths.run);
+    if (paths.parent !== undefined && options.forkProvenance !== "legacy") {
+      // A new launch carries its own anchor. An old launch cannot guess if this journal is gone.
+      fs.renameSync(paths.parent, `${paths.parent}.unavailable`);
+    }
+    fs.writeFileSync(paths.googleApi, '{"api":"generate-content"}\n');
+    runtime = await openChildFixture(sdk, launch, paths.run, saved);
+  }
+  if (options.switchGoogleApi === "between-runs") {
+    fs.writeFileSync(paths.googleApi, '{"api":"interactions"}\n');
+  }
+  const resumePrompt =
+    options.switchGoogleApi === "parked" ? "AFTER_PARKED_SWITCH" : "AFTER_GOOGLE_SWITCH";
+  if (options.switchGoogleApi === "between-runs" || options.switchGoogleApi === "parked") {
+    await runtime.session.prompt(resumePrompt, { expandPromptTemplates: false });
+    await runtime.session.waitForIdle();
+  }
+  return { runtime, resumePrompt };
+}
+
+async function runChildScenario(t: TestContext, options: ScenarioOptions) {
+  fixtureEnvironment(t, options);
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-cache-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const cwd = path.join(root, "project");
@@ -563,7 +688,9 @@ async function runChildScenario(
     fixtureExt,
     sdkRoot,
     logFile,
-    options.switchGoogleApi === "during-tool" ? googleApiFile : undefined,
+    options.switchGoogleApi === undefined || options.switchGoogleApi === "between-runs"
+      ? undefined
+      : { switchDuringTool: options.switchGoogleApi === "during-tool" ? googleApiFile : null },
   );
 
   fs.writeFileSync(
@@ -583,21 +710,21 @@ async function runChildScenario(
     }),
   );
 
-  let owner = "parent-session-fork-cache";
-  let inherited: readonly SessionEntry[] = [];
-  if (options.context === "fork") {
-    const parent = await runParentTurn(sdk, {
-      cwd: parentCwd,
-      agentDir,
-      parentDir,
-      provider: options.provider,
-      model: options.model,
-      parentHasUI: options.parentHasUI,
-      reviseParentAsk: options.reviseParentAsk,
-    });
-    owner = parent.sessionId;
-    inherited = parent.branch;
-  }
+  const parent =
+    options.context === "fork"
+      ? await runParentTurn(sdk, {
+          cwd: parentCwd,
+          agentDir,
+          parentDir,
+          provider: options.provider,
+          model: options.model,
+          parentHasUI: options.parentHasUI,
+          reviseParentAsk: options.reviseParentAsk,
+          advanceAfterFork: options.forkProvenance === "legacy",
+        })
+      : undefined;
+  const owner = parent?.sessionId ?? "parent-session-fork-cache";
+  const inherited: readonly SessionEntry[] = parent?.branch ?? [];
 
   const sessionManager = sdk.SessionManager.create(cwd, runDir);
   const sessionFile = sessionManager.getSessionFile();
@@ -605,14 +732,13 @@ async function runChildScenario(
   assert.ok(sessionFile !== undefined && header !== null);
   fs.writeFileSync(
     sessionFile,
-    [header, ...inherited].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
+    [{ ...header, parentSession: parent?.sessionFile }, ...inherited]
+      .map((entry) => JSON.stringify(entry))
+      .join("\n") + "\n",
     "utf8",
   );
 
   withChildEnv(t, owner);
-  if (options.switchGoogleApi === "between-runs") {
-    fs.writeFileSync(googleApiFile, '{"api":"generate-content"}\n');
-  }
 
   const launch: Launch = {
     version: 1,
@@ -627,7 +753,9 @@ async function runChildScenario(
     sessionId: sessionManager.getSessionId(),
     prompt: options.prompt,
     context: options.context,
-    ...(options.context === "fork" ? { forkParentEntryId: inherited.at(-1)?.id ?? null } : {}),
+    ...(options.context === "fork" && options.forkProvenance === undefined
+      ? { forkParentEntryId: inherited.at(-1)?.id ?? null }
+      : {}),
     provider: options.provider,
     model: options.model,
     thinking: "off",
@@ -636,64 +764,13 @@ async function runChildScenario(
     createdAt: Date.now(),
   };
 
-  const open = async (saved?: WorkingState) => {
-    const { openWorkingSession } = sdk;
-    if (saved !== undefined) {
-      assert.ok(openWorkingSession !== undefined);
-    }
-    const reopened =
-      saved === undefined ? sdk.SessionManager.open(sessionFile) : openWorkingSession?.(saved);
-    assert.ok(reopened !== undefined);
-    const next = await sdk.createAgentSessionRuntime(
-      childRuntime(sdk, launch, {
-        directory: runDir,
-        token: "test-token",
-        saved,
-        started: () => {
-          // Session readiness observed via bindExtensions below.
-        },
-        tool: () => {
-          // Tool execution events are not under test here.
-        },
-      }),
-      { cwd, agentDir, sessionManager: reopened },
-    );
-    await next.session.bindExtensions({ mode: "print" });
-    return next;
-  };
-  let runtime = await open();
-  t.after(() => runtime.dispose());
-  await runtime.session.prompt(options.prompt, { expandPromptTemplates: false });
-  await runtime.session.waitForIdle();
-  if (options.switchGoogleApi === "parked") {
-    const capture = runtime.session as typeof runtime.session & {
-      acquireWorkingSession(options: { boundary: "settled" }): Promise<{
-        state: WorkingState;
-        release(): Promise<void>;
-      }>;
-    };
-    assert.equal(typeof capture.acquireWorkingSession, "function");
-    assert.ok(sdk.writeWorkingSession !== undefined && sdk.readWorkingSession !== undefined);
-    const stateFile = path.join(fs.realpathSync(runDir), "working.json");
-    const hold = await capture.acquireWorkingSession({ boundary: "settled" });
-    try {
-      sdk.writeWorkingSession(stateFile, hold.state);
-    } finally {
-      await hold.release();
-    }
-    await runtime.dispose();
-    fs.writeFileSync(googleApiFile, '{"api":"generate-content"}\n');
-    runtime = await open(sdk.readWorkingSession(stateFile));
-  }
-  if (options.switchGoogleApi === "between-runs") {
-    fs.writeFileSync(googleApiFile, '{"api":"interactions"}\n');
-  }
-  const resumePrompt =
-    options.switchGoogleApi === "parked" ? "AFTER_PARKED_SWITCH" : "AFTER_GOOGLE_SWITCH";
-  if (options.switchGoogleApi === "between-runs" || options.switchGoogleApi === "parked") {
-    await runtime.session.prompt(resumePrompt, { expandPromptTemplates: false });
-    await runtime.session.waitForIdle();
-  }
+  const { runtime, resumePrompt } = await runChildPrompts(
+    t,
+    sdk,
+    launch,
+    { run: runDir, googleApi: googleApiFile, parent: parent?.sessionFile },
+    options,
+  );
 
   const hostExposes =
     typeof Reflect.get(sdk.SettingsManager.prototype, "getToolExposure") === "function";
@@ -713,6 +790,7 @@ async function runChildScenario(
     parentRequest: requests.findLast(
       (r) => r.prompt === "PARENT_TURN" || r.prompt === "PARENT_REVISED_ASK",
     ),
+    laterParentRequest: requests.find((r) => r.prompt === "PARENT_LATER"),
     childRequests: requests.filter((r) => r.prompt === options.prompt),
     afterGoogleSwitch: requests.find((r) => r.prompt === resumePrompt),
     toolResults: runtime.session.messages.filter(isToolResult),
@@ -919,51 +997,99 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
     },
   );
 
-  for (const mode of ["during-tool", "parked"] as const) {
-    nodeIt(
-      `restores the fork source's guarded declarations on GenerateContent after switching ${mode}`,
-      async (t) => {
-        const sdk = await loadSDK(packageRoot());
-        if (sdk.resolveRequestModel === undefined) {
-          t.skip("This Pi host does not support Google request API selection");
-          return;
-        }
-        const { parentRequest, childRequests, afterGoogleSwitch, toolResults } =
-          await runChildScenario(t, {
-            context: "fork",
-            provider: "google",
-            model: "gemini-4-neon",
-            prompt: mode === "during-tool" ? "SWITCH_DURING_TOOL" : "PARKED_ON_INTERACTIONS",
-            switchGoogleApi: mode,
-            askExposureMode: "parent-only",
-            reviseParentAsk: true,
-            codemode: true,
-          });
-        const first = childRequests[0];
-        const fallback = mode === "during-tool" ? childRequests[1] : afterGoogleSwitch;
+  for (const scenario of [
+    { name: "after an in-flight tool switch", mode: "during-tool" },
+    { name: "after waking a new parked fork without its parent journal", mode: "parked" },
+    {
+      name: "after waking an old parked fork whose parent has advanced",
+      mode: "parked",
+      forkProvenance: "legacy",
+    },
+  ] as const) {
+    nodeIt(`restores the original GenerateContent tool order ${scenario.name}`, async (t) => {
+      const { mode } = scenario;
+      const forkProvenance = "forkProvenance" in scenario ? scenario.forkProvenance : undefined;
+      const sdk = await loadSDK(packageRoot());
+      if (sdk.resolveRequestModel === undefined) {
+        t.skip("This Pi host does not support Google request API selection");
+        return;
+      }
+      const { parentRequest, laterParentRequest, childRequests, afterGoogleSwitch, toolResults } =
+        await runChildScenario(t, {
+          context: "fork",
+          provider: "google",
+          model: "gemini-4-neon",
+          prompt: mode === "during-tool" ? "SWITCH_DURING_TOOL" : "PARKED_ON_INTERACTIONS",
+          switchGoogleApi: mode,
+          forkProvenance,
+          askExposureMode: "parent-only",
+          reviseParentAsk: true,
+          codemode: true,
+        });
+      const first = childRequests[0];
+      const fallback = mode === "during-tool" ? childRequests[1] : afterGoogleSwitch;
+      assert.ok(
+        parentRequest?.askDeclaration !== undefined &&
+          first !== undefined &&
+          fallback !== undefined,
+      );
+      assert.equal(first.api, "google-interactions");
+      assert.equal(fallback.api, "google-generative-ai");
+      assert.deepEqual(fallback.askDeclaration, parentRequest.askDeclaration);
+      if (forkProvenance === "legacy") {
+        assert.ok(laterParentRequest?.askDeclaration !== undefined);
+        assert.notDeepEqual(laterParentRequest.askDeclaration, fallback.askDeclaration);
+      }
+      const shared = parentRequest.declared.filter((name) => fallback.declared.includes(name));
+      const extras = fallback.declared.filter((name) => !parentRequest.declared.includes(name));
+      assert.ok(shared.includes("fork_order_anchor"));
+      assert.ok(shared.indexOf("delegate") < shared.indexOf("fork_order_anchor"));
+      assert.deepEqual(
+        extras.filter((name) => name.startsWith("child_extra_")),
+        ["child_extra_first", "child_extra_second"],
+      );
+      assert.deepEqual(fallback.declared, [...shared, ...extras]);
+      for (const name of ["delegate", "agent_runs", "ask_question"]) {
+        assert.ok(!first.declared.includes(name), `${name} must be hidden on Interactions`);
         assert.ok(
-          parentRequest?.askDeclaration !== undefined &&
-            first !== undefined &&
-            fallback !== undefined,
+          fallback.declared.includes(name),
+          `${name} must be restored on the very next request`,
         );
-        assert.equal(first.api, "google-interactions");
-        assert.equal(fallback.api, "google-generative-ai");
-        assert.deepEqual(fallback.askDeclaration, parentRequest.askDeclaration);
-        for (const name of ["delegate", "agent_runs", "ask_question"]) {
-          assert.ok(!first.declared.includes(name), `${name} must be hidden on Interactions`);
-          assert.ok(
-            fallback.declared.includes(name),
-            `${name} must be restored on the very next request`,
-          );
-          assert.equal(
-            toolResults.find(({ toolName }) => toolName === name)?.isError,
-            true,
-            `${name} remains blocked`,
-          );
-        }
-      },
-    );
+        assert.equal(
+          toolResults.find(({ toolName }) => toolName === name)?.isError,
+          true,
+          `${name} remains blocked`,
+        );
+      }
+    });
   }
+
+  nodeIt(
+    "does not invent declarations when an old parked fork loses its parent journal",
+    async (t) => {
+      const sdk = await loadSDK(packageRoot());
+      if (sdk.resolveRequestModel === undefined) {
+        t.skip("This Pi host does not support Google request API selection");
+        return;
+      }
+      const { parentRequest, afterGoogleSwitch, toolResults } = await runChildScenario(t, {
+        context: "fork",
+        provider: "google",
+        model: "gemini-4-neon",
+        prompt: "PARKED_ON_INTERACTIONS",
+        switchGoogleApi: "parked",
+        forkProvenance: "missing",
+        askExposureMode: "parent-only",
+        codemode: true,
+      });
+      assert.ok(parentRequest?.askDeclaration && afterGoogleSwitch !== undefined);
+      assert.equal(afterGoogleSwitch.api, "google-generative-ai");
+      for (const name of ["delegate", "agent_runs", "ask_question"]) {
+        assert.ok(!afterGoogleSwitch.declared.includes(name));
+        assert.equal(toolResults.find(({ toolName }) => toolName === name)?.isError, true);
+      }
+    },
+  );
 
   nodeIt(
     "keeps fresh children hiding delegate/agent_runs and applying subagents.toolExposure",
