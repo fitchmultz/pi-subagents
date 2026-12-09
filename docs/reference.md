@@ -24,8 +24,8 @@ model must be available; there is no hidden alternate-model retry catalog.
 
 `thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
 It overrides parent effort for this child without changing the parent. It works
-with an omitted model or a literal model ID on every supported host, including
-official Pi 1.8.0. Omission preserves inherited effort (or the configured overseer
+with an omitted model or a literal model ID on both hosts. Omission preserves
+inherited effort (or the configured overseer
 model's thinking when `model` is omitted and `/overseer-model` configures one). Pi applies its native
 model-capability clamping; the launch receipt records the requested value, not
 proof of the child's effective effort.
@@ -39,8 +39,8 @@ unknown IDs and invalid suffixes fail without fuzzy matching or another provider
 Native resolution follows Pi's case-insensitive ID matching. Pi still applies the
 selected model's native thinking capabilities.
 
-Official Pi, including 1.8.0, does not export that resolver. Older fork runtimes also
-lack the export. Those hosts retain case-sensitive literal-ID overrides and
+Official Pi does not export that resolver. Hosts without it retain
+case-sensitive literal-ID overrides and
 support the `thinking` field. Suffix requests fail with an upgrade message rather
 than being parsed by an extension-side replacement. Suffix support requires a
 host with the public resolver export, not merely a matching version number.
@@ -283,17 +283,17 @@ skipped, and an entry whose value is not an exposure sets none.
   tool is registered differently in the child's project, Pi sends the child's
   declaration so the model can call it with the correct arguments.
 - On Fitch Pi hosts whose `getMidConvoToolSupport` reports `"changes"`,
-  `context: "fork"` children using Gemini 4 or later on `google-interactions`
-  (except `google-ai-plan`) remove `delegate`, `agent_runs`, and `ask_question` through
-  `removed_tools` in `system_input` while keeping the cached parent prefix
-  intact. Hosts without `getMidConvoToolSupport` (such as official Pi) have no
-  `google-interactions` `system_input` adapter and preserve the parent's
-  declared tools instead.
+  `context: "fork"` children using ordinary API-key Gemini 4 or later on
+  `google-interactions` remove `delegate`, `agent_runs`, and `ask_question`
+  through `removed_tools` in `system_input` while keeping the cached parent
+  prefix intact. Official Pi uses `google-interactions` only for Google AI Ultra
+  (`/login google-ai-ultra`). This subscription route replays the full conversation
+  on every request on both hosts and preserves the parent's tool declarations.
 - A `context: "fork"` child keeps the parent's declared `delegate`, `agent_runs`,
   and `ask_question`
   declarations when the target model cannot remove tools without rewriting the
   cached prefix. This includes `google-generative-ai`, `google-vertex`,
-  `google-ai-plan`, `bedrock-converse-stream`, and models that only support
+  `google-ai-ultra`, `bedrock-converse-stream`, and models that only support
   tool additions. The child still blocks calls to those guarded tools.
   `subagents.toolExposure` still applies: explicit `hidden` entries deny and
   remove tools. `deferred`, `codemode`, and `direct` entries leave the parent's
@@ -511,6 +511,8 @@ to the native card (including under `compactView`). Pressing `app.tools.expand`
 saved and model-visible content is unchanged.
 
 ## Installation and upgrade
+
+Requires Pi 1.9.0 or later (official Pi or Fitch Pi).
 
 ```bash
 pi install npm:@fitchmultz/pi-subagents

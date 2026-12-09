@@ -201,8 +201,8 @@ It never runs during startup/install, deletes data, or reclaims disk space.
 - [Authenticated remote messaging / Grok companion](docs/intercom-bridge.md)
 - [Development and qualification](docs/development.md)
 
-Supports official Pi and the maintained `fitchmultz/pi` fork at 1.8.0 or later;
-the two hosts are qualified separately, including native Android/Termux. Node.js
+Supports official Pi and the maintained `fitchmultz/pi` fork; see the [Pi requirements](docs/reference.md#installation-and-upgrade).
+The two hosts are qualified separately, including native Android/Termux. Node.js
 is required; see [development prerequisites](docs/development.md). Source
 installs on Android also need an Android-native `tsgo` on PATH; the prebuilt npm
 package does not need a compiler. See

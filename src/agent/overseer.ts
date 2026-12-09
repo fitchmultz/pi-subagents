@@ -160,9 +160,7 @@ function branchState(
   { sessionManager }: Pick<ExtensionContext, "sessionManager">,
 ): OverseerState {
   let cur = defaults(pi);
-  const entries =
-    typeof sessionManager.getBranch === "function" ? getDeferredBranch(sessionManager) : [];
-  for (const e of entries) {
+  for (const e of getDeferredBranch(sessionManager)) {
     if (isRecord(e) && e.type === "custom" && e.customType === OVERSEER_ENTRY_TYPE) {
       const d = e.data;
       if (isRecord(d) && typeof d.enabled === "boolean") {

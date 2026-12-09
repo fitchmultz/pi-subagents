@@ -12,7 +12,7 @@ import { isRecord } from "../../src/shared/unknown.ts";
 const [flavor, target, automationArg, sourceArg] = process.argv.slice(2);
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
-    "Usage: node .github/scripts/ci-host.mjs official|fork VERSION|FORK_PACKAGE AUTOMATION SOURCE\n\nQualifies the once-resolved host with the full package contract and production Git/native install.\nEnvironment: PI_EDITOR_RECEIPT_TEST_ROOT selects the frozen editor checkout. PI_RELEASE_CANDIDATE optionally selects the verified candidate artifact directory; fork qualification also requires PI_RELEASE_FORK to select its prepared host artifact.\nExample: PI_EDITOR_RECEIPT_TEST_ROOT=editor node .github/scripts/ci-host.mjs official 1.8.0 automation extension\nExit codes: 0 passed; 1 invalid input or failed check.",
+    "Usage: node .github/scripts/ci-host.mjs official|fork VERSION|FORK_PACKAGE AUTOMATION SOURCE\n\nQualifies the once-resolved host with the full package contract and production Git/native install.\nEnvironment: PI_EDITOR_RECEIPT_TEST_ROOT selects the frozen editor checkout. PI_RELEASE_CANDIDATE optionally selects the verified candidate artifact directory; fork qualification also requires PI_RELEASE_FORK to select its prepared host artifact.\nExample: PI_EDITOR_RECEIPT_TEST_ROOT=editor node .github/scripts/ci-host.mjs official VERSION automation extension\nExit codes: 0 passed; 1 invalid input or failed check.",
   );
   process.exit(0);
 }
@@ -69,10 +69,15 @@ try {
   if (flavor === "fork") {
     assert.equal(host.provenance.ref, process.env.PI_FORK_REF);
   }
+  /** @type {unknown} */
+  const manifest = JSON.parse(readFileSync(join(development, "package.json"), "utf8"));
+  assert.ok(isRecord(manifest) && isRecord(manifest.devDependencies));
+  const floor = manifest.devDependencies["@earendil-works/pi-coding-agent"];
+  assert.ok(typeof floor === "string" && semver.valid(floor) !== null);
   const version = semver.coerce(host.version);
   assert.ok(
-    version !== null && semver.gte(version, "1.8.0"),
-    "Resolved latest host is below the supported 1.8.0 floor",
+    version !== null && semver.gte(version, floor),
+    `Resolved latest host is below the supported ${floor} floor`,
   );
   const selected = selectDevelopmentHost(development, host, env);
   const testEnv = {

@@ -34,7 +34,7 @@ export function lintProbes(
     process.platform === "linux"
       ? [`linux-${process.arch}-gnu`, `linux-${process.arch}-musl`]
       : [`${process.platform}-${process.arch}`];
-  const exeName = process.platform === "win32" ? "tsrs.exe" : "tsrs";
+  const exeName = "tsrs";
   const hasBackend = platformPackages.some((name) =>
     existsSync(join(root, "node_modules/@tsrs", name, exeName)),
   );

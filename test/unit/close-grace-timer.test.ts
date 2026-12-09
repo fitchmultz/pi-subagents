@@ -49,7 +49,7 @@ nodeDescribe("child process lifecycle", () => {
   for (const accepted of [false, true]) {
     nodeIt(
       `cancellation overrides ${accepted ? "accepted" : "pending"} settlement cleanup`,
-      { skip: process.platform === "win32", timeout: 10_000 },
+      { timeout: 10_000 },
       async (t) => {
         const { child, lifecycle, closed } = await startSignalChild(t);
         const terminated = once(child, "message");
@@ -104,7 +104,7 @@ nodeDescribe("child process lifecycle", () => {
 
   nodeIt(
     "activity cancels settlement delay; leader exit and close cannot rearm it",
-    { skip: process.platform === "win32", timeout: 10_000 },
+    { timeout: 10_000 },
     async (t) => {
       const { child, lifecycle, closed } = await startSignalChild(t);
       lifecycle.observeEvent("agent_settled");
