@@ -322,6 +322,7 @@ function guard(pi: ExtensionAPI, options: GuardOptions): void {
       // Pi awaits this boundary before preparing the next turn's declarations.
       return reconcileTools(ctx);
     }
+    return;
   });
   pi.on("tool_call", (event) => {
     const blocked = blockedChildToolReason(
@@ -429,6 +430,7 @@ export function childRuntime(
               if (messages !== undefined) {
                 return { messages };
               }
+              return;
             });
             hooks.sentinel?.attach(pi);
             pi.on("session_start", (_event, ctx) => {

@@ -581,7 +581,7 @@ async function parkChildFixture(
   // The broker normally acknowledges its input fence. The native cut and wake stay real.
   const unsubscribe = api.events.on(PARK, (request) => {
     if (isParkRequest(request)) {
-      request.reply(true);
+      request.reply(Promise.resolve(true));
     }
   });
   let now = performance.now();
