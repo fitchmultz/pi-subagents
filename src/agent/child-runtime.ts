@@ -103,51 +103,11 @@ function shouldPreserveParentTools(
 }
 
 type BranchReader = {
-  readonly getHeader: ExtensionContext["sessionManager"]["getHeader"];
-  readonly getEntries: (options?: { readonly images: "defer" }) => readonly SessionEntry[];
   readonly getBranch: (
     fromId?: string,
     options?: { readonly images: "defer" },
   ) => readonly SessionEntry[];
 };
-
-function legacyForkLeaf(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
-  sessionManager: BranchReader,
-  owner: string,
-): string | undefined {
-  const parentFile = sessionManager.getHeader()?.parentSession;
-  if (parentFile === undefined) {
-    return undefined;
-  }
-  try {
-    const [header, ...parent] = sdk.parseSessionEntries(fs.readFileSync(parentFile, "utf8"));
-    if (header?.type !== "session" || header.id !== owner) {
-      return undefined;
-    }
-    const byId = new Map(parent.map((entry) => [entry.id, entry]));
-    // The launcher copies the original parent branch as the initial entries in file order.
-    // Verify that prefix against the owner journal, even if its current leaf has since moved.
-    let leaf: string | undefined;
-    for (const entry of sessionManager.getEntries({ images: "defer" })) {
-      const source = byId.get(entry.id);
-      if (
-        source === undefined ||
-        source.type === "session" ||
-        source.type !== entry.type ||
-        source.timestamp !== entry.timestamp ||
-        source.parentId !== entry.parentId ||
-        entry.parentId !== (leaf ?? null)
-      ) {
-        break;
-      }
-      leaf = entry.id;
-    }
-    return leaf;
-  } catch {
-    return undefined;
-  }
-}
 
 function parentToolDeclarations(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
@@ -155,14 +115,9 @@ function parentToolDeclarations(
   { getCurrentTools }: HostTools,
   launch: Launch,
 ): readonly Tool[] {
-  if (launch.context !== "fork") {
-    return [];
-  }
-  const leaf =
-    launch.forkParentEntryId === undefined
-      ? legacyForkLeaf(sdk, sessionManager, launch.owner)
-      : launch.forkParentEntryId;
-  if (leaf === undefined || leaf === null) {
+  const leaf = launch.forkParentEntryId;
+  // Without the recorded boundary the child cannot distinguish inherited state from its own deltas.
+  if (launch.context !== "fork" || leaf === undefined || leaf === null) {
     return [];
   }
   const branch = sessionManager.getBranch(leaf, { images: "defer" });
@@ -189,7 +144,9 @@ function orderedGenerateContentDeclarations(
     return undefined;
   }
   const index = messages.findLastIndex(
-    (message) => message.role === "system" && (message.toolsAdded || message.toolsRemoved),
+    (message) =>
+      message.role === "system" &&
+      (message.toolsAdded !== undefined || message.toolsRemoved !== undefined),
   );
   const update = messages[index];
   if (update?.role !== "system") {

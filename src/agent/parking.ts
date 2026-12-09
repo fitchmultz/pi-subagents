@@ -71,7 +71,7 @@ interface Finalizing {
     options: { strictShutdown: boolean },
   ) => void;
 }
-export function parkable(session: AgentSession): session is Parkable {
+function parkable(session: AgentSession): session is Parkable {
   return typeof Reflect.get(session, "acquireWorkingSession") === "function";
 }
 function finalizing(runtime: Runtime): runtime is Runtime & Finalizing {
