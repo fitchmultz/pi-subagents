@@ -6,6 +6,7 @@ import type * as PiAI from "@earendil-works/pi-ai";
 import type { Api, Model, Tool } from "@earendil-works/pi-ai";
 import type {
   CreateAgentSessionRuntimeFactory,
+  ContextWithSystemEvent,
   Extension,
   ExtensionAPI,
   ExtensionContext,
@@ -108,22 +109,55 @@ type BranchReader = {
   ) => readonly SessionEntry[];
 };
 
-function parentGuardedToolDeclarations(
+function parentToolDeclarations(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
   sessionManager: BranchReader,
   { getCurrentTools }: HostTools,
-): ReadonlyMap<string, Tool | undefined> {
-  const messages = sessionManager
-    .getBranch(undefined, { images: "defer" })
-    .flatMap((entry) =>
-      entry.type === "message" && entry.message.role === "system" ? [entry.message] : [],
-    );
-  return messages.length === 0
-    ? new Map([...CHILD_GUARDED_TOOLS].map((name) => [name, undefined]))
-    : new Map(
-        getCurrentTools(messages)
-          .filter(({ name }) => CHILD_GUARDED_TOOLS.has(name))
-          .map((tool) => [tool.name, tool]),
-      );
+  launch: Launch,
+): readonly Tool[] {
+  const leaf = launch.forkParentEntryId;
+  // Without the recorded boundary the child cannot distinguish inherited state from its own deltas.
+  if (launch.context !== "fork" || leaf === undefined || leaf === null) {
+    return [];
+  }
+  const branch = sessionManager.getBranch(leaf, { images: "defer" });
+  const messages = sdk.buildSessionContext([...branch], leaf).messages;
+  return getCurrentTools(messages.filter((message) => message.role === "system"));
+}
+
+/** GenerateContent serializes the final tool list, including its order, as a request prefix. */
+function orderedGenerateContentDeclarations(
+  messages: ContextWithSystemEvent["messages"],
+  parent: readonly Tool[],
+  { getCurrentTools }: HostTools,
+): ContextWithSystemEvent["messages"] | undefined {
+  const updates = messages.filter((message) => message.role === "system");
+  const current = getCurrentTools(updates);
+  const byName = new Map(current.map((tool) => [tool.name, tool]));
+  const inherited = parent.flatMap(({ name }) => {
+    const tool = byName.get(name);
+    byName.delete(name);
+    return tool === undefined ? [] : [tool];
+  });
+  const ordered = [...inherited, ...byName.values()];
+  if (ordered.every((tool, index) => tool === current[index])) {
+    return undefined;
+  }
+  const index = messages.findLastIndex(
+    (message) =>
+      message.role === "system" &&
+      (message.toolsAdded !== undefined || message.toolsRemoved !== undefined),
+  );
+  const update = messages[index];
+  if (update?.role !== "system") {
+    return undefined;
+  }
+  // Rewrite this delta in the request copy only. The executable loadout and journal stay intact.
+  const before = getCurrentTools(
+    messages.slice(0, index).filter((message) => message.role === "system"),
+  );
+  const toolsRemoved = before.map(({ name }) => ({ name }));
+  return messages.with(index, { ...update, toolsRemoved, toolsAdded: ordered });
 }
 
 function unannotatedGuardedDescription({ name, description }: Tool): string {
@@ -186,13 +220,13 @@ function registerMissingAskQuestion(
   pi: ExtensionAPI | undefined,
   extensions: readonly Extension[],
   parentAsk: Tool | undefined,
-): (() => void) | undefined {
+): void {
   if (
     pi === undefined ||
     parentAsk === undefined ||
     extensions.some((extension) => extension.tools.has(parentAsk.name))
   ) {
-    return undefined;
+    return;
   }
   pi.registerTool({
     ...parentAsk,
@@ -200,12 +234,22 @@ function registerMissingAskQuestion(
     description: unannotatedGuardedDescription(parentAsk),
     execute: () => Promise.reject(new Error(ASK_QUESTION_BLOCKED)),
   });
-  return () => {
-    const active = pi.getActiveTools();
-    if (!active.includes(parentAsk.name)) {
-      pi.setActiveTools([...active, parentAsk.name]);
-    }
-  };
+}
+
+function activatePreservedTools(
+  pi: ExtensionAPI,
+  preserved: ReadonlyMap<string, Tool | undefined>,
+): void {
+  const active = pi.getActiveTools();
+  const missing = [...preserved.keys()].filter((name) => !active.includes(name));
+  if (missing.length === 0) {
+    return;
+  }
+  const registered = new Set(pi.getAllTools().map(({ name }) => name));
+  const restored = missing.filter((name) => registered.has(name));
+  if (restored.length > 0) {
+    pi.setActiveTools([...active, ...restored]);
+  }
 }
 
 function rewriteLocalBash(
@@ -228,7 +272,7 @@ interface GuardOptions {
   readonly activeLaunch: () => Launch;
   readonly directory: string;
   readonly token: string;
-  readonly reconcileTools: () => void;
+  readonly reconcileTools: (ctx: ExtensionContext) => Promise<void>;
 }
 
 const CHILD_ROLE_SECTION = [
@@ -264,16 +308,21 @@ function blockedChildToolReason(
 
 function guard(pi: ExtensionAPI, options: GuardOptions): void {
   const { activeLaunch, directory, token, reconcileTools } = options;
-  pi.on("session_start", () => {
-    reconcileTools();
-  });
-  pi.on("before_agent_start", (event) => {
-    reconcileTools();
+  pi.on("session_start", (_event, ctx) => reconcileTools(ctx));
+  pi.on("before_agent_start", async (event, ctx) => {
+    await reconcileTools(ctx);
     const { sections } = event.systemPromptOptions;
     sections.delegation_role =
       activeLaunch().readOnly === true
         ? `${CHILD_ROLE_SECTION}\n${READ_ONLY_SECTION}`
         : CHILD_ROLE_SECTION;
+  });
+  pi.on("turn_end", (event, ctx) => {
+    if (activeLaunch().context === "fork" && event.toolResults.length > 0) {
+      // Pi awaits this boundary before preparing the next turn's declarations.
+      return reconcileTools(ctx);
+    }
+    return;
   });
   pi.on("tool_call", (event) => {
     const blocked = blockedChildToolReason(
@@ -333,7 +382,13 @@ export function childRuntime(
     });
     const jobs = backgroundCommands(sdk);
     const cwdExtension = changeWorkingDirExtension(sdk);
-    const guardedTools: { api?: ExtensionAPI; reconcile?: () => void } = {};
+    const guardedTools: {
+      api?: ExtensionAPI;
+      reconcile?: GuardOptions["reconcileTools"];
+      project?: (
+        messages: ContextWithSystemEvent["messages"],
+      ) => ContextWithSystemEvent["messages"] | undefined;
+    } = {};
     const services = await sdk.createAgentSessionServices({
       ...restore,
       cwd: launch.cwd,
@@ -366,9 +421,16 @@ export function childRuntime(
               activeLaunch: hooks.activeLaunch ?? (() => launch),
               directory: hooks.directory,
               token: hooks.token,
-              reconcileTools: () => {
-                guardedTools.reconcile?.();
+              reconcileTools: async (ctx) => {
+                await guardedTools.reconcile?.(ctx);
               },
+            });
+            pi.on("context_with_system", (event) => {
+              const messages = guardedTools.project?.(event.messages);
+              if (messages !== undefined) {
+                return { messages };
+              }
+              return;
             });
             hooks.sentinel?.attach(pi);
             pi.on("session_start", (_event, ctx) => {
@@ -394,20 +456,41 @@ export function childRuntime(
     }
     exposeChildTools(services.settingsManager);
     const tools = await loadHostTools(launch.sdk);
-    const preservedTools = shouldPreserveParentTools(launch, model, tools.getMidConvoToolSupport)
-      ? parentGuardedToolDeclarations(sessionManager, tools)
-      : new Map<string, Tool>();
-    const activateAskQuestion = registerMissingAskQuestion(
-      guardedTools.api,
-      loadedExtensions.extensions,
-      preservedTools.get("ask_question"),
+    const parent = parentToolDeclarations(sdk, sessionManager, tools, launch);
+    const parentTools = new Map(
+      parent.filter(({ name }) => CHILD_GUARDED_TOOLS.has(name)).map((tool) => [tool.name, tool]),
     );
-    reconcileForkTools(loadedExtensions.extensions, preservedTools, tools);
-    guardedTools.reconcile = () => {
-      reconcileForkTools(loadedExtensions.extensions, preservedTools, tools, () => {
-        loadedExtensions.runtime.refreshTools();
-      });
-      activateAskQuestion?.();
+    const empty = new Map<string, Tool>();
+    let orderGenerateContentTools = false;
+    guardedTools.project = (messages) =>
+      orderGenerateContentTools && parent.length > 0
+        ? orderedGenerateContentDeclarations(messages, parent, tools)
+        : undefined;
+    const reconcile = async (selected: Model<Api>, signal?: AbortSignal, refresh?: () => void) => {
+      const effective =
+        launch.context === "fork"
+          ? ((await sdk.resolveRequestModel?.(selected, services.agentDir, signal)) ?? selected)
+          : selected;
+      orderGenerateContentTools =
+        effective.provider === "google" && effective.api === "google-generative-ai";
+      const preserved = shouldPreserveParentTools(launch, effective, tools.getMidConvoToolSupport)
+        ? parentTools
+        : empty;
+      registerMissingAskQuestion(
+        guardedTools.api,
+        loadedExtensions.extensions,
+        preserved.get("ask_question"),
+      );
+      reconcileForkTools(loadedExtensions.extensions, preserved, tools, refresh);
+      if (refresh !== undefined && guardedTools.api !== undefined && preserved.size > 0) {
+        activatePreservedTools(guardedTools.api, preserved);
+      }
+    };
+    await reconcile(model);
+    guardedTools.reconcile = (ctx) => {
+      // ExtensionContext erases the API parameter; the runner still supplies a provider model.
+      const selected = (ctx.model as Model<Api> | undefined) ?? model;
+      return reconcile(selected, ctx.signal, () => loadedExtensions.runtime.refreshTools());
     };
     return {
       ...(await sdk.createAgentSessionFromServices({

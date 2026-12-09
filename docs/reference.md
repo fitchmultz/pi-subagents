@@ -298,6 +298,9 @@ skipped, and an entry whose value is not an exposure sets none.
   `subagents.toolExposure` still applies: explicit `hidden` entries deny and
   remove tools. `deferred`, `codemode`, and `direct` entries leave the parent's
   declared tools intact.
+- A fork launched before Pi subagents recorded the fork point keeps guarded tools
+  hidden when it wakes. It cannot restore the parent's exact tool list or order
+  for cache reuse from the current child or parent journal.
 - A parked child wakes with the settings it was saved with, the map included.
 - If a child reloads its settings, Pi drops the map for that child and declares
   the tools the map deferred. No tool becomes unreachable.

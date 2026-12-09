@@ -84,12 +84,18 @@ type HostSDK = Omit<
   | "openWorkingSession"
   | "createBackgroundCommandExtension"
   | "createChangeWorkingDirExtension"
+  | "resolveRequestModel"
 > & {
   readWorkingSession?: (file: string) => WorkingState;
   writeWorkingSession?: (file: string, state: WorkingState) => void;
   openWorkingSession?: (state: WorkingState) => SDK.SessionManager;
   createBackgroundCommandExtension?: (options: { hostWaits: boolean }) => SDK.ExtensionFactory;
   createChangeWorkingDirExtension?: () => SDK.ExtensionFactory;
+  resolveRequestModel?: (
+    model: Model<Api>,
+    agentDir: string,
+    signal?: AbortSignal,
+  ) => Promise<Model<Api>>;
   resolveModelReference?: (
     request: { text: string; provider: string; thinkingSuffix: "strict"; fuzzy: false },
     models: readonly Model<Api>[],
