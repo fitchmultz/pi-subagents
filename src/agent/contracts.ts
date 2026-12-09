@@ -227,6 +227,7 @@ export const launchSchema = obj(
     sessionId: str(),
     prompt: str(),
     context: oneOf(["fresh", "fork"]),
+    forkParentEntryId: opt(nullable(str({ minLength: 1 }))),
     provider: str(),
     model: str(),
     thinking: thinkingSchema,

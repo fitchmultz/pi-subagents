@@ -111,12 +111,16 @@ type BranchReader = {
 function parentGuardedToolDeclarations(
   sessionManager: BranchReader,
   { getCurrentTools }: HostTools,
+  forkParentEntryId: Launch["forkParentEntryId"],
 ): ReadonlyMap<string, Tool | undefined> {
-  const messages = sessionManager
-    .getBranch(undefined, { images: "defer" })
-    .flatMap((entry) =>
-      entry.type === "message" && entry.message.role === "system" ? [entry.message] : [],
-    );
+  // The child's later tool deltas are not part of the parent's declaration set.
+  const branch =
+    forkParentEntryId === null
+      ? []
+      : sessionManager.getBranch(forkParentEntryId, { images: "defer" });
+  const messages = branch.flatMap((entry) =>
+    entry.type === "message" && entry.message.role === "system" ? [entry.message] : [],
+  );
   return messages.length === 0
     ? new Map([...CHILD_GUARDED_TOOLS].map((name) => [name, undefined]))
     : new Map(
@@ -186,13 +190,13 @@ function registerMissingAskQuestion(
   pi: ExtensionAPI | undefined,
   extensions: readonly Extension[],
   parentAsk: Tool | undefined,
-): (() => void) | undefined {
+): void {
   if (
     pi === undefined ||
     parentAsk === undefined ||
     extensions.some((extension) => extension.tools.has(parentAsk.name))
   ) {
-    return undefined;
+    return;
   }
   pi.registerTool({
     ...parentAsk,
@@ -200,12 +204,18 @@ function registerMissingAskQuestion(
     description: unannotatedGuardedDescription(parentAsk),
     execute: () => Promise.reject(new Error(ASK_QUESTION_BLOCKED)),
   });
-  return () => {
-    const active = pi.getActiveTools();
-    if (!active.includes(parentAsk.name)) {
-      pi.setActiveTools([...active, parentAsk.name]);
-    }
-  };
+}
+
+function activatePreservedTools(
+  pi: ExtensionAPI,
+  preserved: ReadonlyMap<string, Tool | undefined>,
+): void {
+  const active = pi.getActiveTools();
+  const missing = [...preserved.keys()].filter((name) => !active.includes(name));
+  if (missing.length === 0) return;
+  const registered = new Set(pi.getAllTools().map(({ name }) => name));
+  const restored = missing.filter((name) => registered.has(name));
+  if (restored.length > 0) pi.setActiveTools([...active, ...restored]);
 }
 
 function rewriteLocalBash(
@@ -272,6 +282,12 @@ function guard(pi: ExtensionAPI, options: GuardOptions): void {
       activeLaunch().readOnly === true
         ? `${CHILD_ROLE_SECTION}\n${READ_ONLY_SECTION}`
         : CHILD_ROLE_SECTION;
+  });
+  pi.on("turn_end", (event, ctx) => {
+    if (activeLaunch().context === "fork" && event.toolResults.length > 0) {
+      // Pi awaits this boundary before preparing the next turn's declarations.
+      return reconcileTools(ctx);
+    }
   });
   pi.on("tool_call", (event) => {
     const blocked = blockedChildToolReason(
@@ -394,10 +410,9 @@ export function childRuntime(
     const tools = await loadHostTools(launch.sdk);
     const parentTools =
       launch.context === "fork"
-        ? parentGuardedToolDeclarations(sessionManager, tools)
+        ? parentGuardedToolDeclarations(sessionManager, tools, launch.forkParentEntryId)
         : new Map<string, Tool>();
     const empty = new Map<string, Tool>();
-    let activateAskQuestion: (() => void) | undefined;
     const reconcile = async (selected: Model<Api>, signal?: AbortSignal, refresh?: () => void) => {
       const effective =
         launch.context === "fork"
@@ -406,14 +421,14 @@ export function childRuntime(
       const preserved = shouldPreserveParentTools(launch, effective, tools.getMidConvoToolSupport)
         ? parentTools
         : empty;
-      activateAskQuestion ??= registerMissingAskQuestion(
+      registerMissingAskQuestion(
         guardedTools.api,
         loadedExtensions.extensions,
         preserved.get("ask_question"),
       );
       reconcileForkTools(loadedExtensions.extensions, preserved, tools, refresh);
-      if (refresh !== undefined && preserved.has("ask_question")) {
-        activateAskQuestion?.();
+      if (refresh !== undefined && guardedTools.api !== undefined && preserved.size > 0) {
+        activatePreservedTools(guardedTools.api, preserved);
       }
     };
     await reconcile(model);

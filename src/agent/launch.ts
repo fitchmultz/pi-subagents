@@ -244,6 +244,7 @@ export async function prepareLaunch(options: {
     sessionId: manager.getSessionId(),
     prompt: input.prompt,
     context: input.context ?? "fresh",
+    ...(input.context === "fork" ? { forkParentEntryId: inherited.at(-1)?.id ?? null } : {}),
     provider: selection.model.provider,
     model: selection.model.id,
     thinking: selection.thinking,
