@@ -228,7 +228,7 @@ interface GuardOptions {
   readonly activeLaunch: () => Launch;
   readonly directory: string;
   readonly token: string;
-  readonly reconcileTools: () => void;
+  readonly reconcileTools: (ctx: ExtensionContext) => Promise<void>;
 }
 
 const CHILD_ROLE_SECTION = [
@@ -264,11 +264,9 @@ function blockedChildToolReason(
 
 function guard(pi: ExtensionAPI, options: GuardOptions): void {
   const { activeLaunch, directory, token, reconcileTools } = options;
-  pi.on("session_start", () => {
-    reconcileTools();
-  });
-  pi.on("before_agent_start", (event) => {
-    reconcileTools();
+  pi.on("session_start", (_event, ctx) => reconcileTools(ctx));
+  pi.on("before_agent_start", async (event, ctx) => {
+    await reconcileTools(ctx);
     const { sections } = event.systemPromptOptions;
     sections.delegation_role =
       activeLaunch().readOnly === true
@@ -333,7 +331,7 @@ export function childRuntime(
     });
     const jobs = backgroundCommands(sdk);
     const cwdExtension = changeWorkingDirExtension(sdk);
-    const guardedTools: { api?: ExtensionAPI; reconcile?: () => void } = {};
+    const guardedTools: { api?: ExtensionAPI; reconcile?: GuardOptions["reconcileTools"] } = {};
     const services = await sdk.createAgentSessionServices({
       ...restore,
       cwd: launch.cwd,
@@ -366,8 +364,8 @@ export function childRuntime(
               activeLaunch: hooks.activeLaunch ?? (() => launch),
               directory: hooks.directory,
               token: hooks.token,
-              reconcileTools: () => {
-                guardedTools.reconcile?.();
+              reconcileTools: async (ctx) => {
+                await guardedTools.reconcile?.(ctx);
               },
             });
             hooks.sentinel?.attach(pi);
@@ -394,20 +392,35 @@ export function childRuntime(
     }
     exposeChildTools(services.settingsManager);
     const tools = await loadHostTools(launch.sdk);
-    const preservedTools = shouldPreserveParentTools(launch, model, tools.getMidConvoToolSupport)
-      ? parentGuardedToolDeclarations(sessionManager, tools)
-      : new Map<string, Tool>();
-    const activateAskQuestion = registerMissingAskQuestion(
-      guardedTools.api,
-      loadedExtensions.extensions,
-      preservedTools.get("ask_question"),
-    );
-    reconcileForkTools(loadedExtensions.extensions, preservedTools, tools);
-    guardedTools.reconcile = () => {
-      reconcileForkTools(loadedExtensions.extensions, preservedTools, tools, () => {
-        loadedExtensions.runtime.refreshTools();
-      });
-      activateAskQuestion?.();
+    const parentTools =
+      launch.context === "fork"
+        ? parentGuardedToolDeclarations(sessionManager, tools)
+        : new Map<string, Tool>();
+    const empty = new Map<string, Tool>();
+    let activateAskQuestion: (() => void) | undefined;
+    const reconcile = async (selected: Model<Api>, signal?: AbortSignal, refresh?: () => void) => {
+      const effective =
+        launch.context === "fork"
+          ? ((await sdk.resolveRequestModel?.(selected, services.agentDir, signal)) ?? selected)
+          : selected;
+      const preserved = shouldPreserveParentTools(launch, effective, tools.getMidConvoToolSupport)
+        ? parentTools
+        : empty;
+      activateAskQuestion ??= registerMissingAskQuestion(
+        guardedTools.api,
+        loadedExtensions.extensions,
+        preserved.get("ask_question"),
+      );
+      reconcileForkTools(loadedExtensions.extensions, preserved, tools, refresh);
+      if (refresh !== undefined && preserved.has("ask_question")) {
+        activateAskQuestion?.();
+      }
+    };
+    await reconcile(model);
+    guardedTools.reconcile = (ctx) => {
+      // ExtensionContext erases the API parameter; the runner still supplies a provider model.
+      const selected = (ctx.model as Model<Api> | undefined) ?? model;
+      return reconcile(selected, ctx.signal, () => loadedExtensions.runtime.refreshTools());
     };
     return {
       ...(await sdk.createAgentSessionFromServices({

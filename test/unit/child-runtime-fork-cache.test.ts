@@ -29,6 +29,7 @@ const capturedRequestValidator = compile(
       declared: arr(str()),
       askDeclaration: opt(obj({ name: str(), description: str() }, { open: true })),
       projectProbeInput: opt(str()),
+      api: opt(str()),
       nativeToolSupport: opt(str()),
       systemMessages: arr(
         obj(
@@ -74,6 +75,7 @@ export default function fixture(pi) {
         declared: declarations.map((t) => t.name),
         askDeclaration: declarations.find((t) => t.name === "ask_question"),
         projectProbeInput,
+        api: model.api,
         nativeToolSupport: piAi.getMidConvoToolSupport?.(model),
         systemMessages,
       }) + "\\n",
@@ -154,6 +156,27 @@ export default function fixture(pi) {
     geminiCore.setResponses([makeResponder(), makeResponder(), makeResponder()]);
     pi.registerProvider(geminiProvider);
   }
+
+  const interactions = createFauxCore({
+    api: "google-interactions", provider: "google", models: [{ id: "gemini-4-neon", reasoning: true }],
+  });
+  const generate = createFauxCore({
+    api: "google-generative-ai", provider: "google", models: [{ id: "gemini-4-neon", reasoning: true }],
+  });
+  for (const core of [interactions, generate]) {
+    core.setResponses([makeResponder(), makeResponder(), makeResponder()]);
+  }
+  pi.registerProvider(createProvider({
+    id: "google",
+    auth: { apiKey: { name: "Faux", resolve: async () => ({ auth: {} }) } },
+    models: interactions.models.map((m) => ({
+      ...m, compat: { supportsMidConvoSystemMessages: true, supportsMidConvoToolChanges: true },
+    })),
+    api: {
+      "google-interactions": { stream: interactions.stream, streamSimple: interactions.streamSimple },
+      "google-generative-ai": { stream: generate.stream, streamSimple: generate.streamSimple },
+    },
+  }));
 
   const claudeCore = createFauxCore({
     api: "anthropic-messages",
@@ -455,6 +478,7 @@ async function runChildScenario(
     readonly provider: string;
     readonly model: string;
     readonly prompt: string;
+    readonly switchGoogleApi?: boolean | undefined;
     readonly readOnly?: boolean | undefined;
     readonly parentHasUI?: boolean | undefined;
     readonly askExposureMode?: "dynamic-ui" | "always-direct" | "parent-only" | undefined;
@@ -552,6 +576,9 @@ async function runChildScenario(
   );
 
   withChildEnv(t, owner);
+  if (options.switchGoogleApi === true) {
+    fs.writeFileSync(path.join(agentDir, "google-api.json"), '{"api":"generate-content"}\n');
+  }
 
   const launch: Launch = {
     version: 1,
@@ -595,6 +622,11 @@ async function runChildScenario(
   await runtime.session.bindExtensions({ mode: "print" });
   await runtime.session.prompt(options.prompt, { expandPromptTemplates: false });
   await runtime.session.waitForIdle();
+  if (options.switchGoogleApi === true) {
+    fs.writeFileSync(path.join(agentDir, "google-api.json"), '{"api":"interactions"}\n');
+    await runtime.session.prompt("AFTER_GOOGLE_SWITCH", { expandPromptTemplates: false });
+    await runtime.session.waitForIdle();
+  }
 
   const hostExposes =
     typeof Reflect.get(sdk.SettingsManager.prototype, "getToolExposure") === "function";
@@ -615,6 +647,7 @@ async function runChildScenario(
       (r) => r.prompt === "PARENT_TURN" || r.prompt === "PARENT_REVISED_ASK",
     ),
     childRequests: requests.filter((r) => r.prompt === options.prompt),
+    afterGoogleSwitch: requests.find((r) => r.prompt === "AFTER_GOOGLE_SWITCH"),
     toolResults: runtime.session.messages.filter(isToolResult),
   };
 }
@@ -772,6 +805,50 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
         assert.equal(readToolExposureSetting(result.settingsManager, "hidden_probe"), "hidden");
         assert.equal(firstRequest.declared.includes("hidden_probe"), false);
       }
+    },
+  );
+
+  nodeIt(
+    "preserves inherited guarded declarations on Google fallback and removes them when the same child switches back",
+    async (t) => {
+      const sdk = await loadSDK(packageRoot());
+      if (sdk.resolveRequestModel === undefined) {
+        t.skip("This Pi host does not support Google request API selection");
+        return;
+      }
+      const { parentRequest, childRequests, afterGoogleSwitch, toolResults } =
+        await runChildScenario(t, {
+          context: "fork",
+          provider: "google",
+          model: "gemini-4-neon",
+          prompt: "TRY_DELEGATE_AND_RUNS",
+          switchGoogleApi: true,
+          askExposureMode: "parent-only",
+          codemode: true,
+        });
+      const first = childRequests[0];
+      assert.ok(
+        parentRequest !== undefined && first !== undefined && afterGoogleSwitch !== undefined,
+      );
+      assert.equal(first.api, "google-generative-ai");
+      assert.equal(afterGoogleSwitch.api, "google-interactions");
+      for (const name of ["delegate", "agent_runs", "ask_question"]) {
+        assert.ok(parentRequest.declared.includes(name));
+        assert.ok(
+          first.declared.includes(name),
+          `${name} must keep its inherited declaration on the fallback`,
+        );
+        assert.ok(
+          !afterGoogleSwitch.declared.includes(name),
+          `${name} can be removed on Interactions`,
+        );
+        assert.equal(
+          toolResults.find(({ toolName }) => toolName === name)?.isError,
+          true,
+          `${name} remains blocked`,
+        );
+      }
+      assert.deepEqual(first.askDeclaration, parentRequest.askDeclaration);
     },
   );
 
