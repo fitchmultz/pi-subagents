@@ -487,12 +487,20 @@ async function runParentTurn(
     const model = services.modelRuntime.getModel(options.provider, options.model);
     assert.ok(model !== undefined, `expected parent model ${options.provider}/${options.model}`);
     const sessionManager = sdk.SessionManager.create(options.cwd, options.parentDir);
-    const { session } = await sdk.createAgentSessionFromServices({
-      services,
-      sessionManager,
-      model,
-      thinkingLevel: "off",
-    });
+    const runtime = await sdk.createAgentSessionRuntime(
+      async ({ sessionManager: manager }) => ({
+        ...(await sdk.createAgentSessionFromServices({
+          services,
+          sessionManager: manager,
+          model,
+          thinkingLevel: "off",
+        })),
+        services,
+        diagnostics: services.diagnostics,
+      }),
+      { cwd: options.cwd, agentDir: options.agentDir, sessionManager },
+    );
+    const { session } = runtime;
     try {
       const uiContext =
         options.parentHasUI === false
@@ -524,8 +532,8 @@ async function runParentTurn(
         truncatedJournal,
       };
     } finally {
-      await session.abort();
-      session.dispose();
+      // The parent starts real extensions; native runtime shutdown closes their broker and watches.
+      await runtime.dispose();
     }
   } finally {
     if (prevRoot !== undefined) {
