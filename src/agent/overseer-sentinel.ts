@@ -203,9 +203,9 @@ export class OverseerSentinel {
     if (state?.runId !== this.options.activeLaunch().id) {
       return Promise.resolve(undefined);
     }
-    // Terminal changedFiles must survive actor stop (which aborts options.signal),
-    // while staying bounded if a stopped run's Git tree is huge or wedged.
-    const signal = this.options.signal.aborted ? AbortSignal.timeout(5_000) : this.options.signal;
+    // Terminal changedFiles must survive actor stop (which aborts options.signal) and still
+    // carry a bounded deadline so a stalled Git command cannot wedge finalization indefinitely.
+    const signal = AbortSignal.timeout(this.options.signal.aborted ? 5_000 : 30_000);
     return this.runWithSignal(signal, () =>
       state.worktrees.changedFiles(executionCwd(pi, ctx), signal),
     );
