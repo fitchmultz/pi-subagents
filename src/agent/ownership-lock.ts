@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync } from "node:fs";
+import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hasErrorCode, isRecord } from "../shared/unknown.ts";
@@ -11,9 +11,8 @@ function validateWindowsLock(directory: string, file: string): void {
   if (!lstatSync(directory).isDirectory()) {
     throw new Error(`Unsafe agent ownership directory: ${directory}`);
   }
-  let fd: number;
   try {
-    fd = openSync(file, CREATE_LOCK, 0o600);
+    closeSync(openSync(file, CREATE_LOCK, 0o600));
   } catch (error) {
     if (!hasErrorCode(error, "EEXIST")) {
       throw error;
@@ -21,21 +20,6 @@ function validateWindowsLock(directory: string, file: string): void {
     if (!lstatSync(file).isFile()) {
       throw new Error(`Unsafe agent ownership lock: ${file}`, { cause: error });
     }
-    fd = openSync(file, constants.O_RDONLY);
-  }
-  try {
-    const opened = fstatSync(fd, { bigint: true });
-    const current = lstatSync(file, { bigint: true });
-    if (
-      !opened.isFile() ||
-      !current.isFile() ||
-      opened.dev !== current.dev ||
-      opened.ino !== current.ino
-    ) {
-      throw new Error(`Unsafe agent ownership lock: ${file}`);
-    }
-  } finally {
-    closeSync(fd);
   }
 }
 

@@ -39,22 +39,27 @@ export async function stopChildren(
 ): Promise<void> {
   const roots = new Set<string>();
   const targets: ReturnType<typeof requestStop>["targets"] = [];
+  const cooperativeActors: ProcessIdentity[] = [];
   for (const id of list(base)) {
     try {
       const launch = launchAt(base, id, owner);
-      if (!roots.has(launch.rootId)) {
-        roots.add(launch.rootId);
-        targets.push(
-          ...requestStop(base, launch, (error) => {
-            report(`Child shutdown ${id}: ${errorText(error)}`);
-          }).targets,
-        );
+      if (roots.has(launch.rootId)) {
+        continue;
+      }
+      roots.add(launch.rootId);
+      const stop = requestStop(base, launch, (error) => {
+        report(`Child shutdown ${id}: ${errorText(error)}`);
+      });
+      targets.push(...stop.targets);
+      if (stop.cooperativeActor !== undefined) {
+        cooperativeActors.push(stop.cooperativeActor);
       }
     } catch (error) {
       report(`Child shutdown ${id}: ${errorText(error)}`);
     }
   }
-  await waitForExit(targets, STOP_ESCALATION_TIMEOUT_MS);
+  const owned = [...targets, ...cooperativeActors];
+  await waitForExit(owned, STOP_ESCALATION_TIMEOUT_MS);
   for (const target of targets) {
     try {
       signalProcess(target, "SIGKILL");
@@ -62,8 +67,8 @@ export async function stopChildren(
       report(`Child shutdown ${target.pid}: ${errorText(error)}`);
     }
   }
-  await waitForExit(targets, 1000);
-  if (targets.some(alive)) {
+  await waitForExit(owned, 1000);
+  if (owned.some(alive)) {
     report("Child shutdown could not confirm every owned process exit.");
   }
 }
