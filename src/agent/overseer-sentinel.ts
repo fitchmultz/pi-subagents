@@ -204,10 +204,8 @@ export class OverseerSentinel {
       return Promise.resolve(undefined);
     }
     // Collection that starts after stop gets a short best-effort budget inside the 5s stop
-    // escalation window; normal finalization keeps a 30s ceiling and still aborts on stop.
-    const signal = this.options.signal.aborted
-      ? AbortSignal.timeout(2_000)
-      : AbortSignal.any([this.options.signal, AbortSignal.timeout(30_000)]);
+    // escalation window; normal finalization follows the run's cancellation signal.
+    const signal = this.options.signal.aborted ? AbortSignal.timeout(2_000) : this.options.signal;
     return this.runWithSignal(signal, () =>
       state.worktrees.changedFiles(executionCwd(pi, ctx), signal),
     );

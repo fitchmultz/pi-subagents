@@ -247,6 +247,7 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
   const { session } = await createAgentSessionFromServices({ services, sessionManager, model });
   t.after(async () => {
     await session.abort();
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     session.dispose();
   });
   await session.bindExtensions({ mode: "print" });

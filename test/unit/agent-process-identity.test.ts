@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import childProcess, { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
 import { test as nodeTest } from "node:test";
+import { ownIdentity } from "../../src/agent/process.ts";
 import {
   isChildProcessReplaced,
   observeChildProcessReplaced,
@@ -47,6 +49,44 @@ nodeTest(
       } else {
         process.env.PATH = previousPath;
       }
+      child.stdin.end();
+      await exited;
+    }
+  },
+);
+
+nodeTest(
+  "ownIdentity only reuses the current process's native birth",
+  {
+    skip: process.platform !== "darwin",
+  },
+  async (t) => {
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    await once(child, "spawn");
+    const exited = once(child, "exit");
+    const ps = t.mock.method(childProcess, "execFileSync");
+    syncBuiltinESMExports();
+    try {
+      assert.ok(child.pid !== undefined);
+      const self = ownIdentity();
+      const other = ownIdentity(child.pid);
+      assert.notEqual(other.identity, "unverified");
+      assert.deepEqual(ownIdentity(process.pid), self);
+      assert.deepEqual(ownIdentity(child.pid), other);
+      assert.deepEqual(
+        ps.mock.calls.map(({ arguments: [command, args] }) => [command, args?.[1]]),
+        [
+          ["/bin/ps", String(process.pid)],
+          ["/bin/ps", String(child.pid)],
+          ["/bin/ps", String(child.pid)],
+        ],
+      );
+    } finally {
+      ps.mock.restore();
+      syncBuiltinESMExports();
       child.stdin.end();
       await exited;
     }

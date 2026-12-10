@@ -6,7 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import agents from "./agent/index.ts";
-import { hasRememberedSDK, isChild, rememberSDK } from "./agent/host.ts";
+import { isChild } from "./agent/host.ts";
 import intercom from "./pi-intercom/index.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./shared/compact-card-preview.ts";
 import type * as CompactCardsMod from "./shared/compact-cards.ts";
@@ -176,15 +176,10 @@ export default function extension(pi: ExtensionAPI): void {
     return;
   }
   const { compactCards, ensureLoaded } = createCompactCardsBridge();
-  // Start preloading compact-cards in the background while keeping extension() synchronous;
-  // session_start awaits ensureLoaded() so initial renders get full preview cards and load errors surface natively.
+  // Resume can render saved cards immediately after session_start. Preload their renderers
+  // without blocking the factory, and finish before the first transcript render.
   void ensureLoaded().catch(() => undefined);
-  pi.on("session_start", () => {
-    if (!hasRememberedSDK()) {
-      rememberSDK(import("@earendil-works/pi-coding-agent"));
-    }
-    return ensureLoaded();
-  });
+  pi.on("session_start", ensureLoaded);
   agents(pi, { compactCards });
   intercom(pi, compactCards);
 }

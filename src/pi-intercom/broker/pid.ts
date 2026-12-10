@@ -20,7 +20,10 @@ import {
 import {
   isChildProcessReplaced,
   isChildProcessZombie,
+  observeChildProcessStatus,
+  observeProcessReplacement,
   readChildProcessIdentity,
+  readChildProcessStatus,
   readProcessClock,
 } from "../../shared/post-exit-stdio-guard.ts";
 
@@ -71,7 +74,14 @@ type BrokerOwner =
     }
   | { readonly kind: "uncertain"; readonly reason: string };
 
-export function readBrokerOwner(pidPath: string): BrokerOwner {
+function brokerOwnerRecord(pidPath: string):
+  | Exclude<BrokerOwner, { kind: "live" }>
+  | {
+      readonly kind: "record";
+      readonly pid: number;
+      readonly raw: string;
+      readonly published: number;
+    } {
   let raw: string;
   let published: number;
   try {
@@ -87,10 +97,6 @@ export function readBrokerOwner(pidPath: string): BrokerOwner {
       ? { kind: "absent" }
       : { kind: "uncertain", reason: `Cannot read broker PID record: ${errorMessage(error)}` };
   }
-  return recordOwner(raw, published);
-}
-
-function recordOwner(raw: string, published: number): BrokerOwner {
   const [first = ""] = raw.trim().split("\n");
   const pid = Number(first);
   if (!/^[1-9]\d*$/.test(first) || !Number.isSafeInteger(pid)) {
@@ -103,13 +109,45 @@ function recordOwner(raw: string, published: number): BrokerOwner {
       ? { kind: "absent" }
       : { kind: "uncertain", reason: `Cannot establish broker PID ${pid}: ${errorMessage(error)}` };
   }
-  if (isChildProcessZombie(pid) || isBrokerPidReused(pid, raw, published)) {
-    return { kind: "absent" };
-  }
-  return liveOwner(raw, pid);
+  return { kind: "record", pid, raw, published };
 }
 
-function liveOwner(raw: string, pid: number): BrokerOwner {
+export function readBrokerOwner(pidPath: string): BrokerOwner {
+  const record = brokerOwnerRecord(pidPath);
+  if (record.kind !== "record") {
+    return record;
+  }
+  const { pid, raw, published } = record;
+  const status = readChildProcessStatus(pid);
+  if (status?.zombie === true || isBrokerPidReused(pid, raw, published)) {
+    return { kind: "absent" };
+  }
+  return liveOwner(raw, pid, status?.identity);
+}
+
+export async function observeBrokerOwner(pidPath: string): Promise<BrokerOwner> {
+  const record = brokerOwnerRecord(pidPath);
+  if (record.kind !== "record") {
+    return record;
+  }
+  const { pid, raw, published } = record;
+  const status = await observeChildProcessStatus(pid);
+  const [identity = "", savedClock = ""] = raw
+    .slice(raw.indexOf("\n") + 1)
+    .trim()
+    .split("\n");
+  if (
+    status?.zombie === true ||
+    (process.platform === "linux"
+      ? isBrokerPidReused(pid, raw, published)
+      : await observeProcessReplacement(pid, identity, published, parseClock(savedClock)))
+  ) {
+    return { kind: "absent" };
+  }
+  return liveOwner(raw, pid, status?.identity);
+}
+
+function liveOwner(raw: string, pid: number, observed: string | undefined): BrokerOwner {
   const identity = raw.split("\n")[1] ?? "";
   const versions = raw.split("\n").filter((line) => /^version\b/.test(line));
   const version = versions[0]?.slice("version ".length);
@@ -120,7 +158,7 @@ function liveOwner(raw: string, pid: number): BrokerOwner {
     kind: "live",
     pid,
     identity,
-    hasNativeIdentity: identity !== "" && readChildProcessIdentity(pid) === identity,
+    hasNativeIdentity: identity !== "" && observed === identity,
     ...(version === undefined ? {} : { version }),
   };
 }

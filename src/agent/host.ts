@@ -221,9 +221,6 @@ export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   pendingSDK = undefined;
   resolvedSDK = sdk;
 }
-export function hasRememberedSDK(): boolean {
-  return resolvedSDK !== undefined || pendingSDK !== undefined;
-}
 export function preloadSDK(): Promise<void> {
   if (resolvedSDK !== undefined) {
     return Promise.resolve();

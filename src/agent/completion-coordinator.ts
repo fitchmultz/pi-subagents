@@ -9,6 +9,8 @@ import { CompletionSchedule } from "./completion-schedule.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import type { Observer } from "./observe.ts";
 
+export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
+
 /** Reconciles completion delivery and inventory for the current attachment. */
 export class CompletionCoordinator {
   private readonly watches: CompletionWatches;
@@ -20,27 +22,25 @@ export class CompletionCoordinator {
   private observed = new Map<string, string>();
   private binding?: AttachmentBinding | undefined;
   private observer?: Observer | undefined;
+  private observerLoading?: Promise<Observer | undefined> | undefined;
   private unsubscribeInventory?: (() => void) | undefined;
   private readonly pi: ExtensionAPI;
   private readonly reporter: BackgroundReporter;
-  private readonly ObserverView: typeof Observer | undefined;
+  private readonly loadObserver: () => Promise<ObserverFactory>;
 
   constructor(
     pi: ExtensionAPI,
     reporter: BackgroundReporter,
-    ObserverView: typeof Observer | undefined,
+    loadObserver: () => Promise<ObserverFactory>,
   ) {
     this.pi = pi;
     this.reporter = reporter;
-    this.ObserverView = ObserverView;
+    this.loadObserver = loadObserver;
     this.watches = new CompletionWatches(reporter, this.wake);
   }
 
   start(binding: AttachmentBinding): void {
     this.binding = binding;
-    if (binding.context.mode === "tui" && this.ObserverView !== undefined) {
-      this.observer = new this.ObserverView(binding.context, binding.base, this.refreshProbe);
-    }
     this.unsubscribeInventory = subscribeInventory(binding.base, (runId) => {
       if (runId !== undefined) {
         this.observer?.prioritize(runId);
@@ -48,6 +48,22 @@ export class CompletionCoordinator {
       this.wake();
     });
     this.schedule.pollIn(200);
+  }
+
+  getObserver(): Promise<Observer | undefined> {
+    const binding = this.binding;
+    if (binding?.context.mode !== "tui") {
+      return Promise.resolve(undefined);
+    }
+    this.observerLoading ??= this.loadObserver().then((create) => {
+      if (this.binding !== binding) {
+        return;
+      }
+      this.observer = create(binding, this.refreshProbe);
+      this.wake();
+      return this.observer;
+    });
+    return this.observerLoading;
   }
 
   readonly wake = (): void => {
@@ -75,13 +91,28 @@ export class CompletionCoordinator {
     if (this.binding === undefined) {
       return;
     }
-    const { base, context, owner } = this.binding;
+    const { base } = this.binding;
     const inputs = () => [base, ...this.inputs];
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
+    const reconciled = this.reconcile(this.binding);
+    this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
+    const next = this.watches.update(base, this.inputs);
+    if (!reconciled || next === "poll") {
+      this.schedule.pollIn(200);
+    } else if (next === "rescan") {
+      this.wake();
+    }
+    this.observer?.scan();
+    this.refreshProbe();
+  };
+  private reconcile({ base, context, owner }: AttachmentBinding): boolean {
+    const interactive = context.mode === "tui";
     let reconciled = true;
+    let showInventory = false;
     try {
       const { notices, awaited, unfinished } = notifications(context, base, owner);
-      this.inputs = this.observer
+      showInventory = interactive && unfinished.length > 0;
+      this.inputs = showInventory
         ? new Set([...awaited, ...observerInputs(base, unfinished)])
         : awaited;
       deliver(this.pi, context, notices);
@@ -93,16 +124,14 @@ export class CompletionCoordinator {
         `Agent completion reconciliation: ${errorText(error)}`,
       );
     }
-    this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
-    const next = this.watches.update(base, this.inputs);
-    if (!reconciled || next === "poll") {
-      this.schedule.pollIn(200);
-    } else if (next === "rescan") {
-      this.wake();
+    if (this.observerLoading === undefined && interactive && (showInventory || !reconciled)) {
+      // Idle sessions don't need a widget; /agents can still open saved history.
+      void this.getObserver().catch((error: unknown) => {
+        this.reporter.report("observer-load", `Agent observer: ${errorText(error)}`);
+      });
     }
-    this.observer?.scan();
-    this.refreshProbe();
-  };
+    return reconciled;
+  }
   readonly settled = (): void => {
     if (this.binding !== undefined) {
       flushBuffered(this.binding.owner);
@@ -122,5 +151,6 @@ export class CompletionCoordinator {
     this.unsubscribeInventory = undefined;
     this.observer?.dispose();
     this.observer = undefined;
+    this.observerLoading = undefined;
   }
 }
