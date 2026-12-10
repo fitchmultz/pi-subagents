@@ -56,17 +56,18 @@ class Checkout {
   }
 }
 
-function changedComparison(
-  previous: TreeSnapshot,
+async function changedComparison(
+  checkout: Checkout,
   next: TreeSnapshot,
-  seen: TreeSnapshot,
   cwd: string,
-): boolean {
+  signal: AbortSignal,
+): Promise<boolean> {
+  const { lastReadable: previous, seen } = checkout;
   return (
     previous.branch !== next.branch ||
     previous.base?.ref !== next.base?.ref ||
     previous.base?.commit !== next.base?.commit ||
-    (next.tree !== seen.tree && rewrittenHead(cwd, previous, next))
+    (next.tree !== seen.tree && (await rewrittenHead(cwd, previous, next, signal)))
   );
 }
 
@@ -80,12 +81,16 @@ export interface WorktreeReview extends Selection {
   readonly full: TreeDelta;
   readonly focus: TreeDelta;
 }
-function needsNewBase(checkout: Checkout, snapshot: TreeSnapshot, cwd: string): boolean {
+async function needsNewBase(
+  checkout: Checkout,
+  snapshot: TreeSnapshot,
+  cwd: string,
+  signal: AbortSignal,
+): Promise<boolean> {
   return (
     snapshot.isGit &&
     !snapshot.unreadable &&
-    (checkout.entry.unreadable ||
-      changedComparison(checkout.lastReadable, snapshot, checkout.seen, cwd))
+    (checkout.entry.unreadable || (await changedComparison(checkout, snapshot, cwd, signal)))
   );
 }
 
@@ -95,15 +100,21 @@ export class ReviewWorktrees {
   private readonly departed = new Set<string>();
   private active: { readonly cwd: string; readonly key: string } | undefined;
   private readonly excludePaths: readonly string[];
-  constructor(excludePaths: readonly string[]) {
+  private readonly signal: AbortSignal;
+  constructor(excludePaths: readonly string[], signal: AbortSignal) {
     this.excludePaths = excludePaths;
+    this.signal = signal;
   }
 
-  private capture(cwd: string, previousKey?: string): { key: string; checkout: Checkout } {
-    const snapshot = captureSnapshot(cwd, this.excludePaths);
+  private async capture(
+    cwd: string,
+    previousKey?: string,
+    signal: AbortSignal = this.signal,
+  ): Promise<{ key: string; checkout: Checkout }> {
+    const snapshot = await captureSnapshot(cwd, this.excludePaths, signal);
     const key = snapshot.gitDir ?? previousKey ?? cwd;
     let checkout = this.checkouts.get(key);
-    if (checkout === undefined || needsNewBase(checkout, snapshot, cwd)) {
+    if (checkout === undefined || (await needsNewBase(checkout, snapshot, cwd, signal))) {
       checkout = new Checkout(cwd, snapshot, checkout);
       this.checkouts.set(key, checkout);
     } else if (snapshot.isGit && !snapshot.unreadable) {
@@ -115,23 +126,29 @@ export class ReviewWorktrees {
   }
 
   /** Capture the previous checkout before following the new directory. */
-  select(cwd: string): Checkout {
+  async select(cwd: string, signal: AbortSignal = this.signal): Promise<Checkout> {
     const active = this.active;
     if (active !== undefined && active.cwd !== cwd) {
-      this.departed.add(this.capture(active.cwd, active.key).key);
+      this.departed.add((await this.capture(active.cwd, active.key, signal)).key);
     }
-    const selected = this.capture(cwd, active?.cwd === cwd ? active.key : undefined);
+    const selected = await this.capture(cwd, active?.cwd === cwd ? active.key : undefined, signal);
     this.active = { cwd, key: selected.key };
     return selected.checkout;
   }
 
-  private review(checkout: Checkout): WorktreeReview {
+  private async review(checkout: Checkout): Promise<WorktreeReview> {
     const { snapshot, top } = checkout;
-    const focus = diffSnapshots(top, checkout.seen, snapshot, ESCALATION_EXCERPT_CHARS);
+    const focus = await diffSnapshots(top, checkout.seen, snapshot, {
+      excerptLimit: ESCALATION_EXCERPT_CHARS,
+      signal: this.signal,
+    });
     const full =
       checkout.seen.tree === checkout.intended.tree
         ? focus
-        : diffSnapshots(top, checkout.intended, snapshot, ESCALATION_EXCERPT_CHARS);
+        : await diffSnapshots(top, checkout.intended, snapshot, {
+            excerptLimit: ESCALATION_EXCERPT_CHARS,
+            signal: this.signal,
+          });
     const base =
       snapshot.base === undefined
         ? "since entry; PR base unknown"
@@ -140,13 +157,13 @@ export class ReviewWorktrees {
   }
 
   /** The active checkout comes first for tool-error pauses. */
-  reviewTurn(cwd: string | undefined): WorktreeReview[] {
-    const active = cwd === undefined ? undefined : this.select(cwd);
-    const reviews = active === undefined ? [] : [this.review(active)];
+  async reviewTurn(cwd: string | undefined): Promise<WorktreeReview[]> {
+    const active = cwd === undefined ? undefined : await this.select(cwd);
+    const reviews = active === undefined ? [] : [await this.review(active)];
     if (active !== undefined) {
       for (const [key, checkout] of this.checkouts) {
         if (checkout !== active && this.departed.has(key)) {
-          reviews.push(this.review(checkout));
+          reviews.push(await this.review(checkout));
         }
       }
     }
@@ -154,8 +171,8 @@ export class ReviewWorktrees {
     return reviews;
   }
 
-  *reviewAll(cwd: string): Generator<WorktreeReview> {
-    const active = this.select(cwd);
+  async *reviewAll(cwd: string): AsyncGenerator<WorktreeReview> {
+    const active = await this.select(cwd);
     for (const checkout of this.checkouts.values()) {
       const { snapshot, start, seen } = checkout;
       if (
@@ -170,23 +187,27 @@ export class ReviewWorktrees {
     }
   }
 
-  changedFiles(cwd: string): string[] | undefined {
-    this.select(cwd);
+  async changedFiles(
+    cwd: string,
+    signal: AbortSignal = this.signal,
+  ): Promise<string[] | undefined> {
+    await this.select(cwd, signal);
     const files = new Set<string>();
     for (const { snapshot, start, top } of this.checkouts.values()) {
-      for (const file of diffSnapshots(top, start, snapshot, 0).files) {
+      for (const file of (await diffSnapshots(top, start, snapshot, { excerptLimit: 0, signal }))
+        .files) {
         files.add(file);
       }
     }
     return files.size === 0 ? undefined : [...files].toSorted().slice(0, 100);
   }
 
-  acknowledge(review: WorktreeReview, final = false): void {
+  async acknowledge(review: WorktreeReview, final = false): Promise<void> {
     const { checkout, snapshot, top } = review;
     // Retry a transient unreadable or lost repository at the reviewed path only.
     const next =
       snapshot.unreadable || (!snapshot.isGit && checkout.seen.isGit)
-        ? captureSnapshot(top, this.excludePaths)
+        ? await captureSnapshot(top, this.excludePaths, this.signal)
         : snapshot;
     if (!next.unreadable && next.gitDir === checkout.seen.gitDir) {
       checkout.snapshot = next;
