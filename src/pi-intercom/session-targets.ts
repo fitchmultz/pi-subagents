@@ -92,6 +92,22 @@ function gitDiscoveryCeilings(): ReadonlySet<string> {
   return ceilings;
 }
 
+function isGitDirectoryMarker(directory: string): boolean {
+  if (existsSync(path.join(directory, ".git"))) {
+    return true;
+  }
+  if (!existsSync(path.join(directory, "HEAD"))) {
+    return false;
+  }
+  if (existsSync(path.join(directory, "commondir"))) {
+    return true;
+  }
+  return (
+    existsSync(path.join(directory, "objects")) &&
+    (existsSync(path.join(directory, "refs")) || existsSync(path.join(directory, "reftable")))
+  );
+}
+
 function mightDiscoverGitDirectory(cwd: string): boolean {
   // Preserve the existing sanitized invocation whenever a repository override was present.
   if (process.env.GIT_DIR !== undefined) {
@@ -100,18 +116,13 @@ function mightDiscoverGitDirectory(cwd: string): boolean {
   let directory: string;
   try {
     // `git -C` traverses physical parents, including when cwd is reached via a symlink.
-    directory = realpathSync.native(path.resolve(path.dirname(process.execPath), cwd));
+    directory = realpathSync.native(path.resolve(cwd));
   } catch {
     return false;
   }
   const ceilings = gitDiscoveryCeilings();
   for (;;) {
-    if (
-      existsSync(path.join(directory, ".git")) ||
-      (existsSync(path.join(directory, "HEAD")) &&
-        existsSync(path.join(directory, "objects")) &&
-        existsSync(path.join(directory, "refs")))
-    ) {
+    if (isGitDirectoryMarker(directory)) {
       return true;
     }
     const parent = path.dirname(directory);
