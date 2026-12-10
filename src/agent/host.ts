@@ -221,17 +221,12 @@ export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   pendingSDK = undefined;
   resolvedSDK = sdk;
 }
-export function hasRememberedSDK(): boolean {
-  return resolvedSDK !== undefined || pendingSDK !== undefined;
-}
-export function preloadSDK(): Promise<void> {
-  if (resolvedSDK !== undefined) {
-    return Promise.resolve();
+export function preloadSDK(
+  load: () => Promise<HostSDK> = () => import("@earendil-works/pi-coding-agent"),
+): void {
+  if (resolvedSDK === undefined && pendingSDK === undefined) {
+    rememberSDK(load());
   }
-  if (pendingSDK === undefined) {
-    rememberSDK(import("@earendil-works/pi-coding-agent"));
-  }
-  return pendingSDK ?? Promise.resolve();
 }
 function isWithinRoot(root: string, target: string): boolean {
   const rel = path.relative(root, fs.realpathSync(target));

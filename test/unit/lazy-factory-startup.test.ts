@@ -278,14 +278,14 @@ nodeDescribe("lazy extension factory startup", () => {
   );
 
   nodeIt(
-    "evaluates deferred execution modules on session_start and keeps them across package replacement",
+    "warms execution modules after startup, pins them across package replacement, and cancels on shutdown",
     () => {
       const probeScript = `
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createFauxCore, createProvider } from "@earendil-works/pi-ai";
 import {
@@ -296,6 +296,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 const mode = process.env.PROBE_MODE;
+const stopBeforeWarmup = process.env.STOP_BEFORE_WARMUP === "1";
 const deferred = [
   "agent/completion-coordinator.ts",
   "agent/launch.ts",
@@ -374,38 +375,54 @@ try {
   const { session } = await createAgentSessionFromServices({ services, sessionManager, model });
   try {
     await session.bindExtensions({ mode });
-    const timeout = new AbortController();
-    try {
-      await Promise.race([warmed.promise, delay(5000, undefined, { signal: timeout.signal })]);
-    } finally {
-      timeout.abort();
+    const deferredAgent = ["agent/overseer-parent-skeptic.ts", ...observer];
+    assert.deepEqual(missing(deferredAgent), deferredAgent, "execution modules warmed during startup");
+    if (stopBeforeWarmup) {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+      await nextTurn();
+      assert.deepEqual(missing(deferredAgent), deferredAgent, "warmup ran after shutdown");
+    } else {
+      const timeout = new AbortController();
+      try {
+        await Promise.race([warmed.promise, delay(5000, undefined, { signal: timeout.signal })]);
+      } finally {
+        timeout.abort();
+      }
+      assert.deepEqual(missing(expected), [], "delayed warmup did not evaluate all execution modules");
+      if (mode === "rpc") {
+        assert.deepEqual(missing(observer), observer, "RPC must not load the observer");
+      }
+      // Atomically replace the package files with modules that fail if evaluated.
+      // Nothing in the test imports these modules until after replacement.
+      for (const file of expected) {
+        const replacement = modulePath(file) + ".replacement";
+        fs.writeFileSync(replacement, 'throw new Error("Evaluated replacement for " + import.meta.url);\\n');
+        fs.renameSync(replacement, modulePath(file));
+      }
+      await Promise.all(expected.map((file) => import(pathToFileURL(modulePath(file)).href)));
     }
-    assert.deepEqual(missing(expected), [], "session_start did not evaluate all execution modules");
-    if (mode === "rpc") {
-      assert.deepEqual(missing(observer), observer, "RPC must not load the observer");
-    }
-    // Atomically replace the package files with modules that fail if evaluated.
-    // Nothing in the test imports these modules until after replacement.
-    for (const file of expected) {
-      const replacement = modulePath(file) + ".replacement";
-      fs.writeFileSync(replacement, 'throw new Error("Evaluated replacement for " + import.meta.url);\\n');
-      fs.renameSync(replacement, modulePath(file));
-    }
-    await Promise.all(expected.map((file) => import(pathToFileURL(modulePath(file)).href)));
   } finally {
     await session.abort();
+    if (!stopBeforeWarmup) {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    }
     session.dispose();
   }
 } finally {
   fs.rmSync(tempDir, { recursive: true, force: true });
 }
 `;
-      for (const mode of ["rpc", "tui"]) {
+      for (const [mode, stopBeforeWarmup] of [
+        ["rpc", "0"],
+        ["tui", "0"],
+        ["rpc", "1"],
+      ] as const) {
         const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
           cwd: REPO_ROOT,
           env: {
             ...process.env,
             PROBE_MODE: mode,
+            STOP_BEFORE_WARMUP: stopBeforeWarmup,
             PI_INTERCOM_RUNTIME_DIR: path.join(os.tmpdir(), `ps-ic-${process.pid}`),
           },
           encoding: "utf8",
@@ -584,6 +601,7 @@ try {
     );
   } finally {
     await session.abort();
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
     session.dispose();
   }
 } finally {

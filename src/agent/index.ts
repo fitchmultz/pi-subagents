@@ -30,7 +30,7 @@ import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import { OverseerController } from "./overseer.ts";
 import { registerAgentsCommand } from "./observe-command.ts";
-import type { CompletionCoordinator } from "./completion-coordinator.ts";
+import type { CompletionCoordinator, ObserverFactory } from "./completion-coordinator.ts";
 import type { Observer } from "./observe.ts";
 
 export interface AgentUI {
@@ -38,7 +38,7 @@ export interface AgentUI {
   readonly compactCards?: CompactCards;
 }
 
-// Memoize lazy imports so session_start warmup and concurrent runtime calls share one promise
+// Memoize lazy imports so delayed warmup and concurrent runtime calls share one promise
 // (preventing Jiti moduleCache:false concurrent-import races). Retain rejected promises instead
 // of retrying: after a mid-evaluation throw, Jiti's moduleCache:false cache returns a partially
 // evaluated module with undefined exports instead of rethrowing (unjs/jiti#487).
@@ -90,9 +90,9 @@ class AgentRuntime {
   private attachment: AttachmentState = { kind: "detached" };
   private readonly reporter = new BackgroundReporter(() => this.ctx);
   private completion: CompletionCoordinator | undefined;
-  private activeObserver: Observer | undefined;
   private settleRun: ((owner: string, hasPending: boolean) => boolean) | undefined;
   private attachmentTail: Promise<void> = Promise.resolve();
+  private warmup: NodeJS.Immediate | undefined;
   private readonly shutdown = new AbortController();
   private readonly child = isChild();
   private readonly agentDir = path.resolve(getPiAgentDir());
@@ -151,13 +151,7 @@ class AgentRuntime {
       return;
     }
     this.reporter.start();
-    if (!this.child) {
-      preloadSDK().catch(() => {
-        // loadSDK() falls back to explicit package resolution if background preload fails.
-      });
-      // Cache this session's modules before an in-place package update can replace them.
-      warmAgentModules(context.mode, this.reporter);
-    }
+    const { mode } = context;
     const owner = context.sessionManager.getSessionId();
     const host = managedHost(context);
     const handoff = attachmentHandoff({
@@ -175,10 +169,11 @@ class AgentRuntime {
       this.attachment.kind === "attaching" ||
       this.child
     ) {
-      return this.queueAttachment(binding);
+      return this.queueAttachment(binding).then(() => this.scheduleWarmup(mode));
     }
     const waiting: AttachmentState = { kind: "waiting", binding };
     this.attachment = waiting;
+    this.scheduleWarmup(mode);
     host.ready
       .then((accepted) => {
         if (accepted && !this.stopping && this.attachment === waiting) {
@@ -191,6 +186,17 @@ class AgentRuntime {
       });
     return undefined;
   }
+  private scheduleWarmup(mode: ExtensionContext["mode"]): void {
+    if (this.child || this.stopping || this.warmup !== undefined) {
+      return;
+    }
+    this.warmup = setImmediate(() => {
+      this.warmup = undefined;
+      preloadSDK();
+      // Pin the package's modules after attachment yields; first use can load them sooner.
+      warmAgentModules(mode, this.reporter);
+    }).unref();
+  }
   private queueAttachment(binding: AttachmentBinding): Promise<void> {
     const attempt = this.attachmentTail.then(() => this.attach(binding));
     this.attachmentTail = attempt.catch(() => {
@@ -198,18 +204,15 @@ class AgentRuntime {
     });
     return attempt;
   }
-  private loadObserverBase(mode: ExtensionContext["mode"]): Promise<typeof Observer | undefined> {
-    if (this.uiObserver !== undefined) {
-      return Promise.resolve(this.uiObserver);
-    }
-    if (mode !== "tui") {
-      return Promise.resolve(undefined);
-    }
-    return tuiAgentModules.observe().then((module) => module.Observer);
-  }
+  private readonly loadObserver = async (): Promise<ObserverFactory> => {
+    const ObserverView = this.uiObserver ?? (await tuiAgentModules.observe()).Observer;
+    return (binding, changed) =>
+      new ObserverView(binding.context, binding.base, changed, () =>
+        tuiAgentModules.observeScreen(),
+      );
+  };
   private async attach(binding: AttachmentBinding): Promise<void> {
     this.completion?.close();
-    this.activeObserver = undefined;
     const attaching: AttachmentState = { kind: "attaching", binding, generation: randomUUID() };
     this.attachment = attaching;
     try {
@@ -217,11 +220,10 @@ class AgentRuntime {
         this.attachment = { ...attaching, kind: "attached" };
         return;
       }
-      const [, { CompletionCoordinator }, { settle }, ObserverBase] = await Promise.all([
+      const [, { CompletionCoordinator }, { settle }] = await Promise.all([
         fs.promises.mkdir(binding.base, { recursive: true, mode: 0o700 }),
         agentModules.completionCoordinator(),
         agentModules.notifications(),
-        this.loadObserverBase(binding.context.mode),
       ]);
       publishAttachment(
         binding.base,
@@ -233,23 +235,7 @@ class AgentRuntime {
         return;
       }
       this.settleRun = settle;
-      const setObserver = (observer: Observer | undefined): void => {
-        this.activeObserver = observer;
-      };
-      const ObserverView =
-        ObserverBase === undefined
-          ? undefined
-          : class TrackedObserver extends ObserverBase {
-              constructor(ctx: ExtensionContext, base: string, changed: () => void) {
-                super(ctx, base, changed, () => tuiAgentModules.observeScreen());
-                setObserver(this);
-              }
-              override dispose(): void {
-                setObserver(undefined);
-                super.dispose();
-              }
-            };
-      this.completion = new CompletionCoordinator(this.pi, this.reporter, ObserverView);
+      this.completion = new CompletionCoordinator(this.pi, this.reporter, this.loadObserver);
       this.attachment = { ...attaching, kind: "attached" };
       this.overseer.publishLive(binding.base);
       this.completion.start(binding);
@@ -295,8 +281,9 @@ class AgentRuntime {
     }
   }
   private async dispose(event: SessionShutdownEvent): Promise<void> {
+    clearImmediate(this.warmup);
+    this.warmup = undefined;
     this.reporter.shutdown();
-    this.activeObserver = undefined;
     this.completion?.close();
     this.shutdown.abort();
     await this.attachmentTail;
@@ -455,11 +442,11 @@ class AgentRuntime {
       this.overseer.register();
       registerAgentsCommand(this.pi, async () => {
         await this.attachmentTail;
-        return this.activeObserver;
+        return this.completion?.getObserver();
       });
       this.pi.on("tool_execution_end", (event) => {
         if (
-          this.activeObserver !== undefined &&
+          this.ctx?.mode === "tui" &&
           (event.toolName === "delegate" || event.toolName === "agent_runs")
         ) {
           this.completion?.wake();

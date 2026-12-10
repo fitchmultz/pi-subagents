@@ -52,6 +52,8 @@ export function readProcessClock(): ProcessClock | undefined {
   }
 }
 
+let selfBirth: { readonly pid: number; readonly identity: string | undefined } | undefined;
+
 /** Capture the detached group leader's birth identity; Pi may replace its command-line title. */
 export function readChildProcessIdentity(pid: number, requireGroup?: "leader"): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) {
@@ -61,7 +63,48 @@ export function readChildProcessIdentity(pid: number, requireGroup?: "leader"): 
     const current = readLinuxProcess(pid);
     return requireGroup === "leader" && current?.pgid !== pid ? undefined : current?.identity;
   }
-  return groupLeader(pid, readPsFields(pid, BIRTH_FIELDS));
+  if (pid !== process.pid) {
+    return groupLeader(pid, readPsFields(pid, BIRTH_FIELDS));
+  }
+  return readSelfBirth(pid);
+}
+
+function readSelfBirth(pid: number): string | undefined {
+  if (selfBirth?.pid !== pid) {
+    const birth = readPsFields(pid, BIRTH_FIELDS);
+    if (birth === undefined) {
+      return undefined;
+    }
+    selfBirth = { pid, identity: groupLeader(pid, birth) };
+  }
+  return selfBirth.identity;
+}
+
+const STATUS_FIELDS = ["state=", ...BIRTH_FIELDS];
+
+interface ProcessStatus {
+  readonly zombie?: boolean | undefined;
+  readonly identity?: string | undefined;
+}
+
+function psStatus(pid: number, output: string | undefined): ProcessStatus {
+  const separator = output?.indexOf(" ") ?? -1;
+  return {
+    zombie: output?.startsWith("Z") === true,
+    identity: separator < 0 ? undefined : groupLeader(pid, output?.slice(separator + 1)),
+  };
+}
+
+export function readChildProcessStatus(pid: number): ProcessStatus | undefined {
+  return process.platform === "linux"
+    ? readLinuxProcess(pid)
+    : psStatus(pid, readPsFields(pid, STATUS_FIELDS));
+}
+
+export async function observeChildProcessStatus(pid: number): Promise<ProcessStatus | undefined> {
+  return process.platform === "linux"
+    ? readLinuxProcess(pid)
+    : psStatus(pid, await observePsFields(pid, STATUS_FIELDS));
 }
 
 /** True only when the OS reports an exited, unreaped zombie/dead process. */
@@ -221,6 +264,22 @@ export async function observeChildProcessReplaced(
     !PS_IDENTITY.test(recorded) ||
     groupLeader(pid, await observePsFields(pid, BIRTH_FIELDS)) === recorded
   ) {
+    return false;
+  }
+  return observeProcessReplacement(pid, recorded, published, clock);
+}
+
+/** Nonblocking replacement proof when the caller already has a status observation. */
+export async function observeProcessReplacement(
+  pid: number,
+  recorded: string,
+  published?: number,
+  clock?: ProcessClock,
+): Promise<boolean> {
+  if (process.platform === "linux") {
+    return isLinuxProcessReplaced(pid, recorded);
+  }
+  if (!PS_IDENTITY.test(recorded)) {
     return false;
   }
   if (process.platform === "android") {
