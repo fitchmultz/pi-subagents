@@ -44,11 +44,6 @@
     "README.md",
     "CHANGELOG.md"
   ],
-  "os": [
-    "darwin",
-    "linux",
-    "android"
-  ],
   "type": "module",
   "exports": {
     "./intercom-client": {

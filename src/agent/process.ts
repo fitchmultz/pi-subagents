@@ -15,7 +15,7 @@ import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { processSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { conversation, enqueue, exclusivePublication, missing, read, write } from "./storage.ts";
-import { localActorAlive, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
+import { localActorAlive, signalLocalActor, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
 import { generation, handoffToken, parkedFile } from "./generation.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
@@ -342,7 +342,19 @@ export function verifyProcess(identity: OwnedProcess): boolean {
   }
   return true;
 }
-export function signalProcess(identity: OwnedProcess, signal: NodeJS.Signals): boolean {
+export function signalProcess(
+  identity: OwnedProcess | ActorIdentity,
+  signal: NodeJS.Signals,
+): boolean {
+  if (process.platform === "win32" && "directory" in identity) {
+    const signaled = signalLocalActor(identity, signal);
+    if (signaled !== undefined) {
+      return signaled;
+    }
+    if (identity.identity === "unverified") {
+      return false;
+    }
+  }
   if (!verifyProcess(identity)) {
     return false;
   }
@@ -355,33 +367,51 @@ export function requestStop(
   base: string,
   launch: Launch,
   onError?: (error: unknown) => void,
-): { targets: OwnedProcess[]; command: string | undefined } {
-  const attempt = (operation: () => boolean): boolean => {
+): { targets: (OwnedProcess | ActorIdentity)[]; command: string | undefined } {
+  const attempt = (operation: () => boolean, preflight = true): boolean => {
     try {
       return operation();
     } catch (error) {
-      if (onError === undefined) {
+      if (preflight && onError === undefined) {
         throw error;
       }
-      onError(error);
+      onError?.(error);
       return false;
     }
   };
-  const identity = inspectActorClaim(base, launch).process;
-  const targets = identity ? [identity, ...shells(base, launch, identity.token)] : [];
-  // Interactive Stop validates the whole set; shutdown reports and skips only ambiguous targets.
-  const live = targets.filter((target) => attempt(() => verifyProcess(target)));
-  const command =
-    identity && live.includes(identity)
-      ? enqueue(base, launch, { action: "stop", actorToken: identity.token })
-      : undefined;
-  if (identity && live.length > 0) {
+  const identity = actor(base, launch);
+  if (!identity) {
+    return { targets: [], command: undefined };
+  }
+  // Keep the native shell ledger preflight; an ambiguous shell is not a signal target.
+  const shellsToSignal = shells(base, launch, identity.token).filter((target) =>
+    attempt(() => verifyProcess(target)),
+  );
+  const local = process.platform === "win32" ? localActorAlive(identity) : undefined;
+  const unverified = identity.identity === "unverified";
+  // Preflight saved native identities before committing. An unverified PID may
+  // still receive a cooperative stop: the actor checks the command's token.
+  const signalable = local ?? attempt(() => !unverified && verifyProcess(identity));
+  const extant = local ?? (unverified ? alive(identity) : signalable);
+  const command = extant
+    ? enqueue(base, launch, { action: "stop", actorToken: identity.token })
+    : undefined;
+  if (command !== undefined || shellsToSignal.length > 0) {
     write(path.join(conversation(base, launch), `stopping-${identity.token}.json`), {
       at: Date.now(),
     });
   }
+  const live: (OwnedProcess | ActorIdentity)[] = [...shellsToSignal];
+  if (signalable) {
+    live.unshift(identity);
+  }
   live.forEach((target) => {
-    attempt(() => signalProcess(target, "SIGTERM"));
+    // A local Windows child gets time to cooperate before forceful escalation.
+    if (target !== identity || local !== true) {
+      // A birth can become unreadable after publication. Skip the signal, not
+      // the already committed stop or its caller's notification and timer.
+      attempt(() => signalProcess(target, "SIGTERM"), false);
+    }
   });
   return { targets: live, command };
 }

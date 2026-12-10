@@ -598,7 +598,7 @@ nodeTest(
 );
 
 nodeTest(
-  "background_work cancel() returns a rejected promise rather than throwing synchronously when stop refuses an unverified actor",
+  "background_work cancel() returns a rejected promise rather than throwing synchronously when stop refuses an unverified shell",
   async (t) => {
     const sessionId = "bg-work-unverified-cancel";
     const base = ownerDirectory(getPiAgentDir(), sessionId);
@@ -610,11 +610,14 @@ nodeTest(
     await host.start();
 
     const unverified = writeLaunch(base, sessionId, "run-unverified");
-    write(path.join(conversation(base, unverified), "actor.lock", "process.json"), {
+    const directory = conversation(base, unverified);
+    const claim = {
       pid: process.pid,
       identity: "unverified",
       token: "tok-unverified",
-    });
+    };
+    write(path.join(directory, "actor.lock", "process.json"), claim);
+    write(path.join(directory, "shells", claim.token, "shell.json"), claim);
 
     const items = await host.backgroundWork();
     assert.equal(items.length, 1);

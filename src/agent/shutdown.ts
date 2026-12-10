@@ -38,7 +38,7 @@ export async function stopChildren(
   report: (message: string) => void,
 ): Promise<void> {
   const roots = new Set<string>();
-  const targets: ProcessIdentity[] = [];
+  const targets: ReturnType<typeof requestStop>["targets"] = [];
   for (const id of list(base)) {
     try {
       const launch = launchAt(base, id, owner);

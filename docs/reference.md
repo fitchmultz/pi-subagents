@@ -517,6 +517,8 @@ saved and model-visible content is unchanged.
 
 Requires Pi 1.9.0 or later (official Pi or Fitch Pi).
 
+Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort, without Windows CI or VM testing. Keep Pi's data directory under a private Windows profile so NTFS permissions protect run files. Intercom and live observation require Unix user IDs and Unix domain sockets. On Windows, Pi runs the native shell tool without POSIX process-group tracking. The extension checks whether saved actor PIDs still exist, but does not signal them without proof of their identity. If you encounter a Windows issue, please file an issue or open a PR.
+
 ```bash
 pi install npm:@fitchmultz/pi-subagents
 # Or register a built, runtime-only local checkout:

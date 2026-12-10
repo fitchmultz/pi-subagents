@@ -90,6 +90,9 @@ function psOptions(zone: string | undefined) {
 }
 
 function readPsFields(pid: number, fields: readonly string[], zone?: string): string | undefined {
+  if (process.platform === "win32") {
+    return undefined;
+  }
   try {
     return execFileSync(PS_COMMAND, psArguments(pid, fields), {
       ...psOptions(zone),
@@ -108,6 +111,9 @@ function observePsFields(
   fields: readonly string[],
   zone?: string,
 ): Promise<string | undefined> {
+  if (process.platform === "win32") {
+    return Promise.resolve(undefined);
+  }
   return new Promise((resolve) => {
     execFile(PS_COMMAND, psArguments(pid, fields), psOptions(zone), (error, stdout) => {
       resolve(error ? undefined : stdout.trim().replace(/\s+/g, " "));
@@ -121,6 +127,9 @@ const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
 
 /** Only formats the local shell registrar can publish are eligible for removal. */
 export function isShellBirth(pid: number, identity: string): boolean {
+  if (process.platform === "win32") {
+    return false;
+  }
   return process.platform === "linux"
     ? isLinuxBirth(identity)
     : PS_IDENTITY.test(identity) && groupLeader(pid, identity) !== undefined;
@@ -233,7 +242,7 @@ function trySignalChild(child: ChildWithKill, signal: NodeJS.Signals): boolean {
 }
 
 export function isChildTreeAlive(child: ChildWithKill): boolean {
-  if (child.pid !== undefined && child.pid !== 0) {
+  if (process.platform !== "win32" && child.pid !== undefined && child.pid !== 0) {
     try {
       process.kill(-child.pid, 0);
       return true;
@@ -250,9 +259,9 @@ export function isChildTreeAlive(child: ChildWithKill): boolean {
   }
 }
 
-/** Signal the detached child's process group, falling back if it is not a group leader. */
+/** Signal the detached child's POSIX process group, or the child directly. */
 export function trySignalChildTree(child: ChildWithKill, signal: NodeJS.Signals): boolean {
-  if (child.pid !== undefined && child.pid !== 0) {
+  if (process.platform !== "win32" && child.pid !== undefined && child.pid !== 0) {
     try {
       process.kill(-child.pid, signal);
       return true;

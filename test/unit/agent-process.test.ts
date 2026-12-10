@@ -12,12 +12,148 @@ import {
   ensureActor,
   observeAlive,
   ownIdentity,
+  requestStop,
   shells,
   signalProcess,
 } from "../../src/agent/process.ts";
-import { write } from "../../src/agent/storage.ts";
+import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
+import { commandSchema } from "../../src/agent/contracts.ts";
+import { read, write } from "../../src/agent/storage.ts";
 import { ParentCheck } from "../../src/agent/parent-check.ts";
+import {
+  isChildProcessReplaced,
+  isChildProcessZombie,
+  observeChildProcessReplaced,
+} from "../../src/shared/post-exit-stdio-guard.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
+
+nodeTest(
+  "Windows ownership accepts profile files without POSIX metadata but rejects links",
+  (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-windows-ownership-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const directory = path.join(base, "owner");
+    const lock = path.join(directory, "ownership.lock");
+    fs.mkdirSync(directory);
+    t.mock.property(process, "platform", "win32");
+    t.mock.property(process, "getuid", undefined);
+    new OwnershipLock(directory).close();
+    fs.chmodSync(lock, 0o666);
+    new OwnershipLock(directory).close();
+
+    const alias = path.join(base, "alias");
+    fs.symlinkSync(directory, alias);
+    assert.throws(() => new OwnershipLock(alias), /Unsafe agent ownership directory/);
+    const other = path.join(base, "other");
+    fs.renameSync(lock, other);
+    fs.symlinkSync(other, lock);
+    assert.throws(() => new OwnershipLock(directory), /Unsafe agent ownership lock/);
+    fs.unlinkSync(lock);
+    fs.renameSync(other, lock);
+
+    const open = fs.openSync;
+    t.mock.method(fs, "openSync", (file: fs.PathLike, flags: number, mode?: number) => {
+      const fd = open(file, flags, mode);
+      if (file === lock && flags === fs.constants.O_RDONLY) {
+        fs.renameSync(lock, other);
+        fs.writeFileSync(lock, "");
+      }
+      return fd;
+    });
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    assert.throws(() => new OwnershipLock(directory), /Unsafe agent ownership lock/);
+  },
+);
+
+nodeTest("Windows actor liveness never uses ps or signals an unverified PID", async (t) => {
+  t.mock.property(process, "platform", "win32");
+  const execSync = t.mock.method(childProcess, "execFileSync", () => assert.fail("no Windows ps"));
+  const exec = t.mock.method(childProcess, "execFile", () => assert.fail("no Windows ps"));
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  const pid = 12345;
+  const kill = t.mock.method(process, "kill", (target: number, signal: number | string) => {
+    assert.equal(target, pid);
+    assert.equal(signal, 0);
+    return true;
+  });
+  const identity = { ...ownIdentity(pid), token: "windows-actor" };
+  assert.equal(identity.identity, "unverified");
+  assert.equal(isChildProcessZombie(pid), false);
+  assert.deepEqual(await observeAlive([identity]), [true]);
+  const posixBirth = "Fri Dec 4 12:10:00 2026 12345";
+  assert.equal(isChildProcessReplaced(pid, posixBirth, 0), false);
+  assert.equal(await observeChildProcessReplaced(pid, posixBirth, 0), false);
+  assert.throws(() => signalProcess(identity, "SIGTERM"), /no signal sent/);
+  assert.equal(kill.mock.callCount(), 2);
+  assert.equal(execSync.mock.callCount(), 0);
+  assert.equal(exec.mock.callCount(), 0);
+});
+
+nodeTest("Stop queues a cooperative command for an unverified Windows actor", (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-windows-stop-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const launch = usageLaunch(path.join(base, "child.jsonl"));
+  const directory = path.join(base, "run");
+  const pid = 12345;
+  const token = "windows-actor";
+  write(path.join(directory, "actor.lock", "process.json"), { pid, token, identity: "unverified" });
+  t.mock.property(process, "platform", "win32");
+  const kill = t.mock.method(process, "kill", (target: number, signal: number | string) => {
+    assert.equal(target, pid);
+    assert.equal(signal, 0, "an unverified PID may only be probed");
+    return true;
+  });
+
+  const { command, targets } = requestStop(base, launch);
+  assert.ok(command !== undefined);
+  assert.deepEqual(targets, []);
+  const queued = read(path.join(directory, "commands", `${command}.json`), commandSchema);
+  assert.equal(queued?.action, "stop");
+  assert.equal(queued.actorToken, token);
+  assert.equal(queued.runId, launch.id);
+  assert.ok(fs.existsSync(path.join(directory, `stopping-${token}.json`)));
+  assert.equal(kill.mock.callCount(), 1);
+});
+
+nodeTest("Stop rejects before publication if a recorded native birth cannot be verified", (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-stop-birth-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const launch = usageLaunch(path.join(base, "child.jsonl"));
+  const directory = path.join(base, "run");
+  const pid = 12345;
+  const token = "recorded-actor";
+  write(path.join(directory, "actor.lock", "process.json"), {
+    pid,
+    token,
+    identity: "Fri Dec 4 12:10:00 2026 12345",
+  });
+  t.mock.property(process, "platform", "darwin");
+  t.mock.method(childProcess, "execFileSync", () => {
+    throw new Error("Native birth lookup unavailable");
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  t.mock.method(process, "kill", (target: number, signal: number | string) => {
+    assert.equal(target, pid);
+    assert.equal(signal, 0, "birth failure must not authorize signaling");
+    return true;
+  });
+
+  assert.throws(() => requestStop(base, launch), /Cannot verify actor process identity/);
+  assert.equal(fs.existsSync(path.join(directory, "commands")), false);
+  assert.equal(fs.existsSync(path.join(directory, `stopping-${token}.json`)), false);
+});
 
 nodeTest(
   "native shell inventory reads publications once and ignores unpublished backing files",
