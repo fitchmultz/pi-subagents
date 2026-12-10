@@ -109,11 +109,12 @@ export class ReviewWorktrees {
   private async capture(
     cwd: string,
     previousKey?: string,
+    signal: AbortSignal = this.signal,
   ): Promise<{ key: string; checkout: Checkout }> {
-    const snapshot = await captureSnapshot(cwd, this.excludePaths, this.signal);
+    const snapshot = await captureSnapshot(cwd, this.excludePaths, signal);
     const key = snapshot.gitDir ?? previousKey ?? cwd;
     let checkout = this.checkouts.get(key);
-    if (checkout === undefined || (await needsNewBase(checkout, snapshot, cwd, this.signal))) {
+    if (checkout === undefined || (await needsNewBase(checkout, snapshot, cwd, signal))) {
       checkout = new Checkout(cwd, snapshot, checkout);
       this.checkouts.set(key, checkout);
     } else if (snapshot.isGit && !snapshot.unreadable) {
@@ -125,12 +126,12 @@ export class ReviewWorktrees {
   }
 
   /** Capture the previous checkout before following the new directory. */
-  async select(cwd: string): Promise<Checkout> {
+  async select(cwd: string, signal: AbortSignal = this.signal): Promise<Checkout> {
     const active = this.active;
     if (active !== undefined && active.cwd !== cwd) {
-      this.departed.add((await this.capture(active.cwd, active.key)).key);
+      this.departed.add((await this.capture(active.cwd, active.key, signal)).key);
     }
-    const selected = await this.capture(cwd, active?.cwd === cwd ? active.key : undefined);
+    const selected = await this.capture(cwd, active?.cwd === cwd ? active.key : undefined, signal);
     this.active = { cwd, key: selected.key };
     return selected.checkout;
   }
@@ -186,13 +187,15 @@ export class ReviewWorktrees {
     }
   }
 
-  async changedFiles(cwd: string): Promise<string[] | undefined> {
-    await this.select(cwd);
+  async changedFiles(
+    cwd: string,
+    signal: AbortSignal = this.signal,
+  ): Promise<string[] | undefined> {
+    await this.select(cwd, signal);
     const files = new Set<string>();
     for (const { snapshot, start, top } of this.checkouts.values()) {
-      for (const file of (
-        await diffSnapshots(top, start, snapshot, { excerptLimit: 0, signal: this.signal })
-      ).files) {
+      for (const file of (await diffSnapshots(top, start, snapshot, { excerptLimit: 0, signal }))
+        .files) {
         files.add(file);
       }
     }

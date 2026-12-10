@@ -170,8 +170,10 @@ export class OverseerSentinel {
     return this.pause?.steer(command) ?? false;
   }
 
-  private async untilStopped<T>(operation: () => Promise<T>): Promise<T | undefined> {
-    const { signal } = this.options;
+  private async runWithSignal<T>(
+    signal: AbortSignal,
+    operation: () => Promise<T>,
+  ): Promise<T | undefined> {
     try {
       signal.throwIfAborted();
       return await operation();
@@ -181,6 +183,10 @@ export class OverseerSentinel {
       }
       return undefined;
     }
+  }
+
+  private untilStopped<T>(operation: () => Promise<T>): Promise<T | undefined> {
+    return this.runWithSignal(this.options.signal, operation);
   }
 
   async enter(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
@@ -194,10 +200,14 @@ export class OverseerSentinel {
 
   changedFiles(pi: ExtensionAPI, ctx: ExtensionContext): Promise<string[] | undefined> {
     const state = this.state;
-    return this.untilStopped(async () =>
-      state?.runId === this.options.activeLaunch().id
-        ? state.worktrees.changedFiles(executionCwd(pi, ctx))
-        : undefined,
+    if (state?.runId !== this.options.activeLaunch().id) {
+      return Promise.resolve(undefined);
+    }
+    // Terminal changedFiles must survive actor stop (which aborts options.signal),
+    // while staying bounded if a stopped run's Git tree is huge or wedged.
+    const signal = this.options.signal.aborted ? AbortSignal.timeout(5_000) : this.options.signal;
+    return this.runWithSignal(signal, () =>
+      state.worktrees.changedFiles(executionCwd(pi, ctx), signal),
     );
   }
 

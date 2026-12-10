@@ -68,7 +68,6 @@ async function git(
     cwd,
     encoding: "utf8",
     maxBuffer: 67108864,
-    timeout: 30_000,
     killSignal: "SIGKILL",
     signal,
     env,

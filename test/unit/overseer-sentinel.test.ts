@@ -771,6 +771,7 @@ PATH="$PI_TEST_ORIGINAL_PATH" exec git "$@"
         delete process.env.PI_TEST_GIT_MARKER;
         await pending;
       }
+      assert.deepEqual(await sentinel.changedFiles(native.pi, native.context), ["src/app.ts"]);
     },
   );
 
