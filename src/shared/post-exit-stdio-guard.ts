@@ -233,7 +233,7 @@ function trySignalChild(child: ChildWithKill, signal: NodeJS.Signals): boolean {
 }
 
 export function isChildTreeAlive(child: ChildWithKill): boolean {
-  if (child.pid !== undefined && child.pid !== 0) {
+  if (process.platform !== "win32" && child.pid !== undefined && child.pid !== 0) {
     try {
       process.kill(-child.pid, 0);
       return true;
@@ -250,9 +250,9 @@ export function isChildTreeAlive(child: ChildWithKill): boolean {
   }
 }
 
-/** Signal the detached child's process group, falling back if it is not a group leader. */
+/** Signal the detached child's POSIX process group, or the child directly. */
 export function trySignalChildTree(child: ChildWithKill, signal: NodeJS.Signals): boolean {
-  if (child.pid !== undefined && child.pid !== 0) {
+  if (process.platform !== "win32" && child.pid !== undefined && child.pid !== 0) {
     try {
       process.kill(-child.pid, signal);
       return true;

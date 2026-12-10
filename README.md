@@ -206,4 +206,8 @@ The two hosts are qualified separately, including native Android/Termux. Node.js
 is required; see [development prerequisites](docs/development.md). Source
 installs on Android also need an Android-native `tsgo` on PATH; the prebuilt npm
 package does not need a compiler. See
-[native Android/Termux](docs/development.md#native-androidtermux). MIT licensed.
+[native Android/Termux](docs/development.md#native-androidtermux).
+
+Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort, without Windows CI or VM testing. Intercom requires Unix user IDs and Unix domain sockets. If you encounter a Windows issue, please file an issue or open a PR.
+
+MIT licensed.

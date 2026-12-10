@@ -517,6 +517,8 @@ saved and model-visible content is unchanged.
 
 Requires Pi 1.9.0 or later (official Pi or Fitch Pi).
 
+Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort, without Windows CI or VM testing. Intercom requires Unix user IDs and Unix domain sockets. Child-process cleanup can signal the child directly on Windows, but cannot signal a POSIX process group to clean up descendants. If you encounter a Windows issue, please file an issue or open a PR.
+
 ```bash
 pi install npm:@fitchmultz/pi-subagents
 # Or register a built, runtime-only local checkout:

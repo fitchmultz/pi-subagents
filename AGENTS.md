@@ -2,6 +2,8 @@
 
 ## Test ownership and runtime isolation
 
+- Actively test Apple Silicon macOS and Linux, and qualify native Android/Termux separately. Windows (`win32`) support is best-effort, without Windows CI or VM testing. If you encounter a Windows issue, please file an issue or open a PR.
+
 - Keep native receipt, cold-crash, shutdown, continuation, and broker safety contracts at their real SDK, journal, filesystem, or process boundary. Do not add production exports or dependency injection solely for tests.
 - Carry distinct assertions into the keeper before deleting an overlapping test; prefer deleting tests whose setup guarantees success over counting them as coverage.
 - Expected values must be independent of the code under test. Observe real publication or readiness before checking negative outcomes—a `sleep` does not prove an owner processed input.
