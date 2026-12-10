@@ -165,9 +165,12 @@ nodeTest("Child shutdown waits for an unverified Windows actor without signaling
   assert.equal(queued.actorToken, token);
   assert.equal(await Promise.race([shutdown.then(() => "done"), nextTurn("waiting")]), "waiting");
 
+  const exited = new Promise((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
   child.send("exit");
   await shutdown;
-  assert.equal(child.exitCode, 0);
+  assert.deepEqual(await exited, { code: 0, signal: null });
   assert.deepEqual(reports, []);
 });
 
