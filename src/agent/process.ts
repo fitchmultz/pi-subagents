@@ -363,11 +363,30 @@ export function signalProcess(
     signal,
   );
 }
+function stopDisposition(
+  identity: ActorIdentity,
+  verify: () => boolean,
+): "local" | "signalable" | "cooperative" | "exited" {
+  const local = process.platform === "win32" ? localActorAlive(identity) : undefined;
+  if (local !== undefined) {
+    return local ? "local" : "exited";
+  }
+  if (identity.identity === "unverified") {
+    // A live PID is not proof of ownership, but the actor checks the stop command's token.
+    return alive(identity) ? "cooperative" : "exited";
+  }
+  return verify() ? "signalable" : "exited";
+}
+
 export function requestStop(
   base: string,
   launch: Launch,
   onError?: (error: unknown) => void,
-): { targets: (OwnedProcess | ActorIdentity)[]; command: string | undefined } {
+): {
+  targets: (OwnedProcess | ActorIdentity)[];
+  cooperativeActor: ActorIdentity | undefined;
+  command: string | undefined;
+} {
   const attempt = (operation: () => boolean, preflight = true): boolean => {
     try {
       return operation();
@@ -381,39 +400,39 @@ export function requestStop(
   };
   const identity = actor(base, launch);
   if (!identity) {
-    return { targets: [], command: undefined };
+    return { targets: [], cooperativeActor: undefined, command: undefined };
   }
   // Keep the native shell ledger preflight; an ambiguous shell is not a signal target.
   const shellsToSignal = shells(base, launch, identity.token).filter((target) =>
     attempt(() => verifyProcess(target)),
   );
-  const local = process.platform === "win32" ? localActorAlive(identity) : undefined;
-  const unverified = identity.identity === "unverified";
-  // Preflight saved native identities before committing. An unverified PID may
-  // still receive a cooperative stop: the actor checks the command's token.
-  const signalable = local ?? attempt(() => !unverified && verifyProcess(identity));
-  const extant = local ?? (unverified ? alive(identity) : signalable);
-  const command = extant
-    ? enqueue(base, launch, { action: "stop", actorToken: identity.token })
-    : undefined;
+  const disposition = stopDisposition(identity, () => attempt(() => verifyProcess(identity)));
+  const command =
+    disposition === "exited"
+      ? undefined
+      : enqueue(base, launch, { action: "stop", actorToken: identity.token });
   if (command !== undefined || shellsToSignal.length > 0) {
     write(path.join(conversation(base, launch), `stopping-${identity.token}.json`), {
       at: Date.now(),
     });
   }
   const live: (OwnedProcess | ActorIdentity)[] = [...shellsToSignal];
-  if (signalable) {
+  if (disposition === "local" || disposition === "signalable") {
     live.unshift(identity);
   }
   live.forEach((target) => {
     // A local Windows child gets time to cooperate before forceful escalation.
-    if (target !== identity || local !== true) {
+    if (target !== identity || disposition !== "local") {
       // A birth can become unreadable after publication. Skip the signal, not
       // the already committed stop or its caller's notification and timer.
       attempt(() => signalProcess(target, "SIGTERM"), false);
     }
   });
-  return { targets: live, command };
+  return {
+    targets: live,
+    cooperativeActor: disposition === "cooperative" ? identity : undefined,
+    command,
+  };
 }
 export function shell(file: string, token: string): OwnedProcess | undefined {
   const identity = published(file, read(file, processSchema));

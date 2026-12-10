@@ -7,6 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import {
   alive,
   ensureActor,
@@ -17,6 +18,7 @@ import {
   signalProcess,
 } from "../../src/agent/process.ts";
 import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
+import { stopChildren } from "../../src/agent/shutdown.ts";
 import { commandSchema } from "../../src/agent/contracts.ts";
 import { read, write } from "../../src/agent/storage.ts";
 import { ParentCheck } from "../../src/agent/parent-check.ts";
@@ -26,48 +28,49 @@ import {
   observeChildProcessReplaced,
 } from "../../src/shared/post-exit-stdio-guard.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
+import { hasErrorCode } from "../../src/shared/unknown.ts";
 
-nodeTest(
-  "Windows ownership accepts profile files without POSIX metadata but rejects links",
-  (t) => {
-    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-windows-ownership-"));
-    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const directory = path.join(base, "owner");
-    const lock = path.join(directory, "ownership.lock");
-    fs.mkdirSync(directory);
-    t.mock.property(process, "platform", "win32");
+nodeTest("Windows ownership accepts profile files without POSIX metadata", (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-windows-ownership-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const directory = path.join(base, "owner");
+  const lock = path.join(directory, "ownership.lock");
+  fs.mkdirSync(directory);
+  t.mock.property(process, "platform", "win32");
+  if ("getuid" in process) {
     t.mock.property(process, "getuid", undefined);
-    new OwnershipLock(directory).close();
-    fs.chmodSync(lock, 0o666);
-    new OwnershipLock(directory).close();
+  }
+  new OwnershipLock(directory).close();
+  fs.chmodSync(lock, 0o666);
+  new OwnershipLock(directory).close();
+});
 
-    const alias = path.join(base, "alias");
-    fs.symlinkSync(directory, alias);
-    assert.throws(() => new OwnershipLock(alias), /Unsafe agent ownership directory/);
+nodeTest("Windows ownership rejects linked directories and lock files", async (t) => {
+  const windows = process.platform === "win32";
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-windows-ownership-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.mock.property(process, "platform", "win32");
+  const directory = path.join(base, "owner");
+  const alias = path.join(base, "alias");
+  fs.mkdirSync(directory);
+  fs.symlinkSync(directory, alias, "junction");
+  assert.throws(() => new OwnershipLock(alias), /Unsafe agent ownership directory/);
+
+  await t.test("rejects a linked lock file when file symlinks are available", (linkTest) => {
     const other = path.join(base, "other");
-    fs.renameSync(lock, other);
-    fs.symlinkSync(other, lock);
-    assert.throws(() => new OwnershipLock(directory), /Unsafe agent ownership lock/);
-    fs.unlinkSync(lock);
-    fs.renameSync(other, lock);
-
-    const open = fs.openSync;
-    t.mock.method(fs, "openSync", (file: fs.PathLike, flags: number, mode?: number) => {
-      const fd = open(file, flags, mode);
-      if (file === lock && flags === fs.constants.O_RDONLY) {
-        fs.renameSync(lock, other);
-        fs.writeFileSync(lock, "");
+    fs.writeFileSync(other, "");
+    try {
+      fs.symlinkSync(other, path.join(directory, "ownership.lock"), "file");
+    } catch (error) {
+      if (windows && hasErrorCode(error, "EPERM")) {
+        linkTest.skip("Creating file symlinks requires Windows privileges");
+        return;
       }
-      return fd;
-    });
-    syncBuiltinESMExports();
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    });
+      throw error;
+    }
     assert.throws(() => new OwnershipLock(directory), /Unsafe agent ownership lock/);
-  },
-);
+  });
+});
 
 nodeTest("Windows actor liveness never uses ps or signals an unverified PID", async (t) => {
   t.mock.property(process, "platform", "win32");
@@ -121,6 +124,54 @@ nodeTest("Stop queues a cooperative command for an unverified Windows actor", (t
   assert.equal(queued.runId, launch.id);
   assert.ok(fs.existsSync(path.join(directory, `stopping-${token}.json`)));
   assert.equal(kill.mock.callCount(), 1);
+});
+
+nodeTest("Child shutdown waits for an unverified Windows actor without signaling it", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-windows-shutdown-"));
+  const child = spawn(process.execPath, ["-e", "process.on('message', () => process.exit(0))"], {
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  t.after(() => {
+    child.kill();
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  await once(child, "spawn");
+  assert.ok(child.pid !== undefined);
+  const launch = usageLaunch(path.join(base, "child.jsonl"));
+  const directory = path.join(base, launch.id);
+  const token = "windows-actor";
+  write(path.join(directory, "launch.json"), launch);
+  write(path.join(directory, "actor.lock", "process.json"), {
+    pid: child.pid,
+    token,
+    identity: "unverified",
+  });
+  t.mock.property(process, "platform", "win32");
+  const kill = process.kill.bind(process);
+  t.mock.method(process, "kill", (pid: number, signal?: number | string) => {
+    assert.equal(pid, child.pid);
+    assert.equal(signal, 0);
+    return kill(pid, signal);
+  });
+
+  const reports: string[] = [];
+  const shutdown = stopChildren(base, launch.owner, (message) => reports.push(message));
+  const commands = fs.readdirSync(path.join(directory, "commands"));
+  assert.equal(commands.length, 1);
+  const [command] = commands;
+  assert.ok(command !== undefined);
+  const queued = read(path.join(directory, "commands", command), commandSchema);
+  assert.equal(queued?.action, "stop");
+  assert.equal(queued.actorToken, token);
+  assert.equal(await Promise.race([shutdown.then(() => "done"), nextTurn("waiting")]), "waiting");
+
+  const exited = new Promise((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  child.send("exit");
+  await shutdown;
+  assert.deepEqual(await exited, { code: 0, signal: null });
+  assert.deepEqual(reports, []);
 });
 
 nodeTest("Stop rejects before publication if a recorded native birth cannot be verified", (t) => {
