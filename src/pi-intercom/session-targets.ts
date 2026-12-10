@@ -115,8 +115,11 @@ function mightDiscoverGitDirectory(cwd: string): boolean {
   }
   let directory: string;
   try {
-    // `git -C` traverses physical parents, including when cwd is reached via a symlink.
-    directory = realpathSync.native(path.resolve(cwd));
+    // Pass the raw path to native realpath without lexical `..` collapse so symlink/.. matches `git -C`.
+    const candidate = path.isAbsolute(cwd)
+      ? cwd
+      : `${path.dirname(process.execPath)}${path.sep}${cwd}`;
+    directory = realpathSync.native(candidate);
   } catch {
     return false;
   }
