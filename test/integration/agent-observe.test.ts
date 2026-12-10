@@ -31,6 +31,9 @@ import { write } from "../../src/agent/storage.ts";
 import type { ObserverTranscript } from "../../src/agent/observe-transcript.ts";
 import type { ObservationClient } from "../../src/agent/observe-client.ts";
 
+// These tests exercise an already-configured Pi, not the first-run fullscreen overlay.
+const observerSettings = { quietStartup: true, theme: "dark", radiusIntroShown: true };
+
 function components(component: Component): Component[] {
   return [
     component,
@@ -647,9 +650,8 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       fs.writeFileSync(
         path.join(agentDir, "settings.json"),
         JSON.stringify({
+          ...observerSettings,
           extensions: [providerFile],
-          quietStartup: true,
-          theme: "dark",
           compaction: { enabled: false },
           retry: { enabled: false },
         }),
@@ -1461,7 +1463,7 @@ nodeTest(
       cwd: root,
       agentDir,
       modelRuntime: models,
-      settingsManager: sdk.SettingsManager.inMemory({ quietStartup: true, theme: "dark" }),
+      settingsManager: sdk.SettingsManager.inMemory(observerSettings),
       resourceLoaderOptions: {
         noExtensions: true,
         noSkills: true,
@@ -1860,7 +1862,7 @@ nodeTest(
       cwd: root,
       agentDir,
       modelRuntime: models,
-      settingsManager: sdk.SettingsManager.inMemory({ quietStartup: true, theme: "dark" }),
+      settingsManager: sdk.SettingsManager.inMemory(observerSettings),
       resourceLoaderOptions: {
         noExtensions: true,
         noSkills: true,

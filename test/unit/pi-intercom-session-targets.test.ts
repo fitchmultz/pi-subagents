@@ -2,15 +2,7 @@ import "../support/isolated-home.ts";
 import { test as nodeTest } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import {
@@ -170,72 +162,33 @@ nodeTest("resolveSessionProjectId ignores inherited Git repository overrides", a
   }
 });
 
-nodeTest(
-  "session Git discovery skips subprocesses outside a checkout and respects the ceiling",
-  async (t) => {
-    const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-cwd-"));
-    const previousPath = process.env.PATH;
-    const previousGitDir = process.env.GIT_DIR;
-    const previousCeiling = process.env.GIT_CEILING_DIRECTORIES;
-    // The PATH fixture is a POSIX executable script.
-    if (process.platform === "win32") {
-      t.skip("requires a POSIX executable script");
-      rmSync(root, { recursive: true, force: true });
-      return;
+nodeTest("resolveSessionProjectId runs Git outside the project checkout", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-cwd-"));
+  const previousPath = process.env.PATH;
+  try {
+    const fakeBin = path.join(root, "bin");
+    const project = path.join(root, "untrusted-project");
+    const capturedCwd = path.join(root, "cwd.txt");
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(project, { recursive: true });
+    writeFileSync(
+      path.join(fakeBin, "git"),
+      `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(capturedCwd)}, process.cwd());\nconsole.log(${JSON.stringify(path.join(root, "common.git"))});\n`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
+
+    await resolveSessionProjectId(project);
+    assert.equal(readFileSync(capturedCwd, "utf8"), path.dirname(process.execPath));
+  } finally {
+    if (previousPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = previousPath;
     }
-    try {
-      const fakeBin = path.join(root, "bin");
-      const project = path.join(root, "checkout", "ceiling", "untrusted-project");
-      const capturedCwd = path.join(root, "cwd.txt");
-      mkdirSync(fakeBin, { recursive: true });
-      mkdirSync(project, { recursive: true });
-      writeFileSync(
-        path.join(fakeBin, "git"),
-        `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(capturedCwd)}, process.cwd());\nconsole.log(${JSON.stringify(path.join(root, "common.git"))});\n`,
-        { mode: 0o755 },
-      );
-      process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
-      delete process.env.GIT_DIR;
-      delete process.env.GIT_CEILING_DIRECTORIES;
-
-      const outside = await resolveSessionGitContext(project);
-      assert.equal(outside.gitRepo, undefined);
-      assert.equal(existsSync(capturedCwd), false, "no Git command ran");
-
-      writeFileSync(path.join(root, "checkout", ".git"), "gitdir: elsewhere\n");
-      process.env.GIT_CEILING_DIRECTORIES = realpathSync(path.dirname(project));
-      assert.equal(await resolveSessionProjectId(project), outside.projectId);
-      assert.equal(existsSync(capturedCwd), false, "the checkout was above the discovery ceiling");
-
-      delete process.env.GIT_CEILING_DIRECTORIES;
-      await resolveSessionProjectId(project);
-      assert.equal(readFileSync(capturedCwd, "utf8"), path.dirname(process.execPath));
-
-      rmSync(capturedCwd);
-      rmSync(path.join(root, "checkout", ".git"));
-      process.env.GIT_DIR = path.join(root, "explicit.git");
-      await resolveSessionProjectId(project);
-      assert.ok(existsSync(capturedCwd), "an explicit Git directory still triggers Git");
-    } finally {
-      if (previousPath === undefined) {
-        delete process.env.PATH;
-      } else {
-        process.env.PATH = previousPath;
-      }
-      if (previousGitDir === undefined) {
-        delete process.env.GIT_DIR;
-      } else {
-        process.env.GIT_DIR = previousGitDir;
-      }
-      if (previousCeiling === undefined) {
-        delete process.env.GIT_CEILING_DIRECTORIES;
-      } else {
-        process.env.GIT_CEILING_DIRECTORIES = previousCeiling;
-      }
-      rmSync(root, { recursive: true, force: true });
-    }
-  },
-);
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 nodeTest("filterProjectSessions includes the current checkout and linked worktrees only", () => {
   const projectSessions = filterProjectSessions(

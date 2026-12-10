@@ -165,9 +165,9 @@ async function fixture(t: TestContext, identities = 1, realClock = false) {
     await bridge.wait(/"event":"listening"/);
     if (extra.PI_FIXTURE_CRASH_BEFORE_FETCH !== "1") {
       await clock("SIGALRM");
-      await bridge.wait(/"event":"registered"/);
-      await clock("SIGWINCH");
-      for (let index = 1; index < identities; index++) {
+      // Restored registrations share one serial queue. Wait for real socket I/O
+      // before advancing the clock again or the next connection can time out.
+      for (let index = 0; index < identities; index++) {
         await bridge.wait(new RegExp(`"event":"registered","name":"bot-${index}"`));
       }
     }

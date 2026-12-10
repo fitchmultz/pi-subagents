@@ -285,7 +285,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createFauxCore, createProvider } from "@earendil-works/pi-ai";
 import {
@@ -379,8 +379,7 @@ try {
     assert.deepEqual(missing(deferredAgent), deferredAgent, "execution modules warmed during startup");
     if (stopBeforeWarmup) {
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
-      // Let the normal warmup deadline pass while keeping this fixture alive.
-      await delay(1700);
+      await nextTurn();
       assert.deepEqual(missing(deferredAgent), deferredAgent, "warmup ran after shutdown");
     } else {
       const timeout = new AbortController();

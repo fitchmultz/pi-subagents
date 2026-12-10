@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
 import path from "node:path";
 import { safeLabel } from "./validation.ts";
 
@@ -74,75 +73,10 @@ function runGit(
   });
 }
 
-function gitDiscoveryCeilings(): ReadonlySet<string> {
-  const ceilings = new Set<string>();
-  let resolveSymlinks = true;
-  for (const entry of (process.env.GIT_CEILING_DIRECTORIES ?? "").split(path.delimiter)) {
-    if (entry === "") {
-      // Git treats an empty field as a declaration that later entries are already canonical.
-      resolveSymlinks = false;
-    } else if (path.isAbsolute(entry)) {
-      try {
-        ceilings.add(resolveSymlinks ? realpathSync.native(entry) : path.normalize(entry));
-      } catch {
-        // Git ignores nonexistent or unreadable ceiling entries.
-      }
-    }
-  }
-  return ceilings;
-}
-
-function isGitDirectoryMarker(directory: string): boolean {
-  if (existsSync(path.join(directory, ".git"))) {
-    return true;
-  }
-  if (!existsSync(path.join(directory, "HEAD"))) {
-    return false;
-  }
-  if (existsSync(path.join(directory, "commondir"))) {
-    return true;
-  }
-  return (
-    existsSync(path.join(directory, "objects")) &&
-    (existsSync(path.join(directory, "refs")) || existsSync(path.join(directory, "reftable")))
-  );
-}
-
-function mightDiscoverGitDirectory(cwd: string): boolean {
-  // Preserve the existing sanitized invocation whenever a repository override was present.
-  if (process.env.GIT_DIR !== undefined) {
-    return true;
-  }
-  let directory: string;
-  try {
-    // Pass the raw path to native realpath without lexical `..` collapse so symlink/.. matches `git -C`.
-    const candidate = path.isAbsolute(cwd)
-      ? cwd
-      : `${path.dirname(process.execPath)}${path.sep}${cwd}`;
-    directory = realpathSync.native(candidate);
-  } catch {
-    return false;
-  }
-  const ceilings = gitDiscoveryCeilings();
-  for (;;) {
-    if (isGitDirectoryMarker(directory)) {
-      return true;
-    }
-    const parent = path.dirname(directory);
-    if (parent === directory || ceilings.has(parent)) {
-      return false;
-    }
-    directory = parent;
-  }
-}
-
 async function resolveGitCommonDirectory(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<string | undefined> {
-  if (!mightDiscoverGitDirectory(cwd)) {
-    return undefined;
-  }
   const gitDirectory = await runGit(
     cwd,
     ["rev-parse", "--path-format=absolute", "--git-common-dir"],

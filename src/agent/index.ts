@@ -92,7 +92,7 @@ class AgentRuntime {
   private completion: CompletionCoordinator | undefined;
   private settleRun: ((owner: string, hasPending: boolean) => boolean) | undefined;
   private attachmentTail: Promise<void> = Promise.resolve();
-  private warmupTimer: NodeJS.Timeout | undefined;
+  private warmup: NodeJS.Immediate | undefined;
   private readonly shutdown = new AbortController();
   private readonly child = isChild();
   private readonly agentDir = path.resolve(getPiAgentDir());
@@ -151,17 +151,7 @@ class AgentRuntime {
       return;
     }
     this.reporter.start();
-    if (!this.child && this.warmupTimer === undefined) {
-      const { mode } = context;
-      this.warmupTimer = setTimeout(() => {
-        this.warmupTimer = undefined;
-        void preloadSDK().catch(() => {
-          // loadSDK() falls back to explicit package resolution if background preload fails.
-        });
-        // Pin this session's modules after startup; first use can load them sooner.
-        warmAgentModules(mode, this.reporter);
-      }, 1500).unref();
-    }
+    const { mode } = context;
     const owner = context.sessionManager.getSessionId();
     const host = managedHost(context);
     const handoff = attachmentHandoff({
@@ -179,10 +169,11 @@ class AgentRuntime {
       this.attachment.kind === "attaching" ||
       this.child
     ) {
-      return this.queueAttachment(binding);
+      return this.queueAttachment(binding).then(() => this.scheduleWarmup(mode));
     }
     const waiting: AttachmentState = { kind: "waiting", binding };
     this.attachment = waiting;
+    this.scheduleWarmup(mode);
     host.ready
       .then((accepted) => {
         if (accepted && !this.stopping && this.attachment === waiting) {
@@ -194,6 +185,17 @@ class AgentRuntime {
         this.reporter.report(undefined, `Agent runtime attachment: ${errorText(error)}`);
       });
     return undefined;
+  }
+  private scheduleWarmup(mode: ExtensionContext["mode"]): void {
+    if (this.child || this.stopping || this.warmup !== undefined) {
+      return;
+    }
+    this.warmup = setImmediate(() => {
+      this.warmup = undefined;
+      preloadSDK();
+      // Pin the package's modules after attachment yields; first use can load them sooner.
+      warmAgentModules(mode, this.reporter);
+    }).unref();
   }
   private queueAttachment(binding: AttachmentBinding): Promise<void> {
     const attempt = this.attachmentTail.then(() => this.attach(binding));
@@ -279,8 +281,8 @@ class AgentRuntime {
     }
   }
   private async dispose(event: SessionShutdownEvent): Promise<void> {
-    clearTimeout(this.warmupTimer);
-    this.warmupTimer = undefined;
+    clearImmediate(this.warmup);
+    this.warmup = undefined;
     this.reporter.shutdown();
     this.completion?.close();
     this.shutdown.abort();
