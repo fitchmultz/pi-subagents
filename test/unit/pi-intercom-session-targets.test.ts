@@ -162,33 +162,37 @@ nodeTest("resolveSessionProjectId ignores inherited Git repository overrides", a
   }
 });
 
-nodeTest("resolveSessionProjectId runs Git outside the project checkout", async () => {
-  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-cwd-"));
-  const previousPath = process.env.PATH;
-  try {
-    const fakeBin = path.join(root, "bin");
-    const project = path.join(root, "untrusted-project");
-    const capturedCwd = path.join(root, "cwd.txt");
-    mkdirSync(fakeBin, { recursive: true });
-    mkdirSync(project, { recursive: true });
-    writeFileSync(
-      path.join(fakeBin, "git"),
-      `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(capturedCwd)}, process.cwd());\nconsole.log(${JSON.stringify(path.join(root, "common.git"))});\n`,
-      { mode: 0o755 },
-    );
-    process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
+nodeTest(
+  "resolveSessionProjectId runs Git outside the project checkout",
+  { skip: process.platform === "win32" },
+  async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-cwd-"));
+    const previousPath = process.env.PATH;
+    try {
+      const fakeBin = path.join(root, "bin");
+      const project = path.join(root, "untrusted-project");
+      const capturedCwd = path.join(root, "cwd.txt");
+      mkdirSync(fakeBin, { recursive: true });
+      mkdirSync(project, { recursive: true });
+      writeFileSync(
+        path.join(fakeBin, "git"),
+        `#!/usr/bin/env node\nrequire("node:fs").writeFileSync(${JSON.stringify(capturedCwd)}, process.cwd());\nconsole.log(${JSON.stringify(path.join(root, "common.git"))});\n`,
+        { mode: 0o755 },
+      );
+      process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
 
-    await resolveSessionProjectId(project);
-    assert.equal(readFileSync(capturedCwd, "utf8"), path.dirname(process.execPath));
-  } finally {
-    if (previousPath === undefined) {
-      delete process.env.PATH;
-    } else {
-      process.env.PATH = previousPath;
+      await resolveSessionProjectId(project);
+      assert.equal(readFileSync(capturedCwd, "utf8"), path.dirname(process.execPath));
+    } finally {
+      if (previousPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = previousPath;
+      }
+      rmSync(root, { recursive: true, force: true });
     }
-    rmSync(root, { recursive: true, force: true });
-  }
-});
+  },
+);
 
 nodeTest("filterProjectSessions includes the current checkout and linked worktrees only", () => {
   const projectSessions = filterProjectSessions(
