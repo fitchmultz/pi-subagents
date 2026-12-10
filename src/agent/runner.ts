@@ -156,6 +156,7 @@ class Actor {
       } = { kind: "idle" };
   private phase: ActorPhase = { kind: "unopened" };
   private stopPhase: StopPhase = { kind: "active" };
+  private readonly stoppingController = new AbortController();
   private disposing = false;
   private nextParentCheck = 0;
   private parkOutcome: ParkOutcome = "resident";
@@ -180,6 +181,7 @@ class Actor {
     this.parent = new ParentCheck(path.join(base, "attachment.json"), this.stop, this.errors);
     this.sentinel = new OverseerSentinel({
       base,
+      signal: this.stoppingController.signal,
       activeLaunch: () => (this.work.kind === "running" ? this.work.launch : initial),
       activeRunBaseline: () => (this.work.kind === "running" ? this.work.baseline : undefined),
       isStopping: () => this.stopping,
@@ -212,6 +214,7 @@ class Actor {
     const work = this.work;
     const ending: Extract<StopPhase, { kind: "stopping" }> = { kind: "stopping" };
     this.stopPhase = ending;
+    this.stoppingController.abort();
     this.wake.raise();
     write(path.join(this.dir, `stopping-${this.token}.json`), { at: Date.now() });
     write(path.join(this.dir, "stop-acknowledged.json"), {
@@ -291,22 +294,25 @@ class Actor {
     baseline: ReadonlySet<string>,
   ): Promise<void> {
     const stopTelemetry = this.accounting.watch(this.base, launch, baseline);
-    const save = (error?: string): void =>
+    const save = async (error?: string): Promise<void> => {
+      const changedFiles = await this.sentinel.changedFiles(context.pi, context.ctx);
       saveResult(this.base, launch, {
         session,
         baseline,
         accounting: this.accounting,
         stopping: this.stopping,
         error,
-        changedFiles: this.sentinel.changedFiles(context.pi, context.ctx),
+        changedFiles,
       });
+    };
     try {
       const refusal = this.runRefusal(launch);
       if (refusal !== undefined) {
         // The catch saves the refusal as the run's terminal result.
         throw new Error(refusal);
       }
-      this.sentinel.enter(context.pi, context.ctx);
+      await this.sentinel.enter(context.pi, context.ctx);
+      this.stoppingController.signal.throwIfAborted();
       await session.prompt(launch.prompt, { expandPromptTemplates: false });
       if (!this.stopping && reporting(session)) {
         // The child's own background work can still wake it: its result is not final yet.
@@ -322,9 +328,9 @@ class Actor {
       } else {
         await session.waitForIdle();
       }
-      save();
+      await save();
     } catch (error) {
-      save(errorText(error));
+      await save(errorText(error));
     } finally {
       stopTelemetry();
       this.work = { kind: "idle" };

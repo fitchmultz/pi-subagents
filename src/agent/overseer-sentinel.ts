@@ -77,6 +77,7 @@ type SkepticSession = { readonly ctx: ExtensionContext; readonly pi: ExtensionAP
 
 interface SentinelOptions {
   readonly base: string;
+  readonly signal: AbortSignal;
   readonly activeLaunch: () => Launch;
   readonly activeRunBaseline: () => ReadonlySet<string> | undefined;
   readonly isStopping: () => boolean;
@@ -169,17 +170,35 @@ export class OverseerSentinel {
     return this.pause?.steer(command) ?? false;
   }
 
-  enter(pi: ExtensionAPI, ctx: ExtensionContext): void {
-    const launch = this.options.activeLaunch();
-    if (activeOverseer(this.options.base, launch).enabled) {
-      this.ensureState(launch).worktrees.select(executionCwd(pi, ctx));
+  private async untilStopped<T>(operation: () => Promise<T>): Promise<T | undefined> {
+    const { signal } = this.options;
+    try {
+      signal.throwIfAborted();
+      return await operation();
+    } catch (error) {
+      if (!signal.aborted || error !== signal.reason) {
+        throw error;
+      }
+      return undefined;
     }
   }
 
-  changedFiles(pi: ExtensionAPI, ctx: ExtensionContext): string[] | undefined {
-    return this.state?.runId === this.options.activeLaunch().id
-      ? this.state.worktrees.changedFiles(executionCwd(pi, ctx))
-      : undefined;
+  async enter(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+    const launch = this.options.activeLaunch();
+    if (this.canReview(launch)) {
+      await this.untilStopped(() =>
+        this.ensureState(launch).worktrees.select(executionCwd(pi, ctx)),
+      );
+    }
+  }
+
+  changedFiles(pi: ExtensionAPI, ctx: ExtensionContext): Promise<string[] | undefined> {
+    const state = this.state;
+    return this.untilStopped(async () =>
+      state?.runId === this.options.activeLaunch().id
+        ? state.worktrees.changedFiles(executionCwd(pi, ctx))
+        : undefined,
+    );
   }
 
   private ensureState(launch: Launch): RunSentinelState {
@@ -190,7 +209,7 @@ export class OverseerSentinel {
 
     this.state = {
       runId: launch.id,
-      worktrees: new ReviewWorktrees(excludePaths),
+      worktrees: new ReviewWorktrees(excludePaths, this.options.signal),
       history: [],
       shapeChecked: false,
       toolErrors: new ToolErrorWindow(),
@@ -252,16 +271,16 @@ export class OverseerSentinel {
       .finally(() => {
         this.pause = undefined;
       });
-    this.applyAnswer(launch, review, payload, answer);
+    await this.applyAnswer(launch, review, payload, answer);
     return answer;
   }
 
-  private applyAnswer(
+  private async applyAnswer(
     launch: Launch,
     review: WorktreeReview,
     payload: PausePayload,
     answer: EscalationAnswer,
-  ): void {
+  ): Promise<void> {
     const current = this.state;
     if (current === undefined || answer.verdict === "stopped") {
       return;
@@ -275,7 +294,11 @@ export class OverseerSentinel {
       return;
     }
     // Parent reviewed this state: advance watermark to a readable snapshot without poisoning lastSeen.
-    current.worktrees.acknowledge(review, payload.final === true && answer.commands.length === 0);
+    await current.worktrees.acknowledge(
+      review,
+      payload.final === true && answer.commands.length === 0,
+    );
+    this.options.signal.throwIfAborted();
     if (payload.kind !== "tool_errors") {
       current.shapeChecked = true;
     }
@@ -425,7 +448,8 @@ export class OverseerSentinel {
     const toolErrorTurns = current.toolErrors.record(event);
     const mutated = event.toolResults.some((result) => MUTATING_TOOLS.has(result.toolName));
     const cwd = mutated || toolErrorTurns !== undefined ? executionCwd(pi, ctx) : undefined;
-    const reviews = current.worktrees.reviewTurn(cwd);
+    const reviews = await current.worktrees.reviewTurn(cwd);
+    this.options.signal.throwIfAborted();
     const active = reviews[0];
     if (toolErrorTurns !== undefined && active !== undefined) {
       if (mutated) {
@@ -540,7 +564,10 @@ export class OverseerSentinel {
       return undefined;
     }
     const current = this.ensureState(launch);
-    for (const review of current.worktrees.reviewAll(executionCwd(pi, ctx))) {
+    for await (const review of current.worktrees.reviewAll(executionCwd(pi, ctx))) {
+      if (!this.canReview(launch)) {
+        return undefined;
+      }
       const result = await this.checkFinalDelta(launch, { ctx, pi }, review);
       if (result !== undefined || !this.canReview(launch)) {
         return result;
@@ -550,12 +577,14 @@ export class OverseerSentinel {
   }
 
   attach(pi: ExtensionAPI): void {
-    pi.on("tool_result", (event, ctx) => {
+    pi.on("tool_result", async (event, ctx) => {
       if (event.toolName === "change_dir" && !event.isError) {
-        this.enter(pi, ctx);
+        await this.enter(pi, ctx);
       }
     });
-    pi.on("turn_end", (event, ctx) => this.onTurnEnd(event, ctx, pi));
-    pi.on("agent_before_settle", (event, ctx) => this.onBeforeSettle(event, ctx, pi));
+    pi.on("turn_end", (event, ctx) => this.untilStopped(() => this.onTurnEnd(event, ctx, pi)));
+    pi.on("agent_before_settle", (event, ctx) =>
+      this.untilStopped(() => this.onBeforeSettle(event, ctx, pi)),
+    );
   }
 }

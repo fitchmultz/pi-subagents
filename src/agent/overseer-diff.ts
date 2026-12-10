@@ -1,8 +1,12 @@
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { promisify } from "node:util";
 import { missing } from "./storage.ts";
+
+const execFileAsync = promisify(execFile);
 
 export interface TreeSnapshot {
   readonly isGit: boolean;
@@ -53,16 +57,38 @@ const UNREADABLE_DELTA: TreeDelta = {
   unreadable: true,
 };
 
-function git(cwd: string, args: readonly string[], env?: NodeJS.ProcessEnv): string | undefined {
+async function git(
+  cwd: string,
+  args: readonly string[],
+  signal: AbortSignal,
+  env?: NodeJS.ProcessEnv,
+): Promise<string | undefined> {
+  signal.throwIfAborted();
+  const command = execFileAsync("git", args, {
+    cwd,
+    encoding: "utf8",
+    maxBuffer: 67108864,
+    timeout: 30_000,
+    killSignal: "SIGKILL",
+    signal,
+    env,
+  });
   try {
-    return execFileSync("git", args, {
-      cwd,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-      maxBuffer: 67108864,
-      ...(env === undefined ? {} : { env }),
-    });
+    const { stdout } = await command;
+    signal.throwIfAborted();
+    return stdout;
   } catch {
+    const { child } = command;
+    // Abort rejects execFile before Git exits. Reap it before removing its temporary index.
+    if (
+      signal.aborted &&
+      child.pid !== undefined &&
+      child.exitCode === null &&
+      child.signalCode === null
+    ) {
+      await once(child, "exit");
+    }
+    signal.throwIfAborted();
     return undefined;
   }
 }
@@ -101,9 +127,13 @@ function excludedPrefixes(topLevel: string, excludePaths: readonly string[]): st
  * Writes the working tree as a git tree object via a temporary index copy so the real index
  * and working tree stay untouched.
  */
-function writeWorkingTree(topLevel: string, excluded: readonly string[]): string | undefined {
+async function writeWorkingTree(
+  topLevel: string,
+  excluded: readonly string[],
+  signal: AbortSignal,
+): Promise<string | undefined> {
   const index = trimmed(
-    git(topLevel, ["rev-parse", "--path-format=absolute", "--git-path", "index"]),
+    await git(topLevel, ["rev-parse", "--path-format=absolute", "--git-path", "index"], signal),
   );
   if (index === undefined) {
     return undefined;
@@ -121,20 +151,27 @@ function writeWorkingTree(topLevel: string, excluded: readonly string[]): string
       }
     }
     const pathspec = [".", ...excluded.map((prefix) => `:(exclude,top,literal)${prefix}`)];
-    return git(topLevel, ["add", "-A", "--", ...pathspec], env) === undefined
+    return (await git(topLevel, ["add", "-A", "--", ...pathspec], signal, env)) === undefined
       ? undefined
-      : trimmed(git(topLevel, ["write-tree"], env));
+      : trimmed(await git(topLevel, ["write-tree"], signal, env));
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
   }
 }
 
-function comparisonBase(cwd: string, branch: string, head: string): TreeSnapshot["base"] {
-  const ref = trimmed(git(cwd, ["config", "--get", `branch.${branch}.gh-merge-base`]));
+async function comparisonBase(
+  cwd: string,
+  branch: string,
+  head: string,
+  signal: AbortSignal,
+): Promise<TreeSnapshot["base"]> {
+  const ref = trimmed(
+    await git(cwd, ["config", "--get", `branch.${branch}.gh-merge-base`], signal),
+  );
   if (ref === undefined) {
     return undefined;
   }
-  const commit = trimmed(git(cwd, ["merge-base", "--", ref, head]));
+  const commit = trimmed(await git(cwd, ["merge-base", "--", ref, head], signal));
   return commit === undefined ? undefined : { ref, commit };
 }
 
@@ -181,48 +218,59 @@ function intermediateOperation(
   return undefined;
 }
 
-function workingTree(
+async function workingTree(
   top: string,
   excluded: readonly string[],
   status: string | undefined,
-): string | undefined {
+  signal: AbortSignal,
+): Promise<string | undefined> {
   if (status === undefined) {
     return undefined;
   }
   if (status === "") {
-    const clean = trimmed(git(top, ["rev-parse", "--verify", "HEAD^{tree}"]));
+    const clean = trimmed(await git(top, ["rev-parse", "--verify", "HEAD^{tree}"], signal));
     if (clean !== undefined) {
       return clean;
     }
   }
-  return writeWorkingTree(top, excluded);
+  return writeWorkingTree(top, excluded, signal);
 }
 
-export function captureSnapshot(cwd: string, excludePaths: readonly string[]): TreeSnapshot {
-  const topLevel = trimmed(git(cwd, ["rev-parse", "--show-toplevel"]));
-  const gitDir = trimmed(git(cwd, ["rev-parse", "--absolute-git-dir"]));
+export async function captureSnapshot(
+  cwd: string,
+  excludePaths: readonly string[],
+  signal: AbortSignal,
+): Promise<TreeSnapshot> {
+  const topLevel = trimmed(await git(cwd, ["rev-parse", "--show-toplevel"], signal));
+  const gitDir = trimmed(await git(cwd, ["rev-parse", "--absolute-git-dir"], signal));
   if (topLevel === undefined || gitDir === undefined) {
     return NON_GIT;
   }
-  const branch = trimmed(git(topLevel, ["symbolic-ref", "--quiet", "HEAD"]))?.replace(
+  const branch = trimmed(await git(topLevel, ["symbolic-ref", "--quiet", "HEAD"], signal))?.replace(
     /^refs\/heads\//u,
     "",
   );
-  const head = trimmed(git(topLevel, ["rev-parse", "--verify", "HEAD"]));
+  const head = trimmed(await git(topLevel, ["rev-parse", "--verify", "HEAD"], signal));
   const base =
-    branch !== undefined && head !== undefined ? comparisonBase(topLevel, branch, head) : undefined;
-  const status = git(topLevel, [
-    "--no-optional-locks",
-    "status",
-    "--porcelain=v2",
-    "-z",
-    "--no-renames",
-    "--untracked-files=all",
-  ]);
+    branch !== undefined && head !== undefined
+      ? await comparisonBase(topLevel, branch, head, signal)
+      : undefined;
+  const status = await git(
+    topLevel,
+    [
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v2",
+      "-z",
+      "--no-renames",
+      "--untracked-files=all",
+    ],
+    signal,
+  );
   const intermediate = intermediateOperation(gitDir, head, status);
   const tree =
     intermediate === undefined
-      ? workingTree(topLevel, excludedPrefixes(topLevel, excludePaths), status)
+      ? await workingTree(topLevel, excludedPrefixes(topLevel, excludePaths), status, signal)
       : undefined;
   return {
     isGit: true,
@@ -248,12 +296,18 @@ function repoRelativeFiles(cwd: string, topLevel: string, rawNames: string): str
     .toSorted();
 }
 
-export function rewrittenHead(cwd: string, previous: TreeSnapshot, next: TreeSnapshot): boolean {
+export async function rewrittenHead(
+  cwd: string,
+  previous: TreeSnapshot,
+  next: TreeSnapshot,
+  signal: AbortSignal,
+): Promise<boolean> {
   return (
     previous.head !== undefined &&
     next.head !== undefined &&
     previous.head !== next.head &&
-    git(cwd, ["merge-base", "--is-ancestor", previous.head, next.head]) === undefined
+    (await git(cwd, ["merge-base", "--is-ancestor", previous.head, next.head], signal)) ===
+      undefined
   );
 }
 
@@ -285,17 +339,18 @@ function isUnreadableDelta(from: TreeSnapshot, to: TreeSnapshot): boolean {
   );
 }
 
-function runTreeDiff(input: {
+async function runTreeDiff(input: {
   readonly cwd: string;
   readonly top: string;
   readonly fromTree: string;
   readonly toTree: string;
   readonly excerptLimit: number;
-}): TreeDelta {
-  const { cwd, top, fromTree, toTree, excerptLimit } = input;
-  const names = git(top, ["diff", "--name-only", "-z", fromTree, toTree]);
-  const diff = git(top, ["diff", "--no-color", fromTree, toTree]);
-  const stat = git(top, ["diff", "--numstat", fromTree, toTree]);
+  readonly signal: AbortSignal;
+}): Promise<TreeDelta> {
+  const { cwd, top, fromTree, toTree, excerptLimit, signal } = input;
+  const names = await git(top, ["diff", "--name-only", "-z", fromTree, toTree], signal);
+  const diff = await git(top, ["diff", "--no-color", fromTree, toTree], signal);
+  const stat = await git(top, ["diff", "--numstat", fromTree, toTree], signal);
   if (names === undefined || diff === undefined || stat === undefined) {
     return UNREADABLE_DELTA;
   }
@@ -309,12 +364,13 @@ function runTreeDiff(input: {
   };
 }
 
-export function diffSnapshots(
+export async function diffSnapshots(
   cwd: string,
   from: TreeSnapshot,
   to: TreeSnapshot,
-  excerptLimit: number,
-): TreeDelta {
+  { excerptLimit, signal }: { readonly excerptLimit: number; readonly signal: AbortSignal },
+): Promise<TreeDelta> {
+  signal.throwIfAborted();
   if (!from.isGit && !to.isGit) {
     return EMPTY_DELTA;
   }
@@ -332,5 +388,6 @@ export function diffSnapshots(
     fromTree,
     toTree,
     excerptLimit,
+    signal,
   });
 }

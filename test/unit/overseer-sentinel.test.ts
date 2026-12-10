@@ -43,6 +43,7 @@ import {
   writeLiveOverseer,
 } from "../../src/agent/overseer.ts";
 import { read, runDirectory } from "../../src/agent/storage.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
 
@@ -149,9 +150,10 @@ function makeStreamRegistry(
 nodeDescribe("overseer-diff", () => {
   nodeIt(
     "tracks tracked and untracked changes across a single watermark without mutating git index",
-    (t) => {
+    async (t) => {
       const repo = initGitRepo(t);
-      const before = captureSnapshot(repo, []);
+      const { signal } = new AbortController();
+      const before = await captureSnapshot(repo, [], signal);
       assert.equal(before.isGit, true);
       assert.ok(before.tree !== undefined);
 
@@ -161,9 +163,9 @@ nodeDescribe("overseer-diff", () => {
       );
       fs.writeFileSync(path.join(repo, "src", "extra.ts"), "export const extra = true;\n");
 
-      const after = captureSnapshot(repo, []);
+      const after = await captureSnapshot(repo, [], signal);
       assert.ok(after.tree !== undefined);
-      const delta = diffSnapshots(repo, before, after, 10_000);
+      const delta = await diffSnapshots(repo, before, after, { excerptLimit: 10_000, signal });
       assert.deepEqual(delta.files, ["src/app.ts", "src/extra.ts"]);
       assert.ok(delta.diff.includes("+export const b = 3;"));
       assert.ok(delta.diff.includes("+export const extra = true;"));
@@ -173,10 +175,10 @@ nodeDescribe("overseer-diff", () => {
       const status = execFileSync("git", ["status", "--short"], { cwd: repo, encoding: "utf8" });
       assert.match(status, /\?\? src\/extra\.ts/u);
 
-      const cut = diffSnapshots(repo, before, after, 10);
+      const cut = await diffSnapshots(repo, before, after, { excerptLimit: 10, signal });
       assert.equal(cut.diffCommand, `git diff ${before.tree} ${after.tree}`);
 
-      const same = diffSnapshots(repo, after, after, 10_000);
+      const same = await diffSnapshots(repo, after, after, { excerptLimit: 10_000, signal });
       assert.deepEqual(same.files, []);
       assert.equal(same.diff, "");
     },
@@ -698,6 +700,81 @@ const settleEvent = {
 
 nodeDescribe("overseer sentinel checkpoints", () => {
   nodeIt(
+    "stops an in-flight Git snapshot and removes its temporary index",
+    {
+      skip: process.platform === "win32",
+      timeout: 10_000,
+    },
+    async (t) => {
+      const repo = initGitRepo(t);
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-stop-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "off" } });
+      const stop = new AbortController();
+      const sentinel = new OverseerSentinel({
+        base,
+        signal: stop.signal,
+        activeLaunch: () => launch,
+        activeRunBaseline: () => new Set<string>(),
+        isStopping: () => stop.signal.aborted,
+        queueCorrections: () => assert.fail("a stopped review cannot queue corrections"),
+      });
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: base,
+        configure: (pi) => sentinel.attach(pi),
+      });
+      t.after(() => native.dispose());
+      await sentinel.enter(native.pi, native.context);
+      const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
+      assert.ok(beforeSettle !== undefined);
+
+      const marker = path.join(base, "git-add-started");
+      fs.writeFileSync(
+        path.join(base, "git"),
+        `#!/bin/sh
+if [ "$1" = add ] && [ -n "$GIT_INDEX_FILE" ]; then
+  printf '%s\\n%s\\n' "$$" "$GIT_INDEX_FILE" > "$PI_TEST_GIT_MARKER.tmp"
+  mv "$PI_TEST_GIT_MARKER.tmp" "$PI_TEST_GIT_MARKER"
+  exec /bin/sleep 15
+fi
+PATH="$PI_TEST_ORIGINAL_PATH" exec git "$@"
+`,
+        { mode: 0o755 },
+      );
+      const originalPath = process.env.PATH ?? "";
+      process.env.PI_TEST_ORIGINAL_PATH = originalPath;
+      process.env.PI_TEST_GIT_MARKER = marker;
+      process.env.PATH = `${base}${path.delimiter}${originalPath}`;
+      fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const a = 2;\n");
+      const pending = Promise.resolve(beforeSettle(settleEvent, native.context));
+      try {
+        await waitFor(() => fs.existsSync(marker), "git add using the temporary index");
+        const [pid, index] = fs.readFileSync(marker, "utf8").trimEnd().split("\n");
+        assert.ok(pid !== undefined && index !== undefined);
+        assert.ok(fs.existsSync(index));
+        process.kill(Number(pid), 0);
+
+        stop.abort();
+
+        assert.equal(await pending, undefined);
+        assert.throws(() => process.kill(Number(pid), 0), { code: "ESRCH" });
+        assert.equal(fs.existsSync(path.dirname(index)), false);
+        assert.equal(
+          fs.existsSync(path.join(runDirectory(base, launch.id), "escalation.json")),
+          false,
+        );
+      } finally {
+        stop.abort();
+        process.env.PATH = originalPath;
+        delete process.env.PI_TEST_ORIGINAL_PATH;
+        delete process.env.PI_TEST_GIT_MARKER;
+        await pending;
+      }
+    },
+  );
+
+  nodeIt(
     "pauses once for early shape check on substantive edits, skips final_diff when unchanged, and publishes non-blocking notes",
     async (t) => {
       const repo = initGitRepo(t);
@@ -711,6 +788,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       });
       const sentinel = new OverseerSentinel({
         base,
+        signal: new AbortController().signal,
         activeLaunch: () => launch,
         activeRunBaseline: () => new Set<string>(),
         isStopping: () => stopping,
@@ -729,7 +807,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         await native.dispose();
       });
 
-      sentinel.enter(native.pi, native.context);
+      await sentinel.enter(native.pi, native.context);
       const haiku = makeModel("cloudflare-ai-gateway", "claude-haiku-5-5", false);
       const prompts: string[] = [];
       const streamReg = makeStreamRegistry([haiku], async (_model, prompt) => {
@@ -902,6 +980,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       });
       const sentinel = new OverseerSentinel({
         base,
+        signal: new AbortController().signal,
         activeLaunch: () => launch,
         activeRunBaseline: () => new Set<string>(),
         isStopping: () => stopping,
@@ -913,7 +992,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         configure: (pi) => sentinel.attach(pi),
       });
       t.after(() => native.dispose());
-      sentinel.enter(native.pi, native.context);
+      await sentinel.enter(native.pi, native.context);
       const requests: string[] = [];
       Object.assign(
         native.context.modelRegistry,
@@ -989,6 +1068,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       });
       const sentinel = new OverseerSentinel({
         base,
+        signal: new AbortController().signal,
         activeLaunch: () => launch,
         activeRunBaseline: () => new Set<string>(),
         isStopping: () => stopping,
@@ -1000,7 +1080,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         configure: (pi) => sentinel.attach(pi),
       });
       t.after(() => native.dispose());
-      sentinel.enter(native.pi, native.context);
+      await sentinel.enter(native.pi, native.context);
       const turnEnd = native.extensions[0]?.handlers.get("turn_end")?.[0];
       const settle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
       assert.ok(turnEnd !== undefined && settle !== undefined);
@@ -1064,6 +1144,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       });
       const sentinel = new OverseerSentinel({
         base,
+        signal: new AbortController().signal,
         activeLaunch: () => launch,
         activeRunBaseline: () => new Set<string>(),
         isStopping: () => stopping,
@@ -1075,7 +1156,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         configure: (pi) => sentinel.attach(pi),
       });
       t.after(() => native.dispose());
-      sentinel.enter(native.pi, native.context);
+      await sentinel.enter(native.pi, native.context);
       const turnEnd = native.extensions[0]?.handlers.get("turn_end")?.[0];
       assert.ok(turnEnd !== undefined);
       const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
@@ -1113,6 +1194,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
     const corrections: unknown[] = [];
     const sentinel = new OverseerSentinel({
       base,
+      signal: new AbortController().signal,
       activeLaunch: () => launch,
       activeRunBaseline: () => new Set<string>(),
       isStopping: () => false,
@@ -1160,6 +1242,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       });
       const sentinel = new OverseerSentinel({
         base,
+        signal: new AbortController().signal,
         activeLaunch: () => launch,
         activeRunBaseline: () => new Set<string>(),
         isStopping: () => stopping,
@@ -1178,7 +1261,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         await native.dispose();
       });
 
-      sentinel.enter(native.pi, native.context);
+      await sentinel.enter(native.pi, native.context);
       const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
       assert.ok(beforeSettle !== undefined);
 
@@ -1213,6 +1296,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       });
       const sentinel = new OverseerSentinel({
         base,
+        signal: new AbortController().signal,
         activeLaunch: () => launch,
         activeRunBaseline: () => new Set<string>(),
         isStopping: () => stopping,
@@ -1231,7 +1315,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         await native.dispose();
       });
 
-      sentinel.enter(native.pi, native.context);
+      await sentinel.enter(native.pi, native.context);
       const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
       assert.ok(beforeSettle !== undefined);
 
