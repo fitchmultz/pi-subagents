@@ -123,6 +123,38 @@ nodeTest("Stop queues a cooperative command for an unverified Windows actor", (t
   assert.equal(kill.mock.callCount(), 1);
 });
 
+nodeTest("Stop rejects before publication if a recorded native birth cannot be verified", (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-stop-birth-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const launch = usageLaunch(path.join(base, "child.jsonl"));
+  const directory = path.join(base, "run");
+  const pid = 12345;
+  const token = "recorded-actor";
+  write(path.join(directory, "actor.lock", "process.json"), {
+    pid,
+    token,
+    identity: "Fri Dec 4 12:10:00 2026 12345",
+  });
+  t.mock.property(process, "platform", "darwin");
+  t.mock.method(childProcess, "execFileSync", () => {
+    throw new Error("Native birth lookup unavailable");
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+  t.mock.method(process, "kill", (target: number, signal: number | string) => {
+    assert.equal(target, pid);
+    assert.equal(signal, 0, "birth failure must not authorize signaling");
+    return true;
+  });
+
+  assert.throws(() => requestStop(base, launch), /Cannot verify actor process identity/);
+  assert.equal(fs.existsSync(path.join(directory, "commands")), false);
+  assert.equal(fs.existsSync(path.join(directory, `stopping-${token}.json`)), false);
+});
+
 nodeTest(
   "native shell inventory reads publications once and ignores unpublished backing files",
   (t) => {

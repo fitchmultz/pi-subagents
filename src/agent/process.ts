@@ -368,14 +368,14 @@ export function requestStop(
   launch: Launch,
   onError?: (error: unknown) => void,
 ): { targets: (OwnedProcess | ActorIdentity)[]; command: string | undefined } {
-  const attempt = (operation: () => boolean): boolean => {
+  const attempt = (operation: () => boolean, preflight = true): boolean => {
     try {
       return operation();
     } catch (error) {
-      if (onError === undefined) {
+      if (preflight && onError === undefined) {
         throw error;
       }
-      onError(error);
+      onError?.(error);
       return false;
     }
   };
@@ -388,9 +388,11 @@ export function requestStop(
     attempt(() => verifyProcess(target)),
   );
   const local = process.platform === "win32" ? localActorAlive(identity) : undefined;
-  const extant = local ?? alive(identity);
-  // The actor checks the token before accepting the command. PID proof is only
-  // needed for an OS signal, not for delivery to that generation.
+  const unverified = identity.identity === "unverified";
+  // Preflight saved native identities before committing. An unverified PID may
+  // still receive a cooperative stop: the actor checks the command's token.
+  const signalable = local ?? attempt(() => !unverified && verifyProcess(identity));
+  const extant = local ?? (unverified ? alive(identity) : signalable);
   const command = extant
     ? enqueue(base, launch, { action: "stop", actorToken: identity.token })
     : undefined;
@@ -400,18 +402,16 @@ export function requestStop(
     });
   }
   const live: (OwnedProcess | ActorIdentity)[] = [...shellsToSignal];
-  if (local === true) {
-    // Windows SIGTERM is forceful. Allow cooperative stop before escalation.
+  if (signalable) {
     live.unshift(identity);
-  } else if (
-    extant &&
-    attempt(() => identity.identity !== "unverified" && verifyProcess(identity))
-  ) {
-    live.unshift(identity);
-    attempt(() => signalProcess(identity, "SIGTERM"));
   }
-  shellsToSignal.forEach((target) => {
-    attempt(() => signalProcess(target, "SIGTERM"));
+  live.forEach((target) => {
+    // A local Windows child gets time to cooperate before forceful escalation.
+    if (target !== identity || local !== true) {
+      // A birth can become unreadable after publication. Skip the signal, not
+      // the already committed stop or its caller's notification and timer.
+      attempt(() => signalProcess(target, "SIGTERM"), false);
+    }
   });
   return { targets: live, command };
 }
