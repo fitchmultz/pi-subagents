@@ -90,6 +90,9 @@ function psOptions(zone: string | undefined) {
 }
 
 function readPsFields(pid: number, fields: readonly string[], zone?: string): string | undefined {
+  if (process.platform === "win32") {
+    return undefined;
+  }
   try {
     return execFileSync(PS_COMMAND, psArguments(pid, fields), {
       ...psOptions(zone),
@@ -108,6 +111,9 @@ function observePsFields(
   fields: readonly string[],
   zone?: string,
 ): Promise<string | undefined> {
+  if (process.platform === "win32") {
+    return Promise.resolve(undefined);
+  }
   return new Promise((resolve) => {
     execFile(PS_COMMAND, psArguments(pid, fields), psOptions(zone), (error, stdout) => {
       resolve(error ? undefined : stdout.trim().replace(/\s+/g, " "));
@@ -121,6 +127,9 @@ const MONTHS = "JanFebMarAprMayJunJulAugSepOctNovDec";
 
 /** Only formats the local shell registrar can publish are eligible for removal. */
 export function isShellBirth(pid: number, identity: string): boolean {
+  if (process.platform === "win32") {
+    return false;
+  }
   return process.platform === "linux"
     ? isLinuxBirth(identity)
     : PS_IDENTITY.test(identity) && groupLeader(pid, identity) !== undefined;

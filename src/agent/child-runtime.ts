@@ -254,7 +254,12 @@ function rewriteLocalBash(
   directory: string,
   token: string,
 ): void {
-  if (event.toolName !== "bash" || typeof event.input.command !== "string") {
+  // Pi owns the native Windows shell lifetime; the registrar needs POSIX process groups.
+  if (
+    process.platform === "win32" ||
+    event.toolName !== "bash" ||
+    typeof event.input.command !== "string"
+  ) {
     return;
   }
   const owner = pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo;
