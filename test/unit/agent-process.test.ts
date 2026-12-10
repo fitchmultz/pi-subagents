@@ -12,11 +12,13 @@ import {
   ensureActor,
   observeAlive,
   ownIdentity,
+  requestStop,
   shells,
   signalProcess,
 } from "../../src/agent/process.ts";
 import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
-import { write } from "../../src/agent/storage.ts";
+import { commandSchema } from "../../src/agent/contracts.ts";
+import { read, write } from "../../src/agent/storage.ts";
 import { ParentCheck } from "../../src/agent/parent-check.ts";
 import {
   isChildProcessReplaced,
@@ -93,6 +95,32 @@ nodeTest("Windows actor liveness never uses ps or signals an unverified PID", as
   assert.equal(kill.mock.callCount(), 2);
   assert.equal(execSync.mock.callCount(), 0);
   assert.equal(exec.mock.callCount(), 0);
+});
+
+nodeTest("Stop queues a cooperative command for an unverified Windows actor", (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-windows-stop-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const launch = usageLaunch(path.join(base, "child.jsonl"));
+  const directory = path.join(base, "run");
+  const pid = 12345;
+  const token = "windows-actor";
+  write(path.join(directory, "actor.lock", "process.json"), { pid, token, identity: "unverified" });
+  t.mock.property(process, "platform", "win32");
+  const kill = t.mock.method(process, "kill", (target: number, signal: number | string) => {
+    assert.equal(target, pid);
+    assert.equal(signal, 0, "an unverified PID may only be probed");
+    return true;
+  });
+
+  const { command, targets } = requestStop(base, launch);
+  assert.ok(command !== undefined);
+  assert.deepEqual(targets, []);
+  const queued = read(path.join(directory, "commands", `${command}.json`), commandSchema);
+  assert.equal(queued?.action, "stop");
+  assert.equal(queued.actorToken, token);
+  assert.equal(queued.runId, launch.id);
+  assert.ok(fs.existsSync(path.join(directory, `stopping-${token}.json`)));
+  assert.equal(kill.mock.callCount(), 1);
 });
 
 nodeTest(

@@ -15,7 +15,7 @@ import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { processSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { conversation, enqueue, exclusivePublication, missing, read, write } from "./storage.ts";
-import { localActorAlive, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
+import { localActorAlive, signalLocalActor, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
 import { generation, handoffToken, parkedFile } from "./generation.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
@@ -342,7 +342,19 @@ export function verifyProcess(identity: OwnedProcess): boolean {
   }
   return true;
 }
-export function signalProcess(identity: OwnedProcess, signal: NodeJS.Signals): boolean {
+export function signalProcess(
+  identity: OwnedProcess | ActorIdentity,
+  signal: NodeJS.Signals,
+): boolean {
+  if (process.platform === "win32" && "directory" in identity) {
+    const signaled = signalLocalActor(identity, signal);
+    if (signaled !== undefined) {
+      return signaled;
+    }
+    if (identity.identity === "unverified") {
+      return false;
+    }
+  }
   if (!verifyProcess(identity)) {
     return false;
   }
@@ -355,7 +367,7 @@ export function requestStop(
   base: string,
   launch: Launch,
   onError?: (error: unknown) => void,
-): { targets: OwnedProcess[]; command: string | undefined } {
+): { targets: (OwnedProcess | ActorIdentity)[]; command: string | undefined } {
   const attempt = (operation: () => boolean): boolean => {
     try {
       return operation();
@@ -367,20 +379,38 @@ export function requestStop(
       return false;
     }
   };
-  const identity = inspectActorClaim(base, launch).process;
-  const targets = identity ? [identity, ...shells(base, launch, identity.token)] : [];
-  // Interactive Stop validates the whole set; shutdown reports and skips only ambiguous targets.
-  const live = targets.filter((target) => attempt(() => verifyProcess(target)));
-  const command =
-    identity && live.includes(identity)
-      ? enqueue(base, launch, { action: "stop", actorToken: identity.token })
-      : undefined;
-  if (identity && live.length > 0) {
+  const identity = actor(base, launch);
+  if (!identity) {
+    return { targets: [], command: undefined };
+  }
+  // Keep the native shell ledger preflight; an ambiguous shell is not a signal target.
+  const shellsToSignal = shells(base, launch, identity.token).filter((target) =>
+    attempt(() => verifyProcess(target)),
+  );
+  const local = process.platform === "win32" ? localActorAlive(identity) : undefined;
+  const extant = local ?? alive(identity);
+  // The actor checks the token before accepting the command. PID proof is only
+  // needed for an OS signal, not for delivery to that generation.
+  const command = extant
+    ? enqueue(base, launch, { action: "stop", actorToken: identity.token })
+    : undefined;
+  if (command !== undefined || shellsToSignal.length > 0) {
     write(path.join(conversation(base, launch), `stopping-${identity.token}.json`), {
       at: Date.now(),
     });
   }
-  live.forEach((target) => {
+  const live: (OwnedProcess | ActorIdentity)[] = [...shellsToSignal];
+  if (local === true) {
+    // Windows SIGTERM is forceful. Allow cooperative stop before escalation.
+    live.unshift(identity);
+  } else if (
+    extant &&
+    attempt(() => identity.identity !== "unverified" && verifyProcess(identity))
+  ) {
+    live.unshift(identity);
+    attempt(() => signalProcess(identity, "SIGTERM"));
+  }
+  shellsToSignal.forEach((target) => {
     attempt(() => signalProcess(target, "SIGTERM"));
   });
   return { targets: live, command };

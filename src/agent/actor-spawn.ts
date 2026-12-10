@@ -32,12 +32,20 @@ export function actorKey({ directory, token, pid }: ActorKey): string {
   return JSON.stringify([path.resolve(directory), token, pid]);
 }
 
-/** Only for observation. Signals always verify a fresh native birth. */
-export function localActorAlive(identity: ActorKey): boolean | undefined {
+function localActor(identity: ActorKey): ChildProcess | undefined {
   const child = localActors().get(actorKey(identity));
-  return child instanceof ChildProcess
-    ? child.exitCode === null && child.signalCode === null
-    : undefined;
+  return child instanceof ChildProcess ? child : undefined;
+}
+
+export function localActorAlive(identity: ActorKey): boolean | undefined {
+  const child = localActor(identity);
+  return child && child.exitCode === null && child.signalCode === null;
+}
+
+/** On Windows libuv signals the owned process handle, not a recycled PID. */
+export function signalLocalActor(identity: ActorKey, signal: NodeJS.Signals): boolean | undefined {
+  const child = localActor(identity);
+  return child && child.exitCode === null && child.signalCode === null && child.kill(signal);
 }
 
 function childEnvironment(launch: Launch): NodeJS.ProcessEnv {
