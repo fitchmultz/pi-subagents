@@ -153,6 +153,8 @@ class Actor {
         readonly baseline: ReadonlySet<string>;
         /** Set once the run stays open for the session's own background work. */
         wait?: BackgroundWait | undefined;
+        /** Set once terminal result saving begins; blocks late steering during async Git diffing. */
+        finalizing?: boolean;
       } = { kind: "idle" };
   private phase: ActorPhase = { kind: "unopened" };
   private stopPhase: StopPhase = { kind: "active" };
@@ -294,7 +296,20 @@ class Actor {
     baseline: ReadonlySet<string>,
   ): Promise<void> {
     const stopTelemetry = this.accounting.watch(this.base, launch, baseline);
+    const activeWork = () =>
+      this.work.kind === "running" && this.work.launch.id === launch.id ? this.work : undefined;
+    const setWait = (wait: BackgroundWait | undefined): void => {
+      const work = activeWork();
+      if (work) {
+        work.wait = wait;
+      }
+    };
     const save = async (error?: string): Promise<void> => {
+      const work = activeWork();
+      if (work) {
+        work.wait = undefined;
+        work.finalizing = true;
+      }
       const changedFiles = await this.sentinel.changedFiles(context.pi, context.ctx);
       saveResult(this.base, launch, {
         session,
@@ -321,10 +336,12 @@ class Actor {
           session,
           path.join(runDirectory(this.base, launch.id), "waiting.json"),
         );
-        if (this.work.kind === "running" && this.work.launch.id === launch.id) {
-          this.work.wait = wait;
+        setWait(wait);
+        try {
+          await wait.settled();
+        } finally {
+          setWait(undefined);
         }
-        await wait.settled();
       } else {
         await session.waitForIdle();
       }
@@ -395,11 +412,13 @@ class Actor {
       case "stop":
         return command.actorToken !== this.token;
       case "steer":
-        // An idle session takes guidance only while its run waits on background work.
+        // An idle session takes guidance only while its run waits on background work,
+        // and never after terminal result finalization starts.
         return (
           this.stopping ||
           this.work.kind !== "running" ||
           this.work.launch.id !== launch.id ||
+          this.work.finalizing === true ||
           (session.isIdle && this.work.wait === undefined)
         );
       case "run":
