@@ -69,11 +69,8 @@ try {
   if (flavor === "fork") {
     assert.equal(host.provenance.ref, process.env.PI_FORK_REF);
   }
-  /** @type {unknown} */
-  const manifest = JSON.parse(readFileSync(join(development, "package.json"), "utf8"));
-  assert.ok(isRecord(manifest) && isRecord(manifest.devDependencies));
-  const floor = manifest.devDependencies["@earendil-works/pi-coding-agent"];
-  assert.ok(typeof floor === "string" && semver.valid(floor) !== null);
+  // Keep this host requirement aligned with docs/reference.md, independent of the npm test pin.
+  const floor = "1.9.0";
   const version = semver.coerce(host.version);
   assert.ok(
     version !== null && semver.gte(version, floor),
