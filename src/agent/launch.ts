@@ -22,7 +22,7 @@ export interface LaunchContext {
   readonly model: ExtensionContext["model"];
   readonly modelRegistry: Pick<
     ExtensionContext["modelRegistry"],
-    "find" | "getAll" | "getAvailable"
+    "find" | "getAll" | "getAvailable" | "isUsingOAuth"
   >;
   readonly sessionManager: Pick<
     ExtensionContext["sessionManager"],
@@ -186,15 +186,21 @@ function optionalLaunchFields(options: {
   };
 }
 
-export function mayInvalidateCacheOnThinkingChange(
+function mayInvalidateCacheOnThinkingChange(
+  registry: ModelRegistryView | undefined,
   provider: string,
-  model?: { readonly provider: string; readonly compat?: unknown },
+  modelId: string,
 ): boolean {
-  if (provider === "chatgpt-rotate") {
+  // ChatGPT sign-in cannot use OpenAI's mid-conversation effort updates.
+  // Rotation may select a sign-in route even when the catalog advertises them.
+  if (registry === undefined || provider === "chatgpt-rotate") {
     return true;
   }
-  const compat = model !== undefined ? recordAt(model, "compat") : undefined;
-  return compat?.supportsMidConvoEffort !== true;
+  const model = registry.find(provider, modelId);
+  if (model === undefined || (provider === "openai" && registry.isUsingOAuth(model))) {
+    return true;
+  }
+  return recordAt(model, "compat")?.supportsMidConvoEffort !== true;
 }
 
 export function continuationThinkingDiagnostics(options: {
@@ -202,14 +208,13 @@ export function continuationThinkingDiagnostics(options: {
   readonly modelId: string;
   readonly previousThinking: ThinkingLevel;
   readonly nextThinking: ThinkingLevel | undefined;
-  readonly ctx?: Pick<ExtensionContext, "modelRegistry"> | undefined;
+  readonly ctx?: Pick<LaunchContext, "modelRegistry"> | undefined;
 }): string[] {
   const { provider, modelId, previousThinking, nextThinking, ctx } = options;
   if (nextThinking === undefined || nextThinking === previousThinking) {
     return [];
   }
-  const model = ctx?.modelRegistry.find(provider, modelId);
-  if (!mayInvalidateCacheOnThinkingChange(provider, model)) {
+  if (!mayInvalidateCacheOnThinkingChange(ctx?.modelRegistry, provider, modelId)) {
     return [];
   }
   return [
@@ -219,24 +224,29 @@ export function continuationThinkingDiagnostics(options: {
 
 function reportForkCacheDiagnostics(options: {
   readonly input: DelegateInput;
-  readonly parentModel: ExtensionContext["model"];
+  readonly context: LaunchContext;
   readonly parentThinking: ThinkingLevel;
   readonly selection: ReturnType<typeof selectedModel>;
   readonly onDiagnostic: ((message: string) => void) | undefined;
 }): void {
-  const { input, parentModel, parentThinking, selection, onDiagnostic } = options;
+  const { input, context, parentThinking, selection, onDiagnostic } = options;
+  const parentModel = context.model;
   if (input.context !== "fork" || parentModel === undefined || onDiagnostic === undefined) {
     return;
   }
   if (selection.model.provider !== parentModel.provider || selection.model.id !== parentModel.id) {
     onDiagnostic(
-      `Forking across models (${parentModel.provider}/${parentModel.id} -> ${selection.model.provider}/${selection.model.id}) invalidates 100% of parent prompt cache; prefer context: "fresh" or omit model.`,
+      `Forking across models (${parentModel.provider}/${parentModel.id} -> ${selection.model.provider}/${selection.model.id}) may miss the parent prompt cache; prefer context: "fresh" or omit model.`,
     );
     return;
   }
   if (
     selection.thinking !== parentThinking &&
-    mayInvalidateCacheOnThinkingChange(selection.model.provider, selection.model)
+    mayInvalidateCacheOnThinkingChange(
+      context.modelRegistry,
+      selection.model.provider,
+      selection.model.id,
+    )
   ) {
     onDiagnostic(
       `Changing thinking (${parentThinking} -> ${selection.thinking}) on fork with ${selection.model.provider}/${selection.model.id} may invalidate parent prompt cache.`,
@@ -273,7 +283,7 @@ export async function prepareLaunch(options: {
   );
   reportForkCacheDiagnostics({
     input,
-    parentModel: context.model,
+    context,
     parentThinking: thinking,
     selection,
     onDiagnostic: options.onDiagnostic,

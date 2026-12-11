@@ -10,7 +10,7 @@ import type { Launch, Result } from "../../src/agent/contracts.ts";
 import { executionCwd, initializeCwd } from "../../src/agent/cwd.ts";
 import { loadSDK, packageRoot } from "../../src/agent/host.ts";
 import {
-  mayInvalidateCacheOnThinkingChange,
+  continuationThinkingDiagnostics,
   prepareLaunch,
   resolveTargetTrust,
 } from "../../src/agent/launch.ts";
@@ -700,7 +700,7 @@ nodeTest(
 );
 
 nodeTest(
-  "prepareLaunch and mayInvalidateCacheOnThinkingChange emit non-blocking fork and continuation cache-mismatch diagnostics",
+  "fork and continuation cache diagnostics account for the active authentication route",
   async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-diag-"));
     const manager = SessionManager.create(root, path.join(root, "sessions"));
@@ -739,8 +739,9 @@ nodeTest(
       api: "openai-codex-responses",
       compat: { supportsMidConvoEffort: true },
     };
-    const models = [geminiModel, codexMidEffortModel, chatgptRotateModel];
-    const makeCtx = (parentModel: typeof geminiModel) => ({
+    const openai = { ...codexMidEffortModel, provider: "openai", api: "openai-responses" };
+    const models = [geminiModel, codexMidEffortModel, chatgptRotateModel, openai];
+    const makeCtx = (parentModel: typeof geminiModel, oauth = false) => ({
       cwd: root,
       isProjectTrusted: () => true,
       model: parentModel,
@@ -749,11 +750,12 @@ nodeTest(
           models.find((m) => m.provider === provider && m.id === id),
         getAll: () => models,
         getAvailable: () => models,
+        isUsingOAuth: () => oauth,
       },
       sessionManager: native.context.sessionManager,
     });
 
-    // 1. Cross-model fork emits 100% cache-invalidation warning.
+    // 1. Cross-model fork warns about likely cache loss.
     const crossDiag: string[] = [];
     await prepareLaunch({
       input: { prompt: "Fork across models", context: "fork", model: "openai-codex/gpt-6.2-sol" },
@@ -766,7 +768,7 @@ nodeTest(
       onDiagnostic: (msg) => crossDiag.push(msg),
     });
     assert.equal(crossDiag.length, 1);
-    assert.match(crossDiag[0] ?? "", /invalidates 100% of parent prompt cache/u);
+    assert.match(crossDiag[0] ?? "", /may miss the parent prompt cache/u);
 
     // 2. Same-model fork with thinking mismatch on Gemini (lacks supportsMidConvoEffort) emits warning.
     const geminiThinkingDiag: string[] = [];
@@ -822,13 +824,20 @@ nodeTest(
     });
     assert.deepEqual(cleanDiag, []);
 
-    // 5. Direct helper checks for continuation routes (confirmed safe vs unknown/missing model).
-    assert.equal(mayInvalidateCacheOnThinkingChange("openai-codex", codexMidEffortModel), false);
-    assert.equal(mayInvalidateCacheOnThinkingChange("chatgpt-rotate", chatgptRotateModel), true);
-    assert.equal(mayInvalidateCacheOnThinkingChange("google", geminiModel), true);
-    assert.equal(mayInvalidateCacheOnThinkingChange("google-ai-ultra"), true);
-    assert.equal(mayInvalidateCacheOnThinkingChange("custom-provider"), true);
-    assert.equal(mayInvalidateCacheOnThinkingChange("openai-codex"), true);
-    assert.equal(mayInvalidateCacheOnThinkingChange("chatgpt-rotate"), true);
+    // Sign-in and API keys share the same OpenAI catalog entry.
+    const warnings = (model: typeof geminiModel, oauth: boolean) =>
+      continuationThinkingDiagnostics({
+        provider: model.provider,
+        modelId: model.id,
+        previousThinking: "low",
+        nextThinking: "high",
+        ctx: makeCtx(model, oauth),
+      });
+    assert.equal(warnings(openai, true).length, 1);
+    assert.deepEqual(warnings(openai, false), []);
+    assert.deepEqual(warnings(codexMidEffortModel, true), []);
+    assert.equal(warnings(chatgptRotateModel, false).length, 1);
+    assert.equal(warnings(geminiModel, false).length, 1);
+    assert.equal(warnings({ ...openai, id: "missing" }, false).length, 1);
   },
 );
