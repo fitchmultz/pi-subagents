@@ -29,7 +29,7 @@ function fixture(t: TestContext) {
 function parkedFixture(
   dir: string,
   launch: Launch,
-  { bytes = 4096, ageMs = 0, settled = true } = {},
+  { bytes = 4096, ageMs = 0, settled = true, malformedResult = false } = {},
 ) {
   const token = "parked-generation";
   const authority = path.join(dir, "parked.json");
@@ -40,8 +40,15 @@ function parkedFixture(
   fs.utimesSync(state, now / 1000, (now - ageMs) / 1000);
   write(authority, { token, state, digest: "digest", sessionId: launch.sessionId, leafId: null });
   write(path.join(dir, "launch.json"), launch);
-  if (settled) {
+  if (malformedResult) {
     write(path.join(dir, "result.json"), {});
+  } else if (settled) {
+    write(path.join(dir, "result.json"), {
+      id: launch.id,
+      owner: launch.owner,
+      status: "completed",
+      endedAt: now,
+    });
   }
   return { authority, state, token };
 }
@@ -133,12 +140,21 @@ nodeTest("adopting a journal removes orphaned snapshots in the actor directory",
 });
 
 const dayMs = 24 * 60 * 60_000;
-for (const condition of ["fresh", "unsettled", "live", "pending", "parking", "successor"]) {
+for (const condition of [
+  "fresh",
+  "unsettled",
+  "malformed-result",
+  "live",
+  "pending",
+  "parking",
+  "successor",
+]) {
   nodeTest(`preserves a ${condition} parked snapshot`, (t) => {
     const { base, launch, runDir } = fixture(t);
     const { authority, state, token } = parkedFixture(runDir, launch, {
       ageMs: condition === "fresh" ? dayMs / 2 : 2 * dayMs,
       settled: condition !== "unsettled",
+      malformedResult: condition === "malformed-result",
     });
     if (condition === "live") {
       write(path.join(runDir, "actor.lock", "process.json"), { ...ownIdentity(), token });

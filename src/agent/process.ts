@@ -17,6 +17,7 @@ import { hasErrorCode } from "../shared/unknown.ts";
 import {
   admissionSchema,
   processSchema,
+  resultSchema,
   type Launch,
   type Parked,
   type ProcessIdentity,
@@ -737,9 +738,13 @@ function expiredParkingFile(
     return undefined;
   }
   const latestDir = runDirectory(base, latest(base, launch).id);
-  return fs.existsSync(path.join(latestDir, "result.json")) && !hasPendingCommands(dir)
-    ? file
-    : undefined;
+  let settled = false;
+  try {
+    settled = read(path.join(latestDir, "result.json"), resultSchema) !== undefined;
+  } catch {
+    return undefined;
+  }
+  return settled && !hasPendingCommands(dir) ? file : undefined;
 }
 
 function pruneObservedParking(
