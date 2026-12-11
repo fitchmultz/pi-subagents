@@ -125,12 +125,14 @@ function resolveContinuationCwd(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   input: RunsInput,
-): string {
+): string | undefined {
   if (input.cwd !== undefined) {
-    return resolveDelegatedCwd(parentExecutionCwd(ownerCtx), input.cwd, "Continuation");
+    const target = resolveDelegatedCwd(parentExecutionCwd(ownerCtx), input.cwd, "Continuation");
+    // An alias requests a reset, not a new path to inherit the existing project's trust.
+    return sameDirectory(target, launch.cwd) ? launch.cwd : target;
   }
   assertSpawnCwd(launch.cwd, "Saved child");
-  return launch.cwd;
+  return undefined;
 }
 
 function assertRetryOverridesUnchanged(
@@ -271,13 +273,13 @@ async function continueSettled(
   const { base, shutdown, ctx } = ownerCtx;
   const targetCwd = resolveContinuationCwd(ownerCtx, launch, input);
   parkFailure(base, launch);
-  const cwdChanged = !sameDirectory(targetCwd, launch.cwd);
+  const cwdChanged = targetCwd !== undefined && targetCwd !== launch.cwd;
   const trusted = cwdChanged
     ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
     : undefined;
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
-    cwd: input.cwd === undefined ? undefined : targetCwd,
+    cwd: targetCwd,
     trusted,
     readOnly: input.readOnly,
     thinking: input.thinking,

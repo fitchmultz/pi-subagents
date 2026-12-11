@@ -4610,14 +4610,18 @@ try {
       );
       assert.notEqual(lastRequest().pid, seed?.childPid);
       const resident = lastRequest().pid;
+      const alias = path.join(root, "child-alias");
+      fs.symlinkSync(child, alias, "dir");
       const reset = await settled(
         await call(
           "agent_runs",
-          { action: "continue", id: runDetails(continued).id, prompt: "CWD_RESET", cwd: child },
+          { action: "continue", id: runDetails(continued).id, prompt: "CWD_RESET", cwd: alias },
           "reset-child-to-launch-c",
         ),
       );
       assert.equal(reset.isError, false, JSON.stringify(reset));
+      fs.unlinkSync(alias);
+      assert.equal(runDetails(reset).cwd, child, "the saved launch path outlives the alias");
       assert.equal(lastRequest().pid, resident, "resetting the execution cwd reuses the hot actor");
       assert.match(runDetails(reset).output?.text ?? "", /CHILD_C/);
       assert.doesNotMatch(runDetails(reset).output?.text ?? "", /CHANGED_D/);
