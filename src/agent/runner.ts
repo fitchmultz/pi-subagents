@@ -17,7 +17,7 @@ import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadSDK, rememberSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
-import { initializeCwd, sameDirectory } from "./cwd.ts";
+import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
@@ -327,12 +327,15 @@ class Actor {
   }
   private async submitPrompt(
     { session, context }: LiveActor,
-    prompt: string,
+    launch: Launch,
     nativeTurn: ReturnType<typeof observeNativeTurn>,
     onStarted: () => void,
   ): Promise<void> {
     for (;;) {
       const settlements = nativeTurn.settlements;
+      if (launch.explicitCwd === true) {
+        selectCwd(context.pi, context.ctx, launch.cwd);
+      }
       await this.sentinel.enter(context.pi, context.ctx);
       // Native wake turns can start during the entry snapshot. Join them before submitting.
       for (let idle = nativeTurn.waiting(); idle !== undefined; idle = nativeTurn.waiting()) {
@@ -345,7 +348,7 @@ class Actor {
       }
       const admission = { started: false };
       try {
-        await session.prompt(prompt, {
+        await session.prompt(launch.prompt, {
           expandPromptTemplates: false,
           preflightResult: (disposition) => {
             if (disposition === "started") {
@@ -397,7 +400,7 @@ class Actor {
           throw new Error(refusal);
         }
         this.applyLaunchThinking(session, launch);
-        await this.submitPrompt(actor, launch.prompt, nativeTurn, () => {
+        await this.submitPrompt(actor, launch, nativeTurn, () => {
           work.baseline = boundary;
           stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
         });

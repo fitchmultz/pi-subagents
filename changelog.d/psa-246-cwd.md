@@ -1,0 +1,1 @@
+- Continuing a child with an explicit working directory now resets the child's `change_dir` selection even in its original checkout. On Fitch Pi, waking a child after a move restores the working state it parked in the new directory.

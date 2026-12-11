@@ -138,11 +138,13 @@ results. A retained ambiguous launch claim prevents accidental duplicate launch;
 missing session state is an error, not permission to start a different chat.
 When resuming a settled run, `agent_runs({ action: "continue", id, prompt, cwd, readOnly, thinking })`
 can override `cwd` (for example moving a warm recon child into a new worktree or
-resuming after its original worktree was deleted—stopping any live resident actor
-in the old directory before queueing the new run), `readOnly` (`false` to promote
+resuming after its original worktree was deleted), `readOnly` (`false` to promote
 a `readOnly: true` recon child into implementation, `true` to lock down editing),
 and `thinking` (for example raising `"low"` to `"high"`, with a non-blocking
 cache-invalidation diagnostic on routes lacking mid-conversation effort support).
+Omit `cwd` to keep the child's `change_dir` selection. Passing `cwd` explicitly
+selects that directory even when it matches the original launch directory.
+A move to another project directory replaces the resident actor before the new prompt runs.
 `cwd`, `readOnly`, and `thinking` overrides are valid only with `action: "continue"` on settled runs.
 If a handoff saved a run but failed before admission, retry `continue` with the
 exact same prompt after its actor and owned shells have exited. This resumes the

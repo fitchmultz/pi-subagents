@@ -136,7 +136,18 @@ export function initializeCwd(
   if (existing !== undefined && sameDirectory(existing.cwd, cwd)) {
     return;
   }
-  if (hasOwner(pi) || fs.realpathSync(current) !== fs.realpathSync(ctx.cwd)) {
+  selectCwd(pi, ctx, cwd, current);
+  write(marker, { cwd });
+}
+
+/** An explicit continuation can reset a branch selection even in the original project. */
+export function selectCwd(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  cwd: string,
+  current?: string,
+): void {
+  if (hasOwner(pi) || !sameDirectory(current ?? executionCwd(pi, ctx), ctx.cwd)) {
     const request: Request = { sessionManager: ctx.sessionManager, path: cwd };
     pi.events.emit("pi-change-working-dir:set-execution-cwd", request);
     const selected = reply(request);
@@ -146,5 +157,4 @@ export function initializeCwd(
   } else if (fs.realpathSync(ctx.cwd) !== fs.realpathSync(cwd)) {
     throw new Error("Native child directory does not match launch cwd.");
   }
-  write(marker, { cwd });
 }

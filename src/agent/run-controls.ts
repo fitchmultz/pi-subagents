@@ -277,7 +277,8 @@ async function continueSettled(
     : undefined;
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
-    ...(cwdChanged ? { cwd: targetCwd, trusted } : {}),
+    cwd: input.cwd === undefined ? undefined : targetCwd,
+    trusted,
     readOnly: input.readOnly,
     thinking: input.thinking,
   });

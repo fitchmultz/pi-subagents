@@ -222,6 +222,7 @@ export const launchSchema = obj(
     predecessor: opt(str()),
     owner: str(),
     cwd: str(),
+    explicitCwd: opt(bool()),
     agentDir: str(),
     sdk: str(),
     entry: str(),

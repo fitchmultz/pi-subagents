@@ -172,6 +172,7 @@ function buildSuccessorLaunch(input: {
     predecessor: launch.id,
     prompt,
     cwd: opts.cwd ?? launch.cwd,
+    explicitCwd: opts.cwd !== undefined,
     trusted: opts.trusted ?? launch.trusted,
     thinking: opts.thinking ?? launch.thinking,
     createdAt: Date.now(),
