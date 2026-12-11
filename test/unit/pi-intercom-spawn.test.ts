@@ -13,7 +13,11 @@ import { once } from "node:events";
 import { fork, spawn } from "node:child_process";
 import { Worker } from "node:worker_threads";
 import { syncBuiltinESMExports } from "node:module";
-import { brokerPidRecord, isBrokerPidReused } from "../../src/pi-intercom/broker/pid.ts";
+import {
+  BrokerPublication,
+  brokerPidRecord,
+  isBrokerPidReused,
+} from "../../src/pi-intercom/broker/pid.ts";
 import {
   brokerPackageVersion,
   compareVersions,
@@ -43,6 +47,40 @@ nodeTest("broker PID records keep the PID first and append the installed version
   assert.equal(record.trimEnd().split("\n").at(-1), `version ${String(manifest.version)}`);
   assert.equal(isBrokerPidReused(process.pid, record), false);
 });
+
+nodeTest(
+  "macOS cleanup sees a fresh live PID file, never a touch of a replacement owner's file",
+  { skip: process.platform !== "darwin" },
+  (t) => {
+    t.mock.timers.enable({ apis: ["setInterval"] });
+    fs.mkdirSync(pidDir, { recursive: true });
+    const dir = fs.mkdtempSync(path.join(pidDir, "publication-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const pid = path.join(dir, "broker.pid");
+    const bound = path.join(dir, "candidate");
+    writeFileSync(bound, "");
+    const publication = new BrokerPublication(pid, path.join(dir, "broker.sock"), bound);
+    publication.publish();
+    const original = readFileSync(pid, "utf8");
+    const published = fs.statSync(pid).mtimeMs;
+    const day = 86_400_000;
+    fs.utimesSync(pid, 1, published / 1000);
+    t.mock.timers.tick(day);
+    const refreshed = fs.statSync(pid);
+    assert.ok(refreshed.atimeMs > Date.now() - day);
+    // Node's futimes converts the publication timestamp to microseconds.
+    assert.ok(Math.abs(refreshed.mtimeMs - published) < 0.002);
+    assert.equal(readFileSync(pid, "utf8"), original);
+    fs.renameSync(pid, path.join(dir, "previous"));
+    writeFileSync(pid, "next owner");
+    fs.utimesSync(pid, 1, 1);
+    t.mock.timers.tick(day);
+    assert.equal(fs.statSync(pid).atimeMs, 1000);
+    assert.equal(fs.statSync(pid).mtimeMs, 1000);
+    publication.remove();
+    assert.equal(readFileSync(pid, "utf8"), "next owner");
+  },
+);
 
 nodeTest("broker release ordering is numeric and follows semver prerelease precedence", () => {
   const ordered = [

@@ -5,6 +5,7 @@ import { errorMessage, hasErrorCode } from "../../shared/unknown.ts";
 import {
   closeSync,
   fstatSync,
+  futimesSync,
   lstatSync,
   linkSync,
   openSync,
@@ -231,6 +232,7 @@ export class BrokerPublication {
   private readonly identity: BigIntStats;
   private readonly temp: string;
   private readonly pidFd: number;
+  private readonly refresh?: NodeJS.Timeout;
 
   constructor(pidPath: string, socketPath: string, boundPath: string) {
     this.pidPath = pidPath;
@@ -239,6 +241,21 @@ export class BrokerPublication {
     this.identity = lstatSync(boundPath, { bigint: true });
     this.temp = candidatePaths(pidPath, process.pid).pidTempPath;
     this.pidFd = this.stagePid();
+    if (process.platform === "darwin") {
+      // tmp_cleaner requires old atime, mtime AND ctime. Refresh access on our own
+      // descriptor (the path can change owners), preserving mtime for PID reuse checks.
+      const published = fstatSync(this.pidFd).mtimeMs / 1000;
+      this.refresh = setInterval(
+        () => {
+          try {
+            futimesSync(this.pidFd, new Date(), published);
+          } catch (error) {
+            console.error(`Could not refresh broker PID file: ${errorMessage(error)}`);
+          }
+        },
+        12 * 60 * 60 * 1000,
+      ).unref();
+    }
   }
 
   private stagePid(): number {
@@ -308,6 +325,7 @@ export class BrokerPublication {
   }
 
   remove(): void {
+    clearInterval(this.refresh);
     const pid = fstatSync(this.pidFd, { bigint: true });
     removeEndpoint(this.socketPath, this.identity);
     removeEndpoint(this.boundPath, this.identity);
