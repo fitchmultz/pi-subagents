@@ -302,7 +302,7 @@ nodeTest(
   },
 );
 
-for (const mode of ["preflight", "preflight-settled"]) {
+for (const mode of ["preflight", "preflight-settled", "preflight-user"]) {
   nodeTest(
     `an explicit cwd reset keeps wake and delegated writes separate (${mode})`,
     { timeout: 30_000 },

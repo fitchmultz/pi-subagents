@@ -182,6 +182,7 @@ class Actor {
         readonly kind: "running";
         readonly launch: Launch;
         readonly task: Promise<void>;
+        pendingEntry?: boolean;
         error?: string;
         /** Journal boundary captured immediately before the delegated prompt. */
         baseline?: ReadonlySet<string>;
@@ -326,23 +327,19 @@ class Actor {
     }
     return undefined;
   }
-  /** Pi has reserved the user turn here. Custom wakes never enter this hook. */
-  private async beforeUserStart(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+  /** Pi awaits agent_start before the first request. Only our prompt can arm this hook. */
+  private async agentStart(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
     const work = this.work;
-    if (
-      work.kind !== "running" ||
-      work.launch.explicitCwd !== true ||
-      work.baseline !== undefined ||
-      work.finalizing === true
-    ) {
+    if (work.kind !== "running" || work.pendingEntry !== true) {
       return;
     }
+    work.pendingEntry = false;
     try {
+      // Another turn may have taken and released the slot during async preflight.
       this.stoppingController.signal.throwIfAborted();
       selectCwd(pi, ctx, work.launch.cwd);
       await this.sentinel.enter(pi, ctx);
     } catch (error) {
-      // Pi reports hook errors and continues. Abort before any request can use the wrong cwd.
       work.error = errorText(error);
       ctx.abort();
     }
@@ -362,7 +359,10 @@ class Actor {
       }
       this.stoppingController.signal.throwIfAborted();
       const settlements = nativeTurn.settlements;
-      if (launch.explicitCwd !== true) {
+      if (launch.explicitCwd === true) {
+        // Select while idle so the native directory owner builds the prompt in this checkout.
+        selectCwd(context.pi, context.ctx, launch.cwd);
+      } else {
         await this.sentinel.enter(context.pi, context.ctx);
       }
       // Native wake turns can start during the entry snapshot. Join them before submitting.
@@ -429,6 +429,7 @@ class Actor {
         this.applyLaunchThinking(session, launch);
         await this.submitPrompt(actor, launch, nativeTurn, () => {
           work.baseline = boundary;
+          work.pendingEntry = launch.explicitCwd === true;
           stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
         });
         if (!this.stopping && reporting(session)) {
@@ -678,7 +679,7 @@ class Actor {
         token: this.token,
         activeLaunch: () => this.activeLaunch(),
         saved: parked.saved,
-        beforeUserStart: (pi, ctx) => this.beforeUserStart(pi, ctx),
+        agentStart: (pi, ctx) => this.agentStart(pi, ctx),
         started: (pi, ctx) => {
           started = { pi, ctx };
         },

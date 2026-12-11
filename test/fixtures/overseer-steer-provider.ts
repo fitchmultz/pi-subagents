@@ -27,16 +27,24 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     : undefined;
   const changed = Promise.withResolvers<undefined>();
   const joined = Promise.withResolvers<undefined>();
-  const preflight = mode === "preflight" || mode === "preflight-settled";
+  const preflight = mode.startsWith("preflight");
   if (preflight) {
     let triggered = false;
-    pi.on("input", async (event) => {
+    pi.on("input", async (event, ctx) => {
       if (event.text === "AUDIT_EDIT_AFTER_WAKE" && !triggered) {
         triggered = true;
-        pi.sendMessage(
-          { customType: "audit-wake", content: "AUDIT_NATIVE_WAKE", display: false },
-          { triggerTurn: true },
-        );
+        if (mode === "preflight-user") {
+          pi.events.emit("pi-change-working-dir:set-execution-cwd", {
+            sessionManager: ctx.sessionManager,
+            path: wakeDirectory,
+          });
+          pi.sendUserMessage("AUDIT_NATIVE_WAKE");
+        } else {
+          pi.sendMessage(
+            { customType: "audit-wake", content: "AUDIT_NATIVE_WAKE", display: false },
+            { triggerTurn: true },
+          );
+        }
         await changed.promise;
       }
     });
@@ -68,7 +76,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
   pi.on("agent_settled", () => {
     if (wasWake) {
       fs.writeFileSync(markerPath("wake-settled"), "");
-      if (mode === "preflight-settled") {
+      if (preflight && mode !== "preflight") {
         setImmediate(() => changed.resolve(undefined));
       }
     } else if (mode !== "entry") {
@@ -78,18 +86,21 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
       fs.writeFileSync(markerPath("arm-git"), "");
     }
   });
+  const wakeWrite = async () => {
+    if (mode === "preflight") {
+      // Let the delegated preflight lose the idle slot, then finish a relative tool call.
+      changed.resolve(undefined);
+      await joined.promise;
+    }
+    return fauxAssistantMessage([
+      fauxToolCall("write", { path: "wake.md", content: "Wake edit.\n" }),
+    ]);
+  };
   const respond = async (context: TranscriptContext) => {
     const lastMessage = context.messages.at(-1);
     if (lastMessage?.role === "toolResult") {
       if (preflight && wasWake && lastMessage.toolName === "change_dir") {
-        if (mode === "preflight") {
-          // Let the delegated preflight lose the idle slot, then finish a relative tool call.
-          changed.resolve(undefined);
-          await joined.promise;
-        }
-        return fauxAssistantMessage([
-          fauxToolCall("write", { path: "wake.md", content: "Wake edit.\n" }),
-        ]);
+        return wakeWrite();
       }
       return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
     }
@@ -97,6 +108,9 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     wasWake = hasMessage(input, "AUDIT_NATIVE_WAKE");
     if (wasWake) {
       fs.writeFileSync(markerPath("wake-streaming"), "");
+      if (mode === "preflight-user") {
+        return wakeWrite();
+      }
       if (mode === "entry") {
         const deadline = Date.now() + 9_000;
         while (!fs.existsSync(markerPath("actor-joined-wake")) && Date.now() < deadline) {
