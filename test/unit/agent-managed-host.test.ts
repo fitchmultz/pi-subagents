@@ -195,6 +195,9 @@ nodeTest("first-turn agent tools join managed readiness and attachment publicati
     managedHost: { owner: { pid: process.pid }, ready: ready.promise },
     tools: [],
     executeTool: () => Promise.reject(new Error("Unexpected nested tool call")),
+    runInBackground: () => {
+      throw new Error("Unexpected background tool call");
+    },
   };
   const extension = fixture.extensions[0];
   assert.ok(extension);
