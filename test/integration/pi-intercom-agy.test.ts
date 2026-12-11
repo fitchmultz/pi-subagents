@@ -612,7 +612,7 @@ nodeTest(
   },
 );
 
-function mockReclaimWatch(
+function mockReclaimTriggers(
   t: TestContext,
   watch: (
     dir: string,
@@ -623,9 +623,12 @@ function mockReclaimWatch(
   const watcher = t.mock.method(fs, "watch", watch);
   syncBuiltinESMExports();
   deferCleanup(t, () => {
+    // Restore real timers before publishing built-in exports, even on early failure.
+    t.mock.timers.reset();
     watcher.mock.restore();
     syncBuiltinESMExports();
   });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   return watcher;
 }
 
@@ -646,10 +649,9 @@ nodeTest(
     assert.equal(socketA, socketPath);
 
     // Exercise the fallback deterministically. The next test isolates watcher delivery.
-    const watch = mockReclaimWatch(t, () => {
+    const watch = mockReclaimTriggers(t, () => {
       throw new Error("Directory watching unavailable");
     });
-    t.mock.timers.enable({ apis: ["setTimeout"] });
 
     // A second hub for the same Language Server must not steal or unlink the live socket.
     const socketB = await hubB.start();
@@ -732,13 +734,11 @@ nodeTest(
 
     const watch = fs.watch;
     let notify: (() => void) | undefined;
-    mockReclaimWatch(t, (dir, options, listener) => {
+    // Only the watcher may trigger a retry in this test; the fallback clock never advances.
+    mockReclaimTriggers(t, (dir, options, listener) => {
       notify = () => listener("rename", path.basename(socketPath));
       return watch(dir, options);
     });
-    deferCleanup(t, () => t.mock.timers.reset());
-    // Only the watcher may trigger a retry in this test; the fallback clock never advances.
-    t.mock.timers.enable({ apis: ["setTimeout"] });
     const hub = new AgyBridgeHub(lsPid);
     deferCleanup(t, () => hub.close());
     assert.equal(await hub.start(), null);
