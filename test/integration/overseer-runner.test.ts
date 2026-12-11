@@ -11,6 +11,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { fileURLToPath } from "node:url";
 import {
   escalationSchema,
+  launchSchema,
   resultSchema,
   type Escalation,
   type Launch,
@@ -18,7 +19,8 @@ import {
 } from "../../src/agent/contracts.ts";
 import { resolveActiveEscalation } from "../../src/agent/overseer-pause.ts";
 import { publishAttachment } from "../../src/agent/attachment.ts";
-import { ensureActor, ownIdentity } from "../../src/agent/process.ts";
+import { actor, alive, ensureActor, ownIdentity } from "../../src/agent/process.ts";
+import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { stopRun } from "../../src/agent/shutdown.ts";
 import {
   enqueue,
@@ -30,6 +32,7 @@ import {
 } from "../../src/agent/storage.ts";
 import { notifications } from "../../src/agent/notifications.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
+import { record, text } from "../support/assertions.ts";
 import { nativeSdkRoot } from "../support/native-sdk.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -94,9 +97,13 @@ async function launchChild(
     readonly repo: string;
     readonly worktree?: string;
     readonly prompt: string;
+    readonly model?: string;
+    readonly thinking?: Launch["thinking"];
     readonly readOnly?: boolean;
     readonly judge?: string;
+    readonly structuralCheckpoints?: boolean;
     readonly ownerContext?: string;
+    readonly laneReuse?: boolean;
   },
 ) {
   const owner = "owner-int";
@@ -119,8 +126,14 @@ async function launchChild(
 
   const prevRepo = process.env.OVERSEER_TEST_REPO;
   const prevLog = process.env.OVERSEER_TEST_SKEPTIC_LOG;
+  const prevLane = process.env.OVERSEER_TEST_LANE_REUSE;
   process.env.OVERSEER_TEST_REPO = options.worktree ?? options.repo;
   process.env.OVERSEER_TEST_SKEPTIC_LOG = skepticLog;
+  if (options.laneReuse === true) {
+    process.env.OVERSEER_TEST_LANE_REUSE = "1";
+  } else {
+    delete process.env.OVERSEER_TEST_LANE_REUSE;
+  }
   t.after(() => {
     if (prevRepo === undefined) {
       delete process.env.OVERSEER_TEST_REPO;
@@ -131,6 +144,11 @@ async function launchChild(
       delete process.env.OVERSEER_TEST_SKEPTIC_LOG;
     } else {
       process.env.OVERSEER_TEST_SKEPTIC_LOG = prevLog;
+    }
+    if (prevLane === undefined) {
+      delete process.env.OVERSEER_TEST_LANE_REUSE;
+    } else {
+      process.env.OVERSEER_TEST_LANE_REUSE = prevLane;
     }
   });
 
@@ -157,14 +175,15 @@ async function launchChild(
     prompt: options.prompt,
     context: "fresh",
     provider: "overseer-fixture",
-    model: "native-overseer",
-    thinking: "off",
+    model: options.model ?? "native-overseer",
+    thinking: options.thinking ?? "off",
     trusted: true,
     ...(options.readOnly === true ? { readOnly: true } : {}),
     ...(options.ownerContext !== undefined ? { ownerContext: options.ownerContext } : {}),
     overseer: {
       enabled: true,
       judge: options.judge ?? "overseer-skeptic-fixture/grounded-skeptic",
+      ...(options.structuralCheckpoints === true ? { structuralCheckpoints: true } : {}),
     },
     createdAt: Date.now(),
   };
@@ -206,7 +225,7 @@ for (const mode of ["entry", "exit"] as const) {
       if (mode === "entry") {
         git.arm();
       }
-      const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", readOnly: true });
+      const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", judge: "off" });
       await git.wait("git-blocked");
       await git.wait("wake-streaming");
       if (mode === "exit") {
@@ -245,7 +264,12 @@ nodeTest(
     const worktree = makeGitRepo(t);
     const git = holdGitSnapshot(repo, "entry");
     fs.writeFileSync(git.marker("wake-cwd"), worktree);
-    const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", judge: "off" });
+    const run = await launchChild(t, {
+      repo,
+      prompt: "AUDIT_DELEGATED_RUN",
+      judge: "off",
+      structuralCheckpoints: true,
+    });
     assert.equal((await until(run.readRes, "initial delegated result")).status, "completed");
 
     const next = successor(run.base, run.launch, "AUDIT_EDIT_AFTER_WAKE");
@@ -284,7 +308,7 @@ nodeTest(
   async (t) => {
     const repo = makeGitRepo(t);
     const git = holdGitSnapshot(repo, "timeout");
-    const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", readOnly: true });
+    const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", judge: "off" });
     await git.wait("git-blocked");
     const result = await until(run.readRes, "terminal result despite stalled Git", 5_000);
     assert.equal(result.status, "completed");
@@ -325,6 +349,7 @@ nodeTest(
       worktree,
       prompt: "Implement 60-second timer in src/timer.ts",
       ownerContext: "Owner rule: use a 60-second check interval.",
+      structuralCheckpoints: true,
     });
 
     // 1. Early shape check pause after touching 2 files.
@@ -422,6 +447,7 @@ nodeTest(
       worktree,
       prompt: "SAME_TURN_REPOSITORY_SWITCH",
       judge: "off",
+      structuralCheckpoints: true,
     });
 
     const boundary = await until(() => run.readEsc() ?? run.readRes(), "first review or result");
@@ -447,7 +473,12 @@ nodeTest(
   async (t) => {
     const repo = makeGitRepo(t);
     const worktree = makeGitRepo(t);
-    const run = await launchChild(t, { repo, worktree, prompt: "VERIFY_IN_OTHER_REPOSITORY" });
+    const run = await launchChild(t, {
+      repo,
+      worktree,
+      prompt: "VERIFY_IN_OTHER_REPOSITORY",
+      structuralCheckpoints: true,
+    });
     const shape = await until(run.readEsc, "shape check in the first repo");
     assert.equal(shape.kind, "shape_check");
     assert.equal(shape.reviewedWorktree, fs.realpathSync(repo));
@@ -499,5 +530,331 @@ nodeTest(
     const result = await until(run.readRes, "completion after error steer");
     assert.equal(result.status, "completed");
     assert.equal(run.readOut(), "RECOVERED_AFTER_ERROR_STEER");
+  },
+);
+
+nodeTest(
+  "promotes a hot resident readOnly/low child to writable/high and cleanly replaces the actor on cwd change",
+  { timeout: 45_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const worktree = makeGitRepo(t);
+    const run = await launchChild(t, {
+      repo,
+      prompt: "PROMOTE_RECON",
+      model: "native-overseer-reasoning",
+      thinking: "low",
+      readOnly: true,
+      judge: "off",
+      laneReuse: true,
+    });
+
+    const firstResult = await until(run.readRes, "initial readOnly recon completion");
+    assert.equal(firstResult.status, "completed", firstResult.error);
+    assert.equal(run.readOut(), "LANE_RESULT:BLOCKED:REASONING=low");
+    assert.equal(fs.existsSync(path.join(repo, "recon-attempt.txt")), false);
+
+    const firstActor = actor(run.base, run.launch);
+    assert.ok(firstActor !== undefined && alive(firstActor), "expected hot resident actor");
+
+    // 1. Promote same hot resident child in-place: readOnly: false + thinking: "high".
+    const ownerCtx = {
+      base: run.base,
+      owner: run.launch.owner,
+      shutdown: new AbortController().signal,
+      executionCwd: () => repo,
+      activeOverseer: () => ({ enabled: true as const, judge: "off" }),
+      scanCompletions: () => undefined,
+      report: () => undefined,
+    };
+    const promotedReply = await executeOwnerRuns(ownerCtx, {
+      action: "continue",
+      id: run.launch.id,
+      prompt: "PROMOTE_IMPLEMENT",
+      readOnly: false,
+      thinking: "high",
+    });
+    const promotedId = text(record(promotedReply.details).id);
+    const promotedDir = runDirectory(run.base, promotedId);
+    const promotedResult = await until(
+      () => read(path.join(promotedDir, "result.json"), resultSchema),
+      "promoted implementation completion",
+    );
+    assert.equal(promotedResult.status, "completed", promotedResult.error);
+    assert.equal(
+      fs.readFileSync(path.join(promotedDir, "output.txt"), "utf8"),
+      "LANE_RESULT:WRITTEN:REASONING=high",
+    );
+    assert.equal(fs.readFileSync(path.join(repo, "implemented.txt"), "utf8"), "reasoning=high\n");
+    assert.equal(actor(run.base, run.launch)?.token, firstActor.token, "same hot actor reused");
+
+    // 2. Continue the still-hot resident child into a NEW worktree cwd: old actor must exit BEFORE new run starts.
+    const movedReply = await executeOwnerRuns(ownerCtx, {
+      action: "continue",
+      id: promotedId,
+      prompt: "PROMOTE_NEW_CWD",
+      cwd: worktree,
+    });
+    const movedId = text(record(movedReply.details).id);
+    const movedDir = runDirectory(run.base, movedId);
+    const movedResult = await until(
+      () => read(path.join(movedDir, "result.json"), resultSchema),
+      "cwd-changed continuation completion",
+    );
+    assert.equal(movedResult.status, "completed", movedResult.error);
+    assert.equal(
+      fs.readFileSync(path.join(movedDir, "output.txt"), "utf8"),
+      "LANE_RESULT:WRITTEN:REASONING=high",
+    );
+    assert.equal(
+      fs.readFileSync(path.join(worktree, "moved-worktree.txt"), "utf8"),
+      "reasoning=high\n",
+    );
+    assert.equal(fs.existsSync(path.join(repo, "moved-worktree.txt")), false);
+    assert.notEqual(
+      actor(run.base, run.launch)?.token,
+      firstActor.token,
+      "new actor spawned in target cwd",
+    );
+  },
+);
+
+nodeTest(
+  "runner gracefully stops without admitting or failing a mismatched-cwd run command so a fresh actor admits it",
+  { timeout: 30_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const worktree = makeGitRepo(t);
+    const run = await launchChild(t, {
+      repo,
+      prompt: "PROMOTE_RECON",
+      model: "native-overseer-reasoning",
+      thinking: "low",
+      readOnly: true,
+      judge: "off",
+      laneReuse: true,
+    });
+    assert.equal((await until(run.readRes, "initial completion")).status, "completed");
+    const oldActor = actor(run.base, run.launch);
+    assert.ok(oldActor !== undefined && alive(oldActor), "expected live old-cwd actor");
+
+    // Directly enqueue a mismatched-cwd successor WITHOUT calling requestStop first.
+    const next = successor(run.base, run.launch, "PROMOTE_NEW_CWD", {
+      cwd: worktree,
+      readOnly: false,
+      thinking: "medium",
+    });
+    assert.ok(next !== undefined);
+    enqueue(run.base, next, { action: "run" });
+
+    // Old-cwd actor must stop itself cleanly without writing an admission receipt or failing next.
+    await until(() => (!alive(oldActor) ? true : undefined), "old-cwd actor graceful exit", 10_000);
+    assert.equal(
+      fs.existsSync(
+        path.join(runDirectory(run.base, run.launch.rootId), "admissions", `${next.id}.json`),
+      ),
+      false,
+    );
+    assert.equal(fs.existsSync(path.join(runDirectory(run.base, next.id), "result.json")), false);
+
+    // Spawning the replacement actor in worktree admits and completes next cleanly.
+    await ensureActor(run.base, next);
+    const nextDir = runDirectory(run.base, next.id);
+    const nextResult = await until(
+      () => read(path.join(nextDir, "result.json"), resultSchema),
+      "replacement actor completion",
+    );
+    assert.equal(nextResult.status, "completed", nextResult.error);
+    assert.equal(
+      fs.readFileSync(path.join(worktree, "moved-worktree.txt"), "utf8"),
+      "reasoning=medium\n",
+    );
+    assert.equal(fs.existsSync(path.join(repo, "moved-worktree.txt")), false);
+  },
+);
+
+nodeTest(
+  "a losing concurrent continue with cwd change cannot stop the winner's live run",
+  { timeout: 30_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const worktree = makeGitRepo(t);
+    const run = await launchChild(t, {
+      repo,
+      prompt: "PROMOTE_RECON",
+      model: "native-overseer-reasoning",
+      thinking: "low",
+      readOnly: true,
+      judge: "off",
+      laneReuse: true,
+    });
+    assert.equal((await until(run.readRes, "initial completion")).status, "completed");
+
+    const ownerCtx = {
+      base: run.base,
+      owner: run.launch.owner,
+      shutdown: new AbortController().signal,
+      executionCwd: () => repo,
+      activeOverseer: () => ({ enabled: true as const, judge: "off" }),
+      scanCompletions: () => undefined,
+      report: () => undefined,
+    };
+    const [first, second] = await Promise.all([
+      executeOwnerRuns(ownerCtx, {
+        action: "continue",
+        id: run.launch.id,
+        prompt: "PROMOTE_NEW_CWD",
+        cwd: worktree,
+        readOnly: false,
+      }),
+      executeOwnerRuns(ownerCtx, {
+        action: "continue",
+        id: run.launch.id,
+        prompt: "PROMOTE_NEW_CWD",
+        cwd: worktree,
+        readOnly: false,
+      }),
+    ]);
+    const receipts = [
+      text(record(first.details).receipt),
+      text(record(second.details).receipt),
+    ].toSorted((a, b) => a.localeCompare(b));
+    assert.deepEqual(receipts, ["continuation", "existing-successor"]);
+
+    const winnerId = text(
+      (record(first.details).receipt === "continuation"
+        ? record(first.details)
+        : record(second.details)
+      ).id,
+    );
+    const winnerDir = runDirectory(run.base, winnerId);
+    const winnerResult = await until(
+      () => read(path.join(winnerDir, "result.json"), resultSchema),
+      "winner completion",
+    );
+    assert.equal(winnerResult.status, "completed", winnerResult.error);
+    assert.equal(fs.existsSync(path.join(worktree, "moved-worktree.txt")), true);
+    assert.equal(fs.existsSync(path.join(repo, "moved-worktree.txt")), false);
+  },
+);
+
+nodeTest(
+  "idle wakes retain the latest continuation's readOnly state in both directions without reverting to initial launch",
+  { timeout: 45_000 },
+  async (t) => {
+    for (const scenario of [
+      { initialReadOnly: false, continuedReadOnly: true, expectedIdle: "BLOCKED" },
+      { initialReadOnly: true, continuedReadOnly: false, expectedIdle: "WRITTEN" },
+    ] as const) {
+      const repo = makeGitRepo(t);
+      const run = await launchChild(t, {
+        repo,
+        prompt: "PROMOTE_RECON",
+        model: "native-overseer-reasoning",
+        thinking: "low",
+        readOnly: scenario.initialReadOnly,
+        judge: "off",
+        laneReuse: true,
+      });
+      assert.equal((await until(run.readRes, "initial completion")).status, "completed");
+
+      const ownerCtx = {
+        base: run.base,
+        owner: run.launch.owner,
+        shutdown: new AbortController().signal,
+        executionCwd: () => repo,
+        activeOverseer: () => ({ enabled: true as const, judge: "off" }),
+        scanCompletions: () => undefined,
+        report: () => undefined,
+      };
+      const continued = await executeOwnerRuns(ownerCtx, {
+        action: "continue",
+        id: run.launch.id,
+        prompt: "LANE_IDLE_PREP",
+        readOnly: scenario.continuedReadOnly,
+      });
+      const continuedId = text(record(continued.details).id);
+      const continuedDir = runDirectory(run.base, continuedId);
+      const continuedResult = await until(
+        () => read(path.join(continuedDir, "result.json"), resultSchema),
+        "continuation completion",
+      );
+      assert.equal(continuedResult.status, "completed", continuedResult.error);
+
+      // Now that the actor is idle after the continuation settled, trigger an idle wake that attempts write.
+      const triggerFile = path.join(repo, ".git", "trigger-idle-wake");
+      const resultFile = path.join(repo, ".git", "idle-wake-result");
+      fs.writeFileSync(triggerFile, "");
+      const verdict = await until(
+        () => (fs.existsSync(resultFile) ? fs.readFileSync(resultFile, "utf8") : undefined),
+        "idle wake write verdict",
+      );
+      assert.equal(verdict, scenario.expectedIdle);
+      assert.equal(
+        fs.existsSync(path.join(repo, "idle-wake.txt")),
+        scenario.expectedIdle === "WRITTEN",
+      );
+    }
+  },
+);
+
+nodeTest(
+  "hot readOnly: true -> readOnly: false promotion initializes overseer baseline and audits promoted edits with live skeptic",
+  { timeout: 30_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const run = await launchChild(t, {
+      repo,
+      prompt: "PROMOTE_RECON",
+      model: "native-overseer-reasoning",
+      thinking: "low",
+      readOnly: true,
+      ownerContext: "Owner rule: use a 60-second check interval.",
+      laneReuse: true,
+    });
+    const firstResult = await until(run.readRes, "initial readOnly completion");
+    assert.equal(firstResult.status, "completed", firstResult.error);
+    assert.equal(run.readOut(), "LANE_RESULT:BLOCKED:REASONING=low");
+    assert.equal(fs.existsSync(run.skepticLog), false);
+
+    const ownerCtx = {
+      base: run.base,
+      owner: run.launch.owner,
+      shutdown: new AbortController().signal,
+      executionCwd: () => repo,
+      activeOverseer: () => ({
+        enabled: true as const,
+        judge: "overseer-skeptic-fixture/grounded-skeptic",
+      }),
+      scanCompletions: () => undefined,
+      report: () => undefined,
+    };
+    const promoted = await executeOwnerRuns(ownerCtx, {
+      action: "continue",
+      id: run.launch.id,
+      prompt: "PROMOTE_SKEPTIC_WRITE",
+      readOnly: false,
+      thinking: "high",
+    });
+    const promotedId = text(record(promoted.details).id);
+    const promotedDir = runDirectory(run.base, promotedId);
+    const esc = await until(
+      () => read(path.join(promotedDir, "escalation.json"), escalationSchema),
+      "skeptic pause on promoted edit",
+    );
+    assert.equal(esc.kind, "skeptic");
+    const [firstFinding] = esc.findings ?? [];
+    assert.ok(firstFinding !== undefined);
+    assert.equal(firstFinding.file, "src/timer.ts");
+    assert.equal(firstFinding.excerpt, "export const INTERVAL_MS = 5 * 60_000;");
+
+    const promotedLaunch = read(path.join(promotedDir, "launch.json"), launchSchema);
+    assert.ok(promotedLaunch !== undefined);
+    assert.ok(resolveActiveEscalation(run.base, promotedLaunch, "approved") !== undefined);
+    const promotedResult = await until(
+      () => read(path.join(promotedDir, "result.json"), resultSchema),
+      "promoted completion after skeptic approval",
+    );
+    assert.equal(promotedResult.status, "completed", promotedResult.error);
   },
 );

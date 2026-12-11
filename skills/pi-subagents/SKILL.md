@@ -27,25 +27,40 @@ Supply the complete prompt: relevant original requirements, settled decisions or
 readable references, scope and files, authority and non-goals, verification venue,
 expected result, and stop boundary. Do not rely on a hidden profile to add them.
 
-Use `context: "fresh"` (the default) for independent work, especially multi-turn loops:
-each turn of a fork carries the parent transcript again. Use `context: "fork"` for a
-short follow-up that needs the parent's active conversation and can reuse its prompt
-cache before it expires. Antigravity has no native Pi journal to fork; use fresh context.
-A forked child still cannot delegate or ask interactive user questions. Optional
-`cwd`, `model`, and `thinking` are explicit launch overrides; do not change global
-auth/model settings to implement an override. `thinking` accepts `off`, `minimal`,
-`low`, `medium`, `high`, `xhigh`, or `max`. Omit it to inherit the parent's effort.
-Pass `readOnly: true` for research, audits, or review children to disable file-editing
-tools (`edit`, `write`, `replace_text`, `write_files`, `apply_patch`) and limit `notes`
-to `list`, `read`, and `search`. Shell commands are not OS-sandboxed.
+Use `context: "fresh"` (the default) for independent parallel lanes or fresh
+cross-family adversarial review: each turn of a fork carries the parent transcript
+again. Use `context: "fork"` only for a short follow-up on the same model while
+the parent is warm (<200K) so it can reuse the parent's prompt cache; never fork
+across models (different models invalidate 100% of parent prompt cache). Antigravity
+has no native Pi journal to fork; use fresh context.
+A forked child still cannot delegate or ask interactive user questions.
+
+Prefer **parallel lane reuse (N agents, not 2N)**: spawn N parallel lane children
+inheriting the parent model (omit `model`). If a lane needs recon first, launch it
+with `readOnly: true` and lower `thinking` (for example `"low"`), then promote that
+same warm child into implementation via
+`agent_runs({ action: "continue", id, readOnly: false, thinking: "high", cwd, prompt })`
+instead of spawning a second cold implementer.
+
+Optional `cwd`, `model`, and `thinking` are explicit launch overrides; do not change
+global auth/model settings to implement an override. `thinking` accepts `off`,
+`minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Omit it to inherit the
+parent's effort.
+Pass `readOnly: true` for research, audits, review, or the recon phase of a lane to
+disable file-editing tools (`edit`, `write`, `replace_text`, `write_files`,
+`apply_patch`) and limit `notes` to `list`, `read`, and `search`. Shell commands are
+not OS-sandboxed.
 When `/overseer` mode is active, no delegation contract is
 required: editing children work freely in plain English (prefer isolated worktrees),
-pause at natural checkpoints (early shape check, grounded skeptic findings with quoted
-hunks, tool-error loops, and pre-ship final diff), and send non-blocking heads-up notes
-for minor smells. On the main session, the same grounded skeptic also checks `delegate`,
-steering prompts, and high-impact shell commands (PR merges, pushes, publishes, deploys,
-destructive git) against owner messages before execution, blocking only when it quotes
-both the owner's instruction and the offending action verbatim. Omitted `model` and `thinking` follow normal `delegate` inheritance
+pause on grounded skeptic findings with quoted hunks (mid-run and pre-ship) and
+tool-error loops (plus early `shape_check` and unconditional `final_diff` when
+`subagents.overseer.structuralCheckpoints: true` is opted in), and send non-blocking
+heads-up notes for minor smells. Read-only children skip git worktree snapshots while
+still catching tool-error loops. On the main session, the same grounded skeptic also
+checks `delegate`, steering prompts, and high-impact shell commands (PR merges, pushes,
+publishes, deploys, destructive git) against owner messages before execution, blocking
+only when it quotes both the owner's instruction and the offending action verbatim.
+Omitted `model` and `thinking` follow normal `delegate` inheritance
 unless `/overseer-model` (or `subagents.overseer.model`) configures a default child model.
 Pi clamps the child's effort to its model capabilities without changing the parent.
 `model:"provider/model:thinking"` uses Pi's native suffix resolver when the host
@@ -71,10 +86,14 @@ invocation exits after its final turn and stops any remaining children.
 - A run stays `running` while its child waits on its own background work; `list`
   and `inspect` show what it waits on, and `stop` cancels that work.
 - `continue` steers a live/paused child or resumes a completed child conversation
-  as an immutable successor (keeping its saved effort). On a paused overseer
-  checkpoint, omit `prompt` to approve and resume cleanly, or supply `prompt` to
-  steer with corrections before the child's next turn. When resuming a settled run
-  whose original directory was deleted, pass `cwd` to resume in an existing directory.
+  as an immutable successor. On a settled run, `continue` can also override
+  `readOnly` (`false` to promote a recon child into implementation, `true` to
+  lock down editing), `thinking` (for example `"low"` to `"high"`), and `cwd`
+  (for example moving into a new worktree or replacing a deleted directory);
+  live steering and unadmitted retries keep the active run's `readOnly`,
+  `thinking`, and `cwd`. On a paused overseer checkpoint, omit `prompt` to
+  approve and resume cleanly, or supply `prompt` to steer with corrections
+  before the child's next turn.
 - `stop` requests termination (and releases any active checkpoint pause). Inspect
   actual process evidence; request acceptance does not prove actor or command exit.
 

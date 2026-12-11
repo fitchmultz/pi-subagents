@@ -132,6 +132,27 @@ export interface SuccessorOptions {
   readonly cwd?: string | undefined;
   /** Overrides inherited project trust on the successor when `cwd` changes. */
   readonly trusted?: boolean | undefined;
+  /** Overrides inherited read-only flag on the successor (`false` clears it). */
+  readonly readOnly?: boolean | undefined;
+  /** Overrides inherited thinking level on the successor. */
+  readonly thinking?: Launch["thinking"] | undefined;
+}
+
+function resolveSuccessorReadOnly(
+  inherited: boolean | undefined,
+  override: boolean | undefined,
+): true | undefined {
+  if (override === undefined) {
+    return inherited === true ? true : undefined;
+  }
+  return override ? true : undefined;
+}
+
+function resolveSuccessorOverseer(
+  inherited: OverseerLaunch | undefined,
+  override: OverseerLaunch | null | undefined,
+): OverseerLaunch | undefined {
+  return override === undefined ? inherited : (override ?? undefined);
 }
 
 function buildSuccessorLaunch(input: {
@@ -140,20 +161,28 @@ function buildSuccessorLaunch(input: {
   readonly prompt: string;
   readonly options: SuccessorOptions | undefined;
 }): Launch {
-  const { launch, id, prompt, options } = input;
-  const { overseer: inheritedOverseer, ...rest } = launch;
-  const overseer =
-    options?.overseer === undefined ? inheritedOverseer : (options.overseer ?? undefined);
-  return {
+  const { launch, id, prompt } = input;
+  const opts = input.options ?? {};
+  const { overseer: inheritedOverseer, readOnly: inheritedReadOnly, ...rest } = launch;
+  const overseer = resolveSuccessorOverseer(inheritedOverseer, opts.overseer);
+  const readOnly = resolveSuccessorReadOnly(inheritedReadOnly, opts.readOnly);
+  const next: Launch = {
     ...rest,
     id,
     predecessor: launch.id,
     prompt,
-    ...(options?.cwd !== undefined ? { cwd: options.cwd } : {}),
-    ...(options?.trusted !== undefined ? { trusted: options.trusted } : {}),
-    ...(overseer !== undefined ? { overseer } : {}),
+    cwd: opts.cwd ?? launch.cwd,
+    trusted: opts.trusted ?? launch.trusted,
+    thinking: opts.thinking ?? launch.thinking,
     createdAt: Date.now(),
   };
+  if (readOnly === true) {
+    next.readOnly = true;
+  }
+  if (overseer !== undefined) {
+    next.overseer = overseer;
+  }
+  return next;
 }
 
 export function successor(

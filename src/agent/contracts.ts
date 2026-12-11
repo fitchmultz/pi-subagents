@@ -26,6 +26,7 @@ export const overseerLaunchSchema = obj(
   {
     enabled: lit(true),
     judge: opt(str({ minLength: 1 })),
+    structuralCheckpoints: opt(bool()),
   },
   { open: true },
 );
@@ -36,6 +37,7 @@ export const overseerLiveStateSchema = obj(
     version: lit(1),
     enabled: bool(),
     judge: str({ minLength: 1 }),
+    structuralCheckpoints: opt(bool()),
     updatedAt: num(),
   },
   { open: true },
@@ -261,6 +263,7 @@ export const processSchema = obj(
   {
     ...processIdentityFields,
     token: str(),
+    cwd: opt(str()),
   },
   { open: true },
 );

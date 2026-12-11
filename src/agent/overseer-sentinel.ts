@@ -158,6 +158,51 @@ function structuralTurnPayload(
   };
 }
 
+function buildEscalation(
+  launch: Launch,
+  current: RunSentinelState,
+  payload: PausePayload,
+  review: WorktreeReview | undefined,
+): Escalation {
+  const common = {
+    id: randomUUID(),
+    runId: launch.id,
+    owner: launch.owner,
+    at: Date.now(),
+    pauseNumber: current.pauses,
+    kind: payload.kind,
+    ...(payload.model !== undefined ? { model: payload.model } : {}),
+    ...(payload.toolErrorTurns !== undefined ? { toolErrorTurns: payload.toolErrorTurns } : {}),
+    steers: current.steers,
+  };
+  if (review === undefined) {
+    return {
+      ...common,
+      summary: payload.summary,
+      changedFiles: [],
+      diffExcerpt: "",
+      diffDigest: "non-git",
+      since: "entry",
+    };
+  }
+  return {
+    ...common,
+    summary:
+      review.snapshot.intermediate === undefined
+        ? payload.summary
+        : `Intermediate worktree state: ${review.snapshot.intermediate}. Review after resolution; no finished diff is available.`,
+    reviewedWorktree: review.top,
+    comparisonBase: review.base,
+    ...findingEvidence(payload.findings, review),
+    changedFiles: [...review.focus.files],
+    diffExcerpt: review.focus.diff.slice(0, ESCALATION_EXCERPT_CHARS),
+    diffDigest: review.snapshot.tree ?? "non-git",
+    since: review.checkout.acknowledged ? "checkpoint" : review.checkout.since,
+    ...(review.focus.stat !== "" ? { stat: review.focus.stat } : {}),
+    ...(review.focus.diffCommand !== undefined ? { diffCommand: review.focus.diffCommand } : {}),
+  };
+}
+
 export class OverseerSentinel {
   private state: RunSentinelState | undefined;
   private pause: EscalationPause | undefined;
@@ -192,7 +237,7 @@ export class OverseerSentinel {
 
   async enter(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
     const launch = this.options.activeLaunch();
-    if (this.canReview(launch)) {
+    if (this.canReview(launch) && launch.readOnly !== true) {
       await this.untilStopped(() =>
         this.ensureState(launch).worktrees.select(executionCwd(pi, ctx)),
       );
@@ -200,8 +245,9 @@ export class OverseerSentinel {
   }
 
   changedFiles(pi: ExtensionAPI, ctx: ExtensionContext): Promise<string[] | undefined> {
+    const launch = this.options.activeLaunch();
     const state = this.state;
-    if (state?.runId !== this.options.activeLaunch().id) {
+    if (launch.readOnly === true || state?.runId !== launch.id) {
       return Promise.resolve(undefined);
     }
     // Best effort even on a normal exit, and always inside the stop escalation window.
@@ -237,36 +283,12 @@ export class OverseerSentinel {
   private async pauseForParent(
     launch: Launch,
     payload: PausePayload,
-    review: WorktreeReview,
+    review: WorktreeReview | undefined,
   ): Promise<EscalationAnswer> {
-    const { snapshot, focus: delta } = review;
     const current = this.ensureState(launch);
     current.pauses += 1;
     current.toolErrors.clear();
-    const escalation: Escalation = {
-      id: randomUUID(),
-      runId: launch.id,
-      owner: launch.owner,
-      at: Date.now(),
-      pauseNumber: current.pauses,
-      kind: payload.kind,
-      summary:
-        snapshot.intermediate === undefined
-          ? payload.summary
-          : `Intermediate worktree state: ${snapshot.intermediate}. Review after resolution; no finished diff is available.`,
-      reviewedWorktree: review.top,
-      comparisonBase: review.base,
-      ...(payload.model !== undefined ? { model: payload.model } : {}),
-      ...findingEvidence(payload.findings, review),
-      ...(payload.toolErrorTurns !== undefined ? { toolErrorTurns: payload.toolErrorTurns } : {}),
-      changedFiles: [...delta.files],
-      diffExcerpt: delta.diff.slice(0, ESCALATION_EXCERPT_CHARS),
-      diffDigest: snapshot.tree ?? "non-git",
-      since: review.checkout.acknowledged ? "checkpoint" : review.checkout.since,
-      ...(delta.stat !== "" ? { stat: delta.stat } : {}),
-      ...(delta.diffCommand !== undefined ? { diffCommand: delta.diffCommand } : {}),
-      steers: current.steers,
-    };
+    const escalation = buildEscalation(launch, current, payload, review);
     const pause = new EscalationPause(launch.id);
     this.pause = pause;
     const answer = await pause
@@ -288,9 +310,44 @@ export class OverseerSentinel {
     return answer;
   }
 
+  private recordAnswerHistory(
+    current: RunSentinelState,
+    review: WorktreeReview | undefined,
+    payload: PausePayload,
+    decision: "steered" | "approved",
+  ): void {
+    current.history.push(
+      review === undefined
+        ? `#${current.pauses} ${payload.kind} ${decision} (read-only)`
+        : `#${current.pauses} ${payload.kind} ${decision} in ${review.top} (${review.base}): ${review.focus.files.join(", ")}`,
+    );
+  }
+
+  private applyCorrections(commands: readonly SteerCommand[]): void {
+    const current = this.state;
+    if (current === undefined || commands.length === 0) {
+      return;
+    }
+    current.steers += 1;
+    for (const { id, prompt } of commands) {
+      current.admittedCorrections.set(id, { prompt, checkpoint: current.pauses });
+    }
+    this.options.queueCorrections(commands);
+  }
+
+  private releasePause(launch: Launch, review: WorktreeReview | undefined): void {
+    if (isJudgeDisabled(this.options.base, launch)) {
+      clearJudgeUnavailable(this.options.base, launch.id);
+    }
+    const checkout = review?.checkout;
+    if (checkout !== undefined) {
+      checkout.skeptic = undefined;
+    }
+  }
+
   private async applyAnswer(
     launch: Launch,
-    review: WorktreeReview,
+    review: WorktreeReview | undefined,
     payload: PausePayload,
     answer: EscalationAnswer,
   ): Promise<void> {
@@ -299,34 +356,28 @@ export class OverseerSentinel {
       return;
     }
     if (answer.verdict === "released") {
-      if (isJudgeDisabled(this.options.base, launch)) {
-        clearJudgeUnavailable(this.options.base, launch.id);
-      }
-      const { checkout } = review;
-      checkout.skeptic = undefined;
+      this.releasePause(launch, review);
       return;
     }
-    // Parent reviewed this state: advance watermark to a readable snapshot without poisoning lastSeen.
-    await current.worktrees.acknowledge(
-      review,
-      payload.final === true && answer.commands.length === 0,
-    );
-    this.options.signal.throwIfAborted();
+    if (review !== undefined) {
+      // Parent reviewed this state: advance watermark to a readable snapshot without poisoning lastSeen.
+      await current.worktrees.acknowledge(
+        review,
+        payload.final === true && answer.commands.length === 0,
+      );
+      this.options.signal.throwIfAborted();
+    }
     if (payload.kind !== "tool_errors") {
       current.shapeChecked = true;
     }
-    const decision = answer.commands.length > 0 ? "steered" : "approved";
-    current.history.push(
-      `#${current.pauses} ${payload.kind} ${decision} in ${review.top} (${review.base}): ${review.focus.files.join(", ")}`,
+    this.recordAnswerHistory(
+      current,
+      review,
+      payload,
+      answer.commands.length > 0 ? "steered" : "approved",
     );
     clearJudgeUnavailable(this.options.base, launch.id);
-    if (answer.commands.length > 0) {
-      current.steers += 1;
-      for (const { id, prompt } of answer.commands) {
-        current.admittedCorrections.set(id, { prompt, checkpoint: current.pauses });
-      }
-      this.options.queueCorrections(answer.commands);
-    }
+    this.applyCorrections(answer.commands);
   }
 
   private async runSkeptic(
@@ -420,7 +471,9 @@ export class OverseerSentinel {
       return;
     }
     const current = this.ensureState(launch);
-    const structural = structuralTurnPayload(current, review);
+    const structural = this.structuralCheckpointsEnabled(launch)
+      ? structuralTurnPayload(current, review)
+      : undefined;
     if (structural !== undefined) {
       await this.pauseForParent(launch, structural, review);
       return;
@@ -448,6 +501,38 @@ export class OverseerSentinel {
     }
   }
 
+  private async pauseOnToolErrors(
+    launch: Launch,
+    toolErrorTurns: NonNullable<Escalation["toolErrorTurns"]>,
+    review: WorktreeReview | undefined,
+  ): Promise<void> {
+    await this.pauseForParent(
+      launch,
+      {
+        kind: "tool_errors",
+        summary: `${toolErrorTurns.length} consecutive turns reported tool errors.`,
+        toolErrorTurns,
+      },
+      review,
+    );
+  }
+
+  private async reviewTurnWorktrees(
+    launch: Launch,
+    current: RunSentinelState,
+    session: SkepticSession,
+    reviews: readonly WorktreeReview[],
+  ): Promise<void> {
+    const steers = current.steers;
+    for (const review of reviews) {
+      review.checkout.turnsSinceAttempt += 1;
+      await this.checkTurnDelta(launch, session, review);
+      if (current.steers !== steers || !this.canReview(launch)) {
+        return;
+      }
+    }
+  }
+
   private async onTurnEnd(
     event: TurnEndEvent,
     ctx: ExtensionContext,
@@ -459,6 +544,12 @@ export class OverseerSentinel {
     }
     const current = this.ensureState(launch);
     const toolErrorTurns = current.toolErrors.record(event);
+    if (launch.readOnly === true) {
+      if (toolErrorTurns !== undefined) {
+        await this.pauseOnToolErrors(launch, toolErrorTurns, undefined);
+      }
+      return;
+    }
     const mutated = event.toolResults.some((result) => MUTATING_TOOLS.has(result.toolName));
     const cwd = mutated || toolErrorTurns !== undefined ? executionCwd(pi, ctx) : undefined;
     const reviews = await current.worktrees.reviewTurn(cwd);
@@ -468,25 +559,10 @@ export class OverseerSentinel {
       if (mutated) {
         active.checkout.turnsSinceAttempt += 1;
       }
-      await this.pauseForParent(
-        launch,
-        {
-          kind: "tool_errors",
-          summary: `${toolErrorTurns.length} consecutive turns reported tool errors.`,
-          toolErrorTurns,
-        },
-        active,
-      );
+      await this.pauseOnToolErrors(launch, toolErrorTurns, active);
       return;
     }
-    const steers = current.steers;
-    for (const review of reviews) {
-      review.checkout.turnsSinceAttempt += 1;
-      await this.checkTurnDelta(launch, { ctx, pi }, review);
-      if (current.steers !== steers || !this.canReview(launch)) {
-        return;
-      }
-    }
+    await this.reviewTurnWorktrees(launch, current, { ctx, pi }, reviews);
   }
 
   private buildFinalPayload(
@@ -536,9 +612,13 @@ export class OverseerSentinel {
   private shouldSkipFinalPause(
     review: WorktreeReview,
     skeptic: { readonly model: string; readonly findings: readonly SkepticFinding[] } | undefined,
+    structuralCheckpoints: boolean,
   ): boolean {
     if (skeptic !== undefined) {
       return false;
+    }
+    if (!structuralCheckpoints) {
+      return true;
     }
     if (review.focus.files.length === 0) {
       return true;
@@ -550,13 +630,20 @@ export class OverseerSentinel {
     return !this.options.isStopping() && activeOverseer(this.options.base, launch).enabled;
   }
 
+  private structuralCheckpointsEnabled(launch: Launch): boolean {
+    return activeOverseer(this.options.base, launch).structuralCheckpoints;
+  }
+
   private async checkFinalDelta(
     launch: Launch,
     session: SkepticSession,
     review: WorktreeReview,
   ): Promise<BoundaryResult | undefined> {
     const skeptic = await this.evaluateFinalSkeptic(launch, session, review);
-    if (this.shouldSkipFinalPause(review, skeptic) || this.options.isStopping()) {
+    if (
+      this.shouldSkipFinalPause(review, skeptic, this.structuralCheckpointsEnabled(launch)) ||
+      this.options.isStopping()
+    ) {
       return undefined;
     }
     const answer = await this.pauseForParent(

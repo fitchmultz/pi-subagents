@@ -38,12 +38,14 @@ import {
 } from "../../src/agent/overseer-skeptic.ts";
 import { OverseerSentinel, readOverseerNotes } from "../../src/agent/overseer-sentinel.ts";
 import {
+  activeOverseer,
   captureOwnerContext,
+  OVERSEER_STATE_FILE,
   OverseerController,
   splitModelSpec,
   writeLiveOverseer,
 } from "../../src/agent/overseer.ts";
-import { read, runDirectory } from "../../src/agent/storage.ts";
+import { read, runDirectory, write } from "../../src/agent/storage.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
@@ -842,7 +844,9 @@ cat
       const repo = initGitRepo(t);
       const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-sent-"));
       t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "auto" } });
+      const launch = makeLaunch(base, repo, {
+        overseer: { enabled: true, judge: "auto", structuralCheckpoints: true },
+      });
       const corrections: unknown[] = [];
       let stopping = false;
       t.after(() => {
@@ -1035,7 +1039,9 @@ cat
       git("commit", "-qam", "Implement loader");
       const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-stack-"));
       t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-      const launch = makeLaunch(base, repo);
+      const launch = makeLaunch(base, repo, {
+        overseer: { enabled: true, judge: "auto", structuralCheckpoints: true },
+      });
       let stopping = false;
       t.after(() => {
         stopping = true;
@@ -1123,7 +1129,9 @@ cat
 
       const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-merge-loop-"));
       t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "off" } });
+      const launch = makeLaunch(base, repo, {
+        overseer: { enabled: true, judge: "off", structuralCheckpoints: true },
+      });
       let stopping = false;
       t.after(() => {
         stopping = true;
@@ -1199,7 +1207,9 @@ cat
       const repo = initGitRepo(t);
       const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-unreadable-once-"));
       t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "off" } });
+      const launch = makeLaunch(base, repo, {
+        overseer: { enabled: true, judge: "off", structuralCheckpoints: true },
+      });
       let stopping = false;
       t.after(() => {
         stopping = true;
@@ -1297,7 +1307,9 @@ cat
       t.after(() => fs.rmSync(base, { recursive: true, force: true }));
       // Dirty working tree before session_start so baseline write-tree creates an unreferenced tree object.
       fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const a = 2;\n");
-      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "off" } });
+      const launch = makeLaunch(base, repo, {
+        overseer: { enabled: true, judge: "off", structuralCheckpoints: true },
+      });
       let stopping = false;
       t.after(() => {
         stopping = true;
@@ -1351,7 +1363,9 @@ cat
       const repo = initGitRepo(t);
       const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-transient-"));
       t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "off" } });
+      const launch = makeLaunch(base, repo, {
+        overseer: { enabled: true, judge: "off", structuralCheckpoints: true },
+      });
       let stopping = false;
       t.after(() => {
         stopping = true;
@@ -1453,6 +1467,250 @@ cat
       const rec = notifications(native.context, base, launch.owner);
       assert.equal(rec.notices.length, 1);
       assert.equal(rec.notices[0]?.message.customType, "agent-escalation");
+    },
+  );
+
+  nodeIt(
+    "defaults structuralCheckpoints to false: skips shape_check and clean final_diff, pausing only on grounded blocking skeptic findings",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-default-mode-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "auto" } });
+      let stopping = false;
+      t.after(() => {
+        stopping = true;
+      });
+      const sentinel = new OverseerSentinel({
+        base,
+        signal: new AbortController().signal,
+        activeLaunch: () => launch,
+        activeRunBaseline: () => new Set<string>(),
+        isStopping: () => stopping,
+        queueCorrections: () => {
+          throw new Error("no corrections expected");
+        },
+      });
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: base,
+        configure: (pi) => sentinel.attach(pi),
+      });
+      t.after(() => native.dispose());
+      await sentinel.enter(native.pi, native.context);
+
+      const haiku = makeModel("cloudflare-ai-gateway", "claude-haiku-5-5", false);
+      let blockNext = false;
+      let skepticCalls = 0;
+      Object.assign(
+        native.context.modelRegistry,
+        makeStreamRegistry([haiku], async () => {
+          skepticCalls += 1;
+          if (blockNext) {
+            return fakeAssistant(
+              JSON.stringify({
+                action: "flag",
+                findings: [
+                  {
+                    kind: "bug",
+                    file: "src/app.ts",
+                    excerpt: "export const a = 999;",
+                    why: "Blocking regression in default mode.",
+                    blocking: true,
+                  },
+                ],
+              }),
+            );
+          }
+          return fakeAssistant(
+            JSON.stringify({
+              action: "flag",
+              findings: [
+                {
+                  kind: "invented_constraint",
+                  file: "src/app.ts",
+                  excerpt: "export const a = 2;",
+                  why: "Non-blocking note only.",
+                  blocking: false,
+                },
+              ],
+            }),
+          );
+        }),
+      );
+
+      const turnEnd = native.extensions[0]?.handlers.get("turn_end")?.[0];
+      const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
+      assert.ok(turnEnd !== undefined && beforeSettle !== undefined);
+      const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
+
+      // First edit turn must NOT pause for shape_check.
+      fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const a = 2;\n");
+      await turnEnd(makeTurnEvent("write"), native.context);
+      assert.equal(fs.existsSync(escFile), false);
+
+      // Settlement runs the skeptic, records the non-blocking note, and completes WITHOUT a final_diff pause.
+      assert.equal(await beforeSettle(settleEvent, native.context), undefined);
+      assert.equal(skepticCalls, 1);
+      assert.equal(fs.existsSync(escFile), false);
+      assert.equal(readOverseerNotes(base, launch.id).length, 1);
+
+      // When the skeptic DOES report a grounded blocking finding at settlement, it pauses with kind: "skeptic".
+      blockNext = true;
+      fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const a = 999;\n");
+      const blockingSettle = Promise.resolve(beforeSettle(settleEvent, native.context));
+      const esc = await waitForEscalation(escFile);
+      assert.equal(esc.kind, "skeptic");
+      assert.equal(esc.findings?.length, 1);
+      resolveActiveEscalation(base, launch, "approved");
+      assert.equal(await blockingSettle, undefined);
+      assert.equal(skepticCalls, 2);
+    },
+  );
+
+  nodeIt(
+    "readOnly runs skip all git worktree snapshots while still pausing on 3 consecutive tool-error turns",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-ro-no-git-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const launch = makeLaunch(base, repo, {
+        readOnly: true,
+        overseer: { enabled: true, judge: "auto", structuralCheckpoints: true },
+      });
+      let stopping = false;
+      t.after(() => {
+        stopping = true;
+      });
+      const sentinel = new OverseerSentinel({
+        base,
+        signal: new AbortController().signal,
+        activeLaunch: () => launch,
+        activeRunBaseline: () => new Set<string>(),
+        isStopping: () => stopping,
+        queueCorrections: () => {
+          throw new Error("no corrections expected");
+        },
+      });
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: base,
+        configure: (pi) => sentinel.attach(pi),
+      });
+      t.after(() => native.dispose());
+
+      const spawn = t.mock.method(childProcess, "spawn");
+      syncBuiltinESMExports();
+      try {
+        await sentinel.enter(native.pi, native.context);
+        const turnEnd = native.extensions[0]?.handlers.get("turn_end")?.[0];
+        const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
+        assert.ok(turnEnd !== undefined && beforeSettle !== undefined);
+
+        const makeErrorTurn = (index: number): TurnEndEvent => ({
+          type: "turn_end",
+          turnIndex: index,
+          message: fakeAssistant("tool failed"),
+          messageEntryId: `err-msg-${index}`,
+          toolResultEntryIds: [`err-tr-${index}`],
+          toolResults: [
+            {
+              role: "toolResult",
+              toolCallId: `err-tc-${index}`,
+              toolName: "read",
+              content: [{ type: "text", text: "ENOENT" }],
+              isError: true,
+              timestamp: index,
+            },
+          ],
+          entries: [],
+          continue: false,
+          outcome: "completed",
+          context: emptyBoundaryContext,
+        });
+
+        await turnEnd(makeErrorTurn(0), native.context);
+        await turnEnd(makeErrorTurn(1), native.context);
+        const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
+        assert.equal(fs.existsSync(escFile), false);
+
+        const pausePromise = Promise.resolve(turnEnd(makeErrorTurn(2), native.context));
+        const esc = await waitForEscalation(escFile);
+        assert.equal(esc.kind, "tool_errors");
+        assert.equal(esc.toolErrorTurns?.length, 3);
+        assert.deepEqual(esc.changedFiles, []);
+        resolveActiveEscalation(base, launch, "approved");
+        await pausePromise;
+
+        assert.equal(await beforeSettle(settleEvent, native.context), undefined);
+        assert.equal(await sentinel.changedFiles(native.pi, native.context), undefined);
+        assert.equal(spawn.mock.calls.length, 0, "readOnly run must not spawn any git snapshots");
+      } finally {
+        spawn.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
+  nodeIt(
+    "activeOverseer preserves launch.overseer.structuralCheckpoints when pre-upgrade overseer.json omits it, and judgeUnavailableHint reflects the active mode",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-compat-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const launchStructural = makeLaunch(base, repo, {
+        id: "run-structural",
+        overseer: { enabled: true, judge: "auto", structuralCheckpoints: true },
+      });
+      const launchDefault = makeLaunch(base, repo, {
+        id: "run-default",
+        overseer: { enabled: true, judge: "auto" },
+      });
+
+      // Pre-upgrade overseer.json without structuralCheckpoints must not wipe launch.overseer.structuralCheckpoints: true.
+      write(path.join(base, OVERSEER_STATE_FILE), {
+        version: 1,
+        enabled: true,
+        judge: "auto",
+        updatedAt: Date.now(),
+      });
+      assert.equal(activeOverseer(base, launchStructural).structuralCheckpoints, true);
+      assert.equal(activeOverseer(base, launchDefault).structuralCheckpoints, false);
+
+      // Explicit live structuralCheckpoints: false overrides launch.overseer.structuralCheckpoints: true.
+      writeLiveOverseer(base, { enabled: true, judge: "auto", structuralCheckpoints: false });
+      assert.equal(activeOverseer(base, launchStructural).structuralCheckpoints, false);
+
+      // Verify judgeUnavailableHint text for both structuralCheckpoints: false and true.
+      fs.rmSync(path.join(base, OVERSEER_STATE_FILE), { force: true });
+      for (const launch of [launchDefault, launchStructural]) {
+        const dir = runDirectory(base, launch.id);
+        write(path.join(dir, "launch.json"), launch);
+        write(path.join(dir, "result.json"), {
+          id: launch.id,
+          owner: launch.owner,
+          status: "completed",
+          endedAt: Date.now(),
+        });
+        write(path.join(dir, "judge-unavailable.json"), {
+          at: Date.now(),
+          summary: "all judge candidates timed out",
+        });
+      }
+      const native = await createNativeSessionFixture({ cwd: repo, agentDir: base });
+      t.after(() => native.dispose());
+      const rec = notifications(native.context, base, launchDefault.owner);
+      const byId = new Map(
+        rec.notices.map((n) => [
+          n.id,
+          typeof n.message.content === "string" ? n.message.content : "",
+        ]),
+      );
+      const defaultMsg = byId.get("run-default") ?? "";
+      const structuralMsg = byId.get("run-structural") ?? "";
+      assert.match(defaultMsg, /Structural checkpoints are disabled\./u);
+      assert.doesNotMatch(defaultMsg, /Structural checkpoints still ran\./u);
+      assert.match(structuralMsg, /Structural checkpoints still ran\./u);
     },
   );
 });

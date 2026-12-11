@@ -252,8 +252,10 @@ function adoptedContinuation(options: {
   readonly id: string;
   readonly owner: string;
   readonly cwd?: string | undefined;
+  readonly readOnly?: boolean | undefined;
+  readonly thinking?: Launch["thinking"] | undefined;
 }): Launch | undefined {
-  const { base, mapping, id, owner, cwd } = options;
+  const { base, mapping, id, owner, cwd, readOnly, thinking } = options;
   const adopted = read(mapping, successorSchema);
   if (!adopted) {
     return undefined;
@@ -264,18 +266,44 @@ function adoptedContinuation(options: {
       `Legacy run ${id} was already adopted as ${existing.id}; pass cwd on agent_runs({ action: "continue", id: "${existing.id}", prompt, cwd }) instead.`,
     );
   }
+  if (readOnly !== undefined && readOnly !== (existing.readOnly === true)) {
+    throw new Error(
+      `Legacy run ${id} was already adopted as ${existing.id}; pass readOnly on agent_runs({ action: "continue", id: "${existing.id}", prompt, readOnly }) instead.`,
+    );
+  }
+  if (thinking !== undefined && thinking !== existing.thinking) {
+    throw new Error(
+      `Legacy run ${id} was already adopted as ${existing.id}; pass thinking on agent_runs({ action: "continue", id: "${existing.id}", prompt, thinking }) instead.`,
+    );
+  }
   return existing;
+}
+
+function savedContinuationOverrides(options: {
+  readonly readOnly?: boolean | undefined;
+  readonly thinking?: Launch["thinking"] | undefined;
+}): Partial<Pick<Launch, "readOnly" | "thinking">> {
+  return {
+    ...(options.readOnly === true ? { readOnly: true } : {}),
+    ...(options.thinking !== undefined ? { thinking: options.thinking } : {}),
+  };
 }
 
 export async function savedContinuation(options: {
   id: string;
   prompt: string;
   cwd?: string | undefined;
+  readOnly?: boolean | undefined;
+  thinking?: Launch["thinking"] | undefined;
   overseer?: OverseerLaunch | undefined;
   context: ExtensionContext;
   base: string;
   agentDir: string;
-}): Promise<{ launch: Launch; kind: "created" | "existing" }> {
+}): Promise<{
+  launch: Launch;
+  kind: "created" | "existing";
+  previousThinking?: Launch["thinking"] | undefined;
+}> {
   const { id, prompt, context, base, agentDir } = options;
   safeId(id);
   const owner = context.sessionManager.getSessionId();
@@ -285,7 +313,15 @@ export async function savedContinuation(options: {
     throw new Error("Missing or foreign legacy owner; nothing was launched.");
   }
   const mapping = path.join(base, `legacy-${id}.json`);
-  const adopted = adoptedContinuation({ base, mapping, id, owner, cwd: options.cwd });
+  const adopted = adoptedContinuation({
+    base,
+    mapping,
+    id,
+    owner,
+    cwd: options.cwd,
+    readOnly: options.readOnly,
+    thinking: options.thinking,
+  });
   if (adopted) {
     return { launch: adopted, kind: "existing" };
   }
@@ -311,6 +347,7 @@ export async function savedContinuation(options: {
     prompt,
     ...savedOverseerFields(options.overseer),
     ...snapshot,
+    ...savedContinuationOverrides(options),
     createdAt: Date.now(),
   };
   publishSavedRun(base, launch);
@@ -329,5 +366,5 @@ export async function savedContinuation(options: {
     }
     return { launch: launchAt(base, winner.id, owner), kind: "existing" };
   }
-  return { launch, kind: "created" };
+  return { launch, kind: "created", previousThinking: snapshot.thinking };
 }

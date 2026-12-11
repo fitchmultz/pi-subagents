@@ -47,6 +47,7 @@ import {
 } from "./generation.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
+import { sameDirectory } from "./cwd.ts";
 
 /** Darwin's in-memory publication bound; Android records carry their own native clock. */
 interface Published {
@@ -266,39 +267,91 @@ function removeObservedLock(lock: string, observed: fs.Stats | undefined): void 
   }
   fs.rmSync(lock, { recursive: true });
 }
+function shouldReplaceActor(
+  existing: OwnedProcess,
+  launch: Launch,
+  replaceLiveActor: boolean,
+): boolean {
+  if (existing.cwd !== undefined) {
+    return !sameDirectory(existing.cwd, launch.cwd);
+  }
+  return replaceLiveActor;
+}
+
 export async function ensureActor(
   base: string,
   launch: Launch,
   signal?: AbortSignal,
+  options?: { readonly replaceLiveActor?: boolean | undefined },
 ): Promise<void> {
-  await startActor(base, launch, false, signal);
+  await startActor(base, launch, false, {
+    signal,
+    replaceLiveActor: options?.replaceLiveActor === true,
+  });
 }
+
+interface StartActorOptions {
+  readonly signal?: AbortSignal | undefined;
+  readonly replaceLiveActor?: boolean | undefined;
+}
+
+async function ensureActorOnce(
+  base: string,
+  launch: Launch,
+  requireParked: boolean,
+  options: StartActorOptions,
+): Promise<"done" | "retry-replace"> {
+  const { signal, replaceLiveActor = false } = options;
+  const dir = conversation(base, launch);
+  const current = actor(base, launch);
+  if (
+    current !== undefined &&
+    shouldReplaceActor(current, launch, replaceLiveActor) &&
+    possiblyLive(inspectActorClaim(base, launch))
+  ) {
+    requestStop(base, launch);
+  }
+  await awaitStopping(dir, actor(base, launch), signal);
+  signal?.throwIfAborted();
+  const ownership = new OwnershipLock(dir);
+  try {
+    if (requireParked) {
+      parkFailure(base, launch);
+      if (!parkedFile(dir)) {
+        throw new Error("No parked working state; the child was not woken.");
+      }
+    }
+    return await ensureClaimedActor(base, launch, replaceLiveActor);
+  } finally {
+    ownership.close();
+  }
+}
+
 async function startActor(
   base: string,
   launch: Launch,
   requireParked: boolean,
-  signal?: AbortSignal,
+  options: StartActorOptions = {},
 ): Promise<void> {
   const dir = conversation(base, launch);
   await serializeLocalOwnership(dir, async () => {
-    await awaitStopping(dir, actor(base, launch), signal);
-    signal?.throwIfAborted();
-    const ownership = new OwnershipLock(dir);
-    try {
-      if (requireParked) {
-        parkFailure(base, launch);
-        if (!parkedFile(dir)) {
-          throw new Error("No parked working state; the child was not woken.");
-        }
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if ((await ensureActorOnce(base, launch, requireParked, options)) === "done") {
+        return;
       }
-      await ensureClaimedActor(base, launch);
-    } finally {
-      ownership.close();
+      // Interleaved wake spawned a stale-cwd actor before OwnershipLock; stop and retry.
     }
+    throw new Error(
+      "Previous actor in another working directory remained live; no replacement was launched.",
+    );
   });
   notifyInventory(base, launch.id);
 }
-async function ensureClaimedActor(base: string, launch: Launch): Promise<void> {
+async function ensureClaimedActor(
+  base: string,
+  launch: Launch,
+  replaceLiveActor: boolean,
+): Promise<"done" | "retry-replace"> {
   const dir = conversation(base, launch);
   const lock = path.join(dir, "actor.lock");
   // Reinspect only after acquiring the cross-process ownership lock.
@@ -306,7 +359,9 @@ async function ensureClaimedActor(base: string, launch: Launch): Promise<void> {
   const claim = inspectActorClaim(base, launch);
   const existing = claim.process;
   if (possiblyLive(claim)) {
-    return;
+    return existing !== undefined && shouldReplaceActor(existing, launch, replaceLiveActor)
+      ? "retry-replace"
+      : "done";
   }
   parkFailure(base, launch, existing);
   if (existing) {
@@ -328,6 +383,7 @@ async function ensureClaimedActor(base: string, launch: Launch): Promise<void> {
     throw error;
   }
   await launchClaimedActor(base, launch, lock);
+  return "done";
 }
 /** A failed park keeps its input queued; exact state is lost, so nothing restarts it implicitly. */
 export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess): void {
@@ -352,7 +408,7 @@ export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess)
 }
 /** A broker wake may only restore exact parked state, never reopen the journal alone. */
 export async function wakeActor(base: string, launch: Launch, signal?: AbortSignal): Promise<void> {
-  await startActor(base, launch, true, signal);
+  await startActor(base, launch, true, { signal });
 }
 /** A crashed generation cannot unlink its endpoint; its exact token names the leftover. */
 function removeObservationEndpoint(token: string): void {

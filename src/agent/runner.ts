@@ -208,16 +208,18 @@ class Actor {
   private readonly sentinel: OverseerSentinel;
   private readonly base: string;
   private readonly initial: Launch;
+  private latestLaunch: Launch;
   private readonly token: string;
   constructor(base: string, initial: Launch, token: string) {
     this.base = base;
     this.initial = initial;
+    this.latestLaunch = initial;
     this.token = token;
     this.parent = new ParentCheck(path.join(base, "attachment.json"), this.stop, this.errors);
     this.sentinel = new OverseerSentinel({
       base,
       signal: this.stoppingController.signal,
-      activeLaunch: () => (this.work.kind === "running" ? this.work.launch : initial),
+      activeLaunch: () => this.activeLaunch(),
       activeRunBaseline: () =>
         this.work.kind === "running" && this.work.finalizing !== true
           ? this.work.baseline
@@ -227,6 +229,9 @@ class Actor {
       admitInlineSteer: (command) => admitInlineSteer(this.dir, this.started, command),
       queueCorrections: (commands) => queueCorrections(this.requireActor().session, commands),
     });
+  }
+  private activeLaunch(): Launch {
+    return this.work.kind === "running" ? this.work.launch : this.latestLaunch;
   }
   private get dir(): string {
     return runDirectory(this.base, this.initial.rootId);
@@ -291,6 +296,7 @@ class Actor {
   }
   private run(launch: Launch): void {
     const actor = this.requireActor();
+    this.latestLaunch = launch;
     const task = Promise.resolve().then(() => this.executeRun(launch, actor));
     // executeRun saves its own failures; only a failing save rejects past it. That
     // rejection stays observed here even after the work slot returns to idle.
@@ -310,11 +316,7 @@ class Actor {
   }
   /** The refusal that must end an admitted run before its prompt, or undefined to start it. */
   private runRefusal(launch: Launch): string | undefined {
-    if (
-      launch.provider !== this.initial.provider ||
-      launch.model !== this.initial.model ||
-      launch.thinking !== this.initial.thinking
-    ) {
+    if (launch.provider !== this.initial.provider || launch.model !== this.initial.model) {
       return "Continuation model snapshot changed unexpectedly.";
     }
     // Stop was admitted while this run was only scheduled; no prompt follows a stop.
@@ -362,6 +364,14 @@ class Actor {
       }
     }
   }
+  private applyLaunchThinking(session: AgentSession, launch: Launch): void {
+    if (
+      session.thinkingLevel !== launch.thinking &&
+      typeof session.setThinkingLevel === "function"
+    ) {
+      session.setThinkingLevel(launch.thinking);
+    }
+  }
   private async executeRun(launch: Launch, actor: LiveActor): Promise<void> {
     const { session, context } = actor;
     const work = this.work;
@@ -386,6 +396,7 @@ class Actor {
         if (refusal !== undefined) {
           throw new Error(refusal);
         }
+        this.applyLaunchThinking(session, launch);
         await this.submitPrompt(actor, launch.prompt, nativeTurn, () => {
           work.baseline = boundary;
           stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
@@ -438,9 +449,6 @@ class Actor {
     if (launch.rootId !== this.initial.rootId || launch.sessionFile !== this.initial.sessionFile) {
       throw new Error("Foreign conversation command.");
     }
-    if (command.action === "run" && !sameDirectory(launch.cwd, this.initial.cwd)) {
-      return undefined;
-    }
     return launch;
   }
   private accept(command: Command): void {
@@ -448,6 +456,10 @@ class Actor {
     const receipt = path.join(this.dir, "admissions", `${command.id}.json`);
     const launch = this.commandLaunch(command);
     if (!launch) {
+      return;
+    }
+    if (command.action === "run" && !sameDirectory(launch.cwd, this.initial.cwd)) {
+      this.stop();
       return;
     }
     if (
@@ -614,7 +626,7 @@ class Actor {
     return this.parkOutcome !== "resident";
   }
   private failure(error: unknown, unopened?: string): void {
-    const launch = this.work.kind === "running" ? this.work.launch : this.initial;
+    const launch = this.activeLaunch();
     if (parkedToken(this.dir) !== undefined) {
       write(path.join(this.dir, `wake-failure-${this.token}.json`), {
         at: Date.now(),
@@ -634,7 +646,7 @@ class Actor {
       childRuntime(sdk, this.initial, {
         directory: this.dir,
         token: this.token,
-        activeLaunch: () => (this.work.kind === "running" ? this.work.launch : this.initial),
+        activeLaunch: () => this.activeLaunch(),
         saved: parked.saved,
         started: (pi, ctx) => {
           started = { pi, ctx };
@@ -685,6 +697,7 @@ class Actor {
     write(path.join(this.dir, "actor.lock", "process.json"), {
       ...ownIdentity(),
       token: this.token,
+      cwd: this.initial.cwd,
     });
     write(path.join(this.dir, "ready.json"), {
       pid: process.pid,

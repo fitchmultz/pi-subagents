@@ -14,7 +14,7 @@ import {
   prepareOverseerFromState,
 } from "./overseer.ts";
 import { read, runDirectory, write } from "./storage.ts";
-import { isRecord } from "../shared/unknown.ts";
+import { isRecord, recordAt } from "../shared/unknown.ts";
 
 export interface LaunchContext {
   readonly cwd: string;
@@ -186,6 +186,77 @@ function optionalLaunchFields(options: {
   };
 }
 
+export function mayInvalidateCacheOnThinkingChange(
+  provider: string,
+  modelId: string,
+  model?: { readonly provider: string; readonly compat?: unknown },
+): boolean {
+  if (provider === "chatgpt-rotate") {
+    return true;
+  }
+  if (model !== undefined) {
+    const compat = recordAt(model, "compat");
+    return compat?.supportsMidConvoEffort !== true;
+  }
+  return (
+    provider === "google" ||
+    provider === "google-ai-ultra" ||
+    provider === "google-vertex" ||
+    modelId.startsWith("gemini-")
+  );
+}
+
+export function continuationThinkingDiagnostics(options: {
+  readonly provider: string;
+  readonly modelId: string;
+  readonly previousThinking: ThinkingLevel;
+  readonly nextThinking: ThinkingLevel | undefined;
+  readonly ctx?: Pick<ExtensionContext, "modelRegistry"> | undefined;
+}): string[] {
+  const { provider, modelId, previousThinking, nextThinking, ctx } = options;
+  if (nextThinking === undefined || nextThinking === previousThinking) {
+    return [];
+  }
+  const model = ctx?.modelRegistry.find(provider, modelId);
+  if (!mayInvalidateCacheOnThinkingChange(provider, modelId, model)) {
+    return [];
+  }
+  return [
+    `Changing thinking (${previousThinking} -> ${nextThinking}) on continuation with ${provider}/${modelId} may invalidate prompt cache.`,
+  ];
+}
+
+function reportForkCacheDiagnostics(options: {
+  readonly input: DelegateInput;
+  readonly parentModel: ExtensionContext["model"];
+  readonly parentThinking: ThinkingLevel;
+  readonly selection: ReturnType<typeof selectedModel>;
+  readonly onDiagnostic: ((message: string) => void) | undefined;
+}): void {
+  const { input, parentModel, parentThinking, selection, onDiagnostic } = options;
+  if (input.context !== "fork" || parentModel === undefined || onDiagnostic === undefined) {
+    return;
+  }
+  if (selection.model.provider !== parentModel.provider || selection.model.id !== parentModel.id) {
+    onDiagnostic(
+      `Forking across models (${parentModel.provider}/${parentModel.id} -> ${selection.model.provider}/${selection.model.id}) invalidates 100% of parent prompt cache; prefer context: "fresh" or omit model.`,
+    );
+    return;
+  }
+  if (
+    selection.thinking !== parentThinking &&
+    mayInvalidateCacheOnThinkingChange(
+      selection.model.provider,
+      selection.model.id,
+      selection.model,
+    )
+  ) {
+    onDiagnostic(
+      `Changing thinking (${parentThinking} -> ${selection.thinking}) on fork with ${selection.model.provider}/${selection.model.id} may invalidate parent prompt cache.`,
+    );
+  }
+}
+
 export async function prepareLaunch(options: {
   input: DelegateInput;
   context: LaunchContext;
@@ -197,6 +268,7 @@ export async function prepareLaunch(options: {
   defaultModel?: string | undefined;
   defaultThinking?: ThinkingLevel | undefined;
   overseer?: OverseerLaunch | undefined;
+  onDiagnostic?: ((message: string) => void) | undefined;
 }): Promise<Launch> {
   const { input, context, base, owner, agentDir, thinking } = options;
   const sdkRoot = packageRoot();
@@ -212,6 +284,13 @@ export async function prepareLaunch(options: {
     context,
     sdk,
   );
+  reportForkCacheDiagnostics({
+    input,
+    parentModel: context.model,
+    parentThinking: thinking,
+    selection,
+    onDiagnostic: options.onDiagnostic,
+  });
   const trusted = resolveTargetTrust(sdk, cwd, agentDir, context);
   const id = randomUUID();
   const directory = runDirectory(base, id);
@@ -267,7 +346,12 @@ function resolveHeadlessOverseer(base: string, rawSettings: unknown) {
   return prepareOverseerFromState(
     live === undefined
       ? fromSettings
-      : { ...fromSettings, enabled: live.enabled, judge: live.judge },
+      : {
+          ...fromSettings,
+          enabled: live.enabled,
+          judge: live.judge,
+          structuralCheckpoints: live.structuralCheckpoints ?? fromSettings.structuralCheckpoints,
+        },
   );
 }
 

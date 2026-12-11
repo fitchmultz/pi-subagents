@@ -398,7 +398,13 @@ export class AgyAgentOwner {
 
   private activeOverseerFor(launch: Launch) {
     const live = activeOverseer(this.base, launch);
-    return live.enabled ? { enabled: true as const, judge: live.judge } : null;
+    return live.enabled
+      ? {
+          enabled: true as const,
+          judge: live.judge,
+          ...(live.structuralCheckpoints ? { structuralCheckpoints: true as const } : {}),
+        }
+      : null;
   }
 
   async delegate(input: DelegateInput, signal: AbortSignal | undefined): Promise<ToolResultLike> {
