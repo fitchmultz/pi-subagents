@@ -40,6 +40,7 @@ import {
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { textAt } from "../support/assertions.ts";
 import { until } from "../support/observation-child.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
 
 function isBackgroundWork(value: unknown): value is BackgroundWork {
   return (
@@ -180,6 +181,55 @@ function writeSettledResult(base: string, launch: Launch): void {
   };
   write(path.join(runDirectory(base, launch.id), "result.json"), result);
 }
+
+nodeTest("first-turn agent tools join managed readiness and attachment publication", async (t) => {
+  const ready = Promise.withResolvers<boolean>();
+  const fixture = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir: getPiAgentDir(),
+    configure: agents,
+    bindExtensions: false,
+  });
+  const context = {
+    ...fixture.context,
+    managedHost: { owner: { pid: process.pid }, ready: ready.promise },
+    tools: [],
+    executeTool: () => Promise.reject(new Error("Unexpected nested tool call")),
+  };
+  const extension = fixture.extensions[0];
+  assert.ok(extension);
+  const owner = context.sessionManager.getSessionId();
+  t.after(async () => {
+    ready.resolve(false);
+    for (const handler of extension.handlers.get("session_shutdown") ?? []) {
+      await handler({ type: "session_shutdown", reason: "quit" }, context);
+    }
+    await fixture.dispose();
+  });
+  for (const handler of extension.handlers.get("session_start") ?? []) {
+    await handler({ type: "session_start", reason: "startup" }, context);
+  }
+  assert.equal(attachment(owner), undefined);
+  const runs = extension.tools.get("agent_runs")?.definition;
+  const delegate = extension.tools.get("delegate")?.definition;
+  assert.ok(runs && delegate);
+  const inventory = runs.execute("list", { action: "list" }, undefined, undefined, context);
+  const launch = assert.rejects(
+    delegate.execute(
+      "delegate",
+      { prompt: "do not start" },
+      AbortSignal.abort(),
+      undefined,
+      context,
+    ),
+    /Delegation cancelled before launch/,
+  );
+  ready.resolve(true);
+  const result = await inventory;
+  assert.equal(result.isError, undefined);
+  assert.equal(attachment(owner)?.attached, true);
+  await launch;
+});
 
 nodeTest("native delegate and agent_runs tool calls explain how to recover", async (t) => {
   const cwd = process.cwd();

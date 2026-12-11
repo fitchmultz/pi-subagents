@@ -51,6 +51,7 @@ const MUTATING_TOOLS = new Set([
 ]);
 const SKEPTIC_TURN_INTERVAL = 4;
 const SKEPTIC_DIFF_DELTA = 120;
+const TERMINAL_GIT_TIMEOUT_MS = 2_000;
 
 interface RunSentinelState {
   readonly runId: string;
@@ -203,9 +204,11 @@ export class OverseerSentinel {
     if (state?.runId !== this.options.activeLaunch().id) {
       return Promise.resolve(undefined);
     }
-    // Collection that starts after stop gets a short best-effort budget inside the 5s stop
-    // escalation window; normal finalization follows the run's cancellation signal.
-    const signal = this.options.signal.aborted ? AbortSignal.timeout(2_000) : this.options.signal;
+    // Best effort even on a normal exit, and always inside the stop escalation window.
+    const deadline = AbortSignal.timeout(TERMINAL_GIT_TIMEOUT_MS);
+    const signal = this.options.signal.aborted
+      ? deadline
+      : AbortSignal.any([this.options.signal, deadline]);
     return this.runWithSignal(signal, () =>
       state.worktrees.changedFiles(executionCwd(pi, ctx), signal),
     );
@@ -588,13 +591,23 @@ export class OverseerSentinel {
 
   attach(pi: ExtensionAPI): void {
     pi.on("tool_result", async (event, ctx) => {
-      if (event.toolName === "change_dir" && !event.isError) {
+      if (
+        this.options.activeRunBaseline() !== undefined &&
+        event.toolName === "change_dir" &&
+        !event.isError
+      ) {
         await this.enter(pi, ctx);
       }
     });
-    pi.on("turn_end", (event, ctx) => this.untilStopped(() => this.onTurnEnd(event, ctx, pi)));
+    pi.on("turn_end", (event, ctx) =>
+      this.options.activeRunBaseline() === undefined
+        ? undefined
+        : this.untilStopped(() => this.onTurnEnd(event, ctx, pi)),
+    );
     pi.on("agent_before_settle", (event, ctx) =>
-      this.untilStopped(() => this.onBeforeSettle(event, ctx, pi)),
+      this.options.activeRunBaseline() === undefined
+        ? undefined
+        : this.untilStopped(() => this.onBeforeSettle(event, ctx, pi)),
     );
   }
 }

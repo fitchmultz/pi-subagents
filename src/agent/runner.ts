@@ -63,7 +63,6 @@ interface EndedRun {
   readonly accounting: UsageIndex;
   readonly stopping: boolean;
   readonly error?: string | undefined;
-  readonly changedFiles?: string[] | undefined;
 }
 
 function usage(
@@ -111,11 +110,10 @@ function saveTerminalResult(base: string, launch: Launch, stopping: boolean, err
   }
 }
 
-function saveResult(base: string, launch: Launch, run: EndedRun): void {
+function captureResult(launch: Launch, run: EndedRun): { result: Result; output: string } {
   const terminal = settledReply(getDeferredBranch(run.session.sessionManager), run.baseline);
   const message = terminal?.message;
   const failure = failureReason(run.error, message);
-  const { changedFiles } = run;
   const result: Result = {
     id: launch.id,
     owner: launch.owner,
@@ -123,12 +121,41 @@ function saveResult(base: string, launch: Launch, run: EndedRun): void {
     endedAt: Date.now(),
     ...accountingFields(usage(launch, run, terminal)),
     ...(failure !== undefined ? { error: failure } : {}),
-    ...(changedFiles !== undefined ? { changedFiles } : {}),
   };
-  fs.writeFileSync(path.join(runDirectory(base, launch.id), "output.txt"), output(message), {
+  return { result, output: output(message) };
+}
+
+function saveResult(
+  base: string,
+  settled: ReturnType<typeof captureResult>,
+  changedFiles: string[] | undefined,
+): void {
+  const directory = runDirectory(base, settled.result.id);
+  fs.writeFileSync(path.join(directory, "output.txt"), settled.output, {
     mode: 0o600,
   });
-  write(path.join(runDirectory(base, launch.id), "result.json"), result);
+  write(path.join(directory, "result.json"), {
+    ...settled.result,
+    ...(changedFiles !== undefined ? { changedFiles } : {}),
+  });
+}
+
+function observeNativeTurn(session: AgentSession, onSettled: () => void) {
+  let settled: PromiseWithResolvers<undefined> | undefined;
+  const close = session.subscribe((event) => {
+    if (event.type === "agent_start") {
+      settled ??= Promise.withResolvers<undefined>();
+    } else if (event.type === "agent_settled") {
+      onSettled();
+      settled?.resolve(undefined);
+      settled = undefined;
+    }
+  });
+  return {
+    close,
+    // Pi reports idle during agent_settled hooks, before it can dispatch a new prompt.
+    waiting: () => (session.isIdle ? settled?.promise : session.waitForIdle()),
+  };
 }
 
 interface LiveActor {
@@ -150,7 +177,8 @@ class Actor {
         readonly kind: "running";
         readonly launch: Launch;
         readonly task: Promise<void>;
-        readonly baseline: ReadonlySet<string>;
+        /** Journal boundary captured immediately before the delegated prompt. */
+        baseline?: ReadonlySet<string>;
         /** Set once the run stays open for the session's own background work. */
         wait?: BackgroundWait | undefined;
         /** Set once terminal result saving begins; blocks late steering during async Git diffing. */
@@ -185,7 +213,10 @@ class Actor {
       base,
       signal: this.stoppingController.signal,
       activeLaunch: () => (this.work.kind === "running" ? this.work.launch : initial),
-      activeRunBaseline: () => (this.work.kind === "running" ? this.work.baseline : undefined),
+      activeRunBaseline: () =>
+        this.work.kind === "running" && this.work.finalizing !== true
+          ? this.work.baseline
+          : undefined,
       isStopping: () => this.stopping,
       admitPending: () => this.pending().forEach((command) => this.accept(command)),
       admitInlineSteer: (command) => admitInlineSteer(this.dir, this.started, command),
@@ -255,14 +286,11 @@ class Actor {
   }
   private run(launch: Launch): void {
     const actor = this.requireActor();
-    const baseline = new Set(
-      getDeferredEntries(actor.session.sessionManager).map((entry) => entry.id),
-    );
-    const task = Promise.resolve().then(() => this.executeRun(launch, actor, baseline));
+    const task = Promise.resolve().then(() => this.executeRun(launch, actor));
     // executeRun saves its own failures; only a failing save rejects past it. That
     // rejection stays observed here even after the work slot returns to idle.
     const observed = task.catch((error: unknown) => this.observeBrokenRun(launch, error));
-    this.work = { kind: "running", launch, task: observed, baseline };
+    this.work = { kind: "running", launch, task: observed };
     this.actor?.observation.working(true);
   }
   /** A run whose own save failed still ends with a terminal result and a recorded fault. */
@@ -290,66 +318,95 @@ class Actor {
     }
     return undefined;
   }
-  private async executeRun(
-    launch: Launch,
-    { session, context }: LiveActor,
-    baseline: ReadonlySet<string>,
+  private async submitPrompt(
+    session: AgentSession,
+    prompt: string,
+    waiting: () => Promise<void> | undefined,
+    onStarted: () => void,
   ): Promise<void> {
-    const stopTelemetry = this.accounting.watch(this.base, launch, baseline);
-    const activeWork = () =>
-      this.work.kind === "running" && this.work.launch.id === launch.id ? this.work : undefined;
-    const setWait = (wait: BackgroundWait | undefined): void => {
-      const work = activeWork();
-      if (work) {
-        work.wait = wait;
+    for (;;) {
+      // Native wake turns can start during the entry snapshot. Join them before submitting.
+      for (let idle = waiting(); idle !== undefined; idle = waiting()) {
+        await idle;
       }
-    };
-    const save = async (error?: string): Promise<void> => {
-      const work = activeWork();
-      if (work) {
-        work.wait = undefined;
-        work.finalizing = true;
+      this.stoppingController.signal.throwIfAborted();
+      const admission = { started: false };
+      try {
+        await session.prompt(prompt, {
+          expandPromptTemplates: false,
+          preflightResult: (disposition) => {
+            if (disposition === "started") {
+              admission.started = true;
+              onStarted();
+            }
+          },
+        });
+        return;
+      } catch (failure) {
+        // Pi can still lose the idle slot during async input/auth preflight. This refusal
+        // is emitted before any delegated message is admitted.
+        if (admission.started || !errorText(failure).startsWith("Agent is already processing.")) {
+          throw failure;
+        }
       }
-      const changedFiles = await this.sentinel.changedFiles(context.pi, context.ctx);
-      saveResult(this.base, launch, {
+    }
+  }
+  private async executeRun(launch: Launch, { session, context }: LiveActor): Promise<void> {
+    const work = this.work;
+    if (work.kind !== "running") {
+      throw new Error("Delegated run lost its admission.");
+    }
+    const journalBoundary = () =>
+      new Set(getDeferredEntries(session.sessionManager).map((entry) => entry.id));
+    // Keep pre-prompt compaction billable, but advance past any independent wake
+    // that settles before the delegated prompt starts.
+    let boundary = journalBoundary();
+    const nativeTurn = observeNativeTurn(session, () => {
+      if (work.baseline === undefined && work.finalizing !== true) {
+        boundary = journalBoundary();
+      }
+    });
+    let stopTelemetry: (() => void) | undefined;
+    let error: string | undefined;
+    try {
+      try {
+        const refusal = this.runRefusal(launch);
+        if (refusal !== undefined) {
+          throw new Error(refusal);
+        }
+        await this.sentinel.enter(context.pi, context.ctx);
+        await this.submitPrompt(session, launch.prompt, nativeTurn.waiting, () => {
+          work.baseline = boundary;
+          stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
+        });
+        if (!this.stopping && reporting(session)) {
+          // No await since the prompt: guidance for the now idle session always finds the wait.
+          const wait = new BackgroundWait(
+            session,
+            path.join(runDirectory(this.base, launch.id), "waiting.json"),
+          );
+          work.wait = wait;
+          await wait.settled();
+        }
+      } catch (failure) {
+        error = errorText(failure);
+      }
+      work.wait = undefined;
+      work.finalizing = true;
+      const settled = captureResult(launch, {
         session,
-        baseline,
+        baseline: work.baseline ?? journalBoundary(),
         accounting: this.accounting,
         stopping: this.stopping,
         error,
-        changedFiles,
       });
-    };
-    try {
-      const refusal = this.runRefusal(launch);
-      if (refusal !== undefined) {
-        // The catch saves the refusal as the run's terminal result.
-        throw new Error(refusal);
-      }
-      await this.sentinel.enter(context.pi, context.ctx);
-      this.stoppingController.signal.throwIfAborted();
-      await session.prompt(launch.prompt, { expandPromptTemplates: false });
-      if (!this.stopping && reporting(session)) {
-        // The child's own background work can still wake it: its result is not final yet.
-        // No await since the prompt: guidance for the now idle session always finds the wait.
-        const wait = new BackgroundWait(
-          session,
-          path.join(runDirectory(this.base, launch.id), "waiting.json"),
-        );
-        setWait(wait);
-        try {
-          await wait.settled();
-        } finally {
-          setWait(undefined);
-        }
-      } else {
-        await session.waitForIdle();
-      }
-      await save();
-    } catch (error) {
-      await save(errorText(error));
+      stopTelemetry?.();
+      stopTelemetry = undefined;
+      const changedFiles = await this.sentinel.changedFiles(context.pi, context.ctx);
+      saveResult(this.base, settled, changedFiles);
     } finally {
-      stopTelemetry();
+      nativeTurn.close();
+      stopTelemetry?.();
       this.work = { kind: "idle" };
       this.actor?.observation.working(false);
     }
@@ -418,6 +475,7 @@ class Actor {
           this.stopping ||
           this.work.kind !== "running" ||
           this.work.launch.id !== launch.id ||
+          this.work.baseline === undefined ||
           this.work.finalizing === true ||
           (session.isIdle && this.work.wait === undefined)
         );

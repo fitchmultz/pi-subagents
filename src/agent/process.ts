@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import {
+  darwinBirthAtPublication,
   isChildProcessReplaced,
   isShellBirth,
   observeChildProcessReplaced,
@@ -16,7 +17,7 @@ import { hasErrorCode } from "../shared/unknown.ts";
 import { processSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { conversation, enqueue, exclusivePublication, missing, read, write } from "./storage.ts";
 import { localActorAlive, signalLocalActor, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
-import { generation, handoffToken, parkedFile } from "./generation.ts";
+import { exitReceipt, generation, handoffToken, parkedFile } from "./generation.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 
@@ -52,7 +53,13 @@ function probe(identity: ClaimedProcess): boolean | undefined {
   }
   return identity.identity === "unverified" ? true : undefined;
 }
-function presence(identity: ClaimedProcess): "live" | "exited" | "uncertain" {
+function hasExitReceipt(identity: ActorIdentity): boolean {
+  return exitReceipt(identity.directory, identity) !== undefined;
+}
+function presence(identity: ClaimedProcess | ActorIdentity): "live" | "exited" | "uncertain" {
+  if ("directory" in identity && hasExitReceipt(identity)) {
+    return "exited";
+  }
   const probed = probe(identity);
   if (probed !== undefined) {
     return probed ? "uncertain" : "exited";
@@ -62,7 +69,7 @@ function presence(identity: ClaimedProcess): "live" | "exited" | "uncertain" {
   }
   return replaced(identity) ? "exited" : "uncertain";
 }
-export function alive(identity: ClaimedProcess): boolean {
+export function alive(identity: ClaimedProcess | ActorIdentity): boolean {
   // Uncertain identity remains possibly owned; only death/replacement authorizes reuse.
   return presence(identity) !== "exited";
 }
@@ -75,13 +82,15 @@ export async function observeAlive(
     // One `ps` at a time: each spawn briefly holds the event loop, so concurrent spawns add up.
     const { pid, identity, clock } = claim;
     verdicts.push(
-      ("directory" in claim ? localActorAlive(claim) : undefined) ??
-        probe(claim) ??
-        !(await observeChildProcessReplaced(pid, identity, {
-          mode: "allow-local-birth-match",
-          published: claim.published,
-          clock,
-        })),
+      "directory" in claim && hasExitReceipt(claim)
+        ? false
+        : (("directory" in claim ? localActorAlive(claim) : undefined) ??
+            probe(claim) ??
+            !(await observeChildProcessReplaced(pid, identity, {
+              mode: "allow-local-birth-match",
+              published: claim.published,
+              clock,
+            }))),
     );
   }
   return verdicts;
@@ -145,7 +154,7 @@ export function inspectActorClaim(base: string, launch: Launch): ActorClaim {
 }
 async function awaitStopping(
   dir: string,
-  existing: OwnedProcess | undefined,
+  existing: ActorIdentity | undefined,
   signal?: AbortSignal,
 ): Promise<void> {
   if (existing) {
@@ -153,7 +162,7 @@ async function awaitStopping(
     const deadline = Date.now() + (fs.existsSync(stopping) ? 5000 : 30_000);
     // A stopping or preparing generation keeps its claim until it exits or drops its marker.
     for (;;) {
-      const evidence = generation(dir, existing.token);
+      const evidence = generation(dir, existing);
       if ((!evidence.stopping && !evidence.parking) || !alive(existing)) {
         break;
       }
@@ -276,7 +285,7 @@ async function ensureClaimedActor(base: string, launch: Launch): Promise<void> {
 export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess): void {
   const dir = conversation(base, launch);
   const current = actor(base, launch);
-  const evidence = generation(dir, current?.token);
+  const evidence = generation(dir, current);
   const parked = evidence.parked;
   if (exited && parked && parked.token !== exited.token) {
     const handoff =
@@ -326,12 +335,29 @@ function verifyLiveness(identity: OwnedProcess): boolean {
   }
   return true;
 }
-export function verifyProcess(identity: OwnedProcess): boolean {
-  if (!verifyLiveness(identity)) {
+function verifyDarwinBirth(identity: OwnedProcess, actual: string | undefined): boolean {
+  // Repeated local times during DST fallback can make a recycled PID appear to match.
+  const proof = darwinBirthAtPublication(identity.pid, identity.published);
+  if (proof === "after" || (proof === "unknown" && !verifyLiveness(identity))) {
     return false;
   }
+  if (proof === "before" && actual === identity.identity) {
+    return true;
+  }
+  throw new Error("Cannot verify actor process identity; no signal sent.");
+}
+export function verifyProcess(identity: OwnedProcess | ActorIdentity): boolean {
+  if (("directory" in identity && hasExitReceipt(identity)) || !verifyLiveness(identity)) {
+    return false;
+  }
+  if (identity.identity === "unverified") {
+    throw new Error("Cannot verify actor process identity; no signal sent.");
+  }
   const actual = readChildProcessIdentity(identity.pid);
-  if (identity.identity !== "unverified" && actual !== identity.identity) {
+  if (process.platform === "darwin") {
+    return verifyDarwinBirth(identity, actual);
+  }
+  if (actual !== identity.identity) {
     if (actual === undefined && !verifyLiveness(identity)) {
       // Native abort can reap a shell between the liveness probe and birth lookup.
       return false;
@@ -340,8 +366,6 @@ export function verifyProcess(identity: OwnedProcess): boolean {
     if (replaced(identity)) {
       return false;
     }
-  }
-  if (identity.identity === "unverified" || actual !== identity.identity) {
     throw new Error("Cannot verify actor process identity; no signal sent.");
   }
   return true;
@@ -371,13 +395,16 @@ function stopDisposition(
   identity: ActorIdentity,
   verify: () => boolean,
 ): "local" | "signalable" | "cooperative" | "exited" {
+  if (hasExitReceipt(identity)) {
+    return "exited";
+  }
   const local = process.platform === "win32" ? localActorAlive(identity) : undefined;
   if (local !== undefined) {
     return local ? "local" : "exited";
   }
   if (identity.identity === "unverified") {
     // A live PID is not proof of ownership, but the actor checks the stop command's token.
-    return alive(identity) ? "cooperative" : "exited";
+    return probe(identity) === false ? "exited" : "cooperative";
   }
   return verify() ? "signalable" : "exited";
 }

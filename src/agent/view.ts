@@ -8,7 +8,6 @@ import {
   COMMAND_METADATA_KEYS,
   admissionSchema,
   commandMetadataSchema,
-  exitSchema,
   wakeFailureSchema,
   type Escalation,
   type JudgeCheckpoint,
@@ -20,6 +19,7 @@ import {
 import type { RunsInput } from "./tool-schemas.ts";
 import { conversation, read, runDirectory } from "./storage.ts";
 import { published } from "./notifications.ts";
+import { exitReceipt } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
 import {
   accountingFields,
@@ -129,12 +129,11 @@ function receiptResult(result: Result | undefined) {
 
 function processView(base: string, launch: Launch, observed?: ReadonlyMap<string, boolean>) {
   const identity = actor(base, launch);
-  const exit = identity
-    ? read(path.join(conversation(base, launch), `exit-${identity.token}.json`), exitSchema)
-    : undefined;
+  const exit = identity ? exitReceipt(identity.directory, identity) : undefined;
   return {
     live:
       identity !== undefined &&
+      exit === undefined &&
       (localActorAlive(identity) ?? observed?.get(actorKey(identity)) ?? alive(identity)),
     exit: exit ?? null,
     exitKnown: exit !== undefined,

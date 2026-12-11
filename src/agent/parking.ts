@@ -464,7 +464,7 @@ async function awaitWake(
       signal.throwIfAborted();
       wake.take();
       watch.ensure();
-      const evidence = generation(dir, identity.token);
+      const evidence = generation(dir, identity);
       if (legacy && evidence.ready && !evidence.parkedFile) {
         return;
       }
