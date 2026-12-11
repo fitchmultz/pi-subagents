@@ -7,6 +7,7 @@ import {
   wakeFailureSchema,
   type Exit,
   type Parked,
+  type ProcessIdentity,
   type WakeFailure,
 } from "./contracts.ts";
 import { read } from "./storage.ts";
@@ -49,15 +50,24 @@ export function parkingMarker(dir: string): string {
   return path.join(dir, "actor.lock", "parking.json");
 }
 
-export function generation(dir: string, token: string | undefined): GenerationEvidence {
-  const exit =
-    token === undefined ? undefined : read(path.join(dir, `exit-${token}.json`), exitSchema);
+type GenerationIdentity = Pick<ProcessIdentity, "pid" | "token">;
+
+export function exitReceipt(dir: string, { token, pid }: GenerationIdentity): Exit | undefined {
+  const exit = read(path.join(dir, `exit-${token}.json`), exitSchema);
+  return exit?.pid === pid ? exit : undefined;
+}
+
+export function generation(
+  dir: string,
+  identity: GenerationIdentity | undefined,
+): GenerationEvidence {
+  const token = identity?.token;
   return {
     token,
     ready: token !== undefined && read(path.join(dir, "ready.json"), readySchema)?.token === token,
     parking: fs.existsSync(parkingMarker(dir)),
     stopping: token !== undefined && fs.existsSync(path.join(dir, `stopping-${token}.json`)),
-    exit,
+    exit: identity === undefined ? undefined : exitReceipt(dir, identity),
     parked: parkedAuthority(dir),
     parkedFile: parkedFile(dir),
     parkFailed: fs.existsSync(path.join(dir, "park-failed.json")),

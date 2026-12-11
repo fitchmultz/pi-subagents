@@ -299,14 +299,17 @@ async function continueRun(
 
 function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {
   const { base, ctx, report } = ownerCtx;
-  const { targets, command } = stopRun(base, launch, report);
+  const { targets, command, cooperativeActor } = stopRun(base, launch, report);
+  let note = "No matching live actor or owned shell; no stop was requested.";
+  if (cooperativeActor !== undefined) {
+    note = "Cooperative stop requested; neither native admission nor process exit is implied.";
+  } else if (command !== undefined || targets.length > 0) {
+    note = "Stop requested; neither native admission nor process exit is implied.";
+  }
   return renderReceipt(base, launch, ctx, {
     stopRequest: command,
     stopAcknowledged: false,
-    note:
-      targets.length === 0
-        ? "No matching live actor or owned shell; process exit code remains unknown."
-        : "Stop requested; neither native admission nor process exit is implied.",
+    note,
   });
 }
 

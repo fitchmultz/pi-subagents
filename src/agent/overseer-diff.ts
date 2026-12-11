@@ -1,12 +1,15 @@
-import { execFile } from "node:child_process";
-import { once } from "node:events";
+import { execFile, spawn } from "node:child_process";
+import { addAbortListener } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
 import { missing } from "./storage.ts";
 
 const execFileAsync = promisify(execFile);
+const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024;
+const OUTPUT_LIMIT = Symbol("Git output limit exceeded");
 
 export interface TreeSnapshot {
   readonly isGit: boolean;
@@ -57,39 +60,81 @@ const UNREADABLE_DELTA: TreeDelta = {
   unreadable: true,
 };
 
+async function runGit(
+  cwd: string,
+  args: readonly string[],
+  signal: AbortSignal,
+  env?: NodeJS.ProcessEnv,
+): Promise<string | typeof OUTPUT_LIMIT | undefined> {
+  signal.throwIfAborted();
+  const windows = process.platform === "win32";
+  const child = spawn("git", args, {
+    cwd,
+    env,
+    detached: !windows,
+    stdio: ["ignore", "pipe", "ignore"],
+  });
+  const closed = new Promise<number | null>((resolve, reject) => {
+    child.once("error", reject);
+    child.once("close", resolve);
+  });
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  const output = { capped: false };
+  let termination: Promise<void> | undefined;
+  const terminate = async (): Promise<void> => {
+    const { pid } = child;
+    if (windows && pid !== undefined && child.exitCode === null) {
+      try {
+        await execFileAsync("taskkill.exe", ["/PID", String(pid), "/T", "/F"], {
+          windowsHide: true,
+        });
+        return;
+      } catch {
+        // Fall back to the Git process if taskkill reports the tree is already gone.
+      }
+    }
+    trySignalChildTree(child, "SIGKILL");
+  };
+  const stop = (): void => {
+    termination ??= terminate();
+    child.stdout.destroy();
+  };
+  const abort = addAbortListener(signal, stop);
+  child.stdout.on("data", (chunk: Buffer) => {
+    bytes += chunk.length;
+    if (bytes > GIT_OUTPUT_LIMIT) {
+      output.capped = true;
+      chunks.length = 0;
+      stop();
+    } else {
+      chunks.push(chunk);
+    }
+  });
+  try {
+    const code = await closed;
+    await termination;
+    signal.throwIfAborted();
+    if (output.capped) {
+      return OUTPUT_LIMIT;
+    }
+    return code === 0 ? Buffer.concat(chunks, bytes).toString() : undefined;
+  } catch {
+    signal.throwIfAborted();
+    return undefined;
+  } finally {
+    abort[Symbol.dispose]();
+  }
+}
+
 async function git(
   cwd: string,
   args: readonly string[],
   signal: AbortSignal,
   env?: NodeJS.ProcessEnv,
 ): Promise<string | undefined> {
-  signal.throwIfAborted();
-  const command = execFileAsync("git", args, {
-    cwd,
-    encoding: "utf8",
-    maxBuffer: 67108864,
-    killSignal: "SIGKILL",
-    signal,
-    env,
-  });
-  try {
-    const { stdout } = await command;
-    signal.throwIfAborted();
-    return stdout;
-  } catch {
-    const { child } = command;
-    // Abort rejects execFile before Git exits. Reap it before removing its temporary index.
-    if (
-      signal.aborted &&
-      child.pid !== undefined &&
-      child.exitCode === null &&
-      child.signalCode === null
-    ) {
-      await once(child, "exit");
-    }
-    signal.throwIfAborted();
-    return undefined;
-  }
+  const result = await runGit(cwd, args, signal, env);
+  return typeof result === "string" ? result : undefined;
 }
 
 function trimmed(value: string | undefined): string | undefined {
@@ -348,17 +393,34 @@ async function runTreeDiff(input: {
 }): Promise<TreeDelta> {
   const { cwd, top, fromTree, toTree, excerptLimit, signal } = input;
   const names = await git(top, ["diff", "--name-only", "-z", fromTree, toTree], signal);
-  const diff = await git(top, ["diff", "--no-color", fromTree, toTree], signal);
-  const stat = await git(top, ["diff", "--numstat", fromTree, toTree], signal);
-  if (names === undefined || diff === undefined || stat === undefined) {
+  if (names === undefined) {
     return UNREADABLE_DELTA;
   }
+  const files = repoRelativeFiles(cwd, top, names);
+  if (excerptLimit === 0) {
+    return { ...EMPTY_DELTA, files };
+  }
+  const stat = await git(top, ["diff", "--numstat", fromTree, toTree], signal);
+  const patch = await runGit(top, ["diff", "--no-color", fromTree, toTree], signal);
+  if (patch === undefined || stat === undefined) {
+    return UNREADABLE_DELTA;
+  }
+  const capped = patch === OUTPUT_LIMIT;
+  const diff = capped ? "(git patch truncated: exceeds the 64 MiB output limit)" : patch;
   return {
-    files: repoRelativeFiles(cwd, top, names),
+    files,
     diff,
     stat: stat.trimEnd(),
-    diffCommand: diff.length > excerptLimit ? `git diff ${fromTree} ${toTree}` : undefined,
-    lineCount: countDiffLines(diff),
+    diffCommand:
+      capped || diff.length > excerptLimit ? `git diff ${fromTree} ${toTree}` : undefined,
+    lineCount: capped
+      ? stat.split("\n").reduce((sum, row) => {
+          const [added = "-", removed = "-"] = row.split("\t", 2);
+          return (
+            sum + (added === "-" ? 0 : Number(added)) + (removed === "-" ? 0 : Number(removed))
+          );
+        }, 0)
+      : countDiffLines(diff),
     unreadable: false,
   };
 }

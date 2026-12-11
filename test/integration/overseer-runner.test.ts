@@ -64,6 +64,30 @@ function makeGitRepo(t: TestContext): string {
   return repo;
 }
 
+function holdGitSnapshot(repo: string, mode: "entry" | "exit" | "timeout") {
+  const marker = (name: string) => path.join(repo, ".git", name);
+  fs.writeFileSync(marker("audit-mode"), mode);
+  fs.writeFileSync(
+    marker("audit-fsmonitor"),
+    `#!/bin/sh
+if [ -e .git/arm-git ]; then
+  rm .git/arm-git
+  echo $$ > .git/git-blocked
+  while [ ! -e .git/release-git ]; do sleep 0.05; done
+fi
+exit 1
+`,
+    { mode: 0o700 },
+  );
+  execFileSync("git", ["config", "core.fsmonitor", marker("audit-fsmonitor")], { cwd: repo });
+  return {
+    marker,
+    arm: () => fs.writeFileSync(marker("arm-git"), ""),
+    release: () => fs.writeFileSync(marker("release-git"), ""),
+    wait: (name: string) => until(() => fs.existsSync(marker(name)) || undefined, name, 8_000),
+  };
+}
+
 async function launchChild(
   t: TestContext,
   options: {
@@ -171,6 +195,104 @@ async function launchChild(
       : "";
   return { base, dir, launch, manager, skepticLog, readEsc, readRes, readOut };
 }
+
+for (const mode of ["entry", "exit"] as const) {
+  nodeTest(
+    `an independent native wake during the ${mode} Git snapshot does not own the delegated result`,
+    { skip: process.platform === "win32", timeout: 20_000 },
+    async (t) => {
+      const repo = makeGitRepo(t);
+      const git = holdGitSnapshot(repo, mode);
+      if (mode === "entry") {
+        git.arm();
+      }
+      const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", readOnly: true });
+      await git.wait("git-blocked");
+      await git.wait("wake-streaming");
+      if (mode === "exit") {
+        // The independent turn must settle while Git is still holding publication.
+        await git.wait("wake-settled");
+        assert.equal(run.readRes(), undefined);
+      }
+      git.release();
+      if (mode === "entry") {
+        await git.wait("actor-joined-wake");
+      }
+      const result = await until(run.readRes, "delegated result", 8_000);
+      assert.equal(result.status, "completed", result.error);
+      assert.equal(run.readOut(), "DELEGATED_REPLY");
+      assert.equal(result.telemetry?.turns, 1);
+      const replies = SessionManager.open(run.launch.sessionFile)
+        .getBranch()
+        .filter((entry) => entry.type === "message" && entry.message.role === "assistant");
+      assert.equal(replies.length, 2);
+      const expectedReply = replies[mode === "entry" ? 1 : 0];
+      assert.ok(expectedReply);
+      assert.equal(result.terminalEntryId, expectedReply.id);
+      assert.deepEqual(
+        result.contributions?.map((entry) => entry.id),
+        [`${run.launch.sessionId}:${expectedReply.id}`],
+      );
+    },
+  );
+}
+
+nodeTest(
+  "a continuation reviews its first edit in a repository selected by a pre-admission wake",
+  { skip: process.platform === "win32", timeout: 20_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const worktree = makeGitRepo(t);
+    const git = holdGitSnapshot(repo, "entry");
+    fs.writeFileSync(git.marker("wake-cwd"), worktree);
+    const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", judge: "off" });
+    assert.equal((await until(run.readRes, "initial delegated result")).status, "completed");
+
+    const next = successor(run.base, run.launch, "AUDIT_EDIT_AFTER_WAKE");
+    assert.ok(next !== undefined);
+    git.arm();
+    enqueue(run.base, next, { action: "run" });
+    await git.wait("git-blocked");
+    await git.wait("wake-streaming");
+    git.release();
+    await git.wait("actor-joined-wake");
+
+    const dir = runDirectory(run.base, next.id);
+    const readEsc = () => read(path.join(dir, "escalation.json"), escalationSchema);
+    const readRes = () => read(path.join(dir, "result.json"), resultSchema);
+    const boundary = await until(() => readEsc() ?? readRes(), "continuation review or result");
+    assert.equal(
+      fs.readFileSync(path.join(worktree, "first-turn.md"), "utf8"),
+      "Delegated edit after wake.\n",
+    );
+    assert.ok("kind" in boundary, `expected shape_check, received ${JSON.stringify(boundary)}`);
+    assert.equal(boundary.kind, "shape_check");
+    assert.equal(boundary.reviewedWorktree, fs.realpathSync(worktree));
+    assert.deepEqual(boundary.changedFiles, ["first-turn.md"]);
+    assert.ok(resolveActiveEscalation(run.base, next, "approved") !== undefined);
+
+    const result = await until(readRes, "continuation result");
+    assert.equal(result.status, "completed", result.error);
+    assert.deepEqual(result.changedFiles, ["first-turn.md"]);
+    assert.equal(result.telemetry?.turns, 2);
+  },
+);
+
+nodeTest(
+  "terminal Git timeout abandons changed-file collection and publishes the successful reply",
+  { skip: process.platform === "win32", timeout: 15_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const git = holdGitSnapshot(repo, "timeout");
+    const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", readOnly: true });
+    await git.wait("git-blocked");
+    const result = await until(run.readRes, "terminal result despite stalled Git", 5_000);
+    assert.equal(result.status, "completed");
+    assert.equal(result.changedFiles, undefined);
+    assert.equal(run.readOut(), "DELEGATED_REPLY");
+    assert.equal(fs.existsSync(git.marker("release-git")), false);
+  },
+);
 
 nodeTest(
   "readOnly child blocks write tool calls and completes without overseer pauses",

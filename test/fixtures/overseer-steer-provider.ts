@@ -1,15 +1,93 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { AgentSession, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
+import { setTimeout as delay } from "node:timers/promises";
+import { mock } from "node:test";
 
 function hasMessage(context: TranscriptContext, needle: string): boolean {
   return context.messages.some((message) => JSON.stringify(message.content).includes(needle));
+}
+
+function auditResponses(pi: ExtensionAPI, cwd: string) {
+  const markerPath = (name: string) => path.join(cwd, ".git", name);
+  const modeFile = markerPath("audit-mode");
+  if (!fs.existsSync(modeFile)) {
+    return;
+  }
+  const mode = fs.readFileSync(modeFile, "utf8");
+  const wakeDirectoryFile = markerPath("wake-cwd");
+  const wakeDirectory = fs.existsSync(wakeDirectoryFile)
+    ? fs.readFileSync(wakeDirectoryFile, "utf8")
+    : undefined;
+  if (mode === "entry") {
+    const nativeWait = mock.method(AgentSession.prototype, "waitForIdle");
+    mock.method(AgentSession.prototype, "waitForIdle", function (this: AgentSession) {
+      if (!this.isIdle && fs.existsSync(markerPath("wake-streaming"))) {
+        fs.writeFileSync(markerPath("actor-joined-wake"), "");
+      }
+      return nativeWait.call(this);
+    });
+  }
+  if (mode !== "timeout") {
+    const marker = markerPath("git-blocked");
+    const beginWake = () => {
+      if (fs.existsSync(marker)) {
+        fs.unwatchFile(marker, beginWake);
+        pi.sendUserMessage("AUDIT_NATIVE_WAKE");
+      }
+    };
+    pi.on("session_start", () => {
+      fs.watchFile(marker, { interval: 10 }, beginWake);
+    });
+    pi.on("session_shutdown", () => fs.unwatchFile(marker, beginWake));
+  }
+  let wasWake = false;
+  pi.on("agent_settled", () => {
+    if (wasWake) {
+      fs.writeFileSync(markerPath("wake-settled"), "");
+    }
+  });
+  pi.on("agent_end", () => {
+    if (!wasWake && mode !== "entry") {
+      if (mode === "timeout") {
+        fs.writeFileSync(path.join(cwd, "terminal-edit.txt"), "edited\n");
+      }
+      fs.writeFileSync(markerPath("arm-git"), "");
+    }
+  });
+  const respond = async (context: TranscriptContext) => {
+    const lastMessage = context.messages.at(-1);
+    if (lastMessage?.role === "toolResult") {
+      return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
+    }
+    const input = { ...context, messages: context.messages.slice(-1) };
+    wasWake = hasMessage(input, "AUDIT_NATIVE_WAKE");
+    if (wasWake) {
+      fs.writeFileSync(markerPath("wake-streaming"), "");
+      if (mode === "entry") {
+        const deadline = Date.now() + 9_000;
+        while (!fs.existsSync(markerPath("actor-joined-wake")) && Date.now() < deadline) {
+          await delay(10);
+        }
+      }
+      if (wakeDirectory !== undefined) {
+        return fauxAssistantMessage([fauxToolCall("change_dir", { path: wakeDirectory })]);
+      }
+    }
+    if (hasMessage(input, "AUDIT_EDIT_AFTER_WAKE")) {
+      return fauxAssistantMessage([
+        fauxToolCall("write", { path: "first-turn.md", content: "Delegated edit after wake.\n" }),
+      ]);
+    }
+    return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
+  };
+  return [respond, respond, respond, respond, respond];
 }
 
 export default function fixture(pi: ExtensionAPI): void {
@@ -25,6 +103,13 @@ export default function fixture(pi: ExtensionAPI): void {
     provider: "overseer-fixture",
     models: [{ id: "native-overseer", reasoning: false }],
   });
+
+  const audit = auditResponses(pi, cwd);
+  if (audit !== undefined) {
+    worker.setResponses(audit);
+    pi.registerProvider(worker.provider);
+    return;
+  }
 
   worker.setResponses([
     async (context) => {

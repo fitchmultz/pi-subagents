@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess, { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -46,6 +47,8 @@ import { read, runDirectory } from "../../src/agent/storage.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
+import { isChildProcessZombie } from "../../src/shared/post-exit-stdio-guard.ts";
+import { hasErrorCode } from "../../src/shared/unknown.ts";
 
 function initGitRepo(t: TestContext): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-v2-"));
@@ -59,6 +62,44 @@ function initGitRepo(t: TestContext): string {
   execFileSync("git", ["commit", "-q", "-m", "initial"], { cwd: dir });
   return dir;
 }
+
+nodeIt(
+  "a capped Git patch preserves filenames and stats; filenames-only mode skips the patch",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const signal = new AbortController().signal;
+    const before = await captureSnapshot(repo, [], signal);
+    const file = path.join(repo, "large.txt");
+    const line = `${"a".repeat(1023)}\n`;
+    const block = line.repeat(1024);
+    for (let index = 0; index < 65; index += 1) {
+      fs.appendFileSync(file, block);
+    }
+    const after = await captureSnapshot(repo, [], signal);
+    const delta = await diffSnapshots(repo, before, after, { excerptLimit: 3_000, signal });
+    assert.deepEqual(delta.files, ["large.txt"]);
+    assert.equal(delta.stat, "66560\t0\tlarge.txt");
+    assert.equal(delta.lineCount, 66_560);
+    assert.match(delta.diff, /patch truncated.*64 MiB/);
+    assert.match(delta.diffCommand ?? "", /^git diff /);
+    assert.equal(delta.unreadable, false);
+
+    const spawn = t.mock.method(childProcess, "spawn");
+    syncBuiltinESMExports();
+    try {
+      const names = await diffSnapshots(repo, before, after, { excerptLimit: 0, signal });
+      assert.deepEqual(names.files, ["large.txt"]);
+      assert.equal(names.diff, "");
+      assert.deepEqual(
+        spawn.mock.calls.map(({ arguments: [, args] }) => args.slice(0, 3)),
+        [["diff", "--name-only", "-z"]],
+      );
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
 
 function makeModel(provider: string, id: string, reasoning = true): Model<Api> {
   return {
@@ -700,7 +741,7 @@ const settleEvent = {
 
 nodeDescribe("overseer sentinel checkpoints", () => {
   nodeIt(
-    "stops an in-flight Git snapshot and removes its temporary index",
+    "aborting a real Git clean filter kills its descendants and removes the temporary index",
     {
       skip: process.platform === "win32",
       timeout: 10_000,
@@ -729,36 +770,53 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
       assert.ok(beforeSettle !== undefined);
 
-      const marker = path.join(base, "git-add-started");
+      const marker = path.join(repo, ".git", "git-filter-started");
+      fs.writeFileSync(path.join(repo, ".git", "info", "attributes"), "src/app.ts filter=audit\n");
+      execFileSync("git", ["config", "filter.audit.clean", "sh .git/audit-filter.sh"], {
+        cwd: repo,
+      });
       fs.writeFileSync(
-        path.join(base, "git"),
+        path.join(repo, ".git", "audit-filter.sh"),
         `#!/bin/sh
-if [ "$1" = add ] && [ -n "$GIT_INDEX_FILE" ]; then
-  printf '%s\\n%s\\n' "$$" "$GIT_INDEX_FILE" > "$PI_TEST_GIT_MARKER.tmp"
-  mv "$PI_TEST_GIT_MARKER.tmp" "$PI_TEST_GIT_MARKER"
-  exec /bin/sleep 15
+if [ -n "$GIT_INDEX_FILE" ]; then
+  sleep 60 &
+  printf '%s\\n%s\\n%s\\n' "$$" "$!" "$GIT_INDEX_FILE" > .git/git-filter-started.tmp
+  mv .git/git-filter-started.tmp .git/git-filter-started
+  wait
 fi
-PATH="$PI_TEST_ORIGINAL_PATH" exec git "$@"
+cat
 `,
-        { mode: 0o755 },
       );
-      const originalPath = process.env.PATH ?? "";
-      process.env.PI_TEST_ORIGINAL_PATH = originalPath;
-      process.env.PI_TEST_GIT_MARKER = marker;
-      process.env.PATH = `${base}${path.delimiter}${originalPath}`;
       fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const a = 2;\n");
       const pending = Promise.resolve(beforeSettle(settleEvent, native.context));
+      const live = (pid: number): boolean => {
+        try {
+          process.kill(pid, 0);
+          return !isChildProcessZombie(pid);
+        } catch (error) {
+          if (hasErrorCode(error, "ESRCH")) {
+            return false;
+          }
+          throw error;
+        }
+      };
+      let helperPids: number[] = [];
       try {
-        await waitFor(() => fs.existsSync(marker), "git add using the temporary index");
-        const [pid, index] = fs.readFileSync(marker, "utf8").trimEnd().split("\n");
-        assert.ok(pid !== undefined && index !== undefined);
+        await waitFor(() => fs.existsSync(marker), "Git clean filter using the temporary index");
+        const [filter, grandchild, index] = fs.readFileSync(marker, "utf8").trimEnd().split("\n");
+        assert.ok(filter !== undefined && grandchild !== undefined && index !== undefined);
+        helperPids = [Number(filter), Number(grandchild)];
         assert.ok(fs.existsSync(index));
-        process.kill(Number(pid), 0);
+        assert.ok(helperPids.every(live));
 
         stop.abort();
 
         assert.equal(await pending, undefined);
-        assert.throws(() => process.kill(Number(pid), 0), { code: "ESRCH" });
+        await waitFor(
+          () => helperPids.every((pid) => !live(pid)),
+          "Git filter descendants exit",
+          2_000,
+        );
         assert.equal(fs.existsSync(path.dirname(index)), false);
         assert.equal(
           fs.existsSync(path.join(runDirectory(base, launch.id), "escalation.json")),
@@ -766,10 +824,13 @@ PATH="$PI_TEST_ORIGINAL_PATH" exec git "$@"
         );
       } finally {
         stop.abort();
-        process.env.PATH = originalPath;
-        delete process.env.PI_TEST_ORIGINAL_PATH;
-        delete process.env.PI_TEST_GIT_MARKER;
+        for (const pid of helperPids) {
+          if (live(pid)) {
+            process.kill(pid, "SIGKILL");
+          }
+        }
         await pending;
+        execFileSync("git", ["config", "--unset", "filter.audit.clean"], { cwd: repo });
       }
       assert.deepEqual(await sentinel.changedFiles(native.pi, native.context), ["src/app.ts"]);
     },

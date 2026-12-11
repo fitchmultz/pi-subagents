@@ -195,6 +195,21 @@ function utcBirth(birth: string | undefined): number {
     : Number.NaN;
 }
 
+/** Compare a fresh UTC birth against a bound published by the original owner. */
+export function darwinBirthAtPublication(
+  pid: number,
+  published: number | undefined,
+): "before" | "after" | "unknown" {
+  if (published === undefined) {
+    return "unknown";
+  }
+  const birth = utcBirth(readPsFields(pid, BIRTH_FIELDS, "UTC0"));
+  if (!Number.isFinite(birth)) {
+    return "unknown";
+  }
+  return birth > published ? "after" : "before";
+}
+
 function sameClock(left: ProcessClock, right: ProcessClock): boolean {
   return left.boot === right.boot && left.namespace === right.namespace;
 }
@@ -244,7 +259,7 @@ export function isChildProcessReplaced(
     const bound = clockBound(clock);
     return bound !== undefined && bornAfter(bound, readPsFields(pid, ["etimes="]));
   }
-  return published !== undefined && utcBirth(readPsFields(pid, BIRTH_FIELDS, "UTC0")) > published;
+  return darwinBirthAtPublication(pid, published) === "after";
 }
 
 export type ProcessReplacementProofMode =

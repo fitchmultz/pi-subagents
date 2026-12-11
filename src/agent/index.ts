@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { addAbortListener } from "node:events";
 import type {
   ExtensionAPI,
   ExtensionContext,
@@ -92,6 +93,7 @@ class AgentRuntime {
   private completion: CompletionCoordinator | undefined;
   private settleRun: ((owner: string, hasPending: boolean) => boolean) | undefined;
   private attachmentTail: Promise<void> = Promise.resolve();
+  private managedAttachment: Promise<void> | undefined;
   private warmup: NodeJS.Immediate | undefined;
   private readonly shutdown = new AbortController();
   private readonly child = isChild();
@@ -132,19 +134,30 @@ class AgentRuntime {
   private get owner(): string {
     return this.binding.owner;
   }
-  private checkMain(): void {
+  private assertMain(): void {
     if (isChild()) {
       throw new Error("Only a main session may delegate or control agent runs.");
     }
+  }
+  private checkMain(): void {
+    this.assertMain();
     if (this.stopping || this.attachment.kind !== "attached") {
       throw new Error("Agent runtime is not attached.");
     }
   }
-  private async attachedOwner(): Promise<{ readonly base: string; readonly owner: string }> {
-    this.checkMain();
+  private async awaitAttachment(): Promise<void> {
+    this.assertMain();
+    if (this.attachment.kind === "waiting" && !this.stopping) {
+      const stopped = Promise.withResolvers<undefined>();
+      const abort = addAbortListener(this.shutdown.signal, () => stopped.resolve(undefined));
+      try {
+        await Promise.race([this.managedAttachment, stopped.promise]);
+      } finally {
+        abort[Symbol.dispose]();
+      }
+    }
     await this.attachmentTail;
     this.checkMain();
-    return { base: this.base, owner: this.owner };
   }
   private start(context: ExtensionContext, event: SessionStartEvent): Promise<void> | undefined {
     if (this.stopping) {
@@ -174,13 +187,14 @@ class AgentRuntime {
     const waiting: AttachmentState = { kind: "waiting", binding };
     this.attachment = waiting;
     this.scheduleWarmup(mode);
-    host.ready
-      .then((accepted) => {
-        if (accepted && !this.stopping && this.attachment === waiting) {
-          return this.queueAttachment(binding);
-        }
-        return null;
-      })
+    // session_start must return before the launcher can acknowledge readiness.
+    // Tool execution instead joins readiness and the publication it starts.
+    this.managedAttachment = host.ready
+      .then((accepted) =>
+        accepted && !this.stopping && this.attachment === waiting
+          ? this.queueAttachment(binding)
+          : Promise.resolve(),
+      )
       .catch((error: unknown) => {
         this.reporter.report(undefined, `Agent runtime attachment: ${errorText(error)}`);
       });
@@ -340,7 +354,7 @@ class AgentRuntime {
     signal: AbortSignal | undefined,
     context: ExtensionContext,
   ) {
-    await this.attachedOwner();
+    await this.awaitAttachment();
     const [{ executeOwnerDelegate }, { prepareLaunch }, { executionCwd }] = await Promise.all([
       agentModules.runControls(),
       agentModules.launch(),
@@ -411,7 +425,7 @@ class AgentRuntime {
     });
   }
   private async runs(input: RunsInput, context: ExtensionContext) {
-    await this.attachedOwner();
+    await this.awaitAttachment();
     const [{ executeOwnerRuns }, { executionCwd }] = await Promise.all([
       agentModules.runControls(),
       agentModules.cwd(),

@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { readChildProcessIdentity, readProcessClock } from "../shared/post-exit-stdio-guard.ts";
 import { read, write } from "./storage.ts";
 import { processSchema } from "./contracts.ts";
-import { verifyProcess } from "./process.ts";
+import { published, verifyProcess } from "./process.ts";
 
 // Called by the actual native shell before executing any user command.
 const directory = process.argv.at(2),
@@ -25,7 +25,8 @@ if (identity === undefined) {
   throw new Error("Cannot verify the native shell's process-group birth.");
 }
 function verifyOwner(dir: string, claim: string): void {
-  const owner = read(path.join(dir, "actor.lock/process.json"), processSchema);
+  const file = path.join(dir, "actor.lock/process.json");
+  const owner = published(file, read(file, processSchema));
   if (
     !owner ||
     owner.token !== claim ||

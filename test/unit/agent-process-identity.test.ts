@@ -3,12 +3,45 @@ import childProcess, { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { syncBuiltinESMExports } from "node:module";
 import { test as nodeTest } from "node:test";
-import { ownIdentity } from "../../src/agent/process.ts";
+import { ownIdentity, signalProcess } from "../../src/agent/process.ts";
 import {
   isChildProcessReplaced,
   observeChildProcessReplaced,
   readChildProcessIdentity,
 } from "../../src/shared/post-exit-stdio-guard.ts";
+
+nodeTest("Darwin never signals a PID whose repeated local birth masks a replacement", (t) => {
+  t.mock.property(process, "platform", "darwin");
+  const pid = 12345;
+  const local = `Sun Nov 1 01:30:00 2026 ${pid}`;
+  const identity = { pid, identity: local, token: "original", published: Date.UTC(2026, 10, 1, 6) };
+  let utc: string | undefined = `Sun Nov 1 06:30:00 2026 ${pid}`;
+  t.mock.method(
+    childProcess,
+    "execFileSync",
+    (_command: string, _args: string[], options: { env: NodeJS.ProcessEnv }) => {
+      const birth = options.env.TZ === "UTC0" ? utc : local;
+      if (birth === undefined) {
+        throw new Error("ps failed");
+      }
+      return birth;
+    },
+  );
+  const kill = t.mock.method(process, "kill", () => true);
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+
+  assert.equal(signalProcess(identity, "SIGTERM"), false);
+  utc = undefined;
+  assert.throws(() => signalProcess(identity, "SIGTERM"), /no signal sent/);
+  assert.ok(kill.mock.calls.every(({ arguments: [, signal] }) => signal === 0));
+  utc = `Sun Nov 1 05:30:00 2026 ${pid}`;
+  assert.equal(signalProcess(identity, "SIGTERM"), true);
+  assert.deepEqual(kill.mock.calls.at(-1)?.arguments, [-pid, "SIGTERM"]);
+});
 
 nodeTest(
   "macOS process birth and replacement proof do not depend on PATH",
