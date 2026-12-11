@@ -20,8 +20,8 @@ import {
 import {
   isChildProcessReplaced,
   isChildProcessZombie,
+  observeChildProcessReplaced,
   observeChildProcessStatus,
-  observeProcessReplacement,
   readChildProcessIdentity,
   readChildProcessStatus,
   readProcessClock,
@@ -140,7 +140,11 @@ export async function observeBrokerOwner(pidPath: string): Promise<BrokerOwner> 
     status?.zombie === true ||
     (process.platform === "linux"
       ? isBrokerPidReused(pid, raw, published)
-      : await observeProcessReplacement(pid, identity, published, parseClock(savedClock)))
+      : await observeChildProcessReplaced(pid, identity, {
+          mode: "require-monotonic-or-utc-proof",
+          published,
+          clock: parseClock(savedClock),
+        }))
   ) {
     return { kind: "absent" };
   }

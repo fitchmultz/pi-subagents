@@ -93,7 +93,13 @@ nodeTest("Windows actor liveness never uses ps or signals an unverified PID", as
   assert.deepEqual(await observeAlive([identity]), [true]);
   const posixBirth = "Fri Dec 4 12:10:00 2026 12345";
   assert.equal(isChildProcessReplaced(pid, posixBirth, 0), false);
-  assert.equal(await observeChildProcessReplaced(pid, posixBirth, 0), false);
+  assert.equal(
+    await observeChildProcessReplaced(pid, posixBirth, {
+      mode: "allow-local-birth-match",
+      published: 0,
+    }),
+    false,
+  );
   assert.throws(() => signalProcess(identity, "SIGTERM"), /no signal sent/);
   assert.equal(kill.mock.callCount(), 2);
   assert.equal(execSync.mock.callCount(), 0);
