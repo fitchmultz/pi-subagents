@@ -6,7 +6,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { findPackageJSON } from "node:module";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { arr, compile, int, nullable, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { compile, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
 
 export const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -21,18 +21,16 @@ const brokerValidator = compile(
   obj({ pid: int(), sessionId: str({ minLength: 1 }) }, { open: true }),
 );
 const pidValidator = compile(obj({ pid: int() }, { open: true }));
-export const crashEvidenceValidator = compile(
-  obj(
-    { entries: arr(obj({ type: str(), customType: opt(str()) }, { open: true })) },
-    { open: true },
-  ),
-);
-export const shellFamilyValidator = compile(obj({ pid: int(), descendant: int() }, { open: true }));
-export const claimValidator = compile(obj({ token: str() }, { open: true }));
-export const exitStatusValidator = compile(
-  obj({ code: nullable(int()), signal: nullable(str()) }, { open: true }),
-);
-export const endedAtValidator = compile(obj({ endedAt: num() }, { open: true }));
+
+export async function runNativePhase(phase: string): Promise<string> {
+  const root = await nativeRoot("sa-native-");
+  try {
+    return run(root, phase);
+  } finally {
+    await cleanup(root);
+  }
+}
+
 export async function nativeRoot(prefix: string): Promise<string> {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
   const child = spawn(

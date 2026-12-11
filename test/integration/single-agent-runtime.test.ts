@@ -3,17 +3,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { test as nodeTest } from "node:test";
+import { arr, compile, int, nullable, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { ensureActor } from "../../src/agent/process.ts";
 import { assertValid } from "../../src/shared/schema.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import {
   repo,
   sdk,
-  crashEvidenceValidator,
-  shellFamilyValidator,
-  claimValidator,
-  exitStatusValidator,
-  endedAtValidator,
   nativeRoot,
   seed,
   run,
@@ -21,6 +17,19 @@ import {
   dead,
   cleanup,
 } from "../support/single-agent-runtime.ts";
+
+const crashEvidenceValidator = compile(
+  obj(
+    { entries: arr(obj({ type: str(), customType: opt(str()) }, { open: true })) },
+    { open: true },
+  ),
+);
+const shellFamilyValidator = compile(obj({ pid: int(), descendant: int() }, { open: true }));
+const claimValidator = compile(obj({ token: str() }, { open: true }));
+const exitStatusValidator = compile(
+  obj({ code: nullable(int()), signal: nullable(str()) }, { open: true }),
+);
+const endedAtValidator = compile(obj({ endedAt: num() }, { open: true }));
 
 for (const phase of [
   "background-job",

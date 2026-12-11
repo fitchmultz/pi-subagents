@@ -1,5 +1,5 @@
 import { test as nodeTest } from "node:test";
-import { nativeRoot, run, cleanup } from "../support/single-agent-runtime.ts";
+import { runNativePhase } from "../support/single-agent-runtime.ts";
 
 for (const phase of [
   "queue-drop",
@@ -21,11 +21,6 @@ for (const phase of [
   "launch-preparation-fork-failure",
 ]) {
   nodeTest(`single-agent native ${phase}`, { timeout: 60000 }, async () => {
-    const root = await nativeRoot("sa-native-");
-    try {
-      run(root, phase);
-    } finally {
-      await cleanup(root);
-    }
+    await runNativePhase(phase);
   });
 }
