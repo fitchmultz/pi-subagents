@@ -620,22 +620,25 @@ a merge or rebase, Overseer reports the intermediate state without judging it as
 
 Default overseer triggers (`structuralCheckpoints: false`) pause only on actionable issues:
 
-1. **Grounded skeptic (`skeptic`) & tool errors (`tool_errors`):** mid-flight, every `4` mutating
-   turns or `120` changed diff lines since the last skeptic check (and before settlement if
-   unjudged edits remain), the skeptic receives the full intended patch, the incremental focus
-   when different, earlier checkpoint decisions, and delivered parent guidance. It focuses on
-   new hunks mid-run and the full change at settlement, pausing only when it reports grounded
-   `blocking: true` findings. Three consecutive turns with finalized tool errors trigger a
-   `tool_errors` pause listing the exact Pi turn entry IDs and call outcomes.
+1. **Grounded skeptic (`skeptic`), tool errors (`tool_errors`), & unreadable pre-ship diffs (`final_diff`):**
+   mid-flight, every `4` mutating turns or `120` changed diff lines since the last skeptic check
+   (and before settlement if unjudged edits remain), the skeptic receives the full intended patch,
+   the incremental focus when different, earlier checkpoint decisions, and delivered parent
+   guidance. It focuses on new hunks mid-run and the full change at settlement, pausing only when
+   it reports grounded `blocking: true` findings. Three consecutive turns with finalized tool
+   errors trigger a `tool_errors` pause listing the exact Pi turn entry IDs and call outcomes. If
+   the final diff is unreadable and unacknowledged (for example, a pruned snapshot), the child
+   still pauses pre-ship with `final_diff` so unreviewable worktree state is never silently skipped.
 
-Opting into `subagents.overseer.structuralCheckpoints: true` adds two unconditional diff pauses:
+Opting into `subagents.overseer.structuralCheckpoints: true` adds two routine diff pauses on
+readable diffs:
 
 2. **Early shape check (`shape_check`):** fires once per editing run on the first mutating turn
    that modifies the working tree.
 3. **Pre-ship final diff (`final_diff`):** right before the child settles (`agent_before_settle`),
-   if unreviewed file changes exist since the last acknowledged checkpoint, the child pauses even
-   when the skeptic is clean or disabled. If no edits occurred since the previous checkpoint, the
-   child settles without double-pausing.
+   if unreviewed readable file changes exist since the last acknowledged checkpoint, the child
+   pauses even when the skeptic is clean or disabled. If no edits occurred since the previous
+   checkpoint, the child settles without double-pausing.
 
 ### Grounded skeptic model and evidence rule
 
@@ -661,8 +664,9 @@ finding is dropped automatically so content-free pauses cannot happen.
   pausing the child or waking an idle parent.
 - Every evaluated skeptic checkpoint (`ok`, `flagged`, `notes`, or `unavailable`, with counts and
   any failed candidates) is appended to `judge-checkpoints.json` and surfaced in `agent_runs inspect`.
-  If all candidates fail, `judge-unavailable.json` is recorded and the child continues normally so
-  structural checkpoints still run.
+  If all candidates fail, `judge-unavailable.json` is recorded and the child continues normally
+  (structural checkpoints still run when `structuralCheckpoints: true` is opted in, and
+  unacknowledged unreadable pre-ship diffs still pause).
 
 ### Parent-side skeptic
 
