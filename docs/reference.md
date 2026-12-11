@@ -50,26 +50,25 @@ fresh cross-family adversarial review. Fork uses the native conversation, includ
 historical tool calls and results; restricting a child's authority does not erase
 the parent's evidence. Use `context: "fork"` for a short same-model follow-up that
 needs the parent transcript (which can also reuse a warm prompt cache);
-forking across models invalidates 100% of parent prompt cache (and
-returns a non-blocking diagnostic warning on the launch receipt, as does changing
-`thinking` on routes lacking mid-conversation effort support). Native Pi system/tool
+switching models can lose that benefit. The launch receipt warns about
+cross-model forks and effort changes that may prevent cache reuse. Native Pi system/tool
 instructions and applicable project resources still apply. Forking does not authorize
 nested delegation.
 Antigravity (`agy`) MCP sessions have no native Pi `.jsonl` journal to fork, so
 they accept `context: "fresh"` (or an omitted/`null` `context`) and reject
 `context: "fork"` explicitly; see [Antigravity (`agy`) peer adapter](intercom.md#antigravity-agy-peer-adapter).
 
-For multi-lane work, prefer **parallel lane reuse (N agents, not 2N)**: spawn N
-parallel lane children inheriting the parent model (omit `model`). If a lane needs
-recon first, launch it with `readOnly: true` and lower `thinking` (for example
-`"low"`), then promote that same warm child into implementation via
-`agent_runs({ action: "continue", id, readOnly: false, thinking, cwd, prompt })`
-instead of spawning a cold implementer.
+A child can investigate and fix an issue in one assignment. For related work,
+continue the same child to reuse its conversation. If a report-only child needs
+to edit, wait for completion and use
+`agent_runs({ action: "continue", id, readOnly: false, prompt })`.
+Keep the same effort when possible on ChatGPT sign-in: changing `thinking`
+can cause a cache miss even though the conversation is preserved.
 
 A fork child has its own session id. Its session header also records, as
 `cacheSessionId`, the session id under which the copied conversation was sent to
 the provider. A fitchmultz/pi fork that reads the field sends that id to providers
-in place of the child's own, so the child's first request reads the copied
+in place of the child's own, so the child's first request can reuse the copied
 conversation from the provider's prompt cache: OpenAI routes a request to a cache
 by session id. Other hosts ignore the field, and the child sends its own id; on
 OpenAI routes its first request then reads almost nothing from the cache. The
