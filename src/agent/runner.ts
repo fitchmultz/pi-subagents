@@ -332,6 +332,13 @@ class Actor {
     onStarted: () => void,
   ): Promise<void> {
     for (;;) {
+      // A busy preflight can return while the wake still owns its checkout.
+      const wake = nativeTurn.waiting();
+      if (wake !== undefined) {
+        await wake;
+        continue;
+      }
+      this.stoppingController.signal.throwIfAborted();
       const settlements = nativeTurn.settlements;
       if (launch.explicitCwd === true) {
         selectCwd(context.pi, context.ctx, launch.cwd);

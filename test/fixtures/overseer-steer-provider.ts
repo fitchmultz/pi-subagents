@@ -25,16 +25,29 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
   const wakeDirectory = fs.existsSync(wakeDirectoryFile)
     ? fs.readFileSync(wakeDirectoryFile, "utf8")
     : undefined;
-  if (mode === "entry") {
+  const changed = Promise.withResolvers<undefined>();
+  const joined = Promise.withResolvers<undefined>();
+  if (mode === "preflight") {
+    let triggered = false;
+    pi.on("input", async (event) => {
+      if (event.text === "AUDIT_EDIT_AFTER_WAKE" && !triggered) {
+        triggered = true;
+        pi.sendUserMessage("AUDIT_NATIVE_WAKE");
+        await changed.promise;
+      }
+    });
+  }
+  if (mode === "entry" || mode === "preflight") {
     const nativeWait = mock.method(AgentSession.prototype, "waitForIdle");
     mock.method(AgentSession.prototype, "waitForIdle", function (this: AgentSession) {
       if (!this.isIdle && fs.existsSync(markerPath("wake-streaming"))) {
         fs.writeFileSync(markerPath("actor-joined-wake"), "");
+        joined.resolve(undefined);
       }
       return nativeWait.call(this);
     });
   }
-  if (mode !== "timeout") {
+  if (mode !== "timeout" && mode !== "preflight") {
     const marker = markerPath("git-blocked");
     const beginWake = () => {
       if (fs.existsSync(marker)) {
@@ -61,6 +74,14 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
   const respond = async (context: TranscriptContext) => {
     const lastMessage = context.messages.at(-1);
     if (lastMessage?.role === "toolResult") {
+      if (mode === "preflight" && wasWake && lastMessage.toolName === "change_dir") {
+        // Let the delegated preflight lose the idle slot, then finish a relative tool call.
+        changed.resolve(undefined);
+        await joined.promise;
+        return fauxAssistantMessage([
+          fauxToolCall("write", { path: "wake.md", content: "Wake edit.\n" }),
+        ]);
+      }
       return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
     }
     const input = { ...context, messages: context.messages.slice(-1) };
@@ -84,7 +105,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     }
     return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
   };
-  return [respond, respond, respond, respond, respond];
+  return Array.from({ length: 6 }, () => respond);
 }
 
 export default function fixture(pi: ExtensionAPI): void {

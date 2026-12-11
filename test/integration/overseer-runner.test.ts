@@ -303,6 +303,32 @@ nodeTest(
 );
 
 nodeTest(
+  "a preflight retry waits for the wake's last relative write before resetting cwd",
+  { timeout: 30_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const worktree = makeGitRepo(t);
+    fs.writeFileSync(path.join(repo, ".git", "audit-mode"), "preflight");
+    fs.writeFileSync(path.join(repo, ".git", "wake-cwd"), worktree);
+    const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", judge: "off" });
+    assert.equal((await until(run.readRes, "initial delegated result")).status, "completed");
+    const next = successor(run.base, run.launch, "AUDIT_EDIT_AFTER_WAKE", { cwd: repo });
+    assert.ok(next !== undefined);
+    enqueue(run.base, next, { action: "run" });
+    const result = await until(
+      () => read(path.join(runDirectory(run.base, next.id), "result.json"), resultSchema),
+      "continuation after busy preflight",
+    );
+    assert.equal(result.status, "completed", result.error);
+    assert.equal(fs.readFileSync(path.join(worktree, "wake.md"), "utf8"), "Wake edit.\n");
+    assert.equal(
+      fs.readFileSync(path.join(repo, "first-turn.md"), "utf8"),
+      "Delegated edit after wake.\n",
+    );
+  },
+);
+
+nodeTest(
   "terminal Git timeout abandons changed-file collection and publishes the successful reply",
   { skip: process.platform === "win32", timeout: 15_000 },
   async (t) => {
