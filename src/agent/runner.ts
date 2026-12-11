@@ -182,6 +182,7 @@ class Actor {
         readonly kind: "running";
         readonly launch: Launch;
         readonly task: Promise<void>;
+        error?: string;
         /** Journal boundary captured immediately before the delegated prompt. */
         baseline?: ReadonlySet<string>;
         /** Set once the run stays open for the session's own background work. */
@@ -325,6 +326,27 @@ class Actor {
     }
     return undefined;
   }
+  /** Pi has reserved the user turn here. Custom wakes never enter this hook. */
+  private async beforeUserStart(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+    const work = this.work;
+    if (
+      work.kind !== "running" ||
+      work.launch.explicitCwd !== true ||
+      work.baseline !== undefined ||
+      work.finalizing === true
+    ) {
+      return;
+    }
+    try {
+      this.stoppingController.signal.throwIfAborted();
+      selectCwd(pi, ctx, work.launch.cwd);
+      await this.sentinel.enter(pi, ctx);
+    } catch (error) {
+      // Pi reports hook errors and continues. Abort before any request can use the wrong cwd.
+      work.error = errorText(error);
+      ctx.abort();
+    }
+  }
   private async submitPrompt(
     { session, context }: LiveActor,
     launch: Launch,
@@ -340,10 +362,9 @@ class Actor {
       }
       this.stoppingController.signal.throwIfAborted();
       const settlements = nativeTurn.settlements;
-      if (launch.explicitCwd === true) {
-        selectCwd(context.pi, context.ctx, launch.cwd);
+      if (launch.explicitCwd !== true) {
+        await this.sentinel.enter(context.pi, context.ctx);
       }
-      await this.sentinel.enter(context.pi, context.ctx);
       // Native wake turns can start during the entry snapshot. Join them before submitting.
       for (let idle = nativeTurn.waiting(); idle !== undefined; idle = nativeTurn.waiting()) {
         await idle;
@@ -399,7 +420,6 @@ class Actor {
       }
     });
     let stopTelemetry: (() => void) | undefined;
-    let error: string | undefined;
     try {
       try {
         const refusal = this.runRefusal(launch);
@@ -421,7 +441,7 @@ class Actor {
           await wait.settled();
         }
       } catch (failure) {
-        error = errorText(failure);
+        work.error = errorText(failure);
       }
       work.wait = undefined;
       work.finalizing = true;
@@ -430,7 +450,7 @@ class Actor {
         baseline: work.baseline ?? journalBoundary(),
         accounting: this.accounting,
         stopping: this.stopping,
-        error,
+        error: work.error,
       });
       stopTelemetry?.();
       stopTelemetry = undefined;
@@ -658,6 +678,7 @@ class Actor {
         token: this.token,
         activeLaunch: () => this.activeLaunch(),
         saved: parked.saved,
+        beforeUserStart: (pi, ctx) => this.beforeUserStart(pi, ctx),
         started: (pi, ctx) => {
           started = { pi, ctx };
         },

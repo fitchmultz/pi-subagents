@@ -27,12 +27,16 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     : undefined;
   const changed = Promise.withResolvers<undefined>();
   const joined = Promise.withResolvers<undefined>();
-  if (mode === "preflight") {
+  const preflight = mode === "preflight" || mode === "preflight-settled";
+  if (preflight) {
     let triggered = false;
     pi.on("input", async (event) => {
       if (event.text === "AUDIT_EDIT_AFTER_WAKE" && !triggered) {
         triggered = true;
-        pi.sendUserMessage("AUDIT_NATIVE_WAKE");
+        pi.sendMessage(
+          { customType: "audit-wake", content: "AUDIT_NATIVE_WAKE", display: false },
+          { triggerTurn: true },
+        );
         await changed.promise;
       }
     });
@@ -47,7 +51,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
       return nativeWait.call(this);
     });
   }
-  if (mode !== "timeout" && mode !== "preflight") {
+  if (mode !== "timeout" && !preflight) {
     const marker = markerPath("git-blocked");
     const beginWake = () => {
       if (fs.existsSync(marker)) {
@@ -64,6 +68,9 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
   pi.on("agent_settled", () => {
     if (wasWake) {
       fs.writeFileSync(markerPath("wake-settled"), "");
+      if (mode === "preflight-settled") {
+        setImmediate(() => changed.resolve(undefined));
+      }
     } else if (mode !== "entry") {
       if (mode === "timeout") {
         fs.writeFileSync(path.join(cwd, "terminal-edit.txt"), "edited\n");
@@ -74,10 +81,12 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
   const respond = async (context: TranscriptContext) => {
     const lastMessage = context.messages.at(-1);
     if (lastMessage?.role === "toolResult") {
-      if (mode === "preflight" && wasWake && lastMessage.toolName === "change_dir") {
-        // Let the delegated preflight lose the idle slot, then finish a relative tool call.
-        changed.resolve(undefined);
-        await joined.promise;
+      if (preflight && wasWake && lastMessage.toolName === "change_dir") {
+        if (mode === "preflight") {
+          // Let the delegated preflight lose the idle slot, then finish a relative tool call.
+          changed.resolve(undefined);
+          await joined.promise;
+        }
         return fauxAssistantMessage([
           fauxToolCall("write", { path: "wake.md", content: "Wake edit.\n" }),
         ]);

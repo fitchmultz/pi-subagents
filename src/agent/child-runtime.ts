@@ -364,6 +364,7 @@ interface ChildHooks {
   readonly activeLaunch?: (() => Launch) | undefined;
   readonly saved: WorkingState | undefined;
   readonly started: (pi: ExtensionAPI, ctx: ExtensionContext) => void;
+  readonly beforeUserStart?: (pi: ExtensionAPI, ctx: ExtensionContext) => Promise<void>;
   readonly tool: (event: ToolEvent) => void;
   readonly sentinel?: OverseerSentinel | undefined;
 }
@@ -418,6 +419,9 @@ export function childRuntime(
             : []),
           (pi) => {
             guardedTools.api = pi;
+            pi.on("before_agent_start", (event, ctx) =>
+              event.messageType === "user" ? hooks.beforeUserStart?.(pi, ctx) : undefined,
+            );
             guard(pi, {
               activeLaunch: hooks.activeLaunch ?? (() => launch),
               directory: hooks.directory,
