@@ -25,9 +25,9 @@ import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 interface Published {
   readonly published: number | undefined;
 }
-type OwnedProcess = ProcessIdentity & Published;
+export type OwnedProcess = ProcessIdentity & Published;
 type ClaimedProcess = Pick<ProcessIdentity, "pid" | "identity" | "clock"> & Published;
-type ActorIdentity = OwnedProcess & { readonly directory: string };
+export type ActorIdentity = OwnedProcess & { readonly directory: string };
 
 /** Owner records follow their process's birth; stat after read only moves the bound later. */
 export function published<T extends object>(file: string, record: T): T & Published;
