@@ -1713,4 +1713,106 @@ cat
       assert.match(structuralMsg, /Structural checkpoints still ran\./u);
     },
   );
+
+  nodeIt(
+    "keeps pre-ship unreadable-diff warning even when structuralCheckpoints is false, and OverseerController keeps structuralCheckpoints settings-driven",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-unreadable-default-"));
+      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+      const launch = makeLaunch(base, repo, {
+        overseer: { enabled: true, judge: "auto" },
+      });
+      let stopping = false;
+      t.after(() => {
+        stopping = true;
+      });
+      const sentinel = new OverseerSentinel({
+        base,
+        signal: new AbortController().signal,
+        activeLaunch: () => launch,
+        activeRunBaseline: () => new Set<string>(),
+        isStopping: () => stopping,
+        queueCorrections: () => {
+          throw new Error("no corrections expected");
+        },
+      });
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: base,
+        configure: (pi) => sentinel.attach(pi),
+      });
+      t.after(() => native.dispose());
+
+      // Dirty the working tree before enter() so baseline writes an unreferenced tree object that git prune removes.
+      fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const unreadable = 0;\n");
+      await sentinel.enter(native.pi, native.context);
+      const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
+      assert.ok(beforeSettle !== undefined);
+
+      fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const unreadable = 1;\n");
+      execFileSync("git", ["prune", "--expire=now"], { cwd: repo });
+
+      const settlePromise = Promise.resolve(beforeSettle(settleEvent, native.context));
+      const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
+      const esc = await waitForEscalation(escFile);
+      assert.equal(esc.kind, "final_diff");
+      assert.deepEqual(esc.changedFiles, [UNREADABLE_DIFF_MARKER]);
+      resolveActiveEscalation(base, launch, "approved");
+      assert.equal(await settlePromise, undefined);
+
+      // Toggling /overseer on must not freeze structuralCheckpoints into the session branch journal.
+      const ctrlDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-settings-"));
+      t.after(() => fs.rmSync(ctrlDir, { recursive: true, force: true }));
+      const sessionsDir = path.join(ctrlDir, "sessions");
+      const { SessionManager } = await import("@earendil-works/pi-coding-agent");
+      const initialManager = SessionManager.create(repo, sessionsDir);
+      const sessionFile = initialManager.getSessionFile();
+      assert.ok(sessionFile !== undefined);
+      let ctrl1: OverseerController | undefined;
+      const native1 = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: ctrlDir,
+        sessionManager: initialManager,
+        settings: { subagents: { overseer: { structuralCheckpoints: false } } },
+        configure: (pi) => {
+          ctrl1 = new OverseerController(pi, () => base);
+          ctrl1.register();
+        },
+      });
+      t.after(() => native1.dispose());
+      const cmd1 = native1.extensions[0]?.commands.get("overseer");
+      assert.ok(cmd1 !== undefined && ctrl1 !== undefined);
+      await cmd1.handler("on", native1.session.extensionRunner.createCommandContext());
+      await native1.session.prompt("Flush overseer entry to journal");
+      const customEntries = native1.context.sessionManager
+        .getBranch()
+        .filter((e) => e.type === "custom" && e.customType === "subagents-overseer");
+      assert.equal(customEntries.length, 1);
+      const savedData = customEntries[0]?.type === "custom" ? customEntries[0].data : undefined;
+      assert.equal(
+        typeof savedData === "object" && savedData !== null && "structuralCheckpoints" in savedData,
+        false,
+      );
+      await native1.dispose();
+
+      // Flipping structuralCheckpoints in settings takes effect when reopening the same session!
+      const reopenedManager = SessionManager.open(sessionFile, sessionsDir, repo);
+      let ctrl2: OverseerController | undefined;
+      const native2 = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: ctrlDir,
+        sessionManager: reopenedManager,
+        settings: { subagents: { overseer: { structuralCheckpoints: true } } },
+        configure: (pi) => {
+          ctrl2 = new OverseerController(pi, () => base);
+          ctrl2.register();
+        },
+      });
+      t.after(() => native2.dispose());
+      assert.ok(ctrl2 !== undefined);
+      assert.equal(ctrl2.current.enabled, true);
+      assert.equal(ctrl2.current.structuralCheckpoints, true);
+    },
+  );
 });

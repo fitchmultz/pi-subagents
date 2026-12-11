@@ -617,13 +617,13 @@ export class OverseerSentinel {
     if (skeptic !== undefined) {
       return false;
     }
-    if (!structuralCheckpoints) {
-      return true;
-    }
     if (review.focus.files.length === 0) {
       return true;
     }
-    return review.focus.unreadable && review.checkout.unreadableAcknowledged(review.snapshot, true);
+    if (review.focus.unreadable) {
+      return review.checkout.unreadableAcknowledged(review.snapshot, true);
+    }
+    return !structuralCheckpoints;
   }
 
   private canReview(launch: Launch): boolean {

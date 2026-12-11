@@ -26,6 +26,7 @@ export interface NativeSessionOptions {
   readonly configure?: ExtensionFactory;
   readonly sessionManager?: SessionManager;
   readonly bindExtensions?: boolean;
+  readonly settings?: Record<string, unknown>;
 }
 
 /** Real registration/dispatch boundary; no synthetic receipts or settled events. */
@@ -42,6 +43,7 @@ export async function createNativeSessionFixture(
   const settingsManager = SettingsManager.inMemory({
     compaction: { enabled: false },
     retry: { enabled: false },
+    ...options.settings,
   });
   let api: ExtensionAPI | undefined;
   let context: ExtensionContext | undefined;

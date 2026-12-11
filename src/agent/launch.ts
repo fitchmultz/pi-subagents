@@ -188,22 +188,13 @@ function optionalLaunchFields(options: {
 
 export function mayInvalidateCacheOnThinkingChange(
   provider: string,
-  modelId: string,
   model?: { readonly provider: string; readonly compat?: unknown },
 ): boolean {
   if (provider === "chatgpt-rotate") {
     return true;
   }
-  if (model !== undefined) {
-    const compat = recordAt(model, "compat");
-    return compat?.supportsMidConvoEffort !== true;
-  }
-  return (
-    provider === "google" ||
-    provider === "google-ai-ultra" ||
-    provider === "google-vertex" ||
-    modelId.startsWith("gemini-")
-  );
+  const compat = model !== undefined ? recordAt(model, "compat") : undefined;
+  return compat?.supportsMidConvoEffort !== true;
 }
 
 export function continuationThinkingDiagnostics(options: {
@@ -218,7 +209,7 @@ export function continuationThinkingDiagnostics(options: {
     return [];
   }
   const model = ctx?.modelRegistry.find(provider, modelId);
-  if (!mayInvalidateCacheOnThinkingChange(provider, modelId, model)) {
+  if (!mayInvalidateCacheOnThinkingChange(provider, model)) {
     return [];
   }
   return [
@@ -245,11 +236,7 @@ function reportForkCacheDiagnostics(options: {
   }
   if (
     selection.thinking !== parentThinking &&
-    mayInvalidateCacheOnThinkingChange(
-      selection.model.provider,
-      selection.model.id,
-      selection.model,
-    )
+    mayInvalidateCacheOnThinkingChange(selection.model.provider, selection.model)
   ) {
     onDiagnostic(
       `Changing thinking (${parentThinking} -> ${selection.thinking}) on fork with ${selection.model.provider}/${selection.model.id} may invalidate parent prompt cache.`,

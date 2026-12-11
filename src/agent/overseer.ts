@@ -182,10 +182,7 @@ function branchState(
           enabled: d.enabled,
           model: normModel(d.model ?? d.worker, cur.model),
           judge: strOr(d.judge, cur.judge),
-          structuralCheckpoints:
-            typeof d.structuralCheckpoints === "boolean"
-              ? d.structuralCheckpoints
-              : cur.structuralCheckpoints,
+          structuralCheckpoints: cur.structuralCheckpoints,
         };
       }
     }
@@ -307,7 +304,12 @@ export class OverseerController {
 
   private save(next: OverseerState, ctx: ExtensionContext): void {
     this.state = next;
-    this.pi.appendEntry(OVERSEER_ENTRY_TYPE, { version: 1 as const, ...next });
+    this.pi.appendEntry(OVERSEER_ENTRY_TYPE, {
+      version: 1 as const,
+      enabled: next.enabled,
+      model: next.model,
+      judge: next.judge,
+    });
     this.render(ctx);
     this.publishIfAttached({ force: true, notify: true });
   }

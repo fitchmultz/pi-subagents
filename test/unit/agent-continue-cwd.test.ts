@@ -822,18 +822,13 @@ nodeTest(
     });
     assert.deepEqual(cleanDiag, []);
 
-    // 5. Direct helper checks for continuation routes (with and without model object).
-    assert.equal(
-      mayInvalidateCacheOnThinkingChange("openai-codex", "gpt-6.2-sol", codexMidEffortModel),
-      false,
-    );
-    assert.equal(
-      mayInvalidateCacheOnThinkingChange("chatgpt-rotate", "gpt-6.2-sol", chatgptRotateModel),
-      true,
-    );
-    assert.equal(mayInvalidateCacheOnThinkingChange("google", "gemini-4-neon", geminiModel), true);
-    assert.equal(mayInvalidateCacheOnThinkingChange("google-ai-ultra", "gemini-4-neon"), true);
-    assert.equal(mayInvalidateCacheOnThinkingChange("google-vertex", "gemini-4-neon"), true);
-    assert.equal(mayInvalidateCacheOnThinkingChange("chatgpt-rotate", "gpt-6.2-sol"), true);
+    // 5. Direct helper checks for continuation routes (confirmed safe vs unknown/missing model).
+    assert.equal(mayInvalidateCacheOnThinkingChange("openai-codex", codexMidEffortModel), false);
+    assert.equal(mayInvalidateCacheOnThinkingChange("chatgpt-rotate", chatgptRotateModel), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("google", geminiModel), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("google-ai-ultra"), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("custom-provider"), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("openai-codex"), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("chatgpt-rotate"), true);
   },
 );
