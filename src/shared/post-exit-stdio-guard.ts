@@ -266,22 +266,6 @@ export async function observeChildProcessReplaced(
   ) {
     return false;
   }
-  return observeProcessReplacement(pid, recorded, published, clock);
-}
-
-/** Nonblocking replacement proof when the caller already has a status observation. */
-export async function observeProcessReplacement(
-  pid: number,
-  recorded: string,
-  published?: number,
-  clock?: ProcessClock,
-): Promise<boolean> {
-  if (process.platform === "linux") {
-    return isLinuxProcessReplaced(pid, recorded);
-  }
-  if (!PS_IDENTITY.test(recorded)) {
-    return false;
-  }
   if (process.platform === "android") {
     const bound = clockBound(clock);
     return bound !== undefined && bornAfter(bound, await observePsFields(pid, ["etimes="]));

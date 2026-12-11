@@ -20,8 +20,8 @@ import {
 import {
   isChildProcessReplaced,
   isChildProcessZombie,
+  observeChildProcessReplaced,
   observeChildProcessStatus,
-  observeProcessReplacement,
   readChildProcessIdentity,
   readChildProcessStatus,
   readProcessClock,
@@ -132,19 +132,30 @@ export async function observeBrokerOwner(pidPath: string): Promise<BrokerOwner> 
   }
   const { pid, raw, published } = record;
   const status = await observeChildProcessStatus(pid);
+  if (status?.zombie === true) {
+    return { kind: "absent" };
+  }
+  const replaced =
+    process.platform === "linux"
+      ? isBrokerPidReused(pid, raw, published)
+      : await isNonLinuxBrokerReplaced(pid, raw, published, status?.identity);
+  return replaced ? { kind: "absent" } : liveOwner(raw, pid, status?.identity);
+}
+
+function isNonLinuxBrokerReplaced(
+  pid: number,
+  raw: string,
+  published: number,
+  observedIdentity: string | undefined,
+): Promise<boolean> {
   const [identity = "", savedClock = ""] = raw
     .slice(raw.indexOf("\n") + 1)
     .trim()
     .split("\n");
-  if (
-    status?.zombie === true ||
-    (process.platform === "linux"
-      ? isBrokerPidReused(pid, raw, published)
-      : await observeProcessReplacement(pid, identity, published, parseClock(savedClock)))
-  ) {
-    return { kind: "absent" };
+  if (identity !== "" && observedIdentity === identity) {
+    return Promise.resolve(false);
   }
-  return liveOwner(raw, pid, status?.identity);
+  return observeChildProcessReplaced(pid, identity, published, parseClock(savedClock));
 }
 
 function liveOwner(raw: string, pid: number, observed: string | undefined): BrokerOwner {
