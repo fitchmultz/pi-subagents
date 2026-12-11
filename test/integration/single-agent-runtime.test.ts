@@ -11,12 +11,29 @@ import {
   repo,
   sdk,
   nativeRoot,
-  seed,
   run,
   until,
   dead,
   cleanup,
 } from "../support/single-agent-runtime.ts";
+
+const seedValidator = compile(
+  obj(
+    {
+      runId: str(),
+      sessionId: str(),
+      sessionFile: str(),
+      childPid: int(),
+      bystanderPid: opt(int()),
+    },
+    { open: true },
+  ),
+);
+function seed(root: string) {
+  const value: unknown = JSON.parse(fs.readFileSync(path.join(root, "seed.json"), "utf8"));
+  assertValid(seedValidator, value);
+  return value;
+}
 
 const crashEvidenceValidator = compile(
   obj(

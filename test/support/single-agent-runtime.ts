@@ -6,7 +6,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { findPackageJSON } from "node:module";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { compile, int, obj, opt, str } from "@earendil-works/pi-schema";
+import { compile, int, obj, str } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
 
 export const repo = fileURLToPath(new URL("../../", import.meta.url));
@@ -102,29 +102,6 @@ async function stopBroker(root: string): Promise<void> {
   } finally {
     brokers.delete(root);
   }
-}
-const seedValidator = compile(
-  obj(
-    {
-      runId: str(),
-      sessionId: str(),
-      sessionFile: str(),
-      childPid: int(),
-      bystanderPid: opt(int()),
-    },
-    { open: true },
-  ),
-);
-export function seed(root: string): {
-  runId: string;
-  sessionId: string;
-  sessionFile: string;
-  childPid: number;
-  bystanderPid?: number;
-} {
-  const value: unknown = JSON.parse(fs.readFileSync(path.join(root, "seed.json"), "utf8"));
-  assertValid(seedValidator, value);
-  return value;
 }
 export function run(root: string, phase: string, killed = false): string {
   assertBroker(root);
