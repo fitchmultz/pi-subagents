@@ -60,11 +60,21 @@ nodeTest(
       [shell.pid],
     );
     const ps = (pid: number | undefined) => ["-p", String(pid), "-o", "lstart=", "-o", "pgid="];
+    let expectedObservations: { ps: string[][]; statReads: number };
+    if (process.platform === "linux") {
+      expectedObservations = { ps: [], statReads: 3 };
+    } else if (process.platform === "darwin") {
+      // Darwin verifies both local lstart and UTC0 birth against publication on each actor fence.
+      expectedObservations = {
+        ps: [ps(shell.pid), ps(birth.pid), ps(birth.pid), ps(birth.pid), ps(birth.pid)],
+        statReads: 0,
+      };
+    } else {
+      expectedObservations = { ps: [ps(shell.pid), ps(birth.pid), ps(birth.pid)], statReads: 0 };
+    }
     assert.deepEqual(
       JSON.parse(fs.readFileSync(path.join(dir, "observations.json"), "utf8")),
-      process.platform === "linux"
-        ? { ps: [], statReads: 3 }
-        : { ps: [ps(shell.pid), ps(birth.pid), ps(birth.pid)], statReads: 0 },
+      expectedObservations,
     );
     assert.deepEqual(await once(run(false), "exit"), [125, null]);
     assert.equal(shells(base, launch, token).length, 1, "a non-leader cannot publish a witness");

@@ -23,7 +23,7 @@ import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 
 /** Darwin's in-memory publication bound; Android records carry their own native clock. */
 interface Published {
-  readonly published?: number | undefined;
+  readonly published: number | undefined;
 }
 type OwnedProcess = ProcessIdentity & Published;
 type ClaimedProcess = Pick<ProcessIdentity, "pid" | "identity" | "clock"> & Published;

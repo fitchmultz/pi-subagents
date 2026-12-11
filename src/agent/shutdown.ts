@@ -1,8 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises";
-import { STOP_ESCALATION_TIMEOUT_MS, type Launch, type ProcessIdentity } from "./contracts.ts";
+import { STOP_ESCALATION_TIMEOUT_MS, type Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
-import { alive, requestStop, signalProcess } from "./process.ts";
+import {
+  alive,
+  requestStop,
+  signalProcess,
+  type ActorIdentity,
+  type OwnedProcess,
+} from "./process.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { launchAt, list } from "./storage.ts";
 
@@ -39,7 +45,7 @@ export async function stopChildren(
 ): Promise<void> {
   const roots = new Set<string>();
   const targets: ReturnType<typeof requestStop>["targets"] = [];
-  const cooperativeActors: ProcessIdentity[] = [];
+  const cooperativeActors: ActorIdentity[] = [];
   for (const id of list(base)) {
     try {
       const launch = launchAt(base, id, owner);
@@ -73,7 +79,10 @@ export async function stopChildren(
   }
 }
 
-async function waitForExit(targets: readonly ProcessIdentity[], timeout: number): Promise<void> {
+async function waitForExit(
+  targets: readonly (OwnedProcess | ActorIdentity)[],
+  timeout: number,
+): Promise<void> {
   const deadline = Date.now() + timeout;
   while (Date.now() < deadline && targets.some(alive)) {
     // Join actual process exit while native abort persists the interrupted turn.

@@ -90,7 +90,7 @@ nodeTest("Windows actor liveness never uses ps or signals an unverified PID", as
     assert.equal(signal, 0);
     return true;
   });
-  const identity = { ...ownIdentity(pid), token: "windows-actor" };
+  const identity = { ...ownIdentity(pid), token: "windows-actor", published: undefined };
   assert.equal(identity.identity, "unverified");
   assert.equal(isChildProcessZombie(pid), false);
   assert.deepEqual(await observeAlive([identity]), [true]);
@@ -330,7 +330,10 @@ nodeTest(
       ["process.json"],
       "no replacement claim or process was published",
     );
-    assert.throws(() => signalProcess(identity, "SIGTERM"), /liveness is ambiguous/);
+    assert.throws(
+      () => signalProcess({ ...identity, published: undefined }, "SIGTERM"),
+      /liveness is ambiguous/,
+    );
     assert.deepEqual(signals, [0, 0], "only liveness probes, never termination signals");
   },
 );
