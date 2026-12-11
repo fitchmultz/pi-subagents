@@ -62,15 +62,20 @@ nodeTest(
     const publication = new BrokerPublication(pid, path.join(dir, "broker.sock"), bound);
     publication.publish();
     const original = readFileSync(pid, "utf8");
+    const published = fs.statSync(pid).mtimeMs;
     const day = 86_400_000;
-    fs.utimesSync(pid, 1, 1);
+    fs.utimesSync(pid, 1, published / 1000);
     t.mock.timers.tick(day);
-    assert.ok(fs.statSync(pid).mtimeMs > Date.now() - day);
+    const refreshed = fs.statSync(pid);
+    assert.ok(refreshed.atimeMs > Date.now() - day);
+    // Node's futimes converts the publication timestamp to microseconds.
+    assert.ok(Math.abs(refreshed.mtimeMs - published) < 0.002);
     assert.equal(readFileSync(pid, "utf8"), original);
     fs.renameSync(pid, path.join(dir, "previous"));
     writeFileSync(pid, "next owner");
     fs.utimesSync(pid, 1, 1);
     t.mock.timers.tick(day);
+    assert.equal(fs.statSync(pid).atimeMs, 1000);
     assert.equal(fs.statSync(pid).mtimeMs, 1000);
     publication.remove();
     assert.equal(readFileSync(pid, "utf8"), "next owner");

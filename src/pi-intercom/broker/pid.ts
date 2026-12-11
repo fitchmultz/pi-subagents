@@ -242,13 +242,13 @@ export class BrokerPublication {
     this.temp = candidatePaths(pidPath, process.pid).pidTempPath;
     this.pidFd = this.stagePid();
     if (process.platform === "darwin") {
-      // macOS tmp_cleaner can unlink an open, idle PID file but leave the listener alive.
-      // Touch only our descriptor: during handoff the path can belong to the successor.
+      // tmp_cleaner requires old atime, mtime AND ctime. Refresh access on our own
+      // descriptor (the path can change owners), preserving mtime for PID reuse checks.
+      const published = fstatSync(this.pidFd).mtimeMs / 1000;
       this.refresh = setInterval(
         () => {
-          const now = new Date();
           try {
-            futimesSync(this.pidFd, now, now);
+            futimesSync(this.pidFd, new Date(), published);
           } catch (error) {
             console.error(`Could not refresh broker PID file: ${errorMessage(error)}`);
           }
