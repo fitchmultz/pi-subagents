@@ -28,8 +28,9 @@ with `readOnly: true` and lower `thinking`, then promote that same warm child
 into implementation via `agent_runs({ action: "continue", id, readOnly: false, thinking, cwd, prompt })`
 instead of spawning a cold implementer.
 `context: "fresh"` is the default (use for independent parallel lanes or fresh
-cross-family review); `context: "fork"` preserves the warm parent conversation
-(<200K) on the same model (never fork across models). There is no hidden role
+cross-family review); `context: "fork"` preserves the parent conversation on the
+same model while the parent's prompt cache is still warm (never fork across
+models). There is no hidden role
 prompt, report-writing suffix, profile selection, or model fallback catalog.
 Optional `thinking` sets the child's effort without changing the parent. Omit it
 to inherit parent effort. Pi clamps the request to the child's model capabilities.

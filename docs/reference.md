@@ -48,8 +48,9 @@ host with the public resolver export, not merely a matching version number.
 Fresh context is the default—prefer it for independent parallel lanes and optional
 fresh cross-family adversarial review. Fork uses the native conversation, including
 historical tool calls and results; restricting a child's authority does not erase
-the parent's evidence. Use `context: "fork"` only on the same model while the parent
-is warm (<200K); forking across models invalidates 100% of parent prompt cache (and
+the parent's evidence. Use `context: "fork"` only on the same model while the
+parent's prompt cache is still warm and the copied history is directly relevant;
+forking across models invalidates 100% of parent prompt cache (and
 returns a non-blocking diagnostic warning on the launch receipt, as does changing
 `thinking` on routes lacking mid-conversation effort support). Native Pi system/tool
 instructions and applicable project resources still apply. Forking does not authorize

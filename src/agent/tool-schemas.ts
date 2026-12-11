@@ -30,7 +30,7 @@ export const delegateSchema = Type.Object(
     context: Type.Optional(
       StringEnum(["fresh", "fork"] as const, {
         description:
-          '"fresh" (default) for independent parallel lanes or fresh cross-family review; "fork" copies the warm parent conversation (<200K) on the same model (never fork across models).',
+          '"fresh" (default) for independent parallel lanes or fresh cross-family review; "fork" copies the parent conversation to reuse its warm prompt cache on the same model (never fork across models).',
       }),
     ),
     readOnly: Type.Optional(
@@ -125,7 +125,7 @@ export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistrat
     name: "delegate",
     label: "Delegate",
     description:
-      "Run a child on exactly this prompt; main sessions only. Prefer N parallel lane children (omit model to inherit parent): if a lane needs recon first, launch readOnly: true with lower thinking and promote that same warm child via agent_runs continue (readOnly: false, higher thinking, optional cwd) instead of spawning a second cold agent. Default context is fresh; use fork only for same-model warm parent (<200K), never across models. Returns a receipt; completion is notified later: do other work or end the turn, don't poll.",
+      "Run a child on exactly this prompt; main sessions only. Prefer N parallel lane children (omit model to inherit parent): if a lane needs recon first, launch readOnly: true with lower thinking and promote that same warm child via agent_runs continue (readOnly: false, higher thinking, optional cwd) instead of spawning a second cold agent. Default context is fresh; use fork only for short same-model follow-ups while the parent prompt cache is still warm, never across models. Returns a receipt; completion is notified later: do other work or end the turn, don't poll.",
     parameters: delegateSchema,
     prepareArguments: prepareDelegateArguments,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
