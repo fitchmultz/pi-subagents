@@ -21,6 +21,10 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     return;
   }
   const mode = fs.readFileSync(modeFile, "utf8");
+  const wakeDirectoryFile = markerPath("wake-cwd");
+  const wakeDirectory = fs.existsSync(wakeDirectoryFile)
+    ? fs.readFileSync(wakeDirectoryFile, "utf8")
+    : undefined;
   if (mode === "entry") {
     const nativeWait = mock.method(AgentSession.prototype, "waitForIdle");
     mock.method(AgentSession.prototype, "waitForIdle", function (this: AgentSession) {
@@ -58,7 +62,12 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     }
   });
   const respond = async (context: TranscriptContext) => {
-    wasWake = hasMessage({ ...context, messages: context.messages.slice(-1) }, "AUDIT_NATIVE_WAKE");
+    const lastMessage = context.messages.at(-1);
+    if (lastMessage?.role === "toolResult") {
+      return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
+    }
+    const input = { ...context, messages: context.messages.slice(-1) };
+    wasWake = hasMessage(input, "AUDIT_NATIVE_WAKE");
     if (wasWake) {
       fs.writeFileSync(markerPath("wake-streaming"), "");
       if (mode === "entry") {
@@ -67,10 +76,18 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
           await delay(10);
         }
       }
+      if (wakeDirectory !== undefined) {
+        return fauxAssistantMessage([fauxToolCall("change_dir", { path: wakeDirectory })]);
+      }
+    }
+    if (hasMessage(input, "AUDIT_EDIT_AFTER_WAKE")) {
+      return fauxAssistantMessage([
+        fauxToolCall("write", { path: "first-turn.md", content: "Delegated edit after wake.\n" }),
+      ]);
     }
     return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
   };
-  return [respond, respond];
+  return [respond, respond, respond, respond, respond];
 }
 
 export default function fixture(pi: ExtensionAPI): void {

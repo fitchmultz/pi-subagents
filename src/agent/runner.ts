@@ -142,17 +142,22 @@ function saveResult(
 
 function observeNativeTurn(session: AgentSession, onSettled: () => void) {
   let settled: PromiseWithResolvers<undefined> | undefined;
+  let settlements = 0;
   const close = session.subscribe((event) => {
     if (event.type === "agent_start") {
       settled ??= Promise.withResolvers<undefined>();
     } else if (event.type === "agent_settled") {
       onSettled();
+      settlements++;
       settled?.resolve(undefined);
       settled = undefined;
     }
   });
   return {
     close,
+    get settlements() {
+      return settlements;
+    },
     // Pi reports idle during agent_settled hooks, before it can dispatch a new prompt.
     waiting: () => (session.isIdle ? settled?.promise : session.waitForIdle()),
   };
@@ -319,17 +324,23 @@ class Actor {
     return undefined;
   }
   private async submitPrompt(
-    session: AgentSession,
+    { session, context }: LiveActor,
     prompt: string,
-    waiting: () => Promise<void> | undefined,
+    nativeTurn: ReturnType<typeof observeNativeTurn>,
     onStarted: () => void,
   ): Promise<void> {
     for (;;) {
+      const settlements = nativeTurn.settlements;
+      await this.sentinel.enter(context.pi, context.ctx);
       // Native wake turns can start during the entry snapshot. Join them before submitting.
-      for (let idle = waiting(); idle !== undefined; idle = waiting()) {
+      for (let idle = nativeTurn.waiting(); idle !== undefined; idle = nativeTurn.waiting()) {
         await idle;
       }
       this.stoppingController.signal.throwIfAborted();
+      // A wake may have switched checkouts, even if it settled before we checked for it.
+      if (settlements !== nativeTurn.settlements) {
+        continue;
+      }
       const admission = { started: false };
       try {
         await session.prompt(prompt, {
@@ -351,7 +362,8 @@ class Actor {
       }
     }
   }
-  private async executeRun(launch: Launch, { session, context }: LiveActor): Promise<void> {
+  private async executeRun(launch: Launch, actor: LiveActor): Promise<void> {
+    const { session, context } = actor;
     const work = this.work;
     if (work.kind !== "running") {
       throw new Error("Delegated run lost its admission.");
@@ -374,8 +386,7 @@ class Actor {
         if (refusal !== undefined) {
           throw new Error(refusal);
         }
-        await this.sentinel.enter(context.pi, context.ctx);
-        await this.submitPrompt(session, launch.prompt, nativeTurn.waiting, () => {
+        await this.submitPrompt(actor, launch.prompt, nativeTurn, () => {
           work.baseline = boundary;
           stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
         });

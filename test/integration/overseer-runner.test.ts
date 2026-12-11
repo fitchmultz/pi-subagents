@@ -67,9 +67,6 @@ function makeGitRepo(t: TestContext): string {
 function holdGitSnapshot(repo: string, mode: "entry" | "exit" | "timeout") {
   const marker = (name: string) => path.join(repo, ".git", name);
   fs.writeFileSync(marker("audit-mode"), mode);
-  if (mode === "entry") {
-    fs.writeFileSync(marker("arm-git"), "");
-  }
   fs.writeFileSync(
     marker("audit-fsmonitor"),
     `#!/bin/sh
@@ -85,6 +82,7 @@ exit 1
   execFileSync("git", ["config", "core.fsmonitor", marker("audit-fsmonitor")], { cwd: repo });
   return {
     marker,
+    arm: () => fs.writeFileSync(marker("arm-git"), ""),
     release: () => fs.writeFileSync(marker("release-git"), ""),
     wait: (name: string) => until(() => fs.existsSync(marker(name)) || undefined, name, 8_000),
   };
@@ -205,6 +203,9 @@ for (const mode of ["entry", "exit"] as const) {
     async (t) => {
       const repo = makeGitRepo(t);
       const git = holdGitSnapshot(repo, mode);
+      if (mode === "entry") {
+        git.arm();
+      }
       const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", readOnly: true });
       await git.wait("git-blocked");
       await git.wait("wake-streaming");
@@ -235,6 +236,47 @@ for (const mode of ["entry", "exit"] as const) {
     },
   );
 }
+
+nodeTest(
+  "a continuation reviews its first edit in a repository selected by a pre-admission wake",
+  { skip: process.platform === "win32", timeout: 20_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const worktree = makeGitRepo(t);
+    const git = holdGitSnapshot(repo, "entry");
+    fs.writeFileSync(git.marker("wake-cwd"), worktree);
+    const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", judge: "off" });
+    assert.equal((await until(run.readRes, "initial delegated result")).status, "completed");
+
+    const next = successor(run.base, run.launch, "AUDIT_EDIT_AFTER_WAKE");
+    assert.ok(next !== undefined);
+    git.arm();
+    enqueue(run.base, next, { action: "run" });
+    await git.wait("git-blocked");
+    await git.wait("wake-streaming");
+    git.release();
+    await git.wait("actor-joined-wake");
+
+    const dir = runDirectory(run.base, next.id);
+    const readEsc = () => read(path.join(dir, "escalation.json"), escalationSchema);
+    const readRes = () => read(path.join(dir, "result.json"), resultSchema);
+    const boundary = await until(() => readEsc() ?? readRes(), "continuation review or result");
+    assert.equal(
+      fs.readFileSync(path.join(worktree, "first-turn.md"), "utf8"),
+      "Delegated edit after wake.\n",
+    );
+    assert.ok("kind" in boundary, `expected shape_check, received ${JSON.stringify(boundary)}`);
+    assert.equal(boundary.kind, "shape_check");
+    assert.equal(boundary.reviewedWorktree, fs.realpathSync(worktree));
+    assert.deepEqual(boundary.changedFiles, ["first-turn.md"]);
+    assert.ok(resolveActiveEscalation(run.base, next, "approved") !== undefined);
+
+    const result = await until(readRes, "continuation result");
+    assert.equal(result.status, "completed", result.error);
+    assert.deepEqual(result.changedFiles, ["first-turn.md"]);
+    assert.equal(result.telemetry?.turns, 2);
+  },
+);
 
 nodeTest(
   "terminal Git timeout abandons changed-file collection and publishes the successful reply",
