@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -77,11 +78,14 @@ export default function (pi: ExtensionAPI): void {
       if (name === "set" && request.path === undefined) {
         return;
       }
+      const rejected = name === "set" && existsSync(resolve(context.cwd, ".git", "reject-cwd"));
       // This event bus protocol explicitly requires the directory owner to fill result.
       // oxlint-disable-next-line no-param-reassign -- QX-003: the event bus caller reads this request object.
-      request.result = {
-        cwd: name === "set" && request.path !== undefined ? change(request.path, context) : cwd,
-      };
+      request.result = rejected
+        ? { cwd, error: "Checkout unavailable." }
+        : {
+            cwd: name === "set" && request.path !== undefined ? change(request.path, context) : cwd,
+          };
     });
   }
   pi.registerCommand("cwd", {

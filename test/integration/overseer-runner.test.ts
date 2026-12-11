@@ -302,6 +302,28 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "a rejected explicit checkout fails before the delegated request reaches the provider",
+  { timeout: 30_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    fs.writeFileSync(path.join(repo, ".git", "audit-mode"), "entry");
+    const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", judge: "off" });
+    assert.equal((await until(run.readRes, "initial delegated result")).status, "completed");
+    fs.writeFileSync(path.join(repo, ".git", "reject-cwd"), "");
+    const next = successor(run.base, run.launch, "AUDIT_EDIT_AFTER_WAKE", { cwd: repo });
+    assert.ok(next !== undefined);
+    enqueue(run.base, next, { action: "run" });
+    const result = await until(
+      () => read(path.join(runDirectory(run.base, next.id), "result.json"), resultSchema),
+      "rejected checkout",
+    );
+    assert.equal(result.error, "Checkout unavailable.");
+    assert.equal(result.status, "failed");
+    assert.equal(fs.existsSync(path.join(repo, ".git", "delegated-cwd")), false);
+  },
+);
+
 for (const mode of ["preflight", "preflight-settled", "preflight-user", "preflight-queued"]) {
   nodeTest(
     `an explicit cwd reset keeps wake and delegated writes separate (${mode})`,

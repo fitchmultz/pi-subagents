@@ -31,13 +31,14 @@ function completionStatus(
   message: AssistantMessage | undefined,
   error: string | undefined,
 ): Result["status"] {
-  if (stopping || message?.stopReason === "aborted") {
+  if (stopping) {
     return "stopped";
   }
+  // Refusing a checkout aborts Pi to prevent a request, but the run failed.
   if (error !== undefined || !message || message.stopReason === "error") {
     return "failed";
   }
-  return "completed";
+  return message.stopReason === "aborted" ? "stopped" : "completed";
 }
 
 const failureReason = (
