@@ -612,8 +612,25 @@ nodeTest(
   },
 );
 
+function mockReclaimWatch(
+  t: TestContext,
+  watch: (
+    dir: string,
+    options: WatchOptionsWithStringEncoding,
+    listener: WatchListener<string>,
+  ) => fs.FSWatcher,
+) {
+  const watcher = t.mock.method(fs, "watch", watch);
+  syncBuiltinESMExports();
+  deferCleanup(t, () => {
+    watcher.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return watcher;
+}
+
 nodeTest(
-  "AgyBridgeHub preserves a live control socket, reclaims it after the owner closes, and only unlinks its own inode",
+  "AgyBridgeHub preserves a live socket, reclaims it without watch events, and only unlinks its own inode",
   async (t) => {
     isolatedAgent(t);
     const sharedLsPid = process.pid + 100_000;
@@ -628,9 +645,16 @@ nodeTest(
     const socketA = await hubA.start();
     assert.equal(socketA, socketPath);
 
+    // Exercise the fallback deterministically. The next test isolates watcher delivery.
+    const watch = mockReclaimWatch(t, () => {
+      throw new Error("Directory watching unavailable");
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
     // A second hub for the same Language Server must not steal or unlink the live socket.
     const socketB = await hubB.start();
     assert.equal(socketB, null);
+    assert.equal(watch.mock.callCount(), 1);
     assert.equal(hubB.controlSocketPath, null);
 
     // Hub A's control socket remains live while Hub B waits to reclaim.
@@ -644,6 +668,8 @@ nodeTest(
 
     // Once Hub A closes, surviving Hub B automatically reclaims the shared socket and serves hooks.
     await hubA.close();
+    t.mock.timers.runAll();
+    t.mock.timers.reset();
     await waitFor(() => (hubB.controlSocketPath === socketPath ? true : undefined));
     const reply = await new Promise<string>((resolve, reject) => {
       const client = net.createConnection(socketPath);
@@ -706,20 +732,11 @@ nodeTest(
 
     const watch = fs.watch;
     let notify: (() => void) | undefined;
-    const watchMock = t.mock.method(
-      fs,
-      "watch",
-      (dir: string, options: WatchOptionsWithStringEncoding, listener: WatchListener<string>) => {
-        notify = () => listener("rename", path.basename(socketPath));
-        return watch(dir, options);
-      },
-    );
-    syncBuiltinESMExports();
-    deferCleanup(t, () => {
-      t.mock.timers.reset();
-      watchMock.mock.restore();
-      syncBuiltinESMExports();
+    mockReclaimWatch(t, (dir, options, listener) => {
+      notify = () => listener("rename", path.basename(socketPath));
+      return watch(dir, options);
     });
+    deferCleanup(t, () => t.mock.timers.reset());
     // Only the watcher may trigger a retry in this test; the fallback clock never advances.
     t.mock.timers.enable({ apis: ["setTimeout"] });
     const hub = new AgyBridgeHub(lsPid);
