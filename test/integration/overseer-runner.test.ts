@@ -67,7 +67,7 @@ function makeGitRepo(t: TestContext): string {
   return repo;
 }
 
-function holdGitSnapshot(repo: string, mode: "entry" | "exit" | "timeout") {
+function holdGitSnapshot(repo: string, mode: "entry" | "exit" | "timeout" | "stop") {
   const marker = (name: string) => path.join(repo, ".git", name);
   fs.writeFileSync(marker("audit-mode"), mode);
   fs.writeFileSync(
@@ -95,6 +95,7 @@ async function launchChild(
   t: TestContext,
   options: {
     readonly repo: string;
+    readonly explicitCwd?: boolean;
     readonly worktree?: string;
     readonly prompt: string;
     readonly model?: string;
@@ -167,6 +168,7 @@ async function launchChild(
     rootId: id,
     owner: "owner-int",
     cwd: options.repo,
+    explicitCwd: options.explicitCwd === true,
     agentDir,
     sdk: nativeSdkRoot(),
     entry: path.join(REPO_ROOT, "src/agent/index.ts"),
@@ -299,6 +301,27 @@ nodeTest(
     assert.equal(result.status, "completed", result.error);
     assert.deepEqual(result.changedFiles, ["first-turn.md"]);
     assert.equal(result.telemetry?.turns, 2);
+  },
+);
+
+nodeTest(
+  "stop during an explicit checkout snapshot prevents the first model request",
+  { skip: process.platform === "win32", timeout: 20_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const git = holdGitSnapshot(repo, "stop");
+    git.arm();
+    const run = await launchChild(t, {
+      repo,
+      explicitCwd: true,
+      prompt: "AUDIT_EDIT_AFTER_WAKE",
+      judge: "off",
+    });
+    await git.wait("git-blocked");
+    stopRun(run.base, run.launch, (message) => assert.fail(message));
+    const result = await until(run.readRes, "stopped before the first request");
+    assert.equal(result.status, "stopped", result.error);
+    assert.equal(fs.existsSync(git.marker("delegated-cwd")), false);
   },
 );
 

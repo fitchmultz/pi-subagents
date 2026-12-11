@@ -432,7 +432,10 @@ class Actor {
         this.applyLaunchThinking(session, launch);
         await this.submitPrompt(actor, launch, nativeTurn, () => {
           work.baseline = boundary;
-          if (launch.explicitCwd === true && work.entered !== true) {
+          // Stop can still be enumerating background work after cancelling the entry snapshot.
+          if (this.stopping) {
+            context.ctx.abort();
+          } else if (launch.explicitCwd === true && work.entered !== true) {
             work.error ??= "Pi did not confirm the delegated checkout before starting.";
             context.ctx.abort();
           }

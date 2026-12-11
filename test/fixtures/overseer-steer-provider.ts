@@ -65,7 +65,20 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
       return nativeWait.call(this);
     });
   }
-  if (mode !== "timeout" && !preflight) {
+  if (mode === "stop") {
+    // Fitch Pi asks extensions for background work before aborting the session.
+    // Hold that query until settlement to exercise the runner's own stop check.
+    const settled = Promise.withResolvers<undefined>();
+    pi.on("agent_settled", () => settled.resolve(undefined));
+    Reflect.apply(pi.on.bind(pi), undefined, [
+      "background_work",
+      async () => {
+        if (fs.existsSync(markerPath("git-blocked"))) {
+          await settled.promise;
+        }
+      },
+    ]);
+  } else if (mode !== "timeout" && !preflight) {
     const marker = markerPath("git-blocked");
     const beginWake = () => {
       if (fs.existsSync(marker)) {
@@ -94,7 +107,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
       if (preflight && mode !== "preflight") {
         setImmediate(() => changed.resolve(undefined));
       }
-    } else if (mode !== "entry") {
+    } else if (mode !== "entry" && mode !== "stop") {
       if (mode === "timeout") {
         fs.writeFileSync(path.join(cwd, "terminal-edit.txt"), "edited\n");
       }
