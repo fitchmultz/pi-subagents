@@ -74,10 +74,12 @@ When enabled:
      the real diff (`file` + literal `excerpt`); ungrounded findings are dropped automatically so
      content-free pauses cannot happen. Blocking findings pause the child; non-blocking findings
      send a quiet FYI note while it runs.
-  2. **Tool-error loops:** three consecutive turns with finalized tool errors pause the child.
+  2. **Tool-error loops & unreadable pre-ship diffs:** three consecutive turns with finalized tool
+     errors pause the child, and an unacknowledged unreadable pre-ship diff still pauses with
+     `final_diff` so pruned snapshots are never silently skipped.
   3. **Optional structural checkpoints (`subagents.overseer.structuralCheckpoints: true`):**
-     adds an early **shape check** on the first mutating turn and an unconditional **pre-ship
-     final diff** pause even when the skeptic is clean or disabled.
+     adds an early **shape check** on the first mutating turn and routine **pre-ship final diff**
+     pauses on readable diffs even when the skeptic is clean or disabled.
 - **Parent-side skeptic (main session):** before `delegate`, `agent_runs({ action: "continue", prompt })`,
   or high-impact shell commands (`gh pr merge`, `git push`, `git commit --no-verify`,
   `git reset --hard`, `git clean -f`, `git branch -D`, `npm`/`pnpm`/`yarn publish`,

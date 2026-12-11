@@ -64,7 +64,12 @@ nodeTest(
     const branch = t.mock.method(sessionManager, "getBranch");
     await native.session.bindExtensions({ mode: "print" });
 
-    assert.deepEqual(controller?.current, { enabled: true, model: "inherit", judge: "off" });
+    assert.deepEqual(controller?.current, {
+      enabled: true,
+      model: "inherit",
+      judge: "off",
+      structuralCheckpoints: false,
+    });
     assert.deepEqual(
       branch.mock.calls.map(({ arguments: args }) => args),
       [[undefined, { images: "defer" }]],

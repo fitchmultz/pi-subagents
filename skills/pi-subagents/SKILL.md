@@ -52,9 +52,10 @@ disable file-editing tools (`edit`, `write`, `replace_text`, `write_files`,
 not OS-sandboxed.
 When `/overseer` mode is active, no delegation contract is
 required: editing children work freely in plain English (prefer isolated worktrees),
-pause on grounded skeptic findings with quoted hunks (mid-run and pre-ship) and
-tool-error loops (plus early `shape_check` and unconditional `final_diff` when
-`subagents.overseer.structuralCheckpoints: true` is opted in), and send non-blocking
+pause on grounded skeptic findings with quoted hunks (mid-run and pre-ship),
+tool-error loops, and unacknowledged unreadable pre-ship diffs (plus early `shape_check`
+and routine readable `final_diff` pauses when `subagents.overseer.structuralCheckpoints: true`
+is opted in), and send non-blocking
 heads-up notes for minor smells. Read-only children skip git worktree snapshots while
 still catching tool-error loops. On the main session, the same grounded skeptic also
 checks `delegate`, steering prompts, and high-impact shell commands (PR merges, pushes,

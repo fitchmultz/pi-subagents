@@ -578,7 +578,7 @@ separate authenticated bridge setup and coordinated companion migration.
 
 Overseer mode is off by default. Toggle it per session branch with `/overseer` (`/overseer on`, `/overseer off`, or `--overseer`)
 or configure defaults under `subagents.overseer` (`{ enabled, model, judge, structuralCheckpoints }`) in Pi settings.
-`structuralCheckpoints` defaults to `false` (skeptic and tool-error pauses only; set `true` to opt in to early `shape_check` and unconditional pre-ship `final_diff` pauses).
+`structuralCheckpoints` defaults to `false` (skeptic findings, tool-error loops, and unacknowledged unreadable pre-ship diffs; set `true` to opt in to early `shape_check` and routine pre-ship `final_diff` pauses on readable diffs).
 `/overseer-model` sets an optional default child model (`inherit` by default, keeping normal `delegate` model/thinking inheritance unless a `provider/model[:thinking]` target is configured);
 `/overseer-judge` sets the grounded skeptic model (`auto`, `off`, or `provider/model[:thinking]`). Main-session
 tools remain unrestricted so the overseer can run scripts or apply small surgical edits directly.
