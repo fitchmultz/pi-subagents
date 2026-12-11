@@ -1180,13 +1180,24 @@ const ResultEnvelopeSchema = obj({ result: unknown() }, { open: true });
 const publishedFiles = (/** @type {string} */ directory) =>
   fs.readdirSync(directory).filter((name) => name.endsWith(".json"));
 /** Parked authority is the digest of every saved byte, read without waking the child. */
-async function parkedAuthority(/** @type {string} */ parked) {
+async function parkedAuthority(/** @type {string} */ parked, /** @type {string} */ id) {
+  if (phase === "park-pruned") {
+    await pruneParkedFixture(parked, id);
+    return;
+  }
   if (phase !== "park") {
     return;
   }
   const authority = readValidated(ParkedAuthoritySchema, parked);
   const original = fs.readFileSync(authority.state);
   assert.equal(authority.digest, createHash("sha256").update(original).digest("hex"));
+  const snapshot = parseValidated(
+    obj({ journal: obj({ entryCount: int() }, { open: true }) }, { open: true }),
+    original.toString("utf8"),
+  );
+  assert.ok(snapshot.journal.entryCount > 0);
+  assert.equal(Object.hasOwn(snapshot, "entries"), false);
+  assert.ok(original.length < 96 * 1024, "the save must not duplicate the journal's large entries");
   /** @type {unknown} */
   const parkingModule = await import(pathToFileURL(path.join(repo, "dist/shared/parking.js")).href);
   assert.ok(isRecord(parkingModule));
@@ -1209,17 +1220,45 @@ async function parkedAuthority(/** @type {string} */ parked) {
   };
   const starts = () => nativeStarts().length;
   assert.match(JSON.stringify((await history()).getBranch()), /CHILD_LITERAL_RESULT:PARK_FIRST/);
-  // One changed byte past the first read chunks still parses natively but is not this state.
-  const at = original.lastIndexOf("x".repeat(64));
-  assert.ok(at > 2 * 64 * 1024, "the change is past the first native read chunks");
-  const tampered = Buffer.from(original);
-  tampered[at] = "y".charCodeAt(0);
-  fs.writeFileSync(authority.state, tampered);
+  // Pad with valid JSON whitespace to exercise the whole-file digest across multiple read chunks.
+  const padded = Buffer.concat([original, Buffer.alloc(3 * 64 * 1024, " ")]);
+  const writeAuthority = (/** @type {string} */ digest) =>
+    fs.writeFileSync(parked, JSON.stringify({ ...authority, digest }));
+  writeAuthority(createHash("sha256").update(padded).digest("hex"));
+  fs.writeFileSync(authority.state, padded);
+  assert.match(JSON.stringify((await history()).getBranch()), /CHILD_LITERAL_RESULT:PARK_FIRST/);
+  padded[padded.length - 1] = 9;
+  fs.writeFileSync(authority.state, padded);
   assert.ok(sdk.readWorkingSession !== undefined, "parked history requires native working state");
   assert.equal(sdk.readWorkingSession(authority.state).leafId, authority.leafId);
   await assert.rejects(async () => history(), /not this child's saved generation/);
   fs.writeFileSync(authority.state, original);
+  writeAuthority(authority.digest);
   assert.equal(starts(), 1, "parked reads never wake the child");
+}
+async function pruneParkedFixture(/** @type {string} */ parked, /** @type {string} */ id) {
+  const { state } = readValidated(ParkedAuthoritySchema, parked);
+  const dir = runDir(id);
+  const launch = readValidated(LaunchSchema, path.join(dir, "launch.json"));
+  const runs = path.dirname(path.dirname(dir));
+  await until(
+    () => !fs.existsSync(path.join(dir, "actor.lock", "parking.json")),
+    "the reaper retires the parking fence",
+  );
+  assert.ok(fs.existsSync(path.join(dir, "result.json")), "the saved run is settled");
+  assert.ok(fs.existsSync(path.join(dir, "commands", `${id}.json`)));
+  assert.ok(fs.existsSync(path.join(dir, "admissions", `${id}.json`)));
+  const journal = fs.readFileSync(launch.sessionFile);
+  fs.utimesSync(state, 1, 1);
+  const stdout = childProcess.execFileSync(
+    process.execPath,
+    [path.join(repo, "dist/agent/prune-dead-witnesses.js"), "--apply", "--root", runs],
+    { encoding: "utf8" },
+  );
+  assert.match(stdout, /Pruned 1 parking snapshots/);
+  assert.equal(fs.existsSync(parked), false);
+  assert.equal(fs.existsSync(state), false);
+  assert.deepEqual(fs.readFileSync(launch.sessionFile), journal);
 }
 function intercomTexts(/** @type {string} */ sessionFile) {
   // The actor is still writing; only LF-terminated records have been published.
@@ -2954,9 +2993,14 @@ try {
     } else {
       const outcome = path.join(
         runDir(currentRunId()),
-        ["park", "park-shells", "park-wake-outcome", "park-sdk-outcome", "park-exposure"].includes(
-          phase,
-        )
+        [
+          "park",
+          "park-pruned",
+          "park-shells",
+          "park-wake-outcome",
+          "park-sdk-outcome",
+          "park-exposure",
+        ].includes(phase)
           ? "parked.json"
           : "park-failed.json",
       );
@@ -2991,7 +3035,7 @@ try {
       } else if (phase === "park-sdk-outcome") {
         await failedSdkWake(parked, runId);
       } else {
-        await parkedAuthority(parked);
+        await parkedAuthority(parked, runId);
         faux.setResponses([fauxAssistantMessage("PARK_SECOND_NOTICE")]);
         const resumed = await call(
           "agent_runs",

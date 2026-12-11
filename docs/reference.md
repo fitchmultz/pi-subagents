@@ -352,7 +352,7 @@ clock bound remains usable when its original process identity is verifiable.
 
 After an actor is reaped or its generation is replaced, dead shell witnesses
 can be removed. A live orphan keeps its witness so cold Stop can still find it.
-To reclaim witnesses from older generations, run the packaged command on the
+To reclaim witnesses and old parking snapshots, run the packaged command on the
 machine and in the PID namespace that produced the records. Pass the
 `sessions/agent-runs` directory, not a journal or an individual run:
 
@@ -361,10 +361,13 @@ node dist/agent/prune-dead-witnesses.js --dry-run --root ~/.pi/agent/sessions/ag
 node dist/agent/prune-dead-witnesses.js --apply --root ~/.pi/agent/sessions/agent-runs
 ```
 
-Both modes check the current ownership and birth evidence. Apply deletes only
-confirmed dead shell publications and their private backing files, then removes
-empty closed generation directories. Active generations, ambiguous claims,
-malformed records and unfinished publications stay in place.
+Both modes check current ownership and birth evidence. Apply removes confirmed
+dead shell publications and their private backing files, then drops empty
+closed generation directories. It also removes orphaned working snapshots and
+expires parked snapshots older than 24 hours or larger than 2 MiB when the latest
+run has settled and has no live actor or queued commands. Fresh compact
+snapshots stay available for exact wake. After expiration, `agent_runs continue`
+can still reopen the native journal; journals and image blobs are untouched.
 
 ## `intercom`
 

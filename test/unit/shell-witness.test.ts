@@ -143,9 +143,15 @@ nodeTest("maintenance prunes only dead publications of closed generations", asyn
   const run = (mode: string) =>
     execFileSync(process.execPath, [cli, "--root", root, mode], { encoding: "utf8" }).trim();
   const count = process.platform === "android" ? 2 : 3;
-  assert.equal(run("--dry-run"), `Would prune ${count} dead shell witnesses.`);
+  assert.equal(
+    run("--dry-run"),
+    `Would prune ${count} dead shell witnesses.\nWould prune 0 parking snapshots.`,
+  );
   assert.ok([gone, reused, symlink, data, ...retained].every((file) => fs.existsSync(file)));
-  assert.equal(run("--apply"), `Pruned ${count} dead shell witnesses.`);
+  assert.equal(
+    run("--apply"),
+    `Pruned ${count} dead shell witnesses.\nPruned 0 parking snapshots.`,
+  );
   assert.equal(fs.existsSync(gone), false);
   assert.equal(
     fs.existsSync(ledger(empty)),
@@ -154,5 +160,5 @@ nodeTest("maintenance prunes only dead publications of closed generations", asyn
   );
   assert.equal(fs.existsSync(reused), process.platform === "android");
   assert.ok(retained.every((file) => fs.existsSync(file)));
-  assert.equal(run("--apply"), "Pruned 0 dead shell witnesses.");
+  assert.equal(run("--apply"), "Pruned 0 dead shell witnesses.\nPruned 0 parking snapshots.");
 });

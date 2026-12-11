@@ -5,9 +5,7 @@ import { readOutputPage } from "../shared/output-page.ts";
 import { actor, alive, observeAlive } from "./process.ts";
 import { actorKey, localActorAlive } from "./actor-spawn.ts";
 import {
-  COMMAND_METADATA_KEYS,
   admissionSchema,
-  commandMetadataSchema,
   wakeFailureSchema,
   type Escalation,
   type JudgeCheckpoint,
@@ -17,7 +15,7 @@ import {
   type Waiting,
 } from "./contracts.ts";
 import type { RunsInput } from "./tool-schemas.ts";
-import { conversation, read, runDirectory } from "./storage.ts";
+import { conversation, read, readCommandMetadata, runDirectory } from "./storage.ts";
 import { published } from "./notifications.ts";
 import { exitReceipt } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
@@ -160,12 +158,7 @@ function guidanceView(base: string, launches: readonly Launch[]): Map<string, Gu
     fs.readdirSync(dir)
       .filter((file) => file.endsWith(".json"))
       .forEach((file) => {
-        const command = read(
-          path.join(dir, file),
-          commandMetadataSchema,
-          (keys) =>
-            keys.length === 0 || (keys.length === 1 && COMMAND_METADATA_KEYS.has(String(keys[0]))),
-        );
+        const command = readCommandMetadata(path.join(dir, file));
         const guidance = command && runIds.has(command.runId) ? runs.get(command.runId) : undefined;
         if (command?.action !== "steer" || !guidance) {
           return;

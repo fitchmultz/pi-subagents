@@ -574,6 +574,12 @@ async function openChildFixture(sdk: FixtureSDK, launch: Launch, base: string, w
   return { runtime, parking, api: bound.api };
 }
 
+function hasNativeAcquire(
+  session: object,
+): session is { acquireWorkingSession: (options: object) => unknown } {
+  return "acquireWorkingSession" in session && typeof session.acquireWorkingSession === "function";
+}
+
 async function parkChildFixture(
   t: TestContext,
   { runtime, parking, api }: Awaited<ReturnType<typeof openChildFixture>>,
@@ -592,13 +598,24 @@ async function parkChildFixture(
       request.reply(Promise.resolve(true));
     }
   });
+  const session = runtime.session;
+  assert.ok(hasNativeAcquire(session));
+  const acquire = t.mock.method(session, "acquireWorkingSession");
   let now = performance.now();
   const clock = t.mock.method(performance, "now", () => now);
   try {
     assert.equal(await parking.park(runtime, actor), "resident");
     now += 10 * 60_000;
     assert.equal(await parking.park(runtime, actor), "exit-parked", errors.join("; "));
+    assert.deepEqual(
+      acquire.mock.calls.map(({ arguments: args }) => args),
+      [
+        [{ boundary: "settled", entries: "journal", signal: actor.signal }],
+        [{ boundary: "settled", entries: "journal" }],
+      ],
+    );
   } finally {
+    acquire.mock.restore();
     clock.mock.restore();
     unsubscribe();
   }

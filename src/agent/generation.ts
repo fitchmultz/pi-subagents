@@ -10,7 +10,7 @@ import {
   type ProcessIdentity,
   type WakeFailure,
 } from "./contracts.ts";
-import { read } from "./storage.ts";
+import { read, safeId } from "./storage.ts";
 
 /**
  * The durable evidence one actor generation leaves behind. Every reader of these markers asks
@@ -35,7 +35,7 @@ export interface GenerationEvidence {
 }
 
 export function parkedAuthority(dir: string): Parked | undefined {
-  return read(path.join(dir, "parked.json"), parkedSchema);
+  return read(parkedPath(dir), parkedSchema);
 }
 
 export function parkedToken(dir: string): string | undefined {
@@ -43,7 +43,15 @@ export function parkedToken(dir: string): string | undefined {
 }
 
 export function parkedFile(dir: string): boolean {
-  return fs.existsSync(path.join(dir, "parked.json"));
+  return fs.existsSync(parkedPath(dir));
+}
+
+export function parkedPath(dir: string): string {
+  return path.join(dir, "parked.json");
+}
+
+export function workingPath(dir: string, token: string): string {
+  return path.join(dir, `working-${safeId(token)}.json`);
 }
 
 export function parkingMarker(dir: string): string {
