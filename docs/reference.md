@@ -146,8 +146,10 @@ Omit `cwd` to keep the child's `change_dir` selection. Passing `cwd` explicitly
 selects that directory even when it matches the original launch directory.
 A move to another project directory replaces the resident actor before the new prompt runs.
 `cwd`, `readOnly`, and `thinking` overrides are valid only with `action: "continue"` on settled runs.
+Omit `cwd` when steering or approving a live run, even if it matches the launch path.
 If a handoff saved a run but failed before admission, retry `continue` with the
-exact same prompt after its actor and owned shells have exited. This resumes the
+exact same prompt after its actor and owned shells have exited. Omit `cwd` to
+replay the saved choice, or repeat the original explicit directory. This resumes the
 saved run and queued command, not another successor. A different prompt is refused
 until admission or a canonical result; end the turn or do other work until the
 completion notice rather than polling. A missing queued command or ambiguous

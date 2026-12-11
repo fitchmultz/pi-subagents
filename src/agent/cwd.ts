@@ -6,6 +6,7 @@ import type {
   ExtensionContext,
   ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
+import type { Launch } from "./contracts.ts";
 import type { loadSDK } from "./host.ts";
 import { read, write } from "./storage.ts";
 
@@ -21,6 +22,10 @@ const CONTINUE_CWD_HINT =
 
 export function resolveCwd(baseCwd: string, requestedCwd?: string): string {
   return path.resolve(baseCwd, requestedCwd ?? ".");
+}
+
+export function repeatsCwdReset(launch: Launch, cwd: string): boolean {
+  return launch.explicitCwd === true && sameDirectory(cwd, launch.cwd);
 }
 
 export function sameDirectory(a: string, b: string): boolean {

@@ -21,7 +21,13 @@ import {
   runDirectory,
   successor,
 } from "./storage.ts";
-import { assertSpawnCwd, resolveCwd, resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
+import {
+  assertSpawnCwd,
+  repeatsCwdReset,
+  resolveCwd,
+  resolveDelegatedCwd,
+  sameDirectory,
+} from "./cwd.ts";
 import type { RunsInput } from "./tool-schemas.ts";
 import { renderInspection, renderInventory, renderReceipt, type ToolReply } from "./view.ts";
 
@@ -142,10 +148,10 @@ function assertRetryOverridesUnchanged(
 ): void {
   if (
     input.cwd !== undefined &&
-    !sameDirectory(resolveCwd(parentExecutionCwd(ownerCtx), input.cwd), launch.cwd)
+    !repeatsCwdReset(launch, resolveCwd(parentExecutionCwd(ownerCtx), input.cwd))
   ) {
     throw new Error(
-      `Run ${launch.id} is awaiting native admission in ${launch.cwd}; cwd cannot be changed while retrying an unadmitted run.`,
+      `Run ${launch.id} is awaiting native admission in ${launch.cwd}; cwd cannot be changed while retrying an unadmitted run. Omit cwd to replay the saved directory choice.`,
     );
   }
   if (input.readOnly !== undefined && input.readOnly !== (launch.readOnly === true)) {
@@ -240,15 +246,8 @@ function continueLiveGuidance(
   });
 }
 
-function rejectGuidanceOverrides(
-  ownerCtx: OwnerRunContext,
-  launch: Launch,
-  input: RunsInput,
-): void {
-  if (
-    input.cwd !== undefined &&
-    !sameDirectory(resolveCwd(parentExecutionCwd(ownerCtx), input.cwd), launch.cwd)
-  ) {
+function rejectGuidanceOverrides(launch: Launch, input: RunsInput): void {
+  if (input.cwd !== undefined) {
     throw new Error(
       `Cannot change cwd while steering a live or paused child run (${launch.id}). cwd can only be changed when resuming a settled run.`,
     );
@@ -322,7 +321,7 @@ async function continueRun(
   }
   const claim = state.kind === "admitted" ? inspectActorClaim(base, launch) : undefined;
   if (continuationDecision(state, possiblyLive(claim)) === "guidance") {
-    rejectGuidanceOverrides(ownerCtx, launch, input);
+    rejectGuidanceOverrides(launch, input);
     return continueLiveGuidance(ownerCtx, launch, input.prompt);
   }
   if (input.prompt === undefined) {
