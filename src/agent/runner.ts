@@ -17,7 +17,7 @@ import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadSDK, rememberSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
-import { executionCwd, initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
+import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
@@ -182,7 +182,7 @@ class Actor {
         readonly kind: "running";
         readonly launch: Launch;
         readonly task: Promise<void>;
-        pendingEntry?: boolean;
+        entered?: boolean;
         error?: string;
         /** Journal boundary captured immediately before the delegated prompt. */
         baseline?: ReadonlySet<string>;
@@ -327,20 +327,24 @@ class Actor {
     }
     return undefined;
   }
-  /** Pi awaits agent_start before the first request. Only our prompt can arm this hook. */
-  private async agentStart(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+  /** Pi has reserved our prompt but has not rendered directory context yet. */
+  private async beforeUserStart(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
     const work = this.work;
-    if (work.kind !== "running" || work.pendingEntry !== true) {
+    if (
+      work.kind !== "running" ||
+      work.launch.explicitCwd !== true ||
+      work.baseline !== undefined ||
+      work.finalizing === true
+    ) {
       return;
     }
-    work.pendingEntry = false;
     try {
       this.stoppingController.signal.throwIfAborted();
-      if (work.error !== undefined || !sameDirectory(executionCwd(pi, ctx), work.launch.cwd)) {
-        throw new Error(work.error ?? "The child directory changed during prompt preparation.");
-      }
+      selectCwd(pi, ctx, work.launch.cwd);
       await this.sentinel.enter(pi, ctx);
+      work.entered = true;
     } catch (error) {
+      // Pi reports hook errors and continues. Abort before any request can use the wrong cwd.
       work.error = errorText(error);
       ctx.abort();
     }
@@ -360,10 +364,7 @@ class Actor {
       }
       this.stoppingController.signal.throwIfAborted();
       const settlements = nativeTurn.settlements;
-      if (launch.explicitCwd === true) {
-        // Select while idle so the native directory owner builds the prompt in this checkout.
-        selectCwd(context.pi, context.ctx, launch.cwd);
-      } else {
+      if (launch.explicitCwd !== true) {
         await this.sentinel.enter(context.pi, context.ctx);
       }
       // Native wake turns can start during the entry snapshot. Join them before submitting.
@@ -418,15 +419,6 @@ class Actor {
     const nativeTurn = observeNativeTurn(session, () => {
       if (work.baseline === undefined && work.finalizing !== true) {
         boundary = journalBoundary();
-        // A whole wake can fit inside prompt preflight. Restore the requested directory
-        // synchronously at settlement, before Pi resumes preparing the delegated prompt.
-        if (launch.explicitCwd === true && session.isIdle && !this.stopping) {
-          try {
-            selectCwd(context.pi, context.ctx, launch.cwd);
-          } catch (failure) {
-            work.error = errorText(failure);
-          }
-        }
       }
     });
     let stopTelemetry: (() => void) | undefined;
@@ -439,7 +431,10 @@ class Actor {
         this.applyLaunchThinking(session, launch);
         await this.submitPrompt(actor, launch, nativeTurn, () => {
           work.baseline = boundary;
-          work.pendingEntry = launch.explicitCwd === true;
+          if (launch.explicitCwd === true && work.entered !== true) {
+            work.error ??= "Pi did not confirm the delegated checkout before starting.";
+            context.ctx.abort();
+          }
           stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
         });
         if (!this.stopping && reporting(session)) {
@@ -689,7 +684,7 @@ class Actor {
         token: this.token,
         activeLaunch: () => this.activeLaunch(),
         saved: parked.saved,
-        agentStart: (pi, ctx) => this.agentStart(pi, ctx),
+        beforeUserStart: (pi, ctx) => this.beforeUserStart(pi, ctx),
         started: (pi, ctx) => {
           started = { pi, ctx };
         },

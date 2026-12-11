@@ -38,6 +38,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     pi.on("input", async (event, ctx) => {
       if (event.text === "AUDIT_EDIT_AFTER_WAKE" && !triggered) {
         triggered = true;
+        await Promise.resolve();
         if (mode === "preflight-user") {
           pi.events.emit("pi-change-working-dir:set-execution-cwd", {
             sessionManager: ctx.sessionManager,
@@ -78,9 +79,18 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     pi.on("session_shutdown", () => fs.unwatchFile(marker, beginWake));
   }
   let wasWake = false;
+  let followUp = false;
   pi.on("agent_settled", () => {
     if (wasWake) {
       fs.writeFileSync(markerPath("wake-settled"), "");
+      if (mode === "preflight-queued" && !followUp) {
+        followUp = true;
+        pi.sendMessage(
+          { customType: "audit-followup", content: "AUDIT_NATIVE_WAKE", display: false },
+          { triggerTurn: true },
+        );
+        return;
+      }
       if (preflight && mode !== "preflight") {
         setImmediate(() => changed.resolve(undefined));
       }
@@ -97,9 +107,23 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
       changed.resolve(undefined);
       await joined.promise;
     }
-    return fauxAssistantMessage([
-      fauxToolCall("write", { path: "wake.md", content: "Wake edit.\n" }),
-    ]);
+    const file = followUp ? "follow-up.md" : "wake.md";
+    return fauxAssistantMessage([fauxToolCall("write", { path: file, content: "Wake edit.\n" })]);
+  };
+  const wakeResponse = async () => {
+    fs.writeFileSync(markerPath("wake-streaming"), "");
+    if (mode === "preflight-user" || followUp) {
+      return wakeWrite();
+    }
+    if (mode === "entry") {
+      const deadline = Date.now() + 9_000;
+      while (!fs.existsSync(markerPath("actor-joined-wake")) && Date.now() < deadline) {
+        await delay(10);
+      }
+    }
+    return wakeDirectory === undefined
+      ? fauxAssistantMessage("INDEPENDENT_REPLY")
+      : fauxAssistantMessage([fauxToolCall("change_dir", { path: wakeDirectory })]);
   };
   const respond = async (context: TranscriptContext) => {
     const lastMessage = context.messages.at(-1);
@@ -112,19 +136,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     const input = { ...context, messages: context.messages.slice(-1) };
     wasWake = hasMessage(input, "AUDIT_NATIVE_WAKE");
     if (wasWake) {
-      fs.writeFileSync(markerPath("wake-streaming"), "");
-      if (mode === "preflight-user") {
-        return wakeWrite();
-      }
-      if (mode === "entry") {
-        const deadline = Date.now() + 9_000;
-        while (!fs.existsSync(markerPath("actor-joined-wake")) && Date.now() < deadline) {
-          await delay(10);
-        }
-      }
-      if (wakeDirectory !== undefined) {
-        return fauxAssistantMessage([fauxToolCall("change_dir", { path: wakeDirectory })]);
-      }
+      return wakeResponse();
     }
     if (hasMessage(input, "AUDIT_EDIT_AFTER_WAKE")) {
       fs.writeFileSync(markerPath("delegated-cwd"), requestCwd(context));
@@ -132,9 +144,9 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
         fauxToolCall("write", { path: "first-turn.md", content: "Delegated edit after wake.\n" }),
       ]);
     }
-    return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
+    return fauxAssistantMessage("DELEGATED_REPLY");
   };
-  return Array.from({ length: 6 }, () => respond);
+  return Array.from({ length: 8 }, () => respond);
 }
 
 export default function fixture(pi: ExtensionAPI): void {
