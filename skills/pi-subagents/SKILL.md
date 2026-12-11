@@ -29,9 +29,9 @@ expected result, and stop boundary. Do not rely on a hidden profile to add them.
 
 Use `context: "fresh"` (the default) for independent parallel lanes or fresh
 cross-family adversarial review: each turn of a fork carries the parent transcript
-again. Use `context: "fork"` only for a short follow-up on the same model while
-the parent's prompt cache is still warm and the copied history is directly relevant;
-never fork across models (different models invalidate 100% of parent prompt cache). Antigravity
+again. Use `context: "fork"` for a short same-model follow-up that needs the parent
+transcript (which can also reuse a warm prompt cache); never fork across models
+(different models invalidate 100% of parent prompt cache). Antigravity
 has no native Pi journal to fork; use fresh context.
 A forked child still cannot delegate or ask interactive user questions.
 

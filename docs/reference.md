@@ -48,8 +48,8 @@ host with the public resolver export, not merely a matching version number.
 Fresh context is the default—prefer it for independent parallel lanes and optional
 fresh cross-family adversarial review. Fork uses the native conversation, including
 historical tool calls and results; restricting a child's authority does not erase
-the parent's evidence. Use `context: "fork"` only on the same model while the
-parent's prompt cache is still warm and the copied history is directly relevant;
+the parent's evidence. Use `context: "fork"` for a short same-model follow-up that
+needs the parent transcript (which can also reuse a warm prompt cache);
 forking across models invalidates 100% of parent prompt cache (and
 returns a non-blocking diagnostic warning on the launch receipt, as does changing
 `thinking` on routes lacking mid-conversation effort support). Native Pi system/tool
@@ -632,7 +632,8 @@ Default overseer triggers (`structuralCheckpoints: false`) pause only on actiona
    still pauses pre-ship with `final_diff` so unreviewable worktree state is never silently skipped.
 
 Opting into `subagents.overseer.structuralCheckpoints: true` adds two routine diff pauses on
-readable diffs:
+readable diffs (and mid-run warnings on unacknowledged non-intermediate unreadable snapshots,
+reported as `shape_check` before the first shape check and `final_diff` afterward):
 
 2. **Early shape check (`shape_check`):** fires once per editing run on the first mutating turn
    that modifies the working tree.
