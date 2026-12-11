@@ -22,11 +22,14 @@ delegate({
 
 Delegation is always asynchronous: tools return a receipt and the completion
 arrives later as a notification. Do other work or end the turn; do not poll.
-Prefer **parallel lane reuse (N agents, not 2N)**: spawn N parallel lane children
-inheriting the parent model (omit `model`); if a lane needs recon first, launch
-with `readOnly: true` and lower `thinking`, then promote that same warm child
-into implementation via `agent_runs({ action: "continue", id, readOnly: false, thinking, cwd, prompt })`
-instead of spawning a cold implementer.
+
+A child can investigate and fix an issue in one assignment. For related work,
+continue the same child to reuse its conversation. If a report-only child needs
+to edit, wait for completion and use
+`agent_runs({ action: "continue", id, readOnly: false, prompt })`.
+Keep the same effort when possible on ChatGPT sign-in: changing `thinking`
+can cause a cache miss even though the conversation is preserved.
+
 `context: "fresh"` is the default (use for independent parallel lanes or fresh
 cross-family review); `context: "fork"` copies the parent transcript for a short
 same-model follow-up that needs it (and can reuse a warm prompt cache; never fork

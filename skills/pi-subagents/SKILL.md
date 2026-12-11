@@ -31,16 +31,16 @@ Use `context: "fresh"` (the default) for independent parallel lanes or fresh
 cross-family adversarial review: each turn of a fork carries the parent transcript
 again. Use `context: "fork"` for a short same-model follow-up that needs the parent
 transcript (which can also reuse a warm prompt cache); never fork across models
-(different models invalidate 100% of parent prompt cache). Antigravity
+(different models may miss the parent prompt cache). Antigravity
 has no native Pi journal to fork; use fresh context.
 A forked child still cannot delegate or ask interactive user questions.
 
-Prefer **parallel lane reuse (N agents, not 2N)**: spawn N parallel lane children
-inheriting the parent model (omit `model`). If a lane needs recon first, launch it
-with `readOnly: true` and lower `thinking` (for example `"low"`), then promote that
-same warm child into implementation via
-`agent_runs({ action: "continue", id, readOnly: false, thinking: "high", cwd, prompt })`
-instead of spawning a second cold implementer.
+A child can investigate and fix an issue in one assignment. For related work,
+continue the same child to reuse its conversation. If a report-only child needs
+to edit, wait for completion and use
+`agent_runs({ action: "continue", id, readOnly: false, prompt })`.
+Keep the same effort when possible on ChatGPT sign-in: changing `thinking`
+can cause a cache miss even though the conversation is preserved.
 
 Optional `cwd`, `model`, and `thinking` are explicit launch overrides; do not change
 global auth/model settings to implement an override. `thinking` accepts `off`,

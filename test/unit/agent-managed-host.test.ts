@@ -365,6 +365,7 @@ nodeTest(
           model: undefined,
           modelRegistry: {
             ...modelRegistry,
+            isUsingOAuth: () => false,
             getAvailable,
           },
           sessionManager: SessionManager.inMemory(cwd),

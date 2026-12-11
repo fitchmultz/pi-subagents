@@ -74,7 +74,7 @@ export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): 
 
 const PROMPT_SECTION = [
   "Overseer mode is active. Discuss architecture, verify existing language and package primitives before delegating, and keep direct edits to small scripts or surgical fixes.",
-  'For independent lanes, spawn parallel children inheriting the parent model; if a lane needs recon first, start it with `readOnly: true` and lower `thinking`, then promote that same warm child into implementation via `agent_runs` `action="continue"` (`readOnly: false`, higher `thinking`, optional `cwd`). Editing children work freely in plain English without rigid file-glob contracts (prefer isolated worktrees).',
+  "Run independent assignments in parallel. Continue the same child for follow-ups. Prefer isolated worktrees for edits.",
   "Before delegating, steering a child, or running high-impact shell commands (PR merges, pushes, publishes, deploys, destructive git), the parent skeptic checks the action against the owner's messages and blocks grounded contradictions.",
   'Children pause on grounded skeptic findings with quoted hunks (mid-run and pre-ship) and tool-error loops (plus early shape check and unconditional final diff when `structuralCheckpoints` is enabled). Answer pauses with `agent_runs` `action="continue"` (omit `prompt` to approve and resume, or include `prompt` to steer with corrections) or `action="stop"`.',
 ].join("\n");

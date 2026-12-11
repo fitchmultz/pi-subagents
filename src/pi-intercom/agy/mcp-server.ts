@@ -14,6 +14,7 @@ import {
   type Validator,
 } from "@earendil-works/pi-schema";
 import { THINKING_LEVELS } from "../../agent/contracts.ts";
+import { childToolHelp } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { stringEnum } from "../../shared/schema.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
@@ -63,22 +64,19 @@ const AGY_INTERCOM_INPUT_SCHEMA = obj({
 const AGY_DELEGATE_INPUT_SCHEMA = obj({
   prompt: str({
     minLength: 1,
-    description:
-      "Required complete assignment for the child: what to accomplish, settled product decisions, non-goals, and stop boundary so the child does not invent design choices or extra scope. For recon-then-implement lanes, start readOnly: true with lower thinking and later promote the same warm child via agent_runs continue.",
+    description: childToolHelp.assignment,
   }),
   name: opt(str({ minLength: 1 })),
   cwd: opt(str({ minLength: 1 })),
   model: opt(
     str({
       minLength: 1,
-      description:
-        "Exact provider/model ID (:thinking and any case need host support); no fuzzy match or fallback. Omit to inherit the default model for parallel lane reuse.",
+      description: "Exact provider/model. Omit for Pi’s default model.",
     }),
   ),
   thinking: opt(
     stringEnum(THINKING_LEVELS, {
-      description:
-        'Effort level override (for example "low" for initial recon before promoting the same warm child via agent_runs continue). Omit to inherit default effort.',
+      description: "Omit for Pi’s default effort.",
     }),
   ),
   context: opt(
@@ -89,8 +87,7 @@ const AGY_DELEGATE_INPUT_SCHEMA = obj({
   ),
   readOnly: opt(
     bool({
-      description:
-        "When true, disable file-editing tools and limit notes to list, read, and search (use for research, audits, review, or the recon phase of a lane before promoting the same child with readOnly: false on continue; shell commands are not OS-sandboxed).",
+      description: childToolHelp.readOnly,
     }),
   ),
 });
@@ -101,27 +98,23 @@ const AGY_AGENT_RUNS_INPUT_SCHEMA = obj({
   prompt: opt(
     str({
       minLength: 1,
-      description:
-        "Complete prompt for continue. Omit when approving a paused overseer checkpoint without extra steering; include to steer a live/paused child, resume a settled conversation, or promote a settled readOnly recon child into implementation.",
+      description: childToolHelp.prompt,
     }),
   ),
   cwd: opt(
     str({
       minLength: 1,
-      description:
-        'Optional working directory override for action: "continue" when resuming a settled run (for example moving a warm recon child into a new worktree or after its original worktree was deleted).',
+      description: childToolHelp.cwd,
     }),
   ),
   readOnly: opt(
     bool({
-      description:
-        'Optional read-only override for action: "continue" on a settled run (pass readOnly: false to promote a readOnly: true recon child into implementation, or readOnly: true to lock down editing).',
+      description: childToolHelp.editing,
     }),
   ),
   thinking: opt(
     stringEnum(THINKING_LEVELS, {
-      description:
-        'Optional thinking effort override for action: "continue" on a settled run (for example promoting a "low" recon child to "high" for implementation).',
+      description: childToolHelp.thinking,
     }),
   ),
   offset: opt(int({ minimum: 0 })),
@@ -141,15 +134,13 @@ const INTERCOM_TOOL_DEFINITION = {
 
 const DELEGATE_TOOL_DEFINITION = {
   name: "delegate",
-  description:
-    'Spawn a native Pi child run on this complete assignment; main Antigravity sessions only. Prefer N parallel lane children (omit model to inherit default): if a lane needs recon first, launch readOnly: true with lower thinking and promote that same warm child via agent_runs continue (readOnly: false, higher thinking, optional cwd) instead of spawning a second cold agent. Antigravity has no native Pi journal to fork, so pass context: "fresh" or omit context. Returns a launch receipt immediately; completion and overseer checkpoints wake or steer this session automatically—do other work or end the turn instead of polling.',
+  description: childToolHelp.delegate,
   inputSchema: AGY_DELEGATE_INPUT_SCHEMA,
 } as const;
 
 const AGENT_RUNS_TOOL_DEFINITION = {
   name: "agent_runs",
-  description:
-    "Manage this Antigravity session's native Pi child runs without waiting; completions and overseer checkpoints wake or steer this session automatically. Inspect pages output by byte offset without interrupting. Continue steers a live/paused child, approves a paused overseer checkpoint when prompt is omitted, or resumes a settled conversation as a successor—optionally promoting readOnly, thinking, and cwd to reuse a warm recon child for implementation. Stop requests termination and releases any active checkpoint pause.",
+  description: childToolHelp.runs,
   inputSchema: AGY_AGENT_RUNS_INPUT_SCHEMA,
 } as const;
 

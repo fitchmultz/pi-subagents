@@ -2,6 +2,7 @@ import { Type, type Static } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { THINKING_LEVELS } from "./contracts.ts";
+import { childToolHelp } from "./tool-help.ts";
 import { isRecord } from "../shared/unknown.ts";
 
 // Main-session tool parameters only; the detached runner must not load pi-ai values.
@@ -9,8 +10,7 @@ export const delegateSchema = Type.Object(
   {
     prompt: Type.String({
       minLength: 1,
-      description:
-        "Required complete assignment for the child: what to accomplish, settled product decisions, non-goals, and stop boundary so the child does not invent design choices or extra scope. For recon-then-implement lanes, start readOnly: true with lower thinking and later promote the same warm child via agent_runs continue.",
+      description: childToolHelp.assignment,
     }),
     name: Type.Optional(Type.String({ minLength: 1 })),
     cwd: Type.Optional(Type.String({ minLength: 1 })),
@@ -18,25 +18,24 @@ export const delegateSchema = Type.Object(
       Type.String({
         minLength: 1,
         description:
-          "Exact provider/model ID (:thinking and any case need host support); no fuzzy match or fallback. Omit to inherit the parent model for parallel lane reuse and fork cache preservation.",
+          "Exact provider/model. Omit to inherit the parent model unless Overseer sets a default.",
       }),
     ),
     thinking: Type.Optional(
       StringEnum(THINKING_LEVELS, {
         description:
-          'Effort level override (for example "low" for initial recon before promoting the same warm child via agent_runs continue). Omit to inherit parent effort.',
+          "Defaults to parent effort unless the chosen model or Overseer default specifies an effort suffix.",
       }),
     ),
     context: Type.Optional(
       StringEnum(["fresh", "fork"] as const, {
         description:
-          '"fresh" (default) for independent parallel lanes or fresh cross-family review; "fork" copies the parent transcript for a short same-model follow-up that needs it (and can reuse a warm prompt cache; never fork across models).',
+          '"fresh" (default) starts independently. Use "fork" only for a same-model child that needs the parent transcript.',
       }),
     ),
     readOnly: Type.Optional(
       Type.Boolean({
-        description:
-          "When true, disable file-editing tools and limit notes to list, read, and search (use for research, audits, review, or the recon phase of a lane before promoting the same child with readOnly: false on continue; shell commands are not OS-sandboxed).",
+        description: childToolHelp.readOnly,
       }),
     ),
   },
@@ -51,27 +50,23 @@ export const runsSchema = Type.Object(
     prompt: Type.Optional(
       Type.String({
         minLength: 1,
-        description:
-          "Complete prompt for continue. Omit when approving a paused overseer checkpoint without extra steering; include to steer a live/paused child, resume a settled conversation, or promote a settled readOnly recon child into implementation.",
+        description: childToolHelp.prompt,
       }),
     ),
     cwd: Type.Optional(
       Type.String({
         minLength: 1,
-        description:
-          'Optional working directory override for action: "continue" when resuming a settled run (for example moving a warm recon child into a new worktree or after its original worktree was deleted).',
+        description: childToolHelp.cwd,
       }),
     ),
     readOnly: Type.Optional(
       Type.Boolean({
-        description:
-          'Optional read-only override for action: "continue" on a settled run (pass readOnly: false to promote a readOnly: true recon child into implementation, or readOnly: true to lock down editing).',
+        description: childToolHelp.editing,
       }),
     ),
     thinking: Type.Optional(
       StringEnum(THINKING_LEVELS, {
-        description:
-          'Optional thinking effort override for action: "continue" on a settled run (for example promoting a "low" recon child to "high" for implementation).',
+        description: childToolHelp.thinking,
       }),
     ),
     offset: Type.Optional(Type.Integer({ minimum: 0 })),
@@ -124,8 +119,7 @@ export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistrat
   const delegateTool: ToolDefinition = {
     name: "delegate",
     label: "Delegate",
-    description:
-      "Run a child on exactly this prompt; main sessions only. Prefer N parallel lane children (omit model to inherit parent): if a lane needs recon first, launch readOnly: true with lower thinking and promote that same warm child via agent_runs continue (readOnly: false, higher thinking, optional cwd) instead of spawning a second cold agent. Default context is fresh; use fork for a short same-model follow-up that needs the parent transcript (can reuse a warm prompt cache; never fork across models). Returns a receipt; completion is notified later: do other work or end the turn, don't poll.",
+    description: childToolHelp.delegate,
     parameters: delegateSchema,
     prepareArguments: prepareDelegateArguments,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
@@ -137,8 +131,7 @@ export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistrat
   const runsTool: ToolDefinition = {
     name: "agent_runs",
     label: "Agent runs",
-    description:
-      "Manage your child runs without waiting; completions and overseer checkpoints are notified. Inspect pages by byte offset, never interrupting. Continue steers a live/paused child, approves a paused overseer checkpoint when prompt is omitted, or resumes a settled conversation—optionally promoting readOnly, thinking, and cwd to reuse a warm recon child for implementation.",
+    description: childToolHelp.runs,
     parameters: runsSchema,
     prepareArguments: prepareRunsArguments,
     outputSchema: runsOutputSchema,
