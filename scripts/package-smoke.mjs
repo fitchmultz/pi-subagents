@@ -36,8 +36,8 @@ assert.ok(isRecord(packageJson));
 assert.ok(typeof packageJson.name === "string" && typeof packageJson.version === "string");
 assert.ok(isRecord(packageJson.devDependencies));
 const packageName = packageJson.name;
-const piFloor = packageJson.devDependencies["@earendil-works/pi-coding-agent"];
-assert.ok(typeof piFloor === "string");
+const piPin = packageJson.devDependencies["@earendil-works/pi-coding-agent"];
+assert.ok(typeof piPin === "string");
 const candidate = process.argv[2] !== undefined ? resolve(process.argv[2]) : undefined;
 const root = mkdtempSync(join(tmpdir(), "ps-package-"));
 const packDir = join(root, "pack");
@@ -315,7 +315,7 @@ function verifyDetachedValidation(/** @type {string} */ packageRoot) {
     join(fakeSdk, "package.json"),
     JSON.stringify({
       name: "@earendil-works/pi-coding-agent",
-      version: piFloor,
+      version: piPin,
     }),
   );
   const fakeCli = join(fakeSdk, "cli.js");
