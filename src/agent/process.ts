@@ -77,7 +77,11 @@ export async function observeAlive(
     verdicts.push(
       ("directory" in claim ? localActorAlive(claim) : undefined) ??
         probe(claim) ??
-        !(await observeChildProcessReplaced(pid, identity, claim.published, clock)),
+        !(await observeChildProcessReplaced(pid, identity, {
+          mode: "allow-local-birth-match",
+          published: claim.published,
+          clock,
+        })),
     );
   }
   return verdicts;

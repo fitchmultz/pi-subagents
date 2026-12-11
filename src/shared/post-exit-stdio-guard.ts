@@ -247,49 +247,53 @@ export function isChildProcessReplaced(
   return published !== undefined && utcBirth(readPsFields(pid, BIRTH_FIELDS, "UTC0")) > published;
 }
 
+export type ProcessReplacementProofMode =
+  | "allow-local-birth-match"
+  | "require-monotonic-or-utc-proof";
+
+export interface ObserveProcessReplacementOptions {
+  /**
+   * - `"allow-local-birth-match"`: fast path for routine actor liveness; skips UTC/Android checks
+   *   when the local `lstart` birth string matches `recorded`.
+   * - `"require-monotonic-or-utc-proof"`: required when local `lstart` equality cannot rule out
+   *   PID reuse (for example, broker PID files across a DST fallback repeated hour).
+   */
+  readonly mode: ProcessReplacementProofMode;
+  readonly published?: number | undefined;
+  readonly clock?: ProcessClock | undefined;
+}
+
 /**
- * Nonblocking `readChildProcessIdentity(pid) !== recorded && isChildProcessReplaced(...)` for
- * routine liveness. Signals still need the fresh synchronous proof.
+ * Nonblocking replacement check with an explicit proof mode so callers cannot silently bypass
+ * DST-safe UTC or Android monotonic verification. Signals still need the fresh synchronous proof.
  */
 export async function observeChildProcessReplaced(
   pid: number,
   recorded: string,
-  published?: number,
-  clock?: ProcessClock,
+  options: ObserveProcessReplacementOptions,
 ): Promise<boolean> {
   if (process.platform === "linux") {
-    return readChildProcessIdentity(pid) !== recorded && isLinuxProcessReplaced(pid, recorded);
-  }
-  if (
-    !PS_IDENTITY.test(recorded) ||
-    groupLeader(pid, await observePsFields(pid, BIRTH_FIELDS)) === recorded
-  ) {
-    return false;
-  }
-  return observeProcessReplacement(pid, recorded, published, clock);
-}
-
-/** Nonblocking replacement proof when the caller already has a status observation. */
-export async function observeProcessReplacement(
-  pid: number,
-  recorded: string,
-  published?: number,
-  clock?: ProcessClock,
-): Promise<boolean> {
-  if (process.platform === "linux") {
-    return isLinuxProcessReplaced(pid, recorded);
+    return options.mode === "allow-local-birth-match"
+      ? readChildProcessIdentity(pid) !== recorded && isLinuxProcessReplaced(pid, recorded)
+      : isLinuxProcessReplaced(pid, recorded);
   }
   if (!PS_IDENTITY.test(recorded)) {
     return false;
   }
-  if (process.platform === "android") {
-    const bound = clockBound(clock);
-    return bound !== undefined && bornAfter(bound, await observePsFields(pid, ["etimes="]));
-  }
-  if (published === undefined) {
+  if (
+    options.mode === "allow-local-birth-match" &&
+    groupLeader(pid, await observePsFields(pid, BIRTH_FIELDS)) === recorded
+  ) {
     return false;
   }
-  return utcBirth(await observePsFields(pid, BIRTH_FIELDS, "UTC0")) > published;
+  if (process.platform === "android") {
+    const bound = clockBound(options.clock);
+    return bound !== undefined && bornAfter(bound, await observePsFields(pid, ["etimes="]));
+  }
+  if (options.published === undefined) {
+    return false;
+  }
+  return utcBirth(await observePsFields(pid, BIRTH_FIELDS, "UTC0")) > options.published;
 }
 
 function trySignalChild(child: ChildWithKill, signal: NodeJS.Signals): boolean {

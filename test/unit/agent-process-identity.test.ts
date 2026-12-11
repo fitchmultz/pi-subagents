@@ -41,8 +41,27 @@ nodeTest(
       process.env.PATH = "/dev/null";
       assert.equal(readChildProcessIdentity(child.pid), expected);
       assert.equal(isChildProcessReplaced(child.pid, earlier, 0), true);
-      assert.equal(await observeChildProcessReplaced(child.pid, expected, 0), false);
-      assert.equal(await observeChildProcessReplaced(child.pid, earlier, 0), true);
+      assert.equal(
+        await observeChildProcessReplaced(child.pid, expected, {
+          mode: "allow-local-birth-match",
+          published: 0,
+        }),
+        false,
+      );
+      assert.equal(
+        await observeChildProcessReplaced(child.pid, expected, {
+          mode: "require-monotonic-or-utc-proof",
+          published: 0,
+        }),
+        true,
+      );
+      assert.equal(
+        await observeChildProcessReplaced(child.pid, earlier, {
+          mode: "allow-local-birth-match",
+          published: 0,
+        }),
+        true,
+      );
     } finally {
       if (previousPath === undefined) {
         delete process.env.PATH;
