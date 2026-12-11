@@ -23,7 +23,8 @@ export const delegateSchema = Type.Object(
     ),
     thinking: Type.Optional(
       StringEnum(THINKING_LEVELS, {
-        description: "Omit to inherit effort.",
+        description:
+          "Defaults to parent effort unless the chosen model or Overseer default specifies an effort suffix.",
       }),
     ),
     context: Type.Optional(
