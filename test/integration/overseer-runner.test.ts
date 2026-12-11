@@ -323,6 +323,10 @@ for (const mode of ["preflight", "preflight-settled", "preflight-user"]) {
       assert.equal(result.status, "completed", result.error);
       assert.equal(fs.readFileSync(path.join(worktree, "wake.md"), "utf8"), "Wake edit.\n");
       assert.equal(
+        fs.readFileSync(path.join(repo, ".git", "delegated-cwd"), "utf8"),
+        `<cwd>\n${repo}\n</cwd>`,
+      );
+      assert.equal(
         fs.readFileSync(path.join(repo, "first-turn.md"), "utf8"),
         "Delegated edit after wake.\n",
       );

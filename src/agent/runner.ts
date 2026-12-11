@@ -17,7 +17,7 @@ import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadSDK, rememberSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
-import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
+import { executionCwd, initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
@@ -335,9 +335,10 @@ class Actor {
     }
     work.pendingEntry = false;
     try {
-      // Another turn may have taken and released the slot during async preflight.
       this.stoppingController.signal.throwIfAborted();
-      selectCwd(pi, ctx, work.launch.cwd);
+      if (work.error !== undefined || !sameDirectory(executionCwd(pi, ctx), work.launch.cwd)) {
+        throw new Error(work.error ?? "The child directory changed during prompt preparation.");
+      }
       await this.sentinel.enter(pi, ctx);
     } catch (error) {
       work.error = errorText(error);
@@ -417,6 +418,15 @@ class Actor {
     const nativeTurn = observeNativeTurn(session, () => {
       if (work.baseline === undefined && work.finalizing !== true) {
         boundary = journalBoundary();
+        // A whole wake can fit inside prompt preflight. Restore the requested directory
+        // synchronously at settlement, before Pi resumes preparing the delegated prompt.
+        if (launch.explicitCwd === true && session.isIdle && !this.stopping) {
+          try {
+            selectCwd(context.pi, context.ctx, launch.cwd);
+          } catch (failure) {
+            work.error = errorText(failure);
+          }
+        }
       }
     });
     let stopTelemetry: (() => void) | undefined;

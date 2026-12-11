@@ -5,6 +5,7 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
+  getCurrentSystemMessage,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,6 +13,10 @@ import { mock } from "node:test";
 
 function hasMessage(context: TranscriptContext, needle: string): boolean {
   return context.messages.some((message) => JSON.stringify(message.content).includes(needle));
+}
+
+function requestCwd(context: TranscriptContext): string {
+  return getCurrentSystemMessage(context.messages)?.sections?.cwd ?? "";
 }
 
 function auditResponses(pi: ExtensionAPI, cwd: string) {
@@ -122,6 +127,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
       }
     }
     if (hasMessage(input, "AUDIT_EDIT_AFTER_WAKE")) {
+      fs.writeFileSync(markerPath("delegated-cwd"), requestCwd(context));
       return fauxAssistantMessage([
         fauxToolCall("write", { path: "first-turn.md", content: "Delegated edit after wake.\n" }),
       ]);
