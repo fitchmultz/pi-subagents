@@ -92,7 +92,10 @@ type Receipt =
       readonly note: string;
       readonly diagnostics?: readonly string[] | undefined;
     }
-  | { readonly receipt: "continuation" | "existing-successor" }
+  | {
+      readonly receipt: "continuation" | "existing-successor";
+      readonly diagnostics?: readonly string[] | undefined;
+    }
   | { readonly receipt: "guidance"; readonly command: string; readonly note: string }
   | { readonly receipt: "checkpoint-approved"; readonly note: string }
   | {

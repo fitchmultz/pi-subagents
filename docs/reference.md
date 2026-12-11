@@ -45,13 +45,26 @@ support the `thinking` field. Suffix requests fail with an upgrade message rathe
 than being parsed by an extension-side replacement. Suffix support requires a
 host with the public resolver export, not merely a matching version number.
 
-Fresh context is the default. Fork uses the native conversation, including
+Fresh context is the default—prefer it for independent parallel lanes and optional
+fresh cross-family adversarial review. Fork uses the native conversation, including
 historical tool calls and results; restricting a child's authority does not erase
-the parent's evidence. Native Pi system/tool instructions and applicable project
-resources still apply. Forking does not authorize nested delegation.
+the parent's evidence. Use `context: "fork"` for a short same-model follow-up that
+needs the parent transcript (which can also reuse a warm prompt cache);
+forking across models invalidates 100% of parent prompt cache (and
+returns a non-blocking diagnostic warning on the launch receipt, as does changing
+`thinking` on routes lacking mid-conversation effort support). Native Pi system/tool
+instructions and applicable project resources still apply. Forking does not authorize
+nested delegation.
 Antigravity (`agy`) MCP sessions have no native Pi `.jsonl` journal to fork, so
 they accept `context: "fresh"` (or an omitted/`null` `context`) and reject
 `context: "fork"` explicitly; see [Antigravity (`agy`) peer adapter](intercom.md#antigravity-agy-peer-adapter).
+
+For multi-lane work, prefer **parallel lane reuse (N agents, not 2N)**: spawn N
+parallel lane children inheriting the parent model (omit `model`). If a lane needs
+recon first, launch it with `readOnly: true` and lower `thinking` (for example
+`"low"`), then promote that same warm child into implementation via
+`agent_runs({ action: "continue", id, readOnly: false, thinking, cwd, prompt })`
+instead of spawning a cold implementer.
 
 A fork child has its own session id. Its session header also records, as
 `cacheSessionId`, the session id under which the copied conversation was sent to
@@ -92,8 +105,9 @@ queue path as inbound Intercom messages.
 Saved runs belong to the main session that launched them (`sessionId` on Pi or
 `agy-<conversationId>` on Antigravity), not its cwd,
 project, display name, or a different session forked from its history.
-Live guidance and saved-run successors keep the child's saved effort even if the
-parent's effort has changed.
+Live guidance keeps the child's active `readOnly`, `thinking`, and `cwd`;
+continuing a settled run inherits them by default and can override `readOnly`,
+`thinking`, and `cwd` on the new successor.
 
 | Action     | Purpose                                                                                                                                     |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -122,9 +136,14 @@ creates an immutable successor in the same conversation. Original handles can
 find the latest successor for controls, while inspection preserves predecessor
 results. A retained ambiguous launch claim prevents accidental duplicate launch;
 missing session state is an error, not permission to start a different chat.
-When resuming a settled run whose original directory no longer exists (for example,
-after deleting a temporary worktree), pass `cwd` on `agent_runs({ action: "continue", id, prompt, cwd })`
-to resume it in an existing directory (`cwd` is valid only with `action: "continue"` on settled runs).
+When resuming a settled run, `agent_runs({ action: "continue", id, prompt, cwd, readOnly, thinking })`
+can override `cwd` (for example moving a warm recon child into a new worktree or
+resuming after its original worktree was deleted—stopping any live resident actor
+in the old directory before queueing the new run), `readOnly` (`false` to promote
+a `readOnly: true` recon child into implementation, `true` to lock down editing),
+and `thinking` (for example raising `"low"` to `"high"`, with a non-blocking
+cache-invalidation diagnostic on routes lacking mid-conversation effort support).
+`cwd`, `readOnly`, and `thinking` overrides are valid only with `action: "continue"` on settled runs.
 If a handoff saved a run but failed before admission, retry `continue` with the
 exact same prompt after its actor and owned shells have exited. This resumes the
 saved run and queued command, not another successor. A different prompt is refused
@@ -559,7 +578,8 @@ separate authenticated bridge setup and coordinated companion migration.
 ## Overseer mode
 
 Overseer mode is off by default. Toggle it per session branch with `/overseer` (`/overseer on`, `/overseer off`, or `--overseer`)
-or configure defaults under `subagents.overseer` (`{ enabled, model, judge }`) in Pi settings.
+or configure defaults under `subagents.overseer` (`{ enabled, model, judge, structuralCheckpoints }`) in Pi settings.
+`structuralCheckpoints` defaults to `false` (skeptic findings, tool-error loops, and unacknowledged unreadable pre-ship diffs; set `true` to opt in to early `shape_check` and routine pre-ship `final_diff` pauses on readable diffs).
 `/overseer-model` sets an optional default child model (`inherit` by default, keeping normal `delegate` model/thinking inheritance unless a `provider/model[:thinking]` target is configured);
 `/overseer-judge` sets the grounded skeptic model (`auto`, `off`, or `provider/model[:thinking]`). Main-session
 tools remain unrestricted so the overseer can run scripts or apply small surgical edits directly.
@@ -567,15 +587,17 @@ Changes from `/overseer`, `/overseer-judge`, or `/tree` sync immediately to `<ru
 so running subagents and `agent_runs continue` successors pick up the live state:
 `/overseer off` stops new checkpoints and releases open pauses,
 and `/overseer-judge off` aborts/skips skeptic evaluations and releases open skeptic pauses while
-keeping structural checkpoints active.
+keeping structural checkpoints active when opted in.
 
 ### Read-only children and free editing
 
 No delegation contract or file-glob allowlist is required.
 
-- Pass `readOnly: true` on `delegate` for research, audits, or review children. File-editing tools
+- Pass `readOnly: true` on `delegate` for research, audits, review, or the recon phase of a lane
+  (later promotable with `readOnly: false` on `agent_runs continue`). File-editing tools
   (`edit`, `write`, `replace_text`, `write_files`, `apply_patch`) are disabled for read-only
-  children, and editing checkpoints (`shape_check`, `final_diff`, skeptic) are skipped. Shell
+  children, and git worktree snapshots and editing checkpoints (`shape_check`, `final_diff`,
+  skeptic) are skipped (3 consecutive tool-error turns still pause a stuck read-only child). Shell
   commands are not OS-sandboxed.
 - Editing children work freely from the plain-English task prompt and standing rules (prefer
   isolated worktrees). When overseer mode is enabled, `prepareLaunch` also snapshots the parent
@@ -597,20 +619,28 @@ For the full intended change, Overseer compares the current working tree to the 
 comparison “since entry; PR base unknown.” A restack resets the incremental comparison. During
 a merge or rebase, Overseer reports the intermediate state without judging it as a finished change.
 
-Three predictable triggers pause the child and notify the parent with `[agent-escalation]`:
+Default overseer triggers (`structuralCheckpoints: false`) pause only on actionable issues:
 
-1. **Early shape check (`shape_check`):** fires once per editing run on the first mutating turn
+1. **Grounded skeptic (`skeptic`), tool errors (`tool_errors`), & unreadable pre-ship diffs (`final_diff`):**
+   mid-flight, every `4` mutating turns or `120` changed diff lines since the last skeptic check
+   (and before settlement if unjudged edits remain), the skeptic receives the full intended patch,
+   the incremental focus when different, earlier checkpoint decisions, and delivered parent
+   guidance. It focuses on new hunks mid-run and the full change at settlement, pausing only when
+   it reports grounded `blocking: true` findings. Three consecutive turns with finalized tool
+   errors trigger a `tool_errors` pause listing the exact Pi turn entry IDs and call outcomes. If
+   the final diff is unreadable and unacknowledged (for example, a pruned snapshot), the child
+   still pauses pre-ship with `final_diff` so unreviewable worktree state is never silently skipped.
+
+Opting into `subagents.overseer.structuralCheckpoints: true` adds two routine diff pauses on
+readable diffs (and mid-run warnings on unacknowledged non-intermediate unreadable snapshots,
+reported as `shape_check` before the first shape check and `final_diff` afterward):
+
+2. **Early shape check (`shape_check`):** fires once per editing run on the first mutating turn
    that modifies the working tree.
-2. **Grounded skeptic (`skeptic`) & tool errors (`tool_errors`):** mid-flight, every `4` mutating
-   turns or `120` changed diff lines since the last skeptic check (and before settlement if
-   unjudged edits remain), the skeptic receives the full intended patch, the incremental focus
-   when different, earlier checkpoint decisions, and delivered parent guidance. It focuses on
-   new hunks mid-run and the full change at settlement. Three consecutive turns with finalized tool
-   errors trigger a `tool_errors` pause listing the exact Pi turn entry IDs and call outcomes.
 3. **Pre-ship final diff (`final_diff`):** right before the child settles (`agent_before_settle`),
-   if unreviewed file changes exist since the last acknowledged checkpoint, the child pauses so the parent sees the final
-   diff before completion. If no edits occurred since the previous checkpoint, the child settles
-   without double-pausing.
+   if unreviewed readable file changes exist since the last acknowledged checkpoint, the child
+   pauses even when the skeptic is clean or disabled. If no edits occurred since the previous
+   checkpoint, the child settles without double-pausing.
 
 ### Grounded skeptic model and evidence rule
 
@@ -636,8 +666,9 @@ finding is dropped automatically so content-free pauses cannot happen.
   pausing the child or waking an idle parent.
 - Every evaluated skeptic checkpoint (`ok`, `flagged`, `notes`, or `unavailable`, with counts and
   any failed candidates) is appended to `judge-checkpoints.json` and surfaced in `agent_runs inspect`.
-  If all candidates fail, `judge-unavailable.json` is recorded and the child continues normally so
-  structural checkpoints still run.
+  If all candidates fail, `judge-unavailable.json` is recorded and the child continues normally
+  (structural checkpoints still run when `structuralCheckpoints: true` is opted in, and
+  unacknowledged unreadable pre-ship diffs still pause).
 
 ### Parent-side skeptic
 

@@ -9,7 +9,11 @@ import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-age
 import type { Launch, Result } from "../../src/agent/contracts.ts";
 import { executionCwd, initializeCwd } from "../../src/agent/cwd.ts";
 import { loadSDK, packageRoot } from "../../src/agent/host.ts";
-import { resolveTargetTrust } from "../../src/agent/launch.ts";
+import {
+  mayInvalidateCacheOnThinkingChange,
+  prepareLaunch,
+  resolveTargetTrust,
+} from "../../src/agent/launch.ts";
 import { Parking } from "../../src/agent/parking.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
@@ -218,6 +222,76 @@ nodeTest(
         }),
       /cwd cannot be changed while retrying an unadmitted run/,
     );
+
+    // readOnly and thinking are rejected on non-continue actions, live steering mutations, and unadmitted retries.
+    for (const action of ["list", "inspect", "stop"] as const) {
+      await assert.rejects(
+        () =>
+          executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+            action,
+            ...(action === "list" ? {} : { id: settledId }),
+            readOnly: false,
+          }),
+        /readOnly is only supported with action: "continue"/,
+      );
+      await assert.rejects(
+        () =>
+          executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+            action,
+            ...(action === "list" ? {} : { id: settledId }),
+            thinking: "high",
+          }),
+        /thinking is only supported with action: "continue"/,
+      );
+    }
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: liveId,
+          prompt: "Steer with changed readOnly",
+          readOnly: true,
+        }),
+      /Cannot change readOnly while steering a live or paused child run/,
+    );
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: liveId,
+          prompt: "Steer with changed thinking",
+          thinking: "high",
+        }),
+      /Cannot change thinking while steering a live or paused child run/,
+    );
+    const sameOverridesSteer = await executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+      action: "continue",
+      id: liveId,
+      prompt: "Steer with matching readOnly and thinking",
+      readOnly: false,
+      thinking: "low",
+    });
+    assert.notEqual(sameOverridesSteer.isError, true);
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: unadmittedId,
+          prompt: `Task ${unadmittedId}`,
+          readOnly: true,
+        }),
+      /readOnly cannot be changed while retrying an unadmitted run/,
+    );
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: unadmittedId,
+          prompt: `Task ${unadmittedId}`,
+          thinking: "high",
+        }),
+      /thinking cannot be changed while retrying an unadmitted run/,
+    );
   },
 );
 
@@ -335,6 +409,8 @@ nodeTest(
       id: "legacy-trusted-override",
       prompt: "Resume in trusted override",
       cwd: trustedOverride,
+      readOnly: true,
+      thinking: "high",
       context: native.context,
       base,
       agentDir: root,
@@ -342,6 +418,33 @@ nodeTest(
     assert.equal(adoptedTrusted.kind, "created");
     assert.equal(adoptedTrusted.launch.cwd, trustedOverride);
     assert.equal(adoptedTrusted.launch.trusted, true);
+    assert.equal(adoptedTrusted.launch.readOnly, true);
+    assert.equal(adoptedTrusted.launch.thinking, "high");
+
+    await assert.rejects(
+      () =>
+        savedContinuation({
+          id: "legacy-trusted-override",
+          prompt: "Re-adopt with different readOnly",
+          readOnly: false,
+          context: native.context,
+          base,
+          agentDir: root,
+        }),
+      /pass readOnly on agent_runs/,
+    );
+    await assert.rejects(
+      () =>
+        savedContinuation({
+          id: "legacy-trusted-override",
+          prompt: "Re-adopt with different thinking",
+          thinking: "low",
+          context: native.context,
+          base,
+          agentDir: root,
+        }),
+      /pass thinking on agent_runs/,
+    );
 
     const adoptedUnchanged = await savedContinuation({
       id: "legacy-unchanged",
@@ -593,5 +696,139 @@ nodeTest(
       fs.realpathSync(executionCwd(native3.pi, native3.context)),
       fs.realpathSync(newCwd),
     );
+  },
+);
+
+nodeTest(
+  "prepareLaunch and mayInvalidateCacheOnThinkingChange emit non-blocking fork and continuation cache-mismatch diagnostics",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-diag-"));
+    const manager = SessionManager.create(root, path.join(root, "sessions"));
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir: root,
+      sessionManager: manager,
+    });
+    t.after(async () => {
+      await native.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const base = path.join(root, "runs");
+    fs.mkdirSync(base, { recursive: true });
+    const baseModel = native.context.model;
+    assert.ok(baseModel !== undefined);
+    const geminiModel = {
+      ...baseModel,
+      provider: "google",
+      id: "gemini-4-neon",
+      api: "google-interactions",
+      compat: {},
+    };
+    const codexMidEffortModel = {
+      ...baseModel,
+      provider: "openai-codex",
+      id: "gpt-6.2-sol",
+      api: "openai-codex-responses",
+      compat: { supportsMidConvoEffort: true },
+    };
+    const chatgptRotateModel = {
+      ...baseModel,
+      provider: "chatgpt-rotate",
+      id: "gpt-6.2-sol",
+      api: "openai-codex-responses",
+      compat: { supportsMidConvoEffort: true },
+    };
+    const models = [geminiModel, codexMidEffortModel, chatgptRotateModel];
+    const makeCtx = (parentModel: typeof geminiModel) => ({
+      cwd: root,
+      isProjectTrusted: () => true,
+      model: parentModel,
+      modelRegistry: {
+        find: (provider: string, id: string) =>
+          models.find((m) => m.provider === provider && m.id === id),
+        getAll: () => models,
+        getAvailable: () => models,
+      },
+      sessionManager: native.context.sessionManager,
+    });
+
+    // 1. Cross-model fork emits 100% cache-invalidation warning.
+    const crossDiag: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Fork across models", context: "fork", model: "openai-codex/gpt-6.2-sol" },
+      context: makeCtx(geminiModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "medium",
+      executionCwd: root,
+      onDiagnostic: (msg) => crossDiag.push(msg),
+    });
+    assert.equal(crossDiag.length, 1);
+    assert.match(crossDiag[0] ?? "", /invalidates 100% of parent prompt cache/u);
+
+    // 2. Same-model fork with thinking mismatch on Gemini (lacks supportsMidConvoEffort) emits warning.
+    const geminiThinkingDiag: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Fork Gemini thinking change", context: "fork", thinking: "high" },
+      context: makeCtx(geminiModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "low",
+      executionCwd: root,
+      onDiagnostic: (msg) => geminiThinkingDiag.push(msg),
+    });
+    assert.equal(geminiThinkingDiag.length, 1);
+    assert.match(geminiThinkingDiag[0] ?? "", /Changing thinking \(low -> high\)/u);
+
+    // 3. Same-model fork with thinking mismatch on chatgpt-rotate emits warning even with compat flag.
+    const rotateThinkingDiag: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Fork chatgpt-rotate thinking change", context: "fork", thinking: "high" },
+      context: makeCtx(chatgptRotateModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "low",
+      executionCwd: root,
+      onDiagnostic: (msg) => rotateThinkingDiag.push(msg),
+    });
+    assert.equal(rotateThinkingDiag.length, 1);
+    assert.match(rotateThinkingDiag[0] ?? "", /chatgpt-rotate\/gpt-6\.2-sol/u);
+
+    // 4. Clean same-model fork (matching thinking) and mid-convo-effort model thinking change emit NO warning.
+    const cleanDiag: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Clean fork", context: "fork" },
+      context: makeCtx(geminiModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "medium",
+      executionCwd: root,
+      onDiagnostic: (msg) => cleanDiag.push(msg),
+    });
+    await prepareLaunch({
+      input: { prompt: "Mid-convo effort fork", context: "fork", thinking: "high" },
+      context: makeCtx(codexMidEffortModel),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "low",
+      executionCwd: root,
+      onDiagnostic: (msg) => cleanDiag.push(msg),
+    });
+    assert.deepEqual(cleanDiag, []);
+
+    // 5. Direct helper checks for continuation routes (confirmed safe vs unknown/missing model).
+    assert.equal(mayInvalidateCacheOnThinkingChange("openai-codex", codexMidEffortModel), false);
+    assert.equal(mayInvalidateCacheOnThinkingChange("chatgpt-rotate", chatgptRotateModel), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("google", geminiModel), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("google-ai-ultra"), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("custom-provider"), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("openai-codex"), true);
+    assert.equal(mayInvalidateCacheOnThinkingChange("chatgpt-rotate"), true);
   },
 );

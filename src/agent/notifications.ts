@@ -175,9 +175,13 @@ function judgeUnavailableHint(base: string, launch: Launch): string {
   const live = activeOverseer(base, launch);
   const unavailable =
     live.enabled && live.judge !== "off" ? judgeUnavailable(base, launch.id) : undefined;
-  return unavailable === undefined
-    ? ""
-    : `\n[Overseer skeptic unavailable: no model evaluated the last changes (${unavailable.summary}). Structural checkpoints still ran.]`;
+  if (unavailable === undefined) {
+    return "";
+  }
+  const structuralNote = live.structuralCheckpoints
+    ? "Structural checkpoints still ran."
+    : "Structural checkpoints are disabled.";
+  return `\n[Overseer skeptic unavailable: no model evaluated the last changes (${unavailable.summary}). ${structuralNote}]`;
 }
 
 function notification(base: string, launch: Launch, result: Result): Completion {

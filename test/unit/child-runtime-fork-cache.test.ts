@@ -1354,4 +1354,26 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       assert.match(JSON.stringify(byId.get("tc-notes-append")?.content), /readOnly: true.*notes/u);
     });
   }
+
+  for (const provider of ["fork-cache-google-generative-ai", "fork-cache-google-vertex"] as const) {
+    nodeIt(
+      `orders GenerateContent/Vertex tool declarations by API for ${provider} forks`,
+      async (t) => {
+        const result = await runChildScenario(t, {
+          context: "fork",
+          provider,
+          model: "gemini-4-neon",
+          prompt: "TRY_DELEGATE_AND_RUNS",
+          askExposureMode: "parent-only",
+        });
+        const parentRequest = result.parentRequest;
+        const firstChild = result.childRequests[0];
+        assert.ok(parentRequest !== undefined && firstChild !== undefined);
+        const shared = parentRequest.declared.filter((name) => firstChild.declared.includes(name));
+        const extras = firstChild.declared.filter((name) => !parentRequest.declared.includes(name));
+        assert.ok(shared.includes("ask_question"));
+        assert.deepEqual(firstChild.declared, [...shared, ...extras]);
+      },
+    );
+  }
 });

@@ -36,11 +36,12 @@ export function overseerUsageRecorder(
 export interface ActiveOverseer {
   readonly enabled: boolean;
   readonly judge: string;
+  readonly structuralCheckpoints: boolean;
 }
 
 export function writeLiveOverseer(
   base: string,
-  state: Pick<OverseerState, "enabled" | "judge">,
+  state: Pick<OverseerState, "enabled" | "judge" | "structuralCheckpoints">,
 ): void {
   if (!fs.existsSync(base)) {
     return;
@@ -49,6 +50,7 @@ export function writeLiveOverseer(
     version: 1 as const,
     enabled: state.enabled,
     judge: state.judge,
+    structuralCheckpoints: state.structuralCheckpoints === true,
     updatedAt: Date.now(),
   });
 }
@@ -56,25 +58,32 @@ export function writeLiveOverseer(
 export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): ActiveOverseer {
   const live = read(path.join(base, OVERSEER_STATE_FILE), overseerLiveStateSchema);
   if (live !== undefined) {
-    return { enabled: live.enabled, judge: live.judge };
+    return {
+      enabled: live.enabled,
+      judge: live.judge,
+      structuralCheckpoints:
+        (live.structuralCheckpoints ?? launch.overseer?.structuralCheckpoints) === true,
+    };
   }
   return {
     enabled: launch.overseer?.enabled === true,
     judge: launch.overseer?.judge ?? DEFAULT_OVERSEER_JUDGE,
+    structuralCheckpoints: launch.overseer?.structuralCheckpoints === true,
   };
 }
 
 const PROMPT_SECTION = [
   "Overseer mode is active. Discuss architecture, verify existing language and package primitives before delegating, and keep direct edits to small scripts or surgical fixes.",
-  "Pass `readOnly: true` for research, audit, or review children; editing children work freely in plain English without rigid file-glob contracts (prefer isolated worktrees).",
+  'For independent lanes, spawn parallel children inheriting the parent model; if a lane needs recon first, start it with `readOnly: true` and lower `thinking`, then promote that same warm child into implementation via `agent_runs` `action="continue"` (`readOnly: false`, higher `thinking`, optional `cwd`). Editing children work freely in plain English without rigid file-glob contracts (prefer isolated worktrees).',
   "Before delegating, steering a child, or running high-impact shell commands (PR merges, pushes, publishes, deploys, destructive git), the parent skeptic checks the action against the owner's messages and blocks grounded contradictions.",
-  'Children pause at natural checkpoints (early shape check, grounded skeptic findings with quoted hunks, tool-error loops, and pre-ship final diff). Answer pauses with `agent_runs` `action="continue"` (omit `prompt` to approve and resume, or include `prompt` to steer with corrections) or `action="stop"`.',
+  'Children pause on grounded skeptic findings with quoted hunks (mid-run and pre-ship) and tool-error loops (plus early shape check and unconditional final diff when `structuralCheckpoints` is enabled). Answer pauses with `agent_runs` `action="continue"` (omit `prompt` to approve and resume, or include `prompt` to steer with corrections) or `action="stop"`.',
 ].join("\n");
 
 export interface OverseerState {
   readonly enabled: boolean;
   readonly model: string;
   readonly judge: string;
+  readonly structuralCheckpoints?: boolean | undefined;
 }
 
 export interface PreparedOverseerDelegation {
@@ -138,6 +147,7 @@ export function overseerFromSettings(
     enabled: typeof cfg?.enabled === "boolean" ? cfg.enabled : flagEnabled,
     model: normModel(cfg?.model ?? cfg?.worker, DEFAULT_OVERSEER_MODEL),
     judge: strOr(cfg?.judge, DEFAULT_OVERSEER_JUDGE),
+    structuralCheckpoints: cfg?.structuralCheckpoints === true,
   };
 }
 
@@ -147,7 +157,11 @@ export function prepareOverseerFromState(state: OverseerState): PreparedOverseer
   }
   return {
     ...splitModelSpec(state.model),
-    overseer: { enabled: true, judge: state.judge },
+    overseer: {
+      enabled: true,
+      judge: state.judge,
+      ...(state.structuralCheckpoints === true ? { structuralCheckpoints: true } : {}),
+    },
   };
 }
 
@@ -168,6 +182,7 @@ function branchState(
           enabled: d.enabled,
           model: normModel(d.model ?? d.worker, cur.model),
           judge: strOr(d.judge, cur.judge),
+          structuralCheckpoints: cur.structuralCheckpoints,
         };
       }
     }
@@ -200,6 +215,7 @@ export class OverseerController {
     enabled: false,
     model: DEFAULT_OVERSEER_MODEL,
     judge: DEFAULT_OVERSEER_JUDGE,
+    structuralCheckpoints: false,
   };
   private skepticAttached = false;
   private skepticPromise: Promise<void> | undefined;
@@ -247,6 +263,7 @@ export class OverseerController {
     return (
       this.state.enabled ||
       this.state.judge !== DEFAULT_OVERSEER_JUDGE ||
+      this.state.structuralCheckpoints === true ||
       fs.existsSync(path.join(base, OVERSEER_STATE_FILE))
     );
   }
@@ -287,7 +304,12 @@ export class OverseerController {
 
   private save(next: OverseerState, ctx: ExtensionContext): void {
     this.state = next;
-    this.pi.appendEntry(OVERSEER_ENTRY_TYPE, { version: 1 as const, ...next });
+    this.pi.appendEntry(OVERSEER_ENTRY_TYPE, {
+      version: 1 as const,
+      enabled: next.enabled,
+      model: next.model,
+      judge: next.judge,
+    });
     this.render(ctx);
     this.publishIfAttached({ force: true, notify: true });
   }

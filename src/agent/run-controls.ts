@@ -6,15 +6,9 @@ import { commandSchema, type Attachment, type Launch, type OverseerLaunch } from
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
 import { loadSDK } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
-import { resolveTargetTrust } from "./launch.ts";
+import { continuationThinkingDiagnostics, resolveTargetTrust } from "./launch.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
-import {
-  ensureActor,
-  inspectActorClaim,
-  parkFailure,
-  possiblyLive,
-  requestStop,
-} from "./process.ts";
+import { ensureActor, inspectActorClaim, parkFailure, possiblyLive } from "./process.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
@@ -139,12 +133,11 @@ function resolveContinuationCwd(
   return launch.cwd;
 }
 
-async function retryContinuation(
+function assertRetryOverridesUnchanged(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   input: RunsInput,
-): Promise<ToolReply> {
-  const { base, shutdown, ctx } = ownerCtx;
+): void {
   if (
     input.cwd !== undefined &&
     !sameDirectory(resolveCwd(parentExecutionCwd(ownerCtx), input.cwd), launch.cwd)
@@ -153,6 +146,25 @@ async function retryContinuation(
       `Run ${launch.id} is awaiting native admission in ${launch.cwd}; cwd cannot be changed while retrying an unadmitted run.`,
     );
   }
+  if (input.readOnly !== undefined && input.readOnly !== (launch.readOnly === true)) {
+    throw new Error(
+      `Run ${launch.id} is awaiting native admission; readOnly cannot be changed while retrying an unadmitted run.`,
+    );
+  }
+  if (input.thinking !== undefined && input.thinking !== launch.thinking) {
+    throw new Error(
+      `Run ${launch.id} is awaiting native admission; thinking cannot be changed while retrying an unadmitted run.`,
+    );
+  }
+}
+
+async function retryContinuation(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  input: RunsInput,
+): Promise<ToolReply> {
+  const { base, shutdown, ctx } = ownerCtx;
+  assertRetryOverridesUnchanged(ownerCtx, launch, input);
   const claim = inspectActorClaim(base, launch);
   const command = read(
     path.join(conversation(base, launch), "commands", `${launch.id}.json`),
@@ -226,17 +238,27 @@ function continueLiveGuidance(
   });
 }
 
-function rejectGuidanceCwdChange(
+function rejectGuidanceOverrides(
   ownerCtx: OwnerRunContext,
   launch: Launch,
-  cwd: string | undefined,
+  input: RunsInput,
 ): void {
   if (
-    cwd !== undefined &&
-    !sameDirectory(resolveCwd(parentExecutionCwd(ownerCtx), cwd), launch.cwd)
+    input.cwd !== undefined &&
+    !sameDirectory(resolveCwd(parentExecutionCwd(ownerCtx), input.cwd), launch.cwd)
   ) {
     throw new Error(
       `Cannot change cwd while steering a live or paused child run (${launch.id}). cwd can only be changed when resuming a settled run.`,
+    );
+  }
+  if (input.readOnly !== undefined && input.readOnly !== (launch.readOnly === true)) {
+    throw new Error(
+      `Cannot change readOnly while steering a live or paused child run (${launch.id}). readOnly can only be changed when resuming a settled run.`,
+    );
+  }
+  if (input.thinking !== undefined && input.thinking !== launch.thinking) {
+    throw new Error(
+      `Cannot change thinking while steering a live or paused child run (${launch.id}). thinking can only be changed when resuming a settled run.`,
     );
   }
 }
@@ -256,6 +278,8 @@ async function continueSettled(
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
     ...(cwdChanged ? { cwd: targetCwd, trusted } : {}),
+    readOnly: input.readOnly,
+    thinking: input.thinking,
   });
   if (!next) {
     return renderReceipt(base, latest(base, launch), ctx, {
@@ -263,11 +287,18 @@ async function continueSettled(
     });
   }
   enqueue(base, next, { action: "run" });
-  if (cwdChanged && possiblyLive(inspectActorClaim(base, launch))) {
-    requestStop(base, launch);
-  }
-  await ensureActor(base, next, shutdown);
-  return renderReceipt(base, next, ctx, { receipt: "continuation" });
+  await ensureActor(base, next, shutdown, { replaceLiveActor: cwdChanged });
+  const diagnostics = continuationThinkingDiagnostics({
+    provider: launch.provider,
+    modelId: launch.model,
+    previousThinking: launch.thinking,
+    nextThinking: input.thinking,
+    ctx,
+  });
+  return renderReceipt(base, next, ctx, {
+    receipt: "continuation",
+    ...(diagnostics.length > 0 ? { diagnostics } : {}),
+  });
 }
 
 async function continueRun(
@@ -288,7 +319,7 @@ async function continueRun(
   }
   const claim = state.kind === "admitted" ? inspectActorClaim(base, launch) : undefined;
   if (continuationDecision(state, possiblyLive(claim)) === "guidance") {
-    rejectGuidanceCwdChange(ownerCtx, launch, input.cwd);
+    rejectGuidanceOverrides(ownerCtx, launch, input);
     return continueLiveGuidance(ownerCtx, launch, input.prompt);
   }
   if (input.prompt === undefined) {
@@ -313,14 +344,27 @@ function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {
   });
 }
 
+function assertContinueOnlyOverrides(input: RunsInput): void {
+  if (input.action === "continue") {
+    return;
+  }
+  if (input.cwd !== undefined) {
+    throw new Error('cwd is only supported with action: "continue".');
+  }
+  if (input.readOnly !== undefined) {
+    throw new Error('readOnly is only supported with action: "continue".');
+  }
+  if (input.thinking !== undefined) {
+    throw new Error('thinking is only supported with action: "continue".');
+  }
+}
+
 export async function executeOwnerRuns(
   ownerCtx: OwnerRunContext,
   input: RunsInput,
 ): Promise<ToolReply> {
   const { base, owner, ctx } = ownerCtx;
-  if (input.action !== "continue" && input.cwd !== undefined) {
-    throw new Error('cwd is only supported with action: "continue".');
-  }
+  assertContinueOnlyOverrides(input);
   if (input.action === "list") {
     const all = list(base).map((id) => launchAt(base, id, owner));
     return renderInventory(base, all, ctx, input);

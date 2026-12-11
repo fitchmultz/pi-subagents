@@ -360,11 +360,13 @@ class AgentRuntime {
       agentModules.launch(),
       agentModules.cwd(),
     ]);
+    const diagnostics: string[] = [];
     return executeOwnerDelegate({
       base: this.base,
       shutdown: this.shutdown.signal,
       signal,
       ctx: this.ctx,
+      diagnostics,
       prepareLaunch: () => {
         const prepared = this.overseer.prepareDelegation(input);
         return prepareLaunch({
@@ -375,6 +377,9 @@ class AgentRuntime {
           agentDir: this.agentDir,
           thinking: context.thinkingLevel ?? this.pi.getThinkingLevel(),
           executionCwd: executionCwd(this.pi, context),
+          onDiagnostic: (message) => {
+            diagnostics.push(message);
+          },
           ...prepared,
         });
       },
@@ -383,7 +388,13 @@ class AgentRuntime {
   }
   private activeOverseerLaunch() {
     return this.overseer.current.enabled
-      ? { enabled: true as const, judge: this.overseer.current.judge }
+      ? {
+          enabled: true as const,
+          judge: this.overseer.current.judge,
+          ...(this.overseer.current.structuralCheckpoints === true
+            ? { structuralCheckpoints: true as const }
+            : {}),
+        }
       : undefined;
   }
   private async continueSaved(input: RunsInput & { id: string }, context: ExtensionContext) {
@@ -393,12 +404,14 @@ class AgentRuntime {
     const [
       { ensureActor },
       { savedContinuation },
+      { continuationThinkingDiagnostics },
       { enqueue },
       { renderReceipt },
       { executionCwd, resolveDelegatedCwd },
     ] = await Promise.all([
       agentModules.process(),
       agentModules.saved(),
+      agentModules.launch(),
       agentModules.storage(),
       agentModules.view(),
       agentModules.cwd(),
@@ -407,10 +420,12 @@ class AgentRuntime {
       input.cwd !== undefined
         ? resolveDelegatedCwd(executionCwd(this.pi, context), input.cwd, "Continuation")
         : undefined;
-    const { launch, kind } = await savedContinuation({
+    const { launch, kind, previousThinking } = await savedContinuation({
       id: input.id,
       prompt: input.prompt,
-      ...(cwd !== undefined ? { cwd } : {}),
+      cwd,
+      readOnly: input.readOnly,
+      thinking: input.thinking,
       overseer: this.activeOverseerLaunch(),
       context,
       base: this.base,
@@ -420,8 +435,19 @@ class AgentRuntime {
       enqueue(this.base, launch, { action: "run" });
       await ensureActor(this.base, launch, this.shutdown.signal);
     }
+    const diagnostics =
+      kind === "created" && previousThinking !== undefined
+        ? continuationThinkingDiagnostics({
+            provider: launch.provider,
+            modelId: launch.model,
+            previousThinking,
+            nextThinking: input.thinking,
+            ctx: context,
+          })
+        : [];
     return renderReceipt(this.base, launch, this.ctx, {
       receipt: kind === "created" ? "continuation" : "existing-successor",
+      ...(diagnostics.length > 0 ? { diagnostics } : {}),
     });
   }
   private async runs(input: RunsInput, context: ExtensionContext) {

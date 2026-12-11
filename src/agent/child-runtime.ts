@@ -473,7 +473,7 @@ export function childRuntime(
           ? ((await sdk.resolveRequestModel?.(selected, services.agentDir, signal)) ?? selected)
           : selected;
       orderGenerateContentTools =
-        effective.provider === "google" && effective.api === "google-generative-ai";
+        effective.api === "google-generative-ai" || effective.api === "google-vertex";
       const preserved = shouldPreserveParentTools(launch, effective, tools.getMidConvoToolSupport)
         ? parentTools
         : empty;

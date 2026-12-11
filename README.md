@@ -22,12 +22,20 @@ delegate({
 
 Delegation is always asynchronous: tools return a receipt and the completion
 arrives later as a notification. Do other work or end the turn; do not poll.
-`context: "fresh"` is the default; `context: "fork"` preserves the native
-conversation, including prior tool results. There is no hidden role prompt,
-report-writing suffix, profile selection, or model fallback catalog.
+Prefer **parallel lane reuse (N agents, not 2N)**: spawn N parallel lane children
+inheriting the parent model (omit `model`); if a lane needs recon first, launch
+with `readOnly: true` and lower `thinking`, then promote that same warm child
+into implementation via `agent_runs({ action: "continue", id, readOnly: false, thinking, cwd, prompt })`
+instead of spawning a cold implementer.
+`context: "fresh"` is the default (use for independent parallel lanes or fresh
+cross-family review); `context: "fork"` copies the parent transcript for a short
+same-model follow-up that needs it (and can reuse a warm prompt cache; never fork
+across models). There is no hidden role
+prompt, report-writing suffix, profile selection, or model fallback catalog.
 Optional `thinking` sets the child's effort without changing the parent. Omit it
 to inherit parent effort. Pi clamps the request to the child's model capabilities.
-Guidance and saved continuations keep the child's saved effort.
+Live guidance keeps the child's active settings; continuing a settled run inherits
+them by default and can override `readOnly`, `thinking`, and `cwd`.
 
 ```js
 agent_runs({ action: "list" });
@@ -51,24 +59,28 @@ off, `delegate` and `agent_runs` behave identically to default mode.
 When enabled:
 
 - No file-glob contracts or contract amendments are required. Pass `readOnly: true` for research,
-  audit, or review children to disable file-editing tools; editing children work freely in plain
+  audit, review, or the recon phase of a lane to disable file-editing tools (and skip git worktree
+  snapshots while still catching tool-error loops); promote the same warm child with `readOnly: false`
+  on `agent_runs continue` when moving into implementation. Editing children work freely in plain
   English (prefer isolated worktrees).
 - Checkpoint notices show what changed in the child's active Git worktree since entry or the
-  parent's last checkpoint there:
-  1. **Early shape check:** once per editing run on the first mutating turn that modifies the
-     working tree so the parent can course-correct while pivots are cheap.
-  2. **Grounded skeptic (mid-flight):** a fast reasoning model (`claude-haiku-5-5:low` →
+  parent's last checkpoint there. By default (`subagents.overseer.structuralCheckpoints: false`),
+  children pause only on actionable issues:
+  1. **Grounded skeptic (mid-flight & pre-ship):** a fast reasoning model (`claude-haiku-5-5:low` →
      `gpt-6-luna:medium` → `gemini-3.8-flash:medium` → `gemini-4-hydrogen:medium` on `auto`, or
-     any `provider/model[:thinking]` via `/overseer-judge`) scans new diffs against the owner's
-     intent, child task, and guidance. It sees the full intended change and earlier checkpoint
-     decisions as context. If `branch.<branch>.gh-merge-base` is set, the full change starts at
-     its merge base with `HEAD`; otherwise the comparison starts at worktree entry.
-     Every finding is validated in code against the real diff (`file` + literal `excerpt`);
-     ungrounded findings are dropped automatically so content-free pauses cannot happen.
-     Blocking findings pause the child; non-blocking findings send a quiet FYI note while it runs.
-  3. **Pre-ship final diff check:** right before settling, if changes remain since the parent's
-     last checkpoint, the child pauses so the parent sees the remaining delta. The skeptic
-     evaluates the full change for completion.
+     any `provider/model[:thinking]` via `/overseer-judge`) scans new diffs mid-run and the full
+     change before settlement against the owner's intent, child task, and guidance. If
+     `branch.<branch>.gh-merge-base` is set, the full change starts at its merge base with `HEAD`;
+     otherwise the comparison starts at worktree entry. Every finding is validated in code against
+     the real diff (`file` + literal `excerpt`); ungrounded findings are dropped automatically so
+     content-free pauses cannot happen. Blocking findings pause the child; non-blocking findings
+     send a quiet FYI note while it runs.
+  2. **Tool-error loops & unreadable pre-ship diffs:** three consecutive turns with finalized tool
+     errors pause the child, and an unacknowledged unreadable pre-ship diff still pauses with
+     `final_diff` so pruned snapshots are never silently skipped.
+  3. **Optional structural checkpoints (`subagents.overseer.structuralCheckpoints: true`):**
+     adds an early **shape check** on the first mutating turn and routine **pre-ship final diff**
+     pauses on readable diffs even when the skeptic is clean or disabled.
 - **Parent-side skeptic (main session):** before `delegate`, `agent_runs({ action: "continue", prompt })`,
   or high-impact shell commands (`gh pr merge`, `git push`, `git commit --no-verify`,
   `git reset --hard`, `git clean -f`, `git branch -D`, `npm`/`pnpm`/`yarn publish`,

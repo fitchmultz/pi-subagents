@@ -51,10 +51,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
   pi.on("agent_settled", () => {
     if (wasWake) {
       fs.writeFileSync(markerPath("wake-settled"), "");
-    }
-  });
-  pi.on("agent_end", () => {
-    if (!wasWake && mode !== "entry") {
+    } else if (mode !== "entry") {
       if (mode === "timeout") {
         fs.writeFileSync(path.join(cwd, "terminal-edit.txt"), "edited\n");
       }
@@ -101,13 +98,111 @@ export default function fixture(pi: ExtensionAPI): void {
 
   const worker = fauxProvider({
     provider: "overseer-fixture",
-    models: [{ id: "native-overseer", reasoning: false }],
+    models: [
+      { id: "native-overseer", reasoning: false },
+      { id: "native-overseer-reasoning", reasoning: true },
+    ],
   });
 
   const audit = auditResponses(pi, cwd);
   if (audit !== undefined) {
     worker.setResponses(audit);
     pi.registerProvider(worker.provider);
+    return;
+  }
+
+  if (process.env.OVERSEER_TEST_LANE_REUSE === "1") {
+    const triggerFile = path.join(cwd, ".git", "trigger-idle-wake");
+    const idleResultFile = path.join(cwd, ".git", "idle-wake-result");
+    let idleWakeInFlight = false;
+    const pollIdleWake = setInterval(() => {
+      if (idleWakeInFlight || !fs.existsSync(triggerFile)) {
+        return;
+      }
+      idleWakeInFlight = true;
+      fs.rmSync(triggerFile, { force: true });
+      pi.sendUserMessage("IDLE_WAKE_WRITE");
+    }, 25);
+    pollIdleWake.unref();
+    pi.on("session_shutdown", () => {
+      clearInterval(pollIdleWake);
+    });
+    const respond = (context: TranscriptContext, options?: { readonly reasoning?: string }) => {
+      const last = context.messages.at(-1);
+      const reasoning = options?.reasoning ?? "off";
+      if (last?.role === "toolResult") {
+        const blocked = JSON.stringify(last.content).includes("read-only");
+        const verdict = blocked ? "BLOCKED" : "WRITTEN";
+        if (idleWakeInFlight) {
+          idleWakeInFlight = false;
+          fs.writeFileSync(idleResultFile, verdict);
+        }
+        return fauxAssistantMessage(`LANE_RESULT:${verdict}:REASONING=${reasoning}`);
+      }
+      const text = JSON.stringify(last?.content ?? "");
+      if (text.includes("IDLE_WAKE_WRITE")) {
+        return fauxAssistantMessage([
+          fauxToolCall("write", { path: "idle-wake.txt", content: "idle\n" }),
+        ]);
+      }
+      if (text.includes("PROMOTE_RECON")) {
+        return fauxAssistantMessage([
+          fauxToolCall("write", { path: "recon-attempt.txt", content: "recon\n" }),
+        ]);
+      }
+      if (text.includes("PROMOTE_IMPLEMENT")) {
+        return fauxAssistantMessage([
+          fauxToolCall("write", { path: "implemented.txt", content: `reasoning=${reasoning}\n` }),
+        ]);
+      }
+      if (text.includes("PROMOTE_SKEPTIC_WRITE")) {
+        return fauxAssistantMessage([
+          fauxToolCall("write", {
+            path: "src/timer.ts",
+            content: "export const INTERVAL_MS = 5 * 60_000;\n",
+          }),
+        ]);
+      }
+      if (text.includes("PROMOTE_NEW_CWD")) {
+        return fauxAssistantMessage([
+          fauxToolCall("write", {
+            path: "moved-worktree.txt",
+            content: `reasoning=${reasoning}\n`,
+          }),
+        ]);
+      }
+      return fauxAssistantMessage(`LANE_REPLY:REASONING=${reasoning}`);
+    };
+    worker.setResponses(Array.from({ length: 16 }, () => respond));
+    pi.registerProvider(worker.provider);
+    const laneSkeptic = fauxProvider({
+      provider: "overseer-skeptic-fixture",
+      models: [{ id: "grounded-skeptic", reasoning: true }],
+    });
+    laneSkeptic.setResponses(
+      Array.from({ length: 4 }, () => async (context: TranscriptContext) => {
+        const text = JSON.stringify(context.messages);
+        fs.writeFileSync(skepticLog, text);
+        if (text.includes("INTERVAL_MS = 5 * 60_000")) {
+          return fauxAssistantMessage(
+            JSON.stringify({
+              action: "flag",
+              findings: [
+                {
+                  kind: "intent_drift",
+                  file: "src/timer.ts",
+                  excerpt: "export const INTERVAL_MS = 5 * 60_000;",
+                  why: "Owner asked for a 60-second interval, not five minutes.",
+                  blocking: true,
+                },
+              ],
+            }),
+          );
+        }
+        return fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] }));
+      }),
+    );
+    pi.registerProvider(laneSkeptic.provider);
     return;
   }
 
