@@ -14,10 +14,36 @@ import {
 import { agentObservationSocketPath } from "../pi-intercom/broker/paths.ts";
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
-import { processSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
-import { conversation, enqueue, exclusivePublication, missing, read, write } from "./storage.ts";
+import {
+  admissionSchema,
+  processSchema,
+  type Launch,
+  type Parked,
+  type ProcessIdentity,
+} from "./contracts.ts";
+import {
+  conversation,
+  enqueue,
+  exclusivePublication,
+  latest,
+  missing,
+  read,
+  readCommandMetadata,
+  runDirectory,
+  safeId,
+  write,
+} from "./storage.ts";
 import { localActorAlive, signalLocalActor, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
-import { exitReceipt, generation, handoffToken, parkedFile } from "./generation.ts";
+import {
+  exitReceipt,
+  generation,
+  handoffToken,
+  parkedAuthority,
+  parkedFile,
+  parkedPath,
+  parkingMarker,
+  workingPath,
+} from "./generation.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 
@@ -199,7 +225,14 @@ async function launchClaimedActor(base: string, launch: Launch, lock: string): P
   let token: string | undefined;
   let state: "claimed" | "spawned" | "released" = "claimed";
   const claim: LaunchClaim = {
-    reaped: (closed) => pruneAfterExit(conversation(base, launch), closed),
+    reaped: (closed) => {
+      pruneAfterExit(conversation(base, launch), closed);
+      try {
+        pruneParkingSnapshots(base, launch, { apply: true });
+      } catch {
+        // Reaping cannot fail because of housekeeping; the maintenance CLI can retry.
+      }
+    },
     spawned: () => {
       state = "spawned";
     },
@@ -237,12 +270,26 @@ export async function ensureActor(
   launch: Launch,
   signal?: AbortSignal,
 ): Promise<void> {
+  await startActor(base, launch, false, signal);
+}
+async function startActor(
+  base: string,
+  launch: Launch,
+  requireParked: boolean,
+  signal?: AbortSignal,
+): Promise<void> {
   const dir = conversation(base, launch);
   await serializeLocalOwnership(dir, async () => {
     await awaitStopping(dir, actor(base, launch), signal);
     signal?.throwIfAborted();
     const ownership = new OwnershipLock(dir);
     try {
+      if (requireParked) {
+        parkFailure(base, launch);
+        if (!parkedFile(dir)) {
+          throw new Error("No parked working state; the child was not woken.");
+        }
+      }
       await ensureClaimedActor(base, launch);
     } finally {
       ownership.close();
@@ -304,13 +351,7 @@ export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess)
 }
 /** A broker wake may only restore exact parked state, never reopen the journal alone. */
 export async function wakeActor(base: string, launch: Launch, signal?: AbortSignal): Promise<void> {
-  const dir = conversation(base, launch);
-  await awaitStopping(dir, actor(base, launch), signal);
-  parkFailure(base, launch);
-  if (!parkedFile(dir)) {
-    throw new Error("No parked working state; the child was not woken.");
-  }
-  await ensureActor(base, launch, signal);
+  await startActor(base, launch, true, signal);
 }
 /** A crashed generation cannot unlink its endpoint; its exact token names the leftover. */
 function removeObservationEndpoint(token: string): void {
@@ -478,7 +519,7 @@ export function shells(
   token: string,
 ): (OwnedProcess & { readonly file: string })[] {
   const dir = path.join(conversation(base, launch), "shells", token);
-  return shellEntries(dir)
+  return directoryEntries(dir)
     .map((entry) => entry.name)
     .filter((name) => name.endsWith(".json"))
     .flatMap((name) => {
@@ -495,7 +536,7 @@ export function shells(
       return Object.assign(identity, { file });
     });
 }
-function shellEntries(dir: string): fs.Dirent[] {
+function directoryEntries(dir: string): fs.Dirent[] {
   try {
     return fs.readdirSync(dir, { withFileTypes: true });
   } catch (error) {
@@ -548,7 +589,7 @@ function pruneGeneration(dir: string, token: string, apply: boolean): number {
     return 0;
   }
   let count = 0;
-  for (const { name } of shellEntries(ledger)) {
+  for (const { name } of directoryEntries(ledger)) {
     if (!name.endsWith(".json") || !UUID.test(name.slice(0, -5))) {
       continue;
     }
@@ -581,7 +622,7 @@ export function pruneClosedShells(base: string, launch: Launch, apply: boolean):
   if (!ownedDirectory(root)) {
     return 0;
   }
-  const candidates = shellEntries(root).filter((entry) => entry.isDirectory());
+  const candidates = directoryEntries(root).filter((entry) => entry.isDirectory());
   const lock = path.join(dir, "actor.lock");
   if (fs.lstatSync(lock, { throwIfNoEntry: false }) && !ownedDirectory(lock)) {
     return 0;
@@ -597,6 +638,159 @@ export function pruneClosedShells(base: string, launch: Launch, apply: boolean):
     }
   }
   return count;
+}
+
+const PARKED_TTL_MS = 24 * 60 * 60_000;
+const LEGACY_SNAPSHOT_BYTES = 2 * 1024 * 1024;
+
+function workingFiles(dir: string): string[] {
+  return directoryEntries(dir)
+    .filter((entry) => entry.isFile() && /^working-[\w-]{1,128}\.json$/.test(entry.name))
+    .map(({ name }) => path.join(dir, name));
+}
+
+function pruneOrphans(
+  dir: string,
+  files: readonly string[],
+  apply: boolean,
+  ...tokens: readonly (string | undefined)[]
+): number {
+  const kept = new Set(
+    tokens.flatMap((token) => (token === undefined ? [] : [workingPath(dir, token)])),
+  );
+  let count = 0;
+  for (const file of files) {
+    if (!kept.has(file)) {
+      if (apply) {
+        fs.rmSync(file, { force: true });
+      }
+      count++;
+    }
+  }
+  return count;
+}
+
+/** The owning actor calls this after adopting or publishing parking state. */
+export function pruneParkingOrphans(dir: string): void {
+  const files = workingFiles(dir);
+  if (files.length > 0 && !fs.lstatSync(parkingMarker(dir), { throwIfNoEntry: false })) {
+    pruneOrphans(dir, files, true, parkedAuthority(dir)?.token);
+  }
+}
+
+function parkingFenceClosed(
+  dir: string,
+  claim: ActorClaim,
+  token: string | undefined,
+  apply: boolean,
+): boolean {
+  const marker = parkingMarker(dir);
+  const preparing = fs.lstatSync(marker, { throwIfNoEntry: false });
+  if (!preparing) {
+    return true;
+  }
+  // Successful parking leaves this fence in place until the actor has actually exited.
+  // Also recognize fences left behind before reaping learned to retire them.
+  if (!preparing.isFile() || claim.kind !== "actor-exited" || token !== claim.process.token) {
+    return false;
+  }
+  if (apply) {
+    fs.rmSync(marker, { force: true });
+  }
+  return true;
+}
+
+function hasPendingCommands(dir: string): boolean {
+  const commands = path.join(dir, "commands");
+  return directoryEntries(commands).some(({ name }) => {
+    if (!name.endsWith(".json")) {
+      return false;
+    }
+    const command = readCommandMetadata(path.join(commands, name));
+    if (!command) {
+      return false;
+    }
+    // Command files are durable records. Only those without an admission still await the actor.
+    const admission = read(
+      path.join(dir, "admissions", `${safeId(command.id)}.json`),
+      admissionSchema,
+    );
+    return admission?.id !== command.id || admission.action !== command.action;
+  });
+}
+
+function expiredParkingFile(
+  base: string,
+  launch: Launch,
+  parked: Parked,
+  ttlMs: number,
+): string | undefined {
+  const dir = conversation(base, launch);
+  const file = workingPath(fs.realpathSync(dir), parked.token);
+  const snapshot = fs.lstatSync(file, { throwIfNoEntry: false });
+  if (
+    parked.sessionId !== launch.sessionId ||
+    file !== parked.state ||
+    snapshot?.isFile() !== true ||
+    (Date.now() - snapshot.mtimeMs < ttlMs && snapshot.size <= LEGACY_SNAPSHOT_BYTES)
+  ) {
+    return undefined;
+  }
+  const latestDir = runDirectory(base, latest(base, launch).id);
+  return fs.existsSync(path.join(latestDir, "result.json")) && !hasPendingCommands(dir)
+    ? file
+    : undefined;
+}
+
+function pruneObservedParking(
+  base: string,
+  launch: Launch,
+  files: readonly string[],
+  { apply, ttlMs }: { readonly apply: boolean; readonly ttlMs: number },
+): number {
+  const dir = conversation(base, launch);
+  const claim = inspectActorClaim(base, launch);
+  if (claim.kind === "uncertain" || claim.kind === "launcher-only") {
+    return 0;
+  }
+  const parked = parkedAuthority(dir);
+  const parkedToken = parked?.token;
+  if (!parkingFenceClosed(dir, claim, parkedToken, apply)) {
+    return 0;
+  }
+  const liveToken = claim.kind === "actor-live" ? claim.process.token : undefined;
+  const expired =
+    parked && liveToken === undefined ? expiredParkingFile(base, launch, parked, ttlMs) : undefined;
+  if (expired !== undefined && apply) {
+    // First withdraw the authority so new readers fall back to the journal.
+    fs.rmSync(parkedPath(dir), { force: true });
+    fs.rmSync(expired, { force: true });
+  }
+  return Number(expired !== undefined) + pruneOrphans(dir, files, apply, parkedToken, liveToken);
+}
+
+/** Reclaim only disposable parking files; journal-only continuation remains available. */
+export function pruneParkingSnapshots(
+  base: string,
+  launch: Launch,
+  { apply, ttlMs = PARKED_TTL_MS }: { readonly apply: boolean; readonly ttlMs?: number },
+): number {
+  const dir = conversation(base, launch);
+  // Enumerate before checking the marker: a later cut cannot be among these files.
+  const files = workingFiles(dir);
+  if (files.length === 0) {
+    return 0;
+  }
+  const ownership = apply ? new OwnershipLock(dir) : undefined;
+  try {
+    const lock = fs.lstatSync(path.dirname(parkingMarker(dir)), { throwIfNoEntry: false });
+    if (lock && !lock.isDirectory()) {
+      return 0;
+    }
+    return pruneObservedParking(base, launch, files, { apply, ttlMs });
+  } finally {
+    ownership?.close();
+  }
 }
 
 function quote(value: string): string {

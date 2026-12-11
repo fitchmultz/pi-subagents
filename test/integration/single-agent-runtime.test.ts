@@ -271,6 +271,7 @@ for (const phase of [
   "inventory",
   "command-polling",
   "park",
+  "park-pruned",
   "park-wake-outcome",
   "park-sdk-outcome",
   "park-shells",

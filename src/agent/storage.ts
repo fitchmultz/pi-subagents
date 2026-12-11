@@ -1,11 +1,13 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { Schema, Validator } from "@earendil-works/pi-schema";
+import type { Schema, Static, Validator } from "@earendil-works/pi-schema";
 import { readJsonProjection } from "../shared/journal-frames.ts";
 import type { Projection } from "../shared/json-projection.ts";
 import { assertValid } from "../shared/schema.ts";
 import {
+  COMMAND_METADATA_KEYS,
+  commandMetadataSchema,
   launchSchema,
   successorSchema,
   type Command,
@@ -194,6 +196,17 @@ export function latest(base: string, initial: Launch): Launch {
 
 export function conversation(base: string, launch: Launch): string {
   return runDirectory(base, launch.rootId);
+}
+
+export function readCommandMetadata(
+  file: string,
+): Static<typeof commandMetadataSchema> | undefined {
+  return read(
+    file,
+    commandMetadataSchema,
+    (keys) =>
+      keys.length === 0 || (keys.length === 1 && COMMAND_METADATA_KEYS.has(String(keys[0]))),
+  );
 }
 
 export function commandIdentity(file: string): string | undefined {

@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { pruneClosedShells } from "./process.ts";
+import { pruneClosedShells, pruneParkingSnapshots } from "./process.ts";
 import { launchAt } from "./storage.ts";
 
 function directories(root: string): string[] {
@@ -10,24 +10,26 @@ function directories(root: string): string[] {
     .map((dir) => dir.name);
 }
 
-function pruneOwner(root: string, owner: string, apply: boolean): number {
+function pruneOwner(root: string, owner: string, apply: boolean) {
   const base = join(root, owner);
-  let count = 0;
+  let shells = 0;
+  let snapshots = 0;
   for (const id of directories(base)) {
-    if (lstatSync(join(base, id, "shells"), { throwIfNoEntry: false })?.isDirectory() !== true) {
+    if (lstatSync(join(base, id, "launch.json"), { throwIfNoEntry: false })?.isFile() !== true) {
       continue;
     }
     try {
       const launch = launchAt(base, id, owner);
       if (launch.rootId === id) {
-        count += pruneClosedShells(base, launch, apply);
+        shells += pruneClosedShells(base, launch, apply);
+        snapshots += pruneParkingSnapshots(base, launch, { apply });
       }
     } catch (error) {
       console.error(`Skipped ${join(base, id)}:`, error instanceof Error ? error.message : error);
       process.exitCode = 1;
     }
   }
-  return count;
+  return { shells, snapshots };
 }
 
 const usage =
@@ -51,9 +53,14 @@ if (values.help === true) {
   throw new Error(usage);
 } else {
   const root = resolve(values.root);
-  let count = 0;
+  let shells = 0;
+  let snapshots = 0;
   for (const owner of directories(root)) {
-    count += pruneOwner(root, owner, apply);
+    const counts = pruneOwner(root, owner, apply);
+    shells += counts.shells;
+    snapshots += counts.snapshots;
   }
-  console.log(`${apply ? "Pruned" : "Would prune"} ${count} dead shell witnesses.`);
+  const verb = apply ? "Pruned" : "Would prune";
+  console.log(`${verb} ${shells} dead shell witnesses.`);
+  console.log(`${verb} ${snapshots} parking snapshots.`);
 }

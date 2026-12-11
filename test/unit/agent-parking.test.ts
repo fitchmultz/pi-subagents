@@ -1,46 +1,180 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { test as nodeTest } from "node:test";
+import { fileURLToPath } from "node:url";
+import { test as nodeTest, type TestContext } from "node:test";
+import type { Launch } from "../../src/agent/contracts.ts";
 import { loadSDK, packageRoot } from "../../src/agent/host.ts";
 import { Parking } from "../../src/agent/parking.ts";
-import { ownerDirectory } from "../../src/agent/storage.ts";
+import { ownIdentity, pruneParkingSnapshots } from "../../src/agent/process.ts";
+import { enqueue, ownerDirectory, write } from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 
-nodeTest("opening a saved child journal keeps its run directory for sessions", async (t) => {
-  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "child-parking-"));
+function fixture(t: TestContext) {
+  const agentDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "child-parking-")));
   t.after(() => fs.rmSync(agentDir, { recursive: true, force: true }));
   const cwd = path.join(agentDir, "worktree");
   const base = ownerDirectory(agentDir, "parent");
   const runDir = path.join(base, "run");
   fs.mkdirSync(cwd);
   fs.mkdirSync(runDir, { recursive: true });
-  const sdk = await loadSDK(packageRoot());
-  const manager = sdk.SessionManager.create(cwd, runDir);
-  manager.appendMessage({
-    role: "assistant",
-    content: [],
-    api: "faux",
-    provider: "p",
-    model: "m",
-    usage: {
-      input: 0,
-      output: 0,
-      cacheRead: 0,
-      cacheWrite: 0,
-      totalTokens: 0,
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-    },
-    stopReason: "stop",
-    timestamp: 1,
-  });
-  const file = manager.getSessionFile();
-  assert.ok(file !== undefined, "expected a persisted child journal");
-  const launch = { ...usageLaunch(file), agentDir, cwd, sessionId: manager.getSessionId() };
-  const reopened = new Parking(base, launch, "generation", sdk).open();
+  const launch = { ...usageLaunch(path.join(runDir, "child.jsonl")), agentDir, cwd };
+  return { agentDir, base, cwd, launch, runDir };
+}
 
-  assert.equal(reopened.getSessionFile(), file);
-  assert.equal(reopened.getSessionDir(), runDir);
+function parkedFixture(
+  dir: string,
+  launch: Launch,
+  { bytes = 4096, ageMs = 0, settled = true } = {},
+) {
+  const token = "parked-generation";
+  const authority = path.join(dir, "parked.json");
+  const state = path.join(dir, `working-${token}.json`);
+  const now = Date.now();
+  // Maintenance uses snapshot metadata; it must not load this legacy payload.
+  fs.writeFileSync(state, Buffer.alloc(bytes));
+  fs.utimesSync(state, now / 1000, (now - ageMs) / 1000);
+  write(authority, { token, state, digest: "digest", sessionId: launch.sessionId, leafId: null });
+  write(path.join(dir, "launch.json"), launch);
+  if (settled) {
+    write(path.join(dir, "result.json"), {});
+  }
+  return { authority, state, token };
+}
+
+nodeTest(
+  "pruning withdraws parked authority first and reopens the unchanged native journal",
+  async (t) => {
+    const { agentDir, base, cwd, runDir } = fixture(t);
+    const sdk = await loadSDK(packageRoot());
+    const manager = sdk.SessionManager.create(cwd, runDir);
+    manager.appendMessage({
+      role: "assistant",
+      content: [],
+      api: "faux",
+      provider: "p",
+      model: "m",
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+      stopReason: "stop",
+      timestamp: 1,
+    });
+    const file = manager.getSessionFile();
+    assert.ok(file !== undefined, "expected a persisted child journal");
+    const launch = { ...usageLaunch(file), agentDir, cwd, sessionId: manager.getSessionId() };
+    const entries = manager.getEntries();
+    const journal = fs.readFileSync(file);
+    const { authority, state } = parkedFixture(runDir, launch, { ageMs: 60_000 });
+    const remove = fs.rmSync;
+    const removed: string[] = [];
+    t.mock.method(fs, "rmSync", (target: fs.PathLike, options?: fs.RmOptions) => {
+      if (target === state || target === authority) {
+        if (target === state) {
+          assert.equal(fs.existsSync(authority), false);
+        }
+        removed.push(target);
+      }
+      remove(target, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(pruneParkingSnapshots(base, launch, { apply: true, ttlMs: 30_000 }), 1);
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.deepEqual(removed, [authority, state]);
+    assert.deepEqual(fs.readFileSync(file), journal);
+    assert.ok(fs.existsSync(path.join(runDir, "launch.json")));
+    assert.ok(fs.existsSync(path.join(runDir, "result.json")));
+    const reopened = new Parking(base, launch, "generation", sdk).open();
+
+    assert.equal(reopened.getSessionFile(), file);
+    assert.equal(reopened.getSessionDir(), runDir);
+    assert.deepEqual(reopened.getEntries(), entries);
+  },
+);
+
+nodeTest("prunes orphaned snapshots without deleting current parking authority", (t) => {
+  const { base, launch, runDir } = fixture(t);
+  const { authority, state } = parkedFixture(runDir, launch);
+  const orphan = path.join(runDir, "working-orphan.json");
+  write(orphan, {});
+  fs.symlinkSync(orphan, path.join(runDir, "working-link.json"));
+  assert.equal(pruneParkingSnapshots(base, launch, { apply: true }), 1);
+  assert.equal(fs.existsSync(orphan), false);
+  assert.ok(fs.lstatSync(path.join(runDir, "working-link.json")).isSymbolicLink());
+  assert.ok(fs.existsSync(authority));
+  assert.ok(fs.existsSync(state));
+});
+
+nodeTest("adopting a journal removes orphaned snapshots in the actor directory", async (t) => {
+  const { base, launch, runDir } = fixture(t);
+  const sdk = await loadSDK(packageRoot());
+  const manager = sdk.SessionManager.create(launch.cwd, runDir);
+  const file = manager.getSessionFile();
+  assert.ok(file !== undefined);
+  const orphan = path.join(runDir, "working-orphan.json");
+  write(orphan, {});
+  const parking = new Parking(base, { ...launch, sessionFile: file }, "generation", sdk);
+  parking.open();
+  parking.adopt();
+  assert.equal(fs.existsSync(orphan), false);
+});
+
+const dayMs = 24 * 60 * 60_000;
+for (const condition of ["fresh", "unsettled", "live", "pending", "parking", "successor"]) {
+  nodeTest(`preserves a ${condition} parked snapshot`, (t) => {
+    const { base, launch, runDir } = fixture(t);
+    const { authority, state, token } = parkedFixture(runDir, launch, {
+      ageMs: condition === "fresh" ? dayMs / 2 : 2 * dayMs,
+      settled: condition !== "unsettled",
+    });
+    if (condition === "live") {
+      write(path.join(runDir, "actor.lock", "process.json"), { ...ownIdentity(), token });
+    } else if (condition === "pending") {
+      enqueue(base, launch, { action: "steer", prompt: "Queued guidance" });
+    } else if (condition === "parking") {
+      write(path.join(runDir, "actor.lock", "parking.json"), {});
+    } else if (condition === "successor") {
+      const id = "next";
+      write(path.join(base, id, "launch.json"), { ...launch, id });
+      write(path.join(runDir, "successor.json"), { id });
+    }
+    assert.equal(pruneParkingSnapshots(base, launch, { apply: true }), 0);
+    assert.ok(fs.existsSync(authority));
+    assert.ok(fs.existsSync(state));
+  });
+}
+
+nodeTest("maintenance CLI reclaims a fresh oversized snapshot left by a closed actor", (t) => {
+  const { base, launch, runDir } = fixture(t);
+  const { authority, state, token } = parkedFixture(runDir, launch, { bytes: 2 * 1024 ** 2 + 1 });
+  const marker = path.join(runDir, "actor.lock", "parking.json");
+  const pid = 1;
+  write(path.join(runDir, "actor.lock", "process.json"), { pid, token, identity: "unverified" });
+  write(path.join(runDir, `exit-${token}.json`), { pid, code: 0, signal: null, at: Date.now() });
+  write(marker, {});
+  const orphan = path.join(runDir, "working-orphan.json");
+  write(orphan, {});
+  const cli = fileURLToPath(new URL("../../dist/agent/prune-dead-witnesses.js", import.meta.url));
+  const run = (mode: string) =>
+    execFileSync(process.execPath, [cli, "--root", path.dirname(base), mode], {
+      encoding: "utf8",
+    }).trim();
+  const candidates = [authority, state, marker, orphan];
+  assert.match(run("--dry-run"), /Would prune 2 parking snapshots\.$/);
+  assert.ok(candidates.every(fs.existsSync));
+  assert.match(run("--apply"), /Pruned 2 parking snapshots\.$/);
+  assert.ok(candidates.every((file) => !fs.existsSync(file)));
 });

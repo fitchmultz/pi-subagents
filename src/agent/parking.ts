@@ -4,15 +4,25 @@ import * as path from "node:path";
 import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { Launch, Parked } from "./contracts.ts";
 import { errorText, loadSDK, type WorkingState } from "./host.ts";
-import { conversation, latest, launchAt, list, runDirectory, write } from "./storage.ts";
-import { actor as claimedActor, alive, shell, shells, wakeActor } from "./process.ts";
+import { conversation, latest, launchAt, list, missing, runDirectory, write } from "./storage.ts";
+import {
+  actor as claimedActor,
+  alive,
+  pruneParkingOrphans,
+  shell,
+  shells,
+  wakeActor,
+} from "./process.ts";
 import { sameDirectory } from "./cwd.ts";
 import {
   generation,
   parkedAuthority,
+  parkedFile,
+  parkedPath,
   parkedToken,
   parkingMarker,
   wakeFailureReason,
+  workingPath,
 } from "./generation.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import {
@@ -49,6 +59,7 @@ interface WorkingHold {
 type Parkable = AgentSession & {
   readonly acquireWorkingSession: (options: {
     boundary: "settled";
+    entries: "journal";
     signal?: AbortSignal;
   }) => Promise<WorkingHold>;
 };
@@ -95,7 +106,11 @@ async function cut(
   try {
     // Save handlers may legitimately append entries; only the pre-cut leaf proves idleness.
     if ((await fence(pi, true)) && quiet() && session.isIdle) {
-      return await session.acquireWorkingSession({ boundary: "settled", signal });
+      return await session.acquireWorkingSession({
+        boundary: "settled",
+        entries: "journal",
+        signal,
+      });
     }
   } catch (error) {
     errors.push(errorText(error));
@@ -153,8 +168,17 @@ export function parkedState(
     throw new Error("Parked working state needs the Pi fork that saved it; nothing was reopened.");
   }
   // Native working state requires a canonical parent, not a symlinked alias like macOS /var.
-  const state = path.join(fs.realpathSync(dir), `working-${parked.token}.json`);
-  const saved = exact(restore, parked, state, launch);
+  const state = workingPath(fs.realpathSync(dir), parked.token);
+  let saved: WorkingState | undefined;
+  try {
+    saved = exact(restore, parked, state, launch);
+  } catch (error) {
+    // History readers can hold a pointer observed just before maintenance or adoption removed it.
+    if (missing(error) && !parkedFile(dir)) {
+      return undefined;
+    }
+    throw error;
+  }
   if (!saved) {
     throw new Error(
       "Parked working state is not this child's saved generation; nothing was reopened.",
@@ -182,7 +206,7 @@ export class Parking {
     return runDirectory(this.base, this.launch.rootId);
   }
   private get file(): string {
-    return path.join(this.dir, "parked.json");
+    return parkedPath(this.dir);
   }
   get saved(): WorkingState | undefined {
     return this.restore.kind !== "unopened" && this.restore.source.kind === "parked"
@@ -233,12 +257,18 @@ export class Parking {
     const { source } = this.restore;
     if (source.kind === "parked") {
       fs.rmSync(this.file);
-      fs.rmSync(source.state, { force: true });
     } else if (source.obsoleteParked !== undefined) {
       fs.rmSync(this.file, { force: true });
-      fs.rmSync(source.obsoleteParked.state, { force: true });
     }
     this.restore = { kind: "adopted", source };
+    this.pruneOrphans();
+  }
+  private pruneOrphans(): void {
+    try {
+      pruneParkingOrphans(this.dir);
+    } catch {
+      // Leftovers are safe to retry in maintenance; housekeeping cannot fail native startup/exit.
+    }
   }
   /** Both exit outcomes have disposed the runtime; only one publishes parked authority. */
   async park(runtime: Runtime, actor: Resident): Promise<ParkOutcome> {
@@ -348,12 +378,12 @@ export class Parking {
     if (!parkable(session)) {
       throw new Error("Native working state is unavailable.");
     }
-    const hold = await session.acquireWorkingSession({ boundary: "settled" });
+    const hold = await session.acquireWorkingSession({ boundary: "settled", entries: "journal" });
     try {
       if (!hold.sleepReady) {
         throw new Error(`Final working state is not sleep-ready: ${hold.blockers.join("; ")}`);
       }
-      const state = path.join(fs.realpathSync(this.dir), `working-${this.token}.json`);
+      const state = workingPath(fs.realpathSync(this.dir), this.token);
       save(state, hold.state);
       hold.assertHeld();
       write(this.file, {
@@ -366,6 +396,7 @@ export class Parking {
     } finally {
       await hold.release();
     }
+    this.pruneOrphans();
   }
 }
 /** Release uncommitted preparation; only a resident actor may clear its launcher marker. */

@@ -290,7 +290,7 @@ export default async function fixture(
         // Fail only the final capture, after the actor committed to exit.
         event.invalidate("fixture final capture refused");
       }
-      // Real saved states span many native 64 KiB read chunks.
+      // The journal is much larger than a compact parked snapshot after these saves.
       event.appendEntry("park-fixture-save", {
         boundary: event.boundary,
         padding: "x".repeat(96 * 1024),
