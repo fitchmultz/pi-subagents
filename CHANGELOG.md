@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## 0.52.106 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Register macOS child shells without starting another Node process (#586) ([cdf8f70](https://github.com/fitchmultz/pi-subagents/commit/cdf8f70fbdf66dc051fc861728466c4c543f34a5))
+
+### What's Changed
+
+- Register macOS child shells without starting another Node process by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/586
+- Resolve and batch Intercom session lists without repeated history scans by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/587
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.105...v0.52.106
+
 ## 0.52.105 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->
