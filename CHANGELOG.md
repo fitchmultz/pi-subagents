@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.105 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Check live macOS launchers without spawning ps every second (#585) ([1a30702](https://github.com/fitchmultz/pi-subagents/commit/1a30702dce4fc3cd1cb0251d1b574efa23aa21a5))
+
+### What's Changed
+
+- Check live macOS launchers without spawning ps every second by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/585
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.104...v0.52.105
+
 ## 0.52.104 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->
