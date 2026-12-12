@@ -1,1 +1,0 @@
-- Forks and continuations now warn when switching Claude thinking on or off can invalidate the prompt cache. The requested change still goes through.

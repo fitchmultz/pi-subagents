@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.103 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+
+- Forks and continuations now warn when switching Claude thinking on or off can invalidate the prompt cache. The requested change still goes through.
+
+<!-- npm-release:unreleased:end -->
+
+- Warn when disabling or re-enabling Claude thinking changes the cached prefix (#583) ([2094b24](https://github.com/fitchmultz/pi-subagents/commit/2094b24cc46ae7189fa09a072bb976d05359ad71))
+
+### What's Changed
+
+- Warn when Claude thinking toggles affect fork and continuation caching (PSA-246) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/583
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.102...v0.52.103
+
 ## 0.52.102 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->
