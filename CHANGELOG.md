@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.104 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Deliver healthy completions when a sibling result is unreadable (#584) ([aa719e4](https://github.com/fitchmultz/pi-subagents/commit/aa719e4b3f7f130c111a9ceba4d8ecbec7e74f69))
+
+### What's Changed
+
+- Deliver healthy completions when a sibling result is unreadable by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/584
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.103...v0.52.104
+
 ## 0.52.103 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->
