@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { test as nodeTest, type TestContext } from "node:test";
 import { createFauxCore, createProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -72,6 +72,18 @@ async function fixture(t: TestContext, content = "Publish native fixture history
   return { ...native, manager, file, launch };
 }
 
+function agyOwner(owner: string, cwd: string, delivered: string[]) {
+  return new AgyAgentOwner({
+    owner,
+    cwd: () => cwd,
+    deliverNotice: (notice, callbacks) => {
+      delivered.push(notice.id);
+      callbacks.commit();
+      return Promise.resolve();
+    },
+  });
+}
+
 for (const kind of ["native", "agy"]) {
   nodeTest(`${kind} retries transient accounting writes without a file edit`, async (t) => {
     const h = await fixture(t);
@@ -81,15 +93,7 @@ for (const kind of ["native", "agy"]) {
     const delivered: string[] = [];
     const coordinator =
       kind === "agy"
-        ? new AgyAgentOwner({
-            owner,
-            cwd: () => h.launch.cwd,
-            deliverNotice: (notice, callbacks) => {
-              delivered.push(notice.id);
-              callbacks.commit();
-              return Promise.resolve();
-            },
-          })
+        ? agyOwner(owner, h.launch.cwd, delivered)
         : new CompletionCoordinator(h.pi, new BackgroundReporter(() => h.context), () => {
             throw new Error("Headless fixture should not load the observer");
           });
@@ -168,6 +172,87 @@ for (const kind of ["native", "agy"]) {
   });
 }
 
+nodeTest("agy retains only previously awaited accounting retries", async (t) => {
+  const child = await fixture(t);
+  const owner = agyPeerId(child.launch.owner);
+  const delivered: string[] = [];
+  const agy = agyOwner(owner, child.launch.cwd, delivered);
+  const rename = stub(fs, "renameSync").callThrough();
+  syncBuiltinESMExports();
+  t.after(async () => {
+    rename.restore();
+    syncBuiltinESMExports();
+    await agy.close();
+    fs.rmSync(agy.base, { recursive: true, force: true });
+  });
+  const baseline = child.manager.getEntries().map((entry) => entry.id);
+  const terminalCandidate = child.manager.appendCustomEntry("fixture", {});
+  const launch = (id: string) => {
+    const dir = path.join(agy.base, id);
+    write(path.join(dir, "launch.json"), {
+      ...child.launch,
+      id,
+      rootId: id,
+      owner,
+      sessionId: child.manager.getSessionId(),
+    });
+    return path.join(dir, "result.json");
+  };
+  const result = (id: string) => ({ owner, id, status: "completed", endedAt: 2 });
+  const failRepair = (id: string) => {
+    const file = path.join(agy.base, id, "result.json");
+    write(file, { ...result(id), accountingPending: { baseline, terminalCandidate } });
+    const repair = rename.withArgs(match.any, file);
+    repair.resetHistory();
+    return repair.throws(Object.assign(new Error("Disk full"), { code: "ENOSPC" }));
+  };
+
+  launch("tracked");
+  await agy.runs({ action: "list" });
+  agy.scan();
+  assert.ok(agy.hasActiveWork(), "initially waiting for a result");
+  const repair = failRepair("tracked");
+  agy.scan();
+  assert.ok(repair.called);
+  assert.ok(agy.hasActiveWork(), "switching conversations must not cancel the retry");
+  agy.scan();
+  assert.ok(agy.hasActiveWork(), "the same run stays active across repeated failures");
+  repair.callThrough();
+  agy.scan();
+  await setImmediate();
+  assert.deepEqual(delivered, ["tracked"]);
+  assert.equal(agy.hasActiveWork(), false, "healthy delivery releases the peer");
+
+  const bad = launch("bad");
+  agy.scan();
+  fs.writeFileSync(bad, "{");
+  agy.scan();
+  assert.equal(agy.hasActiveWork(), false, "permanent corruption ends a prior wait");
+  fs.rmSync(path.dirname(bad), { recursive: true });
+  launch("fresh");
+  const fresh = failRepair("fresh");
+  agy.scan();
+  agy.scan();
+  assert.ok(fresh.calledTwice);
+  assert.equal(agy.hasActiveWork(), false, "newly discovered retries remain repair-only");
+
+  launch("pending");
+  launch("bad");
+  agy.scan();
+  fs.writeFileSync(bad, "{");
+  const retry = failRepair("pending");
+  write(launch("healthy"), result("healthy"));
+  agy.scan();
+  await setImmediate();
+  assert.deepEqual(delivered, ["tracked", "healthy"]);
+  assert.ok(agy.hasActiveWork(), "only the awaited retry still needs the peer");
+  retry.callThrough();
+  agy.scan();
+  await setImmediate();
+  assert.deepEqual(delivered, ["tracked", "healthy", "pending"]);
+  assert.equal(agy.hasActiveWork(), false, "neither unrelated failure keeps the peer alive");
+});
+
 nodeTest(
   "partial scans return healthy notices and repair paths without an inventory",
   async (t) => {
@@ -192,7 +277,7 @@ nodeTest(
     );
     assert.equal(outcome.kind, "partial");
     assert.ok(outcome.error instanceof SyntaxError);
-    assert.equal(outcome.retry, false);
+    assert.equal(outcome.retryPaths.size, 0);
     assert.ok(watchPaths.has(broken));
     assert.ok(watchPaths.has(path.join(base, "bad", "launch.json")));
     const active = path.join(base, "unfinished", "result.json");
@@ -208,7 +293,7 @@ nodeTest(
       const { outcome: failed } = notifications(h.context, base, owner);
       assert.equal(failed.kind, "partial");
       assert.ok(failed.error instanceof SyntaxError);
-      assert.equal(failed.retry, true);
+      assert.equal(failed.retryPaths.size, 1);
     } finally {
       read.restore();
       syncBuiltinESMExports();
@@ -658,7 +743,7 @@ nodeTest(
       const { notices, outcome } = notifications(h.context, base, h.launch.owner);
       assert.deepEqual(notices, []);
       assert.equal(outcome.kind, "partial");
-      assert.equal(outcome.retry, false, "bad JSON and foreign identities need file repairs");
+      assert.equal(outcome.retryPaths.size, 0, "bad JSON and foreign identities need file repairs");
       return outcome.error;
     };
     assert.deepEqual(scan(), [], "settled history is observed after native publication");

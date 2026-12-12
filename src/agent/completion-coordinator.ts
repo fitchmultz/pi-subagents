@@ -114,7 +114,7 @@ export class CompletionCoordinator {
           this.inputs = new Set([...watchPaths, ...observerInputs(base, outcome.unfinished)]);
         }
       } else {
-        reconciled = !outcome.retry;
+        reconciled = outcome.retryPaths.size === 0;
         failure = errorText(outcome.error);
       }
       deliver(this.pi, context, notices);

@@ -522,7 +522,7 @@ function retryableIO(error: unknown): boolean {
 interface PartialScan {
   readonly kind: "partial";
   readonly error: Error;
-  readonly retry: boolean;
+  readonly retryPaths: ReadonlySet<string>;
 }
 
 function completed(
@@ -540,20 +540,25 @@ function completed(
   };
   let failure: PartialScan | undefined;
   const repairs = new Set<string>();
+  const retryPaths = new Set<string>();
   const runs = list(base).flatMap((id) => {
     let run;
     try {
       run = completedRun(scan, id);
     } catch (error) {
       const directory = runDirectory(base, id);
+      const result = path.join(directory, "result.json");
       repairs.add(path.join(directory, "launch.json"));
-      repairs.add(path.join(directory, "result.json"));
+      repairs.add(result);
       const retry = retryableIO(error);
-      if (!failure || (retry && !failure.retry)) {
+      if (retry) {
+        retryPaths.add(result);
+      }
+      if (!failure || retry) {
         failure = {
           kind: "partial",
           error: error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`),
-          retry,
+          retryPaths,
         };
       }
       return [];
