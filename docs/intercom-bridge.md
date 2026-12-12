@@ -131,6 +131,11 @@ and atomically renames onto `broker.sock` before `{ type: "reconnect" }` is sent
 exposing an `ENOENT` window where older sessions could respawn an older broker.
 Current, newer, unhealthy, and uncertain owners are never replaced.
 
+Termux denies hard links for both sockets and PID files. The incumbent uses
+Termux coreutils `mv --exchange --no-copy` to swap each endpoint atomically,
+keeping the original inode for rollback. Both brokers need this support for
+the first live exchange; an older Android broker can also exit normally when idle.
+
 Startup leaves a pre-version broker (0.52.87 and earlier) running. It cannot transfer
 parked children or queued messages. Drain that work first, then explicitly run
 `node dist/pi-intercom/broker/broker.js --upgrade` (which honors `intercom/config.json`'s

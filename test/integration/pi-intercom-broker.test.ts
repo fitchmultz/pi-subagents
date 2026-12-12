@@ -222,11 +222,13 @@ async function holdCandidate(
   t: TestContext,
   candidate: string,
   previous: { readonly pid?: number | undefined },
+  recovery = "",
 ) {
   const marker = path.join(text(process.env.PI_CODING_AGENT_DIR), "prepared");
   const gate = `${marker}.fifo`;
   await runNode("mkfifo", [gate]);
-  const preload = `import { Socket } from 'node:net';
+  const preload = `${recovery}
+    import { Socket } from 'node:net';
     import { readFileSync, writeFileSync } from 'node:fs';
     const write = Socket.prototype.write;
     Socket.prototype.write = function(frame, ...args) {
@@ -534,6 +536,14 @@ for (const failure of ["timeout", "crash"] as const) {
 
 for (const failure of [
   "incumbent death",
+  ...(process.platform === "android"
+    ? [
+        "incumbent death with staged socket",
+        "incumbent death with staged PID",
+        "incumbent death with orphan exchanging staged socket",
+        "incumbent death with orphan exchanging staged PID",
+      ]
+    : []),
   "candidate death",
   "candidate death before PID rename",
   "rename failure",
@@ -545,17 +555,51 @@ for (const failure of [
     const marker = path.join(text(process.env.PI_CODING_AGENT_DIR), "switch");
     const gate = `${marker}.fifo`;
     await runNode("mkfifo", [gate]);
-    const preload = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
-      const rename = fs.renameSync;
-      fs.renameSync = (from, to) => {
-        const atPid = ${JSON.stringify(failure)} === 'candidate death before PID rename';
-        if (atPid ? to !== ${JSON.stringify(file)} || from.endsWith('.' + process.pid + '.tmp') : to !== ${JSON.stringify(socket)} || from.endsWith('/c' + process.pid)) return rename(from, to);
-        if (!atPid && ${JSON.stringify(failure)} !== 'rename failure') rename(from, to);
-        fs.writeFileSync(${JSON.stringify(marker)}, fs.readFileSync(${JSON.stringify(file)}));
-        fs.readFileSync(${JSON.stringify(gate)});
-        if (atPid) rename(from, to);
+    const orphan = failure.includes("orphan");
+    const finished = `${gate}.finished`;
+    if (orphan) {
+      await runNode("mkfifo", [finished]);
+    }
+    const pause = `
+      const marker = ${JSON.stringify(marker)};
+      fs.writeFileSync(marker + '.tmp', fs.readFileSync(${JSON.stringify(file)}));
+      fs.renameSync(marker + '.tmp', marker);
+      fs.readFileSync(${JSON.stringify(gate)});`;
+    const preload = `import fs from 'node:fs'; import child from 'node:child_process';
+      import {syncBuiltinESMExports} from 'node:module';
+      function publish(to, perform) {
+        const atPid = ${JSON.stringify(failure === "candidate death before PID rename" || failure.endsWith("staged PID"))};
+        if (to !== (atPid ? ${JSON.stringify(file)} : ${JSON.stringify(socket)})) return perform();
+        if (!atPid && ${JSON.stringify(failure !== "rename failure" && !failure.endsWith("staged socket"))}) perform();
+        ${pause}
+        if (atPid) perform();
         if (${JSON.stringify(failure)} === 'rename failure') throw new Error('socket rename failed');
-      }; syncBuiltinESMExports();`;
+      }
+      if (process.platform === 'android') {
+        const exec = child.execFileSync;
+        child.execFileSync = (cmd, args, ...rest) => {
+          const perform = () => exec(cmd, args, ...rest);
+          if (${JSON.stringify(orphan)} && args?.includes('--exchange') &&
+              args.at(-1) === ${JSON.stringify(failure.endsWith("PID") ? file : socket)}) {
+            // The helper outlives its broker. Hold it just before the exchange.
+            return exec('timeout', ['15', process.execPath, '-e', ${JSON.stringify(`
+              const fs = require('node:fs');
+              ${pause}
+              const result = require('node:child_process').spawnSync(process.argv[1], process.argv.slice(2));
+              fs.writeFileSync(${JSON.stringify(finished)}, String(result.status));
+            `)}, cmd, ...args]);
+          }
+          return args?.includes('--exchange') ? publish(args.at(-1), perform) : perform();
+        };
+      } else {
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          const perform = () => rename(from, to);
+          return from.endsWith('.' + process.pid + '.tmp') || from.endsWith('/c' + process.pid)
+            ? perform() : publish(to, perform);
+        };
+      }
+      syncBuiltinESMExports();`;
     const old = await startBroker(t, release(t, "0.52.80"), [
       "--import",
       `data:text/javascript,${encodeURIComponent(preload)}`,
@@ -563,11 +607,24 @@ for (const failure of [
     const before = [file, socket].map((p) => statSync(p).ino);
     const peers = await parkedPair(t);
     const mail = await peers.queue();
-    const candidate = await holdCandidate(t, entry, old);
+    // Finish the exchange between the recovering candidate's inode check and rename.
+    assertDefined(old.pid);
+    const recovery = orphan
+      ? `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      const rename = fs.renameSync;
+      fs.renameSync = (from, to) => {
+        if (from.endsWith('/c${old.pid}') || from.endsWith('.${old.pid}.tmp')) {
+          fs.writeFileSync(${JSON.stringify(gate)}, 'exchange');
+          if (fs.readFileSync(${JSON.stringify(finished)}, 'utf8') !== '0') throw new Error('exchange failed');
+        }
+        return rename(from, to);
+      }; syncBuiltinESMExports();`
+      : "";
+    const candidate = await holdCandidate(t, entry, old, recovery);
     candidate.resume();
     await waitFor(() => existsSync(marker), "incumbent reached the socket rename");
     assert.equal(Number.parseInt(readFileSync(marker, "utf8"), 10), old.pid);
-    if (failure === "incumbent death") {
+    if (failure.startsWith("incumbent death")) {
       const contended = `${marker}.contended`;
       const cli = runNode(process.execPath, [entry, "--upgrade"], {
         env: {
@@ -602,7 +659,7 @@ for (const failure of [
       );
     }
     await peers.resume(mail);
-    if (failure === "incumbent death") {
+    if (failure.startsWith("incumbent death")) {
       candidate.child.kill("SIGTERM");
       await candidate.exited;
     }
