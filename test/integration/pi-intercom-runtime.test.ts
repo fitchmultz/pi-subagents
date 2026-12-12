@@ -1,15 +1,21 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { once } from "node:events";
+import { on, once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
-import { MAX_FRAME_SIZE_BYTES } from "../../src/pi-intercom/broker/framing.ts";
+import {
+  createMessageReader,
+  MAX_FRAME_SIZE_BYTES,
+  writeMessage,
+} from "../../src/pi-intercom/broker/framing.ts";
+import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
-import { array, record } from "../support/assertions.ts";
+import { array, record, records } from "../support/assertions.ts";
 
 // Native SDK delivery/lifecycle contracts live in pi-intercom-native-replay.test.ts.
 // These remaining contracts belong to the broker process, without an SDK session.
@@ -109,14 +115,48 @@ nodeTest(
   },
 );
 
-nodeTest("streamed session lists keep every row across UTF-8 frame boundaries", async (t) => {
+nodeTest("streamed session lists batch rows across UTF-8 frame boundaries", async (t) => {
   const fixture = await brokerFixture(t);
-  const client = await fixture.client("reader");
+  const reader = net.connect(prepareBrokerSocketPath());
+  t.after(() => {
+    reader.destroy();
+  });
+  await once(reader, "connect");
+  // Several frames can arrive in one socket read. Queue them before sending.
+  const frames = on(reader, "frame", { close: ["close"] });
+  const nextFrame = async () => record(array((await frames.next()).value)[0]);
+  reader.on(
+    "data",
+    createMessageReader(
+      (value) => reader.emit("frame", value),
+      (error) => reader.destroy(error),
+    ),
+  );
+  writeMessage(reader, {
+    type: "register",
+    session: { name: "reader", cwd: "/reader", model: "fixture" },
+  });
+  assert.equal((await nextFrame()).type, "registered");
   const cwd = "😀".repeat(100_000);
   await fixture.client("first", { cwd });
   await fixture.client("second", { cwd });
   await fixture.client("third", { cwd });
-  const rows = await client.listSessions();
+  const requestId = "utf8-batches";
+  writeMessage(reader, { type: "list", requestId, stream: true });
+  const batches = [];
+  let frame = await nextFrame();
+  while (frame.more === true) {
+    assert.equal(frame.type, "sessions");
+    assert.equal(frame.requestId, requestId);
+    batches.push(records(frame.sessions));
+    frame = await nextFrame();
+  }
+  assert.deepEqual(frame, { type: "sessions", requestId, more: false, sessions: [] });
+  assert.deepEqual(
+    batches.map((batch) => batch.length),
+    [3, 1],
+  );
+  const rows = batches.flat();
   assert.deepEqual(
     rows.map((peer) => peer.name),
     ["reader", "first", "second", "third"],
