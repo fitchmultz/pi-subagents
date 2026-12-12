@@ -21,7 +21,7 @@ import {
 import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
 import { stopChildren } from "../../src/agent/shutdown.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
-import { commandSchema } from "../../src/agent/contracts.ts";
+import { commandSchema, type Attachment } from "../../src/agent/contracts.ts";
 import { read, write } from "../../src/agent/storage.ts";
 import { ParentCheck } from "../../src/agent/parent-check.ts";
 import {
@@ -451,8 +451,10 @@ nodeTest(
     assert.ok(goneChild.pid !== undefined && adopterChild.pid !== undefined);
     const gone = ownIdentity(goneChild.pid);
     const adopter = ownIdentity(adopterChild.pid);
+    // The permission model allows fixture files but forbids the publisher's fsync.
+    const publish = (attachment: Attachment) => fs.writeFileSync(file, JSON.stringify(attachment));
     const attach = (parent: typeof gone, generation: string, attached = true) => {
-      write(file, { ...parent, generation, attached });
+      publish({ ...parent, generation, attached });
     };
     const exited = once(goneChild, "exit");
     process.kill(-gone.pid, "SIGKILL");
@@ -478,7 +480,9 @@ nodeTest(
     syncBuiltinESMExports();
     const nativeBirth =
       process.platform === "linux" ||
-      (process.platform === "darwin" && process.getBuiltinModule("node:ffi") !== undefined);
+      (process.platform === "darwin" &&
+        process.getBuiltinModule("node:ffi") !== undefined &&
+        (!Object.hasOwn(process, "permission") || process.permission.has("ffi")));
     assert.equal(
       observed.mock.calls.filter(
         (call) =>
@@ -502,7 +506,7 @@ nodeTest(
     await abandoned;
     assert.equal(stops, 1, "a check settling after its loop ended no longer acts");
 
-    write(file, { ...adopter, generation: "switched", attached: false, retainsChildren: true });
+    publish({ ...adopter, generation: "switched", attached: false, retainsChildren: true });
     await check.check();
     assert.equal(
       stops,
@@ -510,7 +514,7 @@ nodeTest(
       "a switched-away live parent retaining children keeps the child running",
     );
 
-    write(file, { ...gone, generation: "switched-gone", attached: false, retainsChildren: true });
+    publish({ ...gone, generation: "switched-gone", attached: false, retainsChildren: true });
     await check.check();
     assert.equal(stops, 2, "a switched-away parent that has exited stops the retained child");
 
