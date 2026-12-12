@@ -17,7 +17,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "./contracts.ts";
 import type { loadSDK, WorkingState } from "./host.ts";
-import { shellCommand } from "./process.ts";
+import { shellCommand } from "./shell-command.ts";
 import { changeWorkingDirExtension, localCwdOwner } from "./cwd.ts";
 import type { ToolEvent } from "./observation-state.ts";
 import { backgroundCommands } from "./background-work.ts";
