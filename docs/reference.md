@@ -64,6 +64,8 @@ to edit, wait for completion and use
 `agent_runs({ action: "continue", id, readOnly: false, prompt })`.
 Keep the same effort when possible on ChatGPT sign-in: changing `thinking`
 can cause a cache miss even though the conversation is preserved.
+On Claude models that allow disabling thinking, switching to or from `off`
+changes the cached prompt even when other effort changes are supported.
 
 A fork child has its own session id. Its session header also records, as
 `cacheSessionId`, the session id under which the copied conversation was sent to
@@ -140,7 +142,7 @@ can override `cwd` (for example moving a warm recon child into a new worktree or
 resuming after its original worktree was deleted), `readOnly` (`false` to promote
 a `readOnly: true` recon child into implementation, `true` to lock down editing),
 and `thinking` (for example raising `"low"` to `"high"`, with a non-blocking
-cache-invalidation diagnostic on routes lacking mid-conversation effort support).
+warning when the change may invalidate the prompt cache).
 Omit `cwd` to keep the child's `change_dir` selection. Passing `cwd` explicitly
 selects that directory even when it matches the original launch directory.
 A move to another project directory replaces the resident actor before the new prompt runs.
