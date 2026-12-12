@@ -19,29 +19,38 @@ umask 077
 export LC_ALL=C
 dir=$1 token=$2 actor=$3 expected=$4 pid=$7
 ledger=$dir/shells/$token file=$5.json data=$5.json.$6.data
-[ "$PPID" = "$pid" ] || exit 1
+refuse() {
+  printf 'Native shell registration: %s\n' "$1" >&2
+  exit 1
+}
+[ "$PPID" = "$pid" ] || refuse "requires its actual parent shell."
 owner() {
   {
-    IFS= read -r current
-    if IFS= read -r tail || [ -n "$tail" ]; then exit 1; fi
+    IFS= read -r current || refuse "cannot read the owner record."
+    if IFS= read -r tail || [ -n "$tail" ]; then refuse "invalid owner record."; fi
   } < "$dir/actor.lock/process.json"
-  [ "$current" = "$expected" ] || exit 1
-  [ ! -e "$dir/stopping-$token.json" ] || exit 1
+  [ "$current" = "$expected" ] || refuse "owner was replaced."
+  [ ! -e "$dir/stopping-$token.json" ] || refuse "owner is stopping."
 }
-birth=$(/bin/ps -p "$pid" -o ppid= -o pgid= -o lstart=)
+birth=$(/bin/ps -p "$pid" -o ppid= -o pgid= -o lstart=) || refuse "cannot read shell birth."
 set -- $birth
-[ "$#" = 7 ] && [ "$1" = "$actor" ] && [ "$2" = "$pid" ] || exit 1
+[ "$#" = 7 ] && [ "$2" = "$pid" ] || refuse "cannot verify process-group birth."
+[ "$1" = "$actor" ] || refuse "owner is no longer the shell's parent."
 owner
+exec 3> "$ledger/$data"
+trap '/bin/rm -f "$ledger/$data"' EXIT
 printf '{"pid":%s,"identity":"%s %s %s %s %s %s","token":"%s"}\n' \
-  "$pid" "$3" "$4" "$5" "$6" "$7" "$pid" "$token" | /bin/dd conv=fsync > "$ledger/$data" 2>/dev/null
+  "$pid" "$3" "$4" "$5" "$6" "$7" "$pid" "$token" | /bin/dd conv=fsync status=none >&3
+exec 3>&-
 if /bin/ln "$ledger/$data" "$ledger/$file" 2>/dev/null; then
   /bin/rm "$ledger/$data"
 else
   /bin/ln -s "$data" "$ledger/$file"
 fi
-parent=$(/bin/ps -p "$pid" -o ppid=)
+trap - EXIT
+parent=$(/bin/ps -p "$pid" -o ppid=) || refuse "cannot read the shell's parent."
 set -- $parent
-[ "$1" = "$actor" ] || exit 1
+[ "$#" = 1 ] && [ "$1" = "$actor" ] || refuse "owner is no longer the shell's parent."
 owner`;
 
 function darwinRegistrar(directory: string, token: string): string {

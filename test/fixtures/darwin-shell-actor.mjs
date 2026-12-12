@@ -41,16 +41,26 @@ try {
 assert.deepEqual(await exited, [0, null]);
 
 const command = shellCommand("exit 42", dir, token);
-async function refused(script = command, detached = true) {
-  const child = spawn("bash", ["-c", script], { detached, stdio: "ignore" });
-  assert.deepEqual(await once(child, "exit"), [125, null]);
-  assert.equal(fs.readdirSync(ledger).length, 1);
+const published = fs.readdirSync(ledger);
+async function refused(/** @type {RegExp} */ diagnostic, script = command, detached = true) {
+  const child = spawn("bash", ["-c", script], { detached, stdio: ["ignore", "ignore", "pipe"] });
+  let stderr = "";
+  child.stderr.on("data", (/** @type {Buffer} */ chunk) => {
+    stderr += chunk.toString();
+  });
+  assert.deepEqual(await once(child, "close"), [125, null]);
+  assert.match(stderr, diagnostic);
+  assert.deepEqual(fs.readdirSync(ledger), published);
 }
-await refused(command, false);
+await refused(/process-group birth/, command, false);
 // A subshell inherits $$, but it is not the caller named by that PID.
-await refused(`(${command}); exit $?`);
+await refused(/actual parent shell/, `(${command}); exit $?`);
+// Make the kernel reject dd's write after exclusive creation, not kill it with SIGXFSZ.
+await refused(/File too large/, `trap '' XFSZ; ulimit -f 0; ${command}`);
+// Reuse the successful registration's publication path so both link attempts fail.
+await refused(/File exists/, ready);
 write(lock, { ...actor, identity: "unverified" });
-await refused();
+await refused(/owner was replaced/);
 write(lock, actor);
 write(path.join(dir, `stopping-${token}.json`), {});
-await refused();
+await refused(/owner is stopping/);
