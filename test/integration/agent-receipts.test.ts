@@ -229,9 +229,37 @@ nodeTest("agy retains only previously awaited accounting retries", async (t) => 
   agy.scan();
   assert.equal(agy.hasActiveWork(), false, "permanent corruption ends a prior wait");
   fs.rmSync(path.dirname(bad), { recursive: true });
+
+  // Withhold the terminal entry's publishing LF until the original notice has settled.
+  fs.truncateSync(child.file, fs.statSync(child.file).size - 1);
+  const accounting = launch("accounting");
+  const rewrite = failRepair("accounting");
+  agy.scan();
+  await setImmediate();
+  assert.deepEqual(delivered, ["tracked", "accounting"]);
+  assert.ok(rewrite.notCalled);
+  assert.ok(agy.hasActiveWork(), "pending accounting awaits the child journal");
+  fs.appendFileSync(child.file, "\n");
+  agy.scan();
+  assert.ok(rewrite.calledOnce);
+  assert.ok(agy.hasActiveWork(), "the same run still owns the accounting retry");
+  // The new run shares the journal but must not inherit the previous run's wait.
   launch("fresh");
   const fresh = failRepair("fresh");
+  rewrite.callThrough();
   agy.scan();
+  assert.ok(fresh.calledOnce);
+  assert.equal(
+    record(JSON.parse(fs.readFileSync(accounting, "utf8"))).terminalEntryId,
+    terminalCandidate,
+  );
+  assert.equal(
+    agy.hasActiveWork(),
+    false,
+    "repaired accounting releases the peer without redelivery",
+  );
+  assert.deepEqual(delivered, ["tracked", "accounting"]);
+
   agy.scan();
   assert.ok(fresh.calledTwice);
   assert.equal(agy.hasActiveWork(), false, "newly discovered retries remain repair-only");
@@ -244,12 +272,12 @@ nodeTest("agy retains only previously awaited accounting retries", async (t) => 
   write(launch("healthy"), result("healthy"));
   agy.scan();
   await setImmediate();
-  assert.deepEqual(delivered, ["tracked", "healthy"]);
+  assert.deepEqual(delivered, ["tracked", "accounting", "healthy"]);
   assert.ok(agy.hasActiveWork(), "only the awaited retry still needs the peer");
   retry.callThrough();
   agy.scan();
   await setImmediate();
-  assert.deepEqual(delivered, ["tracked", "healthy", "pending"]);
+  assert.deepEqual(delivered, ["tracked", "accounting", "healthy", "pending"]);
   assert.equal(agy.hasActiveWork(), false, "neither unrelated failure keeps the peer alive");
 });
 
@@ -270,20 +298,19 @@ nodeTest(
       status: "completed",
       endedAt: 2,
     });
-    const { notices, awaited, watchPaths, outcome } = notifications(h.context, base, owner);
+    const { notices, awaitedRunIds, watchPaths, outcome } = notifications(h.context, base, owner);
     assert.deepEqual(
       notices.map((notice) => notice.id),
       ["healthy"],
     );
     assert.equal(outcome.kind, "partial");
     assert.ok(outcome.error instanceof SyntaxError);
-    assert.equal(outcome.retryPaths.size, 0);
+    assert.equal(outcome.retryRunIds.size, 0);
     assert.ok(watchPaths.has(broken));
     assert.ok(watchPaths.has(path.join(base, "bad", "launch.json")));
     const active = path.join(base, "unfinished", "result.json");
     assert.ok(watchPaths.has(active));
-    assert.ok(awaited.has(active));
-    assert.ok(!awaited.has(broken));
+    assert.deepEqual([...awaitedRunIds], ["unfinished"]);
 
     // The JSON projection wraps read faults in SyntaxError too.
     const read = stub(fs, "readSync").callThrough();
@@ -293,7 +320,7 @@ nodeTest(
       const { outcome: failed } = notifications(h.context, base, owner);
       assert.equal(failed.kind, "partial");
       assert.ok(failed.error instanceof SyntaxError);
-      assert.equal(failed.retryPaths.size, 1);
+      assert.equal(failed.retryRunIds.size, 1);
     } finally {
       read.restore();
       syncBuiltinESMExports();
@@ -743,7 +770,11 @@ nodeTest(
       const { notices, outcome } = notifications(h.context, base, h.launch.owner);
       assert.deepEqual(notices, []);
       assert.equal(outcome.kind, "partial");
-      assert.equal(outcome.retryPaths.size, 0, "bad JSON and foreign identities need file repairs");
+      assert.equal(
+        outcome.retryRunIds.size,
+        0,
+        "bad JSON and foreign identities need file repairs",
+      );
       return outcome.error;
     };
     assert.deepEqual(scan(), [], "settled history is observed after native publication");

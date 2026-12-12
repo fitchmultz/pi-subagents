@@ -282,7 +282,7 @@ function noteNotice(launch: Launch, note: OverseerNote): Completion {
 function inspectRunEscalation(
   base: string,
   launch: Launch,
-  awaited: Set<string>,
+  watchPaths: Set<string>,
 ): { launch: Launch; escalation: Escalation } | undefined {
   const live = activeOverseer(base, launch);
   if (!live.enabled) {
@@ -290,7 +290,7 @@ function inspectRunEscalation(
   }
   const dir = runDirectory(base, launch.id);
   const escFile = path.join(dir, "escalation.json");
-  awaited.add(escFile);
+  watchPaths.add(escFile);
   const escalation = readEscalation(escFile);
   if (escalation === undefined) {
     return undefined;
@@ -345,12 +345,12 @@ function pendingNotesForRun(input: {
   readonly launch: Launch;
   readonly where: "file" | "memory";
   readonly getSeen: () => ReadonlySet<string>;
-  readonly awaited: Set<string>;
+  readonly watchPaths: Set<string>;
   readonly liveNotes: Set<string>;
 }): Completion[] {
-  const { base, launch, where, getSeen, awaited, liveNotes } = input;
+  const { base, launch, where, getSeen, watchPaths, liveNotes } = input;
   const { id } = launch;
-  awaited.add(path.join(runDirectory(base, id), "overseer-notes.json"));
+  watchPaths.add(path.join(runDirectory(base, id), "overseer-notes.json"));
   const notes = readOverseerNotes(base, id);
   if (notes.length === 0) {
     return [];
@@ -367,12 +367,12 @@ function pendingOverseerNotices(
     base: string;
     owner: string;
     unfinished: readonly Launch[];
-    awaited: Set<string>;
+    watchPaths: Set<string>;
     liveEscalations: Set<string>;
     liveNotes: Set<string>;
   },
 ): Completion[] {
-  const { base, owner, unfinished, awaited, liveEscalations, liveNotes } = options;
+  const { base, owner, unfinished, watchPaths, liveEscalations, liveNotes } = options;
   if (unfinished.length === 0) {
     return [];
   }
@@ -385,7 +385,7 @@ function pendingOverseerNotices(
   const { where } = receipts;
   const notices: Completion[] = [];
   for (const launch of unfinished) {
-    const found = inspectRunEscalation(base, launch, awaited);
+    const found = inspectRunEscalation(base, launch, watchPaths);
     if (found !== undefined) {
       liveEscalations.add(found.escalation.id);
       seenEsc ??= receipts.escalations();
@@ -400,7 +400,7 @@ function pendingOverseerNotices(
         launch,
         where,
         getSeen: getSeenNotes,
-        awaited,
+        watchPaths,
         liveNotes,
       }),
     );
@@ -522,15 +522,15 @@ function retryableIO(error: unknown): boolean {
 interface PartialScan {
   readonly kind: "partial";
   readonly error: Error;
-  readonly retryPaths: ReadonlySet<string>;
+  readonly retryRunIds: ReadonlySet<string>;
 }
 
 function completed(
   base: string,
   owner: string,
-  awaited: Set<string>,
+  watchPaths: Set<string>,
   unfinished: Launch[],
-): { runs: Completed[]; repairs: Set<string>; failure: PartialScan | undefined } {
+): { runs: Completed[]; awaitedRunIds: Set<string>; failure: PartialScan | undefined } {
   const key = JSON.stringify([base, owner]);
   const scan = {
     base,
@@ -539,37 +539,38 @@ function completed(
     settled: new Map<string, Settled>(),
   };
   let failure: PartialScan | undefined;
-  const repairs = new Set<string>();
-  const retryPaths = new Set<string>();
+  const awaitedRunIds = new Set<string>();
+  const retryRunIds = new Set<string>();
   const runs = list(base).flatMap((id) => {
     let run;
     try {
       run = completedRun(scan, id);
     } catch (error) {
       const directory = runDirectory(base, id);
-      const result = path.join(directory, "result.json");
-      repairs.add(path.join(directory, "launch.json"));
-      repairs.add(result);
+      watchPaths.add(path.join(directory, "launch.json"));
+      watchPaths.add(path.join(directory, "result.json"));
       const retry = retryableIO(error);
       if (retry) {
-        retryPaths.add(result);
+        retryRunIds.add(id);
       }
       if (!failure || retry) {
         failure = {
           kind: "partial",
           error: error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`),
-          retryPaths,
+          retryRunIds,
         };
       }
       return [];
     }
     if ("unfinished" in run) {
-      awaited.add(path.join(runDirectory(base, id), "result.json"));
+      awaitedRunIds.add(id);
+      watchPaths.add(path.join(runDirectory(base, id), "result.json"));
       unfinished.push(run.unfinished);
       return [];
     }
     if (run.loaded && accountingState(run.loaded.result).kind === "pending") {
-      awaited.add(run.loaded.launch.sessionFile);
+      awaitedRunIds.add(id);
+      watchPaths.add(run.loaded.launch.sessionFile);
     }
     return run;
   });
@@ -584,7 +585,7 @@ function completed(
     }
     return a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
   });
-  return { runs, repairs, failure };
+  return { runs, awaitedRunIds, failure };
 }
 export interface CompletionInventory {
   readonly kind: "complete";
@@ -595,8 +596,8 @@ export interface CompletionInventory {
 }
 interface Reconciliation {
   readonly notices: readonly Completion[];
-  readonly awaited: ReadonlySet<string>;
-  /** Repair hints keep watches armed, not idle conversations alive. */
+  /** A run can switch between waiting on its result and its accounting journal. */
+  readonly awaitedRunIds: ReadonlySet<string>;
   readonly watchPaths: ReadonlySet<string>;
   readonly outcome: CompletionInventory | PartialScan;
 }
@@ -607,17 +608,17 @@ export function notifications(
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
-  const awaited = new Set<string>();
+  const watchPaths = new Set<string>();
   const unfinished: Launch[] = [];
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
-  const { runs, repairs, failure } = completed(base, owner, awaited, unfinished);
+  const { runs, awaitedRunIds, failure } = completed(base, owner, watchPaths, unfinished);
   notices.push(
     ...pendingOverseerNotices(receiptSource, {
       base,
       owner,
       unfinished,
-      awaited,
+      watchPaths,
       liveEscalations,
       liveNotes,
     }),
@@ -645,13 +646,13 @@ export function notifications(
     }
   }
   if (failure) {
-    return { notices, awaited, watchPaths: awaited.union(repairs), outcome: failure };
+    return { notices, awaitedRunIds, watchPaths, outcome: failure };
   }
   const completedIds = new Set(runs.map((run) => run.id));
   return {
     notices,
-    awaited,
-    watchPaths: awaited,
+    awaitedRunIds,
+    watchPaths,
     outcome: { kind: "complete", unfinished, completedIds, liveEscalations, liveNotes },
   };
 }

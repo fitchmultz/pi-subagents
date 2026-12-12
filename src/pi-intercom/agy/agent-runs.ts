@@ -188,7 +188,7 @@ export class AgyAgentOwner {
   private readonly parked: ParkedChildren;
   private readonly heldIds = new Set<string>();
   private inputs: ReadonlySet<string> = new Set();
-  private awaited: ReadonlySet<string> = new Set();
+  private awaitedRunIds: ReadonlySet<string> = new Set();
   private observed = new Map<string, string>();
   private generation: string | null = null;
   private attaching: Promise<void> | null = null;
@@ -234,7 +234,7 @@ export class AgyAgentOwner {
     return (
       !this.isStopping() &&
       this.generation !== null &&
-      (this.awaited.size > 0 || this.inflightDeliveries > 0)
+      (this.awaitedRunIds.size > 0 || this.inflightDeliveries > 0)
     );
   }
 
@@ -329,17 +329,17 @@ export class AgyAgentOwner {
 
   private reconcile(): boolean {
     try {
-      const { notices, awaited, watchPaths, outcome } = notifications(
+      const { notices, awaitedRunIds, watchPaths, outcome } = notifications(
         this.receipts,
         this.base,
         this.owner,
       );
       this.inputs = watchPaths;
       // A retry can extend a wait, never promote a historical repair watch.
-      this.awaited =
+      this.awaitedRunIds =
         outcome.kind === "partial"
-          ? awaited.union(this.awaited.intersection(outcome.retryPaths))
-          : awaited;
+          ? awaitedRunIds.union(this.awaitedRunIds.intersection(outcome.retryRunIds))
+          : awaitedRunIds;
       if (outcome.kind === "complete") {
         this.statusPublisher.sync(outcome.unfinished);
       }
@@ -348,7 +348,7 @@ export class AgyAgentOwner {
       }
       if (outcome.kind === "partial") {
         this.reportScanError(outcome.error);
-        return outcome.retryPaths.size === 0;
+        return outcome.retryRunIds.size === 0;
       }
       this.reporter.recover("agy-completion-scan");
       try {
@@ -504,7 +504,7 @@ export class AgyAgentOwner {
     this.observed.clear();
     this.watches.close();
     this.inputs = new Set();
-    this.awaited = new Set();
+    this.awaitedRunIds = new Set();
     this.unsubscribeInventory?.();
     this.unsubscribeInventory = undefined;
     for (const id of this.heldIds) {
