@@ -8,9 +8,12 @@ export function intercomMessageSizeBytes(msg: unknown): number {
 }
 
 export function validateIntercomMessageSize(msg: unknown): Error | null {
-  const size = intercomMessageSizeBytes(msg);
-  return size > MAX_FRAME_SIZE_BYTES
-    ? new Error(`Intercom message too large (${size} bytes; max ${MAX_FRAME_SIZE_BYTES})`)
+  return frameSizeError(intercomMessageSizeBytes(msg));
+}
+
+export function frameSizeError(size: number, limit = MAX_FRAME_SIZE_BYTES): Error | null {
+  return size > limit
+    ? new Error(`Intercom message too large (${size} bytes; max ${limit})`)
     : null;
 }
 
@@ -25,8 +28,9 @@ export function writeMessage(socket: Socket, msg: unknown): void {
 /** Write serialized JSON; false means Node accepted it but the caller should wait for drain. */
 export function writeFrame(socket: Socket, json: string, limit = MAX_FRAME_SIZE_BYTES): boolean {
   const size = Buffer.byteLength(json, "utf-8");
-  if (size > limit) {
-    throw new Error(`Intercom message too large (${size} bytes; max ${limit})`);
+  const error = frameSizeError(size, limit);
+  if (error) {
+    throw error;
   }
   const payload = Buffer.from(json, "utf-8");
   const header = Buffer.alloc(4);

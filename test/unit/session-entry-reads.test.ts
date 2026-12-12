@@ -1,14 +1,48 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { OVERSEER_ENTRY_TYPE, OverseerController } from "../../src/agent/overseer.ts";
 import intercom from "../../src/pi-intercom/index.ts";
 import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
+import { readLastMessage } from "../../src/pi-intercom/last-message.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+
+nodeTest("Intercom last reads only the active suffix and defers screenshot data", (t) => {
+  const manager = SessionManager.inMemory();
+  const session = { id: "peer", cwd: process.cwd(), model: "faux" };
+  manager.appendMessage(fauxAssistantMessage("older response"));
+  const latest = manager.appendMessage(fauxAssistantMessage("current response"));
+  const image = manager.appendMessage({
+    role: "toolResult",
+    toolCallId: "call-1",
+    toolName: "read",
+    isError: false,
+    timestamp: 3,
+    content: [{ type: "image", mimeType: "image/png", data: "QUJD" }],
+  });
+  const getEntry = t.mock.method(manager, "getEntry");
+  const branch = t.mock.method(manager, "getBranch");
+  assert.deepEqual(readLastMessage(manager, session, {}), {
+    session,
+    entryId: latest,
+    text: "current response",
+    offset: 0,
+    totalLength: 16,
+  });
+  assert.equal(branch.mock.callCount(), 0);
+  assert.deepEqual(
+    getEntry.mock.calls.map((call) => call.arguments),
+    [
+      [image, { images: "defer" }],
+      [latest, { images: "defer" }],
+    ],
+  );
+});
 
 nodeTest(
   "Intercom startup defers images when reading turn status and restoring inbound history",

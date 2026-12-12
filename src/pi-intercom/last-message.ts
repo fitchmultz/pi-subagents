@@ -12,50 +12,60 @@ import { safeLabel } from "./validation.ts";
 
 export type NativeHistory = Pick<ExtensionContext["sessionManager"], "getBranch">;
 type BranchEntry = ReturnType<NativeHistory["getBranch"]>[number];
+type LiveHistory = Pick<ExtensionContext["sessionManager"], "getLeafId"> & {
+  readonly getEntry: (id: string, options?: { images: "defer" }) => BranchEntry | undefined;
+};
 
-function completedResponse(
-  entries: readonly BranchEntry[],
-  entryId?: string,
-): { readonly id: string; readonly text: string } | undefined {
-  for (const entry of entries) {
+function* newestFirst(manager: NativeHistory | LiveHistory): Generator<BranchEntry> {
+  if (!("getLeafId" in manager)) {
+    // The parked child owner supplies only its captured branch.
+    yield* getDeferredBranch(manager).toReversed();
+    return;
+  }
+  let id = manager.getLeafId();
+  while (id !== null) {
+    const entry = manager.getEntry(id, { images: "defer" });
+    if (!entry) {
+      return;
+    }
+    yield entry;
+    id = entry.parentId;
+  }
+}
+
+function latestTurnFailure(entry: BranchEntry | undefined, pinnedId?: string) {
+  if (pinnedId !== undefined || entry?.type !== "message" || !safeLabel(entry.id)) {
+    return;
+  }
+  const error = getSanitizedAssistantError(entry.message);
+  return error === undefined ? undefined : { entryId: entry.id, error };
+}
+
+function lastResponse(manager: NativeHistory | LiveHistory, entryId?: string) {
+  let latest: BranchEntry | undefined;
+  let response: { id: string; text: string } | undefined;
+  for (const entry of newestFirst(manager)) {
+    if (entry.type !== "message" || entry.message.role !== "assistant") {
+      continue;
+    }
+    latest ??= entry;
     if (
-      entry.type === "message" &&
-      entry.message.role === "assistant" &&
       (entry.message.stopReason === "stop" || entry.message.stopReason === "length") &&
       (entryId === undefined || entry.id === entryId)
     ) {
-      return {
-        id: entry.id,
-        text: entry.message.content
-          .filter((part) => part.type === "text")
-          .map((part) => part.text)
-          .join("\n"),
-      };
+      const text = entry.message.content
+        .filter((part) => part.type === "text")
+        .map((part) => part.text)
+        .join("\n");
+      response = { id: entry.id, text };
+      break;
     }
   }
-  return;
-}
-
-function latestTurnFailure(
-  entries: readonly BranchEntry[],
-  pinnedId?: string,
-  afterId?: string,
-): { readonly entryId: string; readonly error: string } | undefined {
-  if (pinnedId !== undefined) {
-    return;
-  }
-  const latest = entries.find(
-    (entry) => entry.type === "message" && entry.message.role === "assistant",
-  );
-  if (!latest || latest.id === afterId || latest.type !== "message" || !safeLabel(latest.id)) {
-    return;
-  }
-  const error = getSanitizedAssistantError(latest.message);
-  return error === undefined ? undefined : { entryId: latest.id, error };
+  return { response, latestTurnError: latestTurnFailure(latest, entryId) };
 }
 /** Reads finalized native history only; no model invocation or synthesized response. */
 export function readLastMessage(
-  manager: NativeHistory,
+  manager: NativeHistory | LiveHistory,
   session: SessionInfo,
   query: LastMessageQuery,
 ): LastMessageResult {
@@ -66,9 +76,7 @@ export function readLastMessage(
       error: "Invalid last response page: offset must be non-negative and limit must be 1–16384.",
     };
   }
-  const entries = getDeferredBranch(manager).toReversed();
-  const response = completedResponse(entries, query.entryId);
-  const latestTurnError = latestTurnFailure(entries, query.entryId, response?.id);
+  const { response, latestTurnError } = lastResponse(manager, query.entryId);
   const errorMeta = latestTurnError ? { latestTurnError } : {};
   if (!response) {
     return query.entryId !== undefined

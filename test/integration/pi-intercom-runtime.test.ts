@@ -109,6 +109,21 @@ nodeTest(
   },
 );
 
+nodeTest("streamed session lists keep every row across UTF-8 frame boundaries", async (t) => {
+  const fixture = await brokerFixture(t);
+  const client = await fixture.client("reader");
+  const cwd = "😀".repeat(100_000);
+  await fixture.client("first", { cwd });
+  await fixture.client("second", { cwd });
+  await fixture.client("third", { cwd });
+  const rows = await client.listSessions();
+  assert.deepEqual(
+    rows.map((peer) => peer.name),
+    ["reader", "first", "second", "third"],
+  );
+  assert.ok(rows.slice(1).every((peer) => peer.cwd === cwd));
+});
+
 nodeTest("invalid presence updates cannot poison peer session lists", async (t) => {
   const fixture = await brokerFixture(t);
   const bad = await fixture.client("bad-presence-peer");

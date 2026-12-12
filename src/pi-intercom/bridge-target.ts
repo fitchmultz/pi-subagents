@@ -1,13 +1,14 @@
-import { resolveSessionTarget, formatSessionTarget, nativePeerId } from "./session-targets.ts";
+import { resolveSessionTarget, sessionTargetFormatter, nativePeerId } from "./session-targets.ts";
 import { Fault } from "./bridge-protocol.ts";
 import type { SessionInfo } from "./types.ts";
 
 export function bridgeSessionList(
   peers: readonly SessionInfo[],
 ): readonly (SessionInfo & { readonly target: string })[] {
+  const target = sessionTargetFormatter(peers);
   return peers.map((entry) => ({
     ...entry,
-    target: formatSessionTarget(entry, peers),
+    target: target(entry),
   }));
 }
 

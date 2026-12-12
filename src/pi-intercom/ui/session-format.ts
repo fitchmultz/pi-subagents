@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import type { SessionInfo } from "../types.ts";
 import type { IntercomSessionScope } from "../runtime-types.ts";
 import type { DeviceListing } from "../devices.ts";
-import { filterProjectSessions, formatSessionTarget } from "../session-targets.ts";
+import { filterProjectSessions, sessionTargetFormatter } from "../session-targets.ts";
 const PACKAGE_ROOT = fileURLToPath(new URL("../../../", import.meta.url));
 function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
@@ -81,7 +81,7 @@ interface RowOptions {
   readonly currentCwd?: string;
   readonly self: boolean;
   readonly duplicates: ReadonlySet<string>;
-  readonly allSessions: readonly SessionInfo[];
+  readonly target: ReturnType<typeof sessionTargetFormatter>;
   readonly now: number;
   readonly device?: string;
 }
@@ -116,7 +116,7 @@ function row(session: SessionInfo, options: RowOptions): string {
     session.name !== undefined &&
     session.name !== "" &&
     options.duplicates.has(session.name.toLowerCase());
-  const target = `${formatSessionTarget(session, options.allSessions)}${at}`;
+  const target = `${options.target(session)}${at}`;
   const tags = [
     location(session, options),
     session.status,
@@ -262,7 +262,7 @@ export function formatSessionListSections(
   const options = {
     currentCwd: current.cwd,
     duplicates: duplicateNames(allSessions),
-    allSessions,
+    target: sessionTargetFormatter(allSessions),
     now: Date.now(),
   };
   const blockView: BlockView = {
@@ -301,7 +301,12 @@ function deviceBlock(listing: DeviceListing, query: string): string {
   if (sessions.length === 0) {
     return `**Main sessions on ${device} (0):** no Pi session is connected there.`;
   }
-  const options = { self: false, duplicates: duplicateNames(sessions), allSessions: sessions, now };
+  const options = {
+    self: false,
+    duplicates: duplicateNames(sessions),
+    target: sessionTargetFormatter(sessions),
+    now,
+  };
   const peers = matching(byProjectThenName(sessions), withoutDevice(query, device));
   const count =
     query === ""

@@ -8,7 +8,7 @@ export async function resolveConnectedTarget(
   name: string,
   at = "",
 ): Promise<string | null> {
-  const sessions = await active.listSessions();
+  const sessions = await active.listSessions(name.trim());
   const resolution = resolveSessionTarget(sessions, name);
   if (resolution.status === "found" && resolution.target) {
     return resolution.target.id;
