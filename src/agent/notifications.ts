@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { completionReceipts, escalationReceipts, noteReceipts } from "./receipts.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { journalStamp } from "../shared/native-journal.ts";
-import { errorMessage } from "../shared/unknown.ts";
+import { errorMessage, isRecord } from "../shared/unknown.ts";
 import {
   escalationResolutionSchema,
   type Escalation,
@@ -499,12 +499,38 @@ function completedRun(
   }
   return { id, ...order, loaded };
 }
+// Resource pressure and interrupted I/O can clear without changing any watched path.
+const transientIO = new Set([
+  "EAGAIN",
+  "EBUSY",
+  "EDQUOT",
+  "EINTR",
+  "EIO",
+  "EMFILE",
+  "ENFILE",
+  "ENOMEM",
+  "ENOSPC",
+  "ESTALE",
+  "ETIMEDOUT",
+]);
+function retryableIO(error: unknown): boolean {
+  // JSON projection wraps read errors in a SyntaxError with the original cause.
+  const failure = error instanceof SyntaxError ? error.cause : error;
+  return isRecord(failure) && typeof failure.code === "string" && transientIO.has(failure.code);
+}
+
+interface PartialScan {
+  readonly kind: "partial";
+  readonly error: Error;
+  readonly retry: boolean;
+}
+
 function completed(
   base: string,
   owner: string,
   awaited: Set<string>,
   unfinished: Launch[],
-): { runs: Completed[]; repairs: Set<string>; readError: Error | undefined } {
+): { runs: Completed[]; repairs: Set<string>; failure: PartialScan | undefined } {
   const key = JSON.stringify([base, owner]);
   const scan = {
     base,
@@ -512,7 +538,7 @@ function completed(
     known: settledRuns.get(key) ?? new Map<string, Settled>(),
     settled: new Map<string, Settled>(),
   };
-  let readError: Error | undefined;
+  let failure: PartialScan | undefined;
   const repairs = new Set<string>();
   const runs = list(base).flatMap((id) => {
     let run;
@@ -522,7 +548,14 @@ function completed(
       const directory = runDirectory(base, id);
       repairs.add(path.join(directory, "launch.json"));
       repairs.add(path.join(directory, "result.json"));
-      readError ??= error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`);
+      const retry = retryableIO(error);
+      if (!failure || (retry && !failure.retry)) {
+        failure = {
+          kind: "partial",
+          error: error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`),
+          retry,
+        };
+      }
       return [];
     }
     if ("unfinished" in run) {
@@ -546,7 +579,7 @@ function completed(
     }
     return a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
   });
-  return { runs, repairs, readError };
+  return { runs, repairs, failure };
 }
 export interface CompletionInventory {
   readonly kind: "complete";
@@ -560,7 +593,7 @@ interface Reconciliation {
   readonly awaited: ReadonlySet<string>;
   /** Repair hints keep watches armed, not idle conversations alive. */
   readonly watchPaths: ReadonlySet<string>;
-  readonly outcome: CompletionInventory | { readonly kind: "partial"; readonly error: Error };
+  readonly outcome: CompletionInventory | PartialScan;
 }
 export function notifications(
   source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
@@ -573,7 +606,7 @@ export function notifications(
   const unfinished: Launch[] = [];
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
-  const { runs, repairs, readError } = completed(base, owner, awaited, unfinished);
+  const { runs, repairs, failure } = completed(base, owner, awaited, unfinished);
   notices.push(
     ...pendingOverseerNotices(receiptSource, {
       base,
@@ -606,13 +639,8 @@ export function notifications(
       notices.push(notification(base, loaded.launch, loaded.result));
     }
   }
-  if (readError) {
-    return {
-      notices,
-      awaited,
-      watchPaths: awaited.union(repairs),
-      outcome: { kind: "partial", error: readError },
-    };
+  if (failure) {
+    return { notices, awaited, watchPaths: awaited.union(repairs), outcome: failure };
   }
   const completedIds = new Set(runs.map((run) => run.id));
   return {

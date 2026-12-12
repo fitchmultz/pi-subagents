@@ -323,12 +323,7 @@ export class AgyAgentOwner {
     const before = new Map(tracked().map((file) => [file, pathStamp(file)]));
     const reconciled = this.reconcile();
     this.observed = new Map(tracked().map((file) => [file, before.get(file) ?? ""]));
-    const next = this.watches.update(this.base, this.inputs);
-    if (!reconciled || next === "poll") {
-      this.schedule.pollIn(200);
-    } else if (next === "rescan") {
-      this.wake();
-    }
+    this.schedule.afterScan(reconciled, this.watches.update(this.base, this.inputs));
     this.refreshProbe();
   };
 
@@ -349,7 +344,7 @@ export class AgyAgentOwner {
       }
       if (outcome.kind === "partial") {
         this.reportScanError(outcome.error);
-        return true;
+        return !outcome.retry;
       }
       this.reporter.recover("agy-completion-scan");
       try {
@@ -388,7 +383,7 @@ export class AgyAgentOwner {
     }
     this.generation = nextGeneration;
     this.unsubscribeInventory = subscribeInventory(this.base, () => this.wake());
-    this.schedule.pollIn(200);
+    this.schedule.pollIn();
   }
 
   private async ensureAttached(): Promise<void> {

@@ -1,6 +1,11 @@
+import type { CompletionWatches } from "./completion-watches.ts";
+
+const pollMs = 200;
+
 /** The three timer kinds completion reconciliation uses, cleared together by their owner. */
 export class CompletionSchedule {
   private poll?: NodeJS.Timeout | undefined;
+  private retryMs = pollMs;
   private hint?: NodeJS.Immediate | undefined;
   private probe?: NodeJS.Timeout | undefined;
   private probeMs?: number | undefined;
@@ -21,9 +26,22 @@ export class CompletionSchedule {
     clearTimeout(this.poll);
     this.poll = undefined;
   }
-  pollIn(ms: number): void {
+  pollIn(ms = pollMs): void {
     this.cancelPoll();
     this.poll = setTimeout(this.scan, ms).unref();
+  }
+  afterScan(reconciled: boolean, next: ReturnType<CompletionWatches["update"]>): void {
+    if (reconciled) {
+      this.retryMs = pollMs;
+    }
+    if (next === "poll") {
+      this.pollIn();
+    } else if (!reconciled) {
+      this.pollIn(this.retryMs);
+      this.retryMs = Math.min(15_000, this.retryMs * 2);
+    } else if (next === "rescan") {
+      this.wake();
+    }
   }
   /** Recovers change hints the operating system dropped. */
   probeIn(ms: number): void {
@@ -36,6 +54,7 @@ export class CompletionSchedule {
   }
   cancel(): void {
     this.cancelPoll();
+    this.retryMs = pollMs;
     clearInterval(this.probe);
     this.probe = undefined;
     this.probeMs = undefined;

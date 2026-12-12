@@ -47,7 +47,7 @@ export class CompletionCoordinator {
       }
       this.wake();
     });
-    this.schedule.pollIn(200);
+    this.schedule.pollIn();
   }
 
   getObserver(): Promise<Observer | undefined> {
@@ -96,12 +96,7 @@ export class CompletionCoordinator {
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
     const reconciled = this.reconcile(this.binding);
     this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
-    const next = this.watches.update(base, this.inputs);
-    if (!reconciled || next === "poll") {
-      this.schedule.pollIn(200);
-    } else if (next === "rescan") {
-      this.wake();
-    }
+    this.schedule.afterScan(reconciled, this.watches.update(base, this.inputs));
     this.observer?.scan();
     this.refreshProbe();
   };
@@ -119,6 +114,7 @@ export class CompletionCoordinator {
           this.inputs = new Set([...watchPaths, ...observerInputs(base, outcome.unfinished)]);
         }
       } else {
+        reconciled = !outcome.retry;
         failure = errorText(outcome.error);
       }
       deliver(this.pi, context, notices);

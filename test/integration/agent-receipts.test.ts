@@ -13,7 +13,8 @@ import {
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
-import { spy, stub } from "sinon";
+import { match, spy, stub } from "sinon";
+import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import agents from "../../src/agent/index.ts";
 import {
   completionDelivery,
@@ -24,6 +25,9 @@ import {
 } from "../../src/agent/notifications.ts";
 import { ownerDirectory, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
+import { AgyAgentOwner } from "../../src/pi-intercom/agy/agent-runs.ts";
+import { agyPeerId } from "../../src/pi-intercom/agy/paths.ts";
+import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
@@ -68,6 +72,102 @@ async function fixture(t: TestContext, content = "Publish native fixture history
   return { ...native, manager, file, launch };
 }
 
+for (const kind of ["native", "agy"]) {
+  nodeTest(`${kind} retries transient accounting writes without a file edit`, async (t) => {
+    const h = await fixture(t);
+    const child = await fixture(t);
+    const owner = kind === "agy" ? agyPeerId(h.launch.owner) : h.launch.owner;
+    const base = ownerDirectory(getPiAgentDir(), owner);
+    const delivered: string[] = [];
+    const coordinator =
+      kind === "agy"
+        ? new AgyAgentOwner({
+            owner,
+            cwd: () => h.launch.cwd,
+            deliverNotice: (notice, callbacks) => {
+              delivered.push(notice.id);
+              callbacks.commit();
+              return Promise.resolve();
+            },
+          })
+        : new CompletionCoordinator(h.pi, new BackgroundReporter(() => h.context), () => {
+            throw new Error("Headless fixture should not load the observer");
+          });
+    t.after(async () => {
+      await coordinator.close();
+      fs.rmSync(base, { recursive: true, force: true });
+    });
+    fs.mkdirSync(base, { recursive: true });
+    const ledger = path.join(base, "agy-receipts.json");
+    if (coordinator instanceof AgyAgentOwner) {
+      write(ledger, { version: 1, completions: ["old"], escalations: [], notes: [] });
+      await coordinator.runs({ action: "list" });
+    } else {
+      coordinator.start({ base, owner, context: h.context, host: undefined });
+    }
+    const baseline = child.manager.getEntries().map((entry) => entry.id);
+    const terminalCandidate = child.manager.appendCustomEntry("fixture", {});
+    for (const id of ["bad", "healthy", "pending"]) {
+      write(path.join(base, id, "launch.json"), {
+        ...h.launch,
+        id,
+        rootId: id,
+        owner,
+        sessionFile: child.file,
+        sessionId: child.manager.getSessionId(),
+      });
+    }
+    fs.writeFileSync(path.join(base, "bad", "result.json"), "{");
+    const result = { owner, status: "completed", endedAt: 2 };
+    write(path.join(base, "healthy", "result.json"), { ...result, id: "healthy" });
+    const pending = path.join(base, "pending", "result.json");
+    write(pending, {
+      ...result,
+      id: "pending",
+      accountingPending: { baseline, terminalCandidate },
+    });
+    const rename = stub(fs, "renameSync").callThrough();
+    const repair = rename.withArgs(match.any, pending);
+    const full = Object.assign(new Error("Disk full"), { code: "ENOSPC" });
+    repair.onFirstCall().throws(full);
+    repair.onSecondCall().throws(full);
+    syncBuiltinESMExports();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    try {
+      coordinator.scan();
+      assert.equal(repair.callCount, 1);
+      t.mock.timers.tick(200);
+      assert.equal(repair.callCount, 2, "retry without a filesystem hint");
+      t.mock.timers.tick(200);
+      assert.equal(repair.callCount, 2, "repeated write failures back off");
+      t.mock.timers.tick(200);
+      assert.equal(
+        record(JSON.parse(fs.readFileSync(pending, "utf8"))).terminalEntryId,
+        terminalCandidate,
+      );
+    } finally {
+      t.mock.timers.reset();
+      rename.restore();
+      syncBuiltinESMExports();
+    }
+    if (coordinator instanceof AgyAgentOwner) {
+      assert.deepEqual(record(JSON.parse(fs.readFileSync(ledger, "utf8"))).completions, [
+        "old",
+        "healthy",
+        "pending",
+      ]);
+    } else {
+      await h.session.waitForIdle();
+      for (const entry of h.manager.getEntries()) {
+        if (entry.type === "custom_message" && entry.customType === "agent-completion") {
+          delivered.push(String(record(entry.details).id));
+        }
+      }
+    }
+    assert.deepEqual(delivered, ["healthy", "pending"]);
+  });
+}
+
 nodeTest(
   "partial scans return healthy notices and repair paths without an inventory",
   async (t) => {
@@ -92,12 +192,27 @@ nodeTest(
     );
     assert.equal(outcome.kind, "partial");
     assert.ok(outcome.error instanceof SyntaxError);
+    assert.equal(outcome.retry, false);
     assert.ok(watchPaths.has(broken));
     assert.ok(watchPaths.has(path.join(base, "bad", "launch.json")));
     const active = path.join(base, "unfinished", "result.json");
     assert.ok(watchPaths.has(active));
     assert.ok(awaited.has(active));
     assert.ok(!awaited.has(broken));
+
+    // The JSON projection wraps read faults in SyntaxError too.
+    const read = stub(fs, "readSync").callThrough();
+    read.onFirstCall().throws(Object.assign(new Error("read failed"), { code: "EIO" }));
+    syncBuiltinESMExports();
+    try {
+      const { outcome: failed } = notifications(h.context, base, owner);
+      assert.equal(failed.kind, "partial");
+      assert.ok(failed.error instanceof SyntaxError);
+      assert.equal(failed.retry, true);
+    } finally {
+      read.restore();
+      syncBuiltinESMExports();
+    }
   },
 );
 
@@ -543,6 +658,7 @@ nodeTest(
       const { notices, outcome } = notifications(h.context, base, h.launch.owner);
       assert.deepEqual(notices, []);
       assert.equal(outcome.kind, "partial");
+      assert.equal(outcome.retry, false, "bad JSON and foreign identities need file repairs");
       return outcome.error;
     };
     assert.deepEqual(scan(), [], "settled history is observed after native publication");
