@@ -323,12 +323,13 @@ export class AgyAgentOwner {
     let reconciled = true;
     let reconciliation: Reconciliation | undefined;
     try {
-      reconciliation = notifications(this.receipts, this.base, this.owner);
+      reconciliation = notifications(this.receipts, this.base, this.owner, (notices) => {
+        for (const notice of notices) {
+          this.dispatchNotice(notice);
+        }
+      });
       this.inputs = reconciliation.awaited;
       this.statusPublisher.sync(reconciliation.unfinished);
-      for (const notice of reconciliation.notices) {
-        this.dispatchNotice(notice);
-      }
       this.reporter.recover("agy-completion-scan");
     } catch (error) {
       reconciled = false;

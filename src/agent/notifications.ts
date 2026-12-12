@@ -4,6 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { completionReceipts, escalationReceipts, noteReceipts } from "./receipts.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { journalStamp } from "../shared/native-journal.ts";
+import { errorMessage } from "../shared/unknown.ts";
 import {
   escalationResolutionSchema,
   type Escalation,
@@ -503,7 +504,7 @@ function completed(
   owner: string,
   awaited: Set<string>,
   unfinished: Launch[],
-): Completed[] {
+): { runs: Completed[]; readError: Error | undefined } {
   const key = JSON.stringify([base, owner]);
   const scan = {
     base,
@@ -511,8 +512,15 @@ function completed(
     known: settledRuns.get(key) ?? new Map<string, Settled>(),
     settled: new Map<string, Settled>(),
   };
+  let readError: Error | undefined;
   const runs = list(base).flatMap((id) => {
-    const run = completedRun(scan, id);
+    let run;
+    try {
+      run = completedRun(scan, id);
+    } catch (error) {
+      readError ??= error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`);
+      return [];
+    }
     if ("unfinished" in run) {
       awaited.add(path.join(runDirectory(base, id), "result.json"));
       unfinished.push(run.unfinished);
@@ -528,12 +536,13 @@ function completed(
   if (settledRuns.size > 8) {
     settledRuns.delete(settledRuns.keys().next().value ?? key);
   }
-  return runs.sort((a, b) => {
+  runs.sort((a, b) => {
     if (a.endedAt !== b.endedAt) {
       return a.endedAt - b.endedAt;
     }
     return a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
   });
+  return { runs, readError };
 }
 export interface Reconciliation {
   readonly notices: Completion[];
@@ -547,6 +556,7 @@ export function notifications(
   source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
   base: string,
   owner: string,
+  dispatch?: (notices: readonly Completion[]) => void,
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
@@ -554,7 +564,7 @@ export function notifications(
   const unfinished: Launch[] = [];
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
-  const runs = completed(base, owner, awaited, unfinished);
+  const { runs, readError } = completed(base, owner, awaited, unfinished);
   const completedIds = new Set(runs.map((run) => run.id));
   notices.push(
     ...pendingOverseerNotices(receiptSource, {
@@ -587,6 +597,11 @@ export function notifications(
     if (loaded.result !== undefined) {
       notices.push(notification(base, loaded.launch, loaded.result));
     }
+  }
+  // Dispatch readable siblings, but never return a partial inventory for status or receipt pruning.
+  dispatch?.(notices);
+  if (readError) {
+    throw readError;
   }
   return { notices, awaited, unfinished, completedIds, liveEscalations, liveNotes };
 }

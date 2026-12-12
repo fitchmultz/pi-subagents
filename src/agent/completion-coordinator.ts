@@ -110,12 +110,13 @@ export class CompletionCoordinator {
     let reconciled = true;
     let showInventory = false;
     try {
-      const { notices, awaited, unfinished } = notifications(context, base, owner);
+      const { awaited, unfinished } = notifications(context, base, owner, (notices) =>
+        deliver(this.pi, context, notices),
+      );
       showInventory = interactive && unfinished.length > 0;
       this.inputs = showInventory
         ? new Set([...awaited, ...observerInputs(base, unfinished)])
         : awaited;
-      deliver(this.pi, context, notices);
       this.reporter.recover("completion-scan");
     } catch (error) {
       reconciled = false;
