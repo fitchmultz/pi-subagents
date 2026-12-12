@@ -186,21 +186,39 @@ function optionalLaunchFields(options: {
   };
 }
 
+function togglesClaudeThinking(
+  model: NonNullable<ExtensionContext["model"]>,
+  previous: ThinkingLevel,
+  next: ThinkingLevel,
+): boolean {
+  // Anthropic drops effort markers when thinking is disabled. Models with
+  // off: null stay in adaptive mode, even when the caller requests "off".
+  return (
+    model.api === "anthropic-messages" &&
+    model.reasoning &&
+    model.thinkingLevelMap?.off !== null &&
+    (previous === "off") !== (next === "off")
+  );
+}
+
 function mayInvalidateCacheOnThinkingChange(
   registry: ModelRegistryView | undefined,
-  provider: string,
-  modelId: string,
+  { provider, id }: { provider: string; id: string },
+  previous: ThinkingLevel,
+  next: ThinkingLevel,
 ): boolean {
-  // ChatGPT sign-in cannot use OpenAI's mid-conversation effort updates.
-  // Rotation may select a sign-in route even when the catalog advertises them.
+  // Rotation can select ChatGPT sign-in even when the catalog advertises effort updates.
   if (registry === undefined || provider === "chatgpt-rotate") {
     return true;
   }
-  const model = registry.find(provider, modelId);
+  const model = registry.find(provider, id);
   if (model === undefined || (provider === "openai" && registry.isUsingOAuth(model))) {
     return true;
   }
-  return recordAt(model, "compat")?.supportsMidConvoEffort !== true;
+  return (
+    recordAt(model, "compat")?.supportsMidConvoEffort !== true ||
+    togglesClaudeThinking(model, previous, next)
+  );
 }
 
 export function continuationThinkingDiagnostics(options: {
@@ -214,7 +232,14 @@ export function continuationThinkingDiagnostics(options: {
   if (nextThinking === undefined || nextThinking === previousThinking) {
     return [];
   }
-  if (!mayInvalidateCacheOnThinkingChange(ctx?.modelRegistry, provider, modelId)) {
+  if (
+    !mayInvalidateCacheOnThinkingChange(
+      ctx?.modelRegistry,
+      { provider, id: modelId },
+      previousThinking,
+      nextThinking,
+    )
+  ) {
     return [];
   }
   return [
@@ -244,8 +269,9 @@ function reportForkCacheDiagnostics(options: {
     selection.thinking !== parentThinking &&
     mayInvalidateCacheOnThinkingChange(
       context.modelRegistry,
-      selection.model.provider,
-      selection.model.id,
+      selection.model,
+      parentThinking,
+      selection.thinking,
     )
   ) {
     onDiagnostic(

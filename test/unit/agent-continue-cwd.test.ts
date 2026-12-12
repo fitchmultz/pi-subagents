@@ -739,7 +739,24 @@ nodeTest(
       compat: { supportsMidConvoEffort: true },
     };
     const openai = { ...codexMidEffortModel, provider: "openai", api: "openai-responses" };
-    const models = [geminiModel, codexMidEffortModel, chatgptRotateModel, openai];
+    const claude = {
+      ...baseModel,
+      provider: "anthropic",
+      id: "claude-opus-5",
+      api: "anthropic-messages",
+      reasoning: true,
+      thinkingLevelMap: {},
+      compat: { supportsMidConvoEffort: true },
+    };
+    const adaptiveOnly = { ...claude, id: "claude-opus-5-5", thinkingLevelMap: { off: null } };
+    const models = [
+      geminiModel,
+      codexMidEffortModel,
+      chatgptRotateModel,
+      openai,
+      claude,
+      adaptiveOnly,
+    ];
     const makeCtx = (parentModel: typeof geminiModel, oauth = false) => ({
       cwd: root,
       isProjectTrusted: () => true,
@@ -838,5 +855,29 @@ nodeTest(
     assert.equal(warnings(chatgptRotateModel, false).length, 1);
     assert.equal(warnings(geminiModel, false).length, 1);
     assert.equal(warnings({ ...openai, id: "missing" }, false).length, 1);
+
+    const forkWarnings: string[] = [];
+    await prepareLaunch({
+      input: { prompt: "Disable thinking", context: "fork", thinking: "off" },
+      context: makeCtx(claude),
+      base,
+      owner: "owner-diag",
+      agentDir: root,
+      thinking: "high",
+      executionCwd: root,
+      onDiagnostic: (msg) => forkWarnings.push(msg),
+    });
+    assert.match(forkWarnings[0] ?? "", /Changing thinking \(high -> off\)/u);
+    assert.deepEqual(warnings(claude, false), []);
+    for (const model of [claude, adaptiveOnly]) {
+      const diagnostics = continuationThinkingDiagnostics({
+        provider: model.provider,
+        modelId: model.id,
+        previousThinking: "off",
+        nextThinking: "high",
+        ctx: makeCtx(model),
+      });
+      assert.equal(diagnostics.length, model === claude ? 1 : 0);
+    }
   },
 );
