@@ -115,54 +115,58 @@ nodeTest(
   },
 );
 
-nodeTest("streamed session lists batch rows across UTF-8 frame boundaries", async (t) => {
-  const fixture = await brokerFixture(t);
-  const reader = net.connect(prepareBrokerSocketPath());
-  t.after(() => {
-    reader.destroy();
-  });
-  await once(reader, "connect");
-  // Several frames can arrive in one socket read. Queue them before sending.
-  const frames = on(reader, "frame", { close: ["close"] });
-  const nextFrame = async () => record(array((await frames.next()).value)[0]);
-  reader.on(
-    "data",
-    createMessageReader(
-      (value) => reader.emit("frame", value),
-      (error) => reader.destroy(error),
-    ),
-  );
-  writeMessage(reader, {
-    type: "register",
-    session: { name: "reader", cwd: "/reader", model: "fixture" },
-  });
-  assert.equal((await nextFrame()).type, "registered");
-  const cwd = "😀".repeat(100_000);
-  await fixture.client("first", { cwd });
-  await fixture.client("second", { cwd });
-  await fixture.client("third", { cwd });
-  const requestId = "utf8-batches";
-  writeMessage(reader, { type: "list", requestId, stream: true });
-  const batches = [];
-  let frame = await nextFrame();
-  while (frame.more === true) {
-    assert.equal(frame.type, "sessions");
-    assert.equal(frame.requestId, requestId);
-    batches.push(records(frame.sessions));
-    frame = await nextFrame();
-  }
-  assert.deepEqual(frame, { type: "sessions", requestId, more: false, sessions: [] });
-  assert.deepEqual(
-    batches.map((batch) => batch.length),
-    [3, 1],
-  );
-  const rows = batches.flat();
-  assert.deepEqual(
-    rows.map((peer) => peer.name),
-    ["reader", "first", "second", "third"],
-  );
-  assert.ok(rows.slice(1).every((peer) => peer.cwd === cwd));
-});
+nodeTest(
+  "streamed session lists batch rows across UTF-8 frame boundaries",
+  { timeout: 10_000 },
+  async (t) => {
+    const fixture = await brokerFixture(t);
+    const reader = net.connect(prepareBrokerSocketPath());
+    t.after(() => {
+      reader.destroy();
+    });
+    await once(reader, "connect");
+    // Several frames can arrive in one socket read. Queue them before sending.
+    const frames = on(reader, "frame", { close: ["close"] });
+    const nextFrame = async () => record(array((await frames.next()).value)[0]);
+    reader.on(
+      "data",
+      createMessageReader(
+        (value) => reader.emit("frame", value),
+        (error) => reader.destroy(error),
+      ),
+    );
+    writeMessage(reader, {
+      type: "register",
+      session: { name: "reader", cwd: "/reader", model: "fixture" },
+    });
+    assert.equal((await nextFrame()).type, "registered");
+    const cwd = "😀".repeat(100_000);
+    await fixture.client("first", { cwd });
+    await fixture.client("second", { cwd });
+    await fixture.client("third", { cwd });
+    const requestId = "utf8-batches";
+    writeMessage(reader, { type: "list", requestId, stream: true });
+    const batches = [];
+    let frame = await nextFrame();
+    while (frame.more === true) {
+      assert.equal(frame.type, "sessions");
+      assert.equal(frame.requestId, requestId);
+      batches.push(records(frame.sessions));
+      frame = await nextFrame();
+    }
+    assert.deepEqual(frame, { type: "sessions", requestId, more: false, sessions: [] });
+    assert.deepEqual(
+      batches.map((batch) => batch.length),
+      [3, 1],
+    );
+    const rows = batches.flat();
+    assert.deepEqual(
+      rows.map((peer) => peer.name),
+      ["reader", "first", "second", "third"],
+    );
+    assert.ok(rows.slice(1).every((peer) => peer.cwd === cwd));
+  },
+);
 
 nodeTest("invalid presence updates cannot poison peer session lists", async (t) => {
   const fixture = await brokerFixture(t);
