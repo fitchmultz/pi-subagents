@@ -1418,6 +1418,25 @@ nodeTest(
         await ids(legacy),
         new Set([main.sessionId, otherMain.sessionId, legacy.sessionId]),
       );
+      const candidates = async (target: string) =>
+        (await child.listSessions(target)).map((peer) => peer.id);
+      assert.deepEqual(await candidates("WORKER"), [sibling.sessionId]);
+      assert.deepEqual(await candidates(text(otherMain.sessionId)), []);
+      assert.deepEqual(await candidates(text(sibling.sessionId).slice(0, 16)), [sibling.sessionId]);
+      child.updatePresence({ name: "worker" });
+      // Recovery hints for either kind of ambiguity need all visible names and IDs.
+      assert.deepEqual(await candidates("worker"), [
+        main.sessionId,
+        child.sessionId,
+        sibling.sessionId,
+      ]);
+      assert.deepEqual(await candidates("pi-"), [
+        main.sessionId,
+        child.sessionId,
+        sibling.sessionId,
+      ]);
+      child.updatePresence({ name: "child-a" });
+      assert.deepEqual(await candidates("worker"), [sibling.sessionId]);
       const delivered = once(sibling, "message");
       const receipt = await child.send("worker", { text: "visible sibling only" });
       assert.equal(receipt.delivered, true, "hidden duplicate names must not create ambiguity");

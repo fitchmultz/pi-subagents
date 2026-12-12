@@ -30,6 +30,19 @@ nodeTest("formatSessionTarget returns the shortest safe prefix across ids and na
   assert.equal(formatSessionTarget(sessions[1], sessions), "abcdefgi");
 });
 
+nodeTest("filtered lists disambiguate both neighboring IDs and names outside the view", () => {
+  const peer = (id: string, name: string) => ({ id, name, cwd: "/repo", model: "fixture" });
+  const rows = [
+    peer("abcDEF01234-5", "middle"),
+    peer("abcdef01235-6", "right"),
+    peer("abcdef0122-4", "left"),
+    peer("owner-id", "ABCDEF01234"),
+  ];
+  const listing = formatSessionListSections(rows, "owner-id", { query: "middle" });
+  assert.match(listing, /middle \(abcDEF01234-\)/);
+  assert.doesNotMatch(listing, /left|right/);
+});
+
 nodeTest("targetDisplayName adds a safe target when a name collides with another id prefix", () => {
   assert.equal(targetDisplayName(sessions[2], sessions), "abcdefgh (xyz00000)");
 });

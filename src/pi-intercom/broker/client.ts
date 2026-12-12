@@ -445,8 +445,9 @@ export class IntercomClient extends EventEmitter {
     }
   }
 
-  listSessions(): Promise<SessionInfo[]> {
-    return this.requestSessions();
+  /** A resolution hint lets the broker omit unrelated rows on a unique match. */
+  listSessions(resolveTarget?: string): Promise<SessionInfo[]> {
+    return this.requestSessions(resolveTarget);
   }
 
   async last(to: string, query: LastMessageQuery = {}): Promise<LastMessageResult> {
@@ -472,7 +473,7 @@ export class IntercomClient extends EventEmitter {
     writeMessage(this.requireActiveSocket(), { type: "last_response", requestId, result });
   }
 
-  private requestSessions(): Promise<SessionInfo[]> {
+  private requestSessions(resolveTarget?: string): Promise<SessionInfo[]> {
     let socket: net.Socket;
     try {
       socket = this.requireActiveSocket();
@@ -493,7 +494,7 @@ export class IntercomClient extends EventEmitter {
         () => Object.assign(new Error("List sessions timeout"), { code: "list_timeout" }),
       );
       try {
-        writeMessage(socket, { type: "list", requestId, stream: true });
+        writeMessage(socket, { type: "list", requestId, stream: true, resolveTarget });
       } catch (error) {
         this.pendingLists.take(requestId)?.reject(toError(error));
       }

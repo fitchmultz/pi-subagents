@@ -138,23 +138,36 @@ function normalizedNames(sessions: readonly TargetIdentity[]): Set<string> {
   );
 }
 
+/** In lexical order, a shared ID prefix must also occur on an immediate neighbor. */
+export function sessionTargetFormatter(allSessions: readonly TargetIdentity[]) {
+  const ids = allSessions.map((candidate) => candidate.id.toLowerCase()).sort();
+  const positions = new Map(ids.map((id, index) => [id, index]));
+  const names = normalizedNames(allSessions);
+  return (session: TargetIdentity): string => {
+    const id = session.id.toLowerCase();
+    const index = positions.get(id);
+    if (index === undefined) {
+      return session.id;
+    }
+    for (let length = MIN_SESSION_TARGET_PREFIX_LENGTH; length < session.id.length; length += 1) {
+      const prefix = id.slice(0, length);
+      if (
+        ids[index - 1]?.startsWith(prefix) !== true &&
+        ids[index + 1]?.startsWith(prefix) !== true &&
+        !names.has(prefix)
+      ) {
+        return session.id.slice(0, length);
+      }
+    }
+    return session.id;
+  };
+}
+
 export function formatSessionTarget(
   session: TargetIdentity,
   allSessions: readonly TargetIdentity[] = [session],
 ): string {
-  const ids = allSessions.map((candidate) => candidate.id.toLowerCase());
-  const names = normalizedNames(allSessions);
-  const id = session.id.toLowerCase();
-
-  for (let length = MIN_SESSION_TARGET_PREFIX_LENGTH; length < session.id.length; length += 1) {
-    const prefix = id.slice(0, length);
-    const uniqueIdPrefix = ids.filter((candidateId) => candidateId.startsWith(prefix)).length === 1;
-    if (uniqueIdPrefix && !names.has(prefix)) {
-      return session.id.slice(0, length);
-    }
-  }
-
-  return session.id;
+  return sessionTargetFormatter(allSessions)(session);
 }
 
 /** `at` is the `@device` ending of each target when another device will print the options. */
@@ -163,10 +176,11 @@ export function formatTargetOptions(
   allSessions: readonly TargetIdentity[] = sessions,
   at = "",
 ): string {
+  const target = sessionTargetFormatter(allSessions);
   return sessions
     .map(
       (session) =>
-        `${session.name === undefined || session.name === "" ? shortSessionId(session.id) : session.name} → ${formatSessionTarget(session, allSessions)}${at}`,
+        `${session.name === undefined || session.name === "" ? shortSessionId(session.id) : session.name} → ${target(session)}${at}`,
     )
     .join(", ");
 }

@@ -7,7 +7,14 @@ import { brokerPackageVersion, compareVersions, isBrokerVersion } from "./versio
 import { prepareHandoff, sendParked } from "./handoff.ts";
 import { join } from "path";
 import { randomUUID } from "crypto";
-import { writeMessage, validateIntercomMessageSize } from "./framing.ts";
+import {
+  frameSizeError,
+  intercomMessageSizeBytes,
+  MAX_FRAME_SIZE_BYTES,
+  writeMessage,
+  validateIntercomMessageSize,
+} from "./framing.ts";
+import { resolveSessionTarget } from "../session-targets.ts";
 import { getBrokerRuntimeDir, prepareBrokerSocketPath } from "./paths.ts";
 import { BrokerPublication, candidatePaths, reapCandidates } from "./pid.ts";
 import {
@@ -75,23 +82,33 @@ function sessionListFrames(
   infos: readonly SessionInfo[],
   stream: boolean,
 ): BrokerMessage[] {
-  const frames: BrokerMessage[] = stream
-    ? [
-        ...infos.map((info) => ({
-          type: "sessions" as const,
-          requestId,
-          sessions: [info],
-          more: true,
-        })),
-        { type: "sessions", requestId, sessions: [], more: false },
-      ]
-    : [{ type: "sessions", requestId, sessions: infos }];
-  for (const frame of frames) {
-    const error = validateIntercomMessageSize(frame);
+  if (!stream) {
+    return [{ type: "sessions", requestId, sessions: infos }];
+  }
+  const frames: BrokerMessage[] = [];
+  const frame = { type: "sessions", requestId, more: true } as const;
+  const overhead = intercomMessageSizeBytes({ ...frame, sessions: [] });
+  let batch: SessionInfo[] = [];
+  let bytes = overhead;
+  for (const info of infos) {
+    const size = intercomMessageSizeBytes(info);
+    // Each row after the first adds one comma to the JSON array.
+    if (batch.length > 0 && bytes + 1 + size > MAX_FRAME_SIZE_BYTES) {
+      frames.push({ ...frame, sessions: batch });
+      batch = [];
+      bytes = overhead;
+    }
+    bytes += size + (batch.length > 0 ? 1 : 0);
+    const error = frameSizeError(bytes);
     if (error) {
       throw error;
     }
+    batch.push(info);
   }
+  if (batch.length > 0) {
+    frames.push({ ...frame, sessions: batch });
+  }
+  frames.push({ ...frame, sessions: [], more: false });
   return frames;
 }
 
@@ -375,7 +392,14 @@ class IntercomBroker {
       const infos = [...this.sessions.values()]
         .filter((entry) => canSeeSession(session.info, entry.info))
         .map((entry) => entry.info);
-      const frames = sessionListFrames(requestId, infos, msg.stream === true);
+      // Resolve only among visible peers. Ambiguity diagnostics need the entire
+      // snapshot to print safe prefixes; older brokers always send that snapshot.
+      const match =
+        typeof msg.resolveTarget === "string"
+          ? resolveSessionTarget(infos, msg.resolveTarget)
+          : undefined;
+      const rows = match?.status === "found" || match?.status === "none" ? match.matches : infos;
+      const frames = sessionListFrames(requestId, rows, msg.stream === true);
       for (const frame of frames) {
         writeMessage(socket, frame);
       }
