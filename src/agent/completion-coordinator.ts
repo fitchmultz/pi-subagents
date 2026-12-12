@@ -108,24 +108,30 @@ export class CompletionCoordinator {
   private reconcile({ base, context, owner }: AttachmentBinding): boolean {
     const interactive = context.mode === "tui";
     let reconciled = true;
-    let showInventory = false;
+    let showInventory = true;
+    let failure: string | undefined;
     try {
-      const { awaited, unfinished } = notifications(context, base, owner, (notices) =>
-        deliver(this.pi, context, notices),
-      );
-      showInventory = interactive && unfinished.length > 0;
-      this.inputs = showInventory
-        ? new Set([...awaited, ...observerInputs(base, unfinished)])
-        : awaited;
-      this.reporter.recover("completion-scan");
+      const { notices, awaited, outcome } = notifications(context, base, owner);
+      this.inputs = awaited;
+      if (outcome.kind === "complete") {
+        showInventory = outcome.unfinished.length > 0;
+        if (interactive && showInventory) {
+          this.inputs = new Set([...awaited, ...observerInputs(base, outcome.unfinished)]);
+        }
+      } else {
+        failure = errorText(outcome.error);
+      }
+      deliver(this.pi, context, notices);
     } catch (error) {
       reconciled = false;
-      this.reporter.report(
-        "completion-scan",
-        `Agent completion reconciliation: ${errorText(error)}`,
-      );
+      failure = errorText(error);
     }
-    if (this.observerLoading === undefined && interactive && (showInventory || !reconciled)) {
+    if (failure === undefined) {
+      this.reporter.recover("completion-scan");
+    } else {
+      this.reporter.report("completion-scan", `Agent completion reconciliation: ${failure}`);
+    }
+    if (this.observerLoading === undefined && interactive && showInventory) {
       // Idle sessions don't need a widget; /agents can still open saved history.
       void this.getObserver().catch((error: unknown) => {
         this.reporter.report("observer-load", `Agent observer: ${errorText(error)}`);

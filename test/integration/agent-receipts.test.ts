@@ -69,6 +69,36 @@ async function fixture(t: TestContext, content = "Publish native fixture history
 }
 
 nodeTest(
+  "partial scans return healthy notices and repair paths without an inventory",
+  async (t) => {
+    const h = await fixture(t);
+    const { owner } = h.launch;
+    const base = path.join(h.launch.cwd, "runs");
+    for (const id of ["bad", "healthy", "unfinished"]) {
+      write(path.join(base, id, "launch.json"), { ...h.launch, id, rootId: id });
+    }
+    const broken = path.join(base, "bad", "result.json");
+    fs.writeFileSync(broken, "{");
+    write(path.join(base, "healthy", "result.json"), {
+      id: "healthy",
+      owner,
+      status: "completed",
+      endedAt: 2,
+    });
+    const { notices, awaited, outcome } = notifications(h.context, base, owner);
+    assert.deepEqual(
+      notices.map((notice) => notice.id),
+      ["healthy"],
+    );
+    assert.equal(outcome.kind, "partial");
+    assert.ok(outcome.error instanceof SyntaxError);
+    assert.ok(awaited.has(broken));
+    assert.ok(awaited.has(path.join(base, "bad", "launch.json")));
+    assert.ok(awaited.has(path.join(base, "unfinished", "result.json")));
+  },
+);
+
+nodeTest(
   "non-blocking overseer notes deliver once without waking and completions deliver cleanly",
   async (t) => {
     const h = await fixture(t);
@@ -501,7 +531,17 @@ nodeTest(
       );
     assert.deepEqual(ids, ["z-original", "a-continuation"]);
 
-    const scan = () => notifications(h.context, base, h.launch.owner).notices;
+    const scan = () => {
+      const { notices, outcome } = notifications(h.context, base, h.launch.owner);
+      assert.equal(outcome.kind, "complete");
+      return notices;
+    };
+    const scanError = () => {
+      const { notices, outcome } = notifications(h.context, base, h.launch.owner);
+      assert.deepEqual(notices, []);
+      assert.equal(outcome.kind, "partial");
+      return outcome.error;
+    };
     assert.deepEqual(scan(), [], "settled history is observed after native publication");
     const opened = spy(fs, "openSync");
     const reads = spy(fs, "readSync");
@@ -528,7 +568,7 @@ nodeTest(
     const launchFile = path.join(base, "a-continuation", "launch.json");
     const savedLaunch = fs.readFileSync(launchFile, "utf8");
     write(launchFile, { ...record(JSON.parse(savedLaunch)), owner: "foreign" });
-    assert.throws(scan, /Missing saved launch or foreign run owner/);
+    assert.match(scanError().message, /Missing saved launch or foreign run owner/);
     fs.writeFileSync(launchFile, savedLaunch);
     assert.deepEqual(scan(), [], "restoring the warmed launch recovers without a second notice");
 
@@ -537,9 +577,9 @@ nodeTest(
     const stat = fs.statSync(resultFile);
     fs.writeFileSync(resultFile, settled.replace('"completed"', '"completed!'));
     fs.utimesSync(resultFile, stat.atime, stat.mtime);
-    assert.throws(scan, SyntaxError, "a same-size in-place edit is revalidated");
+    assert.ok(scanError() instanceof SyntaxError, "a same-size in-place edit is revalidated");
     write(resultFile, { id: "a-continuation", owner: "foreign", status: "completed", endedAt: 20 });
-    assert.throws(scan, /Foreign canonical result identity/);
+    assert.match(scanError().message, /Foreign canonical result identity/);
     write(resultFile, {
       id: "a-continuation",
       owner: h.launch.owner,

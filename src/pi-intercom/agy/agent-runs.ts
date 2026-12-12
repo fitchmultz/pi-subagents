@@ -14,8 +14,8 @@ import {
   notifications,
   release,
   type Completion,
+  type CompletionInventory,
   type ReceiptSource,
-  type Reconciliation,
 } from "../../agent/notifications.ts";
 import { activeOverseer } from "../../agent/overseer.ts";
 import { ParkedChildren } from "../../agent/parking.ts";
@@ -119,7 +119,7 @@ class AgyReceiptLedger implements ReceiptSource {
     this.save();
   }
 
-  prune(live: Pick<Reconciliation, "completedIds" | "liveEscalations" | "liveNotes">): void {
+  prune(live: CompletionInventory): void {
     this.ensureLoaded();
     if (this.completionMap.size === 0 && this.escalationSet.size === 0 && this.noteSet.size === 0) {
       return;
@@ -320,35 +320,7 @@ export class AgyAgentOwner {
     }
     const tracked = () => [this.base, ...this.inputs, ...this.statusPublisher.extraObservedPaths()];
     const before = new Map(tracked().map((file) => [file, pathStamp(file)]));
-    let reconciled = true;
-    let reconciliation: Reconciliation | undefined;
-    try {
-      reconciliation = notifications(this.receipts, this.base, this.owner, (notices) => {
-        for (const notice of notices) {
-          this.dispatchNotice(notice);
-        }
-      });
-      this.inputs = reconciliation.awaited;
-      this.statusPublisher.sync(reconciliation.unfinished);
-      this.reporter.recover("agy-completion-scan");
-    } catch (error) {
-      reconciled = false;
-      this.reporter.report(
-        "agy-completion-scan",
-        `Antigravity completion reconciliation: ${errorText(error)}`,
-      );
-    }
-    if (reconciliation !== undefined) {
-      try {
-        this.receipts.prune(reconciliation);
-        this.reporter.recover("agy-receipt");
-      } catch (error) {
-        this.reporter.report(
-          "agy-receipt",
-          `Antigravity completion receipt prune failed: ${errorText(error)}`,
-        );
-      }
-    }
+    const reconciled = this.reconcile();
     this.observed = new Map(tracked().map((file) => [file, before.get(file) ?? ""]));
     const next = this.watches.update(this.base, this.inputs);
     if (!reconciled || next === "poll") {
@@ -358,6 +330,44 @@ export class AgyAgentOwner {
     }
     this.refreshProbe();
   };
+
+  private reconcile(): boolean {
+    try {
+      const { notices, awaited, outcome } = notifications(this.receipts, this.base, this.owner);
+      this.inputs = awaited;
+      if (outcome.kind === "complete") {
+        this.statusPublisher.sync(outcome.unfinished);
+      }
+      for (const notice of notices) {
+        this.dispatchNotice(notice);
+      }
+      if (outcome.kind === "partial") {
+        this.reportScanError(outcome.error);
+        return true;
+      }
+      this.reporter.recover("agy-completion-scan");
+      try {
+        this.receipts.prune(outcome);
+        this.reporter.recover("agy-receipt");
+      } catch (error) {
+        this.reporter.report(
+          "agy-receipt",
+          `Antigravity completion receipt prune failed: ${errorText(error)}`,
+        );
+      }
+      return true;
+    } catch (error) {
+      this.reportScanError(error);
+      return false;
+    }
+  }
+
+  private reportScanError(error: unknown): void {
+    this.reporter.report(
+      "agy-completion-scan",
+      `Antigravity completion reconciliation: ${errorText(error)}`,
+    );
+  }
 
   private async attachOnce(): Promise<void> {
     if (this.isStopping()) {

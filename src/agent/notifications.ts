@@ -518,6 +518,9 @@ function completed(
     try {
       run = completedRun(scan, id);
     } catch (error) {
+      const directory = runDirectory(base, id);
+      awaited.add(path.join(directory, "launch.json"));
+      awaited.add(path.join(directory, "result.json"));
       readError ??= error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`);
       return [];
     }
@@ -544,19 +547,22 @@ function completed(
   });
   return { runs, readError };
 }
-export interface Reconciliation {
-  readonly notices: Completion[];
-  readonly awaited: ReadonlySet<string>;
+export interface CompletionInventory {
+  readonly kind: "complete";
   readonly unfinished: readonly Launch[];
   readonly completedIds: ReadonlySet<string>;
   readonly liveEscalations: ReadonlySet<string>;
   readonly liveNotes: ReadonlySet<string>;
 }
+interface Reconciliation {
+  readonly notices: readonly Completion[];
+  readonly awaited: ReadonlySet<string>;
+  readonly outcome: CompletionInventory | { readonly kind: "partial"; readonly error: Error };
+}
 export function notifications(
   source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
   base: string,
   owner: string,
-  dispatch?: (notices: readonly Completion[]) => void,
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
@@ -565,7 +571,6 @@ export function notifications(
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
   const { runs, readError } = completed(base, owner, awaited, unfinished);
-  const completedIds = new Set(runs.map((run) => run.id));
   notices.push(
     ...pendingOverseerNotices(receiptSource, {
       base,
@@ -598,10 +603,13 @@ export function notifications(
       notices.push(notification(base, loaded.launch, loaded.result));
     }
   }
-  // Dispatch readable siblings, but never return a partial inventory for status or receipt pruning.
-  dispatch?.(notices);
   if (readError) {
-    throw readError;
+    return { notices, awaited, outcome: { kind: "partial", error: readError } };
   }
-  return { notices, awaited, unfinished, completedIds, liveEscalations, liveNotes };
+  const completedIds = new Set(runs.map((run) => run.id));
+  return {
+    notices,
+    awaited,
+    outcome: { kind: "complete", unfinished, completedIds, liveEscalations, liveNotes },
+  };
 }

@@ -401,6 +401,22 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
   );
   await until(() => delivered().includes(sibling), "a healthy sibling completes despite it", 5_000);
   assert.deepEqual(delivered(), [sibling]);
+  await native.session.waitForIdle();
+  const scans = spy(fs, "readdirSync");
+  syncBuiltinESMExports();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
+    const history = scans.withArgs(base);
+    const before = history.callCount;
+    assert.ok(before > 0, "settlement reconciled the malformed run");
+    t.mock.timers.tick(1_000);
+    assert.equal(history.callCount, before, "an armed repair watch must not poll all saved runs");
+  } finally {
+    t.mock.timers.reset();
+    scans.restore();
+    syncBuiltinESMExports();
+  }
   write(path.join(run, "result.json"), { owner, id, status: "completed", endedAt: 20 });
   fs.writeFileSync(path.join(run, "output.txt"), "Recovered output");
   await until(() => delivered().includes(id), "the repaired run completes on retry", 5_000);
