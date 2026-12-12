@@ -423,6 +423,30 @@ nodeTest(
   },
 );
 
+// Audit mode can report a denied permission while allowing the operation.
+function canOpenLibproc(): boolean {
+  const ffi = process.getBuiltinModule("node:ffi");
+  if (ffi === undefined) {
+    return false;
+  }
+  assertRecord(ffi);
+  assert.ok(typeof ffi.dlopen === "function");
+  let handle: unknown;
+  try {
+    handle = Reflect.apply(ffi.dlopen, ffi, ["/usr/lib/libproc.dylib"]);
+  } catch (error) {
+    if (hasErrorCode(error, "ERR_ACCESS_DENIED")) {
+      return false;
+    }
+    throw error;
+  }
+  assertRecord(handle);
+  const dispose: unknown = Reflect.get(handle, Symbol.dispose);
+  assert.ok(typeof dispose === "function");
+  Reflect.apply(dispose, handle, []);
+  return true;
+}
+
 nodeTest(
   "a parent check acts once, only while current and for the attachment generation it observed",
   { skip: process.platform === "android" && "Android replacement needs a native clock bound" },
@@ -479,10 +503,7 @@ nodeTest(
     t.mock.restoreAll();
     syncBuiltinESMExports();
     const nativeBirth =
-      process.platform === "linux" ||
-      (process.platform === "darwin" &&
-        process.getBuiltinModule("node:ffi") !== undefined &&
-        (!Object.hasOwn(process, "permission") || process.permission.has("ffi")));
+      process.platform === "linux" || (process.platform === "darwin" && canOpenLibproc());
     assert.equal(
       observed.mock.calls.filter(
         (call) =>
