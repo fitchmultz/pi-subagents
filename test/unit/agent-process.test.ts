@@ -21,7 +21,7 @@ import {
 import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
 import { stopChildren } from "../../src/agent/shutdown.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
-import { commandSchema } from "../../src/agent/contracts.ts";
+import { commandSchema, type Attachment } from "../../src/agent/contracts.ts";
 import { read, write } from "../../src/agent/storage.ts";
 import { ParentCheck } from "../../src/agent/parent-check.ts";
 import {
@@ -423,6 +423,30 @@ nodeTest(
   },
 );
 
+// Audit mode can report a denied permission while allowing the operation.
+function canOpenLibproc(): boolean {
+  const ffi = process.getBuiltinModule("node:ffi");
+  if (ffi === undefined) {
+    return false;
+  }
+  assertRecord(ffi);
+  assert.ok(typeof ffi.dlopen === "function");
+  let handle: unknown;
+  try {
+    handle = Reflect.apply(ffi.dlopen, ffi, ["/usr/lib/libproc.dylib"]);
+  } catch (error) {
+    if (hasErrorCode(error, "ERR_ACCESS_DENIED")) {
+      return false;
+    }
+    throw error;
+  }
+  assertRecord(handle);
+  const dispose: unknown = Reflect.get(handle, Symbol.dispose);
+  assert.ok(typeof dispose === "function");
+  Reflect.apply(dispose, handle, []);
+  return true;
+}
+
 nodeTest(
   "a parent check acts once, only while current and for the attachment generation it observed",
   { skip: process.platform === "android" && "Android replacement needs a native clock bound" },
@@ -451,8 +475,10 @@ nodeTest(
     assert.ok(goneChild.pid !== undefined && adopterChild.pid !== undefined);
     const gone = ownIdentity(goneChild.pid);
     const adopter = ownIdentity(adopterChild.pid);
+    // The permission model allows fixture files but forbids the publisher's fsync.
+    const publish = (attachment: Attachment) => fs.writeFileSync(file, JSON.stringify(attachment));
     const attach = (parent: typeof gone, generation: string, attached = true) => {
-      write(file, { ...parent, generation, attached });
+      publish({ ...parent, generation, attached });
     };
     const exited = once(goneChild, "exit");
     process.kill(-gone.pid, "SIGKILL");
@@ -473,15 +499,18 @@ nodeTest(
     const observed = t.mock.method(childProcess, "execFile");
     syncBuiltinESMExports();
     await Promise.all([check.check(), check.check()]);
+    await check.check();
     t.mock.restoreAll();
     syncBuiltinESMExports();
+    const nativeBirth =
+      process.platform === "linux" || (process.platform === "darwin" && canOpenLibproc());
     assert.equal(
       observed.mock.calls.filter(
         (call) =>
           typeof call.arguments[0] === "string" && path.basename(call.arguments[0]) === "ps",
       ).length,
-      process.platform === "linux" ? 0 : 1,
-      "overlapping ticks share one observation of a live parent",
+      nativeBirth ? 0 : 2,
+      "live parents need no ps with native births, otherwise one per non-overlapping tick",
     );
     assert.equal(stops, 1, "a live parent keeps the child");
 
@@ -498,7 +527,7 @@ nodeTest(
     await abandoned;
     assert.equal(stops, 1, "a check settling after its loop ended no longer acts");
 
-    write(file, { ...adopter, generation: "switched", attached: false, retainsChildren: true });
+    publish({ ...adopter, generation: "switched", attached: false, retainsChildren: true });
     await check.check();
     assert.equal(
       stops,
@@ -506,7 +535,7 @@ nodeTest(
       "a switched-away live parent retaining children keeps the child running",
     );
 
-    write(file, { ...gone, generation: "switched-gone", attached: false, retainsChildren: true });
+    publish({ ...gone, generation: "switched-gone", attached: false, retainsChildren: true });
     await check.check();
     assert.equal(stops, 2, "a switched-away parent that has exited stops the retained child");
 
@@ -514,5 +543,14 @@ nodeTest(
     const released = check.check();
     assert.equal(stops, 3, "a released attachment detaches at once");
     await released;
+
+    if (process.platform === "darwin") {
+      // The same live PID now represents a process born after this older publication.
+      const earlier = adopter.identity.replace(/\d{4} (\d+)$/, "2000 $1");
+      attach({ ...adopter, identity: earlier }, "reused");
+      fs.utimesSync(file, 1, 1);
+      await check.check();
+      assert.equal(stops, 4, "a fresh kernel birth must not obscure proven PID reuse");
+    }
   },
 );
