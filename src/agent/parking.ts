@@ -14,6 +14,7 @@ import {
   wakeActor,
 } from "./process.ts";
 import { sameDirectory } from "./cwd.ts";
+import { runAdmission } from "./run-state.ts";
 import {
   generation,
   parkedAuthority,
@@ -217,20 +218,21 @@ export class Parking {
   get opened(): boolean {
     return this.restore.kind !== "unopened";
   }
-  /** Parked authority is exact state or nothing; never a journal-only reopen. */
-  private cwdChanged(): boolean {
+  /** Adoption retires the old snapshot before admission. Later parks belong to the new cwd. */
+  private pendingCwdMove(): boolean {
     if (this.launch.predecessor === undefined || this.launch.rootId === this.launch.id) {
       return false;
     }
-    return !sameDirectory(
-      launchAt(this.base, this.launch.predecessor, this.launch.owner).cwd,
-      this.launch.cwd,
+    const predecessor = launchAt(this.base, this.launch.predecessor, this.launch.owner);
+    return (
+      !sameDirectory(predecessor.cwd, this.launch.cwd) &&
+      runAdmission(this.base, this.launch) === "pending"
     );
   }
   open(): SessionManager {
     const { sdk, launch } = this;
     const { openWorkingSession: restore } = sdk;
-    const changed = this.cwdChanged();
+    const changed = this.pendingCwdMove();
     const parked = changed
       ? undefined
       : parkedState(this.dir, launch, restore && sdk.readWorkingSession);

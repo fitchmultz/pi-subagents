@@ -5,6 +5,7 @@ import {
   fauxAssistantMessage,
   fauxProvider,
   fauxToolCall,
+  getCurrentSystemMessage,
   type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,6 +13,10 @@ import { mock } from "node:test";
 
 function hasMessage(context: TranscriptContext, needle: string): boolean {
   return context.messages.some((message) => JSON.stringify(message.content).includes(needle));
+}
+
+function requestCwd(context: TranscriptContext): string {
+  return getCurrentSystemMessage(context.messages)?.sections?.cwd ?? "";
 }
 
 function auditResponses(pi: ExtensionAPI, cwd: string) {
@@ -25,16 +30,55 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
   const wakeDirectory = fs.existsSync(wakeDirectoryFile)
     ? fs.readFileSync(wakeDirectoryFile, "utf8")
     : undefined;
-  if (mode === "entry") {
+  const changed = Promise.withResolvers<undefined>();
+  const joined = Promise.withResolvers<undefined>();
+  const preflight = mode.startsWith("preflight");
+  if (preflight) {
+    let triggered = false;
+    pi.on("input", async (event, ctx) => {
+      if (event.text === "AUDIT_EDIT_AFTER_WAKE" && !triggered) {
+        triggered = true;
+        await Promise.resolve();
+        if (mode === "preflight-user") {
+          pi.events.emit("pi-change-working-dir:set-execution-cwd", {
+            sessionManager: ctx.sessionManager,
+            path: wakeDirectory,
+          });
+          pi.sendUserMessage("AUDIT_NATIVE_WAKE");
+        } else {
+          pi.sendMessage(
+            { customType: "audit-wake", content: "AUDIT_NATIVE_WAKE", display: false },
+            { triggerTurn: true },
+          );
+        }
+        await changed.promise;
+      }
+    });
+  }
+  if (mode === "entry" || mode === "preflight") {
     const nativeWait = mock.method(AgentSession.prototype, "waitForIdle");
     mock.method(AgentSession.prototype, "waitForIdle", function (this: AgentSession) {
       if (!this.isIdle && fs.existsSync(markerPath("wake-streaming"))) {
         fs.writeFileSync(markerPath("actor-joined-wake"), "");
+        joined.resolve(undefined);
       }
       return nativeWait.call(this);
     });
   }
-  if (mode !== "timeout") {
+  if (mode === "stop") {
+    // Fitch Pi asks extensions for background work before aborting the session.
+    // Hold that query until settlement to exercise the runner's own stop check.
+    const settled = Promise.withResolvers<undefined>();
+    pi.on("agent_settled", () => settled.resolve(undefined));
+    Reflect.apply(pi.on.bind(pi), undefined, [
+      "background_work",
+      async () => {
+        if (fs.existsSync(markerPath("git-blocked"))) {
+          await settled.promise;
+        }
+      },
+    ]);
+  } else if (mode !== "timeout" && !preflight) {
     const marker = markerPath("git-blocked");
     const beginWake = () => {
       if (fs.existsSync(marker)) {
@@ -48,43 +92,74 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     pi.on("session_shutdown", () => fs.unwatchFile(marker, beginWake));
   }
   let wasWake = false;
+  let followUp = false;
   pi.on("agent_settled", () => {
     if (wasWake) {
       fs.writeFileSync(markerPath("wake-settled"), "");
-    } else if (mode !== "entry") {
+      if (mode === "preflight-queued" && !followUp) {
+        followUp = true;
+        pi.sendMessage(
+          { customType: "audit-followup", content: "AUDIT_NATIVE_WAKE", display: false },
+          { triggerTurn: true },
+        );
+        return;
+      }
+      if (preflight && mode !== "preflight") {
+        setImmediate(() => changed.resolve(undefined));
+      }
+    } else if (mode !== "entry" && mode !== "stop") {
       if (mode === "timeout") {
         fs.writeFileSync(path.join(cwd, "terminal-edit.txt"), "edited\n");
       }
       fs.writeFileSync(markerPath("arm-git"), "");
     }
   });
+  const wakeWrite = async () => {
+    if (mode === "preflight") {
+      // Let the delegated preflight lose the idle slot, then finish a relative tool call.
+      changed.resolve(undefined);
+      await joined.promise;
+    }
+    const file = followUp ? "follow-up.md" : "wake.md";
+    return fauxAssistantMessage([fauxToolCall("write", { path: file, content: "Wake edit.\n" })]);
+  };
+  const wakeResponse = async () => {
+    fs.writeFileSync(markerPath("wake-streaming"), "");
+    if (mode === "preflight-user" || followUp) {
+      return wakeWrite();
+    }
+    if (mode === "entry") {
+      const deadline = Date.now() + 9_000;
+      while (!fs.existsSync(markerPath("actor-joined-wake")) && Date.now() < deadline) {
+        await delay(10);
+      }
+    }
+    return wakeDirectory === undefined
+      ? fauxAssistantMessage("INDEPENDENT_REPLY")
+      : fauxAssistantMessage([fauxToolCall("change_dir", { path: wakeDirectory })]);
+  };
   const respond = async (context: TranscriptContext) => {
     const lastMessage = context.messages.at(-1);
     if (lastMessage?.role === "toolResult") {
+      if (preflight && wasWake && lastMessage.toolName === "change_dir") {
+        return wakeWrite();
+      }
       return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
     }
     const input = { ...context, messages: context.messages.slice(-1) };
     wasWake = hasMessage(input, "AUDIT_NATIVE_WAKE");
     if (wasWake) {
-      fs.writeFileSync(markerPath("wake-streaming"), "");
-      if (mode === "entry") {
-        const deadline = Date.now() + 9_000;
-        while (!fs.existsSync(markerPath("actor-joined-wake")) && Date.now() < deadline) {
-          await delay(10);
-        }
-      }
-      if (wakeDirectory !== undefined) {
-        return fauxAssistantMessage([fauxToolCall("change_dir", { path: wakeDirectory })]);
-      }
+      return wakeResponse();
     }
     if (hasMessage(input, "AUDIT_EDIT_AFTER_WAKE")) {
+      fs.writeFileSync(markerPath("delegated-cwd"), requestCwd(context));
       return fauxAssistantMessage([
         fauxToolCall("write", { path: "first-turn.md", content: "Delegated edit after wake.\n" }),
       ]);
     }
-    return fauxAssistantMessage(wasWake ? "INDEPENDENT_REPLY" : "DELEGATED_REPLY");
+    return fauxAssistantMessage("DELEGATED_REPLY");
   };
-  return [respond, respond, respond, respond, respond];
+  return Array.from({ length: 8 }, () => respond);
 }
 
 export default function fixture(pi: ExtensionAPI): void {

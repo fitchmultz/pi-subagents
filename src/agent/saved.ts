@@ -18,7 +18,7 @@ import { NativeJournal } from "../shared/native-journal.ts";
 import { assertValid } from "../shared/schema.ts";
 import { isRecord } from "../shared/unknown.ts";
 import { thinkingSchema, successorSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
-import { assertSpawnCwd, sameDirectory } from "./cwd.ts";
+import { assertSpawnCwd, repeatsCwdReset, sameDirectory } from "./cwd.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
 import { resolveTargetTrust } from "./launch.ts";
 import { launchAt, read, runDirectory, safeId, write } from "./storage.ts";
@@ -261,7 +261,7 @@ function adoptedContinuation(options: {
     return undefined;
   }
   const existing = launchAt(base, adopted.id, owner);
-  if (cwd !== undefined && !sameDirectory(cwd, existing.cwd)) {
+  if (cwd !== undefined && !repeatsCwdReset(existing, cwd)) {
     throw new Error(
       `Legacy run ${id} was already adopted as ${existing.id}; pass cwd on agent_runs({ action: "continue", id: "${existing.id}", prompt, cwd }) instead.`,
     );
@@ -347,6 +347,7 @@ export async function savedContinuation(options: {
     prompt,
     ...savedOverseerFields(options.overseer),
     ...snapshot,
+    explicitCwd: options.cwd !== undefined,
     ...savedContinuationOverrides(options),
     createdAt: Date.now(),
   };

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import { findPackageJSON } from "node:module";
 import * as path from "node:path";
@@ -10,6 +11,7 @@ import type {
   Extension,
   ExtensionAPI,
   ExtensionContext,
+  InputSource,
   SessionEntry,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -364,6 +366,7 @@ interface ChildHooks {
   readonly activeLaunch?: (() => Launch) | undefined;
   readonly saved: WorkingState | undefined;
   readonly started: (pi: ExtensionAPI, ctx: ExtensionContext) => void;
+  readonly beforeUserStart?: (pi: ExtensionAPI, ctx: ExtensionContext) => Promise<void>;
   readonly tool: (event: ToolEvent) => void;
   readonly sentinel?: OverseerSentinel | undefined;
 }
@@ -397,7 +400,34 @@ export function childRuntime(
       settingsManager,
       resourceLoaderOptions: {
         additionalExtensionPaths: [launch.entry],
+        // The input hook must run synchronously before other extensions can start
+        // nested prompts, and admission must precede the directory owner's renderer.
+        extensionsOverride(base) {
+          const first = base.extensions.find((ext) => ext.path === "<inline:delegated-input>");
+          if (!first) {
+            throw new Error("Missing child prompt admission extension.");
+          }
+          return {
+            ...base,
+            extensions: [first, ...base.extensions.filter((ext) => ext !== first)],
+          };
+        },
         extensionFactories: [
+          {
+            name: "delegated-input",
+            hidden: true,
+            factory(pi) {
+              // Pi exposes source only at input. Its first handler runs before the
+              // first await, so each prompt carries its own source through preflight.
+              const source = new AsyncLocalStorage<InputSource>();
+              pi.on("input", (event) => source.enterWith(event.source));
+              pi.on("before_agent_start", (event, ctx) =>
+                event.messageType === "user" && source.getStore() === "interactive"
+                  ? hooks.beforeUserStart?.(pi, ctx)
+                  : undefined,
+              );
+            },
+          },
           {
             name: "codemode",
             builtin: true,

@@ -17,7 +17,7 @@ import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadSDK, rememberSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
-import { initializeCwd, sameDirectory } from "./cwd.ts";
+import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
@@ -31,13 +31,14 @@ function completionStatus(
   message: AssistantMessage | undefined,
   error: string | undefined,
 ): Result["status"] {
-  if (stopping || message?.stopReason === "aborted") {
+  if (stopping) {
     return "stopped";
   }
+  // Refusing a checkout aborts Pi to prevent a request, but the run failed.
   if (error !== undefined || !message || message.stopReason === "error") {
     return "failed";
   }
-  return "completed";
+  return message.stopReason === "aborted" ? "stopped" : "completed";
 }
 
 const failureReason = (
@@ -182,6 +183,8 @@ class Actor {
         readonly kind: "running";
         readonly launch: Launch;
         readonly task: Promise<void>;
+        entered?: boolean;
+        error?: string;
         /** Journal boundary captured immediately before the delegated prompt. */
         baseline?: ReadonlySet<string>;
         /** Set once the run stays open for the session's own background work. */
@@ -325,15 +328,46 @@ class Actor {
     }
     return undefined;
   }
+  /** Pi has reserved our prompt but has not rendered directory context yet. */
+  private async beforeUserStart(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
+    const work = this.work;
+    if (
+      work.kind !== "running" ||
+      work.launch.explicitCwd !== true ||
+      work.baseline !== undefined ||
+      work.finalizing === true
+    ) {
+      return;
+    }
+    try {
+      this.stoppingController.signal.throwIfAborted();
+      selectCwd(pi, ctx, work.launch.cwd);
+      await this.sentinel.enter(pi, ctx);
+      work.entered = true;
+    } catch (error) {
+      // Pi reports hook errors and continues. Abort before any request can use the wrong cwd.
+      work.error = errorText(error);
+      ctx.abort();
+    }
+  }
   private async submitPrompt(
     { session, context }: LiveActor,
-    prompt: string,
+    launch: Launch,
     nativeTurn: ReturnType<typeof observeNativeTurn>,
     onStarted: () => void,
   ): Promise<void> {
     for (;;) {
+      // A busy preflight can return while the wake still owns its checkout.
+      const wake = nativeTurn.waiting();
+      if (wake !== undefined) {
+        await wake;
+        continue;
+      }
+      this.stoppingController.signal.throwIfAborted();
       const settlements = nativeTurn.settlements;
-      await this.sentinel.enter(context.pi, context.ctx);
+      if (launch.explicitCwd !== true) {
+        await this.sentinel.enter(context.pi, context.ctx);
+      }
       // Native wake turns can start during the entry snapshot. Join them before submitting.
       for (let idle = nativeTurn.waiting(); idle !== undefined; idle = nativeTurn.waiting()) {
         await idle;
@@ -345,7 +379,7 @@ class Actor {
       }
       const admission = { started: false };
       try {
-        await session.prompt(prompt, {
+        await session.prompt(launch.prompt, {
           expandPromptTemplates: false,
           preflightResult: (disposition) => {
             if (disposition === "started") {
@@ -389,7 +423,6 @@ class Actor {
       }
     });
     let stopTelemetry: (() => void) | undefined;
-    let error: string | undefined;
     try {
       try {
         const refusal = this.runRefusal(launch);
@@ -397,8 +430,15 @@ class Actor {
           throw new Error(refusal);
         }
         this.applyLaunchThinking(session, launch);
-        await this.submitPrompt(actor, launch.prompt, nativeTurn, () => {
+        await this.submitPrompt(actor, launch, nativeTurn, () => {
           work.baseline = boundary;
+          // Stop can still be enumerating background work after cancelling the entry snapshot.
+          if (this.stopping) {
+            context.ctx.abort();
+          } else if (launch.explicitCwd === true && work.entered !== true) {
+            work.error ??= "Pi did not confirm the delegated checkout before starting.";
+            context.ctx.abort();
+          }
           stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
         });
         if (!this.stopping && reporting(session)) {
@@ -411,7 +451,7 @@ class Actor {
           await wait.settled();
         }
       } catch (failure) {
-        error = errorText(failure);
+        work.error = errorText(failure);
       }
       work.wait = undefined;
       work.finalizing = true;
@@ -420,7 +460,7 @@ class Actor {
         baseline: work.baseline ?? journalBoundary(),
         accounting: this.accounting,
         stopping: this.stopping,
-        error,
+        error: work.error,
       });
       stopTelemetry?.();
       stopTelemetry = undefined;
@@ -648,6 +688,7 @@ class Actor {
         token: this.token,
         activeLaunch: () => this.activeLaunch(),
         saved: parked.saved,
+        beforeUserStart: (pi, ctx) => this.beforeUserStart(pi, ctx),
         started: (pi, ctx) => {
           started = { pi, ctx };
         },

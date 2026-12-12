@@ -1260,14 +1260,17 @@ async function pruneParkedFixture(/** @type {string} */ parked, /** @type {strin
   assert.equal(fs.existsSync(state), false);
   assert.deepEqual(fs.readFileSync(launch.sessionFile), journal);
 }
-function intercomTexts(/** @type {string} */ sessionFile) {
+function publishedJournal(/** @type {string} */ sessionFile) {
   // The actor is still writing; only LF-terminated records have been published.
   return fs
     .readFileSync(sessionFile, "utf8")
     .split("\n")
     .slice(0, -1)
     .filter(Boolean)
-    .map(parseJournalLine)
+    .map(parseJournalLine);
+}
+function intercomTexts(/** @type {string} */ sessionFile) {
+  return publishedJournal(sessionFile)
     .filter((entry) => entry.type === "custom_message" && entry.customType === "intercom_message")
     .map((entry) => parseValidated(IntercomJournalEntrySchema, entry).details.message.content.text);
 }
@@ -1277,6 +1280,10 @@ async function failedWake(
   /** @type {string} */ runId,
 ) {
   const launch = readValidated(LaunchSchema, path.join(runDir(currentRunId()), "launch.json"));
+  const names = () =>
+    publishedJournal(launch.sessionFile).filter((entry) => entry.type === "session_info");
+  const before = names();
+  assert.ok(before.length > 0, "the named child has a recorded session name");
   const peer = nativePeerId(launch.sessionId);
   const unavailable = `${childCwd}-unavailable`;
   fs.renameSync(childCwd, unavailable);
@@ -1335,6 +1342,11 @@ async function failedWake(
   await until(
     () => intercomTexts(launch.sessionFile).includes("wake-outcome-retry"),
     "restored child publishes retained input",
+  );
+  assert.deepEqual(
+    names(),
+    before,
+    "a parked wake restores the moved session without reinitializing its name",
   );
   assert.deepEqual(
     intercomTexts(launch.sessionFile).filter((text) => text.startsWith("wake-outcome-")),
@@ -2752,14 +2764,26 @@ try {
     }
     const receipt = await call(
       "delegate",
-      { prompt: "PARK_FIRST", model, ...(phase === "park-wake-outcome" ? { cwd: childCwd } : {}) },
+      { prompt: "PARK_FIRST", model, ...(phase === "park-wake-outcome" ? { name: "moved" } : {}) },
       "park-launch",
     );
     runId = runDetails(receipt).id;
     faux.setResponses([fauxAssistantMessage("PARK_NOTICE")]);
     await until(() => notices().length === 1, "first child completion publishes");
     await session.waitForIdle();
-    const first = requestFor("PARK_FIRST");
+    if (phase === "park-wake-outcome") {
+      faux.setResponses([fauxAssistantMessage("PARK_MOVED_NOTICE")]);
+      const moved = await settled(
+        await call(
+          "agent_runs",
+          { action: "continue", id: runId, prompt: "PARK_MOVED", cwd: childCwd },
+          "move-before-parking",
+        ),
+      );
+      assert.equal(runDetails(moved).status, "completed");
+      assert.equal(runDetails(moved).cwd, childCwd);
+    }
+    const first = requestFor(phase === "park-wake-outcome" ? "PARK_MOVED" : "PARK_FIRST");
     // The woken child of park-exposure must still load the tool its saved settings defer.
     const next = exposure === undefined ? "PARK_SECOND" : "EXPOSURE_PROBE";
     if (phase === "park-shells") {
@@ -4585,6 +4609,22 @@ try {
         seed?.nativeHeader,
       );
       assert.notEqual(lastRequest().pid, seed?.childPid);
+      const resident = lastRequest().pid;
+      const alias = path.join(root, "child-alias");
+      fs.symlinkSync(child, alias, "dir");
+      const reset = await settled(
+        await call(
+          "agent_runs",
+          { action: "continue", id: runDetails(continued).id, prompt: "CWD_RESET", cwd: alias },
+          "reset-child-to-launch-c",
+        ),
+      );
+      assert.equal(reset.isError, false, JSON.stringify(reset));
+      fs.unlinkSync(alias);
+      assert.equal(runDetails(reset).cwd, child, "the saved launch path outlives the alias");
+      assert.equal(lastRequest().pid, resident, "resetting the execution cwd reuses the hot actor");
+      assert.match(runDetails(reset).output?.text ?? "", /CHILD_C/);
+      assert.doesNotMatch(runDetails(reset).output?.text ?? "", /CHANGED_D/);
     }
     /** @type {{ sessionManager: unknown, result?: { cwd?: string } }} */
     const selection = { sessionManager: manager };

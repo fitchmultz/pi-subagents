@@ -149,7 +149,7 @@ nodeTest(
       assert.deepEqual(fs.readdirSync(base), [settledId]);
     }
 
-    // Live/paused run rejects a different cwd override when steering, while allowing same cwd.
+    // The child can be in another checkout even when cwd matches the launch path.
     const liveId = "run-live";
     const liveDir = path.join(base, liveId);
     fs.mkdirSync(path.join(liveDir, "admissions"), { recursive: true });
@@ -178,50 +178,48 @@ nodeTest(
       token: "live-token",
     });
 
-    await assert.rejects(
-      () =>
-        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
-          action: "continue",
-          id: liveId,
-          prompt: "Steer with different cwd",
-          cwd: "replacement",
-        }),
-      /Cannot change cwd while steering a live or paused child run/,
-    );
-    const sameCwdSteer = await executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
-      action: "continue",
-      id: liveId,
-      prompt: "Steer with matching cwd",
-      cwd: ".",
-    });
-    assert.notEqual(sameCwdSteer.isError, true);
+    for (const cwd of ["replacement", "."]) {
+      await assert.rejects(
+        () =>
+          executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+            action: "continue",
+            id: liveId,
+            prompt: "Steer with cwd",
+            cwd,
+          }),
+        /Cannot change cwd while steering a live or paused child run/,
+      );
+    }
 
-    // Saved-unadmitted retry rejects a different cwd override.
+    // Retry can repeat an explicit reset but cannot add one to an existing launch.
     const unadmittedId = "run-unadmitted";
     const unadmittedDir = path.join(base, unadmittedId);
     fs.mkdirSync(path.join(unadmittedDir, "commands"), { recursive: true });
     const unadmittedSession = path.join(unadmittedDir, "child.jsonl");
     fs.writeFileSync(unadmittedSession, "");
-    write(
-      path.join(unadmittedDir, "launch.json"),
-      buildLaunch({
+    const saved = buildLaunch({
+      id: unadmittedId,
+      owner,
+      cwd: parentCwd,
+      agentDir: root,
+      sessionFile: unadmittedSession,
+    });
+    const retry = (cwd?: string) =>
+      executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+        action: "continue",
         id: unadmittedId,
-        owner,
-        cwd: parentCwd,
-        agentDir: root,
-        sessionFile: unadmittedSession,
-      }),
-    );
-    await assert.rejects(
-      () =>
-        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
-          action: "continue",
-          id: unadmittedId,
-          prompt: `Task ${unadmittedId}`,
-          cwd: "replacement",
-        }),
-      /cwd cannot be changed while retrying an unadmitted run/,
-    );
+        prompt: saved.prompt,
+        ...(cwd !== undefined ? { cwd } : {}),
+      });
+    const launchPath = path.join(unadmittedDir, "launch.json");
+    write(launchPath, saved);
+    const rejectedCwd = /cwd cannot be changed while retrying an unadmitted run/;
+    await assert.rejects(() => retry("."), rejectedCwd);
+    write(launchPath, { ...saved, explicitCwd: true });
+    await assert.rejects(() => retry("replacement"), rejectedCwd);
+    // Both forms retain the saved reset and reach the missing-command check.
+    await assert.rejects(() => retry("."), /its existing queued Run command/);
+    await assert.rejects(() => retry(), /its existing queued Run command/);
 
     // readOnly and thinking are rejected on non-continue actions, live steering mutations, and unadmitted retries.
     for (const action of ["list", "inspect", "stop"] as const) {
@@ -417,6 +415,7 @@ nodeTest(
     });
     assert.equal(adoptedTrusted.kind, "created");
     assert.equal(adoptedTrusted.launch.cwd, trustedOverride);
+    assert.equal(adoptedTrusted.launch.explicitCwd, true);
     assert.equal(adoptedTrusted.launch.trusted, true);
     assert.equal(adoptedTrusted.launch.readOnly, true);
     assert.equal(adoptedTrusted.launch.thinking, "high");

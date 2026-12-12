@@ -67,7 +67,7 @@ function makeGitRepo(t: TestContext): string {
   return repo;
 }
 
-function holdGitSnapshot(repo: string, mode: "entry" | "exit" | "timeout") {
+function holdGitSnapshot(repo: string, mode: "entry" | "exit" | "timeout" | "stop") {
   const marker = (name: string) => path.join(repo, ".git", name);
   fs.writeFileSync(marker("audit-mode"), mode);
   fs.writeFileSync(
@@ -95,6 +95,7 @@ async function launchChild(
   t: TestContext,
   options: {
     readonly repo: string;
+    readonly explicitCwd?: boolean;
     readonly worktree?: string;
     readonly prompt: string;
     readonly model?: string;
@@ -167,6 +168,7 @@ async function launchChild(
     rootId: id,
     owner: "owner-int",
     cwd: options.repo,
+    explicitCwd: options.explicitCwd === true,
     agentDir,
     sdk: nativeSdkRoot(),
     entry: path.join(REPO_ROOT, "src/agent/index.ts"),
@@ -301,6 +303,84 @@ nodeTest(
     assert.equal(result.telemetry?.turns, 2);
   },
 );
+
+nodeTest(
+  "stop during an explicit checkout snapshot prevents the first model request",
+  { skip: process.platform === "win32", timeout: 20_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const git = holdGitSnapshot(repo, "stop");
+    git.arm();
+    const run = await launchChild(t, {
+      repo,
+      explicitCwd: true,
+      prompt: "AUDIT_EDIT_AFTER_WAKE",
+      judge: "off",
+    });
+    await git.wait("git-blocked");
+    stopRun(run.base, run.launch, (message) => assert.fail(message));
+    const result = await until(run.readRes, "stopped before the first request");
+    assert.equal(result.status, "stopped", result.error);
+    assert.equal(fs.existsSync(git.marker("delegated-cwd")), false);
+  },
+);
+
+nodeTest(
+  "a rejected explicit checkout fails before the delegated request reaches the provider",
+  { timeout: 30_000 },
+  async (t) => {
+    const repo = makeGitRepo(t);
+    fs.writeFileSync(path.join(repo, ".git", "audit-mode"), "entry");
+    const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", judge: "off" });
+    assert.equal((await until(run.readRes, "initial delegated result")).status, "completed");
+    fs.writeFileSync(path.join(repo, ".git", "reject-cwd"), "");
+    const next = successor(run.base, run.launch, "AUDIT_EDIT_AFTER_WAKE", { cwd: repo });
+    assert.ok(next !== undefined);
+    enqueue(run.base, next, { action: "run" });
+    const result = await until(
+      () => read(path.join(runDirectory(run.base, next.id), "result.json"), resultSchema),
+      "rejected checkout",
+    );
+    assert.equal(result.error, "Checkout unavailable.");
+    assert.equal(result.status, "failed");
+    assert.equal(fs.existsSync(path.join(repo, ".git", "delegated-cwd")), false);
+  },
+);
+
+for (const mode of ["preflight", "preflight-settled", "preflight-user", "preflight-queued"]) {
+  nodeTest(
+    `an explicit cwd reset keeps wake and delegated writes separate (${mode})`,
+    { timeout: 30_000 },
+    async (t) => {
+      const repo = makeGitRepo(t);
+      const worktree = makeGitRepo(t);
+      fs.writeFileSync(path.join(repo, ".git", "audit-mode"), mode);
+      fs.writeFileSync(path.join(repo, ".git", "wake-cwd"), worktree);
+      const run = await launchChild(t, { repo, prompt: "AUDIT_DELEGATED_RUN", judge: "off" });
+      assert.equal((await until(run.readRes, "initial delegated result")).status, "completed");
+      const next = successor(run.base, run.launch, "AUDIT_EDIT_AFTER_WAKE", { cwd: repo });
+      assert.ok(next !== undefined);
+      enqueue(run.base, next, { action: "run" });
+      const result = await until(
+        () => read(path.join(runDirectory(run.base, next.id), "result.json"), resultSchema),
+        "continuation after preflight",
+      );
+      assert.equal(result.status, "completed", result.error);
+      assert.equal(fs.readFileSync(path.join(worktree, "wake.md"), "utf8"), "Wake edit.\n");
+      if (mode === "preflight-queued") {
+        assert.equal(fs.readFileSync(path.join(worktree, "follow-up.md"), "utf8"), "Wake edit.\n");
+      }
+      assert.equal(
+        fs.readFileSync(path.join(repo, ".git", "delegated-cwd"), "utf8"),
+        `<cwd>\n${repo}\n</cwd>`,
+      );
+      assert.equal(
+        fs.readFileSync(path.join(repo, "first-turn.md"), "utf8"),
+        "Delegated edit after wake.\n",
+      );
+    },
+  );
+}
 
 nodeTest(
   "terminal Git timeout abandons changed-file collection and publishes the successful reply",
