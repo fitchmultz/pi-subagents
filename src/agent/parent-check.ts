@@ -1,11 +1,52 @@
 import { Socket } from "node:net";
+import { isRecord, recordAt } from "../shared/unknown.ts";
 import { attachmentSchema, type Attachment } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { observeAlive, published } from "./process.ts";
 import { read } from "./storage.ts";
 
+type BirthReader = (pid: number) => number | undefined;
+
+/** Bind the OS process table lazily: the ordinary control pipe never needs it. */
+function darwinBirthReader(): BirthReader | null {
+  const ffi = process.getBuiltinModule("node:ffi");
+  if (!isRecord(ffi) || typeof ffi.dlopen !== "function") {
+    return null;
+  }
+  const library: unknown = Reflect.apply(ffi.dlopen, ffi, [
+    "/usr/lib/libproc.dylib",
+    {
+      proc_pidinfo: {
+        arguments: ["int32", "int32", "uint64", "buffer", "int32"],
+        return: "int32",
+      },
+    },
+  ]);
+  const info = recordAt(library, "functions")?.proc_pidinfo;
+  if (typeof info !== "function") {
+    return null;
+  }
+  // Darwin <sys/proc_info.h>: PROC_PIDTBSDINFO (3), struct proc_bsdinfo, LP64.
+  const row = Buffer.alloc(136);
+  return (pid): number | undefined => {
+    const size: unknown = Reflect.apply(info, library, [pid, 3, 0n, row, row.length]);
+    // pbi_status (SZOMB = 5), pbi_pid, pbi_pgid: require a live group leader.
+    if (
+      size !== row.length ||
+      row.readUInt32LE(4) === 5 ||
+      row.readUInt32LE(12) !== pid ||
+      row.readUInt32LE(100) !== pid
+    ) {
+      return undefined;
+    }
+    const seconds = Number(row.readBigUInt64LE(120));
+    return seconds > 0 ? seconds * 1000 + Number(row.readBigUInt64LE(128)) / 1000 : undefined;
+  };
+}
+
 /** A parent liveness verdict acts only while its check and attachment generation are current. */
 export class ParentCheck {
+  private birth?: BirthReader | null;
   private current?: object | undefined;
   private control?: { readonly owner: string; readonly socket: Socket; ended: boolean } | undefined;
   private readonly file: string;
@@ -66,6 +107,26 @@ export class ParentCheck {
     return true;
   }
 
+  // The launcher's worker can exit on restart, so the actor must check the launcher itself.
+  // A start before publication satisfies the existing UTC birth bound. Anything else
+  // still needs the ordinary check; this observation never authorizes a stop or signal.
+  private runningAtPublication(pid: number, publishedAt: number | undefined): boolean {
+    if (process.platform !== "darwin" || publishedAt === undefined) {
+      return false;
+    }
+    try {
+      if (this.birth === undefined) {
+        this.birth = darwinBirthReader();
+      }
+      const start = this.birth?.(pid);
+      return start !== undefined && start <= publishedAt;
+    } catch {
+      // FFI can be disabled by the host's permission policy.
+      this.birth = null;
+      return false;
+    }
+  }
+
   private async checkBirth(attachment: Attachment): Promise<void> {
     if (this.current !== undefined) {
       return;
@@ -74,6 +135,12 @@ export class ParentCheck {
     this.current = check;
     try {
       const claim = published(this.file, attachment);
+      if (
+        claim.identity !== "unverified" &&
+        this.runningAtPublication(claim.pid, claim.published)
+      ) {
+        return;
+      }
       const [live] = await observeAlive([claim]);
       if (this.current === check && live !== true && this.isCurrent(attachment.generation)) {
         this.detached();
