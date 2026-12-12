@@ -534,6 +534,9 @@ for (const failure of ["timeout", "crash"] as const) {
 
 for (const failure of [
   "incumbent death",
+  ...(process.platform === "android"
+    ? ["incumbent death with staged socket", "incumbent death with staged PID"]
+    : []),
   "candidate death",
   "candidate death before PID rename",
   "rename failure",
@@ -548,10 +551,12 @@ for (const failure of [
     const preload = `import fs from 'node:fs'; import child from 'node:child_process';
       import {syncBuiltinESMExports} from 'node:module';
       function publish(to, perform) {
-        const atPid = ${JSON.stringify(failure)} === 'candidate death before PID rename';
+        const atPid = ${JSON.stringify(failure === "candidate death before PID rename" || failure.endsWith("staged PID"))};
         if (to !== (atPid ? ${JSON.stringify(file)} : ${JSON.stringify(socket)})) return perform();
-        if (!atPid && ${JSON.stringify(failure)} !== 'rename failure') perform();
-        fs.writeFileSync(${JSON.stringify(marker)}, fs.readFileSync(${JSON.stringify(file)}));
+        if (!atPid && ${JSON.stringify(failure !== "rename failure" && !failure.endsWith("staged socket"))}) perform();
+        const marker = ${JSON.stringify(marker)};
+        fs.writeFileSync(marker + '.tmp', fs.readFileSync(${JSON.stringify(file)}));
+        fs.renameSync(marker + '.tmp', marker);
         fs.readFileSync(${JSON.stringify(gate)});
         if (atPid) perform();
         if (${JSON.stringify(failure)} === 'rename failure') throw new Error('socket rename failed');
@@ -582,7 +587,7 @@ for (const failure of [
     candidate.resume();
     await waitFor(() => existsSync(marker), "incumbent reached the socket rename");
     assert.equal(Number.parseInt(readFileSync(marker, "utf8"), 10), old.pid);
-    if (failure === "incumbent death") {
+    if (failure.startsWith("incumbent death")) {
       const contended = `${marker}.contended`;
       const cli = runNode(process.execPath, [entry, "--upgrade"], {
         env: {
@@ -617,7 +622,7 @@ for (const failure of [
       );
     }
     await peers.resume(mail);
-    if (failure === "incumbent death") {
+    if (failure.startsWith("incumbent death")) {
       candidate.child.kill("SIGTERM");
       await candidate.exited;
     }
