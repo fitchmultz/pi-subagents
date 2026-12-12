@@ -47,7 +47,7 @@ export class CompletionCoordinator {
       }
       this.wake();
     });
-    this.schedule.pollIn(200);
+    this.schedule.pollIn();
   }
 
   getObserver(): Promise<Observer | undefined> {
@@ -96,35 +96,38 @@ export class CompletionCoordinator {
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
     const reconciled = this.reconcile(this.binding);
     this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
-    const next = this.watches.update(base, this.inputs);
-    if (!reconciled || next === "poll") {
-      this.schedule.pollIn(200);
-    } else if (next === "rescan") {
-      this.wake();
-    }
+    this.schedule.afterScan(reconciled, this.watches.update(base, this.inputs));
     this.observer?.scan();
     this.refreshProbe();
   };
   private reconcile({ base, context, owner }: AttachmentBinding): boolean {
     const interactive = context.mode === "tui";
     let reconciled = true;
-    let showInventory = false;
+    let showInventory = true;
+    let failure: string | undefined;
     try {
-      const { notices, awaited, unfinished } = notifications(context, base, owner);
-      showInventory = interactive && unfinished.length > 0;
-      this.inputs = showInventory
-        ? new Set([...awaited, ...observerInputs(base, unfinished)])
-        : awaited;
+      const { notices, watchPaths, outcome } = notifications(context, base, owner);
+      this.inputs = watchPaths;
+      if (outcome.kind === "complete") {
+        showInventory = outcome.unfinished.length > 0;
+        if (interactive && showInventory) {
+          this.inputs = new Set([...watchPaths, ...observerInputs(base, outcome.unfinished)]);
+        }
+      } else {
+        reconciled = outcome.retryRunIds.size === 0;
+        failure = errorText(outcome.error);
+      }
       deliver(this.pi, context, notices);
-      this.reporter.recover("completion-scan");
     } catch (error) {
       reconciled = false;
-      this.reporter.report(
-        "completion-scan",
-        `Agent completion reconciliation: ${errorText(error)}`,
-      );
+      failure = errorText(error);
     }
-    if (this.observerLoading === undefined && interactive && (showInventory || !reconciled)) {
+    if (failure === undefined) {
+      this.reporter.recover("completion-scan");
+    } else {
+      this.reporter.report("completion-scan", `Agent completion reconciliation: ${failure}`);
+    }
+    if (this.observerLoading === undefined && interactive && showInventory) {
       // Idle sessions don't need a widget; /agents can still open saved history.
       void this.getObserver().catch((error: unknown) => {
         this.reporter.report("observer-load", `Agent observer: ${errorText(error)}`);

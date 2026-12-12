@@ -4,6 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { completionReceipts, escalationReceipts, noteReceipts } from "./receipts.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { journalStamp } from "../shared/native-journal.ts";
+import { errorMessage, isRecord } from "../shared/unknown.ts";
 import {
   escalationResolutionSchema,
   type Escalation,
@@ -281,7 +282,7 @@ function noteNotice(launch: Launch, note: OverseerNote): Completion {
 function inspectRunEscalation(
   base: string,
   launch: Launch,
-  awaited: Set<string>,
+  watchPaths: Set<string>,
 ): { launch: Launch; escalation: Escalation } | undefined {
   const live = activeOverseer(base, launch);
   if (!live.enabled) {
@@ -289,7 +290,7 @@ function inspectRunEscalation(
   }
   const dir = runDirectory(base, launch.id);
   const escFile = path.join(dir, "escalation.json");
-  awaited.add(escFile);
+  watchPaths.add(escFile);
   const escalation = readEscalation(escFile);
   if (escalation === undefined) {
     return undefined;
@@ -344,12 +345,12 @@ function pendingNotesForRun(input: {
   readonly launch: Launch;
   readonly where: "file" | "memory";
   readonly getSeen: () => ReadonlySet<string>;
-  readonly awaited: Set<string>;
+  readonly watchPaths: Set<string>;
   readonly liveNotes: Set<string>;
 }): Completion[] {
-  const { base, launch, where, getSeen, awaited, liveNotes } = input;
+  const { base, launch, where, getSeen, watchPaths, liveNotes } = input;
   const { id } = launch;
-  awaited.add(path.join(runDirectory(base, id), "overseer-notes.json"));
+  watchPaths.add(path.join(runDirectory(base, id), "overseer-notes.json"));
   const notes = readOverseerNotes(base, id);
   if (notes.length === 0) {
     return [];
@@ -366,12 +367,12 @@ function pendingOverseerNotices(
     base: string;
     owner: string;
     unfinished: readonly Launch[];
-    awaited: Set<string>;
+    watchPaths: Set<string>;
     liveEscalations: Set<string>;
     liveNotes: Set<string>;
   },
 ): Completion[] {
-  const { base, owner, unfinished, awaited, liveEscalations, liveNotes } = options;
+  const { base, owner, unfinished, watchPaths, liveEscalations, liveNotes } = options;
   if (unfinished.length === 0) {
     return [];
   }
@@ -384,7 +385,7 @@ function pendingOverseerNotices(
   const { where } = receipts;
   const notices: Completion[] = [];
   for (const launch of unfinished) {
-    const found = inspectRunEscalation(base, launch, awaited);
+    const found = inspectRunEscalation(base, launch, watchPaths);
     if (found !== undefined) {
       liveEscalations.add(found.escalation.id);
       seenEsc ??= receipts.escalations();
@@ -399,7 +400,7 @@ function pendingOverseerNotices(
         launch,
         where,
         getSeen: getSeenNotes,
-        awaited,
+        watchPaths,
         liveNotes,
       }),
     );
@@ -498,12 +499,38 @@ function completedRun(
   }
   return { id, ...order, loaded };
 }
+// Resource pressure and interrupted I/O can clear without changing any watched path.
+const transientIO = new Set([
+  "EAGAIN",
+  "EBUSY",
+  "EDQUOT",
+  "EINTR",
+  "EIO",
+  "EMFILE",
+  "ENFILE",
+  "ENOMEM",
+  "ENOSPC",
+  "ESTALE",
+  "ETIMEDOUT",
+]);
+function retryableIO(error: unknown): boolean {
+  // JSON projection wraps read errors in a SyntaxError with the original cause.
+  const failure = error instanceof SyntaxError ? error.cause : error;
+  return isRecord(failure) && typeof failure.code === "string" && transientIO.has(failure.code);
+}
+
+interface PartialScan {
+  readonly kind: "partial";
+  readonly error: Error;
+  readonly retryRunIds: ReadonlySet<string>;
+}
+
 function completed(
   base: string,
   owner: string,
-  awaited: Set<string>,
+  watchPaths: Set<string>,
   unfinished: Launch[],
-): Completed[] {
+): { runs: Completed[]; awaitedRunIds: Set<string>; failure: PartialScan | undefined } {
   const key = JSON.stringify([base, owner]);
   const scan = {
     base,
@@ -511,15 +538,39 @@ function completed(
     known: settledRuns.get(key) ?? new Map<string, Settled>(),
     settled: new Map<string, Settled>(),
   };
+  let failure: PartialScan | undefined;
+  const awaitedRunIds = new Set<string>();
+  const retryRunIds = new Set<string>();
   const runs = list(base).flatMap((id) => {
-    const run = completedRun(scan, id);
+    let run;
+    try {
+      run = completedRun(scan, id);
+    } catch (error) {
+      const directory = runDirectory(base, id);
+      watchPaths.add(path.join(directory, "launch.json"));
+      watchPaths.add(path.join(directory, "result.json"));
+      const retry = retryableIO(error);
+      if (retry) {
+        retryRunIds.add(id);
+      }
+      if (!failure || retry) {
+        failure = {
+          kind: "partial",
+          error: error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`),
+          retryRunIds,
+        };
+      }
+      return [];
+    }
     if ("unfinished" in run) {
-      awaited.add(path.join(runDirectory(base, id), "result.json"));
+      awaitedRunIds.add(id);
+      watchPaths.add(path.join(runDirectory(base, id), "result.json"));
       unfinished.push(run.unfinished);
       return [];
     }
     if (run.loaded && accountingState(run.loaded.result).kind === "pending") {
-      awaited.add(run.loaded.launch.sessionFile);
+      awaitedRunIds.add(id);
+      watchPaths.add(run.loaded.launch.sessionFile);
     }
     return run;
   });
@@ -528,20 +579,27 @@ function completed(
   if (settledRuns.size > 8) {
     settledRuns.delete(settledRuns.keys().next().value ?? key);
   }
-  return runs.sort((a, b) => {
+  runs.sort((a, b) => {
     if (a.endedAt !== b.endedAt) {
       return a.endedAt - b.endedAt;
     }
     return a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
   });
+  return { runs, awaitedRunIds, failure };
 }
-export interface Reconciliation {
-  readonly notices: Completion[];
-  readonly awaited: ReadonlySet<string>;
+export interface CompletionInventory {
+  readonly kind: "complete";
   readonly unfinished: readonly Launch[];
   readonly completedIds: ReadonlySet<string>;
   readonly liveEscalations: ReadonlySet<string>;
   readonly liveNotes: ReadonlySet<string>;
+}
+interface Reconciliation {
+  readonly notices: readonly Completion[];
+  /** A run can switch between waiting on its result and its accounting journal. */
+  readonly awaitedRunIds: ReadonlySet<string>;
+  readonly watchPaths: ReadonlySet<string>;
+  readonly outcome: CompletionInventory | PartialScan;
 }
 export function notifications(
   source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
@@ -550,18 +608,17 @@ export function notifications(
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
-  const awaited = new Set<string>();
+  const watchPaths = new Set<string>();
   const unfinished: Launch[] = [];
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
-  const runs = completed(base, owner, awaited, unfinished);
-  const completedIds = new Set(runs.map((run) => run.id));
+  const { runs, awaitedRunIds, failure } = completed(base, owner, watchPaths, unfinished);
   notices.push(
     ...pendingOverseerNotices(receiptSource, {
       base,
       owner,
       unfinished,
-      awaited,
+      watchPaths,
       liveEscalations,
       liveNotes,
     }),
@@ -588,5 +645,14 @@ export function notifications(
       notices.push(notification(base, loaded.launch, loaded.result));
     }
   }
-  return { notices, awaited, unfinished, completedIds, liveEscalations, liveNotes };
+  if (failure) {
+    return { notices, awaitedRunIds, watchPaths, outcome: failure };
+  }
+  const completedIds = new Set(runs.map((run) => run.id));
+  return {
+    notices,
+    awaitedRunIds,
+    watchPaths,
+    outcome: { kind: "complete", unfinished, completedIds, liveEscalations, liveNotes },
+  };
 }

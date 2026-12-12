@@ -372,20 +372,54 @@ nodeTest("an unreadable watched run reports safely and resumes completion recove
     5_000,
   );
   fs.chmodSync(base, 0o700);
-  write(path.join(run, "result.json"), { owner, id, status: "completed", endedAt: 20 });
-  fs.writeFileSync(path.join(run, "output.txt"), "Recovered output");
+  fs.writeFileSync(path.join(run, "result.json"), "{");
+  const sibling = "healthy-run";
+  write(path.join(base, sibling, "launch.json"), {
+    ...usageLaunch(path.join(root, "sibling.jsonl")),
+    owner,
+    id: sibling,
+    rootId: sibling,
+  });
+  write(path.join(base, sibling, "result.json"), {
+    owner,
+    id: sibling,
+    status: "completed",
+    endedAt: 30,
+  });
+  const delivered = () =>
+    manager
+      .getEntries()
+      .flatMap((entry) =>
+        entry.type === "custom_message" && entry.customType === "agent-completion"
+          ? [record(entry.details).id]
+          : [],
+      );
   await until(
-    () =>
-      manager
-        .getEntries()
-        .some(
-          (entry) =>
-            entry.type === "custom_message" &&
-            entry.customType === "agent-completion" &&
-            record(entry.details).id === id,
-        ),
-    "the completed run is published after permissions recover",
+    () => notices.some((message) => message.includes(path.join(run, "result.json"))),
+    "the malformed result is reported",
     5_000,
   );
+  await until(() => delivered().includes(sibling), "a healthy sibling completes despite it", 5_000);
+  assert.deepEqual(delivered(), [sibling]);
+  await native.session.waitForIdle();
+  const scans = spy(fs, "readdirSync");
+  syncBuiltinESMExports();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
+    const history = scans.withArgs(base);
+    const before = history.callCount;
+    assert.ok(before > 0, "settlement reconciled the malformed run");
+    t.mock.timers.tick(1_000);
+    assert.equal(history.callCount, before, "an armed repair watch must not poll all saved runs");
+  } finally {
+    t.mock.timers.reset();
+    scans.restore();
+    syncBuiltinESMExports();
+  }
+  write(path.join(run, "result.json"), { owner, id, status: "completed", endedAt: 20 });
+  fs.writeFileSync(path.join(run, "output.txt"), "Recovered output");
+  await until(() => delivered().includes(id), "the repaired run completes on retry", 5_000);
+  assert.deepEqual(delivered(), [sibling, id]);
   assert.equal(errors.callCount, 0);
 });

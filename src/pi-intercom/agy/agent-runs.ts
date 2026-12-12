@@ -14,8 +14,8 @@ import {
   notifications,
   release,
   type Completion,
+  type CompletionInventory,
   type ReceiptSource,
-  type Reconciliation,
 } from "../../agent/notifications.ts";
 import { activeOverseer } from "../../agent/overseer.ts";
 import { ParkedChildren } from "../../agent/parking.ts";
@@ -119,7 +119,7 @@ class AgyReceiptLedger implements ReceiptSource {
     this.save();
   }
 
-  prune(live: Pick<Reconciliation, "completedIds" | "liveEscalations" | "liveNotes">): void {
+  prune(live: CompletionInventory): void {
     this.ensureLoaded();
     if (this.completionMap.size === 0 && this.escalationSet.size === 0 && this.noteSet.size === 0) {
       return;
@@ -188,6 +188,7 @@ export class AgyAgentOwner {
   private readonly parked: ParkedChildren;
   private readonly heldIds = new Set<string>();
   private inputs: ReadonlySet<string> = new Set();
+  private awaitedRunIds: ReadonlySet<string> = new Set();
   private observed = new Map<string, string>();
   private generation: string | null = null;
   private attaching: Promise<void> | null = null;
@@ -233,7 +234,7 @@ export class AgyAgentOwner {
     return (
       !this.isStopping() &&
       this.generation !== null &&
-      (this.inputs.size > 0 || this.inflightDeliveries > 0)
+      (this.awaitedRunIds.size > 0 || this.inflightDeliveries > 0)
     );
   }
 
@@ -320,26 +321,38 @@ export class AgyAgentOwner {
     }
     const tracked = () => [this.base, ...this.inputs, ...this.statusPublisher.extraObservedPaths()];
     const before = new Map(tracked().map((file) => [file, pathStamp(file)]));
-    let reconciled = true;
-    let reconciliation: Reconciliation | undefined;
+    const reconciled = this.reconcile();
+    this.observed = new Map(tracked().map((file) => [file, before.get(file) ?? ""]));
+    this.schedule.afterScan(reconciled, this.watches.update(this.base, this.inputs));
+    this.refreshProbe();
+  };
+
+  private reconcile(): boolean {
     try {
-      reconciliation = notifications(this.receipts, this.base, this.owner);
-      this.inputs = reconciliation.awaited;
-      this.statusPublisher.sync(reconciliation.unfinished);
-      for (const notice of reconciliation.notices) {
+      const { notices, awaitedRunIds, watchPaths, outcome } = notifications(
+        this.receipts,
+        this.base,
+        this.owner,
+      );
+      this.inputs = watchPaths;
+      // A retry can extend a wait, never promote a historical repair watch.
+      this.awaitedRunIds =
+        outcome.kind === "partial"
+          ? awaitedRunIds.union(this.awaitedRunIds.intersection(outcome.retryRunIds))
+          : awaitedRunIds;
+      if (outcome.kind === "complete") {
+        this.statusPublisher.sync(outcome.unfinished);
+      }
+      for (const notice of notices) {
         this.dispatchNotice(notice);
       }
+      if (outcome.kind === "partial") {
+        this.reportScanError(outcome.error);
+        return outcome.retryRunIds.size === 0;
+      }
       this.reporter.recover("agy-completion-scan");
-    } catch (error) {
-      reconciled = false;
-      this.reporter.report(
-        "agy-completion-scan",
-        `Antigravity completion reconciliation: ${errorText(error)}`,
-      );
-    }
-    if (reconciliation !== undefined) {
       try {
-        this.receipts.prune(reconciliation);
+        this.receipts.prune(outcome);
         this.reporter.recover("agy-receipt");
       } catch (error) {
         this.reporter.report(
@@ -347,16 +360,19 @@ export class AgyAgentOwner {
           `Antigravity completion receipt prune failed: ${errorText(error)}`,
         );
       }
+      return true;
+    } catch (error) {
+      this.reportScanError(error);
+      return false;
     }
-    this.observed = new Map(tracked().map((file) => [file, before.get(file) ?? ""]));
-    const next = this.watches.update(this.base, this.inputs);
-    if (!reconciled || next === "poll") {
-      this.schedule.pollIn(200);
-    } else if (next === "rescan") {
-      this.wake();
-    }
-    this.refreshProbe();
-  };
+  }
+
+  private reportScanError(error: unknown): void {
+    this.reporter.report(
+      "agy-completion-scan",
+      `Antigravity completion reconciliation: ${errorText(error)}`,
+    );
+  }
 
   private async attachOnce(): Promise<void> {
     if (this.isStopping()) {
@@ -371,7 +387,7 @@ export class AgyAgentOwner {
     }
     this.generation = nextGeneration;
     this.unsubscribeInventory = subscribeInventory(this.base, () => this.wake());
-    this.schedule.pollIn(200);
+    this.schedule.pollIn();
   }
 
   private async ensureAttached(): Promise<void> {
@@ -488,6 +504,7 @@ export class AgyAgentOwner {
     this.observed.clear();
     this.watches.close();
     this.inputs = new Set();
+    this.awaitedRunIds = new Set();
     this.unsubscribeInventory?.();
     this.unsubscribeInventory = undefined;
     for (const id of this.heldIds) {

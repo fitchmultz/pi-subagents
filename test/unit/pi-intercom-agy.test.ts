@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { publishAttachment } from "../../src/agent/attachment.ts";
 import type { Launch, Result } from "../../src/agent/contracts.ts";
@@ -658,6 +658,15 @@ nodeTest(
     const prunedReceipts = record(readJson(receiptsFile));
     assert.deepEqual(strings(prunedReceipts.completions), ["run-keep", "run-settling"]);
     assert.deepEqual(strings(prunedReceipts.notes), []);
+
+    writeFileSync(dropFileStored.resultFile, "{");
+    owner.scan();
+    assert.equal(owner.hasActiveWork(), true, "in-flight notices still prevent retirement");
+    await setImmediate();
+    assert.equal(owner.hasActiveWork(), false, "a repair watch alone must not pin an idle peer");
+    rmSync(dropFileStored.resultFile);
+    owner.scan();
+    assert.equal(owner.hasActiveWork(), true, "an unfinished run still prevents retirement");
 
     // A receipt-file write failure or disabled-overseer malformed escalation never blocks notice delivery.
     const nonOverseerLaunch = buildTestLaunch({
