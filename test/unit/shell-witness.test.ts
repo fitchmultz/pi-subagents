@@ -8,7 +8,8 @@ import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
-import { ownIdentity, shellCommand, shells } from "../../src/agent/process.ts";
+import { ownIdentity, shells } from "../../src/agent/process.ts";
+import { shellCommand } from "../../src/agent/shell-command.ts";
 import { write } from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 
@@ -40,7 +41,22 @@ function fixture(t: TestContext) {
 }
 
 nodeTest(
-  "native registration observes one shell group birth and fences its actor twice",
+  "Darwin registers only the calling shell with a live matching actor and a cold-verifiable birth",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const { dir } = fixture(t);
+    const actor = fileURLToPath(new URL("../fixtures/darwin-shell-actor.mjs", import.meta.url));
+    const child = spawn(process.execPath, [actor, dir, randomUUID()], {
+      detached: true,
+      stdio: "inherit",
+    });
+    assert.deepEqual(await once(child, "exit"), [0, null]);
+  },
+);
+
+nodeTest(
+  "native Node registration observes one shell group birth and fences its actor twice",
+  { skip: process.platform === "darwin" },
   async (t) => {
     const { birth } = await leader(t);
     const { dir, launch, base } = fixture(t);
@@ -63,12 +79,6 @@ nodeTest(
     let expectedObservations: { ps: string[][]; statReads: number };
     if (process.platform === "linux") {
       expectedObservations = { ps: [], statReads: 3 };
-    } else if (process.platform === "darwin") {
-      // Darwin verifies both local lstart and UTC0 birth against publication on each actor fence.
-      expectedObservations = {
-        ps: [ps(shell.pid), ps(birth.pid), ps(birth.pid), ps(birth.pid), ps(birth.pid)],
-        statReads: 0,
-      };
     } else {
       expectedObservations = { ps: [ps(shell.pid), ps(birth.pid), ps(birth.pid)], statReads: 0 };
     }
