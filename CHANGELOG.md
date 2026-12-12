@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.107 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Start Intercom through symlinked installs and test the selected Pi host (#588) ([67f4b7b](https://github.com/fitchmultz/pi-subagents/commit/67f4b7bc8540f19b92ffdd04056c49c8f91b6c89))
+
+### What's Changed
+
+- Start Intercom through symlinked installs and test the selected Pi host by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/588
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.106...v0.52.107
+
 ## 0.52.106 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->
