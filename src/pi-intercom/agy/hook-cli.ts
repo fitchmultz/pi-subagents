@@ -1,6 +1,5 @@
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
-import { pathToFileURL } from "node:url";
 import { agyControlSocketPath } from "../broker/paths.ts";
 import { isRecord } from "../validation.ts";
 import { isValidConversationId, readConversationIndex } from "./paths.ts";
@@ -165,9 +164,7 @@ export async function runAgyHookCli(
   await handleHookCommand(raw);
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+if (import.meta.main) {
   await runAgyHookCli().catch(() => {
     // Always fail open so agy hooks are never disrupted.
     process.stdout.write("{}\n");

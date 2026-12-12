@@ -1,6 +1,5 @@
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import { pathToFileURL } from "node:url";
 import {
   arr,
   bool,
@@ -468,9 +467,7 @@ export async function runAgyMcpServer(): Promise<void> {
   await shutdown();
 }
 
-const isMain =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+if (import.meta.main) {
   try {
     await runAgyMcpServer();
   } catch (error: unknown) {

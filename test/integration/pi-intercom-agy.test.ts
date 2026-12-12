@@ -282,6 +282,22 @@ function installFakeAgentApiWake(
   return { wakeLog, wakePath };
 }
 
+nodeTest("agy commands run through a symlinked package but stay inert on import", (t) => {
+  const cwd = isolatedAgent(t);
+  fs.symlinkSync(repoRoot, path.join(cwd, "pi-subagents"), "junction");
+  const hook = "./pi-subagents/src/pi-intercom/agy/hook-cli.ts";
+  const server = "./pi-subagents/src/pi-intercom/agy/mcp-server.ts";
+  const run = (args: string[], input: string) =>
+    execFileSync(process.execPath, args, { cwd, input, encoding: "utf8", timeout: 10_000 });
+
+  const payload = JSON.stringify({ hookEventName: "PreToolUse" });
+  assert.deepEqual(json(run([hook], payload)), { decision: "allow" });
+  const ping = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });
+  assert.deepEqual(json(run([server], `${ping}\n`)), { jsonrpc: "2.0", id: 1, result: {} });
+  const imports = `import "${hook}"; import "${server}"; process.stdout.write("imported");`;
+  assert.equal(run(["--input-type=module", "--eval", imports], payload), "imported");
+});
+
 nodeTest("agy offers a return route after a native cross-device sender exits", async (t) => {
   const cwd = isolatedAgent(t);
   await startMcpServer(t);
