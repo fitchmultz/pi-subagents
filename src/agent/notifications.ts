@@ -504,7 +504,7 @@ function completed(
   owner: string,
   awaited: Set<string>,
   unfinished: Launch[],
-): { runs: Completed[]; readError: Error | undefined } {
+): { runs: Completed[]; repairs: Set<string>; readError: Error | undefined } {
   const key = JSON.stringify([base, owner]);
   const scan = {
     base,
@@ -513,14 +513,15 @@ function completed(
     settled: new Map<string, Settled>(),
   };
   let readError: Error | undefined;
+  const repairs = new Set<string>();
   const runs = list(base).flatMap((id) => {
     let run;
     try {
       run = completedRun(scan, id);
     } catch (error) {
       const directory = runDirectory(base, id);
-      awaited.add(path.join(directory, "launch.json"));
-      awaited.add(path.join(directory, "result.json"));
+      repairs.add(path.join(directory, "launch.json"));
+      repairs.add(path.join(directory, "result.json"));
       readError ??= error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`);
       return [];
     }
@@ -545,7 +546,7 @@ function completed(
     }
     return a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
   });
-  return { runs, readError };
+  return { runs, repairs, readError };
 }
 export interface CompletionInventory {
   readonly kind: "complete";
@@ -557,6 +558,8 @@ export interface CompletionInventory {
 interface Reconciliation {
   readonly notices: readonly Completion[];
   readonly awaited: ReadonlySet<string>;
+  /** Repair hints keep watches armed, not idle conversations alive. */
+  readonly watchPaths: ReadonlySet<string>;
   readonly outcome: CompletionInventory | { readonly kind: "partial"; readonly error: Error };
 }
 export function notifications(
@@ -570,7 +573,7 @@ export function notifications(
   const unfinished: Launch[] = [];
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
-  const { runs, readError } = completed(base, owner, awaited, unfinished);
+  const { runs, repairs, readError } = completed(base, owner, awaited, unfinished);
   notices.push(
     ...pendingOverseerNotices(receiptSource, {
       base,
@@ -604,12 +607,18 @@ export function notifications(
     }
   }
   if (readError) {
-    return { notices, awaited, outcome: { kind: "partial", error: readError } };
+    return {
+      notices,
+      awaited,
+      watchPaths: awaited.union(repairs),
+      outcome: { kind: "partial", error: readError },
+    };
   }
   const completedIds = new Set(runs.map((run) => run.id));
   return {
     notices,
     awaited,
+    watchPaths: awaited,
     outcome: { kind: "complete", unfinished, completedIds, liveEscalations, liveNotes },
   };
 }

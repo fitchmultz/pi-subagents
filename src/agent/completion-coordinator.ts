@@ -111,12 +111,12 @@ export class CompletionCoordinator {
     let showInventory = true;
     let failure: string | undefined;
     try {
-      const { notices, awaited, outcome } = notifications(context, base, owner);
-      this.inputs = awaited;
+      const { notices, watchPaths, outcome } = notifications(context, base, owner);
+      this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = outcome.unfinished.length > 0;
         if (interactive && showInventory) {
-          this.inputs = new Set([...awaited, ...observerInputs(base, outcome.unfinished)]);
+          this.inputs = new Set([...watchPaths, ...observerInputs(base, outcome.unfinished)]);
         }
       } else {
         failure = errorText(outcome.error);

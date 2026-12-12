@@ -85,16 +85,19 @@ nodeTest(
       status: "completed",
       endedAt: 2,
     });
-    const { notices, awaited, outcome } = notifications(h.context, base, owner);
+    const { notices, awaited, watchPaths, outcome } = notifications(h.context, base, owner);
     assert.deepEqual(
       notices.map((notice) => notice.id),
       ["healthy"],
     );
     assert.equal(outcome.kind, "partial");
     assert.ok(outcome.error instanceof SyntaxError);
-    assert.ok(awaited.has(broken));
-    assert.ok(awaited.has(path.join(base, "bad", "launch.json")));
-    assert.ok(awaited.has(path.join(base, "unfinished", "result.json")));
+    assert.ok(watchPaths.has(broken));
+    assert.ok(watchPaths.has(path.join(base, "bad", "launch.json")));
+    const active = path.join(base, "unfinished", "result.json");
+    assert.ok(watchPaths.has(active));
+    assert.ok(awaited.has(active));
+    assert.ok(!awaited.has(broken));
   },
 );
 

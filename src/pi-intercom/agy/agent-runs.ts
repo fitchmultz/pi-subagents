@@ -188,6 +188,7 @@ export class AgyAgentOwner {
   private readonly parked: ParkedChildren;
   private readonly heldIds = new Set<string>();
   private inputs: ReadonlySet<string> = new Set();
+  private awaitingWork = false;
   private observed = new Map<string, string>();
   private generation: string | null = null;
   private attaching: Promise<void> | null = null;
@@ -233,7 +234,7 @@ export class AgyAgentOwner {
     return (
       !this.isStopping() &&
       this.generation !== null &&
-      (this.inputs.size > 0 || this.inflightDeliveries > 0)
+      (this.awaitingWork || this.inflightDeliveries > 0)
     );
   }
 
@@ -333,8 +334,13 @@ export class AgyAgentOwner {
 
   private reconcile(): boolean {
     try {
-      const { notices, awaited, outcome } = notifications(this.receipts, this.base, this.owner);
-      this.inputs = awaited;
+      const { notices, awaited, watchPaths, outcome } = notifications(
+        this.receipts,
+        this.base,
+        this.owner,
+      );
+      this.inputs = watchPaths;
+      this.awaitingWork = awaited.size > 0;
       if (outcome.kind === "complete") {
         this.statusPublisher.sync(outcome.unfinished);
       }
@@ -499,6 +505,7 @@ export class AgyAgentOwner {
     this.observed.clear();
     this.watches.close();
     this.inputs = new Set();
+    this.awaitingWork = false;
     this.unsubscribeInventory?.();
     this.unsubscribeInventory = undefined;
     for (const id of this.heldIds) {
