@@ -91,7 +91,6 @@ import { spawnSync } from "node:child_process";
 assert.equal(process.env.PI_HOST_INDEX, realpathSync(${JSON.stringify(index)}));
 assert.equal(process.env.PI_HOST_CLI, realpathSync(${JSON.stringify(cli)}));
 assert.equal(process.env.PI_PACKAGE_DIR, realpathSync(${JSON.stringify(agent)}));
-assert.equal(process.env.PI_INTERCOM_TEST_SDK, realpathSync(${JSON.stringify(agent)}));
 const env = { ...process.env };
 delete env.PI_PACKAGE_DIR;
 const child = spawnSync(process.execPath, [process.env.PI_HOST_CLI], { env, encoding: "utf8" });

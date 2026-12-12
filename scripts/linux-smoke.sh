@@ -40,10 +40,7 @@ npm --version
 uname -sm
 npm ci
 ln -sf /native-pi/packages/coding-agent/dist/bundle/cli.js node_modules/.bin/pi
-export PI_INTERCOM_TEST_SDK=/native-pi/packages/coding-agent
-export PI_OWNERSHIP_TEST_PACKAGE_ROOT="$PI_INTERCOM_TEST_SDK"
-export PI_CONTEXT_TEST_PACKAGE_ROOT="$PI_INTERCOM_TEST_SDK"
-export PI_PACKAGE_DIR="$PI_INTERCOM_TEST_SDK"
+export PI_PACKAGE_DIR=/native-pi/packages/coding-agent
 export PATH="$PWD/node_modules/.bin:$PATH"
 pi --version
 npm run ci

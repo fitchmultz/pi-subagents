@@ -173,8 +173,6 @@ function forkTestEnv(/** @type {string | undefined} */ forkDir) {
       PI_HOST_CLI: cli,
       PI_PACKAGE_DIR: root,
       PI_FORK_DIR: root,
-      // Native replay and its restart child load by path; findPackageJSON ignores import hooks.
-      PI_INTERCOM_TEST_SDK: root,
       NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${hook.href}`.trim(),
     };
   } catch (error) {

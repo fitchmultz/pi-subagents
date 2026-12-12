@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
-import { findPackageJSON } from "node:module";
 import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { loadNativeAI } from "../support/native-host.ts";
-import { loadSDK } from "../../src/agent/host.ts";
+import { loadSDK, packageRoot } from "../../src/agent/host.ts";
 import { record } from "../support/assertions.ts";
 import { isInboundCheckpoint, isInboundEntry } from "../../src/pi-intercom/inbound-record.ts";
 
@@ -28,11 +27,7 @@ if (agentDir === undefined) {
   throw new Error("PI_CODING_AGENT_DIR is required");
 }
 const repo = fileURLToPath(new URL("../../", import.meta.url));
-const sdkPackageJson = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
-if (sdkPackageJson === undefined) {
-  throw new Error("Could not locate the installed pi-coding-agent package");
-}
-const sdkRoot = process.env.PI_INTERCOM_TEST_SDK ?? path.dirname(sdkPackageJson);
+const sdkRoot = packageRoot();
 const sdk = await loadSDK(sdkRoot);
 const { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager } =
   sdk;
@@ -122,6 +117,7 @@ const summary = async () => {
       return data;
     });
   return {
+    sdkRoot,
     sessionId: sessionManager.getSessionId(),
     sessionFile: sessionManager.getSessionFile(),
     modelCalls: faux.state.callCount,

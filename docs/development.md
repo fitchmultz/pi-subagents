@@ -10,6 +10,8 @@ Use a dedicated worktree and the committed npm lockfile (`npm ci`). Run narrow o
 
 Bare `@earendil-works/*` and `typebox` imports resolve to the lockfile's official Pi packages by default. `npm run test:fork` (optional `-- <file>` and `--fork-dir <path>` or `PI_FORK_DIR`) redirects `@earendil-works/pi-*` and `typebox` to the installed Fitch Pi build (`pi --build-info`) without modifying `node_modules`.
 
+Native Intercom replay and its restart processes use `PI_PACKAGE_DIR`, which the fork runner and hosted checks set to the selected coding-agent package. For a direct replay, point it at a built package directory or leave it unset to use the checkout's SDK.
+
 `npm run build` stages into a process-owned directory before replacing `dist`, preserving the last complete `.previous` tree if a build fails without promoting stale backups across concurrent publishers.
 
 ## Native Android/Termux

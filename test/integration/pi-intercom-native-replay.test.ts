@@ -13,7 +13,6 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { findPackageJSON } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import net from "node:net";
@@ -29,6 +28,7 @@ import type { ExtensionAPI, ExtensionContext, AgentSession } from "@earendil-wor
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import type { ReadonlyDeep as ReadonlyInput } from "type-fest";
 import { Type } from "typebox";
+import { packageRoot } from "../../src/agent/host.ts";
 import {
   createMessageReader,
   MAX_FRAME_SIZE_BYTES,
@@ -39,6 +39,7 @@ import {
   prepareBrokerSocketPath,
 } from "../../src/pi-intercom/broker/paths.ts";
 import { importSelectedNative } from "../support/native-import.ts";
+import { loadNativeAI } from "../support/native-host.ts";
 import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import {
   assertDefined,
@@ -78,19 +79,14 @@ process.env.PI_CODING_AGENT_DIR = agentDir;
 process.env.PI_OFFLINE = "1";
 process.env.JITI_FS_CACHE = path.join(root, "jiti");
 
-function codingAgentManifest(): string {
-  const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
-  assertDefined(manifest);
-  return manifest;
+// Pin the same package across the replay and fresh processes, including symlinked installs.
+const sdkRoot = realpathSync(packageRoot());
+const selectedPackage = process.env.PI_PACKAGE_DIR;
+if (selectedPackage !== undefined && selectedPackage !== "") {
+  assert.equal(sdkRoot, realpathSync(selectedPackage), "replay must use the selected SDK");
 }
-
-// Use an isolated rebuilt Pi package to check a native fix before it is released.
-const sdkRoot = process.env.PI_INTERCOM_TEST_SDK ?? path.dirname(codingAgentManifest());
 process.env.PI_PACKAGE_DIR = sdkRoot;
 const sdkEntry = pathToFileURL(path.join(sdkRoot, "dist/index.js"));
-const aiManifest = findPackageJSON("@earendil-works/pi-ai", sdkEntry);
-assertDefined(aiManifest);
-const aiRoot = path.dirname(aiManifest);
 const {
   createAgentSession,
   AgentSessionRuntime,
@@ -106,12 +102,7 @@ const {
   () => import("@earendil-works/pi-coding-agent"),
 );
 const { fauxProvider, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStore } =
-  await importSelectedNative(
-    import.meta.url,
-    "@earendil-works/pi-ai",
-    pathToFileURL(path.join(aiRoot, "dist/index.js")).href,
-    () => import("@earendil-works/pi-ai"),
-  );
+  await loadNativeAI(sdkRoot);
 const { IntercomClient } = await import("../../src/pi-intercom/broker/client.ts");
 
 function launchBroker(
@@ -243,6 +234,7 @@ function observedSession(
 async function receiveResume(child: ChildProcess) {
   const received: unknown = await once(child, "message", { signal: AbortSignal.timeout(8_000) });
   const frame = record(array(received)[0]);
+  assert.equal(frame.sdkRoot, sdkRoot, "restart must use the replay process's SDK");
   assert.ok(typeof frame.nativeQueued === "boolean");
   return [
     {
@@ -2327,7 +2319,7 @@ function restartFixture(t: TestContext, mode: string, directory: string, session
         PI_INTERCOM_RUNTIME_DIR: process.env.PI_INTERCOM_RUNTIME_DIR,
         PI_OFFLINE: "1",
         JITI_FS_CACHE: path.join(root, "jiti-child"),
-        PI_INTERCOM_TEST_SDK: process.env.PI_INTERCOM_TEST_SDK,
+        PI_PACKAGE_DIR: sdkRoot,
         PI_INTERCOM_TEST_EXTENSION: process.env.PI_INTERCOM_TEST_EXTENSION,
       },
       stdio: ["ignore", "pipe", "pipe", "ipc"],
