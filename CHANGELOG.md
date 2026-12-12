@@ -2,7 +2,52 @@
 
 ## [Unreleased]
 
+## 0.52.101 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+
 - Require Pi 1.9.0 or later and preserve parent tool declarations in forked conversations on Google AI Ultra (PEA-243).
+
+- Keep long-running Intercom brokers upgradable on macOS when overnight cleanup removes old files from `/tmp`.
+
+- Continuing a child with an explicit working directory now resets the child's `change_dir` selection even in its original checkout. On Fitch Pi, waking a child after a move restores the working state it parked in the new directory.
+
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.100 from 3a7bf053bce5e30799685ad2b533d50d206be504. Includes all changes since v0.52.99; the original release records remain unchanged.
+
+- Honor explicit working directories and restore parked children after a move (PSA-246) (#579) ([a9ad140](https://github.com/fitchmultz/pi-subagents/commit/a9ad140664105a3891057f9daf213f27cc26eeca))
+
+### What's Changed
+
+- chore(docs): audit, enforce, and ablate unstructured agent docs by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/553
+- test(intercom): derive newer broker version dynamically in spawn upgrade test by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/554
+- fix(intercom): settle competing broker upgrades before retrying (1/2) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/555
+- refactor(intercom): enforce claim-before-pid read ordering across broker spawn loops (2/2) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/557
+- chore(deps): override transitive minimatch to 11.0.10 by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/556
+- test(subagents): exercise structured codemode hints in fork cache test by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/559
+- feat(agy): publish active subagents status and add read-only observer CLI by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/561
+- fix(agy): resolve observer action helpers from host pi-tui and handle symlinked observe-cli by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/562
+- Support Google AI Ultra on Pi 1.9.0 and trim packaged scripts (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/563
+- Preserve fork tool declarations on the Gemini fallback by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/564
+- Declare OS targets and drop redundant Google AI Ultra mid-convo override (PEA-243) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/565
+- Shut down the parent runtime in fork-cache tests (PSA-245) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/566
+- Allow best-effort Windows installs by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/567
+- Fix cooperative Windows child shutdown by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/568
+- Make overseer Git review asynchronous and cancellable by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/569
+- Reduce subagents and Intercom session startup work by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/570
+- refactor: require explicit replacement proof mode on observeChildProcessReplaced by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/572
+- chore: upgrade Pi devDependencies to 1.9.1 by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/573
+- fix: serialize native wakes around git snapshots/finalization, kill git trees, restore terminal git timeout, and harden stop/attachment by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/574
+- fix(parking): store journal-backed snapshots and prune stale/oversized parking files by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/575
+- feat: promotable lane continuations, cwd-change race fix, fork cache guards, and skeptic-gated overseer by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/576
+- Let Node schedule native integration scenarios across existing workers by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/577
+- Simplify child reuse guidance and warn on ChatGPT effort changes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/578
+- Keep live Intercom brokers upgradable after macOS temporary-file cleanup (PSA-246) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/580
+- Make the Intercom socket reclaim test deterministic on macOS (PSA-246) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/581
+- Honor explicit working directories and restore parked children after a move (PSA-246) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/579
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.99...v0.52.101
 
 ## 0.52.100 - 2026-12-07
 

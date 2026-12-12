@@ -1,1 +1,0 @@
-- Keep long-running Intercom brokers upgradable on macOS when overnight cleanup removes old files from `/tmp`.
