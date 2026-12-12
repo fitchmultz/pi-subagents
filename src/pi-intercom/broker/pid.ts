@@ -256,6 +256,29 @@ function switchEndpoint(candidate: string, current: string, backup: string): voi
   }
 }
 
+function publishEndpoint(
+  privatePath: string,
+  current: string,
+  owned: BigIntStats,
+  staged?: string,
+): void {
+  if (staged !== undefined && ownsEndpoint(staged, owned)) {
+    // An orphaned mv may still exchange staged and current. Taking its operand
+    // back first either prevents the exchange or captures the dead owner's inode.
+    renameSync(staged, privatePath);
+    if (ownsEndpoint(current, owned)) {
+      unlinkSync(privatePath);
+      return;
+    }
+  } else if (ownsEndpoint(current, owned)) {
+    return;
+  }
+  if (!ownsEndpoint(privatePath, owned)) {
+    throw new Error("Broker lost its staged endpoint");
+  }
+  renameSync(privatePath, current);
+}
+
 /** Retains both inode identities across rename, including loss of the commit acknowledgement. */
 export class BrokerPublication {
   private readonly pidPath: string;
@@ -315,25 +338,17 @@ export class BrokerPublication {
 
   /** Also finishes an interrupted incumbent commit while this process still owns the claim. */
   publish(previousPid?: number): void {
-    // An Android incumbent can die between staging and exchange. Recover only
-    // this candidate's inodes, never another process's private endpoints.
     const staged =
-      previousPid === undefined ? undefined : candidatePaths(this.pidPath, previousPid);
-    if (!this.isSocketPublished()) {
-      renameSync(
-        staged && ownsEndpoint(staged.socketPath, this.identity)
-          ? staged.socketPath
-          : this.boundPath,
-        this.socketPath,
-      );
-    }
-    if (!this.isPublished()) {
-      const pid = fstatSync(this.pidFd, { bigint: true });
-      renameSync(
-        staged && ownsEndpoint(staged.pidTempPath, pid) ? staged.pidTempPath : this.temp,
-        this.pidPath,
-      );
-    }
+      process.platform === "android" && previousPid !== undefined
+        ? candidatePaths(this.pidPath, previousPid)
+        : undefined;
+    publishEndpoint(this.boundPath, this.socketPath, this.identity, staged?.socketPath);
+    publishEndpoint(
+      this.temp,
+      this.pidPath,
+      fstatSync(this.pidFd, { bigint: true }),
+      staged?.pidTempPath,
+    );
   }
 
   /** Keep the incumbent listener reachable for rollback until the candidate acknowledges. */
