@@ -1,1 +1,0 @@
-- Keep Intercom mail and existing connections through broker upgrades on Termux, where Android denies hard links. The first upgrade from an older broker takes effect when that broker exits.

@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.102 - 2026-12-12
+
+<!-- npm-release:unreleased:start -->
+
+- Keep Intercom mail and existing connections through broker upgrades on Termux, where Android denies hard links. The first upgrade from an older broker takes effect when that broker exits.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep Intercom broker upgrades working on Termux without hard links (PSA-246) (#582) ([c0cdaaa](https://github.com/fitchmultz/pi-subagents/commit/c0cdaaac6e0d866e57c7b7f1bfa3731757d66cf8))
+
+### What's Changed
+
+- Keep Intercom broker upgrades working on Termux without hard links (PSA-246) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/582
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.101...v0.52.102
+
 ## 0.52.101 - 2026-12-12
 
 <!-- npm-release:unreleased:start -->
