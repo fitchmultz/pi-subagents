@@ -545,17 +545,32 @@ for (const failure of [
     const marker = path.join(text(process.env.PI_CODING_AGENT_DIR), "switch");
     const gate = `${marker}.fifo`;
     await runNode("mkfifo", [gate]);
-    const preload = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
-      const rename = fs.renameSync;
-      fs.renameSync = (from, to) => {
+    const preload = `import fs from 'node:fs'; import child from 'node:child_process';
+      import {syncBuiltinESMExports} from 'node:module';
+      function publish(to, perform) {
         const atPid = ${JSON.stringify(failure)} === 'candidate death before PID rename';
-        if (atPid ? to !== ${JSON.stringify(file)} || from.endsWith('.' + process.pid + '.tmp') : to !== ${JSON.stringify(socket)} || from.endsWith('/c' + process.pid)) return rename(from, to);
-        if (!atPid && ${JSON.stringify(failure)} !== 'rename failure') rename(from, to);
+        if (to !== (atPid ? ${JSON.stringify(file)} : ${JSON.stringify(socket)})) return perform();
+        if (!atPid && ${JSON.stringify(failure)} !== 'rename failure') perform();
         fs.writeFileSync(${JSON.stringify(marker)}, fs.readFileSync(${JSON.stringify(file)}));
         fs.readFileSync(${JSON.stringify(gate)});
-        if (atPid) rename(from, to);
+        if (atPid) perform();
         if (${JSON.stringify(failure)} === 'rename failure') throw new Error('socket rename failed');
-      }; syncBuiltinESMExports();`;
+      }
+      if (process.platform === 'android') {
+        const exec = child.execFileSync;
+        child.execFileSync = (cmd, args, ...rest) => {
+          const perform = () => exec(cmd, args, ...rest);
+          return args?.includes('--exchange') ? publish(args.at(-1), perform) : perform();
+        };
+      } else {
+        const rename = fs.renameSync;
+        fs.renameSync = (from, to) => {
+          const perform = () => rename(from, to);
+          return from.endsWith('.' + process.pid + '.tmp') || from.endsWith('/c' + process.pid)
+            ? perform() : publish(to, perform);
+        };
+      }
+      syncBuiltinESMExports();`;
     const old = await startBroker(t, release(t, "0.52.80"), [
       "--import",
       `data:text/javascript,${encodeURIComponent(preload)}`,

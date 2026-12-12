@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
 import { isLinuxProcessReplaced } from "../../shared/linux-process.ts";
 import { brokerPackageVersion, isBrokerVersion } from "./version.ts";
@@ -224,6 +225,37 @@ function ownsEndpoint(path: string, owned: BigIntStats): boolean {
   return current?.dev === owned.dev && current.ino === owned.ino;
 }
 
+function switchEndpoint(candidate: string, current: string, backup: string): void {
+  if (process.platform !== "android") {
+    linkSync(current, backup);
+    renameSync(candidate, current);
+    return;
+  }
+  // Termux denies hard links, even for our own sockets. Stage the candidate at
+  // the incumbent's private path so an atomic exchange leaves the old inode there.
+  if (lstatSync(backup, { throwIfNoEntry: false })) {
+    throw new Error("Broker rollback path already exists");
+  }
+  const staged = lstatSync(candidate, { bigint: true });
+  renameSync(candidate, backup);
+  try {
+    execFileSync(join(dirname(process.execPath), "mv"), [
+      "--exchange",
+      "--no-copy",
+      "-T",
+      "--",
+      backup,
+      current,
+    ]);
+  } catch (error) {
+    // If mv exited after exchanging, leave the incumbent's backup for rollback.
+    if (ownsEndpoint(backup, staged)) {
+      renameSync(backup, candidate);
+    }
+    throw error;
+  }
+}
+
 /** Retains both inode identities across rename, including loss of the commit acknowledgement. */
 export class BrokerPublication {
   private readonly pidPath: string;
@@ -282,12 +314,25 @@ export class BrokerPublication {
   }
 
   /** Also finishes an interrupted incumbent commit while this process still owns the claim. */
-  publish(): void {
+  publish(previousPid?: number): void {
+    // An Android incumbent can die between staging and exchange. Recover only
+    // this candidate's inodes, never another process's private endpoints.
+    const staged =
+      previousPid === undefined ? undefined : candidatePaths(this.pidPath, previousPid);
     if (!this.isSocketPublished()) {
-      renameSync(this.boundPath, this.socketPath);
+      renameSync(
+        staged && ownsEndpoint(staged.socketPath, this.identity)
+          ? staged.socketPath
+          : this.boundPath,
+        this.socketPath,
+      );
     }
     if (!this.isPublished()) {
-      renameSync(this.temp, this.pidPath);
+      const pid = fstatSync(this.pidFd, { bigint: true });
+      renameSync(
+        staged && ownsEndpoint(staged.pidTempPath, pid) ? staged.pidTempPath : this.temp,
+        this.pidPath,
+      );
     }
   }
 
@@ -304,8 +349,7 @@ export class BrokerPublication {
     ) {
       throw new Error("Broker upgrade candidate changed");
     }
-    linkSync(this.socketPath, this.boundPath);
-    renameSync(candidate.socketPath, this.socketPath);
+    switchEndpoint(candidate.socketPath, this.socketPath, this.boundPath);
   }
 
   rollback(): void {
@@ -320,8 +364,7 @@ export class BrokerPublication {
     if (readBrokerOwner(pidTempPath).kind !== "live") {
       throw new Error("Broker upgrade candidate exited");
     }
-    linkSync(this.pidPath, this.temp);
-    renameSync(pidTempPath, this.pidPath);
+    switchEndpoint(pidTempPath, this.pidPath, this.temp);
   }
 
   remove(): void {
