@@ -28,7 +28,7 @@ import type { ExtensionAPI, ExtensionContext, AgentSession } from "@earendil-wor
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import type { ReadonlyDeep as ReadonlyInput } from "type-fest";
 import { Type } from "typebox";
-import { packageRoot } from "../../src/agent/host.ts";
+import { loadSDK, packageRoot } from "../../src/agent/host.ts";
 import {
   createMessageReader,
   MAX_FRAME_SIZE_BYTES,
@@ -38,7 +38,6 @@ import {
   getBrokerSocketPath,
   prepareBrokerSocketPath,
 } from "../../src/pi-intercom/broker/paths.ts";
-import { importSelectedNative } from "../support/native-import.ts";
 import { loadNativeAI } from "../support/native-host.ts";
 import { registeredSession, waitFor } from "../support/native-readiness.ts";
 import {
@@ -86,7 +85,6 @@ if (selectedPackage !== undefined && selectedPackage !== "") {
   assert.equal(sdkRoot, realpathSync(selectedPackage), "replay must use the selected SDK");
 }
 process.env.PI_PACKAGE_DIR = sdkRoot;
-const sdkEntry = pathToFileURL(path.join(sdkRoot, "dist/index.js"));
 const {
   createAgentSession,
   AgentSessionRuntime,
@@ -95,12 +93,7 @@ const {
   parseSessionEntries,
   SessionManager,
   SettingsManager,
-} = await importSelectedNative(
-  import.meta.url,
-  "@earendil-works/pi-coding-agent",
-  sdkEntry.href,
-  () => import("@earendil-works/pi-coding-agent"),
-);
+} = await loadSDK(sdkRoot);
 const { fauxProvider, fauxAssistantMessage, fauxToolCall, InMemoryCredentialStore } =
   await loadNativeAI(sdkRoot);
 const { IntercomClient } = await import("../../src/pi-intercom/broker/client.ts");
