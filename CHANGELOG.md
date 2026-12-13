@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.108 - 2026-12-13
+
+<!-- npm-release:unreleased:start -->
+
 - Any parent model can delegate a persistent GPT-6.3 Astra child on Fitch Pi. `agent_runs`, the widget and `/agents` show its mode and elapsed time.
+
+<!-- npm-release:unreleased:end -->
+
+- Let any parent delegate and monitor persistent GPT-6.3 Astra children (#589) ([d105960](https://github.com/fitchmultz/pi-subagents/commit/d10596003617ab0f8cfd682221ad7d126d46a276))
+
+### What's Changed
+
+- Let any parent delegate and monitor persistent GPT-6.3 Astra children by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/589
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.107...v0.52.108
 
 ## 0.52.107 - 2026-12-12
 
