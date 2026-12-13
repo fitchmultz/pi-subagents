@@ -233,7 +233,9 @@ export const launchSchema = obj(
     forkParentEntryId: opt(nullable(str({ minLength: 1 }))),
     provider: str(),
     model: str(),
+    // Retain the fixed level to restore if a successor turns persistent mode off.
     thinking: thinkingSchema,
+    persistent: opt(bool()),
     trusted: bool(),
     name: opt(str()),
     readOnly: opt(bool()),
@@ -260,11 +262,22 @@ const processIdentityFields = {
   ),
 };
 
+/** Public model identity and capability only; never publish provider credentials. */
+export const reasoningModelSchema = obj({
+  provider: str(),
+  id: str(),
+  api: str(),
+  compat: obj({ supportsPersistentMode: bool() }),
+});
+
 export const processSchema = obj(
   {
     ...processIdentityFields,
     token: str(),
     cwd: opt(str()),
+    trusted: opt(bool()),
+    model: opt(reasoningModelSchema),
+    hostedDeadline: opt(bool()),
   },
   { open: true },
 );

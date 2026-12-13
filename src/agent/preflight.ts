@@ -1,0 +1,449 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fork } from "node:child_process";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
+import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import { assertValid } from "../shared/schema.ts";
+import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
+import { isRecord } from "../shared/unknown.ts";
+import { childEnvironment } from "./actor-spawn.ts";
+import {
+  overseerLaunchSchema,
+  overseerLiveStateSchema,
+  reasoningModelSchema,
+  thinkingSchema,
+  type Launch,
+} from "./contracts.ts";
+import { errorText, loadHostAI, loadSDK, rememberSDK, type WorkingState } from "./host.ts";
+import {
+  OVERSEER_STATE_FILE,
+  overseerFromSettings,
+  prepareOverseerFromState,
+  splitModelSpec,
+} from "./overseer.ts";
+import {
+  assertFixedMode,
+  assertPersistentModel,
+  assertReasoningChoice,
+  hasHostedDeadline,
+  reasoningSnapshot,
+} from "./persistent.ts";
+import { read } from "./storage.ts";
+
+const modelInput = obj({
+  model: opt(str()),
+  thinking: opt(thinkingSchema),
+  persistent: opt(bool()),
+});
+type ModelInput = Static<typeof modelInput>;
+const requestSchema = obj({
+  cwd: str(),
+  agentDir: str(),
+  sdk: str(),
+  entry: str(),
+  trusted: bool(),
+  choice: union([
+    obj({
+      kind: lit("native"),
+      input: modelInput,
+      thinking: thinkingSchema,
+      defaultModel: opt(str()),
+      defaultThinking: opt(thinkingSchema),
+      parent: opt(obj({ provider: str(), id: str() })),
+    }),
+    obj({ kind: lit("headless"), input: modelInput, base: str() }),
+    obj({
+      kind: lit("continue"),
+      provider: str(),
+      model: str(),
+      thinking: thinkingSchema,
+      persistent: bool(),
+      sessionFile: str(),
+      sessionId: str(),
+      parkedDir: opt(str()),
+    }),
+  ]),
+});
+type Request = Static<typeof requestSchema>;
+const selectionSchema = obj({
+  model: reasoningModelSchema,
+  thinking: thinkingSchema,
+  diagnostics: opt(arr(str())),
+  overseer: opt(overseerLaunchSchema),
+});
+type Selection = Static<typeof selectionSchema>;
+const replySchema = union([selectionSchema, obj({ error: str() })]);
+
+/** Factories can read relative files, mutate globals or log to stdout. Only IPC carries the verdict. */
+export async function preflight(
+  target: Pick<Launch, "cwd" | "agentDir" | "sdk" | "entry" | "owner" | "trusted">,
+  choice: Request["choice"],
+  signal: AbortSignal | undefined,
+): Promise<Selection> {
+  signal?.throwIfAborted();
+  const { cwd, agentDir, sdk, entry, trusted } = target;
+  const worker = fork(resolveRuntimeModulePath(import.meta.url, "./preflight"), {
+    cwd,
+    signal,
+    killSignal: "SIGKILL",
+    env: childEnvironment(target),
+    execArgv: [],
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  const reply = await new Promise<unknown>((resolve, reject) => {
+    let message: unknown;
+    worker.once("error", reject);
+    worker.once("message", (value: unknown) => {
+      message = value;
+    });
+    worker.once("close", (code, exitSignal) => {
+      if (code === 0 && message !== undefined) {
+        resolve(message);
+      } else {
+        reject(
+          new Error(
+            `Child model preflight exited without a verdict (${exitSignal ?? String(code)}).`,
+          ),
+        );
+      }
+    });
+    worker.send({ cwd, agentDir, sdk, entry, trusted, choice } satisfies Request);
+  });
+  assertValid(replySchema, reply);
+  if ("error" in reply) {
+    throw new Error(reply.error);
+  }
+  return reply;
+}
+
+export interface ModelContext {
+  readonly model: ExtensionContext["model"];
+  readonly modelRegistry: Pick<
+    ExtensionContext["modelRegistry"],
+    "find" | "getAll" | "getAvailable" | "isUsingOAuth"
+  >;
+}
+type ModelRegistryView = ModelContext["modelRegistry"];
+
+function selectedThinking(
+  requested: ThinkingLevel | undefined,
+  inherited: ThinkingLevel,
+  suffix?: ThinkingLevel,
+): ThinkingLevel {
+  if (requested !== undefined && suffix !== undefined && requested !== suffix) {
+    throw new Error("thinking conflicts with the model's thinking suffix.");
+  }
+  return suffix ?? requested ?? inherited;
+}
+
+function isPlaceholderModel(model: ExtensionContext["model"]): boolean {
+  return (
+    model !== undefined &&
+    model.provider === "unknown" &&
+    model.id === "unknown" &&
+    model.api === "unknown"
+  );
+}
+
+function modelRecoveryHint(registry: ModelRegistryView, provider: string): string {
+  const available = registry.getAvailable();
+  const sameProvider = available.filter((model) => model.provider === provider);
+  const suggestions = (sameProvider.length > 0 ? sameProvider : available)
+    .slice(0, 6)
+    .map((model) => `${model.provider}/${model.id}`);
+  const inherit = "Omit model to inherit the session or Overseer default.";
+  return suggestions.length > 0
+    ? `${inherit} Available models: ${suggestions.join(", ")}.`
+    : inherit;
+}
+
+function resolveExplicitModel(
+  spec: string,
+  registry: ModelRegistryView,
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  persistent = false,
+) {
+  const slash = spec.indexOf("/");
+  if (slash < 1) {
+    throw new Error("model must be an exact provider/model ID.");
+  }
+  const provider = spec.slice(0, slash);
+  const rest = spec.slice(slash + 1);
+  const direct = registry.find(provider, rest);
+  if (direct) {
+    return { model: direct, suffix: undefined };
+  }
+  if (typeof sdk.resolveModelReference === "function") {
+    const resolved = sdk.resolveModelReference(
+      { text: spec, provider, thinkingSuffix: "strict", fuzzy: false },
+      registry.getAll(),
+      () => true,
+    );
+    if (resolved.status !== "resolved") {
+      throw new Error(
+        `Model ${spec} is unavailable; no fallback was used. ${modelRecoveryHint(registry, provider)}`,
+      );
+    }
+    assertReasoningChoice({ persistent, thinking: resolved.thinkingLevel });
+    return { model: resolved.model, suffix: resolved.thinkingLevel };
+  }
+  // Only diagnose a contradictory request here; never resolve a suffix without Pi.
+  assertReasoningChoice({ persistent, thinking: splitModelSpec(spec).defaultThinking });
+  throw new Error(
+    `Model ${spec} is unavailable; no fallback was used. ${modelRecoveryHint(registry, provider)} This host supports literal IDs only. If you intended a thinking suffix, update Pi for native thinking-suffix support.`,
+  );
+}
+
+export function selectedModel(
+  options: {
+    input: ModelInput;
+    defaultModel?: string | undefined;
+    defaultThinking?: ThinkingLevel | undefined;
+    thinking: ThinkingLevel;
+  },
+  context: ModelContext,
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+): { model: NonNullable<ModelContext["model"]>; thinking: ThinkingLevel } {
+  const { input, defaultModel, defaultThinking, thinking } = options;
+  if (input.model === undefined) {
+    if (defaultModel !== undefined) {
+      const resolved = resolveExplicitModel(defaultModel, context.modelRegistry, sdk);
+      return {
+        model: resolved.model,
+        thinking: input.thinking ?? resolved.suffix ?? defaultThinking ?? thinking,
+      };
+    }
+    if (!context.model || isPlaceholderModel(context.model)) {
+      throw new Error("No selected model; no fallback was used.");
+    }
+    return { model: context.model, thinking: selectedThinking(input.thinking, thinking) };
+  }
+  const resolved = resolveExplicitModel(input.model, context.modelRegistry, sdk, input.persistent);
+  return {
+    model: resolved.model,
+    thinking: selectedThinking(input.thinking, thinking, resolved.suffix),
+  };
+}
+
+function resolveHeadlessOverseer(base: string, rawSettings: unknown) {
+  const fromSettings = overseerFromSettings(isRecord(rawSettings) ? rawSettings : undefined);
+  const live = read(path.join(base, OVERSEER_STATE_FILE), overseerLiveStateSchema);
+  return prepareOverseerFromState(
+    live === undefined
+      ? fromSettings
+      : {
+          ...fromSettings,
+          enabled: live.enabled,
+          judge: live.judge,
+          structuralCheckpoints: live.structuralCheckpoints ?? fromSettings.structuralCheckpoints,
+        },
+  );
+}
+
+type HeadlessServices = Awaited<
+  ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>
+>;
+
+function collectHeadlessDiagnostics(
+  services: HeadlessServices,
+  refreshErrors?: ReadonlyMap<string, Error>,
+): string[] {
+  const seen = new Set<string>();
+  const add = (text: string) => {
+    const trimmed = text.trim();
+    if (trimmed.length > 0) {
+      seen.add(trimmed);
+    }
+  };
+  for (const diagnostic of services.diagnostics) {
+    add(diagnostic.message);
+  }
+  if (refreshErrors !== undefined) {
+    for (const [providerId, error] of refreshErrors) {
+      add(`Provider "${providerId}": ${error.message}`);
+    }
+  }
+  const runtimeError = services.modelRuntime.getError();
+  if (runtimeError !== undefined) {
+    for (const part of runtimeError.split("\n\n")) {
+      add(part);
+    }
+  }
+  return [...seen];
+}
+
+function withHeadlessDiagnostics(error: unknown, diagnostics: readonly string[]): Error {
+  const base = error instanceof Error ? error : new Error(String(error));
+  const missing = diagnostics.filter((item) => !base.message.includes(item));
+  if (missing.length === 0) {
+    return base;
+  }
+  return new Error(`${base.message} ${missing.join(" ")}`, { cause: base });
+}
+
+function resolveExplicitHeadlessSelection(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  services: HeadlessServices,
+  input: ModelInput,
+  prepared: ReturnType<typeof prepareOverseerFromState>,
+) {
+  const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
+  const fallbackThinking = services.settingsManager.getDefaultThinkingLevel() ?? "medium";
+  const diagnostics = collectHeadlessDiagnostics(services);
+  let chosen: ReturnType<typeof selectedModel>;
+  try {
+    chosen = selectedModel(
+      {
+        input,
+        defaultModel: prepared.defaultModel,
+        defaultThinking: prepared.defaultThinking,
+        thinking: fallbackThinking,
+      },
+      { model: undefined, modelRegistry },
+      sdk,
+    );
+  } catch (error) {
+    throw withHeadlessDiagnostics(error, diagnostics);
+  }
+  const perModel = services.settingsManager.getModelThinkingLevel(
+    chosen.model.provider,
+    chosen.model.id,
+  );
+  const explicit = input.thinking !== undefined || chosen.thinking !== fallbackThinking;
+  return {
+    model: chosen.model,
+    thinking: explicit ? chosen.thinking : (perModel ?? fallbackThinking),
+    diagnostics,
+  };
+}
+
+async function resolveHeadlessSelection(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  services: HeadlessServices,
+  input: ModelInput,
+  prepared: ReturnType<typeof prepareOverseerFromState>,
+) {
+  if (input.model !== undefined || prepared.defaultModel !== undefined) {
+    return resolveExplicitHeadlessSelection(sdk, services, input, prepared);
+  }
+  const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
+  const registeredProviders = services.modelRuntime.getRegisteredProviderIds();
+  const refreshed =
+    registeredProviders.length > 0
+      ? await services.modelRuntime.refresh({
+          allowNetwork: false,
+          providers: [...registeredProviders],
+        })
+      : undefined;
+  const diagnostics = collectHeadlessDiagnostics(services, refreshed?.errors);
+  const probe = await sdk.createAgentSessionFromServices({
+    services,
+    sessionManager: sdk.SessionManager.inMemory(services.cwd),
+    noTools: "all",
+  });
+  try {
+    const chosen = selectedModel(
+      { input, thinking: probe.session.thinkingLevel },
+      { model: probe.session.model, modelRegistry },
+      sdk,
+    );
+    return { ...chosen, diagnostics };
+  } catch (error) {
+    throw withHeadlessDiagnostics(error, diagnostics);
+  } finally {
+    probe.session.dispose();
+  }
+}
+
+type SDK = Awaited<ReturnType<typeof loadSDK>>;
+
+async function resolveContinuation(
+  { sdk, ai }: { sdk: SDK; ai: object },
+  services: HeadlessServices,
+  choice: Extract<Request["choice"], { kind: "continue" }>,
+  saved: WorkingState | undefined,
+): Promise<Selection> {
+  const model = services.modelRuntime.getModel(choice.provider, choice.model);
+  if (!model) {
+    throw new Error(
+      `Saved model ${choice.provider}/${choice.model} is unavailable; no fallback was used.`,
+    );
+  }
+  if (choice.persistent) {
+    assertPersistentModel(sdk, ai, model);
+  } else {
+    // Opening a SessionManager here could migrate the journal. Keep the probe read-only.
+    const entries =
+      saved?.entries ??
+      sdk.parseSessionEntries(await fs.promises.readFile(choice.sessionFile, "utf8"));
+    const { messages } = sdk.buildSessionContext(
+      entries.filter((entry) => entry.type !== "session"),
+      saved?.leafId,
+    );
+    assertFixedMode(hasHostedDeadline(ai, model, messages));
+  }
+  return { model: reasoningSnapshot(model), thinking: choice.thinking };
+}
+
+async function resolveChoice(
+  sdk: SDK,
+  services: HeadlessServices,
+  request: Request,
+  saved: WorkingState | undefined,
+): Promise<Selection> {
+  const { choice } = request;
+  if (choice.kind === "continue") {
+    return resolveContinuation({ sdk, ai: await loadHostAI(request.sdk) }, services, choice, saved);
+  }
+  if (choice.kind === "headless") {
+    const prepared = resolveHeadlessOverseer(choice.base, services.settingsManager.getSettings());
+    const chosen = await resolveHeadlessSelection(sdk, services, choice.input, prepared);
+    if (choice.input.persistent === true) {
+      assertPersistentModel(sdk, await loadHostAI(request.sdk), chosen.model);
+    }
+    return {
+      model: reasoningSnapshot(chosen.model),
+      thinking: chosen.thinking,
+      diagnostics: chosen.diagnostics,
+      ...(prepared.overseer === undefined ? {} : { overseer: prepared.overseer }),
+    };
+  }
+  const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
+  const model = choice.parent && modelRegistry.find(choice.parent.provider, choice.parent.id);
+  const chosen = selectedModel(choice, { model, modelRegistry }, sdk);
+  return { model: reasoningSnapshot(chosen.model), thinking: chosen.thinking };
+}
+
+async function inspect(request: Request): Promise<Selection> {
+  const sdk = await loadSDK(request.sdk);
+  rememberSDK(sdk);
+  const { choice } = request;
+  const saved =
+    choice.kind === "continue" && choice.parkedDir !== undefined
+      ? (await import("./parking.ts")).parkedState(choice.parkedDir, choice, sdk.readWorkingSession)
+          ?.saved
+      : undefined;
+  const { childServiceOptions } = await import("./child-runtime.ts");
+  const services = await sdk.createAgentSessionServices(childServiceOptions(sdk, request, saved));
+  try {
+    return await resolveChoice(sdk, services, request, saved);
+  } finally {
+    await services.modelRuntime.settleCredentialWrites();
+  }
+}
+
+if (import.meta.main) {
+  process.once("disconnect", () => process.exit(1));
+  const finish = (reply: Static<typeof replySchema>) => {
+    // Loaded extension handles must not keep this one-shot process alive.
+    process.send?.(reply, (error) => process.exit(error ? 1 : 0));
+  };
+  process.once("message", (value: unknown) => {
+    const result = Promise.try(() => {
+      assertValid(requestSchema, value);
+      return inspect(value);
+    });
+    void result.then(finish, (error: unknown) => finish({ error: errorText(error) }));
+  });
+}

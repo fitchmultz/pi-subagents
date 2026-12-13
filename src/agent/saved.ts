@@ -20,7 +20,8 @@ import { isRecord } from "../shared/unknown.ts";
 import { thinkingSchema, successorSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
 import { assertSpawnCwd, repeatsCwdReset, sameDirectory } from "./cwd.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
-import { resolveTargetTrust } from "./launch.ts";
+import { assertContinuationMode, resolveTargetTrust } from "./launch.ts";
+import { assertReasoningChoice } from "./persistent.ts";
 import { launchAt, read, runDirectory, safeId, write } from "./storage.ts";
 
 const configuration = obj(
@@ -126,16 +127,16 @@ function requireExited(pid: unknown): void {
   throw new Error("Legacy producer may still be live; refusing a second owner.");
 }
 
-function frozenModel(contract: Contract, context: ExtensionContext) {
-  const model = contract.effectiveConfiguration?.model ?? contract.launch.model;
-  const thinking = contract.effectiveConfiguration?.thinking ?? contract.launch.thinking;
+function frozenModel(contract: Contract, registry: ExtensionContext["modelRegistry"] | undefined) {
+  const { model = contract.launch.model, thinking = contract.launch.thinking } =
+    contract.effectiveConfiguration ?? {};
   if (model === undefined || thinking === undefined || model.startsWith("claude-code/")) {
     throw new Error(
       "Missing native model/thinking snapshot or retired backend; nothing was launched.",
     );
   }
   const slash = model.indexOf("/");
-  if (slash < 1 || !context.modelRegistry.find(model.slice(0, slash), model.slice(slash + 1))) {
+  if (slash < 1 || (registry && !registry.find(model.slice(0, slash), model.slice(slash + 1)))) {
     throw new Error("Saved native model is unavailable; no fallback was used.");
   }
   return { provider: model.slice(0, slash), model: model.slice(slash + 1), thinking };
@@ -178,6 +179,7 @@ async function frozenSnapshot(options: {
   readonly agentDir: string;
   readonly sdkRoot: string;
   readonly cwdOverride?: string | undefined;
+  readonly persistent?: boolean | undefined;
 }) {
   const { source, context, owned, agentDir, sdkRoot, cwdOverride } = options;
   const contract = read(path.join(source, "contracts", "0.json"), contractSchema);
@@ -196,7 +198,11 @@ async function frozenSnapshot(options: {
   const cwd = frozenCwd(contract.launch.cwd, cwdOverride);
   requireExited(owned.pid);
   requireExited(contract.pid);
-  const model = frozenModel(contract, context);
+  // Persistent adoption validates the target project's registry before publication below.
+  const model = frozenModel(
+    contract,
+    options.persistent === true ? undefined : context.modelRegistry,
+  );
   const session = nativeSession(contract);
   const cwdChanged = cwdOverride !== undefined && !sameDirectory(cwdOverride, contract.launch.cwd);
   const trusted = cwdChanged
@@ -254,6 +260,7 @@ function adoptedContinuation(options: {
   readonly cwd?: string | undefined;
   readonly readOnly?: boolean | undefined;
   readonly thinking?: Launch["thinking"] | undefined;
+  readonly persistent?: boolean | undefined;
 }): Launch | undefined {
   const { base, mapping, id, owner, cwd, readOnly, thinking } = options;
   const adopted = read(mapping, successorSchema);
@@ -261,6 +268,12 @@ function adoptedContinuation(options: {
     return undefined;
   }
   const existing = launchAt(base, adopted.id, owner);
+  assertReasoningChoice(options, existing.persistent);
+  if (options.persistent !== undefined && options.persistent !== (existing.persistent === true)) {
+    throw new Error(
+      `Legacy run ${id} was already adopted as ${existing.id}; pass persistent on agent_runs({ action: "continue", id: "${existing.id}", prompt, persistent }) instead.`,
+    );
+  }
   if (cwd !== undefined && !repeatsCwdReset(existing, cwd)) {
     throw new Error(
       `Legacy run ${id} was already adopted as ${existing.id}; pass cwd on agent_runs({ action: "continue", id: "${existing.id}", prompt, cwd }) instead.`,
@@ -282,19 +295,23 @@ function adoptedContinuation(options: {
 function savedContinuationOverrides(options: {
   readonly readOnly?: boolean | undefined;
   readonly thinking?: Launch["thinking"] | undefined;
-}): Partial<Pick<Launch, "readOnly" | "thinking">> {
+  readonly persistent?: boolean | undefined;
+}): Partial<Pick<Launch, "readOnly" | "thinking" | "persistent">> {
   return {
     ...(options.readOnly === true ? { readOnly: true } : {}),
+    ...(options.persistent === true ? { persistent: true } : {}),
     ...(options.thinking !== undefined ? { thinking: options.thinking } : {}),
   };
 }
 
 export async function savedContinuation(options: {
+  signal?: AbortSignal | undefined;
   id: string;
   prompt: string;
   cwd?: string | undefined;
   readOnly?: boolean | undefined;
   thinking?: Launch["thinking"] | undefined;
+  persistent?: boolean | undefined;
   overseer?: OverseerLaunch | undefined;
   context: ExtensionContext;
   base: string;
@@ -305,6 +322,7 @@ export async function savedContinuation(options: {
   previousThinking?: Launch["thinking"] | undefined;
 }> {
   const { id, prompt, context, base, agentDir } = options;
+  assertReasoningChoice(options);
   safeId(id);
   const owner = context.sessionManager.getSessionId();
   const owned = ownedRun(context, id);
@@ -321,6 +339,7 @@ export async function savedContinuation(options: {
     cwd: options.cwd,
     readOnly: options.readOnly,
     thinking: options.thinking,
+    persistent: options.persistent,
   });
   if (adopted) {
     return { launch: adopted, kind: "existing" };
@@ -333,6 +352,7 @@ export async function savedContinuation(options: {
     agentDir,
     sdkRoot,
     cwdOverride: options.cwd,
+    persistent: options.persistent,
   });
   const nextId = randomUUID();
   const launch: Launch = {
@@ -351,6 +371,8 @@ export async function savedContinuation(options: {
     ...savedContinuationOverrides(options),
     createdAt: Date.now(),
   };
+  await assertContinuationMode(base, launch, options.signal);
+  options.signal?.throwIfAborted();
   publishSavedRun(base, launch);
   try {
     write(mapping, { id: nextId }, true);

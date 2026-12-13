@@ -1,8 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
-import { findPackageJSON } from "node:module";
-import * as path from "node:path";
-import { pathToFileURL } from "node:url";
 import type * as PiAI from "@earendil-works/pi-ai";
 import type { Api, Model, Tool } from "@earendil-works/pi-ai";
 import type {
@@ -11,12 +8,14 @@ import type {
   Extension,
   ExtensionAPI,
   ExtensionContext,
+  InlineExtension,
   InputSource,
   SessionEntry,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "./contracts.ts";
-import type { loadSDK, WorkingState } from "./host.ts";
+import { loadHostAI, type loadSDK, type WorkingState } from "./host.ts";
+import { assertPersistentModel } from "./persistent.ts";
 import { shellCommand } from "./shell-command.ts";
 import { changeWorkingDirExtension, localCwdOwner } from "./cwd.ts";
 import type { ToolEvent } from "./observation-state.ts";
@@ -53,22 +52,6 @@ function isHostTools(value: unknown): value is HostTools {
     (value.getMidConvoToolSupport === undefined ||
       typeof value.getMidConvoToolSupport === "function")
   );
-}
-
-async function loadHostTools(sdkRoot: string): Promise<HostTools> {
-  const manifest = findPackageJSON(
-    "@earendil-works/pi-ai",
-    pathToFileURL(path.join(sdkRoot, "dist/index.js")),
-  );
-  if (manifest === undefined) {
-    throw new Error(`Cannot locate @earendil-works/pi-ai for Pi host ${sdkRoot}`);
-  }
-  const entry = pathToFileURL(path.join(path.dirname(manifest), "dist/index.js")).href;
-  const tools: unknown = await import(entry);
-  if (!isHostTools(tools)) {
-    throw new Error(`Missing native tool declaration helpers at ${entry}`);
-  }
-  return tools;
 }
 
 function supportsMidConvoToolChanges(
@@ -371,6 +354,42 @@ interface ChildHooks {
   readonly sentinel?: OverseerSentinel | undefined;
 }
 
+/** Both admission and the actual worker load the target project's providers this way. */
+export function childServiceOptions(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  launch: Pick<Launch, "cwd" | "agentDir" | "trusted" | "entry">,
+  saved: WorkingState | undefined,
+): Parameters<typeof sdk.createAgentSessionServices>[0] & {
+  resourceLoaderOptions: { extensionFactories: InlineExtension[] };
+} {
+  const { cwd, agentDir } = launch;
+  const jobs = backgroundCommands(sdk);
+  const cwdExtension = changeWorkingDirExtension(sdk);
+  const extensionFactories: InlineExtension[] = [
+    { name: "codemode", builtin: true, factory: sdk.createCodemodeExtension({ mode: "on" }) },
+    { name: "tool_search", builtin: true, factory: sdk.createToolSearchExtension() },
+    { name: "mcp", builtin: true, factory: sdk.createMcpExtension() },
+  ];
+  if (jobs) {
+    extensionFactories.push({ name: "background-command", builtin: true, factory: jobs });
+  }
+  if (cwdExtension) {
+    extensionFactories.push({
+      name: "change-working-dir",
+      replaceable: true,
+      builtin: true,
+      factory: cwdExtension,
+    });
+  }
+  return {
+    ...(saved ? { workingSession: saved } : {}),
+    cwd,
+    agentDir,
+    settingsManager: sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: launch.trusted }),
+    resourceLoaderOptions: { additionalExtensionPaths: [launch.entry], extensionFactories },
+  };
+}
+
 export function childRuntime(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   launch: Launch,
@@ -381,11 +400,7 @@ export function childRuntime(
     if (!fs.existsSync(launch.sessionFile)) {
       throw new Error("Missing saved native session; refusing to create another.");
     }
-    const settingsManager = sdk.SettingsManager.create(launch.cwd, launch.agentDir, {
-      projectTrusted: launch.trusted,
-    });
-    const jobs = backgroundCommands(sdk);
-    const cwdExtension = changeWorkingDirExtension(sdk);
+    const options = childServiceOptions(sdk, launch, hooks.saved);
     const guardedTools: {
       api?: ExtensionAPI;
       reconcile?: GuardOptions["reconcileTools"];
@@ -394,12 +409,9 @@ export function childRuntime(
       ) => ContextWithSystemEvent["messages"] | undefined;
     } = {};
     const services = await sdk.createAgentSessionServices({
-      ...restore,
-      cwd: launch.cwd,
-      agentDir: launch.agentDir,
-      settingsManager,
+      ...options,
       resourceLoaderOptions: {
-        additionalExtensionPaths: [launch.entry],
+        ...options.resourceLoaderOptions,
         // The input hook must run synchronously before other extensions can start
         // nested prompts, and admission must precede the directory owner's renderer.
         extensionsOverride(base) {
@@ -428,24 +440,7 @@ export function childRuntime(
               );
             },
           },
-          {
-            name: "codemode",
-            builtin: true,
-            factory: sdk.createCodemodeExtension({ mode: "on" }),
-          },
-          { name: "tool_search", builtin: true, factory: sdk.createToolSearchExtension() },
-          { name: "mcp", builtin: true, factory: sdk.createMcpExtension() },
-          ...(jobs ? [{ name: "background-command", builtin: true, factory: jobs }] : []),
-          ...(cwdExtension
-            ? [
-                {
-                  name: "change-working-dir",
-                  replaceable: true,
-                  builtin: true,
-                  factory: cwdExtension,
-                },
-              ]
-            : []),
+          ...options.resourceLoaderOptions.extensionFactories,
           (pi) => {
             guardedTools.api = pi;
             guard(pi, {
@@ -486,7 +481,13 @@ export function childRuntime(
       );
     }
     exposeChildTools(services.settingsManager);
-    const tools = await loadHostTools(launch.sdk);
+    const tools = await loadHostAI(launch.sdk);
+    if (!isHostTools(tools)) {
+      throw new Error(`Missing native tool declaration helpers for ${launch.sdk}`);
+    }
+    if (launch.persistent === true) {
+      assertPersistentModel(sdk, tools, model);
+    }
     const parent = parentToolDeclarations(sdk, sessionManager, tools, launch);
     const parentTools = new Map(
       parent.filter(({ name }) => CHILD_GUARDED_TOOLS.has(name)).map((tool) => [tool.name, tool]),
@@ -529,7 +530,9 @@ export function childRuntime(
         services,
         sessionManager,
         model,
-        thinkingLevel: launch.thinking,
+        ...(launch.persistent === true
+          ? { persistent: true }
+          : { persistent: false, thinkingLevel: launch.thinking }),
       })),
       services,
       diagnostics: services.diagnostics,

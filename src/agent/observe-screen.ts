@@ -228,7 +228,7 @@ export class ObserverScreen extends VStack {
       this.options.data.status(),
       this.options.data
         .inventory()
-        .map(({ id, name, status: state, paused }) => [id, name, state, paused]),
+        .map(({ id, name, status: state, paused, mode }) => [id, name, state, paused, mode]),
       this.client
         ? [this.client.activity, this.client.connected, this.client.model, this.client.thinking]
         : undefined,
@@ -426,12 +426,14 @@ export class ObserverScreen extends VStack {
       this.client !== undefined && this.client.thinking.length > 0
         ? this.client.thinking
         : launch.thinking;
+    const row = this.options.data.row(launch.id);
     appendHeader(this, {
       launch,
       model,
       thinking,
+      mode: row?.mode,
       activity: activityLabel({
-        row: this.options.data.row(launch.id),
+        row,
         client: this.client,
         connecting: this.connection.connecting,
       }),

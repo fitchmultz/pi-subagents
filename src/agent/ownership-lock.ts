@@ -1,9 +1,13 @@
+import { addAbortListener } from "node:events";
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hasErrorCode, isRecord } from "../shared/unknown.ts";
 
-const localOperations = new Map<string, Promise<null>>();
+// Presence means the key is held. Only queued grants, never operation payloads,
+// live in the insertion-ordered set.
+type Waiters = Set<() => void>;
+const localOperations = new Map<string, Waiters>();
 const CREATE_LOCK = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
 
 function validateWindowsLock(directory: string, file: string): void {
@@ -39,21 +43,51 @@ function validatePosixLock(file: string): void {
   }
 }
 
-/** Await this process's prior operation without blocking its native spawn-error delivery. */
-export async function serializeLocalOwnership(
-  directory: string,
-  operation: () => Promise<void>,
-): Promise<void> {
-  const previous = localOperations.get(directory);
-  const { promise, resolve } = Promise.withResolvers<null>();
-  localOperations.set(directory, promise);
+async function acquire(key: string, signal?: AbortSignal): Promise<Waiters> {
+  signal?.throwIfAborted();
+  const waiters = localOperations.get(key);
+  if (!waiters) {
+    const queue: Waiters = new Set();
+    localOperations.set(key, queue);
+    return queue;
+  }
+
+  const { promise, resolve, reject } = Promise.withResolvers<undefined>();
+  const grant = () => resolve(undefined);
+  waiters.add(grant);
+  const abort =
+    signal &&
+    addAbortListener(signal, () => {
+      if (waiters.delete(grant)) {
+        reject(signal.reason);
+      }
+    });
   try {
-    await previous;
-    await operation();
+    await promise;
+    return waiters;
   } finally {
-    resolve(null);
-    if (localOperations.get(directory) === promise) {
-      localOperations.delete(directory);
+    abort?.[Symbol.dispose]();
+  }
+}
+
+/** Await this process's prior operation without blocking its native spawn-error delivery. */
+export async function serializeLocalOwnership<T>(
+  key: string,
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  const waiters = await acquire(key, signal);
+  try {
+    // Cancellation can race the handoff. Once started, the operation owns it.
+    signal?.throwIfAborted();
+    return await operation();
+  } finally {
+    const next = waiters.values().next().value;
+    if (next) {
+      waiters.delete(next);
+      next();
+    } else {
+      localOperations.delete(key);
     }
   }
 }

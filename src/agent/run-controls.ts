@@ -6,8 +6,14 @@ import { commandSchema, type Attachment, type Launch, type OverseerLaunch } from
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
 import { loadSDK } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
-import { continuationThinkingDiagnostics, resolveTargetTrust } from "./launch.ts";
+import {
+  assertContinuationMode,
+  continuationThinkingDiagnostics,
+  resolveTargetTrust,
+} from "./launch.ts";
+import { assertReasoningChoice } from "./persistent.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
+import { serializeLocalOwnership } from "./ownership-lock.ts";
 import { ensureActor, inspectActorClaim, parkFailure, possiblyLive } from "./process.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
@@ -36,8 +42,12 @@ const CONTINUE_PROMPT_REQUIRED =
 const LAUNCH_ACCEPTED_NOTE =
   "Launch accepted, not completion or native receipt publication. Completion arrives as a notification; do other work or end the turn instead of polling.";
 
-function refuseIfAborted(signal: AbortSignal | undefined, message: string): void {
-  if (signal?.aborted === true) {
+function preparationSignal(shutdown: AbortSignal, signal?: AbortSignal): AbortSignal {
+  return signal ? AbortSignal.any([shutdown, signal]) : shutdown;
+}
+
+function refuseIfAborted(signal: AbortSignal, message: string): void {
+  if (signal.aborted) {
     throw new Error(message);
   }
 }
@@ -47,19 +57,20 @@ export interface OwnerDelegateContext {
   readonly shutdown: AbortSignal;
   readonly signal: AbortSignal | undefined;
   readonly ctx?: ExtensionContext | undefined;
-  readonly prepareLaunch: () => Promise<Launch>;
+  readonly prepareLaunch: (signal: AbortSignal) => Promise<Launch>;
   readonly assertAttached: () => void;
   readonly onLaunched?: (() => void) | undefined;
   readonly diagnostics?: readonly string[] | undefined;
 }
 
 export async function executeOwnerDelegate(ownerCtx: OwnerDelegateContext): Promise<ToolReply> {
-  const { base, shutdown, signal, ctx } = ownerCtx;
+  const { base, shutdown, ctx } = ownerCtx;
+  const signal = preparationSignal(shutdown, ownerCtx.signal);
   refuseIfAborted(signal, "Delegation cancelled before launch.");
-  const launch = await ownerCtx.prepareLaunch();
+  const launch = await ownerCtx.prepareLaunch(signal);
   ownerCtx.assertAttached();
-  enqueue(base, launch, { action: "run" });
   refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
+  enqueue(base, launch, { action: "run" });
   await ensureActor(base, launch, shutdown);
   ownerCtx.onLaunched?.();
   return renderReceipt(base, launch, ctx, {
@@ -120,7 +131,9 @@ export interface OwnerRunContext {
   readonly activeOverseer: (launch: Launch) => OverseerLaunch | null | undefined;
   readonly scanCompletions: () => void;
   readonly report: (message: string) => void;
-  readonly continueSaved?: ((input: RunsInput & { id: string }) => Promise<ToolReply>) | undefined;
+  readonly continueSaved?:
+    | ((input: RunsInput & { id: string }, signal: AbortSignal) => Promise<ToolReply>)
+    | undefined;
 }
 
 function parentExecutionCwd(ownerCtx: OwnerRunContext): string {
@@ -164,12 +177,18 @@ function assertRetryOverridesUnchanged(
       `Run ${launch.id} is awaiting native admission; thinking cannot be changed while retrying an unadmitted run.`,
     );
   }
+  if (input.persistent !== undefined && input.persistent !== (launch.persistent === true)) {
+    throw new Error(
+      `Run ${launch.id} is awaiting native admission; persistent cannot be changed while retrying an unadmitted run.`,
+    );
+  }
 }
 
 async function retryContinuation(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   input: RunsInput,
+  signal: AbortSignal,
 ): Promise<ToolReply> {
   const { base, shutdown, ctx } = ownerCtx;
   assertRetryOverridesUnchanged(ownerCtx, launch, input);
@@ -189,6 +208,8 @@ async function retryContinuation(
       `Run ${launch.id} is awaiting native admission. Retry requires the exact saved prompt, its existing queued Run command, and no live actor. Missing commands or ambiguous process claims require inspection. Admission or a canonical result arrives without polling: end the turn or do other work until the completion notification, then inspect once before sending another prompt. No new continuation was launched.`,
     );
   }
+  await assertContinuationMode(base, launch, signal);
+  signal.throwIfAborted();
   await ensureActor(base, launch, shutdown);
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
 }
@@ -247,6 +268,11 @@ function continueLiveGuidance(
 }
 
 function rejectGuidanceOverrides(launch: Launch, input: RunsInput): void {
+  if (input.persistent !== undefined && input.persistent !== (launch.persistent === true)) {
+    throw new Error(
+      `Cannot change persistent while steering a live or paused child run (${launch.id}). persistent can only be changed when resuming a settled run.`,
+    );
+  }
   if (input.cwd !== undefined) {
     throw new Error(
       `Cannot change cwd while steering a live or paused child run (${launch.id}). cwd can only be changed when resuming a settled run.`,
@@ -264,29 +290,56 @@ function rejectGuidanceOverrides(launch: Launch, input: RunsInput): void {
   }
 }
 
+function existingSuccessor(ownerCtx: OwnerRunContext, winner: Launch, input: RunsInput): ToolReply {
+  assertRetryOverridesUnchanged(ownerCtx, winner, input);
+  if (input.prompt !== winner.prompt) {
+    throw new Error(
+      `Run ${winner.id} won the continuation and may still be awaiting native admission. Your prompt was not sent; inspect before retrying.`,
+    );
+  }
+  return renderReceipt(ownerCtx.base, winner, ownerCtx.ctx, { receipt: "existing-successor" });
+}
+
 async function continueSettled(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   input: RunsInput & { prompt: string },
+  signal: AbortSignal,
 ): Promise<ToolReply> {
+  signal.throwIfAborted();
   const { base, shutdown, ctx } = ownerCtx;
+  const current = latest(base, launch);
+  if (current.id !== launch.id) {
+    return existingSuccessor(ownerCtx, current, input);
+  }
   const targetCwd = resolveContinuationCwd(ownerCtx, launch, input);
   parkFailure(base, launch);
   const cwdChanged = targetCwd !== undefined && targetCwd !== launch.cwd;
   const trusted = cwdChanged
     ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
     : undefined;
+  await assertContinuationMode(
+    base,
+    {
+      ...launch,
+      cwd: targetCwd ?? launch.cwd,
+      trusted: trusted ?? launch.trusted,
+      persistent: input.persistent ?? launch.persistent ?? false,
+    },
+    signal,
+    launch,
+  );
+  signal.throwIfAborted();
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
     cwd: targetCwd,
     trusted,
     readOnly: input.readOnly,
     thinking: input.thinking,
+    persistent: input.persistent,
   });
   if (!next) {
-    return renderReceipt(base, latest(base, launch), ctx, {
-      receipt: "existing-successor",
-    });
+    return existingSuccessor(ownerCtx, latest(base, launch), input);
   }
   enqueue(base, next, { action: "run" });
   await ensureActor(base, next, shutdown, { replaceLiveActor: cwdChanged });
@@ -307,8 +360,11 @@ async function continueRun(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   input: RunsInput,
+  signal: AbortSignal,
 ): Promise<ToolReply> {
+  signal.throwIfAborted();
   const { base } = ownerCtx;
+  assertReasoningChoice(input, launch.persistent);
   if (!fs.existsSync(launch.sessionFile)) {
     throw new Error("Missing saved native session; no process was launched.");
   }
@@ -317,7 +373,7 @@ async function continueRun(
     if (input.prompt === undefined) {
       throw new Error(CONTINUE_PROMPT_REQUIRED);
     }
-    return retryContinuation(ownerCtx, launch, input);
+    return retryContinuation(ownerCtx, launch, input, signal);
   }
   const claim = state.kind === "admitted" ? inspectActorClaim(base, launch) : undefined;
   if (continuationDecision(state, possiblyLive(claim)) === "guidance") {
@@ -327,7 +383,14 @@ async function continueRun(
   if (input.prompt === undefined) {
     throw new Error(CONTINUE_PROMPT_REQUIRED);
   }
-  return continueSettled(ownerCtx, launch, { ...input, prompt: input.prompt });
+  // Async preflights must not reorder parallel prompts for the same predecessor.
+  const request = { ...input, prompt: input.prompt };
+  const key = path.join(runDirectory(base, launch.id), "successor.json");
+  return serializeLocalOwnership(
+    key,
+    () => continueSettled(ownerCtx, launch, request, signal),
+    signal,
+  );
 }
 
 function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {
@@ -346,8 +409,9 @@ function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {
   });
 }
 
-function assertContinueOnlyOverrides(input: RunsInput): void {
+export function assertContinueOnlyOverrides(input: RunsInput): void {
   if (input.action === "continue") {
+    assertReasoningChoice(input);
     return;
   }
   if (input.cwd !== undefined) {
@@ -359,13 +423,18 @@ function assertContinueOnlyOverrides(input: RunsInput): void {
   if (input.thinking !== undefined) {
     throw new Error('thinking is only supported with action: "continue".');
   }
+  if (input.persistent !== undefined) {
+    throw new Error('persistent is only supported with action: "continue".');
+  }
 }
 
 export async function executeOwnerRuns(
   ownerCtx: OwnerRunContext,
   input: RunsInput,
+  toolSignal?: AbortSignal,
 ): Promise<ToolReply> {
   const { base, owner, ctx } = ownerCtx;
+  const signal = preparationSignal(ownerCtx.shutdown, toolSignal);
   assertContinueOnlyOverrides(input);
   if (input.action === "list") {
     const all = list(base).map((id) => launchAt(base, id, owner));
@@ -380,7 +449,8 @@ export async function executeOwnerRuns(
     ownerCtx.continueSaved !== undefined &&
     !fs.existsSync(path.join(runDirectory(base, input.id), "launch.json"))
   ) {
-    return ownerCtx.continueSaved({ ...input, id: input.id });
+    signal.throwIfAborted();
+    return ownerCtx.continueSaved({ ...input, id: input.id }, signal);
   }
   const original = launchAt(base, input.id, owner);
   if (input.action === "inspect") {
@@ -390,5 +460,5 @@ export async function executeOwnerRuns(
   if (input.action === "stop") {
     return stopOwnerRun(ownerCtx, launch);
   }
-  return continueRun(ownerCtx, launch, input);
+  return continueRun(ownerCtx, launch, input, signal);
 }

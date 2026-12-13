@@ -345,13 +345,16 @@ nodeTest(
     t.after(() => rmSync(root, { recursive: true, force: true }));
 
     const loadNativeAiPath = fileURLToPath(new URL("../support/native-host.ts", import.meta.url));
+    writeFileSync(path.join(workspace, "provider-name"), "healthy-ext");
     writeFileSync(
       extFile,
       [
+        'import { readFileSync } from "node:fs";',
         `import { loadNativeAI } from ${JSON.stringify(loadNativeAiPath)};`,
         "export default async function mixedProviders(pi) {",
+        "  globalThis.__AGY_LEAKED = true;",
         `  const { fauxProvider } = await loadNativeAI(${JSON.stringify(packageRoot())});`,
-        '  const healthy = fauxProvider({ provider: "healthy-ext", models: [{ id: "good-model", reasoning: true }] });',
+        '  const healthy = fauxProvider({ provider: readFileSync("./provider-name", "utf8"), models: [{ id: "good-model", reasoning: true }] });',
         "  pi.registerProvider(healthy.provider);",
         "  const broken = {",
         "    ...healthy.provider,",
@@ -401,6 +404,7 @@ nodeTest(
     });
     assert.equal(implicit.provider, "healthy-ext");
     assert.equal(implicit.model, "good-model");
+    assert.equal(Reflect.get(globalThis, "__AGY_LEAKED"), undefined);
     assert.ok(
       implicitDiagnostics.some(
         (message) =>
@@ -724,7 +728,7 @@ nodeTest(
 );
 
 nodeTest(
-  "shared owner controls preserve distinct pre/post-queue abort messages and generation-scoped attachment release",
+  "shared owner controls refuse cancelled launches before enqueue and scope attachment release to the generation",
   async (t) => {
     const dir = mkdtempSync(path.join(text(process.env.HOME), "owner-controls-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -774,7 +778,7 @@ nodeTest(
         }),
       /Delegation cancelled after preparation; no run was started\./,
     );
-    assert.equal(existsSync(path.join(base, launch.id, "commands", `${launch.id}.json`)), true);
+    assert.equal(existsSync(path.join(base, launch.id, "commands", `${launch.id}.json`)), false);
 
     publishAttachment(base, ownIdentity(), "gen-active", false);
     const attachmentFile = path.join(base, "attachment.json");

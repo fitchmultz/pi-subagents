@@ -1427,12 +1427,17 @@ nodeTest(
     const stoppedLaunch = record(
       JSON.parse(fs.readFileSync(path.join(base, stoppedId, "launch.json"), "utf8")),
     );
-    write(path.join(base, stoppedId, "launch.json"), { ...stoppedLaunch, name: "stopped-history" });
+    write(path.join(base, stoppedId, "launch.json"), {
+      ...stoppedLaunch,
+      name: "stopped-history",
+      persistent: true,
+      createdAt: 1000,
+    });
     write(path.join(base, stoppedId, "result.json"), {
       id: stoppedId,
       owner,
       status: "stopped",
-      endedAt: 1,
+      endedAt: 1000 + 75 * 60_000,
     });
     const active = { ...publish(firstId, false), name: "active-first" };
     fs.rmSync(path.join(base, firstId, "result.json"));
@@ -1442,6 +1447,8 @@ nodeTest(
       ...active,
       id: secondId,
       name: "active-second",
+      persistent: true,
+      createdAt: Date.now() - (2 * 60 + 5) * 60_000,
       rootId: firstId,
       predecessor: firstId,
     });
@@ -1580,7 +1587,7 @@ nodeTest(
     );
     assert.doesNotMatch(terminal.text(), /completed-\d/, "completed rows stay out of the widget");
     await until(
-      () => terminal.text().includes("stopped · stopped-history"),
+      () => terminal.text().includes("stopped · stopped-history · persistent · 1h 15m elapsed"),
       "explicit inventory keeps stopped history",
     );
     terminal.send("\x1b");
@@ -1589,7 +1596,7 @@ nodeTest(
       () =>
         !shown().includes("Agents · read-only") &&
         shown().includes("● active-first · running") &&
-        shown().includes("● active-second · running"),
+        shown().includes("● active-second · persistent · 2h 5m elapsed · running"),
       "strip renders the completed inventory scan after the picker closes",
       shown,
     );
@@ -1653,7 +1660,7 @@ nodeTest(
     await until(
       () =>
         shown().includes("Agents: 1 active · 122 runs") &&
-        shown().includes("● active-second · running"),
+        shown().includes("● active-second · persistent · 2h 5m elapsed · running"),
       "missing-result predecessor no longer inherits the successor's liveness",
       shown,
     );
@@ -1673,7 +1680,8 @@ nodeTest(
     });
     reconcile();
     await until(
-      () => shown().includes("○ active-second · paused: skeptic flag #1"),
+      () =>
+        shown().includes("○ active-second · persistent · 2h 5m elapsed · paused: skeptic flag #1"),
       "strip renders paused overseer escalations distinctly",
       shown,
     );
@@ -1681,6 +1689,7 @@ nodeTest(
     await until(
       () =>
         shown().includes("active-second · paused: skeptic flag #1 · Details") &&
+        shown().includes("p/selected · persistent · 2h 5m elapsed") &&
         shown().includes("> paused: skeptic flag"),
       "/agents header and sidebar surface paused overseer escalation state",
       shown,

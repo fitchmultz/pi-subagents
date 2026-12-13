@@ -126,7 +126,16 @@ function readString(record: Record<string, unknown>, key: string): string | unde
   return typeof value === "string" && value.trim().length > 0 ? value : undefined;
 }
 
-const ACTION_META_KEYS = ["id", "name", "cwd", "readOnly", "context", "model", "thinking"] as const;
+const ACTION_META_KEYS = [
+  "id",
+  "name",
+  "cwd",
+  "readOnly",
+  "context",
+  "model",
+  "thinking",
+  "persistent",
+] as const;
 
 function formatActionInput(input: Record<string, unknown>, prompt: string): string {
   const meta: Record<string, unknown> = {};

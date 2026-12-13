@@ -527,12 +527,16 @@ export class AgyBridgeHub {
     return await resolved.executeDelegate(params, signal);
   }
 
-  async executeAgentRuns(params: RunsInput, context: AgyToolCallContext): Promise<ToolResultLike> {
+  async executeAgentRuns(
+    params: RunsInput,
+    context: AgyToolCallContext,
+    signal?: AbortSignal,
+  ): Promise<ToolResultLike> {
     const resolved = this.resolveMainPeerForTool("agent_runs", context);
     if (!(resolved instanceof AgyPeer)) {
       return resolved;
     }
-    return await resolved.executeAgentRuns(params);
+    return await resolved.executeAgentRuns(params, signal);
   }
 
   async close(): Promise<void> {

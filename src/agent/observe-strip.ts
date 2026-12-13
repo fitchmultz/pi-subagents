@@ -20,11 +20,13 @@ export function populateStrip(
   content.clear();
   content.addChild(actionText(theme.fg("accent", shown.status), () => open("")));
   for (const row of shown.rows) {
-    const glyph = row.live && row.paused === undefined ? "●" : "○";
-    const color = row.live && row.paused === undefined ? "accent" : "warning";
+    const active = row.live && row.paused === undefined;
+    const glyph = active ? "●" : "○";
+    const color = active ? "accent" : "warning";
     const detail = row.paused ?? row.activity ?? row.status;
+    const mode = row.mode === undefined ? "" : ` · ${row.mode}`;
     content.addChild(
-      actionText(`${theme.fg(color, glyph)} ${theme.bold(row.name)} · ${detail}`, () =>
+      actionText(`${theme.fg(color, glyph)} ${theme.bold(row.name)}${mode} · ${detail}`, () =>
         open(row.id),
       ),
     );

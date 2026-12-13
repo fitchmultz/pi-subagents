@@ -571,8 +571,8 @@ export class AgyPeer {
     return await this.agents.delegate(params, signal);
   }
 
-  async executeAgentRuns(params: RunsInput): Promise<ToolResultLike> {
-    return await this.agents.runs(params);
+  async executeAgentRuns(params: RunsInput, signal?: AbortSignal): Promise<ToolResultLike> {
+    return await this.agents.runs(params, signal);
   }
 
   async close(): Promise<void> {

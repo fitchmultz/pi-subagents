@@ -312,6 +312,24 @@ export async function loadSDK(root: string): Promise<HostSDK> {
 export function runtimeEntry(): string {
   return resolveRuntimeModulePath(import.meta.url, "../index");
 }
+
+/** Resolve pi-ai from the selected SDK, including in detached workers and Antigravity. */
+export async function loadHostAI(sdkRoot: string): Promise<UnknownRecord> {
+  const manifest = findPackageJSON(
+    "@earendil-works/pi-ai",
+    pathToFileURL(path.join(sdkRoot, "dist/index.js")),
+  );
+  if (manifest === undefined) {
+    throw new Error(`Cannot locate @earendil-works/pi-ai for Pi host ${sdkRoot}`);
+  }
+  const entry = pathToFileURL(path.join(path.dirname(manifest), "dist/index.js")).href;
+  const ai: unknown = await import(entry);
+  if (!isRecord(ai)) {
+    throw new Error(`Invalid Pi AI module at ${entry}`);
+  }
+  return ai;
+}
+
 export function isChild(): boolean {
   return readIntercomLineage() !== undefined;
 }

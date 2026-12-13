@@ -48,7 +48,9 @@ export function signalLocalActor(identity: ActorKey, signal: NodeJS.Signals): bo
   return child && child.exitCode === null && child.signalCode === null && child.kill(signal);
 }
 
-function childEnvironment(launch: Launch): NodeJS.ProcessEnv {
+export function childEnvironment(
+  launch: Pick<Launch, "sdk" | "agentDir" | "owner">,
+): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (

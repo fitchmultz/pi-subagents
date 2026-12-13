@@ -9,6 +9,7 @@ import type { Launch } from "../../agent/contracts.ts";
 import { errorText } from "../../agent/host.ts";
 import { subscribeInventory } from "../../agent/inventory-events.ts";
 import { prepareHeadlessLaunch } from "../../agent/launch.ts";
+import { assertReasoningChoice } from "../../agent/persistent.ts";
 import {
   hold,
   notifications,
@@ -21,6 +22,7 @@ import { activeOverseer } from "../../agent/overseer.ts";
 import { ParkedChildren } from "../../agent/parking.ts";
 import { ownIdentity } from "../../agent/process.ts";
 import {
+  assertContinueOnlyOverrides,
   executeOwnerDelegate,
   executeOwnerRuns,
   releaseOwnerAttachment,
@@ -425,6 +427,7 @@ export class AgyAgentOwner {
 
   async delegate(input: DelegateInput, signal: AbortSignal | undefined): Promise<ToolResultLike> {
     try {
+      assertReasoningChoice(input);
       if (input.context === "fork") {
         return toolError(
           'Antigravity sessions do not have a native Pi session journal to fork. Pass context: "fresh" (or omit context) when calling delegate from Antigravity.',
@@ -437,8 +440,9 @@ export class AgyAgentOwner {
         shutdown: this.shutdown.signal,
         signal,
         diagnostics,
-        prepareLaunch: () =>
+        prepareLaunch: (preparation) =>
           prepareHeadlessLaunch({
+            signal: preparation,
             input,
             base: this.base,
             owner: this.owner,
@@ -462,8 +466,9 @@ export class AgyAgentOwner {
     }
   }
 
-  async runs(input: RunsInput): Promise<ToolResultLike> {
+  async runs(input: RunsInput, signal?: AbortSignal): Promise<ToolResultLike> {
     try {
+      assertContinueOnlyOverrides(input);
       if (input.action === "list" && this.generation === null && !fs.existsSync(this.base)) {
         return toToolResult(await renderInventory(this.base, [], undefined, input));
       }
@@ -479,6 +484,7 @@ export class AgyAgentOwner {
           report: (message) => this.reporter.report(undefined, message),
         },
         input,
+        signal,
       );
       if (input.action === "continue" || input.action === "stop") {
         this.scan();

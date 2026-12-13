@@ -1,8 +1,9 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import childProcess, { spawn } from "node:child_process";
-import { once } from "node:events";
+import { getEventListeners, once } from "node:events";
 import fs from "node:fs";
+import { Session } from "node:inspector/promises";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -18,7 +19,7 @@ import {
   shells,
   signalProcess,
 } from "../../src/agent/process.ts";
-import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
+import { OwnershipLock, serializeLocalOwnership } from "../../src/agent/ownership-lock.ts";
 import { stopChildren } from "../../src/agent/shutdown.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { commandSchema, type Attachment } from "../../src/agent/contracts.ts";
@@ -32,6 +33,63 @@ import {
 import { usageLaunch } from "../support/agent-launch.ts";
 import { assertRecord, textAt } from "../support/assertions.ts";
 import { hasErrorCode } from "../../src/shared/unknown.ts";
+
+nodeTest(
+  "a cancelled continuation leaves the queue without letting its successor overtake preflight",
+  async () => {
+    const key = "blocked-preflight";
+    const started = Promise.withResolvers<undefined>();
+    const release = Promise.withResolvers<undefined>();
+    const order: string[] = [];
+    const first = serializeLocalOwnership(key, async () => {
+      order.push("first");
+      started.resolve(undefined);
+      await release.promise;
+      order.push("released");
+    });
+    await started.promise;
+    const cancelled = new AbortController();
+    const enqueueSecond = () => {
+      const operation = () => Promise.resolve(order.push("second"));
+      return {
+        callback: new WeakRef(operation),
+        second: serializeLocalOwnership(key, operation, cancelled.signal),
+      };
+    };
+    const { callback, second } = enqueueSecond();
+    const reason = new Error("cancel only the second call");
+    cancelled.abort(reason);
+    const active = new AbortController();
+    const third = serializeLocalOwnership(
+      key,
+      () => {
+        assert.deepEqual(getEventListeners(active.signal, "abort"), []);
+        return Promise.resolve(order.push("third"));
+      },
+      active.signal,
+    );
+    try {
+      await assert.rejects(second, (error: unknown) => error === reason);
+      assert.deepEqual(getEventListeners(cancelled.signal, "abort"), []);
+      // WeakRef keeps its target alive for the creating job. Collect in the next
+      // turn while the first operation is still blocked, without global GC flags.
+      await nextTurn();
+      const inspector = new Session();
+      inspector.connect();
+      try {
+        await inspector.post("HeapProfiler.collectGarbage");
+      } finally {
+        inspector.disconnect();
+      }
+      assert.equal(callback.deref(), undefined);
+      assert.deepEqual(order, ["first"]);
+    } finally {
+      release.resolve(undefined);
+    }
+    await Promise.all([first, third]);
+    assert.deepEqual(order, ["first", "released", "third"]);
+  },
+);
 
 nodeTest("Windows ownership accepts profile files without POSIX metadata", (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-windows-ownership-"));

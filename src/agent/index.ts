@@ -367,9 +367,10 @@ class AgentRuntime {
       signal,
       ctx: this.ctx,
       diagnostics,
-      prepareLaunch: () => {
+      prepareLaunch: (preparation) => {
         const prepared = this.overseer.prepareDelegation(input);
         return prepareLaunch({
+          signal: preparation,
           input,
           context,
           base: this.base,
@@ -397,7 +398,11 @@ class AgentRuntime {
         }
       : undefined;
   }
-  private async continueSaved(input: RunsInput & { id: string }, context: ExtensionContext) {
+  private async continueSaved(
+    input: RunsInput & { id: string },
+    context: ExtensionContext,
+    signal: AbortSignal,
+  ) {
     if (input.prompt === undefined) {
       throw new Error("continue requires the entire new prompt.");
     }
@@ -421,17 +426,20 @@ class AgentRuntime {
         ? resolveDelegatedCwd(executionCwd(this.pi, context), input.cwd, "Continuation")
         : undefined;
     const { launch, kind, previousThinking } = await savedContinuation({
+      signal,
       id: input.id,
       prompt: input.prompt,
       cwd,
       readOnly: input.readOnly,
       thinking: input.thinking,
+      persistent: input.persistent,
       overseer: this.activeOverseerLaunch(),
       context,
       base: this.base,
       agentDir: this.agentDir,
     });
     if (kind === "created") {
+      signal.throwIfAborted();
       enqueue(this.base, launch, { action: "run" });
       await ensureActor(this.base, launch, this.shutdown.signal);
     }
@@ -450,7 +458,7 @@ class AgentRuntime {
       ...(diagnostics.length > 0 ? { diagnostics } : {}),
     });
   }
-  private async runs(input: RunsInput, context: ExtensionContext) {
+  private async runs(input: RunsInput, signal: AbortSignal | undefined, context: ExtensionContext) {
     await this.awaitAttachment();
     const [{ executeOwnerRuns }, { executionCwd }] = await Promise.all([
       agentModules.runControls(),
@@ -466,9 +474,11 @@ class AgentRuntime {
         activeOverseer: () => this.activeOverseerLaunch() ?? null,
         scanCompletions: () => this.completion?.scan(),
         report: (message) => this.reporter.report(undefined, message),
-        continueSaved: (savedInput) => this.continueSaved(savedInput, context),
+        continueSaved: (savedInput, preparation) =>
+          this.continueSaved(savedInput, context, preparation),
       },
       input,
+      signal,
     );
   }
   register(): void {
@@ -553,7 +563,7 @@ class AgentRuntime {
     registerAgentTools(this.pi, {
       child: this.child,
       executeDelegate: (...args) => this.delegate(args[1], args[2], args[4]),
-      executeRuns: (...args) => this.runs(args[1], args[4]),
+      executeRuns: (...args) => this.runs(args[1], args[2], args[4]),
       ...(this.child || this.compactCards === undefined
         ? {}
         : { renderResult: this.compactCards.renderCompactResult }),

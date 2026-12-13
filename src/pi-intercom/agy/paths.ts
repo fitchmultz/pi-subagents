@@ -27,6 +27,7 @@ export interface AgyActiveSubagent {
   readonly provider: string;
   readonly model: string;
   readonly thinking: string;
+  readonly persistent?: true | undefined;
   readonly readOnly?: true | undefined;
   readonly status: "running";
   readonly pid: number;
@@ -254,6 +255,7 @@ const agyActiveSubagentSchema = obj(
     provider: str(),
     model: str(),
     thinking: str(),
+    persistent: opt(lit(true)),
     readOnly: opt(lit(true)),
     status: lit("running"),
     pid: int({ minimum: 1 }),
