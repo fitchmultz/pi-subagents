@@ -1,9 +1,10 @@
+import { addAbortListener } from "node:events";
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hasErrorCode, isRecord } from "../shared/unknown.ts";
 
-const localOperations = new Map<string, Promise<null>>();
+const localOperations = new Map<string, Promise<void>>();
 const CREATE_LOCK = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
 
 function validateWindowsLock(directory: string, file: string): void {
@@ -43,19 +44,31 @@ function validatePosixLock(file: string): void {
 export async function serializeLocalOwnership<T>(
   key: string,
   operation: () => Promise<T>,
+  signal?: AbortSignal,
 ): Promise<T> {
-  const previous = localOperations.get(key);
-  const { promise, resolve } = Promise.withResolvers<null>();
-  localOperations.set(key, promise);
-  try {
-    await previous;
-    return await operation();
-  } finally {
-    resolve(null);
-    if (localOperations.get(key) === promise) {
-      localOperations.delete(key);
+  signal?.throwIfAborted();
+  const previous = localOperations.get(key) ?? Promise.resolve();
+  // Cancellation releases the caller, never the next slot. Once started, the
+  // operation owns cancellation, including its durable admission boundary.
+  const caller = Promise.withResolvers<T>();
+  const abort = signal && addAbortListener(signal, () => caller.reject(signal.reason));
+  const run = async (): Promise<void> => {
+    abort?.[Symbol.dispose]();
+    try {
+      if (signal?.aborted !== true) {
+        caller.resolve(await operation());
+      }
+    } catch (error) {
+      caller.reject(error);
+    } finally {
+      if (localOperations.get(key) === slot) {
+        localOperations.delete(key);
+      }
     }
-  }
+  };
+  const slot = previous.then(run);
+  localOperations.set(key, slot);
+  return caller.promise;
 }
 
 /** A stable OS lock serializes ownership changes; its inode is never removed. */

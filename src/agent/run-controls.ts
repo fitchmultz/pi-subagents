@@ -386,7 +386,11 @@ async function continueRun(
   // Async preflights must not reorder parallel prompts for the same predecessor.
   const request = { ...input, prompt: input.prompt };
   const key = path.join(runDirectory(base, launch.id), "successor.json");
-  return serializeLocalOwnership(key, () => continueSettled(ownerCtx, launch, request, signal));
+  return serializeLocalOwnership(
+    key,
+    () => continueSettled(ownerCtx, launch, request, signal),
+    signal,
+  );
 }
 
 function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {
