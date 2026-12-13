@@ -391,7 +391,7 @@ function residentWorker(base: string, launch: Launch) {
     return;
   }
   const state = generation(current.directory, current);
-  if (!state.ready || state.stopping || state.parking) {
+  if (!state.ready || state.stopping) {
     return;
   }
   // Read the advertised model after readiness, never from spawn's bare claim.
@@ -403,7 +403,9 @@ function residentWorker(base: string, launch: Launch) {
   if (cwd !== undefined && !sameDirectory(cwd, launch.cwd)) {
     return;
   }
-  return { verified: claim.kind === "actor-live", process: claim.process };
+  // Parking can roll back when a command arrives. Keep the legacy guard even
+  // when we cannot rely on the resident's model for preflight.
+  return { stable: claim.kind === "actor-live" && !state.parking, process: claim.process };
 }
 
 // The native journal is JSONL. Check the raw bytes first; only a possible deadline
@@ -437,7 +439,7 @@ async function validateResident(base: string, launch: Launch): Promise<boolean> 
       "The resident child has not advertised persistent mode support. Stop it and continue after it exits.",
     );
   }
-  if (!resident.verified || cwd === undefined || trusted !== launch.trusted || !model) {
+  if (!resident.stable || cwd === undefined || trusted !== launch.trusted || !model) {
     return false;
   }
   assertLaunchModel(launch, model);

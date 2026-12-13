@@ -40,6 +40,10 @@ import { renderInspection, renderInventory, renderReceipt, type ToolReply } from
 
 const CONTINUE_PROMPT_REQUIRED =
   'continue requires the entire new prompt. Pass prompt or use action: "inspect" to check whether the run is paused at a checkpoint.';
+// One continue request holds the predecessor's local successor lock across both
+// restore checks. Give it one minute to wait for an existing wake to adopt its cut
+// so a stuck startup hook cannot block every retry. The wake itself has no deadline.
+const CONTINUATION_RESTORE_WAIT_MS = 60_000;
 const LAUNCH_ACCEPTED_NOTE =
   "Launch accepted, not completion or native receipt publication. Completion arrives as a notification; do other work or end the turn instead of polling.";
 
@@ -339,12 +343,28 @@ async function continueSettled(
   if (current.id !== launch.id) {
     return existingSuccessor(ownerCtx, current, input);
   }
+  const budget = AbortSignal.timeout(CONTINUATION_RESTORE_WAIT_MS);
+  const waitSignal = AbortSignal.any([signal, budget]);
+  const restore = async () => {
+    try {
+      return await awaitParkRestore(base, launch, waitSignal);
+    } catch (error) {
+      // AbortSignal.any retains the first reason even if both sources have since fired.
+      if (budget.aborted && error === budget.reason) {
+        throw new Error(
+          "The child is still restoring its parked state. No continuation was launched.",
+          { cause: error },
+        );
+      }
+      throw error;
+    }
+  };
   let target: Awaited<ReturnType<typeof continuationTarget>>;
   for (;;) {
-    const before = await awaitParkRestore(base, launch, signal);
+    const before = await restore();
     target = await continuationTarget(ownerCtx, launch, input, signal);
     // An Intercom wake can start, finish or fail during async model preflight.
-    const after = await awaitParkRestore(base, launch, signal);
+    const after = await restore();
     signal.throwIfAborted();
     if (before === after) {
       break;

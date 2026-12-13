@@ -544,15 +544,15 @@ async function* watchWake(identity: ActorIdentity, signal: AbortSignal): AsyncGe
 export async function awaitParkRestore(
   base: string,
   launch: Launch,
-  signal: AbortSignal,
+  waitSignal: AbortSignal,
 ): Promise<string | undefined> {
-  signal.throwIfAborted();
   const dir = conversation(base, launch);
   const inspect = () => inspectPark(dir, claimedActor(base, launch));
   let state = inspect();
+  // A long model preflight can exhaust the wait budget without any restore to wait for.
   while (state.restoring) {
     const { restoring, parkedToken: originalToken } = state;
-    for await (const live of watchWake(restoring, signal)) {
+    for await (const live of watchWake(restoring, waitSignal)) {
       state = inspect();
       if (
         state.restoring?.token !== restoring.token ||
