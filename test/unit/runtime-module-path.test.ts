@@ -126,14 +126,17 @@ nodeTest("a legacy runtime without a sidecar follows only a unique matching inst
   const selected = install(root, "pi-subagents", ".pi-git-Ef34Gh");
   fs.symlinkSync(join(repo, "dist"), join(selected, "dist"), "dir");
   fs.mkdirSync(`${old}.state`);
+  fs.writeFileSync(join(`${old}.state`, "stamp"), "");
   assert.equal(
     stableManagedGitPath(entry, true),
     entry,
     "a missing owner alone does not prove retirement",
   );
-  fs.rmdirSync(`${old}.state`);
-  // A dirty checkout still exists but is no longer a managed generation.
+  fs.unlinkSync(join(`${old}.state`, "stamp"));
+  fs.writeFileSync(join(`${old}.state`, "extra"), "");
+  // A dirty checkout (even with unknown sidecar contents) is no longer a managed generation once stamp is removed.
   assert.equal(withRuntime({ ...usageLaunch("unused"), entry }).entry, join(live, "dist/index.js"));
+  fs.rmSync(`${old}.state`, { recursive: true });
   const probe = `
 import assert from "node:assert/strict";
 import fs from "node:fs";

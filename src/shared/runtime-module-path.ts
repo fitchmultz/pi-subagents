@@ -87,9 +87,9 @@ function selectedRuntime(parent: string): string | undefined {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
-/** A retired, edited checkout may still exist after Pi removes its sidecar. */
+/** A retired, edited checkout may still exist after Pi removes its stamp. */
 function retiredSelector(dir: string, filePath: string): string | undefined {
-  if (fs.existsSync(filePath) && fs.existsSync(`${dir}.state`)) {
+  if (fs.existsSync(filePath) && fs.existsSync(path.join(`${dir}.state`, "stamp"))) {
     return undefined;
   }
   const parent = path.dirname(dir);
