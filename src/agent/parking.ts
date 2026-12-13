@@ -568,7 +568,7 @@ export async function awaitParkRestore(
       ) {
         break;
       }
-      if (!live) {
+      if (!live || state.evidence.exit !== undefined) {
         parkFailure(base, launch, restoring);
         return originalToken;
       }

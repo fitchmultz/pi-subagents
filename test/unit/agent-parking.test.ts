@@ -12,7 +12,7 @@ import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { generation, handoffToken, recordWakeFailure } from "../../src/agent/generation.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
-import { Parking } from "../../src/agent/parking.ts";
+import { awaitParkRestore, Parking } from "../../src/agent/parking.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { pendingCwdMove, readRunState } from "../../src/agent/run-state.ts";
 import {
@@ -277,12 +277,20 @@ function restoringFixture(t: TestContext) {
   const probes = () =>
     probe.mock.calls.filter(({ arguments: [pid, signal] }) => pid === current.pid && signal === 0)
       .length;
-  return { base, launch, runDir, parked, current, claim, probes };
+  const publishExit = () =>
+    write(path.join(runDir, `exit-${current.token}.json`), {
+      pid: current.pid,
+      code: 1,
+      signal: null,
+      at: Date.now(),
+    });
+  return { base, launch, runDir, parked, current, claim, probes, publishExit };
 }
 
 for (const outcome of ["adopt", "exit", "cancel"] as const) {
   nodeTest(`a continuation waits for an Intercom restore: ${outcome}`, async (t) => {
-    const { base, launch, runDir, parked, current, claim, probes } = restoringFixture(t);
+    const { base, launch, runDir, parked, current, claim, probes, publishExit } =
+      restoringFixture(t);
     const controller = new AbortController();
     const timeout = t.mock.method(AbortSignal, "timeout");
     const pending = resume(base, launch, false, controller.signal);
@@ -317,12 +325,7 @@ for (const outcome of ["adopt", "exit", "cancel"] as const) {
     }
     if (outcome === "exit") {
       // No failure receipt authorizes handing the old cut to another worker.
-      write(path.join(runDir, `exit-${current.token}.json`), {
-        pid: current.pid,
-        code: 1,
-        signal: null,
-        at: Date.now(),
-      });
+      publishExit();
       await assert.rejects(pending, /another actor generation/);
     } else {
       controller.abort();
@@ -379,8 +382,21 @@ nodeTest("a hung startup releases the continuation lock without disturbing the w
   assert.equal(fs.existsSync(path.join(runDir, `stopping-${current.token}.json`)), false);
 });
 
+nodeTest("an exit receipt during the final live probe wins over an expired budget", async (t) => {
+  const { base, launch, runDir, parked, current, probes, publishExit } = restoringFixture(t);
+  recordWakeFailure(runDir, current.token, "startup failed", {
+    previous: parked.token,
+    journalOpened: false,
+  });
+  const pending = awaitParkRestore(base, launch, t.signal, AbortSignal.abort());
+  // The probe has checked for an exit and found the live test PID. Publish before it resumes.
+  assert.equal(probes(), 1);
+  publishExit();
+  assert.equal(await pending, parked.token);
+});
+
 nodeTest("slow preflight cannot time out a dead wake's valid handoff", async (t) => {
-  const { base, launch, runDir, parked, current } = restoringFixture(t);
+  const { base, launch, runDir, parked, current, publishExit } = restoringFixture(t);
   const saved = generation(runDir, current).parked;
   assert.ok(saved);
   // A pending project move preflights the journal on both hosts. The failed wake
@@ -390,12 +406,7 @@ nodeTest("slow preflight cannot time out a dead wake's valid handoff", async (t)
     previous: parked.token,
     journalOpened: false,
   });
-  write(path.join(runDir, `exit-${current.token}.json`), {
-    pid: current.pid,
-    code: 1,
-    signal: null,
-    at: Date.now(),
-  });
+  publishExit();
   write(launch.sessionFile, {
     type: "session",
     version: 3,
