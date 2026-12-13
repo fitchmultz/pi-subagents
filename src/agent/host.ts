@@ -9,7 +9,7 @@ import type * as SDK from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readIntercomLineage } from "../pi-intercom/identity.ts";
-import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
+import { resolveRuntimeModulePath, useGitPackageResolver } from "../shared/runtime-module-path.ts";
 import {
   hasErrorCode,
   isRecord,
@@ -205,6 +205,10 @@ export function packageRoot(): string {
 let resolvedSDK: HostSDK | undefined;
 let pendingSDK: Promise<void> | undefined;
 let pendingTicket = 0;
+function bindSDK(sdk: HostSDK): void {
+  resolvedSDK = sdk;
+  useGitPackageResolver(sdk);
+}
 export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   const ticket = ++pendingTicket;
   if (sdk instanceof Promise) {
@@ -212,7 +216,7 @@ export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
       try {
         const loaded = await sdk;
         if (pendingTicket === ticket) {
-          resolvedSDK = loaded;
+          bindSDK(loaded);
         }
       } catch {
         // Fall back to explicit sdkSpecifier resolution if preloading fails.
@@ -225,7 +229,7 @@ export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
     return;
   }
   pendingSDK = undefined;
-  resolvedSDK = sdk;
+  bindSDK(sdk);
 }
 export function preloadSDK(
   load: () => Promise<HostSDK> = () => import("@earendil-works/pi-coding-agent"),

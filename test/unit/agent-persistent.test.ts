@@ -15,6 +15,7 @@ import {
 import agents from "../../src/agent/index.ts";
 import { assertContinuationMode, prepareHeadlessLaunch } from "../../src/agent/launch.ts";
 import { generation, parkedAuthority } from "../../src/agent/generation.ts";
+import { hasHostedDeadline } from "../../src/agent/persistent.ts";
 import { actor, inspectActorClaim, ownIdentity, wakeActor } from "../../src/agent/process.ts";
 import { enqueue, launchAt, list, ownerDirectory, write } from "../../src/agent/storage.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
@@ -53,10 +54,53 @@ nodeTest(
     await assertContinuationMode(base, launch);
 
     // A marker straddling the read boundary still requires the isolated verifier.
-    for (const marker of ['"persistentDeadline"', '"reasoning_deadline"']) {
+    for (const marker of [
+      '"persistentDeadline"',
+      '"reasoning_deadline"',
+      '"providerThinkingLevel"',
+      '"hostedPersistentModels"',
+    ]) {
       fs.writeFileSync(file, prefix.padEnd(65536 - 5, " ") + marker);
       await assert.rejects(assertContinuationMode(base, launch), /unavailable-sdk/);
     }
+  },
+);
+
+nodeTest(
+  "hosts without persistentHistory recognize hosted replies and retained model windows",
+  () => {
+    const reply = fauxAssistantMessage("Hosted");
+    const { provider, api, model } = reply;
+    const selected = { provider, api, id: model };
+    const system = {
+      role: "system" as const,
+      content: "",
+      timestamp: 0,
+      hostedPersistentModels: [{ provider, api, model }],
+    };
+    const deadline = { deadline: "2030-01-01T00:00:00Z", reason: "activated" as const };
+    const item = { ...deadline, type: "reasoning_deadline" as const, id: "deadline" };
+    const replay = {
+      ...reply,
+      openaiResponsesReplay: {
+        contentLength: reply.content.length,
+        timingItems: [{ beforeContentIndex: 0, item }],
+      },
+    };
+    const persistent = { ...reply, providerThinkingLevel: "persistent" };
+    const activated = { ...reply, persistentDeadline: deadline };
+    for (const message of [system, persistent, activated, replay]) {
+      assert.equal(hasHostedDeadline({}, selected, [message]), true);
+      assert.equal(hasHostedDeadline({}, { ...selected, api: "other" }, [message]), false);
+    }
+    assert.equal(
+      hasHostedDeadline({}, selected, [{ ...reply, providerThinkingLevel: "high" }]),
+      false,
+    );
+    assert.equal(
+      hasHostedDeadline({}, selected, [{ ...persistent, stopReason: "aborted" }]),
+      false,
+    );
   },
 );
 
@@ -115,8 +159,12 @@ export default function fixture(pi) {
         process.env.PI_INTERCOM_PARENT_SESSION_ID !== process.env.PI_INTERCOM_ROOT_SESSION_ID) {
       throw new Error("Missing child lineage");
     }
-    pi.on("session_before_compact", ({ preparation }) => ({
-      compaction: { ...preparation, summary: "Compacted by the fixture" },
+    pi.on("session_before_compact", ({ preparation, branchEntries, customInstructions }) => ({
+      compaction: {
+        ...preparation,
+        summary: "Compacted by the fixture",
+        firstKeptEntryId: customInstructions === "reset" ? branchEntries.at(-1).id : preparation.firstKeptEntryId,
+      },
     }));
     pi.on("input", event => {
       if (event.text === "Handle locally") {
@@ -130,12 +178,15 @@ export default function fixture(pi) {
           fs.unlinkSync(file);
           pi.sendMessage({customType: "wake", content: "Independent turn", display: false}, {triggerTurn: true});
         }
-        if (file === "compact" && fs.existsSync(file)) {
+        if ((file === "compact" || file === "reset") && fs.existsSync(file)) {
           fs.unlinkSync(file);
           pi.sendMessage({customType: "tail", content: "Kept after compaction", display: false});
+          // This entry has no model messages, so keeping only it resets the hosted window.
+          if (file === "reset") pi.appendEntry("reset", {});
           ctx.compact({
-            onComplete: () => fs.writeFileSync("compacted", "ok"),
-            onError: error => fs.writeFileSync("compacted", error.message),
+            customInstructions: file,
+            onComplete: () => fs.writeFileSync(file + "-done", "ok"),
+            onError: error => fs.writeFileSync(file + "-done", error.message),
           });
         }
         if (file === "switch" && fs.existsSync(file)) {
@@ -553,10 +604,19 @@ export default async function blocked() {
     assert.equal(Reflect.get(globalThis, "__LEAKED"), undefined);
 
     // No delegated turn or settlement event accompanies these resident changes.
-    fs.writeFileSync(path.join(project, "compact"), "");
-    const compacted = path.join(project, "compacted");
-    await until(() => fs.existsSync(compacted), "resident compacts the hosted turn");
-    assert.equal(fs.readFileSync(compacted, "utf8"), "ok");
+    const compact = async (action: "compact" | "reset") => {
+      fs.writeFileSync(path.join(project, action), "");
+      const done = path.join(project, `${action}-done`);
+      await until(() => fs.existsSync(done), `resident completes ${action}`);
+      assert.equal(fs.readFileSync(done, "utf8"), "ok");
+    };
+    await compact("compact");
+    assert.equal(inspectActorClaim(base, launch).process?.hostedDeadline, true);
+    await assert.rejects(
+      run(resumedId, { persistent: false }),
+      /persistent: true.*context: "fresh"/,
+    );
+    await compact("reset");
     assert.equal(inspectActorClaim(base, launch).process?.hostedDeadline, false);
     fs.writeFileSync(path.join(project, "switch"), "");
     await until(

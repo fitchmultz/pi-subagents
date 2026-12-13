@@ -1,5 +1,5 @@
 import type { AgentSession, SessionContext } from "@earendil-works/pi-coding-agent";
-import { isRecord } from "../shared/unknown.ts";
+import { isRecord, isUnknownArray, recordAt } from "../shared/unknown.ts";
 import type { Launch, ProcessIdentity } from "./contracts.ts";
 import type { loadSDK } from "./host.ts";
 
@@ -66,6 +66,14 @@ export function assertPersistentModel(
   }
 }
 
+function replaysDeadline(message: object): boolean {
+  const timing = recordAt(message, "openaiResponsesReplay")?.timingItems;
+  return (
+    isUnknownArray(timing) &&
+    timing.some((entry) => recordAt(entry, "item")?.type === "reasoning_deadline")
+  );
+}
+
 /** Only the projected context counts: compaction or branch selection may remove a deadline. */
 export function hasHostedDeadline(
   ai: object,
@@ -73,18 +81,33 @@ export function hasHostedDeadline(
   messages: Readonly<SessionContext["messages"]>,
 ): boolean {
   const history: unknown = Reflect.get(ai, "persistentHistory");
-  return typeof history === "function"
-    ? Reflect.apply(history, ai, [model, messages]) === "hosted"
-    : messages.some(
-        (message) =>
-          message.role === "assistant" &&
-          message.provider === model.provider &&
-          message.model === model.id &&
-          message.api === model.api &&
-          message.stopReason !== "error" &&
-          message.stopReason !== "aborted" &&
-          isRecord(Reflect.get(message, "persistentDeadline")),
-      );
+  if (typeof history === "function") {
+    return Reflect.apply(history, ai, [model, messages]) === "hosted";
+  }
+  const matches = (item: unknown) =>
+    isRecord(item) &&
+    item.provider === model.provider &&
+    item.model === model.id &&
+    item.api === model.api;
+  return messages.some((message) => {
+    if (message.role === "system") {
+      const windows: unknown = Reflect.get(message, "hostedPersistentModels");
+      return isUnknownArray(windows) && windows.some(matches);
+    }
+    if (
+      message.role !== "assistant" ||
+      !matches(message) ||
+      message.stopReason === "error" ||
+      message.stopReason === "aborted"
+    ) {
+      return false;
+    }
+    return (
+      message.providerThinkingLevel === "persistent" ||
+      Reflect.get(message, "persistentDeadline") !== undefined ||
+      replaysDeadline(message)
+    );
+  });
 }
 
 export function assertFixedMode(hostedDeadline: boolean): void {

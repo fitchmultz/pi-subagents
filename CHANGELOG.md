@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Children keep hosted reasoning deadlines when compaction retains messages and clear them on a full reset. New workers use Fitch Pi’s current Git package after updates.
+
 ## 0.52.111 - 2026-12-13
 
 <!-- npm-release:unreleased:start -->

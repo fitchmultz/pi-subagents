@@ -5,10 +5,12 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { pathToFileURL } from "node:url";
+import * as codingAgent from "@earendil-works/pi-coding-agent";
 import {
   resolveRuntimeModulePath,
   stableManagedGitPath,
 } from "../../src/shared/runtime-module-path.ts";
+import { rememberSDK } from "../../src/agent/host.ts";
 import { withRuntime } from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 
@@ -31,7 +33,15 @@ nodeTest("managed runtime paths follow the selector across a Git checkout swap",
   fs.mkdirSync(state);
   install(root, "pi-subagents", ".pi-git-Ef34Gh");
   fs.writeFileSync(join(state, "owner"), "pi-subagents\n");
-  assert.equal(stableManagedGitPath(file), file, "no stamp");
+  assert.equal(stableManagedGitPath(file), file, "standalone bridges require a stamp");
+  fs.writeFileSync(join(state, "stamp"), "");
+  assert.equal(stableManagedGitPath(file), join(live, "dist", "index.js"));
+  fs.unlinkSync(join(state, "stamp"));
+  fs.writeFileSync(join(state, "owner"), "pi-subagents");
+  rememberSDK(codingAgent);
+  // Fitch Pi can resolve from the owner alone. Official Pi still needs the local stamp.
+  const native = typeof Reflect.get(codingAgent, "resolveGitPackagePath") === "function";
+  assert.equal(stableManagedGitPath(file), native ? join(live, "dist", "index.js") : file);
   fs.writeFileSync(join(state, "stamp"), "");
   assert.equal(stableManagedGitPath(file), join(live, "dist", "index.js"));
   for (const [moduleStem, relativeStem, targetStem] of paths) {
