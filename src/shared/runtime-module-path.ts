@@ -5,6 +5,12 @@ import { isRecord } from "./unknown.ts";
 
 const generation = /^\.pi-git-[a-zA-Z0-9]{6}$/;
 
+// Use the SDK Pi already loaded. Standalone bridges have no host peer to import.
+let resolveGitPackagePath: unknown;
+export function useGitPackageResolver(codingAgent: object): void {
+  resolveGitPackagePath = Reflect.get(codingAgent, "resolveGitPackagePath");
+}
+
 function checkout(filePath: string): string | undefined {
   if (filePath.includes(".pi-git-")) {
     for (let dir = filePath; dir !== path.dirname(dir); dir = path.dirname(dir)) {
@@ -96,8 +102,7 @@ function retiredSelector(dir: string, filePath: string): string | undefined {
   return fs.existsSync(parent) ? selectedRuntime(parent) : undefined;
 }
 
-/** Fitch Pi pins the importing process to a checkout. New processes need its live selector. */
-export function stableManagedGitPath(filePath: string, runtime = false): string {
+function localManagedGitPath(filePath: string, runtime: boolean): string {
   const dir = checkout(filePath);
   if (dir === undefined) {
     return filePath;
@@ -111,6 +116,18 @@ export function stableManagedGitPath(filePath: string, runtime = false): string 
   }
   const live = runtime ? retiredSelector(dir, filePath) : undefined;
   return live === undefined ? filePath : path.join(live, filePath.slice(dir.length));
+}
+
+/** Fitch Pi pins the importing process to a checkout. New processes need its live selector. */
+export function stableManagedGitPath(filePath: string, runtime = false): string {
+  if (typeof resolveGitPackagePath === "function") {
+    const resolved: unknown = Reflect.apply(resolveGitPackagePath, undefined, [filePath]);
+    if (typeof resolved === "string" && (resolved !== filePath || !runtime)) {
+      return resolved;
+    }
+  }
+  // A pruned runtime can outlive its sidecar and still have a known install.
+  return localManagedGitPath(filePath, runtime);
 }
 
 export function resolveRuntimeModulePath(moduleUrl: string, relativeStem: string): string {

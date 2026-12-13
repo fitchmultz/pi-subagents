@@ -410,7 +410,12 @@ function residentWorker(base: string, launch: Launch) {
 
 // The native journal is JSONL. Check the raw bytes first; only a possible deadline
 // warrants a projected history in an isolated worker. Markers can straddle chunks.
-const markers = ['"persistentDeadline"', '"reasoning_deadline"'];
+const markers = [
+  '"persistentDeadline"',
+  '"reasoning_deadline"',
+  '"providerThinkingLevel":"persistent"',
+  '"hostedPersistentModels"',
+];
 const overlap = Math.max(...markers.map((marker) => marker.length)) - 1;
 
 async function mayHaveDeadline(file: string, signal: AbortSignal | undefined): Promise<boolean> {
