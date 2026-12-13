@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import childProcess, { spawn } from "node:child_process";
 import { getEventListeners, once } from "node:events";
 import fs from "node:fs";
+import { Session } from "node:inspector/promises";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -48,11 +49,14 @@ nodeTest(
     });
     await started.promise;
     const cancelled = new AbortController();
-    const second = serializeLocalOwnership(
-      key,
-      () => Promise.resolve(order.push("second")),
-      cancelled.signal,
-    );
+    const enqueueSecond = () => {
+      const operation = () => Promise.resolve(order.push("second"));
+      return {
+        callback: new WeakRef(operation),
+        second: serializeLocalOwnership(key, operation, cancelled.signal),
+      };
+    };
+    const { callback, second } = enqueueSecond();
     const reason = new Error("cancel only the second call");
     cancelled.abort(reason);
     const active = new AbortController();
@@ -66,7 +70,18 @@ nodeTest(
     );
     try {
       await assert.rejects(second, (error: unknown) => error === reason);
+      assert.deepEqual(getEventListeners(cancelled.signal, "abort"), []);
+      // WeakRef keeps its target alive for the creating job. Collect in the next
+      // turn while the first operation is still blocked, without global GC flags.
       await nextTurn();
+      const inspector = new Session();
+      inspector.connect();
+      try {
+        await inspector.post("HeapProfiler.collectGarbage");
+      } finally {
+        inspector.disconnect();
+      }
+      assert.equal(callback.deref(), undefined);
       assert.deepEqual(order, ["first"]);
     } finally {
       release.resolve(undefined);

@@ -4,7 +4,10 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { hasErrorCode, isRecord } from "../shared/unknown.ts";
 
-const localOperations = new Map<string, Promise<void>>();
+// Presence means the key is held. Only queued grants, never operation payloads,
+// live in the insertion-ordered set.
+type Waiters = Set<() => void>;
+const localOperations = new Map<string, Waiters>();
 const CREATE_LOCK = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
 
 function validateWindowsLock(directory: string, file: string): void {
@@ -40,35 +43,53 @@ function validatePosixLock(file: string): void {
   }
 }
 
+async function acquire(key: string, signal?: AbortSignal): Promise<Waiters> {
+  signal?.throwIfAborted();
+  const waiters = localOperations.get(key);
+  if (!waiters) {
+    const queue: Waiters = new Set();
+    localOperations.set(key, queue);
+    return queue;
+  }
+
+  const { promise, resolve, reject } = Promise.withResolvers<undefined>();
+  const grant = () => resolve(undefined);
+  waiters.add(grant);
+  const abort =
+    signal &&
+    addAbortListener(signal, () => {
+      if (waiters.delete(grant)) {
+        reject(signal.reason);
+      }
+    });
+  try {
+    await promise;
+    return waiters;
+  } finally {
+    abort?.[Symbol.dispose]();
+  }
+}
+
 /** Await this process's prior operation without blocking its native spawn-error delivery. */
 export async function serializeLocalOwnership<T>(
   key: string,
   operation: () => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  signal?.throwIfAborted();
-  const previous = localOperations.get(key) ?? Promise.resolve();
-  // Cancellation releases the caller, never the next slot. Once started, the
-  // operation owns cancellation, including its durable admission boundary.
-  const caller = Promise.withResolvers<T>();
-  const abort = signal && addAbortListener(signal, () => caller.reject(signal.reason));
-  const run = async (): Promise<void> => {
-    abort?.[Symbol.dispose]();
-    try {
-      if (signal?.aborted !== true) {
-        caller.resolve(await operation());
-      }
-    } catch (error) {
-      caller.reject(error);
-    } finally {
-      if (localOperations.get(key) === slot) {
-        localOperations.delete(key);
-      }
+  const waiters = await acquire(key, signal);
+  try {
+    // Cancellation can race the handoff. Once started, the operation owns it.
+    signal?.throwIfAborted();
+    return await operation();
+  } finally {
+    const next = waiters.values().next().value;
+    if (next) {
+      waiters.delete(next);
+      next();
+    } else {
+      localOperations.delete(key);
     }
-  };
-  const slot = previous.then(run);
-  localOperations.set(key, slot);
-  return caller.promise;
+  }
 }
 
 /** A stable OS lock serializes ownership changes; its inode is never removed. */
