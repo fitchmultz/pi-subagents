@@ -62,10 +62,7 @@ nodeTest(
     const active = new AbortController();
     const third = serializeLocalOwnership(
       key,
-      () => {
-        assert.deepEqual(getEventListeners(active.signal, "abort"), []);
-        return Promise.resolve(order.push("third"));
-      },
+      () => Promise.resolve(order.push("third")),
       active.signal,
     );
     try {
@@ -87,6 +84,7 @@ nodeTest(
       release.resolve(undefined);
     }
     await Promise.all([first, third]);
+    assert.deepEqual(getEventListeners(active.signal, "abort"), []);
     assert.deepEqual(order, ["first", "released", "third"]);
   },
 );

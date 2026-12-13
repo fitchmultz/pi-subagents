@@ -1,13 +1,9 @@
-import { addAbortListener } from "node:events";
 import { closeSync, constants, lstatSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { locks } from "node:worker_threads";
 import { hasErrorCode, isRecord } from "../shared/unknown.ts";
 
-// Presence means the key is held. Only queued grants, never operation payloads,
-// live in the insertion-ordered set.
-type Waiters = Set<() => void>;
-const localOperations = new Map<string, Waiters>();
 const CREATE_LOCK = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;
 
 function validateWindowsLock(directory: string, file: string): void {
@@ -43,52 +39,31 @@ function validatePosixLock(file: string): void {
   }
 }
 
-async function acquire(key: string, signal?: AbortSignal): Promise<Waiters> {
-  signal?.throwIfAborted();
-  const waiters = localOperations.get(key);
-  if (!waiters) {
-    const queue: Waiters = new Set();
-    localOperations.set(key, queue);
-    return queue;
-  }
-
-  const { promise, resolve, reject } = Promise.withResolvers<undefined>();
-  const grant = () => resolve(undefined);
-  waiters.add(grant);
-  const abort =
-    signal &&
-    addAbortListener(signal, () => {
-      if (waiters.delete(grant)) {
-        reject(signal.reason);
-      }
-    });
-  try {
-    await promise;
-    return waiters;
-  } finally {
-    abort?.[Symbol.dispose]();
-  }
-}
-
 /** Await this process's prior operation without blocking its native spawn-error delivery. */
 export async function serializeLocalOwnership<T>(
   key: string,
   operation: () => Promise<T>,
   signal?: AbortSignal,
 ): Promise<T> {
-  const waiters = await acquire(key, signal);
+  signal?.throwIfAborted();
+  // Node rejects on abort but retains the grant callback until its turn.
+  const pending: { run?: typeof operation } = { run: operation };
   try {
-    // Cancellation can race the handoff. Once started, the operation owns it.
-    signal?.throwIfAborted();
-    return await operation();
-  } finally {
-    const next = waiters.values().next().value;
-    if (next) {
-      waiters.delete(next);
-      next();
-    } else {
-      localOperations.delete(key);
+    return await locks.request(key, signal ? { signal } : {}, async () => {
+      signal?.throwIfAborted();
+      const { run } = pending;
+      delete pending.run;
+      if (!run) {
+        throw new Error("Ownership request already settled");
+      }
+      return await run();
+    });
+  } catch (error) {
+    if (pending.run) {
+      delete pending.run;
+      signal?.throwIfAborted();
     }
+    throw error;
   }
 }
 
