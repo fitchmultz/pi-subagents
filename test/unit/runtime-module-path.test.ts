@@ -29,8 +29,7 @@ nodeTest("managed runtime paths follow the selector across a Git checkout swap",
   const file = join(old, "dist", "index.js");
   fs.mkdirSync(old);
   fs.mkdirSync(state);
-  fs.mkdirSync(join(root, ".pi-git-Ef34Gh"));
-  fs.symlinkSync(".pi-git-Ef34Gh", live, "dir");
+  install(root, "pi-subagents", ".pi-git-Ef34Gh");
   fs.writeFileSync(join(state, "owner"), "pi-subagents\n");
   assert.equal(stableManagedGitPath(file), file, "no stamp");
   fs.writeFileSync(join(state, "stamp"), "");
@@ -61,14 +60,16 @@ function install(root: string, owner: string, generation: string, name = "pi-sub
   return selected;
 }
 
-nodeTest(
-  "an unpinned preview bridge remembers its exact selector even after its checkout and sidecar disappear",
-  (t) => {
+for (const [action, owner, sibling] of [
+  ["update", "pi-subagents-preview", "pi-subagents"],
+  ["remove", "pi-subagents", "pi-subagents-preview"],
+] as const) {
+  nodeTest(`a running bridge keeps its own install across pi ${action}`, (t) => {
     const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "pi-preview-")));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const repo = resolve(import.meta.dirname, "../..");
-    install(root, "pi-subagents", ".pi-git-Xx1234");
-    const old = install(root, "pi-subagents-preview", ".pi-git-Ab12Cd");
+    install(root, sibling, ".pi-git-Xx1234");
+    const old = install(root, owner, ".pi-git-Ab12Cd");
     fs.cpSync(join(repo, "dist"), join(old, "dist"), { recursive: true });
     fs.symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
     const probe = `
@@ -76,26 +77,40 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import {pathToFileURL} from "node:url";
 import {join} from "node:path";
-const [root, old] = process.argv.slice(1);
+const [root, old, action, owner] = process.argv.slice(1);
 const spawn = await import(pathToFileURL(join(old, "dist/pi-intercom/broker/spawn.js")));
 const runtime = await import(pathToFileURL(join(old, "dist/shared/runtime-module-path.js")));
-const owner = "pi-subagents-preview";
 const live = join(root, owner);
-const next = ".pi-git-Pr1234";
-fs.unlinkSync(live);
-fs.renameSync(old, join(root, next));
-fs.renameSync(old + ".state", join(root, next + ".state"));
-fs.symlinkSync(next, live, "dir");
-assert.equal(spawn.getBrokerSpawnOptions().cwd, live);
 const moduleUrl = pathToFileURL(join(old, "dist/agent/actor-spawn.js")).href;
-assert.equal(runtime.resolveRuntimeModulePath(moduleUrl, "./runner"), join(live, "dist/agent/runner.js"));
+function expectInstall(dir) {
+  assert.equal(spawn.getBrokerSpawnOptions().cwd, dir);
+  assert.equal(runtime.resolveRuntimeModulePath(moduleUrl, "./runner"), join(dir, "dist/agent/runner.js"));
+}
+expectInstall(live);
+fs.unlinkSync(live);
+if (action === "remove") {
+  expectInstall(old);
+  // A valid sibling checkout under the wrong owner is not a replacement.
+  fs.symlinkSync(".pi-git-Xx1234", live, "dir");
+  expectInstall(old);
+} else {
+  const next = ".pi-git-Pr1234";
+  fs.renameSync(old, join(root, next));
+  fs.renameSync(old + ".state", join(root, next + ".state"));
+  fs.symlinkSync(next, live, "dir");
+  expectInstall(live);
+}
 `;
-    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, root, old], {
-      encoding: "utf8",
-    });
+    const result = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", probe, root, old, action, owner],
+      {
+        encoding: "utf8",
+      },
+    );
     assert.equal(result.status, 0, result.stderr);
-  },
-);
+  });
+}
 
 nodeTest("a legacy runtime without a sidecar follows only a unique matching install", (t) => {
   const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "pi-pruned-")));
@@ -110,6 +125,13 @@ nodeTest("a legacy runtime without a sidecar follows only a unique matching inst
   assert.equal(stableManagedGitPath(entry, true), entry);
   const selected = install(root, "pi-subagents", ".pi-git-Ef34Gh");
   fs.symlinkSync(join(repo, "dist"), join(selected, "dist"), "dir");
+  fs.mkdirSync(`${old}.state`);
+  assert.equal(
+    stableManagedGitPath(entry, true),
+    entry,
+    "a missing owner alone does not prove retirement",
+  );
+  fs.rmdirSync(`${old}.state`);
   // A dirty checkout still exists but is no longer a managed generation.
   assert.equal(withRuntime({ ...usageLaunch("unused"), entry }).entry, join(live, "dist/index.js"));
   const probe = `

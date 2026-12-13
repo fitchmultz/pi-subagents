@@ -29,19 +29,32 @@ function managedSelector(dir: string): string | undefined {
     if (["", ".", ".."].includes(owner) || owner !== path.basename(owner)) {
       return undefined;
     }
-    const live = path.join(path.dirname(dir), owner);
-    const selected = path.resolve(path.dirname(dir), fs.readlinkSync(live));
-    return path.dirname(selected) === path.dirname(dir) && generation.test(path.basename(selected))
-      ? live
-      : undefined;
+    return path.join(path.dirname(dir), owner);
   } catch {
     // Missing or unreadable checkout metadata cannot establish a selector.
     return undefined;
   }
 }
 
-// Standalone bridges have no Pi reader pin. Remember the selector (not its
-// current target) while this module's own checkout still has its sidecar.
+/** A selector may have been removed, replaced or retargeted since import. */
+function selectedCheckout(live: string): string | undefined {
+  try {
+    const link = fs.readlinkSync(live);
+    if (!generation.test(link)) {
+      return undefined;
+    }
+    const target = path.join(path.dirname(live), link);
+    return fs.lstatSync(target, { throwIfNoEntry: false })?.isDirectory() === true &&
+      managedSelector(target) === live
+      ? target
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+// Standalone bridges cannot rely on a host SDK or a Pi reader pin. Remember
+// the owner before pruning removes the sidecar, but recheck its link on use.
 const runningCheckout = checkout(fileURLToPath(import.meta.url));
 const runningSelector =
   runningCheckout === undefined ? undefined : managedSelector(runningCheckout);
@@ -56,15 +69,11 @@ function selectedRuntime(parent: string): string | undefined {
       continue;
     }
     const live = path.join(parent, sibling.name);
+    const target = selectedCheckout(live);
+    if (target === undefined) {
+      continue;
+    }
     try {
-      const target = path.resolve(parent, fs.readlinkSync(live));
-      if (
-        path.dirname(target) !== parent ||
-        !generation.test(path.basename(target)) ||
-        managedSelector(target) !== live
-      ) {
-        continue;
-      }
       const manifest: unknown = JSON.parse(
         fs.readFileSync(path.join(target, "package.json"), "utf8"),
       );
@@ -78,17 +87,29 @@ function selectedRuntime(parent: string): string | undefined {
   return matches.length === 1 ? matches[0] : undefined;
 }
 
+/** A retired, edited checkout may still exist after Pi removes its sidecar. */
+function retiredSelector(dir: string, filePath: string): string | undefined {
+  if (fs.existsSync(filePath) && fs.existsSync(`${dir}.state`)) {
+    return undefined;
+  }
+  const parent = path.dirname(dir);
+  return fs.existsSync(parent) ? selectedRuntime(parent) : undefined;
+}
+
 /** Fitch Pi pins the importing process to a checkout. New processes need its live selector. */
 export function stableManagedGitPath(filePath: string, runtime = false): string {
   const dir = checkout(filePath);
   if (dir === undefined) {
     return filePath;
   }
-  const parent = path.dirname(dir);
-  const live =
-    (dir === runningCheckout ? runningSelector : undefined) ??
-    managedSelector(dir) ??
-    (runtime && fs.existsSync(parent) ? selectedRuntime(parent) : undefined);
+  const owner = (dir === runningCheckout ? runningSelector : undefined) ?? managedSelector(dir);
+  if (owner !== undefined) {
+    // pi remove leaves a pinned checkout usable. Never switch it to another install.
+    return selectedCheckout(owner) === undefined
+      ? filePath
+      : path.join(owner, filePath.slice(dir.length));
+  }
+  const live = runtime ? retiredSelector(dir, filePath) : undefined;
   return live === undefined ? filePath : path.join(live, filePath.slice(dir.length));
 }
 
