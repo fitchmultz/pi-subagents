@@ -11,10 +11,10 @@ import {
   type Launch,
   type Result,
 } from "./contracts.ts";
-import { commandIdentity, launchAt, read, runDirectory, write } from "./storage.ts";
+import { commandIdentity, withRuntime, read, runDirectory, savedLaunch, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
-import { errorText, loadHostAI, loadSDK, rememberSDK } from "./host.ts";
+import { errorText, loadHostAI, type loadSDK, selectWorkerSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
@@ -484,11 +484,11 @@ class Actor {
       // A durable handoff supersedes even an unadmitted predecessor; never replay it.
       return undefined;
     }
-    const launch = launchAt(this.base, command.runId, this.initial.owner);
+    const launch = savedLaunch(this.base, command.runId, this.initial.owner);
     if (launch.rootId !== this.initial.rootId || launch.sessionFile !== this.initial.sessionFile) {
       throw new Error("Foreign conversation command.");
     }
-    return launch;
+    return withRuntime(launch, this.initial.sdk);
   }
   private accept(command: Command): void {
     const { session } = this.requireActor();
@@ -770,22 +770,23 @@ class Actor {
   static async serve(): Promise<void> {
     const { base, rootId, token, firstId, control } = actorClaim();
     const dir = runDirectory(base, rootId);
+    let loaded: Launch | undefined;
     let actor: Actor | undefined;
     let runtime: Runtime | undefined;
     let parked: Parking | undefined;
     let parkedBeforeOpen: string | undefined;
     try {
       parkedBeforeOpen = parkedToken(dir);
-      const initial = launchAt(base, firstId, path.basename(base));
-      if (initial.rootId !== rootId) {
+      loaded = savedLaunch(base, firstId, path.basename(base));
+      if (loaded.rootId !== rootId) {
         throw new Error("Launch does not belong to the claimed conversation.");
       }
+      const worker = selectWorkerSDK(loaded.sdk);
+      const initial = withRuntime(loaded, worker.root);
       actor = new Actor(base, initial, token);
       process.on("SIGTERM", actor.stop);
       process.on("SIGINT", actor.stop);
-      process.env.PI_PACKAGE_DIR = initial.sdk;
-      const sdk = await loadSDK(initial.sdk);
-      rememberSDK(sdk);
+      const sdk = await worker.load();
       parked = new Parking(base, initial, token, sdk);
       runtime = await actor.start(sdk, parked);
       actor.parent.watch(control);
@@ -800,8 +801,9 @@ class Actor {
         previous: parkedBeforeOpen,
         journalOpened: parked !== undefined && !parked.preservesParkedCut,
       });
-      if (actor) {
-        saveTerminalResult(base, actor.activeLaunch(), actor.stopping, reason);
+      if (loaded?.rootId === rootId) {
+        const launch = actor ? actor.activeLaunch() : loaded;
+        saveTerminalResult(base, launch, actor?.stopping === true, reason);
       }
     } finally {
       await actor?.finish(runtime);

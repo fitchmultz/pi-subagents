@@ -15,14 +15,7 @@ import {
   thinkingSchema,
   type Launch,
 } from "./contracts.ts";
-import {
-  availableSDKRoot,
-  errorText,
-  loadHostAI,
-  loadSDK,
-  rememberSDK,
-  type WorkingState,
-} from "./host.ts";
+import { errorText, loadHostAI, type loadSDK, selectWorkerSDK, type WorkingState } from "./host.ts";
 import {
   OVERSEER_STATE_FILE,
   overseerFromSettings,
@@ -423,10 +416,9 @@ async function resolveChoice(
 }
 
 async function inspect(input: Request): Promise<Selection> {
-  const request = { ...input, sdk: availableSDKRoot(input.sdk) };
-  process.env.PI_PACKAGE_DIR = request.sdk;
-  const sdk = await loadSDK(request.sdk);
-  rememberSDK(sdk);
+  const worker = selectWorkerSDK(input.sdk);
+  const request = { ...input, sdk: worker.root };
+  const sdk = await worker.load();
   const { choice } = request;
   const saved =
     choice.kind === "continue" && choice.parkedDir !== undefined

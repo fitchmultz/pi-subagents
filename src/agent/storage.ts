@@ -119,7 +119,7 @@ export function runDirectory(base: string, id: string): string {
   return path.join(base, safeId(id));
 }
 
-function savedLaunch(base: string, id: string, owner: string): Launch {
+export function savedLaunch(base: string, id: string, owner: string): Launch {
   const launch = read(path.join(runDirectory(base, id), "launch.json"), launchSchema);
   if (!launch || launch.id !== id || launch.owner !== owner) {
     throw new Error("Missing saved launch or foreign run owner; nothing was launched.");
@@ -127,18 +127,21 @@ function savedLaunch(base: string, id: string, owner: string): Launch {
   return launch;
 }
 
-function currentRuntime(launch: Launch): Launch {
+export function withRuntime(
+  launch: Launch,
+  sdk = tryAvailableSDKRoot(launch.sdk) ?? launch.sdk,
+): Launch {
   const stable = stableManagedGitPath(launch.entry);
   // Leave SDK errors to the worker, after it captures the parked generation.
   return {
     ...launch,
     entry: fs.existsSync(stable) ? stable : runtimeEntry(),
-    sdk: tryAvailableSDKRoot(launch.sdk) ?? launch.sdk,
+    sdk,
   };
 }
 
 export function launchAt(base: string, id: string, owner: string): Launch {
-  return currentRuntime(savedLaunch(base, id, owner));
+  return withRuntime(savedLaunch(base, id, owner));
 }
 
 export interface SuccessorOptions {
@@ -250,7 +253,7 @@ export function latest(base: string, initial: Launch): Launch {
   for (const launch of launchChain(base, initial)) {
     last = launch;
   }
-  return last === initial ? initial : currentRuntime(last);
+  return last === initial ? initial : withRuntime(last);
 }
 
 /** A pruned checkout loses its selector metadata. Only this conversation identifies its entries. */

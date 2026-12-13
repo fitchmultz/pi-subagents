@@ -303,8 +303,29 @@ export function availableSDKRoot(root: string): string {
   }
   return selected;
 }
+function canonicalSDKRoot(root: string): string {
+  return fs.realpathSync(availableSDKRoot(root));
+}
+
+/** Bind the worker's assets, companion packages and import to one release. Never reselect on load. */
+export function selectWorkerSDK(root: string): {
+  readonly root: string;
+  readonly load: () => Promise<HostSDK>;
+} {
+  const selected = canonicalSDKRoot(root);
+  return {
+    root: selected,
+    async load(): Promise<HostSDK> {
+      process.env.PI_PACKAGE_DIR = selected;
+      const sdk = await loadExactSDK(selected);
+      rememberSDK(sdk);
+      return sdk;
+    },
+  };
+}
+
 export async function loadSDK(root: string): Promise<HostSDK> {
-  const selected = fs.realpathSync(availableSDKRoot(root));
+  const selected = canonicalSDKRoot(root);
   if ((process.env.PI_PACKAGE_DIR ?? "") === "" && pendingSDK !== undefined) {
     await pendingSDK;
   }
@@ -317,6 +338,10 @@ export async function loadSDK(root: string): Promise<HostSDK> {
   ) {
     return resolvedSDK;
   }
+  return loadExactSDK(selected);
+}
+
+async function loadExactSDK(selected: string): Promise<HostSDK> {
   const specifier = await sdkSpecifier(selected);
   // Selected host SDK, not a second package-local runtime hidden behind Jiti aliases.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: selected host module must retain its runtime identity.

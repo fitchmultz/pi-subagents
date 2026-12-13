@@ -204,6 +204,42 @@ nodeDescribe("loadSDK", () => {
     },
   );
 
+  nodeIt("a worker binds assets and imports to one release even if the selector moves", (t) => {
+    const manifest = JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" });
+    const first = createFakePackage(t, manifest);
+    const second = createFakePackage(t, manifest);
+    const selector = path.join(path.dirname(first), "selected");
+    fs.symlinkSync(first, selector, "dir");
+    fs.writeFileSync(
+      path.join(first, "dist/index.js"),
+      "export const atImport = process.env.PI_PACKAGE_DIR;",
+    );
+    const probe = `
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { loadSDK, selectWorkerSDK } from "./src/agent/host.ts";
+const [selector, first, second] = process.argv.slice(1);
+process.env.PI_PACKAGE_DIR = selector;
+await loadSDK(second);
+assert.equal(process.env.PI_PACKAGE_DIR, selector, "parent imports leave the override alone");
+const worker = selectWorkerSDK(first + "-pruned");
+assert.equal(worker.root, fs.realpathSync(first));
+fs.unlinkSync(selector);
+fs.symlinkSync(second, selector, "dir");
+assert.equal((await worker.load()).atImport, worker.root);
+assert.equal(process.env.PI_PACKAGE_DIR, worker.root);
+const next = selectWorkerSDK(selector);
+fs.rmSync(second, { recursive: true });
+await assert.rejects(next.load(), /Not a Pi SDK package/);
+`;
+    const result = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", probe, selector, first, second],
+      { cwd: REPO_ROOT, encoding: "utf8", timeout: 30000 },
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
   nodeIt("still reuses rememberSDK() when PI_PACKAGE_DIR is unset and root matches", async (t) => {
     const pkgRoot = createFakePackage(
       t,
