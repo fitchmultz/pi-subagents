@@ -7,7 +7,7 @@ import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./att
 import { loadSDK } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import {
-  assertPersistentContinuation,
+  assertContinuationMode,
   continuationThinkingDiagnostics,
   resolveTargetTrust,
 } from "./launch.ts";
@@ -199,9 +199,7 @@ async function retryContinuation(
       `Run ${launch.id} is awaiting native admission. Retry requires the exact saved prompt, its existing queued Run command, and no live actor. Missing commands or ambiguous process claims require inspection. Admission or a canonical result arrives without polling: end the turn or do other work until the completion notification, then inspect once before sending another prompt. No new continuation was launched.`,
     );
   }
-  if (launch.persistent === true) {
-    await assertPersistentContinuation(launch, ctx);
-  }
+  await assertContinuationMode(base, launch);
   await ensureActor(base, launch, shutdown);
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
 }
@@ -294,12 +292,12 @@ async function continueSettled(
   const trusted = cwdChanged
     ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
     : undefined;
-  if (input.persistent ?? launch.persistent ?? false) {
-    await assertPersistentContinuation(
-      { ...launch, cwd: targetCwd ?? launch.cwd, trusted: trusted ?? launch.trusted },
-      ctx,
-    );
-  }
+  await assertContinuationMode(base, {
+    ...launch,
+    cwd: targetCwd ?? launch.cwd,
+    trusted: trusted ?? launch.trusted,
+    persistent: input.persistent ?? launch.persistent ?? false,
+  });
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
     cwd: targetCwd,

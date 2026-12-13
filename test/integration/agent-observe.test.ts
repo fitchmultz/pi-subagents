@@ -1427,12 +1427,17 @@ nodeTest(
     const stoppedLaunch = record(
       JSON.parse(fs.readFileSync(path.join(base, stoppedId, "launch.json"), "utf8")),
     );
-    write(path.join(base, stoppedId, "launch.json"), { ...stoppedLaunch, name: "stopped-history" });
+    write(path.join(base, stoppedId, "launch.json"), {
+      ...stoppedLaunch,
+      name: "stopped-history",
+      persistent: true,
+      createdAt: 1000,
+    });
     write(path.join(base, stoppedId, "result.json"), {
       id: stoppedId,
       owner,
       status: "stopped",
-      endedAt: 1,
+      endedAt: 1000 + 75 * 60_000,
     });
     const active = { ...publish(firstId, false), name: "active-first" };
     fs.rmSync(path.join(base, firstId, "result.json"));
@@ -1582,7 +1587,7 @@ nodeTest(
     );
     assert.doesNotMatch(terminal.text(), /completed-\d/, "completed rows stay out of the widget");
     await until(
-      () => terminal.text().includes("stopped · stopped-history"),
+      () => terminal.text().includes("stopped · stopped-history · persistent · 1h 15m elapsed"),
       "explicit inventory keeps stopped history",
     );
     terminal.send("\x1b");

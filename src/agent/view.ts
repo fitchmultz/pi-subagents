@@ -66,7 +66,7 @@ interface RunSummary {
   model: string;
   thinking?: string;
   persistent?: true;
-  elapsed?: string;
+  elapsed?: string | undefined;
   context: string;
   admission: string;
   status: RunStatus;
@@ -231,7 +231,7 @@ function metadata(
     ...(launch.persistent === true
       ? {
           persistent: true as const,
-          ...(status === "running" ? { elapsed: elapsedTime(launch.createdAt) } : {}),
+          elapsed: elapsedTime(launch.createdAt, status, result),
         }
       : { thinking: launch.thinking }),
     context: launch.context,

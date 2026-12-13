@@ -124,7 +124,7 @@ export class ObserverStore {
         createdAt: launch.createdAt,
         mode:
           launch.persistent === true
-            ? persistentLabel(status === "running" ? elapsedTime(launch.createdAt) : undefined)
+            ? persistentLabel(elapsedTime(launch.createdAt, status, result))
             : undefined,
         activity: this.peers.get(id)?.client.activity,
         paused: escalation === undefined ? undefined : `paused: ${pauseLabel(escalation)}`,

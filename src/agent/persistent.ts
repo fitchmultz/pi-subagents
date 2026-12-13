@@ -1,8 +1,33 @@
-import type { AgentSession, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, SessionContext } from "@earendil-works/pi-coding-agent";
+import { isRecord } from "../shared/unknown.ts";
+import type { ProcessIdentity } from "./contracts.ts";
 import type { loadSDK } from "./host.ts";
 
 const HOST_REQUIRED =
   "persistent: true requires Fitch Pi persistent mode support on the active host.";
+
+interface ReasoningModel {
+  readonly id: string;
+  readonly provider: string;
+  readonly api: string;
+  readonly compat?: object | undefined;
+}
+
+function advertisesPersistentMode(model: ReasoningModel): boolean {
+  return Reflect.get(model.compat ?? {}, "supportsPersistentMode") === true;
+}
+
+/** Keep the child's loaded model identity and capability, never provider secrets. */
+export function reasoningSnapshot(model: ReasoningModel | undefined): ProcessIdentity["model"] {
+  return (
+    model && {
+      provider: model.provider,
+      id: model.id,
+      api: model.api,
+      compat: { supportsPersistentMode: advertisesPersistentMode(model) },
+    }
+  );
+}
 
 export function assertReasoningChoice(
   input: { persistent?: boolean | undefined; thinking?: string | undefined },
@@ -23,10 +48,10 @@ export function assertReasoningChoice(
 export function assertPersistentModel(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   ai: object,
-  model: NonNullable<ExtensionContext["model"]>,
+  model: ReasoningModel,
 ): void {
   const supports: unknown = Reflect.get(ai, "supportsPersistentMode");
-  const advertised = Reflect.get(model.compat ?? {}, "supportsPersistentMode") === true;
+  const advertised = advertisesPersistentMode(model);
   if (
     (typeof supports !== "function" && !advertised) ||
     typeof Reflect.get(sdk.AgentSession.prototype, "setPersistent") !== "function"
@@ -39,6 +64,33 @@ export function assertPersistentModel(
   ) {
     throw new Error(
       `${model.provider}/${model.id} does not support persistent mode; use model: "chatgpt-rotate/gpt-6.3-astra".`,
+    );
+  }
+}
+
+/** Only the projected context counts: compaction or branch selection may remove a deadline. */
+export function assertFixedHistory(
+  ai: object,
+  model: ReasoningModel,
+  messages: SessionContext["messages"],
+): void {
+  const history: unknown = Reflect.get(ai, "persistentHistory");
+  const hosted =
+    typeof history === "function"
+      ? Reflect.apply(history, ai, [model, messages]) === "hosted"
+      : messages.some(
+          (message) =>
+            message.role === "assistant" &&
+            message.provider === model.provider &&
+            message.model === model.id &&
+            message.api === model.api &&
+            message.stopReason !== "error" &&
+            message.stopReason !== "aborted" &&
+            isRecord(Reflect.get(message, "persistentDeadline")),
+        );
+  if (hosted) {
+    throw new Error(
+      'This context has a hosted reasoning deadline; pass persistent: true or start a new child with context: "fresh".',
     );
   }
 }

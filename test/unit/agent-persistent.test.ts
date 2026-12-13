@@ -3,23 +3,46 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
   createAgentSessionFromServices,
   createAgentSessionServices,
+  ProjectTrustStore,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
-import { launchAt, list, ownerDirectory } from "../../src/agent/storage.ts";
+import { launchAt, list, ownerDirectory, write } from "../../src/agent/storage.ts";
+import { renderInspection, renderInventory } from "../../src/agent/view.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { json, text, textAt } from "../support/assertions.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
 import { until } from "../support/single-agent-runtime.ts";
 
 const astra = "chatgpt-rotate/gpt-6.3-astra";
 const hostError = "persistent: true requires Fitch Pi persistent mode support on the active host.";
 
+nodeTest("persistent inventory and inspection stop the clock at settlement", async () => {
+  const base = fs.mkdtempSync(path.join(text(process.env.HOME), "elapsed-"));
+  const launch = {
+    ...usageLaunch(path.join(base, "child.jsonl")),
+    createdAt: 1000,
+    persistent: true,
+  };
+  const result = { id: launch.id, owner: launch.owner, status: "completed" };
+  const file = path.join(base, launch.id, "result.json");
+  write(file, { ...result, endedAt: 1000 + 125 * 60_000 });
+  const inventory = await renderInventory(base, [launch], undefined, {});
+  assert.match(textAt(inventory.content), /persistent · 2h 5m elapsed/);
+  assert.match(textAt(renderInspection(base, launch).content), /persistent · 2h 5m elapsed/);
+  write(file, { ...result, endedAt: 1000 + 120 * 60_000 });
+  assert.match(textAt(renderInspection(base, launch).content), /persistent · 2h elapsed/);
+  write(file, { ...result, endedAt: 999 });
+  assert.doesNotMatch(textAt(renderInspection(base, launch).content), /persistent · .* elapsed/);
+});
+
 // Both processes load the same offline provider. Return what reached streamSimple,
 // independently of the launch receipt and the worker's native session snapshot.
-function installProvider(agentDir: string): void {
+function installProvider(agentDir: string, project = false): void {
   const dir = path.join(agentDir, "extensions");
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(
@@ -29,7 +52,9 @@ import fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { createFauxCore, createProvider, fauxAssistantMessage, getCurrentTools } from "@earendil-works/pi-ai";
 export default function fixture(pi) {
-  for (const [provider, api, id] of [
+  for (const [provider, api, id] of ${project} ? [
+    ["project-only", "openai-responses", "gpt-6.3-astra"],
+  ] : [
     ["google", "google-interactions", "gemini-4-carbon"],
     ["chatgpt-rotate", "openai-codex-responses", "gpt-6.3-astra"],
   ]) {
@@ -41,11 +66,15 @@ export default function fixture(pi) {
         while (fs.existsSync("hold")) await delay(10, undefined, { signal: options.signal });
       }
       const tools = getCurrentTools(context.messages.filter(m => m.role === "system"));
-      return fauxAssistantMessage(JSON.stringify({
+      const reply = fauxAssistantMessage(JSON.stringify({
         persistent: options.persistent === true,
         thinking: options.reasoning,
         clock: tools.some(t => t.name === "clock"),
       }));
+      if (provider === "project-only") {
+        reply.persistentDeadline = { deadline: "2030-01-01T00:00:00Z", reason: "activated" };
+      }
+      return reply;
     }));
     pi.registerProvider(createProvider({
       id: provider,
@@ -110,6 +139,25 @@ nodeTest(
       call("agent_runs", { action: "list", persistent: false }),
       /only supported with action: "continue"/,
     );
+    const previous = sessionManager.getLeafId();
+    const hosted = {
+      ...fauxAssistantMessage("Hosted"),
+      api: child.api,
+      provider: child.provider,
+      model: child.id,
+      persistentDeadline: { deadline: "2030-01-01T00:00:00Z", reason: "activated" as const },
+    };
+    sessionManager.appendMessage(hosted);
+    await assert.rejects(
+      delegate({ model: astra, context: "fork" }),
+      /persistent: true.*context: "fresh"/,
+    );
+    assert.deepEqual(list(base), []);
+    if (previous === null) {
+      sessionManager.resetLeaf();
+    } else {
+      sessionManager.branch(previous);
+    }
     const setPersistent: unknown = Reflect.get(session, "setPersistent");
     if (typeof setPersistent !== "function") {
       await assert.rejects(delegate({ persistent: true }), { message: hostError });
@@ -146,6 +194,8 @@ nodeTest(
     assert.equal(json(await run(id, {})).receipt, "guidance");
     fs.unlinkSync(hold);
     assert.deepEqual(await result(id), { persistent: true, clock: true });
+    assert.match(await inspect(id), /persistent · \d+s elapsed/);
+    assert.match(await call("agent_runs", { action: "list" }), /persistent · \d+s elapsed/);
 
     await assert.rejects(run(id, { thinking: "high", persistent: true }), { message: conflict });
     await assert.rejects(run(id, { thinking: "high" }), /pass persistent: false/);
@@ -178,6 +228,36 @@ nodeTest(
       thinking: "low",
       clock: false,
     });
+
+    const project = path.join(cwd, "child-project");
+    installProvider(path.join(project, ".pi"), true);
+    new ProjectTrustStore(agentDir).set(project, true);
+    assert.equal(services.modelRuntime.getModel("project-only", "gpt-6.3-astra"), undefined);
+    const local = json(
+      await delegate({
+        cwd: project,
+        model: "project-only/gpt-6.3-astra",
+        persistent: true,
+      }),
+    );
+    const localId = text(local.id);
+    assert.equal((await result(localId)).persistent, true);
+    // Only the resident child now has this provider. A fresh registry would lose it.
+    fs.unlinkSync(path.join(project, ".pi/extensions/responses.js"));
+    const resumed = json(await run(localId, {}));
+    const resumedId = text(resumed.id);
+    assert.equal((await result(resumedId)).persistent, true);
+    const before = list(base);
+    await assert.rejects(
+      run(resumedId, { persistent: false }),
+      /persistent: true.*context: "fresh"/,
+    );
+    await assert.rejects(
+      run(resumedId, { cwd: other }),
+      /project-only\/gpt-6.3-astra is unavailable/,
+    );
+    assert.deepEqual(list(base), before);
+    assert.equal(fs.existsSync(path.join(base, resumedId, "successor.json")), false);
 
     await session.waitForIdle();
     await session.setModel(child);

@@ -47,7 +47,7 @@ global auth/model settings to implement an override. `thinking` accepts `off`,
 `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Omit it to inherit the
 parent's effort.
 On Fitch Pi, any parent model can use `delegate({ model: "chatgpt-rotate/gpt-6.3-astra", persistent: true, prompt })`
-for up to 24 hours of autonomous work. Omit `thinking` and any effort suffix.
+for autonomous work within the host's budget. Omit `thinking` and any effort suffix.
 Children never inherit persistent mode from their parent.
 Pass `readOnly: true` for research, audits, review, or the recon phase of a lane to
 disable file-editing tools (`edit`, `write`, `replace_text`, `write_files`,

@@ -6,7 +6,9 @@ import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { overseerLiveStateSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 import { loadHostAI, loadSDK, packageRoot, runtimeEntry } from "./host.ts";
-import { assertPersistentModel, assertReasoningChoice } from "./persistent.ts";
+import { assertFixedHistory, assertPersistentModel, assertReasoningChoice } from "./persistent.ts";
+import { generation } from "./generation.ts";
+import { inspectActorClaim } from "./process.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import {
   OVERSEER_STATE_FILE,
@@ -15,7 +17,7 @@ import {
   prepareOverseerFromState,
   splitModelSpec,
 } from "./overseer.ts";
-import { read, runDirectory, write } from "./storage.ts";
+import { conversation, read, runDirectory, write } from "./storage.ts";
 import { isRecord, recordAt } from "../shared/unknown.ts";
 
 export interface LaunchContext {
@@ -288,18 +290,28 @@ function reportForkCacheDiagnostics(options: {
   }
 }
 
-async function validateLaunchMode(
-  input: DelegateInput,
+async function selectLaunchModel(
+  options: PrepareLaunchOptions,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
-  sdkRoot: string,
-  model: NonNullable<LaunchContext["model"]>,
-): Promise<void> {
-  if (input.persistent === true) {
-    assertPersistentModel(sdk, await loadHostAI(sdkRoot), model);
+  cwd: string,
+  trusted: boolean,
+) {
+  const { input, context, agentDir } = options;
+  if (input.persistent !== true || sameDirectory(cwd, context.cwd)) {
+    return selectedModel(options, context, sdk);
+  }
+  // A trusted target project can register a model that does not exist in the main.
+  const services = await headlessServices(sdk, cwd, agentDir, trusted);
+  try {
+    const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
+    const model = context.model && modelRegistry.find(context.model.provider, context.model.id);
+    return selectedModel(options, { model, modelRegistry }, sdk);
+  } finally {
+    await services.modelRuntime.settleCredentialWrites();
   }
 }
 
-export async function prepareLaunch(options: {
+interface PrepareLaunchOptions {
   input: DelegateInput;
   context: LaunchContext;
   base: string;
@@ -311,23 +323,36 @@ export async function prepareLaunch(options: {
   defaultThinking?: ThinkingLevel | undefined;
   overseer?: OverseerLaunch | undefined;
   onDiagnostic?: ((message: string) => void) | undefined;
-}): Promise<Launch> {
+}
+
+async function launchBranch(
+  { input, context }: PrepareLaunchOptions,
+  sdkRoot: string,
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  model: NonNullable<LaunchContext["model"]>,
+) {
+  const inherited = input.context === "fork" ? context.sessionManager.getBranch() : [];
+  if (input.persistent === true) {
+    assertPersistentModel(sdk, await loadHostAI(sdkRoot), model);
+  } else if (inherited.length > 0) {
+    assertFixedHistory(
+      await loadHostAI(sdkRoot),
+      model,
+      sdk.buildSessionContext(inherited).messages,
+    );
+  }
+  return inherited;
+}
+
+export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Launch> {
   const { input, context, base, owner, agentDir, thinking } = options;
   assertReasoningChoice(input);
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
   const cwd = resolveDelegatedCwd(options.executionCwd, input.cwd);
-  const selection = selectedModel(
-    {
-      input,
-      defaultModel: options.defaultModel,
-      defaultThinking: options.defaultThinking,
-      thinking,
-    },
-    context,
-    sdk,
-  );
-  await validateLaunchMode(input, sdk, sdkRoot, selection.model);
+  const trusted = resolveTargetTrust(sdk, cwd, agentDir, context);
+  const selection = await selectLaunchModel(options, sdk, cwd, trusted);
+  const inherited = await launchBranch(options, sdkRoot, sdk, selection.model);
   reportForkCacheDiagnostics({
     input,
     context,
@@ -335,7 +360,6 @@ export async function prepareLaunch(options: {
     selection,
     onDiagnostic: options.onDiagnostic,
   });
-  const trusted = resolveTargetTrust(sdk, cwd, agentDir, context);
   const id = randomUUID();
   const directory = runDirectory(base, id);
   fs.mkdirSync(directory, { mode: 0o700 });
@@ -345,7 +369,6 @@ export async function prepareLaunch(options: {
   if (sessionFile === undefined || !header) {
     throw new Error("Native session did not allocate a durable identity.");
   }
-  const inherited = input.context === "fork" ? context.sessionManager.getBranch() : [];
   const savedHeader = savedSessionHeader(input, header, context);
   fs.writeFileSync(
     sessionFile,
@@ -540,7 +563,9 @@ export async function prepareHeadlessLaunch(options: {
   const prepared = resolveHeadlessOverseer(base, services.settingsManager.getSettings());
   try {
     selection = await resolveHeadlessSelection(sdk, services, input, prepared);
-    await validateLaunchMode(input, sdk, sdkRoot, selection.model);
+    if (input.persistent === true) {
+      assertPersistentModel(sdk, await loadHostAI(sdkRoot), selection.model);
+    }
   } finally {
     await services.modelRuntime.settleCredentialWrites();
   }
@@ -607,26 +632,64 @@ function headlessServices(
   });
 }
 
-export async function assertPersistentContinuation(
+function residentModel(base: string, launch: Launch) {
+  const claim = inspectActorClaim(base, launch);
+  if (claim.kind !== "actor-live") {
+    return;
+  }
+  const { cwd, trusted, model } = claim.process;
+  if (cwd === undefined || !sameDirectory(cwd, launch.cwd) || trusted !== launch.trusted) {
+    return;
+  }
+  const state = generation(conversation(base, launch), claim.process);
+  return state.ready && !state.stopping && !state.parking ? model : undefined;
+}
+
+async function continuationModel(
+  base: string,
   launch: Launch,
-  ctx?: Pick<LaunchContext, "modelRegistry">,
-): Promise<void> {
-  const sdk = await loadSDK(launch.sdk);
-  const services =
-    ctx === undefined
-      ? await headlessServices(sdk, launch.cwd, launch.agentDir, launch.trusted)
-      : undefined;
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+) {
+  const resident = residentModel(base, launch);
+  if (resident) {
+    if (resident.provider !== launch.provider || resident.id !== launch.model) {
+      throw new Error("Continuation model snapshot changed unexpectedly.");
+    }
+    return resident;
+  }
+  const services = await headlessServices(sdk, launch.cwd, launch.agentDir, launch.trusted);
   try {
-    const model =
-      ctx?.modelRegistry.find(launch.provider, launch.model) ??
-      services?.modelRuntime.getModel(launch.provider, launch.model);
+    const model = services.modelRuntime.getModel(launch.provider, launch.model);
     if (!model) {
       throw new Error(
         `Saved model ${launch.provider}/${launch.model} is unavailable; no fallback was used.`,
       );
     }
-    assertPersistentModel(sdk, await loadHostAI(launch.sdk), model);
+    return model;
   } finally {
-    await services?.modelRuntime.settleCredentialWrites();
+    await services.modelRuntime.settleCredentialWrites();
+  }
+}
+
+export async function assertContinuationMode(base: string, launch: Launch): Promise<void> {
+  const sdk = await loadSDK(launch.sdk);
+  if (launch.persistent === true) {
+    const model = await continuationModel(base, launch, sdk);
+    assertPersistentModel(sdk, await loadHostAI(launch.sdk), model);
+    return;
+  }
+  // Opening a SessionManager can migrate the journal. Preflight must be read-only.
+  const entries = sdk.parseSessionEntries(await fs.promises.readFile(launch.sessionFile, "utf8"));
+  const { messages } = sdk.buildSessionContext(entries.filter((entry) => entry.type !== "session"));
+  if (
+    messages.some(
+      (message) =>
+        message.role === "assistant" &&
+        (Reflect.has(message, "persistentDeadline") ||
+          Reflect.has(message, "openaiResponsesReplay")),
+    )
+  ) {
+    const model = await continuationModel(base, launch, sdk);
+    assertFixedHistory(await loadHostAI(launch.sdk), model, messages);
   }
 }

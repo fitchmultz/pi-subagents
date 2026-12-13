@@ -19,7 +19,7 @@ import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
-import { applyPersistentMode } from "./persistent.ts";
+import { applyPersistentMode, reasoningSnapshot } from "./persistent.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
@@ -739,6 +739,8 @@ class Actor {
       ...ownIdentity(),
       token: this.token,
       cwd: this.initial.cwd,
+      trusted: this.initial.trusted,
+      model: reasoningSnapshot(session.model),
     });
     write(path.join(this.dir, "ready.json"), {
       pid: process.pid,

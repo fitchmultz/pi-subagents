@@ -2,7 +2,7 @@
 export const childToolHelp = {
   assignment: "Complete assignment: goal, constraints, non-goals, and stop boundary.",
   persistent:
-    "Run the child in GPT-6.3 Astra persistent mode (up to 24-hour autonomous budget; mutually exclusive with thinking; never inherited from parent).",
+    "Run the child in GPT-6.3 Astra persistent mode (mutually exclusive with thinking; never inherited from parent).",
   readOnly:
     "Disable file-editing tools and restrict notes to list, read, and search. Shell commands can still modify files.",
   prompt: "Steer or resume a child. Omit only to approve a paused Overseer checkpoint.",

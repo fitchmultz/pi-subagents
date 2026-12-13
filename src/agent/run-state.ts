@@ -21,14 +21,33 @@ export type RunState =
 /** What a run's status can say; `unavailable` is an unreadable inventory row, not a run. */
 export type RunStatus = Result["status"] | "running" | "interrupted";
 
+const duration = new Intl.DurationFormat("en", { style: "narrow" });
+
 /** Wall time since this run's launch, including waits, checkpoints and parent restarts. */
-export function elapsedTime(createdAt: number): string {
-  const seconds = Math.max(0, Math.floor((Date.now() - createdAt) / 1000));
-  const minutes = Math.floor(seconds / 60);
-  if (minutes === 0) {
-    return `${seconds}s`;
+export function elapsedTime(
+  createdAt: number,
+  status: RunStatus,
+  result: Result | undefined,
+): string | undefined {
+  const end = status === "running" ? Date.now() : result?.endedAt;
+  if (
+    end === undefined ||
+    !Number.isFinite(end) ||
+    !Number.isFinite(createdAt) ||
+    createdAt <= 0 ||
+    end < createdAt
+  ) {
+    return undefined;
   }
-  return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  const seconds = Math.floor((end - createdAt) / 1000);
+  const minutes = Math.floor(seconds / 60);
+  const formatted = duration.format({
+    hours: Math.floor(minutes / 60),
+    minutes: minutes % 60,
+    seconds: minutes === 0 ? seconds : 0,
+  });
+  // Narrow formatting omits all zero units, including a newly started run.
+  return formatted.length === 0 ? "0s" : formatted;
 }
 
 export function persistentLabel(elapsed?: string): string {

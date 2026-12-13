@@ -267,6 +267,16 @@ export const processSchema = obj(
     ...processIdentityFields,
     token: str(),
     cwd: opt(str()),
+    trusted: opt(bool()),
+    // The resident worker owns its loaded project registry. Never publish provider credentials.
+    model: opt(
+      obj({
+        provider: str(),
+        id: str(),
+        api: str(),
+        compat: obj({ supportsPersistentMode: bool() }),
+      }),
+    ),
   },
   { open: true },
 );

@@ -46,7 +46,7 @@ than being parsed by an extension-side replacement. Suffix support requires a
 host with the public resolver export, not merely a matching version number.
 
 On Fitch Pi with persistent mode support, any parent model can launch an
-autonomous GPT-6.3 Astra child with a budget of up to 24 hours:
+autonomous GPT-6.3 Astra child with a budget managed by the host:
 
 ```js
 delegate({ model: "chatgpt-rotate/gpt-6.3-astra", persistent: true, prompt: "..." });
@@ -56,6 +56,8 @@ Omit `thinking` and any effort suffix. The selected model must advertise
 persistent mode; unsupported hosts and models reject the request before launch.
 `persistent` defaults to false, even when forking a persistent parent. Overseer
 defaults never enable it and skeptics keep their fixed effort.
+If the fork would copy a hosted reasoning deadline for the same model,
+pass `persistent: true` or use `context: "fresh"`.
 
 Fresh context is the default—prefer it for independent parallel lanes and optional
 fresh cross-family adversarial review. Fork uses the native conversation, including
@@ -516,6 +518,7 @@ model settings, or the active conversation.
 Interactive main sessions expose an above-editor widget and `/agents` list/watch.
 These views and `agent_runs` list/inspect show `persistent` and the elapsed wall
 time since the current run launched, including pauses and managed restarts.
+After settlement, the duration stays fixed at the run's end time.
 The widget shows up to four active runs with circle indicators, status and short ID;
 unreadable (unavailable) runs also stay listed. The default picker hides completed
 runs; failed, stopped, interrupted, and unavailable runs remain visible there.

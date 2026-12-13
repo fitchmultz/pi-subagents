@@ -20,7 +20,7 @@ import { isRecord } from "../shared/unknown.ts";
 import { thinkingSchema, successorSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
 import { assertSpawnCwd, repeatsCwdReset, sameDirectory } from "./cwd.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
-import { assertPersistentContinuation, resolveTargetTrust } from "./launch.ts";
+import { assertContinuationMode, resolveTargetTrust } from "./launch.ts";
 import { assertReasoningChoice } from "./persistent.ts";
 import { launchAt, read, runDirectory, safeId, write } from "./storage.ts";
 
@@ -127,16 +127,16 @@ function requireExited(pid: unknown): void {
   throw new Error("Legacy producer may still be live; refusing a second owner.");
 }
 
-function frozenModel(contract: Contract, context: ExtensionContext) {
-  const model = contract.effectiveConfiguration?.model ?? contract.launch.model;
-  const thinking = contract.effectiveConfiguration?.thinking ?? contract.launch.thinking;
+function frozenModel(contract: Contract, registry: ExtensionContext["modelRegistry"] | undefined) {
+  const { model = contract.launch.model, thinking = contract.launch.thinking } =
+    contract.effectiveConfiguration ?? {};
   if (model === undefined || thinking === undefined || model.startsWith("claude-code/")) {
     throw new Error(
       "Missing native model/thinking snapshot or retired backend; nothing was launched.",
     );
   }
   const slash = model.indexOf("/");
-  if (slash < 1 || !context.modelRegistry.find(model.slice(0, slash), model.slice(slash + 1))) {
+  if (slash < 1 || (registry && !registry.find(model.slice(0, slash), model.slice(slash + 1)))) {
     throw new Error("Saved native model is unavailable; no fallback was used.");
   }
   return { provider: model.slice(0, slash), model: model.slice(slash + 1), thinking };
@@ -179,6 +179,7 @@ async function frozenSnapshot(options: {
   readonly agentDir: string;
   readonly sdkRoot: string;
   readonly cwdOverride?: string | undefined;
+  readonly persistent?: boolean | undefined;
 }) {
   const { source, context, owned, agentDir, sdkRoot, cwdOverride } = options;
   const contract = read(path.join(source, "contracts", "0.json"), contractSchema);
@@ -197,7 +198,11 @@ async function frozenSnapshot(options: {
   const cwd = frozenCwd(contract.launch.cwd, cwdOverride);
   requireExited(owned.pid);
   requireExited(contract.pid);
-  const model = frozenModel(contract, context);
+  // Persistent adoption validates the target project's registry before publication below.
+  const model = frozenModel(
+    contract,
+    options.persistent === true ? undefined : context.modelRegistry,
+  );
   const session = nativeSession(contract);
   const cwdChanged = cwdOverride !== undefined && !sameDirectory(cwdOverride, contract.launch.cwd);
   const trusted = cwdChanged
@@ -346,6 +351,7 @@ export async function savedContinuation(options: {
     agentDir,
     sdkRoot,
     cwdOverride: options.cwd,
+    persistent: options.persistent,
   });
   const nextId = randomUUID();
   const launch: Launch = {
@@ -364,9 +370,7 @@ export async function savedContinuation(options: {
     ...savedContinuationOverrides(options),
     createdAt: Date.now(),
   };
-  if (launch.persistent === true) {
-    await assertPersistentContinuation(launch, context);
-  }
+  await assertContinuationMode(base, launch);
   publishSavedRun(base, launch);
   try {
     write(mapping, { id: nextId }, true);
