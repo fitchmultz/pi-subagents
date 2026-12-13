@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.112 - 2026-12-13
+
+<!-- npm-release:unreleased:start -->
+
 - Children keep hosted reasoning deadlines when compaction retains messages and clear them on a full reset. New workers use Fitch Pi’s current Git package after updates.
+
+<!-- npm-release:unreleased:end -->
+
+- Align hosted Persistent deadlines and Git package resolution with Fitch Pi (#742) (#594) ([ab08912](https://github.com/fitchmultz/pi-subagents/commit/ab08912fcd035070b8f63ec69d834b96f8f60970))
+
+### What's Changed
+
+- Align hosted Persistent deadlines and Git package resolution with Fitch Pi (#742) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/594
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.111...v0.52.112
 
 ## 0.52.111 - 2026-12-13
 
