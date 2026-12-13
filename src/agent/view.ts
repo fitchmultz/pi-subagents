@@ -29,7 +29,9 @@ import {
   withoutContributions,
 } from "./usage.ts";
 import {
+  elapsedTime,
   pauseLabel,
+  persistentLabel,
   runAdmission,
   runEscalation,
   runState,
@@ -62,7 +64,9 @@ interface RunSummary {
   cwd: string;
   readOnly?: true | undefined;
   model: string;
-  thinking: string;
+  thinking?: string;
+  persistent?: true;
+  elapsed?: string;
   context: string;
   admission: string;
   status: RunStatus;
@@ -224,7 +228,12 @@ function metadata(
     cwd: launch.cwd,
     ...(launch.readOnly === true ? { readOnly: true as const } : {}),
     model: `${launch.provider}/${launch.model}`,
-    thinking: launch.thinking,
+    ...(launch.persistent === true
+      ? {
+          persistent: true as const,
+          ...(status === "running" ? { elapsed: elapsedTime(launch.createdAt) } : {}),
+        }
+      : { thinking: launch.thinking }),
     context: launch.context,
     admission,
     status,
@@ -339,6 +348,7 @@ function inventoryRow(run: RunSummary): string {
     run.result ? utc(run.result.endedAt) : "-",
     run.model,
     run.name === undefined ? "(unnamed)" : JSON.stringify(run.name),
+    ...(run.persistent === true ? [`[${persistentLabel(run.elapsed)}]`] : []),
     ...(run.telemetry === undefined ? [] : [`[${telemetryText(run.telemetry)}]`]),
     ...(run.readOnly === true ? ["[read-only]"] : []),
     ...(run.waiting ? [waitingMark(run.waiting)] : []),
@@ -382,8 +392,12 @@ export async function renderInventory(
 }
 
 function identityText(details: RunView): string {
+  const reasoning =
+    details.thinking === undefined
+      ? persistentLabel(details.elapsed)
+      : `thinking ${details.thinking}`;
   return [
-    `Name ${details.name === undefined ? "(unnamed)" : JSON.stringify(details.name)}; model ${details.model}; thinking ${details.thinking}; context ${details.context}${details.readOnly === true ? "; read-only" : ""}; ${details.result ? `ended ${utc(details.result.endedAt)}` : "no result yet"}.`,
+    `Name ${details.name === undefined ? "(unnamed)" : JSON.stringify(details.name)}; model ${details.model}; ${reasoning}; context ${details.context}${details.readOnly === true ? "; read-only" : ""}; ${details.result ? `ended ${utc(details.result.endedAt)}` : "no result yet"}.`,
     `Cwd: ${details.cwd}`,
     `Owner ${details.owner}; root run ${details.rootId}; predecessor ${details.predecessor ?? "none"}; native session ${details.sessionId}.`,
   ].join("\n");

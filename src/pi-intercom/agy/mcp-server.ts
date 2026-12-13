@@ -78,6 +78,7 @@ const AGY_DELEGATE_INPUT_SCHEMA = obj({
       description: "Omit for Pi’s default effort.",
     }),
   ),
+  persistent: opt(bool({ description: childToolHelp.persistent })),
   context: opt(
     stringEnum(["fresh", "fork"] as const, {
       description:
@@ -116,6 +117,7 @@ const AGY_AGENT_RUNS_INPUT_SCHEMA = obj({
       description: childToolHelp.thinking,
     }),
   ),
+  persistent: opt(bool({ description: childToolHelp.resumePersistent })),
   offset: opt(int({ minimum: 0 })),
   length: opt(int({ minimum: 4, maximum: 262144 })),
 });

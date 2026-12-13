@@ -5,7 +5,13 @@ import { plainText } from "./journal-tail.ts";
 import type { ObserverRow } from "./observe-chrome.ts";
 import { ObservationClient, type Watch } from "./observe-client.ts";
 import { actor, observeAlive } from "./process.ts";
-import { pauseLabel, runEscalation, runStatusOf } from "./run-state.ts";
+import {
+  elapsedTime,
+  pauseLabel,
+  persistentLabel,
+  runEscalation,
+  runStatusOf,
+} from "./run-state.ts";
 import { adoptedJournal } from "./saved.ts";
 import { launchAt, list, read, runDirectory } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
@@ -116,6 +122,10 @@ export class ObserverStore {
         status,
         live: status === "running",
         createdAt: launch.createdAt,
+        mode:
+          launch.persistent === true
+            ? persistentLabel(status === "running" ? elapsedTime(launch.createdAt) : undefined)
+            : undefined,
         activity: this.peers.get(id)?.client.activity,
         paused: escalation === undefined ? undefined : `paused: ${pauseLabel(escalation)}`,
       });

@@ -136,6 +136,7 @@ export interface SuccessorOptions {
   readonly readOnly?: boolean | undefined;
   /** Overrides inherited thinking level on the successor. */
   readonly thinking?: Launch["thinking"] | undefined;
+  readonly persistent?: boolean | undefined;
 }
 
 function resolveSuccessorReadOnly(
@@ -175,6 +176,7 @@ function buildSuccessorLaunch(input: {
     explicitCwd: opts.cwd !== undefined,
     trusted: opts.trusted ?? launch.trusted,
     thinking: opts.thinking ?? launch.thinking,
+    ...(opts.persistent !== undefined ? { persistent: opts.persistent } : {}),
     createdAt: Date.now(),
   };
   if (readOnly === true) {

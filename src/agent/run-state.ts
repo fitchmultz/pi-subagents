@@ -21,6 +21,20 @@ export type RunState =
 /** What a run's status can say; `unavailable` is an unreadable inventory row, not a run. */
 export type RunStatus = Result["status"] | "running" | "interrupted";
 
+/** Wall time since this run's launch, including waits, checkpoints and parent restarts. */
+export function elapsedTime(createdAt: number): string {
+  const seconds = Math.max(0, Math.floor((Date.now() - createdAt) / 1000));
+  const minutes = Math.floor(seconds / 60);
+  if (minutes === 0) {
+    return `${seconds}s`;
+  }
+  return minutes < 60 ? `${minutes}m` : `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+}
+
+export function persistentLabel(elapsed?: string): string {
+  return elapsed === undefined ? "persistent" : `persistent · ${elapsed} elapsed`;
+}
+
 /** Admission and result publication are separate durable facts. */
 export function runAdmission(base: string, launch: Launch): Admission {
   const admission = read(

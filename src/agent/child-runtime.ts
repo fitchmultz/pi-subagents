@@ -1,8 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
-import { findPackageJSON } from "node:module";
-import * as path from "node:path";
-import { pathToFileURL } from "node:url";
 import type * as PiAI from "@earendil-works/pi-ai";
 import type { Api, Model, Tool } from "@earendil-works/pi-ai";
 import type {
@@ -16,7 +13,8 @@ import type {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "./contracts.ts";
-import type { loadSDK, WorkingState } from "./host.ts";
+import { loadHostAI, type loadSDK, type WorkingState } from "./host.ts";
+import { assertPersistentModel } from "./persistent.ts";
 import { shellCommand } from "./shell-command.ts";
 import { changeWorkingDirExtension, localCwdOwner } from "./cwd.ts";
 import type { ToolEvent } from "./observation-state.ts";
@@ -53,22 +51,6 @@ function isHostTools(value: unknown): value is HostTools {
     (value.getMidConvoToolSupport === undefined ||
       typeof value.getMidConvoToolSupport === "function")
   );
-}
-
-async function loadHostTools(sdkRoot: string): Promise<HostTools> {
-  const manifest = findPackageJSON(
-    "@earendil-works/pi-ai",
-    pathToFileURL(path.join(sdkRoot, "dist/index.js")),
-  );
-  if (manifest === undefined) {
-    throw new Error(`Cannot locate @earendil-works/pi-ai for Pi host ${sdkRoot}`);
-  }
-  const entry = pathToFileURL(path.join(path.dirname(manifest), "dist/index.js")).href;
-  const tools: unknown = await import(entry);
-  if (!isHostTools(tools)) {
-    throw new Error(`Missing native tool declaration helpers at ${entry}`);
-  }
-  return tools;
 }
 
 function supportsMidConvoToolChanges(
@@ -486,7 +468,13 @@ export function childRuntime(
       );
     }
     exposeChildTools(services.settingsManager);
-    const tools = await loadHostTools(launch.sdk);
+    const tools = await loadHostAI(launch.sdk);
+    if (!isHostTools(tools)) {
+      throw new Error(`Missing native tool declaration helpers for ${launch.sdk}`);
+    }
+    if (launch.persistent === true) {
+      assertPersistentModel(sdk, tools, model);
+    }
     const parent = parentToolDeclarations(sdk, sessionManager, tools, launch);
     const parentTools = new Map(
       parent.filter(({ name }) => CHILD_GUARDED_TOOLS.has(name)).map((tool) => [tool.name, tool]),
@@ -529,7 +517,9 @@ export function childRuntime(
         services,
         sessionManager,
         model,
-        thinkingLevel: launch.thinking,
+        ...(launch.persistent === true
+          ? { persistent: true }
+          : { persistent: false, thinkingLevel: launch.thinking }),
       })),
       services,
       diagnostics: services.diagnostics,

@@ -45,6 +45,18 @@ support the `thinking` field. Suffix requests fail with an upgrade message rathe
 than being parsed by an extension-side replacement. Suffix support requires a
 host with the public resolver export, not merely a matching version number.
 
+On Fitch Pi with persistent mode support, any parent model can launch an
+autonomous GPT-6.3 Astra child with a budget of up to 24 hours:
+
+```js
+delegate({ model: "chatgpt-rotate/gpt-6.3-astra", persistent: true, prompt: "..." });
+```
+
+Omit `thinking` and any effort suffix. The selected model must advertise
+persistent mode; unsupported hosts and models reject the request before launch.
+`persistent` defaults to false, even when forking a persistent parent. Overseer
+defaults never enable it and skeptics keep their fixed effort.
+
 Fresh context is the default—prefer it for independent parallel lanes and optional
 fresh cross-family adversarial review. Fork uses the native conversation, including
 historical tool calls and results; restricting a child's authority does not erase
@@ -106,9 +118,8 @@ queue path as inbound Intercom messages.
 Saved runs belong to the main session that launched them (`sessionId` on Pi or
 `agy-<conversationId>` on Antigravity), not its cwd,
 project, display name, or a different session forked from its history.
-Live guidance keeps the child's active `readOnly`, `thinking`, and `cwd`;
-continuing a settled run inherits them by default and can override `readOnly`,
-`thinking`, and `cwd` on the new successor.
+Live guidance keeps the child's active `readOnly`, `thinking`, `persistent`, and
+`cwd`. A settled continuation inherits these choices unless you override them.
 
 | Action     | Purpose                                                                                                                                     |
 | ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -143,10 +154,14 @@ resuming after its original worktree was deleted), `readOnly` (`false` to promot
 a `readOnly: true` recon child into implementation, `true` to lock down editing),
 and `thinking` (for example raising `"low"` to `"high"`, with a non-blocking
 warning when the change may invalidate the prompt cache).
+Use `persistent: true` to switch a supported child to persistent mode.
+To switch back, pass `persistent: false`. This restores the saved effort unless
+you also pass `thinking` to choose a new one. A public OpenAI server deadline can require
+persistent mode for the current context; start a fresh child in that case.
 Omit `cwd` to keep the child's `change_dir` selection. Passing `cwd` explicitly
 selects that directory even when it matches the original launch directory.
 A move to another project directory replaces the resident actor before the new prompt runs.
-`cwd`, `readOnly`, and `thinking` overrides are valid only with `action: "continue"` on settled runs.
+`cwd`, `readOnly`, `thinking`, and `persistent` overrides are valid only with `action: "continue"` on settled runs.
 Omit `cwd` when steering or approving a live run, even if it matches the launch path.
 If a handoff saved a run but failed before admission, retry `continue` with the
 exact same prompt after its actor and owned shells have exited. Omit `cwd` to
@@ -499,6 +514,8 @@ model settings, or the active conversation.
 ## Read-only human observation
 
 Interactive main sessions expose an above-editor widget and `/agents` list/watch.
+These views and `agent_runs` list/inspect show `persistent` and the elapsed wall
+time since the current run launched, including pauses and managed restarts.
 The widget shows up to four active runs with circle indicators, status and short ID;
 unreadable (unavailable) runs also stay listed. The default picker hides completed
 runs; failed, stopped, interrupted, and unavailable runs remain visible there.

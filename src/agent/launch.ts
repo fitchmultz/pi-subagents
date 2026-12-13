@@ -5,13 +5,15 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { overseerLiveStateSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
-import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
+import { loadHostAI, loadSDK, packageRoot, runtimeEntry } from "./host.ts";
+import { assertPersistentModel, assertReasoningChoice } from "./persistent.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import {
   OVERSEER_STATE_FILE,
   captureOwnerContext,
   overseerFromSettings,
   prepareOverseerFromState,
+  splitModelSpec,
 } from "./overseer.ts";
 import { read, runDirectory, write } from "./storage.ts";
 import { isRecord, recordAt } from "../shared/unknown.ts";
@@ -68,6 +70,7 @@ function resolveExplicitModel(
   spec: string,
   registry: ModelRegistryView,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
+  persistent = false,
 ) {
   const slash = spec.indexOf("/");
   if (slash < 1) {
@@ -90,8 +93,11 @@ function resolveExplicitModel(
         `Model ${spec} is unavailable; no fallback was used. ${modelRecoveryHint(registry, provider)}`,
       );
     }
+    assertReasoningChoice({ persistent, thinking: resolved.thinkingLevel });
     return { model: resolved.model, suffix: resolved.thinkingLevel };
   }
+  // Only diagnose a contradictory request here; never resolve a suffix without Pi.
+  assertReasoningChoice({ persistent, thinking: splitModelSpec(spec).defaultThinking });
   throw new Error(
     `Model ${spec} is unavailable; no fallback was used. ${modelRecoveryHint(registry, provider)} This host supports literal IDs only. If you intended a thinking suffix, update Pi for native thinking-suffix support.`,
   );
@@ -121,7 +127,7 @@ function selectedModel(
     }
     return { model: context.model, thinking: selectedThinking(input.thinking, thinking) };
   }
-  const resolved = resolveExplicitModel(input.model, context.modelRegistry, sdk);
+  const resolved = resolveExplicitModel(input.model, context.modelRegistry, sdk, input.persistent);
   return {
     model: resolved.model,
     thinking: selectedThinking(input.thinking, thinking, resolved.suffix),
@@ -175,12 +181,14 @@ function savedSessionHeader(
 function optionalLaunchFields(options: {
   name?: string | undefined;
   readOnly?: boolean | undefined;
+  persistent?: boolean | undefined;
   ownerContext?: string | undefined;
   overseer?: OverseerLaunch | undefined;
 }) {
   return {
     ...(options.name !== undefined ? { name: options.name } : {}),
     ...(options.readOnly === true ? { readOnly: true } : {}),
+    ...(options.persistent === true ? { persistent: true } : {}),
     ...(options.ownerContext !== undefined ? { ownerContext: options.ownerContext } : {}),
     ...(options.overseer !== undefined ? { overseer: options.overseer } : {}),
   };
@@ -280,6 +288,17 @@ function reportForkCacheDiagnostics(options: {
   }
 }
 
+async function validateLaunchMode(
+  input: DelegateInput,
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sdkRoot: string,
+  model: NonNullable<LaunchContext["model"]>,
+): Promise<void> {
+  if (input.persistent === true) {
+    assertPersistentModel(sdk, await loadHostAI(sdkRoot), model);
+  }
+}
+
 export async function prepareLaunch(options: {
   input: DelegateInput;
   context: LaunchContext;
@@ -294,6 +313,7 @@ export async function prepareLaunch(options: {
   onDiagnostic?: ((message: string) => void) | undefined;
 }): Promise<Launch> {
   const { input, context, base, owner, agentDir, thinking } = options;
+  assertReasoningChoice(input);
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
   const cwd = resolveDelegatedCwd(options.executionCwd, input.cwd);
@@ -307,6 +327,7 @@ export async function prepareLaunch(options: {
     context,
     sdk,
   );
+  await validateLaunchMode(input, sdk, sdkRoot, selection.model);
   reportForkCacheDiagnostics({
     input,
     context,
@@ -355,6 +376,7 @@ export async function prepareLaunch(options: {
     ...optionalLaunchFields({
       name: input.name,
       readOnly: input.readOnly,
+      persistent: input.persistent,
       ownerContext,
       overseer: options.overseer,
     }),
@@ -503,6 +525,7 @@ export async function prepareHeadlessLaunch(options: {
   onDiagnostic?: ((message: string) => void) | undefined;
 }): Promise<Launch> {
   const { input, base, owner, agentDir } = options;
+  assertReasoningChoice(input);
   if (input.context === "fork") {
     throw new Error(
       'Antigravity sessions do not have a native Pi session journal to fork. Pass context: "fresh" (or omit context) when calling delegate from Antigravity.',
@@ -512,22 +535,12 @@ export async function prepareHeadlessLaunch(options: {
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
   const trusted = resolveTargetTrust(sdk, cwd, agentDir);
-  const settingsManager = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: trusted });
-  const services = await sdk.createAgentSessionServices({
-    cwd,
-    agentDir,
-    settingsManager,
-    resourceLoaderOptions: {
-      noSkills: true,
-      noPromptTemplates: true,
-      noThemes: true,
-      noContextFiles: true,
-    },
-  });
+  const services = await headlessServices(sdk, cwd, agentDir, trusted);
   let selection: Awaited<ReturnType<typeof resolveHeadlessSelection>>;
-  const prepared = resolveHeadlessOverseer(base, settingsManager.getSettings());
+  const prepared = resolveHeadlessOverseer(base, services.settingsManager.getSettings());
   try {
     selection = await resolveHeadlessSelection(sdk, services, input, prepared);
+    await validateLaunchMode(input, sdk, sdkRoot, selection.model);
   } finally {
     await services.modelRuntime.settleCredentialWrites();
   }
@@ -565,10 +578,55 @@ export async function prepareHeadlessLaunch(options: {
     ...optionalLaunchFields({
       name: input.name,
       readOnly: input.readOnly,
+      persistent: input.persistent,
       overseer: prepared.overseer,
     }),
     createdAt: Date.now(),
   };
   write(path.join(directory, "launch.json"), launch, true);
   return launch;
+}
+
+function headlessServices(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  cwd: string,
+  agentDir: string,
+  trusted: boolean,
+) {
+  const settingsManager = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: trusted });
+  return sdk.createAgentSessionServices({
+    cwd,
+    agentDir,
+    settingsManager,
+    resourceLoaderOptions: {
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+      noContextFiles: true,
+    },
+  });
+}
+
+export async function assertPersistentContinuation(
+  launch: Launch,
+  ctx?: Pick<LaunchContext, "modelRegistry">,
+): Promise<void> {
+  const sdk = await loadSDK(launch.sdk);
+  const services =
+    ctx === undefined
+      ? await headlessServices(sdk, launch.cwd, launch.agentDir, launch.trusted)
+      : undefined;
+  try {
+    const model =
+      ctx?.modelRegistry.find(launch.provider, launch.model) ??
+      services?.modelRuntime.getModel(launch.provider, launch.model);
+    if (!model) {
+      throw new Error(
+        `Saved model ${launch.provider}/${launch.model} is unavailable; no fallback was used.`,
+      );
+    }
+    assertPersistentModel(sdk, await loadHostAI(launch.sdk), model);
+  } finally {
+    await services?.modelRuntime.settleCredentialWrites();
+  }
 }

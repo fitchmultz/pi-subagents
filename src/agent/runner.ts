@@ -19,6 +19,7 @@ import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
+import { applyPersistentMode } from "./persistent.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
@@ -398,11 +399,9 @@ class Actor {
       }
     }
   }
-  private applyLaunchThinking(session: AgentSession, launch: Launch): void {
-    if (
-      session.thinkingLevel !== launch.thinking &&
-      typeof session.setThinkingLevel === "function"
-    ) {
+  private applyLaunchReasoning(session: AgentSession, launch: Launch): void {
+    applyPersistentMode(session, launch.persistent === true);
+    if (launch.persistent !== true && session.thinkingLevel !== launch.thinking) {
       session.setThinkingLevel(launch.thinking);
     }
   }
@@ -429,7 +428,7 @@ class Actor {
         if (refusal !== undefined) {
           throw new Error(refusal);
         }
-        this.applyLaunchThinking(session, launch);
+        this.applyLaunchReasoning(session, launch);
         await this.submitPrompt(actor, launch, nativeTurn, () => {
           work.baseline = boundary;
           // Stop can still be enumerating background work after cancelling the entry snapshot.
@@ -714,6 +713,7 @@ class Actor {
     started: () => LiveActor["context"] | undefined,
   ): Promise<void> {
     const { session } = runtime;
+    applyPersistentMode(session, this.initial.persistent === true);
     await session.bindExtensions({
       mode: "print",
       onError: (error) => {

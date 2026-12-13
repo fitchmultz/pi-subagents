@@ -233,7 +233,9 @@ export const launchSchema = obj(
     forkParentEntryId: opt(nullable(str({ minLength: 1 }))),
     provider: str(),
     model: str(),
+    // Retain the fixed level to restore if a successor turns persistent mode off.
     thinking: thinkingSchema,
+    persistent: opt(bool()),
     trusted: bool(),
     name: opt(str()),
     readOnly: opt(bool()),

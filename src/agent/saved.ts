@@ -20,7 +20,8 @@ import { isRecord } from "../shared/unknown.ts";
 import { thinkingSchema, successorSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
 import { assertSpawnCwd, repeatsCwdReset, sameDirectory } from "./cwd.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
-import { resolveTargetTrust } from "./launch.ts";
+import { assertPersistentContinuation, resolveTargetTrust } from "./launch.ts";
+import { assertReasoningChoice } from "./persistent.ts";
 import { launchAt, read, runDirectory, safeId, write } from "./storage.ts";
 
 const configuration = obj(
@@ -254,6 +255,7 @@ function adoptedContinuation(options: {
   readonly cwd?: string | undefined;
   readonly readOnly?: boolean | undefined;
   readonly thinking?: Launch["thinking"] | undefined;
+  readonly persistent?: boolean | undefined;
 }): Launch | undefined {
   const { base, mapping, id, owner, cwd, readOnly, thinking } = options;
   const adopted = read(mapping, successorSchema);
@@ -261,6 +263,12 @@ function adoptedContinuation(options: {
     return undefined;
   }
   const existing = launchAt(base, adopted.id, owner);
+  assertReasoningChoice(options, existing.persistent);
+  if (options.persistent !== undefined && options.persistent !== (existing.persistent === true)) {
+    throw new Error(
+      `Legacy run ${id} was already adopted as ${existing.id}; pass persistent on agent_runs({ action: "continue", id: "${existing.id}", prompt, persistent }) instead.`,
+    );
+  }
   if (cwd !== undefined && !repeatsCwdReset(existing, cwd)) {
     throw new Error(
       `Legacy run ${id} was already adopted as ${existing.id}; pass cwd on agent_runs({ action: "continue", id: "${existing.id}", prompt, cwd }) instead.`,
@@ -282,9 +290,11 @@ function adoptedContinuation(options: {
 function savedContinuationOverrides(options: {
   readonly readOnly?: boolean | undefined;
   readonly thinking?: Launch["thinking"] | undefined;
-}): Partial<Pick<Launch, "readOnly" | "thinking">> {
+  readonly persistent?: boolean | undefined;
+}): Partial<Pick<Launch, "readOnly" | "thinking" | "persistent">> {
   return {
     ...(options.readOnly === true ? { readOnly: true } : {}),
+    ...(options.persistent === true ? { persistent: true } : {}),
     ...(options.thinking !== undefined ? { thinking: options.thinking } : {}),
   };
 }
@@ -295,6 +305,7 @@ export async function savedContinuation(options: {
   cwd?: string | undefined;
   readOnly?: boolean | undefined;
   thinking?: Launch["thinking"] | undefined;
+  persistent?: boolean | undefined;
   overseer?: OverseerLaunch | undefined;
   context: ExtensionContext;
   base: string;
@@ -305,6 +316,7 @@ export async function savedContinuation(options: {
   previousThinking?: Launch["thinking"] | undefined;
 }> {
   const { id, prompt, context, base, agentDir } = options;
+  assertReasoningChoice(options);
   safeId(id);
   const owner = context.sessionManager.getSessionId();
   const owned = ownedRun(context, id);
@@ -321,6 +333,7 @@ export async function savedContinuation(options: {
     cwd: options.cwd,
     readOnly: options.readOnly,
     thinking: options.thinking,
+    persistent: options.persistent,
   });
   if (adopted) {
     return { launch: adopted, kind: "existing" };
@@ -351,6 +364,9 @@ export async function savedContinuation(options: {
     ...savedContinuationOverrides(options),
     createdAt: Date.now(),
   };
+  if (launch.persistent === true) {
+    await assertPersistentContinuation(launch, context);
+  }
   publishSavedRun(base, launch);
   try {
     write(mapping, { id: nextId }, true);

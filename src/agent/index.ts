@@ -426,6 +426,7 @@ class AgentRuntime {
       cwd,
       readOnly: input.readOnly,
       thinking: input.thinking,
+      persistent: input.persistent,
       overseer: this.activeOverseerLaunch(),
       context,
       base: this.base,

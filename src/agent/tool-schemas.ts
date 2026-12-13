@@ -27,6 +27,7 @@ export const delegateSchema = Type.Object(
           "Defaults to parent effort unless the chosen model or Overseer default specifies an effort suffix.",
       }),
     ),
+    persistent: Type.Optional(Type.Boolean({ description: childToolHelp.persistent })),
     context: Type.Optional(
       StringEnum(["fresh", "fork"] as const, {
         description:
@@ -69,6 +70,7 @@ export const runsSchema = Type.Object(
         description: childToolHelp.thinking,
       }),
     ),
+    persistent: Type.Optional(Type.Boolean({ description: childToolHelp.resumePersistent })),
     offset: Type.Optional(Type.Integer({ minimum: 0 })),
     length: Type.Optional(Type.Integer({ minimum: 4, maximum: 262144 })),
   },

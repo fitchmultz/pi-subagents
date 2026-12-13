@@ -20,6 +20,7 @@ export interface ObserverRow {
   status: RunStatus | "unavailable";
   live: boolean;
   createdAt: number;
+  mode?: string | undefined;
   activity?: string | undefined;
   paused?: string | undefined;
 }
@@ -62,8 +63,9 @@ export class ChildList extends ScrollView {
     for (const row of rows) {
       const state = row.paused ?? row.status;
       this.list.addChild(
-        actionText(`${row.id === selected ? ">" : " "} ${state} · ${row.name}`, () =>
-          this.open(row.id),
+        actionText(
+          `${row.id === selected ? ">" : " "} ${state} · ${row.name}${row.mode === undefined ? "" : ` · ${row.mode}`}`,
+          () => this.open(row.id),
         ),
       );
     }
@@ -155,6 +157,7 @@ export function appendHeader(
     launch: Launch;
     model: string;
     thinking: string;
+    mode: string | undefined;
     activity: string;
     details?: Details | undefined;
     toggle: () => void;
@@ -168,7 +171,9 @@ export function appendHeader(
     ),
     { basis: 1 },
   );
-  target.addChild(new TruncatedText(`${options.model} · Thinking ${options.thinking}`, 0, 0), {
+  const reasoning =
+    launch.persistent === true ? (options.mode ?? "persistent") : `Thinking ${options.thinking}`;
+  target.addChild(new TruncatedText(`${options.model} · ${reasoning}`, 0, 0), {
     basis: 1,
   });
   if (options.details) {

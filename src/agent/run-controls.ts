@@ -6,7 +6,12 @@ import { commandSchema, type Attachment, type Launch, type OverseerLaunch } from
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
 import { loadSDK } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
-import { continuationThinkingDiagnostics, resolveTargetTrust } from "./launch.ts";
+import {
+  assertPersistentContinuation,
+  continuationThinkingDiagnostics,
+  resolveTargetTrust,
+} from "./launch.ts";
+import { assertReasoningChoice } from "./persistent.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { ensureActor, inspectActorClaim, parkFailure, possiblyLive } from "./process.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
@@ -164,6 +169,11 @@ function assertRetryOverridesUnchanged(
       `Run ${launch.id} is awaiting native admission; thinking cannot be changed while retrying an unadmitted run.`,
     );
   }
+  if (input.persistent !== undefined && input.persistent !== (launch.persistent === true)) {
+    throw new Error(
+      `Run ${launch.id} is awaiting native admission; persistent cannot be changed while retrying an unadmitted run.`,
+    );
+  }
 }
 
 async function retryContinuation(
@@ -188,6 +198,9 @@ async function retryContinuation(
     throw new Error(
       `Run ${launch.id} is awaiting native admission. Retry requires the exact saved prompt, its existing queued Run command, and no live actor. Missing commands or ambiguous process claims require inspection. Admission or a canonical result arrives without polling: end the turn or do other work until the completion notification, then inspect once before sending another prompt. No new continuation was launched.`,
     );
+  }
+  if (launch.persistent === true) {
+    await assertPersistentContinuation(launch, ctx);
   }
   await ensureActor(base, launch, shutdown);
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
@@ -247,6 +260,11 @@ function continueLiveGuidance(
 }
 
 function rejectGuidanceOverrides(launch: Launch, input: RunsInput): void {
+  if (input.persistent !== undefined && input.persistent !== (launch.persistent === true)) {
+    throw new Error(
+      `Cannot change persistent while steering a live or paused child run (${launch.id}). persistent can only be changed when resuming a settled run.`,
+    );
+  }
   if (input.cwd !== undefined) {
     throw new Error(
       `Cannot change cwd while steering a live or paused child run (${launch.id}). cwd can only be changed when resuming a settled run.`,
@@ -276,12 +294,19 @@ async function continueSettled(
   const trusted = cwdChanged
     ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
     : undefined;
+  if (input.persistent ?? launch.persistent ?? false) {
+    await assertPersistentContinuation(
+      { ...launch, cwd: targetCwd ?? launch.cwd, trusted: trusted ?? launch.trusted },
+      ctx,
+    );
+  }
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
     cwd: targetCwd,
     trusted,
     readOnly: input.readOnly,
     thinking: input.thinking,
+    persistent: input.persistent,
   });
   if (!next) {
     return renderReceipt(base, latest(base, launch), ctx, {
@@ -309,6 +334,7 @@ async function continueRun(
   input: RunsInput,
 ): Promise<ToolReply> {
   const { base } = ownerCtx;
+  assertReasoningChoice(input, launch.persistent);
   if (!fs.existsSync(launch.sessionFile)) {
     throw new Error("Missing saved native session; no process was launched.");
   }
@@ -346,8 +372,9 @@ function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {
   });
 }
 
-function assertContinueOnlyOverrides(input: RunsInput): void {
+export function assertContinueOnlyOverrides(input: RunsInput): void {
   if (input.action === "continue") {
+    assertReasoningChoice(input);
     return;
   }
   if (input.cwd !== undefined) {
@@ -358,6 +385,9 @@ function assertContinueOnlyOverrides(input: RunsInput): void {
   }
   if (input.thinking !== undefined) {
     throw new Error('thinking is only supported with action: "continue".');
+  }
+  if (input.persistent !== undefined) {
+    throw new Error('persistent is only supported with action: "continue".');
   }
 }
 
