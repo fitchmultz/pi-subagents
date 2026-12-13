@@ -540,6 +540,17 @@ async function exerciseReading(options: {
     5000,
   );
   assert.match(shown(), /Reading earlier|New activity below/);
+  await keyUntil("\x1b[A", "Load earlier activity", 25);
+  terminal.click(screen, "Load earlier activity");
+  assertLoading();
+  // The tall overlap is already scrollable before any earlier entry has loaded.
+  terminal.send("\x1b[B");
+  screen.renderNow();
+  assert.doesNotMatch(shown(), /Load earlier activity/);
+  assert.match(shown(), /Loading published content/);
+  terminal.send("\x1b[<64;60;6M");
+  assertLoading();
+  assert.match(shown(), /Load earlier activity/);
   terminal.height = 32;
   terminal.resize?.();
   terminal.send("\x1b[F");

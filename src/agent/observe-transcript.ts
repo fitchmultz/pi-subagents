@@ -432,8 +432,8 @@ export class ObserverTranscript extends Container {
     this.cards.get(this.selected ?? "")?.toggle();
   }
   anchor(line: number): EntryAnchor | undefined {
-    const position = this.positions.find((item) => item.end > line);
-    return position && { id: position.id, offset: Math.max(0, line - position.start) };
+    const position = this.positions.find((item) => item.start <= line && line < item.end);
+    return position && { id: position.id, offset: line - position.start };
   }
   line(anchor: EntryAnchor): number {
     const position = this.positions.find((item) => item.id === anchor.id);

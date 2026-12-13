@@ -6,6 +6,7 @@ import { ScrollView } from "./observe-layout.ts";
 type ReadPosition =
   | { readonly kind: "following" }
   | { readonly kind: "frozen"; pending: boolean; destination: EntryAnchor | undefined };
+type ViewAnchor = EntryAnchor | { readonly row: number };
 
 export class Reading {
   readonly watch: Watch;
@@ -82,24 +83,35 @@ export class Reading {
     this.scroll.scrollToEnd();
     this.transcript.latest();
   }
-  anchor(): EntryAnchor | undefined {
-    return this.position.kind === "following"
-      ? undefined
-      : (this.position.destination ?? this.transcript.anchor(this.scroll.scrollTop));
+  anchor(): ViewAnchor | undefined {
+    if (this.position.kind === "following") {
+      return;
+    }
+    const { destination } = this.position;
+    const { scrollTop } = this.scroll;
+    // A backward landing only waits at the top. Keyboard or mouse movement takes precedence.
+    if (destination && (destination.offset >= 0 || scrollTop === 0)) {
+      return destination;
+    }
+    return this.transcript.anchor(scrollTop) ?? { row: scrollTop };
   }
   resize(width: number): boolean {
     const changed = this.width >= 100 !== width >= 100;
     this.width = width;
     return changed;
   }
-  reveal(anchor: EntryAnchor): void {
-    const line = this.transcript.line(anchor);
-    const top = line - (anchor.end === true ? this.scroll.viewportHeight : 0);
-    const row = line <= 1 && anchor.end !== true && this.scroll.scrollTop === 0;
-    this.scroll.scrollTo(row ? 0 : top, { disableFollow: true });
-    // Keep the overlap as the destination until enough earlier rows exist for a full page.
-    if (anchor.offset < 0 && this.scroll.scrollTop === 0 && this.transcript.firstLoading) {
-      return;
+  reveal(anchor: ViewAnchor): void {
+    if ("row" in anchor) {
+      this.scroll.scrollTo(anchor.row, { disableFollow: true });
+    } else {
+      const top =
+        this.transcript.line(anchor) - (anchor.end === true ? this.scroll.viewportHeight : 0);
+      // Keep the overlap as the destination until enough earlier rows exist for a full page.
+      if (anchor.offset < 0 && this.transcript.firstLoading && !this.transcript.anchor(top)) {
+        this.scroll.scrollTo(0, { disableFollow: true });
+        return;
+      }
+      this.scroll.scrollTo(top, { disableFollow: true });
     }
     if (this.position.kind === "frozen") {
       this.position.destination = undefined;
