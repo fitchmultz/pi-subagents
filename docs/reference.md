@@ -539,7 +539,8 @@ the native parent is replaced; it stays while saved runs are still being checked
 a footer-only count.
 Use Up/Down to select, Enter to watch, and Escape to return/close (the displayed
 hints follow Pi's configured selection keys). `/agents <exact-run-id>` opens that
-run directly. Children and print/RPC modes do not install the interactive observer.
+run directly. While history loads, one status line appears alongside any available
+messages. Children and print/RPC modes do not install the interactive observer.
 
 If native opening migrates an older-format journal, an existing reader rejects its
 changed generation. Reopen the conversation to index the migrated journal.

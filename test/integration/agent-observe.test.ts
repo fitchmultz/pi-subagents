@@ -336,6 +336,11 @@ async function exerciseReading(options: {
   const shown = () => screen.getScreenLines().map(stripTerminalSequences).join("\n");
   const overlays = spy(screen, "showOverlay");
   options.t.after(() => overlays.restore());
+  const assertLoading = () => {
+    // Render the new window before its first asynchronous journal read settles.
+    screen.renderNow();
+    assert.equal(shown().match(/Loading published content…/g)?.length, 1, shown());
+  };
   const renderHydrated = () => {
     const overlay = overlays.lastCall;
     assertDefined(overlay);
@@ -412,12 +417,14 @@ async function exerciseReading(options: {
     shown,
   );
   terminal.click(screen, "running · reader-b");
+  assertLoading();
   await until(
-    () => shown().includes("OTHER_CHILD_ONLY"),
+    () => shown().includes("OTHER_CHILD_ONLY") && shown().includes("SECOND_READING_FIXTURE"),
     "switching hydrates only the selected child",
     shown,
   );
   assert.doesNotMatch(shown(), /HISTORY_\d+/);
+  assert.doesNotMatch(shown(), /Loading published content/);
   terminal.send("\t");
   await until(
     () => shown().includes("enter open"),
@@ -479,14 +486,15 @@ async function exerciseReading(options: {
   );
   assert.match(shown(), /tab conversation/);
   terminal.click(screen, "Load earlier activity");
+  assertLoading();
+  const previous = `HISTORY_${String(Number(overlap) - 1).padStart(2, "0")}`;
   await until(
-    () =>
-      renderHydrated() &&
-      [...shown().matchAll(/HISTORY_(\d+)/g)].some((match) => Number(match[1]) < Number(overlap)),
+    () => renderHydrated() && shown().includes(previous),
     "resize resumes mouse history hydration above a taller-than-viewport overlap card",
     shown,
     5000,
   );
+  assert.doesNotMatch(shown(), /Loading published content/);
   const resizedAnchor = shown().match(/HISTORY_\d+/)?.[0];
   assertDefined(resizedAnchor);
   terminal.width = 60;

@@ -149,10 +149,12 @@ export class Card implements Component {
   private cache?: { width: number; lines: readonly string[] } | undefined;
   constructor(id: string) {
     this.id = id;
-    this.content.addChild(new Text("Loading published content…", 0, 0));
   }
   private get display(): CardDisplay {
     return this.state.kind === "unavailable" ? this.state.previous : this.state;
+  }
+  get loading(): boolean {
+    return this.state.kind === "loading";
   }
   get ready(): boolean {
     return this.display.kind === "published";

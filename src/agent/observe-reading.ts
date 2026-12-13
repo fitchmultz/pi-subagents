@@ -97,6 +97,10 @@ export class Reading {
     const top = line - (anchor.end === true ? this.scroll.viewportHeight : 0);
     const row = line <= 1 && anchor.end !== true && this.scroll.scrollTop === 0;
     this.scroll.scrollTo(row ? 0 : top, { disableFollow: true });
+    // Keep the overlap as the destination until enough earlier rows exist for a full page.
+    if (anchor.offset < 0 && this.scroll.scrollTop === 0 && this.transcript.firstLoading) {
+      return;
+    }
     if (this.position.kind === "frozen") {
       this.position.destination = undefined;
     }
