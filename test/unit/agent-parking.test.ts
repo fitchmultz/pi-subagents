@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { test as nodeTest, type TestContext } from "node:test";
 import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
-import { generation, handoffToken } from "../../src/agent/generation.ts";
+import { generation, handoffToken, recordWakeFailure } from "../../src/agent/generation.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import { Parking } from "../../src/agent/parking.ts";
 import {
@@ -163,6 +163,18 @@ nodeTest("only a dead failed wake can hand off the last ready actor's parked sta
   });
   assert.equal(handoff(), parked.token, "explicit handoff");
   assert.equal(handoff(true), undefined);
+
+  // Adoption failed to remove parked.json after the waking actor published readiness.
+  write(ready, { token: failed.token });
+  assert.equal(handoff(), undefined, "readiness overrides even an explicit handoff");
+  recordWakeFailure(runDir, failed.token, "adoption failed", {
+    previous: parked.token,
+    journalOpened: false,
+  });
+  const recorded = generation(runDir, failed).wakeFailure;
+  assert.equal(recorded?.reason, "adoption failed");
+  assert.equal(recorded.beforeOpen, undefined);
+  assert.equal(handoff(), undefined);
 });
 
 nodeTest(

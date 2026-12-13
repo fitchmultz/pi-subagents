@@ -66,12 +66,16 @@ export function exitReceipt(dir: string, { token, pid }: GenerationIdentity): Ex
   return exit?.pid === pid ? exit : undefined;
 }
 
+function readyToken(dir: string): string | undefined {
+  return read(path.join(dir, "ready.json"), readySchema)?.token;
+}
+
 export function generation(
   dir: string,
   identity: GenerationIdentity | undefined,
 ): GenerationEvidence {
   const token = identity?.token;
-  const lastReadyToken = read(path.join(dir, "ready.json"), readySchema)?.token;
+  const lastReadyToken = readyToken(dir);
   return {
     token,
     lastReadyToken,
@@ -103,7 +107,7 @@ export function recordWakeFailure(
   const failure: WakeFailure = { at: Date.now(), reason };
   if (cut.journalOpened) {
     failure.journalOpened = true;
-  } else if (token === cut.previous) {
+  } else if (token === cut.previous && readyToken(dir) !== actorToken) {
     failure.beforeOpen = { actorToken, parkedToken: token };
   }
   write(path.join(dir, `wake-failure-${actorToken}.json`), failure);
@@ -116,14 +120,20 @@ export function handoffToken(
   expected: string,
 ): string | undefined {
   const failure = evidence.wakeFailure;
-  if (actorAlive || evidence.token !== expected || !failure || failure.journalOpened === true) {
+  if (
+    actorAlive ||
+    evidence.ready ||
+    evidence.token !== expected ||
+    !failure ||
+    failure.journalOpened === true
+  ) {
     return undefined;
   }
   if (failure.beforeOpen) {
     return failure.beforeOpen.actorToken === expected ? failure.beforeOpen.parkedToken : undefined;
   }
   // Older actors omitted beforeOpen after in-memory restore. Readiness precedes adoption.
-  return !evidence.ready && evidence.parked && evidence.lastReadyToken === evidence.parked.token
+  return evidence.parked && evidence.lastReadyToken === evidence.parked.token
     ? evidence.parked.token
     : undefined;
 }
