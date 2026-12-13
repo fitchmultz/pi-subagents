@@ -50,39 +50,69 @@ nodeTest("managed runtime paths follow the selector across a Git checkout swap",
   assert.equal(stableManagedGitPath(file), file, "no owner");
 });
 
+function install(root: string, owner: string, generation: string, name = "pi-subagents") {
+  const selected = join(root, generation);
+  fs.mkdirSync(`${selected}.state`);
+  fs.writeFileSync(`${selected}.state/owner`, owner);
+  fs.writeFileSync(`${selected}.state/stamp`, "");
+  fs.mkdirSync(selected);
+  fs.writeFileSync(join(selected, "package.json"), JSON.stringify({ name: `@fitchmultz/${name}` }));
+  fs.symlinkSync(generation, join(root, owner), "dir");
+  return selected;
+}
+
 nodeTest(
-  "an unpinned bridge and saved runs recover the selected package after sidecar pruning",
+  "an unpinned preview bridge remembers its exact selector even after its checkout and sidecar disappear",
   (t) => {
-    const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "pi-pruned-")));
+    const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "pi-preview-")));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const repo = resolve(import.meta.dirname, "../..");
-    const old = join(root, ".pi-git-Ab12Cd");
-    const entry = join(old, "dist/index.js");
-    const live = join(root, "pi-subagents");
+    install(root, "pi-subagents", ".pi-git-Xx1234");
+    const old = install(root, "pi-subagents-preview", ".pi-git-Ab12Cd");
     fs.cpSync(join(repo, "dist"), join(old, "dist"), { recursive: true });
     fs.symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
-    for (const [owner, generation] of [
-      ["other", ".pi-git-Xx1234"],
-      ["pi-subagents", ".pi-git-Ef34Gh"],
-    ] as const) {
-      const selected = join(root, generation);
-      fs.mkdirSync(`${selected}.state`);
-      fs.writeFileSync(`${selected}.state/owner`, owner);
-      fs.writeFileSync(`${selected}.state/stamp`, "");
-      fs.mkdirSync(selected);
-      fs.writeFileSync(
-        join(selected, "package.json"),
-        JSON.stringify({ name: `@fitchmultz/${owner}` }),
-      );
-      fs.symlinkSync(join(repo, "dist"), join(selected, "dist"), "dir");
-      fs.symlinkSync(generation, join(root, owner), "dir");
-    }
-    // A dirty checkout still exists but is no longer a managed generation.
-    assert.equal(
-      withRuntime({ ...usageLaunch("unused"), entry }).entry,
-      join(live, "dist/index.js"),
-    );
     const probe = `
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import {pathToFileURL} from "node:url";
+import {join} from "node:path";
+const [root, old] = process.argv.slice(1);
+const spawn = await import(pathToFileURL(join(old, "dist/pi-intercom/broker/spawn.js")));
+const runtime = await import(pathToFileURL(join(old, "dist/shared/runtime-module-path.js")));
+const owner = "pi-subagents-preview";
+const live = join(root, owner);
+const next = ".pi-git-Pr1234";
+fs.unlinkSync(live);
+fs.renameSync(old, join(root, next));
+fs.renameSync(old + ".state", join(root, next + ".state"));
+fs.symlinkSync(next, live, "dir");
+assert.equal(spawn.getBrokerSpawnOptions().cwd, live);
+const moduleUrl = pathToFileURL(join(old, "dist/agent/actor-spawn.js")).href;
+assert.equal(runtime.resolveRuntimeModulePath(moduleUrl, "./runner"), join(live, "dist/agent/runner.js"));
+`;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, root, old], {
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+  },
+);
+
+nodeTest("a legacy runtime without a sidecar follows only a unique matching install", (t) => {
+  const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "pi-pruned-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const repo = resolve(import.meta.dirname, "../..");
+  const old = join(root, ".pi-git-Ab12Cd");
+  const entry = join(old, "dist/index.js");
+  const live = join(root, "pi-subagents");
+  fs.cpSync(join(repo, "dist"), join(old, "dist"), { recursive: true });
+  fs.symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
+  install(root, "other", ".pi-git-Xx1234", "other");
+  assert.equal(stableManagedGitPath(entry, true), entry);
+  const selected = install(root, "pi-subagents", ".pi-git-Ef34Gh");
+  fs.symlinkSync(join(repo, "dist"), join(selected, "dist"), "dir");
+  // A dirty checkout still exists but is no longer a managed generation.
+  assert.equal(withRuntime({ ...usageLaunch("unused"), entry }).entry, join(live, "dist/index.js"));
+  const probe = `
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import {pathToFileURL} from "node:url";
@@ -91,20 +121,23 @@ const spawn = await import(pathToFileURL(old + "/dist/pi-intercom/broker/spawn.j
 fs.rmSync(old, { recursive: true });
 assert.equal(spawn.getBrokerSpawnOptions().cwd, live);
 `;
-    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, old, live], {
-      encoding: "utf8",
-    });
-    assert.equal(result.status, 0, result.stderr);
-    for (const [moduleStem, relativeStem, targetStem] of paths) {
-      const url = pathToFileURL(join(old, "dist", `${moduleStem}.js`)).href;
-      assert.equal(
-        resolveRuntimeModulePath(url, relativeStem),
-        join(live, "dist", `${targetStem}.js`),
-      );
-    }
-    assert.equal(stableManagedGitPath(entry), entry, "unknown saved resources must not be guessed");
-  },
-);
+  const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, old, live], {
+    encoding: "utf8",
+  });
+  assert.equal(result.status, 0, result.stderr);
+  for (const [moduleStem, relativeStem, targetStem] of paths) {
+    const url = pathToFileURL(join(old, "dist", `${moduleStem}.js`)).href;
+    assert.equal(
+      resolveRuntimeModulePath(url, relativeStem),
+      join(live, "dist", `${targetStem}.js`),
+    );
+  }
+  assert.equal(stableManagedGitPath(entry), entry, "unknown saved resources must not be guessed");
+  install(root, "pi-subagents-preview", ".pi-git-Pr1234");
+  assert.equal(stableManagedGitPath(entry, true), entry, "two matching selectors are ambiguous");
+  const moduleUrl = pathToFileURL(join(old, "dist/agent/actor-spawn.js")).href;
+  assert.equal(resolveRuntimeModulePath(moduleUrl, "./runner"), join(old, "dist/agent/runner.js"));
+});
 
 for (const [directory, ext] of [
   ["src", ".ts"],

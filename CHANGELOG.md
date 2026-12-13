@@ -20,6 +20,7 @@
 - Show one loading line while /agents opens child history by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/592
 
 **Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.109...v0.52.110
+
 ## 0.52.109 - 2026-12-13
 
 <!-- npm-release:unreleased:start -->

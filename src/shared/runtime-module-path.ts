@@ -5,6 +5,17 @@ import { isRecord } from "./unknown.ts";
 
 const generation = /^\.pi-git-[a-zA-Z0-9]{6}$/;
 
+function checkout(filePath: string): string | undefined {
+  if (filePath.includes(".pi-git-")) {
+    for (let dir = filePath; dir !== path.dirname(dir); dir = path.dirname(dir)) {
+      if (generation.test(path.basename(dir))) {
+        return dir;
+      }
+    }
+  }
+  return undefined;
+}
+
 function managedSelector(dir: string): string | undefined {
   const state = `${dir}.state`;
   try {
@@ -29,9 +40,16 @@ function managedSelector(dir: string): string | undefined {
   }
 }
 
+// Standalone bridges have no Pi reader pin. Remember the selector (not its
+// current target) while this module's own checkout still has its sidecar.
+const runningCheckout = checkout(fileURLToPath(import.meta.url));
+const runningSelector =
+  runningCheckout === undefined ? undefined : managedSelector(runningCheckout);
+
 /** Only our own executables have a known package identity after Pi retires the
  * old sidecar. Never guess the owner of an arbitrary saved resource. */
 function selectedRuntime(parent: string): string | undefined {
+  const matches: string[] = [];
   const siblings = fs.readdirSync(parent, { withFileTypes: true });
   for (const sibling of siblings) {
     if (!sibling.isSymbolicLink()) {
@@ -51,34 +69,27 @@ function selectedRuntime(parent: string): string | undefined {
         fs.readFileSync(path.join(target, "package.json"), "utf8"),
       );
       if (isRecord(manifest) && manifest.name === "@fitchmultz/pi-subagents") {
-        return live;
+        matches.push(live);
       }
     } catch {
       // A sibling may disappear or be unrelated to Pi.
     }
   }
-  return undefined;
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /** Fitch Pi pins the importing process to a checkout. New processes need its live selector. */
 export function stableManagedGitPath(filePath: string, runtime = false): string {
-  if (!filePath.includes(".pi-git-")) {
+  const dir = checkout(filePath);
+  if (dir === undefined) {
     return filePath;
   }
-  for (let dir = filePath; dir !== path.dirname(dir); dir = path.dirname(dir)) {
-    if (!generation.test(path.basename(dir))) {
-      continue;
-    }
-    const live =
-      managedSelector(dir) ??
-      (runtime && fs.existsSync(path.dirname(dir))
-        ? selectedRuntime(path.dirname(dir))
-        : undefined);
-    if (live !== undefined) {
-      return path.join(live, filePath.slice(dir.length));
-    }
-  }
-  return filePath;
+  const parent = path.dirname(dir);
+  const live =
+    (dir === runningCheckout ? runningSelector : undefined) ??
+    managedSelector(dir) ??
+    (runtime && fs.existsSync(parent) ? selectedRuntime(parent) : undefined);
+  return live === undefined ? filePath : path.join(live, filePath.slice(dir.length));
 }
 
 export function resolveRuntimeModulePath(moduleUrl: string, relativeStem: string): string {

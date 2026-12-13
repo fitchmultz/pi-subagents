@@ -177,14 +177,20 @@ function bundledPackage(): string | undefined {
 function discoveredPackage(): string | undefined {
   return launcherPackage() ?? bundledPackage() ?? pathLauncherPackage();
 }
+
+// A headless owner may outlive its release before its first delegation.
+const initialOverride = process.env.PI_PACKAGE_DIR ?? "";
+let verifiedOverride =
+  initialOverride !== "" && packageManifest(initialOverride) ? initialOverride : undefined;
+
 export function packageRoot(): string {
   const configured = process.env.PI_PACKAGE_DIR;
   if (configured !== undefined && configured.length > 0) {
     if (packageManifest(configured) !== undefined) {
+      verifiedOverride = configured;
       return configured;
     }
-    // A deleted inherited release can be rediscovered. A wrong package is a configuration error.
-    if (fs.existsSync(configured)) {
+    if (configured !== verifiedOverride || fs.existsSync(configured)) {
       throw new Error("PI_PACKAGE_DIR is not a Pi SDK.");
     }
   }
