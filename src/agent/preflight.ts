@@ -15,7 +15,14 @@ import {
   thinkingSchema,
   type Launch,
 } from "./contracts.ts";
-import { errorText, loadHostAI, loadSDK, rememberSDK, type WorkingState } from "./host.ts";
+import {
+  availableSDKRoot,
+  errorText,
+  loadHostAI,
+  loadSDK,
+  rememberSDK,
+  type WorkingState,
+} from "./host.ts";
 import {
   OVERSEER_STATE_FILE,
   overseerFromSettings,
@@ -415,7 +422,9 @@ async function resolveChoice(
   return { model: reasoningSnapshot(chosen.model), thinking: chosen.thinking };
 }
 
-async function inspect(request: Request): Promise<Selection> {
+async function inspect(input: Request): Promise<Selection> {
+  const request = { ...input, sdk: availableSDKRoot(input.sdk) };
+  process.env.PI_PACKAGE_DIR = request.sdk;
   const sdk = await loadSDK(request.sdk);
   rememberSDK(sdk);
   const { choice } = request;

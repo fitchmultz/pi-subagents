@@ -11,7 +11,7 @@ import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { attachmentSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { assertSpawnCwd } from "./cwd.ts";
 import { conversation, read, write } from "./storage.ts";
-import { errorText } from "./host.ts";
+import { errorText, tryAvailableSDKRoot } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 
 type ActorKey = Pick<ProcessIdentity, "token" | "pid"> & { readonly directory: string };
@@ -61,7 +61,7 @@ export function childEnvironment(
     }
   }
   return Object.assign(env, {
-    PI_PACKAGE_DIR: launch.sdk,
+    PI_PACKAGE_DIR: tryAvailableSDKRoot(launch.sdk) ?? launch.sdk,
     PI_CODING_AGENT_DIR: launch.agentDir,
     PI_INTERCOM_ROOT_SESSION_ID: launch.owner,
     PI_INTERCOM_PARENT_SESSION_ID: launch.owner,

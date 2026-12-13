@@ -341,9 +341,11 @@ try {
   process.env.PI_PACKAGE_DIR = ${JSON.stringify(override)};
   assert.equal((await loadSDK(process.env.PI_PACKAGE_DIR)).source, "bundled-sdk");
   assert.equal((await loadSDK(${JSON.stringify(official)})).source, "unbundled-index");
-  await assert.rejects(loadSDK(${JSON.stringify(unrelated)}));
-  await assert.rejects(loadSDK(${JSON.stringify(missingManifest)}));
+  assert.equal((await loadSDK(${JSON.stringify(unrelated)})).source, "bundled-sdk");
+  assert.equal((await loadSDK(${JSON.stringify(missingManifest)})).source, "bundled-sdk");
   assert.equal((await loadSDK(${JSON.stringify(path.join(pkgRoot, "missing"))})).source, "bundled-sdk");
+  process.env.PI_PACKAGE_DIR = ${JSON.stringify(unrelated)};
+  assert.equal((await loadSDK(${JSON.stringify(missingManifest)})).source, "virtual-bundled-sdk");
 } finally {
   hook.deregister();
 }

@@ -1,12 +1,13 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test as nodeTest, type TestContext } from "node:test";
+import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { generation, handoffToken } from "../../src/agent/generation.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
@@ -207,6 +208,37 @@ nodeTest("a pruned host release is replaced before wake and successor publicatio
   const next = successor(base, launch, "next");
   assert.equal(next?.sdk, packageRoot());
   assert.equal(next.entry, runtimeEntry());
+});
+
+nodeTest("runner captures parked authority before launch lookup and SDK rollover", (t) => {
+  const { base, launch, runDir } = fixture(t);
+  launch.sdk = path.join(runDir, "release");
+  fs.symlinkSync(packageRoot(), launch.sdk, "dir");
+  const parked = parkedFixture(runDir, launch);
+  const resolved = launchAt(base, launch.id, launch.owner);
+  const inherited = childEnvironment(resolved);
+  assert.equal(inherited.PI_PACKAGE_DIR, launch.sdk);
+  fs.unlinkSync(launch.sdk);
+  assert.equal(childEnvironment(resolved).PI_PACKAGE_DIR, packageRoot());
+
+  const runner = fileURLToPath(new URL("../../dist/agent/runner.js", import.meta.url));
+  const failedWake = (token: string) => {
+    const result = spawnSync(process.execPath, [runner, base, launch.rootId, token, launch.id], {
+      env: inherited,
+      cwd: launch.cwd,
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    assert.equal(result.status, 1, result.stderr);
+    const failure = generation(runDir, { token, pid: result.pid }).wakeFailure;
+    assert.deepEqual(failure?.beforeOpen, { actorToken: token, parkedToken: parked.token });
+    return failure.reason;
+  };
+  // This deliberately unusable snapshot is reached only after the SDK is loaded.
+  assert.match(failedWake("pruned"), /needs the Pi fork|not this child's saved generation/);
+  fs.unlinkSync(path.join(runDir, "launch.json"));
+  assert.match(failedWake("missing-launch"), /Missing saved launch/);
+  assert.ok(fs.existsSync(parked.authority));
 });
 
 nodeTest("adopting a journal removes orphaned snapshots in the actor directory", async (t) => {

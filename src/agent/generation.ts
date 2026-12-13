@@ -10,7 +10,7 @@ import {
   type ProcessIdentity,
   type WakeFailure,
 } from "./contracts.ts";
-import { read, safeId } from "./storage.ts";
+import { read, safeId, write } from "./storage.ts";
 
 /**
  * The durable evidence one actor generation leaves behind. Every reader of these markers asks
@@ -87,6 +87,26 @@ export function generation(
         ? undefined
         : read(path.join(dir, `wake-failure-${token}.json`), wakeFailureSchema),
   };
+}
+
+/** Even a failure reading the launch itself must leave a token-scoped handoff. */
+export function recordWakeFailure(
+  dir: string,
+  actorToken: string,
+  reason: string,
+  cut: { previous: string | undefined; journalOpened: boolean },
+): void {
+  const token = parkedToken(dir);
+  if (token === undefined) {
+    return;
+  }
+  const failure: WakeFailure = { at: Date.now(), reason };
+  if (cut.journalOpened) {
+    failure.journalOpened = true;
+  } else if (token === cut.previous) {
+    failure.beforeOpen = { actorToken, parkedToken: token };
+  }
+  write(path.join(dir, `wake-failure-${actorToken}.json`), failure);
 }
 
 /** Only the dead actor's failed wake can hand an unadopted parked cut forward. */

@@ -10,7 +10,6 @@ import {
   type Command,
   type Launch,
   type Result,
-  type WakeFailure,
 } from "./contracts.ts";
 import { commandIdentity, launchAt, read, runDirectory, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
@@ -24,7 +23,7 @@ import { applyPersistentMode, hasHostedDeadline, reasoningSnapshot } from "./per
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
-import { parkedToken } from "./generation.ts";
+import { parkedToken, recordWakeFailure } from "./generation.ts";
 import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
 
@@ -665,21 +664,6 @@ class Actor {
     }
     return this.parkOutcome !== "resident";
   }
-  private failure(error: unknown, parked: Parking | undefined, previous: string | undefined): void {
-    const launch = this.activeLaunch();
-    const token = parkedToken(this.dir);
-    if (token !== undefined) {
-      const failure: WakeFailure = { at: Date.now(), reason: errorText(error) };
-      if (parked !== undefined && !parked.preservesParkedCut) {
-        failure.journalOpened = true;
-      } else if (token === previous) {
-        failure.beforeOpen = { actorToken: this.token, parkedToken: token };
-      }
-      write(path.join(this.dir, `wake-failure-${this.token}.json`), failure);
-    }
-    saveTerminalResult(this.base, launch, this.stopping, errorText(error));
-    process.exitCode = 1;
-  }
   private async start(sdk: Awaited<ReturnType<typeof loadSDK>>, parked: Parking): Promise<Runtime> {
     const sessionManager = parked.open();
     let started: LiveActor["context"] | undefined;
@@ -783,28 +767,44 @@ class Actor {
     });
     parked.adopt();
   }
-  async serve(control: string | undefined): Promise<void> {
+  static async serve(): Promise<void> {
+    const { base, rootId, token, firstId, control } = actorClaim();
+    const dir = runDirectory(base, rootId);
+    let actor: Actor | undefined;
     let runtime: Runtime | undefined;
     let parked: Parking | undefined;
     let parkedBeforeOpen: string | undefined;
-    process.on("SIGTERM", this.stop);
-    process.on("SIGINT", this.stop);
     try {
-      // Capture the old generation before SDK import or any native working-state operation.
-      parkedBeforeOpen = parkedToken(this.dir);
-      const sdk = await loadSDK(this.initial.sdk);
+      parkedBeforeOpen = parkedToken(dir);
+      const initial = launchAt(base, firstId, path.basename(base));
+      if (initial.rootId !== rootId) {
+        throw new Error("Launch does not belong to the claimed conversation.");
+      }
+      actor = new Actor(base, initial, token);
+      process.on("SIGTERM", actor.stop);
+      process.on("SIGINT", actor.stop);
+      process.env.PI_PACKAGE_DIR = initial.sdk;
+      const sdk = await loadSDK(initial.sdk);
       rememberSDK(sdk);
-      parked = new Parking(this.base, this.initial, this.token, sdk);
-      runtime = await this.start(sdk, parked);
-      this.parent.watch(control);
-      await this.admitCommands(runtime, parked);
-      if (this.work.kind === "running") {
-        await this.work.task;
+      parked = new Parking(base, initial, token, sdk);
+      runtime = await actor.start(sdk, parked);
+      actor.parent.watch(control);
+      await actor.admitCommands(runtime, parked);
+      if (actor.work.kind === "running") {
+        await actor.work.task;
       }
     } catch (error) {
-      this.failure(error, parked, parkedBeforeOpen);
+      process.exitCode = 1;
+      const reason = errorText(error);
+      recordWakeFailure(dir, token, reason, {
+        previous: parkedBeforeOpen,
+        journalOpened: parked !== undefined && !parked.preservesParkedCut,
+      });
+      if (actor) {
+        saveTerminalResult(base, actor.activeLaunch(), actor.stopping, reason);
+      }
     } finally {
-      await this.finish(runtime);
+      await actor?.finish(runtime);
     }
   }
   private async finish(runtime: Runtime | undefined): Promise<void> {
@@ -837,8 +837,11 @@ class Actor {
     process.exit();
   }
 }
-const [base, rootId, token, firstId, control] = process.argv.slice(2);
-if (base === undefined || rootId === undefined || token === undefined || firstId === undefined) {
-  throw new Error("Expected saved conversation and actor claim.");
+function actorClaim() {
+  const [base, rootId, token, firstId, control] = process.argv.slice(2);
+  if (base === undefined || rootId === undefined || token === undefined || firstId === undefined) {
+    throw new Error("Expected saved conversation and actor claim.");
+  }
+  return { base, rootId, token, firstId, control };
 }
-await new Actor(base, launchAt(base, firstId, path.basename(base)), token).serve(control);
+await Actor.serve();

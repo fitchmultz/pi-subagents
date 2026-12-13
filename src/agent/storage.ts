@@ -16,7 +16,7 @@ import {
   type OverseerLaunch,
 } from "./contracts.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
-import { availableSDKRoot, runtimeEntry } from "./host.ts";
+import { availableSDKRoot, runtimeEntry, tryAvailableSDKRoot } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 
 export function missing(error: unknown): boolean {
@@ -129,11 +129,11 @@ function savedLaunch(base: string, id: string, owner: string): Launch {
 
 function currentRuntime(launch: Launch): Launch {
   const stable = stableManagedGitPath(launch.entry);
-  // Repair before preflight or spawn copies the saved SDK into PI_PACKAGE_DIR.
+  // Leave SDK errors to the worker, after it captures the parked generation.
   return {
     ...launch,
     entry: fs.existsSync(stable) ? stable : runtimeEntry(),
-    sdk: availableSDKRoot(launch.sdk),
+    sdk: tryAvailableSDKRoot(launch.sdk) ?? launch.sdk,
   };
 }
 
