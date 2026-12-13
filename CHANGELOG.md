@@ -2,8 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.111 - 2026-12-13
+
+<!-- npm-release:unreleased:start -->
+
 - Failed children no longer replay their prompts on wake. Resuming after a project move or Pi update keeps the correct project, model and installed package.
 - Hosted reasoning deadlines now report failure on expiry. Continuing the child in persistent mode renews its deadline.
+
+<!-- npm-release:unreleased:end -->
+
+- Harden child continuation fencing, parked mode handoffs, and multi-update runtime recovery (#593) ([6fa1ff9](https://github.com/fitchmultz/pi-subagents/commit/6fa1ff96817143393daa10db4038e3b38fe90d6a))
+
+### What's Changed
+
+- Harden child continuation fencing, parked mode handoffs, and multi-update runtime recovery by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/593
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.110...v0.52.111
 
 ## 0.52.110 - 2026-12-13
 
