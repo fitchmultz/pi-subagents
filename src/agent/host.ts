@@ -10,13 +10,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readIntercomLineage } from "../pi-intercom/identity.ts";
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
-import {
-  hasErrorCode,
-  isRecord,
-  isUnknownArray,
-  recordAt,
-  type UnknownRecord,
-} from "../shared/unknown.ts";
+import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 
 export { errorMessage as errorText } from "../shared/unknown.ts";
 
@@ -106,18 +100,21 @@ type HostSDK = Omit<
 };
 
 function packageManifest(root: string): UnknownRecord | undefined {
-  const file = path.join(root, "package.json");
-  if (!fs.existsSync(file)) {
+  try {
+    const value: unknown = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+    return isRecord(value) && value.name === PACKAGE_NAME ? value : undefined;
+  } catch {
+    // A release can disappear during discovery, including between stat and read.
     return undefined;
   }
-  const value: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
-  return isRecord(value) && value.name === PACKAGE_NAME ? value : undefined;
 }
 function packageEntryRoot(entry: string): string | undefined {
-  if (!fs.existsSync(entry)) {
+  let directory: string;
+  try {
+    directory = path.dirname(fs.realpathSync(entry));
+  } catch {
     return undefined;
   }
-  let directory = path.dirname(fs.realpathSync(entry));
   while (directory !== path.dirname(directory)) {
     if (packageManifest(directory) !== undefined) {
       return directory;
@@ -164,13 +161,14 @@ function pathLauncherPackage(): string | undefined {
 function bundledPackage(): string | undefined {
   try {
     const manifest = findPackageJSON(PACKAGE_NAME, import.meta.url);
-    return manifest === undefined ? undefined : path.dirname(manifest);
-  } catch (error) {
-    if (hasErrorCode(error, "ERR_MODULE_NOT_FOUND")) {
-      return undefined;
-    }
-    throw error;
+    const root = manifest === undefined ? undefined : path.dirname(manifest);
+    return root !== undefined && packageManifest(root) !== undefined ? root : undefined;
+  } catch {
+    return undefined;
   }
+}
+function discoveredPackage(): string | undefined {
+  return launcherPackage() ?? bundledPackage() ?? pathLauncherPackage();
 }
 export function packageRoot(): string {
   const configured = process.env.PI_PACKAGE_DIR;
@@ -180,17 +178,9 @@ export function packageRoot(): string {
     }
     return configured;
   }
-  const launcher = launcherPackage();
-  if (launcher !== undefined) {
-    return launcher;
-  }
-  const bundled = bundledPackage();
-  if (bundled !== undefined) {
-    return bundled;
-  }
-  const fromPath = pathLauncherPackage();
-  if (fromPath !== undefined) {
-    return fromPath;
+  const discovered = discoveredPackage();
+  if (discovered !== undefined) {
+    return discovered;
   }
   throw new Error("Cannot locate the native Pi SDK.");
 }
@@ -289,8 +279,53 @@ async function sdkSpecifier(root: string): Promise<string> {
   }
   return pathToFileURL(fallback).href;
 }
+/** Saved launches and their inherited override can both name the same pruned release. */
+export function tryAvailableSDKRoot(root: string): string | undefined {
+  if (packageManifest(root) !== undefined) {
+    return root;
+  }
+  const configured = process.env.PI_PACKAGE_DIR;
+  if (
+    configured !== undefined &&
+    configured !== "" &&
+    configured !== root &&
+    packageManifest(configured) !== undefined
+  ) {
+    return configured;
+  }
+  return discoveredPackage();
+}
+
+export function availableSDKRoot(root: string): string {
+  const selected = tryAvailableSDKRoot(root);
+  if (selected === undefined) {
+    throw new Error(`Cannot locate the native Pi SDK for saved release: ${root}`);
+  }
+  return selected;
+}
+function canonicalSDKRoot(root: string): string {
+  return fs.realpathSync(availableSDKRoot(root));
+}
+
+/** Bind the worker's assets, companion packages and import to one release. Never reselect on load. */
+export function selectWorkerSDK(root: string): {
+  readonly root: string;
+  readonly load: () => Promise<HostSDK>;
+} {
+  const selected = canonicalSDKRoot(root);
+  return {
+    root: selected,
+    async load(): Promise<HostSDK> {
+      process.env.PI_PACKAGE_DIR = selected;
+      const sdk = await loadExactSDK(selected);
+      rememberSDK(sdk);
+      return sdk;
+    },
+  };
+}
+
 export async function loadSDK(root: string): Promise<HostSDK> {
-  const selected = fs.realpathSync(root);
+  const selected = canonicalSDKRoot(root);
   if ((process.env.PI_PACKAGE_DIR ?? "") === "" && pendingSDK !== undefined) {
     await pendingSDK;
   }
@@ -303,6 +338,10 @@ export async function loadSDK(root: string): Promise<HostSDK> {
   ) {
     return resolvedSDK;
   }
+  return loadExactSDK(selected);
+}
+
+async function loadExactSDK(selected: string): Promise<HostSDK> {
   const specifier = await sdkSpecifier(selected);
   // Selected host SDK, not a second package-local runtime hidden behind Jiti aliases.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: selected host module must retain its runtime identity.

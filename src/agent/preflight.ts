@@ -15,7 +15,7 @@ import {
   thinkingSchema,
   type Launch,
 } from "./contracts.ts";
-import { errorText, loadHostAI, loadSDK, rememberSDK, type WorkingState } from "./host.ts";
+import { errorText, loadHostAI, type loadSDK, selectWorkerSDK, type WorkingState } from "./host.ts";
 import {
   OVERSEER_STATE_FILE,
   overseerFromSettings,
@@ -415,9 +415,10 @@ async function resolveChoice(
   return { model: reasoningSnapshot(chosen.model), thinking: chosen.thinking };
 }
 
-async function inspect(request: Request): Promise<Selection> {
-  const sdk = await loadSDK(request.sdk);
-  rememberSDK(sdk);
+async function inspect(input: Request): Promise<Selection> {
+  const worker = selectWorkerSDK(input.sdk);
+  const request = { ...input, sdk: worker.root };
+  const sdk = await worker.load();
   const { choice } = request;
   const saved =
     choice.kind === "continue" && choice.parkedDir !== undefined

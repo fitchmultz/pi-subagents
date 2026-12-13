@@ -11,10 +11,10 @@ import {
   type Launch,
   type Result,
 } from "./contracts.ts";
-import { commandIdentity, launchAt, read, runDirectory, write } from "./storage.ts";
+import { commandIdentity, withRuntime, read, runDirectory, savedLaunch, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
-import { errorText, loadHostAI, loadSDK, rememberSDK } from "./host.ts";
+import { errorText, loadHostAI, type loadSDK, selectWorkerSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
@@ -23,7 +23,7 @@ import { applyPersistentMode, hasHostedDeadline, reasoningSnapshot } from "./per
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
-import { parkedToken } from "./generation.ts";
+import { parkedToken, recordWakeFailure } from "./generation.ts";
 import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
 
@@ -484,11 +484,11 @@ class Actor {
       // A durable handoff supersedes even an unadmitted predecessor; never replay it.
       return undefined;
     }
-    const launch = launchAt(this.base, command.runId, this.initial.owner);
+    const launch = savedLaunch(this.base, command.runId, this.initial.owner);
     if (launch.rootId !== this.initial.rootId || launch.sessionFile !== this.initial.sessionFile) {
       throw new Error("Foreign conversation command.");
     }
-    return launch;
+    return withRuntime(launch, this.initial.sdk);
   }
   private accept(command: Command): void {
     const { session } = this.requireActor();
@@ -664,20 +664,6 @@ class Actor {
     }
     return this.parkOutcome !== "resident";
   }
-  private failure(error: unknown, unopened?: string): void {
-    const launch = this.activeLaunch();
-    if (parkedToken(this.dir) !== undefined) {
-      write(path.join(this.dir, `wake-failure-${this.token}.json`), {
-        at: Date.now(),
-        reason: errorText(error),
-        ...(unopened !== undefined && parkedToken(this.dir) === unopened
-          ? { beforeOpen: { actorToken: this.token, parkedToken: unopened } }
-          : {}),
-      });
-    }
-    saveTerminalResult(this.base, launch, this.stopping, errorText(error));
-    process.exitCode = 1;
-  }
   private async start(sdk: Awaited<ReturnType<typeof loadSDK>>, parked: Parking): Promise<Runtime> {
     const sessionManager = parked.open();
     let started: LiveActor["context"] | undefined;
@@ -781,28 +767,46 @@ class Actor {
     });
     parked.adopt();
   }
-  async serve(control: string | undefined): Promise<void> {
+  static async serve(): Promise<void> {
+    const { base, rootId, token, firstId, control } = actorClaim();
+    const dir = runDirectory(base, rootId);
+    let loaded: Launch | undefined;
+    let actor: Actor | undefined;
     let runtime: Runtime | undefined;
     let parked: Parking | undefined;
     let parkedBeforeOpen: string | undefined;
-    process.on("SIGTERM", this.stop);
-    process.on("SIGINT", this.stop);
     try {
-      // Capture the old generation before SDK import or any native working-state operation.
-      parkedBeforeOpen = parkedToken(this.dir);
-      const sdk = await loadSDK(this.initial.sdk);
-      rememberSDK(sdk);
-      parked = new Parking(this.base, this.initial, this.token, sdk);
-      runtime = await this.start(sdk, parked);
-      this.parent.watch(control);
-      await this.admitCommands(runtime, parked);
-      if (this.work.kind === "running") {
-        await this.work.task;
+      parkedBeforeOpen = parkedToken(dir);
+      loaded = savedLaunch(base, firstId, path.basename(base));
+      if (loaded.rootId !== rootId) {
+        throw new Error("Launch does not belong to the claimed conversation.");
+      }
+      const worker = selectWorkerSDK(loaded.sdk);
+      const initial = withRuntime(loaded, worker.root);
+      actor = new Actor(base, initial, token);
+      process.on("SIGTERM", actor.stop);
+      process.on("SIGINT", actor.stop);
+      const sdk = await worker.load();
+      parked = new Parking(base, initial, token, sdk);
+      runtime = await actor.start(sdk, parked);
+      actor.parent.watch(control);
+      await actor.admitCommands(runtime, parked);
+      if (actor.work.kind === "running") {
+        await actor.work.task;
       }
     } catch (error) {
-      this.failure(error, parked?.opened === true ? undefined : parkedBeforeOpen);
+      process.exitCode = 1;
+      const reason = errorText(error);
+      recordWakeFailure(dir, token, reason, {
+        previous: parkedBeforeOpen,
+        journalOpened: parked !== undefined && !parked.preservesParkedCut,
+      });
+      if (loaded?.rootId === rootId) {
+        const launch = actor ? actor.activeLaunch() : loaded;
+        saveTerminalResult(base, launch, actor?.stopping === true, reason);
+      }
     } finally {
-      await this.finish(runtime);
+      await actor?.finish(runtime);
     }
   }
   private async finish(runtime: Runtime | undefined): Promise<void> {
@@ -835,8 +839,11 @@ class Actor {
     process.exit();
   }
 }
-const [base, rootId, token, firstId, control] = process.argv.slice(2);
-if (base === undefined || rootId === undefined || token === undefined || firstId === undefined) {
-  throw new Error("Expected saved conversation and actor claim.");
+function actorClaim() {
+  const [base, rootId, token, firstId, control] = process.argv.slice(2);
+  if (base === undefined || rootId === undefined || token === undefined || firstId === undefined) {
+    throw new Error("Expected saved conversation and actor claim.");
+  }
+  return { base, rootId, token, firstId, control };
 }
-await new Actor(base, launchAt(base, firstId, path.basename(base)), token).serve(control);
+await Actor.serve();

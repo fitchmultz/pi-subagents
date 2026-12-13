@@ -203,7 +203,10 @@ retained messages stay queued and continuing reports the failure. A failed wake
 is recorded as the run's `lastWakeFailure`: `agent_runs list` marks the run and
 `inspect` states the failure.
 This is a historical failure, not a claim about the child's current state. A
-later active message requests another wake. The saved working directory must be
+later active message requests another wake. After `pi update`, child launches and
+wakes use the selected Git package. If a wake failed before the child became
+ready, retry `agent_runs continue` to resume from the intact saved state.
+The saved working directory must be
 available; no other directory is substituted. A pre-existing ambiguous actor
 claim still requires inspection and is not removed automatically. Official Pi
 keeps idle children resident. Parent process exit stops its actors and verified owned

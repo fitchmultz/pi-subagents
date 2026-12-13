@@ -30,8 +30,10 @@ nodeTest(
     const base = fs.mkdtempSync(path.join(text(process.env.HOME), "deadline-"));
     const file = path.join(base, "child.jsonl");
     const launch = usageLaunch(file);
-    // No usable SDK: calling parseSessionEntries (or starting a probe at all) cannot succeed.
+    // A selected SDK with no entry cannot run a probe or parse the journal.
     launch.sdk = path.join(base, "unavailable-sdk");
+    fs.mkdirSync(launch.sdk);
+    write(path.join(launch.sdk, "package.json"), { name: "@earendil-works/pi-coding-agent" });
     const prefix = JSON.stringify({ type: "session", id: launch.sessionId }) + "\n";
     fs.writeFileSync(
       file,

@@ -6,6 +6,7 @@ import { hasErrorCode, isRecord } from "../shared/unknown.ts";
 
 // Presence means the key is held. Only queued grants, never operation payloads,
 // live in the insertion-ordered set.
+// Keep per-key Sets until nodejs/node#67608 (aborted requests in locks.query().pending) ships in Node 24.x and 26.x.
 type Waiters = Set<() => void>;
 const localOperations = new Map<string, Waiters>();
 const CREATE_LOCK = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL;

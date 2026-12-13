@@ -2,9 +2,20 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { stableManagedGitPath } from "../shared/runtime-module-path.ts";
+import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import type { Launch, Parked } from "./contracts.ts";
-import { errorText, loadSDK, type WorkingState } from "./host.ts";
-import { conversation, latest, launchAt, list, missing, runDirectory, write } from "./storage.ts";
+import { errorText, loadSDK, runtimeEntry, type WorkingState } from "./host.ts";
+import {
+  conversation,
+  latest,
+  launchAt,
+  list,
+  missing,
+  runDirectory,
+  savedEntries,
+  write,
+} from "./storage.ts";
 import {
   actor as claimedActor,
   alive,
@@ -13,8 +24,7 @@ import {
   shells,
   wakeActor,
 } from "./process.ts";
-import { sameDirectory } from "./cwd.ts";
-import { runAdmission } from "./run-state.ts";
+import { pendingCwdMove } from "./run-state.ts";
 import {
   generation,
   parkedAuthority,
@@ -149,12 +159,43 @@ function exact(
     return undefined;
   }
   const saved = restore(state);
-  return saved.sessionFile === launch.sessionFile &&
-    saved.header.id === launch.sessionId &&
-    saved.leafId === parked.leafId
-    ? saved
-    : undefined;
+  if (
+    saved.sessionFile !== launch.sessionFile ||
+    saved.header.id !== launch.sessionId ||
+    saved.leafId !== parked.leafId
+  ) {
+    return undefined;
+  }
+  normalizeResources(saved, path.dirname(state), launch);
+  return saved;
 }
+
+/** Both SDK preparation and restore consume this copy. Keep the hashed bytes untouched. */
+function normalizeResources(
+  saved: WorkingState,
+  dir: string,
+  launch: Pick<Launch, "sessionId" | "sessionFile">,
+): void {
+  const resources: unknown = Reflect.get(saved, "launch");
+  if (!isRecord(resources)) {
+    return;
+  }
+  const entry = runtimeEntry();
+  for (const key of ["extensions", "skills", "prompts", "themes"]) {
+    const paths = resources[key];
+    if (!isUnknownArray(paths) || !paths.every((item) => typeof item === "string")) {
+      continue;
+    }
+    const legacy =
+      key === "extensions" && paths.some((item) => item !== entry)
+        ? savedEntries(dir, launch)
+        : undefined;
+    resources[key] = paths.map((item) =>
+      legacy?.has(item) === true ? entry : stableManagedGitPath(item),
+    );
+  }
+}
+
 /** This child's exact parked generation, if any; mismatched authority restores nothing. */
 export function parkedState(
   dir: string,
@@ -187,18 +228,6 @@ export function parkedState(
   }
   return { state, saved };
 }
-/** Before publication the current launch is the prospective predecessor. On retry
- * and open, the saved predecessor matters only until the move is admitted. */
-export function pendingCwdMove(base: string, launch: Launch, predecessor?: Launch): boolean {
-  if (predecessor) {
-    return !sameDirectory(predecessor.cwd, launch.cwd);
-  }
-  if (launch.predecessor === undefined || launch.rootId === launch.id) {
-    return false;
-  }
-  const previous = launchAt(base, launch.predecessor, launch.owner);
-  return !sameDirectory(previous.cwd, launch.cwd) && runAdmission(base, launch) === "pending";
-}
 
 /** One actor generation's idle parking and exact restore; commands stay with the runner. */
 export class Parking {
@@ -227,9 +256,12 @@ export class Parking {
       ? this.restore.source.saved
       : undefined;
   }
-  /** Set before entering either native open, whose effects may outlive an exception. */
-  get opened(): boolean {
-    return this.restore.kind !== "unopened";
+  /** Working-state open is in memory until adoption. Journal open can migrate headers. */
+  get preservesParkedCut(): boolean {
+    return (
+      this.restore.kind === "unopened" ||
+      (this.restore.kind === "opening" && this.restore.source.kind === "parked")
+    );
   }
   open(): SessionManager {
     const { sdk, launch } = this;

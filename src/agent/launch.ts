@@ -15,7 +15,7 @@ import {
 } from "./persistent.ts";
 import { preflight, selectedModel, type ModelContext } from "./preflight.ts";
 import { generation, parkedFile } from "./generation.ts";
-import { pendingCwdMove } from "./parking.ts";
+import { pendingCwdMove } from "./run-state.ts";
 import { inspectActorClaim } from "./process.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import { captureOwnerContext } from "./overseer.ts";

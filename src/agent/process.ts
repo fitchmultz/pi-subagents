@@ -47,6 +47,7 @@ import {
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 import { sameDirectory } from "./cwd.ts";
+import { pendingCwdMove } from "./run-state.ts";
 
 /** Darwin's in-memory publication bound; Android records carry their own native clock. */
 interface Published {
@@ -304,6 +305,7 @@ async function ensureActorOnce(
   const dir = conversation(base, launch);
   const current = actor(base, launch);
   if (
+    !requireParked &&
     current !== undefined &&
     shouldReplaceActor(current, launch, replaceLiveActor) &&
     possiblyLive(inspectActorClaim(base, launch))
@@ -315,10 +317,12 @@ async function ensureActorOnce(
   const ownership = new OwnershipLock(dir);
   try {
     if (requireParked) {
-      parkFailure(base, launch);
-      if (!parkedFile(dir)) {
-        throw new Error("No parked working state; the child was not woken.");
+      const target = latest(base, launch);
+      parkFailure(base, target);
+      if (!parkedFile(dir) || pendingCwdMove(base, target)) {
+        throw new Error("No parked working state for this directory; the child was not woken.");
       }
+      return await ensureClaimedActor(base, target, false);
     }
     return await ensureClaimedActor(base, launch, replaceLiveActor);
   } finally {
@@ -391,8 +395,13 @@ export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess)
   const evidence = generation(dir, current);
   const parked = evidence.parked;
   if (exited && parked && parked.token !== exited.token) {
+    // A legacy failure on a pending move may have opened the journal instead of the cut.
+    const ambiguousMove =
+      evidence.wakeFailure?.beforeOpen === undefined && pendingCwdMove(base, latest(base, launch));
     const handoff =
-      current === undefined ? undefined : handoffToken(evidence, alive(current), exited.token);
+      current === undefined || ambiguousMove
+        ? undefined
+        : handoffToken(evidence, alive(current), exited.token);
     if (handoff !== parked.token) {
       throw new Error(
         "Parked working state belongs to another actor generation; nothing was reopened.",

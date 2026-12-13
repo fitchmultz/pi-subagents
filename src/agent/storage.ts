@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { Schema, Static, Validator } from "@earendil-works/pi-schema";
 import { readJsonProjection } from "../shared/journal-frames.ts";
 import type { Projection } from "../shared/json-projection.ts";
+import { stableManagedGitPath } from "../shared/runtime-module-path.ts";
 import { assertValid } from "../shared/schema.ts";
 import {
   COMMAND_METADATA_KEYS,
@@ -15,6 +16,7 @@ import {
   type OverseerLaunch,
 } from "./contracts.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
+import { availableSDKRoot, runtimeEntry, tryAvailableSDKRoot } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 
 export function missing(error: unknown): boolean {
@@ -117,12 +119,29 @@ export function runDirectory(base: string, id: string): string {
   return path.join(base, safeId(id));
 }
 
-export function launchAt(base: string, id: string, owner: string): Launch {
+export function savedLaunch(base: string, id: string, owner: string): Launch {
   const launch = read(path.join(runDirectory(base, id), "launch.json"), launchSchema);
   if (!launch || launch.id !== id || launch.owner !== owner) {
     throw new Error("Missing saved launch or foreign run owner; nothing was launched.");
   }
   return launch;
+}
+
+export function withRuntime(
+  launch: Launch,
+  sdk = tryAvailableSDKRoot(launch.sdk) ?? launch.sdk,
+): Launch {
+  const stable = stableManagedGitPath(launch.entry);
+  // Leave SDK errors to the worker, after it captures the parked generation.
+  return {
+    ...launch,
+    entry: fs.existsSync(stable) ? stable : runtimeEntry(),
+    sdk,
+  };
+}
+
+export function launchAt(base: string, id: string, owner: string): Launch {
+  return withRuntime(savedLaunch(base, id, owner));
 }
 
 export interface SuccessorOptions {
@@ -170,6 +189,8 @@ function buildSuccessorLaunch(input: {
   const next: Launch = {
     ...rest,
     id,
+    entry: runtimeEntry(),
+    sdk: availableSDKRoot(launch.sdk),
     predecessor: launch.id,
     prompt,
     cwd: opts.cwd ?? launch.cwd,
@@ -210,7 +231,7 @@ export function successor(
   return next;
 }
 
-export function latest(base: string, initial: Launch): Launch {
+function* launchChain(base: string, initial: Launch): Generator<Launch> {
   const seen = new Set<string>();
   let launch = initial;
   for (;;) {
@@ -218,12 +239,42 @@ export function latest(base: string, initial: Launch): Launch {
       throw new Error("Cyclic saved continuation.");
     }
     seen.add(launch.id);
+    yield launch;
     const next = read(path.join(runDirectory(base, launch.id), "successor.json"), successorSchema);
     if (!next) {
-      return launch;
+      return;
     }
-    launch = launchAt(base, next.id, initial.owner);
+    launch = savedLaunch(base, next.id, initial.owner);
   }
+}
+
+export function latest(base: string, initial: Launch): Launch {
+  let last = initial;
+  for (const launch of launchChain(base, initial)) {
+    last = launch;
+  }
+  return last === initial ? initial : withRuntime(last);
+}
+
+/** A pruned checkout loses its selector metadata. Only this conversation identifies its entries. */
+export function savedEntries(
+  dir: string,
+  session: Pick<Launch, "sessionId" | "sessionFile">,
+): ReadonlySet<string> {
+  const base = path.dirname(dir);
+  const root = savedLaunch(base, path.basename(dir), path.basename(base));
+  const entries = new Set<string>();
+  for (const launch of launchChain(base, root)) {
+    if (
+      launch.rootId !== root.id ||
+      launch.sessionId !== session.sessionId ||
+      launch.sessionFile !== session.sessionFile
+    ) {
+      throw new Error("Saved launch does not belong to this conversation.");
+    }
+    entries.add(launch.entry);
+  }
+  return entries;
 }
 
 export function conversation(base: string, launch: Launch): string {

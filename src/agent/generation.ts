@@ -10,7 +10,7 @@ import {
   type ProcessIdentity,
   type WakeFailure,
 } from "./contracts.ts";
-import { read, safeId } from "./storage.ts";
+import { read, safeId, write } from "./storage.ts";
 
 /**
  * The durable evidence one actor generation leaves behind. Every reader of these markers asks
@@ -18,6 +18,7 @@ import { read, safeId } from "./storage.ts";
  */
 export interface GenerationEvidence {
   readonly token: string | undefined;
+  readonly lastReadyToken: string | undefined;
   /** This exact generation published native readiness. */
   readonly ready: boolean;
   /** Parking preparation started; a launcher waits for exit or a removed marker. */
@@ -65,14 +66,20 @@ export function exitReceipt(dir: string, { token, pid }: GenerationIdentity): Ex
   return exit?.pid === pid ? exit : undefined;
 }
 
+function readyToken(dir: string): string | undefined {
+  return read(path.join(dir, "ready.json"), readySchema)?.token;
+}
+
 export function generation(
   dir: string,
   identity: GenerationIdentity | undefined,
 ): GenerationEvidence {
   const token = identity?.token;
+  const lastReadyToken = readyToken(dir);
   return {
     token,
-    ready: token !== undefined && read(path.join(dir, "ready.json"), readySchema)?.token === token,
+    lastReadyToken,
+    ready: token !== undefined && lastReadyToken === token,
     parking: fs.existsSync(parkingMarker(dir)),
     stopping: token !== undefined && fs.existsSync(path.join(dir, `stopping-${token}.json`)),
     exit: identity === undefined ? undefined : exitReceipt(dir, identity),
@@ -86,18 +93,48 @@ export function generation(
   };
 }
 
-/**
- * A failed restore may hand the old parked cut forward only before native open and after that
- * exact generation's death. Any other generation's parked state belongs to someone else.
- */
+/** Even a failure reading the launch itself must leave a token-scoped handoff. */
+export function recordWakeFailure(
+  dir: string,
+  actorToken: string,
+  reason: string,
+  cut: { previous: string | undefined; journalOpened: boolean },
+): void {
+  const token = parkedToken(dir);
+  if (token === undefined) {
+    return;
+  }
+  const failure: WakeFailure = { at: Date.now(), reason };
+  if (cut.journalOpened) {
+    failure.journalOpened = true;
+  } else if (token === cut.previous && readyToken(dir) !== actorToken) {
+    failure.beforeOpen = { actorToken, parkedToken: token };
+  }
+  write(path.join(dir, `wake-failure-${actorToken}.json`), failure);
+}
+
+/** Only the dead actor's failed wake can hand an unadopted parked cut forward. */
 export function handoffToken(
   evidence: GenerationEvidence,
   actorAlive: boolean,
   expected: string,
 ): string | undefined {
   const failure = evidence.wakeFailure;
-  return !actorAlive && evidence.token === expected && failure?.beforeOpen?.actorToken === expected
-    ? failure.beforeOpen.parkedToken
+  if (
+    actorAlive ||
+    evidence.ready ||
+    evidence.token !== expected ||
+    !failure ||
+    failure.journalOpened === true
+  ) {
+    return undefined;
+  }
+  if (failure.beforeOpen) {
+    return failure.beforeOpen.actorToken === expected ? failure.beforeOpen.parkedToken : undefined;
+  }
+  // Older actors omitted beforeOpen after in-memory restore. Readiness precedes adoption.
+  return evidence.parked && evidence.lastReadyToken === evidence.parked.token
+    ? evidence.parked.token
     : undefined;
 }
 

@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mock } from "node:test";
 import { registeredSession } from "../support/native-readiness.ts";
 import { loadNativeAI } from "../support/native-host.ts";
-import { loadSDK } from "../../src/agent/host.ts";
+import { loadSDK, runtimeEntry } from "../../src/agent/host.ts";
 import {
   arr,
   bool,
@@ -24,7 +24,7 @@ import {
   unknown,
 } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
-import { hasErrorCode, isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
+import { hasErrorCode, isRecord, isUnknownArray, recordAt } from "../../src/shared/unknown.ts";
 /** @import * as Storage from "../../src/agent/storage.ts" */
 
 const [root = "", repo = "", sdkRoot = "", phase = ""] = process.argv.slice(2);
@@ -771,6 +771,7 @@ const {
   attachmentSchema: AttachmentSchema,
   launchSchema: LaunchSchema,
   telemetrySchema: TelemetrySchema,
+  wakeFailureSchema,
 } = await import("../../src/agent/contracts.ts");
 /** The agent_runs tool records run inventories in its result details. */
 const RunResultDetailsSchema = obj(
@@ -1014,8 +1015,6 @@ const ParkedAuthoritySchema = obj(
 );
 /** Parked run metadata recorded at handoff. */
 const ParkedRunSchema = obj({ token: str(), state: str() }, { open: true });
-/** A recorded wake-failure witness. */
-const WitnessSchema = obj({ beforeOpen: unknown() }, { open: true });
 /** Preparation-fault evidence retained by the runtime. */
 const FaultSchema = obj({ file: str(), retained: str() }, { open: true });
 /** A queued native command record. */
@@ -1232,9 +1231,72 @@ async function parkedAuthority(/** @type {string} */ parked, /** @type {string} 
   assert.ok(sdk.readWorkingSession !== undefined, "parked history requires native working state");
   assert.equal(sdk.readWorkingSession(authority.state).leafId, authority.leafId);
   await assert.rejects(async () => history(), /not this child's saved generation/);
-  fs.writeFileSync(authority.state, original);
-  writeAuthority(authority.digest);
   assert.equal(starts(), 1, "parked reads never wake the child");
+  await gitRollout(parked, id, original);
+}
+
+/** A required extension fails after native open; pi update then replaces that checkout. */
+async function gitRollout(
+  /** @type {string} */ parked,
+  /** @type {string} */ id,
+  /** @type {Buffer} */ original,
+) {
+  const { launchAt } = await import("../../src/agent/storage.ts");
+  const { parkedState } = await import("../../src/agent/parking.ts");
+  const { childServiceOptions } = await import("../../src/agent/child-runtime.ts");
+  const dir = runDir(id);
+  const base = path.dirname(dir);
+  const authority = readValidated(ParkedRunSchema, parked);
+  const launchFile = path.join(dir, "launch.json");
+  const launch = readValidated(LaunchSchema, launchFile);
+  const retired = path.join(root, ".pi-git-Ab12Cd");
+  const live = path.join(root, "pi-subagents");
+  const entry = path.join(retired, "dist/index.js");
+  const required = path.join(live, "required.js");
+  fs.mkdirSync(retired);
+  fs.symlinkSync(path.join(repo, "dist"), path.join(retired, "dist"), "dir");
+  fs.mkdirSync(`${retired}.state`);
+  fs.writeFileSync(`${retired}.state/owner`, "pi-subagents");
+  fs.writeFileSync(`${retired}.state/stamp`, "");
+  fs.symlinkSync(path.basename(retired), live, "dir");
+  fs.writeFileSync(required, 'throw new Error("fixture checkout failed to load");');
+  write(launchFile, { ...launch, entry });
+  const snapshot = parseValidated(
+    obj({ launch: obj({ extensions: arr(str()) }, { open: true }) }, { open: true }),
+    original.toString("utf8"),
+  );
+  snapshot.launch.extensions = [entry, required];
+  const bytes = Buffer.from(JSON.stringify(snapshot));
+  fs.writeFileSync(authority.state, bytes);
+  write(parked, { ...authority, digest: createHash("sha256").update(bytes).digest("hex") });
+  await ensureActor(base, launchAt(base, id, launch.owner));
+  const failed = readActorIdentity(dir);
+  const witnessFile = path.join(dir, `wake-failure-${failed.token}.json`);
+  await until(() => fs.existsSync(witnessFile), "post-open resource failure");
+  const witness = readValidated(wakeFailureSchema, witnessFile);
+  assert.match(witness.reason, /fixture checkout failed to load/);
+  assert.deepEqual(witness.beforeOpen, { actorToken: failed.token, parkedToken: authority.token });
+  await waitForFailedRestore(failed.pid);
+
+  const current = path.join(root, ".pi-git-Ef34Gh");
+  fs.mkdirSync(current);
+  fs.symlinkSync(path.join(repo, "dist"), path.join(current, "dist"), "dir");
+  fs.unlinkSync(live);
+  fs.symlinkSync(path.basename(current), live, "dir");
+  fs.writeFileSync(required, "export default function () {}");
+  assert.equal(launchAt(base, id, launch.owner).entry, path.join(live, "dist/index.js"));
+  // The next update prunes the old checkout and its selector metadata together.
+  fs.rmSync(retired, { recursive: true });
+  fs.rmSync(`${retired}.state`, { recursive: true });
+  const updated = launchAt(base, id, launch.owner);
+  assert.equal(updated.entry, runtimeEntry());
+  const state = parkedState(dir, updated, sdk.readWorkingSession);
+  assert.ok(state);
+  const options = childServiceOptions(sdk, updated, state.saved);
+  assert.equal(recordAt(options, "workingSession"), state.saved);
+  assert.deepEqual(recordAt(state.saved, "launch")?.extensions, [updated.entry, required]);
+  assert.deepEqual(options.resourceLoaderOptions.additionalExtensionPaths, [updated.entry]);
+  assert.deepEqual(fs.readFileSync(authority.state), bytes);
 }
 async function pruneParkedFixture(/** @type {string} */ parked, /** @type {string} */ id) {
   const { state } = readValidated(ParkedAuthoritySchema, parked);
@@ -1353,6 +1415,16 @@ async function failedWake(
     ["wake-outcome-first", "wake-outcome-second", "wake-outcome-retry"],
   );
 }
+async function waitForFailedRestore(/** @type {number} */ pid) {
+  await until(() => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch (error) {
+      return hasErrorCode(error, "ESRCH");
+    }
+  }, "the failed restore's exact process exits");
+}
 async function failedSdkWake(/** @type {string} */ parked, /** @type {string} */ runId) {
   const launch = readValidated(LaunchSchema, path.join(runDir(currentRunId()), "launch.json"));
   const saved = readValidated(ParkedRunSchema, parked);
@@ -1388,21 +1460,15 @@ async function failedSdkWake(/** @type {string} */ parked, /** @type {string} */
 
     const processFile = path.join(runDir(currentRunId()), "actor.lock/process.json");
     const failed = readValidated(ActorIdentitySchema, processFile);
-    await until(() => {
-      try {
-        process.kill(failed.pid, 0);
-        return false;
-      } catch (error) {
-        return hasErrorCode(error, "ESRCH");
-      }
-    }, "the failed restore's exact process exits");
+    await waitForFailedRestore(failed.pid);
     const witnessFile = path.join(runDir(currentRunId()), `wake-failure-${failed.token}.json`);
-    const witness = readValidated(WitnessSchema, witnessFile);
+    const witness = readValidated(wakeFailureSchema, witnessFile);
     assert.deepEqual(witness.beforeOpen, { actorToken: failed.token, parkedToken: saved.token });
     const originalState = fs.readFileSync(saved.state);
     const base = path.dirname(runDir(currentRunId()));
+    fs.unlinkSync(witnessFile);
+    await assert.rejects(ensureActor(base, launch), /another actor generation/);
     for (const beforeOpen of [
-      undefined,
       { actorToken: "another-actor", parkedToken: saved.token },
       { actorToken: failed.token, parkedToken: "another-parked-generation" },
     ]) {
@@ -1415,7 +1481,13 @@ async function failedSdkWake(/** @type {string} */ parked, /** @type {string} */
       );
       assert.deepEqual(fs.readFileSync(saved.state), originalState);
     }
-    fs.writeFileSync(witnessFile, JSON.stringify(witness));
+    // Older failed wakes did not record beforeOpen. Only the parked actor may still own readiness.
+    write(witnessFile, { ...witness, beforeOpen: undefined });
+    const readyFile = path.join(runDir(currentRunId()), "ready.json");
+    const ready = fs.readFileSync(readyFile);
+    write(readyFile, { token: "another-generation" });
+    await assert.rejects(ensureActor(base, launch), /another actor generation/);
+    fs.writeFileSync(readyFile, ready);
     try {
       // A matching token is not enough while its current process may still be alive.
       const live = { ...ownIdentity(), token: failed.token };

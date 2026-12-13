@@ -1,18 +1,28 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test as nodeTest, type TestContext } from "node:test";
+import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
-import { loadSDK, packageRoot } from "../../src/agent/host.ts";
+import { generation, handoffToken, recordWakeFailure } from "../../src/agent/generation.ts";
+import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import { Parking } from "../../src/agent/parking.ts";
-import { ownIdentity, pruneParkingSnapshots } from "../../src/agent/process.ts";
-import { enqueue, ownerDirectory, write } from "../../src/agent/storage.ts";
+import {
+  actor,
+  ensureActor,
+  ownIdentity,
+  parkFailure,
+  pruneParkingSnapshots,
+  wakeActor,
+} from "../../src/agent/process.ts";
+import { enqueue, launchAt, ownerDirectory, successor, write } from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
+import { until } from "../support/single-agent-runtime.ts";
 
 function fixture(t: TestContext) {
   const agentDir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "child-parking-")));
@@ -125,6 +135,124 @@ nodeTest("prunes orphaned snapshots without deleting current parking authority",
   assert.ok(fs.existsSync(state));
 });
 
+nodeTest("only a dead failed wake can hand off the last ready actor's parked state", (t) => {
+  const { launch, runDir } = fixture(t);
+  const parked = parkedFixture(runDir, launch);
+  const failed = { pid: 1234, token: "failed" };
+  const receipt = path.join(runDir, "wake-failure-failed.json");
+  const ready = path.join(runDir, "ready.json");
+  const handoff = (alive = false, expected = failed.token) =>
+    handoffToken(generation(runDir, failed), alive, expected);
+  write(ready, { token: parked.token });
+  assert.equal(handoff(), undefined, "no wake failure");
+  const failure = { at: Date.now(), reason: "extension failed to load" };
+  write(receipt, failure);
+  assert.equal(handoff(), parked.token, "pre-fix receipt");
+  assert.equal(handoff(true), undefined);
+  assert.equal(handoff(false, "other"), undefined);
+  write(receipt, { ...failure, journalOpened: true });
+  assert.equal(handoff(), undefined, "journal open can never hand off parked state");
+  write(receipt, failure);
+  write(ready, { token: "other" });
+  assert.equal(handoff(), undefined);
+  fs.unlinkSync(ready);
+  assert.equal(handoff(), undefined, "no readiness evidence");
+  write(receipt, {
+    ...failure,
+    beforeOpen: { actorToken: failed.token, parkedToken: parked.token },
+  });
+  assert.equal(handoff(), parked.token, "explicit handoff");
+  assert.equal(handoff(true), undefined);
+
+  // Adoption failed to remove parked.json after the waking actor published readiness.
+  write(ready, { token: failed.token });
+  assert.equal(handoff(), undefined, "readiness overrides even an explicit handoff");
+  recordWakeFailure(runDir, failed.token, "adoption failed", {
+    previous: parked.token,
+    journalOpened: false,
+  });
+  const recorded = generation(runDir, failed).wakeFailure;
+  assert.equal(recorded?.reason, "adoption failed");
+  assert.equal(recorded.beforeOpen, undefined);
+  assert.equal(handoff(), undefined);
+});
+
+nodeTest(
+  "a pending cwd move cannot wake or hand off a parked child after journal open",
+  async (t) => {
+    const { agentDir, base, launch, runDir } = fixture(t);
+    const parked = parkedFixture(runDir, launch);
+    write(path.join(runDir, "ready.json"), { token: parked.token });
+    const next = successor(base, launch, "move", { cwd: agentDir });
+    assert.ok(next);
+    await assert.rejects(wakeActor(base, next), /No parked working state/);
+    assert.equal(actor(base, launch), undefined);
+
+    // A direct continuation may move. Force the native journal open to fail before readiness.
+    fs.writeFileSync(launch.sessionFile, "not a session\n");
+    await ensureActor(base, next);
+    const failed = actor(base, launch);
+    assert.ok(failed);
+    await until(() => generation(runDir, failed).exit !== undefined, "failed journal actor exits");
+    const failure = generation(runDir, failed).wakeFailure;
+    assert.equal(failure?.journalOpened, true);
+    assert.equal(failure.beforeOpen, undefined);
+    assert.throws(() => parkFailure(base, next, failed), /another actor generation/);
+
+    // Older runners omitted both fields. Even a caller holding the root must check the latest move.
+    write(path.join(runDir, `wake-failure-${failed.token}.json`), {
+      at: failure.at,
+      reason: failure.reason,
+    });
+    assert.throws(() => parkFailure(base, launch, failed), /another actor generation/);
+    await assert.rejects(wakeActor(base, launch), /No parked working state/);
+    assert.ok(fs.existsSync(parked.authority));
+    assert.ok(fs.existsSync(parked.state));
+  },
+);
+
+nodeTest("a pruned host release is replaced before wake and successor publication", (t) => {
+  const { base, launch, runDir } = fixture(t);
+  launch.sdk = path.join(runDir, "pruned-sdk");
+  launch.entry = path.join(runDir, "retired-entry.js");
+  write(path.join(runDir, "launch.json"), launch);
+  assert.equal(launchAt(base, launch.id, launch.owner).sdk, packageRoot());
+  const next = successor(base, launch, "next");
+  assert.equal(next?.sdk, packageRoot());
+  assert.equal(next.entry, runtimeEntry());
+});
+
+nodeTest("runner captures parked authority before launch lookup and SDK rollover", (t) => {
+  const { base, launch, runDir } = fixture(t);
+  launch.sdk = path.join(runDir, "release");
+  fs.symlinkSync(packageRoot(), launch.sdk, "dir");
+  const parked = parkedFixture(runDir, launch);
+  const resolved = launchAt(base, launch.id, launch.owner);
+  const inherited = childEnvironment(resolved);
+  assert.equal(inherited.PI_PACKAGE_DIR, launch.sdk);
+  fs.unlinkSync(launch.sdk);
+  assert.equal(childEnvironment(resolved).PI_PACKAGE_DIR, packageRoot());
+
+  const runner = fileURLToPath(new URL("../../dist/agent/runner.js", import.meta.url));
+  const failedWake = (token: string) => {
+    const result = spawnSync(process.execPath, [runner, base, launch.rootId, token, launch.id], {
+      env: inherited,
+      cwd: launch.cwd,
+      encoding: "utf8",
+      timeout: 15000,
+    });
+    assert.equal(result.status, 1, result.stderr);
+    const failure = generation(runDir, { token, pid: result.pid }).wakeFailure;
+    assert.deepEqual(failure?.beforeOpen, { actorToken: token, parkedToken: parked.token });
+    return failure.reason;
+  };
+  // This deliberately unusable snapshot is reached only after the SDK is loaded.
+  assert.match(failedWake("pruned"), /needs the Pi fork|not this child's saved generation/);
+  fs.unlinkSync(path.join(runDir, "launch.json"));
+  assert.match(failedWake("missing-launch"), /Missing saved launch/);
+  assert.ok(fs.existsSync(parked.authority));
+});
+
 nodeTest("adopting a journal removes orphaned snapshots in the actor directory", async (t) => {
   const { base, launch, runDir } = fixture(t);
   const sdk = await loadSDK(packageRoot());
@@ -134,7 +262,9 @@ nodeTest("adopting a journal removes orphaned snapshots in the actor directory",
   const orphan = path.join(runDir, "working-orphan.json");
   write(orphan, {});
   const parking = new Parking(base, { ...launch, sessionFile: file }, "generation", sdk);
+  assert.equal(parking.preservesParkedCut, true);
   parking.open();
+  assert.equal(parking.preservesParkedCut, false);
   parking.adopt();
   assert.equal(fs.existsSync(orphan), false);
 });

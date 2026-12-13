@@ -443,6 +443,7 @@ export const wakeFailureSchema = obj(
   {
     at: num(),
     reason: str(),
+    journalOpened: opt(bool()),
     beforeOpen: opt(
       obj(
         {
