@@ -9,7 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mock } from "node:test";
 import { registeredSession } from "../support/native-readiness.ts";
 import { loadNativeAI } from "../support/native-host.ts";
-import { loadSDK } from "../../src/agent/host.ts";
+import { loadSDK, runtimeEntry } from "../../src/agent/host.ts";
 import {
   arr,
   bool,
@@ -1252,18 +1252,20 @@ async function gitRollout(
   const retired = path.join(root, ".pi-git-Ab12Cd");
   const live = path.join(root, "pi-subagents");
   const entry = path.join(retired, "dist/index.js");
-  fs.mkdirSync(path.dirname(entry), { recursive: true });
-  fs.writeFileSync(entry, 'throw new Error("fixture checkout failed to load");');
+  const required = path.join(live, "required.js");
+  fs.mkdirSync(retired);
+  fs.symlinkSync(path.join(repo, "dist"), path.join(retired, "dist"), "dir");
   fs.mkdirSync(`${retired}.state`);
   fs.writeFileSync(`${retired}.state/owner`, "pi-subagents");
   fs.writeFileSync(`${retired}.state/stamp`, "");
   fs.symlinkSync(path.basename(retired), live, "dir");
+  fs.writeFileSync(required, 'throw new Error("fixture checkout failed to load");');
   write(launchFile, { ...launch, entry });
   const snapshot = parseValidated(
     obj({ launch: obj({ extensions: arr(str()) }, { open: true }) }, { open: true }),
     original.toString("utf8"),
   );
-  snapshot.launch.extensions = [entry];
+  snapshot.launch.extensions = [entry, required];
   const bytes = Buffer.from(JSON.stringify(snapshot));
   fs.writeFileSync(authority.state, bytes);
   write(parked, { ...authority, digest: createHash("sha256").update(bytes).digest("hex") });
@@ -1281,13 +1283,18 @@ async function gitRollout(
   fs.symlinkSync(path.join(repo, "dist"), path.join(current, "dist"), "dir");
   fs.unlinkSync(live);
   fs.symlinkSync(path.basename(current), live, "dir");
+  fs.writeFileSync(required, "export default function () {}");
+  assert.equal(launchAt(base, id, launch.owner).entry, path.join(live, "dist/index.js"));
+  // The next update prunes the old checkout and its selector metadata together.
+  fs.rmSync(retired, { recursive: true });
+  fs.rmSync(`${retired}.state`, { recursive: true });
   const updated = launchAt(base, id, launch.owner);
-  assert.equal(updated.entry, path.join(live, "dist/index.js"));
+  assert.equal(updated.entry, runtimeEntry());
   const state = parkedState(dir, updated, sdk.readWorkingSession);
   assert.ok(state);
   const options = childServiceOptions(sdk, updated, state.saved);
   assert.equal(recordAt(options, "workingSession"), state.saved);
-  assert.deepEqual(recordAt(state.saved, "launch")?.extensions, [updated.entry]);
+  assert.deepEqual(recordAt(state.saved, "launch")?.extensions, [updated.entry, required]);
   assert.deepEqual(options.resourceLoaderOptions.additionalExtensionPaths, [updated.entry]);
   assert.deepEqual(fs.readFileSync(authority.state), bytes);
 }

@@ -96,7 +96,7 @@ export function handoffToken(
   expected: string,
 ): string | undefined {
   const failure = evidence.wakeFailure;
-  if (actorAlive || evidence.token !== expected || !failure) {
+  if (actorAlive || evidence.token !== expected || !failure || failure.journalOpened === true) {
     return undefined;
   }
   if (failure.beforeOpen) {

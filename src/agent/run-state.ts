@@ -12,7 +12,8 @@ import {
 } from "./contracts.ts";
 import { checkpointKindLabel } from "./overseer-evidence.ts";
 import { readEscalation } from "./overseer-pause.ts";
-import { conversation, read, runDirectory } from "./storage.ts";
+import { sameDirectory } from "./cwd.ts";
+import { conversation, launchAt, read, runDirectory } from "./storage.ts";
 
 type Admission = "pending" | "admitted";
 export type RunState =
@@ -61,6 +62,19 @@ export function runAdmission(base: string, launch: Launch): Admission {
     admissionSchema,
   );
   return admission?.id === launch.id && admission.action === "run" ? "admitted" : "pending";
+}
+
+/** Before publication the current launch is the prospective predecessor. On retry
+ * and open, the saved predecessor matters only until the move is admitted. */
+export function pendingCwdMove(base: string, launch: Launch, predecessor?: Launch): boolean {
+  if (predecessor) {
+    return !sameDirectory(predecessor.cwd, launch.cwd);
+  }
+  if (launch.predecessor === undefined || launch.rootId === launch.id) {
+    return false;
+  }
+  const previous = launchAt(base, launch.predecessor, launch.owner);
+  return !sameDirectory(previous.cwd, launch.cwd) && runAdmission(base, launch) === "pending";
 }
 
 export function runState(result: Result | undefined, admission: Admission): RunState {

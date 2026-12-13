@@ -10,6 +10,7 @@ import {
   type Command,
   type Launch,
   type Result,
+  type WakeFailure,
 } from "./contracts.ts";
 import { commandIdentity, launchAt, read, runDirectory, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
@@ -664,16 +665,17 @@ class Actor {
     }
     return this.parkOutcome !== "resident";
   }
-  private failure(error: unknown, unopened?: string): void {
+  private failure(error: unknown, parked: Parking | undefined, previous: string | undefined): void {
     const launch = this.activeLaunch();
-    if (parkedToken(this.dir) !== undefined) {
-      write(path.join(this.dir, `wake-failure-${this.token}.json`), {
-        at: Date.now(),
-        reason: errorText(error),
-        ...(unopened !== undefined && parkedToken(this.dir) === unopened
-          ? { beforeOpen: { actorToken: this.token, parkedToken: unopened } }
-          : {}),
-      });
+    const token = parkedToken(this.dir);
+    if (token !== undefined) {
+      const failure: WakeFailure = { at: Date.now(), reason: errorText(error) };
+      if (parked !== undefined && !parked.preservesParkedCut) {
+        failure.journalOpened = true;
+      } else if (token === previous) {
+        failure.beforeOpen = { actorToken: this.token, parkedToken: token };
+      }
+      write(path.join(this.dir, `wake-failure-${this.token}.json`), failure);
     }
     saveTerminalResult(this.base, launch, this.stopping, errorText(error));
     process.exitCode = 1;
@@ -800,10 +802,7 @@ class Actor {
         await this.work.task;
       }
     } catch (error) {
-      this.failure(
-        error,
-        parked === undefined || parked.preservesParkedCut ? parkedBeforeOpen : undefined,
-      );
+      this.failure(error, parked, parkedBeforeOpen);
     } finally {
       await this.finish(runtime);
     }

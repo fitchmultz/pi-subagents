@@ -119,17 +119,26 @@ export function runDirectory(base: string, id: string): string {
   return path.join(base, safeId(id));
 }
 
-export function launchAt(base: string, id: string, owner: string): Launch {
+function savedLaunch(base: string, id: string, owner: string): Launch {
   const launch = read(path.join(runDirectory(base, id), "launch.json"), launchSchema);
   if (!launch || launch.id !== id || launch.owner !== owner) {
     throw new Error("Missing saved launch or foreign run owner; nothing was launched.");
   }
+  return launch;
+}
+
+function currentRuntime(launch: Launch): Launch {
+  const stable = stableManagedGitPath(launch.entry);
   // Repair before preflight or spawn copies the saved SDK into PI_PACKAGE_DIR.
   return {
     ...launch,
-    entry: stableManagedGitPath(launch.entry),
+    entry: fs.existsSync(stable) ? stable : runtimeEntry(),
     sdk: availableSDKRoot(launch.sdk),
   };
+}
+
+export function launchAt(base: string, id: string, owner: string): Launch {
+  return currentRuntime(savedLaunch(base, id, owner));
 }
 
 export interface SuccessorOptions {
@@ -219,7 +228,7 @@ export function successor(
   return next;
 }
 
-export function latest(base: string, initial: Launch): Launch {
+function* launchChain(base: string, initial: Launch): Generator<Launch> {
   const seen = new Set<string>();
   let launch = initial;
   for (;;) {
@@ -227,12 +236,42 @@ export function latest(base: string, initial: Launch): Launch {
       throw new Error("Cyclic saved continuation.");
     }
     seen.add(launch.id);
+    yield launch;
     const next = read(path.join(runDirectory(base, launch.id), "successor.json"), successorSchema);
     if (!next) {
-      return launch;
+      return;
     }
-    launch = launchAt(base, next.id, initial.owner);
+    launch = savedLaunch(base, next.id, initial.owner);
   }
+}
+
+export function latest(base: string, initial: Launch): Launch {
+  let last = initial;
+  for (const launch of launchChain(base, initial)) {
+    last = launch;
+  }
+  return last === initial ? initial : currentRuntime(last);
+}
+
+/** A pruned checkout loses its selector metadata. Only this conversation identifies its entries. */
+export function savedEntries(
+  dir: string,
+  session: Pick<Launch, "sessionId" | "sessionFile">,
+): ReadonlySet<string> {
+  const base = path.dirname(dir);
+  const root = savedLaunch(base, path.basename(dir), path.basename(base));
+  const entries = new Set<string>();
+  for (const launch of launchChain(base, root)) {
+    if (
+      launch.rootId !== root.id ||
+      launch.sessionId !== session.sessionId ||
+      launch.sessionFile !== session.sessionFile
+    ) {
+      throw new Error("Saved launch does not belong to this conversation.");
+    }
+    entries.add(launch.entry);
+  }
+  return entries;
 }
 
 export function conversation(base: string, launch: Launch): string {
