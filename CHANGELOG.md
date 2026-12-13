@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.110 - 2026-12-13
+
+<!-- npm-release:unreleased:start -->
+
 - `/agents` shows one loading message while it opens a child's history instead of one per entry.
+
+<!-- npm-release:unreleased:end -->
+
+- Show one loading line while /agents opens child history (#592) ([f38e64d](https://github.com/fitchmultz/pi-subagents/commit/f38e64df9338083f4a9d74293a55c32e83d772e5))
+
+### What's Changed
+
+- Show one loading line while /agents opens child history by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/592
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.109...v0.52.110
 
 ## 0.52.109 - 2026-12-13
 
