@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.109 - 2026-12-13
+
+<!-- npm-release:unreleased:start -->
+
 - Running sessions can launch and resume children after `pi update`. Retrying a failed wake recovers a parked child if it never became ready and its saved state is intact.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep child launches and parked conversations working across Pi updates (#591) ([cdda97b](https://github.com/fitchmultz/pi-subagents/commit/cdda97b79408e23e1ebc4f0bd1e861d7100fe290))
+
+### What's Changed
+
+- Keep child launches and parked conversations working across Pi updates by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/591
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.108...v0.52.109
 
 ## 0.52.108 - 2026-12-13
 
