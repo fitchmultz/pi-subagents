@@ -1,6 +1,6 @@
 import type { AgentSession, SessionContext } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../shared/unknown.ts";
-import type { ProcessIdentity } from "./contracts.ts";
+import type { Launch, ProcessIdentity } from "./contracts.ts";
 import type { loadSDK } from "./host.ts";
 
 const HOST_REQUIRED =
@@ -92,6 +92,58 @@ export function assertFixedMode(hostedDeadline: boolean): void {
     throw new Error(
       'This context has a hosted reasoning deadline; pass persistent: true or start a new child with context: "fresh".',
     );
+  }
+}
+
+export function assertLaunchModel(
+  launch: Pick<Launch, "provider" | "model">,
+  model: Pick<ReasoningModel, "provider" | "id"> | undefined,
+): void {
+  if (model?.provider !== launch.provider || model.id !== launch.model) {
+    throw new Error("Continuation model snapshot changed unexpectedly.");
+  }
+}
+
+export function deadlineExceeded(message: { rawStopReason?: string }): boolean {
+  return message.rawStopReason === "incomplete.reasoning_deadline_exceeded";
+}
+
+function hasExhaustedDeadline(session: AgentSession): boolean {
+  const model = session.model;
+  const last = session.messages.findLast(
+    (message) =>
+      message.role === "assistant" &&
+      message.provider === model?.provider &&
+      message.model === model.id &&
+      message.api === model.api &&
+      message.stopReason !== "aborted" &&
+      message.stopReason !== "error",
+  );
+  return last?.role === "assistant" && deadlineExceeded(last);
+}
+
+function renewalMethod(session: AgentSession) {
+  const renew: unknown = Reflect.get(session, "queuePersistentDeadlineRenewal");
+  if (typeof renew !== "function") {
+    throw new Error(
+      "This Pi host cannot renew the expired persistent deadline; start a fresh child.",
+    );
+  }
+  return renew;
+}
+
+/** Reject an unsupported host before prompt admission without reserving its next request. */
+export function assertDeadlineRenewable(session: AgentSession): void {
+  if (hasExhaustedDeadline(session)) {
+    renewalMethod(session);
+  }
+}
+
+/** Only the admitted prompt owns the next request. Recheck the projected history
+ * after input hooks, competing wakes and pre-prompt compaction. */
+export function renewExhaustedDeadline(session: AgentSession): void {
+  if (hasExhaustedDeadline(session)) {
+    Reflect.apply(renewalMethod(session), session, []);
   }
 }
 

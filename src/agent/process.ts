@@ -38,6 +38,7 @@ import {
   exitReceipt,
   generation,
   handoffToken,
+  inspectPark,
   parkedAuthority,
   parkedFile,
   parkedPath,
@@ -47,7 +48,7 @@ import {
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 import { sameDirectory } from "./cwd.ts";
-import { pendingCwdMove } from "./run-state.ts";
+import { pendingCwdMove, runCommandFenced } from "./run-state.ts";
 
 /** Darwin's in-memory publication bound; Android records carry their own native clock. */
 interface Published {
@@ -388,29 +389,22 @@ async function ensureClaimedActor(
   await launchClaimedActor(base, launch, lock);
   return "done";
 }
-/** A failed park keeps its input queued; exact state is lost, so nothing restarts it implicitly. */
 export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess): void {
-  const dir = conversation(base, launch);
-  const current = actor(base, launch);
-  const evidence = generation(dir, current);
-  const parked = evidence.parked;
-  if (exited && parked && parked.token !== exited.token) {
-    // A legacy failure on a pending move may have opened the journal instead of the cut.
-    const ambiguousMove =
-      evidence.wakeFailure?.beforeOpen === undefined && pendingCwdMove(base, latest(base, launch));
-    const handoff =
-      current === undefined || ambiguousMove
-        ? undefined
-        : handoffToken(evidence, alive(current), exited.token);
-    if (handoff !== parked.token) {
-      throw new Error(
-        "Parked working state belongs to another actor generation; nothing was reopened.",
-      );
-    }
+  const { evidence, parkedToken, restoring } = inspectPark(
+    conversation(base, launch),
+    actor(base, launch),
+  );
+  if (!restoring) {
+    return;
   }
-  if (evidence.parkFailed) {
+  const live = alive(restoring);
+  if (live && !exited) {
+    return;
+  }
+  const moving = pendingCwdMove(base, latest(base, launch));
+  if (handoffToken(evidence, live, (exited ?? restoring).token, moving) !== parkedToken) {
     throw new Error(
-      `This idle child exited without saving its exact working state (${path.join(dir, "park-failed.json")}). Nothing was restarted or admitted; messages for it stay queued. Inspect it, then delegate new work.`,
+      "Parked working state belongs to another actor generation; nothing was reopened.",
     );
   }
 }
@@ -775,7 +769,9 @@ function hasPendingCommands(dir: string): boolean {
     if (!command) {
       return false;
     }
-    // Command files are durable records. Only those without an admission still await the actor.
+    if (command.action === "run" && runCommandFenced(path.dirname(dir), command.runId)) {
+      return false;
+    }
     const admission = read(
       path.join(dir, "admissions", `${safeId(command.id)}.json`),
       admissionSchema,

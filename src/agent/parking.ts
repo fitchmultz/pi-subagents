@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { addAbortListener } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -19,14 +20,18 @@ import {
 import {
   actor as claimedActor,
   alive,
+  observeAlive,
+  parkFailure,
   pruneParkingOrphans,
   shell,
   shells,
   wakeActor,
+  type ActorIdentity,
 } from "./process.ts";
 import { pendingCwdMove } from "./run-state.ts";
 import {
   generation,
+  inspectPark,
   parkedAuthority,
   parkedFile,
   parkedPath,
@@ -424,6 +429,7 @@ export class Parking {
       hold.assertHeld();
       write(this.file, {
         token: this.token,
+        cwd: this.launch.cwd,
         state,
         digest: digest(state),
         sessionId: this.launch.sessionId,
@@ -512,6 +518,74 @@ function unavailableCwd(cwd: string): string | undefined {
   return undefined;
 }
 
+/** Watch before probing so readiness, adoption or exit during the probe can't be lost. */
+async function* watchWake(
+  identity: ActorIdentity,
+  signal: AbortSignal,
+  interruptSleep = signal,
+): AsyncGenerator<boolean> {
+  const wake = new Wake();
+  const watch = new DirectoryWatch(identity.directory, () => true, wake.raise);
+  const abort = addAbortListener(interruptSleep, wake.raise);
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      wake.take();
+      watch.ensure();
+      const [live] = await observeAlive([identity]);
+      signal.throwIfAborted();
+      yield live !== false;
+      // DirectoryWatch reconciles dropped hints without imposing a deadline on native startup.
+      await wake.sleep(200);
+    }
+  } finally {
+    abort[Symbol.dispose]();
+    watch.close();
+  }
+}
+
+/** A continuation needs an adopted cut or proof that a failed wake can hand it forward. */
+export async function awaitParkRestore(
+  base: string,
+  launch: Launch,
+  signal: AbortSignal,
+  waitBudget: AbortSignal,
+): Promise<string | undefined> {
+  signal.throwIfAborted();
+  const dir = conversation(base, launch);
+  const inspect = () => inspectPark(dir, claimedActor(base, launch));
+  let state = inspect();
+  while (state.restoring) {
+    const { restoring, parkedToken: originalToken } = state;
+    const interruptSleep = AbortSignal.any([signal, waitBudget]);
+    for await (const live of watchWake(restoring, signal, interruptSleep)) {
+      signal.throwIfAborted();
+      state = inspect();
+      if (
+        state.restoring?.token !== restoring.token ||
+        state.restoring.pid !== restoring.pid ||
+        state.parkedToken !== originalToken
+      ) {
+        break;
+      }
+      if (!live || state.evidence.exit !== undefined) {
+        parkFailure(base, launch, restoring);
+        return originalToken;
+      }
+      // Preflight may outlast the budget. Only a still-live owner of this cut needs more time.
+      if (waitBudget.aborted) {
+        throw new Error(
+          "The child is still restoring its parked state. No continuation was launched.",
+          {
+            cause: waitBudget.reason,
+          },
+        );
+      }
+    }
+  }
+  return state.parkedToken;
+}
+
 /** A spawned actor is only requested until its own readiness or exit is observed. */
 async function awaitWake(
   base: string,
@@ -519,35 +593,20 @@ async function awaitWake(
   signal: AbortSignal,
   legacy: boolean,
 ): Promise<void> {
-  const dir = conversation(base, launch);
   const identity = claimedActor(base, launch);
   if (!identity) {
     throw new Error("The wake returned without an observable actor claim.");
   }
-  const wake = new Wake();
-  const watch = new DirectoryWatch(dir, () => true, wake.raise);
-  try {
-    for (;;) {
-      signal.throwIfAborted();
-      wake.take();
-      watch.ensure();
-      const evidence = generation(dir, identity);
-      if (legacy && evidence.ready && !evidence.parkedFile) {
-        return;
-      }
-      const failure = wakeFailureReason(evidence, {
-        legacy,
-        actorAlive: alive(identity),
-        directory: dir,
-      });
-      if (failure !== undefined) {
-        throw new Error(failure);
-      }
-      // DirectoryWatch reconciles dropped hints without imposing a deadline on native startup.
-      await wake.sleep(200);
+  const directory = identity.directory;
+  for await (const actorAlive of watchWake(identity, signal)) {
+    const evidence = generation(directory, identity);
+    if (legacy && evidence.ready && !evidence.parkedFile) {
+      return;
     }
-  } finally {
-    watch.close();
+    const failure = wakeFailureReason(evidence, { legacy, actorAlive, directory });
+    if (failure !== undefined) {
+      throw new Error(failure);
+    }
   }
 }
 

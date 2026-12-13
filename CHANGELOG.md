@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Failed children no longer replay their prompts on wake. Resuming after a project move or Pi update keeps the correct project, model and installed package.
+- Hosted reasoning deadlines now report failure on expiry. Continuing the child in persistent mode renews its deadline.
+
 ## 0.52.110 - 2026-12-13
 
 <!-- npm-release:unreleased:start -->

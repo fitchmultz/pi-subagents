@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import childProcess, { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
@@ -11,7 +12,9 @@ import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { generation, handoffToken, recordWakeFailure } from "../../src/agent/generation.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
-import { Parking } from "../../src/agent/parking.ts";
+import { awaitParkRestore, Parking } from "../../src/agent/parking.ts";
+import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
+import { pendingCwdMove, readRunState } from "../../src/agent/run-state.ts";
 import {
   actor,
   ensureActor,
@@ -20,7 +23,15 @@ import {
   pruneParkingSnapshots,
   wakeActor,
 } from "../../src/agent/process.ts";
-import { enqueue, launchAt, ownerDirectory, successor, write } from "../../src/agent/storage.ts";
+import {
+  enqueue,
+  latest,
+  launchAt,
+  list,
+  ownerDirectory,
+  successor,
+  write,
+} from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { until } from "../support/single-agent-runtime.ts";
 
@@ -34,6 +45,21 @@ function fixture(t: TestContext) {
   fs.mkdirSync(runDir, { recursive: true });
   const launch = { ...usageLaunch(path.join(runDir, "child.jsonl")), agentDir, cwd };
   return { agentDir, base, cwd, launch, runDir };
+}
+
+function resume(base: string, launch: Launch, persistent = false, signal?: AbortSignal) {
+  return executeOwnerRuns(
+    {
+      base,
+      owner: launch.owner,
+      shutdown: new AbortController().signal,
+      activeOverseer: () => null,
+      scanCompletions: () => undefined,
+      report: () => undefined,
+    },
+    { action: "continue", id: launch.id, prompt: "next task", persistent },
+    signal,
+  );
 }
 
 function parkedFixture(
@@ -198,6 +224,10 @@ nodeTest(
     assert.equal(failure?.journalOpened, true);
     assert.equal(failure.beforeOpen, undefined);
     assert.throws(() => parkFailure(base, next, failed), /another actor generation/);
+    const published = list(base);
+    await assert.rejects(resume(base, next), /another actor generation/);
+    assert.deepEqual(list(base), published);
+    assert.equal(fs.existsSync(path.join(base, next.id, "successor.json")), false);
 
     // Older runners omitted both fields. Even a caller holding the root must check the latest move.
     write(path.join(runDir, `wake-failure-${failed.token}.json`), {
@@ -205,9 +235,348 @@ nodeTest(
       reason: failure.reason,
     });
     assert.throws(() => parkFailure(base, launch, failed), /another actor generation/);
-    await assert.rejects(wakeActor(base, launch), /No parked working state/);
+    await assert.rejects(resume(base, next), /another actor generation/);
+    assert.deepEqual(list(base), published);
+    await assert.rejects(wakeActor(base, launch), /another actor generation/);
     assert.ok(fs.existsSync(parked.authority));
     assert.ok(fs.existsSync(parked.state));
+  },
+);
+
+nodeTest("a ready actor that failed adoption cannot strand a queued successor", async (t) => {
+  const { base, launch, runDir } = fixture(t);
+  const parked = parkedFixture(runDir, launch);
+  fs.writeFileSync(launch.sessionFile, "");
+  const failed = { ...ownIdentity(), token: "failed" };
+  write(path.join(runDir, "actor.lock/process.json"), failed);
+  write(path.join(runDir, "exit-failed.json"), {
+    pid: failed.pid,
+    code: 1,
+    signal: null,
+    at: Date.now(),
+  });
+  write(path.join(runDir, "ready.json"), { token: failed.token });
+  recordWakeFailure(runDir, failed.token, "cannot adopt", {
+    previous: parked.token,
+    journalOpened: false,
+  });
+  await assert.rejects(resume(base, launch), /another actor generation/);
+  assert.deepEqual(list(base), [launch.id]);
+  assert.equal(fs.existsSync(path.join(runDir, "commands")), false);
+});
+
+function restoringFixture(t: TestContext) {
+  const { base, launch, runDir } = fixture(t);
+  const parked = parkedFixture(runDir, launch);
+  fs.writeFileSync(launch.sessionFile, "");
+  const current = { ...ownIdentity(), token: "restoring" };
+  const claim = path.join(runDir, "actor.lock/process.json");
+  write(claim, current);
+  write(path.join(runDir, "ready.json"), { token: parked.token });
+  const probe = t.mock.method(process, "kill");
+  const probes = () =>
+    probe.mock.calls.filter(({ arguments: [pid, signal] }) => pid === current.pid && signal === 0)
+      .length;
+  const publishExit = () =>
+    write(path.join(runDir, `exit-${current.token}.json`), {
+      pid: current.pid,
+      code: 1,
+      signal: null,
+      at: Date.now(),
+    });
+  return { base, launch, runDir, parked, current, claim, probes, publishExit };
+}
+
+for (const outcome of ["adopt", "exit", "cancel"] as const) {
+  nodeTest(`a continuation waits for an Intercom restore: ${outcome}`, async (t) => {
+    const { base, launch, runDir, parked, current, claim, probes, publishExit } =
+      restoringFixture(t);
+    const controller = new AbortController();
+    const timeout = t.mock.method(AbortSignal, "timeout");
+    const pending = resume(base, launch, false, controller.signal);
+    await until(() => probes() > 0, "the continuation checks the live restore claim");
+    assert.deepEqual(list(base), [launch.id]);
+    if (outcome === "adopt") {
+      const previous = probes();
+      write(claim, {
+        ...current,
+        cwd: launch.cwd,
+        trusted: launch.trusted,
+        model: {
+          provider: launch.provider,
+          id: launch.model,
+          api: "faux",
+          compat: { supportsPersistentMode: false },
+        },
+        hostedDeadline: false,
+      });
+      write(path.join(runDir, "ready.json"), { token: current.token });
+      await until(() => probes() > previous, "a slow wake still owns its cut after readiness");
+      assert.deepEqual(list(base), [launch.id]);
+      fs.unlinkSync(parked.authority);
+      await pending;
+      assert.deepEqual(
+        timeout.mock.calls.map((call) => call.arguments),
+        [[60_000]],
+      );
+      assert.equal(list(base).length, 2);
+      assert.equal(actor(base, launch)?.token, current.token);
+      return;
+    }
+    if (outcome === "exit") {
+      // No failure receipt authorizes handing the old cut to another worker.
+      publishExit();
+      await assert.rejects(pending, /another actor generation/);
+    } else {
+      controller.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+    }
+    assert.deepEqual(list(base), [launch.id]);
+    assert.equal(fs.existsSync(path.join(runDir, "successor.json")), false);
+    assert.equal(fs.existsSync(path.join(runDir, "commands")), false);
+  });
+}
+
+nodeTest("a hung startup releases the continuation lock without disturbing the wake", async (t) => {
+  // An awaited startup hook keeps this live claim and the previous cut, without readiness.
+  const { base, launch, runDir, parked, current, probes } = restoringFixture(t);
+  const authority = fs.readFileSync(parked.authority);
+  const snapshot = fs.readFileSync(parked.state);
+  const budgets: AbortController[] = [];
+  t.mock.method(AbortSignal, "timeout", (ms: number) => {
+    assert.equal(ms, 60_000);
+    const budget = new AbortController();
+    budgets.push(budget);
+    return budget.signal;
+  });
+  const second = new AbortController();
+  const expired = assert.rejects(resume(base, launch, false, t.signal), {
+    message: "The child is still restoring its parked state. No continuation was launched.",
+  });
+  await until(() => probes() > 0, "the first request observes the hung startup");
+  const cancelled = new Error("caller cancelled the retry");
+  const queued = assert.rejects(
+    resume(base, launch, false, second.signal),
+    (error) => error === cancelled,
+  );
+  const budget = budgets[0];
+  assert.ok(budget);
+  const previous = probes();
+  budget.abort(new DOMException("expired", "TimeoutError"));
+  await expired;
+  await until(
+    () => budgets.length === 2 && probes() > previous,
+    "the queued retry acquires the same successor lock and observes the wake",
+  );
+  const retryBudget = budgets[1];
+  assert.ok(retryBudget);
+  second.abort(cancelled);
+  retryBudget.abort(new DOMException("expired", "TimeoutError"));
+  await queued;
+  assert.equal(actor(base, launch)?.token, current.token);
+  assert.deepEqual(fs.readFileSync(parked.authority), authority);
+  assert.deepEqual(fs.readFileSync(parked.state), snapshot);
+  assert.deepEqual(list(base), [launch.id]);
+  assert.equal(fs.existsSync(path.join(runDir, "successor.json")), false);
+  assert.equal(fs.existsSync(path.join(runDir, "commands")), false);
+  assert.equal(fs.existsSync(path.join(runDir, `stopping-${current.token}.json`)), false);
+});
+
+nodeTest("an exit receipt during the final live probe wins over an expired budget", async (t) => {
+  const { base, launch, runDir, parked, current, probes, publishExit } = restoringFixture(t);
+  recordWakeFailure(runDir, current.token, "startup failed", {
+    previous: parked.token,
+    journalOpened: false,
+  });
+  const pending = awaitParkRestore(base, launch, t.signal, AbortSignal.abort());
+  // The probe has checked for an exit and found the live test PID. Publish before it resumes.
+  assert.equal(probes(), 1);
+  publishExit();
+  assert.equal(await pending, parked.token);
+});
+
+nodeTest("slow preflight cannot time out a dead wake's valid handoff", async (t) => {
+  const { base, launch, runDir, parked, current, publishExit } = restoringFixture(t);
+  const saved = generation(runDir, current).parked;
+  assert.ok(saved);
+  // A pending project move preflights the journal on both hosts. The failed wake
+  // never opened it and left its claim and exact handoff on disk.
+  write(parked.authority, { ...saved, cwd: launch.agentDir });
+  recordWakeFailure(runDir, current.token, "startup failed", {
+    previous: parked.token,
+    journalOpened: false,
+  });
+  publishExit();
+  write(launch.sessionFile, {
+    type: "session",
+    version: 3,
+    id: launch.sessionId,
+    timestamp: new Date().toISOString(),
+    cwd: launch.cwd,
+  });
+  const extensions = path.join(launch.agentDir, "extensions");
+  fs.mkdirSync(extensions);
+  fs.writeFileSync(
+    path.join(extensions, "offline.js"),
+    `
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+export default function fixture(pi) {
+  const provider = fauxProvider({provider: "p", models: [{id: "selected", reasoning: false}]});
+  provider.setResponses([fauxAssistantMessage("continued")]);
+  pi.registerProvider(provider.provider);
+}
+`,
+  );
+  const attachment = path.join(base, "attachment.json");
+  const owner = { ...ownIdentity(), generation: "parent" };
+  write(attachment, { ...owner, attached: true });
+  const budget = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => budget.signal);
+  const open = fs.createReadStream;
+  t.mock.method(fs, "createReadStream", (...args: Parameters<typeof open>) => {
+    const stream = open(...args);
+    if (args[0] === launch.sessionFile) {
+      stream.once("open", () => budget.abort(new DOMException("expired", "TimeoutError")));
+    }
+    return stream;
+  });
+  syncBuiltinESMExports();
+  try {
+    await resume(base, launch);
+    assert.equal(budget.signal.aborted, true);
+    const next = latest(base, launch);
+    assert.notEqual(next.id, launch.id);
+    await until(() => readRunState(base, next).kind === "settled", "the replacement completes");
+    const state = readRunState(base, next);
+    assert.ok(state.kind === "settled");
+    assert.equal(state.result.status, "completed", state.result.error);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    write(attachment, { ...owner, attached: false });
+    const worker = actor(base, launch);
+    if (worker && worker.token !== current.token) {
+      await until(() => generation(runDir, worker).exit !== undefined, "the replacement exits");
+    }
+  }
+});
+
+nodeTest(
+  "waiting for an external restoring actor never runs synchronous ps",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const { base, launch, runDir } = fixture(t);
+    parkedFixture(runDir, launch);
+    fs.writeFileSync(launch.sessionFile, "");
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    await once(child, "spawn");
+    const exited = once(child, "exit");
+    t.after(async () => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      child.stdin.end();
+      await exited;
+    });
+    assert.ok(child.pid !== undefined);
+    const current = { ...ownIdentity(child.pid), token: "restoring" };
+    assert.notEqual(current.identity, "unverified");
+    write(path.join(runDir, "actor.lock/process.json"), current);
+    const blocking = t.mock.method(childProcess, "execFileSync");
+    const observing = t.mock.method(childProcess, "execFile");
+    const watching = t.mock.method(fs, "watch");
+    syncBuiltinESMExports();
+    const controller = new AbortController();
+    const pending = resume(base, launch, false, controller.signal);
+    try {
+      await until(
+        () => observing.mock.callCount() + blocking.mock.callCount() >= 2,
+        "the continuation rechecks the live claim",
+      );
+    } finally {
+      controller.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+    }
+    assert.equal(blocking.mock.callCount(), 0);
+    assert.ok(watching.mock.calls.some(({ arguments: [directory] }) => directory === runDir));
+    assert.deepEqual(list(base), [launch.id]);
+  },
+);
+
+for (const parking of [false, true]) {
+  nodeTest(
+    `a ready pre-persistent resident refuses persistent mode (parking: ${parking})`,
+    async (t) => {
+      const { base, launch, runDir } = fixture(t);
+      fs.writeFileSync(launch.sessionFile, "");
+      write(path.join(runDir, "launch.json"), launch);
+      write(path.join(runDir, "result.json"), {
+        id: launch.id,
+        owner: launch.owner,
+        status: "completed",
+        endedAt: Date.now(),
+      });
+      write(path.join(runDir, "actor.lock/process.json"), {
+        ...ownIdentity(),
+        token: "old",
+        cwd: launch.cwd,
+      });
+      write(path.join(runDir, "ready.json"), { token: "old" });
+      if (parking) {
+        write(path.join(runDir, "actor.lock/parking.json"), {});
+      }
+      await assert.rejects(resume(base, launch, true), /resident child.*persistent mode support/);
+      assert.deepEqual(list(base), [launch.id]);
+      assert.equal(fs.existsSync(path.join(runDir, "successor.json")), false);
+      assert.equal(fs.existsSync(path.join(runDir, "commands")), false);
+    },
+  );
+}
+
+nodeTest(
+  "a settled startup failure cannot turn an unadmitted move into a same-project wake",
+  async (t) => {
+    const { agentDir, base, launch, runDir } = fixture(t);
+    const parked = parkedFixture(runDir, launch);
+    const move = successor(base, launch, "move", { cwd: agentDir });
+    assert.ok(move);
+    write(path.join(base, move.id, "result.json"), {
+      id: move.id,
+      owner: move.owner,
+      status: "failed",
+      endedAt: Date.now(),
+    });
+    const retry = successor(base, move, "retry");
+    assert.ok(retry);
+    const sdk = await loadSDK(packageRoot());
+    fs.writeFileSync(
+      launch.sessionFile,
+      JSON.stringify({
+        type: "session",
+        version: 3,
+        id: launch.sessionId,
+        timestamp: new Date().toISOString(),
+        cwd: launch.cwd,
+      }) + "\n",
+    );
+    for (const cwd of [undefined, launch.cwd]) {
+      write(parked.authority, {
+        token: parked.token,
+        state: parked.state,
+        digest: "digest",
+        sessionId: launch.sessionId,
+        leafId: null,
+        cwd,
+      });
+      assert.equal(pendingCwdMove(base, move, move), true);
+      assert.equal(pendingCwdMove(base, retry), true);
+      await assert.rejects(wakeActor(base, retry), /No parked working state/);
+      const parking = new Parking(base, retry, "retry", sdk);
+      assert.equal(parking.open().getCwd(), agentDir);
+      assert.equal(parking.saved, undefined);
+    }
   },
 );
 

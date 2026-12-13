@@ -8,6 +8,7 @@ import type { DelegateInput } from "./tool-schemas.ts";
 import { loadHostAI, loadSDK, packageRoot, runtimeEntry } from "./host.ts";
 import {
   assertFixedMode,
+  assertLaunchModel,
   assertPersistentModel,
   assertReasoningChoice,
   hasHostedDeadline,
@@ -16,7 +17,7 @@ import {
 import { preflight, selectedModel, type ModelContext } from "./preflight.ts";
 import { generation, parkedFile } from "./generation.ts";
 import { pendingCwdMove } from "./run-state.ts";
-import { inspectActorClaim } from "./process.ts";
+import { actor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import { captureOwnerContext } from "./overseer.ts";
 import { conversation, runDirectory, write } from "./storage.ts";
@@ -385,16 +386,26 @@ export async function prepareHeadlessLaunch(options: {
 }
 
 function residentWorker(base: string, launch: Launch) {
+  const current = actor(base, launch);
+  if (!current) {
+    return;
+  }
+  const state = generation(current.directory, current);
+  if (!state.ready || state.stopping) {
+    return;
+  }
+  // Read the advertised model after readiness, never from spawn's bare claim.
   const claim = inspectActorClaim(base, launch);
-  if (claim.kind !== "actor-live") {
+  if (!possiblyLive(claim) || claim.process?.token !== current.token) {
     return;
   }
-  const { cwd, trusted } = claim.process;
-  if (cwd === undefined || !sameDirectory(cwd, launch.cwd) || trusted !== launch.trusted) {
+  const { cwd } = claim.process;
+  if (cwd !== undefined && !sameDirectory(cwd, launch.cwd)) {
     return;
   }
-  const state = generation(conversation(base, launch), claim.process);
-  return state.ready && !state.stopping && !state.parking ? claim.process : undefined;
+  // Parking can roll back when a command arrives. Keep the legacy guard even
+  // when we cannot rely on the resident's model for preflight.
+  return { stable: claim.kind === "actor-live" && !state.parking, process: claim.process };
 }
 
 // The native journal is JSONL. Check the raw bytes first; only a possible deadline
@@ -419,19 +430,26 @@ async function mayHaveDeadline(file: string, signal: AbortSignal | undefined): P
 
 async function validateResident(base: string, launch: Launch): Promise<boolean> {
   const resident = residentWorker(base, launch);
-  if (resident?.model) {
-    const { model, hostedDeadline } = resident;
-    if (model.provider !== launch.provider || model.id !== launch.model) {
-      throw new Error("Continuation model snapshot changed unexpectedly.");
-    }
-    if (launch.persistent === true) {
-      assertPersistentModel(await loadSDK(launch.sdk), await loadHostAI(launch.sdk), model);
-      return true;
-    }
-    if (hostedDeadline !== undefined) {
-      assertFixedMode(hostedDeadline);
-      return true;
-    }
+  if (!resident) {
+    return false;
+  }
+  const { cwd, trusted, model, hostedDeadline } = resident.process;
+  if (launch.persistent === true && !model) {
+    throw new Error(
+      "The resident child has not advertised persistent mode support. Stop it and continue after it exits.",
+    );
+  }
+  if (!resident.stable || cwd === undefined || trusted !== launch.trusted || !model) {
+    return false;
+  }
+  assertLaunchModel(launch, model);
+  if (launch.persistent === true) {
+    assertPersistentModel(await loadSDK(launch.sdk), await loadHostAI(launch.sdk), model);
+    return true;
+  }
+  if (hostedDeadline !== undefined) {
+    assertFixedMode(hostedDeadline);
+    return true;
   }
   return false;
 }
@@ -446,10 +464,15 @@ export async function assertContinuationMode(
   if (await validateResident(base, launch)) {
     return;
   }
-  if (launch.persistent !== true && !(await mayHaveDeadline(launch.sessionFile, signal))) {
+  const dir = conversation(base, launch);
+  const restore = parkedFile(dir) && !pendingCwdMove(base, launch, predecessor);
+  if (
+    !restore &&
+    launch.persistent !== true &&
+    !(await mayHaveDeadline(launch.sessionFile, signal))
+  ) {
     return;
   }
-  const dir = conversation(base, launch);
   await preflight(
     launch,
     {
@@ -460,7 +483,7 @@ export async function assertContinuationMode(
       persistent: launch.persistent === true,
       sessionFile: launch.sessionFile,
       sessionId: launch.sessionId,
-      ...(parkedFile(dir) && !pendingCwdMove(base, launch, predecessor) ? { parkedDir: dir } : {}),
+      ...(restore ? { parkedDir: dir } : {}),
     },
     signal,
   );

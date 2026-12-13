@@ -240,6 +240,52 @@ await assert.rejects(next.load(), /Not a Pi SDK package/);
     assert.equal(result.status, 0, result.stderr);
   });
 
+  nodeIt("only a previously verified SDK override can recover after deletion", (t) => {
+    const installed = createFakePackage(
+      t,
+      JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+    );
+    const boot = path.join(path.dirname(installed), "boot-sdk");
+    fs.symlinkSync(installed, boot, "dir");
+    const probe = `
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { packageRoot, loadSDK, rememberSDK } from "./src/agent/host.ts";
+const [installed, boot] = process.argv.slice(1);
+fs.unlinkSync(boot);
+const afterBoot = packageRoot();
+delete process.env.PI_PACKAGE_DIR;
+const available = packageRoot();
+assert.equal(afterBoot, available);
+const removed = installed + "-pruned";
+process.env.PI_PACKAGE_DIR = removed;
+assert.throws(packageRoot, {message: "PI_PACKAGE_DIR is not a Pi SDK."});
+const fresh = await import("./src/agent/host.ts?fresh");
+assert.throws(fresh.packageRoot, {message: "PI_PACKAGE_DIR is not a Pi SDK."});
+fs.symlinkSync(installed, removed, "dir");
+assert.equal(packageRoot(), removed);
+fs.unlinkSync(removed);
+assert.equal(packageRoot(), available);
+fs.mkdirSync(removed);
+assert.throws(packageRoot, /not a Pi SDK/);
+fs.rmdirSync(removed);
+delete process.env.PI_PACKAGE_DIR;
+rememberSDK({getPackageDir: () => removed});
+assert.equal((await loadSDK(installed)).source, "unbundled-index");
+`;
+    const result = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", probe, installed, boot],
+      {
+        cwd: REPO_ROOT,
+        env: { ...process.env, PI_PACKAGE_DIR: boot },
+        encoding: "utf8",
+        timeout: 30000,
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
   nodeIt("still reuses rememberSDK() when PI_PACKAGE_DIR is unset and root matches", async (t) => {
     const pkgRoot = createFakePackage(
       t,

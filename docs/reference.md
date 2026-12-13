@@ -160,6 +160,9 @@ Use `persistent: true` to switch a supported child to persistent mode.
 To switch back, pass `persistent: false`. This restores the saved effort unless
 you also pass `thinking` to choose a new one. A public OpenAI server deadline can require
 persistent mode for the current context; start a fresh child in that case.
+An exhausted hosted deadline ends the run as failed. Continue in persistent
+mode to renew the deadline for the new prompt. The failed prompt is not replayed.
+If a resident worker predates persistent mode, stop it before switching modes.
 Omit `cwd` to keep the child's `change_dir` selection. Passing `cwd` explicitly
 selects that directory even when it matches the original launch directory.
 A move to another project directory replaces the resident actor before the new prompt runs.
@@ -206,6 +209,9 @@ This is a historical failure, not a claim about the child's current state. A
 later active message requests another wake. After `pi update`, child launches and
 wakes use the selected Git package. If a wake failed before the child became
 ready, retry `agent_runs continue` to resume from the intact saved state.
+A failed startup never replays its prompt on an Intercom wake. If the failed
+worker opened the journal for a directory move or already published readiness,
+the old snapshot cannot be handed off. The refusal leaves the run chain unchanged.
 The saved working directory must be
 available; no other directory is substituted. A pre-existing ambiguous actor
 claim still requires inspection and is not removed automatically. Official Pi

@@ -14,7 +14,8 @@ import {
 import { assertReasoningChoice } from "./persistent.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { serializeLocalOwnership } from "./ownership-lock.ts";
-import { ensureActor, inspectActorClaim, parkFailure, possiblyLive } from "./process.ts";
+import { awaitParkRestore } from "./parking.ts";
+import { ensureActor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
@@ -39,6 +40,10 @@ import { renderInspection, renderInventory, renderReceipt, type ToolReply } from
 
 const CONTINUE_PROMPT_REQUIRED =
   'continue requires the entire new prompt. Pass prompt or use action: "inspect" to check whether the run is paused at a checkpoint.';
+// One continue request holds the predecessor's local successor lock across both
+// restore checks. Give it one minute to wait for an existing wake to adopt its cut
+// so a stuck startup hook cannot block every retry. The wake itself has no deadline.
+const CONTINUATION_RESTORE_WAIT_MS = 60_000;
 const LAUNCH_ACCEPTED_NOTE =
   "Launch accepted, not completion or native receipt publication. Completion arrives as a notification; do other work or end the turn instead of polling.";
 
@@ -300,20 +305,14 @@ function existingSuccessor(ownerCtx: OwnerRunContext, winner: Launch, input: Run
   return renderReceipt(ownerCtx.base, winner, ownerCtx.ctx, { receipt: "existing-successor" });
 }
 
-async function continueSettled(
+async function continuationTarget(
   ownerCtx: OwnerRunContext,
   launch: Launch,
-  input: RunsInput & { prompt: string },
+  input: RunsInput,
   signal: AbortSignal,
-): Promise<ToolReply> {
-  signal.throwIfAborted();
-  const { base, shutdown, ctx } = ownerCtx;
-  const current = latest(base, launch);
-  if (current.id !== launch.id) {
-    return existingSuccessor(ownerCtx, current, input);
-  }
+) {
+  const { base, ctx } = ownerCtx;
   const targetCwd = resolveContinuationCwd(ownerCtx, launch, input);
-  parkFailure(base, launch);
   const cwdChanged = targetCwd !== undefined && targetCwd !== launch.cwd;
   const trusted = cwdChanged
     ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
@@ -329,7 +328,34 @@ async function continueSettled(
     signal,
     launch,
   );
+  return { targetCwd, trusted, cwdChanged };
+}
+
+async function continueSettled(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  input: RunsInput & { prompt: string },
+  signal: AbortSignal,
+): Promise<ToolReply> {
   signal.throwIfAborted();
+  const { base, shutdown, ctx } = ownerCtx;
+  const current = latest(base, launch);
+  if (current.id !== launch.id) {
+    return existingSuccessor(ownerCtx, current, input);
+  }
+  const budget = AbortSignal.timeout(CONTINUATION_RESTORE_WAIT_MS);
+  let target: Awaited<ReturnType<typeof continuationTarget>>;
+  for (;;) {
+    const before = await awaitParkRestore(base, launch, signal, budget);
+    target = await continuationTarget(ownerCtx, launch, input, signal);
+    // An Intercom wake can start, finish or fail during async model preflight.
+    const after = await awaitParkRestore(base, launch, signal, budget);
+    signal.throwIfAborted();
+    if (before === after) {
+      break;
+    }
+  }
+  const { targetCwd, trusted, cwdChanged } = target;
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
     cwd: targetCwd,

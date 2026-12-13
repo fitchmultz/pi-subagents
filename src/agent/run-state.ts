@@ -1,4 +1,6 @@
+import * as fs from "node:fs";
 import * as path from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   admissionSchema,
   escalationResolutionSchema,
@@ -13,7 +15,9 @@ import {
 import { checkpointKindLabel } from "./overseer-evidence.ts";
 import { readEscalation } from "./overseer-pause.ts";
 import { sameDirectory } from "./cwd.ts";
-import { conversation, launchAt, read, runDirectory } from "./storage.ts";
+import { parkedAuthority } from "./generation.ts";
+import { deadlineExceeded } from "./persistent.ts";
+import { conversation, read, runDirectory, savedLaunch } from "./storage.ts";
 
 type Admission = "pending" | "admitted";
 export type RunState =
@@ -55,6 +59,43 @@ export function persistentLabel(elapsed?: string): string {
   return elapsed === undefined ? "persistent" : `persistent · ${elapsed} elapsed`;
 }
 
+export function runOutcome(
+  stopping: boolean,
+  message: AssistantMessage | undefined,
+  error: string | undefined,
+): Pick<Result, "status" | "error"> {
+  const failure = error ?? terminalError(message);
+  // A checkout refusal aborts Pi before the request, but is still a failure.
+  const stopped = stopping || (error === undefined && message?.stopReason === "aborted");
+  const outcome = failure !== undefined || message?.stopReason === "error" ? "failed" : "completed";
+  return {
+    status: stopped ? "stopped" : outcome,
+    ...(failure !== undefined ? { error: failure } : {}),
+  };
+}
+
+function terminalError(message: AssistantMessage | undefined): string | undefined {
+  if (!message) {
+    return "Native run produced no terminal assistant message.";
+  }
+  if (deadlineExceeded(message)) {
+    return "Persistent deadline reached. Continue the run in persistent mode to renew it.";
+  }
+  return (
+    message.errorMessage ??
+    (message.stopReason === "length" ? "The model reached its output limit." : undefined)
+  );
+}
+
+/** A startup failure can settle without an admission. Neither terminal nor superseded
+ * commands may be replayed by a later wake or keep an expired snapshot alive. */
+export function runCommandFenced(base: string, id: string): boolean {
+  const dir = runDirectory(base, id);
+  return (
+    fs.existsSync(path.join(dir, "result.json")) || fs.existsSync(path.join(dir, "successor.json"))
+  );
+}
+
 /** Admission and result publication are separate durable facts. */
 export function runAdmission(base: string, launch: Launch): Admission {
   const admission = read(
@@ -64,17 +105,24 @@ export function runAdmission(base: string, launch: Launch): Admission {
   return admission?.id === launch.id && admission.action === "run" ? "admitted" : "pending";
 }
 
-/** Before publication the current launch is the prospective predecessor. On retry
- * and open, the saved predecessor matters only until the move is admitted. */
+/** A failed startup can have a result without ever adopting the new project.
+ * Older cuts did not record cwd; follow the chain back to the last admitted launch. */
 export function pendingCwdMove(base: string, launch: Launch, predecessor?: Launch): boolean {
-  if (predecessor) {
-    return !sameDirectory(predecessor.cwd, launch.cwd);
+  let source = predecessor ?? launch;
+  const parked = parkedAuthority(conversation(base, launch));
+  const seen = new Set<string>();
+  while (source.predecessor !== undefined && source.id !== source.rootId) {
+    if (seen.has(source.id)) {
+      throw new Error("Cyclic saved continuation.");
+    }
+    seen.add(source.id);
+    const previous = savedLaunch(base, source.predecessor, launch.owner);
+    if (!parked || parked.cwd !== undefined || runAdmission(base, source) === "admitted") {
+      break;
+    }
+    source = previous;
   }
-  if (launch.predecessor === undefined || launch.rootId === launch.id) {
-    return false;
-  }
-  const previous = launchAt(base, launch.predecessor, launch.owner);
-  return !sameDirectory(previous.cwd, launch.cwd) && runAdmission(base, launch) === "pending";
+  return parked !== undefined && !sameDirectory(parked.cwd ?? source.cwd, launch.cwd);
 }
 
 export function runState(result: Result | undefined, admission: Admission): RunState {

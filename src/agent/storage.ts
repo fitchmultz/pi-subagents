@@ -131,7 +131,7 @@ export function withRuntime(
   launch: Launch,
   sdk = tryAvailableSDKRoot(launch.sdk) ?? launch.sdk,
 ): Launch {
-  const stable = stableManagedGitPath(launch.entry);
+  const stable = stableManagedGitPath(launch.entry, true);
   // Leave SDK errors to the worker, after it captures the parked generation.
   return {
     ...launch,

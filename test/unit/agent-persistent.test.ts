@@ -6,15 +6,18 @@ import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
+  AgentSession,
   createAgentSessionFromServices,
   createAgentSessionServices,
   ProjectTrustStore,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
-import { assertContinuationMode } from "../../src/agent/launch.ts";
-import { inspectActorClaim } from "../../src/agent/process.ts";
-import { launchAt, list, ownerDirectory, write } from "../../src/agent/storage.ts";
+import { assertContinuationMode, prepareHeadlessLaunch } from "../../src/agent/launch.ts";
+import { generation, parkedAuthority } from "../../src/agent/generation.ts";
+import { actor, inspectActorClaim, ownIdentity, wakeActor } from "../../src/agent/process.ts";
+import { enqueue, launchAt, list, ownerDirectory, write } from "../../src/agent/storage.ts";
+import type { Launch } from "../../src/agent/contracts.ts";
 import { renderInspection, renderInventory } from "../../src/agent/view.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { json, text, textAt } from "../support/assertions.ts";
@@ -98,6 +101,14 @@ import fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { createFauxCore, createProvider, fauxAssistantMessage, getCurrentTools } from "@earendil-works/pi-ai";
 export default function fixture(pi) {
+  if (!${project} && process.env.PI_INTERCOM_PARENT_SESSION_ID) {
+    const now = performance.now.bind(performance);
+    let start;
+    performance.now = () => {
+      if (start === undefined && fs.existsSync("park-" + process.pid)) start = now();
+      return start === undefined ? now() : start + (now() - start) * 1000;
+    };
+  }
   if (${project}) {
     globalThis.__LEAKED = true;
     if (!process.env.PI_INTERCOM_PARENT_SESSION_ID ||
@@ -107,8 +118,18 @@ export default function fixture(pi) {
     pi.on("session_before_compact", ({ preparation }) => ({
       compaction: { ...preparation, summary: "Compacted by the fixture" },
     }));
+    pi.on("input", event => {
+      if (event.text === "Handle locally") {
+        fs.writeFileSync("handled", "");
+        return { action: "handled" };
+      }
+    });
     pi.on("session_start", (_, ctx) => {
       const watcher = fs.watch(".", (_, file) => {
+        if (file === "wake" && fs.existsSync(file)) {
+          fs.unlinkSync(file);
+          pi.sendMessage({customType: "wake", content: "Independent turn", display: false}, {triggerTurn: true});
+        }
         if (file === "compact" && fs.existsSync(file)) {
           fs.unlinkSync(file);
           pi.sendMessage({customType: "tail", content: "Kept after compaction", display: false});
@@ -143,9 +164,19 @@ export default function fixture(pi) {
         persistent: options.persistent === true,
         thinking: options.reasoning,
         clock: tools.some(t => t.name === "clock"),
+        renewed: options.renewPersistentDeadline || undefined,
       }));
       if (provider === "project-only") {
         reply.persistentDeadline = { deadline: "2030-01-01T00:00:00Z", reason: "activated" };
+        if (fs.existsSync("handled")) {
+          fs.unlinkSync("handled");
+          fs.writeFileSync("wake-renewal", String(options.renewPersistentDeadline === true));
+        }
+        if (fs.existsSync("expire")) {
+          fs.unlinkSync("expire");
+          reply.stopReason = "length";
+          reply.rawStopReason = "incomplete.reasoning_deadline_exceeded";
+        }
       }
       return reply;
     }));
@@ -160,6 +191,102 @@ export default function fixture(pi) {
 }
 `,
   );
+}
+
+nodeTest(
+  "headless Overseer preserves a suffix equal to the global default over per-model effort",
+  async () => {
+    const cwd = fs.mkdtempSync(path.join(text(process.env.HOME), "overseer-"));
+    const agentDir = path.join(cwd, "agent");
+    installProvider(agentDir);
+    write(path.join(agentDir, "settings.json"), {
+      defaultThinkingLevel: "medium",
+      modelThinkingLevels: { [astra]: "high" },
+      subagents: { overseer: { enabled: true, model: `${astra}:medium` } },
+    });
+    const launch = await prepareHeadlessLaunch({
+      base: cwd,
+      owner: "agy",
+      agentDir,
+      executionCwd: cwd,
+      input: { prompt: "Check" },
+    });
+    assert.equal(launch.thinking, "medium");
+    const perModel = await prepareHeadlessLaunch({
+      base: cwd,
+      owner: "agy",
+      agentDir,
+      executionCwd: cwd,
+      input: { prompt: "Check", model: astra },
+    });
+    assert.equal(perModel.thinking, "high");
+  },
+);
+
+nodeTest("a bare starting claim defers persistent preflight to the target model", async () => {
+  const base = fs.mkdtempSync(path.join(text(process.env.HOME), "starting-"));
+  const agentDir = path.join(base, "agent");
+  installProvider(agentDir);
+  const launch = await prepareHeadlessLaunch({
+    base,
+    owner: "parent",
+    agentDir,
+    executionCwd: base,
+    input: { prompt: "Check", model: astra },
+  });
+  const dir = path.join(base, launch.rootId);
+  write(path.join(dir, "ready.json"), { token: "previous" });
+  write(path.join(dir, "actor.lock/process.json"), { ...ownIdentity(), token: "starting" });
+  const check = assertContinuationMode(base, { ...launch, persistent: true });
+  if (typeof Reflect.get(AgentSession.prototype, "setPersistent") === "function") {
+    await check;
+  } else {
+    await assert.rejects(check, { message: hostError });
+  }
+});
+
+async function parkResident(base: string, launch: Launch): Promise<void> {
+  const current = actor(base, launch);
+  assert.ok(current);
+  fs.writeFileSync(path.join(launch.cwd, `park-${current.pid}`), "");
+  await until(() => generation(current.directory, current).exit !== undefined, "idle worker parks");
+  assert.equal(parkedAuthority(current.directory)?.cwd, launch.cwd);
+}
+
+async function failedModeChange(
+  base: string,
+  launch: Launch,
+  resume: () => Promise<string>,
+): Promise<void> {
+  await parkResident(base, launch);
+  const dir = path.join(base, launch.rootId);
+  const marker = path.join(dir, "cwd-initialized.json");
+  const journal = fs.readFileSync(launch.sessionFile);
+  const saved = fs.readFileSync(marker);
+  write(marker, {});
+  const id = text(json(await resume()).id);
+  const failed = actor(base, launch);
+  assert.ok(failed);
+  await until(
+    () => generation(dir, failed).exit !== undefined,
+    "failed worker exits before adoption",
+  );
+  assert.equal(generation(dir, failed).wakeFailure?.beforeOpen?.actorToken, failed.token);
+  assert.deepEqual(fs.readFileSync(launch.sessionFile), journal);
+  const result = path.join(base, id, "result.json");
+  const terminal = fs.readFileSync(result, "utf8");
+  assert.equal(json(terminal).status, "failed");
+  fs.writeFileSync(marker, saved);
+  const next = launchAt(base, id, launch.owner);
+  const steer = enqueue(base, next, { action: "steer", prompt: "barrier" });
+  await wakeActor(base, next);
+  const admissions = path.join(dir, "admissions");
+  await until(
+    () => fs.existsSync(path.join(admissions, `${steer}.json`)),
+    "wake inspects the later command",
+  );
+  assert.equal(fs.existsSync(path.join(admissions, `${id}.json`)), false);
+  assert.equal(fs.readFileSync(result, "utf8"), terminal);
 }
 
 nodeTest(
@@ -345,6 +472,9 @@ export default async function blocked() {
       thinking: "low",
       clock: false,
     });
+    await failedModeChange(base, launchAt(base, text(restored.id), owner), () =>
+      run(id, { persistent: true }),
+    );
 
     const project = path.join(cwd, "child-project");
     installProvider(path.join(project, ".pi"), true);
@@ -373,12 +503,42 @@ export default async function blocked() {
     await assert.rejects(run(localId, { persistent: false }), /persistent: true.*context: "fresh"/);
     const reopened = json(await run(localId, {}));
     assert.equal((await result(text(reopened.id))).persistent, true);
+    const expire = async () => {
+      fs.writeFileSync(path.join(project, "expire"), "");
+      const expired = text(json(await run(localId, {})).id);
+      await until(() => settled(expired), "hosted deadline terminates the run");
+      assert.match(await inspect(expired), /: failed;[\s\S]*Persistent deadline reached/);
+    };
+    // A handled input never owns a provider request. The next, unrelated native
+    // wake must not inherit any renewal flag from that delegated prompt.
+    await expire();
+    const handled = text(json(await run(localId, { prompt: "Handle locally" })).id);
+    await until(() => settled(handled), "input hook handles the delegated prompt");
+    assert.ok(fs.existsSync(path.join(project, "handled")));
+    fs.writeFileSync(path.join(project, "wake"), "");
+    const renewal = path.join(project, "wake-renewal");
+    await until(() => fs.existsSync(renewal), "independent wake reaches the provider");
+    assert.equal(fs.readFileSync(renewal, "utf8"), "false");
+    for (const restart of [false, true]) {
+      await expire();
+      if (restart) {
+        await call("agent_runs", { action: "stop", id: localId });
+        await until(
+          () => inspectActorClaim(base, launch).kind === "actor-exited",
+          "expired child exits",
+        );
+      }
+      const renewed = await result(text(json(await run(localId, {})).id));
+      assert.equal(renewed.renewed, true);
+    }
     assert.equal(Reflect.get(globalThis, "__LEAKED"), undefined);
     // Only the resident child now has this provider. A fresh registry would lose it.
     fs.unlinkSync(path.join(project, ".pi/extensions/responses.js"));
     const resumed = json(await run(localId, {}));
     const resumedId = text(resumed.id);
-    assert.equal((await result(resumedId)).persistent, true);
+    const resumedResult = await result(resumedId);
+    assert.equal(resumedResult.persistent, true);
+    assert.equal(resumedResult.renewed, undefined);
     const before = list(base);
     await assert.rejects(
       run(resumedId, { persistent: false }),
@@ -404,6 +564,22 @@ export default async function blocked() {
       "resident publishes the selected model between turns",
     );
     await assert.rejects(run(resumedId, {}), /model snapshot changed/);
+    installProvider(path.join(project, ".pi"), true);
+    await parkResident(base, launch);
+    await assert.rejects(run(resumedId, {}), /model snapshot changed/);
+    await assert.rejects(run(resumedId, { persistent: false }), /model snapshot changed/);
+    const switched = launchAt(base, resumedId, owner);
+    await wakeActor(base, switched);
+    const failed = actor(base, switched);
+    assert.ok(failed);
+    await until(
+      () => generation(failed.directory, failed).exit !== undefined,
+      "mismatched restore exits",
+    );
+    assert.match(
+      generation(failed.directory, failed).wakeFailure?.reason ?? "",
+      /model snapshot changed/,
+    );
 
     await session.waitForIdle();
     await session.setModel(child);

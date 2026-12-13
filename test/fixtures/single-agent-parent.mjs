@@ -1280,6 +1280,9 @@ async function gitRollout(
 
   const current = path.join(root, ".pi-git-Ef34Gh");
   fs.mkdirSync(current);
+  fs.mkdirSync(`${current}.state`);
+  fs.writeFileSync(`${current}.state/owner`, "pi-subagents");
+  fs.writeFileSync(`${current}.state/stamp`, "");
   fs.symlinkSync(path.join(repo, "dist"), path.join(current, "dist"), "dir");
   fs.unlinkSync(live);
   fs.symlinkSync(path.basename(current), live, "dir");
