@@ -8,6 +8,7 @@ import type { DelegateInput } from "./tool-schemas.ts";
 import { loadHostAI, loadSDK, packageRoot, runtimeEntry } from "./host.ts";
 import {
   assertFixedMode,
+  assertLaunchModel,
   assertPersistentModel,
   assertReasoningChoice,
   hasHostedDeadline,
@@ -16,7 +17,7 @@ import {
 import { preflight, selectedModel, type ModelContext } from "./preflight.ts";
 import { generation, parkedFile } from "./generation.ts";
 import { pendingCwdMove } from "./run-state.ts";
-import { inspectActorClaim } from "./process.ts";
+import { inspectActorClaim, possiblyLive } from "./process.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import { captureOwnerContext } from "./overseer.ts";
 import { conversation, runDirectory, write } from "./storage.ts";
@@ -386,15 +387,21 @@ export async function prepareHeadlessLaunch(options: {
 
 function residentWorker(base: string, launch: Launch) {
   const claim = inspectActorClaim(base, launch);
-  if (claim.kind !== "actor-live") {
+  if (!possiblyLive(claim) || !claim.process) {
     return;
   }
-  const { cwd, trusted } = claim.process;
-  if (cwd === undefined || !sameDirectory(cwd, launch.cwd) || trusted !== launch.trusted) {
+  const { cwd, trusted, model } = claim.process;
+  if (cwd !== undefined && !sameDirectory(cwd, launch.cwd)) {
     return;
   }
-  const state = generation(conversation(base, launch), claim.process);
-  return state.ready && !state.stopping && !state.parking ? claim.process : undefined;
+  if (launch.persistent === true && !model) {
+    throw new Error(
+      "The resident child has not advertised persistent mode support. Stop it and continue after it exits.",
+    );
+  }
+  return claim.kind === "actor-live" && cwd !== undefined && trusted === launch.trusted
+    ? claim.process
+    : undefined;
 }
 
 // The native journal is JSONL. Check the raw bytes first; only a possible deadline
@@ -420,10 +427,12 @@ async function mayHaveDeadline(file: string, signal: AbortSignal | undefined): P
 async function validateResident(base: string, launch: Launch): Promise<boolean> {
   const resident = residentWorker(base, launch);
   if (resident?.model) {
-    const { model, hostedDeadline } = resident;
-    if (model.provider !== launch.provider || model.id !== launch.model) {
-      throw new Error("Continuation model snapshot changed unexpectedly.");
+    const state = generation(conversation(base, launch), resident);
+    if (!state.ready || state.stopping || state.parking) {
+      return false;
     }
+    const { model, hostedDeadline } = resident;
+    assertLaunchModel(launch, model);
     if (launch.persistent === true) {
       assertPersistentModel(await loadSDK(launch.sdk), await loadHostAI(launch.sdk), model);
       return true;
@@ -446,10 +455,15 @@ export async function assertContinuationMode(
   if (await validateResident(base, launch)) {
     return;
   }
-  if (launch.persistent !== true && !(await mayHaveDeadline(launch.sessionFile, signal))) {
+  const dir = conversation(base, launch);
+  const restore = parkedFile(dir) && !pendingCwdMove(base, launch, predecessor);
+  if (
+    !restore &&
+    launch.persistent !== true &&
+    !(await mayHaveDeadline(launch.sessionFile, signal))
+  ) {
     return;
   }
-  const dir = conversation(base, launch);
   await preflight(
     launch,
     {
@@ -460,7 +474,7 @@ export async function assertContinuationMode(
       persistent: launch.persistent === true,
       sessionFile: launch.sessionFile,
       sessionId: launch.sessionId,
-      ...(parkedFile(dir) && !pendingCwdMove(base, launch, predecessor) ? { parkedDir: dir } : {}),
+      ...(restore ? { parkedDir: dir } : {}),
     },
     signal,
   );

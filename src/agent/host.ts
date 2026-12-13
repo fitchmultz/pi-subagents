@@ -10,7 +10,13 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readIntercomLineage } from "../pi-intercom/identity.ts";
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
-import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
+import {
+  hasErrorCode,
+  isRecord,
+  isUnknownArray,
+  recordAt,
+  type UnknownRecord,
+} from "../shared/unknown.ts";
 
 export { errorMessage as errorText } from "../shared/unknown.ts";
 
@@ -58,6 +64,7 @@ export function shutdownMode(event: { readonly reason: string }): ShutdownMode {
 /** Fork-only exact native working state; official Pi lacks it, so its children stay resident. */
 interface LocalWorkingState {
   readonly header: { readonly id: string };
+  readonly model?: { readonly provider: string; readonly id: string };
   readonly sessionFile?: string;
   readonly leafId: string | null;
   readonly entries: readonly SDK.SessionEntry[];
@@ -173,10 +180,13 @@ function discoveredPackage(): string | undefined {
 export function packageRoot(): string {
   const configured = process.env.PI_PACKAGE_DIR;
   if (configured !== undefined && configured.length > 0) {
-    if (packageManifest(configured) === undefined) {
+    if (packageManifest(configured) !== undefined) {
+      return configured;
+    }
+    // A deleted inherited release can be rediscovered. A wrong package is a configuration error.
+    if (fs.existsSync(configured)) {
       throw new Error("PI_PACKAGE_DIR is not a Pi SDK.");
     }
-    return configured;
   }
   const discovered = discoveredPackage();
   if (discovered !== undefined) {
@@ -331,12 +341,16 @@ export async function loadSDK(root: string): Promise<HostSDK> {
   }
   // Reuse it only as the selected root. PI_PACKAGE_DIR replaces getPackageDir()'s own
   // location, so only an unset override proves that identity.
-  if (
-    resolvedSDK !== undefined &&
-    (process.env.PI_PACKAGE_DIR ?? "") === "" &&
-    fs.realpathSync(resolvedSDK.getPackageDir()) === selected
-  ) {
-    return resolvedSDK;
+  if (resolvedSDK !== undefined && (process.env.PI_PACKAGE_DIR ?? "") === "") {
+    try {
+      if (fs.realpathSync(resolvedSDK.getPackageDir()) === selected) {
+        return resolvedSDK;
+      }
+    } catch (error) {
+      if (!hasErrorCode(error, "ENOENT")) {
+        throw error;
+      }
+    }
   }
   return loadExactSDK(selected);
 }

@@ -330,6 +330,8 @@ async function continueSettled(
     launch,
   );
   signal.throwIfAborted();
+  // An actor can fail while model preflight is awaiting the target project.
+  parkFailure(base, launch);
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
     cwd: targetCwd,

@@ -240,6 +240,34 @@ await assert.rejects(next.load(), /Not a Pi SDK package/);
     assert.equal(result.status, 0, result.stderr);
   });
 
+  nodeIt("ignores a pruned override and cached SDK, but refuses a wrong package", (t) => {
+    const installed = createFakePackage(
+      t,
+      JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+    );
+    const probe = `
+import assert from "node:assert/strict";
+import { packageRoot, loadSDK, rememberSDK } from "./src/agent/host.ts";
+const [installed] = process.argv.slice(1);
+delete process.env.PI_PACKAGE_DIR;
+const available = packageRoot();
+const removed = installed + "-pruned";
+process.env.PI_PACKAGE_DIR = removed;
+assert.equal(packageRoot(), available);
+process.env.PI_PACKAGE_DIR = installed + "/dist";
+assert.throws(packageRoot, /not a Pi SDK/);
+delete process.env.PI_PACKAGE_DIR;
+rememberSDK({getPackageDir: () => removed});
+assert.equal((await loadSDK(installed)).source, "unbundled-index");
+`;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, installed], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      timeout: 30000,
+    });
+    assert.equal(result.status, 0, result.stderr);
+  });
+
   nodeIt("still reuses rememberSDK() when PI_PACKAGE_DIR is unset and root matches", async (t) => {
     const pkgRoot = createFakePackage(
       t,

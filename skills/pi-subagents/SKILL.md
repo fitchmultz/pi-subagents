@@ -49,6 +49,8 @@ parent's effort.
 On Fitch Pi, any parent model can use `delegate({ model: "chatgpt-rotate/gpt-6.3-astra", persistent: true, prompt })`
 for autonomous work within the host's budget. Omit `thinking` and any effort suffix.
 Children never inherit persistent mode from their parent.
+If a same-model fork would copy a hosted reasoning deadline, pass
+`persistent: true` or start a fresh child instead.
 Pass `readOnly: true` for research, audits, review, or the recon phase of a lane to
 disable file-editing tools (`edit`, `write`, `replace_text`, `write_files`,
 `apply_patch`) and limit `notes` to `list`, `read`, and `search`. Shell commands are
@@ -97,7 +99,9 @@ invocation exits after its final turn and stops any remaining children.
   live steering and unadmitted retries keep the active run's `readOnly`,
   `thinking`, `persistent`, and `cwd`. Settled continuations inherit persistent
   mode; pass `persistent: false` to return to fixed thinking, optionally with a
-  new `thinking` level. On a paused overseer checkpoint, omit `prompt` to
+  new `thinking` level. A hosted reasoning deadline prevents switching to fixed
+  thinking in that context; start a fresh child instead. If the deadline expires,
+  continue in persistent mode to renew it. On a paused overseer checkpoint, omit `prompt` to
   approve and resume cleanly, or supply `prompt` to steer with corrections
   before the child's next turn.
 - `stop` requests termination (and releases any active checkpoint pause). Inspect

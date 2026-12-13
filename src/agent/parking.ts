@@ -424,6 +424,7 @@ export class Parking {
       hold.assertHeld();
       write(this.file, {
         token: this.token,
+        cwd: this.launch.cwd,
         state,
         digest: digest(state),
         sessionId: this.launch.sessionId,

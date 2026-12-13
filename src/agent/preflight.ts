@@ -24,6 +24,7 @@ import {
 } from "./overseer.ts";
 import {
   assertFixedMode,
+  assertLaunchModel,
   assertPersistentModel,
   assertReasoningChoice,
   hasHostedDeadline,
@@ -200,29 +201,31 @@ export function selectedModel(
     input: ModelInput;
     defaultModel?: string | undefined;
     defaultThinking?: ThinkingLevel | undefined;
-    thinking: ThinkingLevel;
+    thinking: ThinkingLevel | ((model: NonNullable<ModelContext["model"]>) => ThinkingLevel);
   },
   context: ModelContext,
   sdk: Awaited<ReturnType<typeof loadSDK>>,
 ): { model: NonNullable<ModelContext["model"]>; thinking: ThinkingLevel } {
   const { input, defaultModel, defaultThinking, thinking } = options;
+  const inherited = (model: NonNullable<ModelContext["model"]>) =>
+    typeof thinking === "function" ? thinking(model) : thinking;
   if (input.model === undefined) {
     if (defaultModel !== undefined) {
       const resolved = resolveExplicitModel(defaultModel, context.modelRegistry, sdk);
       return {
         model: resolved.model,
-        thinking: input.thinking ?? resolved.suffix ?? defaultThinking ?? thinking,
+        thinking: input.thinking ?? resolved.suffix ?? defaultThinking ?? inherited(resolved.model),
       };
     }
     if (!context.model || isPlaceholderModel(context.model)) {
       throw new Error("No selected model; no fallback was used.");
     }
-    return { model: context.model, thinking: selectedThinking(input.thinking, thinking) };
+    return { model: context.model, thinking: input.thinking ?? inherited(context.model) };
   }
   const resolved = resolveExplicitModel(input.model, context.modelRegistry, sdk, input.persistent);
   return {
     model: resolved.model,
-    thinking: selectedThinking(input.thinking, thinking, resolved.suffix),
+    thinking: selectedThinking(input.thinking, inherited(resolved.model), resolved.suffix),
   };
 }
 
@@ -298,7 +301,9 @@ function resolveExplicitHeadlessSelection(
         input,
         defaultModel: prepared.defaultModel,
         defaultThinking: prepared.defaultThinking,
-        thinking: fallbackThinking,
+        thinking: (model) =>
+          services.settingsManager.getModelThinkingLevel(model.provider, model.id) ??
+          fallbackThinking,
       },
       { model: undefined, modelRegistry },
       sdk,
@@ -306,16 +311,7 @@ function resolveExplicitHeadlessSelection(
   } catch (error) {
     throw withHeadlessDiagnostics(error, diagnostics);
   }
-  const perModel = services.settingsManager.getModelThinkingLevel(
-    chosen.model.provider,
-    chosen.model.id,
-  );
-  const explicit = input.thinking !== undefined || chosen.thinking !== fallbackThinking;
-  return {
-    model: chosen.model,
-    thinking: explicit ? chosen.thinking : (perModel ?? fallbackThinking),
-    diagnostics,
-  };
+  return { ...chosen, diagnostics };
 }
 
 async function resolveHeadlessSelection(
@@ -425,6 +421,9 @@ async function inspect(input: Request): Promise<Selection> {
       ? (await import("./parking.ts")).parkedState(choice.parkedDir, choice, sdk.readWorkingSession)
           ?.saved
       : undefined;
+  if (choice.kind === "continue" && saved) {
+    assertLaunchModel(choice, saved.model);
+  }
   const { childServiceOptions } = await import("./child-runtime.ts");
   const services = await sdk.createAgentSessionServices(childServiceOptions(sdk, request, saved));
   try {

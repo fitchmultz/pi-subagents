@@ -19,36 +19,20 @@ import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
-import { applyPersistentMode, hasHostedDeadline, reasoningSnapshot } from "./persistent.ts";
+import {
+  applyPersistentMode,
+  assertLaunchModel,
+  hasHostedDeadline,
+  reasoningSnapshot,
+  renewExhaustedDeadline,
+} from "./persistent.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import { parkedToken, recordWakeFailure } from "./generation.ts";
+import { runCommandFenced, runOutcome } from "./run-state.ts";
 import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
-
-function completionStatus(
-  stopping: boolean,
-  message: AssistantMessage | undefined,
-  error: string | undefined,
-): Result["status"] {
-  if (stopping) {
-    return "stopped";
-  }
-  // Refusing a checkout aborts Pi to prevent a request, but the run failed.
-  if (error !== undefined || !message || message.stopReason === "error") {
-    return "failed";
-  }
-  return message.stopReason === "aborted" ? "stopped" : "completed";
-}
-
-const failureReason = (
-  error: string | undefined,
-  message: AssistantMessage | undefined,
-): string | undefined =>
-  error ??
-  message?.errorMessage ??
-  (message ? undefined : "Native run produced no terminal assistant message.");
 
 function output(message: AssistantMessage | undefined): string {
   return (
@@ -115,14 +99,12 @@ function saveTerminalResult(base: string, launch: Launch, stopping: boolean, err
 function captureResult(launch: Launch, run: EndedRun): { result: Result; output: string } {
   const terminal = settledReply(getDeferredBranch(run.session.sessionManager), run.baseline);
   const message = terminal?.message;
-  const failure = failureReason(run.error, message);
   const result: Result = {
     id: launch.id,
     owner: launch.owner,
-    status: completionStatus(run.stopping, message, run.error),
+    ...runOutcome(run.stopping, message, run.error),
     endedAt: Date.now(),
     ...accountingFields(usage(launch, run, terminal)),
-    ...(failure !== undefined ? { error: failure } : {}),
   };
   return { result, output: output(message) };
 }
@@ -380,6 +362,10 @@ class Actor {
       }
       const admission = { started: false };
       try {
+        assertLaunchModel(launch, session.model);
+        if (launch.persistent === true) {
+          renewExhaustedDeadline(session);
+        }
         await session.prompt(launch.prompt, {
           expandPromptTemplates: false,
           preflightResult: (disposition) => {
@@ -477,11 +463,7 @@ class Actor {
     if (fs.existsSync(receipt) || this.started.has(command.id)) {
       return undefined;
     }
-    if (
-      command.action === "run" &&
-      fs.existsSync(path.join(runDirectory(this.base, command.runId), "successor.json"))
-    ) {
-      // A durable handoff supersedes even an unadmitted predecessor; never replay it.
+    if (command.action === "run" && runCommandFenced(this.base, command.runId)) {
       return undefined;
     }
     const launch = savedLaunch(this.base, command.runId, this.initial.owner);
@@ -736,7 +718,6 @@ class Actor {
     started: () => LiveActor["context"] | undefined,
   ): Promise<void> {
     const { session } = runtime;
-    applyPersistentMode(session, this.initial.persistent === true);
     await session.bindExtensions({
       mode: "print",
       onError: (error) => {
@@ -747,6 +728,7 @@ class Actor {
     if (!context) {
       throw new Error("Child extension context is unavailable.");
     }
+    assertLaunchModel(this.initial, session.model);
     initializeCwd(context.pi, context.ctx, this.initial.cwd, this.dir);
     if (this.initial.name !== undefined && !parked.saved) {
       session.sessionManager.appendSessionInfo(this.initial.name);
@@ -766,6 +748,8 @@ class Actor {
       at: Date.now(),
     });
     parked.adopt();
+    // setPersistent appends to the native journal, invalidating the parked digest.
+    applyPersistentMode(session, this.initial.persistent === true);
   }
   static async serve(): Promise<void> {
     const { base, rootId, token, firstId, control } = actorClaim();

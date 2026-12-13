@@ -12,9 +12,11 @@ import {
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
-import { assertContinuationMode } from "../../src/agent/launch.ts";
-import { inspectActorClaim } from "../../src/agent/process.ts";
-import { launchAt, list, ownerDirectory, write } from "../../src/agent/storage.ts";
+import { assertContinuationMode, prepareHeadlessLaunch } from "../../src/agent/launch.ts";
+import { generation, parkedAuthority } from "../../src/agent/generation.ts";
+import { actor, inspectActorClaim, wakeActor } from "../../src/agent/process.ts";
+import { enqueue, launchAt, list, ownerDirectory, write } from "../../src/agent/storage.ts";
+import type { Launch } from "../../src/agent/contracts.ts";
 import { renderInspection, renderInventory } from "../../src/agent/view.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { json, text, textAt } from "../support/assertions.ts";
@@ -98,6 +100,14 @@ import fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { createFauxCore, createProvider, fauxAssistantMessage, getCurrentTools } from "@earendil-works/pi-ai";
 export default function fixture(pi) {
+  if (!${project} && process.env.PI_INTERCOM_PARENT_SESSION_ID) {
+    const now = performance.now.bind(performance);
+    let start;
+    performance.now = () => {
+      if (start === undefined && fs.existsSync("park-" + process.pid)) start = now();
+      return start === undefined ? now() : start + (now() - start) * 1000;
+    };
+  }
   if (${project}) {
     globalThis.__LEAKED = true;
     if (!process.env.PI_INTERCOM_PARENT_SESSION_ID ||
@@ -143,9 +153,15 @@ export default function fixture(pi) {
         persistent: options.persistent === true,
         thinking: options.reasoning,
         clock: tools.some(t => t.name === "clock"),
+        renewed: options.renewPersistentDeadline || undefined,
       }));
       if (provider === "project-only") {
         reply.persistentDeadline = { deadline: "2030-01-01T00:00:00Z", reason: "activated" };
+        if (fs.existsSync("expire")) {
+          fs.unlinkSync("expire");
+          reply.stopReason = "length";
+          reply.rawStopReason = "incomplete.reasoning_deadline_exceeded";
+        }
       }
       return reply;
     }));
@@ -160,6 +176,80 @@ export default function fixture(pi) {
 }
 `,
   );
+}
+
+nodeTest(
+  "headless Overseer preserves a suffix equal to the global default over per-model effort",
+  async () => {
+    const cwd = fs.mkdtempSync(path.join(text(process.env.HOME), "overseer-"));
+    const agentDir = path.join(cwd, "agent");
+    installProvider(agentDir);
+    write(path.join(agentDir, "settings.json"), {
+      defaultThinkingLevel: "medium",
+      modelThinkingLevels: { [astra]: "high" },
+      subagents: { overseer: { enabled: true, model: `${astra}:medium` } },
+    });
+    const launch = await prepareHeadlessLaunch({
+      base: cwd,
+      owner: "agy",
+      agentDir,
+      executionCwd: cwd,
+      input: { prompt: "Check" },
+    });
+    assert.equal(launch.thinking, "medium");
+    const perModel = await prepareHeadlessLaunch({
+      base: cwd,
+      owner: "agy",
+      agentDir,
+      executionCwd: cwd,
+      input: { prompt: "Check", model: astra },
+    });
+    assert.equal(perModel.thinking, "high");
+  },
+);
+
+async function parkResident(base: string, launch: Launch): Promise<void> {
+  const current = actor(base, launch);
+  assert.ok(current);
+  fs.writeFileSync(path.join(launch.cwd, `park-${current.pid}`), "");
+  await until(() => generation(current.directory, current).exit !== undefined, "idle worker parks");
+  assert.equal(parkedAuthority(current.directory)?.cwd, launch.cwd);
+}
+
+async function failedModeChange(
+  base: string,
+  launch: Launch,
+  resume: () => Promise<string>,
+): Promise<void> {
+  await parkResident(base, launch);
+  const dir = path.join(base, launch.rootId);
+  const marker = path.join(dir, "cwd-initialized.json");
+  const journal = fs.readFileSync(launch.sessionFile);
+  const saved = fs.readFileSync(marker);
+  write(marker, {});
+  const id = text(json(await resume()).id);
+  const failed = actor(base, launch);
+  assert.ok(failed);
+  await until(
+    () => generation(dir, failed).exit !== undefined,
+    "failed worker exits before adoption",
+  );
+  assert.equal(generation(dir, failed).wakeFailure?.beforeOpen?.actorToken, failed.token);
+  assert.deepEqual(fs.readFileSync(launch.sessionFile), journal);
+  const result = path.join(base, id, "result.json");
+  const terminal = fs.readFileSync(result, "utf8");
+  assert.equal(json(terminal).status, "failed");
+  fs.writeFileSync(marker, saved);
+  const next = launchAt(base, id, launch.owner);
+  const steer = enqueue(base, next, { action: "steer", prompt: "barrier" });
+  await wakeActor(base, next);
+  const admissions = path.join(dir, "admissions");
+  await until(
+    () => fs.existsSync(path.join(admissions, `${steer}.json`)),
+    "wake inspects the later command",
+  );
+  assert.equal(fs.existsSync(path.join(admissions, `${id}.json`)), false);
+  assert.equal(fs.readFileSync(result, "utf8"), terminal);
 }
 
 nodeTest(
@@ -345,6 +435,9 @@ export default async function blocked() {
       thinking: "low",
       clock: false,
     });
+    await failedModeChange(base, launchAt(base, text(restored.id), owner), () =>
+      run(id, { persistent: true }),
+    );
 
     const project = path.join(cwd, "child-project");
     installProvider(path.join(project, ".pi"), true);
@@ -373,12 +466,29 @@ export default async function blocked() {
     await assert.rejects(run(localId, { persistent: false }), /persistent: true.*context: "fresh"/);
     const reopened = json(await run(localId, {}));
     assert.equal((await result(text(reopened.id))).persistent, true);
+    for (const restart of [false, true]) {
+      fs.writeFileSync(path.join(project, "expire"), "");
+      const expired = text(json(await run(localId, {})).id);
+      await until(() => settled(expired), "hosted deadline terminates the run");
+      assert.match(await inspect(expired), /: failed;[\s\S]*Persistent deadline reached/);
+      if (restart) {
+        await call("agent_runs", { action: "stop", id: localId });
+        await until(
+          () => inspectActorClaim(base, launch).kind === "actor-exited",
+          "expired child exits",
+        );
+      }
+      const renewed = await result(text(json(await run(localId, {})).id));
+      assert.equal(renewed.renewed, true);
+    }
     assert.equal(Reflect.get(globalThis, "__LEAKED"), undefined);
     // Only the resident child now has this provider. A fresh registry would lose it.
     fs.unlinkSync(path.join(project, ".pi/extensions/responses.js"));
     const resumed = json(await run(localId, {}));
     const resumedId = text(resumed.id);
-    assert.equal((await result(resumedId)).persistent, true);
+    const resumedResult = await result(resumedId);
+    assert.equal(resumedResult.persistent, true);
+    assert.equal(resumedResult.renewed, undefined);
     const before = list(base);
     await assert.rejects(
       run(resumedId, { persistent: false }),
@@ -404,6 +514,22 @@ export default async function blocked() {
       "resident publishes the selected model between turns",
     );
     await assert.rejects(run(resumedId, {}), /model snapshot changed/);
+    installProvider(path.join(project, ".pi"), true);
+    await parkResident(base, launch);
+    await assert.rejects(run(resumedId, {}), /model snapshot changed/);
+    await assert.rejects(run(resumedId, { persistent: false }), /model snapshot changed/);
+    const switched = launchAt(base, resumedId, owner);
+    await wakeActor(base, switched);
+    const failed = actor(base, switched);
+    assert.ok(failed);
+    await until(
+      () => generation(failed.directory, failed).exit !== undefined,
+      "mismatched restore exits",
+    );
+    assert.match(
+      generation(failed.directory, failed).wakeFailure?.reason ?? "",
+      /model snapshot changed/,
+    );
 
     await session.waitForIdle();
     await session.setModel(child);

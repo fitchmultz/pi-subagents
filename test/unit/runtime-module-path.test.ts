@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -8,6 +9,8 @@ import {
   resolveRuntimeModulePath,
   stableManagedGitPath,
 } from "../../src/shared/runtime-module-path.ts";
+import { withRuntime } from "../../src/agent/storage.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
 
 const paths = [
   ["agent/actor-spawn", "./runner", "agent/runner"],
@@ -46,6 +49,62 @@ nodeTest("managed runtime paths follow the selector across a Git checkout swap",
   fs.unlinkSync(join(state, "owner"));
   assert.equal(stableManagedGitPath(file), file, "no owner");
 });
+
+nodeTest(
+  "an unpinned bridge and saved runs recover the selected package after sidecar pruning",
+  (t) => {
+    const root = fs.realpathSync(fs.mkdtempSync(join(tmpdir(), "pi-pruned-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const repo = resolve(import.meta.dirname, "../..");
+    const old = join(root, ".pi-git-Ab12Cd");
+    const entry = join(old, "dist/index.js");
+    const live = join(root, "pi-subagents");
+    fs.cpSync(join(repo, "dist"), join(old, "dist"), { recursive: true });
+    fs.symlinkSync(join(repo, "node_modules"), join(root, "node_modules"), "dir");
+    for (const [owner, generation] of [
+      ["other", ".pi-git-Xx1234"],
+      ["pi-subagents", ".pi-git-Ef34Gh"],
+    ] as const) {
+      const selected = join(root, generation);
+      fs.mkdirSync(`${selected}.state`);
+      fs.writeFileSync(`${selected}.state/owner`, owner);
+      fs.writeFileSync(`${selected}.state/stamp`, "");
+      fs.mkdirSync(selected);
+      fs.writeFileSync(
+        join(selected, "package.json"),
+        JSON.stringify({ name: `@fitchmultz/${owner}` }),
+      );
+      fs.symlinkSync(join(repo, "dist"), join(selected, "dist"), "dir");
+      fs.symlinkSync(generation, join(root, owner), "dir");
+    }
+    // A dirty checkout still exists but is no longer a managed generation.
+    assert.equal(
+      withRuntime({ ...usageLaunch("unused"), entry }).entry,
+      join(live, "dist/index.js"),
+    );
+    const probe = `
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import {pathToFileURL} from "node:url";
+const [old, live] = process.argv.slice(1);
+const spawn = await import(pathToFileURL(old + "/dist/pi-intercom/broker/spawn.js"));
+fs.rmSync(old, { recursive: true });
+assert.equal(spawn.getBrokerSpawnOptions().cwd, live);
+`;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probe, old, live], {
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    for (const [moduleStem, relativeStem, targetStem] of paths) {
+      const url = pathToFileURL(join(old, "dist", `${moduleStem}.js`)).href;
+      assert.equal(
+        resolveRuntimeModulePath(url, relativeStem),
+        join(live, "dist", `${targetStem}.js`),
+      );
+    }
+    assert.equal(stableManagedGitPath(entry), entry, "unknown saved resources must not be guessed");
+  },
+);
 
 for (const [directory, ext] of [
   ["src", ".ts"],

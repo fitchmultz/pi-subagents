@@ -430,6 +430,7 @@ export type Waiting = Static<typeof waitingSchema>;
 export const parkedSchema = obj(
   {
     token: str(),
+    cwd: opt(str({ minLength: 1 })),
     state: str(),
     digest: str(),
     sessionId: str(),

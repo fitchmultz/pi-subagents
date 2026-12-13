@@ -47,7 +47,7 @@ import {
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 import { sameDirectory } from "./cwd.ts";
-import { pendingCwdMove } from "./run-state.ts";
+import { pendingCwdMove, runCommandFenced } from "./run-state.ts";
 
 /** Darwin's in-memory publication bound; Android records carry their own native clock. */
 interface Published {
@@ -394,15 +394,12 @@ export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess)
   const current = actor(base, launch);
   const evidence = generation(dir, current);
   const parked = evidence.parked;
-  if (exited && parked && parked.token !== exited.token) {
+  if (current && parked && parked.token !== current.token) {
     // A legacy failure on a pending move may have opened the journal instead of the cut.
     const ambiguousMove =
       evidence.wakeFailure?.beforeOpen === undefined && pendingCwdMove(base, latest(base, launch));
-    const handoff =
-      current === undefined || ambiguousMove
-        ? undefined
-        : handoffToken(evidence, alive(current), exited.token);
-    if (handoff !== parked.token) {
+    const handoff = handoffToken(evidence, alive(current), (exited ?? current).token);
+    if (ambiguousMove || handoff !== parked.token) {
       throw new Error(
         "Parked working state belongs to another actor generation; nothing was reopened.",
       );
@@ -775,7 +772,9 @@ function hasPendingCommands(dir: string): boolean {
     if (!command) {
       return false;
     }
-    // Command files are durable records. Only those without an admission still await the actor.
+    if (command.action === "run" && runCommandFenced(path.dirname(dir), command.runId)) {
+      return false;
+    }
     const admission = read(
       path.join(dir, "admissions", `${safeId(command.id)}.json`),
       admissionSchema,

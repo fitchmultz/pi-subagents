@@ -1,6 +1,6 @@
 import type { AgentSession, SessionContext } from "@earendil-works/pi-coding-agent";
 import { isRecord } from "../shared/unknown.ts";
-import type { ProcessIdentity } from "./contracts.ts";
+import type { Launch, ProcessIdentity } from "./contracts.ts";
 import type { loadSDK } from "./host.ts";
 
 const HOST_REQUIRED =
@@ -93,6 +93,44 @@ export function assertFixedMode(hostedDeadline: boolean): void {
       'This context has a hosted reasoning deadline; pass persistent: true or start a new child with context: "fresh".',
     );
   }
+}
+
+export function assertLaunchModel(
+  launch: Pick<Launch, "provider" | "model">,
+  model: Pick<ReasoningModel, "provider" | "id"> | undefined,
+): void {
+  if (model?.provider !== launch.provider || model.id !== launch.model) {
+    throw new Error("Continuation model snapshot changed unexpectedly.");
+  }
+}
+
+export function deadlineExceeded(message: { rawStopReason?: string }): boolean {
+  return message.rawStopReason === "incomplete.reasoning_deadline_exceeded";
+}
+
+/** A fresh user continuation can renew an exhausted Responses clock. Never retry
+ * the failed prompt automatically or renew on every turn of an active budget. */
+export function renewExhaustedDeadline(session: AgentSession): void {
+  const model = session.model;
+  const last = session.messages.findLast(
+    (message) =>
+      message.role === "assistant" &&
+      message.provider === model?.provider &&
+      message.model === model.id &&
+      message.api === model.api &&
+      message.stopReason !== "aborted" &&
+      message.stopReason !== "error",
+  );
+  if (last?.role !== "assistant" || !deadlineExceeded(last)) {
+    return;
+  }
+  const renew: unknown = Reflect.get(session, "queuePersistentDeadlineRenewal");
+  if (typeof renew !== "function") {
+    throw new Error(
+      "This Pi host cannot renew the expired persistent deadline; start a fresh child.",
+    );
+  }
+  Reflect.apply(renew, session, []);
 }
 
 /** A resumed journal or resident actor may still be in the predecessor's mode. */

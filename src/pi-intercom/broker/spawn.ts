@@ -1,7 +1,9 @@
 import { spawn } from "child_process";
 import { observeChildProcessStatus } from "../../shared/post-exit-stdio-guard.ts";
 import { brokerPackageVersion, compareVersions } from "./version.ts";
-import { join } from "path";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "path";
 import net from "net";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { loadConfig } from "../config.ts";
@@ -17,8 +19,9 @@ import { isSpawnClaimActive } from "./spawn-claim.ts";
 import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
 import { errorMessage, hasErrorCode } from "../../shared/unknown.ts";
 
-const EXTENSION_DIR = join(import.meta.dirname, "..", "..", "..");
-const BROKER_PATH = resolveRuntimeModulePath(import.meta.url, "./broker");
+function brokerRuntimePath(): string {
+  return resolveRuntimeModulePath(import.meta.url, "./broker");
+}
 
 function brokerPidPath(): string {
   return join(getBrokerRuntimeDir(), "broker.pid");
@@ -314,7 +317,7 @@ export async function upgradeRunningBroker(): Promise<UpgradeReceipt> {
   }
   const config = loadConfig();
   const result = await upgradeHealthyBroker(
-    getBrokerLaunchSpec(BROKER_PATH, config.brokerCommand, config.brokerArgs),
+    getBrokerLaunchSpec(brokerRuntimePath(), config.brokerCommand, config.brokerArgs),
     true,
   );
   if (result === undefined) {
@@ -362,10 +365,11 @@ export function getBrokerSpawnOptions(): {
   cwd: string;
   env: NodeJS.ProcessEnv;
 } {
+  const root = join(dirname(brokerRuntimePath()), "..", "..", "..");
   return {
     detached: true,
     stdio: "ignore",
-    cwd: EXTENSION_DIR,
+    cwd: existsSync(root) ? root : homedir(),
     env: { ...process.env, NODE_NO_WARNINGS: "1" },
   };
 }
@@ -418,7 +422,7 @@ export async function spawnBrokerIfNeeded(
   prepareBrokerSocketPath();
   const migrationWarning = await previousBrokerWarning();
 
-  const launch = getBrokerLaunchSpec(BROKER_PATH, brokerCommand, brokerArgs);
+  const launch = getBrokerLaunchSpec(brokerRuntimePath(), brokerCommand, brokerArgs);
   if (await prepareRunningBroker(launch, migrationWarning, warning)) {
     return;
   }

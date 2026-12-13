@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Failed children no longer replay their prompts on wake. Resuming after a project move or Pi update keeps the correct project, model and installed package.
+- Hosted reasoning deadlines now report failure on expiry. Continuing the child in persistent mode renews its deadline.
+
 ## 0.52.110 - 2026-12-13
 
 <!-- npm-release:unreleased:start -->
@@ -17,7 +20,6 @@
 - Show one loading line while /agents opens child history by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/592
 
 **Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.109...v0.52.110
-
 ## 0.52.109 - 2026-12-13
 
 <!-- npm-release:unreleased:start -->
