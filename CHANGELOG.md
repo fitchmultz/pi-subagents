@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- `/agents` shows one loading message while it opens a child's history instead of one per entry.
+
 ## 0.52.109 - 2026-12-13
 
 <!-- npm-release:unreleased:start -->

@@ -6,7 +6,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import {
   Container,
   ProcessTerminal,
@@ -336,11 +336,36 @@ async function exerciseReading(options: {
   const shown = () => screen.getScreenLines().map(stripTerminalSequences).join("\n");
   const overlays = spy(screen, "showOverlay");
   options.t.after(() => overlays.restore());
-  const renderHydrated = () => {
+  const assertLoading = () => {
+    // Render the new window before its first asynchronous journal read settles.
+    screen.renderNow();
+    assert.equal(shown().match(/Loading published content…/g)?.length, 1, shown());
+  };
+  const activeTranscript = () => {
     const overlay = overlays.lastCall;
     assertDefined(overlay);
     const transcript = components(overlay.args[0]).find(observesNativeProgress);
     assertDefined(transcript);
+    return transcript;
+  };
+  const resumePendingHistory = async () => {
+    terminal.width = 60;
+    terminal.resize?.();
+    screen.renderNow();
+    assert.doesNotMatch(shown(), /Loading published content/);
+    terminal.width = 120;
+    terminal.resize?.();
+    assertLoading();
+    // Repaint after the first resumed journal read, before all the other entries can mask a gap.
+    const resumed = activeTranscript();
+    const version = resumed.version;
+    while (resumed.version === version) {
+      await setImmediate(undefined, { signal: options.t.signal });
+    }
+    screen.renderNow();
+  };
+  const renderHydrated = () => {
+    const transcript = activeTranscript();
     // Paging placeholders can skip the target before its native journal read publishes.
     if (transcript.children.some((card) => "ready" in card && card.ready !== true)) {
       return false;
@@ -412,12 +437,14 @@ async function exerciseReading(options: {
     shown,
   );
   terminal.click(screen, "running · reader-b");
+  assertLoading();
   await until(
-    () => shown().includes("OTHER_CHILD_ONLY"),
+    () => shown().includes("OTHER_CHILD_ONLY") && shown().includes("SECOND_READING_FIXTURE"),
     "switching hydrates only the selected child",
     shown,
   );
   assert.doesNotMatch(shown(), /HISTORY_\d+/);
+  assert.doesNotMatch(shown(), /Loading published content/);
   terminal.send("\t");
   await until(
     () => shown().includes("enter open"),
@@ -479,14 +506,17 @@ async function exerciseReading(options: {
   );
   assert.match(shown(), /tab conversation/);
   terminal.click(screen, "Load earlier activity");
+  assertLoading();
+  const previous = `HISTORY_${String(Number(overlap) - 1).padStart(2, "0")}`;
+  await resumePendingHistory();
+  assert.ok(shown().includes(previous), shown());
   await until(
-    () =>
-      renderHydrated() &&
-      [...shown().matchAll(/HISTORY_(\d+)/g)].some((match) => Number(match[1]) < Number(overlap)),
+    () => renderHydrated() && shown().includes(previous),
     "resize resumes mouse history hydration above a taller-than-viewport overlap card",
     shown,
     5000,
   );
+  assert.doesNotMatch(shown(), /Loading published content/);
   const resizedAnchor = shown().match(/HISTORY_\d+/)?.[0];
   assertDefined(resizedAnchor);
   terminal.width = 60;
@@ -532,6 +562,17 @@ async function exerciseReading(options: {
     5000,
   );
   assert.match(shown(), /Reading earlier|New activity below/);
+  await keyUntil("\x1b[A", "Load earlier activity", 25);
+  terminal.click(screen, "Load earlier activity");
+  assertLoading();
+  // The tall overlap is already scrollable before any earlier entry has loaded.
+  terminal.send("\x1b[B");
+  screen.renderNow();
+  assert.doesNotMatch(shown(), /Load earlier activity/);
+  assert.match(shown(), /Loading published content/);
+  terminal.send("\x1b[<64;60;6M");
+  assertLoading();
+  assert.match(shown(), /Load earlier activity/);
   terminal.height = 32;
   terminal.resize?.();
   terminal.send("\x1b[F");

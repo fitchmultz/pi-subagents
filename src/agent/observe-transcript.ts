@@ -4,7 +4,7 @@ import { ConversationJournal, plainText, type ConversationPage } from "./journal
 import type { NativeRecord } from "../shared/native-journal.ts";
 import type { ObservationClient, ViewedTool } from "./observe-client.ts";
 import { Card, type CardOptions } from "./observe-card.ts";
-import { actionHints, actionText, Container, Text } from "./observe-layout.ts";
+import { actionHints, actionText, Container, Text, TruncatedText } from "./observe-layout.ts";
 
 export interface EntryAnchor {
   id: string;
@@ -39,6 +39,7 @@ type Window = { readonly kind: "live" } | { readonly kind: "history"; readonly b
 export class ObserverTranscript extends Container {
   readonly journal: ConversationJournal;
   readonly positions: Array<{ id: string; start: number; end: number }> = [];
+  private readonly loadingRow = new TruncatedText("Loading published content…");
   private readonly cards = new Map<string, Card>();
   private readonly pages = new Map<string, PageRequest>();
   private readonly expanded = new Set<string>();
@@ -114,7 +115,11 @@ export class ObserverTranscript extends Container {
         this.card(entry, this.window.kind === "live" && entry === selected.at(-1)),
       );
     }
+    const firstLoading = this.firstLoading;
     for (const card of this.mounted) {
+      if (card === firstLoading) {
+        this.addChild(this.loadingRow);
+      }
       this.addChild(card);
     }
     if (this.window.kind === "live") {
@@ -125,6 +130,9 @@ export class ObserverTranscript extends Container {
     }
     this.evict();
     return true;
+  }
+  get firstLoading(): Card | undefined {
+    return this.mounted.find((card) => card.loading);
   }
   pause(): void {
     this.paused = true;
@@ -138,7 +146,8 @@ export class ObserverTranscript extends Container {
       return;
     }
     this.paused = false;
-    for (const card of this.mounted) {
+    // Match sync(): fill earlier history from the overlap back, without gaps.
+    for (const card of this.mounted.toReversed()) {
       const entry = this.journal.native.byId.get(card.id);
       const request = this.pages.get(card.id) ?? { requested: 0 };
       if (entry && (!card.ready || request.requested !== card.page)) {
@@ -196,10 +205,8 @@ export class ObserverTranscript extends Container {
         if (!this.current(job)) {
           return;
         }
-        this.jobs.delete(card.id);
         card.unavailable(plainText(errorMessage(error)));
-        this.version++;
-        this.loaded();
+        this.settled(card);
       })
       .finally(() => {
         if (this.jobs.get(card.id) === job) {
@@ -231,12 +238,18 @@ export class ObserverTranscript extends Container {
     }
     this.durable(card.id, page, call?.arguments);
     this.pages.set(card.id, { requested: page.page });
+    this.settled(card, request.navigation);
+  }
+  private settled(card: Card, navigation?: -1 | 1): void {
     this.jobs.delete(card.id);
+    if (!this.firstLoading) {
+      this.removeChild(this.loadingRow);
+    }
     this.version++;
-    if (request.navigation === undefined) {
+    if (navigation === undefined) {
       this.loaded();
     } else {
-      this.changed({ kind: "content", id: card.id, direction: request.navigation });
+      this.changed({ kind: "content", id: card.id, direction: navigation });
     }
   }
   private evict(): void {
@@ -420,8 +433,8 @@ export class ObserverTranscript extends Container {
     this.cards.get(this.selected ?? "")?.toggle();
   }
   anchor(line: number): EntryAnchor | undefined {
-    const position = this.positions.find((item) => item.end > line);
-    return position && { id: position.id, offset: Math.max(0, line - position.start) };
+    const position = this.positions.find((item) => item.start <= line && line < item.end);
+    return position && { id: position.id, offset: line - position.start };
   }
   line(anchor: EntryAnchor): number {
     const position = this.positions.find((item) => item.id === anchor.id);
