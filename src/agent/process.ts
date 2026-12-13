@@ -388,18 +388,20 @@ async function ensureClaimedActor(
   await launchClaimedActor(base, launch, lock);
   return "done";
 }
-/** A failed park keeps its input queued; exact state is lost, so nothing restarts it implicitly. */
-export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess): void {
+type ParkCheck = "restoring" | { parkedToken: string | undefined };
+/** A live claimant keeps the old cut until adoption. Only its exit needs a handoff. */
+export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess): ParkCheck {
   const dir = conversation(base, launch);
   const current = actor(base, launch);
   const evidence = generation(dir, current);
   const parked = evidence.parked;
   if (current && parked && parked.token !== current.token) {
-    // A legacy failure on a pending move may have opened the journal instead of the cut.
-    const ambiguousMove =
-      evidence.wakeFailure?.beforeOpen === undefined && pendingCwdMove(base, latest(base, launch));
-    const handoff = handoffToken(evidence, alive(current), (exited ?? current).token);
-    if (ambiguousMove || handoff !== parked.token) {
+    const live = alive(current);
+    if (live && !exited) {
+      return "restoring";
+    }
+    const moving = pendingCwdMove(base, latest(base, launch));
+    if (handoffToken(evidence, live, (exited ?? current).token, moving) !== parked.token) {
       throw new Error(
         "Parked working state belongs to another actor generation; nothing was reopened.",
       );
@@ -410,6 +412,7 @@ export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess)
       `This idle child exited without saving its exact working state (${path.join(dir, "park-failed.json")}). Nothing was restarted or admitted; messages for it stay queued. Inspect it, then delegate new work.`,
     );
   }
+  return { parkedToken: parked?.token };
 }
 /** A broker wake may only restore exact parked state, never reopen the journal alone. */
 export async function wakeActor(base: string, launch: Launch, signal?: AbortSignal): Promise<void> {

@@ -45,7 +45,7 @@ function fixture(t: TestContext) {
   return { agentDir, base, cwd, launch, runDir };
 }
 
-function resume(base: string, launch: Launch, persistent = false) {
+function resume(base: string, launch: Launch, persistent = false, signal?: AbortSignal) {
   return executeOwnerRuns(
     {
       base,
@@ -56,6 +56,7 @@ function resume(base: string, launch: Launch, persistent = false) {
       report: () => undefined,
     },
     { action: "continue", id: launch.id, prompt: "next task", persistent },
+    signal,
   );
 }
 
@@ -261,6 +262,65 @@ nodeTest("a ready actor that failed adoption cannot strand a queued successor", 
   assert.deepEqual(list(base), [launch.id]);
   assert.equal(fs.existsSync(path.join(runDir, "commands")), false);
 });
+
+for (const outcome of ["adopt", "exit", "cancel"] as const) {
+  nodeTest(`a continuation waits for an Intercom restore: ${outcome}`, async (t) => {
+    const { base, launch, runDir } = fixture(t);
+    const parked = parkedFixture(runDir, launch);
+    fs.writeFileSync(launch.sessionFile, "");
+    const current = { ...ownIdentity(), token: "restoring" };
+    const claim = path.join(runDir, "actor.lock/process.json");
+    write(claim, current);
+    write(path.join(runDir, "ready.json"), { token: parked.token });
+    const controller = new AbortController();
+    const probe = t.mock.method(process, "kill");
+    const pending = resume(base, launch, false, controller.signal);
+    await until(
+      () =>
+        probe.mock.calls.some(
+          ({ arguments: [pid, signal] }) => pid === current.pid && signal === 0,
+        ),
+      "the continuation checks the live restore claim",
+    );
+    assert.deepEqual(list(base), [launch.id]);
+    if (outcome === "adopt") {
+      write(claim, {
+        ...current,
+        cwd: launch.cwd,
+        trusted: launch.trusted,
+        model: {
+          provider: launch.provider,
+          id: launch.model,
+          api: "faux",
+          compat: { supportsPersistentMode: false },
+        },
+        hostedDeadline: false,
+      });
+      write(path.join(runDir, "ready.json"), { token: current.token });
+      fs.unlinkSync(parked.authority);
+      await pending;
+      assert.equal(list(base).length, 2);
+      assert.equal(actor(base, launch)?.token, current.token);
+      return;
+    }
+    if (outcome === "exit") {
+      // No failure receipt authorizes handing the old cut to another worker.
+      write(path.join(runDir, `exit-${current.token}.json`), {
+        pid: current.pid,
+        code: 1,
+        signal: null,
+        at: Date.now(),
+      });
+      await assert.rejects(pending, /another actor generation/);
+    } else {
+      controller.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+    }
+    assert.deepEqual(list(base), [launch.id]);
+    assert.equal(fs.existsSync(path.join(runDir, "successor.json")), false);
+    assert.equal(fs.existsSync(path.join(runDir, "commands")), false);
+  });
+}
 
 nodeTest("a pre-persistent resident cannot silently accept a persistent command", async (t) => {
   const { base, launch, runDir } = fixture(t);

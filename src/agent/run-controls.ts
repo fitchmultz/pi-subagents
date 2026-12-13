@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { commandSchema, type Attachment, type Launch, type OverseerLaunch } from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
@@ -300,20 +301,14 @@ function existingSuccessor(ownerCtx: OwnerRunContext, winner: Launch, input: Run
   return renderReceipt(ownerCtx.base, winner, ownerCtx.ctx, { receipt: "existing-successor" });
 }
 
-async function continueSettled(
+async function continuationTarget(
   ownerCtx: OwnerRunContext,
   launch: Launch,
-  input: RunsInput & { prompt: string },
+  input: RunsInput,
   signal: AbortSignal,
-): Promise<ToolReply> {
-  signal.throwIfAborted();
-  const { base, shutdown, ctx } = ownerCtx;
-  const current = latest(base, launch);
-  if (current.id !== launch.id) {
-    return existingSuccessor(ownerCtx, current, input);
-  }
+) {
+  const { base, ctx } = ownerCtx;
   const targetCwd = resolveContinuationCwd(ownerCtx, launch, input);
-  parkFailure(base, launch);
   const cwdChanged = targetCwd !== undefined && targetCwd !== launch.cwd;
   const trusted = cwdChanged
     ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
@@ -329,9 +324,43 @@ async function continueSettled(
     signal,
     launch,
   );
+  return { targetCwd, trusted, cwdChanged };
+}
+
+async function continueSettled(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  input: RunsInput & { prompt: string },
+  signal: AbortSignal,
+): Promise<ToolReply> {
   signal.throwIfAborted();
-  // An actor can fail while model preflight is awaiting the target project.
-  parkFailure(base, launch);
+  const { base, shutdown, ctx } = ownerCtx;
+  const current = latest(base, launch);
+  if (current.id !== launch.id) {
+    return existingSuccessor(ownerCtx, current, input);
+  }
+  const deadline = performance.now() + 30_000;
+  let target: Awaited<ReturnType<typeof continuationTarget>>;
+  for (;;) {
+    const before = parkFailure(base, launch);
+    if (before === "restoring") {
+      if (performance.now() >= deadline) {
+        throw new Error(
+          "The child is still restoring its parked state. No continuation was launched.",
+        );
+      }
+      await delay(25, undefined, { signal });
+      continue;
+    }
+    target = await continuationTarget(ownerCtx, launch, input, signal);
+    signal.throwIfAborted();
+    // An Intercom wake can start, finish or fail during async model preflight.
+    const after = parkFailure(base, launch);
+    if (after !== "restoring" && before.parkedToken === after.parkedToken) {
+      break;
+    }
+  }
+  const { targetCwd, trusted, cwdChanged } = target;
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
     cwd: targetCwd,

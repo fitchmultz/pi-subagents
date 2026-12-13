@@ -117,8 +117,18 @@ export default function fixture(pi) {
     pi.on("session_before_compact", ({ preparation }) => ({
       compaction: { ...preparation, summary: "Compacted by the fixture" },
     }));
+    pi.on("input", event => {
+      if (event.text === "Handle locally") {
+        fs.writeFileSync("handled", "");
+        return { action: "handled" };
+      }
+    });
     pi.on("session_start", (_, ctx) => {
       const watcher = fs.watch(".", (_, file) => {
+        if (file === "wake" && fs.existsSync(file)) {
+          fs.unlinkSync(file);
+          pi.sendMessage({customType: "wake", content: "Independent turn", display: false}, {triggerTurn: true});
+        }
         if (file === "compact" && fs.existsSync(file)) {
           fs.unlinkSync(file);
           pi.sendMessage({customType: "tail", content: "Kept after compaction", display: false});
@@ -157,6 +167,10 @@ export default function fixture(pi) {
       }));
       if (provider === "project-only") {
         reply.persistentDeadline = { deadline: "2030-01-01T00:00:00Z", reason: "activated" };
+        if (fs.existsSync("handled")) {
+          fs.unlinkSync("handled");
+          fs.writeFileSync("wake-renewal", String(options.renewPersistentDeadline === true));
+        }
         if (fs.existsSync("expire")) {
           fs.unlinkSync("expire");
           reply.stopReason = "length";
@@ -466,11 +480,24 @@ export default async function blocked() {
     await assert.rejects(run(localId, { persistent: false }), /persistent: true.*context: "fresh"/);
     const reopened = json(await run(localId, {}));
     assert.equal((await result(text(reopened.id))).persistent, true);
-    for (const restart of [false, true]) {
+    const expire = async () => {
       fs.writeFileSync(path.join(project, "expire"), "");
       const expired = text(json(await run(localId, {})).id);
       await until(() => settled(expired), "hosted deadline terminates the run");
       assert.match(await inspect(expired), /: failed;[\s\S]*Persistent deadline reached/);
+    };
+    // A handled input never owns a provider request. The next, unrelated native
+    // wake must not inherit any renewal flag from that delegated prompt.
+    await expire();
+    const handled = text(json(await run(localId, { prompt: "Handle locally" })).id);
+    await until(() => settled(handled), "input hook handles the delegated prompt");
+    assert.ok(fs.existsSync(path.join(project, "handled")));
+    fs.writeFileSync(path.join(project, "wake"), "");
+    const renewal = path.join(project, "wake-renewal");
+    await until(() => fs.existsSync(renewal), "independent wake reaches the provider");
+    assert.equal(fs.readFileSync(renewal, "utf8"), "false");
+    for (const restart of [false, true]) {
+      await expire();
       if (restart) {
         await call("agent_runs", { action: "stop", id: localId });
         await until(

@@ -21,6 +21,7 @@ import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
 import {
   applyPersistentMode,
+  assertDeadlineRenewable,
   assertLaunchModel,
   hasHostedDeadline,
   reasoningSnapshot,
@@ -288,7 +289,7 @@ class Actor {
     // rejection stays observed here even after the work slot returns to idle.
     const observed = task.catch((error: unknown) => this.observeBrokenRun(launch, error));
     this.work = { kind: "running", launch, task: observed };
-    this.actor?.observation.working(true);
+    actor.observation.working(true);
   }
   /** A run whose own save failed still ends with a terminal result and a recorded fault. */
   private observeBrokenRun(launch: Launch, error: unknown): void {
@@ -364,7 +365,7 @@ class Actor {
       try {
         assertLaunchModel(launch, session.model);
         if (launch.persistent === true) {
-          renewExhaustedDeadline(session);
+          assertDeadlineRenewable(session);
         }
         await session.prompt(launch.prompt, {
           expandPromptTemplates: false,
@@ -417,14 +418,20 @@ class Actor {
         this.applyLaunchReasoning(session, launch);
         await this.submitPrompt(actor, launch, nativeTurn, () => {
           work.baseline = boundary;
-          // Stop can still be enumerating background work after cancelling the entry snapshot.
-          if (this.stopping) {
-            context.ctx.abort();
-          } else if (launch.explicitCwd === true && work.entered !== true) {
-            work.error ??= "Pi did not confirm the delegated checkout before starting.";
+          try {
+            this.stoppingController.signal.throwIfAborted();
+            if (launch.explicitCwd === true && work.entered !== true) {
+              throw new Error("Pi did not confirm the delegated checkout before starting.");
+            }
+            stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
+            if (launch.persistent === true) {
+              renewExhaustedDeadline(session);
+            }
+          } catch (failure) {
+            // Native preflightResult runs outside Pi's prompt cleanup. Abort rather than throw.
+            work.error ??= errorText(failure);
             context.ctx.abort();
           }
-          stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
         });
         if (!this.stopping && reporting(session)) {
           // No await since the prompt: guidance for the now idle session always finds the wait.
@@ -436,7 +443,7 @@ class Actor {
           await wait.settled();
         }
       } catch (failure) {
-        work.error = errorText(failure);
+        work.error ??= errorText(failure);
       }
       work.wait = undefined;
       work.finalizing = true;
@@ -455,7 +462,7 @@ class Actor {
       nativeTurn.close();
       stopTelemetry?.();
       this.work = { kind: "idle" };
-      this.actor?.observation.working(false);
+      actor.observation.working(false);
     }
   }
   private commandLaunch(command: Command): Launch | undefined {

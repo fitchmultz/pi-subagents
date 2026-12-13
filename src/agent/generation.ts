@@ -113,11 +113,18 @@ export function recordWakeFailure(
   write(path.join(dir, `wake-failure-${actorToken}.json`), failure);
 }
 
+/** A legacy wake on a pending move may have opened the journal instead of the cut. */
+function legacyHandoff(evidence: GenerationEvidence, pendingMove: boolean): string | undefined {
+  const parked = evidence.parked?.token;
+  return !pendingMove && evidence.lastReadyToken === parked ? parked : undefined;
+}
+
 /** Only the dead actor's failed wake can hand an unadopted parked cut forward. */
 export function handoffToken(
   evidence: GenerationEvidence,
   actorAlive: boolean,
   expected: string,
+  pendingMove = false,
 ): string | undefined {
   const failure = evidence.wakeFailure;
   if (
@@ -133,9 +140,7 @@ export function handoffToken(
     return failure.beforeOpen.actorToken === expected ? failure.beforeOpen.parkedToken : undefined;
   }
   // Older actors omitted beforeOpen after in-memory restore. Readiness precedes adoption.
-  return evidence.parked && evidence.lastReadyToken === evidence.parked.token
-    ? evidence.parked.token
-    : undefined;
+  return legacyHandoff(evidence, pendingMove);
 }
 
 /** Why a spawned actor never became usable, or undefined while it may still publish readiness. */
