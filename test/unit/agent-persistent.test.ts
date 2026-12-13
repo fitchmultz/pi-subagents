@@ -32,6 +32,7 @@ nodeTest(
     const launch = usageLaunch(file);
     // No usable SDK: calling parseSessionEntries (or starting a probe at all) cannot succeed.
     launch.sdk = path.join(base, "unavailable-sdk");
+    fs.mkdirSync(launch.sdk);
     const prefix = JSON.stringify({ type: "session", id: launch.sessionId }) + "\n";
     fs.writeFileSync(
       file,

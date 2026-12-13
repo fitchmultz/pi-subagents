@@ -800,7 +800,10 @@ class Actor {
         await this.work.task;
       }
     } catch (error) {
-      this.failure(error, parked?.opened === true ? undefined : parkedBeforeOpen);
+      this.failure(
+        error,
+        parked === undefined || parked.preservesParkedCut ? parkedBeforeOpen : undefined,
+      );
     } finally {
       await this.finish(runtime);
     }

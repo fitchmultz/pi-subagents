@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { Schema, Static, Validator } from "@earendil-works/pi-schema";
 import { readJsonProjection } from "../shared/journal-frames.ts";
 import type { Projection } from "../shared/json-projection.ts";
+import { stableManagedGitPath } from "../shared/runtime-module-path.ts";
 import { assertValid } from "../shared/schema.ts";
 import {
   COMMAND_METADATA_KEYS,
@@ -15,6 +16,7 @@ import {
   type OverseerLaunch,
 } from "./contracts.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
+import { availableSDKRoot, runtimeEntry } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 
 export function missing(error: unknown): boolean {
@@ -122,7 +124,12 @@ export function launchAt(base: string, id: string, owner: string): Launch {
   if (!launch || launch.id !== id || launch.owner !== owner) {
     throw new Error("Missing saved launch or foreign run owner; nothing was launched.");
   }
-  return launch;
+  // Repair before preflight or spawn copies the saved SDK into PI_PACKAGE_DIR.
+  return {
+    ...launch,
+    entry: stableManagedGitPath(launch.entry),
+    sdk: availableSDKRoot(launch.sdk),
+  };
 }
 
 export interface SuccessorOptions {
@@ -170,6 +177,8 @@ function buildSuccessorLaunch(input: {
   const next: Launch = {
     ...rest,
     id,
+    entry: runtimeEntry(),
+    sdk: availableSDKRoot(launch.sdk),
     predecessor: launch.id,
     prompt,
     cwd: opts.cwd ?? launch.cwd,

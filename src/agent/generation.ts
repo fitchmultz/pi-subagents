@@ -18,6 +18,7 @@ import { read, safeId } from "./storage.ts";
  */
 export interface GenerationEvidence {
   readonly token: string | undefined;
+  readonly lastReadyToken: string | undefined;
   /** This exact generation published native readiness. */
   readonly ready: boolean;
   /** Parking preparation started; a launcher waits for exit or a removed marker. */
@@ -70,9 +71,11 @@ export function generation(
   identity: GenerationIdentity | undefined,
 ): GenerationEvidence {
   const token = identity?.token;
+  const lastReadyToken = read(path.join(dir, "ready.json"), readySchema)?.token;
   return {
     token,
-    ready: token !== undefined && read(path.join(dir, "ready.json"), readySchema)?.token === token,
+    lastReadyToken,
+    ready: token !== undefined && lastReadyToken === token,
     parking: fs.existsSync(parkingMarker(dir)),
     stopping: token !== undefined && fs.existsSync(path.join(dir, `stopping-${token}.json`)),
     exit: identity === undefined ? undefined : exitReceipt(dir, identity),
@@ -86,18 +89,22 @@ export function generation(
   };
 }
 
-/**
- * A failed restore may hand the old parked cut forward only before native open and after that
- * exact generation's death. Any other generation's parked state belongs to someone else.
- */
+/** Only the dead actor's failed wake can hand an unadopted parked cut forward. */
 export function handoffToken(
   evidence: GenerationEvidence,
   actorAlive: boolean,
   expected: string,
 ): string | undefined {
   const failure = evidence.wakeFailure;
-  return !actorAlive && evidence.token === expected && failure?.beforeOpen?.actorToken === expected
-    ? failure.beforeOpen.parkedToken
+  if (actorAlive || evidence.token !== expected || !failure) {
+    return undefined;
+  }
+  if (failure.beforeOpen) {
+    return failure.beforeOpen.actorToken === expected ? failure.beforeOpen.parkedToken : undefined;
+  }
+  // Older actors omitted beforeOpen after in-memory restore. Readiness precedes adoption.
+  return !evidence.ready && evidence.parked && evidence.lastReadyToken === evidence.parked.token
+    ? evidence.parked.token
     : undefined;
 }
 

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Running sessions can launch and resume children after `pi update`. Retrying a failed wake recovers a parked child if it never became ready and its saved state is intact.
+
 ## 0.52.108 - 2026-12-13
 
 <!-- npm-release:unreleased:start -->

@@ -343,7 +343,7 @@ try {
   assert.equal((await loadSDK(${JSON.stringify(official)})).source, "unbundled-index");
   await assert.rejects(loadSDK(${JSON.stringify(unrelated)}));
   await assert.rejects(loadSDK(${JSON.stringify(missingManifest)}));
-  await assert.rejects(loadSDK(${JSON.stringify(path.join(pkgRoot, "missing"))}));
+  assert.equal((await loadSDK(${JSON.stringify(path.join(pkgRoot, "missing"))})).source, "bundled-sdk");
 } finally {
   hook.deregister();
 }

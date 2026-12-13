@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { stableManagedGitPath } from "../shared/runtime-module-path.ts";
+import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import type { Launch, Parked } from "./contracts.ts";
 import { errorText, loadSDK, type WorkingState } from "./host.ts";
 import { conversation, latest, launchAt, list, missing, runDirectory, write } from "./storage.ts";
@@ -149,12 +151,31 @@ function exact(
     return undefined;
   }
   const saved = restore(state);
-  return saved.sessionFile === launch.sessionFile &&
-    saved.header.id === launch.sessionId &&
-    saved.leafId === parked.leafId
-    ? saved
-    : undefined;
+  if (
+    saved.sessionFile !== launch.sessionFile ||
+    saved.header.id !== launch.sessionId ||
+    saved.leafId !== parked.leafId
+  ) {
+    return undefined;
+  }
+  normalizeResources(saved);
+  return saved;
 }
+
+/** Both SDK preparation and restore consume this copy. Keep the hashed bytes untouched. */
+function normalizeResources(saved: WorkingState): void {
+  const resources: unknown = Reflect.get(saved, "launch");
+  if (!isRecord(resources)) {
+    return;
+  }
+  for (const key of ["extensions", "skills", "prompts", "themes"]) {
+    const paths = resources[key];
+    if (isUnknownArray(paths) && paths.every((item) => typeof item === "string")) {
+      resources[key] = paths.map(stableManagedGitPath);
+    }
+  }
+}
+
 /** This child's exact parked generation, if any; mismatched authority restores nothing. */
 export function parkedState(
   dir: string,
@@ -227,9 +248,12 @@ export class Parking {
       ? this.restore.source.saved
       : undefined;
   }
-  /** Set before entering either native open, whose effects may outlive an exception. */
-  get opened(): boolean {
-    return this.restore.kind !== "unopened";
+  /** Working-state open is in memory until adoption. Journal open can migrate headers. */
+  get preservesParkedCut(): boolean {
+    return (
+      this.restore.kind === "unopened" ||
+      (this.restore.kind === "opening" && this.restore.source.kind === "parked")
+    );
   }
   open(): SessionManager {
     const { sdk, launch } = this;

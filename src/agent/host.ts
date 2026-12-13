@@ -289,8 +289,12 @@ async function sdkSpecifier(root: string): Promise<string> {
   }
   return pathToFileURL(fallback).href;
 }
+/** A parked child's original Pi release may have been pruned since its last turn. */
+export function availableSDKRoot(root: string): string {
+  return fs.existsSync(root) ? root : packageRoot();
+}
 export async function loadSDK(root: string): Promise<HostSDK> {
-  const selected = fs.realpathSync(root);
+  const selected = fs.realpathSync(availableSDKRoot(root));
   if ((process.env.PI_PACKAGE_DIR ?? "") === "" && pendingSDK !== undefined) {
     await pendingSDK;
   }
