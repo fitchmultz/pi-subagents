@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
+  AgentSession,
   createAgentSessionFromServices,
   createAgentSessionServices,
   ProjectTrustStore,
@@ -14,7 +15,7 @@ import {
 import agents from "../../src/agent/index.ts";
 import { assertContinuationMode, prepareHeadlessLaunch } from "../../src/agent/launch.ts";
 import { generation, parkedAuthority } from "../../src/agent/generation.ts";
-import { actor, inspectActorClaim, wakeActor } from "../../src/agent/process.ts";
+import { actor, inspectActorClaim, ownIdentity, wakeActor } from "../../src/agent/process.ts";
 import { enqueue, launchAt, list, ownerDirectory, write } from "../../src/agent/storage.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { renderInspection, renderInventory } from "../../src/agent/view.ts";
@@ -221,6 +222,28 @@ nodeTest(
     assert.equal(perModel.thinking, "high");
   },
 );
+
+nodeTest("a bare starting claim defers persistent preflight to the target model", async () => {
+  const base = fs.mkdtempSync(path.join(text(process.env.HOME), "starting-"));
+  const agentDir = path.join(base, "agent");
+  installProvider(agentDir);
+  const launch = await prepareHeadlessLaunch({
+    base,
+    owner: "parent",
+    agentDir,
+    executionCwd: base,
+    input: { prompt: "Check", model: astra },
+  });
+  const dir = path.join(base, launch.rootId);
+  write(path.join(dir, "ready.json"), { token: "previous" });
+  write(path.join(dir, "actor.lock/process.json"), { ...ownIdentity(), token: "starting" });
+  const check = assertContinuationMode(base, { ...launch, persistent: true });
+  if (typeof Reflect.get(AgentSession.prototype, "setPersistent") === "function") {
+    await check;
+  } else {
+    await assert.rejects(check, { message: hostError });
+  }
+});
 
 async function parkResident(base: string, launch: Launch): Promise<void> {
   const current = actor(base, launch);

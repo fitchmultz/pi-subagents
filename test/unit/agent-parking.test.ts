@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import childProcess, { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
@@ -274,16 +275,16 @@ for (const outcome of ["adopt", "exit", "cancel"] as const) {
     write(path.join(runDir, "ready.json"), { token: parked.token });
     const controller = new AbortController();
     const probe = t.mock.method(process, "kill");
+    const probes = () =>
+      probe.mock.calls.filter(({ arguments: [pid, signal] }) => pid === current.pid && signal === 0)
+        .length;
     const pending = resume(base, launch, false, controller.signal);
-    await until(
-      () =>
-        probe.mock.calls.some(
-          ({ arguments: [pid, signal] }) => pid === current.pid && signal === 0,
-        ),
-      "the continuation checks the live restore claim",
-    );
+    await until(() => probes() > 0, "the continuation checks the live restore claim");
     assert.deepEqual(list(base), [launch.id]);
     if (outcome === "adopt") {
+      const now = performance.now.bind(performance);
+      t.mock.method(performance, "now", () => now() + 60_000);
+      const previous = probes();
       write(claim, {
         ...current,
         cwd: launch.cwd,
@@ -297,6 +298,8 @@ for (const outcome of ["adopt", "exit", "cancel"] as const) {
         hostedDeadline: false,
       });
       write(path.join(runDir, "ready.json"), { token: current.token });
+      await until(() => probes() > previous, "a slow wake still owns its cut after readiness");
+      assert.deepEqual(list(base), [launch.id]);
       fs.unlinkSync(parked.authority);
       await pending;
       assert.equal(list(base).length, 2);
@@ -321,6 +324,50 @@ for (const outcome of ["adopt", "exit", "cancel"] as const) {
     assert.equal(fs.existsSync(path.join(runDir, "commands")), false);
   });
 }
+
+nodeTest(
+  "waiting for an external restoring actor never runs synchronous ps",
+  { skip: process.platform !== "darwin" },
+  async (t) => {
+    const { base, launch, runDir } = fixture(t);
+    parkedFixture(runDir, launch);
+    fs.writeFileSync(launch.sessionFile, "");
+    const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+      detached: true,
+      stdio: ["pipe", "ignore", "ignore"],
+    });
+    await once(child, "spawn");
+    const exited = once(child, "exit");
+    t.after(async () => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      child.stdin.end();
+      await exited;
+    });
+    assert.ok(child.pid !== undefined);
+    const current = { ...ownIdentity(child.pid), token: "restoring" };
+    assert.notEqual(current.identity, "unverified");
+    write(path.join(runDir, "actor.lock/process.json"), current);
+    const blocking = t.mock.method(childProcess, "execFileSync");
+    const observing = t.mock.method(childProcess, "execFile");
+    const watching = t.mock.method(fs, "watch");
+    syncBuiltinESMExports();
+    const controller = new AbortController();
+    const pending = resume(base, launch, false, controller.signal);
+    try {
+      await until(
+        () => observing.mock.callCount() + blocking.mock.callCount() >= 2,
+        "the continuation rechecks the live claim",
+      );
+    } finally {
+      controller.abort();
+      await assert.rejects(pending, { name: "AbortError" });
+    }
+    assert.equal(blocking.mock.callCount(), 0);
+    assert.ok(watching.mock.calls.some(({ arguments: [directory] }) => directory === runDir));
+    assert.deepEqual(list(base), [launch.id]);
+  },
+);
 
 nodeTest("a pre-persistent resident cannot silently accept a persistent command", async (t) => {
   const { base, launch, runDir } = fixture(t);

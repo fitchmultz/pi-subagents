@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { commandSchema, type Attachment, type Launch, type OverseerLaunch } from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
@@ -15,7 +14,8 @@ import {
 import { assertReasoningChoice } from "./persistent.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { serializeLocalOwnership } from "./ownership-lock.ts";
-import { ensureActor, inspectActorClaim, parkFailure, possiblyLive } from "./process.ts";
+import { awaitParkRestore } from "./parking.ts";
+import { ensureActor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
@@ -339,24 +339,14 @@ async function continueSettled(
   if (current.id !== launch.id) {
     return existingSuccessor(ownerCtx, current, input);
   }
-  const deadline = performance.now() + 30_000;
   let target: Awaited<ReturnType<typeof continuationTarget>>;
   for (;;) {
-    const before = parkFailure(base, launch);
-    if (before === "restoring") {
-      if (performance.now() >= deadline) {
-        throw new Error(
-          "The child is still restoring its parked state. No continuation was launched.",
-        );
-      }
-      await delay(25, undefined, { signal });
-      continue;
-    }
+    const before = await awaitParkRestore(base, launch, signal);
     target = await continuationTarget(ownerCtx, launch, input, signal);
-    signal.throwIfAborted();
     // An Intercom wake can start, finish or fail during async model preflight.
-    const after = parkFailure(base, launch);
-    if (after !== "restoring" && before.parkedToken === after.parkedToken) {
+    const after = await awaitParkRestore(base, launch, signal);
+    signal.throwIfAborted();
+    if (before === after) {
       break;
     }
   }

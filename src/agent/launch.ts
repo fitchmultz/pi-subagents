@@ -17,7 +17,7 @@ import {
 import { preflight, selectedModel, type ModelContext } from "./preflight.ts";
 import { generation, parkedFile } from "./generation.ts";
 import { pendingCwdMove } from "./run-state.ts";
-import { inspectActorClaim, possiblyLive } from "./process.ts";
+import { actor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import { captureOwnerContext } from "./overseer.ts";
 import { conversation, runDirectory, write } from "./storage.ts";
@@ -386,22 +386,24 @@ export async function prepareHeadlessLaunch(options: {
 }
 
 function residentWorker(base: string, launch: Launch) {
-  const claim = inspectActorClaim(base, launch);
-  if (!possiblyLive(claim) || !claim.process) {
+  const current = actor(base, launch);
+  if (!current) {
     return;
   }
-  const { cwd, trusted, model } = claim.process;
+  const state = generation(current.directory, current);
+  if (!state.ready || state.stopping || state.parking) {
+    return;
+  }
+  // Read the advertised model after readiness, never from spawn's bare claim.
+  const claim = inspectActorClaim(base, launch);
+  if (!possiblyLive(claim) || claim.process?.token !== current.token) {
+    return;
+  }
+  const { cwd } = claim.process;
   if (cwd !== undefined && !sameDirectory(cwd, launch.cwd)) {
     return;
   }
-  if (launch.persistent === true && !model) {
-    throw new Error(
-      "The resident child has not advertised persistent mode support. Stop it and continue after it exits.",
-    );
-  }
-  return claim.kind === "actor-live" && cwd !== undefined && trusted === launch.trusted
-    ? claim.process
-    : undefined;
+  return { verified: claim.kind === "actor-live", process: claim.process };
 }
 
 // The native journal is JSONL. Check the raw bytes first; only a possible deadline
@@ -426,21 +428,26 @@ async function mayHaveDeadline(file: string, signal: AbortSignal | undefined): P
 
 async function validateResident(base: string, launch: Launch): Promise<boolean> {
   const resident = residentWorker(base, launch);
-  if (resident?.model) {
-    const state = generation(conversation(base, launch), resident);
-    if (!state.ready || state.stopping || state.parking) {
-      return false;
-    }
-    const { model, hostedDeadline } = resident;
-    assertLaunchModel(launch, model);
-    if (launch.persistent === true) {
-      assertPersistentModel(await loadSDK(launch.sdk), await loadHostAI(launch.sdk), model);
-      return true;
-    }
-    if (hostedDeadline !== undefined) {
-      assertFixedMode(hostedDeadline);
-      return true;
-    }
+  if (!resident) {
+    return false;
+  }
+  const { cwd, trusted, model, hostedDeadline } = resident.process;
+  if (launch.persistent === true && !model) {
+    throw new Error(
+      "The resident child has not advertised persistent mode support. Stop it and continue after it exits.",
+    );
+  }
+  if (!resident.verified || cwd === undefined || trusted !== launch.trusted || !model) {
+    return false;
+  }
+  assertLaunchModel(launch, model);
+  if (launch.persistent === true) {
+    assertPersistentModel(await loadSDK(launch.sdk), await loadHostAI(launch.sdk), model);
+    return true;
+  }
+  if (hostedDeadline !== undefined) {
+    assertFixedMode(hostedDeadline);
+    return true;
   }
   return false;
 }

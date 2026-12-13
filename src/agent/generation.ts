@@ -93,6 +93,23 @@ export function generation(
   };
 }
 
+/** A different claimant may be adopting the cut. Leave liveness to the caller:
+ * continuations observe asynchronously, ownership changes need synchronous proof. */
+export function inspectPark<T extends GenerationIdentity>(
+  dir: string,
+  current: T | undefined,
+): { evidence: GenerationEvidence; parkedToken: string | undefined; restoring: T | undefined } {
+  const evidence = generation(dir, current);
+  if (evidence.parkFailed) {
+    throw new Error(
+      `This idle child exited without saving its exact working state (${path.join(dir, "park-failed.json")}). Nothing was restarted or admitted; messages for it stay queued. Inspect it, then delegate new work.`,
+    );
+  }
+  const cut = evidence.parked?.token;
+  const restoring = cut !== undefined && cut !== current?.token ? current : undefined;
+  return { evidence, parkedToken: cut, restoring };
+}
+
 /** Even a failure reading the launch itself must leave a token-scoped handoff. */
 export function recordWakeFailure(
   dir: string,

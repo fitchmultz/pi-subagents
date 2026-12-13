@@ -38,6 +38,7 @@ import {
   exitReceipt,
   generation,
   handoffToken,
+  inspectPark,
   parkedAuthority,
   parkedFile,
   parkedPath,
@@ -388,31 +389,24 @@ async function ensureClaimedActor(
   await launchClaimedActor(base, launch, lock);
   return "done";
 }
-type ParkCheck = "restoring" | { parkedToken: string | undefined };
-/** A live claimant keeps the old cut until adoption. Only its exit needs a handoff. */
-export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess): ParkCheck {
-  const dir = conversation(base, launch);
-  const current = actor(base, launch);
-  const evidence = generation(dir, current);
-  const parked = evidence.parked;
-  if (current && parked && parked.token !== current.token) {
-    const live = alive(current);
-    if (live && !exited) {
-      return "restoring";
-    }
-    const moving = pendingCwdMove(base, latest(base, launch));
-    if (handoffToken(evidence, live, (exited ?? current).token, moving) !== parked.token) {
-      throw new Error(
-        "Parked working state belongs to another actor generation; nothing was reopened.",
-      );
-    }
+export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess): void {
+  const { evidence, parkedToken, restoring } = inspectPark(
+    conversation(base, launch),
+    actor(base, launch),
+  );
+  if (!restoring) {
+    return;
   }
-  if (evidence.parkFailed) {
+  const live = alive(restoring);
+  if (live && !exited) {
+    return;
+  }
+  const moving = pendingCwdMove(base, latest(base, launch));
+  if (handoffToken(evidence, live, (exited ?? restoring).token, moving) !== parkedToken) {
     throw new Error(
-      `This idle child exited without saving its exact working state (${path.join(dir, "park-failed.json")}). Nothing was restarted or admitted; messages for it stay queued. Inspect it, then delegate new work.`,
+      "Parked working state belongs to another actor generation; nothing was reopened.",
     );
   }
-  return { parkedToken: parked?.token };
 }
 /** A broker wake may only restore exact parked state, never reopen the journal alone. */
 export async function wakeActor(base: string, launch: Launch, signal?: AbortSignal): Promise<void> {
