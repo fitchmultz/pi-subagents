@@ -15,6 +15,7 @@ import {
 } from "./persistent.ts";
 import { preflight, selectedModel, type ModelContext } from "./preflight.ts";
 import { generation, parkedFile } from "./generation.ts";
+import { pendingCwdMove } from "./parking.ts";
 import { inspectActorClaim } from "./process.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import { captureOwnerContext } from "./overseer.ts";
@@ -203,19 +204,24 @@ async function selectLaunchModel(
   if (sameDirectory(target.cwd, context.cwd) && target.trusted === context.isProjectTrusted()) {
     return selectedModel(options, context, sdk);
   }
-  return preflight(target, {
-    kind: "native",
-    input: modelInput(input),
-    thinking,
-    ...(context.model
-      ? { parent: { provider: context.model.provider, id: context.model.id } }
-      : {}),
-    ...(defaultModel === undefined ? {} : { defaultModel }),
-    ...(defaultThinking === undefined ? {} : { defaultThinking }),
-  });
+  return preflight(
+    target,
+    {
+      kind: "native",
+      input: modelInput(input),
+      thinking,
+      ...(context.model
+        ? { parent: { provider: context.model.provider, id: context.model.id } }
+        : {}),
+      ...(defaultModel === undefined ? {} : { defaultModel }),
+      ...(defaultThinking === undefined ? {} : { defaultThinking }),
+    },
+    options.signal,
+  );
 }
 
 interface PrepareLaunchOptions {
+  signal?: AbortSignal | undefined;
   input: DelegateInput;
   context: LaunchContext;
   base: string;
@@ -267,6 +273,7 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
     selection,
     onDiagnostic: options.onDiagnostic,
   });
+  options.signal?.throwIfAborted();
   const id = randomUUID();
   const directory = runDirectory(base, id);
   fs.mkdirSync(directory, { mode: 0o700 });
@@ -312,6 +319,7 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
 }
 
 export async function prepareHeadlessLaunch(options: {
+  signal?: AbortSignal | undefined;
   input: DelegateInput;
   base: string;
   owner: string;
@@ -320,6 +328,7 @@ export async function prepareHeadlessLaunch(options: {
   onDiagnostic?: ((message: string) => void) | undefined;
 }): Promise<Launch> {
   const { input, base, owner, agentDir } = options;
+  options.signal?.throwIfAborted();
   assertReasoningChoice(input);
   if (input.context === "fork") {
     throw new Error(
@@ -331,10 +340,15 @@ export async function prepareHeadlessLaunch(options: {
   const sdk = await loadSDK(sdkRoot);
   const trusted = resolveTargetTrust(sdk, cwd, agentDir);
   const target = { cwd, trusted, agentDir, owner, sdk: sdkRoot, entry: runtimeEntry() };
-  const selection = await preflight(target, { kind: "headless", input: modelInput(input), base });
+  const selection = await preflight(
+    target,
+    { kind: "headless", input: modelInput(input), base },
+    options.signal,
+  );
   for (const diagnostic of selection.diagnostics ?? []) {
     options.onDiagnostic?.(diagnostic);
   }
+  options.signal?.throwIfAborted();
   const id = randomUUID();
   const directory = runDirectory(base, id);
   fs.mkdirSync(directory, { mode: 0o700 });
@@ -388,9 +402,9 @@ function residentWorker(base: string, launch: Launch) {
 const markers = ['"persistentDeadline"', '"reasoning_deadline"'];
 const overlap = Math.max(...markers.map((marker) => marker.length)) - 1;
 
-async function mayHaveDeadline(file: string): Promise<boolean> {
+async function mayHaveDeadline(file: string, signal: AbortSignal | undefined): Promise<boolean> {
   let tail: Buffer = Buffer.alloc(0);
-  for await (const chunk of fs.createReadStream(file)) {
+  for await (const chunk of fs.createReadStream(file, { signal })) {
     if (!Buffer.isBuffer(chunk)) {
       throw new Error("Expected native journal bytes.");
     }
@@ -425,23 +439,29 @@ async function validateResident(base: string, launch: Launch): Promise<boolean> 
 export async function assertContinuationMode(
   base: string,
   launch: Launch,
-  moved = false,
+  signal?: AbortSignal,
+  predecessor?: Launch,
 ): Promise<void> {
+  signal?.throwIfAborted();
   if (await validateResident(base, launch)) {
     return;
   }
-  if (launch.persistent !== true && !(await mayHaveDeadline(launch.sessionFile))) {
+  if (launch.persistent !== true && !(await mayHaveDeadline(launch.sessionFile, signal))) {
     return;
   }
   const dir = conversation(base, launch);
-  await preflight(launch, {
-    kind: "continue",
-    model: launch.model,
-    provider: launch.provider,
-    thinking: launch.thinking,
-    persistent: launch.persistent === true,
-    sessionFile: launch.sessionFile,
-    sessionId: launch.sessionId,
-    ...(!moved && parkedFile(dir) ? { parkedDir: dir } : {}),
-  });
+  await preflight(
+    launch,
+    {
+      kind: "continue",
+      model: launch.model,
+      provider: launch.provider,
+      thinking: launch.thinking,
+      persistent: launch.persistent === true,
+      sessionFile: launch.sessionFile,
+      sessionId: launch.sessionId,
+      ...(parkedFile(dir) && !pendingCwdMove(base, launch, predecessor) ? { parkedDir: dir } : {}),
+    },
+    signal,
+  );
 }

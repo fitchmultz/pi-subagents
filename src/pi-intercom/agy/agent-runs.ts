@@ -440,8 +440,9 @@ export class AgyAgentOwner {
         shutdown: this.shutdown.signal,
         signal,
         diagnostics,
-        prepareLaunch: () =>
+        prepareLaunch: (preparation) =>
           prepareHeadlessLaunch({
+            signal: preparation,
             input,
             base: this.base,
             owner: this.owner,
@@ -465,7 +466,7 @@ export class AgyAgentOwner {
     }
   }
 
-  async runs(input: RunsInput): Promise<ToolResultLike> {
+  async runs(input: RunsInput, signal?: AbortSignal): Promise<ToolResultLike> {
     try {
       assertContinueOnlyOverrides(input);
       if (input.action === "list" && this.generation === null && !fs.existsSync(this.base)) {
@@ -483,6 +484,7 @@ export class AgyAgentOwner {
           report: (message) => this.reporter.report(undefined, message),
         },
         input,
+        signal,
       );
       if (input.action === "continue" || input.action === "stop") {
         this.scan();

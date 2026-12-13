@@ -8,7 +8,7 @@ import { test as nodeTest } from "node:test";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Launch, Result } from "../../src/agent/contracts.ts";
 import { executionCwd, initializeCwd } from "../../src/agent/cwd.ts";
-import { loadSDK, packageRoot } from "../../src/agent/host.ts";
+import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import {
   continuationThinkingDiagnostics,
   prepareLaunch,
@@ -18,7 +18,7 @@ import { Parking } from "../../src/agent/parking.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { savedContinuation } from "../../src/agent/saved.ts";
-import { write } from "../../src/agent/storage.ts";
+import { enqueue, write } from "../../src/agent/storage.ts";
 import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
 import { text } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
@@ -512,7 +512,7 @@ nodeTest(
 );
 
 nodeTest(
-  "Parking.open skips obsolete parked state when launch cwd changed from predecessor and cleans it up on adopt",
+  "retry preflight and Parking.open skip a pending move's obsolete parked state until adoption",
   async (t) => {
     const root = fs.mkdtempSync(path.join(text(process.env.HOME), "parking-cwd-override-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -550,6 +550,10 @@ nodeTest(
       sessionId: "sess-parked",
     });
     write(path.join(dir, "launch.json"), prevLaunch);
+    nextLaunch.sdk = packageRoot();
+    nextLaunch.entry = runtimeEntry();
+    nextLaunch.persistent = true;
+    nextLaunch.provider = "missing-in-new-project";
     write(path.join(base, nextId, "launch.json"), nextLaunch);
 
     const stateFile = path.join(fs.realpathSync(dir), "working-old-token.json");
@@ -571,6 +575,17 @@ nodeTest(
     });
 
     const sdk = await loadSDK(packageRoot());
+    // A failed spawn left the pending command and the old, deliberately unusable
+    // snapshot intact. Retry must reach the new project's model registry.
+    enqueue(base, nextLaunch, { action: "run" });
+    await assert.rejects(
+      executeOwnerRuns(ownerCtx(base, nextLaunch.owner, newCwd), {
+        action: "continue",
+        id: nextId,
+        prompt: nextLaunch.prompt,
+      }),
+      /Saved model missing-in-new-project\/claude-sonnet-4-5 is unavailable/,
+    );
     let openWorkingCalled = false;
     const parking = new Parking(base, nextLaunch, "new-token", {
       ...sdk,

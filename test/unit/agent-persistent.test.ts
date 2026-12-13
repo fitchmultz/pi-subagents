@@ -19,7 +19,7 @@ import { renderInspection, renderInventory } from "../../src/agent/view.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { json, text, textAt } from "../support/assertions.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { until } from "../support/single-agent-runtime.ts";
+import { dead, until } from "../support/single-agent-runtime.ts";
 
 const astra = "chatgpt-rotate/gpt-6.3-astra";
 const hostError = "persistent: true requires Fitch Pi persistent mode support on the active host.";
@@ -81,6 +81,10 @@ function installProvider(agentDir: string, project = false): void {
   fs.mkdirSync(dir, { recursive: true });
   if (project) {
     fs.writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({ compaction: { keepRecentTokens: 1 } }),
+    );
+    fs.writeFileSync(
       path.join(agentDir, "../provider-config.json"),
       JSON.stringify(["project-only", "openai-responses", "gpt-6.3-astra"]),
     );
@@ -98,6 +102,26 @@ export default function fixture(pi) {
         process.env.PI_INTERCOM_PARENT_SESSION_ID !== process.env.PI_INTERCOM_ROOT_SESSION_ID) {
       throw new Error("Missing child lineage");
     }
+    pi.on("session_before_compact", ({ preparation }) => ({
+      compaction: { ...preparation, summary: "Compacted by the fixture" },
+    }));
+    pi.on("session_start", (_, ctx) => {
+      const watcher = fs.watch(".", (_, file) => {
+        if (file === "compact" && fs.existsSync(file)) {
+          fs.unlinkSync(file);
+          pi.sendMessage({customType: "tail", content: "Kept after compaction", display: false});
+          ctx.compact({
+            onComplete: () => fs.writeFileSync("compacted", "ok"),
+            onError: error => fs.writeFileSync("compacted", error.message),
+          });
+        }
+        if (file === "switch" && fs.existsSync(file)) {
+          fs.unlinkSync(file);
+          void pi.setModel(ctx.modelRegistry.find("chatgpt-rotate", "gpt-6.3-astra"));
+        }
+      });
+      pi.on("session_shutdown", () => watcher.close());
+    });
   }
   for (const [provider, api, id] of ${project} ? [
     JSON.parse(fs.readFileSync("./provider-config.json", "utf8")),
@@ -168,10 +192,10 @@ nodeTest(
     await session.bindExtensions({ mode: "print" });
     const owner = sessionManager.getSessionId();
     const base = ownerDirectory(agentDir, owner);
-    const call = async (name: string, args: object) => {
+    const call = async (name: string, args: object, signal?: AbortSignal) => {
       const tool = session.agent.state.tools.find((candidate) => candidate.name === name);
       assert.ok(tool);
-      return textAt((await tool.execute("test", args)).content);
+      return textAt((await tool.execute("test", args, signal)).content);
     };
     const delegate = (args: object) => call("delegate", { prompt: "Start", ...args });
     const run = (id: string, args: object) =>
@@ -200,6 +224,39 @@ nodeTest(
       /persistent: true.*context: "fresh"/,
     );
     assert.deepEqual(list(base), []);
+    const cancelProbe = async (target: string, name: string, args: object) => {
+      const extensions = path.join(target, ".pi/extensions");
+      fs.mkdirSync(extensions, { recursive: true });
+      const blocker = path.join(extensions, "blocked.js");
+      const marker = path.join(target, "probe.pid");
+      fs.writeFileSync(
+        blocker,
+        `
+import fs from "node:fs";
+export default async function blocked() {
+  process.on("SIGTERM", () => {});
+  fs.writeFileSync("probe.pid", String(process.pid));
+  await new Promise(resolve => setTimeout(resolve, 30000));
+}`,
+      );
+      const before = list(base);
+      const controller = new AbortController();
+      const pending = assert.rejects(call(name, args, controller.signal), { name: "AbortError" });
+      try {
+        await until(() => fs.existsSync(marker), "target extension starts in the isolated probe");
+      } finally {
+        controller.abort();
+        await pending;
+        fs.unlinkSync(blocker);
+      }
+      const pid = Number(fs.readFileSync(marker, "utf8"));
+      await until(() => dead(pid), "cancelled probe exits");
+      assert.deepEqual(list(base), before);
+    };
+    const blocked = path.join(cwd, "blocked");
+    fs.mkdirSync(blocked);
+    new ProjectTrustStore(agentDir).set(blocked, true);
+    await cancelProbe(blocked, "delegate", { prompt: "Start", model: astra, cwd: blocked });
     if (previous === null) {
       sessionManager.resetLeaf();
     } else {
@@ -310,6 +367,7 @@ nodeTest(
       () => inspectActorClaim(base, launch).kind === "actor-exited",
       "worker exits before cold preflight",
     );
+    await cancelProbe(project, "agent_runs", { action: "continue", id: localId, prompt: "Repeat" });
     await assert.rejects(run(localId, { persistent: false }), /persistent: true.*context: "fresh"/);
     const reopened = json(await run(localId, {}));
     assert.equal((await result(text(reopened.id))).persistent, true);
@@ -331,6 +389,19 @@ nodeTest(
     assert.deepEqual(list(base), before);
     assert.equal(fs.existsSync(path.join(base, resumedId, "successor.json")), false);
     assert.equal(Reflect.get(globalThis, "__LEAKED"), undefined);
+
+    // No delegated turn or settlement event accompanies these resident changes.
+    fs.writeFileSync(path.join(project, "compact"), "");
+    const compacted = path.join(project, "compacted");
+    await until(() => fs.existsSync(compacted), "resident compacts the hosted turn");
+    assert.equal(fs.readFileSync(compacted, "utf8"), "ok");
+    assert.equal(inspectActorClaim(base, launch).process?.hostedDeadline, false);
+    fs.writeFileSync(path.join(project, "switch"), "");
+    await until(
+      () => inspectActorClaim(base, launch).process?.model?.provider === "chatgpt-rotate",
+      "resident publishes the selected model between turns",
+    );
+    await assert.rejects(run(resumedId, {}), /model snapshot changed/);
 
     await session.waitForIdle();
     await session.setModel(child);

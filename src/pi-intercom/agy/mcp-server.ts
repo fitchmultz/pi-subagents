@@ -324,7 +324,7 @@ export class AgyMcpServer {
       case "delegate":
         return this.hub.executeDelegate(parsed.value, context, signal);
       case "agent_runs":
-        return this.hub.executeAgentRuns(parsed.value, context);
+        return this.hub.executeAgentRuns(parsed.value, context, signal);
     }
   }
 

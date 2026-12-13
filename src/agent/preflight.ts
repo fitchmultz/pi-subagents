@@ -79,10 +79,14 @@ const replySchema = union([selectionSchema, obj({ error: str() })]);
 export async function preflight(
   target: Pick<Launch, "cwd" | "agentDir" | "sdk" | "entry" | "owner" | "trusted">,
   choice: Request["choice"],
+  signal: AbortSignal | undefined,
 ): Promise<Selection> {
+  signal?.throwIfAborted();
   const { cwd, agentDir, sdk, entry, trusted } = target;
   const worker = fork(resolveRuntimeModulePath(import.meta.url, "./preflight"), {
     cwd,
+    signal,
+    killSignal: "SIGKILL",
     env: childEnvironment(target),
     execArgv: [],
     stdio: ["ignore", "ignore", "ignore", "ipc"],
@@ -93,12 +97,14 @@ export async function preflight(
     worker.once("message", (value: unknown) => {
       message = value;
     });
-    worker.once("close", (code, signal) => {
+    worker.once("close", (code, exitSignal) => {
       if (code === 0 && message !== undefined) {
         resolve(message);
       } else {
         reject(
-          new Error(`Child model preflight exited without a verdict (${signal ?? String(code)}).`),
+          new Error(
+            `Child model preflight exited without a verdict (${exitSignal ?? String(code)}).`,
+          ),
         );
       }
     });

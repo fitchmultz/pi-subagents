@@ -187,6 +187,19 @@ export function parkedState(
   }
   return { state, saved };
 }
+/** Before publication the current launch is the prospective predecessor. On retry
+ * and open, the saved predecessor matters only until the move is admitted. */
+export function pendingCwdMove(base: string, launch: Launch, predecessor?: Launch): boolean {
+  if (predecessor) {
+    return !sameDirectory(predecessor.cwd, launch.cwd);
+  }
+  if (launch.predecessor === undefined || launch.rootId === launch.id) {
+    return false;
+  }
+  const previous = launchAt(base, launch.predecessor, launch.owner);
+  return !sameDirectory(previous.cwd, launch.cwd) && runAdmission(base, launch) === "pending";
+}
+
 /** One actor generation's idle parking and exact restore; commands stay with the runner. */
 export class Parking {
   private restore: RestorePhase = { kind: "unopened" };
@@ -218,21 +231,10 @@ export class Parking {
   get opened(): boolean {
     return this.restore.kind !== "unopened";
   }
-  /** Adoption retires the old snapshot before admission. Later parks belong to the new cwd. */
-  private pendingCwdMove(): boolean {
-    if (this.launch.predecessor === undefined || this.launch.rootId === this.launch.id) {
-      return false;
-    }
-    const predecessor = launchAt(this.base, this.launch.predecessor, this.launch.owner);
-    return (
-      !sameDirectory(predecessor.cwd, this.launch.cwd) &&
-      runAdmission(this.base, this.launch) === "pending"
-    );
-  }
   open(): SessionManager {
     const { sdk, launch } = this;
     const { openWorkingSession: restore } = sdk;
-    const changed = this.pendingCwdMove();
+    const changed = pendingCwdMove(this.base, launch);
     const parked = changed
       ? undefined
       : parkedState(this.dir, launch, restore && sdk.readWorkingSession);

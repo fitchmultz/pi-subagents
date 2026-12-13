@@ -728,7 +728,7 @@ nodeTest(
 );
 
 nodeTest(
-  "shared owner controls preserve distinct pre/post-queue abort messages and generation-scoped attachment release",
+  "shared owner controls refuse cancelled launches before enqueue and scope attachment release to the generation",
   async (t) => {
     const dir = mkdtempSync(path.join(text(process.env.HOME), "owner-controls-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -778,7 +778,7 @@ nodeTest(
         }),
       /Delegation cancelled after preparation; no run was started\./,
     );
-    assert.equal(existsSync(path.join(base, launch.id, "commands", `${launch.id}.json`)), true);
+    assert.equal(existsSync(path.join(base, launch.id, "commands", `${launch.id}.json`)), false);
 
     publishAttachment(base, ownIdentity(), "gen-active", false);
     const attachmentFile = path.join(base, "attachment.json");

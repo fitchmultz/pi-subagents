@@ -305,6 +305,7 @@ function savedContinuationOverrides(options: {
 }
 
 export async function savedContinuation(options: {
+  signal?: AbortSignal | undefined;
   id: string;
   prompt: string;
   cwd?: string | undefined;
@@ -370,7 +371,8 @@ export async function savedContinuation(options: {
     ...savedContinuationOverrides(options),
     createdAt: Date.now(),
   };
-  await assertContinuationMode(base, launch);
+  await assertContinuationMode(base, launch, options.signal);
+  options.signal?.throwIfAborted();
   publishSavedRun(base, launch);
   try {
     write(mapping, { id: nextId }, true);

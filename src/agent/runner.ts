@@ -707,7 +707,7 @@ class Actor {
     }
     return runtime;
   }
-  private async publishIdentity(session: AgentSession): Promise<void> {
+  private async publishIdentity(session: AgentSession, pi: ExtensionAPI): Promise<void> {
     const ai = await loadHostAI(this.initial.sdk);
     const identity = {
       ...ownIdentity(),
@@ -730,9 +730,16 @@ class Actor {
       }
     };
     refresh();
-    // Includes independent Intercom turns, not just delegated prompts.
+    // Model and branch changes have extension hooks but no AgentSessionEvent.
+    pi.on("model_select", refresh);
+    pi.on("session_tree", refresh);
     session.subscribe((event) => {
-      if (event.type === "agent_settled") {
+      if (
+        event.type === "agent_settled" ||
+        event.type === "compaction_end" ||
+        (event.type === "entry_appended" &&
+          ["context_edit", "compaction", "model_change"].includes(event.entry.type))
+      ) {
         refresh();
       }
     });
@@ -765,7 +772,7 @@ class Actor {
       sessionId: session.sessionManager.getSessionId(),
     });
     this.phase = { kind: "live", actor: { session, context, observation } };
-    await this.publishIdentity(session);
+    await this.publishIdentity(session, context.pi);
     write(path.join(this.dir, "ready.json"), {
       pid: process.pid,
       token: this.token,
