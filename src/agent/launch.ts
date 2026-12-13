@@ -413,7 +413,7 @@ function residentWorker(base: string, launch: Launch) {
 const markers = [
   '"persistentDeadline"',
   '"reasoning_deadline"',
-  '"providerThinkingLevel"',
+  '"providerThinkingLevel":"persistent"',
   '"hostedPersistentModels"',
 ];
 const overlap = Math.max(...markers.map((marker) => marker.length)) - 1;

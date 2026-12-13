@@ -53,14 +53,20 @@ nodeTest(
     );
     await assertContinuationMode(base, launch);
 
+    fs.appendFileSync(
+      file,
+      '{"type":"message","message":{"role":"assistant","providerThinkingLevel":"high"}}\n',
+    );
+    await assertContinuationMode(base, launch);
+
     // A marker straddling the read boundary still requires the isolated verifier.
     for (const marker of [
       '"persistentDeadline"',
       '"reasoning_deadline"',
-      '"providerThinkingLevel"',
+      '"providerThinkingLevel":"persistent"',
       '"hostedPersistentModels"',
     ]) {
-      fs.writeFileSync(file, prefix.padEnd(65536 - 5, " ") + marker);
+      fs.writeFileSync(file, prefix.padEnd(65536 - Math.floor(marker.length / 2), " ") + marker);
       await assert.rejects(assertContinuationMode(base, launch), /unavailable-sdk/);
     }
   },
