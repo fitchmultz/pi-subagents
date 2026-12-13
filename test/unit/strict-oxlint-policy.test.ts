@@ -83,14 +83,15 @@ nodeTest(
     );
     assert.throws(() => checkDirectives(file, source + unrelated), /unauthorized directive/);
     assert.throws(() => checkDirectives(file, source.replace(directive, "")), /stale exception/);
+    const operation = "const sdk: HostSDK = await import(specifier);";
     const multiple = source.replace(
-      "const sdk: HostSDK = await import(specifier);",
+      operation,
       "const sdk: HostSDK = await import(specifier), extra: HostSDK = await import(root);",
     );
     assert.throws(() => checkDirectives(file, multiple), /exactly one operation/);
     const duplicate = source.replace(
-      "  return sdk;",
-      `  {\n${directive}\n    const sdk: HostSDK = await import(specifier);\n    console.log(sdk);\n  }\n  return sdk;`,
+      directive,
+      `  {\n${directive}\n    ${operation}\n    console.log(sdk);\n  }\n${directive}`,
     );
     assert.throws(() => checkDirectives(file, duplicate), /duplicated exception/);
   },
