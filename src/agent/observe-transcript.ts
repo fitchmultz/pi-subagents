@@ -146,7 +146,8 @@ export class ObserverTranscript extends Container {
       return;
     }
     this.paused = false;
-    for (const card of this.mounted) {
+    // Match sync(): fill earlier history from the overlap back, without gaps.
+    for (const card of this.mounted.toReversed()) {
       const entry = this.journal.native.byId.get(card.id);
       const request = this.pages.get(card.id) ?? { requested: 0 };
       if (entry && (!card.ready || request.requested !== card.page)) {

@@ -6,7 +6,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import {
   Container,
   ProcessTerminal,
@@ -341,11 +341,31 @@ async function exerciseReading(options: {
     screen.renderNow();
     assert.equal(shown().match(/Loading published content…/g)?.length, 1, shown());
   };
-  const renderHydrated = () => {
+  const activeTranscript = () => {
     const overlay = overlays.lastCall;
     assertDefined(overlay);
     const transcript = components(overlay.args[0]).find(observesNativeProgress);
     assertDefined(transcript);
+    return transcript;
+  };
+  const resumePendingHistory = async () => {
+    terminal.width = 60;
+    terminal.resize?.();
+    screen.renderNow();
+    assert.doesNotMatch(shown(), /Loading published content/);
+    terminal.width = 120;
+    terminal.resize?.();
+    assertLoading();
+    // Repaint after the first resumed journal read, before all the other entries can mask a gap.
+    const resumed = activeTranscript();
+    const version = resumed.version;
+    while (resumed.version === version) {
+      await setImmediate(undefined, { signal: options.t.signal });
+    }
+    screen.renderNow();
+  };
+  const renderHydrated = () => {
+    const transcript = activeTranscript();
     // Paging placeholders can skip the target before its native journal read publishes.
     if (transcript.children.some((card) => "ready" in card && card.ready !== true)) {
       return false;
@@ -488,6 +508,8 @@ async function exerciseReading(options: {
   terminal.click(screen, "Load earlier activity");
   assertLoading();
   const previous = `HISTORY_${String(Number(overlap) - 1).padStart(2, "0")}`;
+  await resumePendingHistory();
+  assert.ok(shown().includes(previous), shown());
   await until(
     () => renderHydrated() && shown().includes(previous),
     "resize resumes mouse history hydration above a taller-than-viewport overlap card",
