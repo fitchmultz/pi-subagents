@@ -14,7 +14,7 @@ import { generation, handoffToken, recordWakeFailure } from "../../src/agent/gen
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import { Parking } from "../../src/agent/parking.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
-import { pendingCwdMove } from "../../src/agent/run-state.ts";
+import { pendingCwdMove, readRunState } from "../../src/agent/run-state.ts";
 import {
   actor,
   ensureActor,
@@ -25,6 +25,7 @@ import {
 } from "../../src/agent/process.ts";
 import {
   enqueue,
+  latest,
   launchAt,
   list,
   ownerDirectory,
@@ -376,6 +377,77 @@ nodeTest("a hung startup releases the continuation lock without disturbing the w
   assert.equal(fs.existsSync(path.join(runDir, "successor.json")), false);
   assert.equal(fs.existsSync(path.join(runDir, "commands")), false);
   assert.equal(fs.existsSync(path.join(runDir, `stopping-${current.token}.json`)), false);
+});
+
+nodeTest("slow preflight cannot time out a dead wake's valid handoff", async (t) => {
+  const { base, launch, runDir, parked, current } = restoringFixture(t);
+  const saved = generation(runDir, current).parked;
+  assert.ok(saved);
+  // A pending project move preflights the journal on both hosts. The failed wake
+  // never opened it and left its claim and exact handoff on disk.
+  write(parked.authority, { ...saved, cwd: launch.agentDir });
+  recordWakeFailure(runDir, current.token, "startup failed", {
+    previous: parked.token,
+    journalOpened: false,
+  });
+  write(path.join(runDir, `exit-${current.token}.json`), {
+    pid: current.pid,
+    code: 1,
+    signal: null,
+    at: Date.now(),
+  });
+  write(launch.sessionFile, {
+    type: "session",
+    version: 3,
+    id: launch.sessionId,
+    timestamp: new Date().toISOString(),
+    cwd: launch.cwd,
+  });
+  const extensions = path.join(launch.agentDir, "extensions");
+  fs.mkdirSync(extensions);
+  fs.writeFileSync(
+    path.join(extensions, "offline.js"),
+    `
+import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+export default function fixture(pi) {
+  const provider = fauxProvider({provider: "p", models: [{id: "selected", reasoning: false}]});
+  provider.setResponses([fauxAssistantMessage("continued")]);
+  pi.registerProvider(provider.provider);
+}
+`,
+  );
+  const attachment = path.join(base, "attachment.json");
+  const owner = { ...ownIdentity(), generation: "parent" };
+  write(attachment, { ...owner, attached: true });
+  const budget = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => budget.signal);
+  const open = fs.createReadStream;
+  t.mock.method(fs, "createReadStream", (...args: Parameters<typeof open>) => {
+    const stream = open(...args);
+    if (args[0] === launch.sessionFile) {
+      stream.once("open", () => budget.abort(new DOMException("expired", "TimeoutError")));
+    }
+    return stream;
+  });
+  syncBuiltinESMExports();
+  try {
+    await resume(base, launch);
+    assert.equal(budget.signal.aborted, true);
+    const next = latest(base, launch);
+    assert.notEqual(next.id, launch.id);
+    await until(() => readRunState(base, next).kind === "settled", "the replacement completes");
+    const state = readRunState(base, next);
+    assert.ok(state.kind === "settled");
+    assert.equal(state.result.status, "completed", state.result.error);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    write(attachment, { ...owner, attached: false });
+    const worker = actor(base, launch);
+    if (worker && worker.token !== current.token) {
+      await until(() => generation(runDir, worker).exit !== undefined, "the replacement exits");
+    }
+  }
 });
 
 nodeTest(

@@ -519,10 +519,14 @@ function unavailableCwd(cwd: string): string | undefined {
 }
 
 /** Watch before probing so readiness, adoption or exit during the probe can't be lost. */
-async function* watchWake(identity: ActorIdentity, signal: AbortSignal): AsyncGenerator<boolean> {
+async function* watchWake(
+  identity: ActorIdentity,
+  signal: AbortSignal,
+  interruptSleep = signal,
+): AsyncGenerator<boolean> {
   const wake = new Wake();
   const watch = new DirectoryWatch(identity.directory, () => true, wake.raise);
-  const abort = addAbortListener(signal, wake.raise);
+  const abort = addAbortListener(interruptSleep, wake.raise);
   try {
     for (;;) {
       signal.throwIfAborted();
@@ -544,15 +548,18 @@ async function* watchWake(identity: ActorIdentity, signal: AbortSignal): AsyncGe
 export async function awaitParkRestore(
   base: string,
   launch: Launch,
-  waitSignal: AbortSignal,
+  signal: AbortSignal,
+  waitBudget: AbortSignal,
 ): Promise<string | undefined> {
+  signal.throwIfAborted();
   const dir = conversation(base, launch);
   const inspect = () => inspectPark(dir, claimedActor(base, launch));
   let state = inspect();
-  // A long model preflight can exhaust the wait budget without any restore to wait for.
   while (state.restoring) {
     const { restoring, parkedToken: originalToken } = state;
-    for await (const live of watchWake(restoring, waitSignal)) {
+    const interruptSleep = AbortSignal.any([signal, waitBudget]);
+    for await (const live of watchWake(restoring, signal, interruptSleep)) {
+      signal.throwIfAborted();
       state = inspect();
       if (
         state.restoring?.token !== restoring.token ||
@@ -564,6 +571,15 @@ export async function awaitParkRestore(
       if (!live) {
         parkFailure(base, launch, restoring);
         return originalToken;
+      }
+      // Preflight may outlast the budget. Only a still-live owner of this cut needs more time.
+      if (waitBudget.aborted) {
+        throw new Error(
+          "The child is still restoring its parked state. No continuation was launched.",
+          {
+            cause: waitBudget.reason,
+          },
+        );
       }
     }
   }

@@ -344,27 +344,12 @@ async function continueSettled(
     return existingSuccessor(ownerCtx, current, input);
   }
   const budget = AbortSignal.timeout(CONTINUATION_RESTORE_WAIT_MS);
-  const waitSignal = AbortSignal.any([signal, budget]);
-  const restore = async () => {
-    try {
-      return await awaitParkRestore(base, launch, waitSignal);
-    } catch (error) {
-      // AbortSignal.any retains the first reason even if both sources have since fired.
-      if (budget.aborted && error === budget.reason) {
-        throw new Error(
-          "The child is still restoring its parked state. No continuation was launched.",
-          { cause: error },
-        );
-      }
-      throw error;
-    }
-  };
   let target: Awaited<ReturnType<typeof continuationTarget>>;
   for (;;) {
-    const before = await restore();
+    const before = await awaitParkRestore(base, launch, signal, budget);
     target = await continuationTarget(ownerCtx, launch, input, signal);
     // An Intercom wake can start, finish or fail during async model preflight.
-    const after = await restore();
+    const after = await awaitParkRestore(base, launch, signal, budget);
     signal.throwIfAborted();
     if (before === after) {
       break;
