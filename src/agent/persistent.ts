@@ -6,7 +6,7 @@ import type { loadSDK } from "./host.ts";
 const HOST_REQUIRED =
   "persistent: true requires Fitch Pi persistent mode support on the active host.";
 
-interface ReasoningModel {
+export interface ReasoningModel {
   readonly id: string;
   readonly provider: string;
   readonly api: string;
@@ -18,15 +18,13 @@ function advertisesPersistentMode(model: ReasoningModel): boolean {
 }
 
 /** Keep the child's loaded model identity and capability, never provider secrets. */
-export function reasoningSnapshot(model: ReasoningModel | undefined): ProcessIdentity["model"] {
-  return (
-    model && {
-      provider: model.provider,
-      id: model.id,
-      api: model.api,
-      compat: { supportsPersistentMode: advertisesPersistentMode(model) },
-    }
-  );
+export function reasoningSnapshot(model: ReasoningModel): NonNullable<ProcessIdentity["model"]> {
+  return {
+    provider: model.provider,
+    id: model.id,
+    api: model.api,
+    compat: { supportsPersistentMode: advertisesPersistentMode(model) },
+  };
 }
 
 export function assertReasoningChoice(
@@ -69,26 +67,28 @@ export function assertPersistentModel(
 }
 
 /** Only the projected context counts: compaction or branch selection may remove a deadline. */
-export function assertFixedHistory(
+export function hasHostedDeadline(
   ai: object,
   model: ReasoningModel,
-  messages: SessionContext["messages"],
-): void {
+  messages: Readonly<SessionContext["messages"]>,
+): boolean {
   const history: unknown = Reflect.get(ai, "persistentHistory");
-  const hosted =
-    typeof history === "function"
-      ? Reflect.apply(history, ai, [model, messages]) === "hosted"
-      : messages.some(
-          (message) =>
-            message.role === "assistant" &&
-            message.provider === model.provider &&
-            message.model === model.id &&
-            message.api === model.api &&
-            message.stopReason !== "error" &&
-            message.stopReason !== "aborted" &&
-            isRecord(Reflect.get(message, "persistentDeadline")),
-        );
-  if (hosted) {
+  return typeof history === "function"
+    ? Reflect.apply(history, ai, [model, messages]) === "hosted"
+    : messages.some(
+        (message) =>
+          message.role === "assistant" &&
+          message.provider === model.provider &&
+          message.model === model.id &&
+          message.api === model.api &&
+          message.stopReason !== "error" &&
+          message.stopReason !== "aborted" &&
+          isRecord(Reflect.get(message, "persistentDeadline")),
+      );
+}
+
+export function assertFixedMode(hostedDeadline: boolean): void {
+  if (hostedDeadline) {
     throw new Error(
       'This context has a hosted reasoning deadline; pass persistent: true or start a new child with context: "fresh".',
     );

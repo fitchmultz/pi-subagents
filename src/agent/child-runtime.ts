@@ -8,6 +8,7 @@ import type {
   Extension,
   ExtensionAPI,
   ExtensionContext,
+  InlineExtension,
   InputSource,
   SessionEntry,
   SettingsManager,
@@ -353,6 +354,42 @@ interface ChildHooks {
   readonly sentinel?: OverseerSentinel | undefined;
 }
 
+/** Both admission and the actual worker load the target project's providers this way. */
+export function childServiceOptions(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  launch: Pick<Launch, "cwd" | "agentDir" | "trusted" | "entry">,
+  saved: WorkingState | undefined,
+): Parameters<typeof sdk.createAgentSessionServices>[0] & {
+  resourceLoaderOptions: { extensionFactories: InlineExtension[] };
+} {
+  const { cwd, agentDir } = launch;
+  const jobs = backgroundCommands(sdk);
+  const cwdExtension = changeWorkingDirExtension(sdk);
+  const extensionFactories: InlineExtension[] = [
+    { name: "codemode", builtin: true, factory: sdk.createCodemodeExtension({ mode: "on" }) },
+    { name: "tool_search", builtin: true, factory: sdk.createToolSearchExtension() },
+    { name: "mcp", builtin: true, factory: sdk.createMcpExtension() },
+  ];
+  if (jobs) {
+    extensionFactories.push({ name: "background-command", builtin: true, factory: jobs });
+  }
+  if (cwdExtension) {
+    extensionFactories.push({
+      name: "change-working-dir",
+      replaceable: true,
+      builtin: true,
+      factory: cwdExtension,
+    });
+  }
+  return {
+    ...(saved ? { workingSession: saved } : {}),
+    cwd,
+    agentDir,
+    settingsManager: sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: launch.trusted }),
+    resourceLoaderOptions: { additionalExtensionPaths: [launch.entry], extensionFactories },
+  };
+}
+
 export function childRuntime(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   launch: Launch,
@@ -363,11 +400,7 @@ export function childRuntime(
     if (!fs.existsSync(launch.sessionFile)) {
       throw new Error("Missing saved native session; refusing to create another.");
     }
-    const settingsManager = sdk.SettingsManager.create(launch.cwd, launch.agentDir, {
-      projectTrusted: launch.trusted,
-    });
-    const jobs = backgroundCommands(sdk);
-    const cwdExtension = changeWorkingDirExtension(sdk);
+    const options = childServiceOptions(sdk, launch, hooks.saved);
     const guardedTools: {
       api?: ExtensionAPI;
       reconcile?: GuardOptions["reconcileTools"];
@@ -376,12 +409,9 @@ export function childRuntime(
       ) => ContextWithSystemEvent["messages"] | undefined;
     } = {};
     const services = await sdk.createAgentSessionServices({
-      ...restore,
-      cwd: launch.cwd,
-      agentDir: launch.agentDir,
-      settingsManager,
+      ...options,
       resourceLoaderOptions: {
-        additionalExtensionPaths: [launch.entry],
+        ...options.resourceLoaderOptions,
         // The input hook must run synchronously before other extensions can start
         // nested prompts, and admission must precede the directory owner's renderer.
         extensionsOverride(base) {
@@ -410,24 +440,7 @@ export function childRuntime(
               );
             },
           },
-          {
-            name: "codemode",
-            builtin: true,
-            factory: sdk.createCodemodeExtension({ mode: "on" }),
-          },
-          { name: "tool_search", builtin: true, factory: sdk.createToolSearchExtension() },
-          { name: "mcp", builtin: true, factory: sdk.createMcpExtension() },
-          ...(jobs ? [{ name: "background-command", builtin: true, factory: jobs }] : []),
-          ...(cwdExtension
-            ? [
-                {
-                  name: "change-working-dir",
-                  replaceable: true,
-                  builtin: true,
-                  factory: cwdExtension,
-                },
-              ]
-            : []),
+          ...options.resourceLoaderOptions.extensionFactories,
           (pi) => {
             guardedTools.api = pi;
             guard(pi, {

@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
@@ -11,6 +12,8 @@ import {
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
+import { assertContinuationMode } from "../../src/agent/launch.ts";
+import { inspectActorClaim } from "../../src/agent/process.ts";
 import { launchAt, list, ownerDirectory, write } from "../../src/agent/storage.ts";
 import { renderInspection, renderInventory } from "../../src/agent/view.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
@@ -20,6 +23,37 @@ import { until } from "../support/single-agent-runtime.ts";
 
 const astra = "chatgpt-rotate/gpt-6.3-astra";
 const hostError = "persistent: true requires Fitch Pi persistent mode support on the active host.";
+
+nodeTest(
+  "cold fixed continuation screens journal bytes before loading Pi or parsing entries",
+  async () => {
+    const base = fs.mkdtempSync(path.join(text(process.env.HOME), "deadline-"));
+    const file = path.join(base, "child.jsonl");
+    const launch = usageLaunch(file);
+    // No usable SDK: calling parseSessionEntries (or starting a probe at all) cannot succeed.
+    launch.sdk = path.join(base, "unavailable-sdk");
+    const prefix = JSON.stringify({ type: "session", id: launch.sessionId }) + "\n";
+    fs.writeFileSync(
+      file,
+      prefix +
+        JSON.stringify({
+          type: "message",
+          message: {
+            role: "toolResult",
+            content: [{ type: "image", data: "A".repeat(1024 * 1024) }],
+          },
+        }) +
+        "\n",
+    );
+    await assertContinuationMode(base, launch);
+
+    // A marker straddling the read boundary still requires the isolated verifier.
+    for (const marker of ['"persistentDeadline"', '"reasoning_deadline"']) {
+      fs.writeFileSync(file, prefix.padEnd(65536 - 5, " ") + marker);
+      await assert.rejects(assertContinuationMode(base, launch), /unavailable-sdk/);
+    }
+  },
+);
 
 nodeTest("persistent inventory and inspection stop the clock at settlement", async () => {
   const base = fs.mkdtempSync(path.join(text(process.env.HOME), "elapsed-"));
@@ -45,6 +79,12 @@ nodeTest("persistent inventory and inspection stop the clock at settlement", asy
 function installProvider(agentDir: string, project = false): void {
   const dir = path.join(agentDir, "extensions");
   fs.mkdirSync(dir, { recursive: true });
+  if (project) {
+    fs.writeFileSync(
+      path.join(agentDir, "../provider-config.json"),
+      JSON.stringify(["project-only", "openai-responses", "gpt-6.3-astra"]),
+    );
+  }
   fs.writeFileSync(
     path.join(dir, "responses.js"),
     `
@@ -52,8 +92,15 @@ import fs from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
 import { createFauxCore, createProvider, fauxAssistantMessage, getCurrentTools } from "@earendil-works/pi-ai";
 export default function fixture(pi) {
+  if (${project}) {
+    globalThis.__LEAKED = true;
+    if (!process.env.PI_INTERCOM_PARENT_SESSION_ID ||
+        process.env.PI_INTERCOM_PARENT_SESSION_ID !== process.env.PI_INTERCOM_ROOT_SESSION_ID) {
+      throw new Error("Missing child lineage");
+    }
+  }
   for (const [provider, api, id] of ${project} ? [
-    ["project-only", "openai-responses", "gpt-6.3-astra"],
+    JSON.parse(fs.readFileSync("./provider-config.json", "utf8")),
   ] : [
     ["google", "google-interactions", "gemini-4-carbon"],
     ["chatgpt-rotate", "openai-codex-responses", "gpt-6.3-astra"],
@@ -205,7 +252,18 @@ nodeTest(
     const successor = text(continued.id);
     assert.equal(launchAt(base, successor, owner).persistent, true);
     assert.deepEqual(await result(successor), { persistent: true, clock: true });
-    const fixed = json(await run(id, { persistent: false, thinking: "low" }));
+    const reads = t.mock.method(fs.promises, "readFile");
+    const streams = t.mock.method(fs, "createReadStream");
+    syncBuiltinESMExports();
+    const fixed = json(
+      await run(id, { persistent: false, thinking: "low" }).finally(() => {
+        reads.mock.restore();
+        streams.mock.restore();
+        syncBuiltinESMExports();
+      }),
+    );
+    assert.ok(!reads.mock.calls.some(({ arguments: args }) => args[0] === receipt.sessionFile));
+    assert.ok(!streams.mock.calls.some(({ arguments: args }) => args[0] === receipt.sessionFile));
     assert.equal(fixed.thinking, "low");
     assert.deepEqual(await result(text(fixed.id)), {
       persistent: false,
@@ -242,6 +300,20 @@ nodeTest(
     );
     const localId = text(local.id);
     assert.equal((await result(localId)).persistent, true);
+    assert.equal(Reflect.get(globalThis, "__LEAKED"), undefined);
+    const launch = launchAt(base, localId, owner);
+    const live = inspectActorClaim(base, launch);
+    assert.equal(live.kind, "actor-live");
+    assert.equal(live.process.hostedDeadline, true);
+    await call("agent_runs", { action: "stop", id: localId });
+    await until(
+      () => inspectActorClaim(base, launch).kind === "actor-exited",
+      "worker exits before cold preflight",
+    );
+    await assert.rejects(run(localId, { persistent: false }), /persistent: true.*context: "fresh"/);
+    const reopened = json(await run(localId, {}));
+    assert.equal((await result(text(reopened.id))).persistent, true);
+    assert.equal(Reflect.get(globalThis, "__LEAKED"), undefined);
     // Only the resident child now has this provider. A fresh registry would lose it.
     fs.unlinkSync(path.join(project, ".pi/extensions/responses.js"));
     const resumed = json(await run(localId, {}));
@@ -258,6 +330,7 @@ nodeTest(
     );
     assert.deepEqual(list(base), before);
     assert.equal(fs.existsSync(path.join(base, resumedId, "successor.json")), false);
+    assert.equal(Reflect.get(globalThis, "__LEAKED"), undefined);
 
     await session.waitForIdle();
     await session.setModel(child);

@@ -13,6 +13,7 @@ import {
 } from "./launch.ts";
 import { assertReasoningChoice } from "./persistent.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
+import { serializeLocalOwnership } from "./ownership-lock.ts";
 import { ensureActor, inspectActorClaim, parkFailure, possiblyLive } from "./process.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
@@ -280,24 +281,42 @@ function rejectGuidanceOverrides(launch: Launch, input: RunsInput): void {
   }
 }
 
+function existingSuccessor(ownerCtx: OwnerRunContext, winner: Launch, input: RunsInput): ToolReply {
+  assertRetryOverridesUnchanged(ownerCtx, winner, input);
+  if (input.prompt !== winner.prompt) {
+    throw new Error(
+      `Run ${winner.id} won the continuation and may still be awaiting native admission. Your prompt was not sent; inspect before retrying.`,
+    );
+  }
+  return renderReceipt(ownerCtx.base, winner, ownerCtx.ctx, { receipt: "existing-successor" });
+}
+
 async function continueSettled(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   input: RunsInput & { prompt: string },
 ): Promise<ToolReply> {
   const { base, shutdown, ctx } = ownerCtx;
+  const current = latest(base, launch);
+  if (current.id !== launch.id) {
+    return existingSuccessor(ownerCtx, current, input);
+  }
   const targetCwd = resolveContinuationCwd(ownerCtx, launch, input);
   parkFailure(base, launch);
   const cwdChanged = targetCwd !== undefined && targetCwd !== launch.cwd;
   const trusted = cwdChanged
     ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
     : undefined;
-  await assertContinuationMode(base, {
-    ...launch,
-    cwd: targetCwd ?? launch.cwd,
-    trusted: trusted ?? launch.trusted,
-    persistent: input.persistent ?? launch.persistent ?? false,
-  });
+  await assertContinuationMode(
+    base,
+    {
+      ...launch,
+      cwd: targetCwd ?? launch.cwd,
+      trusted: trusted ?? launch.trusted,
+      persistent: input.persistent ?? launch.persistent ?? false,
+    },
+    cwdChanged,
+  );
   const next = successor(base, launch, input.prompt, {
     overseer: ownerCtx.activeOverseer(launch),
     cwd: targetCwd,
@@ -307,9 +326,7 @@ async function continueSettled(
     persistent: input.persistent,
   });
   if (!next) {
-    return renderReceipt(base, latest(base, launch), ctx, {
-      receipt: "existing-successor",
-    });
+    return existingSuccessor(ownerCtx, latest(base, launch), input);
   }
   enqueue(base, next, { action: "run" });
   await ensureActor(base, next, shutdown, { replaceLiveActor: cwdChanged });
@@ -351,7 +368,10 @@ async function continueRun(
   if (input.prompt === undefined) {
     throw new Error(CONTINUE_PROMPT_REQUIRED);
   }
-  return continueSettled(ownerCtx, launch, { ...input, prompt: input.prompt });
+  // Async preflights must not reorder parallel prompts for the same predecessor.
+  const request = { ...input, prompt: input.prompt };
+  const key = path.join(runDirectory(base, launch.id), "successor.json");
+  return serializeLocalOwnership(key, () => continueSettled(ownerCtx, launch, request));
 }
 
 function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {

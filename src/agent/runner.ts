@@ -14,12 +14,12 @@ import {
 import { commandIdentity, launchAt, read, runDirectory, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
-import { errorText, loadSDK, rememberSDK } from "./host.ts";
+import { errorText, loadHostAI, loadSDK, rememberSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
-import { applyPersistentMode, reasoningSnapshot } from "./persistent.ts";
+import { applyPersistentMode, hasHostedDeadline, reasoningSnapshot } from "./persistent.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
@@ -707,6 +707,36 @@ class Actor {
     }
     return runtime;
   }
+  private async publishIdentity(session: AgentSession): Promise<void> {
+    const ai = await loadHostAI(this.initial.sdk);
+    const identity = {
+      ...ownIdentity(),
+      token: this.token,
+      cwd: this.initial.cwd,
+      trusted: this.initial.trusted,
+    };
+    let published: string | undefined;
+    const refresh = () => {
+      const model = session.model && reasoningSnapshot(session.model);
+      const hostedDeadline = model !== undefined && hasHostedDeadline(ai, model, session.messages);
+      const key = JSON.stringify([model, hostedDeadline]);
+      if (key !== published) {
+        write(path.join(this.dir, "actor.lock", "process.json"), {
+          ...identity,
+          model,
+          hostedDeadline,
+        });
+        published = key;
+      }
+    };
+    refresh();
+    // Includes independent Intercom turns, not just delegated prompts.
+    session.subscribe((event) => {
+      if (event.type === "agent_settled") {
+        refresh();
+      }
+    });
+  }
   private async ready(
     runtime: Runtime,
     parked: Parking,
@@ -735,13 +765,7 @@ class Actor {
       sessionId: session.sessionManager.getSessionId(),
     });
     this.phase = { kind: "live", actor: { session, context, observation } };
-    write(path.join(this.dir, "actor.lock", "process.json"), {
-      ...ownIdentity(),
-      token: this.token,
-      cwd: this.initial.cwd,
-      trusted: this.initial.trusted,
-      model: reasoningSnapshot(session.model),
-    });
+    await this.publishIdentity(session);
     write(path.join(this.dir, "ready.json"), {
       pid: process.pid,
       token: this.token,

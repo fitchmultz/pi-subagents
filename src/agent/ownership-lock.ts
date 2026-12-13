@@ -40,20 +40,20 @@ function validatePosixLock(file: string): void {
 }
 
 /** Await this process's prior operation without blocking its native spawn-error delivery. */
-export async function serializeLocalOwnership(
-  directory: string,
-  operation: () => Promise<void>,
-): Promise<void> {
-  const previous = localOperations.get(directory);
+export async function serializeLocalOwnership<T>(
+  key: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  const previous = localOperations.get(key);
   const { promise, resolve } = Promise.withResolvers<null>();
-  localOperations.set(directory, promise);
+  localOperations.set(key, promise);
   try {
     await previous;
-    await operation();
+    return await operation();
   } finally {
     resolve(null);
-    if (localOperations.get(directory) === promise) {
-      localOperations.delete(directory);
+    if (localOperations.get(key) === promise) {
+      localOperations.delete(key);
     }
   }
 }

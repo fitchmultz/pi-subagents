@@ -139,7 +139,7 @@ function exact(
   restore: Restore,
   parked: Parked,
   state: string,
-  launch: Launch,
+  launch: Pick<Launch, "sessionId" | "sessionFile">,
 ): WorkingState | undefined {
   if (
     parked.sessionId !== launch.sessionId ||
@@ -158,7 +158,7 @@ function exact(
 /** This child's exact parked generation, if any; mismatched authority restores nothing. */
 export function parkedState(
   dir: string,
-  launch: Launch,
+  launch: Pick<Launch, "sessionId" | "sessionFile">,
   restore: Restore | undefined,
 ): { readonly state: string; readonly saved: WorkingState } | undefined {
   const parked = parkedAuthority(dir);
