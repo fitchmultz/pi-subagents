@@ -377,6 +377,8 @@ class AgentRuntime {
           owner: this.owner,
           agentDir: this.agentDir,
           thinking: context.thinkingLevel ?? this.pi.getThinkingLevel(),
+          modelThinkingLevel: (provider, id) =>
+            this.pi.getSettings().modelThinkingLevels?.[`${provider}/${id}`],
           executionCwd: executionCwd(this.pi, context),
           onDiagnostic: (message) => {
             diagnostics.push(message);

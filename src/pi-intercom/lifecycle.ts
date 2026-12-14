@@ -13,6 +13,18 @@ import {
 } from "./types.ts";
 import { isRecord, safeLabel } from "./validation.ts";
 
+export function isExplicitCompactionDetails(details: unknown): boolean {
+  return isRecord(details) && details.posthorse === 1 && details.reason === "explicit";
+}
+
+function latestExplicitResetId(ctx: Pick<ExtensionContext, "sessionManager">): string | undefined {
+  const entry = getDeferredBranch(ctx.sessionManager).findLast(
+    (candidate) =>
+      candidate.type === "compaction" && isExplicitCompactionDetails(candidate.details),
+  );
+  return entry?.id;
+}
+
 export function isContextRequest(value: unknown): value is Readonly<Record<string, unknown>> & {
   readonly respond: (response: unknown) => void;
 } {
@@ -51,6 +63,7 @@ export class IntercomLifecycle {
   private turnError: string | undefined;
   private workingOnText: string | undefined;
   private workingOnAt: number | undefined;
+  private workingOnResetBaseline: string | undefined;
   private git: SessionGitContext | undefined;
   private running = false;
   private activity = 0;
@@ -81,6 +94,15 @@ export class IntercomLifecycle {
   setWorkingOn(value: string | undefined): void {
     this.workingOnText = value;
     this.workingOnAt = value === undefined ? undefined : Date.now();
+    const live = value === undefined ? null : this.live();
+    this.workingOnResetBaseline = live === null ? undefined : latestExplicitResetId(live);
+  }
+  hasNewExplicitContextReset(ctx: Pick<ExtensionContext, "sessionManager">): boolean {
+    if (this.workingOnText === undefined) {
+      return false;
+    }
+    const latest = latestExplicitResetId(ctx);
+    return latest !== undefined && latest !== this.workingOnResetBaseline;
   }
   currentCwd(ctx: ExtensionContext): string {
     const request: {
@@ -206,6 +228,7 @@ export class IntercomLifecycle {
     this.applicationGuard = undefined;
     this.workingOnText = undefined;
     this.workingOnAt = undefined;
+    this.workingOnResetBaseline = undefined;
     this.git = undefined;
     this.model = ctx.model?.id ?? "unknown";
     this.syncTurnError(ctx);
@@ -248,6 +271,7 @@ export class IntercomLifecycle {
     this.turnError = undefined;
     this.workingOnText = undefined;
     this.workingOnAt = undefined;
+    this.workingOnResetBaseline = undefined;
     this.git = undefined;
   }
   live(

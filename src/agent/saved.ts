@@ -22,7 +22,15 @@ import { assertSpawnCwd, repeatsCwdReset, sameDirectory } from "./cwd.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
 import { assertContinuationMode, resolveTargetTrust } from "./launch.ts";
 import { assertReasoningChoice } from "./persistent.ts";
-import { isHexRunPrefix, launchAt, read, runDirectory, safeId, write } from "./storage.ts";
+import {
+  ambiguousRunPrefixError,
+  isHexRunPrefix,
+  launchAt,
+  read,
+  runDirectory,
+  safeId,
+  write,
+} from "./storage.ts";
 
 const configuration = obj(
   {
@@ -78,16 +86,17 @@ function ownedRun(context: ExtensionContext, id: string) {
   }
   const journal = new NativeJournal(file, "live");
   const [opening] = journal.records;
-  if (opening === undefined || opening.value.id !== context.sessionManager.getSessionId()) {
+  const owner = context.sessionManager.getSessionId();
+  if (opening === undefined || opening.value.id !== owner) {
     throw new Error("Native owner journal identity changed; nothing was launched.");
   }
-  const found = findOwnedRun(journal, id);
+  const found = findOwnedRun(journal, id, owner);
   if (found === undefined) {
     throw new Error(
       `Missing saved native owner run; nothing was launched. Requested id: ${JSON.stringify(id)}. Use agent_runs with action: "list" and copy the exact full run UUID (or an unambiguous >=8-char hex prefix).`,
     );
   }
-  if (found.data.ownerSessionId !== context.sessionManager.getSessionId()) {
+  if (found.data.ownerSessionId !== owner) {
     throw new Error(
       `Foreign legacy run belongs to another session; this session cannot continue it. Requested id: ${JSON.stringify(found.runId)}.`,
     );
@@ -119,18 +128,19 @@ function resolvePrefixMatch(
     return entry === undefined ? undefined : { runId: entry[0], data: entry[1] };
   }
   if (matches.size > 1) {
-    const sorted = [...matches.keys()].toSorted();
-    throw new Error(
-      `Ambiguous run ID prefix ${JSON.stringify(id)}; matches ${sorted.length} runs: ${sorted.join(", ")}. Pass a longer prefix or the full run UUID.`,
-    );
+    throw ambiguousRunPrefixError(id, [...matches.keys()]);
   }
   return undefined;
 }
 
-function findOwnedRun(
+function scanSavedRuns(
   journal: NativeJournal,
   id: string,
-): { readonly runId: string; readonly data: Record<string, unknown> } | undefined {
+  owner: string,
+): {
+  readonly exact: Record<string, unknown> | undefined;
+  readonly prefixMatches: Map<string, Record<string, unknown>>;
+} {
   let exact: Record<string, unknown> | undefined;
   const prefix = isHexRunPrefix(id) ? id.toLowerCase() : undefined;
   const prefixMatches = new Map<string, Record<string, unknown>>();
@@ -141,11 +151,42 @@ function findOwnedRun(
     }
     if (entry.runId === id) {
       exact = entry.data;
-    } else if (prefix !== undefined && entry.runId.toLowerCase().startsWith(prefix)) {
+    } else if (
+      prefix !== undefined &&
+      entry.data.ownerSessionId === owner &&
+      entry.runId.toLowerCase().startsWith(prefix)
+    ) {
       prefixMatches.set(entry.runId, entry.data);
     }
   }
+  return { exact, prefixMatches };
+}
+
+function findOwnedRun(
+  journal: NativeJournal,
+  id: string,
+  owner: string,
+): { readonly runId: string; readonly data: Record<string, unknown> } | undefined {
+  const { exact, prefixMatches } = scanSavedRuns(journal, id, owner);
   return exact !== undefined ? { runId: id, data: exact } : resolvePrefixMatch(id, prefixMatches);
+}
+
+export function matchSavedRunIds(
+  context: ExtensionContext | undefined,
+  id: string,
+): { readonly exact: boolean; readonly matches: readonly string[] } {
+  const file = context?.sessionManager.getSessionFile();
+  if (context === undefined || file === undefined || !fs.existsSync(file)) {
+    return { exact: false, matches: [] };
+  }
+  const owner = context.sessionManager.getSessionId();
+  const journal = new NativeJournal(file, "live");
+  const [opening] = journal.records;
+  if (opening === undefined || opening.value.id !== owner) {
+    return { exact: false, matches: [] };
+  }
+  const { exact, prefixMatches } = scanSavedRuns(journal, id, owner);
+  return { exact: exact !== undefined, matches: [...prefixMatches.keys()] };
 }
 
 function requireExited(pid: unknown): void {

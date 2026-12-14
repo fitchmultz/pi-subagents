@@ -15,9 +15,9 @@ import {
   type Waiting,
 } from "./contracts.ts";
 import type { RunsInput } from "./tool-schemas.ts";
-import { conversation, read, readCommandMetadata, runDirectory } from "./storage.ts";
+import { conversation, latest, read, readCommandMetadata, runDirectory } from "./storage.ts";
 import { published } from "./notifications.ts";
-import { exitReceipt } from "./generation.ts";
+import { exitReceipt, generation } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
 import {
   accountingFields,
@@ -132,13 +132,36 @@ function receiptResult(result: Result | undefined) {
   };
 }
 
-type ProcessState = "running" | "idle (warm-resident)" | "exited";
+type ProcessState = "running" | "idle (warm-resident)" | "stopping" | "exited";
 
-function processState(live: boolean, result: Result | undefined): ProcessState {
-  if (!live) {
+function conversationSettled(base: string, launch: Launch, result: Result | undefined): boolean {
+  let active = launch;
+  try {
+    active = latest(base, launch);
+  } catch {
+    return false;
+  }
+  return active.id === launch.id
+    ? result !== undefined
+    : fs.existsSync(path.join(runDirectory(base, active.id), "result.json"));
+}
+
+function processState(options: {
+  readonly base: string;
+  readonly launch: Launch;
+  readonly result: Result | undefined;
+  readonly live: boolean;
+  readonly stopping: boolean;
+}): ProcessState {
+  if (!options.live) {
     return "exited";
   }
-  return result !== undefined ? "idle (warm-resident)" : "running";
+  if (options.stopping) {
+    return "stopping";
+  }
+  return conversationSettled(options.base, options.launch, options.result)
+    ? "idle (warm-resident)"
+    : "running";
 }
 
 function processView(
@@ -153,9 +176,10 @@ function processView(
     identity !== undefined &&
     exit === undefined &&
     (localActorAlive(identity) ?? observed?.get(actorKey(identity)) ?? alive(identity));
+  const stopping = live && generation(identity.directory, identity).stopping;
   return {
     live,
-    state: processState(live, result),
+    state: processState({ base, launch, result, live, stopping }),
     exit: exit ?? null,
     exitKnown: exit !== undefined,
   };
@@ -451,11 +475,17 @@ function escalationLines(escalation: Escalation | undefined): string[] {
       ];
 }
 
-function processSummaryText(details: RunView): string {
-  if (!details.process.live) {
-    return "process not observed live";
+function processSummaryText(state: ProcessState): string {
+  switch (state) {
+    case "running":
+      return "process live";
+    case "idle (warm-resident)":
+      return "idle (warm-resident)";
+    case "stopping":
+      return "process stopping";
+    case "exited":
+      return "process not observed live";
   }
-  return details.result !== undefined ? "idle (warm-resident)" : "process live";
 }
 
 function resultText(details: RunView, sectionLines: readonly string[]): string {
@@ -468,7 +498,7 @@ function resultText(details: RunView, sectionLines: readonly string[]): string {
     .map((command) => `  ${command.id}: ${command.state} at ${utc(command.at)}`)
     .join("\n");
   return [
-    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummaryText(details)}.`,
+    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummaryText(details.process.state)}.`,
     identityText(details),
     ...sectionLines,
     ...waitingLines(details.waiting),

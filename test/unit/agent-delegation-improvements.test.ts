@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
-import { createFauxCore, createProvider } from "@earendil-works/pi-ai";
+import { createFauxCore, createProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
 import {
   createAgentSessionFromServices,
   createAgentSessionServices,
@@ -20,7 +20,13 @@ import { nativeModelThinking } from "../../src/agent/preflight.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { savedContinuation } from "../../src/agent/saved.ts";
-import { isHexRunPrefix, resolveRunId, runDirectory, write } from "../../src/agent/storage.ts";
+import {
+  isHexRunPrefix,
+  resolveRunId,
+  runDirectory,
+  successor,
+  write,
+} from "../../src/agent/storage.ts";
 import { renderInspection } from "../../src/agent/view.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
@@ -83,6 +89,7 @@ async function createBoundSession(
     readonly cwd: string;
     readonly agentDir: string;
     readonly sessionManager: SessionManager;
+    readonly settingsManager?: SettingsManager | undefined;
     readonly factory?: ((pi: ExtensionAPI) => void) | undefined;
   },
 ) {
@@ -97,7 +104,7 @@ async function createBoundSession(
   const services = await createAgentSessionServices({
     cwd: options.cwd,
     agentDir: options.agentDir,
-    settingsManager: SettingsManager.inMemory(),
+    settingsManager: options.settingsManager ?? SettingsManager.inMemory(),
     resourceLoaderOptions: {
       noExtensions: true,
       extensionFactories: [
@@ -131,7 +138,7 @@ async function createBoundSession(
   await session.bindExtensions({ mode: "print" });
   assert.ok(capturedApi !== undefined);
   assert.ok(capturedCtx !== undefined);
-  return { session, pi: capturedApi, ctx: capturedCtx };
+  return { session, core, pi: capturedApi, ctx: capturedCtx };
 }
 
 nodeTest(
@@ -216,6 +223,48 @@ nodeTest(
     assert.equal((await launchFor({})).thinking, "high");
     assert.equal((await launchFor({ model: "test-oai/gpt-6.3-astra" })).thinking, "high");
 
+    // In-memory / runtime-overridden effective settings win via lazy modelThinkingLevel lookup,
+    // and same-model delegation never invokes the lookup.
+    let lookupCalls = 0;
+    const { pi } = await createBoundSession(t, {
+      cwd,
+      agentDir: root,
+      sessionManager: SessionManager.inMemory(cwd),
+      settingsManager: SettingsManager.inMemory({
+        modelThinkingLevels: {
+          "test-anth/claude-opus-5-5": "low",
+        },
+      }),
+    });
+    const lazyLookup = (provider: string, id: string) => {
+      lookupCalls++;
+      return pi.getSettings().modelThinkingLevels?.[`${provider}/${id}`];
+    };
+    const sameModelLaunch = await prepareLaunch({
+      input: { prompt: "check" },
+      context,
+      base,
+      owner: "owner-2a",
+      agentDir,
+      thinking: "high",
+      modelThinkingLevel: lazyLookup,
+      executionCwd: cwd,
+    });
+    assert.equal(sameModelLaunch.thinking, "high");
+    assert.equal(lookupCalls, 0);
+    const inMemoryOverrideLaunch = await prepareLaunch({
+      input: { prompt: "check", model: "test-anth/claude-opus-5-5" },
+      context,
+      base,
+      owner: "owner-2a",
+      agentDir,
+      thinking: "high",
+      modelThinkingLevel: lazyLookup,
+      executionCwd: cwd,
+    });
+    assert.equal(inMemoryOverrideLaunch.thinking, "low");
+    assert.equal(lookupCalls, 1);
+
     // Direct helper check for nativeModelThinking used by cross-cwd preflight as well.
     const resolve = nativeModelThinking(
       { provider: "test-oai", id: "gpt-6.3-astra" },
@@ -230,14 +279,15 @@ nodeTest(
 );
 
 nodeTest(
-  "2B: session_compact clears workingOn on explicit/manual resets while preserving it on automatic threshold/overflow compactions",
+  "2B: clears workingOn on manual session_compact and committed Posthorse explicit reset drafts while preserving automatic compactions",
   async (t) => {
     const root = makeTempDir(t, "pi-subagents-2b-");
     const sessionManager = SessionManager.inMemory(root);
     let lifecycle: IntercomLifecycle | undefined;
     const updates: Array<string | undefined> = [];
+    let pendingResetReason: "explicit" | "threshold" | undefined;
 
-    const { session } = await createBoundSession(t, {
+    const { session, core } = await createBoundSession(t, {
       cwd: root,
       agentDir: root,
       sessionManager,
@@ -280,6 +330,26 @@ nodeTest(
           start: async () => undefined,
         };
         new IntercomSessionEvents(pi, { lifecycle: lc, connection, delivery, journal }).register();
+        // Simulate Posthorse's turn_end boundary draft committed via Pi's _commitBoundaryDrafts.
+        pi.on("turn_end", () => {
+          const reason = pendingResetReason;
+          pendingResetReason = undefined;
+          if (reason === undefined) {
+            return;
+          }
+          return {
+            entries: [
+              {
+                type: "compaction",
+                summary: reason === "explicit" ? "Fresh context." : "Automatic rollover.",
+                firstKeptEntryId: null,
+                tokensBefore: 1000,
+                fromExtension: true,
+                details: { posthorse: 1, reason },
+              },
+            ],
+          };
+        });
       },
     });
     assert.ok(lifecycle !== undefined);
@@ -320,24 +390,27 @@ nodeTest(
     assert.equal(lifecycle.workingOnUpdatedAt, undefined);
     assert.deepEqual(updates, [undefined]);
 
-    // Explicit posthorse reset details also clear workingOn.
-    lifecycle.setWorkingOn("second task");
-    await emitCompact({
-      reason: "threshold",
-      fromExtension: true,
-      compactionEntry: {
-        type: "compaction",
-        id: "c2",
-        parentId: null,
-        timestamp: new Date().toISOString(),
-        summary: "reset",
-        firstKeptEntryId: "e2",
-        tokensBefore: 1000,
-        details: { posthorse: { kind: "explicit" } },
-      },
-    });
+    // Committed automatic Posthorse boundary draft preserves workingOn.
+    lifecycle.setWorkingOn("ongoing refactor");
+    pendingResetReason = "threshold";
+    core.setResponses([fauxAssistantMessage("Continuing after auto rollover.")]);
+    await session.prompt("auto rollover turn", { expandPromptTemplates: false });
+    assert.equal(lifecycle.workingOn, "ongoing refactor");
+    assert.equal(updates.length, 1);
+
+    // Committed explicit Posthorse boundary draft (model-initiated new_context) clears workingOn.
+    pendingResetReason = "explicit";
+    core.setResponses([fauxAssistantMessage("Resetting context.")]);
+    await session.prompt("explicit reset turn", { expandPromptTemplates: false });
     assert.equal(lifecycle.workingOn, undefined);
     assert.equal(lifecycle.workingOnUpdatedAt, undefined);
+    assert.deepEqual(updates, [undefined, undefined]);
+
+    // A new claim published after the explicit reset persists across subsequent turns.
+    lifecycle.setWorkingOn("post-reset task");
+    core.setResponses([fauxAssistantMessage("Working on new task.")]);
+    await session.prompt("next task turn", { expandPromptTemplates: false });
+    assert.equal(lifecycle.workingOn, "post-reset task");
     assert.deepEqual(updates, [undefined, undefined]);
   },
 );
@@ -430,11 +503,40 @@ nodeTest(
       }),
       new RegExp(`Ambiguous run ID prefix "cafebabe".*${leg1}.*${leg2}`),
     );
+    // Cross-source collision: one native run + one saved legacy run sharing an 8-char prefix
+    // must fail fast as ambiguous on continue instead of silently routing to the native run.
+    const nativeCross = "feedface-1111-4111-8111-111111111111";
+    const legacyCross = "feedface-2222-4222-8222-222222222222";
+    const crossBase = path.join(root, ownerId);
+    fs.mkdirSync(crossBase, { recursive: true });
+    makeLaunch(crossBase, ownerId, nativeCross, root);
+    manager.appendCustomEntry("subagent-run", { runId: legacyCross, ownerSessionId: ownerId });
+    let continueSavedCalled = false;
+    await assert.rejects(
+      executeOwnerRuns(
+        {
+          base: crossBase,
+          owner: ownerId,
+          shutdown: new AbortController().signal,
+          ctx,
+          activeOverseer: () => undefined,
+          report: () => undefined,
+          scanCompletions: () => undefined,
+          continueSaved: async () => {
+            continueSavedCalled = true;
+            return { content: [{ type: "text", text: "unexpected" }], details: {} };
+          },
+        },
+        { action: "continue", id: "feedface", prompt: "resume" },
+      ),
+      new RegExp(`Ambiguous run ID prefix "feedface".*${nativeCross}.*${legacyCross}`),
+    );
+    assert.equal(continueSavedCalled, false);
   },
 );
 
 nodeTest(
-  "2D: renderInspection renders idle (warm-resident) for settled live actors, process live for running actors, and exited after shutdown",
+  "2D: renderInspection reports conversation worker state across running continuations, stopping markers, warm-resident idle, and exit",
   (t) => {
     const root = makeTempDir(t, "pi-subagents-2d-");
     const base = path.join(root, "owner-2d");
@@ -457,7 +559,7 @@ nodeTest(
     assert.equal(runningProc.state, "running");
     assert.match(runningReply.content[0]?.text ?? "", /running; admission pending; process live\./);
 
-    // Settled + live -> "idle (warm-resident)" and process.state === "idle (warm-resident)".
+    // Settled + live (no active continuation, not stopping) -> "idle (warm-resident)".
     writeResult(base, launch, "completed");
     const warmReply = renderInspection(base, launch);
     const warmProc = recordAt(warmReply.details, "process");
@@ -470,6 +572,37 @@ nodeTest(
     );
     assert.doesNotMatch(warmReply.content[0]?.text ?? "", /process live\./);
 
+    // Completed predecessor while an unsettled continuation shares the same worker -> BOTH report "running" / "process live".
+    const next = successor(base, launch, "follow up");
+    assert.ok(next !== undefined);
+    const predWhileBusy = renderInspection(base, launch);
+    const predBusyProc = recordAt(predWhileBusy.details, "process");
+    assert.ok(predBusyProc !== undefined);
+    assert.equal(predBusyProc.live, true);
+    assert.equal(predBusyProc.state, "running");
+    assert.match(
+      predWhileBusy.content[0]?.text ?? "",
+      /completed; admission pending; process live\./,
+    );
+    const succWhileBusy = renderInspection(base, next);
+    const succBusyProc = recordAt(succWhileBusy.details, "process");
+    assert.ok(succBusyProc !== undefined);
+    assert.equal(succBusyProc.state, "running");
+
+    // Continuation fails and worker publishes stopping marker before exiting -> "stopping" / "process stopping".
+    write(path.join(dir, `stopping-${token}.json`), { at: Date.now() });
+    writeResult(base, next, "failed", "fatal provider error");
+    const stoppingReply = renderInspection(base, next);
+    const stoppingProc = recordAt(stoppingReply.details, "process");
+    assert.ok(stoppingProc !== undefined);
+    assert.equal(stoppingProc.live, true);
+    assert.equal(stoppingProc.state, "stopping");
+    assert.match(
+      stoppingReply.content[0]?.text ?? "",
+      /failed; admission pending; process stopping\./,
+    );
+    assert.doesNotMatch(stoppingReply.content[0]?.text ?? "", /idle \(warm-resident\)/);
+
     // Exit receipt written -> "process not observed live" and process.state === "exited".
     write(path.join(dir, `exit-${token}.json`), {
       pid: process.pid,
@@ -477,14 +610,14 @@ nodeTest(
       signal: null,
       at: Date.now(),
     });
-    const exitedReply = renderInspection(base, launch);
+    const exitedReply = renderInspection(base, next);
     const exitedProc = recordAt(exitedReply.details, "process");
     assert.ok(exitedProc !== undefined);
     assert.equal(exitedProc.live, false);
     assert.equal(exitedProc.state, "exited");
     assert.match(
       exitedReply.content[0]?.text ?? "",
-      /completed; admission pending; process not observed live\./,
+      /failed; admission pending; process not observed live\./,
     );
   },
 );
