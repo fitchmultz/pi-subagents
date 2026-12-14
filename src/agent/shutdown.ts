@@ -10,50 +10,7 @@ import {
   type OwnedProcess,
 } from "./process.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
-import { conversation, launchAt, list } from "./storage.ts";
-import { DirectoryWatch } from "./wake.ts";
-
-function scheduleStopEscalation(
-  base: string,
-  launch: Launch,
-  targets: readonly (OwnedProcess | ActorIdentity)[],
-  report: (message: string) => void,
-): void {
-  if (!targets.some(alive)) {
-    return;
-  }
-  let done = false;
-  const clear = (): void => {
-    if (done) {
-      return;
-    }
-    done = true;
-    clearTimeout(escalation);
-    watch.close();
-  };
-  const checkExited = (): void => {
-    if (!done && !targets.some(alive)) {
-      clear();
-    }
-  };
-  const watch = new DirectoryWatch(
-    conversation(base, launch),
-    (file) => file === null || file.startsWith("shutdown-") || file === "result.json",
-    checkExited,
-  );
-  watch.ensure();
-  const escalation = setTimeout(() => {
-    clear();
-    try {
-      for (const target of targets) {
-        signalProcess(target, "SIGKILL");
-      }
-    } catch (error) {
-      report(`Agent stop escalation ${launch.id}: ${errorText(error)}`);
-    }
-  }, STOP_ESCALATION_TIMEOUT_MS);
-  escalation.unref();
-}
+import { launchAt, list } from "./storage.ts";
 
 export function stopRun(
   base: string,
@@ -66,7 +23,16 @@ export function stopRun(
     resolveActiveEscalation(base, launch, "stopped");
   }
   if (stop.targets.length > 0) {
-    scheduleStopEscalation(base, launch, stop.targets, report);
+    const escalation = setTimeout(() => {
+      try {
+        for (const target of stop.targets) {
+          signalProcess(target, "SIGKILL");
+        }
+      } catch (error) {
+        report(`Agent stop escalation ${launch.id}: ${errorText(error)}`);
+      }
+    }, STOP_ESCALATION_TIMEOUT_MS);
+    escalation.unref();
   }
   notifyInventory(base, launch.id);
   return stop;

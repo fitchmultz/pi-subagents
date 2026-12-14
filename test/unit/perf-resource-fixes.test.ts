@@ -10,9 +10,6 @@ import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:t
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import { CompletionSchedule } from "../../src/agent/completion-schedule.ts";
-import { ownIdentity } from "../../src/agent/process.ts";
-import { stopRun } from "../../src/agent/shutdown.ts";
-import { write } from "../../src/agent/storage.ts";
 import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import {
   agyConversationIndexPath,
@@ -30,8 +27,6 @@ import { PresenceDeduper } from "../../src/pi-intercom/transport.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
-import { until } from "../support/observation-child.ts";
-import { usageLaunch } from "../support/agent-launch.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
 
@@ -637,48 +632,6 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
       );
     },
   );
-
-  nodeIt("stopRun clears SIGKILL escalation early once target exits", async (t) => {
-    const root = makeTempDir(t, "ps-stop-early-");
-    const launch = usageLaunch(path.join(root, "child.jsonl"));
-    const child = spawn(
-      process.execPath,
-      ["-e", "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);"],
-      {
-        detached: true,
-        stdio: "ignore",
-      },
-    );
-    await once(child, "spawn");
-    const exited = once(child, "exit");
-    t.after(() => {
-      if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) {
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          // Already exited.
-        }
-      }
-    });
-    assert.ok(child.pid !== undefined);
-    const runDir = path.join(root, launch.rootId);
-    write(path.join(runDir, "launch.json"), launch);
-    write(path.join(runDir, "actor.lock", "process.json"), {
-      ...ownIdentity(child.pid),
-      token: "tok-stop-early",
-    });
-
-    const reports: string[] = [];
-    const stopped = stopRun(root, launch, (message) => reports.push(message));
-    assert.ok(stopped.targets.length > 0);
-    await until(
-      () => child.exitCode !== null || child.signalCode !== null,
-      "child exits on SIGTERM",
-      5_000,
-    );
-    await exited;
-    assert.deepEqual(reports, []);
-  });
 
   nodeIt("PresenceDeduper skips unchanged patches and re-arms on reset", () => {
     const deduper = new PresenceDeduper();
