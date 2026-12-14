@@ -397,6 +397,8 @@ nodeTest(
     await session.prompt("auto rollover turn", { expandPromptTemplates: false });
     assert.equal(lifecycle.workingOn, "ongoing refactor");
     assert.equal(updates.length, 1);
+    const preResetLeaf = sessionManager.getLeafId();
+    assert.ok(preResetLeaf !== null);
 
     // Committed explicit Posthorse boundary draft (model-initiated new_context) clears workingOn.
     pendingResetReason = "explicit";
@@ -405,21 +407,20 @@ nodeTest(
     assert.equal(lifecycle.workingOn, undefined);
     assert.equal(lifecycle.workingOnUpdatedAt, undefined);
     assert.deepEqual(updates, [undefined, undefined]);
+    const postResetLeaf = sessionManager.getLeafId();
+    assert.ok(postResetLeaf !== null);
 
-    // A new claim published after the explicit reset persists across subsequent turns
-    // and across /tree navigation to existing history containing an older explicit reset.
-    const oldBranchLeaf = sessionManager.getLeafId();
+    // Navigating via /tree from pre-reset history (with a claim published there) into existing
+    // history containing an already-committed Posthorse reset preserves the active claim.
+    await session.navigateTree(preResetLeaf, { summarize: false });
+    lifecycle.setWorkingOn("pre-reset branch task");
+    await session.navigateTree(postResetLeaf, { summarize: false });
+    assert.equal(lifecycle.workingOn, "pre-reset branch task");
+
+    // A new claim published after the explicit reset persists across subsequent turns.
     lifecycle.setWorkingOn("post-reset task");
     core.setResponses([fauxAssistantMessage("Working on new task.")]);
     await session.prompt("next task turn", { expandPromptTemplates: false });
-    assert.equal(lifecycle.workingOn, "post-reset task");
-    assert.ok(oldBranchLeaf !== null);
-    sessionManager.branch(oldBranchLeaf);
-    await session.extensionRunner.emit({
-      type: "session_tree",
-      newLeafId: oldBranchLeaf,
-      oldLeafId: sessionManager.getLeafId(),
-    });
     assert.equal(lifecycle.workingOn, "post-reset task");
     assert.deepEqual(updates, [undefined, undefined]);
   },
