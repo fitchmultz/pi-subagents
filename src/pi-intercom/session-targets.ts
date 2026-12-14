@@ -75,10 +75,8 @@ function runGitLines(
           resolve({ ok: false, lines: [] });
           return;
         }
-        const lines = stdout
-          .split(/\r?\n/)
-          .map((line) => line.trim())
-          .filter((line) => line !== "");
+        const stripped = stdout.replace(/\r?\n$/, "");
+        const lines = stripped === "" ? [] : stripped.split(/\r?\n/);
         resolve({ ok: error === null, lines });
       },
     );
@@ -91,7 +89,11 @@ async function runGit(
   signal?: AbortSignal,
 ): Promise<string | undefined> {
   const result = await runGitLines(cwd, args, signal);
-  return result.ok && result.lines.length === 1 ? result.lines[0] : undefined;
+  if (!result.ok || result.lines.length !== 1) {
+    return undefined;
+  }
+  const value = result.lines[0]?.trim();
+  return value !== undefined && value !== "" ? value : undefined;
 }
 
 async function resolveGitCommonDirectory(
@@ -132,6 +134,17 @@ function safeBranch(branch: string | undefined): string | undefined {
   return branch !== undefined && safeLabel(branch) ? branch : undefined;
 }
 
+function parseCombinedGitLines(
+  lines: readonly string[],
+): { readonly rawDir: string; readonly rawBranch: string } | undefined {
+  if (lines.length !== 2) {
+    return undefined;
+  }
+  const rawDir = lines[0]?.trim() ?? "";
+  const rawBranch = lines[1]?.trim() ?? "";
+  return rawDir !== "" && rawBranch !== "" ? { rawDir, rawBranch } : undefined;
+}
+
 async function resolveGitRepoAndBranch(
   cwd: string,
   signal?: AbortSignal,
@@ -144,14 +157,13 @@ async function resolveGitRepoAndBranch(
     ["rev-parse", "--path-format=absolute", "--git-common-dir", "--abbrev-ref", "HEAD"],
     signal,
   );
-  if (combined.ok && combined.lines.length >= 2) {
-    const [rawDir, rawBranch] = combined.lines;
-    const gitDirectory =
-      rawDir === undefined ? undefined : normalizedPath(path.resolve(cwd, rawDir));
+  const parsed = combined.ok ? parseCombinedGitLines(combined.lines) : undefined;
+  if (parsed !== undefined) {
+    const gitDirectory = normalizedPath(path.resolve(cwd, parsed.rawDir));
     const gitBranch =
-      rawBranch === "HEAD"
+      parsed.rawBranch === "HEAD"
         ? safeBranch(await runGit(cwd, ["rev-parse", "--short", "HEAD"], signal))
-        : safeBranch(rawBranch);
+        : safeBranch(parsed.rawBranch);
     return { gitDirectory, gitBranch };
   }
   if (combined.lines.length === 0) {

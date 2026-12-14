@@ -273,6 +273,48 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
   );
 
   nodeIt(
+    "resolveSessionGitContext rejects ambiguous multiline git directory paths without cross-repo projectId collision",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "ps-git-multiline-");
+      const alpha = path.join(root, "team\nalpha");
+      const beta = path.join(root, "team\nbeta");
+      for (const dir of [alpha, beta]) {
+        fs.mkdirSync(dir, { recursive: true });
+        execFileSync("git", ["init", "-q", "-b", "main", dir], { stdio: "ignore" });
+        execFileSync(
+          "git",
+          [
+            "-C",
+            dir,
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "init",
+            "--allow-empty",
+          ],
+          { stdio: "ignore" },
+        );
+      }
+
+      const alphaCtx = await resolveSessionGitContext(alpha);
+      const betaCtx = await resolveSessionGitContext(beta);
+      assert.equal(alphaCtx.gitRepo, undefined);
+      assert.equal(alphaCtx.gitBranch, undefined);
+      assert.equal(betaCtx.gitRepo, undefined);
+      assert.equal(betaCtx.gitBranch, undefined);
+      assert.notEqual(
+        alphaCtx.projectId,
+        betaCtx.projectId,
+        "distinct newline-containing repos must not collide on prefix",
+      );
+    },
+  );
+
+  nodeIt(
     "IntercomSessionEvents skips git refresh and delivery timer when settled cleanly without mutating tools",
     async (t) => {
       const cwd = makeTempDir(t, "ps-events-settled-");
