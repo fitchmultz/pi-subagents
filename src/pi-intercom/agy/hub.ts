@@ -382,10 +382,10 @@ export class AgyBridgeHub {
     return false;
   }
 
-  private retireIdlePeers(keepId: string | null): void {
+  private retireIdlePeers(primaryKeepId: string | null, secondaryKeepId?: string | null): void {
     const idleIds: string[] = [];
     for (const [id, peer] of this.peers) {
-      if (id !== keepId && peer.canRetireWhenIdle) {
+      if (id !== primaryKeepId && id !== secondaryKeepId && peer.canRetireWhenIdle) {
         idleIds.push(id);
       }
     }
@@ -439,7 +439,7 @@ export class AgyBridgeHub {
   ): AgyPeer {
     const existing = this.peers.get(conversationId);
     if (existing) {
-      this.retireIdlePeers(this.activeMainId ?? conversationId);
+      this.retireIdlePeers(this.activeMainId, conversationId);
       return existing;
     }
     this.retireIdlePeers(conversationId);

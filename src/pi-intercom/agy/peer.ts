@@ -109,6 +109,7 @@ export class AgyPeer {
   private connecting: Promise<IntercomTransport> | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
+  private pendingInbound = 0;
   private closed = false;
   private cwd: string;
   private transcriptPath?: string | undefined;
@@ -178,7 +179,13 @@ export class AgyPeer {
   }
 
   get canRetireWhenIdle(): boolean {
-    return this.isIdle && this.agents?.hasActiveWork() !== true;
+    return (
+      this.isIdle &&
+      this.inboundQueue.length === 0 &&
+      this.pendingInbound === 0 &&
+      this.agentsLoading === null &&
+      this.agents?.hasActiveWork() !== true
+    );
   }
 
   private isClosed(): boolean {
@@ -509,18 +516,34 @@ export class AgyPeer {
     if (!this.inboundQueue.remember(message.id)) {
       return;
     }
-    this.markActivity();
-    const replyTarget = await this.resolveReplyTargetLabel(from);
-    const formatted = formatAgyInboundMessage(from, message, { replyTarget });
-    const credentials = readWakeCredentials(this.conversationId);
-    if (credentials) {
-      const title = formatAgyInboundTitle(from);
-      const delivery = await sendViaAgentApi(credentials, this.conversationId, title, formatted);
-      if (delivery.ok) {
-        return;
+    this.pendingInbound += 1;
+    try {
+      this.markActivity();
+      const replyTarget = await this.resolveReplyTargetLabel(from);
+      const formatted = formatAgyInboundMessage(from, message, { replyTarget });
+      const credentials = readWakeCredentials(this.conversationId);
+      if (credentials) {
+        const title = formatAgyInboundTitle(from);
+        const delivery = await sendViaAgentApi(credentials, this.conversationId, title, formatted);
+        if (delivery.ok) {
+          return;
+        }
       }
+      if (!this.isClosed()) {
+        this.inboundQueue.enqueue(message.id, formatted);
+      }
+    } finally {
+      this.pendingInbound -= 1;
     }
-    this.inboundQueue.enqueue(message.id, formatted);
+  }
+
+  private async tryWakeAgentNotice(title: string, text: string): Promise<boolean> {
+    const credentials = readWakeCredentials(this.conversationId);
+    if (!credentials) {
+      return false;
+    }
+    const delivery = await sendViaAgentApi(credentials, this.conversationId, title, text);
+    return delivery.ok;
   }
 
   private async deliverAgentNotice(
@@ -536,31 +559,28 @@ export class AgyPeer {
       callbacks.release();
       return;
     }
-    const formatted = formatAgyAgentNotice(notice);
-    if (notice.wake !== false) {
-      const credentials = readWakeCredentials(this.conversationId);
-      if (credentials) {
-        const delivery = await sendViaAgentApi(
-          credentials,
-          this.conversationId,
-          formatted.title,
-          formatted.text,
-        );
-        if (delivery.ok) {
-          callbacks.commit();
-          return;
-        }
+    this.pendingInbound += 1;
+    try {
+      const formatted = formatAgyAgentNotice(notice);
+      if (
+        notice.wake !== false &&
+        (await this.tryWakeAgentNotice(formatted.title, formatted.text))
+      ) {
+        callbacks.commit();
+        return;
       }
       if (this.isClosed()) {
         this.inboundQueue.forget(key);
         callbacks.release();
         return;
       }
+      this.inboundQueue.enqueue(key, formatted.text, {
+        onDrain: callbacks.commit,
+        onEvict: callbacks.release,
+      });
+    } finally {
+      this.pendingInbound -= 1;
     }
-    this.inboundQueue.enqueue(key, formatted.text, {
-      onDrain: callbacks.commit,
-      onEvict: callbacks.release,
-    });
   }
 
   private respondParkedLast(
