@@ -29,7 +29,7 @@ export class CompletionCoordinator {
   private inputs: ReadonlySet<string> = new Set();
   private observed = new Map<string, string>();
   private binding?: AttachmentBinding | undefined;
-  private readonly inspections = new Map<string, Inspection>();
+  private readonly inspections = new Map<string, Inspection[]>();
   private submitted: { id: string; key: string; entryId: string }[] = [];
   private observer?: Observer | undefined;
   private observerLoading?: Promise<Observer | undefined> | undefined;
@@ -146,7 +146,9 @@ export class CompletionCoordinator {
     return reconciled;
   }
   inspected(callId: string, inspection: Inspection): void {
-    this.inspections.set(callId, inspection);
+    const reports = this.inspections.get(callId) ?? [];
+    reports.push(inspection);
+    this.inspections.set(callId, reports);
   }
 
   // Nested executions are not direct results. An inspection is eligible only
@@ -157,13 +159,16 @@ export class CompletionCoordinator {
       return;
     }
     const { toolName, toolCallId, content, isError } = entry.message;
-    const inspection = this.inspections.get(toolCallId);
-    return inspection &&
-      toolName === "agent_runs" &&
-      !isError &&
-      isDeepStrictEqual(content, [{ type: "text", text: inspection.text }])
-      ? inspection
-      : undefined;
+    if (toolName !== "agent_runs" || isError) {
+      return;
+    }
+    // Parallel calls can share a provider ID. A non-unique match is not proof.
+    const reports = this.inspections
+      .get(toolCallId)
+      ?.filter((inspection) =>
+        isDeepStrictEqual(content, [{ type: "text", text: inspection.text }]),
+      );
+    return reports?.length === 1 ? reports[0] : undefined;
   }
 
   turnEnd(event: ReceiptBoundary): void {

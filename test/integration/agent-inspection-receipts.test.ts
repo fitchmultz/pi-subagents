@@ -19,6 +19,7 @@ import { createNativeSessionFixture } from "../support/native-session.ts";
 for (const scenario of [
   "full",
   "already queued",
+  "reused ID",
   "changed report",
   "overseer",
   "partial",
@@ -117,6 +118,23 @@ for (const scenario of [
         if (scenario === "ordinary") {
           return fauxAssistantMessage("Wait");
         }
+        if (scenario === "reused ID") {
+          const second = path.join(base, "second");
+          write(path.join(second, "launch.json"), { ...launch, id: "second", rootId: "second" });
+          fs.writeFileSync(path.join(second, "output.txt"), `${report} #2`);
+          write(path.join(second, "result.json"), {
+            id: "second",
+            owner,
+            status: "completed",
+            endedAt: 3,
+          });
+          return fauxAssistantMessage(
+            [id, "second"].map((run) =>
+              fauxToolCall("agent_runs", { action: "inspect", id: run }, { id: "same" }),
+            ),
+            { stopReason: "toolUse" },
+          );
+        }
         const call =
           scenario === "nested"
             ? fauxToolCall("inspect_summary", {})
@@ -138,16 +156,19 @@ for (const scenario of [
     ]);
     await session.prompt("Read the report");
     await session.waitForIdle();
-    const deduped = host.supported && (scenario === "full" || scenario === "already queued");
+    const deduped =
+      host.supported &&
+      (scenario === "full" || scenario === "already queued" || scenario === "reused ID");
+    const runs = scenario === "reused ID" ? 2 : 1;
     const notices = manager
       .getEntries()
       .filter((e) => e.type === "custom_message" && e.customType === "agent-completion");
-    assert.equal(notices.length, deduped ? 0 : 1);
+    assert.equal(notices.length, deduped ? 0 : runs);
     if (scenario === "nested") {
       assert.equal(nestedRead, true);
     }
     if (deduped || scenario === "ordinary") {
-      assert.deepEqual(seen, [1]);
+      assert.deepEqual(seen, [runs]);
     }
     if (
       scenario === "filtered request" ||
@@ -161,6 +182,7 @@ for (const scenario of [
     const file = manager.getSessionFile();
     assert.ok(file !== undefined);
     release(owner, id);
+    release(owner, "second");
     const reopened = SessionManager.open(file);
     assert.deepEqual(notifications({ sessionManager: reopened }, base, owner).notices, []);
   });
