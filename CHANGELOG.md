@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.113 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(agent,intercom): model thinking defaults, claim resets, prefix IDs, warm status, and followUp completions (#595) ([e339da9](https://github.com/fitchmultz/pi-subagents/commit/e339da96ca814fc5acf4384be84b744bae064d1c))
+
+### What's Changed
+
+- fix(agent,intercom): model thinking defaults, claim resets, prefix IDs, warm status, and followUp completions by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/595
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.112...v0.52.113
+
 ## 0.52.112 - 2026-12-13
 
 <!-- npm-release:unreleased:start -->
