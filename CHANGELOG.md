@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.118 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(intercom): native cross-harness interoperability for Antigravity, Claude Code, and Codex (#600) ([bde468b](https://github.com/fitchmultz/pi-subagents/commit/bde468b0bc35e489060df15e98865a2283c6e854))
+
+### What's Changed
+
+- feat(intercom): native cross-harness interoperability for Antigravity, Claude Code, and Codex by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/600
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.117...v0.52.118
+
 ## 0.52.117 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
