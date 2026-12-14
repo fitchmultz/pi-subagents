@@ -5,6 +5,7 @@ import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { loadConfig, type IntercomConfig } from "../config.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
+import { isSocketLive } from "../harness/daemon-protocol.ts";
 import { isRecord, isUnknownArray } from "../validation.ts";
 import { inspectConversationLineage } from "./delivery.ts";
 import {
@@ -29,23 +30,7 @@ const MAX_SUBAGENT_IDS = 512;
 const SUBAGENT_TRIGGER_TOOLS = new Set(["invoke_subagent", "swarm", "run_workflow"]);
 
 function isControlSocketLive(socketPath: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (live: boolean) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(live);
-    };
-    const socket = net.createConnection(socketPath);
-    const timer = setTimeout(() => finish(true), SOCKET_PROBE_TIMEOUT_MS);
-    timer.unref();
-    socket.once("connect", () => finish(true));
-    socket.once("error", () => finish(false));
-  });
+  return isSocketLive(socketPath, SOCKET_PROBE_TIMEOUT_MS);
 }
 
 export interface AgyToolCallContext {

@@ -1,6 +1,6 @@
-import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { agyControlSocketPath } from "../broker/paths.ts";
+import { readLineFromSocket } from "../harness/daemon-protocol.ts";
 import { isRecord } from "../validation.ts";
 import { isValidConversationId, readConversationIndex } from "./paths.ts";
 
@@ -17,40 +17,13 @@ async function readStdin(): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-function sendControlRequest(
+async function sendControlRequest(
   socketPath: string,
   request: Readonly<Record<string, unknown>>,
   timeoutMs: number,
 ): Promise<string | undefined> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let buffer = "";
-    const finish = (value?: string) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(value);
-    };
-    const socket = net.createConnection(socketPath);
-    socket.setEncoding("utf8");
-    const timer = setTimeout(() => finish(), timeoutMs);
-    timer.unref();
-    socket.on("connect", () => {
-      socket.write(`${JSON.stringify(request)}\n`);
-    });
-    socket.on("data", (chunk: string) => {
-      buffer += chunk;
-      const newline = buffer.indexOf("\n");
-      if (newline !== -1) {
-        finish(buffer.slice(0, newline));
-      }
-    });
-    socket.on("error", () => finish());
-    socket.on("close", () => finish(buffer.trim() === "" ? undefined : buffer.trim()));
-  });
+  const { line } = await readLineFromSocket(socketPath, JSON.stringify(request), timeoutMs);
+  return line;
 }
 
 function fallbackHookResponse(payload: unknown): string {
@@ -77,17 +50,21 @@ async function sendHookRequest(
   payload: Readonly<Record<string, unknown>>,
 ): Promise<string | undefined> {
   const isSessionStart = payload.hookEventName === "SessionStart";
-  const deadline = isSessionStart ? Date.now() + SESSION_START_MAX_WAIT_MS : 0;
+  const deadline = isSessionStart ? AbortSignal.timeout(SESSION_START_MAX_WAIT_MS) : undefined;
   for (;;) {
     const response = await sendControlRequest(
       socketPath,
       { type: "hook", payload },
       HOOK_TIMEOUT_MS,
     );
-    if (response !== undefined || !isSessionStart || Date.now() >= deadline) {
+    if (response !== undefined || !deadline || deadline.aborted) {
       return response;
     }
-    await delay(SESSION_START_RETRY_MS);
+    try {
+      await delay(SESSION_START_RETRY_MS, undefined, { signal: deadline });
+    } catch {
+      return undefined;
+    }
   }
 }
 

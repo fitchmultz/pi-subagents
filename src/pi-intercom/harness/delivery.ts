@@ -1,10 +1,36 @@
 import * as fs from "node:fs";
+import { basename } from "node:path";
 import type { Completion } from "../../agent/notifications.ts";
-import { formatAttachments, formatForwardedNoticeHeader } from "../message-format.ts";
+import {
+  formatAttachments,
+  formatForwardedNoticeHeader,
+  normalizeLine,
+} from "../message-format.ts";
 import type { LastMessageResult, Message, SessionInfo } from "../types.ts";
 import { isRecord } from "../validation.ts";
+import type { HarnessKind } from "./types.ts";
 
 const TAIL_CHUNK_BYTES = 64 * 1024;
+export const MAX_EXTERNAL_PEER_NAME_LENGTH = 64;
+
+export function defaultExternalModelLabel(
+  harness: HarnessKind,
+  modelName: string | undefined,
+): string {
+  const normalized = normalizeLine(modelName);
+  if (normalized === undefined || normalized.toLowerCase() === "auto") {
+    return harness;
+  }
+  return `${harness} (${normalized})`;
+}
+
+export function defaultExternalPeerName(harness: HarnessKind, cwd: string): string {
+  const base = normalizeLine(basename(cwd.replace(/\/+$/, "")));
+  if (base === undefined) {
+    return harness;
+  }
+  return `${harness}-${base}`.slice(0, MAX_EXTERNAL_PEER_NAME_LENGTH);
+}
 
 export function formatExternalInboundMessage(
   from: SessionInfo,

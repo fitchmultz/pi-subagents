@@ -81,7 +81,7 @@ function additionalContextResponse(
 
 export interface CodexHookCallbacks {
   readonly closePeer: () => void;
-  readonly resolveTitle: () => string | undefined;
+  readonly resolveTitle?: (() => string | undefined) | undefined;
   readonly deferCommit?:
     | ((batch: PendingInboundBatch, rollbackStatus?: string) => void)
     | undefined;
@@ -124,7 +124,7 @@ function handleStopEvent(
   callbacks: CodexHookCallbacks,
 ): CodexHookResponse {
   peer.recordCompletedReply(input.lastAssistantMessage, input.turnId);
-  const title = callbacks.resolveTitle();
+  const title = callbacks.resolveTitle?.();
   if (title !== undefined) {
     peer.updateTitle(title);
   }
@@ -148,11 +148,11 @@ export function applyCodexHookEvent(
       if (input.source === "clear") {
         peer.clearWorkingOn();
       }
-      syncMetadata(peer, input, callbacks.resolveTitle());
+      syncMetadata(peer, input, callbacks.resolveTitle?.());
       peer.setStatus("idle");
       return {};
     case "UserPromptSubmit":
-      syncMetadata(peer, input, callbacks.resolveTitle());
+      syncMetadata(peer, input, callbacks.resolveTitle?.());
       peer.setStatus("working");
       return additionalContextResponse("UserPromptSubmit", takeOrDrain(peer, callbacks));
     case "PreToolUse": {
