@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.114 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - On Fitch Pi, reading a complete child report directly with `agent_runs inspect` no longer wakes the parent again for the same report.
+
+<!-- npm-release:unreleased:end -->
+
+- Skip a duplicate wake after the parent reads a complete child report (#596) ([bf586e4](https://github.com/fitchmultz/pi-subagents/commit/bf586e4364e5c97bf6483a536c097a8757adf114))
+
+### What's Changed
+
+- Skip a duplicate wake after the parent reads a complete child report by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/596
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.113...v0.52.114
 
 ## 0.52.113 - 2026-12-14
 
