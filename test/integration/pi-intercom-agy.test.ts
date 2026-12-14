@@ -26,6 +26,7 @@ import { packageRoot } from "../../src/agent/host.ts";
 import { delegateSchema, runsSchema } from "../../src/agent/tool-schemas.ts";
 import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import {
+  agyConversationIndexPath,
   agyPeerId,
   agySubagentsStatusPath,
   agyWakeDir,
@@ -1156,5 +1157,149 @@ nodeTest(
     assert.ok(Array.isArray(settledWake.argv));
     assert.match(text(settledWake.argv[4]), /RECOVERED_AFTER_ERROR_STEER/);
     assert.equal(existsSync(agySubagentsStatusPath(convId)), false);
+  },
+);
+
+nodeTest(
+  "agy preserves queued messages across USER_CANCELED Stop on a non-active conversation",
+  async (t) => {
+    const cwd = isolatedAgent(t);
+    const mcp = await startMcpServer(t);
+    const convA = "conv-cancel-queue-aaaa";
+    const convB = "conv-cancel-queue-bbbb";
+    const peerA = agyPeerId(convA);
+    const metaA = {
+      "antigravity.google/conversation_id": convA,
+      "antigravity.google/root_conversation_id": convA,
+    };
+
+    await runHook({ hookEventName: "SessionStart", conversationId: convA, cwd });
+    const piPeer = new IntercomClient();
+    piPeer.on("error", () => {
+      // Disconnects are handled in test teardown.
+    });
+    deferCleanup(t, () => piPeer.disconnect());
+    await piPeer.connect(
+      { name: "pi-sender", cwd, model: "gpt-6.2", status: "idle" },
+      "pi-sender-cancel",
+    );
+    await waitFor(async () => (await piPeer.listSessions()).find((s) => s.id === peerA));
+
+    // Switch active conversation to convB while convA is still working.
+    await runHook({ hookEventName: "SessionStart", conversationId: convB, cwd });
+
+    const sent = await piPeer.send(peerA, { text: "Queued before USER_CANCELED" });
+    assert.equal(sent.accepted, true);
+    await waitFor(async () => {
+      const resp = await mcp.call("tools/call", {
+        name: "intercom",
+        arguments: { action: "status" },
+        _meta: metaA,
+      });
+      return mcpText(resp).includes("Queued inbound messages: 1") ? true : undefined;
+    });
+
+    // USER_CANCELED Stop skips draining the queue and must NOT retire convA while queued messages remain.
+    const canceledStop = await runHook({
+      hookEventName: "Stop",
+      conversationId: convA,
+      terminationReason: "USER_CANCELED",
+    });
+    assert.deepEqual(canceledStop, {});
+    assert.equal(existsSync(agyConversationIndexPath(convA)), true);
+
+    // Next invocation on convA drains and injects the preserved queued message.
+    const preResp = await runHook({ hookEventName: "PreInvocation", conversationId: convA });
+    const steps = preResp.injectSteps;
+    assert.ok(Array.isArray(steps) && steps.length > 0, JSON.stringify(preResp));
+    assert.match(
+      text(record(record(steps[0]).systemMessage).systemMessage),
+      /Queued before USER_CANCELED/,
+    );
+
+    // Once convA finishes normally with an empty queue, it retires cleanly.
+    const finalStop = await runHook({
+      hookEventName: "Stop",
+      conversationId: convA,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.deepEqual(finalStop, {});
+    assert.equal(existsSync(agyConversationIndexPath(convA)), false);
+  },
+);
+
+nodeTest(
+  "agy tool call targeting an idle non-active conversation does not retire it before use",
+  async (t) => {
+    const agentDir = isolatedAgent(t);
+    const testRoot = mkdtempSync(path.join(text(process.env.HOME), "agy-idle-target-"));
+    const workspace = path.join(testRoot, "workspace");
+    mkdirSync(workspace, { recursive: true });
+    deferCleanup(t, () => removeTempDir(testRoot));
+
+    writeFileSync(
+      path.join(agentDir, "settings.json"),
+      JSON.stringify({
+        defaultProvider: "single-agent-fixture",
+        defaultModel: "literal-model",
+        defaultThinkingLevel: "off",
+        extensions: [path.join(repoRoot, "test/fixtures/single-agent-provider.mjs")],
+        defaultProjectTrust: "always",
+        retry: { enabled: false },
+        compaction: { enabled: false },
+      }),
+    );
+
+    const mcp = await startMcpServer(t, {
+      PI_CODING_AGENT_DIR: agentDir,
+      PI_PACKAGE_DIR: packageRoot(),
+      SINGLE_AGENT_TEST_ROOT: testRoot,
+      PI_OFFLINE: "1",
+    });
+    const convA = "conv-idle-target-aaaa";
+    const convB = "conv-idle-target-bbbb";
+    const metaA = {
+      "antigravity.google/conversation_id": convA,
+      "antigravity.google/root_conversation_id": convA,
+    };
+
+    await runHook({ hookEventName: "SessionStart", conversationId: convA, cwd: workspace });
+    const delegateResp = await mcp.call("tools/call", {
+      name: "delegate",
+      arguments: { prompt: "HOLD:idletarget", name: "idle-worker" },
+      _meta: metaA,
+    });
+    assert.notEqual(record(delegateResp.result).isError, true, mcpText(delegateResp));
+
+    const requestsPath = path.join(testRoot, "requests.jsonl");
+    await waitFor(
+      () => readJsonLines(requestsPath).find((entry) => entry.prompt === "HOLD:idletarget"),
+      15_000,
+    );
+
+    // Switch activeMainId to convB, then Stop convA while its child run is still active.
+    await runHook({ hookEventName: "SessionStart", conversationId: convB, cwd: workspace });
+    const stoppedWhileActive = await runHook({
+      hookEventName: "Stop",
+      conversationId: convA,
+      terminationReason: "NO_TOOL_CALL",
+    });
+    assert.deepEqual(stoppedWhileActive, {});
+    assert.equal(existsSync(agyConversationIndexPath(convA)), true);
+
+    // Finish convA's child run via wake so convA becomes idle with empty queue and zero active runs while convB stays active.
+    const { wakeLog } = installFakeAgentApiWake(workspace, convA);
+    writeFileSync(path.join(testRoot, "release-idletarget"), "ok");
+    await waitFor(() => readJsonLines(wakeLog)[0], 15_000);
+    await waitFor(() => (!existsSync(agySubagentsStatusPath(convA)) ? true : undefined), 5_000);
+
+    // Explicitly targeting convA with a tool call must NOT retire convA before returning it.
+    const statusResp = await mcp.call("tools/call", {
+      name: "intercom",
+      arguments: { action: "status" },
+      _meta: metaA,
+    });
+    assert.notEqual(record(statusResp.result).isError, true, mcpText(statusResp));
+    assert.match(mcpText(statusResp), new RegExp(`Session ID: ${agyPeerId(convA)}`));
   },
 );

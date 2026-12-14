@@ -50,13 +50,13 @@ for (const recover of [true, false]) {
       fs.unlinkSync(base);
       if (recover) {
         await native.session.extensionRunner.emit({ type: "session_start", reason: "resume" });
-        const attachment = read(path.join(base, "attachment.json"), attachmentSchema);
-        assert.ok(attachment, "the next start publishes a new attachment");
-        assert.equal(attachment.attached, true);
         const runs = native.session.agent.state.tools.find((tool) => tool.name === "agent_runs");
         assert.ok(runs);
         const listed = record((await runs.execute("recovered-list", { action: "list" })).details);
         assert.equal(listed.total, 0, "the recovered runtime admits normal controls");
+        const attachment = read(path.join(base, "attachment.json"), attachmentSchema);
+        assert.ok(attachment, "the recovered runtime publishes a new attachment on first use");
+        assert.equal(attachment.attached, true);
       }
       await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
       assert.deepEqual(
@@ -75,6 +75,7 @@ nodeTest("shutdown releases ownership published by a failed attachment", async (
   const root = fs.mkdtempSync(path.join(tmpdir(), "agent-attachment-published-"));
   const manager = SessionManager.create(root, path.join(root, "sessions"));
   const base = ownerDirectory(getPiAgentDir(), manager.getSessionId());
+  fs.mkdirSync(base, { recursive: true, mode: 0o700 });
   const file = path.join(base, "attachment.json");
   const native = await createNativeSessionFixture({
     cwd: root,
@@ -220,6 +221,7 @@ nodeTest(
     const root = fs.mkdtempSync(path.join(tmpdir(), "agent-reporting-"));
     const manager = SessionManager.create(root, path.join(root, "sessions"));
     const base = ownerDirectory(getPiAgentDir(), manager.getSessionId());
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
     const native = await createNativeSessionFixture({
       cwd: root,
       agentDir: getPiAgentDir(),
@@ -274,6 +276,7 @@ nodeTest(
     const root = fs.mkdtempSync(path.join(tmpdir(), "agent-ui-reporting-"));
     const manager = SessionManager.create(root, path.join(root, "sessions"));
     const base = ownerDirectory(getPiAgentDir(), manager.getSessionId());
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
     const native = await createNativeSessionFixture({
       cwd: root,
       agentDir: getPiAgentDir(),

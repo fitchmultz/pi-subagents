@@ -480,6 +480,10 @@ function unavailableOutcome(
   };
 }
 
+function skepticPollIntervalMs(watchBase: DirectoryWatch): number {
+  return watchBase.ensure() === "unwatched" ? 200 : 2000;
+}
+
 export async function evaluateLiveSkeptic(
   base: string,
   launch: Pick<Launch, "overseer">,
@@ -498,12 +502,12 @@ export async function evaluateLiveSkeptic(
     (file) => file === null || file === OVERSEER_STATE_FILE,
     abortIfDisabled,
   );
-  watchBase.ensure();
+  const pollMs = skepticPollIntervalMs(watchBase);
   if (isJudgeDisabled(base, launch)) {
     watchBase.close();
     return { kind: "disabled" };
   }
-  const poll = setInterval(abortIfDisabled, 200);
+  const poll = setInterval(abortIfDisabled, pollMs);
   poll.unref();
   const signal =
     runSignal === undefined ? liveAbort.signal : AbortSignal.any([runSignal, liveAbort.signal]);

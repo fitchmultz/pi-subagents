@@ -52,12 +52,15 @@ export class CompletionSchedule {
     this.probeMs = ms;
     this.probe = setInterval(this.checkHints, ms).unref();
   }
-  cancel(): void {
-    this.cancelPoll();
-    this.retryMs = pollMs;
+  stopProbe(): void {
     clearInterval(this.probe);
     this.probe = undefined;
     this.probeMs = undefined;
+  }
+  cancel(): void {
+    this.cancelPoll();
+    this.retryMs = pollMs;
+    this.stopProbe();
     clearImmediate(this.hint);
     this.hint = undefined;
   }

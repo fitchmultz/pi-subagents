@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { IntercomClient } from "./broker/client.ts";
-import type { IntercomTransport } from "./transport.ts";
+import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "./transport.ts";
 import { spawnBrokerIfNeeded } from "./broker/spawn.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
@@ -62,6 +62,7 @@ type AttemptState =
 
 export class IntercomConnection {
   private client: IntercomClient | null = null;
+  private readonly presence = new PresenceDeduper();
   private parked: IntercomClient | null = null;
   private acquisition: AttemptState = { kind: "idle" };
   private attempt = 0;
@@ -175,17 +176,31 @@ export class IntercomConnection {
       gitBranch: git?.gitBranch ?? null,
     };
   }
+  private sendPresence(patch: PresencePatch): void {
+    if (this.client && this.presence.recordIfChanged(patch)) {
+      this.client.updatePresence(patch);
+    }
+  }
   syncIdentity(sessionId: string): void {
     if (this.client && this.lifecycle.live()) {
-      this.client.updatePresence({
+      this.sendPresence({
         ...this.lifecycle.identity(sessionId),
         ...this.presenceState(),
       });
     }
   }
+  syncModel(sessionId: string, model: string): void {
+    if (this.client && this.lifecycle.live()) {
+      this.sendPresence({
+        ...this.lifecycle.identity(sessionId),
+        model,
+        status: this.lifecycle.status(),
+      });
+    }
+  }
   syncStatus(): void {
     if (this.client && this.lifecycle.currentSessionId !== null && this.lifecycle.live()) {
-      this.client.updatePresence({
+      this.sendPresence({
         ...this.presenceState(),
         applicationGuard: this.lifecycle.snapshot().applicationGuard ?? null,
       });
@@ -194,7 +209,7 @@ export class IntercomConnection {
   setWorkingOn(value: string | undefined): void {
     this.lifecycle.setWorkingOn(value);
     if (this.client && this.lifecycle.live()) {
-      this.client.updatePresence({
+      this.sendPresence({
         workingOn: value ?? null,
         workingOnUpdatedAt: this.lifecycle.workingOnUpdatedAt ?? null,
       });
@@ -209,7 +224,7 @@ export class IntercomConnection {
     if (!this.lifecycle.updateGitContext(git)) {
       return;
     }
-    this.client?.updatePresence({
+    this.sendPresence({
       cwd: git.cwd,
       projectId: git.projectId,
       gitRepo: git.gitRepo ?? null,
@@ -393,6 +408,7 @@ export class IntercomConnection {
       }
       this.cancelWakes();
       this.client = null;
+      this.presence.reset();
       this.lifecycle.transport(null);
       this.clearTimers();
       this.scheduleReconnect(planned);
@@ -425,6 +441,7 @@ export class IntercomConnection {
         throw new Error("Intercom runtime no longer active");
       }
       this.client = next;
+      this.presence.seed(registration);
       this.lifecycle.transport(next.sessionId, next.supportsGuardedDelivery);
       this.syncIdentity(ctx.sessionManager.getSessionId());
       this.attempt = 0;
@@ -505,6 +522,7 @@ export class IntercomConnection {
     if (this.client) {
       await this.client.disconnect();
       this.client = null;
+      this.presence.reset();
     }
   }
   private cancelWakes(): void {

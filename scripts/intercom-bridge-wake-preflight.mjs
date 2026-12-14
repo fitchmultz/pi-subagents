@@ -64,7 +64,11 @@ try {
   }
   const attempts = [];
   const outcomes = new Set(["accepted", "http_rejected", "transport_unconfirmed"]);
-  const audit = readBridgeFile(values.audit, true, AUDIT_GENERATION_BYTES).toString("utf8");
+  const audit = readBridgeFile(
+    values.audit,
+    true,
+    Math.max(AUDIT_GENERATION_BYTES, 32 * 1024 * 1024),
+  ).toString("utf8");
   for (const line of audit.split("\n")) {
     if (line.trim() === "") {
       continue;

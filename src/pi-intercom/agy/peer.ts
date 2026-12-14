@@ -1,7 +1,9 @@
-import { basename } from "node:path";
+import * as fs from "node:fs";
+import { basename, join, resolve } from "node:path";
 import type { Completion } from "../../agent/notifications.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import type { WakeResult } from "../../shared/parking.ts";
+import { getPiAgentDir } from "../agent-dir.ts";
 import { IntercomClient } from "../broker/client.ts";
 import type { NativeReadQuery } from "../broker/last.ts";
 import { spawnBrokerIfNeeded } from "../broker/spawn.ts";
@@ -16,10 +18,10 @@ import {
   resolveSessionGitContext,
   type SessionGitContext,
 } from "../session-targets.ts";
-import type { IntercomTransport } from "../transport.ts";
+import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "../transport.ts";
 import type { Message, SessionInfo } from "../types.ts";
 import { asError } from "../validation.ts";
-import { AgyAgentOwner, type AgyNoticeCallbacks } from "./agent-runs.ts";
+import type { AgyAgentOwner, AgyNoticeCallbacks } from "./agent-runs.ts";
 import {
   formatAgyAgentNotice,
   formatAgyInboundMessage,
@@ -70,16 +72,20 @@ function defaultSessionName(cwd: string): string {
 export class AgyPeer {
   readonly conversationId: string;
   readonly peerId: string;
+  private readonly agentBaseDir: string;
   private readonly config: IntercomConfig;
   private readonly devices: RemoteDevices;
   private readonly inboundQueue = new AgyInboundQueue();
-  private readonly agents: AgyAgentOwner;
+  private agents: AgyAgentOwner | null = null;
+  private agentsLoading: Promise<AgyAgentOwner> | null = null;
   private readonly wakes = new Map<string, AbortController>();
   private readonly startedAt = Date.now();
   private client: IntercomClient | null = null;
+  private readonly presence = new PresenceDeduper();
   private connecting: Promise<IntercomTransport> | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
+  private pendingInbound = 0;
   private closed = false;
   private cwd: string;
   private transcriptPath?: string | undefined;
@@ -110,12 +116,34 @@ export class AgyPeer {
     this.modelName = initial.modelName;
     this.title = normalizeLine(initial.title)?.slice(0, MAX_NAME_LENGTH);
     this.devices = new RemoteDevices(config, false);
-    this.agents = new AgyAgentOwner({
-      conversationId: this.conversationId,
-      owner: this.peerId,
-      cwd: () => this.cwd,
-      deliverNotice: (notice, callbacks) => this.deliverAgentNotice(notice, callbacks),
-    });
+    this.agentBaseDir = join(resolve(getPiAgentDir()), "sessions", "agent-runs", this.peerId);
+  }
+
+  private ensureAgents(): Promise<AgyAgentOwner> {
+    if (this.agents !== null) {
+      return Promise.resolve(this.agents);
+    }
+    this.agentsLoading ??= import("./agent-runs.ts")
+      .then(({ AgyAgentOwner: Owner }) => {
+        const owner = new Owner({
+          conversationId: this.conversationId,
+          owner: this.peerId,
+          cwd: () => this.cwd,
+          deliverNotice: (notice, callbacks) => this.deliverAgentNotice(notice, callbacks),
+        });
+        if (this.closed) {
+          void owner.close().catch(() => {
+            // Ignore cleanup errors when peer closed while loading agent-runs.
+          });
+          throw new Error("Antigravity intercom peer is closed.");
+        }
+        this.agents = owner;
+        return owner;
+      })
+      .finally(() => {
+        this.agentsLoading = null;
+      });
+    return this.agentsLoading;
   }
 
   get currentStatus(): string {
@@ -127,7 +155,13 @@ export class AgyPeer {
   }
 
   get canRetireWhenIdle(): boolean {
-    return this.isIdle && !this.agents.hasActiveWork();
+    return (
+      this.isIdle &&
+      this.inboundQueue.length === 0 &&
+      this.pendingInbound === 0 &&
+      this.agentsLoading === null &&
+      this.agents?.hasActiveWork() !== true
+    );
   }
 
   private isClosed(): boolean {
@@ -138,7 +172,13 @@ export class AgyPeer {
     if (this.closed) {
       return;
     }
-    this.agents.resumeIfPresent();
+    if (fs.existsSync(this.agentBaseDir)) {
+      void this.ensureAgents()
+        .then((agents) => agents.resumeIfPresent())
+        .catch(() => {
+          // Best-effort resume; tool calls report errors directly.
+        });
+    }
     void this.ensureConnected().catch(() => {
       this.scheduleReconnect();
     });
@@ -200,7 +240,7 @@ export class AgyPeer {
     if (this.closed || !this.client || !this.client.isConnected()) {
       return;
     }
-    this.client.updatePresence({
+    const patch: PresencePatch = {
       name: this.displayName(),
       model: formatModelLabel(this.modelName),
       status: this.status,
@@ -211,7 +251,10 @@ export class AgyPeer {
       workingOn: this.workingOn ?? null,
       workingOnUpdatedAt: this.workingOnUpdatedAt ?? null,
       ...this.gitPresence(),
-    });
+    };
+    if (this.presence.recordIfChanged(patch)) {
+      this.client.updatePresence(patch);
+    }
   }
 
   private refreshGitContext(): void {
@@ -292,10 +335,12 @@ export class AgyPeer {
       this.handleLastRequest(next, request);
     });
     next.on("wake", (peer: string) => {
-      if (this.client === next) {
-        void this.agents.wakeParked(peer).catch(() => {
-          // Old brokers cannot receive wake outcomes.
-        });
+      if (this.client === next && (this.agents !== null || fs.existsSync(this.agentBaseDir))) {
+        void this.ensureAgents()
+          .then((agents) => agents.wakeParked(peer))
+          .catch(() => {
+            // Old brokers cannot receive wake outcomes.
+          });
       }
     });
     next.on("wake_request", (peer: string, requestId: string) => {
@@ -312,6 +357,7 @@ export class AgyPeer {
       }
       this.cancelWakes();
       this.client = null;
+      this.presence.reset();
       this.scheduleReconnect(planned);
     });
     next.on("error", () => {
@@ -331,10 +377,17 @@ export class AgyPeer {
     if (this.client !== next) {
       return;
     }
+    if (this.agents === null && !fs.existsSync(this.agentBaseDir)) {
+      next.respondWake(requestId, {
+        status: "failed",
+        reason: "No active agent runtime owns this parked child.",
+      });
+      return;
+    }
     const registered = new AbortController();
     this.wakes.set(requestId, registered);
-    void this.agents
-      .wakeParked(peer, registered.signal)
+    void this.ensureAgents()
+      .then((agents) => agents.wakeParked(peer, registered.signal))
       .catch((error: unknown): WakeResult => ({
         status: "failed",
         reason: asError(error).message,
@@ -381,12 +434,14 @@ export class AgyPeer {
     try {
       await spawnBrokerIfNeeded(this.config.brokerCommand, this.config.brokerArgs);
       this.gitContext = await resolveSessionGitContext(this.cwd);
-      await next.connect(this.registration(), this.peerId);
+      const registration = this.registration();
+      await next.connect(registration, this.peerId);
       if (this.closed) {
         await next.disconnect();
         throw new Error("Antigravity intercom peer is closed.");
       }
       this.client = next;
+      this.presence.seed(registration);
       this.reconnectAttempt = 0;
       this.syncPresence();
       return next;
@@ -421,18 +476,34 @@ export class AgyPeer {
     if (!this.inboundQueue.remember(message.id)) {
       return;
     }
-    this.markActivity();
-    const replyTarget = await this.resolveReplyTargetLabel(from);
-    const formatted = formatAgyInboundMessage(from, message, { replyTarget });
-    const credentials = readWakeCredentials(this.conversationId);
-    if (credentials) {
-      const title = formatAgyInboundTitle(from);
-      const delivery = await sendViaAgentApi(credentials, this.conversationId, title, formatted);
-      if (delivery.ok) {
-        return;
+    this.pendingInbound += 1;
+    try {
+      this.markActivity();
+      const replyTarget = await this.resolveReplyTargetLabel(from);
+      const formatted = formatAgyInboundMessage(from, message, { replyTarget });
+      const credentials = readWakeCredentials(this.conversationId);
+      if (credentials) {
+        const title = formatAgyInboundTitle(from);
+        const delivery = await sendViaAgentApi(credentials, this.conversationId, title, formatted);
+        if (delivery.ok) {
+          return;
+        }
       }
+      if (!this.isClosed()) {
+        this.inboundQueue.enqueue(message.id, formatted);
+      }
+    } finally {
+      this.pendingInbound -= 1;
     }
-    this.inboundQueue.enqueue(message.id, formatted);
+  }
+
+  private async tryWakeAgentNotice(title: string, text: string): Promise<boolean> {
+    const credentials = readWakeCredentials(this.conversationId);
+    if (!credentials) {
+      return false;
+    }
+    const delivery = await sendViaAgentApi(credentials, this.conversationId, title, text);
+    return delivery.ok;
   }
 
   private async deliverAgentNotice(
@@ -448,31 +519,28 @@ export class AgyPeer {
       callbacks.release();
       return;
     }
-    const formatted = formatAgyAgentNotice(notice);
-    if (notice.wake !== false) {
-      const credentials = readWakeCredentials(this.conversationId);
-      if (credentials) {
-        const delivery = await sendViaAgentApi(
-          credentials,
-          this.conversationId,
-          formatted.title,
-          formatted.text,
-        );
-        if (delivery.ok) {
-          callbacks.commit();
-          return;
-        }
+    this.pendingInbound += 1;
+    try {
+      const formatted = formatAgyAgentNotice(notice);
+      if (
+        notice.wake !== false &&
+        (await this.tryWakeAgentNotice(formatted.title, formatted.text))
+      ) {
+        callbacks.commit();
+        return;
       }
       if (this.isClosed()) {
         this.inboundQueue.forget(key);
         callbacks.release();
         return;
       }
+      this.inboundQueue.enqueue(key, formatted.text, {
+        onDrain: callbacks.commit,
+        onEvict: callbacks.release,
+      });
+    } finally {
+      this.pendingInbound -= 1;
     }
-    this.inboundQueue.enqueue(key, formatted.text, {
-      onDrain: callbacks.commit,
-      onEvict: callbacks.release,
-    });
   }
 
   private respondParkedLast(
@@ -481,8 +549,12 @@ export class AgyPeer {
     parked: SessionInfo,
     query: Exclude<NativeReadQuery, { readonly messageId: string }>,
   ): void {
-    void this.agents
-      .parkedHistory(parked)
+    if (this.agents === null && !fs.existsSync(this.agentBaseDir)) {
+      active.respondLast(requestId, { error: "Parked session history is unavailable." });
+      return;
+    }
+    void this.ensureAgents()
+      .then((agents) => agents.parkedHistory(parked))
       .then((history) =>
         history
           ? readLastMessage(history, parked, query)
@@ -578,11 +650,13 @@ export class AgyPeer {
     params: DelegateInput,
     signal: AbortSignal | undefined,
   ): Promise<ToolResultLike> {
-    return await this.agents.delegate(params, signal);
+    const agents = await this.ensureAgents();
+    return await agents.delegate(params, signal);
   }
 
   async executeAgentRuns(params: RunsInput, signal?: AbortSignal): Promise<ToolResultLike> {
-    return await this.agents.runs(params, signal);
+    const agents = await this.ensureAgents();
+    return await agents.runs(params, signal);
   }
 
   async close(): Promise<void> {
@@ -597,12 +671,14 @@ export class AgyPeer {
     this.gitRefresh = null;
     const connecting = this.connecting;
     this.connecting = null;
-    await Promise.allSettled([connecting, this.agents.close()]);
+    const agentsLoading = this.agentsLoading;
+    await Promise.allSettled([connecting, agentsLoading, this.agents?.close()]);
     if (this.client) {
       await this.client.disconnect().catch(() => {
         // Ignore broker disconnect errors on shutdown.
       });
       this.client = null;
+      this.presence.reset();
     }
   }
 }

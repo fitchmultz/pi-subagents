@@ -45,11 +45,12 @@ type Connection = Readonly<
     | "shutdown"
     | "start"
     | "syncIdentity"
+    | "syncModel"
     | "syncStatus"
   >
 >;
 type Journal = Readonly<
-  Pick<InboundJournal, "clearNative" | "consume" | "reconcileConsumed" | "reset">
+  Pick<InboundJournal, "clearNative" | "consume" | "queued" | "reconcileConsumed" | "reset">
 >;
 type InboundDeliveryHandle = Readonly<
   Pick<
@@ -148,11 +149,7 @@ export class IntercomSessionEvents {
         return;
       }
       lifecycle.selectModel(event.model.id);
-      connection.active?.updatePresence({
-        ...lifecycle.identity(ctx.sessionManager.getSessionId()),
-        model: event.model.id,
-        status: lifecycle.status(),
-      });
+      connection.syncModel(ctx.sessionManager.getSessionId(), event.model.id);
     });
   }
   private registerTurns(): void {
@@ -173,7 +170,9 @@ export class IntercomSessionEvents {
       if (event.context.pendingMessages.length === 0) {
         journal.clearNative();
       }
-      delivery.schedule(0);
+      if (journal.queued().length > 0) {
+        delivery.schedule(0);
+      }
     });
     this.pi.on("message_end", (event) => {
       this.messageEnd(event.message);
@@ -196,7 +195,7 @@ export class IntercomSessionEvents {
       connection.syncStatus();
       connection.refreshGitContext();
       await delivery.redeliver(ctx, generation);
-      if (lifecycle.live(ctx, generation)) {
+      if (lifecycle.live(ctx, generation) && journal.queued().length > 0) {
         delivery.schedule(0);
       }
     });

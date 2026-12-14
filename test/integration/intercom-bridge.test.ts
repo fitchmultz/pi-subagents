@@ -958,7 +958,7 @@ nodeTest(
 );
 
 nodeTest(
-  "an audit file starts a new generation before passing 32 MiB and keeps the previous one",
+  "an audit file starts a new generation before passing 8 MiB and keeps the previous one",
   { timeout: 30000 },
   async () => {
     const root = mkdtempSync("/tmp/pib-audit-");
@@ -993,7 +993,7 @@ nodeTest(
       );
       const audit = join(root, "audit.jsonl");
       const previous = `${audit}.1`;
-      const generation = 32 * 1024 * 1024;
+      const generation = 8 * 1024 * 1024;
       writeFileSync(audit, "", { mode: 0o600 });
       truncateSync(audit, generation);
       bridge = start(

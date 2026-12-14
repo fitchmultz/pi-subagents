@@ -16,6 +16,7 @@ export interface AttachmentBinding {
 }
 export type AttachmentState =
   | { readonly kind: "detached" }
+  | { readonly kind: "deferred"; readonly binding: AttachmentBinding }
   | { readonly kind: "waiting"; readonly binding: AttachmentBinding }
   | {
       readonly kind: "attaching" | "attached" | "failed";
@@ -27,9 +28,14 @@ export function releasesAttachment(state: AttachmentState, attachment: Attachmen
   switch (state.kind) {
     case "detached":
       return false;
+    case "deferred":
     case "waiting":
       // An unready replacement can release the launcher's existing generation on quit.
-      return attachment.attached && attachment.pid === state.binding.host?.owner.pid;
+      return (
+        state.binding.host !== undefined &&
+        attachment.attached &&
+        attachment.pid === state.binding.host.owner.pid
+      );
     case "attaching":
     case "attached":
     case "failed":

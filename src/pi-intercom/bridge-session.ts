@@ -6,7 +6,7 @@ import type { Message, SendResult, SessionInfo } from "./types.ts";
 import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
 import type { Identity } from "./bridge-config.ts";
 import { Fault, cancelled, log, wait } from "./bridge-protocol.ts";
-import { Mailbox } from "./bridge-mailbox.ts";
+import { Mailbox, type MailboxLease } from "./bridge-mailbox.ts";
 import { hasErrorCode, type UnknownRecord } from "../shared/unknown.ts";
 import type { Operation } from "./bridge-routes.ts";
 import type { RequestContext } from "./bridge-http.ts";
@@ -22,6 +22,9 @@ interface SendOptions {
 export interface SessionOwner {
   readonly stateDir?: string | undefined;
   readonly notifications?: boolean | undefined;
+  readonly acquireMailbox?:
+    | ((fingerprint: string, notifications: boolean) => MailboxLease)
+    | undefined;
   readonly mailboxChanged?: (() => void) | undefined;
   readonly allowed: (identity: Identity) => boolean;
   readonly lost: (fp: string, count?: number) => void;
@@ -49,6 +52,7 @@ export class Session {
   private readonly retiringClients = new Set<Promise<void>>();
   private readonly requests = new Set<AbortController>();
   private readonly inbox: Mailbox;
+  private readonly releaseInbox: () => number;
   private inboxChanged = new AbortController();
   private phase: SessionPhase = { kind: "new" };
   private lease?: NodeJS.Timeout;
@@ -59,7 +63,14 @@ export class Session {
     this.owner = owner;
     this.identity = identity;
     this.expires = expires;
-    this.inbox = new Mailbox(owner.stateDir, identity.fingerprint256, owner.notifications);
+    if (owner.acquireMailbox !== undefined) {
+      const lease = owner.acquireMailbox(identity.fingerprint256, owner.notifications === true);
+      this.inbox = lease.mailbox;
+      this.releaseInbox = lease.release;
+    } else {
+      this.inbox = new Mailbox(owner.stateDir, identity.fingerprint256, owner.notifications);
+      this.releaseInbox = () => this.inbox.close();
+    }
     this.client = this.createClient();
     this.touch();
   }
@@ -251,7 +262,7 @@ export class Session {
     if (disconnected.some((result) => result.status === "rejected")) {
       throw new Error("Broker disconnect failed.");
     }
-    this.owner.lost(this.identity.fingerprint256, this.inbox.close());
+    this.owner.lost(this.identity.fingerprint256, this.releaseInbox());
     this.owner.retired(this.identity.fingerprint256, this.generation);
     log("session_closed", { ...this.fields(), result: reason.code });
   }
@@ -444,13 +455,16 @@ export class Session {
       ...this.inbox.status(this.owner.losses(this.identity.fingerprint256)),
     });
     const deadline = performance.now() + operation.waitMs;
-    const losses = read().lostMessages;
+    let initialLosses: unknown;
     for (;;) {
       // Subscribe to the post-commit signal before rereading the authoritative cursor page.
       const signal = AbortSignal.any([this.inboxChanged.signal, context.signal]);
       const page = read();
+      if (initialLosses === undefined) {
+        initialLosses = page.lostMessages;
+      }
       const remaining = deadline - performance.now();
-      if (page.messages.length > 0 || page.lostMessages !== losses) {
+      if (page.messages.length > 0 || page.lostMessages !== initialLosses) {
         return page;
       }
       if (remaining <= 0) {

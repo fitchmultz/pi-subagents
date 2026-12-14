@@ -271,13 +271,14 @@ export class EscalationPause {
   }): Promise<ReturnType<typeof pauseResolution>> {
     while (!input.isStopping()) {
       this.wake.take();
-      input.watchRun.ensure();
-      input.watchBase?.ensure();
+      const runWatch = input.watchRun.ensure();
+      const baseWatch = input.watchBase?.ensure();
+      const watched = runWatch !== "unwatched" && baseWatch !== "unwatched";
       const published = pauseResolution(input.resolutionFile, input.escalationId);
       if (published !== undefined || this.commands.length > 0 || input.shouldRelease?.() === true) {
         return published;
       }
-      await this.wake.sleep(200);
+      await this.wake.sleep(watched ? 2000 : 200);
     }
     return undefined;
   }

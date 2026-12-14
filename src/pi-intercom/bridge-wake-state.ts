@@ -1,7 +1,7 @@
 import { lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import type { DatabaseSync } from "node:sqlite";
-import { privateDatabase, privateFile, stateDirectory } from "./bridge-storage.ts";
+import type { DatabaseSync, SQLTagStore } from "node:sqlite";
+import { privateDatabase, privateFile, runSql, stateDirectory } from "./bridge-storage.ts";
 import { readBridgeFile } from "./bridge-files.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { object } from "./bridge-protocol.ts";
@@ -34,6 +34,7 @@ type AttemptPhase =
 /** One helper ledger, independent of identity, certificate, URL and credential rotation. */
 export class WakeState {
   private readonly db: DatabaseSync;
+  private readonly sql: SQLTagStore;
   private readonly path: string;
   private readonly stateDir: string;
   private readonly inode: number;
@@ -46,6 +47,7 @@ export class WakeState {
     this.path = join(stateDir, FILE);
     const { db, created } = privateDatabase(stateDir, FILE);
     this.db = db;
+    this.sql = db.createTagStore();
     const stat = lstatSync(this.path);
     this.inode = stat.ino;
     this.device = stat.dev;
@@ -205,15 +207,14 @@ export class WakeState {
   held(bucket: string, credential: string): boolean {
     this.validate();
     return (
-      this.db
-        .prepare("SELECT 1 FROM wake_holds WHERE policy IN (?,?) LIMIT 1")
-        .get(bucket, credential) !== undefined
+      this.sql.get`SELECT 1 FROM wake_holds WHERE policy IN (${bucket},${credential}) LIMIT 1` !==
+      undefined
     );
   }
 
   hold(policy: string): void {
     this.validate();
-    this.db.prepare("INSERT OR IGNORE INTO wake_holds VALUES(?)").run(policy);
+    runSql(this.sql.run`INSERT OR IGNORE INTO wake_holds VALUES(${policy})`);
   }
 
   rearm(): void {
@@ -223,39 +224,38 @@ export class WakeState {
 
   defer(bucket: string, delay: number): void {
     this.validate();
-    this.db
-      .prepare(`INSERT INTO wake_retry_after VALUES(?,?)
-      ON CONFLICT(bucket) DO UPDATE SET due=MAX(due,excluded.due)`)
-      .run(bucket, Math.min(Number.MAX_SAFE_INTEGER, Date.now() + delay));
+    const due = Math.min(Number.MAX_SAFE_INTEGER, Date.now() + delay);
+    runSql(
+      this.sql.run`INSERT INTO wake_retry_after VALUES(${bucket},${due})
+        ON CONFLICT(bucket) DO UPDATE SET due=MAX(due,excluded.due)`,
+    );
   }
 
   private retryAfter(bucket: string): number {
-    return integer(
-      this.db.prepare("SELECT due FROM wake_retry_after WHERE bucket=?").get(bucket)?.due ?? 0,
-    );
+    return integer(this.sql.get`SELECT due FROM wake_retry_after WHERE bucket=${bucket}`?.due ?? 0);
   }
 
   deadline(bucket: string): number {
     this.validate();
     const minimum = this.retryAfter(bucket);
-    const existing = this.db.prepare("SELECT due FROM wake_batches WHERE bucket=?").get(bucket);
+    const existing = this.sql.get`SELECT due FROM wake_batches WHERE bucket=${bucket}`;
     if (existing) {
       return Math.max(minimum, integer(existing.due));
     }
     // First observation occurs only after mailbox FULL commit, never at the pre-write receivedAt.
     // Keep this grace durable too: new arrivals/reload/restart cannot restart an existing deadline.
-    this.db
-      .prepare("INSERT OR IGNORE INTO wake_batches VALUES(?,?,0)")
-      .run(bucket, Date.now() + 2000);
+    runSql(
+      this.sql.run`INSERT OR IGNORE INTO wake_batches VALUES(${bucket},${Date.now() + 2000},0)`,
+    );
     return Math.max(
       minimum,
-      integer(this.db.prepare("SELECT due FROM wake_batches WHERE bucket=?").get(bucket)?.due),
+      integer(this.sql.get`SELECT due FROM wake_batches WHERE bucket=${bucket}`?.due),
     );
   }
 
   retire(bucket: string): void {
     this.validate();
-    this.db.prepare("DELETE FROM wake_batches WHERE bucket=?").run(bucket);
+    runSql(this.sql.run`DELETE FROM wake_batches WHERE bucket=${bucket}`);
   }
 
   /** Persist quota and uncertainty before exposing a single-use POST reservation. */
@@ -316,22 +316,18 @@ export class WakeState {
   }
 
   private finishOwner(owner: string): void {
-    const now = Math.max(
-      Date.now(),
-      integer(this.db.prepare("SELECT clock FROM wake_meta").get()?.clock),
+    const now = Math.max(Date.now(), integer(this.sql.get`SELECT clock FROM wake_meta`?.clock));
+    runSql(
+      this.sql.run`UPDATE wake_attempts SET settledAt=MAX(attemptedAt,${now})
+        WHERE owner=${owner} AND settledAt IS NULL`,
     );
-    this.db
-      .prepare(`UPDATE wake_attempts SET settledAt=MAX(attemptedAt,?)
-      WHERE owner=? AND settledAt IS NULL`)
-      .run(now, owner);
-    this.db.prepare("UPDATE wake_meta SET clock=?").run(now);
+    runSql(this.sql.run`UPDATE wake_meta SET clock=${now}`);
   }
 
   private recover(): void {
     const names = new Set(readdirSync(this.stateDir).filter((name) => WAKE_OWNER_FILE.test(name)));
-    for (const row of this.db
-      .prepare("SELECT DISTINCT owner FROM wake_attempts WHERE settledAt IS NULL")
-      .all()) {
+    for (const row of this.sql
+      .all`SELECT DISTINCT owner FROM wake_attempts WHERE settledAt IS NULL`) {
       if (typeof row.owner !== "string") {
         throw new Error("Invalid open wake owner.");
       }
@@ -348,23 +344,19 @@ export class WakeState {
 
   private reservation(bucket: string): number | undefined {
     this.recover();
-    const clock = integer(
-      this.db.prepare("SELECT clock FROM wake_meta WHERE singleton=1").get()?.clock,
-    );
+    const clock = integer(this.sql.get`SELECT clock FROM wake_meta WHERE singleton=1`?.clock);
     const now = Date.now();
     if (now < clock) {
       return clock;
     }
-    const row = this.db.prepare("SELECT due, backoff FROM wake_batches WHERE bucket=?").get(bucket);
+    const row = this.sql.get`SELECT due, backoff FROM wake_batches WHERE bucket=${bucket}`;
     const due = Math.max(row ? integer(row.due) : 0, this.retryAfter(bucket));
     if (due > now) {
       return due;
     }
-    this.db.prepare("DELETE FROM wake_retry_after WHERE due<=?").run(now);
-    this.db.prepare("DELETE FROM wake_attempts WHERE settledAt<=?").run(now - HOUR_MS);
-    const attempts = this.db
-      .prepare("SELECT settledAt FROM wake_attempts ORDER BY settledAt")
-      .all();
+    runSql(this.sql.run`DELETE FROM wake_retry_after WHERE due<=${now}`);
+    runSql(this.sql.run`DELETE FROM wake_attempts WHERE settledAt<=${now - HOUR_MS}`);
+    const attempts = this.sql.all`SELECT settledAt FROM wake_attempts ORDER BY settledAt`;
     if (attempts.length >= LIMIT) {
       const oldest = attempts.find((attempt) => attempt.settledAt !== null);
       // Only open/unknown attempts have no expiry yet; revisit on the existing recovery backoff.
@@ -373,13 +365,14 @@ export class WakeState {
     const backoff = row
       ? Math.max(RETRY_MS, Math.min(integer(row.backoff) * 2, MAX_BACKOFF_MS))
       : RETRY_MS;
-    this.db
-      .prepare("INSERT INTO wake_attempts(attemptedAt,owner) VALUES(?,?)")
-      .run(now, this.owner.name);
-    this.db.prepare("UPDATE wake_meta SET clock=? WHERE singleton=1").run(now);
-    this.db
-      .prepare("INSERT OR REPLACE INTO wake_batches VALUES(?,?,?)")
-      .run(bucket, now + backoff, backoff);
+    runSql(
+      this.sql.run`INSERT INTO wake_attempts(attemptedAt,owner) VALUES(${now},${this.owner.name})`,
+    );
+    runSql(this.sql.run`UPDATE wake_meta SET clock=${now} WHERE singleton=1`);
+    runSql(
+      this.sql
+        .run`INSERT OR REPLACE INTO wake_batches VALUES(${bucket},${now + backoff},${backoff})`,
+    );
     return;
   }
 

@@ -327,7 +327,7 @@ export class Parking {
     return this.shell !== undefined;
   }
   /** Final idle: no run, turn, journal change, viewer or owned shell for the full period. */
-  private eligible(session: AgentSession, busy: boolean): boolean {
+  eligible(session: AgentSession, busy: boolean): boolean {
     const now = performance.now();
     const leaf = session.sessionManager.getLeafId();
     if (leaf !== this.leaf) {

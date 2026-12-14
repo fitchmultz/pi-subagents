@@ -54,37 +54,79 @@ function parseStep(line: string): TranscriptStep | undefined {
   }
 }
 
-function readSteps(filePath: string): readonly TranscriptStep[] {
-  if (!fs.existsSync(filePath)) {
-    return [];
-  }
-  const steps: TranscriptStep[] = [];
-  for (const line of fs.readFileSync(filePath, "utf8").split(/\r?\n/)) {
-    const step = parseStep(line);
-    if (step) {
-      steps.push(step);
+const TAIL_CHUNK_BYTES = 64 * 1024;
+
+function emitBufferLinesFromEnd(
+  combined: Buffer,
+  onLine: (line: string) => boolean,
+): { readonly stopped: boolean; readonly carry: Buffer } {
+  let end = combined.length;
+  let newline = combined.lastIndexOf(0x0a, end - 1);
+  while (newline !== -1) {
+    const lineEnd = end > newline + 1 && combined[end - 1] === 0x0d ? end - 1 : end;
+    if (onLine(combined.subarray(newline + 1, lineEnd).toString("utf8"))) {
+      return { stopped: true, carry: Buffer.alloc(0) };
     }
+    end = newline;
+    newline = end > 0 ? combined.lastIndexOf(0x0a, end - 1) : -1;
   }
-  return steps;
+  return { stopped: false, carry: Buffer.from(combined.subarray(0, end)) };
+}
+
+/**
+ * Scans newline-delimited lines from the end of a file in bounded chunks without reading the full
+ * file into memory. Keeps raw byte carry across chunk boundaries so multi-byte UTF-8 sequences are
+ * never split. Stops early when `onLine` returns `true`.
+ */
+function scanLinesFromTail(filePath: string, onLine: (line: string) => boolean): void {
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, "r");
+  } catch {
+    return;
+  }
+  try {
+    let position = fs.fstatSync(fd).size;
+    let carry: Buffer = Buffer.alloc(0);
+    const chunkBuf = Buffer.allocUnsafe(TAIL_CHUNK_BYTES);
+    while (position > 0) {
+      const readSize = Math.min(TAIL_CHUNK_BYTES, position);
+      position -= readSize;
+      const bytesRead = fs.readSync(fd, chunkBuf, 0, readSize, position);
+      if (bytesRead <= 0) {
+        break;
+      }
+      const slice = chunkBuf.subarray(0, bytesRead);
+      const result = emitBufferLinesFromEnd(
+        carry.length > 0 ? Buffer.concat([slice, carry]) : slice,
+        onLine,
+      );
+      if (result.stopped) {
+        return;
+      }
+      carry = result.carry;
+    }
+    if (carry.length > 0) {
+      const lineEnd = carry[carry.length - 1] === 0x0d ? carry.length - 1 : carry.length;
+      onLine(carry.subarray(0, lineEnd).toString("utf8"));
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 function readFullStepContent(transcriptPath: string, stepIndex: number): string | undefined {
   const fullPath = join(dirname(transcriptPath), "transcript_full.jsonl");
-  if (!fs.existsSync(fullPath)) {
-    return;
-  }
-  const lines = fs.readFileSync(fullPath, "utf8").split(/\r?\n/);
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index];
-    if (line === undefined) {
-      continue;
-    }
+  let found: string | undefined;
+  scanLinesFromTail(fullPath, (line) => {
     const step = parseStep(line);
     if (step && step.stepIndex === stepIndex) {
-      return step.content;
+      found = step.content;
+      return true;
     }
-  }
-  return;
+    return false;
+  });
+  return found;
 }
 
 function entryIdFor(stepIndex: number): string {
@@ -100,34 +142,47 @@ function isCompletedResponse(step: TranscriptStep): boolean {
   );
 }
 
-function findResponseStep(
-  steps: readonly TranscriptStep[],
-  requestedEntryId?: string,
-): TranscriptStep | undefined {
-  for (let index = steps.length - 1; index >= 0; index -= 1) {
-    const step = steps[index];
-    if (step && isCompletedResponse(step)) {
-      if (requestedEntryId === undefined || entryIdFor(step.stepIndex) === requestedEntryId) {
-        return step;
-      }
-    }
-  }
-  return;
+function isPlannerStep(step: TranscriptStep): boolean {
+  return step.source === "MODEL" && step.type === "PLANNER_RESPONSE";
 }
 
-function isPlannerStep(step: TranscriptStep | undefined): step is TranscriptStep {
-  return step !== undefined && step.source === "MODEL" && step.type === "PLANNER_RESPONSE";
+function scanTranscriptTail(
+  transcriptPath: string,
+  requestedEntryId?: string,
+): {
+  readonly response?: TranscriptStep | undefined;
+  readonly latestPlanner?: TranscriptStep | undefined;
+} {
+  let response: TranscriptStep | undefined;
+  let latestPlanner: TranscriptStep | undefined;
+  scanLinesFromTail(transcriptPath, (line) => {
+    const step = parseStep(line);
+    if (!step) {
+      return false;
+    }
+    if (latestPlanner === undefined && isPlannerStep(step)) {
+      latestPlanner = step;
+    }
+    if (
+      isCompletedResponse(step) &&
+      (requestedEntryId === undefined || entryIdFor(step.stepIndex) === requestedEntryId)
+    ) {
+      response = step;
+      return true;
+    }
+    return false;
+  });
+  return { response, latestPlanner };
 }
 
 function latestTurnFailure(
-  steps: readonly TranscriptStep[],
+  latest: TranscriptStep | undefined,
   requestedEntryId?: string,
   afterStepIndex?: number,
 ): { readonly entryId: string; readonly error: string } | undefined {
   if (requestedEntryId !== undefined) {
     return;
   }
-  const latest = steps.findLast(isPlannerStep);
   if (
     !latest ||
     (afterStepIndex !== undefined && latest.stepIndex <= afterStepIndex) ||
@@ -207,9 +262,8 @@ export function readAgyLastMessage(
   if (transcriptPath === undefined || transcriptPath === "") {
     return emptyLastResult(session, query.entryId);
   }
-  const steps = readSteps(transcriptPath);
-  const response = findResponseStep(steps, query.entryId);
-  const latestTurnError = latestTurnFailure(steps, query.entryId, response?.stepIndex);
+  const { response, latestPlanner } = scanTranscriptTail(transcriptPath, query.entryId);
+  const latestTurnError = latestTurnFailure(latestPlanner, query.entryId, response?.stepIndex);
   if (!response) {
     return emptyLastResult(session, query.entryId, latestTurnError);
   }

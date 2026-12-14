@@ -4,10 +4,11 @@ import type { Socket } from "node:net";
 import { resolve } from "node:path";
 import { TLSSocket } from "node:tls";
 import { randomUUID } from "node:crypto";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { getBrokerSocketPath } from "./broker/paths.ts";
 import { Handshakes, verdict } from "./bridge-admission.ts";
 import { loadConfig, sameListener, type Config, type Identity } from "./bridge-config.ts";
+import { MailboxPool } from "./bridge-mailbox.ts";
 import { Fault, auditTo, log } from "./bridge-protocol.ts";
 import { Session } from "./bridge-session.ts";
 import { cancellationScopeFor, operationFor, routeFor } from "./bridge-routes.ts";
@@ -80,13 +81,19 @@ class Bridge {
   private readonly server: Server;
   private stopping = false;
   private readonly handlers = new Set<Promise<void>>();
+  private readonly mailboxes: MailboxPool;
   private readonly presence?: PersistentPresence;
   private readonly deliveries: WakeDeliveries;
 
   constructor(config: Config, configPath: string) {
     this.config = config;
     this.configPath = configPath;
-    this.deliveries = new WakeDeliveries(config.stateDir, (identity) => this.allowed(identity));
+    this.mailboxes = new MailboxPool(config.stateDir);
+    this.deliveries = new WakeDeliveries(
+      config.stateDir,
+      (identity) => this.allowed(identity),
+      (fp, notifications) => this.mailboxes.acquire(fp, notifications),
+    );
     if (config.stateDir !== undefined) {
       this.presence = new PersistentPresence({
         stateDir: config.stateDir,
@@ -137,7 +144,7 @@ class Bridge {
     this.server.requestTimeout = 10000;
     this.server.headersTimeout = 10000;
     this.server.keepAliveTimeout = 5000;
-    this.server.maxRequestsPerSocket = 100;
+    this.server.maxRequestsPerSocket = 1000;
     this.server.maxHeadersCount = 32;
     this.server.on("connection", (socket: Socket) => {
       if (this.stopping || this.sockets.size >= MAX_CONNECTIONS) {
@@ -170,7 +177,7 @@ class Bridge {
       !this.stopping &&
       current?.name === identity.name &&
       current.cwd === identity.cwd &&
-      JSON.stringify(identity.wake) === JSON.stringify(current.wake)
+      isDeepStrictEqual(identity.wake, current.wake)
     );
   }
   private lost(fp: string, count = 1): void {
@@ -186,6 +193,7 @@ class Bridge {
         {
           stateDir: this.config.stateDir,
           notifications: identity.wake !== undefined,
+          acquireMailbox: (fp, notifications) => this.mailboxes.acquire(fp, notifications),
           mailboxChanged: () => this.deliveries.changed("mailbox-commit"),
           allowed: (candidate) => this.allowed(candidate),
           lost: (fp, count) => this.lost(fp, count),
@@ -478,7 +486,7 @@ function main(): void {
   const args = command();
   if (args !== undefined && "help" in args) {
     process.stdout.write(
-      "Usage: node dist/pi-intercom/bridge.js --config PATH [--audit PATH]\n\nOptional loopback HTTPS/mTLS bridge for the local pi-intercom broker.\nConfig and TLS key must be owned by you with mode 0600.\nJSONL metadata goes to stdout, or with --audit to that owned 0600 file, which\nmoves to PATH.1 before it would pass 32 MiB.\nWithout stateDir, messaging never starts the broker. Durable presence safely starts\none when none is running and upgrades an older healthy versioned broker (0.52.88+)\nin place, transferring parked mail. Startup leaves pre-version brokers (<=0.52.87)\nrunning: drain parked work first, then run broker.js --upgrade explicitly.\nCurrent, newer, unhealthy, or uncertain owners are never replaced.\nSIGHUP reloads the client allowlist and re-arms held or parked wakes (invalid reload denies all clients).\nRestart this helper for TLS/listener rotation. SIGINT/SIGTERM disconnect peers.\n\nExample: node dist/pi-intercom/bridge.js --config ~/.pi/agent/intercom/bridge.json\n",
+      "Usage: node dist/pi-intercom/bridge.js --config PATH [--audit PATH]\n\nOptional loopback HTTPS/mTLS bridge for the local pi-intercom broker.\nConfig and TLS key must be owned by you with mode 0600.\nJSONL metadata goes to stdout, or with --audit to that owned 0600 file, which\nmoves to PATH.1 before it would pass 8 MiB.\nWithout stateDir, messaging never starts the broker. Durable presence safely starts\none when none is running and upgrades an older healthy versioned broker (0.52.88+)\nin place, transferring parked mail. Startup leaves pre-version brokers (<=0.52.87)\nrunning: drain parked work first, then run broker.js --upgrade explicitly.\nCurrent, newer, unhealthy, or uncertain owners are never replaced.\nSIGHUP reloads the client allowlist and re-arms held or parked wakes (invalid reload denies all clients).\nRestart this helper for TLS/listener rotation. SIGINT/SIGTERM disconnect peers.\n\nExample: node dist/pi-intercom/bridge.js --config ~/.pi/agent/intercom/bridge.json\n",
     );
     return;
   }

@@ -32,10 +32,10 @@ export function writeFrame(socket: Socket, json: string, limit = MAX_FRAME_SIZE_
   if (error) {
     throw error;
   }
-  const payload = Buffer.from(json, "utf-8");
-  const header = Buffer.alloc(4);
-  header.writeUInt32BE(payload.length, 0);
-  return socket.write(Buffer.concat([header, payload]));
+  const frame = Buffer.allocUnsafe(4 + size);
+  frame.writeUInt32BE(size, 0);
+  frame.write(json, 4, size, "utf-8");
+  return socket.write(frame);
 }
 
 /** Retain fragments until a header or payload is complete; copy each fragmented value once. */
