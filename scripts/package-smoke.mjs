@@ -350,6 +350,11 @@ try {
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/overseer-pause.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/agent/overseer-skeptic.js")).href)}),
     import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/agy/mcp-server.js")).href)}),
+    import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/claude/mcp-server.js")).href)}),
+    import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/claude/hook-cli.js")).href)}),
+    import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/codex/mcp-server.js")).href)}),
+    import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/codex/hook-cli.js")).href)}),
+    import(${JSON.stringify(pathToFileURL(join(packageRoot, "dist/pi-intercom/harness/daemon.js")).href)}),
   ]);
   schema.assertValid(contracts.readySchema, { token: "smoke", extra: true });
   assert.throws(() => schema.assertValid(contracts.readySchema, { token: 123 }), /\\/token:/);
@@ -424,6 +429,11 @@ try {
     "dist/pi-intercom/bridge.js",
     "dist/pi-intercom/remote-cli.js",
     "dist/pi-intercom/agy/observe-cli.js",
+    "dist/pi-intercom/claude/mcp-server.js",
+    "dist/pi-intercom/claude/hook-cli.js",
+    "dist/pi-intercom/codex/mcp-server.js",
+    "dist/pi-intercom/codex/hook-cli.js",
+    "dist/pi-intercom/harness/daemon.js",
     "src/index.ts",
     "src/agent/index.ts",
     "docs/retired-history-maintenance.md",

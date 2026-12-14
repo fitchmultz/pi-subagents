@@ -1,0 +1,209 @@
+import * as fs from "node:fs";
+import { join } from "node:path";
+import { arr, compile, int, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
+import { hasErrorCode } from "../../shared/unknown.ts";
+import { getPiAgentDir } from "../agent-dir.ts";
+import {
+  EXTERNAL_HARNESS_KINDS,
+  harnessDisplayLabel,
+  isValidExternalSessionId,
+  type ExternalSubagentsStatus,
+  type HarnessKind,
+  type OwnedEndpoint,
+} from "./types.ts";
+
+const externalActiveSubagentSchema = obj(
+  {
+    id: str({ minLength: 1 }),
+    name: opt(str()),
+    provider: str(),
+    model: str(),
+    thinking: str(),
+    persistent: opt(lit(true)),
+    readOnly: opt(lit(true)),
+    status: lit("running"),
+    pid: int({ minimum: 1 }),
+    createdAt: num(),
+    paused: opt(str()),
+    waiting: opt(str()),
+  },
+  { open: true },
+);
+
+const externalSubagentsStatusSchema = obj(
+  {
+    version: lit(1),
+    harness: opt(union([lit("agy"), lit("claude"), lit("codex")])),
+    conversationId: str({ minLength: 4 }),
+    owner: str({ minLength: 1 }),
+    mcpPid: int({ minimum: 1 }),
+    updatedAt: num(),
+    activeCount: int({ minimum: 0 }),
+    active: arr(externalActiveSubagentSchema),
+  },
+  { open: true },
+);
+
+const externalSubagentsStatusValidator = compile(externalSubagentsStatusSchema);
+
+export function preparePrivateDir(directory: string): string {
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const stat = fs.lstatSync(directory);
+  const uid = process.getuid?.();
+  if (!stat.isDirectory() || stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid)) {
+    throw new Error(`Unsafe intercom directory: ${directory}`);
+  }
+  fs.chmodSync(directory, 0o700);
+  return directory;
+}
+
+export function isOwnedRegularFile(filePath: string): boolean {
+  try {
+    const stat = fs.lstatSync(filePath);
+    const uid = process.getuid?.();
+    return stat.isFile() && !stat.isSymbolicLink() && (uid === undefined || stat.uid === uid);
+  } catch {
+    return false;
+  }
+}
+
+export function captureEndpointIdentity(filePath: string): OwnedEndpoint | undefined {
+  try {
+    const stat = fs.lstatSync(filePath, { bigint: true, throwIfNoEntry: false });
+    if (!stat) {
+      return;
+    }
+    return { path: filePath, dev: stat.dev, ino: stat.ino };
+  } catch {
+    return;
+  }
+}
+
+export function isOwnedEndpointCurrent(owned: OwnedEndpoint | undefined): boolean {
+  if (!owned) {
+    return false;
+  }
+  try {
+    const current = fs.lstatSync(owned.path, { bigint: true, throwIfNoEntry: false });
+    return current?.dev === owned.dev && current.ino === owned.ino;
+  } catch {
+    return false;
+  }
+}
+
+export function removeOwnedEndpoint(owned: OwnedEndpoint | undefined): void {
+  if (!owned || !isOwnedEndpointCurrent(owned)) {
+    return;
+  }
+  try {
+    fs.unlinkSync(owned.path);
+  } catch {
+    // A missing or unreadable endpoint is not ours to remove.
+  }
+}
+
+export function isPidDead(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return hasErrorCode(error, "ESRCH");
+  }
+}
+
+export function harnessStateDir(harness: HarnessKind): string {
+  return join(getPiAgentDir(), "intercom", harness);
+}
+
+export function harnessSubagentsStatusPath(harness: HarnessKind, sessionId: string): string {
+  const raw = sessionId;
+  if (!isValidExternalSessionId(sessionId)) {
+    throw new Error(`Invalid ${harnessDisplayLabel(harness)} session ID: ${raw}`);
+  }
+  return join(harnessStateDir(harness), `subagents-${sessionId}.json`);
+}
+
+function parseExternalSubagentsStatus(raw: unknown): ExternalSubagentsStatus | undefined {
+  const checked = externalSubagentsStatusValidator.validate(raw);
+  if (!checked.ok || !isValidExternalSessionId(checked.value.conversationId)) {
+    return;
+  }
+  return {
+    ...checked.value,
+    activeCount: checked.value.active.length,
+  };
+}
+
+export function writeHarnessSubagentsStatus(
+  harness: HarnessKind,
+  sessionId: string,
+  entry: ExternalSubagentsStatus,
+): OwnedEndpoint | undefined {
+  const dir = preparePrivateDir(harnessStateDir(harness));
+  const target = harnessSubagentsStatusPath(harness, sessionId);
+  const tmp = join(dir, `.subagents-${sessionId}.${process.pid}.tmp`);
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(entry)}\n`, { mode: 0o600 });
+    const identity = captureEndpointIdentity(tmp);
+    fs.renameSync(tmp, target);
+    return identity ? { path: target, dev: identity.dev, ino: identity.ino } : undefined;
+  } catch (error) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {
+      // Ignore cleanup errors if temp file was not created.
+    }
+    throw error;
+  }
+}
+
+export function readHarnessSubagentsStatus(
+  harness: HarnessKind,
+  sessionId: string,
+): ExternalSubagentsStatus | undefined {
+  if (!isValidExternalSessionId(sessionId)) {
+    return;
+  }
+  const filePath = harnessSubagentsStatusPath(harness, sessionId);
+  if (!isOwnedRegularFile(filePath)) {
+    return;
+  }
+  try {
+    return parseExternalSubagentsStatus(JSON.parse(fs.readFileSync(filePath, "utf8")));
+  } catch {
+    return;
+  }
+}
+
+export function listHarnessSubagentsStatuses(harness: HarnessKind): ExternalSubagentsStatus[] {
+  const dir = harnessStateDir(harness);
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const statuses: ExternalSubagentsStatus[] = [];
+  for (const entry of entries) {
+    if (!entry.name.startsWith("subagents-") || !entry.name.endsWith(".json")) {
+      continue;
+    }
+    const sessionId = entry.name.slice("subagents-".length, -".json".length);
+    const parsed = readHarnessSubagentsStatus(harness, sessionId);
+    if (parsed !== undefined) {
+      statuses.push(parsed);
+    }
+  }
+  return statuses.sort((a, b) => b.updatedAt - a.updatedAt);
+}
+
+export function listAllHarnessSubagentsStatuses(): ExternalSubagentsStatus[] {
+  const statuses: ExternalSubagentsStatus[] = [];
+  for (const harness of EXTERNAL_HARNESS_KINDS) {
+    statuses.push(...listHarnessSubagentsStatuses(harness));
+  }
+  return statuses.sort((a, b) => b.updatedAt - a.updatedAt);
+}

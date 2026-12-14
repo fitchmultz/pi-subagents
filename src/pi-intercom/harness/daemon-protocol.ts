@@ -1,0 +1,356 @@
+import { spawn } from "node:child_process";
+import net from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
+import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
+import { harnessControlSocketPath } from "../broker/paths.ts";
+import type { ToolResultLike } from "../runtime-types.ts";
+import { toolError } from "../tool-arguments.ts";
+import { isRecord } from "../validation.ts";
+
+export type DaemonHarness = "claude" | "codex";
+
+export interface ClaudeToolContext {
+  readonly sessionId?: string | undefined;
+  readonly toolUseId?: string | undefined;
+  readonly agentId?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly ownerPid?: number | undefined;
+}
+
+export interface CodexToolContext {
+  readonly threadId?: string | undefined;
+  readonly sessionId?: string | undefined;
+  readonly parentThreadId?: string | undefined;
+  readonly subagentKind?: string | undefined;
+  readonly model?: string | undefined;
+  readonly cwd?: string | undefined;
+  readonly codexHome?: string | undefined;
+  readonly ownerPid?: number | undefined;
+}
+
+export type HubRequest =
+  | { readonly type: "ping" }
+  | {
+      readonly type: "hook";
+      readonly harness: DaemonHarness;
+      readonly payload: Readonly<Record<string, unknown>>;
+      readonly ownerPid?: number | undefined;
+      readonly codexHome?: string | undefined;
+    }
+  | {
+      readonly type: "title";
+      readonly harness: DaemonHarness;
+      readonly sessionId: string;
+      readonly title?: string | undefined;
+      readonly cwd?: string | undefined;
+      readonly modelName?: string | undefined;
+      readonly transcriptPath?: string | undefined;
+    }
+  | {
+      readonly type: "wait_inbound";
+      readonly harness: "claude";
+      readonly sessionId: string;
+      readonly ownerPid?: number | undefined;
+    }
+  | {
+      readonly type: "tool";
+      readonly harness: "claude";
+      readonly tool: "intercom" | "delegate" | "agent_runs";
+      readonly args: unknown;
+      readonly context: ClaudeToolContext;
+    }
+  | {
+      readonly type: "tool";
+      readonly harness: "codex";
+      readonly tool: "intercom" | "delegate" | "agent_runs";
+      readonly args: unknown;
+      readonly context: CodexToolContext;
+    }
+  | {
+      readonly type: "mcp_detach";
+      readonly harness: DaemonHarness;
+      readonly sessionId?: string | undefined;
+      readonly ownerPid?: number | undefined;
+    };
+
+export interface WaitInboundResponse {
+  readonly wake: boolean;
+  readonly text?: string | undefined;
+}
+
+export interface ToolHubResponse {
+  readonly result: ToolResultLike;
+}
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+const SPAWN_WAIT_MS = 3000;
+const SPAWN_RETRY_MS = 50;
+
+function readLineFromSocket(
+  socketPath: string,
+  payload: string,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<{ readonly connected: boolean; readonly line?: string | undefined }> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let connected = false;
+    let buffer = "";
+    const socket = net.createConnection(socketPath);
+    socket.setEncoding("utf8");
+
+    const finish = (line?: string) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
+      socket.destroy();
+      resolve({ connected, line });
+    };
+
+    const onAbort = () => finish();
+    signal?.addEventListener("abort", onAbort, { once: true });
+    const timer = setTimeout(() => finish(), timeoutMs);
+    timer.unref();
+
+    socket.on("connect", () => {
+      connected = true;
+      socket.write(`${payload}\n`);
+    });
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline !== -1) {
+        finish(buffer.slice(0, newline));
+      }
+    });
+    socket.on("error", () => finish());
+    socket.on("close", () => finish(buffer.trim() === "" ? undefined : buffer.trim()));
+  });
+}
+
+function spawnDaemonDetached(): void {
+  const entry = resolveRuntimeModulePath(import.meta.url, "./daemon");
+  const child = spawn(process.execPath, [entry], {
+    detached: true,
+    stdio: "ignore",
+    env: process.env,
+  });
+  child.unref();
+}
+
+export async function ensureHarnessDaemonRunning(): Promise<string> {
+  const socketPath = harnessControlSocketPath();
+  const initial = await readLineFromSocket(socketPath, '{"type":"ping"}', 300);
+  if (initial.connected && initial.line !== undefined) {
+    return socketPath;
+  }
+  spawnDaemonDetached();
+  const deadline = Date.now() + SPAWN_WAIT_MS;
+  while (Date.now() < deadline) {
+    await delay(SPAWN_RETRY_MS);
+    const probe = await readLineFromSocket(socketPath, '{"type":"ping"}', 300);
+    if (probe.connected && probe.line !== undefined) {
+      return socketPath;
+    }
+  }
+  throw new Error("Timed out waiting for pi-intercom harness hub daemon.");
+}
+
+export function optionalNonEmptyString(
+  record: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined {
+  const value = record[key];
+  return typeof value === "string" && value !== "" ? value : undefined;
+}
+
+export function optionalPositivePid(
+  record: Readonly<Record<string, unknown>>,
+  key: string,
+): number | undefined {
+  const value = record[key];
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
+}
+
+export function isSocketLive(socketPath: string, timeoutMs = 250): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (live: boolean) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(live);
+    };
+    const socket = net.createConnection(socketPath);
+    const timer = setTimeout(() => finish(true), timeoutMs);
+    timer.unref();
+    socket.once("connect", () => finish(true));
+    socket.once("error", () => finish(false));
+  });
+}
+
+export function writeJsonLineAndEnd(socket: net.Socket, payload: unknown): boolean {
+  if (socket.destroyed || !socket.writable) {
+    return false;
+  }
+  try {
+    socket.end(`${JSON.stringify(payload)}\n`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Writes a JSON line and finishes the socket, resolving `true` only once the kernel accepts the
+ * write without error or premature socket close.
+ */
+export function writeJsonLineAndEndAsync(socket: net.Socket, payload: unknown): Promise<boolean> {
+  if (socket.destroyed || !socket.writable) {
+    return Promise.resolve(false);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok: boolean) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      socket.off("error", onFail);
+      socket.off("close", onFail);
+      resolve(ok);
+    };
+    const onFail = () => finish(false);
+    socket.once("error", onFail);
+    socket.once("close", onFail);
+    try {
+      socket.end(`${JSON.stringify(payload)}\n`, () => finish(true));
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+function parseResponseLine(
+  line: string | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (line === undefined || line.trim() === "") {
+    return undefined;
+  }
+  try {
+    const parsed: unknown = JSON.parse(line);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export async function readStdinText(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+export function parseJsonRecord(raw: string): Readonly<Record<string, unknown>> | undefined {
+  return parseResponseLine(raw);
+}
+
+export function parseHubToolResult(
+  response: Readonly<Record<string, unknown>> | undefined,
+): ToolResultLike {
+  if (!response || !isRecord(response.result) || !Array.isArray(response.result.content)) {
+    return toolError("pi-intercom harness hub daemon did not return a valid tool response.");
+  }
+  const content = response.result.content
+    .filter(
+      (item): item is Readonly<Record<string, unknown>> =>
+        isRecord(item) && item.type === "text" && typeof item.text === "string",
+    )
+    .map((item) => ({ type: "text" as const, text: String(item.text) }));
+  return {
+    content: content.length > 0 ? content : [{ type: "text", text: "" }],
+    ...(response.result.isError === true ? { isError: true } : {}),
+  };
+}
+
+export async function sendHubRequest(
+  request: HubRequest,
+  options: {
+    readonly spawn?: boolean | undefined;
+    readonly timeoutMs?: number | undefined;
+    readonly signal?: AbortSignal | undefined;
+  } = {},
+): Promise<Readonly<Record<string, unknown>> | undefined> {
+  const timeoutMs = options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
+  const serialized = JSON.stringify(request);
+  let attempt = await readLineFromSocket(
+    harnessControlSocketPath(),
+    serialized,
+    timeoutMs,
+    options.signal,
+  );
+  if (!attempt.connected && options.spawn === true && options.signal?.aborted !== true) {
+    const socketPath = await ensureHarnessDaemonRunning();
+    attempt = await readLineFromSocket(socketPath, serialized, timeoutMs, options.signal);
+  }
+  return parseResponseLine(attempt.line);
+}
+
+export async function waitHubInbound(options: {
+  readonly sessionId: string;
+  readonly ownerPid?: number | undefined;
+}): Promise<WaitInboundResponse> {
+  const socketPath = await ensureHarnessDaemonRunning();
+  return await new Promise<WaitInboundResponse>((resolve) => {
+    let settled = false;
+    let buffer = "";
+    const socket = net.createConnection(socketPath);
+    socket.setEncoding("utf8");
+
+    const finish = (response: WaitInboundResponse) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      socket.destroy();
+      resolve(response);
+    };
+
+    socket.on("connect", () => {
+      const request: HubRequest = {
+        type: "wait_inbound",
+        harness: "claude",
+        sessionId: options.sessionId,
+        ...(options.ownerPid !== undefined ? { ownerPid: options.ownerPid } : {}),
+      };
+      socket.write(`${JSON.stringify(request)}\n`);
+    });
+    socket.on("data", (chunk: string) => {
+      buffer += chunk;
+      const newline = buffer.indexOf("\n");
+      if (newline === -1) {
+        return;
+      }
+      try {
+        const parsed: unknown = JSON.parse(buffer.slice(0, newline));
+        if (isRecord(parsed) && parsed.wake === true && typeof parsed.text === "string") {
+          finish({ wake: true, text: parsed.text });
+          return;
+        }
+      } catch {
+        // Malformed wake response fails quietly without waking.
+      }
+      finish({ wake: false });
+    });
+    socket.on("error", () => finish({ wake: false }));
+    socket.on("close", () => finish({ wake: false }));
+  });
+}

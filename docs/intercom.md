@@ -779,7 +779,76 @@ peers (`agy-<conversationId>`) and receive `intercom`, `delegate`, and
   (`0600`) with `activeCount` and each active run's `id`, `name`, `provider`,
   `model`, `thinking`, `pid`, and optional `paused` / `waiting` labels, removing
   the inode-owned file when active work reaches `0` or the session closes.
-  `node dist/pi-intercom/agy/observe-cli.js [--conversation <id> | --pane <%id>] [run-id]`
+  `node dist/pi-intercom/agy/observe-cli.js [--owner <peer-id> | --conversation <id> | --pane <%id>] [run-id]`
   opens Pi's read-only `/agents` live transcript viewer against that session's
   child runs (falling back to the current tmux pane's AGY state or the latest
-  active AGY status file).
+  active external-harness status file).
+
+## Claude Code (`claude`) peer adapter
+
+Main Claude Code sessions join the same local `pi-intercom` broker as main
+peers (`claude-<sessionId>`) through the shared auto-spawned external-harness
+hub daemon (`<runtimeDir>-harness/hub.sock`) and receive `intercom`, `delegate`,
+and `agent_runs` via stdio MCP.
+
+- **MCP server (`dist/pi-intercom/claude/mcp-server.js`)**: Configured under
+  `~/.claude.json` (`mcpServers["pi-intercom"]`). Exposes `intercom`,
+  `delegate`, and `agent_runs`, resolves the active main session by correlating
+  `_meta["claudecode/toolUseId"]` with `PreToolUse` hooks (falling back to
+  `CLAUDE_CODE_SESSION_ID`), refuses internal Claude Code subagents
+  (`agent_id` present), and refuses `context: "fork"` on `delegate`.
+- **Lifecycle hooks (`dist/pi-intercom/claude/hook-cli.js`)**: Configured in
+  `~/.claude/settings.json` for `SessionStart`, `UserPromptSubmit`,
+  `PreToolUse`, `PostToolBatch` (or `PostToolUse`), `PostToolUseFailure`,
+  `Stop`, `StopFailure`, `Interrupt`, `CwdChanged`, `PostModelSwitch`, and
+  `SessionEnd`. Auto-registers on `SessionStart` before MCP calls occur, keeps
+  `working` / `tool: <name>` / `idle` presence and `lastTurnError` synchronized,
+  clears `workingOn` on `/clear`, injects queued inbound messages via
+  `hookSpecificOutput.additionalContext` while busy and `{ decision: "block", reason }`
+  on `Stop`, and cleanly unregisters on `SessionEnd`. Passing statusline JSON to
+  `node dist/pi-intercom/claude/hook-cli.js title` syncs session titles.
+- **Instant idle wake (`asyncRewake`)**: Adding a `Stop` command hook with
+  `"command": "node <pkg>/dist/pi-intercom/claude/hook-cli.js wait"`,
+  `"asyncRewake": true`, and `"timeout": 3600` holds one hub-managed waiter per
+  idle session. When an inbound Intercom message or child completion arrives
+  while idle, the waiter writes it to stderr and exits `2`, waking Claude Code
+  immediately without requiring Channels or telemetry changes; user prompts and
+  `SessionEnd` cancel the waiter cleanly with exit `0`.
+- **Zero-turn `last`**: Serves `intercom({ action: "last", to: "<claude>" })`
+  from Claude Code's session transcript `.jsonl` (handling split assistant
+  records, ignoring sidechains and API error messages while surfacing newer
+  turn errors) and falls back to the cached `Stop.last_assistant_message`.
+
+## ChatGPT / Codex (`codex`) peer adapter
+
+Main Codex CLI and ChatGPT Desktop local Codex threads join the same local
+`pi-intercom` broker as main peers (`codex-<threadId>`) through the shared
+external-harness hub daemon and receive `intercom`, `delegate`, and
+`agent_runs` via stdio MCP.
+
+- **MCP server (`dist/pi-intercom/codex/mcp-server.js`)**: Configured under
+  `~/.codex/config.toml` (`[mcp_servers.pi-intercom]`). Keys every call per
+  request from Codex's native `_meta.threadId` and
+  `_meta["x-codex-turn-metadata"]` (safe under shared/lazy MCP servers),
+  refuses internal Codex subagents (`parent_thread_id`, `subagent_kind`, or
+  `threadId !== sessionId`), and refuses `context: "fork"` on `delegate`.
+- **Lifecycle hooks (`dist/pi-intercom/codex/hook-cli.js`)**: Configured in
+  `~/.codex/hooks.json` (with `[features] hooks = true`, approved once via
+  `/hooks`) for `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
+  `PostToolUse`, `PreModelRequest`, `PostModelRequest`, `Stop`, `Interrupt`,
+  and `SessionEnd`. Auto-registers threads before lazy MCP startup, keeps live
+  `working` / `thinking` / `tool: <name>` / `idle` status, `lastTurnError`, and
+  thread titles (from `state_5.sqlite` / `session_index.jsonl`) synchronized,
+  injects queued inbound messages via `hookSpecificOutput.additionalContext`
+  while busy and `{ decision: "block", reason }` on `Stop`, and unregisters on
+  `SessionEnd`.
+- **Native idle wake (`codex queue`)**: When a Codex peer is idle, inbound
+  Intercom messages and child completions call
+  `codex queue --thread <threadId> --message <text>` (respecting `CODEX_HOME`),
+  waking loaded idle CLI and ChatGPT Desktop threads via Codex's native durable
+  queue and falling back to hook delivery if queueing fails. While busy,
+  messages route through the hook queue for immediate tool-boundary steering.
+- **Zero-turn `last`**: Answers `intercom({ action: "last", to: "<codex>" })`
+  via read-only `thread_history_1.sqlite` (`thread_turns` + `thread_items`),
+  falling back to rollout `.jsonl` (`task_complete` / `final_answer`) and
+  cached `Stop.last_assistant_message`.

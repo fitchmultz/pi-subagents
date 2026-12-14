@@ -83,6 +83,16 @@ export function agyControlSocketPath(lsPid: number): string {
   return join(runtimeDirectory(name, "-agy"), name);
 }
 
+/** Private runtime directory for the shared external-harness hub daemon (Claude Code, Codex). */
+export function getHarnessRuntimeDir(): string {
+  return runtimeDirectory("hub.sock", "-harness");
+}
+
+/** Private control socket for the shared external-harness hub daemon. */
+export function harnessControlSocketPath(): string {
+  return join(getHarnessRuntimeDir(), "hub.sock");
+}
+
 export function getBrokerSocketPath(): string {
   return join(getBrokerRuntimeDir(), "broker.sock");
 }
