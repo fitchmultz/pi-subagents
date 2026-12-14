@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
+import * as fs from "node:fs";
 import path from "node:path";
 import { safeLabel } from "./validation.ts";
 
@@ -107,21 +108,115 @@ function projectIdFromGitCommonDirectory(cwd: string, gitDirectory: string | und
   return hash("sha256", identity, "hex");
 }
 
+interface FilesystemGitInfo {
+  readonly commonDir: string;
+  readonly gitDir: string;
+  readonly branch?: string | undefined;
+}
+
+function readTrimmedFile(filePath: string): string | undefined {
+  try {
+    const content = fs.readFileSync(filePath, "utf8").trim();
+    return content !== "" && !/[\0\r\n]/.test(content) ? content : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function readGitBranchFromHead(gitDir: string): string | undefined {
+  const head = readTrimmedFile(path.join(gitDir, "HEAD"));
+  if (head === undefined || !head.startsWith("ref: refs/heads/")) {
+    return undefined;
+  }
+  const branch = head.slice("ref: refs/heads/".length);
+  return branch !== "" && safeLabel(branch) ? branch : undefined;
+}
+
+function resolveGitDirectories(
+  dotGit: string,
+  parentDir: string,
+):
+  | {
+      readonly gitDir: string;
+      readonly commonDir: string;
+    }
+  | undefined {
+  let stat: fs.Stats;
+  try {
+    stat = fs.lstatSync(dotGit);
+  } catch {
+    return undefined;
+  }
+  if (stat.isDirectory()) {
+    if (!fs.existsSync(path.join(dotGit, "HEAD"))) {
+      return undefined;
+    }
+    const resolved = fs.realpathSync(dotGit);
+    return { gitDir: resolved, commonDir: resolved };
+  }
+  if (!stat.isFile()) {
+    return undefined;
+  }
+  const pointer = readTrimmedFile(dotGit);
+  if (pointer === undefined || !pointer.startsWith("gitdir:")) {
+    return undefined;
+  }
+  const target = pointer.slice("gitdir:".length).trim();
+  if (target === "") {
+    return undefined;
+  }
+  const gitDir = fs.realpathSync(path.resolve(parentDir, target));
+  const commondir = readTrimmedFile(path.join(gitDir, "commondir"));
+  const commonDir =
+    commondir !== undefined ? fs.realpathSync(path.resolve(gitDir, commondir)) : gitDir;
+  return { gitDir, commonDir };
+}
+
+function resolveGitFromFilesystem(cwd: string): FilesystemGitInfo | undefined {
+  let dir: string;
+  try {
+    dir = fs.realpathSync(cwd);
+  } catch {
+    return undefined;
+  }
+  for (;;) {
+    try {
+      const resolved = resolveGitDirectories(path.join(dir, ".git"), dir);
+      if (resolved !== undefined) {
+        return {
+          ...resolved,
+          branch: readGitBranchFromHead(resolved.gitDir),
+        };
+      }
+    } catch {
+      return undefined;
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return undefined;
+    }
+    dir = parent;
+  }
+}
+
 export async function resolveSessionProjectId(cwd: string): Promise<string> {
-  return projectIdFromGitCommonDirectory(cwd, await resolveGitCommonDirectory(cwd));
+  const local = resolveGitFromFilesystem(cwd);
+  const gitDirectory = local?.commonDir ?? (await resolveGitCommonDirectory(cwd));
+  return projectIdFromGitCommonDirectory(cwd, gitDirectory);
 }
 
 export async function resolveSessionGitContext(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<SessionGitContext> {
-  const gitDirectory = await resolveGitCommonDirectory(cwd, signal);
+  const local = resolveGitFromFilesystem(cwd);
+  const gitDirectory = local?.commonDir ?? (await resolveGitCommonDirectory(cwd, signal));
   const projectId = projectIdFromGitCommonDirectory(cwd, gitDirectory);
   if (gitDirectory === undefined) {
     return { cwd, projectId };
   }
   const gitRepo = repoNameFromGitCommonDirectory(gitDirectory);
-  const gitBranch = await resolveGitBranch(cwd, signal);
+  const gitBranch = local?.branch ?? (await resolveGitBranch(cwd, signal));
   return {
     cwd,
     projectId,

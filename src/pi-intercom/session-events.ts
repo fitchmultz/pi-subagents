@@ -9,6 +9,18 @@ import type { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
 import { inboundIdFromCustomMessage } from "./message-format.ts";
 
+const NON_GIT_MUTATING_TOOLS = new Set([
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "intercom",
+  "ask_question",
+  "agent_runs",
+  "web_search",
+  "fetch",
+]);
+
 function isExplicitContextReset(event: SessionCompactEvent): boolean {
   return event.reason === "manual" || isExplicitCompactionDetails(event.compactionEntry.details);
 }
@@ -45,11 +57,12 @@ type Connection = Readonly<
     | "shutdown"
     | "start"
     | "syncIdentity"
+    | "syncModel"
     | "syncStatus"
   >
 >;
 type Journal = Readonly<
-  Pick<InboundJournal, "clearNative" | "consume" | "reconcileConsumed" | "reset">
+  Pick<InboundJournal, "clearNative" | "consume" | "queued" | "reconcileConsumed" | "reset">
 >;
 type InboundDeliveryHandle = Readonly<
   Pick<
@@ -68,12 +81,14 @@ interface SessionOwners {
 export class IntercomSessionEvents {
   private readonly pi: ExtensionAPI;
   private readonly owners: SessionOwners;
+  private gitContextDirty = false;
   constructor(pi: ExtensionAPI, owners: SessionOwners) {
     this.pi = pi;
     this.owners = owners;
   }
   private async start(reason: string, ctx: ExtensionContext): Promise<void> {
     const { lifecycle, connection, delivery } = this.owners;
+    this.gitContextDirty = false;
     const generation = lifecycle.start(ctx);
     connection.clearTimers();
     await delivery.start(ctx, reason, generation);
@@ -83,6 +98,7 @@ export class IntercomSessionEvents {
   }
   private async shutdown(): Promise<void> {
     const { connection, delivery, lifecycle, journal } = this.owners;
+    this.gitContextDirty = false;
     connection.clearTimers();
     delivery.clearTimer();
     // Reload keeps the outgoing runner valid until native handoff completes.
@@ -131,6 +147,7 @@ export class IntercomSessionEvents {
         lifecycle.syncTurnError(ctx);
         journal.reconcileConsumed(ctx, true);
         connection.syncStatus();
+        this.gitContextDirty = false;
         connection.refreshGitContext();
       }
     });
@@ -148,11 +165,7 @@ export class IntercomSessionEvents {
         return;
       }
       lifecycle.selectModel(event.model.id);
-      connection.active?.updatePresence({
-        ...lifecycle.identity(ctx.sessionManager.getSessionId()),
-        model: event.model.id,
-        status: lifecycle.status(),
-      });
+      connection.syncModel(ctx.sessionManager.getSessionId(), event.model.id);
     });
   }
   private registerTurns(): void {
@@ -173,7 +186,9 @@ export class IntercomSessionEvents {
       if (event.context.pendingMessages.length === 0) {
         journal.clearNative();
       }
-      delivery.schedule(0);
+      if (journal.queued().length > 0) {
+        delivery.schedule(0);
+      }
     });
     this.pi.on("message_end", (event) => {
       this.messageEnd(event.message);
@@ -194,9 +209,12 @@ export class IntercomSessionEvents {
       this.syncExplicitContextReset(ctx);
       lifecycle.agentSettled();
       connection.syncStatus();
-      connection.refreshGitContext();
+      if (this.gitContextDirty) {
+        this.gitContextDirty = false;
+        connection.refreshGitContext();
+      }
       await delivery.redeliver(ctx, generation);
-      if (lifecycle.live(ctx, generation)) {
+      if (lifecycle.live(ctx, generation) && journal.queued().length > 0) {
         delivery.schedule(0);
       }
     });
@@ -210,6 +228,9 @@ export class IntercomSessionEvents {
         return;
       }
       lifecycle.toolStart(event.toolCallId, event.toolName);
+      if (!NON_GIT_MUTATING_TOOLS.has(event.toolName)) {
+        this.gitContextDirty = true;
+      }
       connection.syncStatus();
     });
     this.pi.on("tool_execution_end", (event) => {
@@ -222,6 +243,7 @@ export class IntercomSessionEvents {
     });
     this.pi.on("tool_result", (event, ctx) => {
       if (event.toolName === "change_dir" && !event.isError && lifecycle.live(ctx)) {
+        this.gitContextDirty = false;
         connection.refreshGitContext();
       }
     });

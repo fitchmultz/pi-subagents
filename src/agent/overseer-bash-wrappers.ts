@@ -29,6 +29,10 @@ export type SplitEnvString = (raw: string) => Promise<readonly string[]>;
 export const SHELL_COMMANDS = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 export const MAX_SHELL_NESTING = 3;
 
+export function isCommandWrapper(cmd: string): boolean {
+  return COMMAND_WRAPPERS.has(cmd);
+}
+
 const SHELL_LONG_VALUE_FLAGS = new Set(["--rcfile", "--init-file"]);
 const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/u;
 

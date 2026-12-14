@@ -1,6 +1,6 @@
 import { hash } from "node:crypto";
 import { log } from "./bridge-protocol.ts";
-import { Mailbox, type PendingNotification } from "./bridge-mailbox.ts";
+import { Mailbox, type MailboxLease, type PendingNotification } from "./bridge-mailbox.ts";
 import type { Identity } from "./bridge-config.ts";
 import { wakeRejection } from "./bridge-wake-response.ts";
 import { WakeState } from "./bridge-wake-state.ts";
@@ -8,6 +8,7 @@ import { WakeState } from "./bridge-wake-state.ts";
 interface Delivery {
   readonly identity: Identity;
   readonly mailbox: Mailbox;
+  readonly release: () => number;
   readonly expires: number;
   readonly bucket: string;
   readonly credential: string;
@@ -40,15 +41,26 @@ export class WakeDeliveries {
   private readonly stateDir: string | undefined;
   private readonly state?: WakeState | undefined;
   private readonly allowed: (identity: Identity) => boolean;
+  private readonly acquireMailbox: (fingerprint: string, notifications: boolean) => MailboxLease;
   private readonly deliveries = new Map<string, Delivery>();
   private readonly controller = new AbortController();
   private phase: DeliveryPhase = { kind: "idle" };
   private storageBackoff = 15000;
   private generation = 0;
 
-  constructor(stateDir: string | undefined, allowed: (identity: Identity) => boolean) {
+  constructor(
+    stateDir: string | undefined,
+    allowed: (identity: Identity) => boolean,
+    acquireMailbox?: (fingerprint: string, notifications: boolean) => MailboxLease,
+  ) {
     this.stateDir = stateDir;
     this.allowed = allowed;
+    this.acquireMailbox =
+      acquireMailbox ??
+      ((fingerprint, notifications) => {
+        const mailbox = new Mailbox(stateDir, fingerprint, notifications);
+        return { mailbox, release: () => mailbox.close() };
+      });
     // Initialize before any presence proof/mailbox is created, so genuinely fresh installs start now.
     this.state = stateDir === undefined ? undefined : new WakeState(stateDir);
   }
@@ -61,6 +73,7 @@ export class WakeDeliveries {
     ) {
       return;
     }
+    const { mailbox, release } = this.acquireMailbox(identity.fingerprint256, true);
     this.deliveries.set(identity.fingerprint256, {
       identity,
       expires,
@@ -69,7 +82,8 @@ export class WakeDeliveries {
         "sha256",
         JSON.stringify([identity.wake.url, identity.fingerprint256, identity.wake.key]),
       ),
-      mailbox: new Mailbox(this.stateDir, identity.fingerprint256, true),
+      mailbox,
+      release,
       controller: new AbortController(),
     });
     // Startup restores every certificate proof synchronously before the scheduled reconciliation.
@@ -335,7 +349,7 @@ export class WakeDeliveries {
     const delivery = this.deliveries.get(fp);
     this.deliveries.delete(fp);
     delivery?.controller.abort();
-    delivery?.mailbox.close();
+    delivery?.release();
     // Membership removal alone is not an ACK. Reload restores proof-backed replacements first.
     this.changed("membership-change");
   }
@@ -370,7 +384,7 @@ export class WakeDeliveries {
       phase.kind === "running" || phase.kind === "running-dirty" ? phase.task : undefined;
     const task = Promise.resolve(running).then(() => {
       for (const delivery of this.deliveries.values()) {
-        delivery.mailbox.close();
+        delivery.release();
       }
       this.deliveries.clear();
       this.state?.close();

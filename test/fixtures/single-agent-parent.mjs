@@ -5851,6 +5851,7 @@ try {
     assert.equal(runDetails(await settled(found.id)).result?.status, "completed");
   } else if (phase === "attachment-refusal") {
     // One session, one live main: a second main refuses a live foreign owner's attachment.
+    await runsTool().execute("attach-first", { action: "list" });
     const ownerDir = path.join(agentDir, "sessions", "agent-runs", manager.getSessionId());
     const file = path.join(ownerDir, "attachment.json");
     const original = readValidated(AttachmentSchema, file);

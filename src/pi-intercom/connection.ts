@@ -60,8 +60,37 @@ type AttemptState =
       readonly task: Promise<IntercomTransport>;
     };
 
+type PresencePatch = Parameters<IntercomClient["updatePresence"]>[0];
+type PresenceValue = string | number | null;
+
+function seedPresenceFromRegistration(
+  registration: Omit<SessionInfo, "id">,
+): Map<string, PresenceValue> {
+  const sent = new Map<string, PresenceValue>();
+  const record = (key: string, value: PresenceValue | undefined): void => {
+    if (value !== undefined) {
+      sent.set(key, value);
+    }
+  };
+  record("name", registration.name);
+  record("cwd", registration.cwd);
+  record("status", registration.status);
+  record("model", registration.model);
+  record("projectId", registration.projectId ?? null);
+  record("startedAt", registration.startedAt);
+  record("lastIntercomActivity", registration.lastIntercomActivity);
+  record("lastTurnError", registration.lastTurnError ?? null);
+  record("gitRepo", registration.gitRepo ?? null);
+  record("gitBranch", registration.gitBranch ?? null);
+  record("workingOn", registration.workingOn ?? null);
+  record("workingOnUpdatedAt", registration.workingOnUpdatedAt ?? null);
+  record("applicationGuard", registration.applicationGuard ?? null);
+  return sent;
+}
+
 export class IntercomConnection {
   private client: IntercomClient | null = null;
+  private sentPresence: Map<string, PresenceValue> | null = null;
   private parked: IntercomClient | null = null;
   private acquisition: AttemptState = { kind: "idle" };
   private attempt = 0;
@@ -175,17 +204,49 @@ export class IntercomConnection {
       gitBranch: git?.gitBranch ?? null,
     };
   }
+  private sendPresence(patch: PresencePatch): void {
+    if (!this.client) {
+      return;
+    }
+    const sent = this.sentPresence ?? new Map<string, PresenceValue>();
+    let changed = this.sentPresence === null;
+    for (const [key, value] of Object.entries(patch) as [string, PresenceValue | undefined][]) {
+      if (value !== undefined && !Object.is(sent.get(key), value)) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) {
+      return;
+    }
+    for (const [key, value] of Object.entries(patch) as [string, PresenceValue | undefined][]) {
+      if (value !== undefined) {
+        sent.set(key, value);
+      }
+    }
+    this.sentPresence = sent;
+    this.client.updatePresence(patch);
+  }
   syncIdentity(sessionId: string): void {
     if (this.client && this.lifecycle.live()) {
-      this.client.updatePresence({
+      this.sendPresence({
         ...this.lifecycle.identity(sessionId),
         ...this.presenceState(),
       });
     }
   }
+  syncModel(sessionId: string, model: string): void {
+    if (this.client && this.lifecycle.live()) {
+      this.sendPresence({
+        ...this.lifecycle.identity(sessionId),
+        model,
+        status: this.lifecycle.status(),
+      });
+    }
+  }
   syncStatus(): void {
     if (this.client && this.lifecycle.currentSessionId !== null && this.lifecycle.live()) {
-      this.client.updatePresence({
+      this.sendPresence({
         ...this.presenceState(),
         applicationGuard: this.lifecycle.snapshot().applicationGuard ?? null,
       });
@@ -194,7 +255,7 @@ export class IntercomConnection {
   setWorkingOn(value: string | undefined): void {
     this.lifecycle.setWorkingOn(value);
     if (this.client && this.lifecycle.live()) {
-      this.client.updatePresence({
+      this.sendPresence({
         workingOn: value ?? null,
         workingOnUpdatedAt: this.lifecycle.workingOnUpdatedAt ?? null,
       });
@@ -209,7 +270,7 @@ export class IntercomConnection {
     if (!this.lifecycle.updateGitContext(git)) {
       return;
     }
-    this.client?.updatePresence({
+    this.sendPresence({
       cwd: git.cwd,
       projectId: git.projectId,
       gitRepo: git.gitRepo ?? null,
@@ -393,6 +454,7 @@ export class IntercomConnection {
       }
       this.cancelWakes();
       this.client = null;
+      this.sentPresence = null;
       this.lifecycle.transport(null);
       this.clearTimers();
       this.scheduleReconnect(planned);
@@ -425,6 +487,7 @@ export class IntercomConnection {
         throw new Error("Intercom runtime no longer active");
       }
       this.client = next;
+      this.sentPresence = seedPresenceFromRegistration(registration);
       this.lifecycle.transport(next.sessionId, next.supportsGuardedDelivery);
       this.syncIdentity(ctx.sessionManager.getSessionId());
       this.attempt = 0;
@@ -505,6 +568,7 @@ export class IntercomConnection {
     if (this.client) {
       await this.client.disconnect();
       this.client = null;
+      this.sentPresence = null;
     }
   }
   private cancelWakes(): void {

@@ -14,6 +14,7 @@ import {
   isValidConversationId,
   prepareAgyControlSocketPath,
   preparePrivateDir,
+  pruneStaleAgyFiles,
   readWakeCredentials,
   removeOwnedEndpoint,
   writeConversationIndex,
@@ -24,6 +25,7 @@ import { AgyPeer, type AgyHookInput, type AgyHookResponse } from "./peer.ts";
 const MAX_CONTROL_LINE_BYTES = 256 * 1024;
 const SOCKET_PROBE_TIMEOUT_MS = 250;
 const CONTROL_RECLAIM_FALLBACK_MS = 5000;
+const MAX_SUBAGENT_IDS = 512;
 const SUBAGENT_TRIGGER_TOOLS = new Set(["invoke_subagent", "swarm", "run_workflow"]);
 
 function isControlSocketLive(socketPath: string): Promise<boolean> {
@@ -156,6 +158,7 @@ export class AgyBridgeHub {
 
   async start(): Promise<string | null> {
     preparePrivateDir(agyWakeDir());
+    pruneStaleAgyFiles();
     const bound = await this.tryBindControlSocket();
     if (bound === null && !this.closed) {
       this.watchForControlReclaim();
@@ -342,8 +345,21 @@ export class AgyBridgeHub {
     return SUBAGENT_TRIGGER_TOOLS.has(active.currentStatus.slice("tool: ".length));
   }
 
+  private rememberSubagent(conversationId: string): void {
+    if (this.subagentIds.has(conversationId)) {
+      this.subagentIds.delete(conversationId);
+    } else if (this.subagentIds.size >= MAX_SUBAGENT_IDS) {
+      const oldest = this.subagentIds.values().next().value;
+      if (oldest !== undefined) {
+        this.subagentIds.delete(oldest);
+      }
+    }
+    this.subagentIds.add(conversationId);
+  }
+
   private async isSubagentConversation(conversationId: string): Promise<boolean> {
     if (this.subagentIds.has(conversationId)) {
+      this.rememberSubagent(conversationId);
       return true;
     }
     if (this.peers.has(conversationId)) {
@@ -354,16 +370,28 @@ export class AgyBridgeHub {
       return false;
     }
     if (this.activeSubagentTool(active)) {
-      this.subagentIds.add(conversationId);
+      this.rememberSubagent(conversationId);
       return true;
     }
     const creds = readWakeCredentials(active.conversationId);
     const lineage = creds ? await inspectConversationLineage(creds, conversationId) : undefined;
     if (lineage?.isSubagent === true) {
-      this.subagentIds.add(conversationId);
+      this.rememberSubagent(conversationId);
       return true;
     }
     return false;
+  }
+
+  private retireIdlePeers(keepId: string | null): void {
+    const idleIds: string[] = [];
+    for (const [id, peer] of this.peers) {
+      if (id !== keepId && peer.canRetireWhenIdle) {
+        idleIds.push(id);
+      }
+    }
+    for (const id of idleIds) {
+      this.retirePeer(id);
+    }
   }
 
   private retirePeer(conversationId: string): void {
@@ -411,14 +439,10 @@ export class AgyBridgeHub {
   ): AgyPeer {
     const existing = this.peers.get(conversationId);
     if (existing) {
+      this.retireIdlePeers(this.activeMainId ?? conversationId);
       return existing;
     }
-    if (this.activeMainId !== null && this.activeMainId !== conversationId) {
-      const previous = this.peers.get(this.activeMainId);
-      if (previous?.canRetireWhenIdle === true) {
-        this.retirePeer(this.activeMainId);
-      }
-    }
+    this.retireIdlePeers(conversationId);
     const peer = new AgyPeer(conversationId, this.config, {
       cwd: initial.cwd !== undefined && initial.cwd !== "" ? initial.cwd : process.cwd(),
       transcriptPath: initial.transcriptPath,
@@ -432,13 +456,18 @@ export class AgyBridgeHub {
     return peer;
   }
 
+  private settleHookRetirements(convId: string, peer: AgyPeer, payload: AgyHookInput): void {
+    if (payload.hookEventName === "Stop" || payload.fullyIdle === true) {
+      this.retireIdlePeers(this.activeMainId);
+    } else if (convId !== this.activeMainId && peer.canRetireWhenIdle) {
+      this.retirePeer(convId);
+    }
+  }
+
   private async handleHookRequest(payload: AgyHookInput): Promise<AgyHookResponse> {
     const convId = payload.conversationId;
     const isPreTool = payload.hookEventName === "PreToolUse";
-    if (!isValidConversationId(convId)) {
-      return isPreTool ? { decision: "allow" } : {};
-    }
-    if (await this.isSubagentConversation(convId)) {
+    if (!isValidConversationId(convId) || (await this.isSubagentConversation(convId))) {
       return isPreTool ? { decision: "allow" } : {};
     }
     const cwd =
@@ -454,6 +483,7 @@ export class AgyBridgeHub {
         // Reconnect timer will retry if broker startup is temporarily unavailable.
       });
     }
+    this.settleHookRetirements(convId, peer, payload);
     return response;
   }
 
@@ -489,7 +519,7 @@ export class AgyBridgeHub {
       isValidConversationId(context.rootConversationId) &&
       context.conversationId !== context.rootConversationId
     ) {
-      this.subagentIds.add(context.conversationId);
+      this.rememberSubagent(context.conversationId);
       return toolError(
         `${toolName} is available only to main agy sessions. Ask the main session to coordinate.`,
       );

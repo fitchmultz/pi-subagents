@@ -312,11 +312,13 @@ nodeTest(
           shutdown: async () => undefined,
           start: () => undefined,
           syncIdentity: () => undefined,
+          syncModel: () => undefined,
           syncStatus: () => undefined,
         };
         const journal = {
           clearNative: () => undefined,
           consume: () => undefined,
+          queued: () => [],
           reconcileConsumed: () => undefined,
           reset: () => undefined,
         };

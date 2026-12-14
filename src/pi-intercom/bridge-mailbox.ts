@@ -1,4 +1,4 @@
-import type { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync, StatementSync } from "node:sqlite";
 import { privateDatabase } from "./bridge-storage.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 import { normalizeMessage, normalizeSessionInfo, type Message, type SessionInfo } from "./types.ts";
@@ -100,9 +100,117 @@ type MailboxPhase =
   | { readonly kind: "open" | "degraded" | "closed" }
   | { readonly kind: "failed"; readonly fault: Fault };
 
+interface MailboxStatements {
+  readonly insert: StatementSync;
+  readonly incrementLosses: StatementSync;
+  readonly getUnacked: StatementSync;
+  readonly ackEntry: StatementSync;
+  readonly rejectUnclassified: StatementSync;
+  readonly retireNotification: StatementSync;
+  readonly deleteWakeRejection: StatementSync;
+  readonly unreadPage: StatementSync;
+  readonly notificationPage: StatementSync;
+  readonly lossCount: StatementSync;
+}
+
+function prepareMailboxStatements(db: DatabaseSync): MailboxStatements {
+  return {
+    insert: db.prepare(
+      // Retain `ask = 0` so pre-upgrade mailboxes (`ask INTEGER NOT NULL` without DEFAULT)
+      // and prior-release bridge rollbacks (`docs/intercom-bridge.md`) keep working in place.
+      "INSERT OR IGNORE INTO mailbox(id,envelope,bytes,ask,receivedAt,notified) VALUES(?,?,?,0,?,?)",
+    ),
+    incrementLosses: db.prepare(
+      "UPDATE losses SET count=MIN(count+1,9007199254740991) WHERE singleton=1",
+    ),
+    getUnacked: db.prepare("SELECT envelope FROM mailbox WHERE id=? AND acked=0"),
+    ackEntry: db.prepare(
+      "UPDATE mailbox SET acked=1, envelope=CASE WHEN notified=1 THEN NULL ELSE envelope END, bytes=CASE WHEN notified=1 THEN 0 ELSE bytes END WHERE id=?",
+    ),
+    rejectUnclassified: db.prepare(`INSERT INTO wake_rejections(id,attempts)
+      SELECT id,1 FROM mailbox WHERE id=? AND notified=0 AND acked=0
+      ON CONFLICT(id) DO UPDATE SET attempts=attempts+1 RETURNING attempts`),
+    retireNotification: db.prepare(
+      "UPDATE mailbox SET notified=1, envelope=CASE WHEN acked=1 THEN NULL ELSE envelope END, bytes=CASE WHEN acked=1 THEN 0 ELSE bytes END WHERE id=?",
+    ),
+    deleteWakeRejection: db.prepare("DELETE FROM wake_rejections WHERE id=?"),
+    unreadPage: db.prepare(
+      "SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE acked=0 AND sequence>? ORDER BY sequence LIMIT ?",
+    ),
+    notificationPage: db.prepare(
+      `SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE notified=0 AND id NOT IN (SELECT id FROM wake_rejections WHERE attempts>=${PARK_AFTER}) AND sequence>? ORDER BY sequence LIMIT ?`,
+    ),
+    lossCount: db.prepare("SELECT count FROM losses WHERE singleton=1"),
+  };
+}
+
+export interface MailboxLease {
+  readonly mailbox: Mailbox;
+  readonly release: () => number;
+}
+
+/** Shares one persistent Mailbox (and SQLite FD/page cache) per peer fingerprint across bridge consumers. */
+export class MailboxPool {
+  private readonly stateDir: string | undefined;
+  private readonly shared = new Map<string, { readonly mailbox: Mailbox; refs: number }>();
+
+  constructor(stateDir: string | undefined) {
+    this.stateDir = stateDir;
+  }
+
+  acquire(fingerprint: string, notifications = false): MailboxLease {
+    if (this.stateDir === undefined) {
+      const mailbox = new Mailbox(undefined, fingerprint, notifications);
+      let released = false;
+      return {
+        mailbox,
+        release: () => {
+          if (released) {
+            return 0;
+          }
+          released = true;
+          return mailbox.close();
+        },
+      };
+    }
+    const existing = this.shared.get(fingerprint);
+    let entry: { readonly mailbox: Mailbox; refs: number };
+    if (
+      existing !== undefined &&
+      existing.mailbox.hasNotifications === notifications &&
+      existing.mailbox.isReusable
+    ) {
+      existing.refs += 1;
+      entry = existing;
+    } else {
+      entry = { mailbox: new Mailbox(this.stateDir, fingerprint, notifications), refs: 1 };
+      this.shared.set(fingerprint, entry);
+    }
+    let released = false;
+    return {
+      mailbox: entry.mailbox,
+      release: () => {
+        if (released) {
+          return 0;
+        }
+        released = true;
+        entry.refs -= 1;
+        if (entry.refs <= 0) {
+          if (this.shared.get(fingerprint) === entry) {
+            this.shared.delete(fingerprint);
+          }
+          return entry.mailbox.close();
+        }
+        return 0;
+      },
+    };
+  }
+}
+
 /** Persistent payloads leave only ID tombstones after acknowledgement, preventing replay resurrection. */
 export class Mailbox {
   private readonly db?: DatabaseSync | undefined;
+  private readonly statements?: MailboxStatements | undefined;
   private readonly entries = new Map<string, Entry>();
   private bytes = 0;
   private sequence = 0;
@@ -112,13 +220,21 @@ export class Mailbox {
   constructor(stateDir: string | undefined, fingerprint: string, notifications = false) {
     try {
       this.db = stateDir === undefined ? undefined : database(stateDir, fingerprint);
+      this.statements = this.db === undefined ? undefined : prepareMailboxStatements(this.db);
     } catch {
+      this.db?.close();
       throw new Fault(507, "mailbox_storage_failed", "Cannot open private mailbox storage.");
     }
     this.notifications = notifications;
   }
   get persistent(): boolean {
     return this.db !== undefined;
+  }
+  get hasNotifications(): boolean {
+    return this.notifications;
+  }
+  get isReusable(): boolean {
+    return this.phase.kind === "open" || this.phase.kind === "degraded";
   }
   private requireOpen(): void {
     if (this.phase.kind === "failed") {
@@ -140,34 +256,26 @@ export class Mailbox {
   }
   add(envelope: Envelope): "stored" | "duplicate" | "lost" {
     this.requireOpen();
-    if (!this.db) {
+    if (!this.statements) {
       return this.addVolatile(envelope);
     }
-    const db = this.db;
+    const statements = this.statements;
     return this.stored(() => {
       try {
         const payload = JSON.stringify(envelope);
-        const inserted = db
-          .prepare(
-            // Retain `ask = 0` so pre-upgrade mailboxes (`ask INTEGER NOT NULL` without DEFAULT)
-            // and prior-release bridge rollbacks (`docs/intercom-bridge.md`) keep working in place.
-            "INSERT OR IGNORE INTO mailbox(id,envelope,bytes,ask,receivedAt,notified) VALUES(?,?,?,0,?,?)",
-          )
-          .run(
-            envelope.message.id,
-            payload,
-            Buffer.byteLength(payload),
-            Date.now(),
-            this.notifications ? 0 : 1,
-          );
+        const inserted = statements.insert.run(
+          envelope.message.id,
+          payload,
+          Buffer.byteLength(payload),
+          Date.now(),
+          this.notifications ? 0 : 1,
+        );
         this.phase = { kind: "open" };
         return inserted.changes === 0 ? "duplicate" : "stored";
       } catch {
         this.phase = { kind: "degraded" };
         try {
-          db.prepare(
-            "UPDATE losses SET count=MIN(count+1,9007199254740991) WHERE singleton=1",
-          ).run();
+          statements.incrementLosses.run();
         } catch {
           const fault = new Fault(
             507,
@@ -202,26 +310,20 @@ export class Mailbox {
   }
   get(id: string): Envelope | undefined {
     this.requireOpen();
-    if (!this.db) {
+    if (!this.statements) {
       return this.entries.get(id);
     }
-    const db = this.db;
+    const statements = this.statements;
     return this.stored(() => {
-      const row = db.prepare("SELECT envelope FROM mailbox WHERE id=? AND acked=0").get(id);
+      const row = statements.getUnacked.get(id);
       return row ? decode(row.envelope) : undefined;
     });
   }
   private remove(id: string): void {
     this.requireOpen();
-    if (this.db) {
-      const db = this.db;
-      this.stored(() =>
-        db
-          .prepare(
-            "UPDATE mailbox SET acked=1, envelope=CASE WHEN notified=1 THEN NULL ELSE envelope END, bytes=CASE WHEN notified=1 THEN 0 ELSE bytes END WHERE id=?",
-          )
-          .run(id),
-      );
+    if (this.statements) {
+      const statements = this.statements;
+      this.stored(() => statements.ackEntry.run(id));
       return;
     }
     const entry = this.entries.get(id);
@@ -259,31 +361,18 @@ export class Mailbox {
     return this.readPage(after, limit, true);
   }
   rejectUnclassified(id: string): boolean {
-    const db = this.db;
-    return this.stored(
-      () =>
-        db
-          ?.prepare(`INSERT INTO wake_rejections(id,attempts)
-      SELECT id,1 FROM mailbox WHERE id=? AND notified=0 AND acked=0
-      ON CONFLICT(id) DO UPDATE SET attempts=attempts+1 RETURNING attempts`)
-          .get(id)?.attempts === PARK_AFTER,
-    );
+    const statements = this.statements;
+    return this.stored(() => statements?.rejectUnclassified.get(id)?.attempts === PARK_AFTER);
   }
   rearmNotifications(): void {
     this.stored(() => this.db?.exec("DELETE FROM wake_rejections"));
   }
   retireNotification(id: string): void {
     this.requireOpen();
-    const db = this.db;
-    if (db) {
-      this.stored(() =>
-        db
-          .prepare(
-            "UPDATE mailbox SET notified=1, envelope=CASE WHEN acked=1 THEN NULL ELSE envelope END, bytes=CASE WHEN acked=1 THEN 0 ELSE bytes END WHERE id=?",
-          )
-          .run(id),
-      );
-      this.stored(() => db.prepare("DELETE FROM wake_rejections WHERE id=?").run(id));
+    const statements = this.statements;
+    if (statements) {
+      this.stored(() => statements.retireNotification.run(id));
+      this.stored(() => statements.deleteWakeRejection.run(id));
     }
   }
   private readPage(after: number, limit: number, notifications: true): NotificationPage;
@@ -334,12 +423,10 @@ export class Mailbox {
     });
   }
   private candidates(after: number, limit: number, notifications: boolean) {
-    if (this.db) {
-      return this.db
-        .prepare(
-          `SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE ${notifications ? `notified=0 AND id NOT IN (SELECT id FROM wake_rejections WHERE attempts>=${PARK_AFTER})` : "acked=0"} AND sequence>? ORDER BY sequence LIMIT ?`,
-        )
-        .iterate(after, limit + 1);
+    if (this.statements) {
+      return (
+        notifications ? this.statements.notificationPage : this.statements.unreadPage
+      ).iterate(after, limit + 1);
     }
     return notifications
       ? []
@@ -347,9 +434,9 @@ export class Mailbox {
   }
   status(volatileLosses: number): UnknownRecord {
     this.requireOpen();
-    const db = this.db;
-    const lostMessages = db
-      ? this.stored(() => db.prepare("SELECT count FROM losses WHERE singleton=1").get()?.count)
+    const statements = this.statements;
+    const lostMessages = statements
+      ? this.stored(() => statements.lossCount.get()?.count)
       : volatileLosses;
     if (typeof lostMessages !== "number") {
       throw new Fault(507, "mailbox_storage_failed", "Stored loss counter is invalid.");

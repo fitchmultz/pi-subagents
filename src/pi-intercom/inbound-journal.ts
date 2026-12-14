@@ -21,7 +21,9 @@ import { isRecord } from "./validation.ts";
 /** Owns durable delivery stages, receipts and completion tombstones. */
 type Lifecycle = Readonly<Pick<IntercomLifecycle, "currentSessionId" | "live">>;
 
-type MessageState =
+const MAX_RETIRED_TOMBSTONES = 4096;
+
+type ActiveMessageState =
   | {
       readonly kind: "queued";
       readonly entry: PendingInboundMessage & { readonly stage: "queued" };
@@ -29,12 +31,11 @@ type MessageState =
   | {
       readonly kind: "handoff" | "queue-owned";
       readonly entry: PendingInboundMessage & { readonly stage: "native" };
-    }
-  | { readonly kind: "retired" };
+    };
 
 export class InboundJournal {
-  private readonly messages = new Map<string, MessageState>();
-  private pendingCount = 0;
+  private readonly active = new Map<string, ActiveMessageState>();
+  private readonly retired = new Set<string>();
   private reconciledLeaf: string | null = null;
   private readonly pi: ExtensionAPI;
   private readonly lifecycle: Lifecycle;
@@ -122,23 +123,28 @@ export class InboundJournal {
     };
   }
   get size(): number {
-    return this.pendingCount;
+    return this.active.size;
   }
   entries(): readonly PendingInboundMessage[] {
-    return [...this.messages.values()].flatMap((state) =>
-      state.kind === "retired" ? [] : [state.entry],
-    );
+    return [...this.active.values()].map((state) => state.entry);
   }
   queued(): readonly PendingInboundMessage[] {
-    return this.entries().filter((entry) => entry.stage === "queued");
+    const result: PendingInboundMessage[] = [];
+    for (const state of this.active.values()) {
+      if (state.kind === "queued") {
+        result.push(state.entry);
+      }
+    }
+    return result;
   }
   get(id: string): PendingInboundMessage | undefined {
-    const state = this.messages.get(id);
-    return state?.kind === "retired" ? undefined : state?.entry;
+    return this.active.get(id)?.entry;
   }
   owns(entry: InboundMessageEntry): boolean {
     const id = entry.message.id;
-    return "stage" in entry ? this.get(id) === entry : !this.messages.has(id);
+    return "stage" in entry
+      ? this.get(id) === entry
+      : !this.active.has(id) && !this.retired.has(id);
   }
   checkpoint(update: InboundCheckpoint): void {
     const sessionId = this.lifecycle.currentSessionId;
@@ -146,44 +152,47 @@ export class InboundJournal {
       this.pi.appendEntry(INBOUND_CHECKPOINT_TYPE, { sessionId, ...update });
     }
   }
-  private transition(id: string, next: MessageState): void {
-    const previous = this.messages.get(id);
-    if (previous !== undefined && previous.kind !== "retired") {
-      this.pendingCount--;
+  private rememberRetired(id: string): void {
+    if (this.retired.has(id)) {
+      this.retired.delete(id);
+    } else if (this.retired.size >= MAX_RETIRED_TOMBSTONES) {
+      const oldest = this.retired.values().next().value;
+      if (oldest !== undefined) {
+        this.retired.delete(oldest);
+      }
     }
-    if (next.kind !== "retired") {
-      this.pendingCount++;
-    }
-    this.messages.set(id, next);
+    this.retired.add(id);
   }
   consume(id: string): void {
-    this.transition(id, { kind: "retired" });
+    this.active.delete(id);
+    this.rememberRetired(id);
   }
   clearNative(): void {
-    for (const [id, state] of this.messages) {
+    for (const [id, state] of this.active) {
       if (state.kind === "queue-owned") {
-        this.transition(id, { kind: "handoff", entry: state.entry });
+        this.active.set(id, { kind: "handoff", entry: state.entry });
       }
     }
   }
   reset(): void {
-    this.messages.clear();
-    this.pendingCount = 0;
+    this.active.clear();
+    this.retired.clear();
     this.reconciledLeaf = null;
   }
   keep(entry: PendingInboundMessage): void {
     this.store(entry);
   }
   private store(entry: PendingInboundMessage): void {
+    this.retired.delete(entry.message.id);
     if (entry.stage === "queued") {
-      this.transition(entry.message.id, {
+      this.active.set(entry.message.id, {
         kind: "queued",
         entry: { ...entry, stage: "queued" },
       });
       return;
     }
-    this.transition(entry.message.id, {
-      kind: this.messages.get(entry.message.id)?.kind === "queue-owned" ? "queue-owned" : "handoff",
+    this.active.set(entry.message.id, {
+      kind: this.active.get(entry.message.id)?.kind === "queue-owned" ? "queue-owned" : "handoff",
       entry: { ...entry, stage: "native" },
     });
   }
@@ -205,9 +214,9 @@ export class InboundJournal {
     this.checkpoint({ entry: saved });
   }
   markNative(id: string): void {
-    const state = this.messages.get(id);
+    const state = this.active.get(id);
     if (state?.kind === "handoff") {
-      this.transition(id, { kind: "queue-owned", entry: state.entry });
+      this.active.set(id, { kind: "queue-owned", entry: state.entry });
     }
   }
   reload(): void {
@@ -223,16 +232,20 @@ export class InboundJournal {
     }
   }
   unconsumed(): readonly PendingInboundMessage[] {
-    return [...this.messages.values()].flatMap((state) =>
-      state.kind === "handoff" ? [state.entry] : [],
-    );
+    const result: PendingInboundMessage[] = [];
+    for (const state of this.active.values()) {
+      if (state.kind === "handoff") {
+        result.push(state.entry);
+      }
+    }
+    return result;
   }
   private restoreCheckpoint(data: unknown): void {
     if (!isInboundCheckpoint(data) || data.sessionId !== this.lifecycle.currentSessionId) {
       return;
     }
     if ("entry" in data) {
-      if (this.messages.get(data.entry.message.id)?.kind !== "retired") {
+      if (!this.retired.has(data.entry.message.id)) {
         this.keep({ ...data.entry });
       }
       return;
@@ -273,11 +286,7 @@ export class InboundJournal {
     }
   }
   *restore(ctx: ExtensionContext, generation: number): Generator<void, void> {
-    for (const [id, state] of this.messages) {
-      if (state.kind === "retired") {
-        this.messages.delete(id);
-      }
-    }
+    this.retired.clear();
     const leaf = ctx.sessionManager.getLeafId();
     for (const metadata of getDeferredEntries(ctx.sessionManager)) {
       yield;

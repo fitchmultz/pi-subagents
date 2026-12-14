@@ -222,16 +222,19 @@ export class OverseerController {
   private readonly pi: ExtensionAPI;
   private readonly attachedBase: (() => string | undefined) | undefined;
   private readonly loadParentSkeptic: () => Promise<ParentSkepticModule>;
+  private readonly ensureLiveBase: (() => Promise<string | undefined>) | undefined;
 
   constructor(
     pi: ExtensionAPI,
     attachedBase?: () => string | undefined,
     loadParentSkeptic: () => Promise<ParentSkepticModule> = () =>
       import("./overseer-parent-skeptic.ts"),
+    ensureLiveBase?: () => Promise<string | undefined>,
   ) {
     this.pi = pi;
     this.attachedBase = attachedBase;
     this.loadParentSkeptic = loadParentSkeptic;
+    this.ensureLiveBase = ensureLiveBase;
   }
 
   private ensureParentSkeptic(): Promise<void> {
@@ -306,7 +309,7 @@ export class OverseerController {
     return undefined;
   }
 
-  private save(next: OverseerState, ctx: ExtensionContext): void {
+  private async save(next: OverseerState, ctx: ExtensionContext): Promise<void> {
     this.setState(next);
     this.pi.appendEntry(OVERSEER_ENTRY_TYPE, {
       version: 1 as const,
@@ -315,7 +318,15 @@ export class OverseerController {
       judge: next.judge,
     });
     this.render(ctx);
-    this.publishIfAttached({ force: true, notify: true });
+    if (this.attachedBase?.() !== undefined || this.ensureLiveBase === undefined) {
+      this.publishIfAttached({ force: true, notify: true });
+      return;
+    }
+    const base = await this.ensureLiveBase();
+    if (base !== undefined) {
+      writeLiveOverseer(base, this.state);
+      notifyInventory(base);
+    }
   }
 
   private line(): string {
@@ -324,74 +335,79 @@ export class OverseerController {
       : `Overseer mode: off (configured model: ${this.state.model}, judge: ${this.state.judge})`;
   }
 
-  private onToggle(args: string, ctx: ExtensionCommandContext): Promise<void> {
+  private async onToggle(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const tok = args.trim().toLowerCase();
     if (tok === "status") {
       ctx.ui.notify(this.line(), "info");
-      return Promise.resolve();
+      return;
     }
     if (tok !== "" && tok !== "on" && tok !== "off") {
       ctx.ui.notify("Usage: /overseer [on|off|status]", "warning");
-      return Promise.resolve();
+      return;
     }
-    this.save({ ...this.state, enabled: tok === "" ? !this.state.enabled : tok === "on" }, ctx);
+    const saved = this.save(
+      { ...this.state, enabled: tok === "" ? !this.state.enabled : tok === "on" },
+      ctx,
+    );
     ctx.ui.notify(this.line(), "info");
-    return this.ensureParentSkeptic();
+    await Promise.all([saved, this.ensureParentSkeptic()]);
   }
 
-  private onModel(args: string, ctx: ExtensionCommandContext): void {
+  private onModel(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const s = args.trim();
     const low = s.toLowerCase();
     if (s === "" || low === "status") {
       ctx.ui.notify(`Overseer model: ${this.state.model}`, "info");
-      return;
+      return Promise.resolve();
     }
     if (low === "reset") {
       const model = defaults(this.pi).model;
-      this.save({ ...this.state, model }, ctx);
+      const saved = this.save({ ...this.state, model }, ctx);
       ctx.ui.notify(`Overseer model reset to ${model}`, "info");
-      return;
+      return saved;
     }
     if (low === "inherit") {
-      this.save({ ...this.state, model: "inherit" }, ctx);
+      const saved = this.save({ ...this.state, model: "inherit" }, ctx);
       ctx.ui.notify("Overseer model set to inherit", "info");
-      return;
+      return saved;
     }
     if (!validSpec(s)) {
       ctx.ui.notify(
         "Model must be 'inherit', provider/model[:thinking], 'reset', or 'status'.",
         "warning",
       );
-      return;
+      return Promise.resolve();
     }
-    this.save({ ...this.state, model: s }, ctx);
+    const saved = this.save({ ...this.state, model: s }, ctx);
     ctx.ui.notify(`Overseer model set to ${s}`, "info");
+    return saved;
   }
 
-  private onJudge(args: string, ctx: ExtensionCommandContext): Promise<void> {
+  private async onJudge(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const s = args.trim();
     const low = s.toLowerCase();
     if (s === "" || low === "status") {
       ctx.ui.notify(`Overseer judge: ${this.state.judge}`, "info");
-      return Promise.resolve();
+      return;
     }
     if (low === "reset") {
       const judge = defaults(this.pi).judge;
-      this.save({ ...this.state, judge }, ctx);
+      const saved = this.save({ ...this.state, judge }, ctx);
       ctx.ui.notify(`Overseer judge reset to ${judge}`, "info");
-      return this.ensureParentSkeptic();
+      await Promise.all([saved, this.ensureParentSkeptic()]);
+      return;
     }
     if (low !== "auto" && low !== "off" && !validSpec(s)) {
       ctx.ui.notify(
         "Judge must be 'auto', 'off', provider/model[:thinking], 'reset', or 'status'.",
         "warning",
       );
-      return Promise.resolve();
+      return;
     }
     const judge = low === "auto" || low === "off" ? low : s;
-    this.save({ ...this.state, judge }, ctx);
+    const saved = this.save({ ...this.state, judge }, ctx);
     ctx.ui.notify(`Overseer judge set to ${judge}`, "info");
-    return this.ensureParentSkeptic();
+    await Promise.all([saved, this.ensureParentSkeptic()]);
   }
 
   prepareDelegation(_input: DelegateInput): PreparedOverseerDelegation {
@@ -426,10 +442,7 @@ export class OverseerController {
       description:
         "Set or inspect the default overseer child model (/overseer-model <inherit|provider/model[:thinking]|reset|status>)",
       getArgumentCompletions: (p) => completions(p, ["inherit", "status", "reset"]),
-      handler: (args, ctx) => {
-        this.onModel(args, ctx);
-        return Promise.resolve();
-      },
+      handler: (args, ctx) => this.onModel(args, ctx),
     });
     this.pi.registerCommand("overseer-judge", {
       description:

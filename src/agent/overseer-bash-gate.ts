@@ -5,6 +5,7 @@ import {
   MAX_SHELL_NESTING,
   SHELL_COMMANDS,
   extractInlineScript,
+  isCommandWrapper,
   parseShellRunnerArgs,
   unwrapCommandTokens,
 } from "./overseer-bash-wrappers.ts";
@@ -505,8 +506,266 @@ async function scanBash(sh: ShSyntax, command: string, context: ScanContext): Pr
   return await scanParsedAst(sh, parsed, context);
 }
 
+const SHELL_RESERVED_WORDS = new Set([
+  "if",
+  "then",
+  "else",
+  "elif",
+  "fi",
+  "case",
+  "esac",
+  "for",
+  "select",
+  "while",
+  "until",
+  "do",
+  "done",
+  "in",
+  "time",
+  "coproc",
+  "function",
+  "foreach",
+  "repeat",
+  "!",
+  "{",
+  "}",
+  "[[",
+  "]]",
+]);
+
+const SIMPLE_ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/u;
+const PLAIN_SAFE_WORD_CHAR = /^[A-Za-z0-9_./:@%+=,*?-]$/u;
+const SIMPLE_SEPARATORS = new Set([" ", "\t", ";", "&", "|", ">"]);
+const UNSAFE_DOUBLE_QUOTE_CHARS = /[$`\\\n\r\0]/u;
+const UNSAFE_SINGLE_QUOTE_CHARS = /[\n\r\0]/u;
+
+interface SimpleToken {
+  readonly value: string;
+  readonly envAssignment: boolean;
+}
+
+function isDigitChar(ch: string | undefined): boolean {
+  return ch !== undefined && ch >= "0" && ch <= "9";
+}
+
+function isSimpleSeparator(ch: string | undefined): boolean {
+  return ch === undefined || SIMPLE_SEPARATORS.has(ch);
+}
+
+function readQuotedChunk(
+  source: string,
+  start: number,
+  quote: "'" | '"',
+): { readonly text: string; readonly next: number } | undefined {
+  const close = source.indexOf(quote, start + 1);
+  if (close === -1) {
+    return undefined;
+  }
+  const inner = source.slice(start + 1, close);
+  const forbidden = quote === '"' ? UNSAFE_DOUBLE_QUOTE_CHARS : UNSAFE_SINGLE_QUOTE_CHARS;
+  return forbidden.test(inner) ? undefined : { text: inner, next: close + 1 };
+}
+
+function readSimpleWord(
+  source: string,
+  start: number,
+): { readonly token: SimpleToken; readonly next: number } | undefined {
+  let i = start;
+  let value = "";
+  let unquotedPrefix = "";
+  let seenQuote = false;
+  while (i < source.length) {
+    const ch = source[i];
+    if (ch === undefined || isSimpleSeparator(ch)) {
+      break;
+    }
+    if (ch === "'" || ch === '"') {
+      seenQuote = true;
+      const chunk = readQuotedChunk(source, i, ch);
+      if (chunk === undefined) {
+        return undefined;
+      }
+      value += chunk.text;
+      i = chunk.next;
+      continue;
+    }
+    if (!PLAIN_SAFE_WORD_CHAR.test(ch)) {
+      return undefined;
+    }
+    if (!seenQuote) {
+      unquotedPrefix += ch;
+    }
+    value += ch;
+    i += 1;
+  }
+  if (i === start) {
+    return undefined;
+  }
+  return {
+    token: { value, envAssignment: SIMPLE_ENV_ASSIGNMENT.test(unquotedPrefix) },
+    next: i,
+  };
+}
+
+function isSimpleOutputRedirectStart(source: string, index: number): boolean {
+  const ch = source[index];
+  return ch === ">" || (isDigitChar(ch) && source[index + 1] === ">");
+}
+
+function consumeSimpleOutputRedirect(source: string, start: number): number | undefined {
+  let i = isDigitChar(source[start]) ? start + 1 : start;
+  if (source[i] !== ">") {
+    return undefined;
+  }
+  i += 1;
+  if (source[i] === "&") {
+    return isDigitChar(source[i + 1]) && isSimpleSeparator(source[i + 2]) ? i + 2 : undefined;
+  }
+  if (source[i] === ">") {
+    i += 1;
+  }
+  while (source[i] === " " || source[i] === "\t") {
+    i += 1;
+  }
+  return readSimpleWord(source, i)?.next;
+}
+
+function isSafeCommandHead(rawCmd: string | undefined): rawCmd is string {
+  if (
+    rawCmd === undefined ||
+    rawCmd === "" ||
+    rawCmd.startsWith("-") ||
+    SHELL_RESERVED_WORDS.has(rawCmd)
+  ) {
+    return false;
+  }
+  const cmd = path.posix.basename(rawCmd);
+  return !SHELL_COMMANDS.has(cmd) && cmd !== "eval" && !isCommandWrapper(cmd);
+}
+
+function finalizeSimpleSegment(tokens: readonly SimpleToken[]): readonly string[] | undefined {
+  let start = 0;
+  while (start < tokens.length && tokens[start]?.envAssignment === true) {
+    start += 1;
+  }
+  const cmdTokens = tokens.slice(start).map((token) => token.value);
+  return isSafeCommandHead(cmdTokens[0]) ? cmdTokens : undefined;
+}
+
+function consumeSimpleSeparator(
+  command: string,
+  index: number,
+): { readonly next: number; readonly expectNext: boolean } | undefined {
+  const ch = command[index];
+  if (ch === ";") {
+    return { next: index + 1, expectNext: false };
+  }
+  if (ch === "&") {
+    return command[index + 1] === "&" && command[index + 2] !== "&"
+      ? { next: index + 2, expectNext: true }
+      : undefined;
+  }
+  if (ch === "|" && command[index + 1] !== "&") {
+    const step = command[index + 1] === "|" ? 2 : 1;
+    return step === 2 && command[index + 2] === "|"
+      ? undefined
+      : { next: index + step, expectNext: true };
+  }
+  return undefined;
+}
+
+function skipHorizontalSpace(source: string, start: number): number {
+  let i = start;
+  while (source[i] === " " || source[i] === "\t") {
+    i += 1;
+  }
+  return i;
+}
+
+function consumeSimpleSegmentItem(
+  command: string,
+  index: number,
+  current: SimpleToken[],
+): number | undefined {
+  if (current.length > 0 && isSimpleOutputRedirectStart(command, index)) {
+    return consumeSimpleOutputRedirect(command, index);
+  }
+  const parsed = readSimpleWord(command, index);
+  if (parsed === undefined) {
+    return undefined;
+  }
+  current.push(parsed.token);
+  return parsed.next;
+}
+
+function readSimpleSegment(
+  command: string,
+  start: number,
+):
+  | {
+      readonly tokens: readonly string[];
+      readonly next: number;
+      readonly expectNext: boolean;
+    }
+  | undefined {
+  const current: SimpleToken[] = [];
+  let i = skipHorizontalSpace(command, start);
+  while (i < command.length) {
+    const sep = consumeSimpleSeparator(command, i);
+    if (sep !== undefined) {
+      const tokens = finalizeSimpleSegment(current);
+      return tokens === undefined
+        ? undefined
+        : { tokens, next: sep.next, expectNext: sep.expectNext };
+    }
+    const next = consumeSimpleSegmentItem(command, i, current);
+    if (next === undefined) {
+      return undefined;
+    }
+    i = skipHorizontalSpace(command, next);
+  }
+  const tokens = finalizeSimpleSegment(current);
+  return tokens === undefined ? undefined : { tokens, next: i, expectNext: false };
+}
+
+/**
+ * Sound conservative pre-filter for strictly valid, single-line simple commands and pipelines
+ * (`&&`, `||`, `|`, `;`) with no expansions, subshells, escapes, heredocs, wrappers, or shell
+ * invocations. Returns parsed command token lists only when guaranteed parseable and safe to
+ * check directly without loading the 37 MB `sh-syntax` Go WASM runtime.
+ */
+function parseSimpleSafeCommands(command: string): readonly (readonly string[])[] | undefined {
+  const segments: (readonly string[])[] = [];
+  let i = skipHorizontalSpace(command, 0);
+  let expectNext = false;
+  while (i < command.length) {
+    const segment = readSimpleSegment(command, i);
+    if (segment === undefined) {
+      return undefined;
+    }
+    segments.push(segment.tokens);
+    expectNext = segment.expectNext;
+    i = skipHorizontalSpace(command, segment.next);
+  }
+  return !expectNext && segments.length > 0 ? segments : undefined;
+}
+
+function canFastPathSafe(command: string, matcher: CommandMatcher): boolean {
+  const commands = parseSimpleSafeCommands(command);
+  if (commands === undefined) {
+    return false;
+  }
+  for (const cmdTokens of commands) {
+    const rawCmd = cmdTokens[0];
+    if (rawCmd === undefined || matcher(path.posix.basename(rawCmd), cmdTokens)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export async function isHighImpactBash(command: string): Promise<boolean> {
-  if (command.trim() === "") {
+  if (command.trim() === "" || canFastPathSafe(command, matchHighImpactCommand)) {
     return false;
   }
   return await scanBash(await loadShSyntax(), command, {
@@ -522,7 +781,7 @@ export async function isHighImpactBash(command: string): Promise<boolean> {
  * cannot be parsed as Bash.
  */
 export async function hasProtectionBypassFlag(command: string): Promise<boolean> {
-  if (command.trim() === "") {
+  if (command.trim() === "" || canFastPathSafe(command, matchProtectionBypassCommand)) {
     return false;
   }
   return await scanBash(await loadShSyntax(), command, {

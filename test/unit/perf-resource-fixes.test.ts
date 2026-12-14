@@ -1,0 +1,657 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
+import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
+import { CompletionSchedule } from "../../src/agent/completion-schedule.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
+import { stopRun } from "../../src/agent/shutdown.ts";
+import { write } from "../../src/agent/storage.ts";
+import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
+import {
+  agyConversationIndexPath,
+  agyStateDir,
+  agyWakeDir,
+  agyWakeFilePath,
+  pruneStaleAgyFiles,
+} from "../../src/pi-intercom/agy/paths.ts";
+import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
+import { MailboxPool } from "../../src/pi-intercom/bridge-mailbox.ts";
+import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
+import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
+import { resolveSessionGitContext } from "../../src/pi-intercom/session-targets.ts";
+import type { SessionInfo } from "../../src/pi-intercom/types.ts";
+import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
+import { readDarwinProcess } from "../../src/shared/darwin-process.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
+import { until } from "../support/observation-child.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
+
+const REPO_ROOT = path.resolve(import.meta.dirname, "../..");
+
+function makeTempDir(t: TestContext, prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function deadPid(): Promise<number> {
+  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  await once(child, "exit");
+  assert.ok(child.pid !== undefined);
+  return child.pid;
+}
+
+nodeDescribe("performance and resource-utilization fixes", () => {
+  nodeIt("MailboxPool shares one SQLite Mailbox per fingerprint and ref-counts close", (t) => {
+    const stateDir = makeTempDir(t, "ps-mailbox-pool-");
+    fs.chmodSync(stateDir, 0o700);
+    const pool = new MailboxPool(stateDir);
+    const fp = "AA".repeat(32);
+
+    const first = pool.acquire(fp, true);
+    const second = pool.acquire(fp, true);
+    assert.equal(first.mailbox, second.mailbox, "same fingerprint shares one Mailbox instance");
+
+    const from: SessionInfo = { id: "pi-sender", name: "sender", cwd: "/tmp", model: "test" };
+    const message = {
+      id: "msg-shared-1",
+      from: from.id,
+      to: "remote-peer",
+      timestamp: Date.now(),
+      content: { text: "hello shared mailbox" },
+    };
+    assert.equal(first.mailbox.add({ from, message }), "stored");
+
+    // Closing the first consumer must leave the shared Mailbox open for the second consumer.
+    assert.equal(first.release(), 0);
+    assert.equal(first.release(), 0, "release is idempotent");
+    assert.equal(second.mailbox.page(0, 10).messages.length, 1);
+    assert.equal(second.mailbox.pendingNotifications(0, 10).messages.length, 1);
+
+    // Closing the final consumer closes the underlying database.
+    assert.equal(second.release(), 0);
+    assert.throws(() => second.mailbox.page(0, 10), /Mailbox is closed/);
+
+    // Volatile pools never share instances across consumers.
+    const volatilePool = new MailboxPool(undefined);
+    const volA = volatilePool.acquire(fp, false);
+    const volB = volatilePool.acquire(fp, false);
+    assert.notEqual(volA.mailbox, volB.mailbox);
+    volA.release();
+    volB.release();
+  });
+
+  nodeIt(
+    "CompletionSchedule.stopProbe stops idle ticks and CompletionCoordinator skips unbound settled scans",
+    async (t) => {
+      t.mock.timers.enable({ apis: ["setInterval", "setTimeout"] });
+      let probes = 0;
+      const schedule = new CompletionSchedule(
+        () => undefined,
+        () => {
+          probes += 1;
+        },
+      );
+      schedule.probeIn(1000);
+      t.mock.timers.tick(2500);
+      assert.equal(probes, 2);
+      schedule.stopProbe();
+      t.mock.timers.tick(60_000);
+      assert.equal(probes, 2, "stopped probe must not fire idle interval ticks");
+      schedule.probeIn(1000);
+      t.mock.timers.tick(1000);
+      assert.equal(probes, 3, "probe re-arms when active work resumes");
+      schedule.cancel();
+      t.mock.timers.reset();
+
+      const cwd = makeTempDir(t, "ps-coord-settled-");
+      let coordinator: CompletionCoordinator | undefined;
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: getPiAgentDir(),
+        configure: (pi) => {
+          coordinator = new CompletionCoordinator(pi, new BackgroundReporter(() => undefined), () =>
+            Promise.reject(new Error("observer unused")),
+          );
+        },
+      });
+      t.after(async () => {
+        coordinator?.close();
+        await native.dispose();
+      });
+      assert.ok(coordinator !== undefined);
+      const readdir = t.mock.method(fs, "readdirSync");
+      syncBuiltinESMExports();
+      try {
+        coordinator.settled();
+        assert.equal(readdir.mock.callCount(), 0, "unbound coordinator skips synchronous scan");
+      } finally {
+        readdir.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
+  nodeIt("overseer bash gate fast-paths routine commands without loading sh-syntax WASM", () => {
+    const probeScript = `
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+import { pathToFileURL } from "node:url";
+
+let loadedShSyntax = false;
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "sh-syntax" || specifier.includes("sh-syntax")) {
+      loadedShSyntax = true;
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const gate = await import(pathToFileURL(${JSON.stringify(path.join(REPO_ROOT, "src/agent/overseer-bash-gate.ts"))}).href);
+for (const cmd of [
+  "ls -la",
+  "pwd",
+  "echo 'hello world'",
+  'cat "src/index.ts"',
+  "rg pattern src/ 2>/dev/null | head -n 20",
+  "git status && git diff --stat",
+  "npm test",
+  "NODE_ENV=test npm run lint 2>&1",
+]) {
+  assert.equal(await gate.isHighImpactBash(cmd), false, "fast-path high-impact: " + cmd);
+  assert.equal(await gate.hasProtectionBypassFlag(cmd), false, "fast-path bypass: " + cmd);
+}
+assert.equal(loadedShSyntax, false, "routine commands must not instantiate sh-syntax WASM");
+
+assert.equal(await gate.isHighImpactBash("git push origin main"), true);
+assert.equal(loadedShSyntax, true, "high-impact commands fall through to sh-syntax");
+assert.equal(await gate.hasProtectionBypassFlag("git commit --no-verify -m x"), true);
+assert.equal(await gate.isHighImpactBash("for"), true);
+assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
+`;
+    const result = spawnSync(process.execPath, ["--input-type=module", "-e", probeScript], {
+      cwd: REPO_ROOT,
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(
+      result.status,
+      0,
+      `bash gate fast-path probe failed:\nstdout: ${result.stdout}\nstderr: ${result.stderr}`,
+    );
+  });
+
+  nodeIt(
+    "resolveSessionGitContext reads .git/HEAD directly for repos and worktrees without spawning git",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "ps-git-direct-");
+      const repo = path.join(root, "repo");
+      const worktree = path.join(root, "wt");
+      fs.mkdirSync(path.join(repo, "nested"), { recursive: true });
+      fs.writeFileSync(path.join(repo, "README.md"), "hi\n");
+      execFileSync("git", ["init", "-q", "-b", "main", repo], { stdio: "ignore" });
+      execFileSync("git", ["-C", repo, "add", "."], { stdio: "ignore" });
+      execFileSync(
+        "git",
+        [
+          "-C",
+          repo,
+          "-c",
+          "user.name=Test",
+          "-c",
+          "user.email=test@example.com",
+          "commit",
+          "-qm",
+          "init",
+        ],
+        { stdio: "ignore" },
+      );
+      execFileSync(
+        "git",
+        ["-C", repo, "worktree", "add", "-q", "-b", "feat/fast", worktree, "HEAD"],
+        {
+          stdio: "ignore",
+        },
+      );
+
+      const fakeBin = path.join(root, "fake-bin");
+      const gitCalls = path.join(root, "git-calls.log");
+      fs.mkdirSync(fakeBin, { recursive: true });
+      fs.writeFileSync(
+        path.join(fakeBin, "git"),
+        `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(gitCalls)}, process.argv.slice(2).join(" ") + "\\n");\nprocess.exit(1);\n`,
+        { mode: 0o755 },
+      );
+      const previousPath = process.env.PATH;
+      process.env.PATH = fakeBin;
+      try {
+        const mainCtx = await resolveSessionGitContext(path.join(repo, "nested"));
+        const wtCtx = await resolveSessionGitContext(worktree);
+        assert.equal(mainCtx.gitRepo, "repo");
+        assert.equal(mainCtx.gitBranch, "main");
+        assert.equal(wtCtx.gitRepo, "repo");
+        assert.equal(wtCtx.gitBranch, "feat/fast");
+        assert.equal(mainCtx.projectId, wtCtx.projectId);
+        assert.equal(fs.existsSync(gitCalls), false, "zero git subprocesses spawned");
+      } finally {
+        if (previousPath === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = previousPath;
+        }
+      }
+    },
+  );
+
+  nodeIt(
+    "IntercomSessionEvents skips git refresh and delivery timer when settled cleanly without mutating tools",
+    async (t) => {
+      const cwd = makeTempDir(t, "ps-events-settled-");
+      let gitRefreshes = 0;
+      let schedules = 0;
+      const holder: {
+        ctx?: Awaited<ReturnType<typeof createNativeSessionFixture>>["context"];
+      } = {};
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: getPiAgentDir(),
+        configure: (pi) => {
+          const lifecycle = {
+            agentSettled: () => undefined,
+            agentStart: () => undefined,
+            clear: () => undefined,
+            currentSessionId: "sess-1",
+            generation: 1,
+            hasNewExplicitContextReset: () => false,
+            identity: () => ({ name: "test", cwd }),
+            invalidate: () => undefined,
+            live: () => holder.ctx ?? null,
+            recordTurnOutcome: () => false,
+            selectModel: () => undefined,
+            start: () => 1,
+            status: () => "idle",
+            syncTurnError: () => undefined,
+            toolEnd: () => undefined,
+            toolStart: () => undefined,
+            workingOn: undefined,
+          };
+          const connection = {
+            active: null,
+            clearTimers: () => undefined,
+            refreshGitContext: () => {
+              gitRefreshes += 1;
+            },
+            setWorkingOn: () => undefined,
+            shutdown: () => Promise.resolve(),
+            start: () => undefined,
+            syncIdentity: () => undefined,
+            syncModel: () => undefined,
+            syncStatus: () => undefined,
+          };
+          const journal = {
+            clearNative: () => undefined,
+            consume: () => undefined,
+            queued: () => [],
+            reconcileConsumed: () => undefined,
+            reset: () => undefined,
+          };
+          const delivery = {
+            clearTimer: () => undefined,
+            drain: () => Promise.resolve(),
+            flush: () => undefined,
+            redeliver: () => Promise.resolve(),
+            reset: () => undefined,
+            schedule: () => {
+              schedules += 1;
+            },
+            start: () => Promise.resolve(),
+          };
+          new IntercomSessionEvents(pi, { lifecycle, connection, delivery, journal }).register();
+        },
+      });
+      holder.ctx = native.context;
+      t.after(async () => {
+        await native.dispose();
+      });
+
+      await native.session.extensionRunner.emit({
+        type: "tool_execution_start",
+        toolCallId: "t1",
+        toolName: "read",
+        args: {},
+      });
+      await native.session.extensionRunner.emit({
+        type: "tool_execution_end",
+        toolCallId: "t1",
+        toolName: "read",
+        result: {},
+        isError: false,
+      });
+      await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
+      assert.equal(gitRefreshes, 0, "read-only turn must not refresh git context");
+      assert.equal(schedules, 0, "empty queue must not arm delivery.schedule(0)");
+
+      await native.session.extensionRunner.emit({
+        type: "tool_execution_start",
+        toolCallId: "t2",
+        toolName: "bash",
+        args: {},
+      });
+      await native.session.extensionRunner.emit({
+        type: "tool_execution_end",
+        toolCallId: "t2",
+        toolName: "bash",
+        result: {},
+        isError: false,
+      });
+      await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
+      assert.equal(gitRefreshes, 1, "bash turn triggers one git context refresh on settlement");
+    },
+  );
+
+  nodeIt(
+    "readAgyLastMessage reads large transcripts from tail in bounded chunks across UTF-8 boundaries",
+    (t) => {
+      const dir = makeTempDir(t, "ps-agy-tail-");
+      const transcriptPath = path.join(dir, "transcript.jsonl");
+      const fullPath = path.join(dir, "transcript_full.jsonl");
+      const fillerLines: string[] = [];
+      const padding = "界👩‍💻".repeat(400);
+      for (let i = 1; i <= 80; i += 1) {
+        fillerLines.push(
+          JSON.stringify({
+            step_index: i,
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content: `step-${i}-${padding}`,
+          }),
+        );
+      }
+      fillerLines.push(
+        JSON.stringify({
+          step_index: 81,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "truncated preview",
+          truncated_fields: ["content"],
+        }),
+      );
+      fs.writeFileSync(transcriptPath, `${fillerLines.join("\n")}\n`);
+
+      const fullLines = fillerLines.slice(0, -1);
+      fullLines.push(
+        JSON.stringify({
+          step_index: 81,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          content: "complete UTF-8 final response 界👩‍💻",
+        }),
+      );
+      fs.writeFileSync(fullPath, `${fullLines.join("\n")}\n`);
+      assert.ok(fs.statSync(transcriptPath).size > 128 * 1024);
+
+      const readFileSpy = t.mock.method(fs, "readFileSync");
+      syncBuiltinESMExports();
+      try {
+        const session: SessionInfo = { id: "agy-conv1", name: "agy", cwd: dir, model: "agy" };
+        const result = readAgyLastMessage(transcriptPath, session, {});
+        assert.ok(!("error" in result));
+        assert.equal(result.entryId, "step-81");
+        assert.equal(result.text, "complete UTF-8 final response 界👩‍💻");
+        assert.equal(readFileSpy.mock.callCount(), 0, "tail reader must not call fs.readFileSync");
+      } finally {
+        readFileSpy.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
+  nodeIt(
+    "pruneStaleAgyFiles removes dead-PID conv and wake files while keeping live entries",
+    async (t) => {
+      const expiredPid = await deadPid();
+      const stateDir = agyStateDir();
+      const wakeDir = agyWakeDir();
+      fs.mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+      fs.mkdirSync(wakeDir, { recursive: true, mode: 0o700 });
+
+      const deadConvId = "dead-conv-1001";
+      const deadWakeOnlyId = "dead-wake-1002";
+      const liveConvId = "live-conv-1003";
+      const deadConvPath = agyConversationIndexPath(deadConvId);
+      const liveConvPath = agyConversationIndexPath(liveConvId);
+      const deadWakeByConvPath = agyWakeFilePath(deadConvId);
+      const deadWakeByPidPath = agyWakeFilePath(deadWakeOnlyId);
+      const liveWakePath = agyWakeFilePath(liveConvId);
+
+      t.after(() => {
+        for (const file of [
+          deadConvPath,
+          liveConvPath,
+          deadWakeByConvPath,
+          deadWakeByPidPath,
+          liveWakePath,
+        ]) {
+          fs.rmSync(file, { force: true });
+        }
+      });
+
+      fs.writeFileSync(
+        deadWakeByConvPath,
+        "ANTIGRAVITY_LS_ADDRESS=localhost:54321\nANTIGRAVITY_CSRF_TOKEN=tok\n",
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        deadConvPath,
+        JSON.stringify({ socketPath: "/tmp/dead.sock", lsPid: expiredPid, mcpPid: expiredPid }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        deadWakeByPidPath,
+        `ANTIGRAVITY_LS_ADDRESS=localhost:54322\nANTIGRAVITY_CSRF_TOKEN=tok\nANTIGRAVITY_LS_PID=${expiredPid}\n`,
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        liveConvPath,
+        JSON.stringify({ socketPath: "/tmp/live.sock", lsPid: process.pid, mcpPid: process.pid }),
+        { mode: 0o600 },
+      );
+      fs.writeFileSync(
+        liveWakePath,
+        `ANTIGRAVITY_LS_ADDRESS=localhost:54323\nANTIGRAVITY_CSRF_TOKEN=tok\nANTIGRAVITY_LS_PID=${process.pid}\n`,
+        { mode: 0o600 },
+      );
+
+      pruneStaleAgyFiles();
+
+      assert.equal(fs.existsSync(deadConvPath), false, "dead conv index pruned");
+      assert.equal(
+        fs.existsSync(deadWakeByConvPath),
+        false,
+        "dead wake file matching dead LS pruned",
+      );
+      assert.equal(fs.existsSync(deadWakeByPidPath), false, "dead wake file with dead PID pruned");
+      assert.equal(fs.existsSync(liveConvPath), true, "live conv index preserved");
+      assert.equal(fs.existsSync(liveWakePath), true, "live wake file preserved");
+    },
+  );
+
+  nodeIt("AgyBridgeHub retires non-active peers when they become idle on Stop", async (t) => {
+    const lsPid = 900000 + (process.pid % 10000);
+    const hub = new AgyBridgeHub(lsPid);
+    t.after(async () => {
+      await hub.close();
+    });
+    const socketPath = await hub.start();
+    assert.ok(socketPath !== null);
+
+    const sendHook = async (payload: Record<string, unknown>) => {
+      const { createConnection } = await import("node:net");
+      await new Promise<void>((resolve, reject) => {
+        const sock = createConnection(socketPath);
+        sock.once("error", reject);
+        sock.on("connect", () => {
+          sock.write(`${JSON.stringify({ type: "hook", payload })}\n`);
+        });
+        sock.once("data", () => {
+          sock.end();
+          resolve();
+        });
+      });
+    };
+
+    const convA = "conv-retire-aaaa";
+    const convB = "conv-retire-bbbb";
+    const convC = "conv-retire-cccc";
+    await sendHook({
+      hookEventName: "PreToolUse",
+      conversationId: convA,
+      toolCall: { name: "bash" },
+    });
+    await sendHook({ hookEventName: "SessionStart", conversationId: convB });
+    await sendHook({ hookEventName: "Stop", conversationId: convB, fullyIdle: true });
+    await sendHook({ hookEventName: "SessionStart", conversationId: convC });
+    assert.equal(fs.existsSync(agyConversationIndexPath(convA)), true, "busy convA stayed alive");
+    assert.equal(
+      fs.existsSync(agyConversationIndexPath(convB)),
+      false,
+      "idle convB retired on switch",
+    );
+    assert.equal(fs.existsSync(agyConversationIndexPath(convC)), true, "active convC alive");
+
+    // Once convA finishes its turn with Stop while convC is active, convA must retire immediately.
+    await sendHook({ hookEventName: "Stop", conversationId: convA, fullyIdle: true });
+    assert.equal(
+      fs.existsSync(agyConversationIndexPath(convA)),
+      false,
+      "non-active convA retired on Stop",
+    );
+    assert.equal(fs.existsSync(agyConversationIndexPath(convC)), true, "active convC remains");
+  });
+
+  nodeIt(
+    "InboundJournal keeps active entries separate from bounded retired tombstones",
+    async (t) => {
+      const cwd = makeTempDir(t, "ps-journal-bounds-");
+      let journal: InboundJournal | undefined;
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: getPiAgentDir(),
+        configure: (pi) => {
+          journal = new InboundJournal(pi, { currentSessionId: "sess-1", live: () => null });
+        },
+      });
+      t.after(async () => {
+        await native.dispose();
+      });
+      assert.ok(journal !== undefined);
+      const from: SessionInfo = { id: "pi-sender", name: "sender", cwd: "/tmp", model: "test" };
+      const makeEntry = (id: string) => ({
+        from,
+        message: {
+          id,
+          from: from.id,
+          to: "pi-self",
+          timestamp: 1,
+          content: { text: id },
+        },
+        bodyText: id,
+      });
+
+      journal.remember(makeEntry("active-1"), "queued");
+      journal.remember(makeEntry("active-2"), "native");
+      for (let i = 0; i < 4500; i += 1) {
+        journal.consume(`retired-${i}`);
+      }
+
+      assert.equal(journal.size, 2);
+      assert.equal(journal.entries().length, 2);
+      assert.equal(journal.queued().length, 1);
+      assert.equal(
+        journal.owns(makeEntry("retired-4499")),
+        false,
+        "recent retired ID stays tombstoned",
+      );
+      assert.equal(
+        journal.owns(makeEntry("retired-0")),
+        true,
+        "oldest tombstone evicted past bound",
+      );
+    },
+  );
+
+  nodeIt("stopRun clears SIGKILL escalation early once target exits", async (t) => {
+    const root = makeTempDir(t, "ps-stop-early-");
+    const launch = usageLaunch(path.join(root, "child.jsonl"));
+    const child = spawn(
+      process.execPath,
+      ["-e", "process.on('SIGTERM', () => process.exit(0)); setInterval(() => {}, 1000);"],
+      {
+        detached: true,
+        stdio: "ignore",
+      },
+    );
+    await once(child, "spawn");
+    const exited = once(child, "exit");
+    t.after(() => {
+      if (child.exitCode === null && child.signalCode === null && child.pid !== undefined) {
+        try {
+          process.kill(-child.pid, "SIGKILL");
+        } catch {
+          // Already exited.
+        }
+      }
+    });
+    assert.ok(child.pid !== undefined);
+    const runDir = path.join(root, launch.rootId);
+    write(path.join(runDir, "launch.json"), launch);
+    write(path.join(runDir, "actor.lock", "process.json"), {
+      ...ownIdentity(child.pid),
+      token: "tok-stop-early",
+    });
+
+    const reports: string[] = [];
+    const stopped = stopRun(root, launch, (message) => reports.push(message));
+    assert.ok(stopped.targets.length > 0);
+    await until(
+      () => child.exitCode !== null || child.signalCode !== null,
+      "child exits on SIGTERM",
+      5_000,
+    );
+    await exited;
+    assert.deepEqual(reports, []);
+  });
+
+  nodeIt(
+    "readDarwinProcess matches /bin/ps identity without spawning /bin/ps",
+    { skip: process.platform !== "darwin" },
+    () => {
+      const probe = readDarwinProcess(process.pid);
+      if (probe === undefined) {
+        // Node 24 without node:ffi falls back to /bin/ps.
+        return;
+      }
+      assert.equal(probe.zombie, false);
+      const expected = execFileSync(
+        "/bin/ps",
+        ["-p", String(process.pid), "-o", "lstart=", "-o", "pgid="],
+        { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } },
+      )
+        .trim()
+        .replace(/\s+/g, " ");
+      assert.equal(probe.identity, expected);
+    },
+  );
+});

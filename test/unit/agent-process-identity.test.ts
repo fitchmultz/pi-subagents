@@ -128,14 +128,18 @@ nodeTest(
       assert.notEqual(other.identity, "unverified");
       assert.deepEqual(ownIdentity(process.pid), self);
       assert.deepEqual(ownIdentity(child.pid), other);
-      assert.deepEqual(
-        ps.mock.calls.map(({ arguments: [command, args] }) => [command, args?.[1]]),
-        [
-          ["/bin/ps", String(process.pid)],
-          ["/bin/ps", String(child.pid)],
-          ["/bin/ps", String(child.pid)],
-        ],
-      );
+      if (process.getBuiltinModule("node:ffi") !== undefined) {
+        assert.deepEqual(ps.mock.calls, [], "macOS libproc FFI avoids spawning /bin/ps");
+      } else {
+        assert.deepEqual(
+          ps.mock.calls.map(({ arguments: [command, args] }) => [command, args?.[1]]),
+          [
+            ["/bin/ps", String(process.pid)],
+            ["/bin/ps", String(child.pid)],
+            ["/bin/ps", String(child.pid)],
+          ],
+        );
+      }
     } finally {
       ps.mock.restore();
       syncBuiltinESMExports();

@@ -33,8 +33,8 @@ main coordinates any remote exchange.
 The audit log is JSONL metadata only: identities, connection addresses,
 message/peer IDs and outcomes, not message text or secrets. It goes to stdout
 unless `--audit PATH` names an owned 0600 file. That file moves to `PATH.1`,
-replacing any older one, before it would pass 32 MiB, so the two files stay
-under 64 MiB together. Keep logs private.
+replacing any older one, before it would pass 8 MiB, so the two files stay
+under 16 MiB together. Keep logs private.
 
 An `inbox_wait_summary` records the number of empty long-poll timeouts for one
 identity. The bridge writes the count 15 minutes after the first such timeout,

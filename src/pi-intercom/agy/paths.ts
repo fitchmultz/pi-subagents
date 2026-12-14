@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { arr, compile, int, lit, num, obj, opt, str } from "@earendil-works/pi-schema";
+import { hasErrorCode } from "../../shared/unknown.ts";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { agyControlSocketPath, preparePrivateSocketPath } from "../broker/paths.ts";
 import { isRecord } from "../validation.ts";
@@ -360,4 +361,136 @@ export function resolveAgentApiCommand(agentApiExe?: string): AgentApiInvocation
     return { command: wrapper, prefixArgs: [] };
   }
   return { command: "agy", prefixArgs: ["agentapi"] };
+}
+
+function isPidDead(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (error) {
+    return hasErrorCode(error, "ESRCH");
+  }
+}
+
+function parseWakeFilePid(raw: string): number | undefined {
+  for (const line of raw.split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq <= 0) {
+      continue;
+    }
+    const key = line.slice(0, eq).trim();
+    if (key === "ANTIGRAVITY_LS_PID" || key === "LS_PID" || key === "PID") {
+      const value = Number(line.slice(eq + 1).trim());
+      if (Number.isSafeInteger(value) && value > 0) {
+        return value;
+      }
+    }
+  }
+  return undefined;
+}
+
+function parseConvIndexPids(
+  filePath: string,
+): { readonly lsPid: number; readonly mcpPid: number } | undefined {
+  const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
+  if (!isRecord(parsed) || typeof parsed.lsPid !== "number" || typeof parsed.mcpPid !== "number") {
+    return undefined;
+  }
+  return { lsPid: parsed.lsPid, mcpPid: parsed.mcpPid };
+}
+
+function maybePruneConversationIndex(
+  dir: string,
+  name: string,
+): readonly [string, number] | undefined {
+  if (!name.startsWith("conv-") || !name.endsWith(".json")) {
+    return undefined;
+  }
+  const conversationId = name.slice("conv-".length, -".json".length);
+  const filePath = join(dir, name);
+  if (!isValidConversationId(conversationId) || !isOwnedRegularFile(filePath)) {
+    return undefined;
+  }
+  try {
+    const stat = fs.lstatSync(filePath);
+    const pids = parseConvIndexPids(filePath);
+    if (pids === undefined) {
+      return undefined;
+    }
+    const deadLs = isPidDead(pids.lsPid);
+    if (!deadLs && !isPidDead(pids.mcpPid)) {
+      return undefined;
+    }
+    fs.rmSync(filePath, { force: true });
+    return deadLs ? [conversationId, stat.mtimeMs] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function pruneStaleConversationIndices(): Map<string, number> {
+  const deadLsMtimes = new Map<string, number>();
+  const dir = agyStateDir();
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return deadLsMtimes;
+  }
+  for (const entry of entries) {
+    const pruned = maybePruneConversationIndex(dir, entry.name);
+    if (pruned !== undefined) {
+      deadLsMtimes.set(pruned[0], pruned[1]);
+    }
+  }
+  return deadLsMtimes;
+}
+
+function maybePruneWakeEnvFile(
+  dir: string,
+  name: string,
+  deadLsMtimes: ReadonlyMap<string, number>,
+): void {
+  if (!name.endsWith(".env")) {
+    return;
+  }
+  const conversationId = name.slice(0, -".env".length);
+  const filePath = join(dir, name);
+  if (!isValidConversationId(conversationId) || !isOwnedRegularFile(filePath)) {
+    return;
+  }
+  try {
+    const stat = fs.lstatSync(filePath);
+    const pid = parseWakeFilePid(fs.readFileSync(filePath, "utf8"));
+    const deadConvMtime = deadLsMtimes.get(conversationId);
+    const deadByPid = pid !== undefined && isPidDead(pid);
+    const deadByConv = deadConvMtime !== undefined && stat.mtimeMs <= deadConvMtime + 1000;
+    if (deadByPid || deadByConv) {
+      fs.rmSync(filePath, { force: true });
+    }
+  } catch {
+    // Ignore racing or unreadable wake files during best-effort pruning.
+  }
+}
+
+function pruneStaleWakeEnvFiles(deadLsMtimes: ReadonlyMap<string, number>): void {
+  const dir = agyWakeDir();
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    maybePruneWakeEnvFile(dir, entry.name, deadLsMtimes);
+  }
+}
+
+/** Prunes stale dead-PID `agy/conv-*.json` and `agy-wake/*.env` files from prior crashed runs. */
+export function pruneStaleAgyFiles(): void {
+  const deadLsMtimes = pruneStaleConversationIndices();
+  pruneStaleWakeEnvFiles(deadLsMtimes);
 }

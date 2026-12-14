@@ -402,8 +402,18 @@ nodeTest(
 );
 
 nodeTest(
-  "official Pi without a managed host attaches the current process at session_start",
+  "official Pi without a managed host defers fresh session_start and attaches existing subagent state",
   async (t) => {
+    const fresh = await worker(t, "official-fresh");
+    await fresh.start();
+    assert.equal(
+      fs.existsSync(ownerDirectory(getPiAgentDir(), "official-fresh")),
+      false,
+      "fresh session without subagents must not create base dir or attachment.json at session_start",
+    );
+    await fresh.shutdown();
+
+    fs.mkdirSync(ownerDirectory(getPiAgentDir(), "official"), { recursive: true, mode: 0o700 });
     const official = await worker(t, "official");
     await official.start();
     assert.equal(attachment("official")?.pid, process.pid);
@@ -416,6 +426,7 @@ nodeTest(
 nodeTest(
   "a managed worker attaches its launcher only after readiness is accepted, and hands children off",
   async (t) => {
+    fs.mkdirSync(ownerDirectory(getPiAgentDir(), "handoff"), { recursive: true, mode: 0o700 });
     const ready = Promise.withResolvers<boolean>();
     const owner = { pid: process.ppid };
     const first = await worker(t, "handoff", { owner, ready: ready.promise });
@@ -692,6 +703,12 @@ nodeTest(
 async function startSdkRuntime(t: TestContext, storage: "file-backed" | "in-memory") {
   const cwd = process.cwd();
   const agentDir = getPiAgentDir();
+  const sessionManager =
+    storage === "in-memory" ? SessionManager.inMemory(cwd) : SessionManager.create(cwd, agentDir);
+  fs.mkdirSync(ownerDirectory(agentDir, sessionManager.getSessionId()), {
+    recursive: true,
+    mode: 0o700,
+  });
   const runtime = await createAgentSessionRuntime(
     async (options) => {
       const services = await createAgentSessionServices({
@@ -709,10 +726,7 @@ async function startSdkRuntime(t: TestContext, storage: "file-backed" | "in-memo
     {
       cwd,
       agentDir,
-      sessionManager:
-        storage === "in-memory"
-          ? SessionManager.inMemory(cwd)
-          : SessionManager.create(cwd, agentDir),
+      sessionManager,
     },
   );
   runtime.setRebindSession((session) => session.bindExtensions({ mode: "print" }));
@@ -805,6 +819,9 @@ for (const busy of ["locked-retained", "current-session"] as const) {
   nodeTest(
     `busy ownership for ${busy} does not skip other releases or discard the retry`,
     async (t) => {
+      for (const id of ["locked-retained", "other-retained", "current-session"]) {
+        fs.mkdirSync(ownerDirectory(getPiAgentDir(), id), { recursive: true, mode: 0o700 });
+      }
       const first = await worker(t, "locked-retained");
       const second = await worker(t, "other-retained");
       const final = await worker(t, "current-session");
@@ -847,6 +864,7 @@ for (const reason of ["new", "resume", "fork"] as const) {
     async (t) => {
       const sessionId = `retain-on-${reason}`;
       const base = ownerDirectory(getPiAgentDir(), sessionId);
+      fs.mkdirSync(base, { recursive: true, mode: 0o700 });
       const original = await worker(t, sessionId);
       await original.start();
       fs.writeFileSync(

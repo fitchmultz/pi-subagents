@@ -557,8 +557,13 @@ class Actor {
   }
   /** Parks a final-idle actor; the parent/stop owner stays live while preparation awaits. */
   private async park(runtime: Runtime, parked: Parking): Promise<boolean> {
-    const owner = new AbortController();
     const actor = this.actor;
+    const busy =
+      this.exiting || this.work.kind === "running" || actor?.observation.watched === true;
+    if (!actor?.context.pi || !parked.eligible(runtime.session, busy)) {
+      return false;
+    }
+    const owner = new AbortController();
     const watch = setInterval(() => {
       if (this.shouldExit() || this.stopping) {
         owner.abort();
@@ -567,8 +572,8 @@ class Actor {
     try {
       this.parkOutcome = await parked.park(runtime, {
         signal: owner.signal,
-        pi: actor?.context.pi,
-        busy: this.exiting || this.work.kind === "running" || actor?.observation.watched === true,
+        pi: actor.context.pi,
+        busy,
         // Raced commands and viewers keep this actor resident; the loop admits after release.
         quiet: () => {
           const queued = this.pending().some((command) => this.commandLaunch(command));
@@ -576,7 +581,7 @@ class Actor {
             this.wake.raise();
           }
           const idle = this.work.kind === "idle" && !this.exiting;
-          return !queued && idle && actor?.observation.watched !== true;
+          return !queued && idle && !actor.observation.watched;
         },
         errors: this.errors,
       });

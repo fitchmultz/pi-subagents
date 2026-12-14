@@ -6,7 +6,6 @@ import { readChildProcessIdentity } from "../../shared/post-exit-stdio-guard.ts"
 import { brokerPackageVersion, compareVersions, isBrokerVersion } from "./version.ts";
 import { prepareHandoff, sendParked } from "./handoff.ts";
 import { join } from "path";
-import { randomUUID } from "crypto";
 import {
   frameSizeError,
   intercomMessageSizeBytes,
@@ -92,6 +91,20 @@ function upgradeCandidatePid(msg: UnknownRecord): number {
     throw new Error("Invalid upgrade candidate paths");
   }
   return pid;
+}
+
+const STREAM_SESSION_FRAME_OVERHEAD = intercomMessageSizeBytes({
+  type: "sessions",
+  requestId: "00000000-0000-0000-0000-000000000000",
+  more: true,
+  sessions: [],
+});
+
+function assertSessionInfoFitsFrame(info: SessionInfo): void {
+  const error = frameSizeError(STREAM_SESSION_FRAME_OVERHEAD + intercomMessageSizeBytes(info));
+  if (error) {
+    throw error;
+  }
 }
 
 function sessionListFrames(
@@ -282,7 +295,9 @@ class IntercomBroker {
     if (msg.type === "register") {
       throw new Error("Received duplicate register message");
     }
-    this.touchActivity(currentId, false);
+    if (msg.type !== "presence") {
+      this.touchActivity(currentId, false);
+    }
     switch (msg.type) {
       case "unregister":
         this.removeSession(currentId, socket);
@@ -357,7 +372,7 @@ class IntercomBroker {
     const registered = registeredSessionInfo(msg, this.sessions);
     const { id, resumed } = this.parking.claim(msg.requestedId, registered);
     const info: SessionInfo = { ...registered, id };
-    sessionListFrames(randomUUID(), [info], true);
+    assertSessionInfoFitsFrame(info);
     this.sessions.set(id, {
       socket,
       info,
@@ -527,7 +542,7 @@ class IntercomBroker {
     if (!nextInfo) {
       throw new Error("Invalid presence update");
     }
-    sessionListFrames(randomUUID(), [nextInfo], true);
+    assertSessionInfoFitsFrame(nextInfo);
     session.info = nextInfo;
   }
 

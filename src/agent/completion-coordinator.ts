@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import type { ExtensionAPI, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
@@ -83,7 +84,11 @@ export class CompletionCoordinator {
   };
   private readonly refreshProbe = (): void => {
     const active = this.inputs.size > 0 || this.observer?.needsRefresh === true;
-    this.schedule.probeIn(active ? 1000 : 15_000);
+    if (active) {
+      this.schedule.probeIn(1000);
+    } else {
+      this.schedule.stopProbe();
+    }
   };
   private readonly recover = (): void => {
     for (const [file, seen] of this.observed) {
@@ -212,8 +217,12 @@ export class CompletionCoordinator {
   readonly settled = (): void => {
     this.inspections.clear();
     this.submitted = [];
-    if (this.binding !== undefined) {
-      flushBuffered(this.binding.owner);
+    if (this.binding === undefined) {
+      return;
+    }
+    flushBuffered(this.binding.owner);
+    if (!fs.existsSync(this.binding.base)) {
+      return;
     }
     this.scan();
   };

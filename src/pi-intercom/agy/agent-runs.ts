@@ -256,7 +256,11 @@ export class AgyAgentOwner {
   };
 
   private refreshProbe(): void {
-    this.schedule.probeIn(this.inputs.size > 0 ? 1000 : 15_000);
+    if (this.inputs.size > 0 || this.statusPublisher.hasStaleState()) {
+      this.schedule.probeIn(1000);
+    } else {
+      this.schedule.stopProbe();
+    }
   }
 
   private recover(): void {
