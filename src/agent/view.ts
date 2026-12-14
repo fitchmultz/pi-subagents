@@ -141,10 +141,15 @@ function receiptResult(result: Result | undefined) {
 
 type ProcessState = "running" | "idle (warm-resident)" | "stopping" | "exited";
 
-function conversationSettled(base: string, launch: Launch, result: Result | undefined): boolean {
+function conversationSettled(
+  base: string,
+  launch: Launch,
+  result: Result | undefined,
+  loaded?: ReadonlyMap<string, Launch>,
+): boolean {
   let active = launch;
   try {
-    active = latest(base, launch);
+    active = latest(base, launch, loaded);
   } catch {
     return false;
   }
@@ -160,6 +165,7 @@ function processState(options: {
   readonly result: Result | undefined;
   readonly live: boolean;
   readonly stopping: boolean;
+  readonly loaded?: ReadonlyMap<string, Launch> | undefined;
 }): ProcessState {
   if (!options.live) {
     return "exited";
@@ -167,7 +173,7 @@ function processState(options: {
   if (options.stopping) {
     return "stopping";
   }
-  return conversationSettled(options.base, options.launch, options.result)
+  return conversationSettled(options.base, options.launch, options.result, options.loaded)
     ? "idle (warm-resident)"
     : "running";
 }
@@ -186,18 +192,21 @@ function processView(
   base: string,
   launch: Launch,
   result: Result | undefined,
-  observed?: ReadonlyMap<string, boolean>,
+  options: {
+    readonly observed?: ReadonlyMap<string, boolean> | undefined;
+    readonly loaded?: ReadonlyMap<string, Launch> | undefined;
+  } = {},
 ) {
   const identity = actor(base, launch);
   const exit = identity ? exitReceipt(identity.directory, identity) : undefined;
   const live =
     identity !== undefined &&
     exit === undefined &&
-    (localActorAlive(identity) ?? observed?.get(actorKey(identity)) ?? alive(identity));
+    (localActorAlive(identity) ?? options.observed?.get(actorKey(identity)) ?? alive(identity));
   const stopping = live && generation(identity.directory, identity).stopping;
   return {
     live,
-    state: processState({ base, launch, result, live, stopping }),
+    state: processState({ base, launch, result, live, stopping, loaded: options.loaded }),
     exit: exit ?? null,
     exitKnown: exit !== undefined,
   };
@@ -273,7 +282,8 @@ function metadata(
   },
 ): Omit<RunView, "output"> {
   const directory = runDirectory(base, launch.id);
-  const process = options.process ?? processView(base, launch, result, options.observed);
+  const process =
+    options.process ?? processView(base, launch, result, { observed: options.observed });
   const outputFile = path.join(directory, "output.txt");
   const admission = runAdmission(base, launch);
   const state = runState(result, admission);
@@ -334,18 +344,18 @@ function conversationProcesses(
   base: string,
   launches: readonly Launch[],
   observed: ReadonlyMap<string, boolean>,
+  loaded: ReadonlyMap<string, Launch>,
 ): Map<string, ReturnType<typeof processView>> {
-  const byId = new Map(launches.map((launch) => [launch.id, launch]));
   const roots = new Map<string, Launch>();
   for (const launch of launches) {
     if (!roots.has(launch.rootId)) {
-      roots.set(launch.rootId, conversationRoot(base, launch.rootId, launch, byId));
+      roots.set(launch.rootId, conversationRoot(base, launch.rootId, launch, loaded));
     }
   }
   return new Map(
     [...roots.entries()].map(([rootId, root]) => [
       rootId,
-      processView(base, root, undefined, observed),
+      processView(base, root, undefined, { observed, loaded }),
     ]),
   );
 }
@@ -353,11 +363,12 @@ function conversationProcesses(
 async function summaries(
   base: string,
   launches: readonly Launch[],
-  ctx?: ExtensionContext,
+  ctx: ExtensionContext | undefined,
+  loaded: ReadonlyMap<string, Launch>,
 ): Promise<RunSummary[]> {
   const guidance = guidanceView(base, launches);
   const observed = await observeActors(base, launches);
-  const processes = conversationProcesses(base, launches, observed);
+  const processes = conversationProcesses(base, launches, observed, loaded);
   return launches.map((launch) => {
     const view = metadata(base, launch, readCanonicalResult(base, launch), {
       ctx,
@@ -480,8 +491,9 @@ export async function renderInventory(
   input: Pick<RunsInput, "offset">,
 ): Promise<ToolReply> {
   const offset = input.offset ?? 0;
+  const loaded = new Map(launches.map((launch) => [launch.id, launch]));
   const ordered = await inventoryOrder(base, launches);
-  const runs = await summaries(base, ordered.slice(offset, offset + 50), ctx);
+  const runs = await summaries(base, ordered.slice(offset, offset + 50), ctx, loaded);
   const details: Inventory = {
     runs,
     offset,

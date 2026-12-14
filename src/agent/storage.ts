@@ -277,7 +277,11 @@ export function successor(
   return next;
 }
 
-function* launchChain(base: string, initial: Launch): Generator<Launch> {
+function* launchChain(
+  base: string,
+  initial: Launch,
+  loaded?: ReadonlyMap<string, Launch>,
+): Generator<Launch> {
   const seen = new Set<string>();
   let launch = initial;
   for (;;) {
@@ -290,13 +294,21 @@ function* launchChain(base: string, initial: Launch): Generator<Launch> {
     if (!next) {
       return;
     }
-    launch = savedLaunch(base, next.id, initial.owner);
+    const cached = loaded?.get(next.id);
+    launch =
+      cached !== undefined && cached.owner === initial.owner
+        ? cached
+        : savedLaunch(base, next.id, initial.owner);
   }
 }
 
-export function latest(base: string, initial: Launch): Launch {
+export function latest(
+  base: string,
+  initial: Launch,
+  loaded?: ReadonlyMap<string, Launch>,
+): Launch {
   let last = initial;
-  for (const launch of launchChain(base, initial)) {
+  for (const launch of launchChain(base, initial, loaded)) {
     last = launch;
   }
   return last === initial ? initial : withRuntime(last);
