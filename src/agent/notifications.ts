@@ -143,6 +143,8 @@ export interface Completion {
   readonly id: string;
   /** When false, append the notice to context without waking an idle parent. */
   readonly wake?: boolean | undefined;
+  /** Delivery mode when waking or queuing into a busy parent. Routine completions use followUp; escalations steer. */
+  readonly deliverAs?: "followUp" | "steer" | undefined;
   readonly message: Parameters<ExtensionAPI["sendMessage"]>[0];
 }
 
@@ -163,7 +165,10 @@ export function deliver(
       const options =
         notice.wake === false
           ? { triggerTurn: false }
-          : { triggerTurn: !idle || index === lastWake, deliverAs: "steer" as const };
+          : {
+              triggerTurn: !idle || index === lastWake,
+              deliverAs: notice.deliverAs ?? ("followUp" as const),
+            };
       pi.sendMessage(notice.message, options);
     } catch (error) {
       release(notice.owner, notice.id);
@@ -233,6 +238,7 @@ function escalationNotice(launch: Launch, escalation: Escalation): Completion {
   return {
     owner: launch.owner,
     id: `escalation:${escalation.id}`,
+    deliverAs: "steer",
     message: {
       customType: "agent-escalation",
       display: true,

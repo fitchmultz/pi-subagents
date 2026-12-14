@@ -800,6 +800,7 @@ const RunResultDetailsSchema = obj(
       obj(
         {
           live: opt(bool()),
+          state: opt(str()),
           exitKnown: opt(bool()),
           exit: opt(
             nullable(
@@ -4127,11 +4128,28 @@ try {
             receipts: notices().length,
             prefix: structuredClone(context.messages.slice(0, (cachePrefix ?? []).length)),
           });
-          return scanCall("steer-boundary-three");
+          return fauxAssistantMessage("PARENT_TOOL_LOOP_FINISHED");
         }
         return fauxAssistantMessage("BARRIER_COMPLETE");
       },
-      fauxAssistantMessage("PARENT_FINAL_AFTER_STEERING"),
+      async (/** @type {{ messages: import("@earendil-works/pi-ai").Message[] }} */ context) => {
+        if (phase === "queue-steer") {
+          deliverySteps.push({
+            receipts: notices().length,
+            prefix: structuredClone(context.messages.slice(0, (cachePrefix ?? []).length)),
+          });
+        }
+        return fauxAssistantMessage("PARENT_FIRST_FOLLOWUP_CONSUMED");
+      },
+      async (/** @type {{ messages: import("@earendil-works/pi-ai").Message[] }} */ context) => {
+        if (phase === "queue-steer") {
+          deliverySteps.push({
+            receipts: notices().length,
+            prefix: structuredClone(context.messages.slice(0, (cachePrefix ?? []).length)),
+          });
+        }
+        return fauxAssistantMessage("PARENT_FINAL_AFTER_FOLLOWUP");
+      },
     ]);
     const callsBeforeHeld = faux.state.callCount;
     const heldParent = session.prompt("HOLD_PARENT_LITERAL");
@@ -4169,8 +4187,8 @@ try {
       await heldParent;
       assert.deepEqual(
         deliverySteps.map((step) => step.receipts),
-        [1, 2],
-        "one-at-a-time completions steer during the active tool loop, not after it",
+        [0, 0, 1, 2],
+        "routine completions queue as followUp after the active tool loop rather than interrupting mid-loop",
       );
       for (const step of deliverySteps) {
         assert.deepEqual(
@@ -6834,6 +6852,37 @@ try {
     assert.equal(failureDetails.result?.status, "failed");
     assert.equal(runDetails(failure).output?.text ?? "", "ERROR_PARTIAL_LITERAL");
     assert.equal(runDetails(failure).result?.error, "CONTROLLED_MODEL_FAILURE");
+    // Completed run remains warm-resident and renders "idle (warm-resident)".
+    const longInspect = await call(
+      "agent_runs",
+      { action: "inspect", id: runDetails(long).id.slice(0, 8) },
+      "inspect-completed-prefix",
+    );
+    assert.equal(runDetails(longInspect).id, runDetails(long).id);
+    if (runDetails(longInspect).process?.live === true) {
+      const longText = longInspect.content
+        .map((block) => (block.type === "text" ? block.text : ""))
+        .join("\n");
+      assert.equal(runDetails(longInspect).process?.state, "idle (warm-resident)");
+      assert.match(longText, /completed; admission admitted; idle \(warm-resident\)\./);
+      assert.doesNotMatch(longText, /process live\./);
+    }
+    // Terminal failed run exits promptly rather than staying warm-resident for 5 minutes.
+    const failedActor = readActorIdentity(runDir(failureDetails.id));
+    await until(
+      () =>
+        fs.existsSync(path.join(runDir(failureDetails.id), `shutdown-${failedActor.token}.json`)) &&
+        fs.existsSync(path.join(runDir(failureDetails.id), `exit-${failedActor.token}.json`)),
+      "failed child actor writes shutdown and exit receipts promptly",
+    );
+    const failedInspect = await call(
+      "agent_runs",
+      { action: "inspect", id: failureDetails.id.slice(0, 8) },
+      "inspect-failed-exited",
+    );
+    assert.equal(runDetails(failedInspect).process?.live, false);
+    assert.equal(runDetails(failedInspect).process?.state, "exited");
+    assert.equal(runDetails(failedInspect).process?.exitKnown, true);
     assert.match(
       completionNotice(failureDetails.id),
       /: failed\.[\s\S]*CONTROLLED_MODEL_FAILURE/,

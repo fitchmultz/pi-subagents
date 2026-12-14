@@ -25,6 +25,7 @@ import {
   launchAt,
   list,
   read,
+  resolveRunId,
   runDirectory,
   successor,
 } from "./storage.ts";
@@ -470,15 +471,16 @@ export async function executeOwnerRuns(
   if (input.id === undefined) {
     throw new Error("id is required.");
   }
+  const resolvedId = resolveRunId(base, input.id);
   if (
     input.action === "continue" &&
     ownerCtx.continueSaved !== undefined &&
-    !fs.existsSync(path.join(runDirectory(base, input.id), "launch.json"))
+    !fs.existsSync(path.join(runDirectory(base, resolvedId), "launch.json"))
   ) {
     signal.throwIfAborted();
-    return ownerCtx.continueSaved({ ...input, id: input.id }, signal);
+    return ownerCtx.continueSaved({ ...input, id: resolvedId }, signal);
   }
-  const original = launchAt(base, input.id, owner);
+  const original = launchAt(base, resolvedId, owner);
   if (input.action === "inspect") {
     return renderInspection(base, original, ctx, input);
   }

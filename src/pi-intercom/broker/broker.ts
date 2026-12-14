@@ -43,6 +43,23 @@ import { errorMessage, isRecord, type UnknownRecord } from "../../shared/unknown
 
 const PID_PATH = join(getBrokerRuntimeDir(), "broker.pid");
 
+function resolvedWorkingOnUpdatedAt(
+  msg: UnknownRecord,
+  previous: SessionInfo,
+): number | null | undefined {
+  if (msg.workingOn === null) {
+    return null;
+  }
+  if (
+    typeof msg.workingOn === "string" &&
+    msg.workingOnUpdatedAt === undefined &&
+    (previous.workingOn !== msg.workingOn || previous.workingOnUpdatedAt === undefined)
+  ) {
+    return Date.now();
+  }
+  return undefined;
+}
+
 async function publishWithoutHandoff(
   publication: BrokerPublication,
   previous?: Awaited<ReturnType<typeof takeoverOwner>>,
@@ -480,6 +497,7 @@ class IntercomBroker {
       "gitRepo",
       "gitBranch",
       "workingOn",
+      "workingOnUpdatedAt",
       "applicationGuard",
     ]) {
       if (msg[key] !== undefined) {
@@ -493,10 +511,17 @@ class IntercomBroker {
       "gitRepo",
       "gitBranch",
       "workingOn",
+      "workingOnUpdatedAt",
     ]) {
       if (msg[key] === null) {
         delete update[key];
       }
+    }
+    const updatedAt = resolvedWorkingOnUpdatedAt(msg, session.info);
+    if (updatedAt === null) {
+      delete update.workingOnUpdatedAt;
+    } else if (updatedAt !== undefined) {
+      update.workingOnUpdatedAt = updatedAt;
     }
     const nextInfo = normalizeSessionInfo(update);
     if (!nextInfo) {

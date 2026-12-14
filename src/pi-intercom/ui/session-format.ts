@@ -104,10 +104,15 @@ function gitContext(session: SessionInfo): string {
   }
   return branch !== undefined ? ` · git: branch:${branch}` : "";
 }
-function workingOnTag(session: SessionInfo): string | undefined {
-  return session.workingOn !== undefined && session.workingOn !== ""
-    ? `working_on:${session.workingOn}`
-    : undefined;
+function workingOnTag(session: SessionInfo, now: number): string | undefined {
+  if (session.workingOn === undefined || session.workingOn === "") {
+    return undefined;
+  }
+  const claimAge =
+    typeof session.workingOnUpdatedAt === "number" && session.workingOnUpdatedAt > 0
+      ? ` (${formatDuration(Math.max(0, Math.floor((now - session.workingOnUpdatedAt) / 1000)))})`
+      : "";
+  return `working_on:${session.workingOn}${claimAge}`;
 }
 function row(session: SessionInfo, options: RowOptions): string {
   const at = options.device === undefined ? "" : `@${options.device}`;
@@ -121,7 +126,7 @@ function row(session: SessionInfo, options: RowOptions): string {
     location(session, options),
     session.status,
     duplicate ? `target:${target}` : undefined,
-    workingOnTag(session),
+    workingOnTag(session, options.now),
     ...healthTags(session, options.now),
   ].filter((tag): tag is string => tag !== undefined && tag !== "");
   const suffix = tags.length > 0 ? ` [${tags.join(", ")}]` : "";

@@ -132,14 +132,30 @@ function receiptResult(result: Result | undefined) {
   };
 }
 
-function processView(base: string, launch: Launch, observed?: ReadonlyMap<string, boolean>) {
+type ProcessState = "running" | "idle (warm-resident)" | "exited";
+
+function processState(live: boolean, result: Result | undefined): ProcessState {
+  if (!live) {
+    return "exited";
+  }
+  return result !== undefined ? "idle (warm-resident)" : "running";
+}
+
+function processView(
+  base: string,
+  launch: Launch,
+  result: Result | undefined,
+  observed?: ReadonlyMap<string, boolean>,
+) {
   const identity = actor(base, launch);
   const exit = identity ? exitReceipt(identity.directory, identity) : undefined;
+  const live =
+    identity !== undefined &&
+    exit === undefined &&
+    (localActorAlive(identity) ?? observed?.get(actorKey(identity)) ?? alive(identity));
   return {
-    live:
-      identity !== undefined &&
-      exit === undefined &&
-      (localActorAlive(identity) ?? observed?.get(actorKey(identity)) ?? alive(identity)),
+    live,
+    state: processState(live, result),
     exit: exit ?? null,
     exitKnown: exit !== undefined,
   };
@@ -214,7 +230,7 @@ function metadata(
   },
 ): Omit<RunView, "output"> {
   const directory = runDirectory(base, launch.id);
-  const process = processView(base, launch, options.observed);
+  const process = processView(base, launch, result, options.observed);
   const outputFile = path.join(directory, "output.txt");
   const admission = runAdmission(base, launch);
   const state = runState(result, admission);
@@ -435,6 +451,13 @@ function escalationLines(escalation: Escalation | undefined): string[] {
       ];
 }
 
+function processSummaryText(details: RunView): string {
+  if (!details.process.live) {
+    return "process not observed live";
+  }
+  return details.result !== undefined ? "idle (warm-resident)" : "process live";
+}
+
 function resultText(details: RunView, sectionLines: readonly string[]): string {
   const page = details.output;
   const suffix =
@@ -445,7 +468,7 @@ function resultText(details: RunView, sectionLines: readonly string[]): string {
     .map((command) => `  ${command.id}: ${command.state} at ${utc(command.at)}`)
     .join("\n");
   return [
-    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; process ${details.process.live ? "live" : "not observed live"}.`,
+    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummaryText(details)}.`,
     identityText(details),
     ...sectionLines,
     ...waitingLines(details.waiting),

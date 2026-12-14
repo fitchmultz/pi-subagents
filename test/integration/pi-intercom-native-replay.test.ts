@@ -3924,8 +3924,8 @@ nodeTest(
     assert.equal(claimed.content[0]?.text, "Updated workingOn claim: PSA-203 session visibility");
     assert.equal(at(claimed, "details", "workingOn"), "PSA-203 session visibility");
     await waitFor(
-      async () => (await listAsPlain()).includes("working_on:PSA-203 session visibility,"),
-      "claimed workingOn visible in peer list",
+      async () => /working_on:PSA-203 session visibility \(\d+[smh]\),/.test(await listAsPlain()),
+      "claimed workingOn with claim age visible in peer list",
     );
     assert.equal(plainPeer.faux.state.callCount, 0, "claim must not wake idle peers");
     assert.equal(detachedPeer.faux.state.callCount, 0, "claim must not wake idle peers");
@@ -3936,16 +3936,17 @@ nodeTest(
       message: `  ${boundary}\n`,
     });
     assert.equal(updated.content[0]?.text, `Updated workingOn claim: ${boundary}`);
+    const updatedPattern = new RegExp(`working_on:${boundary} \\(\\d+[smh]\\),`);
     await waitFor(
-      async () => (await listAsPlain()).includes(`working_on:${boundary},`),
-      "updated workingOn visible in peer list",
+      async () => updatedPattern.test(await listAsPlain()),
+      "updated workingOn with claim age visible in peer list",
     );
 
     await assert.rejects(
       executeIntercom(branchPeer, { action: "claim", message: `x${boundary}` }),
       /shorten.*256 UTF-16/i,
     );
-    assert.ok((await listAsPlain()).includes(`working_on:${boundary},`));
+    assert.match(await listAsPlain(), updatedPattern);
 
     const cleared = await executeIntercom(branchPeer, { action: "claim", message: "" });
     assert.equal(cleared.content[0]?.text, "Cleared workingOn claim.");
@@ -3962,8 +3963,8 @@ nodeTest(
       message: "Temporary detached task",
     });
     await waitFor(
-      async () => (await listAsPlain()).includes("working_on:Temporary detached task,"),
-      "detached peer workingOn visible before disconnect",
+      async () => /working_on:Temporary detached task \(\d+[smh]\),/.test(await listAsPlain()),
+      "detached peer workingOn with claim age visible before disconnect",
     );
     await detachedPeer.dispose();
     await waitFor(

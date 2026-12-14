@@ -1,9 +1,29 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  SessionCompactEvent,
+} from "@earendil-works/pi-coding-agent";
 import type { IntercomLifecycle } from "./lifecycle.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
 import { inboundIdFromCustomMessage } from "./message-format.ts";
+import { isRecord } from "./validation.ts";
+
+function isExplicitContextReset(event: SessionCompactEvent): boolean {
+  if (event.reason === "manual") {
+    return true;
+  }
+  const details = event.compactionEntry.details;
+  if (!isRecord(details)) {
+    return false;
+  }
+  if (details.kind === "explicit") {
+    return true;
+  }
+  const posthorse = details.posthorse;
+  return isRecord(posthorse) && posthorse.kind === "explicit";
+}
 // The native lifecycle orchestrator explicitly owns these transitions, not other owner operations.
 type Lifecycle = Readonly<
   Pick<
@@ -23,6 +43,7 @@ type Lifecycle = Readonly<
     | "syncTurnError"
     | "toolEnd"
     | "toolStart"
+    | "workingOn"
   >
 >;
 type Connection = Readonly<
@@ -31,6 +52,7 @@ type Connection = Readonly<
     | "active"
     | "clearTimers"
     | "refreshGitContext"
+    | "setWorkingOn"
     | "shutdown"
     | "start"
     | "syncIdentity"
@@ -115,6 +137,15 @@ export class IntercomSessionEvents {
         journal.reconcileConsumed(ctx, true);
         connection.syncStatus();
         connection.refreshGitContext();
+      }
+    });
+    this.pi.on("session_compact", (event, ctx) => {
+      if (
+        lifecycle.live(ctx) &&
+        isExplicitContextReset(event) &&
+        lifecycle.workingOn !== undefined
+      ) {
+        connection.setWorkingOn(undefined);
       }
     });
     this.pi.on("model_select", (event, ctx) => {

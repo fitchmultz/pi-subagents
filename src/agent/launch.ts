@@ -14,7 +14,7 @@ import {
   hasHostedDeadline,
   type ReasoningModel,
 } from "./persistent.ts";
-import { preflight, selectedModel, type ModelContext } from "./preflight.ts";
+import { nativeModelThinking, preflight, selectedModel, type ModelContext } from "./preflight.ts";
 import { generation, parkedFile } from "./generation.ts";
 import { pendingCwdMove } from "./run-state.ts";
 import { actor, inspectActorClaim, possiblyLive } from "./process.ts";
@@ -203,7 +203,21 @@ async function selectLaunchModel(
 ) {
   const { input, context, defaultModel, defaultThinking, thinking } = options;
   if (sameDirectory(target.cwd, context.cwd) && target.trusted === context.isProjectTrusted()) {
-    return selectedModel(options, context, sdk);
+    const settings = sdk.SettingsManager.create(target.cwd, target.agentDir, {
+      projectTrusted: target.trusted,
+    });
+    return selectedModel(
+      {
+        input,
+        defaultModel,
+        defaultThinking,
+        thinking: nativeModelThinking(context.model, thinking, (provider, id) =>
+          settings.getModelThinkingLevel(provider, id),
+        ),
+      },
+      context,
+      sdk,
+    );
   }
   return preflight(
     target,

@@ -34,6 +34,7 @@ export type RemoteSession = Pick<
   | "gitRepo"
   | "gitBranch"
   | "workingOn"
+  | "workingOnUpdatedAt"
   | "status"
   | "startedAt"
   | "lastSeen"
@@ -96,6 +97,7 @@ function listed(session: SessionInfo): RemoteSession {
     gitRepo: session.gitRepo,
     gitBranch: session.gitBranch,
     workingOn: session.workingOn,
+    workingOnUpdatedAt: session.workingOnUpdatedAt,
     status: session.status,
     startedAt: session.startedAt,
     lastSeen: session.lastSeen,

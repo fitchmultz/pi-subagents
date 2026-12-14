@@ -119,6 +119,40 @@ export function runDirectory(base: string, id: string): string {
   return path.join(base, safeId(id));
 }
 
+const MIN_RUN_PREFIX_HEX = 8;
+
+export function isHexRunPrefix(id: string): boolean {
+  return (
+    /^[0-9a-fA-F][0-9a-fA-F-]*$/.test(id) && id.replaceAll("-", "").length >= MIN_RUN_PREFIX_HEX
+  );
+}
+
+export function resolveRunId(base: string, id: string): string {
+  safeId(id);
+  if (
+    fs.lstatSync(path.join(runDirectory(base, id), "launch.json"), { throwIfNoEntry: false }) !==
+    undefined
+  ) {
+    return id;
+  }
+  if (!isHexRunPrefix(id)) {
+    return id;
+  }
+  const prefix = id.toLowerCase();
+  const matches = list(base).filter((candidate) => candidate.toLowerCase().startsWith(prefix));
+  const [match] = matches;
+  if (matches.length === 1 && match !== undefined) {
+    return match;
+  }
+  if (matches.length > 1) {
+    const sorted = matches.toSorted();
+    throw new Error(
+      `Ambiguous run ID prefix ${JSON.stringify(id)}; matches ${sorted.length} runs: ${sorted.join(", ")}. Pass a longer prefix or the full run UUID.`,
+    );
+  }
+  return id;
+}
+
 export function savedLaunch(base: string, id: string, owner: string): Launch {
   const launch = read(path.join(runDirectory(base, id), "launch.json"), launchSchema);
   if (!launch || launch.id !== id || launch.owner !== owner) {

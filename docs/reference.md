@@ -472,7 +472,7 @@ Attachment publishes durable ownership before ordinary session startup returns.
 Retained completion recovery runs about 200 ms later or on an explicit
 reconciliation, not on the awaited startup path. That delay is not a delivery
 deadline. A short-lived main may exit before recovery, and a prompt started
-immediately after startup may receive the recovered backlog as steering input.
+immediately after startup may receive the recovered backlog as follow-up input.
 Managed launchers still gate attachment on accepted host readiness.
 One session has one live main: a startup that finds another live main's attachment
 record refuses to attach instead of overwriting it, so the owning main keeps its
@@ -502,9 +502,9 @@ directory, a stop or a deferred run starts a scan. A one-second recovery check
 rechecks the directory for changes even when a control pipe handles parent death.
 Without a watch, actors poll every 100 ms as before.
 
-Completion notices use steering, not follow-up delivery. A busy parent receives
-results at the next native tool boundary; it need not finish its task first.
-An idle backlog is published before one wakeup.
+Routine completion notices use follow-up delivery so a busy parent finishes its
+current tool chain before reading them (Overseer checkpoint escalations still
+use steering). An idle backlog is published before one wakeup.
 This avoids separately deferred settlement wakeups replaying the same result.
 New-runtime backlogs are sorted by completion time, then launch time and ID—not
 directory order. A later scan cannot reorder messages already admitted to Pi.

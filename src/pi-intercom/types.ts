@@ -29,6 +29,7 @@ export interface SessionInfo {
   readonly gitRepo?: string | undefined;
   readonly gitBranch?: string | undefined;
   readonly workingOn?: string | undefined;
+  readonly workingOnUpdatedAt?: number | undefined;
   readonly rootSessionId?: string | undefined;
   readonly parentSessionId?: string | undefined;
   readonly incarnation?: string | undefined;
@@ -162,9 +163,12 @@ export function isMessage(value: unknown): value is Message {
 
 function validSessionHealth(session: Readonly<Record<string, unknown>>): boolean {
   return (
-    [session.startedAt, session.lastSeen, session.lastIntercomActivity].every(
-      optionalFiniteNumber,
-    ) && optionalTurnError(session.lastTurnError)
+    [
+      session.startedAt,
+      session.lastSeen,
+      session.lastIntercomActivity,
+      session.workingOnUpdatedAt,
+    ].every(optionalFiniteNumber) && optionalTurnError(session.lastTurnError)
   );
 }
 

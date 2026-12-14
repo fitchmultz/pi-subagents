@@ -29,6 +29,7 @@ type Lifecycle = Pick<
   | "registration"
   | "status"
   | "workingOn"
+  | "workingOnUpdatedAt"
 > &
   Pick<Readonly<IntercomLifecycle>, "setWorkingOn" | "snapshot" | "transport" | "updateGitContext">;
 
@@ -168,6 +169,7 @@ export class IntercomConnection {
       ...health,
       lastTurnError: health.lastTurnError ?? null,
       workingOn: this.lifecycle.workingOn ?? null,
+      workingOnUpdatedAt: this.lifecycle.workingOnUpdatedAt ?? null,
       ...(git !== undefined ? { cwd: git.cwd, projectId: git.projectId } : {}),
       gitRepo: git?.gitRepo ?? null,
       gitBranch: git?.gitBranch ?? null,
@@ -192,7 +194,10 @@ export class IntercomConnection {
   setWorkingOn(value: string | undefined): void {
     this.lifecycle.setWorkingOn(value);
     if (this.client && this.lifecycle.live()) {
-      this.client.updatePresence({ workingOn: value ?? null });
+      this.client.updatePresence({
+        workingOn: value ?? null,
+        workingOnUpdatedAt: this.lifecycle.workingOnUpdatedAt ?? null,
+      });
     }
   }
   refreshGitContext(): void {
@@ -261,7 +266,14 @@ export class IntercomConnection {
       cwd: git?.cwd ?? this.lifecycle.currentCwd(ctx),
       model: ctx.model?.id ?? "unknown",
       ...(git !== undefined ? git : {}),
-      ...(this.lifecycle.workingOn !== undefined ? { workingOn: this.lifecycle.workingOn } : {}),
+      ...(this.lifecycle.workingOn !== undefined
+        ? {
+            workingOn: this.lifecycle.workingOn,
+            ...(this.lifecycle.workingOnUpdatedAt !== undefined
+              ? { workingOnUpdatedAt: this.lifecycle.workingOnUpdatedAt }
+              : {}),
+          }
+        : {}),
       status: this.lifecycle.status(),
       ...(this.lifecycle.lastTurnError !== undefined
         ? { lastTurnError: this.lifecycle.lastTurnError }

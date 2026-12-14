@@ -1,22 +1,19 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
-import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
+import { getDeferredEntries } from "../shared/session-entries.ts";
 import {
   commandSchema,
   STOP_ESCALATION_TIMEOUT_MS,
-  type AccountingState,
   type Command,
   type Launch,
-  type Result,
 } from "./contracts.ts";
 import { commandIdentity, withRuntime, read, runDirectory, savedLaunch, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadHostAI, type loadSDK, selectWorkerSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
-import { accountingFields, settledReply, UsageIndex } from "./usage.ts";
+import { UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
 import { childRuntime } from "./child-runtime.ts";
 import {
@@ -31,99 +28,10 @@ import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import { parkedToken, recordWakeFailure } from "./generation.ts";
-import { runCommandFenced, runOutcome } from "./run-state.ts";
+import { runCommandFenced } from "./run-state.ts";
 import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
-
-function output(message: AssistantMessage | undefined): string {
-  return (
-    message?.content
-      .filter((block) => block.type === "text")
-      .map((block) => block.text)
-      .join("\n") ?? ""
-  );
-}
-
-interface EndedRun {
-  readonly session: AgentSession;
-  readonly baseline: ReadonlySet<string>;
-  readonly accounting: UsageIndex;
-  readonly stopping: boolean;
-  readonly error?: string | undefined;
-}
-
-function usage(
-  launch: Launch,
-  run: EndedRun,
-  reply: ReturnType<typeof settledReply>,
-): AccountingState {
-  const terminal = reply?.id;
-  const trailingUsage = reply?.trailingUsage ?? [];
-  try {
-    return {
-      kind: "verified",
-      ...run.accounting.read(launch, run.baseline, terminal, trailingUsage),
-      terminalEntryId: terminal,
-    };
-  } catch (error) {
-    return terminal === undefined
-      ? { kind: "unavailable", error: errorText(error), terminalEntryId: undefined }
-      : {
-          kind: "pending",
-          error: errorText(error),
-          pending: {
-            terminalCandidate: terminal,
-            baseline: [...run.baseline],
-            ...(trailingUsage.length > 0 ? { trailingUsage } : {}),
-          },
-        };
-  }
-}
-
-function saveTerminalResult(base: string, launch: Launch, stopping: boolean, error: string): void {
-  const directory = runDirectory(base, launch.id);
-  if (fs.existsSync(path.join(directory, "result.json"))) {
-    return;
-  }
-  write(path.join(directory, "result.json"), {
-    id: launch.id,
-    owner: launch.owner,
-    status: stopping ? "stopped" : "failed",
-    endedAt: Date.now(),
-    error,
-  });
-  if (!fs.existsSync(path.join(directory, "output.txt"))) {
-    fs.writeFileSync(path.join(directory, "output.txt"), "", { mode: 0o600 });
-  }
-}
-
-function captureResult(launch: Launch, run: EndedRun): { result: Result; output: string } {
-  const terminal = settledReply(getDeferredBranch(run.session.sessionManager), run.baseline);
-  const message = terminal?.message;
-  const result: Result = {
-    id: launch.id,
-    owner: launch.owner,
-    ...runOutcome(run.stopping, message, run.error),
-    endedAt: Date.now(),
-    ...accountingFields(usage(launch, run, terminal)),
-  };
-  return { result, output: output(message) };
-}
-
-function saveResult(
-  base: string,
-  settled: ReturnType<typeof captureResult>,
-  changedFiles: string[] | undefined,
-): void {
-  const directory = runDirectory(base, settled.result.id);
-  fs.writeFileSync(path.join(directory, "output.txt"), settled.output, {
-    mode: 0o600,
-  });
-  write(path.join(directory, "result.json"), {
-    ...settled.result,
-    ...(changedFiles !== undefined ? { changedFiles } : {}),
-  });
-}
+import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
 
 function observeNativeTurn(session: AgentSession, onSettled: () => void) {
   let settled: PromiseWithResolvers<undefined> | undefined;
@@ -180,6 +88,7 @@ class Actor {
   private stopPhase: StopPhase = { kind: "active" };
   private readonly stoppingController = new AbortController();
   private disposing = false;
+  private exitWhenIdle = false;
   private nextParentCheck = 0;
   private parkOutcome: ParkOutcome = "resident";
   private readonly parent: ParentCheck;
@@ -225,6 +134,9 @@ class Actor {
   }
   private get stopping(): boolean {
     return this.stopPhase.kind === "stopping";
+  }
+  private get exiting(): boolean {
+    return this.stopping || this.exitWhenIdle;
   }
   private get actor(): LiveActor | undefined {
     return this.phase.kind === "live" ? this.phase.actor : undefined;
@@ -291,11 +203,31 @@ class Actor {
     this.work = { kind: "running", launch, task: observed };
     actor.observation.working(true);
   }
+  private requestExitWhenIdle(): void {
+    if (this.exitWhenIdle) {
+      return;
+    }
+    this.exitWhenIdle = true;
+    this.wake.raise();
+    if (!this.stopping) {
+      write(path.join(this.dir, `stopping-${this.token}.json`), { at: Date.now() });
+    }
+  }
+  private publishRunResult(
+    settled: ReturnType<typeof captureResult>,
+    changedFiles: string[] | undefined,
+  ): void {
+    if (settled.terminalFailure) {
+      this.requestExitWhenIdle();
+    }
+    saveResult(this.base, settled, changedFiles);
+  }
   /** A run whose own save failed still ends with a terminal result and a recorded fault. */
   private observeBrokenRun(launch: Launch, error: unknown): void {
     this.errors.push(errorText(error));
     process.exitCode = 1;
     try {
+      this.requestExitWhenIdle();
       saveTerminalResult(this.base, launch, this.stopping, errorText(error));
     } catch (failure) {
       this.errors.push(errorText(failure));
@@ -457,7 +389,7 @@ class Actor {
       stopTelemetry?.();
       stopTelemetry = undefined;
       const changedFiles = await this.sentinel.changedFiles(context.pi, context.ctx);
-      saveResult(this.base, settled, changedFiles);
+      this.publishRunResult(settled, changedFiles);
     } finally {
       nativeTurn.close();
       stopTelemetry?.();
@@ -492,7 +424,7 @@ class Actor {
     }
     if (
       command.action === "run" &&
-      (this.stopping || this.work.kind === "running" || !session.isIdle)
+      (this.exiting || this.work.kind === "running" || !session.isIdle)
     ) {
       this.deferredRun = true;
       return;
@@ -595,7 +527,7 @@ class Actor {
       // One observation at a time; a slow one keeps the regular schedule.
       this.parent.check().catch((error: unknown) => this.errors.push(errorText(error)));
     }
-    return this.stopping && this.work.kind === "idle" && (this.actor?.session.isIdle ?? true);
+    return this.exiting && this.work.kind === "idle" && (this.actor?.session.isIdle ?? true);
   }
   /** Durable command readiness, not elapsed time, defines admission. */
   private async admitCommands(runtime: Runtime, parked: Parking): Promise<void> {
@@ -606,14 +538,14 @@ class Actor {
       while (!this.shouldExit()) {
         // Each liveness tick also rechecks the directory for change hints the OS dropped.
         const watch = commands.ensure();
-        if ((this.wake.take() || this.deferredRun || watch !== "watching") && !this.stopping) {
+        if ((this.wake.take() || this.deferredRun || watch !== "watching") && !this.exiting) {
           this.deferredRun = false;
           this.pending().forEach((command) => this.accept(command));
         }
         if (await this.park(runtime, parked)) {
           return;
         }
-        const polling = this.deferredRun || this.stopping || watch === "unwatched";
+        const polling = this.deferredRun || this.exiting || watch === "unwatched";
         const tick = Math.max(1, this.nextParentCheck - performance.now());
         await this.wake.sleep(polling ? 100 : tick);
       }
@@ -636,14 +568,14 @@ class Actor {
       this.parkOutcome = await parked.park(runtime, {
         signal: owner.signal,
         pi: actor?.context.pi,
-        busy: this.stopping || this.work.kind === "running" || actor?.observation.watched === true,
+        busy: this.exiting || this.work.kind === "running" || actor?.observation.watched === true,
         // Raced commands and viewers keep this actor resident; the loop admits after release.
         quiet: () => {
           const queued = this.pending().some((command) => this.commandLaunch(command));
           if (queued) {
             this.wake.raise();
           }
-          const idle = this.work.kind === "idle" && !this.stopping;
+          const idle = this.work.kind === "idle" && !this.exiting;
           return !queued && idle && actor?.observation.watched !== true;
         },
         errors: this.errors,

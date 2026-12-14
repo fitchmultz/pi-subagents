@@ -436,6 +436,44 @@ nodeTest(
 );
 
 nodeTest(
+  "formatSessionListSections appends formatted claim age when workingOnUpdatedAt is present",
+  (t) => {
+    const now = 1_000_000_000;
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const listing = formatSessionListSections(
+      [
+        {
+          id: "aaaaaaaa-1111",
+          name: "recent-peer",
+          cwd: "/worktrees/a",
+          model: "fixture",
+          workingOn: "fixing auth",
+          workingOnUpdatedAt: now - 15 * 60_000,
+          status: "idle",
+          lastSeen: now - 2_000,
+          lastIntercomActivity: 0,
+        },
+        {
+          id: "bbbbbbbb-1111",
+          name: "stale-peer",
+          cwd: "/worktrees/b",
+          model: "fixture",
+          workingOn: "old migration",
+          workingOnUpdatedAt: now - 2 * 3_600_000,
+          status: "idle",
+          lastSeen: now - 3_000,
+          lastIntercomActivity: 0,
+        },
+      ],
+      "aaaaaaaa-1111",
+    );
+
+    assert.match(listing, /working_on:fixing auth \(15m\), state:idle/);
+    assert.match(listing, /working_on:old migration \(2h\), state:idle/);
+  },
+);
+
+nodeTest(
   "formatDeviceListings prints one block per device: name@device rows, no sessions, each failure",
   () => {
     // A fixed device clock far from this machine's: ages must come from the device's `now`.

@@ -196,6 +196,24 @@ function resolveExplicitModel(
   );
 }
 
+function sameModel(
+  left: { readonly provider: string; readonly id: string } | undefined,
+  right: { readonly provider: string; readonly id: string },
+): boolean {
+  return left !== undefined && left.provider === right.provider && left.id === right.id;
+}
+
+export function nativeModelThinking(
+  parent: { readonly provider: string; readonly id: string } | undefined,
+  parentThinking: ThinkingLevel,
+  lookup: (provider: string, modelId: string) => ThinkingLevel | undefined,
+): (model: NonNullable<ModelContext["model"]>) => ThinkingLevel {
+  return (model) =>
+    sameModel(parent, model)
+      ? parentThinking
+      : (lookup(model.provider, model.id) ?? parentThinking);
+}
+
 export function selectedModel(
   options: {
     input: ModelInput;
@@ -407,7 +425,16 @@ async function resolveChoice(
   }
   const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
   const model = choice.parent && modelRegistry.find(choice.parent.provider, choice.parent.id);
-  const chosen = selectedModel(choice, { model, modelRegistry }, sdk);
+  const chosen = selectedModel(
+    {
+      ...choice,
+      thinking: nativeModelThinking(choice.parent, choice.thinking, (provider, id) =>
+        services.settingsManager.getModelThinkingLevel(provider, id),
+      ),
+    },
+    { model, modelRegistry },
+    sdk,
+  );
   return { model: reasoningSnapshot(chosen.model), thinking: chosen.thinking };
 }
 

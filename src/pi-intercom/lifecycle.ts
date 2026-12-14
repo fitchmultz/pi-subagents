@@ -50,6 +50,7 @@ export class IntercomLifecycle {
   private applicationGuard: string | undefined;
   private turnError: string | undefined;
   private workingOnText: string | undefined;
+  private workingOnAt: number | undefined;
   private git: SessionGitContext | undefined;
   private running = false;
   private activity = 0;
@@ -74,8 +75,12 @@ export class IntercomLifecycle {
   get workingOn(): string | undefined {
     return this.workingOnText;
   }
+  get workingOnUpdatedAt(): number | undefined {
+    return this.workingOnAt;
+  }
   setWorkingOn(value: string | undefined): void {
     this.workingOnText = value;
+    this.workingOnAt = value === undefined ? undefined : Date.now();
   }
   currentCwd(ctx: ExtensionContext): string {
     const request: {
@@ -200,6 +205,7 @@ export class IntercomLifecycle {
     };
     this.applicationGuard = undefined;
     this.workingOnText = undefined;
+    this.workingOnAt = undefined;
     this.git = undefined;
     this.model = ctx.model?.id ?? "unknown";
     this.syncTurnError(ctx);
@@ -241,6 +247,7 @@ export class IntercomLifecycle {
     this.state = { kind: "inactive", epoch: this.state.epoch };
     this.turnError = undefined;
     this.workingOnText = undefined;
+    this.workingOnAt = undefined;
     this.git = undefined;
   }
   live(
@@ -336,7 +343,12 @@ export class IntercomLifecycle {
       applicationGuard: this.applicationGuard,
       ...git,
       model: this.model,
-      ...(this.workingOnText !== undefined ? { workingOn: this.workingOnText } : {}),
+      ...(this.workingOnText !== undefined
+        ? {
+            workingOn: this.workingOnText,
+            ...(this.workingOnAt !== undefined ? { workingOnUpdatedAt: this.workingOnAt } : {}),
+          }
+        : {}),
       lastSeen: Date.now(),
       status: this.status(),
       ...this.health(),
