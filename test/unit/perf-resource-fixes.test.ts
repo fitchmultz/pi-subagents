@@ -315,7 +315,7 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
   );
 
   nodeIt(
-    "IntercomSessionEvents skips git refresh and delivery timer when settled cleanly without mutating tools",
+    "IntercomSessionEvents refreshes git context on settlement while skipping empty delivery timers",
     async (t) => {
       const cwd = makeTempDir(t, "ps-events-settled-");
       let gitRefreshes = 0;
@@ -399,24 +399,8 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
         isError: false,
       });
       await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
-      assert.equal(gitRefreshes, 0, "read-only turn must not refresh git context");
+      assert.equal(gitRefreshes, 1, "settlement still detects external branch switches");
       assert.equal(schedules, 0, "empty queue must not arm delivery.schedule(0)");
-
-      await native.session.extensionRunner.emit({
-        type: "tool_execution_start",
-        toolCallId: "t2",
-        toolName: "bash",
-        args: {},
-      });
-      await native.session.extensionRunner.emit({
-        type: "tool_execution_end",
-        toolCallId: "t2",
-        toolName: "bash",
-        result: {},
-        isError: false,
-      });
-      await native.session.extensionRunner.emit({ type: "agent_settled", aborted: false });
-      assert.equal(gitRefreshes, 1, "bash turn triggers one git context refresh on settlement");
     },
   );
 
