@@ -256,8 +256,10 @@ class AgentRuntime {
       this.unsubscribeDeferredInventory = subscribeInventory(binding.base, () => {
         this.clearDeferredInventory();
         if (this.attachment.kind === "deferred" && !this.stopping) {
-          void this.awaitAttachment().catch(() => {
-            // Attachment errors are reported via BackgroundReporter.
+          void this.awaitAttachment().catch((error: unknown) => {
+            if (binding.host === undefined) {
+              this.reporter.report(undefined, `Agent runtime attachment: ${errorText(error)}`);
+            }
           });
         }
       });
