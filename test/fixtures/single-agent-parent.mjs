@@ -4086,7 +4086,8 @@ try {
             type: "toolCall",
             id,
             name: "agent_runs",
-            arguments: { action: "inspect", id: runId ?? "" },
+            // A full inspection consumes the first report. Keep both follow-ups unread.
+            arguments: { action: "inspect", id: runId ?? "", length: 4 },
           },
         ],
         { stopReason: "toolUse" },
