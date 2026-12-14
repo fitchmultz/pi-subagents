@@ -31,6 +31,7 @@ import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import { OverseerController } from "./overseer.ts";
 import { registerAgentsCommand } from "./observe-command.ts";
+import { subscribeInventory } from "./inventory-events.ts";
 import type { CompletionCoordinator, ObserverFactory } from "./completion-coordinator.ts";
 import type { Observer } from "./observe.ts";
 
@@ -95,6 +96,7 @@ class AgentRuntime {
   private attachmentTail: Promise<void> = Promise.resolve();
   private managedAttachment: Promise<void> | undefined;
   private deferredAttachment: Promise<void> | undefined;
+  private unsubscribeDeferredInventory: (() => void) | undefined;
   private warmup: NodeJS.Immediate | undefined;
   private readonly shutdown = new AbortController();
   private readonly child = isChild();
@@ -219,10 +221,15 @@ class AgentRuntime {
     await this.attachmentTail;
     this.checkMain();
   }
+  private clearDeferredInventory(): void {
+    this.unsubscribeDeferredInventory?.();
+    this.unsubscribeDeferredInventory = undefined;
+  }
   private start(context: ExtensionContext, event: SessionStartEvent): Promise<void> | undefined {
     if (this.stopping) {
       return;
     }
+    this.clearDeferredInventory();
     this.reporter.start();
     const { mode } = context;
     const owner = context.sessionManager.getSessionId();
@@ -246,6 +253,14 @@ class AgentRuntime {
       this.completion?.close();
       this.completion = undefined;
       this.attachment = { kind: "deferred", binding };
+      this.unsubscribeDeferredInventory = subscribeInventory(binding.base, () => {
+        this.clearDeferredInventory();
+        if (this.attachment.kind === "deferred" && !this.stopping) {
+          void this.awaitAttachment().catch(() => {
+            // Attachment errors are reported via BackgroundReporter.
+          });
+        }
+      });
       this.scheduleWarmup(mode);
       return undefined;
     }
@@ -286,6 +301,7 @@ class AgentRuntime {
       );
   };
   private async attach(binding: AttachmentBinding): Promise<void> {
+    this.clearDeferredInventory();
     this.completion?.close();
     const attaching: AttachmentState = { kind: "attaching", binding, generation: randomUUID() };
     this.attachment = attaching;
@@ -370,6 +386,7 @@ class AgentRuntime {
     }
   }
   private async dispose(event: SessionShutdownEvent): Promise<void> {
+    this.clearDeferredInventory();
     clearImmediate(this.warmup);
     this.warmup = undefined;
     this.reporter.shutdown();
