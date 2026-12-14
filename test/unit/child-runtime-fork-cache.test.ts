@@ -168,6 +168,12 @@ export default function fixture(pi) {
         { stopReason: "toolUse" },
       );
     }
+    if (prompt === "TRY_CODEMODE" && results.length === 0) {
+      return fauxAssistantMessage(
+        [fauxToolCall("codemode", { code: 'return await tools.read({ path: "probe.txt" })' })],
+        { stopReason: "toolUse" },
+      );
+    }
     if (prompt === "TRY_PROJECT_TOOL" && results.length === 0) {
       return fauxAssistantMessage(
         [fauxToolCall("project_probe", { [projectProbeInput]: "tested" }, { id: "tc-project" })],
@@ -466,9 +472,9 @@ async function runParentTurn(
           {
             name: "codemode",
             builtin: true,
-            factory: sdk.createCodemodeExtension({ mode: "on" }),
+            factory: sdk.createCodemodeExtension(),
           },
-          { name: "tool_search", builtin: true, factory: sdk.createToolSearchExtension() },
+          { name: "tool-search", builtin: true, factory: sdk.createToolSearchExtension() },
           { name: "mcp", builtin: true, factory: sdk.createMcpExtension() },
           ...(jobs ? [{ name: "background-command", builtin: true, factory: jobs }] : []),
           ...(cwdExtension
@@ -633,7 +639,8 @@ interface ScenarioOptions {
   readonly askExposureMode?: "dynamic-ui" | "always-direct" | "parent-only" | undefined;
   readonly reviseParentAsk?: boolean | undefined;
   readonly structuredAsk?: boolean | undefined;
-  readonly codemode?: boolean | undefined;
+  readonly codemode?: "on" | "only";
+  readonly disableToolSearch?: boolean;
   readonly differentProject?: boolean | undefined;
 }
 
@@ -732,11 +739,14 @@ function writeFixtureSettings(
   fs.writeFileSync(
     path.join(agentDir, "settings.json"),
     JSON.stringify({
-      extensions: [fixtureExt],
+      extensions:
+        options.disableToolSearch === true ? [fixtureExt, "-builtin:tool-search"] : [fixtureExt],
       defaultProjectTrust: "always",
       retry: { enabled: false },
       compaction: { enabled: false },
-      defaultTools: options.codemode === true ? ["+tool_search", "+codemode"] : ["+tool_search"],
+      defaultTools:
+        options.codemode === undefined ? ["+tool_search"] : ["+tool_search", "+codemode"],
+      codemode: options.codemode === undefined ? undefined : { mode: options.codemode },
       subagents: {
         toolExposure: {
           exposure_probe: "deferred",
@@ -814,6 +824,9 @@ async function runChildScenario(t: TestContext, options: ScenarioOptions) {
     writeProjectTool(parentCwd, "parentInput");
     writeProjectTool(cwd, "childInput");
   }
+  if (options.prompt === "TRY_CODEMODE") {
+    fs.writeFileSync(path.join(cwd, "probe.txt"), "CHILD_SCRIPT_READ");
+  }
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
   const { logFile, googleApiFile } = writeFixtureSettings(root, agentDir, sdkRoot, options);
@@ -867,13 +880,45 @@ async function runChildScenario(t: TestContext, options: ScenarioOptions) {
 }
 
 nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
+  nodeIt(
+    "honors a disabled tool-search builtin even when defaultTools names its tool",
+    async (t) => {
+      const { childRequests } = await runChildScenario(t, {
+        context: "fresh",
+        provider: "fork-cache-google-generative-ai",
+        model: "gemini-4-neon",
+        prompt: "FRESH_TURN",
+        disableToolSearch: true,
+      });
+      const first = childRequests[0];
+      assert.ok(first !== undefined && first.declared.includes("read"));
+      assert.ok(!first.declared.includes("tool_search"));
+    },
+  );
+
+  nodeIt("keeps direct tools callable through scripts in codemode-only children", async (t) => {
+    const { childRequests, toolResults } = await runChildScenario(t, {
+      context: "fresh",
+      provider: "fork-cache-google-generative-ai",
+      model: "gemini-4-neon",
+      prompt: "TRY_CODEMODE",
+      codemode: "only",
+    });
+    const first = childRequests[0];
+    assert.ok(first !== undefined && first.declared.includes("codemode"));
+    assert.ok(!first.declared.includes("read"));
+    const script = toolResults.find((result) => result.toolName === "codemode");
+    assert.ok(script !== undefined && !script.isError);
+    assert.match(JSON.stringify(script.content), /CHILD_SCRIPT_READ/u);
+  });
+
   nodeIt("keeps matching Codemode declarations without appending their hints again", async (t) => {
     const { parentRequest, childRequests } = await runChildScenario(t, {
       context: "fork",
       provider: "fork-cache-google-generative-ai",
       model: "gemini-4-neon",
       prompt: "CODEMODE_FORK_TURN",
-      codemode: true,
+      codemode: "on",
       reviseParentAsk: true,
       structuredAsk: true,
     });
@@ -1038,7 +1083,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
           prompt: "TRY_DELEGATE_AND_RUNS",
           switchGoogleApi: "between-runs",
           askExposureMode: "parent-only",
-          codemode: true,
+          codemode: "on",
         });
       const first = childRequests[0];
       assert.ok(
@@ -1086,7 +1131,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
           switchGoogleApi: mode,
           askExposureMode: "parent-only",
           reviseParentAsk: true,
-          codemode: true,
+          codemode: "on",
         });
       const first = childRequests[0];
       const fallback = mode === "during-tool" ? childRequests[1] : afterGoogleSwitch;
@@ -1139,7 +1184,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
           switchGoogleApi: "parked",
           legacyFork: true,
           askExposureMode: "parent-only",
-          codemode: true,
+          codemode: "on",
         });
       assert.ok(parentRequest?.askDeclaration !== undefined && afterGoogleSwitch !== undefined);
       assert.ok(parentRemovalRequest !== undefined);
@@ -1163,6 +1208,8 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       });
       const firstRequest = result.childRequests[0];
       assert.ok(firstRequest !== undefined, "expected Turn 1 provider request");
+      assert.ok(firstRequest.declared.includes("tool_search"));
+      assert.ok(firstRequest.declared.includes("read"));
       assert.equal(firstRequest.declared.includes("delegate"), false);
       assert.equal(firstRequest.declared.includes("agent_runs"), false);
       if (result.hostExposes) {
@@ -1230,7 +1277,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       model: "gemini-4-neon",
       prompt: "TRY_DELEGATE_AND_RUNS",
       askExposureMode: "parent-only",
-      codemode: true,
+      codemode: "on",
     });
     const firstChild = result.childRequests[0];
     const parentAsk = result.parentRequest?.askDeclaration;

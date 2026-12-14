@@ -207,7 +207,7 @@ const validSpec = (s: string): boolean => {
 };
 
 type ParentSkepticModule = {
-  readonly attachParentSkeptic: (pi: ExtensionAPI, getState: () => OverseerState) => void;
+  readonly attachParentSkeptic: (pi: ExtensionAPI, getState: () => OverseerState) => () => void;
 };
 
 export class OverseerController {
@@ -217,7 +217,7 @@ export class OverseerController {
     judge: DEFAULT_OVERSEER_JUDGE,
     structuralCheckpoints: false,
   };
-  private skepticAttached = false;
+  private cancelParentChecks: (() => void) | undefined;
   private skepticPromise: Promise<void> | undefined;
   private readonly pi: ExtensionAPI;
   private readonly attachedBase: (() => string | undefined) | undefined;
@@ -235,15 +235,12 @@ export class OverseerController {
   }
 
   private ensureParentSkeptic(): Promise<void> {
-    if (this.skepticAttached || !this.state.enabled || this.state.judge === "off") {
+    if (!this.state.enabled || this.state.judge === "off") {
       return Promise.resolve();
     }
     this.skepticPromise ??= (async () => {
       const { attachParentSkeptic } = await this.loadParentSkeptic();
-      if (!this.skepticAttached) {
-        this.skepticAttached = true;
-        attachParentSkeptic(this.pi, () => this.state);
-      }
+      this.cancelParentChecks = attachParentSkeptic(this.pi, () => this.state);
     })();
     return this.skepticPromise;
   }
@@ -292,8 +289,15 @@ export class OverseerController {
     );
   }
 
+  private setState(next: OverseerState): void {
+    this.state = next;
+    if (!next.enabled || next.judge === "off") {
+      this.cancelParentChecks?.();
+    }
+  }
+
   private sync(ctx: ExtensionContext): Promise<void> | undefined {
-    this.state = branchState(this.pi, ctx);
+    this.setState(branchState(this.pi, ctx));
     this.render(ctx);
     this.publishIfAttached({ force: false, notify: false });
     if (this.state.enabled && this.state.judge !== "off") {
@@ -303,7 +307,7 @@ export class OverseerController {
   }
 
   private save(next: OverseerState, ctx: ExtensionContext): void {
-    this.state = next;
+    this.setState(next);
     this.pi.appendEntry(OVERSEER_ENTRY_TYPE, {
       version: 1 as const,
       enabled: next.enabled,

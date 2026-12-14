@@ -366,8 +366,8 @@ export function childServiceOptions(
   const jobs = backgroundCommands(sdk);
   const cwdExtension = changeWorkingDirExtension(sdk);
   const extensionFactories: InlineExtension[] = [
-    { name: "codemode", builtin: true, factory: sdk.createCodemodeExtension({ mode: "on" }) },
-    { name: "tool_search", builtin: true, factory: sdk.createToolSearchExtension() },
+    { name: "codemode", builtin: true, factory: sdk.createCodemodeExtension() },
+    { name: "tool-search", builtin: true, factory: sdk.createToolSearchExtension() },
     { name: "mcp", builtin: true, factory: sdk.createMcpExtension() },
   ];
   if (jobs) {

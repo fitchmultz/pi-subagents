@@ -4,8 +4,15 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import {
+  fauxAssistantMessage,
+  fauxToolCall,
+  type Api,
+  type AssistantMessage,
+  type Model,
+} from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { obj, str } from "@earendil-works/pi-schema";
 import { isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 import {
   attachParentSkeptic,
@@ -14,7 +21,11 @@ import {
   validateParentFindings,
 } from "../../src/agent/overseer-parent-skeptic.ts";
 import type { SkepticModelRegistry } from "../../src/agent/overseer-skeptic.ts";
-import { captureOwnerBranchContext, type OverseerState } from "../../src/agent/overseer.ts";
+import {
+  captureOwnerBranchContext,
+  OverseerController,
+  type OverseerState,
+} from "../../src/agent/overseer.ts";
 import { record } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
@@ -1084,6 +1095,98 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
 });
 
 nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
+  for (const command of ["/overseer", "/overseer-judge"]) {
+    nodeIt(
+      `${command} off cancels an in-flight review without silencing fresh reviews`,
+      async (t) => {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-toggle-"));
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        let executions = 0;
+        const native = await createNativeSessionFixture({
+          cwd: root,
+          agentDir: root,
+          configure(pi) {
+            new OverseerController(pi).register();
+            pi.registerTool({
+              name: "delegate",
+              label: "Delegate",
+              description: "Record a delegation without launching a child",
+              parameters: obj({ prompt: str() }),
+              execute: async () => {
+                executions++;
+                return { content: [{ type: "text", text: "accepted" }], details: undefined };
+              },
+            });
+          },
+        });
+        t.after(native.dispose);
+        const { session, faux } = native;
+        const model = faux.getModel();
+        const judge = `/overseer-judge ${model.provider}/${model.id}`;
+        await session.prompt(judge);
+        await session.prompt("/overseer on");
+
+        const ownerExcerpt = "Hold merge until the whole stack is ready.";
+        const actionExcerpt = "Merge PR #1 immediately";
+        const delegate = () =>
+          fauxAssistantMessage([fauxToolCall("delegate", { prompt: actionExcerpt })], {
+            stopReason: "toolUse",
+          });
+        const block = () =>
+          fauxAssistantMessage(
+            [
+              fauxToolCall("report_parent_findings", {
+                action: "block",
+                findings: [
+                  {
+                    kind: "contradicts_owner",
+                    ownerExcerpt,
+                    actionExcerpt,
+                    why: "The delegation contradicts the merge hold.",
+                    blocking: true,
+                  },
+                ],
+              }),
+            ],
+            { stopReason: "toolUse" },
+          );
+        const started = Promise.withResolvers<AbortSignal | undefined>();
+        const release = Promise.withResolvers<undefined>();
+        faux.setResponses([
+          delegate(),
+          async (_context, options) => {
+            started.resolve(options?.signal);
+            await release.promise;
+            return block();
+          },
+          fauxAssistantMessage("done"),
+          delegate(),
+          block(),
+          fauxAssistantMessage("done"),
+        ]);
+        const pending = session.prompt(ownerExcerpt);
+        const signal = await Promise.race([
+          started.promise,
+          pending.then(() => assert.fail("review never started")),
+        ]);
+        try {
+          await session.prompt(`${command} off`);
+          await session.prompt(command === "/overseer" ? "/overseer on" : judge);
+        } finally {
+          release.resolve(undefined);
+        }
+        await pending;
+        assert.equal(executions, 1, "a verdict from before the toggle cannot block the tool");
+        assert.equal(signal?.aborted, true);
+        await session.prompt(ownerExcerpt);
+        assert.equal(executions, 1);
+        const last = session.messages.findLast((message) => message.role === "toolResult");
+        assert.ok(last !== undefined && last.isError);
+        assert.match(JSON.stringify(last.content), /blocked delegate/u);
+      },
+    );
+  }
+
   nodeIt("falls back from malformed tool arguments and extra-brace JSON text", async () => {
     const haiku = {
       ...makeModel("anthropic", "claude-haiku-5-5"),
