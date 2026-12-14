@@ -15,7 +15,14 @@ import {
   type Waiting,
 } from "./contracts.ts";
 import type { RunsInput } from "./tool-schemas.ts";
-import { conversation, latest, read, readCommandMetadata, runDirectory } from "./storage.ts";
+import {
+  conversation,
+  latest,
+  read,
+  readCommandMetadata,
+  runDirectory,
+  savedLaunch,
+} from "./storage.ts";
 import { published } from "./notifications.ts";
 import { exitReceipt, generation } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
@@ -306,22 +313,39 @@ function metadata(
   };
 }
 
+function conversationRoot(
+  base: string,
+  rootId: string,
+  fallback: Launch,
+  byId: ReadonlyMap<string, Launch>,
+): Launch {
+  const listed = byId.get(rootId);
+  if (listed !== undefined) {
+    return listed;
+  }
+  try {
+    return savedLaunch(base, rootId, fallback.owner);
+  } catch {
+    return fallback;
+  }
+}
+
 function conversationProcesses(
   base: string,
   launches: readonly Launch[],
   observed: ReadonlyMap<string, boolean>,
 ): Map<string, ReturnType<typeof processView>> {
-  const representatives = new Map<string, Launch>();
+  const byId = new Map(launches.map((launch) => [launch.id, launch]));
+  const roots = new Map<string, Launch>();
   for (const launch of launches) {
-    const existing = representatives.get(launch.rootId);
-    if (existing === undefined || launch.createdAt > existing.createdAt) {
-      representatives.set(launch.rootId, launch);
+    if (!roots.has(launch.rootId)) {
+      roots.set(launch.rootId, conversationRoot(base, launch.rootId, launch, byId));
     }
   }
   return new Map(
-    [...representatives.entries()].map(([rootId, launch]) => [
+    [...roots.entries()].map(([rootId, root]) => [
       rootId,
-      processView(base, launch, undefined, observed),
+      processView(base, root, undefined, observed),
     ]),
   );
 }

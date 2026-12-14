@@ -27,10 +27,10 @@ import {
   successor,
   write,
 } from "../../src/agent/storage.ts";
-import { renderInspection } from "../../src/agent/view.ts";
+import { renderInspection, renderInventory } from "../../src/agent/view.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
-import { recordAt } from "../../src/shared/unknown.ts";
+import { isRecord, recordAt } from "../../src/shared/unknown.ts";
 
 function makeTempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -548,7 +548,7 @@ nodeTest(
 
 nodeTest(
   "2D: renderInspection reports conversation worker state across running continuations, stopping markers, warm-resident idle, and exit",
-  (t) => {
+  async (t) => {
     const root = makeTempDir(t, "pi-subagents-2d-");
     const base = path.join(root, "owner-2d");
     fs.mkdirSync(base, { recursive: true });
@@ -582,6 +582,46 @@ nodeTest(
       /completed; admission pending; idle \(warm-resident\)\./,
     );
     assert.doesNotMatch(warmReply.content[0]?.text ?? "", /process live\./);
+
+    // An unlinked newer launch (e.g. interrupted before successor.json was written) must not make
+    // inventory list report the settled root's warm-resident worker as "running".
+    const orphanId = "22334455-6677-4888-9999-aabbccddeeff";
+    const orphanDir = runDirectory(base, orphanId);
+    fs.mkdirSync(orphanDir, { recursive: true });
+    const orphanLaunch: Launch = {
+      ...launch,
+      id: orphanId,
+      predecessor: launch.id,
+      createdAt: launch.createdAt + 10_000,
+    };
+    write(path.join(orphanDir, "launch.json"), orphanLaunch, true);
+    const inventoryReply = await renderInventory(base, [launch, orphanLaunch], undefined, {});
+    assert.ok(isRecord(inventoryReply.details) && Array.isArray(inventoryReply.details.runs));
+    for (const row of inventoryReply.details.runs) {
+      const proc = recordAt(row, "process");
+      assert.ok(proc !== undefined);
+      assert.equal(proc.live, true);
+      assert.equal(proc.state, "idle (warm-resident)");
+    }
+  },
+);
+
+nodeTest(
+  "2D: renderInspection reports running across active continuations, stopping while exiting, and exited after exit receipt",
+  (t) => {
+    const root = makeTempDir(t, "pi-subagents-2d-chain-");
+    const base = path.join(root, "owner-2d-chain");
+    fs.mkdirSync(base, { recursive: true });
+
+    const id = "33445566-7788-4999-8000-112233445566";
+    const launch = makeLaunch(base, "owner-2d-chain", id, root);
+    const dir = runDirectory(base, id);
+    const token = "tok-2d-chain";
+    write(path.join(dir, "actor.lock", "process.json"), {
+      ...ownIdentity(),
+      token,
+    });
+    writeResult(base, launch, "completed");
 
     // Completed predecessor while an unsettled continuation shares the same worker -> BOTH report "running" / "process live".
     const next = successor(base, launch, "follow up");
