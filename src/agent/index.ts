@@ -460,13 +460,18 @@ class AgentRuntime {
       ...(diagnostics.length > 0 ? { diagnostics } : {}),
     });
   }
-  private async runs(input: RunsInput, signal: AbortSignal | undefined, context: ExtensionContext) {
+  private async runs(
+    callId: string,
+    input: RunsInput,
+    signal: AbortSignal | undefined,
+    context: ExtensionContext,
+  ) {
     await this.awaitAttachment();
     const [{ executeOwnerRuns }, { executionCwd }] = await Promise.all([
       agentModules.runControls(),
       agentModules.cwd(),
     ]);
-    return executeOwnerRuns(
+    const { inspection, ...reply } = await executeOwnerRuns(
       {
         base: this.base,
         owner: this.owner,
@@ -482,6 +487,10 @@ class AgentRuntime {
       input,
       signal,
     );
+    if (inspection) {
+      this.completion?.inspected(callId, inspection);
+    }
+    return reply;
   }
   register(): void {
     if (!this.child) {
@@ -512,6 +521,7 @@ class AgentRuntime {
     );
     this.pi.on("session_start", (event, context) => this.start(context, event));
     this.pi.on("turn_end", (event, context) => {
+      this.completion?.turnEnd(event);
       if (
         this.attachment.kind === "attached" &&
         this.settleRun?.(
@@ -565,7 +575,7 @@ class AgentRuntime {
     registerAgentTools(this.pi, {
       child: this.child,
       executeDelegate: (...args) => this.delegate(args[1], args[2], args[4]),
-      executeRuns: (...args) => this.runs(args[1], args[2], args[4]),
+      executeRuns: (...args) => this.runs(args[0], args[1], args[2], args[4]),
       ...(this.child || this.compactCards === undefined
         ? {}
         : { renderResult: this.compactCards.renderCompactResult }),

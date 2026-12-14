@@ -509,6 +509,14 @@ This avoids separately deferred settlement wakeups replaying the same result.
 New-runtime backlogs are sorted by completion time, then launch time and ID—not
 directory order. A later scan cannot reorder messages already admitted to Pi.
 
+On Fitch Pi with follow-up acknowledgements, a full, successful direct
+`agent_runs inspect` can replace its still-queued completion. Pi must publish
+the unmodified tool result and include it in the next successful model request.
+The parent records a receipt so reopening the session does not resend the
+report. Overseer runs, partial pages, nested calls (including `codemode`),
+filtered results and aborted requests keep normal completion delivery. Official Pi continues
+to deliver the queued follow-up.
+
 Admission is still not publication or model consumption. Native physical receipts
 suppress redelivery across reload/resume, and dropped queues can recover. A
 `--no-session` parent has no session file, so Pi's in-memory transcript holds its

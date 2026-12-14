@@ -6,7 +6,10 @@ import type { Projection } from "../shared/json-projection.ts";
 import { getDeferredEntries } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 
+export const inspectionReceipt = "agent-inspection-receipt";
+
 const detailFields = new Set([
+  "version",
   "owner",
   "id",
   "escalationId",
@@ -14,8 +17,11 @@ const detailFields = new Set([
   "completed",
   "receivedResult",
 ]);
-function detailsProjection(details: readonly (string | number)[]): boolean | number {
-  if (details[0] !== "details") {
+function detailsProjection(
+  details: readonly (string | number)[],
+  customType?: unknown,
+): boolean | number {
+  if (details[0] !== "details" && !(details[0] === "data" && customType === inspectionReceipt)) {
     return false;
   }
   if (details.length === 1) {
@@ -23,7 +29,7 @@ function detailsProjection(details: readonly (string | number)[]): boolean | num
   }
   return details.length === 2 && detailFields.has(String(details[1])) ? 4096 : false;
 }
-const receiptProjection: Projection = (keys) => {
+const receiptProjection: Projection = (keys, root) => {
   if (keys.length === 0) {
     return true;
   }
@@ -31,7 +37,7 @@ const receiptProjection: Projection = (keys) => {
     return keys.length === 1 ? 4096 : false;
   }
   if (keys[0] !== "message") {
-    return detailsProjection(keys);
+    return detailsProjection(keys, root?.customType);
   }
   if (keys.length === 1) {
     return true;
@@ -64,6 +70,14 @@ function toolCompletion(message: unknown): unknown {
     : undefined;
 }
 function completionDetails(entry: UnknownRecord): unknown {
+  if (
+    entry.type === "custom" &&
+    entry.customType === inspectionReceipt &&
+    isRecord(entry.data) &&
+    entry.data.version === 1
+  ) {
+    return entry.data;
+  }
   if (entry.type === "custom_message" && entry.customType === "agent-completion") {
     return entry.details;
   }
