@@ -42,16 +42,8 @@ export function extractCodexToolContext(
   const meta = isRecord(params._meta) ? params._meta : undefined;
   const turnMeta = readTurnMetadata(meta);
   return {
-    threadId: firstString(
-      recordField(meta, "threadId"),
-      recordField(turnMeta, "thread_id"),
-      env.CODEX_THREAD_ID,
-    ),
-    sessionId: firstString(
-      recordField(meta, "sessionId"),
-      recordField(turnMeta, "session_id"),
-      env.CODEX_SESSION_ID,
-    ),
+    threadId: firstString(recordField(meta, "threadId"), recordField(turnMeta, "thread_id")),
+    sessionId: firstString(recordField(meta, "sessionId"), recordField(turnMeta, "session_id")),
     parentThreadId: optionalString(recordField(turnMeta, "parent_thread_id")),
     subagentKind: optionalString(recordField(turnMeta, "subagent_kind")),
     model: optionalString(recordField(turnMeta, "model")),

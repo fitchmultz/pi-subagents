@@ -663,6 +663,20 @@ nodeTest("MCP context extraction parses native Claude Code and Codex _meta paylo
   assert.equal(codexCtx.model, "gpt-6.3-astra");
   assert.equal(codexCtx.codexHome, "/tmp/codex-home");
   assert.equal(codexCtx.ownerPid, 5151);
+
+  // Stale process-level CODEX_THREAD_ID / CODEX_SESSION_ID must never leak into partial or absent _meta.
+  const staleEnv = {
+    CODEX_THREAD_ID: "thread-stale-A",
+    CODEX_SESSION_ID: "thread-stale-A",
+    CODEX_HOME: "/tmp/codex-home",
+  };
+  const partialCodex = extractCodexToolContext({ _meta: { threadId: "thread-live-B" } }, staleEnv);
+  assert.equal(partialCodex.threadId, "thread-live-B");
+  assert.equal(partialCodex.sessionId, undefined);
+
+  const absentCodex = extractCodexToolContext({ _meta: {} }, staleEnv);
+  assert.equal(absentCodex.threadId, undefined);
+  assert.equal(absentCodex.sessionId, undefined);
 });
 
 nodeTest(
