@@ -63,6 +63,7 @@ for (const scenario of [
     const manager = SessionManager.create(root, path.join(root, "sessions"));
     const owner = manager.getSessionId();
     const base = ownerDirectory(getPiAgentDir(), owner);
+    fs.mkdirSync(base, { recursive: true });
     const launch = { ...usageLaunch(path.join(root, "child.jsonl")), owner };
     const { id } = launch;
     const directory = path.join(base, id);
