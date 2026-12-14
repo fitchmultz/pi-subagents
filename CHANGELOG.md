@@ -2,8 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.116 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+
 - Children respect `-builtin:tool-search` and use scripts for direct tools when `codemode.mode` is `"only"`. (PIF-362)
 - `/overseer off` and `/overseer-judge off` cancel pending parent checks so a late verdict cannot block an action after you turn checks back on. (PIF-362)
+
+<!-- npm-release:unreleased:end -->
+
+- Honor child tool settings and cancel pending reviews when Overseer is turned off (PIF-362) (#598) ([da857fc](https://github.com/fitchmultz/pi-subagents/commit/da857fc9f18ef6b35cd1a3324b3b24e8d0284b7e))
+
+### What's Changed
+
+- Honor child tool settings and cancel pending reviews when Overseer is turned off (PIF-362) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/598
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.115...v0.52.116
 
 ## 0.52.115 - 2026-12-14
 
