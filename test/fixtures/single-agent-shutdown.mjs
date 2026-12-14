@@ -96,6 +96,9 @@ const runtime = await sdk.createAgentSessionRuntime(createRuntime, {
   agentDir: path.join(root, "agent"),
   sessionManager: manager,
 });
+// Pre-create the owner directory so session_start eagerly resumes attachment
+// (fresh sessions without prior subagent state intentionally defer filesystem initialization).
+fs.mkdirSync(artifactRoot, { recursive: true });
 const originalMkdir = fs.promises.mkdir;
 /** @param {Parameters<typeof fs.promises.mkdir>} args */
 const tracedMkdir = async (...args) => {
