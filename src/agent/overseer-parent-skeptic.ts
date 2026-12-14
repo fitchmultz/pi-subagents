@@ -440,6 +440,7 @@ export async function evaluateParentAction(
     const failures: JudgeFailure[] = [];
     for (const candidate of candidates) {
       const asked = await askParentSkeptic(candidate, input);
+      input.signal?.throwIfAborted();
       if ("verdict" in asked) {
         return { kind: "verdict", verdict: asked.verdict };
       }
@@ -510,22 +511,29 @@ function handleParentOutcome(
   return undefined;
 }
 
-export function attachParentSkeptic(pi: ExtensionAPI, currentState: () => OverseerState): void {
+export function attachParentSkeptic(
+  pi: ExtensionAPI,
+  currentState: () => OverseerState,
+): () => void {
   const failed = new Set<string>();
   const recordUsage = overseerUsageRecorder(pi);
+  let reviews = new AbortController();
   pi.on("tool_call", async (event, ctx) => {
     const state = currentState();
     if (!state.enabled || state.judge === "off") {
       return;
     }
+    // Capture before command classification: off → on must not revive an earlier check.
+    const review = reviews.signal;
     const action = await extractParentAction(event.toolName, event.input);
-    if (action === undefined) {
+    if (action === undefined || review.aborted) {
       return;
     }
     const context = captureOwnerBranchContext(ctx.sessionManager);
     if (context === undefined) {
       return;
     }
+    const signal = ctx.signal === undefined ? review : AbortSignal.any([ctx.signal, review]);
     const outcome = await evaluateParentAction({
       modelRegistry: ctx.modelRegistry,
       recordUsage,
@@ -534,8 +542,12 @@ export function attachParentSkeptic(pi: ExtensionAPI, currentState: () => Overse
       evidence: captureParentEvidence(ctx.sessionManager),
       action,
       failed,
-      signal: ctx.signal,
+      signal,
     });
-    return handleParentOutcome(pi, ctx, action, outcome);
+    return signal.aborted ? undefined : handleParentOutcome(pi, ctx, action, outcome);
   });
+  return () => {
+    reviews.abort();
+    reviews = new AbortController();
+  };
 }

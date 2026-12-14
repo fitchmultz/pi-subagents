@@ -322,10 +322,13 @@ way. Pi does not validate settings files. A value that is not a JSON object is
 skipped, and an entry whose value is not an exposure sets none.
 
 - `deferred` and `codemode` tools are reachable only while `tool_search` or
-  `codemode` is active in the child. Children have both tools, inactive until
+  `codemode` is active in the child. Unless disabled in `extensions` (for example,
+  `-builtin:tool-search`), children have both tools, inactive until
   `defaultTools` (`"+tool_search"`, `"+codemode"`) or an extension activates
   them. With neither active the child cannot call the tool, and nothing reports
   it: a child has no display for the warning Pi shows an interactive session.
+  With `codemode.mode` set to `"only"`, the child calls direct tools through
+  scripts while `codemode` is active.
 - A child keeps the tools its conversation already declared. A
   `context: "fork"` child keeps the tools its main's conversation declared, and
   a child that `continue` starts again keeps the tools it declared or loaded
@@ -630,7 +633,8 @@ Changes from `/overseer`, `/overseer-judge`, or `/tree` sync immediately to `<ru
 so running subagents and `agent_runs continue` successors pick up the live state:
 `/overseer off` stops new checkpoints and releases open pauses,
 and `/overseer-judge off` aborts/skips skeptic evaluations and releases open skeptic pauses while
-keeping structural checkpoints active when opted in.
+keeping structural checkpoints active when opted in. Both commands also cancel
+in-progress parent checks. Turning checks back on starts fresh with the next action.
 
 ### Read-only children and free editing
 

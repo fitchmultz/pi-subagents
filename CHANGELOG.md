@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Children respect `-builtin:tool-search` and use scripts for direct tools when `codemode.mode` is `"only"`. (PIF-362)
+- `/overseer off` and `/overseer-judge off` cancel pending parent checks so a late verdict cannot block an action after you turn checks back on. (PIF-362)
+
 ## 0.52.115 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
