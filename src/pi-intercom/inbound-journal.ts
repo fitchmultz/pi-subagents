@@ -21,8 +21,6 @@ import { isRecord } from "./validation.ts";
 /** Owns durable delivery stages, receipts and completion tombstones. */
 type Lifecycle = Readonly<Pick<IntercomLifecycle, "currentSessionId" | "live">>;
 
-const MAX_RETIRED_TOMBSTONES = 4096;
-
 type ActiveMessageState =
   | {
       readonly kind: "queued";
@@ -152,20 +150,9 @@ export class InboundJournal {
       this.pi.appendEntry(INBOUND_CHECKPOINT_TYPE, { sessionId, ...update });
     }
   }
-  private rememberRetired(id: string): void {
-    if (this.retired.has(id)) {
-      this.retired.delete(id);
-    } else if (this.retired.size >= MAX_RETIRED_TOMBSTONES) {
-      const oldest = this.retired.values().next().value;
-      if (oldest !== undefined) {
-        this.retired.delete(oldest);
-      }
-    }
-    this.retired.add(id);
-  }
   consume(id: string): void {
     this.active.delete(id);
-    this.rememberRetired(id);
+    this.retired.add(id);
   }
   clearNative(): void {
     for (const [id, state] of this.active) {

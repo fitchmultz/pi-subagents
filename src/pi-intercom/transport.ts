@@ -1,4 +1,6 @@
 import type { IntercomClient } from "./broker/client.ts";
+import type { SessionInfo } from "./types.ts";
+
 /** Consumer operations deliberately omit the socket owner's EventEmitter mutation surface. */
 export type IntercomTransport = Readonly<
   Pick<
@@ -6,3 +8,80 @@ export type IntercomTransport = Readonly<
     "send" | "last" | "isConnected" | "sessionId" | "listSessions" | "updatePresence"
   >
 >;
+
+export type PresencePatch = Parameters<IntercomClient["updatePresence"]>[0];
+type PresenceValue = string | number | null;
+
+const PRESENCE_FIELDS = [
+  "name",
+  "cwd",
+  "status",
+  "model",
+  "projectId",
+  "startedAt",
+  "lastIntercomActivity",
+  "lastTurnError",
+  "gitRepo",
+  "gitBranch",
+  "workingOn",
+  "workingOnUpdatedAt",
+  "applicationGuard",
+] as const;
+
+const NULLABLE_PRESENCE_FIELDS: ReadonlySet<(typeof PRESENCE_FIELDS)[number]> = new Set([
+  "projectId",
+  "lastTurnError",
+  "gitRepo",
+  "gitBranch",
+  "workingOn",
+  "workingOnUpdatedAt",
+  "applicationGuard",
+]);
+
+/** Tracks last-sent broker presence fields so identical updates skip redundant wire traffic. */
+export class PresenceDeduper {
+  private sent: Map<(typeof PRESENCE_FIELDS)[number], PresenceValue> | null = null;
+
+  seed(registration: Omit<SessionInfo, "id">): void {
+    const sent = new Map<(typeof PRESENCE_FIELDS)[number], PresenceValue>();
+    for (const field of PRESENCE_FIELDS) {
+      const value = registration[field];
+      if (value !== undefined) {
+        sent.set(field, value);
+      } else if (NULLABLE_PRESENCE_FIELDS.has(field)) {
+        sent.set(field, null);
+      }
+    }
+    this.sent = sent;
+  }
+
+  reset(): void {
+    this.sent = null;
+  }
+
+  recordIfChanged(patch: PresencePatch): boolean {
+    const sent = this.sent;
+    let changed = sent === null;
+    if (sent !== null) {
+      for (const field of PRESENCE_FIELDS) {
+        const value = patch[field];
+        if (value !== undefined && !Object.is(sent.get(field), value)) {
+          changed = true;
+          break;
+        }
+      }
+    }
+    if (!changed) {
+      return false;
+    }
+    const next = sent ?? new Map<(typeof PRESENCE_FIELDS)[number], PresenceValue>();
+    for (const field of PRESENCE_FIELDS) {
+      const value = patch[field];
+      if (value !== undefined) {
+        next.set(field, value);
+      }
+    }
+    this.sent = next;
+    return true;
+  }
+}

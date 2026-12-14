@@ -26,9 +26,9 @@ import { MailboxPool } from "../../src/pi-intercom/bridge-mailbox.ts";
 import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
 import { resolveSessionGitContext } from "../../src/pi-intercom/session-targets.ts";
+import { PresenceDeduper } from "../../src/pi-intercom/transport.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
-import { readDarwinProcess } from "../../src/shared/darwin-process.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { until } from "../support/observation-child.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
@@ -190,15 +190,19 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
   });
 
   nodeIt(
-    "resolveSessionGitContext reads .git/HEAD directly for repos and worktrees without spawning git",
+    "resolveSessionGitContext resolves repo and branch in a single git spawn (and handles worktrees, unborn HEAD, and non-git)",
     { skip: process.platform === "win32" },
     async (t) => {
-      const root = makeTempDir(t, "ps-git-direct-");
+      const root = makeTempDir(t, "ps-git-single-");
       const repo = path.join(root, "repo");
       const worktree = path.join(root, "wt");
+      const unborn = path.join(root, "unborn");
+      const plain = path.join(root, "plain");
       fs.mkdirSync(path.join(repo, "nested"), { recursive: true });
+      fs.mkdirSync(plain, { recursive: true });
       fs.writeFileSync(path.join(repo, "README.md"), "hi\n");
       execFileSync("git", ["init", "-q", "-b", "main", repo], { stdio: "ignore" });
+      execFileSync("git", ["init", "-q", "-b", "main", unborn], { stdio: "ignore" });
       execFileSync("git", ["-C", repo, "add", "."], { stdio: "ignore" });
       execFileSync(
         "git",
@@ -223,25 +227,41 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
         },
       );
 
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
       const fakeBin = path.join(root, "fake-bin");
       const gitCalls = path.join(root, "git-calls.log");
       fs.mkdirSync(fakeBin, { recursive: true });
       fs.writeFileSync(
         path.join(fakeBin, "git"),
-        `#!/usr/bin/env node\nrequire("node:fs").appendFileSync(${JSON.stringify(gitCalls)}, process.argv.slice(2).join(" ") + "\\n");\nprocess.exit(1);\n`,
+        `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(gitCalls)}\nexec ${JSON.stringify(realGit)} "$@"\n`,
         { mode: 0o755 },
       );
+      const countCalls = () =>
+        fs.existsSync(gitCalls)
+          ? fs.readFileSync(gitCalls, "utf8").trim().split("\n").filter(Boolean).length
+          : 0;
       const previousPath = process.env.PATH;
-      process.env.PATH = fakeBin;
+      process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
       try {
         const mainCtx = await resolveSessionGitContext(path.join(repo, "nested"));
-        const wtCtx = await resolveSessionGitContext(worktree);
         assert.equal(mainCtx.gitRepo, "repo");
         assert.equal(mainCtx.gitBranch, "main");
+        assert.equal(countCalls(), 1, "main repo uses one git spawn");
+
+        const wtCtx = await resolveSessionGitContext(worktree);
         assert.equal(wtCtx.gitRepo, "repo");
         assert.equal(wtCtx.gitBranch, "feat/fast");
         assert.equal(mainCtx.projectId, wtCtx.projectId);
-        assert.equal(fs.existsSync(gitCalls), false, "zero git subprocesses spawned");
+        assert.equal(countCalls(), 2, "worktree uses one git spawn");
+
+        const plainCtx = await resolveSessionGitContext(plain);
+        assert.equal(plainCtx.gitRepo, undefined);
+        assert.equal(plainCtx.gitBranch, undefined);
+        assert.equal(countCalls(), 3, "non-git directory uses one git spawn");
+
+        const unbornCtx = await resolveSessionGitContext(unborn);
+        assert.equal(unbornCtx.gitRepo, "unborn");
+        assert.equal(unbornCtx.gitBranch, "main");
       } finally {
         if (previousPath === undefined) {
           delete process.env.PATH;
@@ -542,7 +562,7 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
   });
 
   nodeIt(
-    "InboundJournal keeps active entries separate from bounded retired tombstones",
+    "InboundJournal keeps active entries separate from retired replay tombstones",
     async (t) => {
       const cwd = makeTempDir(t, "ps-journal-bounds-");
       let journal: InboundJournal | undefined;
@@ -586,8 +606,8 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
       );
       assert.equal(
         journal.owns(makeEntry("retired-0")),
-        true,
-        "oldest tombstone evicted past bound",
+        false,
+        "earlier retired IDs remain tombstoned for the session replay guard",
       );
     },
   );
@@ -634,24 +654,27 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
     assert.deepEqual(reports, []);
   });
 
-  nodeIt(
-    "readDarwinProcess matches /bin/ps identity without spawning /bin/ps",
-    { skip: process.platform !== "darwin" },
-    () => {
-      const probe = readDarwinProcess(process.pid);
-      if (probe === undefined) {
-        // Node 24 without node:ffi falls back to /bin/ps.
-        return;
-      }
-      assert.equal(probe.zombie, false);
-      const expected = execFileSync(
-        "/bin/ps",
-        ["-p", String(process.pid), "-o", "lstart=", "-o", "pgid="],
-        { encoding: "utf8", env: { ...process.env, LC_ALL: "C" } },
-      )
-        .trim()
-        .replace(/\s+/g, " ");
-      assert.equal(probe.identity, expected);
-    },
-  );
+  nodeIt("PresenceDeduper skips unchanged patches and re-arms on reset", () => {
+    const deduper = new PresenceDeduper();
+    deduper.seed({
+      name: "alpha",
+      cwd: "/tmp/repo",
+      model: "gpt",
+      status: "idle",
+      startedAt: 100,
+    });
+    assert.equal(
+      deduper.recordIfChanged({
+        name: "alpha",
+        status: "idle",
+        workingOn: null,
+        gitRepo: null,
+      }),
+      false,
+    );
+    assert.equal(deduper.recordIfChanged({ status: "working" }), true);
+    assert.equal(deduper.recordIfChanged({ status: "working" }), false);
+    deduper.reset();
+    assert.equal(deduper.recordIfChanged({ status: "working" }), true);
+  });
 });

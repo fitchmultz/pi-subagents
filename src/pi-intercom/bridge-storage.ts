@@ -1,6 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, realpathSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type StatementResultingChanges } from "node:sqlite";
 import { isRecord } from "../shared/unknown.ts";
 import { label } from "./bridge-protocol.ts";
 
@@ -80,4 +80,9 @@ export function privateDatabase(
     db.close();
     throw error;
   }
+}
+
+/** Consumes a `SQLTagStore.run` result so side-effecting tagged statements satisfy `no-unused-expressions`. */
+export function runSql(result: StatementResultingChanges): number | bigint {
+  return result.changes;
 }

@@ -29,7 +29,6 @@ function scheduleStopEscalation(
     }
     done = true;
     clearTimeout(escalation);
-    clearInterval(poll);
     watch.close();
   };
   const checkExited = (): void => {
@@ -43,8 +42,6 @@ function scheduleStopEscalation(
     checkExited,
   );
   watch.ensure();
-  const poll = setInterval(checkExited, 250);
-  poll.unref();
   const escalation = setTimeout(() => {
     clear();
     try {

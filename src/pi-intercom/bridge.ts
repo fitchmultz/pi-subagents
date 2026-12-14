@@ -4,16 +4,10 @@ import type { Socket } from "node:net";
 import { resolve } from "node:path";
 import { TLSSocket } from "node:tls";
 import { randomUUID } from "node:crypto";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { getBrokerSocketPath } from "./broker/paths.ts";
 import { Handshakes, verdict } from "./bridge-admission.ts";
-import {
-  loadConfig,
-  sameListener,
-  type Config,
-  type Identity,
-  type WakePolicy,
-} from "./bridge-config.ts";
+import { loadConfig, sameListener, type Config, type Identity } from "./bridge-config.ts";
 import { MailboxPool } from "./bridge-mailbox.ts";
 import { Fault, auditTo, log } from "./bridge-protocol.ts";
 import { Session } from "./bridge-session.ts";
@@ -25,19 +19,6 @@ import { spawnBrokerIfNeeded } from "./broker/spawn.ts";
 import { loadConfig as loadIntercomConfig } from "./config.ts";
 
 const MAX_CONNECTIONS = 128;
-
-function sameWakePolicy(left: WakePolicy | undefined, right: WakePolicy | undefined): boolean {
-  if (left === right) {
-    return true;
-  }
-  return (
-    left !== undefined &&
-    right !== undefined &&
-    left.envFile === right.envFile &&
-    left.url === right.url &&
-    left.key === right.key
-  );
-}
 
 interface Connection {
   readonly fingerprint: string;
@@ -196,7 +177,7 @@ class Bridge {
       !this.stopping &&
       current?.name === identity.name &&
       current.cwd === identity.cwd &&
-      sameWakePolicy(identity.wake, current.wake)
+      isDeepStrictEqual(identity.wake, current.wake)
     );
   }
   private lost(fp: string, count = 1): void {

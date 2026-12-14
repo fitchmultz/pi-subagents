@@ -487,16 +487,12 @@ nodeTest(
     const blocking = t.mock.method(childProcess, "execFileSync");
     const observing = t.mock.method(childProcess, "execFile");
     const watching = t.mock.method(fs, "watch");
-    const kill = t.mock.method(process, "kill");
     syncBuiltinESMExports();
     const controller = new AbortController();
     const pending = resume(base, launch, false, controller.signal);
     try {
       await until(
-        () =>
-          kill.mock.calls.filter(
-            ({ arguments: [pid, signal] }) => pid === child.pid && signal === 0,
-          ).length >= 2,
+        () => observing.mock.callCount() + blocking.mock.callCount() >= 2,
         "the continuation rechecks the live claim",
       );
     } finally {
@@ -504,9 +500,6 @@ nodeTest(
       await assert.rejects(pending, { name: "AbortError" });
     }
     assert.equal(blocking.mock.callCount(), 0);
-    if (process.getBuiltinModule("node:ffi") !== undefined) {
-      assert.equal(observing.mock.callCount(), 0);
-    }
     assert.ok(watching.mock.calls.some(({ arguments: [directory] }) => directory === runDir));
     assert.deepEqual(list(base), [launch.id]);
   },

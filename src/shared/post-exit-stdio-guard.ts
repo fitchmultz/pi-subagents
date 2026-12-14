@@ -1,6 +1,5 @@
 import { execFile, execFileSync, type ChildProcess } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
-import { readDarwinProcess } from "./darwin-process.ts";
 import { isLinuxBirth, isLinuxProcessReplaced, readLinuxProcess } from "./linux-process.ts";
 import { hasErrorCode } from "./unknown.ts";
 
@@ -55,14 +54,6 @@ export function readProcessClock(): ProcessClock | undefined {
 
 let selfBirth: { readonly pid: number; readonly identity: string | undefined } | undefined;
 
-function readNonSelfIdentity(pid: number): string | undefined {
-  const darwin = readDarwinProcess(pid);
-  if (darwin !== undefined) {
-    return darwin.pgid === pid ? darwin.identity : undefined;
-  }
-  return groupLeader(pid, readPsFields(pid, BIRTH_FIELDS));
-}
-
 /** Capture the detached group leader's birth identity; Pi may replace its command-line title. */
 export function readChildProcessIdentity(pid: number, requireGroup?: "leader"): string | undefined {
   if (!Number.isSafeInteger(pid) || pid <= 0) {
@@ -72,16 +63,14 @@ export function readChildProcessIdentity(pid: number, requireGroup?: "leader"): 
     const current = readLinuxProcess(pid);
     return requireGroup === "leader" && current?.pgid !== pid ? undefined : current?.identity;
   }
-  return pid === process.pid ? readSelfBirth(pid) : readNonSelfIdentity(pid);
+  if (pid !== process.pid) {
+    return groupLeader(pid, readPsFields(pid, BIRTH_FIELDS));
+  }
+  return readSelfBirth(pid);
 }
 
 function readSelfBirth(pid: number): string | undefined {
   if (selfBirth?.pid !== pid) {
-    const darwin = readDarwinProcess(pid);
-    if (darwin !== undefined) {
-      selfBirth = { pid, identity: darwin.pgid === pid ? darwin.identity : undefined };
-      return selfBirth.identity;
-    }
     const birth = readPsFields(pid, BIRTH_FIELDS);
     if (birth === undefined) {
       return undefined;
@@ -107,25 +96,15 @@ function psStatus(pid: number, output: string | undefined): ProcessStatus {
 }
 
 export function readChildProcessStatus(pid: number): ProcessStatus | undefined {
-  if (process.platform === "linux") {
-    return readLinuxProcess(pid);
-  }
-  const darwin = readDarwinProcess(pid);
-  if (darwin !== undefined) {
-    return { zombie: darwin.zombie, identity: darwin.pgid === pid ? darwin.identity : undefined };
-  }
-  return psStatus(pid, readPsFields(pid, STATUS_FIELDS));
+  return process.platform === "linux"
+    ? readLinuxProcess(pid)
+    : psStatus(pid, readPsFields(pid, STATUS_FIELDS));
 }
 
 export async function observeChildProcessStatus(pid: number): Promise<ProcessStatus | undefined> {
-  if (process.platform === "linux") {
-    return readLinuxProcess(pid);
-  }
-  const darwin = readDarwinProcess(pid);
-  if (darwin !== undefined) {
-    return { zombie: darwin.zombie, identity: darwin.pgid === pid ? darwin.identity : undefined };
-  }
-  return psStatus(pid, await observePsFields(pid, STATUS_FIELDS));
+  return process.platform === "linux"
+    ? readLinuxProcess(pid)
+    : psStatus(pid, await observePsFields(pid, STATUS_FIELDS));
 }
 
 /** True only when the OS reports an exited, unreaped zombie/dead process. */
@@ -135,10 +114,6 @@ export function isChildProcessZombie(pid: number): boolean {
   }
   if (process.platform === "linux") {
     return readLinuxProcess(pid)?.zombie === true;
-  }
-  const darwin = readDarwinProcess(pid);
-  if (darwin !== undefined) {
-    return darwin.zombie;
   }
   return readPsFields(pid, ["state="])?.startsWith("Z") === true;
 }
@@ -228,10 +203,6 @@ export function darwinBirthAtPublication(
   if (published === undefined) {
     return "unknown";
   }
-  const darwin = readDarwinProcess(pid);
-  if (darwin !== undefined) {
-    return darwin.startUtcMs > published ? "after" : "before";
-  }
   const birth = utcBirth(readPsFields(pid, BIRTH_FIELDS, "UTC0"));
   if (!Number.isFinite(birth)) {
     return "unknown";
@@ -307,46 +278,6 @@ export interface ObserveProcessReplacementOptions {
   readonly clock?: ProcessClock | undefined;
 }
 
-function darwinObservedReplaced(
-  pid: number,
-  recorded: string,
-  options: ObserveProcessReplacementOptions,
-): boolean | undefined {
-  const darwin = readDarwinProcess(pid);
-  if (darwin === undefined) {
-    return undefined;
-  }
-  if (
-    options.mode === "allow-local-birth-match" &&
-    darwin.pgid === pid &&
-    darwin.identity === recorded
-  ) {
-    return false;
-  }
-  return options.published !== undefined && darwin.startUtcMs > options.published;
-}
-
-async function psObservedReplaced(
-  pid: number,
-  recorded: string,
-  options: ObserveProcessReplacementOptions,
-): Promise<boolean> {
-  if (
-    options.mode === "allow-local-birth-match" &&
-    groupLeader(pid, await observePsFields(pid, BIRTH_FIELDS)) === recorded
-  ) {
-    return false;
-  }
-  if (process.platform === "android") {
-    const bound = clockBound(options.clock);
-    return bound !== undefined && bornAfter(bound, await observePsFields(pid, ["etimes="]));
-  }
-  if (options.published === undefined) {
-    return false;
-  }
-  return utcBirth(await observePsFields(pid, BIRTH_FIELDS, "UTC0")) > options.published;
-}
-
 /**
  * Nonblocking replacement check with an explicit proof mode so callers cannot silently bypass
  * DST-safe UTC or Android monotonic verification. Signals still need the fresh synchronous proof.
@@ -364,8 +295,20 @@ export async function observeChildProcessReplaced(
   if (!PS_IDENTITY.test(recorded)) {
     return false;
   }
-  const darwin = darwinObservedReplaced(pid, recorded, options);
-  return darwin ?? (await psObservedReplaced(pid, recorded, options));
+  if (
+    options.mode === "allow-local-birth-match" &&
+    groupLeader(pid, await observePsFields(pid, BIRTH_FIELDS)) === recorded
+  ) {
+    return false;
+  }
+  if (process.platform === "android") {
+    const bound = clockBound(options.clock);
+    return bound !== undefined && bornAfter(bound, await observePsFields(pid, ["etimes="]));
+  }
+  if (options.published === undefined) {
+    return false;
+  }
+  return utcBirth(await observePsFields(pid, BIRTH_FIELDS, "UTC0")) > options.published;
 }
 
 function trySignalChild(child: ChildWithKill, signal: NodeJS.Signals): boolean {

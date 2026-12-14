@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
-import * as fs from "node:fs";
 import path from "node:path";
 import { safeLabel } from "./validation.ts";
 
@@ -49,11 +48,16 @@ function sanitizedGitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
-function runGit(
+interface GitOutput {
+  readonly ok: boolean;
+  readonly lines: readonly string[];
+}
+
+function runGitLines(
   cwd: string,
   args: readonly string[],
   signal?: AbortSignal,
-): Promise<string | undefined> {
+): Promise<GitOutput> {
   return new Promise((resolve) => {
     execFile(
       "git",
@@ -67,11 +71,27 @@ function runGit(
         ...(signal ? { signal } : {}),
       },
       (error, stdout) => {
-        const output = error ? "" : stdout.trim();
-        resolve(output !== "" && !/[\0\r\n]/.test(output) ? output : undefined);
+        if (stdout.includes("\0")) {
+          resolve({ ok: false, lines: [] });
+          return;
+        }
+        const lines = stdout
+          .split(/\r?\n/)
+          .map((line) => line.trim())
+          .filter((line) => line !== "");
+        resolve({ ok: error === null, lines });
       },
     );
   });
+}
+
+async function runGit(
+  cwd: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const result = await runGitLines(cwd, args, signal);
+  return result.ok && result.lines.length === 1 ? result.lines[0] : undefined;
 }
 
 async function resolveGitCommonDirectory(
@@ -108,115 +128,57 @@ function projectIdFromGitCommonDirectory(cwd: string, gitDirectory: string | und
   return hash("sha256", identity, "hex");
 }
 
-interface FilesystemGitInfo {
-  readonly commonDir: string;
-  readonly gitDir: string;
-  readonly branch?: string | undefined;
+function safeBranch(branch: string | undefined): string | undefined {
+  return branch !== undefined && safeLabel(branch) ? branch : undefined;
 }
 
-function readTrimmedFile(filePath: string): string | undefined {
-  try {
-    const content = fs.readFileSync(filePath, "utf8").trim();
-    return content !== "" && !/[\0\r\n]/.test(content) ? content : undefined;
-  } catch {
-    return undefined;
+async function resolveGitRepoAndBranch(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<{
+  readonly gitDirectory?: string | undefined;
+  readonly gitBranch?: string | undefined;
+}> {
+  const combined = await runGitLines(
+    cwd,
+    ["rev-parse", "--path-format=absolute", "--git-common-dir", "--abbrev-ref", "HEAD"],
+    signal,
+  );
+  if (combined.ok && combined.lines.length >= 2) {
+    const [rawDir, rawBranch] = combined.lines;
+    const gitDirectory =
+      rawDir === undefined ? undefined : normalizedPath(path.resolve(cwd, rawDir));
+    const gitBranch =
+      rawBranch === "HEAD"
+        ? safeBranch(await runGit(cwd, ["rev-parse", "--short", "HEAD"], signal))
+        : safeBranch(rawBranch);
+    return { gitDirectory, gitBranch };
   }
-}
-
-function readGitBranchFromHead(gitDir: string): string | undefined {
-  const head = readTrimmedFile(path.join(gitDir, "HEAD"));
-  if (head === undefined || !head.startsWith("ref: refs/heads/")) {
-    return undefined;
+  if (combined.lines.length === 0) {
+    return {};
   }
-  const branch = head.slice("ref: refs/heads/".length);
-  return branch !== "" && safeLabel(branch) ? branch : undefined;
-}
-
-function resolveGitDirectories(
-  dotGit: string,
-  parentDir: string,
-):
-  | {
-      readonly gitDir: string;
-      readonly commonDir: string;
-    }
-  | undefined {
-  let stat: fs.Stats;
-  try {
-    stat = fs.lstatSync(dotGit);
-  } catch {
-    return undefined;
+  // Unborn HEAD (fresh git init before first commit) exits non-zero on `--abbrev-ref HEAD`.
+  const gitDirectory = await resolveGitCommonDirectory(cwd, signal);
+  if (gitDirectory === undefined) {
+    return {};
   }
-  if (stat.isDirectory()) {
-    if (!fs.existsSync(path.join(dotGit, "HEAD"))) {
-      return undefined;
-    }
-    const resolved = fs.realpathSync(dotGit);
-    return { gitDir: resolved, commonDir: resolved };
-  }
-  if (!stat.isFile()) {
-    return undefined;
-  }
-  const pointer = readTrimmedFile(dotGit);
-  if (pointer === undefined || !pointer.startsWith("gitdir:")) {
-    return undefined;
-  }
-  const target = pointer.slice("gitdir:".length).trim();
-  if (target === "") {
-    return undefined;
-  }
-  const gitDir = fs.realpathSync(path.resolve(parentDir, target));
-  const commondir = readTrimmedFile(path.join(gitDir, "commondir"));
-  const commonDir =
-    commondir !== undefined ? fs.realpathSync(path.resolve(gitDir, commondir)) : gitDir;
-  return { gitDir, commonDir };
-}
-
-function resolveGitFromFilesystem(cwd: string): FilesystemGitInfo | undefined {
-  let dir: string;
-  try {
-    dir = fs.realpathSync(cwd);
-  } catch {
-    return undefined;
-  }
-  for (;;) {
-    try {
-      const resolved = resolveGitDirectories(path.join(dir, ".git"), dir);
-      if (resolved !== undefined) {
-        return {
-          ...resolved,
-          branch: readGitBranchFromHead(resolved.gitDir),
-        };
-      }
-    } catch {
-      return undefined;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      return undefined;
-    }
-    dir = parent;
-  }
+  return { gitDirectory, gitBranch: await resolveGitBranch(cwd, signal) };
 }
 
 export async function resolveSessionProjectId(cwd: string): Promise<string> {
-  const local = resolveGitFromFilesystem(cwd);
-  const gitDirectory = local?.commonDir ?? (await resolveGitCommonDirectory(cwd));
-  return projectIdFromGitCommonDirectory(cwd, gitDirectory);
+  return projectIdFromGitCommonDirectory(cwd, await resolveGitCommonDirectory(cwd));
 }
 
 export async function resolveSessionGitContext(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<SessionGitContext> {
-  const local = resolveGitFromFilesystem(cwd);
-  const gitDirectory = local?.commonDir ?? (await resolveGitCommonDirectory(cwd, signal));
+  const { gitDirectory, gitBranch } = await resolveGitRepoAndBranch(cwd, signal);
   const projectId = projectIdFromGitCommonDirectory(cwd, gitDirectory);
   if (gitDirectory === undefined) {
     return { cwd, projectId };
   }
   const gitRepo = repoNameFromGitCommonDirectory(gitDirectory);
-  const gitBranch = local?.branch ?? (await resolveGitBranch(cwd, signal));
   return {
     cwd,
     projectId,

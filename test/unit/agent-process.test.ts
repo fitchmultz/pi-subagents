@@ -470,8 +470,8 @@ nodeTest(
     assert.equal(ps(blocking.mock.calls), 0, "routine observation never waits on a sync ps");
     assert.equal(
       ps(batched.mock.calls),
-      process.platform === "linux" || (process.platform === "darwin" && canOpenLibproc()) ? 0 : 5,
-      "uses native procfs/libproc when available, else one single-PID ps per live claim plus UTC check",
+      process.platform === "linux" ? 0 : 5,
+      "one single-PID birth read per comparable live claim, plus one UTC read for the changed birth",
     );
     assert.deepEqual(
       cases.map(([claim]) => alive(claim)),

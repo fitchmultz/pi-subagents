@@ -18,7 +18,7 @@ import {
   resolveSessionGitContext,
   type SessionGitContext,
 } from "../session-targets.ts";
-import type { IntercomTransport } from "../transport.ts";
+import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "../transport.ts";
 import type { Message, SessionInfo } from "../types.ts";
 import { asError } from "../validation.ts";
 import type { AgyAgentOwner, AgyNoticeCallbacks } from "./agent-runs.ts";
@@ -69,30 +69,6 @@ function defaultSessionName(cwd: string): string {
   return `agy-${base}`.slice(0, MAX_NAME_LENGTH);
 }
 
-type PresencePatch = Parameters<IntercomClient["updatePresence"]>[0];
-type PresenceValue = string | number | null;
-
-function seedAgyPresence(registration: Omit<SessionInfo, "id">): Map<string, PresenceValue> {
-  const sent = new Map<string, PresenceValue>();
-  const record = (key: string, value: PresenceValue | undefined): void => {
-    if (value !== undefined) {
-      sent.set(key, value);
-    }
-  };
-  record("name", registration.name);
-  record("cwd", registration.cwd);
-  record("model", registration.model);
-  record("status", registration.status);
-  record("startedAt", registration.startedAt);
-  record("lastIntercomActivity", registration.lastIntercomActivity);
-  record("workingOn", registration.workingOn ?? null);
-  record("workingOnUpdatedAt", registration.workingOnUpdatedAt ?? null);
-  record("projectId", registration.projectId ?? null);
-  record("gitRepo", registration.gitRepo ?? null);
-  record("gitBranch", registration.gitBranch ?? null);
-  return sent;
-}
-
 export class AgyPeer {
   readonly conversationId: string;
   readonly peerId: string;
@@ -105,7 +81,7 @@ export class AgyPeer {
   private readonly wakes = new Map<string, AbortController>();
   private readonly startedAt = Date.now();
   private client: IntercomClient | null = null;
-  private sentPresence: Map<string, PresenceValue> | null = null;
+  private readonly presence = new PresenceDeduper();
   private connecting: Promise<IntercomTransport> | null = null;
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
@@ -260,22 +236,6 @@ export class AgyPeer {
     };
   }
 
-  private recordPresenceIfChanged(patch: PresencePatch): boolean {
-    const entries = (Object.entries(patch) as [string, PresenceValue | undefined][]).filter(
-      (entry): entry is [string, PresenceValue] => entry[1] !== undefined,
-    );
-    const sent = this.sentPresence;
-    if (sent !== null && entries.every(([key, value]) => Object.is(sent.get(key), value))) {
-      return false;
-    }
-    const next = sent ?? new Map<string, PresenceValue>();
-    for (const [key, value] of entries) {
-      next.set(key, value);
-    }
-    this.sentPresence = next;
-    return true;
-  }
-
   private syncPresence(): void {
     if (this.closed || !this.client || !this.client.isConnected()) {
       return;
@@ -292,7 +252,7 @@ export class AgyPeer {
       workingOnUpdatedAt: this.workingOnUpdatedAt ?? null,
       ...this.gitPresence(),
     };
-    if (this.recordPresenceIfChanged(patch)) {
+    if (this.presence.recordIfChanged(patch)) {
       this.client.updatePresence(patch);
     }
   }
@@ -397,7 +357,7 @@ export class AgyPeer {
       }
       this.cancelWakes();
       this.client = null;
-      this.sentPresence = null;
+      this.presence.reset();
       this.scheduleReconnect(planned);
     });
     next.on("error", () => {
@@ -481,7 +441,7 @@ export class AgyPeer {
         throw new Error("Antigravity intercom peer is closed.");
       }
       this.client = next;
-      this.sentPresence = seedAgyPresence(registration);
+      this.presence.seed(registration);
       this.reconnectAttempt = 0;
       this.syncPresence();
       return next;
@@ -718,7 +678,7 @@ export class AgyPeer {
         // Ignore broker disconnect errors on shutdown.
       });
       this.client = null;
-      this.sentPresence = null;
+      this.presence.reset();
     }
   }
 }
