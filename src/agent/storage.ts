@@ -119,6 +119,52 @@ export function runDirectory(base: string, id: string): string {
   return path.join(base, safeId(id));
 }
 
+const MIN_RUN_PREFIX_HEX = 8;
+
+export function isHexRunPrefix(id: string): boolean {
+  return (
+    /^[0-9a-fA-F][0-9a-fA-F-]*$/.test(id) && id.replaceAll("-", "").length >= MIN_RUN_PREFIX_HEX
+  );
+}
+
+export function hasSavedLaunch(base: string, id: string): boolean {
+  return (
+    fs.lstatSync(path.join(runDirectory(base, id), "launch.json"), { throwIfNoEntry: false }) !==
+    undefined
+  );
+}
+
+export function matchingRunIds(base: string, id: string): string[] {
+  if (!isHexRunPrefix(id)) {
+    return [];
+  }
+  const prefix = id.toLowerCase();
+  return list(base).filter((candidate) => candidate.toLowerCase().startsWith(prefix));
+}
+
+export function ambiguousRunPrefixError(id: string, matches: readonly string[]): Error {
+  const sorted = [...new Set(matches)].toSorted();
+  return new Error(
+    `Ambiguous run ID prefix ${JSON.stringify(id)}; matches ${sorted.length} runs: ${sorted.join(", ")}. Pass a longer prefix or the full run UUID.`,
+  );
+}
+
+export function resolveRunId(base: string, id: string): string {
+  safeId(id);
+  if (hasSavedLaunch(base, id)) {
+    return id;
+  }
+  const matches = matchingRunIds(base, id);
+  const [match] = matches;
+  if (matches.length === 1 && match !== undefined) {
+    return match;
+  }
+  if (matches.length > 1) {
+    throw ambiguousRunPrefixError(id, matches);
+  }
+  return id;
+}
+
 export function savedLaunch(base: string, id: string, owner: string): Launch {
   const launch = read(path.join(runDirectory(base, id), "launch.json"), launchSchema);
   if (!launch || launch.id !== id || launch.owner !== owner) {
@@ -231,7 +277,11 @@ export function successor(
   return next;
 }
 
-function* launchChain(base: string, initial: Launch): Generator<Launch> {
+function* launchChain(
+  base: string,
+  initial: Launch,
+  loaded?: ReadonlyMap<string, Launch>,
+): Generator<Launch> {
   const seen = new Set<string>();
   let launch = initial;
   for (;;) {
@@ -244,13 +294,21 @@ function* launchChain(base: string, initial: Launch): Generator<Launch> {
     if (!next) {
       return;
     }
-    launch = savedLaunch(base, next.id, initial.owner);
+    const cached = loaded?.get(next.id);
+    launch =
+      cached !== undefined && cached.owner === initial.owner
+        ? cached
+        : savedLaunch(base, next.id, initial.owner);
   }
 }
 
-export function latest(base: string, initial: Launch): Launch {
+export function latest(
+  base: string,
+  initial: Launch,
+  loaded?: ReadonlyMap<string, Launch>,
+): Launch {
   let last = initial;
-  for (const launch of launchChain(base, initial)) {
+  for (const launch of launchChain(base, initial, loaded)) {
     last = launch;
   }
   return last === initial ? initial : withRuntime(last);

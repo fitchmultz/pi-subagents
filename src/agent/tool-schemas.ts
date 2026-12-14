@@ -24,7 +24,7 @@ export const delegateSchema = Type.Object(
     thinking: Type.Optional(
       StringEnum(THINKING_LEVELS, {
         description:
-          "Defaults to parent effort unless the chosen model or Overseer default specifies an effort suffix.",
+          "Defaults to parent effort for the same model, or the target model's configured modelThinkingLevels default (falling back to parent effort) unless an effort suffix or Overseer default applies.",
       }),
     ),
     persistent: Type.Optional(Type.Boolean({ description: childToolHelp.persistent })),

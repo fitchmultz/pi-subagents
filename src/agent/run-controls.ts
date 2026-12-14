@@ -17,15 +17,21 @@ import { serializeLocalOwnership } from "./ownership-lock.ts";
 import { awaitParkRestore } from "./parking.ts";
 import { ensureActor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
+import { matchSavedRunIds } from "./saved.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
+  ambiguousRunPrefixError,
   conversation,
   enqueue,
+  hasSavedLaunch,
   latest,
   launchAt,
   list,
+  matchingRunIds,
   read,
+  resolveRunId,
   runDirectory,
+  safeId,
   successor,
 } from "./storage.ts";
 import {
@@ -454,6 +460,31 @@ export function assertContinueOnlyOverrides(input: RunsInput): void {
   }
 }
 
+function resolveContinueTarget(
+  ownerCtx: OwnerRunContext,
+  id: string,
+): { readonly kind: "native" | "legacy"; readonly id: string } {
+  safeId(id);
+  if (hasSavedLaunch(ownerCtx.base, id)) {
+    return { kind: "native", id };
+  }
+  const legacy = matchSavedRunIds(ownerCtx.ctx, id);
+  if (legacy.exact) {
+    return { kind: "legacy", id };
+  }
+  const nativeMatches = matchingRunIds(ownerCtx.base, id);
+  const combined = [...new Set([...nativeMatches, ...legacy.matches])];
+  if (combined.length > 1) {
+    throw ambiguousRunPrefixError(id, combined);
+  }
+  const [nativeMatch] = nativeMatches;
+  if (nativeMatch !== undefined) {
+    return { kind: "native", id: nativeMatch };
+  }
+  const [legacyMatch] = legacy.matches;
+  return { kind: "legacy", id: legacyMatch ?? id };
+}
+
 export async function executeOwnerRuns(
   ownerCtx: OwnerRunContext,
   input: RunsInput,
@@ -470,15 +501,17 @@ export async function executeOwnerRuns(
   if (input.id === undefined) {
     throw new Error("id is required.");
   }
-  if (
-    input.action === "continue" &&
-    ownerCtx.continueSaved !== undefined &&
-    !fs.existsSync(path.join(runDirectory(base, input.id), "launch.json"))
-  ) {
-    signal.throwIfAborted();
-    return ownerCtx.continueSaved({ ...input, id: input.id }, signal);
+  if (input.action === "continue" && ownerCtx.continueSaved !== undefined) {
+    const target = resolveContinueTarget(ownerCtx, input.id);
+    if (target.kind === "legacy") {
+      signal.throwIfAborted();
+      return ownerCtx.continueSaved({ ...input, id: target.id }, signal);
+    }
+    const original = launchAt(base, target.id, owner);
+    return continueRun(ownerCtx, latest(base, original), input, signal);
   }
-  const original = launchAt(base, input.id, owner);
+  const resolvedId = resolveRunId(base, input.id);
+  const original = launchAt(base, resolvedId, owner);
   if (input.action === "inspect") {
     return renderInspection(base, original, ctx, input);
   }

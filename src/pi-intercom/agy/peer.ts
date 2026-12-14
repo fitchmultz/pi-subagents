@@ -87,6 +87,7 @@ export class AgyPeer {
   private title?: string | undefined;
   private status = "idle";
   private workingOn?: string | undefined;
+  private workingOnUpdatedAt?: number | undefined;
   private lastIntercomActivity?: number | undefined;
   private gitContext?: SessionGitContext | undefined;
   private gitRefresh: AbortController | null = null;
@@ -155,7 +156,14 @@ export class AgyPeer {
       cwd: this.cwd,
       model: formatModelLabel(this.modelName),
       ...(git !== undefined ? git : {}),
-      ...(this.workingOn !== undefined ? { workingOn: this.workingOn } : {}),
+      ...(this.workingOn !== undefined
+        ? {
+            workingOn: this.workingOn,
+            ...(this.workingOnUpdatedAt !== undefined
+              ? { workingOnUpdatedAt: this.workingOnUpdatedAt }
+              : {}),
+          }
+        : {}),
       status: this.status,
       startedAt: this.startedAt,
       ...(this.lastIntercomActivity !== undefined
@@ -201,6 +209,7 @@ export class AgyPeer {
         ? { lastIntercomActivity: this.lastIntercomActivity }
         : {}),
       workingOn: this.workingOn ?? null,
+      workingOnUpdatedAt: this.workingOnUpdatedAt ?? null,
       ...this.gitPresence(),
     });
   }
@@ -556,6 +565,7 @@ export class AgyPeer {
       queuedInboundCount: () => this.inboundQueue.length,
       setWorkingOn: (value) => {
         this.workingOn = value;
+        this.workingOnUpdatedAt = value === undefined ? undefined : Date.now();
         this.syncPresence();
       },
       markActivity: () => this.markActivity(),

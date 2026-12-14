@@ -557,6 +557,7 @@ export class IntercomClient extends EventEmitter {
     readonly gitRepo?: string | null | undefined;
     readonly gitBranch?: string | null | undefined;
     readonly workingOn?: string | null | undefined;
+    readonly workingOnUpdatedAt?: number | null | undefined;
   }): void {
     if (this.phase.kind === "closing") {
       return;

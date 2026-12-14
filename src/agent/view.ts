@@ -15,9 +15,16 @@ import {
   type Waiting,
 } from "./contracts.ts";
 import type { RunsInput } from "./tool-schemas.ts";
-import { conversation, read, readCommandMetadata, runDirectory } from "./storage.ts";
+import {
+  conversation,
+  latest,
+  read,
+  readCommandMetadata,
+  runDirectory,
+  savedLaunch,
+} from "./storage.ts";
 import { published } from "./notifications.ts";
-import { exitReceipt } from "./generation.ts";
+import { exitReceipt, generation } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
 import {
   accountingFields,
@@ -132,14 +139,74 @@ function receiptResult(result: Result | undefined) {
   };
 }
 
-function processView(base: string, launch: Launch, observed?: ReadonlyMap<string, boolean>) {
+type ProcessState = "running" | "idle (warm-resident)" | "stopping" | "exited";
+
+function conversationSettled(
+  base: string,
+  launch: Launch,
+  result: Result | undefined,
+  loaded?: ReadonlyMap<string, Launch>,
+): boolean {
+  let active = launch;
+  try {
+    active = latest(base, launch, loaded);
+  } catch {
+    return false;
+  }
+  if (active.id === launch.id && result !== undefined) {
+    return true;
+  }
+  return fs.existsSync(path.join(runDirectory(base, active.id), "result.json"));
+}
+
+function processState(options: {
+  readonly base: string;
+  readonly launch: Launch;
+  readonly result: Result | undefined;
+  readonly live: boolean;
+  readonly stopping: boolean;
+  readonly loaded?: ReadonlyMap<string, Launch> | undefined;
+}): ProcessState {
+  if (!options.live) {
+    return "exited";
+  }
+  if (options.stopping) {
+    return "stopping";
+  }
+  return conversationSettled(options.base, options.launch, options.result, options.loaded)
+    ? "idle (warm-resident)"
+    : "running";
+}
+
+function actorLive(base: string, launch: Launch, observed?: ReadonlyMap<string, boolean>): boolean {
   const identity = actor(base, launch);
   const exit = identity ? exitReceipt(identity.directory, identity) : undefined;
+  return (
+    identity !== undefined &&
+    exit === undefined &&
+    (localActorAlive(identity) ?? observed?.get(actorKey(identity)) ?? alive(identity))
+  );
+}
+
+function processView(
+  base: string,
+  launch: Launch,
+  result: Result | undefined,
+  options: {
+    readonly observed?: ReadonlyMap<string, boolean> | undefined;
+    readonly loaded?: ReadonlyMap<string, Launch> | undefined;
+  } = {},
+) {
+  const identity = actor(base, launch);
+  const exit = identity ? exitReceipt(identity.directory, identity) : undefined;
+  const live =
+    identity !== undefined &&
+    exit === undefined &&
+    (localActorAlive(identity) ?? options.observed?.get(actorKey(identity)) ?? alive(identity));
+  const stopping = live && generation(identity.directory, identity).stopping;
   return {
-    live:
-      identity !== undefined &&
-      exit === undefined &&
-      (localActorAlive(identity) ?? observed?.get(actorKey(identity)) ?? alive(identity)),
+    live,
+    state: processState({ base, launch, result, live, stopping, loaded: options.loaded }),
     exit: exit ?? null,
     exitKnown: exit !== undefined,
   };
@@ -211,10 +278,12 @@ function metadata(
     ctx?: ExtensionContext | undefined;
     guidance: Guidance[];
     observed?: ReadonlyMap<string, boolean>;
+    process?: ReturnType<typeof processView> | undefined;
   },
 ): Omit<RunView, "output"> {
   const directory = runDirectory(base, launch.id);
-  const process = processView(base, launch, options.observed);
+  const process =
+    options.process ?? processView(base, launch, result, { observed: options.observed });
   const outputFile = path.join(directory, "output.txt");
   const admission = runAdmission(base, launch);
   const state = runState(result, admission);
@@ -254,18 +323,58 @@ function metadata(
   };
 }
 
+function conversationRoot(
+  base: string,
+  rootId: string,
+  fallback: Launch,
+  byId: ReadonlyMap<string, Launch>,
+): Launch {
+  const listed = byId.get(rootId);
+  if (listed !== undefined) {
+    return listed;
+  }
+  try {
+    return savedLaunch(base, rootId, fallback.owner);
+  } catch {
+    return fallback;
+  }
+}
+
+function conversationProcesses(
+  base: string,
+  launches: readonly Launch[],
+  observed: ReadonlyMap<string, boolean>,
+  loaded: ReadonlyMap<string, Launch>,
+): Map<string, ReturnType<typeof processView>> {
+  const roots = new Map<string, Launch>();
+  for (const launch of launches) {
+    if (!roots.has(launch.rootId)) {
+      roots.set(launch.rootId, conversationRoot(base, launch.rootId, launch, loaded));
+    }
+  }
+  return new Map(
+    [...roots.entries()].map(([rootId, root]) => [
+      rootId,
+      processView(base, root, undefined, { observed, loaded }),
+    ]),
+  );
+}
+
 async function summaries(
   base: string,
   launches: readonly Launch[],
-  ctx?: ExtensionContext,
+  ctx: ExtensionContext | undefined,
+  loaded: ReadonlyMap<string, Launch>,
 ): Promise<RunSummary[]> {
   const guidance = guidanceView(base, launches);
   const observed = await observeActors(base, launches);
+  const processes = conversationProcesses(base, launches, observed, loaded);
   return launches.map((launch) => {
     const view = metadata(base, launch, readCanonicalResult(base, launch), {
       ctx,
       guidance: guidance.get(launch.id) ?? [],
       observed,
+      process: processes.get(launch.rootId),
     });
     return {
       ...view,
@@ -318,7 +427,12 @@ async function inventoryOrder(base: string, launches: readonly Launch[]): Promis
     unsettled
       .filter(
         (launch) =>
-          metadata(base, launch, undefined, { guidance: [], observed }).status === "running",
+          runStatus(
+            base,
+            launch,
+            { kind: "saved-unadmitted" },
+            actorLive(base, launch, observed),
+          ) === "running",
       )
       .map((launch) => launch.id),
   );
@@ -377,8 +491,9 @@ export async function renderInventory(
   input: Pick<RunsInput, "offset">,
 ): Promise<ToolReply> {
   const offset = input.offset ?? 0;
+  const loaded = new Map(launches.map((launch) => [launch.id, launch]));
   const ordered = await inventoryOrder(base, launches);
-  const runs = await summaries(base, ordered.slice(offset, offset + 50), ctx);
+  const runs = await summaries(base, ordered.slice(offset, offset + 50), ctx, loaded);
   const details: Inventory = {
     runs,
     offset,
@@ -435,6 +550,19 @@ function escalationLines(escalation: Escalation | undefined): string[] {
       ];
 }
 
+function processSummaryText(state: ProcessState): string {
+  switch (state) {
+    case "running":
+      return "process live";
+    case "idle (warm-resident)":
+      return "idle (warm-resident)";
+    case "stopping":
+      return "process stopping";
+    case "exited":
+      return "process not observed live";
+  }
+}
+
 function resultText(details: RunView, sectionLines: readonly string[]): string {
   const page = details.output;
   const suffix =
@@ -445,7 +573,7 @@ function resultText(details: RunView, sectionLines: readonly string[]): string {
     .map((command) => `  ${command.id}: ${command.state} at ${utc(command.at)}`)
     .join("\n");
   return [
-    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; process ${details.process.live ? "live" : "not observed live"}.`,
+    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummaryText(details.process.state)}.`,
     identityText(details),
     ...sectionLines,
     ...waitingLines(details.waiting),

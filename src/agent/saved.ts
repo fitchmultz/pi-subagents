@@ -15,6 +15,7 @@ import {
   type Static,
 } from "@earendil-works/pi-schema";
 import { NativeJournal } from "../shared/native-journal.ts";
+import { getDeferredEntries } from "../shared/session-entries.ts";
 import { assertValid } from "../shared/schema.ts";
 import { isRecord } from "../shared/unknown.ts";
 import { thinkingSchema, successorSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
@@ -22,7 +23,15 @@ import { assertSpawnCwd, repeatsCwdReset, sameDirectory } from "./cwd.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "./host.ts";
 import { assertContinuationMode, resolveTargetTrust } from "./launch.ts";
 import { assertReasoningChoice } from "./persistent.ts";
-import { launchAt, read, runDirectory, safeId, write } from "./storage.ts";
+import {
+  ambiguousRunPrefixError,
+  isHexRunPrefix,
+  launchAt,
+  read,
+  runDirectory,
+  safeId,
+  write,
+} from "./storage.ts";
 
 const configuration = obj(
   {
@@ -78,35 +87,130 @@ function ownedRun(context: ExtensionContext, id: string) {
   }
   const journal = new NativeJournal(file, "live");
   const [opening] = journal.records;
-  if (opening === undefined || opening.value.id !== context.sessionManager.getSessionId()) {
+  const owner = context.sessionManager.getSessionId();
+  if (opening === undefined || opening.value.id !== owner) {
     throw new Error("Native owner journal identity changed; nothing was launched.");
   }
-  const owned = findOwnedRun(journal, id);
-  if (owned === undefined) {
+  const found = findOwnedRun(journal, id, owner);
+  if (found === undefined) {
     throw new Error(
-      `Missing saved native owner run; nothing was launched. Requested id: ${JSON.stringify(id)}. Use agent_runs with action: "list" and copy the exact full run UUID.`,
+      `Missing saved native owner run; nothing was launched. Requested id: ${JSON.stringify(id)}. Use agent_runs with action: "list" and copy the exact full run UUID (or an unambiguous >=8-char hex prefix).`,
     );
   }
-  if (owned.ownerSessionId !== context.sessionManager.getSessionId()) {
+  if (found.data.ownerSessionId !== owner) {
     throw new Error(
-      `Foreign legacy run belongs to another session; this session cannot continue it. Requested id: ${JSON.stringify(id)}.`,
+      `Foreign legacy run belongs to another session; this session cannot continue it. Requested id: ${JSON.stringify(found.runId)}.`,
     );
   }
-  assertValid(singleValidator, owned);
-  return owned;
+  assertValid(singleValidator, found.data);
+  return { runId: found.runId, owned: found.data };
 }
 
-function findOwnedRun(journal: NativeJournal, id: string): Record<string, unknown> | undefined {
-  let owned: Record<string, unknown> | undefined;
+function subagentRunRecord(
+  journal: NativeJournal,
+  record: NativeJournal["records"][number],
+): { readonly runId: string; readonly data: Record<string, unknown> } | undefined {
+  if (record.value.type !== "custom" || record.value.customType !== "subagent-run") {
+    return undefined;
+  }
+  const { data } = journal.body(record);
+  if (!isRecord(data) || typeof data.runId !== "string") {
+    return undefined;
+  }
+  return { runId: data.runId, data };
+}
+
+function resolvePrefixMatch(
+  id: string,
+  matches: ReadonlyMap<string, Record<string, unknown>>,
+): { readonly runId: string; readonly data: Record<string, unknown> } | undefined {
+  if (matches.size === 1) {
+    const entry = matches.entries().next().value;
+    return entry === undefined ? undefined : { runId: entry[0], data: entry[1] };
+  }
+  if (matches.size > 1) {
+    throw ambiguousRunPrefixError(id, [...matches.keys()]);
+  }
+  return undefined;
+}
+
+function scanSavedRuns(
+  journal: NativeJournal,
+  id: string,
+  owner: string,
+): {
+  readonly exact: Record<string, unknown> | undefined;
+  readonly prefixMatches: Map<string, Record<string, unknown>>;
+} {
+  let exact: Record<string, unknown> | undefined;
+  const prefix = isHexRunPrefix(id) ? id.toLowerCase() : undefined;
+  const prefixMatches = new Map<string, Record<string, unknown>>();
   for (const record of journal.records) {
-    if (record.value.type === "custom" && record.value.customType === "subagent-run") {
-      const { data } = journal.body(record);
-      if (isRecord(data) && data.runId === id) {
-        owned = data;
-      }
+    const entry = subagentRunRecord(journal, record);
+    if (entry === undefined) {
+      continue;
+    }
+    if (entry.runId === id) {
+      exact = entry.data;
+    } else if (
+      prefix !== undefined &&
+      entry.data.ownerSessionId === owner &&
+      entry.runId.toLowerCase().startsWith(prefix)
+    ) {
+      prefixMatches.set(entry.runId, entry.data);
     }
   }
-  return owned;
+  return { exact, prefixMatches };
+}
+
+function findOwnedRun(
+  journal: NativeJournal,
+  id: string,
+  owner: string,
+): { readonly runId: string; readonly data: Record<string, unknown> } | undefined {
+  const { exact, prefixMatches } = scanSavedRuns(journal, id, owner);
+  return exact !== undefined ? { runId: id, data: exact } : resolvePrefixMatch(id, prefixMatches);
+}
+
+function savedEntryRun(
+  entry: ReturnType<typeof getDeferredEntries>[number],
+): { readonly runId: string; readonly ownerSessionId: unknown } | undefined {
+  if (entry.type !== "custom" || entry.customType !== "subagent-run") {
+    return undefined;
+  }
+  if (!isRecord(entry.data) || typeof entry.data.runId !== "string") {
+    return undefined;
+  }
+  return { runId: entry.data.runId, ownerSessionId: entry.data.ownerSessionId };
+}
+
+export function matchSavedRunIds(
+  context: ExtensionContext | undefined,
+  id: string,
+): { readonly exact: boolean; readonly matches: readonly string[] } {
+  if (context === undefined) {
+    return { exact: false, matches: [] };
+  }
+  const owner = context.sessionManager.getSessionId();
+  const prefix = isHexRunPrefix(id) ? id.toLowerCase() : undefined;
+  let exact = false;
+  const matches = new Set<string>();
+  for (const raw of getDeferredEntries(context.sessionManager)) {
+    const entry = savedEntryRun(raw);
+    if (entry === undefined) {
+      continue;
+    }
+    if (entry.runId === id) {
+      exact = true;
+    } else if (
+      prefix !== undefined &&
+      entry.ownerSessionId === owner &&
+      entry.runId.toLowerCase().startsWith(prefix)
+    ) {
+      matches.add(entry.runId);
+    }
+  }
+  return { exact, matches: [...matches] };
 }
 
 function requireExited(pid: unknown): void {
@@ -321,11 +425,12 @@ export async function savedContinuation(options: {
   kind: "created" | "existing";
   previousThinking?: Launch["thinking"] | undefined;
 }> {
-  const { id, prompt, context, base, agentDir } = options;
+  const { id: requestedId, prompt, context, base, agentDir } = options;
   assertReasoningChoice(options);
-  safeId(id);
+  safeId(requestedId);
   const owner = context.sessionManager.getSessionId();
-  const owned = ownedRun(context, id);
+  const { runId: id, owned } = ownedRun(context, requestedId);
+  safeId(id);
   const source = path.join(agentDir, "sessions", "subagent-runs", id);
   if (read(path.join(source, "question-owner.json"), ownerSchema)?.sessionId !== owner) {
     throw new Error("Missing or foreign legacy owner; nothing was launched.");

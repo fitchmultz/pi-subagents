@@ -14,7 +14,7 @@ import {
   hasHostedDeadline,
   type ReasoningModel,
 } from "./persistent.ts";
-import { preflight, selectedModel, type ModelContext } from "./preflight.ts";
+import { nativeModelThinking, preflight, selectedModel, type ModelContext } from "./preflight.ts";
 import { generation, parkedFile } from "./generation.ts";
 import { pendingCwdMove } from "./run-state.ts";
 import { actor, inspectActorClaim, possiblyLive } from "./process.ts";
@@ -201,9 +201,27 @@ async function selectLaunchModel(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   target: Pick<Launch, "sdk" | "cwd" | "entry" | "trusted" | "agentDir" | "owner">,
 ) {
-  const { input, context, defaultModel, defaultThinking, thinking } = options;
+  const { input, context, defaultModel, defaultThinking, thinking, modelThinkingLevel } = options;
   if (sameDirectory(target.cwd, context.cwd) && target.trusted === context.isProjectTrusted()) {
-    return selectedModel(options, context, sdk);
+    let settings: ReturnType<typeof sdk.SettingsManager.create> | undefined;
+    const lookup =
+      modelThinkingLevel ??
+      ((provider: string, id: string) => {
+        settings ??= sdk.SettingsManager.create(target.cwd, target.agentDir, {
+          projectTrusted: target.trusted,
+        });
+        return settings.getModelThinkingLevel(provider, id);
+      });
+    return selectedModel(
+      {
+        input,
+        defaultModel,
+        defaultThinking,
+        thinking: nativeModelThinking(context.model, thinking, lookup),
+      },
+      context,
+      sdk,
+    );
   }
   return preflight(
     target,
@@ -229,6 +247,9 @@ interface PrepareLaunchOptions {
   owner: string;
   agentDir: string;
   thinking: ThinkingLevel;
+  modelThinkingLevel?:
+    | ((provider: string, modelId: string) => ThinkingLevel | undefined)
+    | undefined;
   executionCwd: string;
   defaultModel?: string | undefined;
   defaultThinking?: ThinkingLevel | undefined;

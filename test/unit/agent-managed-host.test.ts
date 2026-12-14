@@ -241,7 +241,7 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
   const owner = sessionManager.getSessionId();
   const base = ownerDirectory(agentDir, owner);
   const id = "12345678-1234-4234-8234-123456789abc";
-  const shortId = "12345678";
+  const shortId = "1234567";
   const foreignId = "23456789-1234-4234-8234-123456789abc";
   const settled = writeLaunch(base, owner, id);
   fs.writeFileSync(settled.sessionFile, "", { flag: "wx" });

@@ -166,6 +166,33 @@ nodeDescribe("pi-intercom wire validation", () => {
       }),
       false,
     );
+    assert.equal(
+      isSessionRegistration({
+        cwd: "/tmp",
+        model: "test",
+        workingOn: "valid task",
+        workingOnUpdatedAt: 1_700_000_000_000,
+      }),
+      true,
+    );
+    assert.equal(
+      isSessionRegistration({
+        cwd: "/tmp",
+        model: "test",
+        workingOn: "valid task",
+        workingOnUpdatedAt: Number.NaN,
+      }),
+      false,
+    );
+    assert.equal(
+      isSessionRegistration({
+        cwd: "/tmp",
+        model: "test",
+        workingOn: "valid task",
+        workingOnUpdatedAt: "not-a-number",
+      }),
+      false,
+    );
   });
 
   nodeIt(

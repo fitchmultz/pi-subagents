@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
-import { getDeferredBranch } from "../shared/session-entries.ts";
+import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
 import type { IntercomConfig } from "./config.ts";
 import { buildPresenceIdentity, WORKER_STARTED_AT, type IntercomLineage } from "./identity.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
@@ -12,6 +12,25 @@ import {
   type SessionInfo,
 } from "./types.ts";
 import { isRecord, safeLabel } from "./validation.ts";
+
+export function isExplicitCompactionDetails(details: unknown): boolean {
+  return isRecord(details) && details.posthorse === 1 && details.reason === "explicit";
+}
+
+function appendedExplicitResetIds(
+  ctx: Pick<ExtensionContext, "sessionManager">,
+  sinceIndex: number,
+): ReadonlySet<string> {
+  const entries = getDeferredEntries(ctx.sessionManager);
+  const resets = new Set<string>();
+  for (let index = sinceIndex; index < entries.length; index++) {
+    const entry = entries[index];
+    if (entry?.type === "compaction" && isExplicitCompactionDetails(entry.details)) {
+      resets.add(entry.id);
+    }
+  }
+  return resets;
+}
 
 export function isContextRequest(value: unknown): value is Readonly<Record<string, unknown>> & {
   readonly respond: (response: unknown) => void;
@@ -50,6 +69,8 @@ export class IntercomLifecycle {
   private applicationGuard: string | undefined;
   private turnError: string | undefined;
   private workingOnText: string | undefined;
+  private workingOnAt: number | undefined;
+  private workingOnEntryCount: number | undefined;
   private git: SessionGitContext | undefined;
   private running = false;
   private activity = 0;
@@ -74,8 +95,25 @@ export class IntercomLifecycle {
   get workingOn(): string | undefined {
     return this.workingOnText;
   }
+  get workingOnUpdatedAt(): number | undefined {
+    return this.workingOnAt;
+  }
   setWorkingOn(value: string | undefined): void {
     this.workingOnText = value;
+    this.workingOnAt = value === undefined ? undefined : Date.now();
+    const live = value === undefined ? null : this.live();
+    this.workingOnEntryCount =
+      live === null ? undefined : getDeferredEntries(live.sessionManager).length;
+  }
+  hasNewExplicitContextReset(ctx: Pick<ExtensionContext, "sessionManager">): boolean {
+    if (this.workingOnText === undefined || this.workingOnEntryCount === undefined) {
+      return false;
+    }
+    const appended = appendedExplicitResetIds(ctx, this.workingOnEntryCount);
+    return (
+      appended.size > 0 &&
+      getDeferredBranch(ctx.sessionManager).some((entry) => appended.has(entry.id))
+    );
   }
   currentCwd(ctx: ExtensionContext): string {
     const request: {
@@ -200,6 +238,8 @@ export class IntercomLifecycle {
     };
     this.applicationGuard = undefined;
     this.workingOnText = undefined;
+    this.workingOnAt = undefined;
+    this.workingOnEntryCount = undefined;
     this.git = undefined;
     this.model = ctx.model?.id ?? "unknown";
     this.syncTurnError(ctx);
@@ -241,6 +281,8 @@ export class IntercomLifecycle {
     this.state = { kind: "inactive", epoch: this.state.epoch };
     this.turnError = undefined;
     this.workingOnText = undefined;
+    this.workingOnAt = undefined;
+    this.workingOnEntryCount = undefined;
     this.git = undefined;
   }
   live(
@@ -336,7 +378,12 @@ export class IntercomLifecycle {
       applicationGuard: this.applicationGuard,
       ...git,
       model: this.model,
-      ...(this.workingOnText !== undefined ? { workingOn: this.workingOnText } : {}),
+      ...(this.workingOnText !== undefined
+        ? {
+            workingOn: this.workingOnText,
+            ...(this.workingOnAt !== undefined ? { workingOnUpdatedAt: this.workingOnAt } : {}),
+          }
+        : {}),
       lastSeen: Date.now(),
       status: this.status(),
       ...this.health(),

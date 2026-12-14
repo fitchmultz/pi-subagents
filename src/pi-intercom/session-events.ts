@@ -1,9 +1,17 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { IntercomLifecycle } from "./lifecycle.ts";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+  SessionCompactEvent,
+} from "@earendil-works/pi-coding-agent";
+import { isExplicitCompactionDetails, type IntercomLifecycle } from "./lifecycle.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
 import { inboundIdFromCustomMessage } from "./message-format.ts";
+
+function isExplicitContextReset(event: SessionCompactEvent): boolean {
+  return event.reason === "manual" || isExplicitCompactionDetails(event.compactionEntry.details);
+}
 // The native lifecycle orchestrator explicitly owns these transitions, not other owner operations.
 type Lifecycle = Readonly<
   Pick<
@@ -13,6 +21,7 @@ type Lifecycle = Readonly<
     | "clear"
     | "currentSessionId"
     | "generation"
+    | "hasNewExplicitContextReset"
     | "identity"
     | "invalidate"
     | "live"
@@ -23,6 +32,7 @@ type Lifecycle = Readonly<
     | "syncTurnError"
     | "toolEnd"
     | "toolStart"
+    | "workingOn"
   >
 >;
 type Connection = Readonly<
@@ -31,6 +41,7 @@ type Connection = Readonly<
     | "active"
     | "clearTimers"
     | "refreshGitContext"
+    | "setWorkingOn"
     | "shutdown"
     | "start"
     | "syncIdentity"
@@ -95,6 +106,11 @@ export class IntercomSessionEvents {
       connection.syncStatus();
     }
   }
+  private syncExplicitContextReset(ctx: ExtensionContext): void {
+    if (this.owners.lifecycle.hasNewExplicitContextReset(ctx)) {
+      this.owners.connection.setWorkingOn(undefined);
+    }
+  }
   private registerSessionBoundaries(): void {
     const { lifecycle, connection, journal } = this.owners;
     this.pi.on("session_start", async (event, ctx) => {
@@ -111,10 +127,20 @@ export class IntercomSessionEvents {
     });
     this.pi.on("session_tree", (_event, ctx) => {
       if (lifecycle.live(ctx)) {
+        this.syncExplicitContextReset(ctx);
         lifecycle.syncTurnError(ctx);
         journal.reconcileConsumed(ctx, true);
         connection.syncStatus();
         connection.refreshGitContext();
+      }
+    });
+    this.pi.on("session_compact", (event, ctx) => {
+      if (
+        lifecycle.live(ctx) &&
+        isExplicitContextReset(event) &&
+        lifecycle.workingOn !== undefined
+      ) {
+        connection.setWorkingOn(undefined);
       }
     });
     this.pi.on("model_select", (event, ctx) => {
@@ -135,6 +161,7 @@ export class IntercomSessionEvents {
       if (!lifecycle.live(ctx)) {
         return;
       }
+      this.syncExplicitContextReset(ctx);
       connection.syncIdentity(ctx.sessionManager.getSessionId());
     });
     this.pi.on("turn_end", (event) => {
@@ -164,6 +191,7 @@ export class IntercomSessionEvents {
         return;
       }
       const generation = lifecycle.generation;
+      this.syncExplicitContextReset(ctx);
       lifecycle.agentSettled();
       connection.syncStatus();
       connection.refreshGitContext();
