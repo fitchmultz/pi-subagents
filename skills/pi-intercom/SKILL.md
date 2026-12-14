@@ -1,6 +1,6 @@
 ---
 name: pi-intercom
-description: "Discover eligible local, cross-device, and Antigravity sessions, send immediate steering messages, publish workingOn claims, or read a peer's last completed response without waking it. Ships in the unified pi-subagents extension."
+description: "Discover eligible local, cross-device, Antigravity (agy), Claude Code, and Codex sessions, send immediate steering messages, publish workingOn claims, or read a peer's last completed response without waking it. Ships in the unified pi-subagents extension."
 ---
 
 # Pi Intercom
@@ -10,12 +10,14 @@ description: "Discover eligible local, cross-device, and Antigravity sessions, s
 tool (note: an unrelated third-party `npm:pi-intercom` package also registers an
 `intercom` tool and `pi-intercom` skill, so do not load both together). The
 `intercom` tool is eager on every Pi session (mains and children)
-and on Antigravity (`agy`) IDE sessions via the bundled MCP bridge (which also
-exposes `delegate` and `agent_runs` to main Antigravity sessions). There is no
+and on Antigravity (`agy`), Claude Code (`claude`), and ChatGPT/Codex (`codex`)
+sessions via the bundled MCP adapters (which also expose `delegate` and
+`agent_runs` to main sessions). There is no
 loader, separate child supervisor tool, workflow UI, or topic registry.
 
 1. Use `intercom({action:"list"})` before choosing a peer. It prints the main
-   sessions first (including connected Antigravity `agy-*` sessions and bridge
+   sessions first (including connected Antigravity `agy-*`, Claude Code
+   `claude-*`, and Codex `codex-*` sessions plus bridge
    mailboxes), then the child sessions of your group as one count line. A child
    is a valid target by name or ID without its row; `children:true` prints the
    rows. Rows include `git: <repo> (<branch>)` when the peer is inside a Git

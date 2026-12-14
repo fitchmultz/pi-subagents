@@ -1,0 +1,187 @@
+import * as fs from "node:fs";
+import type { Completion } from "../../agent/notifications.ts";
+import { formatAttachments, formatForwardedNoticeHeader } from "../message-format.ts";
+import type { LastMessageResult, Message, SessionInfo } from "../types.ts";
+import { isRecord } from "../validation.ts";
+
+const TAIL_CHUNK_BYTES = 64 * 1024;
+
+export function formatExternalInboundMessage(
+  from: SessionInfo,
+  message: Message,
+  options: { readonly replyTarget?: string | undefined } = {},
+): string {
+  const body = `${message.content.text}${formatAttachments(message.content.attachments ?? [])}`;
+  const forwarded = formatForwardedNoticeHeader(from, message);
+  if (forwarded !== undefined) {
+    return `${forwarded}\n\n${body}`;
+  }
+  const sender = from.name !== undefined && from.name !== "" ? from.name : from.id;
+  const target = options.replyTarget ?? from.id;
+  const command = `intercom(${JSON.stringify({ action: "send", to: target, message: "..." })})`;
+  const replyLine = `\n\nTo respond (if needed), call the intercom MCP tool: ${command} (do not send acknowledgements: a send wakes an idle peer).`;
+  const header = `**Intercom message from ${sender}** (peer: ${from.id}, cwd: ${from.cwd})${replyLine}`;
+  return `${header}\n\n${body}`;
+}
+
+export function formatExternalInboundTitle(from: SessionInfo): string {
+  const sender = from.name !== undefined && from.name !== "" ? from.name : from.id.slice(0, 8);
+  return `Intercom from ${sender}`;
+}
+
+function completionContentText(content: Completion["message"]["content"]): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  return content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n");
+}
+
+function completionRunId(notice: Completion): string {
+  const details = notice.message.details;
+  return isRecord(details) && typeof details.id === "string" ? details.id : notice.id;
+}
+
+function completionStatusLabel(notice: Completion): string {
+  const details = notice.message.details;
+  const result = isRecord(details) && isRecord(details.result) ? details.result : undefined;
+  return typeof result?.status === "string" ? result.status : "settled";
+}
+
+export function formatExternalAgentNotice(notice: Completion): {
+  readonly title: string;
+  readonly text: string;
+} {
+  const runId = completionRunId(notice);
+  const shortId = runId.slice(0, 8);
+  const body = completionContentText(notice.message.content);
+  switch (notice.message.customType) {
+    case "agent-escalation":
+      return {
+        title: `Overseer checkpoint (${shortId})`,
+        text: `**Overseer checkpoint paused child run** (\`id\`: \`${runId}\`)\n\n${body}`,
+      };
+    case "overseer-note":
+      return {
+        title: `Overseer heads-up (${shortId})`,
+        text: `**Overseer non-blocking heads-up** (\`id\`: \`${runId}\`)\n\n${body}`,
+      };
+    default: {
+      const status = completionStatusLabel(notice);
+      return {
+        title: `Child run ${status} (${shortId})`,
+        text: `**Child run ${status}** (\`id\`: \`${runId}\`) — use the \`agent_runs\` MCP tool (\`inspect\`, \`continue\`, \`stop\`) if follow-up is needed.\n\n${body}`,
+      };
+    }
+  }
+}
+
+function emitBufferLinesFromEnd(
+  combined: Buffer,
+  chunkStartOffset: number,
+  onLine: (line: string, byteOffset: number) => boolean,
+): { readonly stopped: boolean; readonly carry: Buffer } {
+  let end = combined.length;
+  let newline = combined.lastIndexOf(0x0a, end - 1);
+  while (newline !== -1) {
+    const lineStart = newline + 1;
+    const lineEnd = end > lineStart && combined[end - 1] === 0x0d ? end - 1 : end;
+    if (
+      onLine(combined.subarray(lineStart, lineEnd).toString("utf8"), chunkStartOffset + lineStart)
+    ) {
+      return { stopped: true, carry: Buffer.alloc(0) };
+    }
+    end = newline;
+    newline = end > 0 ? combined.lastIndexOf(0x0a, end - 1) : -1;
+  }
+  return { stopped: false, carry: Buffer.from(combined.subarray(0, end)) };
+}
+
+/**
+ * Scans newline-delimited lines from the end of a file in bounded chunks without reading the full
+ * file into memory. Keeps raw byte carry across chunk boundaries so multi-byte UTF-8 sequences are
+ * never split, and supplies each line's immutable byte offset from file start. Stops early when
+ * `onLine` returns `true`.
+ */
+export function scanLinesFromTail(
+  filePath: string,
+  onLine: (line: string, byteOffset: number) => boolean,
+): void {
+  let fd: number;
+  try {
+    fd = fs.openSync(filePath, "r");
+  } catch {
+    return;
+  }
+  try {
+    let position = fs.fstatSync(fd).size;
+    let carry: Buffer = Buffer.alloc(0);
+    const chunkBuf = Buffer.allocUnsafe(TAIL_CHUNK_BYTES);
+    while (position > 0) {
+      const readSize = Math.min(TAIL_CHUNK_BYTES, position);
+      position -= readSize;
+      const bytesRead = fs.readSync(fd, chunkBuf, 0, readSize, position);
+      if (bytesRead <= 0) {
+        break;
+      }
+      const slice = chunkBuf.subarray(0, bytesRead);
+      const result = emitBufferLinesFromEnd(
+        carry.length > 0 ? Buffer.concat([slice, carry]) : slice,
+        position,
+        onLine,
+      );
+      if (result.stopped) {
+        return;
+      }
+      carry = result.carry;
+    }
+    if (carry.length > 0) {
+      const lineEnd = carry[carry.length - 1] === 0x0d ? carry.length - 1 : carry.length;
+      onLine(carry.subarray(0, lineEnd).toString("utf8"), 0);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function emptyExternalLastResult(options: {
+  readonly session: SessionInfo;
+  readonly entryId: string | undefined;
+  readonly missingError: string;
+  readonly latestTurnError?: { readonly entryId: string; readonly error: string } | undefined;
+}): LastMessageResult {
+  if (options.entryId !== undefined) {
+    return { error: options.missingError };
+  }
+  return {
+    session: options.session,
+    entryId: null,
+    text: "",
+    offset: 0,
+    totalLength: 0,
+    ...(options.latestTurnError ? { latestTurnError: options.latestTurnError } : {}),
+  };
+}
+
+export function sliceLastPage(options: {
+  readonly session: SessionInfo;
+  readonly entryId: string;
+  readonly fullText: string;
+  readonly offset: number;
+  readonly limit: number;
+  readonly latestTurnError?: { readonly entryId: string; readonly error: string } | undefined;
+}): LastMessageResult {
+  const { session, entryId, fullText, offset, limit, latestTurnError } = options;
+  if (offset > fullText.length) {
+    return { error: "Last response offset exceeds its length." };
+  }
+  const end = Math.min(fullText.length, offset + limit);
+  return {
+    session,
+    entryId,
+    text: fullText.slice(offset, end),
+    offset,
+    totalLength: fullText.length,
+    ...(end < fullText.length ? { nextOffset: end } : {}),
+    ...(latestTurnError ? { latestTurnError } : {}),
+  };
+}

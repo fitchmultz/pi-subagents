@@ -11,19 +11,21 @@ import { readCanonicalResult } from "../../agent/usage.ts";
 import { DirectoryWatch, type WatchState } from "../../agent/wake.ts";
 import { isRecord } from "../../shared/unknown.ts";
 import { getPiAgentDir } from "../agent-dir.ts";
-import { errorMessage } from "../validation.ts";
+import { listAllHarnessSubagentsStatuses } from "../harness/paths.ts";
 import {
-  agyPeerId,
-  isValidConversationId,
-  listAgySubagentsStatuses,
-  type AgySubagentsStatus,
-} from "./paths.ts";
+  externalPeerId,
+  parseExternalPeerId,
+  type ExternalSubagentsStatus,
+} from "../harness/types.ts";
+import { errorMessage } from "../validation.ts";
+import { agyPeerId, isValidConversationId } from "./paths.ts";
 
 const PANE_ID_RE = /^%(\d+)$/;
 const ACTIVE_PROBE_MS = 1000;
 const IDLE_PROBE_MS = 15_000;
 
 export interface ObserveCliArgs {
+  readonly owner?: string | undefined;
   readonly conversationId?: string | undefined;
   readonly paneId?: string | undefined;
   readonly runId?: string | undefined;
@@ -32,6 +34,7 @@ export interface ObserveCliArgs {
 }
 
 export interface ResolvedObserverTarget {
+  readonly owner?: string | undefined;
   readonly conversationId: string;
   readonly source: "flag" | "pane" | "active-status";
 }
@@ -59,6 +62,9 @@ function consumeCliArg(
       return { next: { ...current, help: true }, advance: 0 };
     case "--wait-on-empty":
       return { next: { ...current, waitOnEmpty: true }, advance: 0 };
+    case "--owner":
+    case "-o":
+      return { next: { ...current, owner: readNextFlagValue(argv, index, arg) }, advance: 1 };
     case "--conversation":
     case "-c":
       return {
@@ -117,9 +123,17 @@ function isFinishedRun(base: string, launch: Launch): boolean {
   );
 }
 
-function hasVerifiedLiveActor(agentDir: string, status: AgySubagentsStatus): boolean {
-  const owner = agyPeerId(status.conversationId);
-  if (status.owner !== owner) {
+function expectedOwnerForStatus(status: ExternalSubagentsStatus): string | undefined {
+  const parsed = parseExternalPeerId(status.owner);
+  if (parsed === undefined || parsed.sessionId !== status.conversationId) {
+    return undefined;
+  }
+  return externalPeerId(status.harness ?? parsed.harness, status.conversationId);
+}
+
+function hasVerifiedLiveActor(agentDir: string, status: ExternalSubagentsStatus): boolean {
+  const owner = expectedOwnerForStatus(status);
+  if (owner === undefined || status.owner !== owner) {
     return false;
   }
   const base = ownerDirectory(agentDir, owner);
@@ -141,14 +155,24 @@ function hasVerifiedLiveActor(agentDir: string, status: AgySubagentsStatus): boo
   return false;
 }
 
-function findActiveStatusConversation(): string | undefined {
+function findActiveStatusTarget(): ResolvedObserverTarget | undefined {
   const agentDir = path.resolve(getPiAgentDir());
-  for (const status of listAgySubagentsStatuses()) {
+  for (const status of listAllHarnessSubagentsStatuses()) {
     if (hasVerifiedLiveActor(agentDir, status)) {
-      return status.conversationId;
+      return status.owner.startsWith("agy-")
+        ? { conversationId: status.conversationId, source: "active-status" }
+        : { owner: status.owner, conversationId: status.conversationId, source: "active-status" };
     }
   }
-  return;
+  return undefined;
+}
+
+function resolveFlagOwner(owner: string): ResolvedObserverTarget {
+  const parsed = parseExternalPeerId(owner);
+  if (parsed === undefined) {
+    throw new Error(`Invalid external harness owner peer ID: ${owner}`);
+  }
+  return { owner, conversationId: parsed.sessionId, source: "flag" };
 }
 
 function resolveFlagConversation(conversationId: string): ResolvedObserverTarget {
@@ -170,12 +194,15 @@ function resolvePaneTarget(
 }
 
 export function resolveAgyObserverTarget(
-  args: Pick<ObserveCliArgs, "conversationId" | "paneId">,
+  args: Pick<ObserveCliArgs, "owner" | "conversationId" | "paneId">,
   options: {
     readonly env?: NodeJS.ProcessEnv | undefined;
     readonly home?: string | undefined;
   } = {},
 ): ResolvedObserverTarget | undefined {
+  if (args.owner !== undefined) {
+    return resolveFlagOwner(args.owner);
+  }
   if (args.conversationId !== undefined) {
     return resolveFlagConversation(args.conversationId);
   }
@@ -186,10 +213,7 @@ export function resolveAgyObserverTarget(
   if (fromPane !== undefined) {
     return fromPane;
   }
-  const fromStatus = findActiveStatusConversation();
-  return fromStatus !== undefined
-    ? { conversationId: fromStatus, source: "active-status" }
-    : undefined;
+  return findActiveStatusTarget();
 }
 
 function waitForKeypress(): Promise<void> {
@@ -245,16 +269,12 @@ function ensureWatch(watch: DirectoryWatch): WatchState {
   }
 }
 
-async function openObserverScreen(
-  conversationId: string,
-  runId: string | undefined,
-): Promise<void> {
+async function openObserverScreen(owner: string, runId: string | undefined): Promise<void> {
   const [layout, { ObserverScreen }] = await Promise.all([
     import("../../agent/observe-layout.ts"),
     import("../../agent/observe-screen.ts"),
   ]);
   const agentDir = path.resolve(getPiAgentDir());
-  const owner = agyPeerId(conversationId);
   const base = ownerDirectory(agentDir, owner);
   const settings = layout.SettingsManager.create(process.cwd(), agentDir);
   layout.initTheme(settings.getTheme(), false);
@@ -362,9 +382,9 @@ async function openObserverScreen(
 
 function usageText(): string {
   return [
-    "Usage: observe-cli [--conversation <id> | --pane <%id>] [--wait-on-empty] [run-id]",
+    "Usage: observe-cli [--owner <peer-id> | --conversation <id> | --pane <%id>] [--wait-on-empty] [run-id]",
     "",
-    "Read-only live viewer for Pi subagents dispatched by an Antigravity (agy) session.",
+    "Read-only live viewer for Pi subagents dispatched by Antigravity (agy), Claude Code, or Codex sessions.",
     "Keys: arrows select, Enter open/expand, Tab switch pane, Ctrl+P details, Esc back/close, q/Ctrl+C quit.",
   ].join("\n");
 }
@@ -380,8 +400,8 @@ export async function runAgyObserveCli(
   const target = resolveAgyObserverTarget(args);
   if (target === undefined) {
     const message =
-      "No active Antigravity conversation found for this pane.\n" +
-      "Run from an agy tmux pane, wait for a Pi subagent to start, or pass --conversation <id>.";
+      "No active external session with Pi subagents found.\n" +
+      "Run from an agy tmux pane, wait for a Pi subagent to start, or pass --owner <peer-id> / --conversation <id>.";
     if (args.waitOnEmpty && process.stdin.isTTY) {
       process.stdout.write(`${message}\n\nPress any key to close…`);
       await waitForKeypress();
@@ -390,7 +410,7 @@ export async function runAgyObserveCli(
     process.stderr.write(`${message}\n`);
     return 1;
   }
-  await openObserverScreen(target.conversationId, args.runId);
+  await openObserverScreen(target.owner ?? agyPeerId(target.conversationId), args.runId);
   return 0;
 }
 

@@ -2,7 +2,8 @@
 
 One unified Pi extension for child delegation (`delegate`, `agent_runs`) and
 steering-only peer-to-peer messaging (`intercom`) across local Pi sessions,
-other devices, and Google Antigravity (`agy`). Three tools, one agent type, no
+other devices, Google Antigravity (`agy`), Claude Code (`claude`), and
+ChatGPT/Codex (`codex`). Three tools, one agent type, no
 profile bodies, and no additional package needed for `intercom`.
 
 ```bash
@@ -118,7 +119,8 @@ intercom({ action: "last", to: "auth-review" });
 without waking it; large responses are paged, not silently truncated. Discovery
 works across project directories and Pi agent directories under the same OS user.
 Main sessions can also list and message main sessions on other devices (`device`
-and `name@device`) and standalone Google Antigravity (`agy`) IDE sessions.
+and `name@device`) and standalone Antigravity (`agy`), Claude Code (`claude`),
+and ChatGPT/Codex (`codex`) sessions.
 `send` resolves `name@this-device` locally. Forwarded notices show the
 bridge mailbox to send back to, or say when there is no Intercom reply address.
 See [device addressing and forwarding](docs/intercom.md#main-sessions-on-other-devices).
@@ -139,11 +141,11 @@ pinned last-response pages and original-message receipts. The
 [supported client API](docs/intercom.md#supported-non-model-client) connects only
 to an existing broker; it loads no Pi SDK, model, TUI or conversation journal.
 
-Antigravity (`agy`) sessions can also join the same local Intercom broker as
-standalone main peers via the bundled stdio MCP server
-(`dist/pi-intercom/agy/mcp-server.js`) and lifecycle hook helper
-(`dist/pi-intercom/agy/hook-cli.js`); see
-[Antigravity (`agy`) peer adapter](docs/intercom.md#antigravity-agy-peer-adapter).
+Antigravity (`agy`), Claude Code (`claude`), and ChatGPT/Codex (`codex`)
+sessions can also join the same local Intercom broker as standalone main peers
+via the bundled stdio MCP servers and lifecycle hook helpers
+(`dist/pi-intercom/{agy,claude,codex}/{mcp-server,hook-cli}.js`); see
+[Cross-harness adapters](docs/intercom.md#antigravity-agy-peer-adapter).
 
 ## Bundled skills
 

@@ -8,9 +8,9 @@ description: "Delegate one complete assignment to a native Pi child; inspect, co
 Use the eager `delegate` and `agent_runs` tools from `@fitchmultz/pi-subagents`
 (which also bundles the eager `intercom` tool—no additional package is needed
 for Intercom; avoid loading the unrelated third-party `npm:pi-intercom` package
-alongside it). Main Antigravity (`agy`) IDE sessions also receive
-`delegate` and `agent_runs` alongside `intercom` via the bundled `agy` MCP
-bridge. There is one agent type and no profile discovery,
+alongside it). Main Antigravity (`agy`), Claude Code (`claude`), and ChatGPT/Codex (`codex`)
+sessions also receive `delegate` and `agent_runs` alongside `intercom` via the
+bundled harness MCP adapters. There is one agent type and no profile discovery,
 loader, role body, chain DSL, or nested delegation.
 
 ## Assignment
@@ -108,7 +108,8 @@ invocation exits after its final turn and stops any remaining children.
   actual process evidence; request acceptance does not prove actor or command exit.
 
 Use IDs returned by the tools. Runs belong to their main session (`sessionId`
-in Pi or `agy-<conversationId>` in Antigravity), not a
+in Pi, `agy-<conversationId>` in Antigravity, `claude-<sessionId>` in Claude
+Code, or `codex-<threadId>` in Codex), not a
 cwd, project, name, or forked copy of its transcript. Resume the same main for
 ownership. Do not delete ambiguous launch state to force another attempt.
 
@@ -141,5 +142,5 @@ message. Use direct `send` for guidance, corrections, or blockers that affect li
 work.
 The [`pi-intercom` skill](../pi-intercom/SKILL.md) (bundled in this same
 `pi-subagents` package) covers peer-to-peer messaging across local,
-cross-device, and Antigravity sessions.
+cross-device, Antigravity, Claude Code, and Codex sessions.
 See [tools and lifecycle](../../docs/reference.md) for the owning contracts.

@@ -39,7 +39,10 @@ export function sessionBusyState(session: SessionInfo): "idle" | "busy" | "unkno
   }
   if (
     status === "thinking" ||
-    ["thinking ", "thinking ·", "tool:"].some((prefix) => status.startsWith(prefix))
+    status === "working" ||
+    ["thinking ", "thinking ·", "working ", "working ·", "tool:"].some((prefix) =>
+      status.startsWith(prefix),
+    )
   ) {
     return "busy";
   }

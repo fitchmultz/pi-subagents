@@ -1,7 +1,7 @@
+import { InboundQueue, type InboundQueueCallbacks } from "../harness/inbound-queue.ts";
 import { normalizeLine } from "../message-format.ts";
 
-const MAX_SEEN_IDS = 512;
-const MAX_QUEUED_INBOUND = 64;
+export { InboundQueue as AgyInboundQueue, type InboundQueueCallbacks };
 
 export interface AgyHookInput {
   readonly hookEventName?: string | undefined;
@@ -25,83 +25,9 @@ export type AgyHookResponse =
     }
   | Readonly<Record<string, never>>;
 
-interface QueuedInbound {
-  readonly id: string;
-  readonly text: string;
-  readonly onDrain?: (() => void) | undefined;
-  readonly onEvict?: (() => void) | undefined;
-}
-
-export interface InboundQueueCallbacks {
-  readonly onDrain?: (() => void) | undefined;
-  readonly onEvict?: (() => void) | undefined;
-}
-
-export class AgyInboundQueue {
-  private readonly items: QueuedInbound[] = [];
-  private readonly seenIds = new Set<string>();
-
-  get length(): number {
-    return this.items.length;
-  }
-
-  remember(messageId: string): boolean {
-    if (this.seenIds.has(messageId)) {
-      return false;
-    }
-    this.seenIds.add(messageId);
-    if (this.seenIds.size > MAX_SEEN_IDS) {
-      const oldest = this.seenIds.values().next().value;
-      if (oldest !== undefined) {
-        this.seenIds.delete(oldest);
-      }
-    }
-    return true;
-  }
-
-  forget(messageId: string): void {
-    this.seenIds.delete(messageId);
-  }
-
-  enqueue(id: string, text: string, callbacks?: InboundQueueCallbacks): void {
-    if (this.items.length >= MAX_QUEUED_INBOUND) {
-      const evicted = this.items.shift();
-      if (evicted !== undefined) {
-        this.seenIds.delete(evicted.id);
-        evicted.onEvict?.();
-      }
-    }
-    this.items.push({
-      id,
-      text,
-      onDrain: callbacks?.onDrain,
-      onEvict: callbacks?.onEvict,
-    });
-  }
-
-  drain(): string | undefined {
-    if (this.items.length === 0) {
-      return;
-    }
-    const drained = this.items.splice(0, this.items.length);
-    for (const item of drained) {
-      item.onDrain?.();
-    }
-    return drained.map((item) => item.text).join("\n\n---\n\n");
-  }
-
-  clear(): void {
-    const remaining = this.items.splice(0, this.items.length);
-    for (const item of remaining) {
-      this.seenIds.delete(item.id);
-      item.onEvict?.();
-    }
-  }
-}
-
 export function applyHookTransition(
   input: AgyHookInput,
-  queue: AgyInboundQueue,
+  queue: InboundQueue,
 ): { readonly status?: string | undefined; readonly response: AgyHookResponse } {
   const event = input.hookEventName ?? "";
   switch (event) {

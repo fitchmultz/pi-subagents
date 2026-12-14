@@ -1,5 +1,5 @@
-import * as fs from "node:fs";
 import { dirname, join } from "node:path";
+import { emptyExternalLastResult, scanLinesFromTail, sliceLastPage } from "../harness/delivery.ts";
 import { previewText } from "../message-format.ts";
 import {
   isLastMessageQuery,
@@ -51,67 +51,6 @@ function parseStep(line: string): TranscriptStep | undefined {
     };
   } catch {
     return;
-  }
-}
-
-const TAIL_CHUNK_BYTES = 64 * 1024;
-
-function emitBufferLinesFromEnd(
-  combined: Buffer,
-  onLine: (line: string) => boolean,
-): { readonly stopped: boolean; readonly carry: Buffer } {
-  let end = combined.length;
-  let newline = combined.lastIndexOf(0x0a, end - 1);
-  while (newline !== -1) {
-    const lineEnd = end > newline + 1 && combined[end - 1] === 0x0d ? end - 1 : end;
-    if (onLine(combined.subarray(newline + 1, lineEnd).toString("utf8"))) {
-      return { stopped: true, carry: Buffer.alloc(0) };
-    }
-    end = newline;
-    newline = end > 0 ? combined.lastIndexOf(0x0a, end - 1) : -1;
-  }
-  return { stopped: false, carry: Buffer.from(combined.subarray(0, end)) };
-}
-
-/**
- * Scans newline-delimited lines from the end of a file in bounded chunks without reading the full
- * file into memory. Keeps raw byte carry across chunk boundaries so multi-byte UTF-8 sequences are
- * never split. Stops early when `onLine` returns `true`.
- */
-function scanLinesFromTail(filePath: string, onLine: (line: string) => boolean): void {
-  let fd: number;
-  try {
-    fd = fs.openSync(filePath, "r");
-  } catch {
-    return;
-  }
-  try {
-    let position = fs.fstatSync(fd).size;
-    let carry: Buffer = Buffer.alloc(0);
-    const chunkBuf = Buffer.allocUnsafe(TAIL_CHUNK_BYTES);
-    while (position > 0) {
-      const readSize = Math.min(TAIL_CHUNK_BYTES, position);
-      position -= readSize;
-      const bytesRead = fs.readSync(fd, chunkBuf, 0, readSize, position);
-      if (bytesRead <= 0) {
-        break;
-      }
-      const slice = chunkBuf.subarray(0, bytesRead);
-      const result = emitBufferLinesFromEnd(
-        carry.length > 0 ? Buffer.concat([slice, carry]) : slice,
-        onLine,
-      );
-      if (result.stopped) {
-        return;
-      }
-      carry = result.carry;
-    }
-    if (carry.length > 0) {
-      const lineEnd = carry[carry.length - 1] === 0x0d ? carry.length - 1 : carry.length;
-      onLine(carry.subarray(0, lineEnd).toString("utf8"));
-    }
-  } finally {
-    fs.closeSync(fd);
   }
 }
 
@@ -197,24 +136,6 @@ function latestTurnFailure(
   };
 }
 
-function emptyLastResult(
-  session: SessionInfo,
-  entryId: string | undefined,
-  latestTurnError?: { readonly entryId: string; readonly error: string },
-): LastMessageResult {
-  if (entryId !== undefined) {
-    return { error: "Requested completed assistant response is not in the agy transcript." };
-  }
-  return {
-    session,
-    entryId: null,
-    text: "",
-    offset: 0,
-    totalLength: 0,
-    ...(latestTurnError ? { latestTurnError } : {}),
-  };
-}
-
 function resolveResponseText(transcriptPath: string, response: TranscriptStep): string {
   if (!response.truncatedContent) {
     return response.content;
@@ -222,29 +143,8 @@ function resolveResponseText(transcriptPath: string, response: TranscriptStep): 
   return readFullStepContent(transcriptPath, response.stepIndex) ?? response.content;
 }
 
-function sliceLastPage(options: {
-  readonly session: SessionInfo;
-  readonly entryId: string;
-  readonly fullText: string;
-  readonly offset: number;
-  readonly limit: number;
-  readonly latestTurnError?: { readonly entryId: string; readonly error: string } | undefined;
-}): LastMessageResult {
-  const { session, entryId, fullText, offset, limit, latestTurnError } = options;
-  if (offset > fullText.length) {
-    return { error: "Last response offset exceeds its length." };
-  }
-  const end = Math.min(fullText.length, offset + limit);
-  return {
-    session,
-    entryId,
-    text: fullText.slice(offset, end),
-    offset,
-    totalLength: fullText.length,
-    ...(end < fullText.length ? { nextOffset: end } : {}),
-    ...(latestTurnError ? { latestTurnError } : {}),
-  };
-}
+const MISSING_AGY_ENTRY_ERROR =
+  "Requested completed assistant response is not in the agy transcript.";
 
 /** Reads finalized Antigravity transcript entries without invoking the model. */
 export function readAgyLastMessage(
@@ -260,12 +160,21 @@ export function readAgyLastMessage(
     };
   }
   if (transcriptPath === undefined || transcriptPath === "") {
-    return emptyLastResult(session, query.entryId);
+    return emptyExternalLastResult({
+      session,
+      entryId: query.entryId,
+      missingError: MISSING_AGY_ENTRY_ERROR,
+    });
   }
   const { response, latestPlanner } = scanTranscriptTail(transcriptPath, query.entryId);
   const latestTurnError = latestTurnFailure(latestPlanner, query.entryId, response?.stepIndex);
   if (!response) {
-    return emptyLastResult(session, query.entryId, latestTurnError);
+    return emptyExternalLastResult({
+      session,
+      entryId: query.entryId,
+      missingError: MISSING_AGY_ENTRY_ERROR,
+      latestTurnError,
+    });
   }
   return sliceLastPage({
     session,
