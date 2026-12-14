@@ -15,6 +15,7 @@ import {
   type Static,
 } from "@earendil-works/pi-schema";
 import { NativeJournal } from "../shared/native-journal.ts";
+import { getDeferredEntries } from "../shared/session-entries.ts";
 import { assertValid } from "../shared/schema.ts";
 import { isRecord } from "../shared/unknown.ts";
 import { thinkingSchema, successorSchema, type Launch, type OverseerLaunch } from "./contracts.ts";
@@ -171,22 +172,45 @@ function findOwnedRun(
   return exact !== undefined ? { runId: id, data: exact } : resolvePrefixMatch(id, prefixMatches);
 }
 
+function savedEntryRun(
+  entry: ReturnType<typeof getDeferredEntries>[number],
+): { readonly runId: string; readonly ownerSessionId: unknown } | undefined {
+  if (entry.type !== "custom" || entry.customType !== "subagent-run") {
+    return undefined;
+  }
+  if (!isRecord(entry.data) || typeof entry.data.runId !== "string") {
+    return undefined;
+  }
+  return { runId: entry.data.runId, ownerSessionId: entry.data.ownerSessionId };
+}
+
 export function matchSavedRunIds(
   context: ExtensionContext | undefined,
   id: string,
 ): { readonly exact: boolean; readonly matches: readonly string[] } {
-  const file = context?.sessionManager.getSessionFile();
-  if (context === undefined || file === undefined || !fs.existsSync(file)) {
+  if (context === undefined) {
     return { exact: false, matches: [] };
   }
   const owner = context.sessionManager.getSessionId();
-  const journal = new NativeJournal(file, "live");
-  const [opening] = journal.records;
-  if (opening === undefined || opening.value.id !== owner) {
-    return { exact: false, matches: [] };
+  const prefix = isHexRunPrefix(id) ? id.toLowerCase() : undefined;
+  let exact = false;
+  const matches = new Set<string>();
+  for (const raw of getDeferredEntries(context.sessionManager)) {
+    const entry = savedEntryRun(raw);
+    if (entry === undefined) {
+      continue;
+    }
+    if (entry.runId === id) {
+      exact = true;
+    } else if (
+      prefix !== undefined &&
+      entry.ownerSessionId === owner &&
+      entry.runId.toLowerCase().startsWith(prefix)
+    ) {
+      matches.add(entry.runId);
+    }
   }
-  const { exact, prefixMatches } = scanSavedRuns(journal, id, owner);
-  return { exact: exact !== undefined, matches: [...prefixMatches.keys()] };
+  return { exact, matches: [...matches] };
 }
 
 function requireExited(pid: unknown): void {

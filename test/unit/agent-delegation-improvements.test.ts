@@ -406,10 +406,20 @@ nodeTest(
     assert.equal(lifecycle.workingOnUpdatedAt, undefined);
     assert.deepEqual(updates, [undefined, undefined]);
 
-    // A new claim published after the explicit reset persists across subsequent turns.
+    // A new claim published after the explicit reset persists across subsequent turns
+    // and across /tree navigation to existing history containing an older explicit reset.
+    const oldBranchLeaf = sessionManager.getLeafId();
     lifecycle.setWorkingOn("post-reset task");
     core.setResponses([fauxAssistantMessage("Working on new task.")]);
     await session.prompt("next task turn", { expandPromptTemplates: false });
+    assert.equal(lifecycle.workingOn, "post-reset task");
+    assert.ok(oldBranchLeaf !== null);
+    sessionManager.branch(oldBranchLeaf);
+    await session.extensionRunner.emit({
+      type: "session_tree",
+      newLeafId: oldBranchLeaf,
+      oldLeafId: sessionManager.getLeafId(),
+    });
     assert.equal(lifecycle.workingOn, "post-reset task");
     assert.deepEqual(updates, [undefined, undefined]);
   },
