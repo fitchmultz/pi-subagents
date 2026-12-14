@@ -1,8 +1,11 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { isDeepStrictEqual } from "node:util";
+import type { ExtensionAPI, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
-import { notifications, deliver, flushBuffered } from "./notifications.ts";
+import { notifications, deliver, flushBuffered, release } from "./notifications.ts";
+import { inspectionReceipt } from "./receipts.ts";
+import type { ToolReply } from "./view.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
@@ -10,6 +13,11 @@ import { subscribeInventory } from "./inventory-events.ts";
 import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
+
+type Inspection = NonNullable<ToolReply["inspection"]>;
+type ReceiptBoundary = TurnEndEvent & {
+  acknowledgeFollowUp?: (customType: string, key: string, entryId: string) => boolean;
+};
 
 /** Reconciles completion delivery and inventory for the current attachment. */
 export class CompletionCoordinator {
@@ -21,6 +29,8 @@ export class CompletionCoordinator {
   private inputs: ReadonlySet<string> = new Set();
   private observed = new Map<string, string>();
   private binding?: AttachmentBinding | undefined;
+  private readonly inspections = new Map<string, Inspection>();
+  private submitted: { id: string; key: string; entryId: string }[] = [];
   private observer?: Observer | undefined;
   private observerLoading?: Promise<Observer | undefined> | undefined;
   private unsubscribeInventory?: (() => void) | undefined;
@@ -135,7 +145,68 @@ export class CompletionCoordinator {
     }
     return reconciled;
   }
+  inspected(callId: string, inspection: Inspection): void {
+    this.inspections.set(callId, inspection);
+  }
+
+  // Nested executions are not direct results. An inspection is eligible only
+  // when the exact report survived result hooks and reached the parent journal.
+  private publishedInspection(binding: AttachmentBinding, entryId: string): Inspection | undefined {
+    const entry = binding.context.sessionManager.getEntry(entryId);
+    if (entry?.type !== "message" || entry.message.role !== "toolResult") {
+      return;
+    }
+    const { toolName, toolCallId, content, isError } = entry.message;
+    const inspection = this.inspections.get(toolCallId);
+    return inspection &&
+      toolName === "agent_runs" &&
+      !isError &&
+      isDeepStrictEqual(content, [{ type: "text", text: inspection.text }])
+      ? inspection
+      : undefined;
+  }
+
+  turnEnd(event: ReceiptBoundary): void {
+    const binding = this.binding;
+    const previous = this.submitted;
+    this.submitted = [];
+    try {
+      if (!binding || !event.acknowledgeFollowUp) {
+        return;
+      }
+      const { owner } = binding;
+      if (this.inspections.size > 0) {
+        this.submitted = event.toolResultEntryIds.flatMap((entryId) => {
+          const report = this.publishedInspection(binding, entryId);
+          return report ? [{ id: report.id, key: report.key, entryId }] : [];
+        });
+      }
+      // The following request must have actually included that result unchanged.
+      for (const { id, key, entryId } of previous) {
+        if (!event.acknowledgeFollowUp("agent-completion", key, entryId)) {
+          continue;
+        }
+        try {
+          this.pi.appendEntry(inspectionReceipt, {
+            version: 1,
+            owner,
+            id,
+            completed: true,
+            entryId,
+          });
+        } finally {
+          release(owner, id);
+          this.wake();
+        }
+      }
+    } finally {
+      this.inspections.clear();
+    }
+  }
+
   readonly settled = (): void => {
+    this.inspections.clear();
+    this.submitted = [];
     if (this.binding !== undefined) {
       flushBuffered(this.binding.owner);
     }

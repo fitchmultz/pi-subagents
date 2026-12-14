@@ -23,7 +23,7 @@ import {
   runDirectory,
   savedLaunch,
 } from "./storage.ts";
-import { published } from "./notifications.ts";
+import { published, reportKey } from "./notifications.ts";
 import { exitReceipt, generation } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
 import {
@@ -60,6 +60,7 @@ export interface ToolReply {
   details: unknown;
   structuredContent?: string;
   isError?: boolean;
+  inspection?: { id: string; key: string; text: string };
 }
 
 interface RunSummary {
@@ -609,8 +610,12 @@ export function renderInspection(
     details.telemetry === undefined
       ? judge.lines
       : [`Usage: ${telemetryText(details.telemetry)}.`, ...judge.lines];
+  const text = resultText(details, lines);
+  const key =
+    details.nativeReceipt === null ? reportKey(details.result, details.output) : undefined;
   return {
-    ...toolResult(details, resultText(details, lines)),
+    ...toolResult(details, text),
+    ...(key === undefined ? {} : { inspection: { id: launch.id, key, text } }),
     isError: details.result?.status === "failed",
   };
 }

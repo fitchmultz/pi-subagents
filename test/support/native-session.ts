@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 export interface NativeSessionFixture {
+  readonly faux: ReturnType<typeof fauxProvider>;
   readonly session: AgentSession;
   readonly pi: ExtensionAPI;
   readonly context: ExtensionContext;
@@ -93,6 +94,7 @@ export async function createNativeSessionFixture(
       throw new Error("Native extension registration or session_start did not complete.");
     }
     return {
+      faux,
       session,
       pi: api,
       context,

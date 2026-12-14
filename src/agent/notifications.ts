@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -145,7 +146,7 @@ export interface Completion {
   readonly wake?: boolean | undefined;
   /** Delivery mode when waking or queuing into a busy parent. Routine completions use followUp; escalations steer. */
   readonly deliverAs?: "followUp" | "steer" | undefined;
-  readonly message: Parameters<ExtensionAPI["sendMessage"]>[0];
+  readonly message: Parameters<ExtensionAPI["sendMessage"]>[0] & { readonly followUpKey?: string };
 }
 
 export function deliver(
@@ -177,8 +178,11 @@ export function deliver(
   }
 }
 
-function judgeUnavailableHint(base: string, launch: Launch): string {
-  const live = activeOverseer(base, launch);
+function judgeUnavailableHint(
+  base: string,
+  launch: Launch,
+  live: ReturnType<typeof activeOverseer>,
+): string {
   const unavailable =
     live.enabled && live.judge !== "off" ? judgeUnavailable(base, launch.id) : undefined;
   if (unavailable === undefined) {
@@ -190,6 +194,27 @@ function judgeUnavailableHint(base: string, launch: Launch): string {
   return `\n[Overseer skeptic unavailable: no model evaluated the last changes (${unavailable.summary}). ${structuralNote}]`;
 }
 
+/** Only interchangeable, complete successful reports may replace a wake. */
+export function reportKey(
+  result: Result | undefined,
+  page: ReturnType<typeof readOutputPage> | undefined,
+): string | undefined {
+  if (
+    result?.status !== "completed" ||
+    result.error !== undefined ||
+    page === undefined ||
+    page.text.length === 0 ||
+    page.offset !== 0 ||
+    page.nextOffset !== undefined ||
+    Buffer.byteLength(page.text) !== page.size
+  ) {
+    return;
+  }
+  return createHash("sha256")
+    .update(JSON.stringify([result.owner, result.id, result.endedAt, result.telemetry, page.text]))
+    .digest("hex");
+}
+
 function notification(base: string, launch: Launch, result: Result): Completion {
   const file = path.join(runDirectory(base, launch.id), "output.txt");
   const page = fs.existsSync(file) ? readOutputPage(file, { offset: 0, length: 32768 }) : undefined;
@@ -198,13 +223,18 @@ function notification(base: string, launch: Launch, result: Result): Completion 
       ? `\n[More output: agent_runs inspect id=${launch.id} offset=${page.nextOffset}; ${page.size} bytes total.]`
       : "";
   const telemetry = result.telemetry === undefined ? "" : ` [${telemetryText(result.telemetry)}]`;
+  const live = activeOverseer(base, launch);
+  const hint = judgeUnavailableHint(base, launch, live);
+  // Overseer's parent skeptic consumes child reports as separate evidence.
+  const key = live.enabled ? undefined : reportKey(result, page);
   return {
     owner: launch.owner,
     id: launch.id,
     message: {
       customType: "agent-completion",
+      ...(key === undefined ? {} : { followUpKey: key }),
       display: true,
-      content: `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n${page?.text ?? ""}${more}${judgeUnavailableHint(base, launch)}\nNative journal: ${launch.sessionFile}`,
+      content: `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n${page?.text ?? ""}${more}${hint}\nNative journal: ${launch.sessionFile}`,
       details: {
         owner: launch.owner,
         id: launch.id,

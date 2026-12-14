@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- On Fitch Pi, reading a complete child report directly with `agent_runs inspect` no longer wakes the parent again for the same report.
+
 ## 0.52.113 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
