@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.117 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: lazy subagent attachment, shared bridge SQLite pool, WASM fast-path, broker/presence dedup, and agy leak fixes (#599) ([c9449cd](https://github.com/fitchmultz/pi-subagents/commit/c9449cd479d01eeedd82b9bbbfa35f4e50c10d7a))
+
+### What's Changed
+
+- perf: lazy subagent attachment, shared bridge SQLite pool, WASM fast-path, broker/presence dedup, and agy leak fixes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/599
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.116...v0.52.117
+
 ## 0.52.116 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
