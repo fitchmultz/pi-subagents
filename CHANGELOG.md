@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+## 0.52.115 - 2026-12-14
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+<!-- npm-release:carried:start -->
+
+- On Fitch Pi, reading a complete child report directly with `agent_runs inspect` no longer wakes the parent again for the same report.
+
+<!-- npm-release:carried:end -->
+
+- Supersedes unpublished 0.52.114 from cc51d7685baca08d14dda148e98a1aeb1002d5be. Includes all changes since v0.52.113; the original release records remain unchanged.
+
+- test(agent): distinguish unread siblings from inspected reports (PIF-360) (#597) ([e3dbeaf](https://github.com/fitchmultz/pi-subagents/commit/e3dbeafecd2cab69a21840c03531cb5550b1f8fe))
+
+### What's Changed
+
+- Skip a duplicate wake after the parent reads a complete child report by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/596
+- Keep both reports unread in the queue ordering test (PIF-360) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/597
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.113...v0.52.115
+
 ## 0.52.114 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
