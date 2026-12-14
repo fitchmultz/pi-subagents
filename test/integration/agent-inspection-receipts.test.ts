@@ -16,9 +16,37 @@ import { usageLaunch } from "../support/agent-launch.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
+function assertSiblingDelivery(
+  manager: SessionManager,
+  id: string,
+  supported: boolean,
+  seen: number[],
+) {
+  const entries = manager.getEntries();
+  const notices = entries.filter(
+    (e) => e.type === "custom_message" && e.customType === "agent-completion",
+  );
+  assert.deepEqual(seen, supported ? [1, 2] : [1, 2, 3]);
+  const receipts = entries.filter(
+    (e) => e.type === "custom" && e.customType === "agent-inspection-receipt",
+  );
+  if (supported) {
+    const result = entries.find((e) => e.type === "message" && e.message.role === "toolResult");
+    assert.ok(result);
+    assert.equal(receipts.length, 1);
+    assert.partialDeepStrictEqual(receipts[0], { data: { id, entryId: result.id } });
+    assert.equal(notices.length, 1);
+    assert.partialDeepStrictEqual(notices[0], { details: { id: "second" } });
+  } else {
+    assert.equal(receipts.length, 0);
+    assert.equal(notices.length, 2);
+  }
+}
+
 for (const scenario of [
   "full",
   "already queued",
+  "unread sibling",
   "reused ID",
   "changed report",
   "overseer",
@@ -118,7 +146,7 @@ for (const scenario of [
         if (scenario === "ordinary") {
           return fauxAssistantMessage("Wait");
         }
-        if (scenario === "reused ID") {
+        if (scenario === "reused ID" || scenario === "unread sibling") {
           const second = path.join(base, "second");
           write(path.join(second, "launch.json"), { ...launch, id: "second", rootId: "second" });
           fs.writeFileSync(path.join(second, "output.txt"), `${report} #2`);
@@ -128,12 +156,14 @@ for (const scenario of [
             status: "completed",
             endedAt: 3,
           });
-          return fauxAssistantMessage(
-            [id, "second"].map((run) =>
-              fauxToolCall("agent_runs", { action: "inspect", id: run }, { id: "same" }),
-            ),
-            { stopReason: "toolUse" },
-          );
+          if (scenario === "reused ID") {
+            return fauxAssistantMessage(
+              [id, "second"].map((run) =>
+                fauxToolCall("agent_runs", { action: "inspect", id: run }, { id: "same" }),
+              ),
+              { stopReason: "toolUse" },
+            );
+          }
         }
         const call =
           scenario === "nested"
@@ -160,10 +190,14 @@ for (const scenario of [
       host.supported &&
       (scenario === "full" || scenario === "already queued" || scenario === "reused ID");
     const runs = scenario === "reused ID" ? 2 : 1;
-    const notices = manager
-      .getEntries()
-      .filter((e) => e.type === "custom_message" && e.customType === "agent-completion");
-    assert.equal(notices.length, deduped ? 0 : runs);
+    if (scenario === "unread sibling") {
+      assertSiblingDelivery(manager, id, host.supported, seen);
+    } else {
+      const notices = manager
+        .getEntries()
+        .filter((e) => e.type === "custom_message" && e.customType === "agent-completion");
+      assert.equal(notices.length, deduped ? 0 : runs);
+    }
     if (scenario === "nested") {
       assert.equal(nestedRead, true);
     }
