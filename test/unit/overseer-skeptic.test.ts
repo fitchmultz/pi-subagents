@@ -15,8 +15,8 @@ import { createNativeSessionFixture } from "../support/native-session.ts";
 nodeTest("only reviewer access and model-selection failures are permanent", () => {
   for (const reason of [
     "invalid_grant",
-    "OAuth failed",
-    "refresh token",
+    "Refresh token expired",
+    "revoked refresh token",
     "Unauthorized",
     "forbidden",
     "invalid_api_key",
@@ -42,6 +42,8 @@ nodeTest("only reviewer access and model-selection failures are permanent", () =
     "503 unavailable",
     "timeout",
     "socket reset",
+    "OAuth refresh failed: socket hang up",
+    "OAuth token refresh timed out",
     "id=14013",
   ]) {
     assert.equal(isPermanentReviewerFailure(reason), false, reason);

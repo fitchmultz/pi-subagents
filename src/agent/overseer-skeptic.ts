@@ -505,7 +505,7 @@ type AskOutcome =
   | { readonly failure: JudgeFailure; readonly kind: "permanent" | "transient" | "validation" };
 
 export function isPermanentReviewerFailure(reason: string): boolean {
-  return /invalid_grant|oauth|refresh token|unauthorized|forbidden|invalid[_ ]api[_ ]key|authentication|\b40[13]\b|permission denied|not an available model|model.*not found|does not exist|unsupported model|deprecated/iu.test(
+  return /invalid_grant|refresh token[^.\n]{0,20}(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh token|unauthorized|forbidden|invalid[_ ]api[_ ]key|authentication|\b40[13]\b|permission denied|not an available model|model.*not found|does not exist|unsupported model|deprecated/iu.test(
     reason,
   );
 }
