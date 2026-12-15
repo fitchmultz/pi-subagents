@@ -12,7 +12,7 @@ import {
   type LastMessageResult,
   type SessionInfo,
 } from "../types.ts";
-import { isRecord, isUnknownArray, MAX_TURN_ERROR_LENGTH } from "../validation.ts";
+import { errorMessage, isRecord, isUnknownArray, MAX_TURN_ERROR_LENGTH } from "../validation.ts";
 import { resolveCodexExecutable } from "./wake.ts";
 
 const RPC_TIMEOUT_MS = 10_000;
@@ -154,9 +154,11 @@ class CodexAppServerConnection {
         ...(codexHome !== "" ? { CODEX_HOME: codexHome } : {}),
       },
     });
+    this.proc.stdin.on("error", (error) => this.close(error));
+    this.proc.stdout.on("error", (error) => this.close(error));
     this.rl = createInterface({ input: this.proc.stdout });
     this.rl.on("line", (line) => this.handleLine(line));
-    this.proc.once("error", (error) => this.failAll(error));
+    this.proc.once("error", (error) => this.close(error));
     this.proc.once("exit", () => this.failAll(new Error("codex app-server exited")));
   }
 
@@ -258,10 +260,10 @@ class CodexAppServerConnection {
     }
   }
 
-  close(): void {
-    this.failAll(new Error("codex app-server connection closed"));
+  close(error?: Error): void {
+    this.failAll(error ?? new Error("codex app-server connection closed"));
+    this.proc.stdin.destroy();
     if (this.proc.exitCode === null && this.proc.signalCode === null) {
-      this.proc.stdin.end();
       this.proc.kill("SIGTERM");
     }
   }
@@ -326,35 +328,38 @@ export class CodexAppServerPool {
     codexHome: string,
     threadId: string,
     requestedEntryId: string | undefined,
-  ): Promise<CodexTurnScanResult> {
+  ): Promise<
+    | { readonly kind: "ok"; readonly scan: CodexTurnScanResult }
+    | { readonly kind: "incomplete"; readonly error: string }
+  > {
     let scan: CodexTurnScanResult = { sawCompleted: false };
     let cursor: string | undefined;
-    try {
-      const conn = await this.getConnection(codexHome);
-      for (let page = 0; page < MAX_TURN_PAGES; page += 1) {
-        const result = await conn.request("thread/turns/list", {
-          threadId,
-          limit: TURNS_PAGE_LIMIT,
-          sortDirection: "desc",
-          itemsView: "full",
-          ...(cursor !== undefined ? { cursor } : {}),
-        });
-        if (!isRecord(result) || !isUnknownArray(result.data)) {
-          break;
-        }
-        scan = scanCodexTurnPage(result.data, requestedEntryId, scan);
-        if (scan.matched !== undefined) {
-          return scan;
-        }
-        cursor = nonEmptyString(result.nextCursor);
-        if (cursor === undefined) {
-          break;
-        }
+    const conn = await this.getConnection(codexHome);
+    for (let page = 0; page < MAX_TURN_PAGES; page += 1) {
+      const result = await conn.request("thread/turns/list", {
+        threadId,
+        limit: TURNS_PAGE_LIMIT,
+        sortDirection: "desc",
+        itemsView: "full",
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      if (!isRecord(result) || !isUnknownArray(result.data)) {
+        return { kind: "incomplete", error: "Codex app-server returned an unexpected turn list." };
       }
-    } catch {
-      // Return empty/missing result when Codex app-server is unavailable for this thread.
+      scan = scanCodexTurnPage(result.data, requestedEntryId, scan);
+      if (scan.matched !== undefined) {
+        return { kind: "ok", scan };
+      }
+      cursor = nonEmptyString(result.nextCursor);
+      if (cursor === undefined) {
+        return { kind: "ok", scan };
+      }
     }
-    return scan;
+    return {
+      kind: "incomplete",
+      error:
+        "Codex thread history lookup reached its page limit before finding the requested response.",
+    };
   }
 
   async readLastMessage(options: {
@@ -366,11 +371,20 @@ export class CodexAppServerPool {
     if (!isLastMessageQuery(options.query)) {
       return { error: "Invalid last-message query." };
     }
-    const scan = await this.scanTurns(
-      options.codexHome ?? defaultCodexHome(),
-      options.threadId,
-      options.query.entryId,
-    );
+    let outcome: Awaited<ReturnType<CodexAppServerPool["scanTurns"]>>;
+    try {
+      outcome = await this.scanTurns(
+        options.codexHome ?? defaultCodexHome(),
+        options.threadId,
+        options.query.entryId,
+      );
+    } catch (error) {
+      return { error: `Could not read Codex thread history: ${errorMessage(error)}` };
+    }
+    if (outcome.kind === "incomplete") {
+      return { error: outcome.error };
+    }
+    const { scan } = outcome;
     if (scan.matched !== undefined) {
       return sliceLastPage({
         session: options.session,

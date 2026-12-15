@@ -200,6 +200,68 @@ nodeTest(
     );
     assert.equal(commentaryScan.matched, undefined);
     assert.equal(commentaryScan.sawCompleted, false);
+
+    // Exhausting the page budget while nextCursor remains returns an explicit incomplete-search error,
+    // and RPC errors / sudden child exits surface as errors without crashing the host process.
+    const edgeCodex = path.join(dir, "fake-codex-edge.mjs");
+    writeFileSync(
+      edgeCodex,
+      [
+        `#!${process.execPath}`,
+        'import { createInterface } from "node:readline";',
+        "const rl = createInterface({ input: process.stdin });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  if (msg.id === undefined) return;",
+        '  if (msg.method === "initialize") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "fake" } }) + "\\n");',
+        "    return;",
+        "  }",
+        '  if (msg.params?.threadId === "thread-deep") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [], nextCursor: "more-pages" } }) + "\\n");',
+        "    return;",
+        "  }",
+        '  if (msg.params?.threadId === "thread-rpc-error") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "store unavailable" } }) + "\\n");',
+        "    return;",
+        "  }",
+        '  if (msg.params?.threadId === "thread-epipe") {',
+        "    process.exit(1);",
+        "  }",
+        "});",
+      ].join("\n"),
+    );
+    chmodSync(edgeCodex, 0o755);
+    process.env.PI_INTERCOM_CODEX_EXE = edgeCodex;
+    const edgePool = new CodexAppServerPool();
+    t.after(() => edgePool.closeAll());
+
+    const deepRes = await edgePool.readLastMessage({
+      threadId: "thread-deep",
+      codexHome: dir,
+      session: sampleCodexSession(),
+      query: { entryId: "turn-far-away" },
+    });
+    assert.ok("error" in deepRes);
+    assert.match(deepRes.error, /page limit/);
+
+    const rpcErrRes = await edgePool.readLastMessage({
+      threadId: "thread-rpc-error",
+      codexHome: dir,
+      session: sampleCodexSession(),
+      query: {},
+    });
+    assert.ok("error" in rpcErrRes);
+    assert.match(rpcErrRes.error, /store unavailable/);
+
+    const epipeRes = await edgePool.readLastMessage({
+      threadId: "thread-epipe",
+      codexHome: dir,
+      session: sampleCodexSession(),
+      query: {},
+    });
+    assert.ok("error" in epipeRes);
+    assert.match(epipeRes.error, /Could not read Codex thread history/);
   },
 );
 
