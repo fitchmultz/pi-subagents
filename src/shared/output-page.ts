@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 interface OutputPageOptions {
   readonly offset?: number | undefined;
   readonly length?: number | undefined;
+  readonly maxLines?: number | undefined;
 }
 function pageLength(options: OutputPageOptions): number {
   const length = options.length ?? 64 * 1024;
@@ -17,7 +18,7 @@ function pageLength(options: OutputPageOptions): number {
   return length;
 }
 function width(lead: number): number {
-  if (lead < 0x80) {
+  if (lead < 0xc2 || lead > 0xf4) {
     return 1;
   }
   if (lead < 0xe0) {
@@ -46,6 +47,25 @@ function utf8Bounds(bytes: Buffer, count: number, more: boolean): { start: numbe
   }
   return { start, end };
 }
+/** Keep the last included LF. Decoding malformed bytes can expand them, so all cuts
+ * and cursors must be determined in the original byte range. */
+function lineEnd(bytes: Buffer, maxLines: number | undefined): number {
+  if (maxLines === undefined) {
+    return bytes.length;
+  }
+  if (!Number.isSafeInteger(maxLines) || maxLines < 1) {
+    throw new Error("Invalid output page");
+  }
+  let offset = 0;
+  for (let lines = 0; lines < maxLines; lines++) {
+    const newline = bytes.indexOf(0x0a, offset);
+    if (newline === -1) {
+      return bytes.length;
+    }
+    offset = newline + 1;
+  }
+  return offset;
+}
 /** Read a UTF-8 page or tail without reading its preceding output. */
 export function readOutputPage(
   file: string,
@@ -63,7 +83,8 @@ export function readOutputPage(
     const offset = Math.min(size, options.offset ?? Math.max(0, size - length));
     const bytes = Buffer.alloc(Math.min(length, size - offset));
     const count = fs.readSync(fd, bytes, 0, bytes.length, offset);
-    const { start, end } = utf8Bounds(bytes, count, offset + count < size);
+    const { start, end: boundary } = utf8Bounds(bytes, count, offset + count < size);
+    const end = start + lineEnd(bytes.subarray(start, boundary), options.maxLines);
     return {
       text: bytes.subarray(start, end).toString("utf8"),
       offset: offset + start,

@@ -136,6 +136,48 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "inspection page offsets count file bytes, including malformed UTF-8 before a line cut",
+  (t) => {
+    const base = makeTempDir(t, "raw-pages-");
+    const launch = makeLaunch(base, "owner", "invalid", base);
+    const file = path.join(runDirectory(base, launch.id), "output.txt");
+    const raw = Buffer.concat([
+      Buffer.from([0xff, 0x0a]),
+      Buffer.from(Array.from({ length: 2600 }, (_, i) => `${i}\n`).join("")),
+    ]);
+    fs.writeFileSync(file, raw);
+    const first = renderInspection(base, launch);
+    const page = recordAt(first.details, "output");
+    assert.ok(page && typeof page.text === "string" && typeof page.nextOffset === "number");
+    assert.ok(page.nextOffset < raw.length);
+    assert.equal(raw[page.nextOffset - 1], 0x0a, "cursor immediately follows the actual newline");
+    assert.equal(page.text, raw.subarray(0, page.nextOffset).toString("utf8"));
+    const second = renderInspection(base, launch, undefined, { offset: page.nextOffset });
+    const last = recordAt(second.details, "output");
+    assert.ok(last && typeof last.text === "string");
+    assert.equal(last.nextOffset, undefined);
+    assert.equal(page.text + last.text, raw.toString("utf8"));
+
+    // One malformed byte can consume three bytes in the model response.
+    fs.writeFileSync(file, Buffer.alloc(40_000, 0xff));
+    const expanded = renderInspection(base, launch);
+    const invalid = recordAt(expanded.details, "output");
+    assert.ok(invalid && typeof invalid.text === "string" && invalid.text.length > 0);
+    assert.equal(invalid.nextOffset, invalid.text.length);
+    assert.ok(Buffer.byteLength(expanded.content[0]?.text ?? "") <= 50 * 1024);
+  },
+);
+
+nodeTest("inspection inside the final UTF-8 character reports the valid range", (t) => {
+  const base = makeTempDir(t, "trailing-");
+  const launch = makeLaunch(base, "owner", "emoji", base);
+  fs.writeFileSync(path.join(runDirectory(base, launch.id), "output.txt"), "abc😀");
+  const reply = renderInspection(base, launch, undefined, { offset: 6 });
+  assert.equal(reply.isError, false);
+  assert.match(reply.content[0]?.text ?? "", /7 bytes.*0-6/);
+});
+
 async function createBoundSession(
   t: { after: (fn: () => Promise<void> | void) => void },
   options: {

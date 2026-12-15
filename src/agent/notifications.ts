@@ -23,8 +23,9 @@ import {
 import { readEscalation } from "./overseer-pause.ts";
 import { readOverseerNotes } from "./overseer-sentinel.ts";
 import { conversation, launchAt, list, read, runDirectory } from "./storage.ts";
-import { actor, alive, type ActorIdentity } from "./process.ts";
-import { localActorAlive } from "./actor-spawn.ts";
+import { actor, type ActorIdentity } from "./process.ts";
+import { actorKey, localActorAlive } from "./actor-spawn.ts";
+import { isPidDead } from "../pi-intercom/harness/paths.ts";
 import { exitReceipt } from "./generation.ts";
 import { runAdmission } from "./run-state.ts";
 import {
@@ -506,13 +507,33 @@ function load(base: string, id: string, owner: string): Loaded {
 function cacheableResult(loaded: Loaded): boolean {
   return accountingState(loaded.result).kind !== "pending" || loaded.journal !== undefined;
 }
-interface Scan {
+interface ScanInputs {
   readonly base: string;
   readonly owner: string;
+  readonly watchPaths: Set<string>;
+  readonly observedExits: ReadonlyMap<string, number> | undefined;
+}
+interface Scan extends ScanInputs {
   readonly known: ReadonlyMap<string, Settled>;
   readonly settled: Map<string, Settled>;
-  readonly watchPaths: Set<string>;
   readonly remoteActors: ActorIdentity[];
+}
+
+/** Routine scans may prove death immediately, but never wait on a process birth lookup. */
+function observedExit(scan: Scan, claim: ActorIdentity): number | undefined {
+  const exit = exitReceipt(claim.directory, claim)?.at ?? scan.observedExits?.get(actorKey(claim));
+  if (exit !== undefined) {
+    return exit;
+  }
+  const local = localActorAlive(claim);
+  if (local !== undefined) {
+    return local ? undefined : Date.now();
+  }
+  if (isPidDead(claim.pid)) {
+    return Date.now();
+  }
+  scan.remoteActors.push(claim);
+  return;
 }
 /** Only a generation-matched death can close an admitted run without a result.
  * A missing claim or an unadmitted command is not evidence of interruption. */
@@ -520,7 +541,7 @@ function missingResult(
   scan: Scan,
   launch: Launch,
 ): "pending" | "superseded" | { observedExit: number } {
-  const { base, watchPaths, remoteActors } = scan;
+  const { base, watchPaths } = scan;
   const successor = path.join(runDirectory(base, launch.id), "successor.json");
   if (stamp(successor) !== undefined) {
     return "superseded";
@@ -530,12 +551,9 @@ function missingResult(
   if (!admitted) {
     watchPaths.add(path.join(conversation(base, launch), "admissions"));
   } else if (claim) {
-    const local = localActorAlive(claim);
-    if (!(local ?? alive(claim))) {
-      return { observedExit: exitReceipt(claim.directory, claim)?.at ?? Date.now() };
-    }
-    if (local === undefined) {
-      remoteActors.push(claim);
+    const at = observedExit(scan, claim);
+    if (at !== undefined) {
+      return { observedExit: at };
     }
   }
   watchPaths.add(successor);
@@ -631,9 +649,7 @@ interface PartialScan {
 }
 
 function completed(
-  base: string,
-  owner: string,
-  watchPaths: Set<string>,
+  inputs: ScanInputs,
   unfinished: Launch[],
 ): {
   runs: Completed[];
@@ -642,11 +658,10 @@ function completed(
   remoteActors: ActorIdentity[];
 } {
   const remoteActors: ActorIdentity[] = [];
+  const { base, owner, watchPaths } = inputs;
   const key = JSON.stringify([base, owner]);
   const scan = {
-    base,
-    owner,
-    watchPaths,
+    ...inputs,
     remoteActors,
     known: settledRuns.get(key) ?? new Map<string, Settled>(),
     settled: new Map<string, Settled>(),
@@ -722,6 +737,7 @@ export function notifications(
   source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
   base: string,
   owner: string,
+  observedExits?: ReadonlyMap<string, number>,
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
@@ -730,9 +746,7 @@ export function notifications(
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
   const { runs, awaitedRunIds, failure, remoteActors } = completed(
-    base,
-    owner,
-    watchPaths,
+    { base, owner, watchPaths, observedExits },
     unfinished,
   );
   notices.push(

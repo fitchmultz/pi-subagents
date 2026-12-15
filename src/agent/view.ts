@@ -222,16 +222,15 @@ function outputView(file: string, input: Pick<RunsInput, "offset" | "length">, h
   if (!fs.existsSync(file)) {
     return;
   }
-  // Reserve one separator and one final range line (run IDs are at most 128 ASCII bytes).
-  const length = Math.min(input.length ?? 32768, MAX_BYTES - Buffer.byteLength(header) - 512);
-  const page = readOutputPage(file, { offset: input.offset ?? 0, length });
-  const available = MAX_LINES - header.split("\n").length - 1;
-  const lines = page.text.split("\n", available + 1);
-  if (lines.length <= available) {
-    return page;
-  }
-  const text = lines.slice(0, available - 1).join("\n") + "\n";
-  return { ...page, text, nextOffset: page.offset + Buffer.byteLength(text) };
+  // Reserve a separator and the final range line (run IDs are at most 128 ASCII bytes).
+  const budget = MAX_BYTES - Buffer.byteLength(header) - 512;
+  const length = Math.min(input.length ?? 32768, budget);
+  const limits = { offset: input.offset ?? 0, maxLines: MAX_LINES - header.split("\n").length - 2 };
+  const page = readOutputPage(file, { ...limits, length });
+  // A malformed raw byte can render as a three-byte replacement character.
+  return Buffer.byteLength(page.text) <= budget
+    ? page
+    : readOutputPage(file, { ...limits, length: Math.floor(budget / 3) });
 }
 
 function guidanceView(
@@ -632,7 +631,7 @@ function outputText(id: string, page: RunView["output"], offset = 0): string {
   if (!page) {
     return "";
   }
-  if (offset >= page.size) {
+  if (offset >= page.size || page.offset >= page.size) {
     const range = page.size === 0 ? "empty output" : `valid byte offsets 0-${page.size - 1}`;
     return `\n[Output: ${page.size} bytes; ${range}.]`;
   }
