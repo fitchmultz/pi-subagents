@@ -1095,6 +1095,105 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
 });
 
 nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
+  nodeIt(
+    "checks only high-impact background starts and blocks a grounded contradiction",
+    async (t) => {
+      const manager = replaySession(t);
+      const hold = "Do not merge PR 42 yet.";
+      manager.appendMessage({ role: "user", content: hold, timestamp: 1 });
+      const native = await createNativeSessionFixture({
+        cwd: manager.getCwd(),
+        agentDir: manager.getCwd(),
+        sessionManager: manager,
+        configure(pi) {
+          attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
+        },
+      });
+      t.after(native.dispose);
+      const command = "gh pr merge 42 --squash";
+      const calls: string[] = [];
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_model, prompt) => {
+          calls.push(prompt);
+          return fauxAssistantMessage(
+            JSON.stringify({
+              action: "block",
+              findings: [
+                {
+                  kind: "contradicts_owner",
+                  ownerExcerpt: hold,
+                  actionExcerpt: command,
+                  why: "Merge is on hold.",
+                  blocking: true,
+                },
+              ],
+            }),
+          );
+        }),
+      );
+      const hook = native.extensions[0]?.handlers.get("tool_call")?.[0];
+      assert.ok(hook);
+      const check = (action: string, cmd: string) =>
+        hook(
+          {
+            type: "tool_call",
+            toolCallId: "job",
+            toolName: "background_command",
+            input: { action, command: cmd },
+          },
+          native.context,
+        );
+      await check("status", command);
+      await check("cancel", command);
+      await check("start", "git status");
+      assert.equal(calls.length, 0);
+      const outcome = await check("start", command);
+      assert.equal(record(outcome).block, true);
+      assert.match(calls[0] ?? "", /gh pr merge 42 --squash/u);
+    },
+  );
+
+  nodeIt("retries the preferred judge on the next action after a transient failure", async (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "Publish the feature branch.", timestamp: 1 });
+    const native = await createNativeSessionFixture({
+      cwd: manager.getCwd(),
+      agentDir: manager.getCwd(),
+      sessionManager: manager,
+      configure(pi) {
+        attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
+      },
+    });
+    t.after(native.dispose);
+    const preferred = makeModel("anthropic", "claude-haiku-5-5");
+    const backup = makeModel("openai", "gpt-6-luna");
+    const attempts: string[] = [];
+    Object.assign(
+      native.context.modelRegistry,
+      makeRegistry([preferred, backup], async (model) => {
+        attempts.push(model.id);
+        return attempts.length === 1
+          ? fakeAssistant([], "error", "Transient provider error")
+          : fauxAssistantMessage('{"action":"ok","findings":[]}');
+      }),
+    );
+    const hook = native.extensions[0]?.handlers.get("tool_call")?.[0];
+    assert.ok(hook);
+    for (const id of ["one", "two"]) {
+      await hook(
+        {
+          type: "tool_call",
+          toolName: "bash",
+          toolCallId: id,
+          input: { command: "git push origin feature" },
+        },
+        native.context,
+      );
+    }
+    assert.deepEqual(attempts, [preferred.id, backup.id, preferred.id]);
+  });
+
   for (const command of ["/overseer", "/overseer-judge"]) {
     nodeIt(
       `${command} off cancels an in-flight review without silencing fresh reviews`,
@@ -1196,13 +1295,14 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
     const gatewayLuna = makeModel("cloudflare-ai-gateway", "gpt-6-luna");
     const luna = makeModel("openai", "gpt-6-luna");
     const models = [haiku, gatewayLuna, luna];
-    const failed = new Set<string>();
+    const attempts: string[] = [];
     const outcome = await evaluateParentAction({
       modelRegistry: {
         getAvailable: () => models,
         find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
         streamSimple: (model, context) => ({
           result: async () => {
+            attempts.push(`${model.provider}/${model.id}`);
             if (model === haiku) {
               return streamMalformedAnthropicVerdict(haiku, context, "report_parent_findings");
             }
@@ -1226,7 +1326,6 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
       },
       evidence: { checks: [], otherVerification: [], peers: [] },
       action: { kind: "bash", label: "bash", text: "git push origin feature" },
-      failed,
       signal: undefined,
     });
     assert.equal(
@@ -1235,10 +1334,11 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
       outcome.kind === "unavailable" ? outcome.error : undefined,
     );
     assert.equal(outcome.verdict.model, "openai/gpt-6-luna:medium");
-    assert.deepEqual(
-      [...failed],
-      ["anthropic/claude-haiku-5-5:low", "cloudflare-ai-gateway/gpt-6-luna:medium"],
-    );
+    assert.deepEqual(attempts, [
+      "anthropic/claude-haiku-5-5",
+      "cloudflare-ai-gateway/gpt-6-luna",
+      "openai/gpt-6-luna",
+    ]);
   });
 
   nodeIt(

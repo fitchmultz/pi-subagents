@@ -29,6 +29,7 @@ import {
   recordJudgeCheckpoint,
   recordJudgeUnavailable,
   ToolErrorWindow,
+  turnToolCalls,
 } from "./overseer-evidence.ts";
 import { checkpointGuidance, type CheckpointCorrection } from "./overseer-guidance.ts";
 import { EscalationPause, type EscalationAnswer, type SteerCommand } from "./overseer-pause.ts";
@@ -53,11 +54,34 @@ const SKEPTIC_TURN_INTERVAL = 4;
 const SKEPTIC_DIFF_DELTA = 120;
 const TERMINAL_GIT_TIMEOUT_MS = 2_000;
 
+function mutates(name: string, input: Record<string, unknown> | undefined): boolean {
+  return MUTATING_TOOLS.has(name) || (name === "background_command" && input?.action === "start");
+}
+
+function turnMutated(event: TurnEndEvent): boolean {
+  const calls = turnToolCalls(event);
+  return event.toolResults.some(
+    (result) =>
+      mutates(result.toolName, calls.get(result.toolCallId)?.arguments) ||
+      result.nestedCalls?.calls.some((call) => mutates(call.name, call.arguments)) === true,
+  );
+}
+
+function nestedDirectoryChange(event: TurnEndEvent): boolean {
+  return event.toolResults.some(
+    (result) =>
+      result.nestedCalls?.calls.some(
+        (call) => call.name === "change_dir" && call.status === "ok",
+      ) === true,
+  );
+}
+
 interface RunSentinelState {
   readonly runId: string;
   readonly worktrees: ReviewWorktrees;
   readonly history: string[];
   shapeChecked: boolean;
+  nestedMutation: boolean;
   readonly toolErrors: ToolErrorWindow;
   readonly admittedCorrections: Map<string, CheckpointCorrection>;
   readonly failedJudges: Set<string>;
@@ -133,6 +157,10 @@ function shouldRunSkeptic(review: WorktreeReview, final: boolean): boolean {
   );
 }
 
+function unavailableReason(delta: TreeDelta): string {
+  return delta.truncated === true ? "patch exceeds 64 MiB" : "git snapshot unreadable or pruned";
+}
+
 function structuralTurnPayload(
   current: RunSentinelState,
   review: WorktreeReview,
@@ -144,8 +172,7 @@ function structuralTurnPayload(
     }
     return {
       kind: current.shapeChecked ? "final_diff" : "shape_check",
-      summary:
-        "Working-tree diff is unavailable (git snapshot unreadable or pruned); inspect changes before continuing.",
+      summary: `Working-tree diff is unavailable (${unavailableReason(delta)}); inspect changes before continuing.`,
     };
   }
   if (!shouldTriggerShapeCheck(current, delta)) {
@@ -239,7 +266,7 @@ export class OverseerSentinel {
     const launch = this.options.activeLaunch();
     if (this.canReview(launch) && launch.readOnly !== true) {
       await this.untilStopped(() =>
-        this.ensureState(launch).worktrees.select(executionCwd(pi, ctx)),
+        this.ensureState(launch).worktrees.enter(executionCwd(pi, ctx)),
       );
     }
   }
@@ -271,6 +298,7 @@ export class OverseerSentinel {
       worktrees: new ReviewWorktrees(excludePaths, this.options.signal),
       history: [],
       shapeChecked: false,
+      nestedMutation: false,
       toolErrors: new ToolErrorWindow(),
       admittedCorrections: new Map(),
       failedJudges: new Set(),
@@ -550,18 +578,22 @@ export class OverseerSentinel {
       }
       return;
     }
-    const mutated = event.toolResults.some((result) => MUTATING_TOOLS.has(result.toolName));
-    const cwd = mutated || toolErrorTurns !== undefined ? executionCwd(pi, ctx) : undefined;
-    const reviews = await current.worktrees.reviewTurn(cwd);
-    this.options.signal.throwIfAborted();
-    const active = reviews[0];
-    if (toolErrorTurns !== undefined && active !== undefined) {
+    const mutated = current.nestedMutation || turnMutated(event);
+    current.nestedMutation = false;
+    if (toolErrorTurns !== undefined) {
+      const active = await current.worktrees.reviewActive(executionCwd(pi, ctx));
+      this.options.signal.throwIfAborted();
       if (mutated) {
         active.checkout.turnsSinceAttempt += 1;
       }
       await this.pauseOnToolErrors(launch, toolErrorTurns, active);
       return;
     }
+    if (!mutated && nestedDirectoryChange(event)) {
+      await current.worktrees.enter(executionCwd(pi, ctx));
+    }
+    const reviews = await current.worktrees.reviewTurn(mutated ? executionCwd(pi, ctx) : undefined);
+    this.options.signal.throwIfAborted();
     await this.reviewTurnWorktrees(launch, current, { ctx, pi }, reviews);
   }
 
@@ -583,8 +615,7 @@ export class OverseerSentinel {
       return {
         kind: "final_diff",
         final: true,
-        summary:
-          "Final diff check: working-tree diff is unavailable (git snapshot unreadable or pruned); inspect changes before completion.",
+        summary: `Final diff check: working-tree diff is unavailable (${unavailableReason(delta)}); inspect changes before completion.`,
       };
     }
     const plural = delta.files.length === 1 ? "" : "s";
@@ -620,7 +651,7 @@ export class OverseerSentinel {
     if (review.focus.files.length === 0) {
       return true;
     }
-    if (review.focus.unreadable) {
+    if (review.focus.unreadable || review.full.truncated === true) {
       return review.checkout.unreadableAcknowledged(review.snapshot, true);
     }
     return !structuralCheckpoints;
@@ -648,7 +679,7 @@ export class OverseerSentinel {
     }
     const answer = await this.pauseForParent(
       launch,
-      this.buildFinalPayload(review.focus, skeptic),
+      this.buildFinalPayload(review.full.truncated === true ? review.full : review.focus, skeptic),
       review,
     );
     return "commands" in answer && answer.commands.length > 0 ? { continue: true } : undefined;
@@ -678,12 +709,17 @@ export class OverseerSentinel {
 
   attach(pi: ExtensionAPI): void {
     pi.on("tool_result", async (event, ctx) => {
-      if (
-        this.options.activeRunBaseline() !== undefined &&
-        event.toolName === "change_dir" &&
-        !event.isError
-      ) {
+      if (this.options.activeRunBaseline() === undefined) {
+        return;
+      }
+      // Pi dispatches this hook for nested calls too, before the next script call.
+      // Capture the destination before a same-script edit, not at turn_end.
+      if (event.toolName === "change_dir" && !event.isError) {
         await this.enter(pi, ctx);
+      }
+      // The outer result's bounded nestedCalls can omit calls or large arguments.
+      if (event.parentToolCallId !== undefined && mutates(event.toolName, event.input)) {
+        this.ensureState(this.options.activeLaunch()).nestedMutation = true;
       }
     });
     pi.on("turn_end", (event, ctx) =>

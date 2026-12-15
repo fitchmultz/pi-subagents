@@ -258,6 +258,22 @@ export default function fixture(pi: ExtensionAPI): void {
       Array.from({ length: 4 }, () => async (context: TranscriptContext) => {
         const text = JSON.stringify(context.messages);
         fs.writeFileSync(skepticLog, text);
+        if (text.includes("PROMOTE_IMPLEMENT_WITH_NOTE")) {
+          return fauxAssistantMessage(
+            JSON.stringify({
+              action: "flag",
+              findings: [
+                {
+                  kind: "bug",
+                  file: "implemented.txt",
+                  excerpt: "reasoning=off",
+                  why: "Confirm the default reasoning level.",
+                  blocking: false,
+                },
+              ],
+            }),
+          );
+        }
         if (text.includes("INTERVAL_MS = 5 * 60_000")) {
           return fauxAssistantMessage(
             JSON.stringify({
@@ -283,6 +299,14 @@ export default function fixture(pi: ExtensionAPI): void {
 
   worker.setResponses([
     async (context) => {
+      if (hasMessage(context, "CODEMODE_ONLY")) {
+        return fauxAssistantMessage([
+          fauxToolCall("codemode", {
+            code: `await tools.change_dir({ path: ${JSON.stringify(cwd)} });
+              return await tools.write({ path: "nested.md", content: "Nested edit.\\n" });`,
+          }),
+        ]);
+      }
       if (hasMessage(context, "READ_ONLY_TRY_WRITE")) {
         return fauxAssistantMessage([
           fauxToolCall(
@@ -321,6 +345,9 @@ export default function fixture(pi: ExtensionAPI): void {
       ]);
     },
     async (context) => {
+      if (hasMessage(context, "CODEMODE_ONLY")) {
+        return fauxAssistantMessage("FINISHED_NESTED_EDIT");
+      }
       if (hasMessage(context, "READ_ONLY_TRY_WRITE")) {
         const blocked = hasMessage(context, "read-only");
         return fauxAssistantMessage(blocked ? "BLOCKED_AS_EXPECTED" : "UNEXPECTED");

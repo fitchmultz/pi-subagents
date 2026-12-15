@@ -37,6 +37,7 @@ import {
   type SkepticModelRegistry,
 } from "../../src/agent/overseer-skeptic.ts";
 import { OverseerSentinel, readOverseerNotes } from "../../src/agent/overseer-sentinel.ts";
+import { ReviewWorktrees } from "../../src/agent/overseer-worktree.ts";
 import {
   activeOverseer,
   captureOwnerContext,
@@ -69,6 +70,7 @@ nodeIt(
   "a capped Git patch preserves filenames and stats; filenames-only mode skips the patch",
   async (t) => {
     const repo = initGitRepo(t);
+    const fixture = await startSentinel(t, repo);
     const signal = new AbortController().signal;
     const before = await captureSnapshot(repo, [], signal);
     const file = path.join(repo, "large.txt");
@@ -83,8 +85,8 @@ nodeIt(
     assert.equal(delta.stat, "66560\t0\tlarge.txt");
     assert.equal(delta.lineCount, 66_560);
     assert.match(delta.diff, /patch truncated.*64 MiB/);
-    assert.match(delta.diffCommand ?? "", /^git diff /);
-    assert.equal(delta.unreadable, false);
+    assert.match(delta.diffCommand ?? "", /diff --no-ext-diff/u);
+    assert.equal(delta.unreadable, true);
 
     const spawn = t.mock.method(childProcess, "spawn");
     syncBuiltinESMExports();
@@ -93,13 +95,23 @@ nodeIt(
       assert.deepEqual(names.files, ["large.txt"]);
       assert.equal(names.diff, "");
       assert.deepEqual(
-        spawn.mock.calls.map(({ arguments: [, args] }) => args.slice(0, 3)),
-        [["diff", "--name-only", "-z"]],
+        spawn.mock.calls.map(({ arguments: [, args] }) => args.includes("--name-only")),
+        [true],
       );
     } finally {
       spawn.mock.restore();
       syncBuiltinESMExports();
     }
+    const pending = Promise.resolve(fixture.beforeSettle(settleEvent, fixture.context));
+    await waitFor(() => fs.existsSync(fixture.escFile), "capped patch warning", 10_000);
+    const esc = await waitForEscalation(fixture.escFile);
+    assert.equal(esc.kind, "final_diff");
+    assert.match(esc.summary, /64 MiB/u);
+    assert.deepEqual(esc.changedFiles, ["large.txt"]);
+    assert.equal(esc.stat, delta.stat);
+    assert.deepEqual(readJudgeCheckpoints(fixture.base, fixture.launch.id), []);
+    resolveActiveEscalation(fixture.base, fixture.launch, "approved");
+    await pending;
   },
 );
 
@@ -191,6 +203,50 @@ function makeStreamRegistry(
 }
 
 nodeDescribe("overseer-diff", () => {
+  nodeIt("keeps departed edits across read-only turns before the first review", async (t) => {
+    const first = initGitRepo(t);
+    const next = initGitRepo(t);
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(first);
+    fs.writeFileSync(path.join(first, "before.txt"), "pending\n");
+    await trees.select(next);
+    assert.deepEqual(await trees.reviewTurn(undefined), []);
+    assert.deepEqual((await trees.reviewActive(next)).focus.files, []);
+    fs.writeFileSync(path.join(next, "after.txt"), "current\n");
+    const reviews = await trees.reviewTurn(next);
+    assert.deepEqual(
+      reviews.map((r) => r.focus.files),
+      [["after.txt"], ["before.txt"]],
+    );
+    assert.equal((await trees.reviewTurn(next)).length, 1);
+  });
+
+  nodeIt("grounds Unicode and quoted filenames regardless of local diff settings", async (t) => {
+    const repo = initGitRepo(t);
+    const { signal } = new AbortController();
+    const before = await captureSnapshot(repo, [], signal);
+    const file = "src/東京 space.ts";
+    fs.writeFileSync(path.join(repo, file), "export const unique = true;\n");
+    const after = await captureSnapshot(repo, [], signal);
+    for (const key of ["diff.noprefix", "diff.mnemonicPrefix", "core.quotePath"]) {
+      execFileSync("git", ["config", key, "true"], { cwd: repo });
+    }
+    execFileSync("git", ["config", "diff.external", "false"], { cwd: repo });
+    const delta = await diffSnapshots(repo, before, after, { excerptLimit: 3000, signal });
+    assert.deepEqual(delta.files, [file]);
+    assert.match(delta.diff, /^diff --git a\/src\/東京 space.ts b\/src\/東京 space.ts/mu);
+    assert.match(delta.stat, /東京 space.ts/u);
+    const checked = validateGroundedFindings(
+      {
+        action: "flag",
+        findings: [finding(file, "export const unique = true;")],
+      },
+      delta.files,
+      delta.diff,
+    );
+    assert.ok(checked.ok);
+    assert.equal(checked.blocking.length, 1);
+  });
   nodeIt(
     "tracks tracked and untracked changes across a single watermark without mutating git index",
     async (t) => {
@@ -219,7 +275,7 @@ nodeDescribe("overseer-diff", () => {
       assert.match(status, /\?\? src\/extra\.ts/u);
 
       const cut = await diffSnapshots(repo, before, after, { excerptLimit: 10, signal });
-      assert.equal(cut.diffCommand, `git diff ${before.tree} ${after.tree}`);
+      assert.equal(cut.diffCommand?.endsWith(` ${before.tree} ${after.tree}`), true);
 
       const same = await diffSnapshots(repo, after, after, { excerptLimit: 10_000, signal });
       assert.deepEqual(same.files, []);
@@ -228,7 +284,66 @@ nodeDescribe("overseer-diff", () => {
   );
 });
 
+function finding(file: string, excerpt: string, blocking = true) {
+  return { kind: "bug", file, excerpt, why: "Review this change.", blocking };
+}
+
 nodeDescribe("overseer-skeptic grounding and fallback", () => {
+  nodeIt(
+    "requires matching changed lines and signs in the named file, never headers or context",
+    () => {
+      const file = "a/module.ts";
+      const other = "café.ts";
+      const patch = [
+        "diff --git a/a/module.ts b/a/module.ts",
+        "index 1234567..9876543 100644",
+        "--- a/a/module.ts",
+        "+++ b/a/module.ts",
+        "@@ -1,2 +1,2 @@ function header()",
+        " unchanged context",
+        "-removed value",
+        "+added value",
+        'diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"',
+        '--- "a/caf\\303\\251.ts"',
+        '+++ "b/caf\\303\\251.ts"',
+        "@@ -1 +1,2 @@",
+        " unchanged context",
+        "+different value",
+      ].join("\n");
+      const checked = validateGroundedFindings(
+        {
+          action: "flag",
+          findings: [
+            ...[
+              "unchanged context",
+              file,
+              "index 1234567",
+              "function header()",
+              "different value",
+              "-added value",
+              "+removed value",
+              "+added value",
+              "-removed value",
+            ].map((quote) => finding(file, quote)),
+            finding(other, "added value"),
+            finding(other, "different value"),
+          ],
+        },
+        [file, other],
+        patch,
+      );
+      assert.ok(checked.ok);
+      assert.deepEqual(
+        checked.blocking.map((f) => [f.file, f.excerpt]),
+        [
+          [file, "added value"],
+          [file, "removed value"],
+          [other, "different value"],
+        ],
+      );
+      assert.equal(checked.droppedUngrounded, 8);
+    },
+  );
   const sampleDiff = [
     "diff --git a/src/recovery.ts b/src/recovery.ts",
     "index 1111111..2222222 100644",
@@ -741,7 +856,137 @@ const settleEvent = {
   context: emptyBoundaryContext,
 };
 
+async function startSentinel(t: TestContext, cwd: string) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-"));
+  const launch = makeLaunch(base, cwd);
+  const stop = new AbortController();
+  const sentinel = new OverseerSentinel({
+    base,
+    signal: stop.signal,
+    activeLaunch: () => launch,
+    activeRunBaseline: () => new Set<string>(),
+    isStopping: () => stop.signal.aborted,
+    queueCorrections: () => assert.fail("unexpected correction"),
+  });
+  const native = await createNativeSessionFixture({
+    cwd,
+    agentDir: base,
+    configure: (pi) => sentinel.attach(pi),
+  });
+  t.after(async () => {
+    stop.abort();
+    await native.dispose();
+    fs.rmSync(base, { recursive: true, force: true });
+  });
+  await sentinel.enter(native.pi, native.context);
+  const turnEnd = native.extensions[0]?.handlers.get("turn_end")?.[0];
+  const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
+  assert.ok(turnEnd && beforeSettle);
+  return {
+    base,
+    launch,
+    context: native.context,
+    turnEnd,
+    beforeSettle,
+    escFile: path.join(runDirectory(base, launch.id), "escalation.json"),
+  };
+}
+
 nodeDescribe("overseer sentinel checkpoints", () => {
+  nodeIt("snapshots only mutations in nested calls and background command starts", async (t) => {
+    const repo = initGitRepo(t);
+    const { turnEnd, context } = await startSentinel(t, repo);
+    const destination = initGitRepo(t);
+    const spawn = t.mock.method(childProcess, "spawn");
+    syncBuiltinESMExports();
+    try {
+      const run = async (name: string, action: string, nested: boolean, ctx = context) => {
+        const event = makeTurnEvent(nested ? "codemode" : name);
+        const result = event.toolResults[0];
+        assert.ok(result);
+        if (nested) {
+          result.nestedCalls = {
+            complete: true,
+            calls: [{ id: "t1/1", name, status: "ok", arguments: { action } }],
+          };
+        } else {
+          event.message = {
+            ...fakeAssistant(""),
+            content: [{ type: "toolCall", id: result.toolCallId, name, arguments: { action } }],
+          };
+        }
+        spawn.mock.resetCalls();
+        await turnEnd(event, ctx);
+        return spawn.mock.calls.some(({ arguments: [cmd] }) => cmd === "git");
+      };
+      assert.equal(await run("read", "", true), false);
+      for (const nested of [false, true]) {
+        assert.equal(await run("background_command", "status", nested), false);
+        assert.equal(await run("background_command", "cancel", nested), false);
+        assert.equal(await run("background_command", "start", nested), true);
+      }
+      assert.equal(await run("write_files", "", true), true);
+      const moved = { ...context, cwd: destination };
+      assert.equal(await run("change_dir", "", true, moved), true);
+      assert.equal(await run("change_dir", "", true, moved), false);
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  for (const response of ["note", "failure"] as const) {
+    nodeIt(
+      `does not revive a late ${response} or try fallback after off → on`,
+      { timeout: 10_000 },
+      async (t) => {
+        const repo = initGitRepo(t);
+        const { base, launch, context, beforeSettle, escFile } = await startSentinel(t, repo);
+        const preferred = makeModel("anthropic", "claude-haiku-5-5");
+        const fallback = makeModel("openai", "gpt-6-luna");
+        const attempts: string[] = [];
+        const started = Promise.withResolvers<AbortSignal>();
+        const late = Promise.withResolvers<AssistantMessage>();
+        Object.assign(
+          context.modelRegistry,
+          makeStreamRegistry([preferred, fallback], async (model, _prompt, signal) => {
+            attempts.push(model.id);
+            if (attempts.length === 1) {
+              assert.ok(signal);
+              started.resolve(signal);
+              return late.promise;
+            }
+            return fakeAssistant('{"action":"ok","findings":[]}');
+          }),
+        );
+        fs.writeFileSync(path.join(repo, "late.txt"), "changed line\n");
+        const pending = Promise.resolve(beforeSettle(settleEvent, context));
+        const signal = await started.promise;
+        writeLiveOverseer(base, { enabled: false, judge: "auto" });
+        await waitFor(() => signal.aborted, "live cancellation");
+        writeLiveOverseer(base, { enabled: true, judge: "auto" });
+        late.resolve(
+          response === "failure"
+            ? fakeAssistant("", "error", "Transient")
+            : fakeAssistant(
+                JSON.stringify({
+                  action: "flag",
+                  findings: [finding("late.txt", "changed line", false)],
+                }),
+              ),
+        );
+        await pending;
+        assert.deepEqual(attempts, [preferred.id]);
+        assert.deepEqual(readJudgeCheckpoints(base, launch.id), []);
+        assert.deepEqual(readOverseerNotes(base, launch.id), []);
+        assert.equal(fs.existsSync(escFile), false);
+        await beforeSettle(settleEvent, context);
+        assert.deepEqual(attempts, [preferred.id, preferred.id]);
+        assert.equal(readJudgeCheckpoints(base, launch.id)[0]?.outcome, "ok");
+      },
+    );
+  }
+
   nodeIt(
     "aborting a real Git clean filter kills its descendants and removes the temporary index",
     {

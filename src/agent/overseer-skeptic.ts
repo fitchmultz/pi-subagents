@@ -195,37 +195,94 @@ export function extractJsonObject(text: string): unknown {
   }
 }
 
-function diffByFile(diff: string): Map<string, string> {
-  const sections = new Map<string, string>();
-  for (const part of diff.split(/^diff --git /gmu)) {
-    const header = /^a\/(.+?) b\/(.+?)\r?\n/u.exec(part);
-    if (header?.[2] !== undefined) {
-      const previous = sections.get(header[2]);
-      sections.set(header[2], previous === undefined ? part : `${previous}\n${part}`);
+// Git C-quotes paths with control characters, quotes or backslashes even with
+// core.quotePath=false. Legacy patches may also encode UTF-8 as octal bytes.
+function patchPath(header: string): string {
+  const raw = header.replace(/\t$/u, "");
+  if (!raw.startsWith('"')) {
+    return raw;
+  }
+  const escapes: Record<string, string> = {
+    a: "\u0007",
+    b: "\b",
+    t: "\t",
+    n: "\n",
+    v: "\v",
+    f: "\f",
+    r: "\r",
+  };
+  return raw.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\./gu, (escape) => {
+    if (escape.length === 2) {
+      const char = escape.slice(1);
+      return escapes[char] ?? char;
     }
+    return Buffer.from(
+      escape
+        .slice(1)
+        .split("\\")
+        .map((octal) => Number.parseInt(octal, 8)),
+    ).toString();
+  });
+}
+
+function diffByFile(diff: string): Map<string, string[]> {
+  const sections = new Map<string, string[]>();
+  for (const part of diff.split(/^diff --git /gmu)) {
+    const hunk = part.indexOf("\n@@ ");
+    if (hunk === -1) {
+      continue;
+    }
+    const paths = /\n--- ([^\n]+)\n\+\+\+ ([^\n]+)$/u.exec(part.slice(0, hunk));
+    if (paths?.[1] === undefined || paths[2] === undefined) {
+      continue;
+    }
+    const target = patchPath(paths[2]);
+    const file = (target === "/dev/null" ? patchPath(paths[1]) : target).slice(2);
+    const hunks = sections.get(file) ?? [];
+    hunks.push(part.slice(hunk));
+    sections.set(file, hunks);
   }
   return sections;
 }
 
-const cleanPath = (file: string): string => file.replace(/^\.\/+/u, "").replace(/^[ab]\//u, "");
 const normalizeExcerpt = (excerpt: string): string => excerpt.replace(/^[+-]\s?/u, "").trim();
 
-function isFindingGrounded(
+function groundedLine(hunks: readonly string[], quote: string, excerpt: string): boolean {
+  const sign = /^[+-]/u.exec(quote)?.[0];
+  for (const hunk of hunks) {
+    for (const [line] of hunk.matchAll(/^[+-].*$/gmu)) {
+      if ((sign === undefined || line.startsWith(sign)) && line.includes(excerpt, 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function groundFinding(
   finding: SkepticFinding,
-  changedFiles: ReadonlySet<string>,
-  fileSections: ReadonlyMap<string, string>,
-  fullDiff: string,
-): boolean {
-  const file = cleanPath(finding.file);
+  changed: ReadonlySet<string>,
+  sections: ReadonlyMap<string, string[]>,
+  allowBlocking: boolean,
+): SkepticFinding | undefined {
+  // A literal a/ or b/ directory takes precedence over a Git path prefix.
+  const path = finding.file.replace(/^\.\/+/u, "");
+  const file = changed.has(path) ? path : path.replace(/^[ab]\//u, "");
   const excerpt = normalizeExcerpt(finding.excerpt);
-  if (excerpt.length < MIN_EXCERPT_CHARS) {
-    return false;
+  if (
+    !changed.has(file) ||
+    excerpt.length < MIN_EXCERPT_CHARS ||
+    !groundedLine(sections.get(file) ?? [], finding.excerpt, excerpt)
+  ) {
+    return undefined;
   }
-  const section = fileSections.get(file);
-  if (section !== undefined) {
-    return section.includes(excerpt);
-  }
-  return changedFiles.has(file) && fullDiff.includes(file) && fullDiff.includes(excerpt);
+  return {
+    ...finding,
+    file,
+    excerpt,
+    why: finding.why.trim(),
+    blocking: allowBlocking && finding.blocking,
+  };
 }
 
 export function validateGroundedFindings(
@@ -251,24 +308,18 @@ export function validateGroundedFindings(
   if (parsed.value.findings.length === 0) {
     return { ok: true, blocking: [], notes: [], droppedUngrounded: 0 };
   }
-  const changed = new Set(changedFiles.map(cleanPath));
+  const changed = new Set(changedFiles);
   const sections = diffByFile(diff);
   const blocking: SkepticFinding[] = [];
   const notes: SkepticFinding[] = [];
   let droppedUngrounded = 0;
   const allowBlocking = parsed.value.action === "flag";
   for (const finding of parsed.value.findings) {
-    if (!isFindingGrounded(finding, changed, sections, diff)) {
+    const clean = groundFinding(finding, changed, sections, allowBlocking);
+    if (clean === undefined) {
       droppedUngrounded += 1;
       continue;
     }
-    const clean: SkepticFinding = {
-      ...finding,
-      file: cleanPath(finding.file),
-      excerpt: normalizeExcerpt(finding.excerpt),
-      why: finding.why.trim(),
-      blocking: allowBlocking && finding.blocking,
-    };
     (clean.blocking ? blocking : notes).push(clean);
   }
   return { ok: true, blocking, notes, droppedUngrounded };
@@ -284,7 +335,7 @@ export function assistantText(message: AssistantMessage): string {
 export function resolveCandidates(
   registry: SkepticModelRegistry,
   spec: string,
-  failed: ReadonlySet<string>,
+  failed?: ReadonlySet<string>,
 ): SkepticCandidate[] {
   const available = registry.getAvailable();
   if (spec !== "auto") {
@@ -306,6 +357,9 @@ export function resolveCandidates(
     if (found !== undefined) {
       candidates.push({ model: found, thinking });
     }
+  }
+  if (failed === undefined) {
+    return candidates;
   }
   return candidates.toSorted(
     (a, b) =>
@@ -358,6 +412,7 @@ async function askSkeptic(
       },
     )
     .result();
+  input.signal?.throwIfAborted();
   if (message.stopReason === "aborted") {
     throw new Error(`Overseer judge '${label}' request was cancelled.`);
   }
@@ -420,7 +475,9 @@ async function runSkepticCheckpoint(input: SkepticEvaluationInput): Promise<
   const candidates = resolveCandidates(input.modelRegistry, spec, input.failed);
   const failures: JudgeFailure[] = [];
   for (const candidate of candidates) {
+    input.signal?.throwIfAborted();
     const asked = await askSkeptic(candidate, input);
+    input.signal?.throwIfAborted();
     if ("verdict" in asked) {
       return {
         kind: "verdict",
@@ -513,6 +570,7 @@ export async function evaluateLiveSkeptic(
     runSignal === undefined ? liveAbort.signal : AbortSignal.any([runSignal, liveAbort.signal]);
   try {
     const evaluated = await runSkepticCheckpoint({ ...input, signal });
+    signal.throwIfAborted();
     return isJudgeDisabled(base, launch) ? { kind: "disabled" } : evaluated;
   } catch (error) {
     if (liveAbort.signal.aborted || isJudgeDisabled(base, launch)) {

@@ -97,7 +97,6 @@ export interface ParentSkepticInput {
   readonly context: OwnerBranchContext;
   readonly evidence: ReturnType<typeof captureParentEvidence>;
   readonly action: ParentAction;
-  readonly failed: Set<string>;
   readonly signal: AbortSignal | undefined;
 }
 
@@ -173,10 +172,10 @@ export async function extractParentAction(
   if (toolName === "agent_runs" && input.action === "continue") {
     return promptAction("continue", "agent_runs continue", readString(input, "id"), input);
   }
-  if (toolName === "bash") {
+  if (toolName === "bash" || (toolName === "background_command" && input.action === "start")) {
     const command = readString(input, "command");
     if (command !== undefined && (await isHighImpactBash(command))) {
-      return { kind: "bash", label: "bash", text: command };
+      return { kind: "bash", label: toolName, text: command };
     }
   }
   return undefined;
@@ -436,7 +435,7 @@ export async function evaluateParentAction(
     return { kind: "skipped" };
   }
   try {
-    const candidates = resolveCandidates(input.modelRegistry, input.judgeSpec, input.failed);
+    const candidates = resolveCandidates(input.modelRegistry, input.judgeSpec);
     const failures: JudgeFailure[] = [];
     for (const candidate of candidates) {
       const asked = await askParentSkeptic(candidate, input);
@@ -444,7 +443,6 @@ export async function evaluateParentAction(
       if ("verdict" in asked) {
         return { kind: "verdict", verdict: asked.verdict };
       }
-      input.failed.add(asked.failure.model);
       failures.push(asked.failure);
     }
     const error =
@@ -515,7 +513,6 @@ export function attachParentSkeptic(
   pi: ExtensionAPI,
   currentState: () => OverseerState,
 ): () => void {
-  const failed = new Set<string>();
   const recordUsage = overseerUsageRecorder(pi);
   let reviews = new AbortController();
   pi.on("tool_call", async (event, ctx) => {
@@ -541,7 +538,6 @@ export function attachParentSkeptic(
       context,
       evidence: captureParentEvidence(ctx.sessionManager),
       action,
-      failed,
       signal,
     });
     return signal.aborted ? undefined : handleParentOutcome(pi, ctx, action, outcome);

@@ -661,7 +661,14 @@ nodeTest(
     ]);
     const prunedReceipts = record(readJson(receiptsFile));
     assert.deepEqual(strings(prunedReceipts.completions), ["run-keep", "run-settling"]);
-    assert.deepEqual(strings(prunedReceipts.notes), []);
+    // Settlement no longer retires an Overseer note: its independent receipt
+    // must prevent redelivery until the note itself leaves the inventory.
+    assert.deepEqual(strings(prunedReceipts.notes), ["note-settling-1"]);
+    owner.scan();
+    assert.equal(delivered.filter((id) => id === "note:note-settling-1").length, 1);
+    rmSync(path.join(settlingStored.runDir, "overseer-notes.json"));
+    owner.scan();
+    assert.deepEqual(strings(record(readJson(receiptsFile)).notes), []);
 
     writeFileSync(dropFileStored.resultFile, "{");
     owner.scan();

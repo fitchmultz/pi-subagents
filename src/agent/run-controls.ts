@@ -8,6 +8,7 @@ import { loadSDK } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import {
   assertContinuationMode,
+  continuationLaunch,
   continuationThinkingDiagnostics,
   resolveTargetTrust,
 } from "./launch.ts";
@@ -362,8 +363,10 @@ async function continueSettled(
     }
   }
   const { targetCwd, trusted, cwdChanged } = target;
-  const next = successor(base, launch, input.prompt, {
-    overseer: ownerCtx.activeOverseer(launch),
+  const overseer = ownerCtx.activeOverseer(launch);
+  const source = continuationLaunch(launch, overseer, ctx?.sessionManager);
+  const next = successor(base, source, input.prompt, {
+    overseer,
     cwd: targetCwd,
     trusted,
     readOnly: input.readOnly,

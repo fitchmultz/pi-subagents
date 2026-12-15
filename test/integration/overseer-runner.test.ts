@@ -2,6 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import { findPackageJSON } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -30,13 +31,19 @@ import {
   successor,
   write,
 } from "../../src/agent/storage.ts";
-import { notifications } from "../../src/agent/notifications.ts";
+import { deliver, notifications, settle } from "../../src/agent/notifications.ts";
+import { captureOwnerContext } from "../../src/agent/overseer.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import { record, text } from "../support/assertions.ts";
-import { nativeSdkRoot } from "../support/native-sdk.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const FIXTURE_ENTRY = path.join(REPO_ROOT, "test/fixtures/overseer-steer-provider.ts");
+// findPackageJSON with a bare specifier bypasses the fork runner's resolution
+// hook. Pass the selected module URL so the child uses the parent's actual SDK.
+const SDK_ROOT = path.dirname(
+  text(findPackageJSON(import.meta.resolve("@earendil-works/pi-coding-agent"))),
+);
 
 async function until<T>(
   readValue: () => T | undefined,
@@ -103,11 +110,13 @@ async function launchChild(
     readonly readOnly?: boolean;
     readonly judge?: string;
     readonly structuralCheckpoints?: boolean;
-    readonly ownerContext?: string;
+    readonly ownerContext?: string | undefined;
+    readonly owner?: string;
     readonly laneReuse?: boolean;
+    readonly overseerDisabled?: boolean;
   },
 ) {
-  const owner = "owner-int";
+  const owner = options.owner ?? "owner-int";
   const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-agent-"));
   const base = ownerDirectory(agentDir, owner);
   fs.mkdirSync(base, { recursive: true });
@@ -122,6 +131,9 @@ async function launchChild(
       defaultProjectTrust: "always",
       retry: { enabled: false },
       compaction: { enabled: false },
+      ...(options.prompt === "CODEMODE_ONLY"
+        ? { defaultTools: ["+codemode"], codemode: { mode: "only" } }
+        : {}),
     }),
   );
 
@@ -166,11 +178,11 @@ async function launchChild(
     version: 1,
     id,
     rootId: id,
-    owner: "owner-int",
+    owner,
     cwd: options.repo,
     explicitCwd: options.explicitCwd === true,
     agentDir,
-    sdk: nativeSdkRoot(),
+    sdk: SDK_ROOT,
     entry: path.join(REPO_ROOT, "src/agent/index.ts"),
     sessionFile,
     sessionId: manager.getSessionId(),
@@ -182,11 +194,15 @@ async function launchChild(
     trusted: true,
     ...(options.readOnly === true ? { readOnly: true } : {}),
     ...(options.ownerContext !== undefined ? { ownerContext: options.ownerContext } : {}),
-    overseer: {
-      enabled: true,
-      judge: options.judge ?? "overseer-skeptic-fixture/grounded-skeptic",
-      ...(options.structuralCheckpoints === true ? { structuralCheckpoints: true } : {}),
-    },
+    ...(options.overseerDisabled === true
+      ? {}
+      : {
+          overseer: {
+            enabled: true,
+            judge: options.judge ?? "overseer-skeptic-fixture/grounded-skeptic",
+            ...(options.structuralCheckpoints === true ? { structuralCheckpoints: true } : {}),
+          },
+        }),
     createdAt: Date.now(),
   };
   write(path.join(dir, "launch.json"), launch, true);
@@ -216,6 +232,131 @@ async function launchChild(
       : "";
   return { base, dir, launch, manager, skepticLog, readEsc, readRes, readOut };
 }
+
+nodeTest(
+  "a codemode-only child reviews a nested edit in the newly selected repo mid-run",
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const worktree = makeGitRepo(t);
+    fs.writeFileSync(path.join(worktree, "preexisting.md"), "Already present.\n");
+    const run = await launchChild(t, {
+      repo,
+      worktree,
+      prompt: "CODEMODE_ONLY",
+      judge: "off",
+      structuralCheckpoints: true,
+    });
+    const boundary = await until(() => run.readEsc() ?? run.readRes(), "nested edit review");
+    assert.ok("kind" in boundary, JSON.stringify(boundary));
+    assert.equal(boundary.kind, "shape_check");
+    assert.equal(boundary.reviewedWorktree, fs.realpathSync(worktree));
+    assert.deepEqual(boundary.changedFiles, ["nested.md"]);
+    resolveActiveEscalation(run.base, run.launch, "approved");
+    const result = await until(run.readRes, "settled child");
+    assert.equal(result.status, "completed", result.error);
+    assert.deepEqual(result.changedFiles, ["nested.md"]);
+    assert.equal(run.readOut(), "FINISHED_NESTED_EDIT");
+  },
+);
+
+for (const enabled of [true, false]) {
+  nodeTest(
+    `continuation refreshes owner decisions with Overseer initially ${enabled ? "on" : "off"}`,
+    async (t) => {
+      const repo = makeGitRepo(t);
+      const manager = SessionManager.inMemory(repo);
+      const owner = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: path.join(repo, ".git"),
+        sessionManager: manager,
+      });
+      t.after(owner.dispose);
+      manager.appendMessage({ role: "user", content: "Use a red button.", timestamp: 1 });
+      const run = await launchChild(t, {
+        repo,
+        prompt: "LANE_IDLE_PREP",
+        laneReuse: true,
+        owner: manager.getSessionId(),
+        overseerDisabled: !enabled,
+        ...(enabled ? { ownerContext: captureOwnerContext(manager) } : {}),
+      });
+      assert.equal((await until(run.readRes, "initial completion")).status, "completed");
+      const file = path.join(run.dir, "launch.json");
+      const original = fs.readFileSync(file);
+      assert.equal(original.includes("Use a red button."), enabled);
+      manager.appendMessage({ role: "user", content: "Use blue instead of red.", timestamp: 2 });
+      const reply = await executeOwnerRuns(
+        {
+          ctx: owner.context,
+          base: run.base,
+          owner: run.launch.owner,
+          shutdown: new AbortController().signal,
+          activeOverseer: () => ({
+            enabled: true,
+            judge: "overseer-skeptic-fixture/grounded-skeptic",
+          }),
+          scanCompletions: () => undefined,
+          report: () => undefined,
+        },
+        { action: "continue", id: run.launch.id, prompt: "PROMOTE_IMPLEMENT" },
+      );
+      const dir = runDirectory(run.base, text(record(reply.details).id));
+      const result = await until(
+        () => read(path.join(dir, "result.json"), resultSchema),
+        "continued run",
+      );
+      assert.equal(result.status, "completed", result.error);
+      assert.deepEqual(fs.readFileSync(file), original);
+      assert.match(
+        fs.readFileSync(run.skepticLog, "utf8"),
+        /Use a red button\..*Use blue instead of red\./u,
+      );
+    },
+  );
+}
+
+nodeTest(
+  "unread final notes survive result publication and do not repeat after reopen",
+  async (t) => {
+    const repo = makeGitRepo(t);
+    const sessions = path.join(repo, ".git", "owner");
+    const manager = SessionManager.create(repo, sessions);
+    const run = await launchChild(t, {
+      repo,
+      prompt: "PROMOTE_IMPLEMENT_WITH_NOTE",
+      laneReuse: true,
+      owner: manager.getSessionId(),
+    });
+    assert.equal((await until(run.readRes, "canonical result")).status, "completed");
+    const { id, owner, agentDir } = run.launch;
+    const file = manager.getSessionFile();
+    assert.ok(file !== undefined);
+    const native = await createNativeSessionFixture({
+      cwd: repo,
+      agentDir,
+      sessionManager: manager,
+    });
+    t.after(native.dispose);
+    const first = notifications(native.context, run.base, owner);
+    assert.deepEqual(
+      first.notices.map((notice) => notice.message.customType),
+      ["overseer-note", "agent-completion"],
+    );
+    assert.equal(first.notices[1]?.id, id);
+    assert.equal(first.notices[0]?.wake, false);
+    assert.doesNotMatch(text(first.notices[0].message.content), /still running/u);
+    deliver(native.pi, native.context, first.notices);
+    await native.session.waitForIdle();
+    settle(owner, false);
+    const reopened = SessionManager.open(file, sessions, repo);
+    const messages = reopened.getEntries().filter((entry) => entry.type === "custom_message");
+    assert.deepEqual(
+      messages.map((entry) => entry.customType),
+      first.notices.map((notice) => notice.message.customType),
+    );
+    assert.deepEqual(notifications({ sessionManager: reopened }, run.base, owner).notices, []);
+  },
+);
 
 for (const mode of ["entry", "exit"] as const) {
   nodeTest(

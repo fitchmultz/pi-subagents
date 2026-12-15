@@ -302,7 +302,7 @@ function noteNotice(launch: Launch, note: OverseerNote): Completion {
       customType: "overseer-note",
       display: true,
       content: [
-        `[Overseer heads-up (non-blocking) - ${note.model}] Run ${label} is still running:`,
+        `[Overseer heads-up (non-blocking) - ${note.model}] Run ${label}:`,
         ...formatFindingsLines(note.findings),
       ].join("\n"),
       details: {
@@ -376,50 +376,35 @@ function collectNoteNotices(input: {
   return notices;
 }
 
-function pendingNotesForRun(input: {
-  readonly base: string;
-  readonly launch: Launch;
-  readonly where: "file" | "memory";
-  readonly getSeen: () => ReadonlySet<string>;
-  readonly watchPaths: Set<string>;
-  readonly liveNotes: Set<string>;
-}): Completion[] {
-  const { base, launch, where, getSeen, watchPaths, liveNotes } = input;
-  const { id } = launch;
-  watchPaths.add(path.join(runDirectory(base, id), "overseer-notes.json"));
-  const notes = readOverseerNotes(base, id);
-  if (notes.length === 0) {
-    return [];
-  }
-  for (const note of notes) {
-    liveNotes.add(note.id);
-  }
-  return collectNoteNotices({ launch, notes, where, seen: getSeen() });
-}
-
 function pendingOverseerNotices(
   receipts: ReceiptSource,
   options: {
     base: string;
     owner: string;
     unfinished: readonly Launch[];
+    completed: readonly Completed[];
     watchPaths: Set<string>;
     liveEscalations: Set<string>;
     liveNotes: Set<string>;
   },
 ): Completion[] {
   const { base, owner, unfinished, watchPaths, liveEscalations, liveNotes } = options;
-  if (unfinished.length === 0) {
-    return [];
-  }
   let seenEsc: ReadonlySet<string> | undefined;
   let seenNotes: ReadonlySet<string> | undefined;
-  const getSeenNotes = (): ReadonlySet<string> => {
-    seenNotes ??= receipts.notes();
-    return seenNotes;
-  };
   const { where } = receipts;
   const notices: Completion[] = [];
+  const collectNotes = (id: string, loaded: Launch | undefined): void => {
+    const notes = readOverseerNotes(base, id);
+    if (notes.length === 0) {
+      return;
+    }
+    for (const note of notes) {
+      liveNotes.add(note.id);
+    }
+    seenNotes ??= receipts.notes();
+    const launch = loaded ?? launchAt(base, id, owner);
+    notices.push(...collectNoteNotices({ launch, notes, where, seen: seenNotes }));
+  };
   for (const launch of unfinished) {
     const found = inspectRunEscalation(base, launch, watchPaths);
     if (found !== undefined) {
@@ -430,16 +415,15 @@ function pendingOverseerNotices(
         notices.push(notice);
       }
     }
-    notices.push(
-      ...pendingNotesForRun({
-        base,
-        launch,
-        where,
-        getSeen: getSeenNotes,
-        watchPaths,
-        liveNotes,
-      }),
-    );
+    watchPaths.add(path.join(runDirectory(base, launch.id), "overseer-notes.json"));
+    collectNotes(launch.id, launch);
+  }
+  // A final note can already be on disk when the first scan sees the result.
+  // It has an independent receipt, including after the completion was published.
+  for (const run of options.completed) {
+    if (fs.existsSync(path.join(runDirectory(base, run.id), "overseer-notes.json"))) {
+      collectNotes(run.id, run.loaded?.launch);
+    }
   }
   return notices;
 }
@@ -654,6 +638,7 @@ export function notifications(
       base,
       owner,
       unfinished,
+      completed: runs,
       watchPaths,
       liveEscalations,
       liveNotes,
