@@ -207,6 +207,11 @@ nodeTest(
   "a pending cwd move cannot wake or hand off a parked child after journal open",
   async (t) => {
     const { agentDir, base, launch, runDir } = fixture(t);
+    write(path.join(base, "attachment.json"), {
+      ...ownIdentity(),
+      generation: "parent",
+      attached: true,
+    });
     const parked = parkedFixture(runDir, launch);
     write(path.join(runDir, "ready.json"), { token: parked.token });
     const next = successor(base, launch, "move", { cwd: agentDir });
@@ -593,6 +598,11 @@ nodeTest("a pruned host release is replaced before wake and successor publicatio
 
 nodeTest("runner captures parked authority before launch lookup and SDK rollover", (t) => {
   const { base, launch, runDir } = fixture(t);
+  write(path.join(base, "attachment.json"), {
+    ...ownIdentity(),
+    generation: "parent",
+    attached: true,
+  });
   launch.sdk = path.join(runDir, "release");
   fs.symlinkSync(packageRoot(), launch.sdk, "dir");
   const parked = parkedFixture(runDir, launch);
