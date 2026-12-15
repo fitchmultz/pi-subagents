@@ -107,7 +107,13 @@ for (const kind of ["native", "agy"]) {
       write(ledger, { version: 1, completions: ["old"], escalations: [], notes: [] });
       await coordinator.runs({ action: "list" });
     } else {
-      coordinator.start({ base, owner, context: h.context, host: undefined });
+      coordinator.start({
+        base,
+        owner,
+        agentDir: getPiAgentDir(),
+        context: h.context,
+        host: undefined,
+      });
     }
     const baseline = child.manager.getEntries().map((entry) => entry.id);
     const terminalCandidate = child.manager.appendCustomEntry("fixture", {});

@@ -37,7 +37,8 @@ if (phase === "park-sdk-outcome") {
   fs.symlinkSync(sdkRoot, sdkLink, "dir");
 }
 for (const key of Object.keys(process.env)) {
-  if (key.startsWith("PI_") || key === "NODE_OPTIONS") {
+  // The codemode worker inherits the test runner's --import hook even after NODE_OPTIONS is cleared.
+  if (key !== "PI_FORK_DIR" && (key.startsWith("PI_") || key === "NODE_OPTIONS")) {
     delete process.env[key];
   }
 }
@@ -91,10 +92,27 @@ const exposureCases = {
   },
 };
 const exposure = exposureCases[phase];
+const gate = phase === "early-guidance" || phase.startsWith("startup-death");
+const gateFile = path.join(root, "startup-gate.mjs");
+if (gate) {
+  fs.writeFileSync(
+    gateFile,
+    `
+    import fs from "node:fs";
+    import { setTimeout as delay } from "node:timers/promises";
+    export default pi => pi.on(${JSON.stringify(phase === "early-guidance" ? "input" : "session_start")}, async () => {
+      fs.writeFileSync(${JSON.stringify(path.join(root, "entered"))}, String(process.pid));
+      while (!fs.existsSync(${JSON.stringify(path.join(root, "release-gate"))})) await delay(20);
+    });`,
+  );
+}
 fs.writeFileSync(
   path.join(agentDir, "settings.json"),
   JSON.stringify({
-    extensions: [path.join(repo, "test/fixtures/single-agent-provider.mjs")],
+    extensions: [
+      path.join(repo, "test/fixtures/single-agent-provider.mjs"),
+      ...(gate ? [gateFile] : []),
+    ],
     defaultProjectTrust: "always",
     retry: { enabled: false },
     compaction: { enabled: false },
@@ -430,7 +448,7 @@ const services = await sdk.createAgentSessionServices({
         });
       },
       // The inventory phase reads the list through a real script, as agents do.
-      ...(phase === "inventory"
+      ...(phase === "inventory" || phase === "inspect-siblings"
         ? [sdk.createCodemodeExtension({ mode: "on", models: false })]
         : []),
     ],
@@ -1785,7 +1803,228 @@ async function stopBackgroundWork(/** @type {string} */ id, /** @type {string} *
 }
 let runId = seed?.runId;
 try {
-  if (phase.startsWith("launch-preparation-")) {
+  if (phase.startsWith("startup-death")) {
+    if (phase === "startup-death-managed") {
+      await runsTool().execute("attach", { action: "list" });
+      write(path.join(runDir(""), "attachment.json"), {
+        ...ownIdentity(process.ppid),
+        attached: true,
+        generation: "launcher",
+      });
+    }
+    const launched = await call(
+      "delegate",
+      { prompt: "STARTUP", model: "single-agent-fixture/literal-model" },
+      "startup",
+    );
+    const directory = runDir(runDetails(launched).id);
+    await until(() => fs.existsSync(path.join(root, "entered")), "native session_start entered");
+    assert.equal(
+      Number(fs.readFileSync(path.join(root, "entered"))),
+      readActorIdentity(directory).pid,
+    );
+    fs.writeFileSync(path.join(root, "actor-directory"), directory);
+    process.kill(process.pid, "SIGKILL");
+  } else if (phase === "early-guidance") {
+    const launched = await call(
+      "delegate",
+      { prompt: "ORIGINAL", model: "single-agent-fixture/literal-model" },
+      "early",
+    );
+    const { id } = runDetails(launched);
+    const dir = runDir(id);
+    await until(() => fs.existsSync(path.join(root, "entered")), "native input preflight entered");
+    const admission = (/** @type {string} */ command) =>
+      path.join(dir, "admissions", `${command}.json`);
+    assert.equal(readValidated(AdmissionSchema, admission(id)).state, "accepted");
+    const steer = await call(
+      "agent_runs",
+      { action: "continue", id, prompt: "CORRECTION" },
+      "steer",
+    );
+    const command = runDetails(steer).command;
+    assert.ok(command !== undefined);
+    // A stale stop proves the actor has scanned past the steer while input remains blocked.
+    const launch = readValidated(LaunchSchema, path.join(dir, "launch.json"));
+    const barrier = enqueue(path.dirname(dir), launch, {
+      action: "stop",
+      actorToken: "old-generation",
+    });
+    await until(
+      () => fs.existsSync(admission(barrier)),
+      "actor processed the preflight command batch",
+    );
+    assert.equal(fs.existsSync(admission(command)), false);
+    fs.writeFileSync(path.join(root, "release-gate"), "");
+    assert.equal(runDetails(await settled(launched)).result?.status, "completed");
+    assert.equal(readValidated(AdmissionSchema, admission(command)).state, "accepted");
+    assert.deepEqual(
+      requests().map((r) => r.prompt),
+      ["CORRECTION"],
+    );
+    assert.equal(JSON.stringify(firstRequest().context).split("CORRECTION").length, 2);
+    assert.match(JSON.stringify(firstRequest().context), /ORIGINAL/);
+  } else if (phase === "interrupted-notice") {
+    const launched = await call(
+      "delegate",
+      { prompt: "HOLD:first", model: "single-agent-fixture/literal-model" },
+      "crash",
+    );
+    const { id } = runDetails(launched);
+    await until(() => requests().length === 1, "admitted native provider request");
+    const dir = runDir(id);
+    const actor = readActorIdentity(dir);
+    process.kill(actor.pid, "SIGKILL");
+    await until(
+      () => fs.existsSync(path.join(dir, `exit-${actor.token}.json`)),
+      "actor exit published",
+    );
+    const inspected = runDetails(await settled(launched));
+    assert.equal(inspected.status, "interrupted");
+    assert.equal(inspected.completed, false);
+    assert.equal(inspected.nativeReceipt, notices()[0]?.id);
+    assert.match(completionNotice(id), /: interrupted\./);
+    await session.reload();
+    await runsTool().execute("reconcile", { action: "inspect", id });
+    const next = await call(
+      "agent_runs",
+      { action: "continue", id, prompt: "RESUME" },
+      "resume-interrupted",
+    );
+    assert.equal(runDetails(await settled(next)).result?.status, "completed");
+    assert.deepEqual(
+      requests().map((r) => r.prompt),
+      ["HOLD:first", "RESUME"],
+    );
+    assert.equal(notices().length, 2);
+    assert.equal(fs.existsSync(path.join(dir, "result.json")), false);
+    const { notifications } = await import("../../src/agent/notifications.ts");
+    const inventory = notifications(
+      { sessionManager: manager },
+      path.dirname(dir),
+      manager.getSessionId(),
+    );
+    assert.equal(inventory.awaitedRunIds.has(id), false);
+    assert.equal(inventory.watchPaths.has(path.join(dir, "result.json")), false);
+    assert.deepEqual(inventory.notices, []);
+  } else if (phase === "sdk-profiles") {
+    const otherDir = path.join(root, "other");
+    fs.mkdirSync(otherDir);
+    const marker = path.join(root, "profile.mjs");
+    fs.writeFileSync(
+      marker,
+      `export default pi => pi.on("input", e => ({action:"transform", text:"OTHER:" + e.text}));`,
+    );
+    write(path.join(otherDir, "settings.json"), {
+      extensions: [path.join(repo, "test/fixtures/single-agent-provider.mjs"), marker],
+      defaultProjectTrust: "always",
+    });
+    const otherManager = sdk.SessionManager.create(cwd, path.join(root, "other-sessions"));
+    const otherServices = await sdk.createAgentSessionServices({
+      cwd,
+      agentDir: otherDir,
+      modelRuntime: models,
+      settingsManager: settings,
+      resourceLoaderOptions: { noExtensions: true, extensionFactories: [agents] },
+    });
+    const { session: other } = await sdk.createAgentSessionFromServices({
+      services: otherServices,
+      sessionManager: otherManager,
+      model: faux.getModel(),
+    });
+    try {
+      await other.bindExtensions({ mode: "print" });
+      const fork =
+        typeof Reflect.get(sdk.AgentSession.prototype, "getBackgroundWork") === "function";
+      const second = other.agent.state.tools.find((tool) => tool.name === "delegate");
+      assert.ok(second);
+      const model = "single-agent-fixture/literal-model";
+      const [firstRun, secondRun] = await Promise.all([
+        delegateTool().execute("one", { prompt: "ONE", model }),
+        second.execute("two", { prompt: "TWO", model }),
+      ]);
+      const expected = fork ? otherDir : agentDir;
+      for (const [profile, parent, receipt] of /** @type {const} */ ([
+        [agentDir, manager, firstRun],
+        [expected, otherManager, secondRun],
+      ])) {
+        const directory = path.join(
+          profile,
+          "sessions/agent-runs",
+          parent.getSessionId(),
+          runDetails(receipt).id,
+        );
+        assert.equal(
+          readValidated(LaunchSchema, path.join(directory, "launch.json")).agentDir,
+          profile,
+        );
+        await until(() => fs.existsSync(path.join(directory, "result.json")), "profile result");
+      }
+      assert.deepEqual(
+        requests()
+          .map((r) => r.prompt)
+          .sort((a, b) => String(a).localeCompare(String(b))),
+        ["ONE", fork ? "OTHER:TWO" : "TWO"],
+      );
+      assert.equal(
+        fs.existsSync(
+          path.join(fork ? agentDir : otherDir, "sessions/agent-runs", otherManager.getSessionId()),
+        ),
+        false,
+      );
+    } finally {
+      await other.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      other.dispose();
+    }
+  } else if (phase === "malformed-sibling") {
+    const launched = await call(
+      "delegate",
+      { prompt: "HOLD:first", model: "single-agent-fixture/literal-model" },
+      "healthy",
+    );
+    const { id } = runDetails(launched);
+    await until(() => requests().length === 1, "healthy actor is live");
+    const sibling = runDir("broken");
+    const launch = readValidated(LaunchSchema, path.join(runDir(id), "launch.json"));
+    write(path.join(sibling, "launch.json"), { ...launch, id: "broken", rootId: "broken" });
+    fs.writeFileSync(path.join(sibling, "result.json"), "{");
+    try {
+      const inventory = await runsTool().execute("inventory", { action: "list" });
+      assert.match(contentText(inventory), /broken unavailable/);
+      assert.ok(contentText(inventory).includes(`${id} running`));
+      const { reporting } = await import("../../src/agent/background-work.ts");
+      if (reporting(session)) {
+        const work = await session.getBackgroundWork();
+        assert.ok(work.some((item) => item.id === id));
+      }
+      const stopped = await runsTool().execute("stop", { action: "stop", id });
+      assert.ok(runDetails(stopped).stopRequest !== undefined);
+      assert.equal(runDetails(await settled(id)).status, "stopped");
+    } finally {
+      fs.rmSync(sibling, { recursive: true, force: true });
+    }
+  } else if (phase === "inspect-siblings") {
+    const launch = async (/** @type {string} */ prompt) =>
+      runDetails(
+        await settled(
+          await call("delegate", { prompt, model: "single-agent-fixture/literal-model" }, prompt),
+        ),
+      ).id;
+    const ids = [await launch("FAIL_LITERAL"), await launch("HEALTHY")];
+    session.setActiveToolsByName([...session.getActiveToolNames(), "codemode"]);
+    const scripted = await call(
+      "codemode",
+      {
+        code: `const reports = await Promise.all(${JSON.stringify(ids)}.map(id => tools.agent_runs({action:"inspect",id}))); return reports.map(r=>r.split("\\n")[0]);`,
+      },
+      "inspect-together",
+    );
+    const output = scripted.content
+      .map((block) => (block.type === "text" ? block.text : ""))
+      .join("");
+    assert.equal(scripted.isError, false, output);
+    assert.match(output, /: failed;[\s\S]*: completed;/);
+  } else if (phase.startsWith("launch-preparation-")) {
     const faultFile = path.join(root, "preparation-fault.json");
     if (phase !== "launch-preparation-reopen") {
       const receipt = await call(
@@ -1947,7 +2186,8 @@ try {
     try {
       fs.writeFileSync(launchFile, "{}");
       const corrupted = await call("agent_runs", { action: "list" }, "preparation-invalid-launch");
-      assert.equal(corrupted.isError, true, "an existing invalid canonical launch is not hidden");
+      assert.equal(corrupted.isError, false);
+      assert.ok(contentText(corrupted).includes(`${currentRunId()} unavailable`));
     } finally {
       fs.writeFileSync(launchFile, originalLaunch);
     }

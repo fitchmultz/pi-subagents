@@ -218,8 +218,22 @@ nodeTest(
     write(launchPath, { ...saved, explicitCwd: true });
     await assert.rejects(() => retry("replacement"), rejectedCwd);
     // Both forms retain the saved reset and reach the missing-command check.
-    await assert.rejects(() => retry("."), /its existing queued Run command/);
-    await assert.rejects(() => retry(), /its existing queued Run command/);
+    const missing = {
+      message: `Run ${unadmittedId} is awaiting native admission but has no matching queued Run command. No retry was launched. Inspect with agent_runs inspect id=${unadmittedId} before delegating new work.`,
+    };
+    await assert.rejects(() => retry("."), missing);
+    await assert.rejects(() => retry(), missing);
+    enqueue(base, saved, { action: "run" });
+    await assert.rejects(
+      executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+        action: "continue",
+        id: unadmittedId,
+        prompt: "different",
+      }),
+      {
+        message: `Run ${unadmittedId} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${unadmittedId} and the exact saved prompt.`,
+      },
+    );
 
     // readOnly and thinking are rejected on non-continue actions, live steering mutations, and unadmitted retries.
     for (const action of ["list", "inspect", "stop"] as const) {

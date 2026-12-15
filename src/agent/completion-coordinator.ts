@@ -11,6 +11,7 @@ import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
 import { subscribeInventory } from "./inventory-events.ts";
+import { observeAlive, type ActorIdentity } from "./process.ts";
 import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
@@ -29,6 +30,8 @@ export class CompletionCoordinator {
   );
   private inputs: ReadonlySet<string> = new Set();
   private observed = new Map<string, string>();
+  private remoteActors: readonly ActorIdentity[] = [];
+  private checkingActors = false;
   private binding?: AttachmentBinding | undefined;
   private readonly inspections = new Map<string, Inspection[]>();
   private submitted: { id: string; key: string; entryId: string }[] = [];
@@ -100,6 +103,19 @@ export class CompletionCoordinator {
     if (this.observer?.needsRefresh === true) {
       this.observer.scan();
     }
+    // A managed restart may lose the process handle that writes the actor's exit file.
+    if (this.remoteActors.length > 0 && !this.checkingActors) {
+      this.checkingActors = true;
+      void observeAlive(this.remoteActors)
+        .then((live) => {
+          if (live.includes(false)) {
+            this.wake();
+          }
+        }, this.wake)
+        .finally(() => {
+          this.checkingActors = false;
+        });
+    }
   };
   readonly scan = (): void => {
     this.schedule.cancelPoll();
@@ -121,7 +137,8 @@ export class CompletionCoordinator {
     let showInventory = true;
     let failure: string | undefined;
     try {
-      const { notices, watchPaths, outcome } = notifications(context, base, owner);
+      const { notices, watchPaths, outcome, remoteActors } = notifications(context, base, owner);
+      this.remoteActors = remoteActors;
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = outcome.unfinished.length > 0;
@@ -233,6 +250,7 @@ export class CompletionCoordinator {
     this.binding = undefined;
     this.schedule.cancel();
     this.observed.clear();
+    this.remoteActors = [];
     this.watches.close();
     this.inputs = new Set();
     this.unsubscribeInventory?.();

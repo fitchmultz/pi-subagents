@@ -27,7 +27,7 @@ import {
   successor,
   write,
 } from "../../src/agent/storage.ts";
-import { renderInspection, renderInventory } from "../../src/agent/view.ts";
+import { renderInspection, renderInventory, renderReceipt } from "../../src/agent/view.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
 import { isRecord, recordAt } from "../../src/shared/unknown.ts";
@@ -82,6 +82,59 @@ function writeResult(base: string, launch: Launch, status: Result["status"], err
     ...(error !== undefined ? { error } : {}),
   });
 }
+
+nodeTest(
+  "inspection budgets the whole response without losing a byte; stop never echoes output",
+  (t) => {
+    const base = makeTempDir(t, "pages-");
+    const launch = makeLaunch(base, "owner", "large", base);
+    const file = path.join(runDirectory(base, launch.id), "output.txt");
+    const output = "😀雪".repeat(39_000) + "\nshort".repeat(2_600);
+    writeResult(base, launch, "completed");
+    fs.writeFileSync(file, output);
+    for (const length of [undefined, 262144]) {
+      let offset = 0;
+      const parts: string[] = [];
+      while (offset < Buffer.byteLength(output)) {
+        const page = renderInspection(base, launch, undefined, {
+          offset,
+          ...(length === undefined ? {} : { length }),
+        });
+        const text = page.content[0]?.text ?? "";
+        assert.ok(Buffer.byteLength(text) <= 50 * 1024);
+        assert.ok(text.split("\n").length <= 2000);
+        const body = recordAt(page.details, "output");
+        assert.ok(body && typeof body.text === "string" && body.text.length > 0);
+        assert.ok(text.includes(body.text));
+        parts.push(body.text);
+        offset += Buffer.byteLength(body.text);
+        if (offset < Buffer.byteLength(output)) {
+          assert.equal(body.nextOffset, offset);
+          assert.ok(text.endsWith(`offset=${offset}]`));
+        } else {
+          assert.equal(body.nextOffset, undefined);
+        }
+      }
+      assert.equal(parts.join("") === output, true);
+    }
+    const past = renderInspection(base, launch, undefined, { offset: 999999 });
+    assert.equal(past.isError, false);
+    assert.match(past.content[0]?.text ?? "", /288600 bytes.*0-288599/);
+    const stop = renderReceipt(base, launch, undefined, {
+      stopAcknowledged: false,
+      note: "Already complete.",
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(stop)) < 4096);
+    assert.doesNotMatch(JSON.stringify(stop), /😀/);
+    writeResult(base, launch, "failed", "diagnostic\n".repeat(60_000));
+    const failed = renderInspection(base, launch);
+    assert.equal(failed.isError, false);
+    const message = failed.content[0]?.text ?? "";
+    assert.ok(Buffer.byteLength(message) <= 50 * 1024 && message.split("\n").length <= 2000);
+    assert.match(message, /: failed;/);
+    assert.ok(message.endsWith("\nfailed"));
+  },
+);
 
 async function createBoundSession(
   t: { after: (fn: () => Promise<void> | void) => void },

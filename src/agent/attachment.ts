@@ -10,6 +10,7 @@ import { OwnershipLock } from "./ownership-lock.ts";
 
 export interface AttachmentBinding {
   readonly context: ExtensionContext;
+  readonly agentDir: string;
   readonly owner: string;
   readonly base: string;
   readonly host: ManagedHost | undefined;

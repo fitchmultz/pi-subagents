@@ -71,8 +71,20 @@ export const runsSchema = Type.Object(
       }),
     ),
     persistent: Type.Optional(Type.Boolean({ description: childToolHelp.resumePersistent })),
-    offset: Type.Optional(Type.Integer({ minimum: 0 })),
-    length: Type.Optional(Type.Integer({ minimum: 4, maximum: 262144 })),
+    offset: Type.Optional(
+      Type.Integer({
+        minimum: 0,
+        description: "Rows for list, output bytes for inspect (default 0).",
+      }),
+    ),
+    length: Type.Optional(
+      Type.Integer({
+        minimum: 4,
+        maximum: 262144,
+        description:
+          "Requested output bytes (default 32768, max 262144). Replies fit 50 KiB and 2000 lines; follow the returned offset.",
+      }),
+    ),
   },
   { additionalProperties: false },
 );

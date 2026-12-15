@@ -204,20 +204,29 @@ async function retryContinuation(
 ): Promise<ToolReply> {
   const { base, shutdown, ctx } = ownerCtx;
   assertRetryOverridesUnchanged(ownerCtx, launch, input);
-  const claim = inspectActorClaim(base, launch);
   const command = read(
     path.join(conversation(base, launch), "commands", `${launch.id}.json`),
     commandSchema,
   );
-  if (
-    input.prompt !== launch.prompt ||
-    possiblyLive(claim) ||
-    command?.id !== launch.id ||
-    command.runId !== launch.id ||
-    command.action !== "run"
-  ) {
+  if (command?.id !== launch.id || command.runId !== launch.id || command.action !== "run") {
     throw new Error(
-      `Run ${launch.id} is awaiting native admission. Retry requires the exact saved prompt, its existing queued Run command, and no live actor. Missing commands or ambiguous process claims require inspection. Admission or a canonical result arrives without polling: end the turn or do other work until the completion notification, then inspect once before sending another prompt. No new continuation was launched.`,
+      `Run ${launch.id} is awaiting native admission but has no matching queued Run command. No retry was launched. Inspect with agent_runs inspect id=${launch.id} before delegating new work.`,
+    );
+  }
+  const claim = inspectActorClaim(base, launch);
+  if (claim.kind === "actor-live") {
+    throw new Error(
+      `Run ${launch.id} is awaiting native admission with a live actor. No retry was launched. Wait for the completion notification before sending another prompt.`,
+    );
+  }
+  if (claim.kind === "uncertain" || claim.kind === "launcher-only") {
+    throw new Error(
+      `Actor launch is ambiguous for run ${launch.id}. No retry was launched. Check agent_runs inspect id=${launch.id} before retrying.`,
+    );
+  }
+  if (input.prompt !== launch.prompt) {
+    throw new Error(
+      `Run ${launch.id} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${launch.id} and the exact saved prompt.`,
     );
   }
   await assertContinuationMode(base, launch, signal);
@@ -495,9 +504,16 @@ export async function executeOwnerRuns(
 ): Promise<ToolReply> {
   const { base, owner, ctx } = ownerCtx;
   const signal = preparationSignal(ownerCtx.shutdown, toolSignal);
+  signal.throwIfAborted();
   assertContinueOnlyOverrides(input);
   if (input.action === "list") {
-    const all = list(base).map((id) => launchAt(base, id, owner));
+    const all = list(base).map((id) => {
+      try {
+        return launchAt(base, id, owner);
+      } catch {
+        return { id, status: "unavailable" as const };
+      }
+    });
     return renderInventory(base, all, ctx, input);
   }
   ownerCtx.scanCompletions();
@@ -520,6 +536,7 @@ export async function executeOwnerRuns(
   }
   const launch = latest(base, original);
   if (input.action === "stop") {
+    signal.throwIfAborted();
     return stopOwnerRun(ownerCtx, launch);
   }
   return continueRun(ownerCtx, launch, input, signal);

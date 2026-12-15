@@ -24,9 +24,10 @@ model must be available; there is no hidden alternate-model retry catalog.
 
 `thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
 It overrides parent effort for this child without changing the parent. It works
-with an omitted model or a literal model ID on both hosts. Omission preserves
-inherited effort (or the configured overseer
-model's thinking when `model` is omitted and `/overseer-model` configures one). Pi applies its native
+with an omitted model or a literal model ID on both hosts. Unless a model suffix or
+Overseer default sets effort, the same model inherits the parent's effort. A different
+model uses its `modelThinkingLevels` setting, falling back to the parent's effort.
+Pi applies its native
 model-capability clamping; the launch receipt records the requested value, not
 proof of the child's effective effort.
 
@@ -139,11 +140,16 @@ own background work, and its line states what it waits on; see
 [Background work of a child](#background-work-of-a-child). The order can change between pages when a run
 starts or settles. The tool details keep the complete metadata summaries with
 `nextOffset`, and a codemode script receives those same summaries as a JSON
-string. `inspect` states every field of one run, including its cwd, lineage,
-native session, guidance and output file. Output is retrieved only by explicit
-inspection, not embedded in every inventory row. Inspection of large output returns a continuation
-offset; follow that offset until complete. The saved native session and full
-output remain available independently of the preview.
+string. An unreadable run appears as `unavailable` without hiding healthy siblings.
+`inspect` reports the run's status, cwd, lineage, native session, guidance and
+output file. Retrieving a failed child succeeds and reports `failed`; scripts
+can inspect several siblings together. Stop receipts omit output.
+
+For `inspect`, `offset` counts UTF-8 bytes from zero. `length` requests 4–262144
+bytes (default 32768). The whole reply fits 50 KiB and 2,000 lines, so pages can
+be shorter. Use the exact next offset shown rather than adding `length`. Past
+the end, inspection reports the total size and valid range. The saved native
+session and full output remain available independently of the preview.
 
 Continuation of active work queues guidance. Continuation of completed work
 creates an immutable successor in the same conversation. Original handles can
@@ -171,10 +177,10 @@ Omit `cwd` when steering or approving a live run, even if it matches the launch 
 If a handoff saved a run but failed before admission, retry `continue` with the
 exact same prompt after its actor and owned shells have exited. Omit `cwd` to
 replay the saved choice, or repeat the original explicit directory. This resumes the
-saved run and queued command, not another successor. A different prompt is refused
-until admission or a canonical result; end the turn or do other work until the
-completion notice rather than polling. A missing queued command or ambiguous
-process claim requires inspection rather than automatic replay. If the prompt
+saved run and queued command, not another successor. Wait for a completion notice
+only if an actor is still running. With no live actor, a mismatched prompt is
+refused and nothing will restart automatically. A missing queued command or
+ambiguous process claim requires inspection rather than automatic replay. If the prompt
 was lost from context, read its exact value from `launch.json` beside the run's
 reported `outputFile`; do not reconstruct or paraphrase it. For adopted legacy
 runs, retry using the canonical run ID returned by the existing-successor receipt,
@@ -184,6 +190,8 @@ Cancellation during preparation is checked after the launch and Run command are
 saved: the actor is not started, and the same exact-prompt retry can start that
 queued run. Once actor startup begins, parent-turn cancellation does not retract
 the launch or stop the actor. Use Stop to cancel work handed to an actor.
+Guidance sent after admission but before the delegated prompt starts stays
+pending through input hooks and authentication, then joins that prompt's turn.
 Guidance that arrives after its run settles is reported as stale rather than
 starting untracked work. Inspection text exposes the guidance command IDs and
 admission states, native receipt publication and separately known process exit.
@@ -220,12 +228,18 @@ native shells, allowing native abort a short grace period before escalation. Swi
 or forking sessions in place (`/new`, `/resume`, `/fork`) detaches the previous session's
 live-main lock while keeping its active children running until they settle, another main
 resumes that session, or the parent process exits.
+On Fitch Pi, SDK sessions use their bound `ctx.agentDir` for child settings and
+run records. Official Pi does not expose that field: set `PI_CODING_AGENT_DIR`
+to the SDK profile before binding sessions and use separate processes for
+different profiles.
+
 SDK runtime disposal also stops children retained across session switches. When
 using multiple in-memory SDK runtimes in one process, bind each replacement
 before starting another switch: Pi does not identify the source or destination
 of simultaneous fileless switches, so disposal cannot safely reclaim those
 retained children.
-Actors also watch for parent death, including a hard kill. When the spawner
+Actors watch for parent death before loading the SDK, including while native
+startup hooks are still running. When the spawner
 owns the child, the operating system closes a control pipe as soon as the
 spawner exits. The child rereads the current attachment before stopping.
 An ordinary extension reload leaves the pipe open and keeps children alive.
@@ -460,8 +474,8 @@ change how a child runs or when it pauses.
 
 JSON receipt text (including `stop`) selects execution and accounting-status
 metadata; it does not automatically serialize per-entry contributions or
-additional saved diagnostics. Process/stop evidence and output/paging fields
-remain available in the text. Inventory, receipts, inspection and completion
+additional saved diagnostics. Receipts retain process and stop evidence.
+Use `inspect` for output and paging. Inventory, receipts, inspection and completion
 notices each have an explicit model-facing renderer.
 
 Historical foreground and `wait` charges already recorded in a parent's journal
@@ -471,7 +485,8 @@ tool result already includes them.
 
 ## Completion delivery
 
-Attachment publishes durable ownership before ordinary session startup returns.
+Fresh sessions with no saved runs defer attachment until first use or an
+inventory event. Ordinary sessions with saved runs attach during startup.
 Retained completion recovery runs about 200 ms later or on an explicit
 reconciliation, not on the awaited startup path. That delay is not a delivery
 deadline. A short-lived main may exit before recovery, and a prompt started
@@ -492,12 +507,15 @@ watches. The main watches its owner directory and the directories that hold
 unfinished run metadata and pending-accounting journals.
 Child exits, settlement, and `agent_runs` controls can also trigger reconciliation.
 Change hints trigger fresh reads; canonical results, admissions, and journal
-receipts decide delivery. A required watch or reconciliation that fails falls
-back to 200 ms polling.
+receipts decide delivery. An unavailable watch falls back to 200 ms polling;
+transient reconciliation errors retry with backoff. If an admitted actor exits
+without a result, the parent receives one `interrupted` notice unless a successor
+has already taken over. No result is invented and no work is replayed. Inspect
+the saved state before continuing with a new prompt.
 
 To recover dropped hints, the main checks input timestamps once a second while
 it is tracking active runs, awaiting results, or waiting for accounting. With
-none of those, it checks every 15 seconds and reconciles only if an input changed.
+none of those and no observer refresh pending, the periodic probe stops.
 A watched change still wakes an idle main immediately.
 
 Actors admit durable commands the same way: a change to their `commands`
