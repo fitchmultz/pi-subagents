@@ -1,6 +1,28 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
+import { evidenceExcerpt } from "./overseer-parent-prompt-budget.ts";
+
+const MAX_OWNER_CHARS = 40_000;
+const MAX_ASSISTANT_CHARS = 1_200;
+const MAX_RULE_CHARS = 16_000;
+const ROLLOVER = "\n\n--- [Context rolled over] ---";
+export const OWNER_OMISSION =
+  "[Earlier pre-rollover owner turns omitted to stay within reviewer budget.]\n\n";
+
+export function formatStandingRules(
+  contextFiles: readonly { readonly path: string; readonly content: string }[] | undefined,
+): string | undefined {
+  const sections = new Map<string, string>();
+  for (const { path, content } of contextFiles ?? []) {
+    if (!sections.has(path) && content.trim().length > 0) {
+      sections.set(path, `### ${path}\n${content.trim()}`);
+    }
+  }
+  return sections.size === 0
+    ? undefined
+    : evidenceExcerpt([...sections.values()].join("\n\n"), MAX_RULE_CHARS);
+}
 
 const NON_ANSWER_ASK_QUESTION =
   /(?:\bcurrently AFK\b|A timeout does not answer|\buser cancelled\b|^cancelled\b)/iu;
@@ -96,9 +118,16 @@ function formatAskQuestionBlock(answers: readonly AskQuestionAnswer[]): string {
   return lines.join("\n");
 }
 
+interface OwnerTurn {
+  readonly text: string;
+  readonly ownerTexts: readonly string[];
+  rolledOver: boolean;
+}
+
 class OwnerTimelineBuilder {
-  private readonly turns: string[] = [];
-  private readonly ownerTexts: string[] = [];
+  private readonly turns: OwnerTurn[] = [];
+  private length = 0;
+  private omitted = false;
   private lastAssistant: string | undefined;
   private recentAssistantUpdates: string[] = [];
 
@@ -107,8 +136,11 @@ class OwnerTimelineBuilder {
       return;
     }
     if (entry.type === "compaction") {
-      if (this.ownerTexts.length > 0) {
-        this.turns.push("--- [Context rolled over] ---");
+      const last = this.turns.at(-1);
+      if (last !== undefined && !last.rolledOver) {
+        last.rolledOver = true;
+        this.length += ROLLOVER.length;
+        this.trim();
       }
       this.recentAssistantUpdates = [];
       return;
@@ -119,23 +151,43 @@ class OwnerTimelineBuilder {
   }
 
   build(): OwnerBranchContext | undefined {
-    if (this.ownerTexts.length === 0) {
+    if (this.turns.length === 0) {
       return undefined;
     }
+    const conversation = this.turns
+      .map((turn) => turn.text + (turn.rolledOver ? ROLLOVER : ""))
+      .join("\n\n");
     return {
-      ownerConversation: this.turns.join("\n\n"),
-      ownerTexts: this.ownerTexts,
+      ownerConversation: (this.omitted ? OWNER_OMISSION : "") + conversation,
+      ownerTexts: this.turns.flatMap((turn) => turn.ownerTexts),
       recentAssistantUpdates: this.recentAssistantUpdates,
     };
   }
 
-  private recordOwnerTurn(formattedTurn: string, groundableTexts: readonly string[]): void {
-    if (this.lastAssistant !== undefined) {
-      this.turns.push(`[Assistant before owner reply]\n${this.lastAssistant}`);
-      this.lastAssistant = undefined;
+  private trim(): void {
+    while (this.length - 2 > MAX_OWNER_CHARS - OWNER_OMISSION.length) {
+      const removed = this.turns.shift();
+      if (removed === undefined) {
+        break;
+      }
+      this.length -= removed.text.length + 2 + (removed.rolledOver ? ROLLOVER.length : 0);
+      this.omitted = true;
     }
-    this.turns.push(formattedTurn);
-    this.ownerTexts.push(...groundableTexts);
+  }
+
+  private recordOwnerTurn(formattedTurn: string, ownerTexts: readonly string[]): void {
+    const prompt =
+      this.lastAssistant === undefined
+        ? ""
+        : `[Assistant before owner reply]\n${evidenceExcerpt(this.lastAssistant, MAX_ASSISTANT_CHARS)}\n\n`;
+    const text = evidenceExcerpt(
+      prompt + formattedTurn,
+      MAX_OWNER_CHARS - OWNER_OMISSION.length - ROLLOVER.length,
+    );
+    this.turns.push({ text, ownerTexts, rolledOver: false });
+    this.length += text.length + 2;
+    this.trim();
+    this.lastAssistant = undefined;
     this.recentAssistantUpdates = [];
   }
 
@@ -145,7 +197,7 @@ class OwnerTimelineBuilder {
       const text = extractMessageText(message.content);
       if (text.length > 0) {
         this.lastAssistant = text;
-        if (this.ownerTexts.length > 0) {
+        if (this.turns.length > 0) {
           this.recentAssistantUpdates.push(text);
         }
       }
@@ -185,7 +237,7 @@ export function captureOwnerBranchContext(
   return builder.build();
 }
 
-/** Captures chronological owner conversation text from the parent session branch for child skeptics. */
+/** Captures chronological owner conversation text from the parent session branch for child reviewers. */
 export function captureOwnerContext(
   sessionManager: Pick<ExtensionContext["sessionManager"], "getBranch">,
 ): string | undefined {

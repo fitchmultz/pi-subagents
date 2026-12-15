@@ -7,6 +7,7 @@ import type {
   ExtensionContext,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
+import type { WordPart } from "sh-syntax";
 import {
   overseerNotesSchema,
   type CheckpointKind,
@@ -17,6 +18,7 @@ import {
   type SkepticFinding,
 } from "./contracts.ts";
 import { executionCwd } from "./cwd.ts";
+import { unwrapCommandTokens } from "./overseer-bash-wrappers.ts";
 import type { TreeDelta } from "./overseer-diff.ts";
 import {
   ESCALATION_EXCERPT_CHARS,
@@ -38,7 +40,7 @@ import {
   isJudgeDisabled,
   type LiveSkepticOutcome,
 } from "./overseer-skeptic.ts";
-import { activeOverseer, overseerUsageRecorder } from "./overseer.ts";
+import { activeOverseer, overseerUsageRecorder, readLiveOverseerContext } from "./overseer.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { read, runDirectory, write } from "./storage.ts";
 
@@ -50,9 +52,50 @@ const MUTATING_TOOLS = new Set([
   "apply_patch",
   "bash",
 ]);
-const SKEPTIC_TURN_INTERVAL = 4;
-const SKEPTIC_DIFF_DELTA = 120;
+const SKEPTIC_TURN_INTERVAL = 12;
+const SKEPTIC_DIFF_DELTA = 400;
+const LOCAL_CI = /\b(?:npm|pnpm|yarn|make)\b[\s\S]*\bci\b/u;
+const REQUESTED_CI = /\b(?:npm\s+run|(?:pnpm|yarn)(?:\s+run)?|make|full)\s+ci\b(?![:-])/iu;
+const PROHIBITED_CI = new RegExp(
+  String.raw`\b(?:don't|do not|never|avoid|skip|without|not)\b[^.\n]{0,40}${REQUESTED_CI.source}`,
+  "iu",
+);
 const TERMINAL_GIT_TIMEOUT_MS = 2_000;
+
+function literalPart(part: WordPart): string {
+  if (part.type === "Lit" || part.type === "SglQuoted") {
+    return part.value;
+  }
+  return part.type === "DblQuoted" ? part.parts.map(literalPart).join("") : "\0";
+}
+
+async function localCiSuite(command: string): Promise<string | undefined> {
+  const { parse, walk } = await import("sh-syntax");
+  const ast = await parse(command).catch(() => undefined);
+  if (ast === undefined) {
+    return undefined;
+  }
+  const calls: string[][] = [];
+  walk(ast, (node) => {
+    if (node.type === "CallExpr") {
+      calls.push(node.args.map((word) => word.parts.map(literalPart).join("")));
+    }
+    return node.type !== "FuncDecl";
+  });
+  for (const call of calls) {
+    const [exe, first, second] = await unwrapCommandTokens(call, 0, async (raw) =>
+      raw.trim().split(/\s+/u),
+    );
+    const cmd = path.posix.basename(exe ?? "");
+    if (first === "ci" && ["pnpm", "yarn", "make"].includes(cmd)) {
+      return `${cmd} ci`;
+    }
+    if (first === "run" && second === "ci" && ["npm", "pnpm", "yarn"].includes(cmd)) {
+      return `${cmd} run ci`;
+    }
+  }
+  return undefined;
+}
 
 function mutates(name: string, input: Record<string, unknown> | undefined): boolean {
   return MUTATING_TOOLS.has(name) || (name === "background_command" && input?.action === "start");
@@ -85,6 +128,7 @@ interface RunSentinelState {
   readonly toolErrors: ToolErrorWindow;
   readonly admittedCorrections: Map<string, CheckpointCorrection>;
   readonly failedJudges: Set<string>;
+  readonly reportedLocalCi: Set<string>;
   pauses: number;
   steers: number;
 }
@@ -131,10 +175,20 @@ function appendOverseerNote(base: string, note: OverseerNote): void {
 const shouldTriggerShapeCheck = (state: RunSentinelState, delta: TreeDelta): boolean =>
   !state.shapeChecked && !delta.unreadable && delta.files.length > 0;
 
+function reviewContext(base: string, launch: Launch) {
+  const { ownerContext, standingRules } = readLiveOverseerContext(base) ?? launch;
+  return { ownerContext, standingRules };
+}
+
+function unchangedRejection({ checkout, snapshot }: WorktreeReview): boolean {
+  return checkout.rejectedTree !== undefined && checkout.rejectedTree === snapshot.tree;
+}
+
 function alreadyJudged(review: WorktreeReview, final: boolean): boolean {
   const { checkout, snapshot, focus } = review;
   const previous = checkout.skeptic;
   return (
+    checkout.rejectedTree === undefined &&
     previous !== undefined &&
     previous.tree === snapshot.tree &&
     ((checkout.acknowledged && focus.files.length === 0) ||
@@ -255,8 +309,8 @@ export class OverseerSentinel {
     this.options = options;
   }
 
-  steerPaused(command: SteerCommand): boolean {
-    return this.pause?.steer(command) ?? false;
+  isPaused(): boolean {
+    return this.pause !== undefined;
   }
 
   private async runWithSignal<T>(
@@ -280,7 +334,7 @@ export class OverseerSentinel {
 
   async enter(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
     const launch = this.options.activeLaunch();
-    if (this.canReview(launch) && launch.readOnly !== true) {
+    if (launch.readOnly !== true) {
       await this.untilStopped(() =>
         this.ensureState(launch).worktrees.enter(executionCwd(pi, ctx)),
       );
@@ -318,6 +372,7 @@ export class OverseerSentinel {
       toolErrors: new ToolErrorWindow(),
       admittedCorrections: new Map(),
       failedJudges: new Set(),
+      reportedLocalCi: new Set(),
       pauses: 0,
       steers: 0,
     };
@@ -335,23 +390,24 @@ export class OverseerSentinel {
     const escalation = buildEscalation(launch, current, payload, review);
     const pause = new EscalationPause(launch.id);
     this.pause = pause;
-    const answer = await pause
-      .wait(this.options.base, escalation, this.options.isStopping, {
-        admitPending: this.options.admitPending,
+    let answer: EscalationAnswer | undefined;
+    try {
+      answer = await pause.wait(this.options.base, escalation, this.options.isStopping, {
+        signal: this.options.signal,
         admitInlineSteer: this.options.admitInlineSteer,
         shouldRelease: () => {
           const live = activeOverseer(this.options.base, launch);
-          if (!live.enabled) {
-            return true;
-          }
-          return payload.kind === "skeptic" && live.judge === "off";
+          return !live.enabled || (payload.kind === "skeptic" && live.judge === "off");
         },
-      })
-      .finally(() => {
-        this.pause = undefined;
       });
-    await this.applyAnswer(launch, review, payload, answer);
-    return answer;
+      await this.applyAnswer(launch, review, payload, answer);
+      return answer;
+    } finally {
+      this.pause = undefined;
+      if (answer !== undefined && answer.verdict !== "stopped") {
+        this.options.admitPending?.();
+      }
+    }
   }
 
   private recordAnswerHistory(
@@ -403,25 +459,22 @@ export class OverseerSentinel {
       this.releasePause(launch, review);
       return;
     }
-    if (review !== undefined) {
-      // Parent reviewed this state: advance watermark to a readable snapshot without poisoning lastSeen.
-      await current.worktrees.acknowledge(
-        review,
-        payload.final === true && answer.commands.length === 0,
-      );
+    const codeReview = payload.kind === "tool_errors" ? undefined : review;
+    if (answer.verdict === "steered") {
+      if (codeReview !== undefined) {
+        current.worktrees.markRejected(codeReview);
+      }
+      this.recordAnswerHistory(current, review, payload, "steered");
+      this.applyCorrections(answer.commands);
+      return;
+    }
+    if (codeReview !== undefined) {
+      await current.worktrees.acknowledge(codeReview, payload.final === true);
       this.options.signal.throwIfAborted();
-    }
-    if (payload.kind !== "tool_errors") {
       current.shapeChecked = true;
+      clearJudgeUnavailable(this.options.base, launch.id);
     }
-    this.recordAnswerHistory(
-      current,
-      review,
-      payload,
-      answer.commands.length > 0 ? "steered" : "approved",
-    );
-    clearJudgeUnavailable(this.options.base, launch.id);
-    this.applyCorrections(answer.commands);
+    this.recordAnswerHistory(current, review, payload, "approved");
   }
 
   private async runSkeptic(
@@ -444,7 +497,7 @@ export class OverseerSentinel {
       modelRegistry: ctx.modelRegistry,
       recordUsage: overseerUsageRecorder(pi),
       judgeSpec: live.judge,
-      ownerContext: launch.ownerContext,
+      ...reviewContext(this.options.base, launch),
       taskPrompt: launch.prompt,
       guidance,
       changedFiles: [...new Set([...review.full.files, ...review.focus.files])],
@@ -475,7 +528,7 @@ export class OverseerSentinel {
   }
 
   private recordSkepticOutcome(launch: Launch, outcome: LiveSkepticOutcome): void {
-    if (outcome.kind === "disabled") {
+    if (outcome.kind === "disabled" || outcome.kind === "skipped") {
       clearJudgeUnavailable(this.options.base, launch.id);
       return;
     }
@@ -483,10 +536,6 @@ export class OverseerSentinel {
       return;
     }
 
-    if (outcome.kind === "skipped") {
-      clearJudgeUnavailable(this.options.base, launch.id);
-      return;
-    }
     recordJudgeCheckpoint(this.options.base, launch.id, outcome.checkpoint);
     if (outcome.kind === "unavailable") {
       recordJudgeUnavailable(this.options.base, launch.id, outcome.error);
@@ -614,9 +663,20 @@ export class OverseerSentinel {
   }
 
   private buildFinalPayload(
-    delta: TreeDelta,
+    review: WorktreeReview,
     skeptic: { readonly model: string; readonly findings: readonly SkepticFinding[] } | undefined,
   ): PausePayload {
+    if (unchangedRejection(review)) {
+      return {
+        kind: "final_diff",
+        final: true,
+        summary:
+          "Pre-ship check: the rejected worktree is unchanged. The requested fixes are still missing.",
+        model: skeptic?.model,
+        findings: skeptic?.findings,
+      };
+    }
+    const { delta } = reportedDelta(review, true);
     if (skeptic !== undefined) {
       const count = skeptic.findings.length;
       return {
@@ -661,7 +721,7 @@ export class OverseerSentinel {
     skeptic: { readonly model: string; readonly findings: readonly SkepticFinding[] } | undefined,
     structuralCheckpoints: boolean,
   ): boolean {
-    if (skeptic !== undefined) {
+    if (unchangedRejection(review) || skeptic !== undefined) {
       return false;
     }
     if (review.focus.files.length === 0) {
@@ -695,7 +755,7 @@ export class OverseerSentinel {
     }
     const answer = await this.pauseForParent(
       launch,
-      this.buildFinalPayload(reportedDelta(review, true).delta, skeptic),
+      this.buildFinalPayload(review, skeptic),
       review,
     );
     return "commands" in answer && answer.commands.length > 0 ? { continue: true } : undefined;
@@ -723,19 +783,60 @@ export class OverseerSentinel {
     return undefined;
   }
 
+  private async reportLocalCi(command: unknown): Promise<void> {
+    if (typeof command !== "string" || !LOCAL_CI.test(command)) {
+      return;
+    }
+    const launch = this.options.activeLaunch();
+    if (
+      !this.canReview(launch) ||
+      (REQUESTED_CI.test(launch.prompt) && !PROHIBITED_CI.test(launch.prompt))
+    ) {
+      return;
+    }
+    const suite = await localCiSuite(command);
+    if (suite === undefined) {
+      return;
+    }
+    const normalized = command.trim().replaceAll(/\s+/gu, " ");
+    const { reportedLocalCi } = this.ensureState(launch);
+    if (reportedLocalCi.has(normalized)) {
+      return;
+    }
+    reportedLocalCi.add(normalized);
+    appendOverseerNote(this.options.base, {
+      id: randomUUID(),
+      runId: launch.id,
+      owner: launch.owner,
+      at: Date.now(),
+      model: "overseer-tripwire",
+      summary: `Child ran a full local CI suite (${suite}) — prefer targeted tests locally and full CI in remote runners.`,
+      findings: [],
+    });
+  }
+
   attach(pi: ExtensionAPI): void {
     pi.on("tool_result", async (event, ctx) => {
       if (this.options.activeRunBaseline() === undefined) {
         return;
+      }
+      if (
+        event.toolName === "bash" ||
+        (event.toolName === "background_command" && event.input.action === "start")
+      ) {
+        await this.reportLocalCi(event.input.command);
       }
       // Pi dispatches this hook for nested calls too, before the next script call.
       // Capture the destination before a same-script edit, not at turn_end.
       if (event.toolName === "change_dir" && !event.isError) {
         await this.enter(pi, ctx);
       }
-      // The outer result's bounded nestedCalls can omit calls or large arguments.
-      if (event.parentToolCallId !== undefined && mutates(event.toolName, event.input)) {
-        this.ensureState(this.options.activeLaunch()).nestedMutation = true;
+      if (mutates(event.toolName, event.input)) {
+        this.state?.worktrees.markActiveTouched();
+        // The outer result's bounded nestedCalls can omit calls or large arguments.
+        if (event.parentToolCallId !== undefined) {
+          this.ensureState(this.options.activeLaunch()).nestedMutation = true;
+        }
       }
     });
     pi.on("turn_end", (event, ctx) =>

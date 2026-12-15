@@ -34,24 +34,34 @@ export interface LaunchContext extends ModelContext {
 
 type ModelRegistryView = LaunchContext["modelRegistry"];
 
+function ownerSnapshot(
+  overseer: OverseerLaunch | null | undefined,
+  manager: LaunchContext["sessionManager"] | undefined,
+  standingRules: string | undefined,
+): Pick<Launch, "ownerContext" | "standingRules"> {
+  if (overseer?.enabled !== true) {
+    return {};
+  }
+  const ownerContext = manager === undefined ? undefined : captureOwnerContext(manager);
+  return {
+    ...(ownerContext !== undefined ? { ownerContext } : {}),
+    ...(standingRules !== undefined ? { standingRules } : {}),
+  };
+}
+
 /** Refresh the branch snapshot on a copy; headless callers only have the saved intent. */
 export function continuationLaunch(
   launch: Launch,
   overseer: OverseerLaunch | null | undefined,
   manager: LaunchContext["sessionManager"] | undefined,
+  standingRules?: string,
 ): Launch {
-  if (manager === undefined) {
+  const active = overseer === undefined ? launch.overseer : overseer;
+  if (active?.enabled === true && manager === undefined) {
     return launch;
   }
-  const next = { ...launch };
-  const enabled = overseer === undefined ? launch.overseer !== undefined : overseer !== null;
-  const ownerContext = enabled ? captureOwnerContext(manager) : undefined;
-  if (ownerContext === undefined) {
-    delete next.ownerContext;
-  } else {
-    next.ownerContext = ownerContext;
-  }
-  return next;
+  const { ownerContext: _ownerContext, standingRules: _standingRules, ...rest } = launch;
+  return { ...rest, ...ownerSnapshot(active, manager, standingRules) };
 }
 
 export function resolveTargetTrust(
@@ -102,14 +112,12 @@ function optionalLaunchFields(options: {
   name?: string | undefined;
   readOnly?: boolean | undefined;
   persistent?: boolean | undefined;
-  ownerContext?: string | undefined;
   overseer?: OverseerLaunch | undefined;
 }) {
   return {
     ...(options.name !== undefined ? { name: options.name } : {}),
     ...(options.readOnly === true ? { readOnly: true } : {}),
     ...(options.persistent === true ? { persistent: true } : {}),
-    ...(options.ownerContext !== undefined ? { ownerContext: options.ownerContext } : {}),
     ...(options.overseer !== undefined ? { overseer: options.overseer } : {}),
   };
 }
@@ -274,6 +282,7 @@ interface PrepareLaunchOptions {
   defaultModel?: string | undefined;
   defaultThinking?: ThinkingLevel | undefined;
   overseer?: OverseerLaunch | undefined;
+  standingRules?: string | undefined;
   onDiagnostic?: ((message: string) => void) | undefined;
 }
 
@@ -331,8 +340,6 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
     [savedHeader, ...inherited].map((entry) => JSON.stringify(entry)).join("\n") + "\n",
     { flag: "wx", mode: 0o600 },
   );
-  const ownerContext =
-    options.overseer?.enabled === true ? captureOwnerContext(context.sessionManager) : undefined;
   const launch: Launch = {
     version: 1,
     id,
@@ -347,11 +354,11 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
     provider: selection.model.provider,
     model: selection.model.id,
     thinking: selection.thinking,
+    ...ownerSnapshot(options.overseer, context.sessionManager, options.standingRules),
     ...optionalLaunchFields({
       name: input.name,
       readOnly: input.readOnly,
       persistent: input.persistent,
-      ownerContext,
       overseer: options.overseer,
     }),
     createdAt: Date.now(),

@@ -1722,23 +1722,23 @@ nodeTest(
     reconcile();
     await until(
       () =>
-        shown().includes("○ active-second · persistent · 2h 5m elapsed · paused: skeptic flag #1"),
+        shown().includes("○ active-second · persistent · 2h 5m elapsed · paused: reviewer flag #1"),
       "strip renders paused overseer escalations distinctly",
       shown,
     );
     terminal.click(screen, "○ active-second");
     await until(
       () =>
-        shown().includes("active-second · paused: skeptic flag #1 · Details") &&
+        shown().includes("active-second · paused: reviewer flag #1 · Details") &&
         shown().includes("p/selected · persistent · 2h 5m elapsed") &&
-        shown().includes("> paused: skeptic flag"),
+        shown().includes("> paused: reviewer flag"),
       "/agents header and sidebar surface paused overseer escalation state",
       shown,
     );
     terminal.send("\x1b");
     await until(
       () =>
-        shown().includes("paused: skeptic flag #1 · active-second") &&
+        shown().includes("paused: reviewer flag #1 · active-second") &&
         shown().includes("interrupted · active-first") &&
         shown().includes("stopped · stopped-history"),
       "watch returns to the explicit inventory with saved history",

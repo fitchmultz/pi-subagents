@@ -20,7 +20,7 @@ function userText({ content }: UserMessage): string {
         .join("\n");
 }
 
-function ownerCustomText(
+function parentCustomText(
   entry: CustomMessageEntry,
   owner: string,
   corrections: Map<string, CheckpointCorrection>,
@@ -53,7 +53,7 @@ function takeCorrection(
   return `Checkpoint #${correction.checkpoint} correction: ${correction.prompt}`;
 }
 
-/** Only task-owner guidance placed on the native branch, not queued commands or review notes. */
+/** Only parent guidance on the native branch, never queued commands or reviewer notes. */
 export function checkpointGuidance(
   journal: Pick<ExtensionContext["sessionManager"], "getBranch">,
   launch: Launch,
@@ -81,7 +81,7 @@ export function checkpointGuidance(
       }
       sawPrompt = true;
     } else if (entry.type === "custom_message") {
-      const text = ownerCustomText(entry, launch.owner, corrections);
+      const text = parentCustomText(entry, launch.owner, corrections);
       if (text !== undefined) {
         guidance.push(text);
       }

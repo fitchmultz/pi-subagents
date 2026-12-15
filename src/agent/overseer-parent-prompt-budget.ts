@@ -1,6 +1,10 @@
 export const RECENT_UPDATES_MAX_ITEMS = 12;
 export const RECENT_UPDATES_MAX_CHARS = 12_000;
 export const MIN_RECENT_UPDATE_BUDGET_CHARS = 64;
+const MIN_VERIFICATION_CHARS = 8_000;
+const MIN_POLICY_CHARS = 512;
+const MIN_ACTION_CHARS = 1_024;
+export const MAX_ACTION_CHARS = 16_000;
 
 const ROW_CHARS = Math.floor(RECENT_UPDATES_MAX_CHARS / RECENT_UPDATES_MAX_ITEMS);
 
@@ -17,6 +21,33 @@ export interface VerificationCheck {
   readonly terminalWatcher: boolean;
 }
 
+/** Reserve a useful excerpt from each required section before fitting verification evidence. */
+export function parentPromptBudget(
+  available: number,
+  ownerChars: number,
+  rulesChars: number,
+  actionChars: number,
+):
+  | { readonly verification: number; readonly ownerMinimum: number; readonly actionMinimum: number }
+  | undefined {
+  const ownerMinimum = Math.min(ownerChars, MIN_POLICY_CHARS);
+  const actionMinimum = Math.min(actionChars, MIN_ACTION_CHARS);
+  const policyMinimum = ownerMinimum + Math.min(rulesChars, MIN_POLICY_CHARS);
+  if (available < policyMinimum + actionMinimum) {
+    return undefined;
+  }
+  const reserve = Math.min(MIN_VERIFICATION_CHARS, available - policyMinimum - actionMinimum);
+  const spare = Math.max(
+    0,
+    available - ownerChars - rulesChars - Math.min(actionChars, MAX_ACTION_CHARS),
+  );
+  return {
+    verification: Math.min(RECENT_UPDATES_MAX_CHARS, Math.max(reserve, spare)),
+    ownerMinimum,
+    actionMinimum,
+  };
+}
+
 export function evidenceExcerpt(text: string, budget = PARENT_EVIDENCE_BUDGET.resultChars): string {
   const trimmed = text.trim();
   if (trimmed.length <= budget) {
@@ -24,6 +55,9 @@ export function evidenceExcerpt(text: string, budget = PARENT_EVIDENCE_BUDGET.re
   }
   const gap = "\n[…]\n";
   const available = budget - gap.length;
+  if (available < 4) {
+    return trimmed.slice(0, Math.max(0, budget));
+  }
   // Keep the target and provenance at the start, and final conclusions at the end.
   const tail = Math.floor(available / 4);
   return `${trimmed.slice(0, available - tail)}${gap}${trimmed.slice(-tail)}`;
@@ -56,6 +90,9 @@ export function formatVerificationSection(
   other: readonly string[],
   budget: number,
 ): string {
+  if (budget <= heading.length) {
+    return "";
+  }
   return formatEvidenceSection(
     heading,
     [...fitVerificationChecks(checks, budget - heading.length), ...other],

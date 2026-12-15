@@ -256,7 +256,7 @@ function resolveHeadlessOverseer(base: string, rawSettings: unknown) {
       : {
           ...fromSettings,
           enabled: live.enabled,
-          judge: live.judge,
+          judge: live.reviewer ?? live.judge,
           structuralCheckpoints: live.structuralCheckpoints ?? fromSettings.structuralCheckpoints,
         },
   );

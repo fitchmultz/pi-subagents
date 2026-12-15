@@ -26,6 +26,7 @@ export const overseerLaunchSchema = obj(
   {
     enabled: lit(true),
     judge: opt(str({ minLength: 1 })),
+    reviewer: opt(str({ minLength: 1 })),
     structuralCheckpoints: opt(bool()),
   },
   { open: true },
@@ -37,12 +38,25 @@ export const overseerLiveStateSchema = obj(
     version: lit(1),
     enabled: bool(),
     judge: str({ minLength: 1 }),
+    reviewer: opt(str({ minLength: 1 })),
     structuralCheckpoints: opt(bool()),
     updatedAt: num(),
   },
   { open: true },
 );
 export type OverseerLiveState = Static<typeof overseerLiveStateSchema>;
+
+/** Live bounded owner intent and standing rules synced for mid-run Overseer activation. */
+export const overseerLiveContextSchema = obj(
+  {
+    version: lit(1),
+    ownerContext: opt(str({ minLength: 1 })),
+    standingRules: opt(str({ minLength: 1 })),
+    updatedAt: num(),
+  },
+  { open: true },
+);
+export type OverseerLiveContext = Static<typeof overseerLiveContextSchema>;
 
 export const skepticFindingKindSchema = stringEnum([
   "intent_drift",
@@ -51,6 +65,8 @@ export const skepticFindingKindSchema = stringEnum([
   "custom_plumbing",
   "weakened_test",
   "bug",
+  "slop",
+  "leftover_artifact",
 ]);
 export type SkepticFindingKind = Static<typeof skepticFindingKindSchema>;
 
@@ -143,7 +159,8 @@ export const overseerNoteSchema = obj(
     owner: str(),
     at: num(),
     model: str({ minLength: 1 }),
-    findings: arr(skepticFindingSchema, { minItems: 1 }),
+    summary: opt(str({ minLength: 1 })),
+    findings: arr(skepticFindingSchema),
   },
   { open: true },
 );
@@ -240,6 +257,7 @@ export const launchSchema = obj(
     name: opt(str()),
     readOnly: opt(bool()),
     ownerContext: opt(str({ minLength: 1 })),
+    standingRules: opt(str({ minLength: 1 })),
     overseer: opt(overseerLaunchSchema),
     createdAt: num(),
   },

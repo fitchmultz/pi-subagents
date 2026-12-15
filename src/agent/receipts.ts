@@ -3,20 +3,12 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { scanJournal } from "../shared/journal-frames.ts";
 import { journalStamp, nativeAppend } from "../shared/native-journal.ts";
 import type { Projection } from "../shared/json-projection.ts";
-import { getDeferredEntries } from "../shared/session-entries.ts";
+import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 
 export const inspectionReceipt = "agent-inspection-receipt";
 
-const detailFields = new Set([
-  "version",
-  "owner",
-  "id",
-  "escalationId",
-  "noteId",
-  "completed",
-  "receivedResult",
-]);
+const detailFields = new Set(["version", "owner", "id", "completed", "receivedResult"]);
 function detailsProjection(
   details: readonly (string | number)[],
   customType?: unknown,
@@ -54,11 +46,9 @@ interface ReceiptIndex {
   stat: fs.BigIntStats;
   entries: UnknownRecord[];
   completions: Map<string, string | undefined>;
-  escalations: Set<string>;
-  notes: Set<string>;
 }
 const indexes = new Map<string, ReceiptIndex>();
-type Prefix = Pick<ReceiptIndex, "end" | "entries" | "completions" | "escalations" | "notes">;
+type Prefix = Pick<ReceiptIndex, "end" | "entries" | "completions">;
 
 function toolCompletion(message: unknown): unknown {
   return isRecord(message) &&
@@ -83,20 +73,6 @@ function completionDetails(entry: UnknownRecord): unknown {
   }
   return entry.type === "message" ? toolCompletion(entry.message) : undefined;
 }
-function recordOverseerReceipt(journal: Prefix, owner: string, entry: UnknownRecord): void {
-  if (
-    entry.type !== "custom_message" ||
-    !isRecord(entry.details) ||
-    entry.details.owner !== owner
-  ) {
-    return;
-  }
-  if (entry.customType === "agent-escalation" && typeof entry.details.escalationId === "string") {
-    journal.escalations.add(entry.details.escalationId);
-  } else if (entry.customType === "overseer-note" && typeof entry.details.noteId === "string") {
-    journal.notes.add(entry.details.noteId);
-  }
-}
 function recordCompletionReceipt(journal: Prefix, owner: string, entry: UnknownRecord): void {
   const details = completionDetails(entry);
   if (
@@ -113,7 +89,6 @@ function addEntry(journal: Prefix, entry: UnknownRecord) {
   const header = journal.entries.at(0);
   const owner = header?.type === "session" ? header.id : undefined;
   if (typeof owner === "string") {
-    recordOverseerReceipt(journal, owner, entry);
     recordCompletionReceipt(journal, owner, entry);
   }
   journal.entries.push(entry);
@@ -121,7 +96,7 @@ function addEntry(journal: Prefix, entry: UnknownRecord) {
 function prefix(stat: fs.BigIntStats, cached: ReceiptIndex | undefined): Prefix {
   return cached && nativeAppend(cached.stat, stat, cached.entries[0])
     ? cached
-    : { end: 0, entries: [], completions: new Map(), escalations: new Set(), notes: new Set() };
+    : { end: 0, entries: [], completions: new Map() };
 }
 function index(file: string, observed: fs.BigIntStats): ReceiptIndex {
   const cached = indexes.get(file);
@@ -196,8 +171,6 @@ function remembered(
     end: 0,
     entries: [],
     completions: new Map(),
-    escalations: new Set(),
-    notes: new Set(),
   };
   for (const entry of [header, ...getDeferredEntries(manager)]) {
     if (isRecord(entry)) {
@@ -216,20 +189,38 @@ export function completionReceipts(
   return journal?.completions ?? new Map<string, string>();
 }
 
+function branchReceipts(
+  manager: ExtensionContext["sessionManager"],
+  owner: string,
+  customType: "agent-escalation" | "overseer-note",
+): ReadonlySet<string> {
+  const seen = new Set<string>();
+  if (manager.getHeader()?.id !== owner) {
+    return seen;
+  }
+  const key = customType === "agent-escalation" ? "escalationId" : "noteId";
+  for (const entry of getDeferredBranch(manager)) {
+    if (entry.type !== "custom_message" || entry.customType !== customType) {
+      continue;
+    }
+    const { details } = entry;
+    if (isRecord(details) && details.owner === owner && typeof details[key] === "string") {
+      seen.add(details[key]);
+    }
+  }
+  return seen;
+}
+
 export function escalationReceipts(
   manager: ExtensionContext["sessionManager"],
   owner: string,
 ): ReadonlySet<string> {
-  const file = manager.getSessionFile();
-  const journal = file === undefined ? remembered(manager, owner) : owned(file, owner);
-  return journal?.escalations ?? new Set<string>();
+  return branchReceipts(manager, owner, "agent-escalation");
 }
 
 export function noteReceipts(
   manager: ExtensionContext["sessionManager"],
   owner: string,
 ): ReadonlySet<string> {
-  const file = manager.getSessionFile();
-  const journal = file === undefined ? remembered(manager, owner) : owned(file, owner);
-  return journal?.notes ?? new Set<string>();
+  return branchReceipts(manager, owner, "overseer-note");
 }

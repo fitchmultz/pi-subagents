@@ -9,11 +9,13 @@ import {
   fauxToolCall,
   type Api,
   type AssistantMessage,
+  type FauxResponseFactory,
   type Model,
 } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
+import { formatStandingRules } from "../../src/agent/overseer-owner-context.ts";
 import {
   attachParentSkeptic,
   evaluateParentAction,
@@ -26,8 +28,11 @@ import {
   OverseerController,
   type OverseerState,
 } from "../../src/agent/overseer.ts";
-import { record } from "../support/assertions.ts";
-import { createNativeSessionFixture } from "../support/native-session.ts";
+import { record, text } from "../support/assertions.ts";
+import {
+  createNativeSessionFixture,
+  type NativeSessionFixture,
+} from "../support/native-session.ts";
 import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
 import {
   appendEvidenceTool,
@@ -87,8 +92,8 @@ function makeRegistry(
     find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
     streamSimple: (model, context) => {
       const first = context.messages[0];
-      const text = typeof first?.content === "string" ? first.content : "";
-      const promise = responder(model, text);
+      const prompt = typeof first?.content === "string" ? first.content : "";
+      const promise = responder(model, prompt);
       return { result: () => promise };
     },
   };
@@ -135,7 +140,143 @@ function replaySession(t: TestContext): SessionManager {
   return SessionManager.create(root, root);
 }
 
-nodeDescribe("parent skeptic verification evidence", () => {
+function nextNote(t: TestContext, pi: ExtensionAPI) {
+  type Delivery = Parameters<ExtensionAPI["sendMessage"]>;
+  const note = Promise.withResolvers<Delivery>();
+  const send = pi.sendMessage.bind(pi);
+  const spy = t.mock.method(pi, "sendMessage", (...delivery: Delivery) => {
+    spy.mock.restore();
+    if (delivery[1]?.triggerTurn === false) {
+      send(...delivery);
+    }
+    note.resolve(delivery);
+  });
+  return note.promise;
+}
+
+function coordinationResult(
+  native: NativeSessionFixture,
+  toolName: string,
+  input: Record<string, unknown>,
+  isError = false,
+) {
+  return native.session.extensionRunner.emitToolResult({
+    type: "tool_result",
+    toolCallId: `${toolName}-result`,
+    toolName,
+    input,
+    isError,
+    content: [{ type: "text", text: isError ? "Rejected" : "Accepted" }],
+    details: undefined,
+  });
+}
+
+nodeDescribe("parent reviewer verification evidence", () => {
+  nodeIt(
+    "preserves policy, verification and the operative command even with a huge action",
+    async () => {
+      const prompts: string[] = [];
+      const review = (contextWindow: number) =>
+        evaluateParentAction({
+          modelRegistry: makeRegistry(
+            [{ ...makeModel("anthropic", "claude-haiku-5-5"), contextWindow }],
+            async (_model, prompt) => {
+              prompts.push(prompt);
+              return fauxAssistantMessage('{"action":"ok","findings":[]}');
+            },
+          ),
+          judgeSpec: "auto",
+          context: {
+            ownerConversation: "[Owner]\nHold all merges.",
+            ownerTexts: ["Hold all merges."],
+            recentAssistantUpdates: [],
+          },
+          standingRules: "Wait for green checks.",
+          evidence: {
+            checks: [{ text: "Required review FAILED", terminalWatcher: false }],
+            otherVerification: [],
+            peers: [],
+          },
+          action: {
+            kind: "bash",
+            label: "bash",
+            text: `cd repo && echo '${"x".repeat(200_000)}' && gh stack merge --admin=true`,
+          },
+          signal: undefined,
+        });
+      assert.equal((await review(8_000)).kind, "verdict");
+      const [prompt] = prompts;
+      assert.ok(prompt !== undefined && prompt.length < 16_000);
+      assert.match(prompt, /Hold all merges\./u);
+      assert.match(prompt, /Wait for green checks\./u);
+      assert.match(prompt, /Required review FAILED/u);
+      assert.match(prompt, /cd repo && echo 'x+\n\[…\]\nx+' && gh stack merge --admin=true$/u);
+      assert.deepEqual(await review(100), {
+        kind: "unavailable",
+        error: "Reviewer prompt budget exceeded before owner policy could fit",
+      });
+      assert.equal(prompts.length, 1, "a reviewer without policy must not be asked for a verdict");
+    },
+  );
+
+  nodeIt("keeps the latest decisions and check results through large rollovers", async (t) => {
+    const manager = replaySession(t);
+    for (let i = 0; i < 50; i++) {
+      manager.appendMessage(fauxAssistantMessage(`Question ${i}: ${"a".repeat(10_000)} option B?`));
+      const anchor = manager.appendMessage({
+        role: "user",
+        content: `Decision ${i}.`,
+        timestamp: i,
+      });
+      manager.appendCompaction("rollover", anchor, 50_000);
+    }
+    const captured = captureOwnerBranchContext(manager);
+    assert.ok(captured);
+    assert.ok(captured.ownerConversation.length <= 40_000);
+    assert.match(captured.ownerConversation, /^\[Earlier pre-rollover owner turns omitted/u);
+    assert.match(
+      captured.ownerConversation,
+      /Question 49: a+\n\[…\]\na+ option B\?\n\n\[Owner\]\nDecision 49\./u,
+    );
+    assert.doesNotMatch(captured.ownerConversation, /a{1201}|Decision 0\./u);
+    assert.deepEqual(captured.ownerTexts, captured.ownerConversation.match(/Decision \d+\./gu));
+    assert.deepEqual(captured.ownerTexts.slice(-3), [
+      "Decision 47.",
+      "Decision 48.",
+      "Decision 49.",
+    ]);
+
+    appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, "Required review FAILED");
+    for (let i = 1; i <= 6; i++) {
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: `gh pr checks ${i}` },
+        "Unrelated detail ".repeat(100),
+      );
+    }
+    manager.appendMessage(fauxAssistantMessage("Pending changes. ".repeat(5000)));
+    const prompt = await evidencePrompt(t, manager, "gh stack merge", 10_000);
+    assert.ok(prompt.length < 20_000);
+    assert.match(prompt, /Decision 49\./u);
+    assert.match(prompt, /gh pr checks 7.*\n  Required review FAILED/u);
+    assert.doesNotMatch(prompt, /Decision 0\./u);
+  });
+
+  nodeIt("preserves both ends and verbatim grounding of one oversized owner turn", (t) => {
+    const manager = replaySession(t);
+    const content = `Use staging. ${"context ".repeat(10_000)}Do not deploy.`;
+    manager.appendMessage({ role: "user", content, timestamp: 1 });
+    const captured = captureOwnerBranchContext(manager);
+    assert.ok(captured);
+    assert.ok(captured.ownerConversation.length <= 40_000);
+    assert.match(
+      captured.ownerConversation,
+      /^\[Owner\]\nUse staging\..*?\n\[…\]\n.*Do not deploy\.$/u,
+    );
+    assert.deepEqual(captured.ownerTexts, [content]);
+  });
+
   for (const replay of parentEvidenceReplays) {
     nodeIt(`replays ${replay.repo} #${replay.pr} (${replay.blockedEntry})`, async (t) => {
       const manager = replaySession(t);
@@ -694,8 +835,21 @@ nodeDescribe("parent skeptic verification evidence", () => {
   );
 });
 
-nodeDescribe("overseer parent-side skeptic classification and grounding", () => {
-  nodeIt("targets only delegate, continue-with-prompt, and high-impact bash commands", async () => {
+nodeDescribe("Overseer parent reviewer classification and grounding", () => {
+  nodeIt("joins distinct non-empty instruction files and bounds large policies", () => {
+    assert.equal(formatStandingRules(undefined), undefined);
+    assert.equal(formatStandingRules([{ path: "AGENTS.md", content: " " }]), undefined);
+    const rules = formatStandingRules([
+      { path: "/user/AGENTS.md", content: "Always verify checks." },
+      { path: "/user/AGENTS.md", content: "Discard duplicate." },
+      { path: "/repo/AGENTS.md", content: `Keep PRs focused. ${"x".repeat(20_000)} No local CI.` },
+    ]);
+    assert.ok(rules !== undefined && rules.length <= 16_000);
+    assert.match(rules, /Always verify checks\.[\s\S]+Keep PRs focused\.[\s\S]+No local CI\./u);
+    assert.doesNotMatch(rules, /Discard duplicate/u);
+  });
+
+  nodeIt("targets only coordination messages and high-impact bash commands", async () => {
     for (const cmd of [
       "gh-personal pr merge 497 --squash",
       "gh -R owner/repo pr merge 42",
@@ -813,6 +967,22 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       undefined,
     );
     assert.equal(await extractParentAction("agent_runs", { action: "list" }), undefined);
+    assert.equal(
+      await extractParentAction("intercom", { action: "claim", message: "hello" }),
+      undefined,
+    );
+    assert.equal(
+      await extractParentAction("intercom", { action: "send", message: "  " }),
+      undefined,
+    );
+    const sent = await extractParentAction("intercom", {
+      action: "send",
+      to: "peer",
+      message: "Merge now",
+    });
+    assert.equal(sent?.kind, "intercom");
+    assert.equal(sent.label, "intercom send (peer)");
+    assert.match(sent.text, /"to":"peer"[\s\S]+Merge now/u);
     assert.equal(await extractParentAction("read", { path: "README.md" }), undefined);
     assert.equal(await extractParentAction("bash", { command: "git status" }), undefined);
     assert.equal(
@@ -1098,7 +1268,276 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
   );
 });
 
-nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
+nodeDescribe("Overseer parent reviewer tool hooks", () => {
+  nodeIt(
+    "reviews only successful coordination and grounds instructions inside Intercom attachments",
+    async (t) => {
+      const manager = replaySession(t);
+      const ownerExcerpt = "Do not merge.";
+      manager.appendMessage({ role: "user", content: ownerExcerpt, timestamp: 1 });
+      const native = await createNativeSessionFixture({
+        cwd: manager.getCwd(),
+        agentDir: manager.getCwd(),
+        sessionManager: manager,
+        configure(pi) {
+          attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
+        },
+      });
+      t.after(native.dispose);
+      const prompts: string[] = [];
+      const actionExcerpt = "Merge the release immediately.";
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_model, prompt) => {
+          prompts.push(prompt);
+          return fauxAssistantMessage(
+            JSON.stringify({
+              action: "block",
+              findings: [
+                {
+                  kind: "contradicts_owner",
+                  ownerExcerpt,
+                  actionExcerpt,
+                  why: "Merge hold.",
+                  blocking: true,
+                },
+              ],
+            }),
+          );
+        }),
+      );
+      for (const { toolName, input } of [
+        { toolName: "delegate", input: { prompt: "Rejected delegation" } },
+        {
+          toolName: "agent_runs",
+          input: { action: "continue", id: "child", prompt: "Stale checkpoint" },
+        },
+        {
+          toolName: "intercom",
+          input: { action: "send", to: "offline", message: "Unavailable peer" },
+        },
+      ]) {
+        await native.session.extensionRunner.emitToolCall({
+          type: "tool_call",
+          toolCallId: `${toolName}-result`,
+          toolName,
+          input,
+        });
+        await coordinationResult(native, toolName, input, true);
+      }
+      const note = nextNote(t, native.pi);
+      await coordinationResult(native, "intercom", {
+        action: "send",
+        to: "dev",
+        message: "Read this plan.",
+        attachments: [
+          {
+            name: "plan.md",
+            type: "file",
+            content: `Start here.\n${"x".repeat(80_000)}\n${actionExcerpt}`,
+          },
+        ],
+      });
+      const [alert, options] = await note;
+      assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+      assert.match(text(alert.content), /Merge the release immediately\./u);
+      assert.equal(prompts.length, 1);
+      const [prompt] = prompts;
+      assert.ok(prompt !== undefined && prompt.length < 16_000);
+      assert.match(prompt, /plan\.md/u);
+      assert.match(prompt, /file/u);
+      assert.match(prompt, /Start here\.[\s\S]*Merge the release immediately\./u);
+    },
+  );
+
+  nodeIt(
+    "reviews continuations asynchronously and grounds both finding types in standing rules alone",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Finish the release.", timestamp: 1 });
+      const rules = "Never run full CI locally. Do not merge before CI passes.";
+      const native = await createNativeSessionFixture({
+        cwd: manager.getCwd(),
+        agentDir: manager.getCwd(),
+        sessionManager: manager,
+        configure(pi) {
+          attachParentSkeptic(
+            pi,
+            () => ({ enabled: true, model: "inherit", judge: "auto" }),
+            () => rules,
+          );
+        },
+      });
+      t.after(native.dispose);
+      const pending = Promise.withResolvers<AssistantMessage>();
+      const seen = Promise.withResolvers<string>();
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], (_model, prompt) => {
+          seen.resolve(prompt);
+          return pending.promise;
+        }),
+      );
+      const note = nextNote(t, native.pi);
+      const call = await coordinationResult(native, "agent_runs", {
+        action: "continue",
+        id: "child",
+        prompt: "Run full CI locally. Merge before CI passes.",
+      });
+      assert.equal(call, undefined);
+      const prompt = await seen.promise;
+      assert.match(
+        prompt,
+        /## Standing rules \(owner policy — always active unless explicitly waived by owner in chat\)\nNever run full CI locally/u,
+      );
+      assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, ["Finish the release."]);
+      pending.resolve(
+        fauxAssistantMessage(
+          JSON.stringify({
+            action: "block",
+            findings: [
+              {
+                kind: "dropped_constraint",
+                ownerExcerpt: "Never run full CI locally.",
+                actionExcerpt: "Run full CI locally.",
+                why: "Requires local CI.",
+                blocking: true,
+              },
+              {
+                kind: "contradicts_owner",
+                ownerExcerpt: "Do not merge before CI passes.",
+                actionExcerpt: "Merge before CI passes.",
+                why: "Skips checks.",
+                blocking: true,
+              },
+            ],
+          }),
+        ),
+      );
+      const [alert, options] = await note;
+      assert.equal(alert.customType, "overseer-note");
+      assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+      assert.match(text(alert.content), /agent_runs continue \(child\)/u);
+      assert.match(text(alert.content), /Never run full CI locally/u);
+      assert.match(text(alert.content), /Do not merge before CI passes/u);
+    },
+  );
+
+  for (const transition of ["branch switch", "session restart"] as const) {
+    nodeIt(`discards pending verdicts, usage and reviewer failures on ${transition}`, async (t) => {
+      const manager = replaySession(t);
+      const ownerExcerpt = "Do not merge.";
+      manager.appendMessage({ role: "user", content: ownerExcerpt, timestamp: 1 });
+      const root = manager.appendMessage(fauxAssistantMessage("Shared branch."));
+      manager.appendMessage(fauxAssistantMessage("Branch A."));
+      const native = await createNativeSessionFixture({
+        cwd: manager.getCwd(),
+        agentDir: manager.getCwd(),
+        sessionManager: manager,
+        configure(pi) {
+          attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
+        },
+      });
+      t.after(native.dispose);
+      const first = makeModel("anthropic", "claude-haiku-5-5");
+      const second = makeModel("openai", "gpt-6-luna");
+      const attempts: string[] = [];
+      const pending = Promise.withResolvers<AssistantMessage>();
+      const started = Promise.withResolvers<AbortSignal | undefined>();
+      const verdict = (why: string) =>
+        fauxAssistantMessage(
+          JSON.stringify({
+            action: "block",
+            findings: [
+              {
+                kind: "contradicts_owner",
+                ownerExcerpt,
+                actionExcerpt: "Merge now.",
+                why,
+                blocking: true,
+              },
+            ],
+          }),
+        );
+      const registry: SkepticModelRegistry = {
+        getAvailable: () => [first, second],
+        find: () => undefined,
+        streamSimple: (model, _context, options) => ({
+          result: async () => {
+            attempts.push(model.id);
+            if (attempts.length === 1) {
+              return fakeAssistant([], "error", "First reviewer failed.");
+            }
+            if (attempts.length === 2) {
+              started.resolve(options?.signal);
+              return pending.promise;
+            }
+            return verdict("Fresh review.");
+          },
+        }),
+      };
+      Object.assign(native.context.modelRegistry, registry);
+      const note = nextNote(t, native.pi);
+      const send = () => coordinationResult(native, "delegate", { prompt: "Merge now." });
+      await send();
+      const signal = await started.promise;
+      assert.equal(signal?.aborted, false);
+      if (transition === "branch switch") {
+        await native.session.navigateTree(root, { summarize: false });
+      } else {
+        await native.session.extensionRunner.emit({ type: "session_start", reason: "reload" });
+      }
+      pending.resolve(verdict("Stale review."));
+      assert.equal(signal.aborted, true);
+      await send();
+      const [alert] = await note;
+      assert.match(text(alert.content), /Fresh review\./u);
+      assert.deepEqual(attempts, [first.id, second.id, first.id]);
+      assert.equal(manager.getEntries().filter((entry) => entry.type === "usage").length, 1);
+    });
+  }
+
+  nodeIt("aborts an outstanding coordination review on session shutdown", async (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "Keep the merge on hold.", timestamp: 1 });
+    const native = await createNativeSessionFixture({
+      cwd: manager.getCwd(),
+      agentDir: manager.getCwd(),
+      sessionManager: manager,
+      configure(pi) {
+        attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
+      },
+    });
+    t.after(native.dispose);
+    const handlers = native.extensions[0]?.handlers;
+    const shutdown = handlers?.get("session_shutdown")?.[0];
+    assert.ok(shutdown);
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    const pending = Promise.withResolvers<AssistantMessage>();
+    const registry: SkepticModelRegistry = {
+      getAvailable: () => [makeModel("anthropic", "claude-haiku-5-5")],
+      find: () => undefined,
+      streamSimple: (_model, _context, options) => {
+        started.resolve(options?.signal);
+        return { result: () => pending.promise };
+      },
+    };
+    Object.assign(native.context.modelRegistry, registry);
+    assert.equal(
+      await coordinationResult(native, "intercom", {
+        action: "send",
+        to: "peer",
+        message: "Merge now.",
+      }),
+      undefined,
+    );
+    const signal = await started.promise;
+    assert.equal(signal?.aborted, false);
+    await shutdown({ type: "session_shutdown", reason: "quit" }, native.context);
+    assert.equal(signal.aborted, true);
+    pending.resolve(fakeAssistant([], "aborted"));
+  });
+
   nodeIt(
     "checks only high-impact background starts and blocks a grounded contradiction",
     async (t) => {
@@ -1158,15 +1597,16 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
     },
   );
 
-  nodeIt("retries the preferred judge on the next action after a transient failure", async (t) => {
+  nodeIt("demotes failed automatic reviewers until the reviewer setting changes", async (t) => {
     const manager = replaySession(t);
     manager.appendMessage({ role: "user", content: "Publish the feature branch.", timestamp: 1 });
+    let judge = "auto";
     const native = await createNativeSessionFixture({
       cwd: manager.getCwd(),
       agentDir: manager.getCwd(),
       sessionManager: manager,
       configure(pi) {
-        attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
+        attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge }));
       },
     });
     t.after(native.dispose);
@@ -1184,21 +1624,26 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
     );
     const hook = native.extensions[0]?.handlers.get("tool_call")?.[0];
     assert.ok(hook);
-    for (const id of ["one", "two"]) {
+    for (const [id, spec] of ["auto", "auto", `openai/${backup.id}`, "auto"].entries()) {
+      judge = spec;
       await hook(
         {
           type: "tool_call",
           toolName: "bash",
-          toolCallId: id,
+          toolCallId: String(id),
           input: { command: "git push origin feature" },
         },
         native.context,
       );
     }
-    assert.deepEqual(attempts, [preferred.id, backup.id, preferred.id]);
+    assert.deepEqual(attempts, [preferred.id, backup.id, backup.id, backup.id, preferred.id]);
   });
 
-  for (const command of ["/overseer", "/overseer-judge"]) {
+  for (const [command, tool] of [
+    ["/overseer", "intercom"],
+    ["/overseer-reviewer", "delegate"],
+    ["/overseer-judge", "delegate"],
+  ] as const) {
     nodeIt(
       `${command} off cancels an in-flight review without silencing fresh reviews`,
       async (t) => {
@@ -1211,10 +1656,13 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
           configure(pi) {
             new OverseerController(pi).register();
             pi.registerTool({
-              name: "delegate",
-              label: "Delegate",
-              description: "Record a delegation without launching a child",
-              parameters: obj({ prompt: str() }),
+              name: tool,
+              label: tool,
+              description: "Record coordination without launching a child",
+              parameters:
+                tool === "intercom"
+                  ? obj({ action: str(), to: str(), message: str() })
+                  : obj({ prompt: str() }),
               execute: async () => {
                 executions++;
                 return { content: [{ type: "text", text: "accepted" }], details: undefined };
@@ -1225,17 +1673,27 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
         t.after(native.dispose);
         const { session, faux } = native;
         const model = faux.getModel();
-        const judge = `/overseer-judge ${model.provider}/${model.id}`;
-        await session.prompt(judge);
+        const reviewer = `/overseer-reviewer ${model.provider}/${model.id}`;
+        await session.prompt(reviewer);
         await session.prompt("/overseer on");
 
         const ownerExcerpt = "Hold merge until the whole stack is ready.";
         const actionExcerpt = "Merge PR #1 immediately";
-        const delegate = () =>
-          fauxAssistantMessage([fauxToolCall("delegate", { prompt: actionExcerpt })], {
-            stopReason: "toolUse",
-          });
-        const block = () =>
+        const send = () =>
+          fauxAssistantMessage(
+            [
+              fauxToolCall(
+                tool,
+                tool === "intercom"
+                  ? { action: "send", to: "peer", message: actionExcerpt }
+                  : { prompt: actionExcerpt },
+              ),
+            ],
+            {
+              stopReason: "toolUse",
+            },
+          );
+        const block = (why: string) =>
           fauxAssistantMessage(
             [
               fauxToolCall("report_parent_findings", {
@@ -1245,7 +1703,7 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
                     kind: "contradicts_owner",
                     ownerExcerpt,
                     actionExcerpt,
-                    why: "The delegation contradicts the merge hold.",
+                    why,
                     blocking: true,
                   },
                 ],
@@ -1255,37 +1713,42 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
           );
         const started = Promise.withResolvers<AbortSignal | undefined>();
         const release = Promise.withResolvers<undefined>();
-        faux.setResponses([
-          delegate(),
-          async (_context, options) => {
+        const respond: FauxResponseFactory = async (context, options) => {
+          const system = context.messages[0];
+          if (
+            system?.role !== "system" ||
+            system.toolsAdded?.some(({ name }) => name === "report_parent_findings") !== true
+          ) {
+            return fauxAssistantMessage("done");
+          }
+          if (executions === 1) {
             started.resolve(options?.signal);
             await release.promise;
-            return block();
-          },
-          fauxAssistantMessage("done"),
-          delegate(),
-          block(),
-          fauxAssistantMessage("done"),
-        ]);
-        const pending = session.prompt(ownerExcerpt);
-        const signal = await Promise.race([
-          started.promise,
-          pending.then(() => assert.fail("review never started")),
-        ]);
+            return block("Stale review.");
+          }
+          return block("Fresh review.");
+        };
+        faux.setResponses([send(), respond, respond, send(), respond, respond]);
+        const note = nextNote(t, native.pi);
+        await session.prompt(ownerExcerpt);
+        assert.equal(executions, 1, "the tool executes before the reviewer replies");
+        const signal = await started.promise;
         try {
           await session.prompt(`${command} off`);
-          await session.prompt(command === "/overseer" ? "/overseer on" : judge);
+          await session.prompt(command === "/overseer" ? "/overseer on" : reviewer);
         } finally {
           release.resolve(undefined);
         }
-        await pending;
-        assert.equal(executions, 1, "a verdict from before the toggle cannot block the tool");
         assert.equal(signal?.aborted, true);
         await session.prompt(ownerExcerpt);
-        assert.equal(executions, 1);
+        assert.equal(executions, 2);
         const last = session.messages.findLast((message) => message.role === "toolResult");
-        assert.ok(last !== undefined && last.isError);
-        assert.match(JSON.stringify(last.content), /blocked delegate/u);
+        assert.ok(last !== undefined && !last.isError);
+        const [alert, options] = await note;
+        assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+        assert.equal(alert.customType, "overseer-note");
+        assert.match(text(alert.content), /Fresh review\./u);
+        assert.doesNotMatch(text(alert.content), /Stale review\./u);
       },
     );
   }
@@ -1346,7 +1809,7 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
   });
 
   nodeIt(
-    "blocks grounded contradictions on delegate and high-impact bash, honors newer owner overrides, and skips ordinary commands",
+    "steers conflicting delegations, blocks high-impact bash, honors overrides and skips ordinary commands",
     async (t) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-skeptic-"));
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1430,7 +1893,7 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
       const toolCall = native.extensions[0]?.handlers.get("tool_call")?.[0];
       assert.ok(toolCall !== undefined);
 
-      // 1. Ordinary bash command does not even invoke the skeptic.
+      // 1. Ordinary bash command does not even invoke the reviewer.
       const ordinary = await toolCall(
         { type: "tool_call", toolCallId: "c1", toolName: "bash", input: { command: "git status" } },
         native.context,
@@ -1438,21 +1901,19 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
       assert.equal(ordinary, undefined);
       assert.equal(calls, 0);
 
-      // 2. Delegation contradicting owner hold is blocked with verbatim quotes.
-      const blockedDelegate = record(
-        await toolCall(
-          {
-            type: "tool_call",
-            toolCallId: "c2",
-            toolName: "delegate",
-            input: { prompt: "Merge PR #1 immediately once checks pass.", name: "pr1" },
-          },
-          native.context,
-        ),
+      // 2. A delegation contradicting an owner hold triggers steering with verbatim quotes.
+      const delegated = nextNote(t, native.pi);
+      assert.equal(
+        await coordinationResult(native, "delegate", {
+          prompt: "Merge PR #1 immediately once checks pass.",
+          name: "pr1",
+        }),
+        undefined,
       );
-      assert.equal(blockedDelegate.block, true);
-      assert.match(String(blockedDelegate.reason), /Hold merge until the whole stack is ready\./u);
-      assert.match(String(blockedDelegate.reason), /Merge PR #1 immediately/u);
+      const [alert, options] = await delegated;
+      assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+      assert.match(text(alert.content), /Hold merge until the whole stack is ready\./u);
+      assert.match(text(alert.content), /Merge PR #1 immediately/u);
 
       // 3. High-impact bash merge contradicting owner hold is blocked.
       const blockedBash = record(
@@ -1467,6 +1928,7 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
         ),
       );
       assert.equal(blockedBash.block, true);
+      assert.match(String(blockedBash.reason), /Overseer reviewer .+ blocked bash/u);
 
       // 4. Newer owner message lifts the hold -> same merge command passes!
       manager.appendMessage({
@@ -1485,7 +1947,7 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
       );
       assert.equal(allowedBash, undefined);
       const usageRecords = manager.getEntries().filter((entry) => entry.type === "usage");
-      assert.equal(usageRecords.length, 3, "each completed judge call enters the session journal");
+      assert.equal(usageRecords.length, 3, "each completed review enters the session journal");
       for (const { kind, provider, model, usage } of usageRecords) {
         assert.deepEqual(
           { kind, provider, model, usage },
@@ -1498,18 +1960,12 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
         );
       }
 
-      // 5. When overseer or judge is off, the gate skips completely.
+      // 5. When Overseer or reviewer is off, the gate skips completely.
       const beforeOff = calls;
       state = { enabled: true, model: "inherit", judge: "off" };
-      const skipped = await toolCall(
-        {
-          type: "tool_call",
-          toolCallId: "c5",
-          toolName: "delegate",
-          input: { prompt: "Merge PR #1 immediately" },
-        },
-        native.context,
-      );
+      const skipped = await coordinationResult(native, "delegate", {
+        prompt: "Merge PR #1 immediately",
+      });
       assert.equal(skipped, undefined);
       assert.equal(calls, beforeOff);
 
@@ -1542,19 +1998,17 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
         ]),
       );
       Object.assign(native.context.modelRegistry, argRegistry);
-      const blockedArgs = record(
-        await toolCall(
-          {
-            type: "tool_call",
-            toolCallId: "c6",
-            toolName: "delegate",
-            input: { prompt: "Investigate the flaky test", cwd: "/repo/main", readOnly: false },
-          },
-          native.context,
-        ),
+      const argNote = nextNote(t, native.pi);
+      assert.equal(
+        await coordinationResult(native, "delegate", {
+          prompt: "Investigate the flaky test",
+          cwd: "/repo/main",
+          readOnly: false,
+        }),
+        undefined,
       );
-      assert.equal(blockedArgs.block, true);
-      assert.match(String(blockedArgs.reason), /"cwd":"\/repo\/main","readOnly":false/u);
+      const [argAlert] = await argNote;
+      assert.match(text(argAlert.content), /"cwd":"\/repo\/main","readOnly":false/u);
     },
   );
 
@@ -1614,16 +2068,16 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
       const toolCall = native.extensions[0]?.handlers.get("tool_call")?.[0];
       assert.ok(toolCall !== undefined);
 
-      const res = await toolCall(
-        {
-          type: "tool_call",
-          toolCallId: "c1",
-          toolName: "delegate",
-          input: { prompt: "Refactor every subsystem at once." },
-        },
-        native.context,
-      );
+      const note = nextNote(t, native.pi);
+      const res = await coordinationResult(native, "intercom", {
+        action: "send",
+        to: "dev",
+        message: "Refactor every subsystem at once.",
+      });
       assert.equal(res, undefined);
+      const [message, options] = await note;
+      assert.deepEqual(options, { triggerTurn: false });
+      assert.match(text(message.content), /Overseer reviewer .+intercom send \(dev\)/u);
       assert.ok(
         manager
           .getEntries()
@@ -1646,7 +2100,7 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
   );
 
   nodeIt(
-    "captures chronological assistant Q&A, rollovers, completed ask_question answers, and recent updates while keeping strict owner-only grounding and passing low reasoning to Haiku",
+    "captures chronological assistant Q&A, rollovers, completed ask_question answers, and recent updates while keeping strict owner-only grounding and passing medium reasoning to Haiku",
     async (t) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-timeline-"));
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1839,7 +2293,7 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
           native.context,
         ),
       );
-      assert.equal(seenReasoning, "low");
+      assert.equal(seenReasoning, "medium");
       assert.match(
         systemPrompt,
         /`git commit --no-verify`, `git commit -n`, or `git push --no-verify`/u,
@@ -1878,7 +2332,7 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
         "Post-rollover verification passed.",
       ]);
 
-      // 2. 500 autonomous assistant updates (~206 KB) stay bounded in the parent skeptic prompt.
+      // 2. 500 autonomous assistant updates (~206 KB) stay bounded in the reviewer prompt.
       const longManager = SessionManager.inMemory(root);
       longManager.appendMessage({
         role: "user",

@@ -594,7 +594,9 @@ nodeTest(
     const notice = notifications({ sessionManager: run.manager }, run.base, run.launch.owner)
       .notices[0]?.message.content;
     assert.ok(
-      typeof notice === "string" && notice.includes(`paused in ${fs.realpathSync(worktree)}.`),
+      typeof notice === "string" &&
+        notice.includes(`in ${fs.realpathSync(worktree)}`) &&
+        notice.includes(`checkpointId: "${skepticEsc.id}"`),
     );
     assert.doesNotMatch(notice, /parent-only|extra\.ts/u);
     assert.deepEqual(skepticEsc.changedFiles, ["src/timer.ts"]);
@@ -744,9 +746,21 @@ nodeTest(
     assert.equal(errEsc.kind, "tool_errors");
     assert.equal(errEsc.toolErrorTurns?.length, 3);
 
+    // An unfenced steer queued while paused stays pending until the checkpoint is resolved.
     const steer = { id: randomUUID(), prompt: "Stop running failing bash commands and reply." };
-    assert.ok(resolveActiveEscalation(run.base, run.launch, "approved", steer) !== undefined);
     enqueue(run.base, run.launch, { action: "steer", prompt: steer.prompt, id: steer.id });
+    const commandFile = path.join(
+      runDirectory(run.base, run.launch.id),
+      "commands",
+      `${steer.id}.json`,
+    );
+    assert.equal(run.readEsc()?.id, errEsc.id);
+    assert.equal(fs.existsSync(commandFile), true);
+    assert.equal(run.readRes(), undefined);
+
+    assert.ok(
+      resolveActiveEscalation(run.base, run.launch, "approved", undefined, errEsc.id) !== undefined,
+    );
 
     const result = await until(run.readRes, "completion after error steer");
     assert.equal(result.status, "completed");

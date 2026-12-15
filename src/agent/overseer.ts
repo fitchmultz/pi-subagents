@@ -10,17 +10,21 @@ import type {
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import {
+  overseerLiveContextSchema,
   overseerLiveStateSchema,
   THINKING_LEVELS,
   type Launch,
   type OverseerLaunch,
+  type OverseerLiveContext,
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
+import { captureOwnerContext, formatStandingRules } from "./overseer-owner-context.ts";
 import { read, write } from "./storage.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 
 export const OVERSEER_ENTRY_TYPE = "subagents-overseer";
 export const OVERSEER_STATE_FILE = "overseer.json";
+export const OVERSEER_CONTEXT_FILE = "overseer-context.json";
 export const DEFAULT_OVERSEER_MODEL = "inherit";
 export const DEFAULT_OVERSEER_JUDGE = "auto";
 
@@ -50,33 +54,54 @@ export function writeLiveOverseer(
     version: 1 as const,
     enabled: state.enabled,
     judge: state.judge,
+    reviewer: state.judge,
     structuralCheckpoints: state.structuralCheckpoints === true,
     updatedAt: Date.now(),
   });
 }
 
+export function writeLiveOverseerContext(
+  base: string,
+  context: {
+    readonly ownerContext?: string | undefined;
+    readonly standingRules?: string | undefined;
+  },
+): void {
+  if (!fs.existsSync(base)) {
+    return;
+  }
+  write(path.join(base, OVERSEER_CONTEXT_FILE), {
+    version: 1,
+    ownerContext: context.ownerContext,
+    standingRules: context.standingRules,
+    updatedAt: Date.now(),
+  });
+}
+
+export function readLiveOverseerContext(base: string): OverseerLiveContext | undefined {
+  return read(path.join(base, OVERSEER_CONTEXT_FILE), overseerLiveContextSchema);
+}
+
+export function clearLiveOverseerContext(base: string): void {
+  fs.rmSync(path.join(base, OVERSEER_CONTEXT_FILE), { force: true });
+}
+
 export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): ActiveOverseer {
   const live = read(path.join(base, OVERSEER_STATE_FILE), overseerLiveStateSchema);
-  if (live !== undefined) {
-    return {
-      enabled: live.enabled,
-      judge: live.judge,
-      structuralCheckpoints:
-        (live.structuralCheckpoints ?? launch.overseer?.structuralCheckpoints) === true,
-    };
-  }
+  const source = live ?? launch.overseer;
   return {
-    enabled: launch.overseer?.enabled === true,
-    judge: launch.overseer?.judge ?? DEFAULT_OVERSEER_JUDGE,
-    structuralCheckpoints: launch.overseer?.structuralCheckpoints === true,
+    enabled: source?.enabled === true,
+    judge: source?.reviewer ?? source?.judge ?? DEFAULT_OVERSEER_JUDGE,
+    structuralCheckpoints:
+      (live?.structuralCheckpoints ?? launch.overseer?.structuralCheckpoints) === true,
   };
 }
 
 const PROMPT_SECTION = [
   "Overseer mode is active. Discuss architecture, verify existing language and package primitives before delegating, and keep direct edits to small scripts or surgical fixes.",
   "Run independent assignments in parallel. Continue the same child for follow-ups. Prefer isolated worktrees for edits.",
-  "Before delegating, steering a child, or running high-impact shell commands (PR merges, pushes, publishes, deploys, destructive git), the parent skeptic checks the action against the owner's messages and blocks grounded contradictions.",
-  'Children pause on grounded skeptic findings with quoted hunks (mid-run and pre-ship) and tool-error loops (plus early shape check and unconditional final diff when `structuralCheckpoints` is enabled). Answer pauses with `agent_runs` `action="continue"` (omit `prompt` to approve and resume, or include `prompt` to steer with corrections) or `action="stop"`.',
+  "The Overseer reviewer checks irreversible shell commands before they run and can block conflicts with owner instructions or standing rules. Delegation, steering and Intercom reviews run asynchronously and send non-blocking heads-ups.",
+  'Children review changes before shipping and can pause for findings, repeated tool errors or configured structural checkpoints. Answer the exact pause with agent_runs({ action: "continue", id, checkpointId }): omit prompt to approve or add prompt to steer and require another review. Use action: "stop" to stop the run.',
 ].join("\n");
 
 export interface OverseerState {
@@ -121,11 +146,8 @@ export function splitModelSpec(model: string): {
   return { defaultModel: model };
 }
 
-export {
-  captureOwnerBranchContext,
-  captureOwnerContext,
-  type OwnerBranchContext,
-} from "./overseer-owner-context.ts";
+export { captureOwnerContext };
+export { captureOwnerBranchContext, type OwnerBranchContext } from "./overseer-owner-context.ts";
 
 function hostSettings(
   pi: Pick<ExtensionAPI, "getFlag" | "getSettings">,
@@ -142,12 +164,12 @@ export function overseerFromSettings(
   settings: UnknownRecord | undefined,
   flagEnabled = false,
 ): OverseerState {
-  const cfg = recordAt(recordAt(settings, "subagents"), "overseer");
+  const cfg: UnknownRecord = recordAt(recordAt(settings, "subagents"), "overseer") ?? {};
   return {
-    enabled: typeof cfg?.enabled === "boolean" ? cfg.enabled : flagEnabled,
-    model: normModel(cfg?.model ?? cfg?.worker, DEFAULT_OVERSEER_MODEL),
-    judge: strOr(cfg?.judge, DEFAULT_OVERSEER_JUDGE),
-    structuralCheckpoints: cfg?.structuralCheckpoints === true,
+    enabled: flagEnabled || cfg.enabled === true,
+    model: normModel(cfg.model ?? cfg.worker, DEFAULT_OVERSEER_MODEL),
+    judge: strOr(cfg.reviewer ?? cfg.judge, DEFAULT_OVERSEER_JUDGE),
+    structuralCheckpoints: cfg.structuralCheckpoints === true,
   };
 }
 
@@ -181,7 +203,7 @@ function branchState(
         cur = {
           enabled: d.enabled,
           model: normModel(d.model ?? d.worker, cur.model),
-          judge: strOr(d.judge, cur.judge),
+          judge: strOr(d.reviewer ?? d.judge, cur.judge),
           structuralCheckpoints: cur.structuralCheckpoints,
         };
       }
@@ -207,7 +229,11 @@ const validSpec = (s: string): boolean => {
 };
 
 type ParentSkepticModule = {
-  readonly attachParentSkeptic: (pi: ExtensionAPI, getState: () => OverseerState) => () => void;
+  readonly attachParentSkeptic: (
+    pi: ExtensionAPI,
+    getState: () => OverseerState,
+    getStandingRules: () => string | undefined,
+  ) => () => void;
 };
 
 export class OverseerController {
@@ -217,7 +243,9 @@ export class OverseerController {
     judge: DEFAULT_OVERSEER_JUDGE,
     structuralCheckpoints: false,
   };
-  private cancelParentChecks: (() => void) | undefined;
+  private standingRules: string | undefined;
+  private contextPending = false;
+  private cancelParentReviews: (() => void) | undefined;
   private skepticPromise: Promise<void> | undefined;
   private readonly pi: ExtensionAPI;
   private readonly attachedBase: (() => string | undefined) | undefined;
@@ -243,7 +271,11 @@ export class OverseerController {
     }
     this.skepticPromise ??= (async () => {
       const { attachParentSkeptic } = await this.loadParentSkeptic();
-      this.cancelParentChecks = attachParentSkeptic(this.pi, () => this.state);
+      this.cancelParentReviews = attachParentSkeptic(
+        this.pi,
+        () => this.state,
+        () => this.standingRules,
+      );
     })();
     return this.skepticPromise;
   }
@@ -252,10 +284,35 @@ export class OverseerController {
     return this.state;
   }
 
-  publishLive(base: string): void {
-    if (!this.shouldPublishOnSync(base)) {
+  get currentStandingRules(): string | undefined {
+    return this.standingRules;
+  }
+
+  syncLiveContext(ctx: ExtensionContext, base = this.attachedBase?.()): void {
+    if (!this.state.enabled || base === undefined) {
       return;
     }
+    writeLiveOverseerContext(base, {
+      ownerContext: captureOwnerContext(ctx.sessionManager),
+      standingRules: this.standingRules,
+    });
+  }
+
+  private flushContext(ctx: ExtensionContext): void {
+    if (this.contextPending) {
+      this.syncLiveContext(ctx);
+      this.contextPending = false;
+    }
+  }
+
+  publishLive(base: string, ctx: ExtensionContext, force = false): void {
+    if (!this.state.enabled) {
+      clearLiveOverseerContext(base);
+    }
+    if (!force && !this.shouldPublishOnSync(base)) {
+      return;
+    }
+    this.syncLiveContext(ctx, base);
     writeLiveOverseer(base, this.state);
   }
 
@@ -268,20 +325,6 @@ export class OverseerController {
     );
   }
 
-  private publishIfAttached(options: { readonly force: boolean; readonly notify: boolean }): void {
-    const base = this.attachedBase?.();
-    if (base === undefined) {
-      return;
-    }
-    if (!options.force && !this.shouldPublishOnSync(base)) {
-      return;
-    }
-    writeLiveOverseer(base, this.state);
-    if (options.notify) {
-      notifyInventory(base);
-    }
-  }
-
   private render(ctx: ExtensionContext): void {
     if (!ctx.hasUI) {
       return;
@@ -292,17 +335,15 @@ export class OverseerController {
     );
   }
 
-  private setState(next: OverseerState): void {
-    this.state = next;
-    if (!next.enabled || next.judge === "off") {
-      this.cancelParentChecks?.();
-    }
-  }
-
   private sync(ctx: ExtensionContext): Promise<void> | undefined {
-    this.setState(branchState(this.pi, ctx));
+    this.cancelParentReviews?.();
+    this.contextPending = false;
+    this.state = branchState(this.pi, ctx);
     this.render(ctx);
-    this.publishIfAttached({ force: false, notify: false });
+    const base = this.attachedBase?.();
+    if (base !== undefined) {
+      this.publishLive(base, ctx);
+    }
     if (this.state.enabled && this.state.judge !== "off") {
       return this.ensureParentSkeptic();
     }
@@ -310,29 +351,29 @@ export class OverseerController {
   }
 
   private async save(next: OverseerState, ctx: ExtensionContext): Promise<void> {
-    this.setState(next);
+    if (!next.enabled || next.judge !== this.state.judge) {
+      this.cancelParentReviews?.();
+    }
+    this.state = next;
     this.pi.appendEntry(OVERSEER_ENTRY_TYPE, {
       version: 1 as const,
       enabled: next.enabled,
       model: next.model,
       judge: next.judge,
+      reviewer: next.judge,
     });
     this.render(ctx);
-    if (this.attachedBase?.() !== undefined || this.ensureLiveBase === undefined) {
-      this.publishIfAttached({ force: true, notify: true });
-      return;
-    }
-    const base = await this.ensureLiveBase();
+    const base = this.attachedBase?.() ?? (await this.ensureLiveBase?.());
     if (base !== undefined) {
-      writeLiveOverseer(base, this.state);
+      this.publishLive(base, ctx, true);
       notifyInventory(base);
     }
   }
 
   private line(): string {
     return this.state.enabled
-      ? `Overseer mode: on (model: ${this.state.model}, judge: ${this.state.judge})`
-      : `Overseer mode: off (configured model: ${this.state.model}, judge: ${this.state.judge})`;
+      ? `Overseer mode: on (model: ${this.state.model}, reviewer: ${this.state.judge})`
+      : `Overseer mode: off (configured model: ${this.state.model}, reviewer: ${this.state.judge})`;
   }
 
   private async onToggle(args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -383,30 +424,30 @@ export class OverseerController {
     return saved;
   }
 
-  private async onJudge(args: string, ctx: ExtensionCommandContext): Promise<void> {
+  private async onReviewer(args: string, ctx: ExtensionCommandContext): Promise<void> {
     const s = args.trim();
     const low = s.toLowerCase();
     if (s === "" || low === "status") {
-      ctx.ui.notify(`Overseer judge: ${this.state.judge}`, "info");
+      ctx.ui.notify(`Overseer reviewer: ${this.state.judge}`, "info");
       return;
     }
     if (low === "reset") {
       const judge = defaults(this.pi).judge;
       const saved = this.save({ ...this.state, judge }, ctx);
-      ctx.ui.notify(`Overseer judge reset to ${judge}`, "info");
+      ctx.ui.notify(`Overseer reviewer reset to ${judge}`, "info");
       await Promise.all([saved, this.ensureParentSkeptic()]);
       return;
     }
     if (low !== "auto" && low !== "off" && !validSpec(s)) {
       ctx.ui.notify(
-        "Judge must be 'auto', 'off', provider/model[:thinking], 'reset', or 'status'.",
+        "Usage: /overseer-reviewer [auto|off|provider/model[:thinking]|reset|status]",
         "warning",
       );
       return;
     }
     const judge = low === "auto" || low === "off" ? low : s;
     const saved = this.save({ ...this.state, judge }, ctx);
-    ctx.ui.notify(`Overseer judge set to ${judge}`, "info");
+    ctx.ui.notify(`Overseer reviewer set to ${judge}`, "info");
     await Promise.all([saved, this.ensureParentSkeptic()]);
   }
 
@@ -420,19 +461,36 @@ export class OverseerController {
       type: "boolean",
       default: false,
     });
-    this.pi.on("session_start", (_e, ctx) => this.sync(ctx));
+    this.pi.on("session_start", (_e, ctx) => {
+      this.standingRules = undefined;
+      return this.sync(ctx);
+    });
     this.pi.on("session_tree", (_e, ctx) => this.sync(ctx));
     this.pi.on("before_agent_start", async (event) => {
       const { sections } = event.systemPromptOptions;
+      this.standingRules = formatStandingRules(event.systemPromptOptions.contextFiles);
+      this.contextPending = true;
       if (this.state.enabled) {
         sections.overseer = PROMPT_SECTION;
-        if (this.state.judge !== "off") {
-          await this.ensureParentSkeptic();
-        }
+        await this.ensureParentSkeptic();
       } else {
         delete sections.overseer;
       }
     });
+    // Pi emits turn_start, message_end and tool_result before the corresponding
+    // journal append. Read finalized user messages at request time and answers at turn end.
+    this.pi.on("message_end", ({ message }) => {
+      if (message.role === "user") {
+        this.contextPending = true;
+      }
+    });
+    this.pi.on("tool_result", (event) => {
+      if (event.toolName === "ask_question" && !event.isError) {
+        this.contextPending = true;
+      }
+    });
+    this.pi.on("context", (_event, ctx) => this.flushContext(ctx));
+    this.pi.on("turn_end", (_event, ctx) => this.flushContext(ctx));
     this.pi.registerCommand("overseer", {
       description: "Toggle or inspect overseer mode (/overseer [on|off|status])",
       getArgumentCompletions: (p) => completions(p, ["on", "off", "status"]),
@@ -444,21 +502,23 @@ export class OverseerController {
       getArgumentCompletions: (p) => completions(p, ["inherit", "status", "reset"]),
       handler: (args, ctx) => this.onModel(args, ctx),
     });
-    this.pi.registerCommand("overseer-judge", {
-      description:
-        "Set or inspect the overseer skeptic model (/overseer-judge <auto|off|provider/model[:thinking]|reset|status>)",
-      getArgumentCompletions: (p) =>
-        completions(p, [
-          "auto",
-          "off",
-          "status",
-          "reset",
-          "cloudflare-ai-gateway/claude-haiku-5-5:low",
-          "cloudflare-ai-gateway/gpt-6-luna:medium",
-          "google/gemini-3.8-flash:medium",
-          "google/gemini-4-hydrogen:medium",
-        ]),
-      handler: (args, ctx) => this.onJudge(args, ctx),
-    });
+    for (const name of ["overseer-reviewer", "overseer-judge"]) {
+      this.pi.registerCommand(name, {
+        description:
+          "Set or inspect the Overseer reviewer: auto, off, provider/model[:thinking], reset or status",
+        getArgumentCompletions: (p) =>
+          completions(p, [
+            "auto",
+            "off",
+            "status",
+            "reset",
+            "cloudflare-ai-gateway/claude-haiku-5-5:low",
+            "cloudflare-ai-gateway/gpt-6-luna:medium",
+            "google/gemini-3.8-flash:medium",
+            "google/gemini-4-hydrogen:medium",
+          ]),
+        handler: (args, ctx) => this.onReviewer(args, ctx),
+      });
+    }
   }
 }

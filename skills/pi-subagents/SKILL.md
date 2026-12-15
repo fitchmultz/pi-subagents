@@ -56,19 +56,7 @@ Pass `readOnly: true` for research, audits, review, or the recon phase of a lane
 disable file-editing tools (`edit`, `write`, `replace_text`, `write_files`,
 `apply_patch`) and limit `notes` to `list`, `read`, and `search`. Shell commands are
 not OS-sandboxed.
-When `/overseer` mode is active, no delegation contract is
-required: editing children work freely in plain English (prefer isolated worktrees),
-pause on grounded skeptic findings with quoted hunks (mid-run and pre-ship),
-tool-error loops, and unacknowledged unreadable pre-ship diffs (plus early `shape_check`
-and routine readable `final_diff` pauses when `subagents.overseer.structuralCheckpoints: true`
-is opted in), and send non-blocking
-heads-up notes for minor smells. Read-only children skip git worktree snapshots while
-still catching tool-error loops. On the main session, the same grounded skeptic also
-checks `delegate`, steering prompts, and high-impact shell commands (PR merges, pushes,
-publishes, deploys, destructive git) against owner messages before execution.
-Every block must quote the offending action. It must also quote the owner's
-instruction unless the action bypasses protection without authorization. In that
-case, the action quote must include the real bypass flag and `ownerExcerpt` may be empty.
+
 Omitted `model` inherits the parent model unless `/overseer-model` (or
 `subagents.overseer.model`) configures a default child model.
 Pi clamps the child's `thinking` level to its model capabilities without changing the parent.
@@ -106,9 +94,7 @@ invocation exits after its final turn and stops any remaining children.
   mode; pass `persistent: false` to return to fixed thinking, optionally with a
   new `thinking` level. A hosted reasoning deadline prevents switching to fixed
   thinking in that context; start a fresh child instead. If the deadline expires,
-  continue in persistent mode to renew it. On a paused overseer checkpoint, omit `prompt` to
-  approve and resume cleanly, or supply `prompt` to steer with corrections
-  before the child's next turn.
+  continue in persistent mode to renew it.
 - `stop` requests termination (and releases any active checkpoint pause). Inspect
   actual process evidence; request acceptance does not prove actor or command exit.
 
@@ -129,6 +115,37 @@ Under a fork launcher that provides `ctx.managedHost`, `pi restart` or `/restart
 is not exit either: children keep running and report to the ready replacement.
 That needs one full CLI relaunch after upgrading; a worker under an older loaded
 launcher still stops children when it exits.
+
+## Overseer
+
+The current session branch's `/overseer on` or `/overseer off` takes precedence over
+`--overseer`, then `subagents.overseer.enabled` in Pi settings (default `false`).
+`/overseer-reviewer` or
+`subagents.overseer.reviewer` selects the **Overseer reviewer**: `auto` (medium reasoning),
+`off`, or `provider/model[:thinking]`. `/overseer-judge` and `subagents.overseer.judge` are aliases.
+
+Delegate parallel work normally. `delegate`, `agent_runs continue` with a `prompt`, and
+`intercom send` don't wait for review. A blocking conflict with owner chat, completed
+`ask_question` answers, or binding `AGENTS.md` rules immediately steers the parent.
+Examples aren't rules.
+Minor notes are FYIs. High-impact shell commands such as merges, pushes, publishes, deploys,
+and destructive Git operations wait for review and can be blocked.
+
+Editing children capture a baseline at launch, so `/overseer on` works mid-run. Review focuses
+on the full change before settlement, including worktrees the child left. Mid-run review starts
+only after 12 mutating turns or 400 changed diff lines. Check quoted hunks for incomplete fixes,
+unnecessary code or safeguards, weakened tests, lost behavior, bugs, and leftover artifacts. Three
+consecutive tool-error turns or an unreadable final diff pause the child. Unrequested full
+local CI gets a quiet note. Read-only children skip diff checks but still catch error loops.
+
+Use the active pause notice's `checkpointId`, even after switching branches with `/tree`:
+
+- **Approve:** `agent_runs({ action: "continue", id, checkpointId })` accepts the flagged state.
+- **Steer:** `agent_runs({ action: "continue", id, checkpointId, prompt })` requests corrections.
+  The flagged tree stays rejected and must be reviewed again before settlement.
+
+A prompt without `checkpointId` queues behind the pause and returns its details. Read them
+and answer that checkpoint explicitly.
 
 ## Coordination and delivery
 

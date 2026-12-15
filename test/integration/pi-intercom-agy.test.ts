@@ -1134,9 +1134,25 @@ nodeTest(
       "expected active status snapshot to carry Overseer checkpoint pause label",
     );
 
-    const approveResp = await mcp.call("tools/call", {
+    const wakeBody = text(checkpointWake.argv[4]);
+    const checkpointMatch = /checkpointId:\s*"([^"]+)"/u.exec(wakeBody);
+    assert.ok(
+      checkpointMatch?.[1] !== undefined,
+      `expected checkpointId in wake body: ${wakeBody}`,
+    );
+    const checkpointId = checkpointMatch[1];
+
+    const unfencedResp = await mcp.call("tools/call", {
       name: "agent_runs",
       arguments: { action: "continue", id: loopRunId },
+      _meta: meta,
+    });
+    assert.equal(record(unfencedResp.result).isError, true, "unfenced continue must not approve");
+    assert.match(mcpText(unfencedResp), new RegExp(checkpointId));
+
+    const approveResp = await mcp.call("tools/call", {
+      name: "agent_runs",
+      arguments: { action: "continue", id: loopRunId, checkpointId },
       _meta: meta,
     });
     assert.notEqual(record(approveResp.result).isError, true, mcpText(approveResp));

@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
@@ -71,12 +72,13 @@ export type EscalationAnswer =
   | { readonly verdict: "approved" | "steered"; readonly commands: readonly SteerCommand[] };
 
 export interface EscalationWaitOptions {
+  readonly signal?: AbortSignal | undefined;
   readonly admitPending?: (() => void) | undefined;
   readonly admitInlineSteer?: ((command: SteerCommand) => void) | undefined;
   readonly shouldRelease?: (() => boolean) | undefined;
 }
 
-/** Records admission for a steering note embedded in an approval resolution so commands/<id>.json is not replayed. */
+/** Record the inline correction before draining commands so its queued copy cannot replay. */
 export function admitInlineSteer(
   conversationDir: string,
   started: Set<string>,
@@ -113,59 +115,42 @@ function watchLiveState(
     : new DirectoryWatch(base, (file) => file === null || file === OVERSEER_STATE_FILE, raise);
 }
 
-function mergeInlineSteer(
-  resolution: EscalationResolution | undefined,
-  runId: string,
-  commands: readonly SteerCommand[],
-  onInlineSteer?: (command: SteerCommand) => void,
-): readonly SteerCommand[] {
-  const steer = resolution?.verdict === "approved" ? resolution.steer : undefined;
-  if (steer === undefined || commands.some((command) => command.id === steer.id)) {
-    return commands;
-  }
-  const inline: SteerCommand = {
-    id: steer.id,
-    runId,
-    action: "steer",
-    prompt: steer.prompt,
-    createdAt: resolution?.at ?? Date.now(),
-  };
-  onInlineSteer?.(inline);
-  return [...commands, inline];
-}
-
 function resolveWaitAnswer(input: {
   readonly runId: string;
-  readonly resolutionFile: string;
-  readonly escalationId: string;
-  readonly isStopping: () => boolean;
-  readonly shouldRelease?: (() => boolean) | undefined;
+  readonly resolution: EscalationResolution | undefined;
   readonly admitInlineSteer?: ((command: SteerCommand) => void) | undefined;
-  readonly commands: readonly SteerCommand[];
 }): EscalationAnswer {
-  const resolution = pauseResolution(input.resolutionFile, input.escalationId);
+  const { resolution } = input;
   const verdict = resolution?.verdict;
-  if (input.isStopping() || verdict === "stopped") {
+  if (verdict === "stopped") {
     return { verdict: "stopped" };
   }
-  if (verdict === undefined && input.commands.length === 0 && input.shouldRelease?.() === true) {
+  if (resolution === undefined) {
+    // Only a live policy change exits the wait without a matching resolution.
     return { verdict: "released" };
   }
-  const commands = mergeInlineSteer(
-    resolution,
-    input.runId,
-    input.commands,
-    input.admitInlineSteer,
-  );
-  return { verdict: verdict === "approved" ? "approved" : "steered", commands };
+  const commands: SteerCommand[] = [];
+  const { steer } = resolution;
+  if (steer !== undefined) {
+    const inline: SteerCommand = {
+      id: steer.id,
+      runId: input.runId,
+      action: "steer",
+      prompt: steer.prompt,
+      createdAt: resolution.at,
+    };
+    input.admitInlineSteer?.(inline);
+    commands.push(inline);
+  }
+  return {
+    verdict: verdict === "steered" || commands.length > 0 ? "steered" : "approved",
+    commands,
+  };
 }
 
 function pauseResolution(file: string, id: string): EscalationResolution | undefined {
   const resolution = read(file, escalationResolutionSchema);
-  if (resolution?.escalationId !== id || resolution.verdict === "steered") {
-    return undefined;
-  }
-  return resolution;
+  return resolution?.escalationId === id ? resolution : undefined;
 }
 
 export function queueCorrections(session: AgentSession, commands: readonly SteerCommand[]): void {
@@ -199,23 +184,13 @@ export function queueCorrections(session: AgentSession, commands: readonly Steer
   }
 }
 
-/** A paused native boundary takes corrections from its own actor, not from queued command files. */
+/** Only a resolution addressed to this checkpoint can approve or correct it. */
 export class EscalationPause {
   private readonly wake = new Wake();
-  private readonly commands: SteerCommand[] = [];
   private readonly runId: string;
 
   constructor(runId: string) {
     this.runId = runId;
-  }
-
-  steer(command: SteerCommand): boolean {
-    if (command.runId !== this.runId) {
-      return false;
-    }
-    this.commands.push(command);
-    this.wake.raise();
-    return true;
   }
 
   async wait(
@@ -227,38 +202,41 @@ export class EscalationPause {
     const runDir = runDirectory(base, this.runId);
     const escalationFile = path.join(runDir, "escalation.json");
     const resolutionFile = path.join(runDir, "escalation-resolution.json");
-    const { admitPending, admitInlineSteer: onInlineSteer, shouldRelease } = options ?? {};
+    const { signal, shouldRelease, admitInlineSteer: onInlineSteer } = options ?? {};
+    const stopping = (): boolean => signal?.aborted === true || isStopping();
     write(escalationFile, escalation);
     const watchRun = new DirectoryWatch(runDir, () => true, this.wake.raise);
     const watchBase = watchLiveState(base, shouldRelease, this.wake.raise);
+    const abort = signal === undefined ? undefined : addAbortListener(signal, this.wake.raise);
+    let resolution: EscalationResolution | undefined;
     try {
-      const published = await this.waitForSignal({
+      resolution = await this.waitForSignal({
         watchRun,
         watchBase,
         resolutionFile,
         escalationId: escalation.id,
-        isStopping,
+        isStopping: stopping,
         shouldRelease,
       });
-      if (!isStopping() && published?.verdict !== "stopped" && shouldRelease?.() !== true) {
-        // The approval watcher can wake before the command watcher.
-        admitPending?.();
-      }
     } finally {
+      abort?.[Symbol.dispose]();
       watchRun.close();
       watchBase?.close();
       fs.rmSync(escalationFile, { force: true });
     }
-    // Include an approval published while the pause was still open.
-    return resolveWaitAnswer({
+    if (stopping()) {
+      return { verdict: "stopped" };
+    }
+    // A resolution can race a policy change while the checkpoint is still visible.
+    const answer = resolveWaitAnswer({
       runId: this.runId,
-      resolutionFile,
-      escalationId: escalation.id,
-      isStopping,
-      shouldRelease,
+      resolution: resolution ?? pauseResolution(resolutionFile, escalation.id),
       admitInlineSteer: onInlineSteer,
-      commands: this.commands,
     });
+    if (answer.verdict !== "stopped") {
+      options?.admitPending?.();
+    }
+    return answer;
   }
 
   private async waitForSignal(input: {
@@ -275,7 +253,7 @@ export class EscalationPause {
       const baseWatch = input.watchBase?.ensure();
       const watched = runWatch !== "unwatched" && baseWatch !== "unwatched";
       const published = pauseResolution(input.resolutionFile, input.escalationId);
-      if (published !== undefined || this.commands.length > 0 || input.shouldRelease?.() === true) {
+      if (published !== undefined || input.shouldRelease?.() === true) {
         return published;
       }
       await this.wake.sleep(watched ? 2000 : 200);
@@ -287,24 +265,30 @@ export class EscalationPause {
 export function resolveActiveEscalation(
   base: string,
   launch: Launch,
-  verdict: "approved" | "stopped",
-  steer?: { readonly id: string; readonly prompt: string },
+  verdict: "approved" | "steered" | "stopped",
+  ...[steer, expectedEscalationId]: [
+    steer?: { readonly id: string; readonly prompt: string },
+    expectedEscalationId?: string,
+  ]
 ): Escalation | undefined {
   const dir = runDirectory(base, launch.id);
   const active = readEscalation(path.join(dir, "escalation.json"));
-  if (active === undefined) {
+  if (
+    active === undefined ||
+    (expectedEscalationId !== undefined && active.id !== expectedEscalationId)
+  ) {
     return undefined;
   }
   const resolutionFile = path.join(dir, "escalation-resolution.json");
-  const previous = read(resolutionFile, escalationResolutionSchema);
-  if (previous?.escalationId === active.id) {
+  if (pauseResolution(resolutionFile, active.id) !== undefined) {
     return undefined;
   }
+  const effectiveVerdict = verdict === "approved" && steer !== undefined ? "steered" : verdict;
   write(resolutionFile, {
     escalationId: active.id,
-    verdict,
-    ...(verdict === "approved" ? { diffDigest: active.diffDigest } : {}),
-    ...(verdict === "approved" && steer !== undefined ? { steer } : {}),
+    verdict: effectiveVerdict,
+    ...(effectiveVerdict === "approved" ? { diffDigest: active.diffDigest } : {}),
+    ...(effectiveVerdict === "steered" && steer !== undefined ? { steer } : {}),
     at: Date.now(),
   });
   return active;

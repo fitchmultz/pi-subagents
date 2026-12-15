@@ -100,6 +100,12 @@ export const EXTERNAL_AGENT_RUNS_INPUT_SCHEMA = obj({
       description: childToolHelp.prompt,
     }),
   ),
+  checkpointId: opt(
+    str({
+      minLength: 1,
+      description: childToolHelp.checkpointId,
+    }),
+  ),
   cwd: opt(
     str({
       minLength: 1,

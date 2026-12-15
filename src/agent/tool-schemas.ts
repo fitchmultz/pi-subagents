@@ -54,6 +54,12 @@ export const runsSchema = Type.Object(
         description: childToolHelp.prompt,
       }),
     ),
+    checkpointId: Type.Optional(
+      Type.String({
+        minLength: 1,
+        description: childToolHelp.checkpointId,
+      }),
+    ),
     cwd: Type.Optional(
       Type.String({
         minLength: 1,

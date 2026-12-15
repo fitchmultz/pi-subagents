@@ -585,7 +585,8 @@ function escalationLines(escalation: Escalation | undefined): string[] {
   return escalation === undefined
     ? []
     : [
-        `Paused on overseer checkpoint (${pauseLabel(escalation)}) since ${utc(escalation.at)}.`,
+        `Paused on Overseer checkpoint (${pauseLabel(escalation)}) since ${utc(escalation.at)}.`,
+        `checkpointId: ${escalation.id}`,
         ...checkpointEvidenceLines(escalation),
         `Changed files: ${escalation.changedFiles.length > 0 ? escalation.changedFiles.join(", ") : "(none)"}`,
       ];
@@ -610,10 +611,10 @@ function inspectionHeader(details: RunView, sectionLines: readonly string[]): st
     .join("\n");
   return [
     `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummaryText(details.process.state)}.`,
+    ...escalationLines(details.escalation),
     identityText(details),
     ...sectionLines,
     ...waitingLines(details.waiting),
-    ...escalationLines(details.escalation),
     receiptText(details),
     exitText(details),
     details.lastWakeFailure
