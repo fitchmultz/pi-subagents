@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.125 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(overseer): wake idle parents on non-blocking heads-up notes (#607) ([78d26f4](https://github.com/fitchmultz/pi-subagents/commit/78d26f4bf9532b687dfb9fa18f7ff8913cd3ce0f))
+
+### What's Changed
+
+- feat(overseer): wake idle parents on non-blocking heads-up notes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/607
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.124...v0.52.125
+
 ## 0.52.124 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
