@@ -527,9 +527,11 @@ export function isPermanentReviewerFailure(
   );
 }
 
-// Give transient transport failures a second to recover; malformed verdicts retry immediately.
+// Matches pi-ai's provider-retry.ts initial backoff (0.5 s) for after-start stream failures;
+// pre-response HTTP failures are retried by pi-ai via StreamOptions.maxRetries with Retry-After.
+export const REVIEWER_REQUEST_MAX_RETRIES = 2;
 export const waitForReviewerRetry = (signal: AbortSignal | undefined): Promise<void> =>
-  delay(1_000, undefined, { signal });
+  delay(500, undefined, { signal });
 
 function extractSkepticPayload(
   message: AssistantMessage,
@@ -565,6 +567,7 @@ async function requestSkeptic(
         ],
       },
       {
+        maxRetries: REVIEWER_REQUEST_MAX_RETRIES,
         ...(candidate.thinking !== undefined && candidate.model.reasoning
           ? { reasoning: candidate.thinking }
           : {}),

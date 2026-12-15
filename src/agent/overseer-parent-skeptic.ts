@@ -39,6 +39,7 @@ import {
   modelLabel,
   nonEmpty,
   resolveCandidates,
+  REVIEWER_REQUEST_MAX_RETRIES,
   waitForReviewerRetry,
   type SkepticCandidate,
   type SkepticModelRegistry,
@@ -480,6 +481,7 @@ async function askParentSkeptic(
         ],
       },
       {
+        maxRetries: REVIEWER_REQUEST_MAX_RETRIES,
         ...(candidate.thinking !== undefined && candidate.model.reasoning
           ? { reasoning: candidate.thinking }
           : {}),
