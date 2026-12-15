@@ -2,7 +2,13 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { commandSchema, type Attachment, type Launch, type OverseerLaunch } from "./contracts.ts";
+import {
+  commandSchema,
+  type Attachment,
+  type Escalation,
+  type Launch,
+  type OverseerLaunch,
+} from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
 import { loadSDK } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
@@ -13,6 +19,7 @@ import {
   resolveTargetTrust,
 } from "./launch.ts";
 import { assertReasoningChoice } from "./persistent.ts";
+import { checkpointEvidenceLines } from "./overseer-evidence.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { serializeLocalOwnership } from "./ownership-lock.ts";
 import { awaitParkRestore } from "./parking.ts";
@@ -141,6 +148,7 @@ export interface OwnerRunContext {
   readonly ctx?: ExtensionContext | undefined;
   readonly executionCwd?: (() => string) | undefined;
   readonly activeOverseer: (launch: Launch) => OverseerLaunch | null | undefined;
+  readonly standingRules?: (() => string | undefined) | undefined;
   readonly scanCompletions: () => void;
   readonly report: (message: string) => void;
   readonly continueSaved?:
@@ -235,18 +243,67 @@ async function retryContinuation(
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
 }
 
-function continuePausedCheckpoint(
+function rejectClosedCheckpoint(id: string, checkpointId: string | undefined): void {
+  if (checkpointId !== undefined) {
+    throw new Error(
+      `No active Overseer pause for run ${id}; checkpoint ${checkpointId} is already closed.`,
+    );
+  }
+}
+
+function queueGuidance(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   prompt: string | undefined,
-): ToolReply | undefined {
+  active?: Escalation,
+): ToolReply {
+  const { base, ctx } = ownerCtx;
+  if (prompt === undefined) {
+    if (active === undefined) {
+      throw new Error(CONTINUE_PROMPT_REQUIRED);
+    }
+    throw new Error(
+      [
+        `Run ${launch.id} is paused on Overseer checkpoint ${active.id}.`,
+        ...checkpointEvidenceLines(active),
+        `Pass checkpointId: "${active.id}" to approve or include it with a prompt to steer.`,
+      ].join("\n"),
+    );
+  }
+  const command = enqueue(base, launch, { action: "steer", prompt });
+  return renderReceipt(base, launch, ctx, {
+    receipt: "guidance",
+    command,
+    note:
+      active === undefined
+        ? "Guidance queued, not actual completion or model consumption."
+        : `Run paused: ${active.summary}\nSteer queued until you answer the pause with checkpointId: "${active.id}".`,
+  });
+}
+
+function continuePausedCheckpoint(
+  ownerCtx: OwnerRunContext,
+  launch: Launch,
+  active: Escalation,
+  prompt: string | undefined,
+): ToolReply {
   const { base, ctx } = ownerCtx;
   const trimmed = prompt?.trim();
-  const steer =
-    trimmed !== undefined && trimmed.length > 0 ? { id: randomUUID(), prompt: trimmed } : undefined;
-  const released = resolveActiveEscalation(base, launch, "approved", steer);
+  if (trimmed === "") {
+    throw new Error("Omit prompt to approve this checkpoint or provide a steering correction.");
+  }
+  const steer = trimmed === undefined ? undefined : { id: randomUUID(), prompt: trimmed };
+  const released = resolveActiveEscalation(
+    base,
+    launch,
+    steer === undefined ? "approved" : "steered",
+    steer,
+    active.id,
+  );
   if (released === undefined) {
-    return undefined;
+    throw new Error(
+      `Checkpoint ${active.id} is no longer active for run ${launch.id}. Inspect the run before retrying.`,
+    );
   }
   if (steer !== undefined) {
     enqueue(base, launch, { action: "steer", prompt: steer.prompt, id: steer.id });
@@ -256,7 +313,7 @@ function continuePausedCheckpoint(
     return renderReceipt(base, launch, ctx, {
       receipt: "guidance",
       command: steer.id,
-      note: "Checkpoint released with steering correction queued (queue acceptance is not actual completion or model consumption).",
+      note: "Checkpoint released with steering correction (re-review required before settling).",
     });
   }
   return renderReceipt(base, launch, ctx, {
@@ -268,24 +325,20 @@ function continuePausedCheckpoint(
 function continueLiveGuidance(
   ownerCtx: OwnerRunContext,
   launch: Launch,
-  prompt: string | undefined,
+  input: RunsInput,
 ): ToolReply {
-  const { base, ctx } = ownerCtx;
-  if (runEscalation(base, launch, "running") !== undefined) {
-    const receipt = continuePausedCheckpoint(ownerCtx, launch, prompt);
-    if (receipt !== undefined) {
-      return receipt;
+  const active = runEscalation(ownerCtx.base, launch, "running");
+  if (active === undefined) {
+    rejectClosedCheckpoint(launch.id, input.checkpointId);
+  } else if (input.checkpointId !== undefined) {
+    if (input.checkpointId !== active.id) {
+      throw new Error(
+        `Checkpoint ${input.checkpointId} does not match active pause ${active.id} for run ${launch.id}.`,
+      );
     }
+    return continuePausedCheckpoint(ownerCtx, launch, active, input.prompt);
   }
-  if (prompt === undefined) {
-    throw new Error(CONTINUE_PROMPT_REQUIRED);
-  }
-  const command = enqueue(base, launch, { action: "steer", prompt });
-  return renderReceipt(base, launch, ctx, {
-    receipt: "guidance",
-    command,
-    note: "Guidance queued, not actual completion or model consumption.",
-  });
+  return queueGuidance(ownerCtx, launch, input.prompt, active);
 }
 
 function rejectGuidanceOverrides(launch: Launch, input: RunsInput): void {
@@ -373,7 +426,12 @@ async function continueSettled(
   }
   const { targetCwd, trusted, cwdChanged } = target;
   const overseer = ownerCtx.activeOverseer(launch);
-  const source = continuationLaunch(launch, overseer, ctx?.sessionManager);
+  const source = continuationLaunch(
+    launch,
+    overseer,
+    ctx?.sessionManager,
+    ownerCtx.standingRules?.(),
+  );
   const next = successor(base, source, input.prompt, {
     overseer,
     cwd: targetCwd,
@@ -413,19 +471,17 @@ async function continueRun(
     throw new Error("Missing saved native session; no process was launched.");
   }
   const state = readRunState(base, launch);
-  if (state.kind === "saved-unadmitted") {
-    if (input.prompt === undefined) {
-      throw new Error(CONTINUE_PROMPT_REQUIRED);
-    }
-    return retryContinuation(ownerCtx, launch, input, signal);
-  }
   const claim = state.kind === "admitted" ? inspectActorClaim(base, launch) : undefined;
   if (continuationDecision(state, possiblyLive(claim)) === "guidance") {
     rejectGuidanceOverrides(launch, input);
-    return continueLiveGuidance(ownerCtx, launch, input.prompt);
+    return continueLiveGuidance(ownerCtx, launch, input);
   }
+  rejectClosedCheckpoint(launch.id, input.checkpointId);
   if (input.prompt === undefined) {
     throw new Error(CONTINUE_PROMPT_REQUIRED);
+  }
+  if (state.kind === "saved-unadmitted") {
+    return retryContinuation(ownerCtx, launch, input, signal);
   }
   // Async preflights must not reorder parallel prompts for the same predecessor.
   const request = { ...input, prompt: input.prompt };
@@ -457,6 +513,9 @@ export function assertContinueOnlyOverrides(input: RunsInput): void {
   if (input.action === "continue") {
     assertReasoningChoice(input);
     return;
+  }
+  if (input.checkpointId !== undefined) {
+    throw new Error('checkpointId is only supported with action: "continue".');
   }
   if (input.cwd !== undefined) {
     throw new Error('cwd is only supported with action: "continue".');
@@ -523,6 +582,7 @@ export async function executeOwnerRuns(
   if (input.action === "continue" && ownerCtx.continueSaved !== undefined) {
     const target = resolveContinueTarget(ownerCtx, input.id);
     if (target.kind === "legacy") {
+      rejectClosedCheckpoint(target.id, input.checkpointId);
       signal.throwIfAborted();
       return ownerCtx.continueSaved({ ...input, id: target.id }, signal);
     }

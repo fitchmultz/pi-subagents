@@ -330,7 +330,7 @@ class AgentRuntime {
       this.settleRun = settle;
       this.completion = new CompletionCoordinator(this.pi, this.reporter, this.loadObserver);
       this.attachment = { ...attaching, kind: "attached" };
-      this.overseer.publishLive(binding.base);
+      this.overseer.publishLive(binding.base, binding.context);
       this.completion.start(binding);
     } catch (error) {
       this.attachment = { ...attaching, kind: "failed" };
@@ -456,6 +456,7 @@ class AgentRuntime {
       agentModules.cwd(),
     ]);
     const diagnostics: string[] = [];
+    this.overseer.syncLiveContext(context);
     return executeOwnerDelegate({
       base: this.base,
       shutdown: this.shutdown.signal,
@@ -468,6 +469,7 @@ class AgentRuntime {
           signal: preparation,
           input,
           context,
+          standingRules: this.overseer.currentStandingRules,
           base: this.base,
           owner: this.owner,
           agentDir: this.binding.agentDir,
@@ -567,6 +569,9 @@ class AgentRuntime {
       agentModules.runControls(),
       agentModules.cwd(),
     ]);
+    if (input.action === "continue") {
+      this.overseer.syncLiveContext(context);
+    }
     const { inspection, ...reply } = await executeOwnerRuns(
       {
         base: this.base,
@@ -575,6 +580,7 @@ class AgentRuntime {
         ctx: this.ctx,
         executionCwd: () => executionCwd(this.pi, context),
         activeOverseer: () => this.activeOverseerLaunch() ?? null,
+        standingRules: () => this.overseer.currentStandingRules,
         scanCompletions: () => this.completion?.scan(),
         report: (message) => this.reporter.report(undefined, message),
         continueSaved: (savedInput, preparation) =>
@@ -597,6 +603,7 @@ class AgentRuntime {
         "subagent-notify",
       ]);
       this.overseer.register();
+      this.pi.on("session_tree", () => this.completion?.wake());
       registerAgentsCommand(this.pi, async () => {
         if (this.attachment.kind === "deferred" && !this.stopping) {
           await this.awaitAttachment().catch(() => {

@@ -49,63 +49,43 @@ agent_runs({
   id: "<run-id>",
   prompt: "Now inspect the refresh-token path. Do not edit.",
 });
-agent_runs({ action: "continue", id: "<run-id>" });
 agent_runs({ action: "stop", id: "<run-id>" });
 ```
 
 ## Overseer mode (opt-in)
 
-Toggle `/overseer` (or pass `--overseer`) to add natural milestone check-ins and a grounded code
-skeptic to `delegate` (`model` defaults to `inherit`, preserving normal `delegate` model/thinking
-inheritance unless configured via `/overseer-model` or `subagents.overseer` in settings). When
-off, `delegate` and `agent_runs` behave identically to default mode.
+Use `/overseer on` or `/overseer off` on the current session branch. That choice overrides
+`--overseer`, which overrides `subagents.overseer.enabled` in Pi settings (default `false`).
+You can turn it on while children are running. Editing children capture a lightweight Git
+baseline at launch and receive updated owner instructions and standing rules as they work.
 
-When enabled:
+Choose the **Overseer reviewer** with `/overseer-reviewer` or `subagents.overseer.reviewer`:
+`auto` (default), `off`, or `provider/model[:thinking]`. `/overseer-judge` and
+`subagents.overseer.judge` remain aliases. `/overseer-model` sets the default **child** model
+instead (`inherit` by default).
 
-- No file-glob contracts or contract amendments are required. Pass `readOnly: true` for research,
-  audit, review, or the recon phase of a lane to disable file-editing tools (and skip git worktree
-  snapshots while still catching tool-error loops); promote the same warm child with `readOnly: false`
-  on `agent_runs continue` when moving into implementation. Editing children work freely in plain
-  English (prefer isolated worktrees).
-- Checkpoint notices show what changed in the child's active Git worktree since entry or the
-  parent's last checkpoint there. By default (`subagents.overseer.structuralCheckpoints: false`),
-  children pause only on actionable issues:
-  1. **Grounded skeptic (mid-flight & pre-ship):** a fast reasoning model (`claude-haiku-5-5:low` →
-     `gpt-6-luna:medium` → `gemini-3.8-flash:medium` → `gemini-4-hydrogen:medium` on `auto`, or
-     any `provider/model[:thinking]` via `/overseer-judge`) scans new diffs mid-run and the full
-     change before settlement against the owner's intent, child task, and guidance. If
-     `branch.<branch>.gh-merge-base` is set, the full change starts at its merge base with `HEAD`;
-     otherwise the comparison starts at worktree entry. Every finding is validated in code against
-     the real diff (`file` + literal `excerpt`); ungrounded findings are dropped automatically so
-     content-free pauses cannot happen. Blocking findings pause the child; non-blocking findings
-     send a quiet FYI note while it runs.
-  2. **Tool-error loops & unreadable pre-ship diffs:** three consecutive turns with finalized tool
-     errors pause the child, and an unacknowledged unreadable pre-ship diff still pauses with
-     `final_diff` so pruned snapshots are never silently skipped.
-  3. **Optional structural checkpoints (`subagents.overseer.structuralCheckpoints: true`):**
-     adds an early **shape check** on the first mutating turn and routine **pre-ship final diff**
-     pauses on readable diffs even when the skeptic is clean or disabled.
-- **Parent-side skeptic (main session):** before `delegate`, `agent_runs({ action: "continue", prompt })`,
-  or high-impact shell commands (`gh pr merge`, `git push`, `git commit --no-verify`,
-  `git reset --hard`, `git clean -f`, `git branch -D`, `npm`/`pnpm`/`yarn publish`,
-  `wrangler deploy`, `chezmoi apply`), the skeptic
-  checks the proposed action against your chronological owner conversation, including completed
-  `ask_question` answers. The judge also receives bounded evidence from the active branch:
-  tool results, watcher verdicts, child reports, and recent assistant updates. Peer Intercom
-  messages appear separately with their native sender. Only your instructions can lift an owner
-  hold or waive a rule you set. If you require checks and review before merging, the latest
-  failure or pending result for the exact PR head can block the merge.
-  `contradicts_owner` and `dropped_constraint` findings must quote
-  verbatim both an owner instruction (from your chat messages or completed `ask_question` answers,
-  never assistant text) and the offending text in the proposed action; `bypass_protection`
-  findings (unauthorized `gh pr merge --admin`, `git commit --no-verify` / `-n`, or
-  `git push --no-verify`) require only the verbatim bypass text in the proposed action
-  (`ownerExcerpt` is optional). Blocking findings stop the tool call; non-blocking findings send
-  a quiet FYI note without blocking.
-- Completed skeptic calls count toward model usage in the session that made the call.
-  Delegated runs already record their own model usage in their child sessions.
-- Answer any pause with `agent_runs({ action: "continue", id })` (omit `prompt` to approve and
-  resume, or pass `prompt` to steer with corrections) or `agent_runs({ action: "stop", id })`.
+- **In the parent**, `delegate`, `agent_runs` continuations with a `prompt`, and `intercom`
+  sends go through immediately. The reviewer checks them in the background against your chat,
+  completed `ask_question` answers, and active `AGENTS.md` rules. A conflict with a binding
+  instruction or hold immediately steers the parent; minor issues arrive as quiet FYIs.
+  High-impact shell commands such as merges, pushes, publishes, and deploys **wait for review**
+  and can be blocked. Casual examples aren't instructions.
+- **In editing children**, the main review happens before the child finishes. Mid-run review
+  starts only after 12 turns that change files or 400 changed diff lines. The reviewer looks
+  for incomplete fixes, unnecessary safeguards, weakened tests, lost behavior, bugs, and
+  leftover artifacts. Blocking findings quote the diff and pause the child. Three consecutive
+  turns with tool errors or an unreadable final diff also pause it. An unrequested full local
+  CI run gets a quiet note. Read-only children skip diff checks but still catch error loops.
+
+Use the pause notice's `checkpointId` to answer:
+
+- **Approve:** `agent_runs({ action: "continue", id, checkpointId })` accepts the flagged state.
+- **Steer:** `agent_runs({ action: "continue", id, checkpointId, prompt })` requests corrections.
+  The flagged state stays rejected and must be reviewed again before the child can finish.
+
+A prompt without `checkpointId` queues behind an open pause and returns its details. See the
+[Overseer reference](docs/reference.md#overseer-mode) for the command list, automatic model
+order, worktree tracking, and optional routine checkpoints.
 
 ## Talk to agents
 

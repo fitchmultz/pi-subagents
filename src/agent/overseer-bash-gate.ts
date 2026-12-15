@@ -289,7 +289,7 @@ function hasGitCommitNoVerify(rest: readonly string[]): boolean {
 
 function hasFlagBeforeDoubleDash(
   args: readonly string[],
-  target: string,
+  targets: readonly string[],
   valueFlags: ReadonlySet<string>,
 ): boolean {
   let i = 0;
@@ -298,12 +298,18 @@ function hasFlagBeforeDoubleDash(
     if (arg === "--") {
       return false;
     }
-    if (arg === target) {
+    if (targets.includes(arg)) {
       return true;
     }
     i += valueFlags.has(arg) ? 2 : 1;
   }
   return false;
+}
+
+function hasGitFlag(flags: readonly string[], short: string, long?: string): boolean {
+  return flags.some(
+    (arg) => arg === long || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes(short)),
+  );
 }
 
 function isHighImpactGit(tokens: readonly string[]): boolean {
@@ -321,15 +327,19 @@ function isHighImpactGit(tokens: readonly string[]): boolean {
     return flags.includes("--hard");
   }
   if (sub === "clean") {
-    return flags.some(
-      (arg) =>
-        arg === "--force" || (arg.startsWith("-") && !arg.startsWith("--") && arg.includes("f")),
-    );
+    return hasGitFlag(flags, "f", "--force");
   }
   if (sub === "branch") {
-    return flags.includes("-D") || (flags.includes("--delete") && flags.includes("--force"));
+    return (
+      hasGitFlag(flags, "D") ||
+      (hasGitFlag(flags, "d", "--delete") && hasGitFlag(flags, "f", "--force"))
+    );
   }
   return false;
+}
+
+function isGhMerge(sub: string | undefined, action: string | undefined): boolean {
+  return (sub === "pr" || sub === "stack") && action === "merge";
 }
 
 function isHighImpactGh(tokens: readonly string[]): boolean {
@@ -337,8 +347,7 @@ function isHighImpactGh(tokens: readonly string[]): boolean {
   const sub = tokens[subIndex];
   const action = tokens[nextSubcommand(tokens, subIndex + 1, GH_VALUE_FLAGS)];
   return (
-    (sub === "pr" && action === "merge") ||
-    (sub === "release" && (action === "create" || action === "delete"))
+    isGhMerge(sub, action) || (sub === "release" && (action === "create" || action === "delete"))
   );
 }
 
@@ -381,7 +390,7 @@ function matchProtectionBypassCommand(cmd: string, cmdTokens: readonly string[])
       return hasGitCommitNoVerify(rest);
     }
     if (sub === "push") {
-      return hasFlagBeforeDoubleDash(rest, "--no-verify", GIT_PUSH_VALUE_FLAGS);
+      return hasFlagBeforeDoubleDash(rest, ["--no-verify"], GIT_PUSH_VALUE_FLAGS);
     }
     return false;
   }
@@ -389,9 +398,12 @@ function matchProtectionBypassCommand(cmd: string, cmdTokens: readonly string[])
     const subIndex = nextSubcommand(cmdTokens, 1, GH_VALUE_FLAGS);
     const actionIndex = nextSubcommand(cmdTokens, subIndex + 1, GH_VALUE_FLAGS);
     return (
-      cmdTokens[subIndex] === "pr" &&
-      cmdTokens[actionIndex] === "merge" &&
-      hasFlagBeforeDoubleDash(cmdTokens.slice(actionIndex + 1), "--admin", GH_MERGE_VALUE_FLAGS)
+      isGhMerge(cmdTokens[subIndex], cmdTokens[actionIndex]) &&
+      hasFlagBeforeDoubleDash(
+        cmdTokens.slice(actionIndex + 1),
+        ["--admin", "--admin=true"],
+        GH_MERGE_VALUE_FLAGS,
+      )
     );
   }
   return false;
@@ -775,7 +787,7 @@ export async function isHighImpactBash(command: string): Promise<boolean> {
 }
 
 /**
- * Reports whether a shell command invokes a real protection-bypass flag (`gh pr merge --admin`,
+ * Reports whether a shell command invokes a real protection-bypass flag (`gh pr/stack merge --admin`,
  * `git commit --no-verify` / `-n`, or `git push --no-verify`), ignoring quoted commit/PR bodies
  * and operands after `--` on valid Bash commands and failing closed (`true`) when the command
  * cannot be parsed as Bash.

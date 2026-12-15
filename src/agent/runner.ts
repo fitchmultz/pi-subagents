@@ -488,8 +488,8 @@ class Actor {
     ) {
       return "stale";
     }
-    // The durable command stays pending. Never steer an independent preflight wake.
-    if (work.baseline === undefined) {
+    // Keep guidance on disk during preflight and until a checkpoint is explicitly resolved.
+    if (work.baseline === undefined || this.sentinel.isPaused()) {
       return "pending";
     }
     return session.isIdle && work.wait === undefined ? "stale" : "accepted";
@@ -503,9 +503,6 @@ class Actor {
         this.run(launch);
         return;
       case "steer":
-        if (this.sentinel.steerPaused(command)) {
-          return;
-        }
         if (session.isIdle && this.work.kind === "running" && this.work.wait) {
           this.work.wait.guide(command.prompt);
           return;

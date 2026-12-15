@@ -84,7 +84,7 @@ export function checkpointKindLabel(escalation: Pick<Escalation, "kind">): strin
     case "shape_check":
       return "early shape check";
     case "skeptic":
-      return "skeptic flag";
+      return "reviewer flag";
     case "final_diff":
       return "final diff check";
     case "tool_errors":
@@ -216,7 +216,7 @@ export function inspectJudgeCheckpoints(
   return {
     checkpoints,
     lines: [
-      `Overseer checkpoints (${label}):`,
+      `Overseer reviews (${label}):`,
       ...checkpoints.map((entry) => `  ${formatTime(entry.at)}: ${formatCheckpointEntry(entry)}`),
     ],
   };

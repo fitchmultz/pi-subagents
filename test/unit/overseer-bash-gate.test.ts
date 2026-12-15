@@ -4,6 +4,38 @@ import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 
 nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () => {
+  nodeIt("gates stack merges and distinguishes actual admin overrides from operands", async () => {
+    for (const prefix of ["gh", "gh-personal", "gh-work -R owner/repo"]) {
+      const merge = `${prefix} stack merge`;
+      assert.equal(await isHighImpactBash(merge), true, merge);
+      assert.equal(await hasProtectionBypassFlag(merge), false);
+      assert.equal(await hasProtectionBypassFlag(`${merge} --admin`), true, merge);
+      assert.equal(await hasProtectionBypassFlag(`${merge} --body "--admin"`), false);
+      assert.equal(await hasProtectionBypassFlag(`${merge} -- --admin`), false);
+      assert.equal(await isHighImpactBash(`${prefix} stack view`), false);
+    }
+  });
+
+  nodeIt("gates force-deleting a branch, including clustered short options", async () => {
+    for (const flags of ["-df", "-fd", "-D", "-Dq", "--delete --force", "-d -f"]) {
+      assert.equal(await isHighImpactBash(`git branch ${flags} old`), true, flags);
+    }
+    assert.equal(await isHighImpactBash("git branch -rD origin/old"), true);
+    assert.equal(await isHighImpactBash("env git branch -qD old"), true);
+    for (const flags of ["-d", "-f", "-- -df", "-- -Dq", "--list feature/df"]) {
+      assert.equal(await isHighImpactBash(`git branch ${flags} old`), false, flags);
+    }
+  });
+
+  nodeIt("recognizes explicit true admin flags only in option position", async () => {
+    for (const merge of ["gh pr merge", "gh stack merge", "gh-personal stack merge"]) {
+      assert.equal(await hasProtectionBypassFlag(`${merge} 7 --admin=true`), true);
+      assert.equal(await hasProtectionBypassFlag(`${merge} 7 --admin=false`), false);
+      assert.equal(await hasProtectionBypassFlag(`${merge} --body --admin=true`), false);
+      assert.equal(await hasProtectionBypassFlag(`${merge} -- --admin=true`), false);
+    }
+  });
+
   nodeIt("unwraps env value-taking flags, assignments, -- delimiters, and env -S", async () => {
     for (const cmd of [
       "env -C /tmp git push --no-verify",

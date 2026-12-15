@@ -55,7 +55,7 @@ delegate({ model: "chatgpt-rotate/gpt-6.3-astra", persistent: true, prompt: "...
 Omit `thinking` and any `:thinking` suffix. The selected model must advertise
 persistent mode; unsupported hosts and models reject the request before launch.
 `persistent` defaults to false, even when forking a persistent parent. Overseer
-defaults never enable it and skeptics keep their fixed thinking levels.
+defaults never enable it, and the Overseer reviewer keeps its fixed thinking level.
 If the fork would copy a hosted reasoning deadline for the same model,
 pass `persistent: true` or use `context: "fresh"`.
 
@@ -123,12 +123,12 @@ project, display name, or a different session forked from its history.
 Live guidance keeps the child's active `readOnly`, `thinking`, `persistent`, and
 `cwd`. A settled continuation inherits these choices unless you override them.
 
-| Action     | Purpose                                                                                                                                     |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
-| `list`     | Page through the current native owner's saved-run metadata, without output previews.                                                        |
-| `inspect`  | Read one run's result and process/publication facts without waiting or interrupting.                                                        |
-| `continue` | Steer a live/paused child, approve a paused overseer checkpoint (omit `prompt`), or resume a settled child conversation as a new successor. |
-| `stop`     | Request termination (and release any active checkpoint pause); inspect the actual process outcome afterward.                                |
+| Action     | Purpose                                                                                                                      |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `list`     | Page through the current native owner's saved-run metadata, without output previews.                                         |
+| `inspect`  | Read one run's result and process/publication facts without waiting or interrupting.                                         |
+| `continue` | Steer a live child, answer an Overseer pause with `checkpointId`, or resume a settled child conversation as a new successor. |
+| `stop`     | Request termination (and release any active checkpoint pause); inspect the actual process outcome afterward.                 |
 
 All actions except `list` require `id`. Use IDs returned by the tools rather than
 infer them from display names. `list` returns at most 50 runs per page: running
@@ -640,154 +640,138 @@ separate authenticated bridge setup and coordinated companion migration.
 
 ## Overseer mode
 
-Overseer mode is off by default. Toggle it per session branch with `/overseer` (`/overseer on`, `/overseer off`, or `--overseer`)
-or configure defaults under `subagents.overseer` (`{ enabled, model, judge, structuralCheckpoints }`) in Pi settings.
-`structuralCheckpoints` defaults to `false` (skeptic findings, tool-error loops, and unacknowledged unreadable pre-ship diffs; set `true` to opt in to early `shape_check` and routine pre-ship `final_diff` pauses on readable diffs).
-`/overseer-model` sets an optional default child model (`inherit` by default, keeping normal `delegate` model/thinking inheritance unless a `provider/model[:thinking]` target is configured);
-`/overseer-judge` sets the grounded skeptic model (`auto`, `off`, or `provider/model[:thinking]`). Main-session
-tools remain unrestricted so the overseer can run scripts or apply small surgical edits directly.
-Changes from `/overseer`, `/overseer-judge`, or `/tree` sync immediately to `<run-base>/overseer.json`
-so running subagents and `agent_runs continue` successors pick up the live state:
-`/overseer off` stops new checkpoints and releases open pauses,
-and `/overseer-judge off` aborts/skips skeptic evaluations and releases open skeptic pauses while
-keeping structural checkpoints active when opted in. Both commands also cancel
-in-progress parent checks. Turning checks back on starts fresh with the next action.
+`/overseer` toggles the current session branch; `/overseer on` and `/overseer off` set it
+explicitly. The branch choice overrides the `--overseer` launch flag, which overrides
+`subagents.overseer.enabled` in Pi settings (default `false`).
 
-### Read-only children and free editing
+- `/overseer-reviewer` or `subagents.overseer.reviewer` selects the **Overseer reviewer**:
+  `auto` (default), `off`, or `provider/model[:thinking]`. `/overseer-judge` and
+  `subagents.overseer.judge` remain supported aliases.
+- `/overseer-model` or `subagents.overseer.model` sets the default **child** model. `inherit`
+  keeps normal `delegate` model and effort inheritance; `provider/model[:thinking]` overrides it.
+- `subagents.overseer.structuralCheckpoints` defaults to `false`. Set it to `true` for routine
+  diff pauses in addition to actionable findings.
 
-No delegation contract or file-glob allowlist is required.
+Editing children capture a lightweight worktree baseline at launch, even with Overseer off.
+Turn it on mid-run to review work already underway. Shared state in `<run-base>/overseer.json`
+keeps running children and successors up to date with the active session branch's settings,
+owner conversation, and standing rules, including after `/tree` or context rollover.
 
-- Pass `readOnly: true` on `delegate` for research, audits, review, or the recon phase of a lane
-  (later promotable with `readOnly: false` on `agent_runs continue`). File-editing tools
-  (`edit`, `write`, `replace_text`, `write_files`, `apply_patch`) are disabled for read-only
-  children, and git worktree snapshots and editing checkpoints (`shape_check`, `final_diff`,
-  skeptic) are skipped (3 consecutive tool-error turns still pause a stuck read-only child). Shell
-  commands are not OS-sandboxed.
-- Editing children work freely from the plain-English task prompt and standing rules (prefer
-  isolated worktrees). When overseer mode is enabled, `prepareLaunch` also snapshots the parent
-  session branch's chronological owner conversation (`ownerContext`, pairing short chat replies
-  with the preceding assistant prompt and including completed `ask_question` answers) so the
-  skeptic sees the owner's actual intent even on `context: "fresh"` launches or after context
-  rollover.
+`/overseer off` cancels checks and releases open pauses. `/overseer-reviewer off` cancels model
+reviews and releases pauses caused by reviewer findings. Automatic checks and any opted-in
+structural checkpoints stay active. Both commands cancel pending parent reviews.
 
-### Worktree checkpoints
+### Reviewer models
 
-Overseer follows the child's selected working directory, including `change_dir` within a tool
-batch. Each Git worktree has its own entry snapshot and last acknowledged checkpoint. Clean
-snapshots use the `HEAD` tree; dirty snapshots include untracked files through a private Git
-index. Pauses name the reviewed worktree and show only the changes since entry, a reset comparison
-base, or the last checkpoint there.
+`/overseer-reviewer auto` tries available models in this order, all at `medium` reasoning:
 
-For the full intended change, Overseer compares the current working tree to the merge base of
-`HEAD` and `branch.<currentBranch>.gh-merge-base`. If it cannot resolve a base, it labels the
-comparison “since entry; PR base unknown.” A restack resets the incremental comparison. During
-a merge or rebase, Overseer reports the intermediate state without judging it as a finished change.
-
-Default overseer triggers (`structuralCheckpoints: false`) pause only on actionable issues:
-
-1. **Grounded skeptic (`skeptic`), tool errors (`tool_errors`), & unreadable pre-ship diffs (`final_diff`):**
-   mid-flight, every `4` mutating turns or `120` changed diff lines since the last skeptic check
-   (and before settlement if unjudged edits remain), the skeptic receives the full intended patch,
-   the incremental focus when different, earlier checkpoint decisions, and delivered parent
-   guidance. It focuses on new hunks mid-run and the full change at settlement, pausing only when
-   it reports grounded `blocking: true` findings. Three consecutive turns with finalized tool
-   errors trigger a `tool_errors` pause listing the exact Pi turn entry IDs and call outcomes. If
-   the final diff is unreadable and unacknowledged (for example, a pruned snapshot), the child
-   still pauses pre-ship with `final_diff` so unreviewable worktree state is never silently skipped.
-
-Opting into `subagents.overseer.structuralCheckpoints: true` adds two routine diff pauses on
-readable diffs (and mid-run warnings on unacknowledged non-intermediate unreadable snapshots,
-reported as `shape_check` before the first shape check and `final_diff` afterward):
-
-2. **Early shape check (`shape_check`):** fires once per editing run on the first mutating turn
-   that modifies the working tree.
-3. **Pre-ship final diff (`final_diff`):** right before the child settles (`agent_before_settle`),
-   if unreviewed readable file changes exist since the last acknowledged checkpoint, the child
-   pauses even when the skeptic is clean or disabled. If no edits occurred since the previous
-   checkpoint, the child settles without double-pausing.
-
-### Grounded skeptic model and evidence rule
-
-With `/overseer-judge auto`, the skeptic tries available chat models via Pi's native
-`modelRegistry.streamSimple` in this order:
-
-1. `cloudflare-ai-gateway/claude-haiku-5-5:low` → `anthropic/claude-haiku-5-5:low`
+1. `cloudflare-ai-gateway/claude-haiku-5-5:medium` → `anthropic/claude-haiku-5-5:medium`
 2. `cloudflare-ai-gateway/gpt-6-luna:medium` → `openai/gpt-6-luna:medium`
 3. `google/gemini-3.8-flash:medium`
 4. `google/gemini-4-hydrogen:medium`
 
-With an explicit `provider/model[:thinking]` spec, it asks only that model. The request passes the
-full diff (never silently sliced client-side; provider context-limit errors fall back across `auto`
-candidates or record `judge-unavailable.json`) and exposes a `report_findings` tool validated with
+An explicit `provider/model[:thinking]` selection uses only that model. Completed reviews count
+toward model usage in the session that requested them. The request passes the full diff (never
+silently sliced client-side; provider context-limit errors fall back across `auto` candidates or
+record `judge-unavailable.json`) and exposes a `report_findings` tool validated with
 `@earendil-works/pi-schema` (falling back to structured JSON text if the model answers in text).
 `validateGroundedFindings` requires each finding to name a changed `file` and quote at least
-6 characters of changed text in `excerpt`. Quote verbatim from one or more consecutive `+` or
-`-` lines in that file's hunk. Additions and deletions count; diff markers and surrounding
-whitespace do not. Context lines cannot be quoted or skipped between changes. Ungrounded
-findings are dropped. In `why`, state the concrete failure or violated constraint.
+6 characters of changed text in `excerpt` verbatim from one or more consecutive `+` or `-` lines
+in that file's hunk (additions and deletions count; diff markers, surrounding whitespace, and
+context lines do not), stating the concrete failure or violated constraint in `why`. Ungrounded
+findings are dropped. If no model succeeds, the parent gets a warning and the action can proceed;
+a child records the unavailable review and continues with automatic checks.
 
-- Grounded `blocking: true` findings pause the child and quote each file, hunk line, and reason.
-- Grounded `blocking: false` findings (when no blocking findings exist) are written to
-  `overseer-notes.json` and delivered as non-blocking `[overseer-note]` heads-up messages without
-  pausing the child or waking an idle parent.
-- Every evaluated skeptic checkpoint (`ok`, `flagged`, `notes`, or `unavailable`, with counts and
-  any failed candidates) is appended to `judge-checkpoints.json` and surfaced in `agent_runs inspect`.
-  If all candidates fail, `judge-unavailable.json` is recorded and the child continues normally
-  (structural checkpoints still run when `structuralCheckpoints: true` is opted in, and
-  unacknowledged unreadable pre-ship diffs still pause).
+### Parent review
 
-### Parent-side skeptic
+The Overseer reviewer checks actions against the owner's chat messages, completed
+`ask_question` answers, and active `AGENTS.md` rules. It distinguishes requirements and
+explicit holds from examples or suggestions. Assistant prompts give short replies like “yes”
+context. Peer messages, tool results, and child reports cannot lift an owner hold or waive a rule.
 
-When `/overseer` is enabled and `/overseer-judge` is not `off`, the main session also runs a
-grounded skeptic `tool_call` check before:
+- **Background review:** `delegate`, `agent_runs({ action: "continue", id, prompt })`, and
+  `intercom` sends never wait for review. A grounded blocking conflict immediately steers the
+  parent so it can correct work already in flight. Minor findings arrive as quiet FYI notes.
+- **Blocking review:** the following high-impact commands run by `bash` or `background_command`
+  `action="start"` wait for a verdict before execution. A grounded blocking finding stops the call
+  and quotes the reason. Minor notes don't stop it.
+  - `gh pr merge`, `gh stack merge`, `gh release create`, `gh release delete`
+  - `git push`, `git commit --no-verify`, `git commit -n`, `git reset --hard`, `git clean -f`,
+    `git branch -D`, `git branch -df`
+  - `npm publish`, `pnpm publish`, `yarn publish`, `wrangler deploy`, `chezmoi apply`
 
-- `delegate` calls,
-- `agent_runs` `action="continue"` calls that carry a `prompt`, and
-- high-impact commands run by `bash` or `background_command` `action="start"`
-  (`gh pr merge`, `gh release create|delete`, `git push`, `git commit --no-verify` or
-  `git commit -n`, `git reset --hard`, `git clean -f`, `git branch -D`,
-  `npm|pnpm|yarn publish`, `wrangler deploy`, `chezmoi apply`).
+Promptless checkpoint approval, `background_command` `status` and `cancel`, and ordinary local
+commands (reads, searches, tests, local commits) skip the gate. A contradiction or dropped
+constraint must quote both the binding instruction and the offending action. An unauthorized
+protection bypass (such as `gh pr merge --admin`, `gh stack merge --admin`, `git commit --no-verify`,
+`git commit -n`, or `git push --no-verify`) must quote a real bypass flag in the action; it doesn't
+require a separate owner quote.
 
-Promptless checkpoint approval, `background_command` `status` and `cancel`, and ordinary
-local commands (reads, tests, searches, local commits) skip the check. Grounding rules in
-`validateParentFindings` depend on the finding kind:
+For checks, reviews, and unresolved threads, the reviewer uses the latest evidence for the
+exact PR or run and head commit. On Fitch Pi, a watcher completion can recover a missing
+verdict from the session's watcher log, even if the matching start was compacted. The log's
+last-write time determines freshness, not the arrival of a delayed notification. A process
+exit alone doesn't prove checks passed or identify the commit checked.
 
-- `contradicts_owner` and `dropped_constraint` require verbatim quotes of both an `ownerExcerpt`
-  (>= 6 chars) from the owner's own chat messages or completed (non-cancelled, non-timed-out)
-  `ask_question` answers — never from assistant text or peer messages — and an `actionExcerpt`
-  (>= 6 chars) from the proposed tool input.
-- `bypass_protection` (unauthorized `gh pr merge --admin`, `git commit --no-verify` / `-n`, or
-  `git push --no-verify`) requires the command and `actionExcerpt` to carry a real bypass flag
-  (verified via `hasProtectionBypassFlag`, ignoring quoted messages/bodies and operands after
-  `--` on valid Bash commands and failing closed on unparseable Bash syntax). Include
-  `ownerExcerpt`; it may be an empty string (`""`).
+### Child review
 
-Ungrounded findings are dropped automatically. The prompt pairs each owner turn with the
-immediately preceding assistant prompt to give short replies such as `a`, `yes`, and `both`
-context. It includes bounded verification evidence from the active branch, ahead of recent
-assistant updates. The judge uses the newest check, review, and thread results for the exact PR
-or run and head commit. On Fitch Pi, a watcher completion can recover the verdict from that
-session's watcher log if no terminal result is already visible. This works when the completion
-is kept but its matching start was compacted; the check recovers only the start's job details
-from the active branch. A process exit alone does not establish that checks passed or identify
-the commit that was checked. A verdict from disk uses the verified log's last-write time so
-a delayed completion notice does not make an earlier result look newer than a direct check.
-Identical verdicts from the same watcher are shown once; conflicting verdicts remain separate.
+Give editing children a plain-English assignment, preferably in isolated worktrees. No file-glob
+contract is required. `readOnly: true` disables file-editing tools and skips worktree snapshots
+and diff reviews. Shell commands are not OS-sandboxed. After completion, use `readOnly: false`
+on `agent_runs continue` to let the same child edit.
 
-Peer Intercom messages appear separately with their native sender. Peer messages, tool results,
-and child reports cannot lift an owner hold or waive review rules. Grounded `blocking: true`
-findings block the tool call with the quoted reason;
-non-blocking findings append an `[overseer-note]` without blocking; model unavailability fails
-open with a warning notification so the main session is never deadlocked.
+The main review happens **before settlement**. The reviewer checks the full intended change
+against the assignment, owner instructions, standing rules, and parent guidance. It looks for
+fixes that miss the root cause, unnecessary code or speculative safeguards, weakened tests,
+dropped behavior, bugs, and leftover artifacts. Mid-run review focuses on new hunks and runs
+only after **12 mutating turns or 400 changed diff lines** since the previous review.
+
+Each finding must name a changed file and quote at least six characters verbatim from that
+file's diff hunks. Ungrounded findings are discarded. Blocking findings pause the child with
+the file, excerpt, and reason. Minor findings arrive as quiet `[overseer-note]` messages
+without pausing the child or waking an idle parent. `agent_runs inspect` shows review outcomes
+(`ok`, `flagged`, `notes`, or `unavailable`) and failed model attempts.
+
+These automatic checks also run with the reviewer off:
+
+- **Tool errors:** three consecutive turns with finalized tool errors pause the child, even
+  in read-only mode. The notice lists the turn IDs and call outcomes.
+- **Unreadable final diff:** an unacknowledged diff that can't be read before settlement
+  pauses the child, for example when Git has pruned a snapshot.
+- **Unrequested local CI:** running `npm run ci`, `pnpm ci`, `yarn ci`, or `make ci` without
+  being asked sends a heads-up without pausing the child.
+
+Optional structural checkpoints add a `shape_check` pause on the first turn that changes the
+worktree and a `final_diff` pause for changes since the last approval, even if the reviewer
+found nothing or is off. An unchanged approved tree doesn't prompt a second pause.
+
+### Worktree checkpoints
+
+Overseer follows `change_dir`, even within a tool batch. Each Git worktree has its own entry
+snapshot and last approval. Clean snapshots use the `HEAD` tree; dirty snapshots include
+untracked files through a private Git index. Switching Git branches resets the comparison
+base without losing approvals for unchanged work across commit amends or new branch cuts.
+Before settlement, Overseer takes fresh snapshots of **every tracked worktree**, including
+ones the child has left.
+
+Pause notices name the worktree and show changes since entry, a new comparison base, or the
+last approval there. For the full intended change, Overseer uses the merge base of `HEAD` and
+`branch.<currentBranch>.gh-merge-base`, falling back to worktree entry if the base is unknown.
+During a merge or rebase it reports intermediate state without treating it as finished work.
 
 ### Answering a checkpoint pause
 
-Answer any pause with `agent_runs`:
+Use the `id` and `checkpointId` from the active pause notice. Only a matching `checkpointId`
+can approve or steer that pause:
 
-- **Approve and resume:** `agent_runs({ action: "continue", id })` (omit `prompt`). Advances the
-  watermark and releases the child without injecting extra steering text. On a `final_diff` pause,
-  the child immediately settles and completes.
-- **Steer with corrections:** `agent_runs({ action: "continue", id, prompt: "..." })`. Releases
-  the pause and delivers the steering prompt before the child's next model turn (including on
-  `final_diff`, where the child takes a corrective turn before settling).
-- **Stop:** `agent_runs({ action: "stop", id })`. Releases the pause and terminates the run.
+- **Approve:** `agent_runs({ action: "continue", id, checkpointId })`. Omit `prompt` to accept
+  the flagged state, advance the approval watermark, and resume without a new instruction.
+- **Steer:** `agent_runs({ action: "continue", id, checkpointId, prompt })`. Explain the
+  correction in `prompt`. The child resumes, but the flagged tree remains **rejected** and
+  must be reviewed again before settlement.
+- **Stop:** `agent_runs({ action: "stop", id })` releases the pause and requests termination.
+
+A routine steer without `checkpointId` queues behind an open pause and returns the active
+checkpoint details. It cannot dismiss a pause the parent hasn't seen. Delivery receipts are
+scoped to the active session branch, so switching branches with `/tree` surfaces open pauses
+there too.

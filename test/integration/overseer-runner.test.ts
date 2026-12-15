@@ -594,7 +594,9 @@ nodeTest(
     const notice = notifications({ sessionManager: run.manager }, run.base, run.launch.owner)
       .notices[0]?.message.content;
     assert.ok(
-      typeof notice === "string" && notice.includes(`paused in ${fs.realpathSync(worktree)}.`),
+      typeof notice === "string" &&
+        notice.includes(`in ${fs.realpathSync(worktree)}`) &&
+        notice.includes(`checkpointId: "${skepticEsc.id}"`),
     );
     assert.doesNotMatch(notice, /parent-only|extra\.ts/u);
     assert.deepEqual(skepticEsc.changedFiles, ["src/timer.ts"]);

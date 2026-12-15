@@ -196,7 +196,7 @@ function judgeUnavailableHint(
   const structuralNote = live.structuralCheckpoints
     ? "Structural checkpoints still ran."
     : "Structural checkpoints are disabled.";
-  return `\n[Overseer skeptic unavailable: no model evaluated the last changes (${unavailable.summary}). ${structuralNote}]`;
+  return `\n[Overseer reviewer unavailable: no model evaluated the last changes (${unavailable.summary}). ${structuralNote}]`;
 }
 
 /** Only interchangeable, complete successful reports may replace a wake. */
@@ -245,7 +245,7 @@ function notification(base: string, launch: Launch, result: Result): Completion 
   const telemetry = result.telemetry === undefined ? "" : ` [${telemetryText(result.telemetry)}]`;
   const live = activeOverseer(base, launch);
   const hint = judgeUnavailableHint(base, launch, live);
-  // Overseer's parent skeptic consumes child reports as separate evidence.
+  // The Overseer reviewer consumes child reports as separate evidence.
   const key = live.enabled ? undefined : reportKey(result, page);
   return {
     owner: launch.owner,
@@ -268,23 +268,20 @@ function notification(base: string, launch: Launch, result: Result): Completion 
 }
 
 function changeLines(escalation: Escalation): string[] {
-  const files = escalation.changedFiles.length > 0 ? escalation.changedFiles.join(", ") : "(none)";
-  const header = `Changes since ${escalation.since === "checkpoint" ? "last checkpoint" : escalation.since}:`;
-  const stat =
-    escalation.stat === undefined
-      ? `  ${files}`
-      : escalation.stat.replaceAll(/^(\S+)\t(\S+)\t/gmu, "  +$1 -$2 ");
+  const { changedFiles, diffExcerpt, diffCommand } = escalation;
+  const shown = changedFiles.slice(0, 6);
+  const more = changedFiles.length - shown.length;
+  const files = shown.length === 0 ? "(none)" : shown.join(", ");
+  const excerpt = diffCommand === undefined ? diffExcerpt : diffExcerpt.slice(0, 1000);
   return [
-    header,
-    stat,
-    escalation.diffExcerpt.trimEnd(),
-    escalation.diffCommand === undefined ? "" : `[Diff cut. Full diff: ${escalation.diffCommand}]`,
+    `Changed (${changedFiles.length} ${changedFiles.length === 1 ? "file" : "files"}): ${files}${more > 0 ? `, +${more} more` : ""}`,
+    excerpt.trimEnd(),
+    diffCommand === undefined ? "" : `Full diff: ${diffCommand}`,
   ];
 }
 
 function escalationNotice(launch: Launch, escalation: Escalation): Completion {
   const label = launch.name === undefined ? launch.id : `${launch.id} (${launch.name})`;
-  const steers = escalation.steers ?? 0;
   return {
     owner: launch.owner,
     id: `escalation:${escalation.id}`,
@@ -293,12 +290,10 @@ function escalationNotice(launch: Launch, escalation: Escalation): Completion {
       customType: "agent-escalation",
       display: true,
       content: [
-        `[Overseer checkpoint #${escalation.pauseNumber} - ${checkpointKindLabel(escalation)}] Run ${label} paused in ${escalation.reviewedWorktree ?? launch.cwd}.`,
-        escalation.comparisonBase === undefined ? "" : `Comparison: ${escalation.comparisonBase}`,
+        `[Overseer pause #${escalation.pauseNumber} (${escalation.id}) — ${checkpointKindLabel(escalation)}] Run ${label} in ${escalation.reviewedWorktree ?? launch.cwd}`,
         ...checkpointEvidenceLines(escalation),
         ...changeLines(escalation),
-        steers === 0 ? "" : `Earlier pauses answered with steering: ${steers}.`,
-        'Answer: `agent_runs` `action="continue"` (omit `prompt` to approve and continue, or pass `prompt` to steer with corrections) or `action="stop"`.',
+        `Answer: agent_runs({ action: "continue", id: "${launch.id}", checkpointId: "${escalation.id}" }) to approve, add prompt to steer, or action: "stop".`,
       ]
         .filter((line) => line.length > 0)
         .join("\n"),
@@ -322,7 +317,8 @@ function noteNotice(launch: Launch, note: OverseerNote): Completion {
       customType: "overseer-note",
       display: true,
       content: [
-        `[Overseer heads-up (non-blocking) - ${note.model}] Run ${label}:`,
+        `[Overseer reviewer heads-up (non-blocking) — ${note.model}] Run ${label}:`,
+        ...(note.summary === undefined ? [] : [note.summary]),
         ...formatFindingsLines(note.findings),
       ].join("\n"),
       details: {

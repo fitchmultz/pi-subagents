@@ -6,6 +6,8 @@ export const childToolHelp = {
   readOnly:
     "Disable file-editing tools and restrict notes to list, read, and search. Shell commands can still modify files.",
   prompt: "Steer or resume a child. Omit only to approve a paused Overseer checkpoint.",
+  checkpointId:
+    "Active Overseer pause checkpoint ID to approve or steer. Prevents routine steers from dismissing an unseen pause.",
   cwd: "Working directory for resuming a settled run.",
   editing:
     "On a settled run, pass false to enable editing tools or true to restrict them. Shell commands can still modify files.",
