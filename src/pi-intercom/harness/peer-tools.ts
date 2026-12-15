@@ -9,7 +9,13 @@ import {
 } from "../outbound-results.ts";
 import { resolveSendTarget } from "../outbound-target.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
-import { sendOptions, toolError, toolText, validateIntercomArguments } from "../tool-arguments.ts";
+import {
+  remoteLastError,
+  sendOptions,
+  toolError,
+  toolText,
+  validateIntercomArguments,
+} from "../tool-arguments.ts";
 import { failureDetails, type SendProgress } from "../tool-results.ts";
 import type { IntercomTransport } from "../transport.ts";
 import type { LastMessageResult, SendResult } from "../types.ts";
@@ -137,9 +143,7 @@ async function executeLast(
   try {
     const address = peer.devices.destination(params.to);
     if (address?.kind === "remote") {
-      return toolError(
-        `last is local-only. No history read. Run intercom(${JSON.stringify({ action: "last", to: address.name })}) on ${address.device}.`,
-      );
+      return remoteLastError(address, params);
     }
     const { name, suffix } = address ?? { name: params.to, suffix: "" };
     const target = (await resolveConnectedTarget(active, name, suffix)) ?? name;

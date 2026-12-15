@@ -228,7 +228,7 @@ function interruption(launch: Launch): Completion {
     message: {
       customType: "agent-completion",
       display: true,
-      content: `Agent run ${id}: interrupted. The child exited after admission without saving a result. Work may be partial; nothing was replayed. Check agent_runs inspect id=${id} before continuing.`,
+      content: `Child run ${id}: interrupted. The child exited after admission without saving a result. Work may be partial; nothing was replayed. Check agent_runs inspect id=${id} before continuing.`,
       // completed identifies a terminal notice in the native receipt index, not a saved Result.
       details: { owner, id, completed: true, status: "interrupted" },
     },

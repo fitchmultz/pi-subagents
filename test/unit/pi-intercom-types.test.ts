@@ -7,6 +7,7 @@ import { assertValid } from "../../src/shared/schema.ts";
 import { isLastMessageResult } from "../../src/pi-intercom/broker/last.ts";
 import { getSanitizedAssistantError } from "../../src/pi-intercom/message-format.ts";
 import { sendFailure } from "../../src/pi-intercom/outbound-results.ts";
+import { remoteLastError } from "../../src/pi-intercom/tool-arguments.ts";
 import { intercomSchema } from "../../src/pi-intercom/tool-schemas.ts";
 import {
   isAttachment,
@@ -257,6 +258,17 @@ nodeDescribe("pi-intercom wire validation", () => {
         false,
       );
     },
+  );
+});
+
+nodeIt("remote last retries keep the pinned entry, explicit zero offset and page size", () => {
+  const result = remoteLastError(
+    { name: "worker", device: "laptop" },
+    { action: "last", to: "worker@laptop", entryId: "earlier", offset: 0, limit: 32 },
+  );
+  assert.equal(
+    textAt(result.content),
+    'last is local-only. No history read. Run intercom({"action":"last","to":"worker","entryId":"earlier","offset":0,"limit":32}) on laptop.',
   );
 });
 

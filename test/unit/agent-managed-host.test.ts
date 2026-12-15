@@ -27,6 +27,7 @@ import {
   type Result,
 } from "../../src/agent/contracts.ts";
 import { prepareLaunch, type LaunchContext } from "../../src/agent/launch.ts";
+import { notifications } from "../../src/agent/notifications.ts";
 import { OwnershipLock } from "../../src/agent/ownership-lock.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import {
@@ -38,7 +39,7 @@ import {
   write,
 } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
-import { textAt } from "../support/assertions.ts";
+import { text, textAt } from "../support/assertions.ts";
 import { until } from "../support/observation-child.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
@@ -502,6 +503,7 @@ nodeTest(
     const sessionId = "bg-work-unmanaged";
     const base = ownerDirectory(getPiAgentDir(), sessionId);
     const host = await worker(t, sessionId);
+    fs.mkdirSync(path.dirname(host.sessionFile), { recursive: true });
     fs.writeFileSync(
       host.sessionFile,
       `${JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: "2026-01-01T00:00:00.000Z", cwd: process.cwd() })}\n`,
@@ -588,6 +590,16 @@ nodeTest(
       (await host.backgroundWork()).map((item) => item.id),
       [running.id],
       "the interruption remains pending until its own native receipt",
+    );
+    const { notices } = notifications(
+      { sessionManager: SessionManager.open(host.sessionFile) },
+      base,
+      sessionId,
+    );
+    assert.equal(notices.length, 1);
+    assert.match(
+      text(notices[0]?.message.content),
+      /^Child run run-live: interrupted\..*agent_runs inspect id=run-live/u,
     );
     fs.appendFileSync(
       host.sessionFile,

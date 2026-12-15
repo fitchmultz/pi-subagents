@@ -1,6 +1,6 @@
 ---
 name: pi-intercom
-description: "Discover eligible local, cross-device, Antigravity (agy), Claude Code, and Codex sessions, send immediate steering messages, publish workingOn claims, or read a peer's last completed response without waking it. Ships in the unified pi-subagents extension."
+description: "Discover eligible local, cross-device, Antigravity (agy), Claude Code, and Codex sessions, send steering messages, publish workingOn claims, or read a peer's last completed response without waking it. Ships in the unified pi-subagents extension."
 ---
 
 # Pi Intercom
@@ -35,12 +35,11 @@ loader, separate child supervisor tool, workflow UI, or topic registry.
    acknowledgements, thanks or receipts. Send only what the peer must act on or
    must know to avoid a mistake. When a message you receive needs no action, do
    not reply and do not restate it.
-   - `send`: immediate fire-and-forget steering; wakes a dormant or idle peer
-     immediately (starting a model turn) and steers a busy peer right after its
-     active tool boundary. Every message has this single steering behavior. When
-     you need an answer from a peer, send your question and end your turn (or
-     continue other work); the peer responds with `send` to the name or exact ID
-     in your inbound header.
+   - `send` requests steering. It wakes a dormant or idle peer and steers a busy
+     peer at its next tool boundary. Delivery waits through prompt preparation
+     or standalone compaction. When you need an answer from a peer, send your
+     question and end your turn (or continue other work); the peer responds
+     with `send` to the name or exact ID in your inbound header.
    - `last`: original last completed assistant text, without waking a local peer.
      Skip rows marked `no last reader`. Only `last` takes `entryId`, `offset` or `limit`;
      unpinned reads also report `Latest turn failed (<entryId>): <error>` when a
@@ -83,12 +82,15 @@ configured, a `device` list names the file and the keys to set.
 
 ## Delivery and paging
 
-Every `send` across Intercom has one delivery behavior: immediate steering. It
-wakes dormant or idle recipients immediately and delivers to busy recipients at
-their next tool boundary. (Remote Intercom bridge mailboxes that gate container
+During prompt preparation, Pi holds messages until the run starts, before the
+first model request. If preparation fails, queued messages can wake the idle
+peer. During a standalone `/compact`, delivery waits until compaction finishes
+or is cancelled.
+
+Remote Intercom bridge mailboxes that gate container
 wakes on a quota still store every message in the durable mailbox, and suppress
 the remote wake webhook only when a non-question note starts with `ACK`,
-`DUP-ACK`, `FYI`, `NOTE`, `RECEIPT`, or `NOWAKE`.)
+`DUP-ACK`, `FYI`, `NOTE`, `RECEIPT`, or `NOWAKE`.
 
 `last` returns a stable entry ID and offsets. Follow its exact next-page call to
 retrieve all text; offsets are UTF-16 code units, not bytes. Past the end you get

@@ -3383,9 +3383,18 @@ nodeTest("last is local-only and qualified self targets stay local", async (t) =
   const reader = await makeSession(t, "last-local", {
     config: { device: "home", otherDevices: ["far"] },
   });
-  const response = await executeIntercom(reader, { action: "last", to: "other@FAR" });
+  const response = await executeIntercom(reader, {
+    action: "last",
+    to: "other@FAR",
+    entryId: "prior",
+    offset: 120,
+    limit: 30,
+  });
   assert.equal(response.isError, true);
-  assert.match(text(response.content[0]?.text), /local.only/i);
+  assert.equal(
+    text(response.content[0]?.text),
+    'last is local-only. No history read. Run intercom({"action":"last","to":"other","entryId":"prior","offset":120,"limit":30}) on far.',
+  );
   const peer = await makeSession(t, "self-qualified");
   const local = await executeIntercom(reader, { action: "last", to: "self-qualified@HOME" });
   assert.equal(at(local, "details", "entryId"), null);

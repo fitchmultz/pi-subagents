@@ -23,18 +23,17 @@ Omitted cwd/model inherit the invoking session's effective selection. A supplied
 model must be available; there is no hidden alternate-model retry catalog.
 
 `thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
-It overrides parent effort for this child without changing the parent. It works
-with an omitted model or a literal model ID on both hosts. Unless a model suffix or
-Overseer default sets effort, the same model inherits the parent's effort. A different
-model uses its `modelThinkingLevels` setting, falling back to the parent's effort.
-Pi applies its native
-model-capability clamping; the launch receipt records the requested value, not
-proof of the child's effective effort.
+It overrides the thinking level for this child only, with an omitted model or a
+literal model ID on both hosts. If neither a model suffix nor an Overseer default
+sets `thinking`, the same model inherits the parent's level. A different model
+uses its `modelThinkingLevels` setting, falling back to the parent's level.
+Pi clamps `thinking` to the model's capabilities; the launch receipt records
+the requested level, not necessarily the child's effective level.
 
 On hosts exporting Pi's native `resolveModelReference`, `model` also accepts
 `provider/model:thinking` (for example `provider/model:low` or `provider/model:off`).
 The explicit suffix overrides inherited thinking for that child only. If both
-`thinking` and a suffix specify effort, they must match or the launch fails. Literal
+`thinking` and a suffix specify a level, they must match or the launch fails. Literal
 model IDs take precedence, including IDs containing colons or additional slashes;
 unknown IDs and invalid suffixes fail without fuzzy matching or another provider.
 Native resolution follows Pi's case-insensitive ID matching. Pi still applies the
@@ -53,10 +52,10 @@ autonomous GPT-6.3 Astra child with a budget managed by the host:
 delegate({ model: "chatgpt-rotate/gpt-6.3-astra", persistent: true, prompt: "..." });
 ```
 
-Omit `thinking` and any effort suffix. The selected model must advertise
+Omit `thinking` and any `:thinking` suffix. The selected model must advertise
 persistent mode; unsupported hosts and models reject the request before launch.
 `persistent` defaults to false, even when forking a persistent parent. Overseer
-defaults never enable it and skeptics keep their fixed effort.
+defaults never enable it and skeptics keep their fixed thinking levels.
 If the fork would copy a hosted reasoning deadline for the same model,
 pass `persistent: true` or use `context: "fresh"`.
 
@@ -66,7 +65,7 @@ historical tool calls and results; restricting a child's authority does not eras
 the parent's evidence. Use `context: "fork"` for a short same-model follow-up that
 needs the parent transcript (which can also reuse a warm prompt cache);
 switching models can lose that benefit. The launch receipt warns about
-cross-model forks and effort changes that may prevent cache reuse. Native Pi system/tool
+cross-model forks and changes to `thinking` that may prevent cache reuse. Native Pi system/tool
 instructions and applicable project resources still apply. Forking does not authorize
 nested delegation.
 Antigravity (`agy`) MCP sessions have no native Pi `.jsonl` journal to fork, so
@@ -77,10 +76,10 @@ A child can investigate and fix an issue in one assignment. For related work,
 continue the same child to reuse its conversation. If a report-only child needs
 to edit, wait for completion and use
 `agent_runs({ action: "continue", id, readOnly: false, prompt })`.
-Keep the same effort when possible on ChatGPT sign-in: changing `thinking`
+Keep the same `thinking` level when possible on ChatGPT sign-in: changing it
 can cause a cache miss even though the conversation is preserved.
 On Claude models that allow disabling thinking, switching to or from `off`
-changes the cached prompt even when other effort changes are supported.
+changes the cached prompt even when other changes to `thinking` are supported.
 
 A fork child has its own session id. Its session header also records, as
 `cacheSessionId`, the session id under which the copied conversation was sent to
@@ -163,7 +162,7 @@ a `readOnly: true` recon child into implementation, `true` to lock down editing)
 and `thinking` (for example raising `"low"` to `"high"`, with a non-blocking
 warning when the change may invalidate the prompt cache).
 Use `persistent: true` to switch a supported child to persistent mode.
-To switch back, pass `persistent: false`. This restores the saved effort unless
+To switch back, pass `persistent: false`. This restores the saved `thinking` level unless
 you also pass `thinking` to choose a new one. A public OpenAI server deadline can require
 persistent mode for the current context; start a fresh child in that case.
 An exhausted hosted deadline ends the run as failed. Continue in persistent
@@ -721,9 +720,11 @@ With an explicit `provider/model[:thinking]` spec, it asks only that model. The 
 full diff (never silently sliced client-side; provider context-limit errors fall back across `auto`
 candidates or record `judge-unavailable.json`) and exposes a `report_findings` tool validated with
 `@earendil-works/pi-schema` (falling back to structured JSON text if the model answers in text).
-`validateGroundedFindings` verifies in code that each finding's `file` is in the changed diff and
-its literal `excerpt` (>= 6 chars) appears verbatim inside that file's diff hunks; any ungrounded
-finding is dropped automatically so content-free pauses cannot happen.
+`validateGroundedFindings` requires each finding to name a changed `file` and quote at least
+6 characters of changed text in `excerpt`. Quote verbatim from one or more consecutive `+` or
+`-` lines in that file's hunk. Additions and deletions count; diff markers and surrounding
+whitespace do not. Context lines cannot be quoted or skipped between changes. Ungrounded
+findings are dropped. In `why`, state the concrete failure or violated constraint.
 
 - Grounded `blocking: true` findings pause the child and quote each file, hunk line, and reason.
 - Grounded `blocking: false` findings (when no blocking findings exist) are written to
@@ -742,12 +743,14 @@ grounded skeptic `tool_call` check before:
 
 - `delegate` calls,
 - `agent_runs` `action="continue"` calls that carry a `prompt`, and
-- high-impact `bash` commands (`gh pr merge`, `gh release create|delete`, `git push`,
-  `git commit --no-verify`, `git reset --hard`, `git clean -f`, `git branch -D`,
+- high-impact commands run by `bash` or `background_command` `action="start"`
+  (`gh pr merge`, `gh release create|delete`, `git push`, `git commit --no-verify` or
+  `git commit -n`, `git reset --hard`, `git clean -f`, `git branch -D`,
   `npm|pnpm|yarn publish`, `wrangler deploy`, `chezmoi apply`).
 
-Ordinary local commands (reads, tests, searches, local commits) skip the check. Grounding rules
-in `validateParentFindings` depend on the finding kind:
+Promptless checkpoint approval, `background_command` `status` and `cancel`, and ordinary
+local commands (reads, tests, searches, local commits) skip the check. Grounding rules in
+`validateParentFindings` depend on the finding kind:
 
 - `contradicts_owner` and `dropped_constraint` require verbatim quotes of both an `ownerExcerpt`
   (>= 6 chars) from the owner's own chat messages or completed (non-cancelled, non-timed-out)

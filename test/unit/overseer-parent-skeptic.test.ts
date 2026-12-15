@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
-import { isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
+import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 import {
   attachParentSkeptic,
   evaluateParentAction,
@@ -968,6 +968,10 @@ nodeDescribe("overseer parent-side skeptic classification and grounding", () => 
       assert.equal(bypass.blocking.length, 1);
       assert.equal(bypass.droppedUngrounded, 1);
 
+      assert.equal(await hasProtectionBypassFlag("git commit -n"), true);
+      assert.equal(await hasProtectionBypassFlag("git push --no-verify"), true);
+      assert.equal(await hasProtectionBypassFlag("git push -n"), false);
+
       // Quoted `--no-verify` / `--admin` inside commit messages or PR bodies must never ground `bypass_protection`.
       const quotedBypass = await validateParentFindings(
         {
@@ -1775,12 +1779,14 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
 
       const haiku = makeModel("cloudflare-ai-gateway", "claude-haiku-5-5", true);
       let seenPrompt = "";
+      let systemPrompt = "";
       let seenReasoning: unknown;
       const registry: SkepticModelRegistry = {
         getAvailable: () => [haiku],
         find: (provider, id) =>
           provider === haiku.provider && id === haiku.id ? haiku : undefined,
         streamSimple: (_model, context, options) => {
+          systemPrompt = context.systemPrompt ?? "";
           const first = context.messages[0];
           seenPrompt = typeof first?.content === "string" ? first.content : "";
           seenReasoning = options?.reasoning;
@@ -1834,6 +1840,11 @@ nodeDescribe("overseer parent-side skeptic tool_call gate", () => {
         ),
       );
       assert.equal(seenReasoning, "low");
+      assert.match(
+        systemPrompt,
+        /`git commit --no-verify`, `git commit -n`, or `git push --no-verify`/u,
+      );
+      assert.doesNotMatch(systemPrompt, /`git push -n`/u);
       assert.match(seenPrompt, /\[Owner answered ask_question\]/u);
       assert.match(seenPrompt, /Recent parent updates since last owner turn/u);
       assert.equal(blocked.block, true);

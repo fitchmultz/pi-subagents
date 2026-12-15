@@ -39,16 +39,16 @@ A child can investigate and fix an issue in one assignment. For related work,
 continue the same child to reuse its conversation. If a report-only child needs
 to edit, wait for completion and use
 `agent_runs({ action: "continue", id, readOnly: false, prompt })`.
-Keep the same effort when possible on ChatGPT sign-in: changing `thinking`
+Keep the same `thinking` level when possible on ChatGPT sign-in: changing it
 can cause a cache miss even though the conversation is preserved.
 
 Optional `cwd`, `model`, and `thinking` are explicit launch overrides; do not change
 global auth/model settings to implement an override. `thinking` accepts `off`,
-`minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Unless a suffix or
-Overseer default sets effort, the same model inherits the parent's effort.
-A different model uses its `modelThinkingLevels` setting, falling back to the parent's effort.
+`minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. If neither a suffix nor
+an Overseer default sets `thinking`, the same model inherits the parent's level.
+A different model uses its `modelThinkingLevels` setting, falling back to the parent's level.
 On Fitch Pi, any parent model can use `delegate({ model: "chatgpt-rotate/gpt-6.3-astra", persistent: true, prompt })`
-for autonomous work within the host's budget. Omit `thinking` and any effort suffix.
+for autonomous work within the host's budget. Omit `thinking` and any `:thinking` suffix.
 Children never inherit persistent mode from their parent.
 If a same-model fork would copy a hosted reasoning deadline, pass
 `persistent: true` or start a fresh child instead.
@@ -65,15 +65,17 @@ is opted in), and send non-blocking
 heads-up notes for minor smells. Read-only children skip git worktree snapshots while
 still catching tool-error loops. On the main session, the same grounded skeptic also
 checks `delegate`, steering prompts, and high-impact shell commands (PR merges, pushes,
-publishes, deploys, destructive git) against owner messages before execution, blocking
-only when it quotes both the owner's instruction and the offending action verbatim.
+publishes, deploys, destructive git) against owner messages before execution.
+Every block must quote the offending action. It must also quote the owner's
+instruction unless the action bypasses protection without authorization. In that
+case, the action quote must include the real bypass flag and `ownerExcerpt` may be empty.
 Omitted `model` inherits the parent model unless `/overseer-model` (or
 `subagents.overseer.model`) configures a default child model.
-Pi clamps the child's effort to its model capabilities without changing the parent.
+Pi clamps the child's `thinking` level to its model capabilities without changing the parent.
 `model:"provider/model:thinking"` uses Pi's native suffix resolver when the host
 exports it; a literal model ID wins before suffix parsing. Without that host API,
 use `thinking` with an omitted model or literal ID. If both the field and a native
-suffix supply effort, they must match. Never retry another model silently.
+suffix set `thinking`, they must match. Never retry another model silently.
 
 Every launch, continuation and guidance call returns a receipt; no tool waits for
 child completion. Continue useful independent work; when child evidence gates the
