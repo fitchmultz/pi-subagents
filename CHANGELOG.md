@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.122 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(overseer): redesign reviewer model, async swarm review, standing rules, and fenced checkpoints (#604) ([ff28d31](https://github.com/fitchmultz/pi-subagents/commit/ff28d31f0f4047ddc0e3a65b94b020cb3a9d5a2d))
+
+### What's Changed
+
+- feat(overseer): redesign reviewer model, async swarm review, standing rules, and fenced checkpoints by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/604
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.121...v0.52.122
+
 ## 0.52.121 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
