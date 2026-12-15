@@ -23,7 +23,7 @@ import { packageRoot } from "../../src/agent/host.ts";
 import { ParkedChildren } from "../../src/agent/parking.ts";
 import { ownerDirectory, write } from "../../src/agent/storage.ts";
 import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
-import { agyPeerId } from "../../src/pi-intercom/agy/paths.ts";
+import { agyPeerId, agyWakeFilePath } from "../../src/pi-intercom/agy/paths.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
@@ -262,9 +262,51 @@ function installFakeCodexCli(
   return { exe, log };
 }
 
-for (const harness of ["agy", "claude", "codex"] as const) {
+// Hold the native push until the test has inspected the uncommitted receipt.
+function holdIdlePush(dir: string, harness: "agy" | "codex", sessionId: string) {
+  const log = path.join(dir, "push.jsonl");
+  const release = path.join(dir, "release-push");
+  const exe = path.join(dir, "push.mjs");
+  writeFileSync(
+    exe,
+    `#!${process.execPath}
+import {appendFileSync,existsSync,readFileSync,watch} from "node:fs";
+const release=${JSON.stringify(release)};
+const watcher=watch(${JSON.stringify(dir)},()=>{
+  if (existsSync(release)) {
+    watcher.close();
+    process.exitCode=Number(readFileSync(release,"utf8"));
+  }
+});
+appendFileSync(${JSON.stringify(log)},JSON.stringify({argv:process.argv.slice(2)})+"\\n");
+`,
+    { mode: 0o755 },
+  );
+  if (harness === "agy") {
+    writeFileSync(
+      agyWakeFilePath(sessionId),
+      [
+        "ANTIGRAVITY_LS_ADDRESS=localhost:54321",
+        "ANTIGRAVITY_CSRF_TOKEN=fixture",
+        `ANTIGRAVITY_AGENTAPI_EXE=${exe}`,
+      ].join("\n"),
+      { mode: 0o600 },
+    );
+  } else {
+    process.env.PI_INTERCOM_CODEX_EXE = exe;
+  }
+  return { log, release };
+}
+
+for (const [harness, recovery] of [
+  ["agy", "hook"],
+  ["claude", "hook"],
+  ["codex", "hook"],
+  ["agy", "push"],
+  ["codex", "push"],
+] as const) {
   nodeTest(
-    `${harness} commits a queued child receipt only after the hook socket accepts the batch`,
+    `${harness} recovers a failed Stop through ${recovery} and commits the child receipt once`,
     async (t) => {
       const agentDir = isolatedAgent(t);
       if (harness === "codex") {
@@ -305,7 +347,7 @@ for (const harness of ["agy", "claude", "codex"] as const) {
               : { session_id: sessionId, hook_event_name: event, cwd: agentDir },
         });
       await hook(harness === "codex" ? "PreModelRequest" : "SessionStart");
-      await waitFor(async () => {
+      const queued = async () => {
         const status =
           hub instanceof AgyBridgeHub
             ? await hub.executeTool({ action: "status" }, { conversationId: sessionId }, undefined)
@@ -319,7 +361,15 @@ for (const harness of ["agy", "claude", "codex"] as const) {
                 })
               )?.result;
         return JSON.stringify(status).includes("Queued inbound messages: 1") ? true : undefined;
-      });
+      };
+      await waitFor(queued);
+      const observer = new IntercomClient();
+      deferCleanup(t, () => observer.disconnect());
+      await observer.connect({ cwd: agentDir, model: "fixture" }, "rollback-observer");
+      const push =
+        harness === "codex" || (harness === "agy" && recovery === "push")
+          ? holdIdlePush(agentDir, harness, sessionId)
+          : undefined;
       // Fail at the Writable boundary, after the real hub has serialized its admitted batch.
       const accepted = channel("net.server.socket");
       let failures = 0;
@@ -349,11 +399,31 @@ for (const harness of ["agy", "claude", "codex"] as const) {
       }
       assert.equal(failures, 1);
       assert.equal(failed, undefined);
-      assert.equal(existsSync(receipts), false);
-      const next = await hook("Stop");
-      assert.equal(next?.decision, harness === "agy" ? "continue" : "block");
-      assert.equal(text(next.reason).split("RETRY_HOOK_BATCH").length, 2);
+      await waitFor(async () =>
+        (await observer.listSessions()).find((row) => row.id === owner && row.status === "idle"),
+      );
+      if (push) {
+        const attempt = await waitFor(() => readJsonLines(push.log)[0], 3000);
+        const argv = attempt.argv;
+        assert.ok(Array.isArray(argv));
+        assert.equal(argv[0], harness === "agy" ? "agentapi" : "queue");
+        assert.ok(argv.includes(sessionId));
+        assert.equal(text(argv.at(-1)).split("RETRY_HOOK_BATCH").length, 2);
+        assert.equal(existsSync(receipts), false);
+        write(push.release, recovery === "push" ? 0 : 1);
+      }
+      if (recovery === "hook") {
+        await waitFor(queued);
+        assert.equal(existsSync(receipts), false);
+        const next = await hook("Stop");
+        assert.equal(next?.decision, harness === "agy" ? "continue" : "block");
+        assert.equal(text(next.reason).split("RETRY_HOOK_BATCH").length, 2);
+      }
+      await waitFor(() => (existsSync(receipts) ? true : undefined));
       assert.deepEqual(record(readJson(receipts)).completions, [launch.id]);
+      if (push) {
+        assert.equal(readJsonLines(push.log).length, 1);
+      }
       assert.deepEqual(await hook("Stop"), {});
     },
   );

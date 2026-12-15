@@ -135,7 +135,7 @@ export function additionalContextResponse(
   };
 }
 
-export function stopResponse(peer: ExternalPeer): HookDispatchOutcome {
+export function stopResponse(peer: ExternalPeer, retryIdleWake?: () => void): HookDispatchOutcome {
   const batch = peer.queue.take({ requireWake: true });
   if (!batch) {
     peer.setStatus("idle");
@@ -145,6 +145,9 @@ export function stopResponse(peer: ExternalPeer): HookDispatchOutcome {
   return {
     batch,
     response: { decision: "block", reason: batch.text },
-    onRollback: () => peer.setStatus("idle"),
+    onRollback: () => {
+      peer.setStatus("idle");
+      retryIdleWake?.();
+    },
   };
 }

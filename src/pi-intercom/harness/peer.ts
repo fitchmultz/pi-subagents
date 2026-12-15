@@ -772,6 +772,9 @@ export class ExternalPeer {
   }
 
   deliverQueuedWake(): void {
+    if (this.closed) {
+      return;
+    }
     const batch = this.inboundQueue.take({ requireWake: true });
     if (!batch) {
       return;

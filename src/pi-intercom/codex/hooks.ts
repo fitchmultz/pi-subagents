@@ -79,7 +79,7 @@ function handleStopEvent(
   if (title !== undefined) {
     peer.updateTitle(title);
   }
-  return stopResponse(peer);
+  return stopResponse(peer, () => peer.deliverQueuedWake());
 }
 
 function finishModelRequest(peer: ExternalPeer, input: CodexHookInput): void {

@@ -540,6 +540,13 @@ nodeTest(
     assert.equal(retry.batch?.text, "Quiet\n\n---\n\nWork");
     retry.batch.commit();
     assert.deepEqual(committed, ["quiet", "work"]);
+    peer.queue.enqueue("late", "Closed before rollback");
+    const pending = event("Stop");
+    assert.ok(pending.batch);
+    await peer.close();
+    pending.batch.rollback();
+    pending.onRollback?.();
+    assert.equal(deliveries.length, 1);
   },
 );
 

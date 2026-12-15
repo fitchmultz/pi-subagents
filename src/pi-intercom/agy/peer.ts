@@ -90,7 +90,13 @@ export class AgyPeer {
       this.peer.setStatus(outcome.status);
     }
     if (input.hookEventName === "Stop" && outcome.batch) {
-      return { ...outcome, onRollback: () => this.peer.setStatus("idle") };
+      return {
+        ...outcome,
+        onRollback: () => {
+          this.peer.setStatus("idle");
+          this.peer.deliverQueuedWake();
+        },
+      };
     }
     return outcome;
   }
