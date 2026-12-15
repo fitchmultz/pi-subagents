@@ -160,12 +160,23 @@ class CodexAppServerConnection {
     this.proc.once("exit", () => this.failAll(new Error("codex app-server exited")));
   }
 
-  private bumpIdleTimer(): void {
+  private clearIdleTimer(): void {
     if (this.idleTimer !== null) {
       clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleClose(): void {
+    this.clearIdleTimer();
+    if (this.closed || this.pending.size > 0) {
+      return;
     }
     this.idleTimer = setTimeout(() => {
-      this.close();
+      this.idleTimer = null;
+      if (this.pending.size === 0) {
+        this.close();
+      }
     }, IDLE_CLOSE_MS);
     this.idleTimer.unref();
   }
@@ -189,6 +200,7 @@ class CodexAppServerConnection {
     }
     this.pending.delete(parsed.id);
     entry.cleanup();
+    this.scheduleIdleClose();
     if (isRecord(parsed.error)) {
       entry.reject(new Error(nonEmptyString(parsed.error.message) ?? "codex app-server RPC error"));
       return;
@@ -201,10 +213,7 @@ class CodexAppServerConnection {
       return;
     }
     this.closed = true;
-    if (this.idleTimer !== null) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
+    this.clearIdleTimer();
     this.rl.close();
     for (const entry of this.pending.values()) {
       entry.cleanup();
@@ -218,7 +227,7 @@ class CodexAppServerConnection {
     if (this.closed) {
       return Promise.reject(new Error("codex app-server connection is closed"));
     }
-    this.bumpIdleTimer();
+    this.clearIdleTimer();
     const id = this.nextId;
     this.nextId += 1;
     const signal = AbortSignal.timeout(RPC_TIMEOUT_MS);
@@ -227,6 +236,7 @@ class CodexAppServerConnection {
         if (!this.pending.delete(id)) {
           return;
         }
+        this.scheduleIdleClose();
         reject(new Error(`codex app-server ${method} timed out`));
       };
       signal.addEventListener("abort", onAbort, { once: true });
@@ -240,6 +250,7 @@ class CodexAppServerConnection {
       } catch (error) {
         this.pending.delete(id);
         signal.removeEventListener("abort", onAbort);
+        this.scheduleIdleClose();
         reject(error instanceof Error ? error : new Error(String(error)));
       }
     });
