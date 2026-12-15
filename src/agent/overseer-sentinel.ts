@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
   AgentBeforeSettleEvent,
@@ -9,9 +10,11 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { WordPart } from "sh-syntax";
 import {
+  finalNotesSchema,
   overseerNotesSchema,
   type CheckpointKind,
   type Escalation,
+  type FinalNotes,
   type Launch,
   type OverseerNote,
   type OverseerNotes,
@@ -23,6 +26,13 @@ import type { TreeDelta } from "./overseer-diff.ts";
 import {
   ESCALATION_EXCERPT_CHARS,
   ReviewWorktrees,
+  mutates,
+  nestedDirectoryChange,
+  reportedDelta,
+  shouldRunSkeptic,
+  shouldSkipFinalPause,
+  unchangedRejection,
+  skepticEvidence,
   type WorktreeReview,
 } from "./overseer-worktree.ts";
 import {
@@ -38,22 +48,13 @@ import { EscalationPause, type EscalationAnswer, type SteerCommand } from "./ove
 import {
   evaluateLiveSkeptic,
   isJudgeDisabled,
+  ReviewerMemory,
   type LiveSkepticOutcome,
 } from "./overseer-skeptic.ts";
 import { activeOverseer, overseerUsageRecorder, readLiveOverseerContext } from "./overseer.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { read, runDirectory, write } from "./storage.ts";
 
-const MUTATING_TOOLS = new Set([
-  "edit",
-  "write",
-  "replace_text",
-  "write_files",
-  "apply_patch",
-  "bash",
-]);
-const SKEPTIC_TURN_INTERVAL = 12;
-const SKEPTIC_DIFF_DELTA = 400;
 const LOCAL_CI = /\b(?:npm|pnpm|yarn|make)\b[\s\S]*\bci\b/u;
 const REQUESTED_CI = /\b(?:npm\s+run|(?:pnpm|yarn)(?:\s+run)?|make|full)\s+ci\b(?![:-])/iu;
 const PROHIBITED_CI = new RegExp(
@@ -97,11 +98,10 @@ async function localCiSuite(command: string): Promise<string | undefined> {
   return undefined;
 }
 
-function mutates(name: string, input: Record<string, unknown> | undefined): boolean {
-  return MUTATING_TOOLS.has(name) || (name === "background_command" && input?.action === "start");
-}
-
-function turnMutated(event: TurnEndEvent): boolean {
+function turnMutated(event: TurnEndEvent, nestedMutation: boolean): boolean {
+  if (nestedMutation) {
+    return true;
+  }
   const calls = turnToolCalls(event);
   return event.toolResults.some(
     (result) =>
@@ -110,19 +110,12 @@ function turnMutated(event: TurnEndEvent): boolean {
   );
 }
 
-function nestedDirectoryChange(event: TurnEndEvent): boolean {
-  return event.toolResults.some(
-    (result) =>
-      result.nestedCalls?.calls.some(
-        (call) => call.name === "change_dir" && call.status === "ok",
-      ) === true,
-  );
-}
-
 interface RunSentinelState {
   readonly runId: string;
   readonly worktrees: ReviewWorktrees;
   readonly history: string[];
+  readonly priorFindings: ReviewerMemory;
+  readonly finalNotes: Map<string, FinalNotes["reviews"][number]>;
   shapeChecked: boolean;
   nestedMutation: boolean;
   readonly toolErrors: ToolErrorWindow;
@@ -161,6 +154,43 @@ const harnessExcludePaths = (base: string, launch: Launch): string[] => [
   path.dirname(launch.sessionFile),
 ];
 
+const finalNotesFile = (base: string, runId: string) =>
+  path.join(runDirectory(base, runId), "final-notes.json");
+
+export const readFinalNotes = (base: string, runId: string): FinalNotes["reviews"] =>
+  read(finalNotesFile(base, runId), finalNotesSchema)?.reviews ?? [];
+
+function clearFinalNotes(base: string, current: RunSentinelState): void {
+  current.worktrees.invalidatePendingReviews(current.finalNotes);
+  current.priorFindings.discardPendingNotes();
+  current.finalNotes.clear();
+  fs.rmSync(finalNotesFile(base, current.runId), { force: true });
+}
+
+function saveFinalNotes(
+  base: string,
+  current: RunSentinelState,
+  top: string,
+  outcome: LiveSkepticOutcome,
+): void {
+  if (outcome.kind === "verdict" && outcome.verdict.notes.length > 0) {
+    current.finalNotes.set(top, {
+      model: outcome.verdict.model,
+      findings: [...outcome.verdict.notes],
+    });
+  } else {
+    current.finalNotes.delete(top);
+  }
+  if (current.finalNotes.size === 0) {
+    clearFinalNotes(base, current);
+    return;
+  }
+  write(finalNotesFile(base, current.runId), {
+    version: 1,
+    reviews: [...current.finalNotes.values()],
+  } satisfies FinalNotes);
+}
+
 export const readOverseerNotes = (base: string, runId: string): OverseerNote[] =>
   read(path.join(runDirectory(base, runId), "overseer-notes.json"), overseerNotesSchema)?.notes ??
   [];
@@ -178,37 +208,6 @@ const shouldTriggerShapeCheck = (state: RunSentinelState, delta: TreeDelta): boo
 function reviewContext(base: string, launch: Launch) {
   const { ownerContext, standingRules } = readLiveOverseerContext(base) ?? launch;
   return { ownerContext, standingRules };
-}
-
-function unchangedRejection({ checkout, snapshot }: WorktreeReview): boolean {
-  return checkout.rejectedTree !== undefined && checkout.rejectedTree === snapshot.tree;
-}
-
-function alreadyJudged(review: WorktreeReview, final: boolean): boolean {
-  const { checkout, snapshot, focus } = review;
-  const previous = checkout.skeptic;
-  return (
-    checkout.rejectedTree === undefined &&
-    previous !== undefined &&
-    previous.tree === snapshot.tree &&
-    ((checkout.acknowledged && focus.files.length === 0) ||
-      (previous.from === checkout.seen.tree && (!final || previous.final)))
-  );
-}
-
-function shouldRunSkeptic(review: WorktreeReview, final: boolean): boolean {
-  const { full, focus, checkout } = review;
-  if (full.unreadable || (full.diff === "" && focus.diff === "") || focus.unreadable) {
-    return false;
-  }
-  if (alreadyJudged(review, final)) {
-    return false;
-  }
-  return (
-    final ||
-    checkout.turnsSinceAttempt >= SKEPTIC_TURN_INTERVAL ||
-    Math.abs(focus.lineCount - checkout.lastAttemptLines) >= SKEPTIC_DIFF_DELTA
-  );
 }
 
 function unavailableReason(delta: TreeDelta): string {
@@ -236,21 +235,6 @@ function structuralTurnPayload(
   return {
     kind: "shape_check",
     summary: `Early shape check: first substantive edits (${delta.files.length} file${plural}, ${delta.lineCount} diff lines).`,
-  };
-}
-
-/** A final warning about the intended change must describe that comparison, even
- * when the incremental patch since the last checkpoint is readable. */
-function reportedDelta(
-  review: WorktreeReview,
-  final: boolean | undefined,
-): { delta: TreeDelta; since: Escalation["since"] } {
-  if (final === true && review.full.unreadable) {
-    return { delta: review.full, since: review.snapshot.base === undefined ? "entry" : "base" };
-  }
-  return {
-    delta: review.focus,
-    since: review.checkout.acknowledged ? "checkpoint" : review.checkout.since,
   };
 }
 
@@ -367,6 +351,8 @@ export class OverseerSentinel {
       runId: launch.id,
       worktrees: new ReviewWorktrees(excludePaths, this.options.signal),
       history: [],
+      priorFindings: new ReviewerMemory(),
+      finalNotes: new Map(),
       shapeChecked: false,
       nestedMutation: false,
       toolErrors: new ToolErrorWindow(),
@@ -416,6 +402,9 @@ export class OverseerSentinel {
     payload: PausePayload,
     decision: "steered" | "approved",
   ): void {
+    if (review !== undefined && payload.findings !== undefined) {
+      current.priorFindings.remember(payload.findings, decision, review);
+    }
     current.history.push(
       review === undefined
         ? `#${current.pauses} ${payload.kind} ${decision} (read-only)`
@@ -438,6 +427,7 @@ export class OverseerSentinel {
   private releasePause(launch: Launch, review: WorktreeReview | undefined): void {
     if (isJudgeDisabled(this.options.base, launch)) {
       clearJudgeUnavailable(this.options.base, launch.id);
+      clearFinalNotes(this.options.base, this.ensureState(launch));
     }
     const checkout = review?.checkout;
     if (checkout !== undefined) {
@@ -461,6 +451,7 @@ export class OverseerSentinel {
     }
     const codeReview = payload.kind === "tool_errors" ? undefined : review;
     if (answer.verdict === "steered") {
+      clearFinalNotes(this.options.base, current);
       if (codeReview !== undefined) {
         current.worktrees.markRejected(codeReview);
       }
@@ -484,11 +475,17 @@ export class OverseerSentinel {
     final: boolean,
   ): Promise<LiveSkepticOutcome> {
     const live = activeOverseer(this.options.base, launch);
+    const current = this.ensureState(launch);
     if (!live.enabled || live.judge === "off") {
       clearJudgeUnavailable(this.options.base, launch.id);
+      clearFinalNotes(this.options.base, current);
       return { kind: "disabled" };
     }
-    const current = this.ensureState(launch);
+    const { changedFiles, diff, focus, sharedFiles } = skepticEvidence(
+      this.options.base,
+      launch,
+      review,
+    );
     const guidance = checkpointGuidance(ctx.sessionManager, launch, {
       baseline: this.options.activeRunBaseline(),
       admittedCorrections: current.admittedCorrections,
@@ -500,58 +497,56 @@ export class OverseerSentinel {
       ...reviewContext(this.options.base, launch),
       taskPrompt: launch.prompt,
       guidance,
-      changedFiles: [...new Set([...review.full.files, ...review.focus.files])],
-      diff: review.full.diff,
+      changedFiles,
+      diff,
       review: {
         description: `${review.top}; branch: ${review.snapshot.branch ?? "detached"}; base: ${review.base}; current tree: ${review.snapshot.tree ?? "unavailable"}`,
         final,
         history: current.history,
-        focus: review.focus.diff === review.full.diff ? undefined : review.focus.diff,
+        priorFindings: current.priorFindings.forWorktree(review.top),
+        tree: review.snapshot.tree,
+        sharedFiles,
+        focus,
       },
       failed: current.failedJudges,
       signal: ctx.signal,
     });
-    const { checkout } = review;
-    if (outcome.kind === "verdict" || outcome.kind === "unavailable") {
-      checkout.turnsSinceAttempt = 0;
-      checkout.lastAttemptLines = review.focus.lineCount;
-    }
-    if (outcome.kind === "verdict") {
-      checkout.skeptic = {
-        from: checkout.seen.tree,
-        tree: review.snapshot.tree,
-        final,
-      };
-    }
-    this.recordSkepticOutcome(launch, outcome);
+    this.recordSkepticOutcome(current, review, outcome, final);
     return outcome;
   }
 
-  private recordSkepticOutcome(launch: Launch, outcome: LiveSkepticOutcome): void {
-    if (outcome.kind === "disabled" || outcome.kind === "skipped") {
-      clearJudgeUnavailable(this.options.base, launch.id);
-      return;
+  private recordSkepticOutcome(
+    current: RunSentinelState,
+    review: WorktreeReview,
+    outcome: LiveSkepticOutcome,
+    final: boolean,
+  ): void {
+    const { base } = this.options;
+    const { runId, priorFindings } = current;
+    if (outcome.kind === "disabled") {
+      clearFinalNotes(base, current);
+    } else if (final) {
+      saveFinalNotes(base, current, review.top, outcome);
     }
     if (outcome.kind === "aborted") {
       return;
     }
-
-    recordJudgeCheckpoint(this.options.base, launch.id, outcome.checkpoint);
-    if (outcome.kind === "unavailable") {
-      recordJudgeUnavailable(this.options.base, launch.id, outcome.error);
+    if (outcome.kind === "disabled" || outcome.kind === "skipped") {
+      clearJudgeUnavailable(base, runId);
       return;
     }
-    clearJudgeUnavailable(this.options.base, launch.id);
-    if (outcome.verdict.blocking.length === 0 && outcome.verdict.notes.length > 0) {
-      appendOverseerNote(this.options.base, {
-        id: randomUUID(),
-        runId: launch.id,
-        owner: launch.owner,
-        at: Date.now(),
-        model: outcome.verdict.model,
-        findings: [...outcome.verdict.notes],
-      });
+    const { checkout } = review;
+    priorFindings.checkpoint += 1;
+    checkout.turnsSinceAttempt = 0;
+    checkout.lastAttemptLines = review.focus.lineCount;
+    recordJudgeCheckpoint(base, runId, outcome.checkpoint);
+    if (outcome.kind === "unavailable") {
+      recordJudgeUnavailable(base, runId, outcome.error);
+      return;
     }
+    clearJudgeUnavailable(base, runId);
+    priorFindings.remember(outcome.verdict.notes, final ? "noted" : "observed", review);
+    checkout.skeptic = { from: checkout.seen.tree, tree: review.snapshot.tree, final };
   }
 
   private async checkTurnDelta(
@@ -636,6 +631,10 @@ export class OverseerSentinel {
       return;
     }
     const current = this.ensureState(launch);
+    // A new turn means settlement was interrupted, e.g. by queued steering.
+    if (current.finalNotes.size > 0) {
+      clearFinalNotes(this.options.base, current);
+    }
     const toolErrorTurns = current.toolErrors.record(event);
     if (launch.readOnly === true) {
       if (toolErrorTurns !== undefined) {
@@ -643,7 +642,7 @@ export class OverseerSentinel {
       }
       return;
     }
-    const mutated = current.nestedMutation || turnMutated(event);
+    const mutated = turnMutated(event, current.nestedMutation);
     current.nestedMutation = false;
     if (toolErrorTurns !== undefined) {
       const active = await current.worktrees.reviewActive(executionCwd(pi, ctx));
@@ -710,31 +709,23 @@ export class OverseerSentinel {
     if (!shouldRunSkeptic(review, true)) {
       return undefined;
     }
+    this.ensureState(launch).priorFindings.discardPendingNotes(review.top);
     const outcome = await this.runSkeptic(launch, session, review, true);
     return outcome.kind === "verdict" && outcome.verdict.blocking.length > 0
       ? { model: outcome.verdict.model, findings: outcome.verdict.blocking }
       : undefined;
   }
 
-  private shouldSkipFinalPause(
-    review: WorktreeReview,
-    skeptic: { readonly model: string; readonly findings: readonly SkepticFinding[] } | undefined,
-    structuralCheckpoints: boolean,
-  ): boolean {
-    if (unchangedRejection(review) || skeptic !== undefined) {
-      return false;
-    }
-    if (review.focus.files.length === 0) {
-      return true;
-    }
-    if (review.focus.unreadable || review.full.unreadable) {
-      return review.checkout.unreadableAcknowledged(review.snapshot, true);
-    }
-    return !structuralCheckpoints;
-  }
-
   private canReview(launch: Launch): boolean {
-    return !this.options.isStopping() && activeOverseer(this.options.base, launch).enabled;
+    const live = activeOverseer(this.options.base, launch);
+    if (
+      this.state?.runId === launch.id &&
+      this.state.finalNotes.size > 0 &&
+      (!live.enabled || live.judge === "off")
+    ) {
+      clearFinalNotes(this.options.base, this.state);
+    }
+    return !this.options.isStopping() && live.enabled;
   }
 
   private structuralCheckpointsEnabled(launch: Launch): boolean {
@@ -748,7 +739,11 @@ export class OverseerSentinel {
   ): Promise<BoundaryResult | undefined> {
     const skeptic = await this.evaluateFinalSkeptic(launch, session, review);
     if (
-      this.shouldSkipFinalPause(review, skeptic, this.structuralCheckpointsEnabled(launch)) ||
+      shouldSkipFinalPause(
+        review,
+        skeptic !== undefined,
+        this.structuralCheckpointsEnabled(launch),
+      ) ||
       this.options.isStopping()
     ) {
       return undefined;
@@ -832,7 +827,7 @@ export class OverseerSentinel {
         await this.enter(pi, ctx);
       }
       if (mutates(event.toolName, event.input)) {
-        this.state?.worktrees.markActiveTouched();
+        this.state?.worktrees.markActiveTouched(event);
         // The outer result's bounded nestedCalls can omit calls or large arguments.
         if (event.parentToolCallId !== undefined) {
           this.ensureState(this.options.activeLaunch()).nestedMutation = true;

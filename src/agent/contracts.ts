@@ -82,6 +82,18 @@ export const skepticFindingSchema = obj(
 );
 export type SkepticFinding = Static<typeof skepticFindingSchema>;
 
+export interface PriorFinding extends Omit<SkepticFinding, "blocking"> {
+  readonly checkpoint: number;
+  readonly status: "observed" | "noted" | "approved" | "steered";
+  readonly tree: string | undefined;
+}
+
+export const finalNotesSchema = obj({
+  version: lit(1),
+  reviews: arr(obj({ model: str({ minLength: 1 }), findings: arr(skepticFindingSchema) })),
+});
+export type FinalNotes = Static<typeof finalNotesSchema>;
+
 export const checkpointKindSchema = oneOf(["shape_check", "skeptic", "final_diff", "tool_errors"]);
 export type CheckpointKind = Static<typeof checkpointKindSchema>;
 
@@ -151,7 +163,7 @@ export const escalationResolutionSchema = obj(
 );
 export type EscalationResolution = Static<typeof escalationResolutionSchema>;
 
-/** Non-blocking grounded findings published while the child continues working. */
+/** Immediate heads-up notices with their own delivery receipts. */
 export const overseerNoteSchema = obj(
   {
     id: str(),

@@ -156,7 +156,7 @@ function trimmed(value: string | undefined): string | undefined {
   return s !== undefined && s.length > 0 ? s : undefined;
 }
 
-function safeRealpath(target: string): string {
+export function safeRealpath(target: string): string {
   try {
     return fs.realpathSync.native(target);
   } catch {

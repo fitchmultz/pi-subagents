@@ -126,21 +126,29 @@ The current session branch's `/overseer on` or `/overseer off` takes precedence 
 `/overseer-reviewer` or
 `subagents.overseer.reviewer` selects the **Overseer reviewer**: `auto` (medium reasoning),
 `off`, or `provider/model[:thinking]`. `/overseer-judge` and `subagents.overseer.judge` are aliases.
+Overseer retries dropped streams and invalid JSON or schema errors once on the same model.
+Only permanent auth or model errors demote an `auto` reviewer for the child run or parent session.
 
 Delegate parallel work normally. `delegate`, `agent_runs continue` with a `prompt`, and
 `intercom send` don't wait for review. A blocking conflict with owner chat, completed
 `ask_question` answers, or binding `AGENTS.md` rules immediately steers the parent.
-Examples aren't rules. Non-blocking heads-ups wake an idle parent as a follow-up without
+Examples aren't rules. Parent-action heads-ups wake an idle parent immediately as a follow-up without
 pausing the child or interrupting a busy parent.
 High-impact shell commands such as merges, pushes, publishes, deploys,
-and destructive Git operations wait for review and can be blocked.
+and destructive Git operations wait for review and can be blocked. Standing repo rules can
+authorize `--admin` once required gates pass on the proposed head.
 
 Editing children capture a baseline at launch, so `/overseer on` works mid-run. Review focuses
-on the full change before settlement, including worktrees the child left. Mid-run review starts
-only after 12 mutating turns or 400 changed diff lines. Check quoted hunks for incomplete fixes,
-unnecessary code or safeguards, weakened tests, lost behavior, bugs, and leftover artifacts. Three
-consecutive tool-error turns or an unreadable final diff pause the child. Unrequested full
-local CI sends a non-blocking heads-up. Read-only children skip diff checks but still catch error loops.
+on the full change before settlement, including worktrees the child left. When children overlap
+in a worktree, review covers only files that child edited. The reviewer remembers noted,
+approved, and steered findings to avoid repeats and check requested fixes.
+
+Mid-run review starts only after 12 mutating turns or 400 changed diff lines. Only blocking
+findings pause the child; the completion notice lists each distinct observation once. Check quoted
+hunks for incomplete fixes, unnecessary code or safeguards, weakened tests, lost behavior, bugs,
+and leftover artifacts. Three consecutive tool-error turns or an unreadable final diff pause the
+child. Unrequested full local CI sends an immediate non-blocking heads-up. Read-only children
+skip diff checks but still catch error loops.
 
 Use the active pause notice's `checkpointId`, even after switching branches with `/tree`:
 

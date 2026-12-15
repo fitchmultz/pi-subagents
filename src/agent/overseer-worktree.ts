@@ -1,12 +1,115 @@
 import { execFile } from "node:child_process";
+import * as path from "node:path";
 import { promisify } from "node:util";
+import type { ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { isRecord, isUnknownArray } from "../shared/unknown.ts";
+import { launchSchema, type Launch, type Escalation } from "./contracts.ts";
+import { scopedPatch } from "./overseer-skeptic.ts";
+import { list, read, runDirectory } from "./storage.ts";
+import { readCanonicalResult } from "./usage.ts";
 import {
   captureSnapshot,
   diffSnapshots,
   rewrittenHead,
+  safeRealpath,
   type TreeDelta,
   type TreeSnapshot,
 } from "./overseer-diff.ts";
+
+const EDIT_TOOLS = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
+const SKEPTIC_TURN_INTERVAL = 12;
+const SKEPTIC_DIFF_DELTA = 400;
+
+export function mutates(name: string, input: Record<string, unknown> | undefined): boolean {
+  return (
+    EDIT_TOOLS.has(name) ||
+    name === "bash" ||
+    (name === "background_command" && input?.action === "start")
+  );
+}
+
+function editedPaths({ input, details, toolName }: ToolResultEvent): string[] {
+  if (isRecord(details) && isUnknownArray(details.modifiedFiles)) {
+    return details.modifiedFiles.filter((file) => typeof file === "string");
+  }
+  if (typeof input.path === "string") {
+    return [input.path];
+  }
+  if (isUnknownArray(input.files)) {
+    return input.files.flatMap((file) =>
+      isRecord(file) && typeof file.path === "string" ? [file.path] : [],
+    );
+  }
+  const patch = input.input ?? input.patch;
+  if (toolName !== "apply_patch" || typeof patch !== "string") {
+    return [];
+  }
+  return [...patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gmu)].map(
+    ([, file = ""]) => file.trim(),
+  );
+}
+
+function relativeToTop(top: string, target: string): string | undefined {
+  const rel = path.relative(top, target);
+  return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)
+    ? undefined
+    : rel.split(path.sep).join("/");
+}
+
+export function nestedDirectoryChange(event: TurnEndEvent): boolean {
+  return event.toolResults.some(
+    (result) =>
+      result.nestedCalls?.calls.some(
+        (call) => call.name === "change_dir" && call.status === "ok",
+      ) === true,
+  );
+}
+
+export function unchangedRejection({ checkout, snapshot }: WorktreeReview): boolean {
+  return checkout.rejectedTree !== undefined && checkout.rejectedTree === snapshot.tree;
+}
+
+function alreadyJudged(review: WorktreeReview, final: boolean): boolean {
+  const { checkout, snapshot, focus } = review;
+  const previous = checkout.skeptic;
+  return (
+    checkout.rejectedTree === undefined &&
+    previous !== undefined &&
+    previous.tree === snapshot.tree &&
+    (!final || previous.final) &&
+    ((checkout.acknowledged && focus.files.length === 0) || previous.from === checkout.seen.tree)
+  );
+}
+
+export function shouldRunSkeptic(review: WorktreeReview, final: boolean): boolean {
+  const { full, focus, checkout } = review;
+  if (full.unreadable || (full.diff === "" && focus.diff === "") || focus.unreadable) {
+    return false;
+  }
+  if (alreadyJudged(review, final)) {
+    return false;
+  }
+  return (
+    final ||
+    checkout.turnsSinceAttempt >= SKEPTIC_TURN_INTERVAL ||
+    Math.abs(focus.lineCount - checkout.lastAttemptLines) >= SKEPTIC_DIFF_DELTA
+  );
+}
+
+/** A final warning about the intended change must describe that comparison, even
+ * when the incremental patch since the last checkpoint is readable. */
+export function reportedDelta(
+  review: WorktreeReview,
+  final: boolean | undefined,
+): { delta: TreeDelta; since: Escalation["since"] } {
+  if (final === true && review.full.unreadable) {
+    return { delta: review.full, since: review.snapshot.base === undefined ? "entry" : "base" };
+  }
+  return {
+    delta: review.focus,
+    since: review.checkout.acknowledged ? "checkpoint" : review.checkout.since,
+  };
+}
 
 export const ESCALATION_EXCERPT_CHARS = 3000;
 
@@ -59,6 +162,7 @@ async function switchedHistory(
 }
 
 class Checkout {
+  readonly ownFiles = new Set<string>();
   snapshot: TreeSnapshot;
   lastReadable: TreeSnapshot;
   seen: TreeSnapshot;
@@ -103,6 +207,9 @@ class Checkout {
   ): Checkout {
     const replacement = new Checkout(cwd, next, entry, resetBase);
     replacement.touched = this.touched;
+    for (const file of this.ownFiles) {
+      replacement.ownFiles.add(file);
+    }
     if (next.tree === this.rejectedTree) {
       replacement.rejectedTree = this.rejectedTree;
     }
@@ -155,6 +262,69 @@ export interface WorktreeReview extends Selection {
   readonly focus: TreeDelta;
 }
 
+function sharedWorktree(base: string, launch: Launch, { top, checkout }: WorktreeReview): boolean {
+  return list(base).some((id) => {
+    if (id === launch.id) {
+      return false;
+    }
+    const sibling = read(path.join(runDirectory(base, id), "launch.json"), launchSchema);
+    if (
+      sibling === undefined ||
+      sibling.rootId === launch.rootId ||
+      relativeToTop(top, safeRealpath(sibling.cwd)) === undefined
+    ) {
+      return false;
+    }
+    // A PR-base diff can include earlier siblings' changes from before entry.
+    if (checkout.entry.tree !== checkout.intended.tree) {
+      return true;
+    }
+    const result = readCanonicalResult(base, sibling);
+    return result === undefined || result.endedAt > launch.createdAt;
+  });
+}
+
+export function shouldSkipFinalPause(
+  review: WorktreeReview,
+  blocking: boolean,
+  structuralCheckpoints: boolean,
+): boolean {
+  if (unchangedRejection(review) || blocking) {
+    return false;
+  }
+  if (review.focus.files.length === 0) {
+    return true;
+  }
+  if (review.focus.unreadable || review.full.unreadable) {
+    return review.checkout.unreadableAcknowledged(review.snapshot, true);
+  }
+  return !structuralCheckpoints;
+}
+
+export function skepticEvidence(
+  base: string,
+  launch: Launch,
+  review: WorktreeReview,
+): {
+  changedFiles: string[];
+  diff: string;
+  focus: string | undefined;
+  sharedFiles: number | undefined;
+} {
+  const { full, focus, checkout } = review;
+  const sharedFiles = sharedWorktree(base, launch, review) ? checkout.ownFiles.size : undefined;
+  const scoped = sharedFiles !== undefined && sharedFiles > 0;
+  const scope = (patch: string) => (scoped ? scopedPatch(patch, checkout.ownFiles) : patch);
+  const diff = scope(full.diff);
+  const delta = focus.diff === full.diff ? diff : scope(focus.diff);
+  const files = new Set([...full.files, ...focus.files]);
+  const changedFiles =
+    diff === "" && delta === ""
+      ? []
+      : [...files].filter((file) => !scoped || checkout.ownFiles.has(file));
+  return { changedFiles, diff, focus: delta === diff ? undefined : delta, sharedFiles };
+}
+
 /** Entry, acknowledged focus and reviewer verdicts belong to one worktree and comparison base. */
 export class ReviewWorktrees {
   private readonly checkouts = new Map<string, Checkout>();
@@ -199,11 +369,26 @@ export class ReviewWorktrees {
     return selected.checkout;
   }
 
-  markActiveTouched(): void {
-    const key = this.active?.key;
-    const checkout = key === undefined ? undefined : this.checkouts.get(key);
-    if (checkout !== undefined) {
-      checkout.touched = true;
+  markActiveTouched(event: ToolResultEvent): void {
+    const active = this.active;
+    if (active === undefined) {
+      return;
+    }
+    const checkout = this.checkouts.get(active.key);
+    if (checkout === undefined) {
+      return;
+    }
+    checkout.touched = true;
+    if (event.isError || event.input.preview === true || !EDIT_TOOLS.has(event.toolName)) {
+      return;
+    }
+    for (const file of editedPaths(event)) {
+      const absolute = path.resolve(active.cwd, file);
+      const target = path.join(safeRealpath(path.dirname(absolute)), path.basename(absolute));
+      const relative = relativeToTop(checkout.top, target);
+      if (relative !== undefined) {
+        checkout.ownFiles.add(relative);
+      }
     }
   }
 
@@ -307,6 +492,14 @@ export class ReviewWorktrees {
     const { checkout, snapshot } = review;
     checkout.rejectedTree = snapshot.tree;
     checkout.skeptic = undefined;
+  }
+
+  invalidatePendingReviews(notes: ReadonlyMap<string, unknown>): void {
+    for (const checkout of this.checkouts.values()) {
+      if (notes.has(checkout.top)) {
+        checkout.skeptic = undefined;
+      }
+    }
   }
 
   async acknowledge(review: WorktreeReview, final = false): Promise<void> {

@@ -21,7 +21,7 @@ import {
   judgeUnavailable,
 } from "./overseer-evidence.ts";
 import { readEscalation } from "./overseer-pause.ts";
-import { readOverseerNotes } from "./overseer-sentinel.ts";
+import { readFinalNotes, readOverseerNotes } from "./overseer-sentinel.ts";
 import { conversation, launchAt, list, read, runDirectory } from "./storage.ts";
 import { actor, type ActorIdentity } from "./process.ts";
 import { actorKey, localActorAlive } from "./actor-spawn.ts";
@@ -167,6 +167,24 @@ function judgeUnavailableHint(
   return `\n[Overseer reviewer unavailable: no model evaluated the last changes (${unavailable.summary}). ${structuralNote}]`;
 }
 
+function finalNotesHint(
+  base: string,
+  launch: Launch,
+  live: ReturnType<typeof activeOverseer>,
+): string {
+  const notes = live.enabled && live.judge !== "off" ? readFinalNotes(base, launch.id) : [];
+  return notes
+    .filter(({ findings }) => findings.length > 0)
+    .map(({ model, findings }) =>
+      [
+        "",
+        `[Overseer review notes (non-blocking) — ${model}]`,
+        ...formatFindingsLines(findings),
+      ].join("\n"),
+    )
+    .join("");
+}
+
 /** Only interchangeable, complete successful reports may replace a wake. */
 export function reportKey(
   result: Result | undefined,
@@ -213,6 +231,7 @@ function notification(base: string, launch: Launch, result: Result): Completion 
   const telemetry = result.telemetry === undefined ? "" : ` [${telemetryText(result.telemetry)}]`;
   const live = activeOverseer(base, launch);
   const hint = judgeUnavailableHint(base, launch, live);
+  const review = finalNotesHint(base, launch, live);
   // The Overseer reviewer consumes child reports as separate evidence.
   const key = live.enabled ? undefined : reportKey(result, page);
   return {
@@ -222,7 +241,7 @@ function notification(base: string, launch: Launch, result: Result): Completion 
       customType: "agent-completion",
       ...(key === undefined ? {} : { followUpKey: key }),
       display: true,
-      content: `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n${page?.text ?? ""}${more}${hint}\nNative journal: ${launch.sessionFile}`,
+      content: `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n${page?.text ?? ""}${more}${hint}${review}\nNative journal: ${launch.sessionFile}`,
       details: {
         owner: launch.owner,
         id: launch.id,
