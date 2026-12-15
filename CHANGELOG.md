@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.124 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(agent): restore explicit parallel-children batch trigger in delegate and Overseer (#606) ([ff65a96](https://github.com/fitchmultz/pi-subagents/commit/ff65a9670b85795f86ec656ad61e0266ab54226b))
+
+### What's Changed
+
+- fix(agent): restore explicit parallel-children batch trigger in delegate and Overseer by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/606
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.123...v0.52.124
+
 ## 0.52.123 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
