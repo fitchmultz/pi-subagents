@@ -310,6 +310,45 @@ function finding(file: string, excerpt: string, blocking = true) {
 }
 
 nodeDescribe("overseer-skeptic grounding and fallback", () => {
+  for (const sign of ["+", "-"]) {
+    for (const [shape, middle, matches] of [
+      ["blank", [sign], true],
+      ["whitespace-only", [`${sign}   `], true],
+      ["missing", [], false],
+      ["non-blank", [`${sign}const middle = 0;`], false],
+    ] as const) {
+      nodeIt(`checks a signed blank ${sign} against a ${shape} middle row`, () => {
+        const file = "src/module.ts";
+        const first = `${sign}const first = 1;`;
+        const second = `${sign}const second = 2;`;
+        const count = middle.length + 2;
+        const patch = [
+          `diff --git a/${file} b/${file}`,
+          `--- a/${file}`,
+          `+++ b/${file}`,
+          sign === "+" ? `@@ -0,0 +1,${count} @@` : `@@ -1,${count} +0,0 @@`,
+          first,
+          ...middle,
+          second,
+        ].join("\n");
+        const checked = validateGroundedFindings(
+          {
+            action: "flag",
+            findings: [finding(file, ` \n${first}\n${sign}\n${second}\n\t`), finding(file, sign)],
+          },
+          [file],
+          patch,
+        );
+        assert.ok(checked.ok);
+        assert.deepEqual(
+          checked.blocking.map((item) => item.excerpt),
+          matches ? ["const first = 1;\n\nconst second = 2;"] : [],
+        );
+        assert.equal(checked.droppedUngrounded, matches ? 1 : 2);
+      });
+    }
+  }
+
   for (const eol of ["\n", "\r\n"]) {
     nodeIt(
       `grounds signed and unsigned consecutive changes only within one ${eol === "\n" ? "LF" : "CRLF"} hunk`,

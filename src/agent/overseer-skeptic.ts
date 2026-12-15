@@ -256,7 +256,7 @@ function quotedLines(excerpt: string): QuotedLine[] {
     const line = raw.trim();
     const sign = /^[+-]/u.exec(line)?.[0];
     const text = sign === undefined ? line : line.slice(1).trim();
-    if (text !== "") {
+    if (sign !== undefined || text !== "") {
       lines.push({ sign, text });
     }
   }
@@ -274,7 +274,8 @@ function matchesAt(hunk: string, start: number, quote: readonly QuotedLine[]): b
     }
     const newline = hunk.indexOf("\n", offset);
     const end = newline === -1 ? hunk.length : newline;
-    if (!hunk.slice(offset + 1, end).includes(text)) {
+    const body = hunk.slice(offset + 1, end);
+    if (text === "" ? body.trim() !== "" : !body.includes(text)) {
       return false;
     }
     offset = end + 1;
