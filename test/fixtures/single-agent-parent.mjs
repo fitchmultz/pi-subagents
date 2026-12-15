@@ -4595,7 +4595,12 @@ try {
         "invalid-cwd-owner",
       ),
     );
-    assert.equal(result.isError, true, JSON.stringify(result));
+    if (phase === "cwd-invalid-missing-setter" || phase === "cwd-invalid-wrong-directory") {
+      assert.equal(result.isError, false, JSON.stringify(result));
+      assert.equal(runDetails(result).status, "failed", JSON.stringify(result));
+    } else {
+      assert.equal(result.isError, true, JSON.stringify(result));
+    }
     assert.equal(requests().length, 0, "incompatible cwd owner fails before provider dispatch");
     assert.match(JSON.stringify(result), /directory|cwd|CWD_OWNER_CONTROLLED_ERROR/i);
     if (phase === "cwd-invalid-missing-setter") {
