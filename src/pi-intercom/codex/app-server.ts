@@ -1,0 +1,425 @@
+import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { createInterface, type Interface as ReadlineInterface } from "node:readline";
+import type { Readable, Writable } from "node:stream";
+import { emptyExternalLastResult, sliceLastPage } from "../harness/delivery.ts";
+import { normalizeLine, previewText } from "../message-format.ts";
+import {
+  isLastMessageQuery,
+  LAST_MESSAGE_PAGE_LIMIT,
+  type LastMessageQuery,
+  type LastMessageResult,
+  type SessionInfo,
+} from "../types.ts";
+import { errorMessage, isRecord, isUnknownArray, MAX_TURN_ERROR_LENGTH } from "../validation.ts";
+import { resolveCodexExecutable } from "./wake.ts";
+
+const RPC_TIMEOUT_MS = 10_000;
+const IDLE_CLOSE_MS = 5000;
+const MISSING_CODEX_ENTRY_ERROR =
+  "Requested completed assistant response is not in the Codex thread history.";
+
+export function defaultCodexHome(): string {
+  const configured = process.env.CODEX_HOME;
+  return configured !== undefined && configured !== "" ? configured : join(homedir(), ".codex");
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+function extractTurnError(errorValue: unknown): string {
+  if (typeof errorValue === "string" && errorValue.trim() !== "") {
+    return previewText(errorValue, MAX_TURN_ERROR_LENGTH) ?? "assistant turn failed";
+  }
+  if (isRecord(errorValue)) {
+    const candidate =
+      nonEmptyString(errorValue.message) ??
+      nonEmptyString(errorValue.error) ??
+      nonEmptyString(errorValue.codexErrorInfo);
+    if (candidate !== undefined) {
+      return previewText(candidate, MAX_TURN_ERROR_LENGTH) ?? "assistant turn failed";
+    }
+  }
+  return "assistant turn failed";
+}
+
+function extractAgentMessageFromItems(items: unknown): string | undefined {
+  if (!isUnknownArray(items)) {
+    return undefined;
+  }
+  let unphased: string | undefined;
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (!isRecord(item) || item.type !== "agentMessage" || item.phase === "commentary") {
+      continue;
+    }
+    const text = nonEmptyString(item.text);
+    if (text === undefined) {
+      continue;
+    }
+    if (item.phase === "final_answer") {
+      return text;
+    }
+    unphased ??= text;
+  }
+  return unphased;
+}
+
+export interface CodexTurnScanState {
+  readonly sawCompleted: boolean;
+  readonly latestTurnError?: { readonly entryId: string; readonly error: string } | undefined;
+}
+
+export interface CodexTurnScanResult extends CodexTurnScanState {
+  readonly matched?: { readonly entryId: string; readonly text: string } | undefined;
+}
+
+type ClassifiedCodexTurn =
+  | { readonly kind: "failed"; readonly entryId: string; readonly error: string }
+  | { readonly kind: "completed"; readonly entryId: string; readonly text: string };
+
+function classifyCodexTurn(turn: unknown): ClassifiedCodexTurn | undefined {
+  if (!isRecord(turn)) {
+    return undefined;
+  }
+  const turnId = nonEmptyString(turn.id);
+  if (turnId === undefined) {
+    return undefined;
+  }
+  if (turn.status === "failed") {
+    return { kind: "failed", entryId: turnId, error: extractTurnError(turn.error) };
+  }
+  if (turn.status !== "completed") {
+    return undefined;
+  }
+  const text = extractAgentMessageFromItems(turn.items);
+  return text === undefined ? undefined : { kind: "completed", entryId: turnId, text };
+}
+
+/**
+ * Inspects a newest-first page of Codex `thread/turns/list` records, skipping commentary items and
+ * surfacing a newer failed turn's error when no requested `entryId` is pinned.
+ */
+export function scanCodexTurnPage(
+  turns: readonly unknown[],
+  requestedEntryId: string | undefined,
+  previous: CodexTurnScanState = { sawCompleted: false },
+): CodexTurnScanResult {
+  let sawCompleted = previous.sawCompleted;
+  let latestTurnError = previous.latestTurnError;
+  for (const raw of turns) {
+    const turn = classifyCodexTurn(raw);
+    if (!turn) {
+      continue;
+    }
+    if (turn.kind === "failed") {
+      if (requestedEntryId === undefined && !sawCompleted && latestTurnError === undefined) {
+        latestTurnError = { entryId: turn.entryId, error: turn.error };
+      }
+      continue;
+    }
+    sawCompleted = true;
+    if (requestedEntryId === undefined || turn.entryId === requestedEntryId) {
+      return { matched: { entryId: turn.entryId, text: turn.text }, sawCompleted, latestTurnError };
+    }
+  }
+  return { sawCompleted, latestTurnError };
+}
+
+interface PendingRpc {
+  readonly resolve: (value: unknown) => void;
+  readonly reject: (error: Error) => void;
+  readonly cleanup: () => void;
+}
+
+class CodexAppServerConnection {
+  private readonly proc: ChildProcessByStdio<Writable, Readable, null>;
+  private readonly rl: ReadlineInterface;
+  private readonly pending = new Map<number, PendingRpc>();
+  private nextId = 1;
+  private closed = false;
+  private idleTimer: NodeJS.Timeout | null = null;
+  private readonly onClose: () => void;
+
+  constructor(codexHome: string, onClose: () => void) {
+    this.onClose = onClose;
+    this.proc = spawn(resolveCodexExecutable(), ["app-server"], {
+      stdio: ["pipe", "pipe", "ignore"],
+      env: {
+        ...process.env,
+        ...(codexHome !== "" ? { CODEX_HOME: codexHome } : {}),
+      },
+    });
+    this.proc.stdin.on("error", (error) => this.close(error));
+    this.proc.stdout.on("error", (error) => this.close(error));
+    this.rl = createInterface({ input: this.proc.stdout });
+    this.rl.on("line", (line) => this.handleLine(line));
+    this.proc.once("error", (error) => this.close(error));
+    this.proc.once("exit", () => this.failAll(new Error("codex app-server exited")));
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleTimer !== null) {
+      clearTimeout(this.idleTimer);
+      this.idleTimer = null;
+    }
+  }
+
+  private scheduleIdleClose(): void {
+    this.clearIdleTimer();
+    if (this.closed || this.pending.size > 0) {
+      return;
+    }
+    this.idleTimer = setTimeout(() => {
+      this.idleTimer = null;
+      if (this.pending.size === 0) {
+        this.close();
+      }
+    }, IDLE_CLOSE_MS);
+    this.idleTimer.unref();
+  }
+
+  private handleLine(line: string): void {
+    if (line.trim() === "") {
+      return;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!isRecord(parsed) || typeof parsed.id !== "number") {
+      return;
+    }
+    const entry = this.pending.get(parsed.id);
+    if (!entry) {
+      return;
+    }
+    this.pending.delete(parsed.id);
+    entry.cleanup();
+    this.scheduleIdleClose();
+    if (isRecord(parsed.error)) {
+      entry.reject(new Error(nonEmptyString(parsed.error.message) ?? "codex app-server RPC error"));
+      return;
+    }
+    entry.resolve(parsed.result);
+  }
+
+  private failAll(error: Error): void {
+    if (this.closed) {
+      return;
+    }
+    this.closed = true;
+    this.clearIdleTimer();
+    this.rl.close();
+    for (const entry of this.pending.values()) {
+      entry.cleanup();
+      entry.reject(error);
+    }
+    this.pending.clear();
+    this.onClose();
+  }
+
+  request(method: string, params: Readonly<Record<string, unknown>>): Promise<unknown> {
+    if (this.closed) {
+      return Promise.reject(new Error("codex app-server connection is closed"));
+    }
+    this.clearIdleTimer();
+    const id = this.nextId;
+    this.nextId += 1;
+    const signal = AbortSignal.timeout(RPC_TIMEOUT_MS);
+    return new Promise((resolve, reject) => {
+      const onAbort = () => {
+        if (!this.pending.delete(id)) {
+          return;
+        }
+        this.scheduleIdleClose();
+        reject(new Error(`codex app-server ${method} timed out`));
+      };
+      signal.addEventListener("abort", onAbort, { once: true });
+      this.pending.set(id, {
+        resolve,
+        reject,
+        cleanup: () => signal.removeEventListener("abort", onAbort),
+      });
+      try {
+        this.proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      } catch (error) {
+        this.pending.delete(id);
+        signal.removeEventListener("abort", onAbort);
+        this.scheduleIdleClose();
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    });
+  }
+
+  notify(method: string, params?: Readonly<Record<string, unknown>>): void {
+    if (this.closed) {
+      return;
+    }
+    try {
+      const payload =
+        params === undefined ? { jsonrpc: "2.0", method } : { jsonrpc: "2.0", method, params };
+      this.proc.stdin.write(`${JSON.stringify(payload)}\n`);
+    } catch {
+      // Ignore write failures on shutting down child.
+    }
+  }
+
+  close(error?: Error): void {
+    this.failAll(error ?? new Error("codex app-server connection closed"));
+    this.proc.stdin.destroy();
+    if (this.proc.exitCode === null && this.proc.signalCode === null) {
+      this.proc.kill("SIGTERM");
+    }
+  }
+}
+
+/**
+ * Lazy pool of documented `codex app-server` stdio clients keyed by `CODEX_HOME`, used for
+ * `thread/read` (titles) and `thread/turns/list` (zero-turn `last` replies) without touching
+ * Codex's private SQLite or rollout files.
+ */
+export class CodexAppServerPool {
+  private readonly connections = new Map<string, Promise<CodexAppServerConnection>>();
+  private readonly active = new Map<string, CodexAppServerConnection>();
+
+  private getConnection(codexHome: string): Promise<CodexAppServerConnection> {
+    const existing = this.connections.get(codexHome);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const conn = new CodexAppServerConnection(codexHome, () => {
+      if (this.active.get(codexHome) === conn) {
+        this.active.delete(codexHome);
+        this.connections.delete(codexHome);
+      }
+    });
+    this.active.set(codexHome, conn);
+    const ready = conn
+      .request("initialize", {
+        clientInfo: { name: "pi-intercom", version: "1.0" },
+        capabilities: { experimentalApi: true },
+      })
+      .then(() => {
+        conn.notify("initialized");
+        return conn;
+      })
+      .catch((error: unknown) => {
+        conn.close();
+        throw error;
+      });
+    this.connections.set(codexHome, ready);
+    return ready;
+  }
+
+  async readThreadTitle(
+    threadId: string,
+    codexHome: string = defaultCodexHome(),
+  ): Promise<string | undefined> {
+    try {
+      const conn = await this.getConnection(codexHome);
+      const result = await conn.request("thread/read", { threadId });
+      if (!isRecord(result) || !isRecord(result.thread)) {
+        return undefined;
+      }
+      const raw = nonEmptyString(result.thread.name) ?? nonEmptyString(result.thread.preview);
+      return normalizeLine(raw);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async scanTurns(
+    codexHome: string,
+    threadId: string,
+    requestedEntryId: string | undefined,
+  ): Promise<
+    | { readonly kind: "ok"; readonly scan: CodexTurnScanResult }
+    | { readonly kind: "incomplete"; readonly error: string }
+  > {
+    let scan: CodexTurnScanResult = { sawCompleted: false };
+    let cursor: string | undefined;
+    const seenCursors = new Set<string>();
+    const conn = await this.getConnection(codexHome);
+    for (;;) {
+      const result = await conn.request("thread/turns/list", {
+        threadId,
+        sortDirection: "desc",
+        itemsView: "full",
+        ...(cursor !== undefined ? { cursor } : {}),
+      });
+      if (!isRecord(result) || !isUnknownArray(result.data)) {
+        return { kind: "incomplete", error: "Codex app-server returned an unexpected turn list." };
+      }
+      scan = scanCodexTurnPage(result.data, requestedEntryId, scan);
+      if (scan.matched !== undefined) {
+        return { kind: "ok", scan };
+      }
+      cursor = nonEmptyString(result.nextCursor);
+      if (cursor === undefined) {
+        return { kind: "ok", scan };
+      }
+      if (seenCursors.has(cursor)) {
+        return {
+          kind: "incomplete",
+          error: "Codex app-server repeated a turn-list pagination cursor.",
+        };
+      }
+      seenCursors.add(cursor);
+    }
+  }
+
+  async readLastMessage(options: {
+    readonly threadId: string;
+    readonly codexHome?: string | undefined;
+    readonly session: SessionInfo;
+    readonly query: LastMessageQuery;
+  }): Promise<LastMessageResult> {
+    if (!isLastMessageQuery(options.query)) {
+      return { error: "Invalid last-message query." };
+    }
+    let outcome: Awaited<ReturnType<CodexAppServerPool["scanTurns"]>>;
+    try {
+      outcome = await this.scanTurns(
+        options.codexHome ?? defaultCodexHome(),
+        options.threadId,
+        options.query.entryId,
+      );
+    } catch (error) {
+      return { error: `Could not read Codex thread history: ${errorMessage(error)}` };
+    }
+    if (outcome.kind === "incomplete") {
+      return { error: outcome.error };
+    }
+    const { scan } = outcome;
+    if (scan.matched !== undefined) {
+      return sliceLastPage({
+        session: options.session,
+        entryId: scan.matched.entryId,
+        fullText: scan.matched.text,
+        offset: options.query.offset ?? 0,
+        limit: options.query.limit ?? LAST_MESSAGE_PAGE_LIMIT,
+        latestTurnError: scan.latestTurnError,
+      });
+    }
+    return emptyExternalLastResult({
+      session: options.session,
+      entryId: options.query.entryId,
+      missingError: MISSING_CODEX_ENTRY_ERROR,
+      latestTurnError: scan.latestTurnError,
+    });
+  }
+
+  closeAll(): void {
+    const active = Array.from(this.active.values());
+    this.active.clear();
+    this.connections.clear();
+    for (const conn of active) {
+      conn.close();
+    }
+  }
+}

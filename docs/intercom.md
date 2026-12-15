@@ -815,9 +815,8 @@ and `agent_runs` via stdio MCP.
   immediately without requiring Channels or telemetry changes; user prompts and
   `SessionEnd` cancel the waiter cleanly with exit `0`.
 - **Zero-turn `last`**: Serves `intercom({ action: "last", to: "<claude>" })`
-  from Claude Code's session transcript `.jsonl` (handling split assistant
-  records, ignoring sidechains and API error messages while surfacing newer
-  turn errors) and falls back to the cached `Stop.last_assistant_message`.
+  directly from the cached `Stop.last_assistant_message` hook payload (avoiding
+  asynchronous transcript lag) and surfaces newer `StopFailure` turn errors.
 
 ## ChatGPT / Codex (`codex`) peer adapter
 
@@ -838,9 +837,9 @@ external-harness hub daemon and receive `intercom`, `delegate`, and
   `PostToolUse`, `PreModelRequest`, `PostModelRequest`, `Stop`, `Interrupt`,
   and `SessionEnd`. Auto-registers threads before lazy MCP startup, keeps live
   `working` / `thinking` / `tool: <name>` / `idle` status, `lastTurnError`, and
-  thread titles (from `state_5.sqlite` / `session_index.jsonl`) synchronized,
-  injects queued inbound messages via `hookSpecificOutput.additionalContext`
-  while busy and `{ decision: "block", reason }` on `Stop`, and unregisters on
+  thread titles (via `codex app-server` `thread/read`) synchronized, injects
+  queued inbound messages via `hookSpecificOutput.additionalContext` while busy
+  and `{ decision: "block", reason }` on `Stop`, and unregisters on
   `SessionEnd`.
 - **Native idle wake (`codex queue`)**: When a Codex peer is idle, inbound
   Intercom messages and child completions call
@@ -848,7 +847,8 @@ external-harness hub daemon and receive `intercom`, `delegate`, and
   waking loaded idle CLI and ChatGPT Desktop threads via Codex's native durable
   queue and falling back to hook delivery if queueing fails. While busy,
   messages route through the hook queue for immediate tool-boundary steering.
-- **Zero-turn `last`**: Answers `intercom({ action: "last", to: "<codex>" })`
-  via read-only `thread_history_1.sqlite` (`thread_turns` + `thread_items`),
-  falling back to rollout `.jsonl` (`task_complete` / `final_answer`) and
-  cached `Stop.last_assistant_message`.
+- **Zero-turn `last`**: Serves `intercom({ action: "last", to: "<codex>" })`
+  from the cached `Stop.last_assistant_message` hook payload first, falling
+  back to Codex's documented `app-server` `thread/turns/list` API (with
+  `itemsView: "full"`, skipping commentary items) for threads without a cached
+  `Stop` reply or pinned historical turn IDs.

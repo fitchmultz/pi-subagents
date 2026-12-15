@@ -2,9 +2,9 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import net from "node:net";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
 import { test as nodeTest } from "node:test";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
@@ -15,19 +15,12 @@ import {
 } from "../../src/pi-intercom/agy/observe-cli.ts";
 import { applyClaudeHookEvent, parseClaudeHookInput } from "../../src/pi-intercom/claude/hooks.ts";
 import { extractClaudeToolContext } from "../../src/pi-intercom/claude/mcp-server.ts";
-import {
-  readClaudeLastMessage,
-  readClaudeTranscriptTitle,
-} from "../../src/pi-intercom/claude/transcript.ts";
+import { readClaudeTranscriptTitle } from "../../src/pi-intercom/claude/transcript.ts";
+import { CodexAppServerPool, scanCodexTurnPage } from "../../src/pi-intercom/codex/app-server.ts";
 import { applyCodexHookEvent, parseCodexHookInput } from "../../src/pi-intercom/codex/hooks.ts";
 import { extractCodexToolContext } from "../../src/pi-intercom/codex/mcp-server.ts";
-import {
-  inferCodexHomeFromTranscript,
-  readCodexLastMessage,
-  readCodexRolloutPath,
-  readCodexThreadTitle,
-} from "../../src/pi-intercom/codex/storage.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { isSocketLive, readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
 import {
   harnessSubagentsStatusPath,
   writeHarnessSubagentsStatus,
@@ -37,16 +30,6 @@ import { externalPeerId, parseExternalPeerId } from "../../src/pi-intercom/harne
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { sessionBusyState } from "../../src/pi-intercom/ui/session-format.ts";
 import { text } from "../support/assertions.ts";
-
-function sampleClaudeSession(): SessionInfo {
-  return {
-    id: externalPeerId("claude", "11111111-2222-3333-4444-555555555555"),
-    name: "claude-demo",
-    cwd: "/tmp/demo",
-    model: "claude (claude-sonnet-4-5)",
-    status: "idle",
-  };
-}
 
 function sampleCodexSession(): SessionInfo {
   return {
@@ -84,332 +67,240 @@ nodeTest("externalPeerId and parseExternalPeerId round-trip agy, claude, and cod
 });
 
 nodeTest(
-  "readClaudeLastMessage joins split assistant records, skips sidechains/tool-only records, surfaces API errors, and reads titles",
+  "readClaudeTranscriptTitle prefers custom-title over ai-title without scanning assistant bodies",
   (t) => {
-    const dir = mkdtempSync(path.join(text(process.env.HOME), "claude-transcript-"));
+    const dir = mkdtempSync(path.join(text(process.env.HOME), "claude-title-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
     const transcript = path.join(dir, "session.jsonl");
     writeFileSync(
       transcript,
       [
-        JSON.stringify({
-          type: "ai-title",
-          sessionId: "s1",
-          aiTitle: "AI Generated Title",
-        }),
-        JSON.stringify({
-          type: "assistant",
-          uuid: "u-1",
-          isSidechain: false,
-          message: {
-            id: "msg-1",
-            role: "assistant",
-            content: [{ type: "text", text: "Earlier answer" }],
-          },
-        }),
-        JSON.stringify({
-          type: "assistant",
-          uuid: "u-2",
-          isSidechain: true,
-          message: {
-            id: "msg-side",
-            role: "assistant",
-            content: [{ type: "text", text: "Sidechain must be ignored" }],
-          },
-        }),
-        JSON.stringify({
-          type: "assistant",
-          uuid: "u-3a",
-          isSidechain: false,
-          message: {
-            id: "msg-2",
-            role: "assistant",
-            stop_reason: null,
-            content: [
-              { type: "thinking", thinking: "hidden thought" },
-              { type: "text", text: "Part one." },
-            ],
-          },
-        }),
-        JSON.stringify({
-          type: "assistant",
-          uuid: "u-3b",
-          isSidechain: false,
-          message: {
-            id: "msg-2",
-            role: "assistant",
-            stop_reason: "end_turn",
-            content: [{ type: "text", text: "Part two." }],
-          },
-        }),
-        JSON.stringify({
-          type: "assistant",
-          uuid: "u-4",
-          isSidechain: false,
-          message: {
-            id: "msg-tool-commentary",
-            role: "assistant",
-            stop_reason: "tool_use",
-            content: [
-              { type: "text", text: "Checking files before answering..." },
-              { type: "tool_use", id: "t2", name: "Read", input: {} },
-            ],
-          },
-        }),
-        JSON.stringify({
-          type: "assistant",
-          uuid: "u-5",
-          isSidechain: false,
-          isApiErrorMessage: true,
-          error: "rate_limit_error: 429",
-          message: {
-            id: "msg-err",
-            role: "assistant",
-            content: [{ type: "text", text: "API error text" }],
-          },
-        }),
-        JSON.stringify({
-          type: "custom-title",
-          sessionId: "s1",
-          customTitle: "Auth Migration Reviewer",
-        }),
+        JSON.stringify({ type: "ai-title", sessionId: "s1", aiTitle: "AI Generated Title" }),
+        JSON.stringify({ type: "custom-title", sessionId: "s1", customTitle: "Auth Reviewer" }),
       ].join("\n") + "\n",
     );
+    assert.equal(readClaudeTranscriptTitle(transcript), "Auth Reviewer");
 
-    assert.equal(readClaudeTranscriptTitle(transcript), "Auth Migration Reviewer");
-
-    const page1 = readClaudeLastMessage(transcript, sampleClaudeSession(), {
-      offset: 0,
-      limit: 10,
-    });
-    assert.ok(!("error" in page1));
-    assert.equal(page1.entryId, "msg-2");
-    assert.equal(page1.text, "Part one.\n");
-    assert.equal(page1.nextOffset, 10);
-    assert.deepEqual(page1.latestTurnError, {
-      entryId: "msg-err",
-      error: "rate_limit_error: 429",
-    });
-
-    const page2 = readClaudeLastMessage(transcript, sampleClaudeSession(), {
-      entryId: "msg-2",
-      offset: 10,
-      limit: 50,
-    });
-    assert.ok(!("error" in page2));
-    assert.equal(page2.text, "Part two.");
-    assert.equal(page2.nextOffset, undefined);
-
-    const earlier = readClaudeLastMessage(transcript, sampleClaudeSession(), {
-      entryId: "msg-1",
-    });
-    assert.ok(!("error" in earlier));
-    assert.equal(earlier.text, "Earlier answer");
-
-    const missing = readClaudeLastMessage(transcript, sampleClaudeSession(), {
-      entryId: "msg-missing",
-    });
-    assert.ok("error" in missing);
+    const aiOnly = path.join(dir, "ai-only.jsonl");
+    writeFileSync(
+      aiOnly,
+      `${JSON.stringify({ type: "ai-title", sessionId: "s2", aiTitle: "Fallback AI Title" })}\n`,
+    );
+    assert.equal(readClaudeTranscriptTitle(aiOnly), "Fallback AI Title");
   },
 );
 
 nodeTest(
-  "readCodexLastMessage reads thread_history_1.sqlite, falls back to rollout JSONL, and reads titles",
-  (t) => {
-    const codexHome = mkdtempSync(path.join(text(process.env.HOME), "codex-store-"));
-    t.after(() => rmSync(codexHome, { recursive: true, force: true }));
+  "CodexAppServerPool reads titles via thread/read and finalized replies via thread/turns/list",
+  async (t) => {
+    const dir = mkdtempSync(path.join(text(process.env.HOME), "codex-appsrv-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
     const threadId = "01a276bb-c431-7c22-a1c2-404e43308592";
-    const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "14");
-    mkdirSync(rolloutDir, { recursive: true });
-    const rolloutPath = path.join(rolloutDir, `rollout-2026-12-14-${threadId}.jsonl`);
-
-    assert.equal(inferCodexHomeFromTranscript(rolloutPath), codexHome);
-
-    // 1. Rollout fallback + session_index.jsonl before SQLite exists.
+    const fakeCodex = path.join(dir, "fake-codex-appserver.mjs");
     writeFileSync(
-      path.join(codexHome, "session_index.jsonl"),
-      `${JSON.stringify({ id: threadId, thread_name: "Index Name", updated_at: "2026-12-14" })}\n`,
-    );
-    writeFileSync(
-      rolloutPath,
+      fakeCodex,
       [
-        JSON.stringify({
-          ordinal: 1,
-          type: "response_item",
-          payload: {
-            type: "message",
-            role: "assistant",
-            phase: "commentary",
-            content: [{ type: "output_text", text: "Checking files..." }],
-          },
-        }),
-        JSON.stringify({
-          ordinal: 2,
-          type: "response_item",
-          payload: {
-            type: "message",
-            role: "assistant",
-            phase: "final_answer",
-            content: [{ type: "output_text", text: "Rollout final answer." }],
-          },
-        }),
-      ].join("\n") + "\n",
+        `#!${process.execPath}`,
+        'import { createInterface } from "node:readline";',
+        "const rl = createInterface({ input: process.stdin });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  if (msg.id === undefined) return;",
+        '  if (msg.method === "initialize") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "fake" } }) + "\\n");',
+        "    return;",
+        "  }",
+        '  if (msg.method === "thread/read") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: msg.params.threadId, name: "AppServer Thread Title", preview: "Preview fallback" } } }) + "\\n");',
+        "    return;",
+        "  }",
+        '  if (msg.method === "thread/turns/list") {',
+        '    const page2 = msg.params.cursor === "page-2";',
+        "    const data = page2",
+        '      ? [{ id: "turn-older", status: "completed", error: null, items: [{ type: "agentMessage", phase: "final_answer", text: "Older completed answer." }] }]',
+        "      : [",
+        '          { id: "turn-err", status: "failed", error: { message: "context window exceeded" }, items: [] },',
+        '          { id: "turn-commentary", status: "completed", error: null, items: [{ type: "agentMessage", phase: "commentary", text: "Checking files..." }] },',
+        '          { id: "turn-1", status: "completed", error: null, items: [{ type: "agentMessage", phase: "commentary", text: "Working..." }, { type: "agentMessage", phase: "final_answer", text: "AppServer completed response body." }] },',
+        "        ];",
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data, nextCursor: page2 ? null : "page-2" } }) + "\\n");',
+        "  }",
+        "});",
+      ].join("\n"),
     );
+    chmodSync(fakeCodex, 0o755);
 
-    assert.equal(readCodexThreadTitle(threadId, codexHome), "Index Name");
-    const fromRollout = readCodexLastMessage({
-      threadId,
-      transcriptPath: rolloutPath,
-      codexHome,
-      session: sampleCodexSession(),
-      query: {},
+    const prevExe = process.env.PI_INTERCOM_CODEX_EXE;
+    process.env.PI_INTERCOM_CODEX_EXE = fakeCodex;
+    const pool = new CodexAppServerPool();
+    t.after(() => {
+      pool.closeAll();
+      if (prevExe === undefined) {
+        delete process.env.PI_INTERCOM_CODEX_EXE;
+      } else {
+        process.env.PI_INTERCOM_CODEX_EXE = prevExe;
+      }
     });
-    assert.ok(!("error" in fromRollout));
-    assert.equal(fromRollout.entryId, "rollout-2");
-    assert.equal(fromRollout.text, "Rollout final answer.");
 
-    // 2. Populate state_5.sqlite + thread_history_1.sqlite and verify SQLite priority + error reporting.
-    const stateDb = new DatabaseSync(path.join(codexHome, "state_5.sqlite"));
-    stateDb.exec(
-      "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, name TEXT, title TEXT)",
-    );
-    stateDb
-      .prepare("INSERT INTO threads (id, rollout_path, name, title) VALUES (?, ?, ?, ?)")
-      .run(threadId, rolloutPath, "SQLite Thread Name", "Fallback Title");
-    stateDb.close();
+    assert.equal(await pool.readThreadTitle(threadId, dir), "AppServer Thread Title");
 
-    assert.equal(readCodexThreadTitle(threadId, codexHome), "SQLite Thread Name");
-    assert.equal(readCodexRolloutPath(threadId, codexHome), rolloutPath);
-
-    const historyDb = new DatabaseSync(path.join(codexHome, "thread_history_1.sqlite"));
-    historyDb.exec(`
-      CREATE TABLE thread_turns (
-        thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT,
-        error_json TEXT, final_agent_item_id TEXT
-      );
-      CREATE TABLE thread_items (
-        thread_id TEXT, turn_id TEXT, item_id TEXT, item_type TEXT, item_json TEXT
-      );
-    `);
-    historyDb
-      .prepare("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?)")
-      .run(threadId, "turn-1", 1, "completed", null, "item-1");
-    historyDb
-      .prepare("INSERT INTO thread_items VALUES (?, ?, ?, ?, ?)")
-      .run(
-        threadId,
-        "turn-1",
-        "item-1",
-        "agentMessage",
-        JSON.stringify({ id: "item-1", text: "SQLite completed response body." }),
-      );
-    historyDb
-      .prepare("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?)")
-      .run(
-        threadId,
-        "turn-2",
-        2,
-        "failed",
-        JSON.stringify({ message: "context window exceeded" }),
-        null,
-      );
-    historyDb.close();
-
-    const fromDb = readCodexLastMessage({
+    const page1 = await pool.readLastMessage({
       threadId,
-      codexHome,
+      codexHome: dir,
       session: sampleCodexSession(),
-      query: { offset: 0, limit: 16 },
+      query: { offset: 0, limit: 18 },
     });
-    assert.ok(!("error" in fromDb));
-    assert.equal(fromDb.entryId, "turn-1");
-    assert.equal(fromDb.text, "SQLite completed");
-    assert.equal(fromDb.nextOffset, 16);
-    assert.deepEqual(fromDb.latestTurnError, {
-      entryId: "turn-2",
+    assert.ok(!("error" in page1));
+    assert.equal(page1.entryId, "turn-1");
+    assert.equal(page1.text, "AppServer complete");
+    assert.equal(page1.nextOffset, 18);
+    assert.deepEqual(page1.latestTurnError, {
+      entryId: "turn-err",
       error: "context window exceeded",
     });
 
-    const page2 = readCodexLastMessage({
+    const page2 = await pool.readLastMessage({
       threadId,
-      codexHome,
+      codexHome: dir,
       session: sampleCodexSession(),
-      query: { entryId: "turn-1", offset: 16, limit: 64 },
+      query: { entryId: "turn-1", offset: 18, limit: 64 },
     });
     assert.ok(!("error" in page2));
-    assert.equal(page2.text, " response body.");
+    assert.equal(page2.text, "d response body.");
     assert.equal(page2.nextOffset, undefined);
 
-    // 3. Rollout commentary-only threads return empty, and ordinal-less pagination never splices appended replies.
-    const noOrdinalDir = mkdtempSync(path.join(text(process.env.HOME), "codex-noorg-"));
-    t.after(() => rmSync(noOrdinalDir, { recursive: true, force: true }));
-    const noOrdinalRollout = path.join(noOrdinalDir, "rollout.jsonl");
-    writeFileSync(
-      noOrdinalRollout,
-      `${JSON.stringify({
-        type: "response_item",
-        payload: {
-          type: "message",
-          role: "assistant",
-          phase: "commentary",
-          content: [{ type: "output_text", text: "Still investigating..." }],
+    const older = await pool.readLastMessage({
+      threadId,
+      codexHome: dir,
+      session: sampleCodexSession(),
+      query: { entryId: "turn-older" },
+    });
+    assert.ok(!("error" in older));
+    assert.equal(older.entryId, "turn-older");
+    assert.equal(older.text, "Older completed answer.");
+
+    const missing = await pool.readLastMessage({
+      threadId,
+      codexHome: dir,
+      session: sampleCodexSession(),
+      query: { entryId: "turn-missing" },
+    });
+    assert.ok("error" in missing);
+
+    // Pure commentary turns never qualify as a completed reply.
+    const commentaryScan = scanCodexTurnPage(
+      [
+        {
+          id: "t-only-commentary",
+          status: "completed",
+          items: [{ type: "agentMessage", phase: "commentary", text: "Thinking aloud" }],
         },
-      })}\n`,
+      ],
+      undefined,
     );
-    const commentaryOnly = readCodexLastMessage({
-      threadId: "thread-commentary-only",
-      transcriptPath: noOrdinalRollout,
-      codexHome: noOrdinalDir,
+    assert.equal(commentaryScan.matched, undefined);
+    assert.equal(commentaryScan.sawCompleted, false);
+
+    // Repeated pagination cursors, RPC errors, and sudden child exits surface as explicit errors
+    // without looping forever or crashing the host process.
+    const edgeCodex = path.join(dir, "fake-codex-edge.mjs");
+    writeFileSync(
+      edgeCodex,
+      [
+        `#!${process.execPath}`,
+        'import { createInterface } from "node:readline";',
+        "const rl = createInterface({ input: process.stdin });",
+        'rl.on("line", (line) => {',
+        "  const msg = JSON.parse(line);",
+        "  if (msg.id === undefined) return;",
+        '  if (msg.method === "initialize") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "fake" } }) + "\\n");',
+        "    return;",
+        "  }",
+        '  if (msg.params?.threadId === "thread-cycle") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [], nextCursor: "same-cursor" } }) + "\\n");',
+        "    return;",
+        "  }",
+        '  if (msg.params?.threadId === "thread-rpc-error") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "store unavailable" } }) + "\\n");',
+        "    return;",
+        "  }",
+        '  if (msg.params?.threadId === "thread-epipe") {',
+        "    process.exit(1);",
+        "  }",
+        "});",
+      ].join("\n"),
+    );
+    chmodSync(edgeCodex, 0o755);
+    process.env.PI_INTERCOM_CODEX_EXE = edgeCodex;
+    const edgePool = new CodexAppServerPool();
+    t.after(() => edgePool.closeAll());
+
+    const cycleRes = await edgePool.readLastMessage({
+      threadId: "thread-cycle",
+      codexHome: dir,
+      session: sampleCodexSession(),
+      query: { entryId: "turn-far-away" },
+    });
+    assert.ok("error" in cycleRes);
+    assert.match(cycleRes.error, /repeated a turn-list pagination cursor/);
+
+    const rpcErrRes = await edgePool.readLastMessage({
+      threadId: "thread-rpc-error",
+      codexHome: dir,
       session: sampleCodexSession(),
       query: {},
     });
-    assert.ok(!("error" in commentaryOnly));
-    assert.equal(commentaryOnly.entryId, null);
-    assert.equal(commentaryOnly.text, "");
+    assert.ok("error" in rpcErrRes);
+    assert.match(rpcErrRes.error, /store unavailable/);
 
-    const firstReplyLine = `${JSON.stringify({
-      type: "response_item",
-      payload: {
-        type: "message",
-        role: "assistant",
-        phase: "final_answer",
-        content: [{ type: "output_text", text: "First reply body" }],
-      },
-    })}\n`;
-    writeFileSync(noOrdinalRollout, firstReplyLine);
-    const firstPage = readCodexLastMessage({
-      threadId: "thread-ordinal-less",
-      transcriptPath: noOrdinalRollout,
-      codexHome: noOrdinalDir,
+    const epipeRes = await edgePool.readLastMessage({
+      threadId: "thread-epipe",
+      codexHome: dir,
       session: sampleCodexSession(),
-      query: { offset: 0, limit: 6 },
+      query: {},
     });
-    assert.ok(!("error" in firstPage));
-    assert.equal(firstPage.text, "First ");
-    assert.ok(firstPage.entryId !== null);
+    assert.ok("error" in epipeRes);
+    assert.match(epipeRes.error, /Could not read Codex thread history/);
+  },
+);
 
-    // Append a second ordinal-less final reply and verify pinned page 2 still reads reply 1.
-    writeFileSync(
-      noOrdinalRollout,
-      `${firstReplyLine}${JSON.stringify({
-        type: "response_item",
-        payload: {
-          type: "message",
-          role: "assistant",
-          phase: "final_answer",
-          content: [{ type: "output_text", text: "Later different answer" }],
-        },
-      })}\n`,
-    );
-    const pinnedPage2 = readCodexLastMessage({
-      threadId: "thread-ordinal-less",
-      transcriptPath: noOrdinalRollout,
-      codexHome: noOrdinalDir,
-      session: sampleCodexSession(),
-      query: { entryId: firstPage.entryId, offset: 6, limit: 64 },
+nodeTest(
+  "isSocketLive and readLineFromSocket use native AbortSignal timeouts and abort propagation",
+  async (t) => {
+    const dir = mkdtempSync("/tmp/xh-sock-");
+    const livePath = path.join(dir, "live.sock");
+    const hungPath = path.join(dir, "hung.sock");
+    const liveServer = net.createServer((socket) => {
+      socket.once("data", () => {
+        socket.end('{"ok":true}\n');
+      });
     });
-    assert.ok(!("error" in pinnedPage2));
-    assert.equal(pinnedPage2.text, "reply body");
+    const hungServer = net.createServer(() => {
+      // Intentionally silent to exercise AbortSignal timeout/cancellation.
+    });
+    t.after(() => {
+      liveServer.close();
+      hungServer.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+    liveServer.listen(livePath);
+    hungServer.listen(hungPath);
+    await Promise.all([once(liveServer, "listening"), once(hungServer, "listening")]);
+
+    assert.equal(await isSocketLive(livePath, 500), true);
+    assert.equal(await isSocketLive(path.join(dir, "missing.sock"), 500), false);
+
+    const ok = await readLineFromSocket(livePath, '{"type":"ping"}', 500);
+    assert.deepEqual(ok, { connected: true, line: '{"ok":true}' });
+
+    const timedOut = await readLineFromSocket(hungPath, '{"type":"ping"}', 60);
+    assert.deepEqual(timedOut, { connected: true });
+
+    const controller = new AbortController();
+    controller.abort();
+    const aborted = await readLineFromSocket(livePath, '{"type":"ping"}', 500, controller.signal);
+    assert.deepEqual(aborted, { connected: false });
   },
 );
 

@@ -1,16 +1,14 @@
 import type net from "node:net";
-import { readClaudeLastMessage } from "../claude/transcript.ts";
-import {
-  defaultCodexHome,
-  inferCodexHomeFromTranscript,
-  readCodexLastMessage,
-  readCodexThreadTitle,
-} from "../codex/storage.ts";
+import { defaultCodexHome, type CodexAppServerPool } from "../codex/app-server.ts";
 import { sendViaCodexQueue } from "../codex/wake.ts";
 import type { IntercomConfig } from "../config.ts";
 import { writeJsonLineAndEndAsync, type DaemonHarness } from "./daemon-protocol.ts";
+import { emptyExternalLastResult } from "./delivery.ts";
 import type { PendingInboundBatch } from "./inbound-queue.ts";
 import { ExternalPeer } from "./peer.ts";
+
+const MISSING_CLAUDE_ENTRY_ERROR =
+  "Requested completed assistant response is not cached for this Claude Code session.";
 
 export interface ManagedPeer {
   readonly key: string;
@@ -69,8 +67,12 @@ export function createManagedClaudePeer(
             ? { ok: true }
             : { ok: false, reason: "waiter_write_failed" };
         },
-        readLastMessage: (_id, transcriptPath, session, query) =>
-          readClaudeLastMessage(transcriptPath, session, query),
+        readLastMessage: (_id, _transcriptPath, session, query) =>
+          emptyExternalLastResult({
+            session,
+            entryId: query.entryId,
+            missingError: MISSING_CLAUDE_ENTRY_ERROR,
+          }),
       },
       initial,
     ),
@@ -78,15 +80,16 @@ export function createManagedClaudePeer(
   return entry;
 }
 
-export function createManagedCodexPeer(
-  config: IntercomConfig,
-  sessionId: string,
-  codexHome: string | undefined,
-  initial: PeerInitialMetadata,
-): ManagedPeer {
+export function createManagedCodexPeer(options: {
+  readonly config: IntercomConfig;
+  readonly appServers: CodexAppServerPool;
+  readonly sessionId: string;
+  readonly codexHome: string | undefined;
+  readonly initial: PeerInitialMetadata;
+}): ManagedPeer {
+  const { config, appServers, sessionId, codexHome, initial } = options;
   const key = peerKey("codex", sessionId);
-  const resolvedHome =
-    codexHome ?? inferCodexHomeFromTranscript(initial.transcriptPath) ?? defaultCodexHome();
+  const resolvedHome = codexHome !== undefined && codexHome !== "" ? codexHome : defaultCodexHome();
   const entry: ManagedPeer = {
     key,
     harness: "codex",
@@ -107,19 +110,15 @@ export function createManagedCodexPeer(
             cwd: initial.cwd,
           });
         },
-        readLastMessage: (id, transcriptPath, session, query) =>
-          readCodexLastMessage({
+        readLastMessage: (id, _transcriptPath, session, query) =>
+          appServers.readLastMessage({
             threadId: id,
-            transcriptPath,
             codexHome: entry.codexHome,
             session,
             query,
           }),
       },
-      {
-        ...initial,
-        title: initial.title ?? readCodexThreadTitle(sessionId, resolvedHome),
-      },
+      initial,
     ),
   };
   return entry;

@@ -12,7 +12,6 @@ import {
 } from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
-import { DatabaseSync } from "node:sqlite";
 import { test as nodeTest, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -198,16 +197,44 @@ function readJsonLines(filePath: string): Readonly<Record<string, unknown>>[] {
     .map((line) => record(json(line)));
 }
 
-function installFakeCodexCli(dir: string): { readonly exe: string; readonly log: string } {
+function installFakeCodexCli(
+  dir: string,
+  options: {
+    readonly threadTitle?: string | undefined;
+    readonly turnText?: string | undefined;
+  } = {},
+): { readonly exe: string; readonly log: string } {
   const log = path.join(dir, "codex-queue.jsonl");
   const exe = path.join(dir, "fake-codex.mjs");
+  const threadTitle = options.threadTitle ?? "Codex Builder";
+  const turnText = options.turnText ?? "Codex finalized schema patch.";
   writeFileSync(
     exe,
     [
       `#!${process.execPath}`,
       'import { appendFileSync } from "node:fs";',
-      `appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), codexHome: process.env.CODEX_HOME }) + "\\n");`,
-      'process.stdout.write("Queued message ok\\n");',
+      'import { createInterface } from "node:readline";',
+      'if (process.argv[2] === "app-server") {',
+      "  const rl = createInterface({ input: process.stdin });",
+      '  rl.on("line", (line) => {',
+      "    const msg = JSON.parse(line);",
+      "    if (msg.id === undefined) return;",
+      '    if (msg.method === "initialize") {',
+      '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "fake-codex" } }) + "\\n");',
+      "      return;",
+      "    }",
+      '    if (msg.method === "thread/read") {',
+      `      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: msg.params.threadId, name: ${JSON.stringify(threadTitle)}, preview: ${JSON.stringify(threadTitle)} } } }) + "\\n");`,
+      "      return;",
+      "    }",
+      '    if (msg.method === "thread/turns/list") {',
+      `      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [{ id: "codex-turn-1", status: "completed", error: null, items: [{ type: "agentMessage", phase: "final_answer", text: ${JSON.stringify(turnText)} }] }], nextCursor: null } }) + "\\n");`,
+      "    }",
+      "  });",
+      "} else {",
+      `  appendFileSync(${JSON.stringify(log)}, JSON.stringify({ argv: process.argv.slice(2), codexHome: process.env.CODEX_HOME }) + "\\n");`,
+      '  process.stdout.write("Queued message ok\\n");',
+      "}",
     ].join("\n"),
   );
   chmodSync(exe, 0o755);
@@ -264,71 +291,31 @@ nodeTest(
       modelName: "Gemini 4 Neon",
     });
 
-    // 2. Register a Claude Code peer via hook-cli + start Claude MCP server.
+    // 2. Register a Claude Code peer via hook-cli + cache Stop last_assistant_message + start Claude MCP server.
     const claudeSessionId = "11111111-aaaa-4bbb-8ccc-222222222222";
     const claudeId = externalPeerId("claude", claudeSessionId);
-    const claudeTranscript = path.join(workspace, "claude-session.jsonl");
-    writeFileSync(
-      claudeTranscript,
-      `${JSON.stringify({
-        type: "assistant",
-        uuid: "u-c1",
-        isSidechain: false,
-        message: {
-          id: "msg-claude-1",
-          role: "assistant",
-          content: [{ type: "text", text: "Claude finalized security review." }],
-        },
-      })}\n`,
-    );
     await runHookScript("src/pi-intercom/claude/hook-cli.ts", {
       hook_event_name: "SessionStart",
       session_id: claudeSessionId,
       cwd: workspace,
-      transcript_path: claudeTranscript,
       model: "claude-sonnet-4-5",
       session_title: "Claude Reviewer",
       source: "startup",
+    });
+    await runHookScript("src/pi-intercom/claude/hook-cli.ts", {
+      hook_event_name: "Stop",
+      session_id: claudeSessionId,
+      cwd: workspace,
+      last_assistant_message: "Claude finalized security review.",
     });
     const claudeMcp = await startStdioMcp(t, "src/pi-intercom/claude/mcp-server.ts", {
       CLAUDE_CODE_SESSION_ID: claudeSessionId,
       CLAUDE_PROJECT_DIR: workspace,
     });
 
-    // 3. Register a Codex peer via hook-cli + start Codex MCP server, with SQLite history + title.
+    // 3. Register a Codex peer via hook-cli + start Codex MCP server (titles & turns served via codex app-server).
     const codexThreadId = "01a276bb-c431-7c22-a1c2-404e43308592";
     const codexId = externalPeerId("codex", codexThreadId);
-    const stateDb = new DatabaseSync(path.join(codexHome, "state_5.sqlite"));
-    stateDb.exec(
-      "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT, name TEXT, title TEXT)",
-    );
-    stateDb
-      .prepare("INSERT INTO threads (id, rollout_path, name, title) VALUES (?, ?, ?, ?)")
-      .run(codexThreadId, "", "Codex Builder", "Codex Builder");
-    stateDb.close();
-    const historyDb = new DatabaseSync(path.join(codexHome, "thread_history_1.sqlite"));
-    historyDb.exec(`
-      CREATE TABLE thread_turns (
-        thread_id TEXT, turn_id TEXT, rollout_ordinal INTEGER, status TEXT,
-        error_json TEXT, final_agent_item_id TEXT
-      );
-      CREATE TABLE thread_items (
-        thread_id TEXT, turn_id TEXT, item_id TEXT, item_type TEXT, item_json TEXT
-      );
-    `);
-    historyDb
-      .prepare("INSERT INTO thread_turns VALUES (?, ?, ?, ?, ?, ?)")
-      .run(codexThreadId, "codex-turn-1", 1, "completed", null, "codex-item-1");
-    historyDb
-      .prepare("INSERT INTO thread_items VALUES (?, ?, ?, ?, ?)")
-      .run(
-        codexThreadId,
-        "codex-turn-1",
-        "codex-item-1",
-        "agentMessage",
-        JSON.stringify({ id: "codex-item-1", text: "Codex finalized schema patch." }),
-      );
-    historyDb.close();
 
     await runHookScript(
       "src/pi-intercom/codex/hook-cli.ts",
@@ -345,7 +332,7 @@ nodeTest(
       CODEX_HOME: codexHome,
     });
 
-    // 4. Connect a Pi main peer and verify all 4 harnesses discover one another.
+    // 4. Connect a Pi main peer and verify all 4 harnesses discover one another (including async app-server title).
     const piPeer = new IntercomClient();
     piPeer.on("error", () => {
       // Teardown closes client cleanly.
@@ -358,8 +345,10 @@ nodeTest(
 
     const visibleToPi = await waitFor(async () => {
       const list = await piPeer.listSessions();
-      const ids = new Set(list.map((s) => s.id));
-      return ids.has(agyId) && ids.has(claudeId) && ids.has(codexId) ? list : undefined;
+      const claude = list.find((s) => s.id === claudeId);
+      const codex = list.find((s) => s.id === codexId);
+      const agy = list.find((s) => s.id === agyId);
+      return agy && claude && codex?.name === "Codex Builder" ? list : undefined;
     });
     assert.equal(visibleToPi.find((s) => s.id === claudeId)?.name, "Claude Reviewer");
     assert.equal(visibleToPi.find((s) => s.id === codexId)?.name, "Codex Builder");
@@ -415,10 +404,13 @@ nodeTest(
     assert.match(codexListText, /pi-coordinator/);
     assert.match(codexListText, /Claude Reviewer.*working_on:Auditing OAuth tokens.*state:busy/);
 
-    // 6. Zero-turn `last` across all 3 external harnesses.
+    // 6. Zero-turn `last` across all 3 external harnesses:
+    // - Claude serves cached Stop.last_assistant_message directly (zero transcript lag).
+    // - Codex falls back to documented codex app-server thread/turns/list before Stop, then prefers cached Stop reply.
+    // - Agy serves transcript.jsonl.
     const claudeLast = await piPeer.last(claudeId);
     assert.ok(!("error" in claudeLast));
-    assert.equal(claudeLast.entryId, "msg-claude-1");
+    assert.equal(claudeLast.entryId, "stop-1");
     assert.equal(claudeLast.text, "Claude finalized security review.");
 
     const codexLastFromClaude = await claudeMcp.call("tools/call", {
@@ -486,6 +478,11 @@ nodeTest(
       },
       { env: { CODEX_HOME: codexHome } },
     );
+    // Verify cached Stop.last_assistant_message now wins over older app-server turns on Codex.
+    const codexCachedLast = await piPeer.last(codexId);
+    assert.ok(!("error" in codexCachedLast));
+    assert.equal(codexCachedLast.text, "Codex turn complete.");
+
     assert.equal(
       (await piPeer.send(codexId, { text: "Wake idle Codex via queue" })).accepted,
       true,

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import net from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
@@ -82,53 +83,53 @@ export interface ToolHubResponse {
   readonly result: ToolResultLike;
 }
 
-const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
-const SPAWN_WAIT_MS = 3000;
+const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
+const SPAWN_WAIT_MS = 5000;
 const SPAWN_RETRY_MS = 50;
 
-function readLineFromSocket(
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError");
+}
+
+function combineTimeoutSignal(timeoutMs: number, signal?: AbortSignal): AbortSignal {
+  const timeout = AbortSignal.timeout(timeoutMs);
+  return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+export async function readLineFromSocket(
   socketPath: string,
   payload: string,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<{ readonly connected: boolean; readonly line?: string | undefined }> {
-  return new Promise((resolve) => {
-    let settled = false;
-    let connected = false;
-    let buffer = "";
-    const socket = net.createConnection(socketPath);
-    socket.setEncoding("utf8");
-
-    const finish = (line?: string) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      signal?.removeEventListener("abort", onAbort);
-      socket.destroy();
-      resolve({ connected, line });
-    };
-
-    const onAbort = () => finish();
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const timer = setTimeout(() => finish(), timeoutMs);
-    timer.unref();
-
-    socket.on("connect", () => {
-      connected = true;
-      socket.write(`${payload}\n`);
-    });
-    socket.on("data", (chunk: string) => {
-      buffer += chunk;
+  const combined = combineTimeoutSignal(timeoutMs, signal);
+  if (combined.aborted) {
+    return { connected: false };
+  }
+  const socket = net.createConnection({ path: socketPath, signal: combined });
+  socket.on("error", () => {
+    // Errors surface through once()/async iteration; ignore late errors during destroy.
+  });
+  socket.setEncoding("utf8");
+  let connected = false;
+  let buffer = "";
+  try {
+    await once(socket, "connect", { signal: combined });
+    connected = true;
+    socket.write(`${payload}\n`);
+    for await (const chunk of socket) {
+      buffer += String(chunk);
       const newline = buffer.indexOf("\n");
       if (newline !== -1) {
-        finish(buffer.slice(0, newline));
+        return { connected: true, line: buffer.slice(0, newline) };
       }
-    });
-    socket.on("error", () => finish());
-    socket.on("close", () => finish(buffer.trim() === "" ? undefined : buffer.trim()));
-  });
+    }
+    return { connected: true, line: buffer.trim() === "" ? undefined : buffer.trim() };
+  } catch {
+    return { connected };
+  } finally {
+    socket.destroy();
+  }
 }
 
 function spawnDaemonDetached(): void {
@@ -148,10 +149,14 @@ export async function ensureHarnessDaemonRunning(): Promise<string> {
     return socketPath;
   }
   spawnDaemonDetached();
-  const deadline = Date.now() + SPAWN_WAIT_MS;
-  while (Date.now() < deadline) {
-    await delay(SPAWN_RETRY_MS);
-    const probe = await readLineFromSocket(socketPath, '{"type":"ping"}', 300);
+  const deadline = AbortSignal.timeout(SPAWN_WAIT_MS);
+  while (!deadline.aborted) {
+    try {
+      await delay(SPAWN_RETRY_MS, undefined, { signal: deadline });
+    } catch {
+      break;
+    }
+    const probe = await readLineFromSocket(socketPath, '{"type":"ping"}', 300, deadline);
     if (probe.connected && probe.line !== undefined) {
       return socketPath;
     }
@@ -175,24 +180,20 @@ export function optionalPositivePid(
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-export function isSocketLive(socketPath: string, timeoutMs = 250): Promise<boolean> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (live: boolean) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      clearTimeout(timer);
-      socket.destroy();
-      resolve(live);
-    };
-    const socket = net.createConnection(socketPath);
-    const timer = setTimeout(() => finish(true), timeoutMs);
-    timer.unref();
-    socket.once("connect", () => finish(true));
-    socket.once("error", () => finish(false));
+export async function isSocketLive(socketPath: string, timeoutMs = 250): Promise<boolean> {
+  const signal = AbortSignal.timeout(timeoutMs);
+  const socket = net.createConnection({ path: socketPath, signal });
+  socket.on("error", () => {
+    // Errors surface through once(); ignore late errors during destroy.
   });
+  try {
+    await once(socket, "connect", { signal });
+    return true;
+  } catch (error) {
+    return isAbortError(error);
+  } finally {
+    socket.destroy();
+  }
 }
 
 export function writeJsonLineAndEnd(socket: net.Socket, payload: unknown): boolean {

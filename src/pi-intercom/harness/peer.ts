@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { Completion } from "../../agent/notifications.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import type { WakeResult } from "../../shared/parking.ts";
@@ -30,9 +30,12 @@ import {
 import { asError, MAX_TURN_ERROR_LENGTH } from "../validation.ts";
 import type { ExternalAgentOwner, ExternalNoticeCallbacks } from "./agent-runs.ts";
 import {
+  defaultExternalModelLabel,
+  defaultExternalPeerName,
   formatExternalAgentNotice,
   formatExternalInboundMessage,
   formatExternalInboundTitle,
+  MAX_EXTERNAL_PEER_NAME_LENGTH,
   sliceLastPage,
 } from "./delivery.ts";
 import { InboundQueue, type PendingInboundBatch } from "./inbound-queue.ts";
@@ -45,7 +48,6 @@ import {
 } from "./types.ts";
 
 const RECONNECT_DELAYS_MS = [1000, 2000, 5000, 10000, 30000] as const;
-const MAX_NAME_LENGTH = 64;
 
 interface LastRequest {
   readonly requestId: string;
@@ -74,7 +76,7 @@ export interface ExternalPeerAdapter {
     transcriptPath: string | undefined,
     session: SessionInfo,
     query: LastMessageQuery,
-  ) => LastMessageResult;
+  ) => LastMessageResult | Promise<LastMessageResult>;
 }
 
 export interface ExternalPeerInit {
@@ -87,22 +89,6 @@ export interface ExternalPeerInit {
 
 function nonEmpty(value: string | undefined): string | undefined {
   return value !== undefined && value !== "" ? value : undefined;
-}
-
-function defaultFormatModel(harness: HarnessKind, modelName: string | undefined): string {
-  const normalized = normalizeLine(modelName);
-  if (normalized === undefined || normalized.toLowerCase() === "auto") {
-    return harness;
-  }
-  return `${harness} (${normalized})`;
-}
-
-function defaultPeerName(harness: HarnessKind, cwd: string): string {
-  const base = normalizeLine(basename(cwd.replace(/\/+$/, "")));
-  if (base === undefined) {
-    return harness;
-  }
-  return `${harness}-${base}`.slice(0, MAX_NAME_LENGTH);
 }
 
 export class ExternalPeer {
@@ -156,7 +142,7 @@ export class ExternalPeer {
     this.cwd = initial.cwd;
     this.transcriptPath = initial.transcriptPath;
     this.modelName = initial.modelName;
-    this.title = normalizeLine(initial.title)?.slice(0, MAX_NAME_LENGTH);
+    this.title = normalizeLine(initial.title)?.slice(0, MAX_EXTERNAL_PEER_NAME_LENGTH);
     this.status = initial.initialStatus ?? "idle";
     this.devices = new RemoteDevices(config, false);
     this.agentBaseDir = join(resolve(getPiAgentDir()), "sessions", "agent-runs", this.peerId);
@@ -238,13 +224,13 @@ export class ExternalPeer {
     }
     return this.adapter.defaultName
       ? this.adapter.defaultName(this.cwd)
-      : defaultPeerName(this.harness, this.cwd);
+      : defaultExternalPeerName(this.harness, this.cwd);
   }
 
   private formattedModel(): string {
     return this.adapter.formatModel
       ? this.adapter.formatModel(this.modelName)
-      : defaultFormatModel(this.harness, this.modelName);
+      : defaultExternalModelLabel(this.harness, this.modelName);
   }
 
   private registration(): Omit<SessionInfo, "id"> {
@@ -664,20 +650,29 @@ export class ExternalPeer {
     return result;
   }
 
-  private resolveLastResponse(session: SessionInfo, query: LastMessageQuery): LastMessageResult {
-    const readAdapter = (): LastMessageResult =>
-      this.adapter.readLastMessage(this.sessionId, this.transcriptPath, session, query);
-    if (query.entryId !== undefined && this.cachedReply?.entryId === query.entryId) {
-      return this.readCachedLastMessage(session, query) ?? readAdapter();
+  private async resolveLastResponse(
+    session: SessionInfo,
+    query: LastMessageQuery,
+  ): Promise<LastMessageResult> {
+    if (
+      this.cachedReply !== undefined &&
+      (query.entryId === undefined || this.cachedReply.entryId === query.entryId)
+    ) {
+      const cached = this.readCachedLastMessage(session, query);
+      if (cached !== undefined) {
+        return cached;
+      }
     }
-    const result = readAdapter();
+    const result = await this.adapter.readLastMessage(
+      this.sessionId,
+      this.transcriptPath,
+      session,
+      query,
+    );
     if ("error" in result) {
       return result;
     }
-    if (result.entryId !== null) {
-      return this.attachCachedError(result, query);
-    }
-    return this.readCachedLastMessage(session, query) ?? this.attachCachedError(result, query);
+    return this.attachCachedError(result, query);
   }
 
   private handleLastRequest(active: IntercomClient, request: LastRequest): void {
@@ -693,14 +688,17 @@ export class ExternalPeer {
       this.respondParkedLast(active, request.requestId, request.parked, request.query);
       return;
     }
-    try {
-      active.respondLast(
-        request.requestId,
-        this.resolveLastResponse(this.sessionSnapshot(), request.query),
-      );
-    } catch (error) {
-      active.respondLast(request.requestId, { error: asError(error).message });
-    }
+    void this.resolveLastResponse(this.sessionSnapshot(), request.query)
+      .then((result) => {
+        if (this.client === active) {
+          active.respondLast(request.requestId, result);
+        }
+      })
+      .catch((error: unknown) => {
+        if (this.client === active) {
+          active.respondLast(request.requestId, { error: asError(error).message });
+        }
+      });
   }
 
   updateTitle(title: string | undefined, cwd?: string): void {
@@ -709,7 +707,7 @@ export class ExternalPeer {
       this.cwd = nextCwd;
       this.refreshGitContext();
     }
-    const normalized = normalizeLine(title)?.slice(0, MAX_NAME_LENGTH);
+    const normalized = normalizeLine(title)?.slice(0, MAX_EXTERNAL_PEER_NAME_LENGTH);
     if (normalized === undefined || normalized === this.title) {
       return;
     }
@@ -739,7 +737,7 @@ export class ExternalPeer {
       this.modelName = nextModel;
       changed = true;
     }
-    const nextTitle = normalizeLine(update.title)?.slice(0, MAX_NAME_LENGTH);
+    const nextTitle = normalizeLine(update.title)?.slice(0, MAX_EXTERNAL_PEER_NAME_LENGTH);
     if (nextTitle !== undefined && nextTitle !== this.title) {
       this.title = nextTitle;
       changed = true;

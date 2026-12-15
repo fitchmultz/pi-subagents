@@ -8,8 +8,8 @@ import { resolveHarnessOwnerPid } from "../harness/process-owner.ts";
 import { isValidExternalSessionId } from "../harness/types.ts";
 import { isRecord } from "../validation.ts";
 
-const HOOK_TIMEOUT_MS = 3000;
-const TITLE_TIMEOUT_MS = 500;
+const HOOK_TIMEOUT_MS = 2000;
+const TITLE_TIMEOUT_MS = 300;
 
 function optionalString(
   record: Readonly<Record<string, unknown>>,

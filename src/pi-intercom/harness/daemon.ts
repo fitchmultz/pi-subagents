@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
+import { MAX_FRAME_SIZE_BYTES } from "../broker/framing.ts";
 import {
   getHarnessRuntimeDir,
   harnessControlSocketPath,
@@ -17,12 +18,8 @@ import {
   parseClaudeHookInput,
   type ClaudeToolCorrelation,
 } from "../claude/hooks.ts";
+import { CodexAppServerPool, defaultCodexHome } from "../codex/app-server.ts";
 import { applyCodexHookEvent, parseCodexHookInput } from "../codex/hooks.ts";
-import {
-  defaultCodexHome,
-  inferCodexHomeFromTranscript,
-  readCodexThreadTitle,
-} from "../codex/storage.ts";
 import {
   buildHookDispatchOutcome,
   createManagedClaudePeer,
@@ -52,7 +49,16 @@ import {
 import type { ExternalPeer } from "./peer.ts";
 import { isValidExternalSessionId, type OwnedEndpoint } from "./types.ts";
 
-const MAX_CONTROL_LINE_BYTES = 1024 * 1024;
+const CODEX_TITLE_EVENTS: ReadonlySet<string> = new Set([
+  "SessionStart",
+  "UserPromptSubmit",
+  "Stop",
+]);
+
+function shouldRefreshCodexTitle(event: string | undefined): boolean {
+  return event !== undefined && CODEX_TITLE_EVENTS.has(event);
+}
+
 const IDLE_SHUTDOWN_MS = 5000;
 const LIVENESS_SWEEP_MS = 5000;
 const MAX_TOOL_CORRELATIONS = 512;
@@ -63,6 +69,7 @@ export class ExternalHarnessHub {
   private readonly peers = new Map<string, ManagedPeer>();
   private readonly claudeToolUses = new Map<string, ClaudeToolCorrelation>();
   private readonly activeSockets = new Set<net.Socket>();
+  private readonly codexAppServers = new CodexAppServerPool();
   private server: net.Server | null = null;
   private ownedSocket: OwnedEndpoint | null = null;
   private socketPath: string | null = null;
@@ -246,11 +253,33 @@ export class ExternalHarnessHub {
     const entry =
       options.harness === "claude"
         ? createManagedClaudePeer(this.config, options.sessionId, initial)
-        : createManagedCodexPeer(this.config, options.sessionId, options.codexHome, initial);
+        : createManagedCodexPeer({
+            config: this.config,
+            appServers: this.codexAppServers,
+            sessionId: options.sessionId,
+            codexHome: options.codexHome,
+            initial,
+          });
     entry.ownerPid = options.ownerPid;
     this.peers.set(key, entry);
     entry.peer.start();
+    if (options.harness === "codex" && options.title === undefined) {
+      this.refreshCodexTitle(entry);
+    }
     return entry;
+  }
+
+  private refreshCodexTitle(entry: ManagedPeer): void {
+    void this.codexAppServers
+      .readThreadTitle(entry.sessionId, entry.codexHome)
+      .then((title) => {
+        if (!this.closed && this.peers.get(entry.key) === entry && title !== undefined) {
+          entry.peer.updateTitle(title);
+        }
+      })
+      .catch(() => {
+        // Codex thread titles are best-effort.
+      });
   }
 
   private handleConnection(socket: net.Socket): void {
@@ -272,7 +301,7 @@ export class ExternalHarnessHub {
         return;
       }
       buffer += chunk;
-      if (Buffer.byteLength(buffer) > MAX_CONTROL_LINE_BYTES) {
+      if (Buffer.byteLength(buffer) > MAX_FRAME_SIZE_BYTES) {
         handled = true;
         writeJsonLineAndEnd(socket, {});
         return;
@@ -481,7 +510,7 @@ export class ExternalHarnessHub {
       return { response: {} };
     }
     const resolvedHome =
-      codexHome ?? inferCodexHomeFromTranscript(input.transcriptPath) ?? defaultCodexHome();
+      codexHome !== undefined && codexHome !== "" ? codexHome : defaultCodexHome();
     const entry = this.ensurePeer({
       harness: "codex",
       sessionId,
@@ -495,12 +524,14 @@ export class ExternalHarnessHub {
     let rollbackStatus: string | undefined;
     const response = applyCodexHookEvent(entry.peer, input, {
       closePeer: () => this.retirePeerByKey(entry.key),
-      resolveTitle: () => readCodexThreadTitle(sessionId, entry.codexHome),
       deferCommit: (pending, status) => {
         batch = pending;
         rollbackStatus = status;
       },
     });
+    if (shouldRefreshCodexTitle(input.hookEventName)) {
+      this.refreshCodexTitle(entry);
+    }
     if (input.hookEventName === "SessionStart") {
       await entry.peer.ensureConnected().catch(() => {
         // Reconnect timer retries if broker startup is temporarily unavailable.
@@ -635,8 +666,8 @@ export class ExternalHarnessHub {
     });
     entry.peer.updateMetadata({
       modelName: context.model,
-      title: readCodexThreadTitle(threadId, entry.codexHome),
     });
+    this.refreshCodexTitle(entry);
     return entry;
   }
 
@@ -735,6 +766,7 @@ export class ExternalHarnessHub {
       this.cancelWaiterByKey(entry.key);
     }
     this.peers.clear();
+    this.codexAppServers.closeAll();
     await Promise.allSettled(entries.map((entry) => entry.peer.close()));
     const server = this.server;
     const ownedSocket = this.ownedSocket;
