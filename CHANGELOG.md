@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.119 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor(intercom): use Codex app-server API, Stop-cached last, and native AbortSignal sockets (#601) ([a7ee30b](https://github.com/fitchmultz/pi-subagents/commit/a7ee30bee416b7bb33a7e8c5f85901fdeeb6e2e3))
+
+### What's Changed
+
+- refactor(intercom): use Codex app-server API, Stop-cached last, and native AbortSignal sockets by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/601
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.118...v0.52.119
+
 ## 0.52.118 - 2026-12-14
 
 <!-- npm-release:unreleased:start -->
