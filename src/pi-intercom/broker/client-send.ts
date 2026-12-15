@@ -1,5 +1,6 @@
 import { errorMessage } from "../../shared/unknown.ts";
-import { normalizeMessage, type Message, type SendOptions } from "../types.ts";
+import { safeLabel } from "../validation.ts";
+import { contentProblem, isMessage, type Message, type SendOptions } from "../types.ts";
 import { validateIntercomMessageSize } from "./framing.ts";
 
 export class SendError extends Error {
@@ -26,17 +27,21 @@ export function sendPacket(input: {
 }): SendPacket {
   const { to, messageId, options } = input;
   try {
+    const content = { text: options.text, attachments: options.attachments };
     const message: Message = {
       id: messageId,
       timestamp: Date.now(),
       returnAddress: options.returnAddress,
       guard: options.guard,
       replyHint: options.replyHint,
-      ...(options.human ? { human: options.human } : {}),
-      content: { text: options.text, attachments: options.attachments },
+      human: options.human,
+      content,
     };
-    if ((options.guard || options.replyHint) && normalizeMessage(message) === null) {
-      throw new Error("Invalid message format");
+    if (!safeLabel(to)) {
+      throw new Error("to must be a nonempty session name or ID without control characters");
+    }
+    if (!isMessage(message)) {
+      throw new Error(contentProblem(content) ?? "Invalid message format");
     }
     const packet: SendPacket = {
       type: "send",

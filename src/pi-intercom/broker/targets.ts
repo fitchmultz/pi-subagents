@@ -36,6 +36,11 @@ export function findSessions<T extends { readonly info: SessionInfo }>(
   if (byId && canSeeSession(from.info, byId.info)) {
     return [byId];
   }
+  if (from.info.nativeSender) {
+    // The relay already resolved names and prefixes. Never reinterpret the resolved
+    // ID as another peer's display name if the recipient leaves before dispatch.
+    return [];
+  }
   const lowerName = nameOrId.toLowerCase();
   return [...sessions.values()].filter(
     (session) =>

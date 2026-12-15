@@ -359,6 +359,9 @@ class Actor {
             if (launch.persistent === true) {
               renewExhaustedDeadline(session);
             }
+            // Preflight may have held guidance before the actor's first change hint.
+            // Pi now owns this turn and drains steering before the first request.
+            this.admitGuidance(launch);
           } catch (failure) {
             // Native preflightResult runs outside Pi's prompt cleanup. Abort rather than throw.
             work.error ??= errorText(failure);
@@ -379,6 +382,7 @@ class Actor {
       }
       work.wait = undefined;
       work.finalizing = true;
+      this.admitGuidance(launch);
       const settled = captureResult(launch, {
         session,
         baseline: work.baseline ?? journalBoundary(),
@@ -411,6 +415,13 @@ class Actor {
     }
     return withRuntime(launch, this.initial.sdk);
   }
+  private admitGuidance(launch: Launch): void {
+    for (const command of this.pending()) {
+      if (command.action === "steer" && command.runId === launch.id) {
+        this.accept(command);
+      }
+    }
+  }
   private accept(command: Command): void {
     const { session } = this.requireActor();
     const receipt = path.join(this.dir, "admissions", `${command.id}.json`);
@@ -429,8 +440,11 @@ class Actor {
       this.deferredRun = true;
       return;
     }
+    const disposition = this.disposition(command, launch, session);
+    if (disposition === "pending") {
+      return;
+    }
     this.started.add(command.id);
-    const stale = this.staleCommand(command, launch, session);
     // This is queue admission, never a claim of native journal publication.
     write(
       receipt,
@@ -438,33 +452,47 @@ class Actor {
         id: command.id,
         runId: launch.id,
         action: command.action,
-        state: stale ? "stale" : "accepted",
+        state: disposition,
         at: Date.now(),
       },
       true,
     );
-    if (!stale) {
+    if (disposition === "accepted") {
       this.applyCommand(command, launch, session);
     }
   }
-  private staleCommand(command: Command, launch: Launch, session: AgentSession): boolean {
+  private disposition(
+    command: Command,
+    launch: Launch,
+    session: AgentSession,
+  ): "accepted" | "pending" | "stale" {
     switch (command.action) {
       case "stop":
-        return command.actorToken !== this.token;
+        return command.actorToken !== this.token ? "stale" : "accepted";
       case "steer":
-        // An idle session takes guidance only while its run waits on background work,
-        // and never after terminal result finalization starts.
-        return (
-          this.stopping ||
-          this.work.kind !== "running" ||
-          this.work.launch.id !== launch.id ||
-          this.work.baseline === undefined ||
-          this.work.finalizing === true ||
-          (session.isIdle && this.work.wait === undefined)
-        );
+        return this.guidanceDisposition(launch, session);
       case "run":
-        return false;
+        return "accepted";
     }
+  }
+  private guidanceDisposition(
+    launch: Launch,
+    session: AgentSession,
+  ): "accepted" | "pending" | "stale" {
+    const work = this.work;
+    if (
+      this.stopping ||
+      work.kind !== "running" ||
+      work.launch.id !== launch.id ||
+      work.finalizing === true
+    ) {
+      return "stale";
+    }
+    // The durable command stays pending. Never steer an independent preflight wake.
+    if (work.baseline === undefined) {
+      return "pending";
+    }
+    return session.isIdle && work.wait === undefined ? "stale" : "accepted";
   }
   private applyCommand(command: Command, launch: Launch, session: AgentSession): void {
     switch (command.action) {
@@ -550,8 +578,6 @@ class Actor {
         await this.wake.sleep(polling ? 100 : tick);
       }
     } finally {
-      // A verdict settling after the loop ends must not act.
-      this.parent.cancel();
       commands.close();
     }
   }
@@ -714,10 +740,14 @@ class Actor {
       actor = new Actor(base, initial, token);
       process.on("SIGTERM", actor.stop);
       process.on("SIGINT", actor.stop);
+      await actor.parent.watch(control);
+      actor.stoppingController.signal.throwIfAborted();
       const sdk = await worker.load();
+      actor.stoppingController.signal.throwIfAborted();
       parked = new Parking(base, initial, token, sdk);
       runtime = await actor.start(sdk, parked);
-      actor.parent.watch(control);
+      await actor.parent.beforeAdmission();
+      actor.nextParentCheck = performance.now() + 1000;
       await actor.admitCommands(runtime, parked);
       if (actor.work.kind === "running") {
         await actor.work.task;
@@ -738,6 +768,7 @@ class Actor {
     }
   }
   private async finish(runtime: Runtime | undefined): Promise<void> {
+    this.parent.cancel();
     // Stop's cancellations need the session's job monitor, which disposal ends. Keep signal
     // handlers installed through runtime.dispose() and shutdown publication so a delayed
     // requestStop SIGTERM cannot terminate the actor mid-disposal.

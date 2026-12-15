@@ -10,6 +10,18 @@ import { missing } from "./storage.ts";
 const execFileAsync = promisify(execFile);
 const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024;
 const OUTPUT_LIMIT = Symbol("Git output limit exceeded");
+const TREE_DIFF = [
+  "-c",
+  "core.quotePath=false",
+  "diff",
+  "--no-ext-diff",
+  "--no-color",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+];
+
+export const treeDiffCommand = (from: string, to: string): string =>
+  `git ${TREE_DIFF.join(" ")} ${from} ${to}`;
 
 export interface TreeSnapshot {
   readonly isGit: boolean;
@@ -24,14 +36,16 @@ export interface TreeSnapshot {
   readonly unreadable: boolean;
 }
 
-export interface TreeDelta {
+export type TreeDelta = {
   readonly files: readonly string[];
   readonly diff: string;
   readonly stat: string;
   readonly diffCommand: string | undefined;
   readonly lineCount: number;
-  readonly unreadable: boolean;
-}
+} & (
+  | { readonly unreadable: false; readonly truncated?: never }
+  | { readonly unreadable: true; readonly truncated?: true }
+);
 
 const NON_GIT: TreeSnapshot = {
   isGit: false,
@@ -151,7 +165,7 @@ function safeRealpath(target: string): string {
 }
 
 function toPosix(value: string): string {
-  return value.replaceAll("\\", "/");
+  return value.split(path.sep).join("/");
 }
 
 function excludedPrefixes(topLevel: string, excludePaths: readonly string[]): string[] {
@@ -355,20 +369,11 @@ export async function rewrittenHead(
   );
 }
 
-function countDiffLines(diff: string): number {
-  if (diff === "") {
-    return 0;
-  }
-  let count = 0;
-  for (const line of diff.split("\n")) {
-    if (
-      (line.startsWith("+") && !line.startsWith("+++ ")) ||
-      (line.startsWith("-") && !line.startsWith("--- "))
-    ) {
-      count += 1;
-    }
-  }
-  return count;
+function countDiffLines(stat: string): number {
+  return stat.split("\n").reduce((sum, row) => {
+    const [added = "-", removed = "-"] = row.split("\t", 2);
+    return sum + (added === "-" ? 0 : Number(added)) + (removed === "-" ? 0 : Number(removed));
+  }, 0);
 }
 
 function isUnreadableDelta(from: TreeSnapshot, to: TreeSnapshot): boolean {
@@ -392,7 +397,7 @@ async function runTreeDiff(input: {
   readonly signal: AbortSignal;
 }): Promise<TreeDelta> {
   const { cwd, top, fromTree, toTree, excerptLimit, signal } = input;
-  const names = await git(top, ["diff", "--name-only", "-z", fromTree, toTree], signal);
+  const names = await git(top, [...TREE_DIFF, "--name-only", "-z", fromTree, toTree], signal);
   if (names === undefined) {
     return UNREADABLE_DELTA;
   }
@@ -400,27 +405,31 @@ async function runTreeDiff(input: {
   if (excerptLimit === 0) {
     return { ...EMPTY_DELTA, files };
   }
-  const stat = await git(top, ["diff", "--numstat", fromTree, toTree], signal);
-  const patch = await runGit(top, ["diff", "--no-color", fromTree, toTree], signal);
+  const stat = await git(top, [...TREE_DIFF, "--numstat", fromTree, toTree], signal);
+  const patch = await runGit(top, [...TREE_DIFF, fromTree, toTree], signal);
   if (patch === undefined || stat === undefined) {
     return UNREADABLE_DELTA;
   }
-  const capped = patch === OUTPUT_LIMIT;
-  const diff = capped ? "(git patch truncated: exceeds the 64 MiB output limit)" : patch;
-  return {
+  const metadata = {
     files,
-    diff,
     stat: stat.trimEnd(),
     diffCommand:
-      capped || diff.length > excerptLimit ? `git diff ${fromTree} ${toTree}` : undefined,
-    lineCount: capped
-      ? stat.split("\n").reduce((sum, row) => {
-          const [added = "-", removed = "-"] = row.split("\t", 2);
-          return (
-            sum + (added === "-" ? 0 : Number(added)) + (removed === "-" ? 0 : Number(removed))
-          );
-        }, 0)
-      : countDiffLines(diff),
+      patch === OUTPUT_LIMIT || patch.length > excerptLimit
+        ? treeDiffCommand(fromTree, toTree)
+        : undefined,
+    lineCount: countDiffLines(stat),
+  };
+  if (patch === OUTPUT_LIMIT) {
+    return {
+      ...metadata,
+      diff: "(git patch truncated: exceeds the 64 MiB output limit)",
+      unreadable: true,
+      truncated: true,
+    };
+  }
+  return {
+    ...metadata,
+    diff: patch,
     unreadable: false,
   };
 }

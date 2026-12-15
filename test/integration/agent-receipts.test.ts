@@ -1,5 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import childProcess, { spawn } from "node:child_process";
+import { once } from "node:events";
 import fs from "node:fs";
 import * as path from "node:path";
 import { tmpdir } from "node:os";
@@ -16,6 +18,7 @@ import {
 import { match, spy, stub } from "sinon";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import agents from "../../src/agent/index.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
 import {
   completionDelivery,
   deliver,
@@ -72,6 +75,120 @@ async function fixture(t: TestContext, content = "Publish native fixture history
   return { ...native, manager, file, launch };
 }
 
+nodeTest(
+  "a restarted parent detects remote PID reuse without an exit receipt or synchronous ps",
+  { skip: process.platform !== "darwin" && process.platform !== "linux" },
+  async (t) => {
+    const h = await fixture(t);
+    const { launch } = h;
+    const base = path.join(launch.cwd, "runs");
+    const dir = path.join(base, launch.id);
+    const file = path.join(dir, "actor.lock/process.json");
+    const child = spawn("/bin/sleep", ["60"], { detached: true, stdio: "ignore" });
+    const exited = once(child, "exit");
+    t.after(async () => {
+      child.kill("SIGKILL");
+      await exited;
+    });
+    await once(child, "spawn");
+    assert.ok(child.pid !== undefined);
+    const current = ownIdentity(child.pid);
+    assert.notEqual(current.identity, "unverified");
+    write(path.join(dir, "launch.json"), launch);
+    write(path.join(dir, "admissions", `${launch.id}.json`), {
+      id: launch.id,
+      action: "run",
+      state: "accepted",
+      at: Date.now(),
+    });
+    write(file, { ...current, token: "live" });
+    const blocking = t.mock.method(childProcess, "execFileSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    });
+    const binding = {
+      base,
+      owner: launch.owner,
+      agentDir: launch.agentDir,
+      context: h.context,
+      host: undefined,
+    };
+    const attach = () => {
+      const coordinator = new CompletionCoordinator(
+        h.pi,
+        new BackgroundReporter(() => h.context),
+        () => assert.fail("headless"),
+      );
+      coordinator.start(binding);
+      coordinator.scan();
+      return coordinator;
+    };
+    const first = attach();
+    first.close();
+    assert.equal(published(h.context, launch), undefined);
+    // A claim predating the current group leader is evidence of a reused, still-live PID.
+    const identity =
+      process.platform === "linux"
+        ? current.identity.replace(/\d+$/, (ticks) => String(BigInt(ticks) - 1n))
+        : current.identity.replace(/\d{4} (\d+)$/, "2000 $1");
+    assert.notEqual(identity, current.identity);
+    write(file, { ...current, identity, token: "lost" });
+    fs.utimesSync(file, 1, 1);
+    const other = { ...launch, id: "replacement", rootId: "replacement" };
+    const otherDir = path.join(base, other.id);
+    const replacing = path.join(otherDir, "actor.lock/process.json");
+    write(path.join(otherDir, "launch.json"), other);
+    write(path.join(otherDir, "admissions", `${other.id}.json`), {
+      id: other.id,
+      action: "run",
+      state: "accepted",
+      at: Date.now(),
+    });
+    write(replacing, { ...current, identity, token: "retired" });
+    fs.utimesSync(replacing, 1, 1);
+    const resumed = attach();
+    try {
+      // The scan captured both obsolete claims. Replace one before asynchronous
+      // verdicts return: the same live PID now belongs to a different generation.
+      write(replacing, { ...current, token: "replacement" });
+      assert.equal(
+        published(h.context, launch),
+        undefined,
+        "PID reuse requires asynchronous proof",
+      );
+      await waitFor(
+        () => published(h.context, launch) !== undefined,
+        "the native interruption receipt",
+      );
+      await h.session.waitForIdle();
+      resumed.scan();
+    } finally {
+      resumed.close();
+    }
+    assert.equal(
+      published(h.context, other),
+      undefined,
+      "a late verdict cannot close the replacement",
+    );
+    const notices = h.manager
+      .getEntries()
+      .filter(
+        (entry) => entry.type === "custom_message" && entry.customType === "agent-completion",
+      );
+    assert.equal(notices.length, 1);
+    const notice = notices[0];
+    assert.ok(notice?.type === "custom_message" && typeof notice.content === "string");
+    assert.match(notice.content, /: interrupted\./);
+    assert.equal(fs.existsSync(path.join(dir, "result.json")), false);
+    assert.equal(
+      blocking.mock.calls.filter(({ arguments: [cmd] }) => path.basename(cmd) === "ps").length,
+      0,
+    );
+  },
+);
+
 function agyOwner(owner: string, cwd: string, delivered: string[]) {
   return new AgyAgentOwner({
     owner,
@@ -107,7 +224,13 @@ for (const kind of ["native", "agy"]) {
       write(ledger, { version: 1, completions: ["old"], escalations: [], notes: [] });
       await coordinator.runs({ action: "list" });
     } else {
-      coordinator.start({ base, owner, context: h.context, host: undefined });
+      coordinator.start({
+        base,
+        owner,
+        agentDir: getPiAgentDir(),
+        context: h.context,
+        host: undefined,
+      });
     }
     const baseline = child.manager.getEntries().map((entry) => entry.id);
     const terminalCandidate = child.manager.appendCustomEntry("fixture", {});

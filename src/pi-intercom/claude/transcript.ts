@@ -1,42 +1,99 @@
-import { scanLinesFromTail } from "../harness/delivery.ts";
+import * as fs from "node:fs";
+import { scanRangeFromTail } from "../harness/delivery.ts";
+import type { ExternalPeer } from "../harness/peer.ts";
 import { normalizeLine } from "../message-format.ts";
 import { isRecord } from "../validation.ts";
 
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value !== "" ? value : undefined;
+interface Title {
+  readonly custom: boolean;
+  readonly text: string;
 }
 
-/**
- * Extracts the latest `custom-title` (preferred) or `ai-title` from a Claude Code session
- * transcript so `/rename` titles propagate without polling statusline hooks.
- */
-export function readClaudeTranscriptTitle(transcriptPath: string | undefined): string | undefined {
-  if (transcriptPath === undefined || transcriptPath === "") {
+interface Cursor {
+  readonly path: string;
+  readonly stat: fs.Stats;
+  readonly trailing: Buffer;
+  readonly title: Title | undefined;
+}
+
+// Retiring a peer also releases its transcript cursor.
+const cursors = new WeakMap<ExternalPeer, Cursor>();
+
+function parseTitle(line: string): Title | undefined {
+  if (!line.includes("-title")) {
     return undefined;
   }
-  let fallback: string | undefined;
-  let custom: string | undefined;
-  scanLinesFromTail(transcriptPath, (line) => {
-    if (line.trim() === "") {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed) || (parsed.type !== "custom-title" && parsed.type !== "ai-title")) {
+    return undefined;
+  }
+  const custom = parsed.type === "custom-title";
+  const value = custom ? parsed.customTitle : parsed.aiTitle;
+  const text = typeof value === "string" ? normalizeLine(value) : undefined;
+  return text === undefined ? undefined : { custom, text };
+}
+
+function sameTranscript(previous: Cursor, path: string, stat: fs.Stats): boolean {
+  return (
+    previous.path === path &&
+    previous.stat.dev === stat.dev &&
+    previous.stat.ino === stat.ino &&
+    previous.stat.size <= stat.size &&
+    (previous.stat.size !== stat.size || previous.stat.mtimeMs === stat.mtimeMs)
+  );
+}
+
+/** Scan a single open file snapshot, newest first. A custom title outranks every AI title. */
+function scan(fd: number, path: string, previous: Cursor | undefined): Cursor {
+  const stat = fs.fstatSync(fd);
+  const prior = previous && sameTranscript(previous, path, stat) ? previous : undefined;
+  if (prior?.stat.size === stat.size) {
+    return prior;
+  }
+  let title = prior?.title;
+  let sawAI = false;
+  const trailing = scanRangeFromTail(
+    { fd, start: prior?.stat.size ?? 0, end: stat.size, prefix: prior?.trailing },
+    (line) => {
+      const candidate = parseTitle(line);
+      if (candidate?.custom === true) {
+        title = candidate;
+        return true;
+      }
+      if (!sawAI && candidate && title?.custom !== true) {
+        title = candidate;
+        sawAI = true;
+      }
       return false;
-    }
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return false;
-    }
-    if (!isRecord(parsed)) {
-      return false;
-    }
-    if (parsed.type === "custom-title") {
-      custom = normalizeLine(nonEmptyString(parsed.customTitle));
-      return custom !== undefined;
-    }
-    if (parsed.type === "ai-title" && fallback === undefined) {
-      fallback = normalizeLine(nonEmptyString(parsed.aiTitle));
-    }
-    return false;
-  });
-  return custom ?? fallback;
+    },
+  );
+  return { path, stat, trailing, title };
+}
+
+export function readClaudeTranscriptTitle(
+  peer: ExternalPeer,
+  path: string | undefined,
+): string | undefined {
+  if (path === undefined || path === "") {
+    return undefined;
+  }
+  let fd: number;
+  try {
+    fd = fs.openSync(path, "r");
+  } catch {
+    cursors.delete(peer);
+    return undefined;
+  }
+  try {
+    const cursor = scan(fd, path, cursors.get(peer));
+    cursors.set(peer, cursor);
+    return cursor.title?.text;
+  } finally {
+    fs.closeSync(fd);
+  }
 }

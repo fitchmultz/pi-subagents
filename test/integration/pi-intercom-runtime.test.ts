@@ -72,6 +72,60 @@ async function waitFor(check: () => boolean | Promise<boolean>): Promise<void> {
   }
 }
 
+nodeTest(
+  "malformed sends are rejected before dispatch and legacy wire failures retain their ID",
+  async (t) => {
+    const fixture = await brokerFixture(t);
+    const sender = await fixture.client("author");
+    const peer = await fixture.client("recipient");
+    const frames: unknown[] = [];
+    peer.on("message", (_from, message: unknown) => frames.push(message));
+    const raw = net.connect(prepareBrokerSocketPath());
+    t.after(() => {
+      raw.destroy();
+    });
+    await once(raw, "connect");
+    raw.on(
+      "data",
+      createMessageReader(
+        (value) => raw.emit("frame", value),
+        (error) => raw.destroy(error),
+      ),
+    );
+    const registered = once(raw, "frame");
+    writeMessage(raw, { type: "register", session: { cwd: "/sender", model: "legacy" } });
+    await registered;
+    for (const [key, value] of [
+      ["content", "\u001b[31mred"],
+      ["language", ""],
+      ["name", ""],
+    ] as const) {
+      const attachments = [
+        { type: "snippet" as const, name: "example", content: "text", [key]: value },
+      ];
+      const failed = once(raw, "frame");
+      writeMessage(raw, {
+        type: "send",
+        to: "recipient",
+        message: { id: key, timestamp: 1, content: { text: "test", attachments } },
+      });
+      const rejection = record(array(await failed)[0]);
+      assert.equal(rejection.type, "delivery_failed");
+      assert.equal(rejection.messageId, key);
+      await assert.rejects(
+        sender.send("recipient", { text: "test", messageId: key, attachments }),
+        (error: unknown) => {
+          assert.deepEqual(record(error).outcome, { kind: "not-sent", messageId: key });
+          assert.match(String(error), new RegExp(`attachments\\[0\\]\\.${key}`));
+          return true;
+        },
+      );
+    }
+    await peer.listSessions();
+    assert.deepEqual(frames, []);
+  },
+);
+
 nodeTest("broker exits when no session ever registers", { timeout: 10000 }, async (t) => {
   const fixture = await brokerFixture(t);
   const [code] = array(await fixture.exited);

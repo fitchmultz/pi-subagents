@@ -1,6 +1,9 @@
 import * as path from "node:path";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import { errorMessage } from "../shared/unknown.ts";
+import { actorKey } from "./actor-spawn.ts";
+import { notifications } from "./notifications.ts";
+import { observeAlive, type ActorIdentity } from "./process.ts";
 import type { Launch } from "./contracts.ts";
 import { conversation, runDirectory } from "./storage.ts";
 import { DirectoryWatch, pathStamp, type WatchState } from "./wake.ts";
@@ -22,15 +25,67 @@ export function observerInputs(base: string, unfinished: readonly Launch[]): Rea
   return files;
 }
 
-/** Owns non-recursive change hints for completion and interactive inventory. */
+/** Watches the files and remote process births that can change completion inventory. */
 export class CompletionWatches {
   private readonly watches = new Map<string, DirectoryWatch>();
   private files: ReadonlySet<string> = new Set();
+  private remoteActors: readonly ActorIdentity[] = [];
+  private checking: readonly ActorIdentity[] | undefined;
+  private observedExits = new Map<string, number>();
   private readonly reporter: BackgroundReporter;
   private readonly wake: () => void;
   constructor(reporter: BackgroundReporter, wake: () => void) {
     this.reporter = reporter;
     this.wake = wake;
+  }
+
+  scan(
+    source: Parameters<typeof notifications>[0],
+    base: string,
+    owner: string,
+  ): ReturnType<typeof notifications> {
+    const result = notifications(source, base, owner, this.observedExits);
+    if (result.outcome.kind === "complete") {
+      // A missing result still needs its proof on the next scan. A real result,
+      // successor, or removed claim no longer does.
+      this.observedExits = result.retainedExits;
+    }
+    const first = this.remoteActors.length === 0;
+    this.remoteActors = result.remoteActors;
+    if (first) {
+      this.checkRemoteActors();
+    }
+    return result;
+  }
+
+  /** A restarted owner has no child handle to publish an exit receipt. Compare births
+   * off the scan path; only this attachment and the exact actor generation may use it. */
+  checkRemoteActors(): void {
+    const actors = this.remoteActors;
+    if (actors.length === 0 || this.checking) {
+      return;
+    }
+    this.checking = actors;
+    void observeAlive(actors).then(
+      (live) => {
+        if (this.checking !== actors) {
+          return;
+        }
+        this.checking = undefined;
+        actors.forEach((claim, index) => {
+          if (live[index] === false) {
+            this.observedExits.set(actorKey(claim), Date.now());
+            this.wake();
+          }
+        });
+      },
+      () => {
+        if (this.checking === actors) {
+          this.checking = undefined;
+          this.wake();
+        }
+      },
+    );
   }
 
   update(base: string, files: ReadonlySet<string>): "poll" | "rescan" | "hints" {
@@ -76,6 +131,9 @@ export class CompletionWatches {
   }
 
   close(): void {
+    this.remoteActors = [];
+    this.checking = undefined;
+    this.observedExits.clear();
     for (const [directory, watch] of this.watches) {
       watch.close();
       this.reporter.recover(`watch:${directory}`);

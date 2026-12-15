@@ -69,9 +69,9 @@ export function readLastMessage(
   session: SessionInfo,
   query: LastMessageQuery,
 ): LastMessageResult {
-  const offset = query.offset ?? 0;
+  const requested = query.offset ?? 0;
   const limit = query.limit ?? LAST_MESSAGE_PAGE_LIMIT;
-  if (!isLastMessageQuery({ offset, limit })) {
+  if (!isLastMessageQuery({ offset: requested, limit })) {
     return {
       error: "Invalid last response page: offset must be non-negative and limit must be 1–16384.",
     };
@@ -83,9 +83,7 @@ export function readLastMessage(
       ? { error: "Requested completed assistant response is not on the active session branch." }
       : { session, entryId: null, text: "", offset: 0, totalLength: 0, ...errorMeta };
   }
-  if (offset > response.text.length) {
-    return { error: "Last response offset exceeds its length." };
-  }
+  const offset = Math.min(requested, response.text.length);
   const end = Math.min(response.text.length, offset + limit);
   return {
     session,

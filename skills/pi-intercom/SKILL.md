@@ -41,7 +41,8 @@ loader, separate child supervisor tool, workflow UI, or topic registry.
      you need an answer from a peer, send your question and end your turn (or
      continue other work); the peer responds with `send` to the name or exact ID
      in your inbound header.
-   - `last`: original last completed assistant text, without waking the peer;
+   - `last`: original last completed assistant text, without waking a local peer.
+     Skip rows marked `no last reader`. Only `last` takes `entryId`, `offset` or `limit`;
      unpinned reads also report `Latest turn failed (<entryId>): <error>` when a
      newer assistant turn on the active branch failed.
    - `status`: connection, peer health and inbound queue state.
@@ -70,7 +71,7 @@ block says which.
 
 The name and the ID of a row are targets: `send` with `to:"name@device"` reaches
 that main. A native message from another device shows its sender as `name@device`;
-use that as `to` for a message back. For a forwarded
+reply to the exact `peerId@device` shown in the header, even after a rename. For a forwarded
 notice, send to the reply address shown in its header, if any. A failure says whether
 the message was not sent, or whether its delivery is unknown; check the
 recipient before sending an unknown one again. `last` reads only the sessions of
@@ -90,7 +91,8 @@ the remote wake webhook only when a non-question note starts with `ACK`,
 `DUP-ACK`, `FYI`, `NOTE`, `RECEIPT`, or `NOWAKE`.)
 
 `last` returns a stable entry ID and offsets. Follow its exact next-page call to
-retrieve all text; offsets are UTF-16 code units, not bytes. A read never sends a
+retrieve all text; offsets are UTF-16 code units, not bytes. Past the end you get
+an empty page and the valid range. A read never sends a
 model prompt. It does not substitute a fabricated status summary for the answer.
 
 Keep messages compact and self-contained: objective, scope, files, authority,

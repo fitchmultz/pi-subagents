@@ -4,7 +4,8 @@ import * as path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { test as nodeTest } from "node:test";
 import { arr, compile, int, nullable, num, obj, opt, str } from "@earendil-works/pi-schema";
-import { ensureActor } from "../../src/agent/process.ts";
+import { publishAttachment } from "../../src/agent/attachment.ts";
+import { ensureActor, ownIdentity } from "../../src/agent/process.ts";
 import { assertValid } from "../../src/shared/schema.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import {
@@ -449,6 +450,7 @@ export async function createAgentSessionRuntime() { throw ${thrown}; }
       const base = path.join(root, "owner");
       const directory = path.join(base, "run");
       fs.mkdirSync(directory, { recursive: true });
+      publishAttachment(base, ownIdentity(), "parent", true);
       const launch = {
         ...usageLaunch(path.join(directory, "child.jsonl")),
         owner: "owner",

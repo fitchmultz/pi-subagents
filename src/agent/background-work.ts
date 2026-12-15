@@ -9,7 +9,7 @@ import type { Launch, Waiting } from "./contracts.ts";
 import type { loadSDK } from "./host.ts";
 import { actor, observeAlive } from "./process.ts";
 import { completionReceipts } from "./receipts.ts";
-import type { readRunState as readState, RunState } from "./run-state.ts";
+import type * as RunState from "./run-state.ts";
 import { latest, launchAt, list, write } from "./storage.ts";
 import { Wake } from "./wake.ts";
 
@@ -27,14 +27,6 @@ export interface SubagentBackgroundWorkInput {
   readonly survivesRestart: boolean;
   readonly stop: (launch: Launch) => void | Promise<void>;
 }
-type PendingCandidate =
-  | { readonly kind: "settled"; readonly launch: Launch }
-  | {
-      readonly kind: "active";
-      readonly launch: Launch;
-      readonly state: RunState;
-      readonly claim: NonNullable<ReturnType<typeof actor>>;
-    };
 function toBackgroundWorkItem(
   launch: Launch,
   survivesRestart: boolean,
@@ -51,59 +43,47 @@ function toBackgroundWorkItem(
     cancel: () => Promise.try(() => stop(launch)),
   };
 }
-function collectPendingCandidates(
-  { base, owner, sessionManager }: SubagentBackgroundWorkInput,
-  ids: readonly string[],
-  readRunState: typeof readState,
-): PendingCandidate[] {
-  const receipts = completionReceipts(sessionManager, owner);
-  const candidates: PendingCandidate[] = [];
-  for (const id of ids) {
-    // Skip already-published runs before touching launch.json or result.json on disk.
-    if (receipts.get(id) !== undefined) {
-      continue;
-    }
-    let launch: Launch;
-    try {
-      launch = launchAt(base, id, owner);
-    } catch {
-      continue;
-    }
-    const state = readRunState(base, launch);
-    if (state.kind === "settled") {
-      candidates.push({ kind: "settled", launch });
-      continue;
-    }
-    const claim = actor(base, launch);
-    if (claim !== undefined) {
-      candidates.push({ kind: "active", launch, state, claim });
-    }
+async function pendingNotice(
+  base: string,
+  launch: Launch,
+  stateModule: typeof RunState,
+): Promise<boolean> {
+  const state = stateModule.readRunState(base, launch);
+  if (state.kind === "settled") {
+    return state.result.owner === launch.owner && state.result.id === launch.id;
   }
-  return candidates;
+  const claim = actor(base, launch);
+  if (!claim) {
+    return false;
+  }
+  // After admission the actor owes a notice even if it exits without a result.
+  const pending = state.kind === "admitted" || (await observeAlive([claim]))[0] === true;
+  return stateModule.runStatus(base, launch, state, pending) === "running";
 }
 /** Reports active or undelivered subagent runs for the fork's `background_work` event. */
 export async function subagentBackgroundWork(
   input: SubagentBackgroundWorkInput,
 ): Promise<BackgroundWork[]> {
-  const { base } = input;
+  const { base, owner, sessionManager } = input;
   const ids = list(base);
   if (ids.length === 0) {
     return [];
   }
-  const { readRunState, runStatus } = await import("./run-state.ts");
-  const candidates = collectPendingCandidates(input, ids, readRunState);
-  const active = candidates.filter((candidate) => candidate.kind === "active");
-  const live =
-    active.length === 0 ? [] : await observeAlive(active.map((candidate) => candidate.claim));
-  let activeIndex = 0;
+  const stateModule = await import("./run-state.ts");
+  const receipts = completionReceipts(sessionManager, owner);
   const work: BackgroundWork[] = [];
-  for (const candidate of candidates) {
-    const include =
-      candidate.kind === "settled" ||
-      runStatus(base, candidate.launch, candidate.state, live[activeIndex++] === true) ===
-        "running";
-    if (include) {
-      work.push(toBackgroundWorkItem(candidate.launch, input.survivesRestart, input.stop));
+  for (const id of ids) {
+    if (receipts.get(id) !== undefined) {
+      continue;
+    }
+    try {
+      const launch = launchAt(base, id, owner);
+      if (await pendingNotice(base, launch, stateModule)) {
+        work.push(toBackgroundWorkItem(launch, input.survivesRestart, input.stop));
+      }
+    } catch {
+      // Reconciliation reports the damaged run and watches for repair.
+      continue;
     }
   }
   return work;

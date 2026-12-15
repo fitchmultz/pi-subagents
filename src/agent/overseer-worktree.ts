@@ -136,6 +136,13 @@ export class ReviewWorktrees {
     return selected.checkout;
   }
 
+  /** A directory change may be reported by both tool_result and the outer result. */
+  async enter(cwd: string): Promise<void> {
+    if (cwd !== this.active?.cwd) {
+      await this.select(cwd);
+    }
+  }
+
   private async review(checkout: Checkout): Promise<WorktreeReview> {
     const { snapshot, top } = checkout;
     const focus = await diffSnapshots(top, checkout.seen, snapshot, {
@@ -156,18 +163,28 @@ export class ReviewWorktrees {
     return { snapshot, checkout, top, base, full, focus };
   }
 
-  /** The active checkout comes first for tool-error pauses. */
-  async reviewTurn(cwd: string | undefined): Promise<WorktreeReview[]> {
-    const active = cwd === undefined ? undefined : await this.select(cwd);
-    const reviews = active === undefined ? [] : [await this.review(active)];
-    if (active !== undefined) {
-      for (const [key, checkout] of this.checkouts) {
-        if (checkout !== active && this.departed.has(key)) {
-          reviews.push(await this.review(checkout));
-        }
-      }
+  /** A tool-error pause inspects only the active checkout, leaving the rest queued. */
+  async reviewActive(cwd: string): Promise<WorktreeReview> {
+    const active = await this.select(cwd);
+    const review = await this.review(active);
+    if (this.active !== undefined) {
+      this.departed.delete(this.active.key);
     }
-    this.departed.clear();
+    return review;
+  }
+
+  async reviewTurn(cwd: string | undefined): Promise<WorktreeReview[]> {
+    if (cwd === undefined) {
+      return [];
+    }
+    const reviews = [await this.reviewActive(cwd)];
+    for (const key of this.departed) {
+      const checkout = this.checkouts.get(key);
+      if (checkout !== undefined) {
+        reviews.push(await this.review(checkout));
+      }
+      this.departed.delete(key);
+    }
     return reviews;
   }
 

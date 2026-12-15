@@ -216,6 +216,16 @@ nodeTest("first-turn agent tools join managed readiness and attachment publicati
   const runs = extension.tools.get("agent_runs")?.definition;
   const delegate = extension.tools.get("delegate")?.definition;
   assert.ok(runs && delegate);
+  const controller = new AbortController();
+  const stopping = runs.execute(
+    "stop",
+    { action: "stop", id: "held" },
+    controller.signal,
+    undefined,
+    context,
+  );
+  writeLaunch(ownerDirectory(getPiAgentDir(), owner), owner, "held");
+  controller.abort();
   const inventory = runs.execute("list", { action: "list" }, undefined, undefined, context);
   const launch = assert.rejects(
     delegate.execute(
@@ -232,6 +242,7 @@ nodeTest("first-turn agent tools join managed readiness and attachment publicati
   assert.equal(result.isError, undefined);
   assert.equal(attachment(owner)?.attached, true);
   await launch;
+  await assert.rejects(stopping, { name: "AbortError" });
 });
 
 nodeTest("native delegate and agent_runs tool calls explain how to recover", async (t) => {
@@ -558,6 +569,13 @@ nodeTest(
     // Cancelling the live item enqueues a real stop command and stops the disposable actor.
     const liveItem = afterReceipt[0];
     assert.ok(liveItem !== undefined);
+    write(path.join(conversation(base, running), "admissions", `${running.id}.json`), {
+      id: running.id,
+      runId: running.id,
+      action: "run",
+      state: "accepted",
+      at: Date.now(),
+    });
     await liveItem.cancel();
     const commandFiles = fs.readdirSync(path.join(conversation(base, running), "commands"));
     assert.equal(commandFiles.length, 1);
@@ -565,6 +583,20 @@ nodeTest(
       () => sleeper.exitCode !== null || sleeper.signalCode !== null,
       "disposable actor exits after cancel",
       5_000,
+    );
+    assert.deepEqual(
+      (await host.backgroundWork()).map((item) => item.id),
+      [running.id],
+      "the interruption remains pending until its own native receipt",
+    );
+    fs.appendFileSync(
+      host.sessionFile,
+      `${JSON.stringify({
+        type: "custom_message",
+        id: "entry-interrupted",
+        customType: "agent-completion",
+        details: { owner: sessionId, id: running.id, completed: true, status: "interrupted" },
+      })}\n`,
     );
     assert.deepEqual(await host.backgroundWork(), []);
     await host.shutdown();

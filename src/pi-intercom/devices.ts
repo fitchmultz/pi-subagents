@@ -1,6 +1,6 @@
 import { execFile, type ExecFileException } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { SendError } from "./broker/client-send.ts";
+import { SendError, sendPacket } from "./broker/client-send.ts";
 import { MAX_FRAME_SIZE_BYTES } from "./broker/framing.ts";
 import { intercomConfigPath, type IntercomConfig } from "./config.ts";
 import type { RemoteMessage, RemoteRequest } from "./remote-cli.ts";
@@ -48,6 +48,7 @@ export type DeviceListing =
 
 export interface DeviceTarget {
   readonly kind: "remote";
+  readonly exact?: true;
   readonly origin: string;
   readonly device: string;
   readonly name: string;
@@ -302,7 +303,7 @@ export class RemoteDevices {
     };
   }
   // Configured `@device` suffixes take case-insensitive precedence over local names.
-  address(to: string): DeviceTarget | LocalDeviceTarget | undefined {
+  destination(to: string): Omit<DeviceTarget, "origin"> | LocalDeviceTarget | undefined {
     const target = to.trim();
     const at = target.lastIndexOf("@");
     if (at < 1) {
@@ -314,13 +315,17 @@ export class RemoteDevices {
       return { kind: "local", name, suffix: target.slice(at) };
     }
     const device = this.config.otherDevices.find((alias) => alias.toLowerCase() === wanted);
-    if (device === undefined) {
-      return undefined;
+    return device === undefined ? undefined : { kind: "remote", device, name };
+  }
+  address(to: string): DeviceTarget | LocalDeviceTarget | undefined {
+    const destination = this.destination(to);
+    if (destination?.kind !== "remote") {
+      return destination;
     }
     if ("refusal" in this.access) {
       throw new Error(this.access.refusal);
     }
-    return { kind: "remote", origin: this.access.self, device, name };
+    return { ...destination, origin: this.access.self };
   }
   async send(
     sender: Sender,
@@ -329,6 +334,7 @@ export class RemoteDevices {
   ): Promise<SendResult> {
     const { options, signal } = message;
     const messageId = options.messageId ?? randomUUID();
+    sendPacket({ to: target.name, messageId, options });
     let from: SessionInfo | undefined;
     try {
       from = (await sender.listSessions()).find((session) => session.id === sender.sessionId);
@@ -343,7 +349,7 @@ export class RemoteDevices {
     }
     const request: RemoteMessage = {
       version: 1,
-      command: "send",
+      command: target.exact ? "send-exact" : "send",
       origin: target.origin,
       device: target.device,
       from: { id: from.id, name: from.name ?? from.id, cwd: from.cwd },

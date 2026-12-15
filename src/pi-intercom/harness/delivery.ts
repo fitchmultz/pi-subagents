@@ -139,34 +139,69 @@ export function scanLinesFromTail(
     return;
   }
   try {
-    let position = fs.fstatSync(fd).size;
-    let carry: Buffer = Buffer.alloc(0);
-    const chunkBuf = Buffer.allocUnsafe(TAIL_CHUNK_BYTES);
-    while (position > 0) {
-      const readSize = Math.min(TAIL_CHUNK_BYTES, position);
-      position -= readSize;
-      const bytesRead = fs.readSync(fd, chunkBuf, 0, readSize, position);
-      if (bytesRead <= 0) {
-        break;
-      }
-      const slice = chunkBuf.subarray(0, bytesRead);
-      const result = emitBufferLinesFromEnd(
-        carry.length > 0 ? Buffer.concat([slice, carry]) : slice,
-        position,
-        onLine,
-      );
-      if (result.stopped) {
-        return;
-      }
-      carry = result.carry;
-    }
-    if (carry.length > 0) {
-      const lineEnd = carry[carry.length - 1] === 0x0d ? carry.length - 1 : carry.length;
-      onLine(carry.subarray(0, lineEnd).toString("utf8"), 0);
-    }
+    scanRangeFromTail({ fd, start: 0, end: fs.fstatSync(fd).size }, onLine);
   } finally {
     fs.closeSync(fd);
   }
+}
+
+/** Scan a snapshot backwards. Carry only the unterminated final row between appends,
+ * including incomplete UTF-8 bytes. Never re-read a byte from the previous snapshot. */
+export function scanRangeFromTail(
+  {
+    fd,
+    start,
+    end,
+    prefix,
+  }: {
+    readonly fd: number;
+    readonly start: number;
+    readonly end: number;
+    readonly prefix?: Buffer | undefined;
+  },
+  onLine: (line: string, byteOffset: number) => boolean,
+): Buffer {
+  let position = end;
+  let trailing: Buffer | undefined;
+  let carry: Buffer = Buffer.alloc(0);
+  const chunkBuf = Buffer.allocUnsafe(TAIL_CHUNK_BYTES);
+  while (position > start) {
+    const readSize = Math.min(TAIL_CHUNK_BYTES, position - start);
+    position -= readSize;
+    const bytesRead = fs.readSync(fd, chunkBuf, 0, readSize, position);
+    if (bytesRead <= 0) {
+      break;
+    }
+    const slice = chunkBuf.subarray(0, bytesRead);
+    const combined = carry.length > 0 ? Buffer.concat([slice, carry]) : slice;
+    if (trailing === undefined) {
+      const newline = combined.lastIndexOf(0x0a);
+      if (newline >= 0) {
+        trailing = Buffer.from(combined.subarray(newline + 1));
+      }
+    }
+    const result = emitBufferLinesFromEnd(combined, position, onLine);
+    if (result.stopped) {
+      return trailing ?? Buffer.alloc(0);
+    }
+    carry = result.carry;
+  }
+  const first = initialRow(prefix, carry, start, onLine);
+  return trailing ?? first;
+}
+
+function initialRow(
+  prefix: Buffer | undefined,
+  chunk: Buffer,
+  start: number,
+  onLine: (line: string, byteOffset: number) => boolean,
+): Buffer {
+  const carry = prefix && prefix.length > 0 ? Buffer.concat([prefix, chunk]) : chunk;
+  if (carry.length > 0) {
+    const lineEnd = carry[carry.length - 1] === 0x0d ? carry.length - 1 : carry.length;
+    onLine(carry.subarray(0, lineEnd).toString("utf8"), start - (prefix?.length ?? 0));
+  }
+  return carry;
 }
 
 export function emptyExternalLastResult(options: {
@@ -196,10 +231,8 @@ export function sliceLastPage(options: {
   readonly limit: number;
   readonly latestTurnError?: { readonly entryId: string; readonly error: string } | undefined;
 }): LastMessageResult {
-  const { session, entryId, fullText, offset, limit, latestTurnError } = options;
-  if (offset > fullText.length) {
-    return { error: "Last response offset exceeds its length." };
-  }
+  const { session, entryId, fullText, limit, latestTurnError } = options;
+  const offset = Math.min(options.offset, fullText.length);
   const end = Math.min(fullText.length, offset + limit);
   return {
     session,

@@ -34,6 +34,26 @@ export interface LaunchContext extends ModelContext {
 
 type ModelRegistryView = LaunchContext["modelRegistry"];
 
+/** Refresh the branch snapshot on a copy; headless callers only have the saved intent. */
+export function continuationLaunch(
+  launch: Launch,
+  overseer: OverseerLaunch | null | undefined,
+  manager: LaunchContext["sessionManager"] | undefined,
+): Launch {
+  if (manager === undefined) {
+    return launch;
+  }
+  const next = { ...launch };
+  const enabled = overseer === undefined ? launch.overseer !== undefined : overseer !== null;
+  const ownerContext = enabled ? captureOwnerContext(manager) : undefined;
+  if (ownerContext === undefined) {
+    delete next.ownerContext;
+  } else {
+    next.ownerContext = ownerContext;
+  }
+  return next;
+}
+
 export function resolveTargetTrust(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   cwd: string,

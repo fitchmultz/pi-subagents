@@ -22,7 +22,12 @@ import {
 } from "./overseer-evidence.ts";
 import { readEscalation } from "./overseer-pause.ts";
 import { readOverseerNotes } from "./overseer-sentinel.ts";
-import { launchAt, list, read, runDirectory } from "./storage.ts";
+import { conversation, launchAt, list, read, runDirectory } from "./storage.ts";
+import { actor, type ActorIdentity } from "./process.ts";
+import { actorKey, localActorAlive } from "./actor-spawn.ts";
+import { isPidDead } from "../pi-intercom/harness/paths.ts";
+import { exitReceipt } from "./generation.ts";
+import { runAdmission } from "./run-state.ts";
 import {
   accountingState,
   readCanonicalResult,
@@ -215,6 +220,21 @@ export function reportKey(
     .digest("hex");
 }
 
+function interruption(launch: Launch): Completion {
+  const { owner, id } = launch;
+  return {
+    owner,
+    id,
+    message: {
+      customType: "agent-completion",
+      display: true,
+      content: `Agent run ${id}: interrupted. The child exited after admission without saving a result. Work may be partial; nothing was replayed. Check agent_runs inspect id=${id} before continuing.`,
+      // completed identifies a terminal notice in the native receipt index, not a saved Result.
+      details: { owner, id, completed: true, status: "interrupted" },
+    },
+  };
+}
+
 function notification(base: string, launch: Launch, result: Result): Completion {
   const file = path.join(runDirectory(base, launch.id), "output.txt");
   const page = fs.existsSync(file) ? readOutputPage(file, { offset: 0, length: 32768 }) : undefined;
@@ -302,7 +322,7 @@ function noteNotice(launch: Launch, note: OverseerNote): Completion {
       customType: "overseer-note",
       display: true,
       content: [
-        `[Overseer heads-up (non-blocking) - ${note.model}] Run ${label} is still running:`,
+        `[Overseer heads-up (non-blocking) - ${note.model}] Run ${label}:`,
         ...formatFindingsLines(note.findings),
       ].join("\n"),
       details: {
@@ -376,50 +396,35 @@ function collectNoteNotices(input: {
   return notices;
 }
 
-function pendingNotesForRun(input: {
-  readonly base: string;
-  readonly launch: Launch;
-  readonly where: "file" | "memory";
-  readonly getSeen: () => ReadonlySet<string>;
-  readonly watchPaths: Set<string>;
-  readonly liveNotes: Set<string>;
-}): Completion[] {
-  const { base, launch, where, getSeen, watchPaths, liveNotes } = input;
-  const { id } = launch;
-  watchPaths.add(path.join(runDirectory(base, id), "overseer-notes.json"));
-  const notes = readOverseerNotes(base, id);
-  if (notes.length === 0) {
-    return [];
-  }
-  for (const note of notes) {
-    liveNotes.add(note.id);
-  }
-  return collectNoteNotices({ launch, notes, where, seen: getSeen() });
-}
-
 function pendingOverseerNotices(
   receipts: ReceiptSource,
   options: {
     base: string;
     owner: string;
     unfinished: readonly Launch[];
+    completed: readonly Completed[];
     watchPaths: Set<string>;
     liveEscalations: Set<string>;
     liveNotes: Set<string>;
   },
 ): Completion[] {
   const { base, owner, unfinished, watchPaths, liveEscalations, liveNotes } = options;
-  if (unfinished.length === 0) {
-    return [];
-  }
   let seenEsc: ReadonlySet<string> | undefined;
   let seenNotes: ReadonlySet<string> | undefined;
-  const getSeenNotes = (): ReadonlySet<string> => {
-    seenNotes ??= receipts.notes();
-    return seenNotes;
-  };
   const { where } = receipts;
   const notices: Completion[] = [];
+  const collectNotes = (id: string, loaded: Launch | undefined): void => {
+    const notes = readOverseerNotes(base, id);
+    if (notes.length === 0) {
+      return;
+    }
+    for (const note of notes) {
+      liveNotes.add(note.id);
+    }
+    seenNotes ??= receipts.notes();
+    const launch = loaded ?? launchAt(base, id, owner);
+    notices.push(...collectNoteNotices({ launch, notes, where, seen: seenNotes }));
+  };
   for (const launch of unfinished) {
     const found = inspectRunEscalation(base, launch, watchPaths);
     if (found !== undefined) {
@@ -430,16 +435,15 @@ function pendingOverseerNotices(
         notices.push(notice);
       }
     }
-    notices.push(
-      ...pendingNotesForRun({
-        base,
-        launch,
-        where,
-        getSeen: getSeenNotes,
-        watchPaths,
-        liveNotes,
-      }),
-    );
+    watchPaths.add(path.join(runDirectory(base, launch.id), "overseer-notes.json"));
+    collectNotes(launch.id, launch);
+  }
+  // A final note can already be on disk when the first scan sees the result.
+  // It has an independent receipt, including after the completion was published.
+  for (const run of options.completed) {
+    if (fs.existsSync(path.join(runDirectory(base, run.id), "overseer-notes.json"))) {
+      collectNotes(run.id, run.loaded?.launch);
+    }
   }
   return notices;
 }
@@ -460,12 +464,14 @@ interface Settled {
   readonly endedAt: number;
   readonly createdAt: number;
 }
-interface Completed {
+type Completed = {
   readonly id: string;
   readonly endedAt: number;
   readonly createdAt: number;
-  readonly loaded?: Loaded | undefined;
-}
+} & (
+  | { readonly loaded: Loaded | undefined }
+  | { readonly interrupted: Launch; readonly loaded?: never }
+);
 const settledRuns = new Map<string, Map<string, Settled>>();
 function stamp(file: string): string | undefined {
   const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
@@ -501,32 +507,122 @@ function load(base: string, id: string, owner: string): Loaded {
 function cacheableResult(loaded: Loaded): boolean {
   return accountingState(loaded.result).kind !== "pending" || loaded.journal !== undefined;
 }
-interface Scan {
+interface ScanInputs {
   readonly base: string;
   readonly owner: string;
+  readonly watchPaths: Set<string>;
+  readonly observedExits: ReadonlyMap<string, number> | undefined;
+  readonly retainedExits: Map<string, number>;
+}
+interface Scan extends ScanInputs {
   readonly known: ReadonlyMap<string, Settled>;
   readonly settled: Map<string, Settled>;
+  readonly remoteActors: ActorIdentity[];
 }
-function completedRun(
-  { base, owner, known, settled }: Scan,
+
+/** Routine scans may prove death immediately, but never wait on a process birth lookup. */
+function observedExit(scan: Scan, claim: ActorIdentity): number | undefined {
+  const receipt = exitReceipt(claim.directory, claim);
+  if (receipt) {
+    return receipt.at;
+  }
+  if (scan.observedExits && scan.observedExits.size > 0) {
+    const key = actorKey(claim);
+    const at = scan.observedExits.get(key);
+    if (at !== undefined) {
+      scan.retainedExits.set(key, at);
+      return at;
+    }
+  }
+  const local = localActorAlive(claim);
+  if (local !== undefined) {
+    return local ? undefined : Date.now();
+  }
+  if (isPidDead(claim.pid)) {
+    return Date.now();
+  }
+  scan.remoteActors.push(claim);
+  return;
+}
+/** Only a generation-matched death can close an admitted run without a result.
+ * A missing claim or an unadmitted command is not evidence of interruption. */
+function missingResult(
+  scan: Scan,
+  launch: Launch,
+): "pending" | "superseded" | { observedExit: number } {
+  const { base, watchPaths } = scan;
+  const successor = path.join(runDirectory(base, launch.id), "successor.json");
+  if (stamp(successor) !== undefined) {
+    return "superseded";
+  }
+  const claim = actor(base, launch);
+  const admitted = runAdmission(base, launch) === "admitted";
+  if (!admitted) {
+    watchPaths.add(path.join(conversation(base, launch), "admissions"));
+  } else if (claim) {
+    const at = observedExit(scan, claim);
+    if (at !== undefined) {
+      return { observedExit: at };
+    }
+  }
+  watchPaths.add(successor);
+  if (claim) {
+    watchPaths.add(path.join(claim.directory, `exit-${claim.token}.json`));
+  } else {
+    watchPaths.add(path.join(conversation(base, launch), "actor.lock"));
+  }
+  return "pending";
+}
+function cachedResult(
+  scan: Scan,
   id: string,
-): Completed | { unfinished: Launch } {
-  const directory = runDirectory(base, id);
-  const launch = stamp(path.join(directory, "launch.json"));
-  const result = stamp(path.join(directory, "result.json"));
-  const prior = known.get(id);
+  launch: string | undefined,
+  result: string | undefined,
+): Completed | undefined {
+  const prior = scan.known.get(id);
   if (
-    prior !== undefined &&
+    prior &&
     prior.launch === launch &&
     prior.result === result &&
     unchangedPending(prior.pending)
   ) {
-    settled.set(id, prior);
+    scan.settled.set(id, prior);
     return { id, ...prior, loaded: prior.pending };
   }
-  const loaded = load(base, id, owner);
+  return;
+}
+
+function completedRun(scan: Scan, id: string): Completed | { unfinished: Launch } | undefined {
+  const { base, owner, settled } = scan;
+  const directory = runDirectory(base, id);
+  const launch = stamp(path.join(directory, "launch.json"));
+  const result = stamp(path.join(directory, "result.json"));
+  const cached = cachedResult(scan, id, launch, result);
+  if (cached) {
+    return cached;
+  }
+  let loaded = load(base, id, owner);
   if (loaded.result === undefined) {
-    return { unfinished: loaded.launch };
+    const candidate = loaded.launch;
+    const state = missingResult(scan, candidate);
+    switch (state) {
+      case "superseded":
+        return;
+      case "pending":
+        return { unfinished: candidate };
+    }
+    // A result may have been published between the first read and observing death.
+    loaded = load(base, id, owner);
+    if (!loaded.result) {
+      return stamp(path.join(directory, "successor.json")) === undefined
+        ? {
+            id,
+            interrupted: candidate,
+            endedAt: state.observedExit,
+            createdAt: candidate.createdAt,
+          }
+        : undefined;
+    }
   }
   const order = { endedAt: loaded.result.endedAt, createdAt: loaded.launch.createdAt };
   const pending = accountingState(loaded.result).kind === "pending" ? loaded : undefined;
@@ -562,15 +658,20 @@ interface PartialScan {
 }
 
 function completed(
-  base: string,
-  owner: string,
-  watchPaths: Set<string>,
+  inputs: ScanInputs,
   unfinished: Launch[],
-): { runs: Completed[]; awaitedRunIds: Set<string>; failure: PartialScan | undefined } {
+): {
+  runs: Completed[];
+  awaitedRunIds: Set<string>;
+  failure: PartialScan | undefined;
+  remoteActors: ActorIdentity[];
+} {
+  const remoteActors: ActorIdentity[] = [];
+  const { base, owner, watchPaths } = inputs;
   const key = JSON.stringify([base, owner]);
   const scan = {
-    base,
-    owner,
+    ...inputs,
+    remoteActors,
     known: settledRuns.get(key) ?? new Map<string, Settled>(),
     settled: new Map<string, Settled>(),
   };
@@ -598,6 +699,9 @@ function completed(
       }
       return [];
     }
+    if (run === undefined) {
+      return [];
+    }
     if ("unfinished" in run) {
       awaitedRunIds.add(id);
       watchPaths.add(path.join(runDirectory(base, id), "result.json"));
@@ -621,7 +725,7 @@ function completed(
     }
     return a.createdAt !== b.createdAt ? a.createdAt - b.createdAt : a.id.localeCompare(b.id);
   });
-  return { runs, awaitedRunIds, failure };
+  return { runs, awaitedRunIds, failure, remoteActors };
 }
 export interface CompletionInventory {
   readonly kind: "complete";
@@ -632,6 +736,8 @@ export interface CompletionInventory {
 }
 interface Reconciliation {
   readonly notices: readonly Completion[];
+  readonly remoteActors: readonly ActorIdentity[];
+  readonly retainedExits: Map<string, number>;
   /** A run can switch between waiting on its result and its accounting journal. */
   readonly awaitedRunIds: ReadonlySet<string>;
   readonly watchPaths: ReadonlySet<string>;
@@ -641,6 +747,7 @@ export function notifications(
   source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
   base: string,
   owner: string,
+  observedExits?: ReadonlyMap<string, number>,
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
@@ -648,12 +755,17 @@ export function notifications(
   const unfinished: Launch[] = [];
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
-  const { runs, awaitedRunIds, failure } = completed(base, owner, watchPaths, unfinished);
+  const retainedExits = new Map<string, number>();
+  const { runs, awaitedRunIds, failure, remoteActors } = completed(
+    { base, owner, watchPaths, observedExits, retainedExits },
+    unfinished,
+  );
   notices.push(
     ...pendingOverseerNotices(receiptSource, {
       base,
       owner,
       unfinished,
+      completed: runs,
       watchPaths,
       liveEscalations,
       liveNotes,
@@ -676,19 +788,25 @@ export function notifications(
       case "deliverable":
         break;
     }
+    if ("interrupted" in run) {
+      notices.push(interruption(run.interrupted));
+      continue;
+    }
     const loaded = run.loaded ?? load(base, run.id, owner);
     if (loaded.result !== undefined) {
       notices.push(notification(base, loaded.launch, loaded.result));
     }
   }
   if (failure) {
-    return { notices, awaitedRunIds, watchPaths, outcome: failure };
+    return { notices, awaitedRunIds, watchPaths, remoteActors, retainedExits, outcome: failure };
   }
   const completedIds = new Set(runs.map((run) => run.id));
   return {
     notices,
     awaitedRunIds,
     watchPaths,
+    remoteActors,
+    retainedExits,
     outcome: { kind: "complete", unfinished, completedIds, liveEscalations, liveNotes },
   };
 }

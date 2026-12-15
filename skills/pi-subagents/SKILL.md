@@ -44,8 +44,9 @@ can cause a cache miss even though the conversation is preserved.
 
 Optional `cwd`, `model`, and `thinking` are explicit launch overrides; do not change
 global auth/model settings to implement an override. `thinking` accepts `off`,
-`minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Omit it to inherit the
-parent's effort.
+`minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Unless a suffix or
+Overseer default sets effort, the same model inherits the parent's effort.
+A different model uses its `modelThinkingLevels` setting, falling back to the parent's effort.
 On Fitch Pi, any parent model can use `delegate({ model: "chatgpt-rotate/gpt-6.3-astra", persistent: true, prompt })`
 for autonomous work within the host's budget. Omit `thinking` and any effort suffix.
 Children never inherit persistent mode from their parent.
@@ -66,8 +67,8 @@ still catching tool-error loops. On the main session, the same grounded skeptic 
 checks `delegate`, steering prompts, and high-impact shell commands (PR merges, pushes,
 publishes, deploys, destructive git) against owner messages before execution, blocking
 only when it quotes both the owner's instruction and the offending action verbatim.
-Omitted `model` and `thinking` follow normal `delegate` inheritance
-unless `/overseer-model` (or `subagents.overseer.model`) configures a default child model.
+Omitted `model` inherits the parent model unless `/overseer-model` (or
+`subagents.overseer.model`) configures a default child model.
 Pi clamps the child's effort to its model capabilities without changing the parent.
 `model:"provider/model:thinking"` uses Pi's native suffix resolver when the host
 exports it; a literal model ID wins before suffix parsing. Without that host API,
@@ -87,8 +88,10 @@ invocation exits after its final turn and stops any remaining children.
 
 - `agent_runs({action:"list"})` discovers this native main's saved runs: one
   line per run, running first, then newest first.
-- `inspect` reads a run by ID and states every field of it; follow returned
-  offsets for complete output.
+- `inspect` reads a run by ID, including failed runs. Follow the returned byte
+  offset for more output; metadata counts toward the 50 KiB / 2,000-line limit.
+- An `interrupted` notice means the child exited without saving a result. Check
+  the actual work before continuing. Nothing is replayed automatically.
 - A run stays `running` while its child waits on its own background work; `list`
   and `inspect` show what it waits on, and `stop` cancels that work.
 - `continue` steers a live/paused child or resumes a completed child conversation

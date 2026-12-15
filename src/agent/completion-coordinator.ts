@@ -4,7 +4,7 @@ import type { ExtensionAPI, TurnEndEvent } from "@earendil-works/pi-coding-agent
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
-import { notifications, deliver, flushBuffered, release } from "./notifications.ts";
+import { deliver, flushBuffered, release } from "./notifications.ts";
 import { inspectionReceipt } from "./receipts.ts";
 import type { ToolReply } from "./view.ts";
 import { pathStamp } from "./wake.ts";
@@ -91,6 +91,7 @@ export class CompletionCoordinator {
     }
   };
   private readonly recover = (): void => {
+    this.watches.checkRemoteActors();
     for (const [file, seen] of this.observed) {
       if (pathStamp(file) !== seen) {
         this.wake();
@@ -121,7 +122,7 @@ export class CompletionCoordinator {
     let showInventory = true;
     let failure: string | undefined;
     try {
-      const { notices, watchPaths, outcome } = notifications(context, base, owner);
+      const { notices, watchPaths, outcome } = this.watches.scan(context, base, owner);
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = outcome.unfinished.length > 0;

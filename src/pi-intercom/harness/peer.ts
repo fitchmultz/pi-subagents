@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import { join, resolve } from "node:path";
 import type { Completion } from "../../agent/notifications.ts";
@@ -38,7 +39,7 @@ import {
   MAX_EXTERNAL_PEER_NAME_LENGTH,
   sliceLastPage,
 } from "./delivery.ts";
-import { InboundQueue, type PendingInboundBatch } from "./inbound-queue.ts";
+import { InboundQueue } from "./inbound-queue.ts";
 import { executeExternalIntercomTool, type ExternalToolPeer } from "./peer-tools.ts";
 import {
   externalPeerId,
@@ -120,10 +121,11 @@ export class ExternalPeer {
   private workingOn?: string | undefined;
   private workingOnUpdatedAt?: number | undefined;
   private lastIntercomActivity?: number | undefined;
-  private lastTurnError?: string | undefined;
-  private cachedReply?: { readonly entryId: string; readonly text: string } | undefined;
+  private cachedReply?:
+    | { readonly entryId: string; readonly text: string; latest: boolean }
+    | undefined;
   private cachedError?: { readonly entryId: string; readonly error: string } | undefined;
-  private replyCounter = 0;
+
   private gitContext?: SessionGitContext | undefined;
   private gitRefresh: AbortController | null = null;
 
@@ -191,7 +193,7 @@ export class ExternalPeer {
   get canRetireWhenIdle(): boolean {
     return (
       this.isIdle &&
-      this.inboundQueue.length === 0 &&
+      !this.inboundQueue.hasPending &&
       this.pendingInbound === 0 &&
       this.agentsLoading === null &&
       this.agents?.hasActiveWork() !== true
@@ -250,7 +252,7 @@ export class ExternalPeer {
       ...(this.lastIntercomActivity !== undefined
         ? { lastIntercomActivity: this.lastIntercomActivity }
         : {}),
-      ...(this.lastTurnError !== undefined ? { lastTurnError: this.lastTurnError } : {}),
+      ...(this.cachedError !== undefined ? { lastTurnError: this.cachedError.error } : {}),
     };
   }
 
@@ -292,7 +294,7 @@ export class ExternalPeer {
         : {}),
       workingOn: this.workingOn ?? null,
       workingOnUpdatedAt: this.workingOnUpdatedAt ?? null,
-      lastTurnError: this.lastTurnError ?? null,
+      lastTurnError: this.cachedError?.error ?? null,
       ...this.gitPresence(),
     };
     if (this.presence.recordIfChanged(patch)) {
@@ -416,7 +418,7 @@ export class ExternalPeer {
   }
 
   private handleWakeRequest(next: IntercomClient, peer: string, requestId: string): void {
-    if (this.client !== next) {
+    if (this.closed || this.client !== next) {
       return;
     }
     if (this.agents === null && !fs.existsSync(this.agentBaseDir)) {
@@ -477,17 +479,25 @@ export class ExternalPeer {
       await spawnBrokerIfNeeded(this.config.brokerCommand, this.config.brokerArgs);
       this.gitContext = await resolveSessionGitContext(this.cwd);
       const registration = this.registration();
+      // A parked wake can follow registered in the very same socket read.
+      this.client = next;
       await next.connect(registration, this.peerId);
       if (this.closed) {
-        await next.disconnect();
         throw new Error(`${this.label} intercom peer is closed.`);
       }
-      this.client = next;
+      if (this.client !== next || !next.isConnected()) {
+        throw new Error("Intercom disconnected during registration.");
+      }
       this.presence.seed(registration);
       this.reconnectAttempt = 0;
       this.syncPresence();
       return next;
     } catch (error) {
+      if (this.client === next) {
+        this.cancelWakes();
+        this.client = null;
+        this.presence.reset();
+      }
       await next.disconnect().catch(() => {
         // Ignore cleanup failures for a failed connection attempt.
       });
@@ -608,60 +618,24 @@ export class ExternalPeer {
       });
   }
 
-  private readCachedLastMessage(
-    session: SessionInfo,
-    query: LastMessageQuery,
-  ): LastMessageResult | undefined {
-    const offset = query.offset ?? 0;
-    const limit = query.limit ?? LAST_MESSAGE_PAGE_LIMIT;
-    if (!isLastMessageQuery({ offset, limit })) {
-      return {
-        error: "Invalid last response page: offset must be non-negative and limit must be 1–16384.",
-      };
-    }
-    const cached = this.cachedReply;
-    if (cached === undefined) {
-      return undefined;
-    }
-    if (query.entryId !== undefined && query.entryId !== cached.entryId) {
-      return undefined;
-    }
-    return sliceLastPage({
-      session,
-      entryId: cached.entryId,
-      fullText: cached.text,
-      offset,
-      limit,
-      latestTurnError: query.entryId === undefined ? this.cachedError : undefined,
-    });
-  }
-
-  private attachCachedError(
-    result: Exclude<LastMessageResult, { readonly error: string }>,
-    query: LastMessageQuery,
-  ): LastMessageResult {
-    if (
-      query.entryId === undefined &&
-      result.latestTurnError === undefined &&
-      this.cachedError !== undefined
-    ) {
-      return { ...result, latestTurnError: this.cachedError };
-    }
-    return result;
-  }
-
   private async resolveLastResponse(
     session: SessionInfo,
     query: LastMessageQuery,
   ): Promise<LastMessageResult> {
+    const cached = this.cachedReply;
+    const latestTurnError = query.entryId === undefined ? this.cachedError : undefined;
     if (
-      this.cachedReply !== undefined &&
-      (query.entryId === undefined || this.cachedReply.entryId === query.entryId)
+      cached &&
+      (query.entryId === undefined ? cached.latest : query.entryId === cached.entryId)
     ) {
-      const cached = this.readCachedLastMessage(session, query);
-      if (cached !== undefined) {
-        return cached;
-      }
+      return sliceLastPage({
+        session,
+        entryId: cached.entryId,
+        fullText: cached.text,
+        offset: query.offset ?? 0,
+        limit: query.limit ?? LAST_MESSAGE_PAGE_LIMIT,
+        latestTurnError,
+      });
     }
     const result = await this.adapter.readLastMessage(
       this.sessionId,
@@ -669,10 +643,10 @@ export class ExternalPeer {
       session,
       query,
     );
-    if ("error" in result) {
-      return result;
+    if (latestTurnError && !("error" in result) && !result.latestTurnError) {
+      return { ...result, latestTurnError };
     }
-    return this.attachCachedError(result, query);
+    return result;
   }
 
   private handleLastRequest(active: IntercomClient, request: LastRequest): void {
@@ -682,6 +656,12 @@ export class ExternalPeer {
     }
     if ("messageId" in request.query) {
       active.respondLast(request.requestId, { error: "publication_unavailable" });
+      return;
+    }
+    if (!isLastMessageQuery(request.query)) {
+      active.respondLast(request.requestId, {
+        error: "Invalid last response page: offset must be non-negative and limit must be 1–16384.",
+      });
       return;
     }
     if (request.parked) {
@@ -765,15 +745,17 @@ export class ExternalPeer {
   }
 
   recordCompletedReply(text: string | undefined, entryId?: string): void {
-    const hadError = this.lastTurnError !== undefined || this.cachedError !== undefined;
-    this.lastTurnError = undefined;
+    const hadError = this.cachedError !== undefined;
     this.cachedError = undefined;
     if (text !== undefined && text.trim() !== "") {
-      this.replyCounter += 1;
       this.cachedReply = {
-        entryId: entryId ?? `stop-${this.replyCounter}`,
+        entryId: entryId ?? `stop-${randomUUID()}`,
         text,
+        latest: true,
       };
+    } else if (this.harness === "codex" && this.cachedReply !== undefined) {
+      // Still answer explicit pins, but only live history knows the new reply.
+      this.cachedReply.latest = false;
     }
     if (hadError) {
       this.syncPresence();
@@ -782,23 +764,34 @@ export class ExternalPeer {
 
   recordTurnError(error: string | undefined, entryId?: string): void {
     const sanitized = previewText(error, MAX_TURN_ERROR_LENGTH) ?? "assistant turn failed";
-    this.replyCounter += 1;
-    this.lastTurnError = sanitized;
     this.cachedError = {
-      entryId: entryId ?? `error-${this.replyCounter}`,
+      entryId: entryId ?? `error-${randomUUID()}`,
       error: sanitized,
     };
     this.syncPresence();
   }
 
-  takeQueuedInbound(options?: {
-    readonly requireWake?: boolean | undefined;
-  }): PendingInboundBatch | undefined {
-    return this.inboundQueue.take(options);
-  }
-
-  drainQueuedInbound(options?: { readonly requireWake?: boolean | undefined }): string | undefined {
-    return this.inboundQueue.drain(options);
+  deliverQueuedWake(): void {
+    if (this.closed) {
+      return;
+    }
+    const batch = this.inboundQueue.take({ requireWake: true });
+    if (!batch) {
+      return;
+    }
+    void this.adapter
+      .deliverWake(this.sessionId, "Intercom", batch.text, {
+        isIdle: this.isIdle,
+        isAgentNotice: false,
+      })
+      .then((delivery) => {
+        if (delivery.ok) {
+          batch.commit();
+        } else {
+          batch.rollback();
+        }
+      })
+      .catch(batch.rollback);
   }
 
   async executeTool(

@@ -185,7 +185,7 @@ function matchesLastPage(
 ): boolean {
   return (
     result.session.id === fromId &&
-    result.offset === (query.offset ?? 0) &&
+    result.offset === Math.min(query.offset ?? 0, result.totalLength) &&
     (query.entryId === undefined || result.entryId === query.entryId) &&
     result.text.length <= (query.limit ?? LAST_MESSAGE_PAGE_LIMIT)
   );

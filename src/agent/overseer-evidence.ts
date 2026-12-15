@@ -13,6 +13,7 @@ import {
   type SkepticFinding,
   type ToolErrorTurn,
 } from "./contracts.ts";
+import { treeDiffCommand } from "./overseer-diff.ts";
 import type { WorktreeReview } from "./overseer-worktree.ts";
 import { read, runDirectory, write } from "./storage.ts";
 
@@ -24,7 +25,7 @@ interface ErrorTurn {
   readonly failedCalls: readonly ToolCall[];
 }
 
-function errorTurn(event: TurnEndEvent, earlier: readonly ErrorTurn[]): ErrorTurn {
+export function turnToolCalls(event: TurnEndEvent): ReadonlyMap<string, ToolCall> {
   const calls = new Map<string, ToolCall>();
   if (event.message.role === "assistant") {
     for (const item of event.message.content) {
@@ -33,6 +34,11 @@ function errorTurn(event: TurnEndEvent, earlier: readonly ErrorTurn[]): ErrorTur
       }
     }
   }
+  return calls;
+}
+
+function errorTurn(event: TurnEndEvent, earlier: readonly ErrorTurn[]): ErrorTurn {
+  const calls = turnToolCalls(event);
   const failedCalls: ToolCall[] = [];
   const earlierCalls = earlier.flatMap((turn) => turn.failedCalls);
   const tools = event.toolResults.map(({ toolName, toolCallId, isError }) => {
@@ -98,7 +104,7 @@ export function findingEvidence(
   return {
     findings: [...findings],
     ...(from !== undefined && to !== undefined && review.full.diff !== review.focus.diff
-      ? { intendedDiffCommand: `git diff ${from} ${to}` }
+      ? { intendedDiffCommand: treeDiffCommand(from, to) }
       : {}),
   };
 }

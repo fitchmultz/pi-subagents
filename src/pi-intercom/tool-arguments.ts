@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto";
+import { contentProblem } from "./types.ts";
+import { safeLabel } from "./validation.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
 export function toolError(
   text: string,
@@ -12,19 +15,23 @@ export function toolText(
   return { content: [{ type: "text", text }], isError: false, details };
 }
 function listingError(params: IntercomToolParams): ToolResultLike | undefined {
-  if (params.scope !== undefined && params.action !== "list" && params.action !== "status") {
-    return toolError("'scope' is only valid for action='list' or action='status'");
-  }
-  if (params.children !== undefined && params.action !== "list") {
-    return toolError("'children' is only valid for action='list'");
-  }
+  const { action, scope, children, device, to } = params;
   if (
-    params.device !== undefined &&
-    (params.action !== "list" || params.scope !== undefined || params.children !== undefined)
+    device !== undefined &&
+    (action !== "list" || scope !== undefined || children !== undefined)
   ) {
     return toolError(
-      "'device' is only valid for action='list', without 'scope' and 'children': it lists the main sessions of other devices",
+      `'device' is only valid for action='list', without 'scope' and 'children'; use intercom(${JSON.stringify({ action: "list", to, device })}).`,
     );
+  }
+  const local = () => JSON.stringify({ action: "list", to, scope, children });
+  if (scope !== undefined && action !== "list" && action !== "status") {
+    return toolError(
+      `'scope' is only valid for action='list' or action='status'; use intercom(${local()}).`,
+    );
+  }
+  if (children !== undefined && action !== "list") {
+    return toolError(`'children' is only valid for action='list'; use intercom(${local()}).`);
   }
   return;
 }
@@ -42,14 +49,45 @@ function claimError(params: IntercomToolParams): ToolResultLike | undefined {
   }
   return;
 }
+function sendArgumentError(params: IntercomToolParams): ToolResultLike | undefined {
+  if (params.action !== "send") {
+    return;
+  }
+  let problem: string | undefined;
+  if (!safeLabel(params.to)) {
+    problem = "to must be a nonempty name or ID without control characters";
+  } else if (params.message === undefined || params.message === "") {
+    problem = "message must be nonempty";
+  } else {
+    problem = contentProblem(sendOptions(params));
+  }
+  if (problem === undefined) {
+    return;
+  }
+  return toolError(
+    `Message not sent: ${problem}. Correct the field and call intercom with action "send".`,
+    {
+      reasonCode: "invalid_input",
+      messageId: randomUUID(),
+      deliveryUnknown: false,
+      accepted: false,
+      delivered: false,
+      nextActions: [{ action: "send", guidance: problem }],
+    },
+  );
+}
+
 export function validateIntercomArguments(params: IntercomToolParams): ToolResultLike | undefined {
   if (
     (params.entryId !== undefined || params.offset !== undefined || params.limit !== undefined) &&
     params.action !== "last"
   ) {
-    return toolError("'entryId', 'offset', and 'limit' are only valid for action='last'");
+    const { to, entryId, offset, limit } = params;
+    return toolError(
+      `'entryId', 'offset', and 'limit' are only valid for action='last'; use intercom(${JSON.stringify({ action: "last", to: to ?? "<peer>", entryId, offset, limit })}).`,
+    );
   }
-  return listingError(params) ?? claimError(params);
+  return listingError(params) ?? claimError(params) ?? sendArgumentError(params);
 }
 export function sendOptions(params: IntercomToolParams): {
   readonly text: string;

@@ -1,0 +1,6 @@
+- Parents receive one interruption notice when an admitted child exits without saving a result. Continuing the conversation retires the old wait. (PSA-253)
+- Guidance sent during child startup reaches the delegated turn after input and authentication checks. (PSA-254)
+- Children stop if their owner dies during startup, even inside a stalled extension hook. (PSA-255)
+- A damaged run appears as unavailable without hiding healthy siblings from the run list or background work. (PSA-256)
+- Fitch Pi SDK sessions with different agent directories keep child settings and run records separate. (PSA-257)
+- Run inspection pages fit 50 KiB and 2,000 lines, report out-of-range offsets, and let scripts read failed children alongside successful ones. Stop receipts omit output, cancelled stops do nothing, and retry guidance reflects whether a child is alive. (PSA-258)

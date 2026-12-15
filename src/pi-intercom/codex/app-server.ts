@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
+import { wait } from "../bridge-protocol.ts";
 import { emptyExternalLastResult, sliceLastPage } from "../harness/delivery.ts";
 import { normalizeLine, previewText } from "../message-format.ts";
 import {
@@ -16,6 +17,8 @@ import { errorMessage, isRecord, isUnknownArray, MAX_TURN_ERROR_LENGTH } from ".
 import { resolveCodexExecutable } from "./wake.ts";
 
 const RPC_TIMEOUT_MS = 10_000;
+// Leave time for the response to cross the broker's five-second last relay.
+const HISTORY_TIMEOUT_MS = 4_000;
 const IDLE_CLOSE_MS = 5000;
 const MISSING_CODEX_ENTRY_ERROR =
   "Requested completed assistant response is not in the Codex thread history.";
@@ -223,14 +226,18 @@ class CodexAppServerConnection {
     this.onClose();
   }
 
-  request(method: string, params: Readonly<Record<string, unknown>>): Promise<unknown> {
+  request(
+    method: string,
+    params: Readonly<Record<string, unknown>>,
+    signal = AbortSignal.timeout(RPC_TIMEOUT_MS),
+  ): Promise<unknown> {
+    signal.throwIfAborted();
     if (this.closed) {
       return Promise.reject(new Error("codex app-server connection is closed"));
     }
     this.clearIdleTimer();
     const id = this.nextId;
     this.nextId += 1;
-    const signal = AbortSignal.timeout(RPC_TIMEOUT_MS);
     return new Promise((resolve, reject) => {
       const onAbort = () => {
         if (!this.pending.delete(id)) {
@@ -344,14 +351,20 @@ export class CodexAppServerPool {
     let scan: CodexTurnScanResult = { sawCompleted: false };
     let cursor: string | undefined;
     const seenCursors = new Set<string>();
-    const conn = await this.getConnection(codexHome);
+    const deadline = AbortSignal.timeout(HISTORY_TIMEOUT_MS);
+    // Initialization belongs to the pool. Only this reader stops waiting for it.
+    const conn = await wait(this.getConnection(codexHome), deadline);
     for (;;) {
-      const result = await conn.request("thread/turns/list", {
-        threadId,
-        sortDirection: "desc",
-        itemsView: "full",
-        ...(cursor !== undefined ? { cursor } : {}),
-      });
+      const result = await conn.request(
+        "thread/turns/list",
+        {
+          threadId,
+          sortDirection: "desc",
+          itemsView: "full",
+          ...(cursor !== undefined ? { cursor } : {}),
+        },
+        deadline,
+      );
       if (!isRecord(result) || !isUnknownArray(result.data)) {
         return { kind: "incomplete", error: "Codex app-server returned an unexpected turn list." };
       }

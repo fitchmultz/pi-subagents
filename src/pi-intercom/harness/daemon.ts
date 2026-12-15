@@ -21,11 +21,9 @@ import {
 import { CodexAppServerPool, defaultCodexHome } from "../codex/app-server.ts";
 import { applyCodexHookEvent, parseCodexHookInput } from "../codex/hooks.ts";
 import {
-  buildHookDispatchOutcome,
   createManagedClaudePeer,
   createManagedCodexPeer,
   peerKey,
-  type HookDispatchOutcome,
   type ManagedPeer,
 } from "./daemon-peers.ts";
 import {
@@ -33,12 +31,12 @@ import {
   optionalNonEmptyString,
   optionalPositivePid,
   writeJsonLineAndEnd,
-  writeJsonLineAndEndAsync,
+  writeHookResponse,
+  type HookDispatchOutcome,
   type ClaudeToolContext,
   type CodexToolContext,
   type DaemonHarness,
 } from "./daemon-protocol.ts";
-import type { PendingInboundBatch } from "./inbound-queue.ts";
 import { parseExternalToolCall } from "./mcp-server.ts";
 import {
   captureEndpointIdentity,
@@ -338,13 +336,7 @@ export class ExternalHarnessHub {
         await this.handleWaitInbound(socket, parsed);
         return;
       case "hook": {
-        const outcome = await this.handleHookRequest(parsed);
-        const delivered = await writeJsonLineAndEndAsync(socket, outcome.response);
-        if (delivered) {
-          outcome.commit?.();
-        } else {
-          outcome.rollback?.();
-        }
+        await writeHookResponse(socket, await this.handleHookRequest(parsed));
         return;
       }
       case "title":
@@ -395,17 +387,12 @@ export class ExternalHarnessHub {
       return;
     }
     if (entry.peer.isIdle) {
-      const batch = entry.peer.takeQueuedInbound({ requireWake: true });
+      const batch = entry.peer.queue.take({ requireWake: true });
       if (batch !== undefined) {
-        const delivered = await writeJsonLineAndEndAsync(socket, {
-          wake: true,
-          text: batch.text,
-        });
-        if (delivered) {
-          batch.commit();
+        if (
+          await writeHookResponse(socket, { response: { wake: true, text: batch.text }, batch })
+        ) {
           entry.peer.setStatus("working");
-        } else {
-          batch.rollback();
         }
         return;
       }
@@ -473,30 +460,27 @@ export class ExternalHarnessHub {
       title: input.sessionTitle,
       ownerPid,
     });
-    let batch: PendingInboundBatch | undefined;
-    let rollbackStatus: string | undefined;
-    const response = applyClaudeHookEvent(entry.peer, input, {
+    const outcome = applyClaudeHookEvent(entry.peer, input, {
       cancelWaiter: () => this.cancelWaiterByKey(entry.key),
       closePeer: () => this.retirePeerByKey(entry.key),
-      deferCommit: (pending, status) => {
-        batch = pending;
-        rollbackStatus = status;
-      },
     });
-    const blockedStop = input.hookEventName === "Stop" && "decision" in response;
+    const blockedStop = input.hookEventName === "Stop" && outcome.batch !== undefined;
     entry.suppressWaitUntil = blockedStop ? Date.now() + 2000 : undefined;
     if (input.hookEventName === "SessionStart") {
       await entry.peer.ensureConnected().catch(() => {
         // Reconnect timer retries if broker startup is temporarily unavailable.
       });
     }
-    return buildHookDispatchOutcome({
-      entry,
-      response,
-      batch,
-      rollbackStatus,
-      clearSuppressOnRollback: blockedStop,
-    });
+    if (!blockedStop) {
+      return outcome;
+    }
+    return {
+      ...outcome,
+      onRollback: () => {
+        outcome.onRollback?.();
+        entry.suppressWaitUntil = undefined;
+      },
+    };
   }
 
   private async handleCodexHook(
@@ -520,14 +504,8 @@ export class ExternalHarnessHub {
       ownerPid,
       codexHome: resolvedHome,
     });
-    let batch: PendingInboundBatch | undefined;
-    let rollbackStatus: string | undefined;
-    const response = applyCodexHookEvent(entry.peer, input, {
+    const outcome = applyCodexHookEvent(entry.peer, input, {
       closePeer: () => this.retirePeerByKey(entry.key),
-      deferCommit: (pending, status) => {
-        batch = pending;
-        rollbackStatus = status;
-      },
     });
     if (shouldRefreshCodexTitle(input.hookEventName)) {
       this.refreshCodexTitle(entry);
@@ -537,7 +515,7 @@ export class ExternalHarnessHub {
         // Reconnect timer retries if broker startup is temporarily unavailable.
       });
     }
-    return buildHookDispatchOutcome({ entry, response, batch, rollbackStatus });
+    return outcome;
   }
 
   private handleTitleRequest(request: Readonly<Record<string, unknown>>): void {

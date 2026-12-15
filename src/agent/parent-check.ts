@@ -47,7 +47,8 @@ function darwinBirthReader(): BirthReader | null {
 /** A parent liveness verdict acts only while its check and attachment generation are current. */
 export class ParentCheck {
   private birth?: BirthReader | null;
-  private current?: object | undefined;
+  private current?: Promise<boolean[]> | undefined;
+  private startup?: NodeJS.Timeout;
   private control?: { readonly owner: string; readonly socket: Socket; ended: boolean } | undefined;
   private readonly file: string;
   private readonly detached: () => void;
@@ -59,10 +60,25 @@ export class ParentCheck {
     this.errors = errors;
   }
 
-  watch(owner: string | undefined): void {
-    if (owner === undefined) {
-      return;
+  async watch(owner: string | undefined): Promise<void> {
+    // SDK loading and session_start may block indefinitely before the command loop ticks.
+    this.startup = setInterval(() => {
+      this.check().catch(this.report);
+    }, 1000).unref();
+    if (owner !== undefined) {
+      this.watchControl(owner);
     }
+    await this.check();
+  }
+
+  /** Join a slow startup tick, then verify the current (possibly adopted) owner. */
+  async beforeAdmission(): Promise<void> {
+    clearInterval(this.startup);
+    await this.current;
+    await this.check();
+  }
+
+  private watchControl(owner: string): void {
     const socket = new Socket({ fd: 3, readable: true, writable: false }).unref();
     const control = { owner, socket, ended: false };
     this.control = control;
@@ -129,19 +145,17 @@ export class ParentCheck {
 
   private async checkBirth(attachment: Attachment): Promise<void> {
     if (this.current !== undefined) {
+      await this.current;
       return;
     }
-    const check = {};
+    const claim = published(this.file, attachment);
+    if (claim.identity !== "unverified" && this.runningAtPublication(claim.pid, claim.published)) {
+      return;
+    }
+    const check = observeAlive([claim]);
     this.current = check;
     try {
-      const claim = published(this.file, attachment);
-      if (
-        claim.identity !== "unverified" &&
-        this.runningAtPublication(claim.pid, claim.published)
-      ) {
-        return;
-      }
-      const [live] = await observeAlive([claim]);
+      const [live] = await check;
       if (this.current === check && live !== true && this.isCurrent(attachment.generation)) {
         this.detached();
       }
@@ -157,6 +171,7 @@ export class ParentCheck {
   }
 
   cancel(): void {
+    clearInterval(this.startup);
     this.current = undefined;
     this.control?.socket.destroy();
     this.control = undefined;

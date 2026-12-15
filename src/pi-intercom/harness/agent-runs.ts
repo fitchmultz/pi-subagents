@@ -12,7 +12,6 @@ import { prepareHeadlessLaunch } from "../../agent/launch.ts";
 import { assertReasoningChoice } from "../../agent/persistent.ts";
 import {
   hold,
-  notifications,
   release,
   type Completion,
   type CompletionInventory,
@@ -274,6 +273,7 @@ export class ExternalAgentOwner {
   }
 
   private recover(): void {
+    this.watches.checkRemoteActors();
     if (this.statusPublisher.hasStaleState()) {
       this.wake();
       return;
@@ -345,7 +345,7 @@ export class ExternalAgentOwner {
 
   private reconcile(): boolean {
     try {
-      const { notices, awaitedRunIds, watchPaths, outcome } = notifications(
+      const { notices, awaitedRunIds, watchPaths, outcome } = this.watches.scan(
         this.receipts,
         this.base,
         this.owner,
@@ -397,10 +397,10 @@ export class ExternalAgentOwner {
     this.reporter.start();
     const nextGeneration = randomUUID();
     await fs.promises.mkdir(this.base, { recursive: true, mode: 0o700 });
-    publishAttachment(this.base, ownIdentity(), nextGeneration, false);
     if (this.isStopping()) {
       throw new Error(`${this.label} session is closing.`);
     }
+    publishAttachment(this.base, ownIdentity(), nextGeneration, false);
     this.generation = nextGeneration;
     this.unsubscribeInventory = subscribeInventory(this.base, () => this.wake());
     this.schedule.pollIn();
@@ -509,12 +509,14 @@ export class ExternalAgentOwner {
     }
   }
 
-  wakeParked(peer: string, registered?: AbortSignal): Promise<WakeResult> {
-    return this.parked.wake(peer, registered);
+  async wakeParked(peer: string, registered?: AbortSignal): Promise<WakeResult> {
+    await this.ensureAttached();
+    return await this.parked.wake(peer, registered);
   }
 
-  parkedHistory(peer: SessionInfo): Promise<NativeHistory | undefined> {
-    return this.parked.history(peer.id);
+  async parkedHistory(peer: SessionInfo): Promise<NativeHistory | undefined> {
+    await this.ensureAttached();
+    return await this.parked.history(peer.id);
   }
 
   private stopTracking(): void {

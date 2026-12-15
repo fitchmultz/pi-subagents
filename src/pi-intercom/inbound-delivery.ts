@@ -12,7 +12,7 @@ import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { formatForwardedNoticeHeader } from "./message-format.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
-type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "isIdle" | "live">;
+type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "deliveryMode" | "live">;
 type Journal = Readonly<
   Pick<
     InboundJournal,
@@ -43,7 +43,9 @@ function senderHeader({ from, message }: InboundMessageEntry): string {
   const hasName = from.name !== undefined && from.name !== "";
   const sender = hasName ? from.name : from.id;
   if (from.model === REMOTE_CLI_MODEL && from.nativeSender === true) {
-    return `**📨 From ${sender}** (Native session cwd: ${from.cwd})`;
+    const route =
+      from.originPeer !== undefined ? ` · Reply via intercom send to \`${from.originPeer}\`` : "";
+    return `**📨 From ${sender}** (Native session cwd: ${from.cwd})${route}`;
   }
   const location =
     from.model === REMOTE_BRIDGE_MODEL
@@ -254,7 +256,13 @@ export class InboundDeliveryOwner {
     if (entries.length === 0 || !ctx || !this.live(generation)) {
       return;
     }
-    if (this.lifecycle.isIdle(ctx)) {
+    const mode = this.lifecycle.deliveryMode(ctx);
+    if (mode === "queue") {
+      // session_compact fires before the SDK clears busy, and later hooks may still be awaiting.
+      this.schedule();
+      return;
+    }
+    if (mode === "trigger") {
       return this.runBatch(
         () => runCooperatively(this.sendTriggerLast(entries, generation)),
         generation,
@@ -276,10 +284,13 @@ export class InboundDeliveryOwner {
     delivery: InboundDelivery,
     generation = this.lifecycle.generation,
   ): void {
-    if (!this.live(generation)) {
+    const ctx = this.lifecycle.live(undefined, generation);
+    if (!ctx || !this.journal.owns(entry)) {
       return;
     }
-    if (!this.journal.owns(entry)) {
+    // A cooperative batch can yield across a compaction boundary.
+    if (this.lifecycle.deliveryMode(ctx) === "queue") {
+      this.queue(entry);
       return;
     }
     this.trackNative(entry, delivery);

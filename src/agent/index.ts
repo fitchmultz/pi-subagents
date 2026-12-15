@@ -100,7 +100,6 @@ class AgentRuntime {
   private warmup: NodeJS.Immediate | undefined;
   private readonly shutdown = new AbortController();
   private readonly child = isChild();
-  private readonly agentDir = path.resolve(getPiAgentDir());
   private readonly pi: ExtensionAPI;
   private readonly overseer: OverseerController;
   private readonly uiObserver: typeof Observer | undefined;
@@ -242,7 +241,9 @@ class AgentRuntime {
       next: context.sessionManager.getSessionFile(),
     });
     claimRetainedHandoff(handoff, this.runtime);
-    const binding = { context, owner, base: ownerDirectory(this.agentDir, owner), host };
+    const profile: unknown = Reflect.get(context, "agentDir");
+    const agentDir = path.resolve(typeof profile === "string" ? profile : getPiAgentDir());
+    const binding = { context, owner, agentDir, base: ownerDirectory(agentDir, owner), host };
     this.deferredAttachment = undefined;
     if (this.child) {
       return this.queueAttachment(binding).then(() => this.scheduleWarmup(mode));
@@ -469,7 +470,7 @@ class AgentRuntime {
           context,
           base: this.base,
           owner: this.owner,
-          agentDir: this.agentDir,
+          agentDir: this.binding.agentDir,
           thinking: context.thinkingLevel ?? this.pi.getThinkingLevel(),
           modelThinkingLevel: (provider, id) =>
             this.pi.getSettings().modelThinkingLevels?.[`${provider}/${id}`],
@@ -532,7 +533,7 @@ class AgentRuntime {
       overseer: this.activeOverseerLaunch(),
       context,
       base: this.base,
-      agentDir: this.agentDir,
+      agentDir: this.binding.agentDir,
     });
     if (kind === "created") {
       signal.throwIfAborted();
@@ -560,6 +561,7 @@ class AgentRuntime {
     signal: AbortSignal | undefined,
     context: ExtensionContext,
   ) {
+    signal?.throwIfAborted();
     await this.awaitAttachment();
     const [{ executeOwnerRuns }, { executionCwd }] = await Promise.all([
       agentModules.runControls(),

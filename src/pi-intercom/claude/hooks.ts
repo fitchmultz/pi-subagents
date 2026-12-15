@@ -1,4 +1,5 @@
-import type { PendingInboundBatch } from "../harness/inbound-queue.ts";
+import { additionalContextResponse, stopResponse } from "../harness/daemon-peers.ts";
+import type { HookDispatchOutcome } from "../harness/daemon-protocol.ts";
 import type { ExternalPeer } from "../harness/peer.ts";
 import { normalizeLine } from "../message-format.ts";
 import { isRecord } from "../validation.ts";
@@ -22,16 +23,6 @@ export interface ClaudeHookInput {
   readonly source?: string | undefined;
   readonly reason?: string | undefined;
 }
-
-export type ClaudeHookResponse =
-  | {
-      readonly hookSpecificOutput: {
-        readonly hookEventName: string;
-        readonly additionalContext: string;
-      };
-    }
-  | { readonly decision: "block"; readonly reason: string }
-  | Readonly<Record<string, never>>;
 
 export interface ClaudeToolCorrelation {
   readonly toolUseId: string;
@@ -89,49 +80,9 @@ export function parseClaudeHookInput(raw: unknown): ClaudeHookInput {
   };
 }
 
-function additionalContextResponse(
-  hookEventName: string,
-  queued: string | undefined,
-): ClaudeHookResponse {
-  if (queued === undefined) {
-    return {};
-  }
-  return {
-    hookSpecificOutput: {
-      hookEventName,
-      additionalContext: queued,
-    },
-  };
-}
-
 export interface ClaudeHookCallbacks {
   readonly cancelWaiter: () => void;
   readonly closePeer: () => void;
-  readonly deferCommit?:
-    | ((batch: PendingInboundBatch, rollbackStatus?: string) => void)
-    | undefined;
-}
-
-function takeOrDrain(
-  peer: ExternalPeer,
-  callbacks: ClaudeHookCallbacks,
-  options?: {
-    readonly requireWake?: boolean | undefined;
-    readonly rollbackStatus?: string | undefined;
-  },
-): string | undefined {
-  const batch = peer.takeQueuedInbound(
-    options?.requireWake === true ? { requireWake: true } : undefined,
-  );
-  if (!batch) {
-    return undefined;
-  }
-  if (callbacks.deferCommit) {
-    callbacks.deferCommit(batch, options?.rollbackStatus);
-  } else {
-    batch.commit();
-  }
-  return batch.text;
 }
 
 function syncBaseMetadata(peer: ExternalPeer, input: ClaudeHookInput): void {
@@ -147,27 +98,24 @@ function handleStopEvent(
   peer: ExternalPeer,
   input: ClaudeHookInput,
   callbacks: ClaudeHookCallbacks,
-): ClaudeHookResponse {
+): HookDispatchOutcome {
   peer.recordCompletedReply(input.lastAssistantMessage);
-  const title = input.sessionTitle ?? readClaudeTranscriptTitle(input.transcriptPath);
+  const title = input.sessionTitle ?? readClaudeTranscriptTitle(peer, input.transcriptPath);
   if (title !== undefined) {
     peer.updateTitle(title);
   }
-  const queued = takeOrDrain(peer, callbacks, { requireWake: true, rollbackStatus: "idle" });
-  if (queued !== undefined) {
+  const outcome = stopResponse(peer);
+  if (outcome.batch) {
     callbacks.cancelWaiter();
-    peer.setStatus("working");
-    return { decision: "block", reason: queued };
   }
-  peer.setStatus("idle");
-  return {};
+  return outcome;
 }
 
 export function applyClaudeHookEvent(
   peer: ExternalPeer,
   input: ClaudeHookInput,
   callbacks: ClaudeHookCallbacks,
-): ClaudeHookResponse {
+): HookDispatchOutcome {
   syncBaseMetadata(peer, input);
   const event = input.hookEventName ?? "";
   switch (event) {
@@ -176,41 +124,41 @@ export function applyClaudeHookEvent(
         peer.clearWorkingOn();
       }
       if (input.sessionTitle === undefined) {
-        peer.updateTitle(readClaudeTranscriptTitle(input.transcriptPath));
+        peer.updateTitle(readClaudeTranscriptTitle(peer, input.transcriptPath));
       }
       peer.setStatus("idle");
-      return {};
+      return { response: {} };
     case "UserPromptSubmit":
       callbacks.cancelWaiter();
       peer.setStatus("working");
-      return additionalContextResponse("UserPromptSubmit", takeOrDrain(peer, callbacks));
+      return additionalContextResponse(peer, "UserPromptSubmit");
     case "PreToolUse": {
       const toolName = normalizeLine(input.toolName);
       peer.setStatus(toolName === undefined ? "working" : `tool: ${toolName}`);
-      return {};
+      return { response: {} };
     }
     case "PostToolBatch":
     case "PostToolUse":
     case "PostToolUseFailure":
       peer.setStatus("working");
-      return additionalContextResponse(event, takeOrDrain(peer, callbacks));
+      return additionalContextResponse(peer, event);
     case "Stop":
       return handleStopEvent(peer, input, callbacks);
     case "StopFailure":
       peer.recordTurnError(input.error ?? input.errorDetails);
       peer.setStatus("idle");
-      return {};
+      return { response: {} };
     case "Interrupt":
       peer.setStatus("idle");
-      return {};
+      return { response: {} };
     case "CwdChanged":
     case "PostModelSwitch":
-      return {};
+      return { response: {} };
     case "SessionEnd":
       callbacks.cancelWaiter();
       callbacks.closePeer();
-      return {};
+      return { response: {} };
     default:
-      return {};
+      return { response: {} };
   }
 }
