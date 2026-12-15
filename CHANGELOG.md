@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.121 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: align Overseer judge prompts, Intercom last paging hints, and naming contracts (#603) ([d2cc66f](https://github.com/fitchmultz/pi-subagents/commit/d2cc66f4f76e12566335eb6518919a71193fcf6f))
+
+### What's Changed
+
+- fix: align Overseer judge prompts, Intercom last paging hints, and naming contracts by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/603
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.120...v0.52.121
+
 ## 0.52.120 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
