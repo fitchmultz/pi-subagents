@@ -112,6 +112,27 @@ nodeIt(
     assert.deepEqual(readJudgeCheckpoints(fixture.base, fixture.launch.id), []);
     resolveActiveEscalation(fixture.base, fixture.launch, "approved");
     await pending;
+
+    // The focus is now a single short addition, but the intended patch is still capped.
+    fs.writeFileSync(path.join(repo, "tiny.txt"), "one line\n");
+    const followUp = Promise.resolve(fixture.beforeSettle(settleEvent, fixture.context));
+    await waitFor(
+      () => fs.existsSync(fixture.escFile),
+      "full patch warning after approval",
+      10_000,
+    );
+    const full = await waitForEscalation(fixture.escFile);
+    resolveActiveEscalation(fixture.base, fixture.launch, "approved");
+    await followUp;
+    assert.equal(full.kind, "final_diff");
+    assert.match(full.summary, /64 MiB/u);
+    assert.equal(full.since, "entry");
+    assert.deepEqual(full.changedFiles, ["large.txt", "tiny.txt"]);
+    assert.equal(full.stat, "66560\t0\tlarge.txt\n1\t0\ttiny.txt");
+    assert.match(full.diffExcerpt, /patch truncated.*64 MiB/u);
+    assert.ok(before.tree !== undefined);
+    assert.equal(full.diffCommand?.endsWith(` ${before.tree} ${full.diffDigest}`), true);
+    assert.deepEqual(readJudgeCheckpoints(fixture.base, fixture.launch.id), []);
   },
 );
 
@@ -289,6 +310,60 @@ function finding(file: string, excerpt: string, blocking = true) {
 }
 
 nodeDescribe("overseer-skeptic grounding and fallback", () => {
+  for (const eol of ["\n", "\r\n"]) {
+    nodeIt(
+      `grounds signed and unsigned consecutive changes only within one ${eol === "\n" ? "LF" : "CRLF"} hunk`,
+      () => {
+        const file = "src/module.ts";
+        const deleted = "removed.ts";
+        const patch = [
+          `diff --git a/${file} b/${file}`,
+          `--- a/${file}`,
+          `+++ b/${file}`,
+          "@@ -1,2 +1,4 @@",
+          "-old line",
+          "+line1",
+          "+line2",
+          " unchanged context",
+          "+added value",
+          "@@ -12 +14,2 @@",
+          "+later value",
+          " end",
+          `diff --git a/${deleted} b/${deleted}`,
+          `--- a/${deleted}`,
+          "+++ /dev/null",
+          "@@ -1 +0,0 @@",
+          "-deleted value",
+        ].join(eol);
+        const checked = validateGroundedFindings(
+          {
+            action: "flag",
+            findings: [
+              finding(file, "  +added value"),
+              finding(file, ` +line1${eol} +line2`),
+              finding(file, "line1\nline2"),
+              finding(file, " -old line\n +line1"),
+              finding(deleted, "  -deleted value"),
+              finding(file, "+line2\nunchanged context"),
+              finding(file, "line2\nadded value"),
+              finding(file, "+added value\n+later value"),
+              finding(file, "+line1\n-line2"),
+              finding(file, "  -added value"),
+            ],
+          },
+          [file, deleted],
+          patch,
+        );
+        assert.ok(checked.ok);
+        assert.deepEqual(
+          checked.blocking.map((item) => item.excerpt),
+          ["added value", "line1\nline2", "line1\nline2", "old line\nline1", "deleted value"],
+        );
+        assert.equal(checked.droppedUngrounded, 5);
+      },
+    );
+  }
+
   nodeIt(
     "requires matching changed lines and signs in the named file, never headers or context",
     () => {
@@ -893,6 +968,75 @@ async function startSentinel(t: TestContext, cwd: string) {
 }
 
 nodeDescribe("overseer sentinel checkpoints", () => {
+  nodeIt(
+    "reports the pruned full base even when the approved tree still yields a readable focus",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const app = path.join(repo, "src", "app.ts");
+      fs.writeFileSync(app, "uncommitted baseline\n");
+      const { base, launch, context, turnEnd, beforeSettle, escFile } = await startSentinel(
+        t,
+        repo,
+      );
+      writeLiveOverseer(base, { enabled: true, judge: "auto", structuralCheckpoints: true });
+      fs.writeFileSync(app, "approved implementation\n");
+      execFileSync("git", ["commit", "-qam", "Keep approved tree reachable"], { cwd: repo });
+      const shape = Promise.resolve(turnEnd(makeTurnEvent("write"), context));
+      const checkpoint = await waitForEscalation(escFile);
+      resolveActiveEscalation(base, launch, "approved");
+      await shape;
+      assert.equal(checkpoint.kind, "shape_check");
+      writeLiveOverseer(base, { enabled: true, judge: "auto", structuralCheckpoints: false });
+      execFileSync("git", ["prune", "--expire=now"], { cwd: repo });
+      fs.writeFileSync(path.join(repo, "tiny.txt"), "one line\n");
+      let settled = false;
+      const final = Promise.resolve(beforeSettle(settleEvent, context)).finally(() => {
+        settled = true;
+      });
+      await waitFor(() => settled || fs.existsSync(escFile), "settlement or unreadable full diff");
+      assert.equal(settled, false, "an unreviewable intended change requires a final warning");
+      const warning = await waitForEscalation(escFile);
+      resolveActiveEscalation(base, launch, "approved");
+      await final;
+      assert.equal(warning.kind, "final_diff");
+      assert.match(warning.summary, /unreadable or pruned/u);
+      assert.equal(warning.since, "entry");
+      assert.deepEqual(warning.changedFiles, [UNREADABLE_DIFF_MARKER]);
+      assert.equal(warning.stat, undefined);
+      assert.equal(warning.diffExcerpt, "");
+      assert.deepEqual(readJudgeCheckpoints(base, launch.id), []);
+      assert.equal(await beforeSettle(settleEvent, context), undefined);
+    },
+  );
+
+  nodeIt("tries a failed automatic child judge last for the rest of that run only", async (t) => {
+    const repo = initGitRepo(t);
+    const preferred = makeModel("anthropic", "claude-haiku-5-5");
+    const fallback = makeModel("openai", "gpt-6-luna");
+    const attempts: string[] = [];
+    const registry = makeStreamRegistry([preferred, fallback], async (model) => {
+      attempts.push(model.id);
+      return attempts.length === 1 || attempts.length === 4
+        ? fakeAssistant("", "error", "provider temporarily unavailable")
+        : fakeAssistant('{"action":"ok","findings":[]}');
+    });
+    const first = await startSentinel(t, repo);
+    Object.assign(first.context.modelRegistry, registry);
+    const check = async (fixture: typeof first, content: string) => {
+      fs.writeFileSync(path.join(repo, "edit.txt"), content);
+      await fixture.beforeSettle(settleEvent, fixture.context);
+    };
+    await check(first, "first\n");
+    await check(first, "second\n");
+    assert.deepEqual(attempts, [preferred.id, fallback.id, fallback.id]);
+    await check(first, "third\n");
+    assert.deepEqual(attempts.slice(3), [fallback.id, preferred.id]);
+    const next = await startSentinel(t, repo);
+    Object.assign(next.context.modelRegistry, registry);
+    await check(next, "new run\n");
+    assert.deepEqual(attempts.slice(5), [preferred.id]);
+  });
+
   nodeIt("snapshots only mutations in nested calls and background command starts", async (t) => {
     const repo = initGitRepo(t);
     const { turnEnd, context } = await startSentinel(t, repo);

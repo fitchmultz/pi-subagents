@@ -185,6 +185,21 @@ function structuralTurnPayload(
   };
 }
 
+/** A final warning about the intended change must describe that comparison, even
+ * when the incremental patch since the last checkpoint is readable. */
+function reportedDelta(
+  review: WorktreeReview,
+  final: boolean | undefined,
+): { delta: TreeDelta; since: Escalation["since"] } {
+  if (final === true && review.full.unreadable) {
+    return { delta: review.full, since: review.snapshot.base === undefined ? "entry" : "base" };
+  }
+  return {
+    delta: review.focus,
+    since: review.checkout.acknowledged ? "checkpoint" : review.checkout.since,
+  };
+}
+
 function buildEscalation(
   launch: Launch,
   current: RunSentinelState,
@@ -212,6 +227,7 @@ function buildEscalation(
       since: "entry",
     };
   }
+  const { delta, since } = reportedDelta(review, payload.final);
   return {
     ...common,
     summary:
@@ -221,12 +237,12 @@ function buildEscalation(
     reviewedWorktree: review.top,
     comparisonBase: review.base,
     ...findingEvidence(payload.findings, review),
-    changedFiles: [...review.focus.files],
-    diffExcerpt: review.focus.diff.slice(0, ESCALATION_EXCERPT_CHARS),
+    changedFiles: [...delta.files],
+    diffExcerpt: delta.diff.slice(0, ESCALATION_EXCERPT_CHARS),
     diffDigest: review.snapshot.tree ?? "non-git",
-    since: review.checkout.acknowledged ? "checkpoint" : review.checkout.since,
-    ...(review.focus.stat !== "" ? { stat: review.focus.stat } : {}),
-    ...(review.focus.diffCommand !== undefined ? { diffCommand: review.focus.diffCommand } : {}),
+    since,
+    ...(delta.stat !== "" ? { stat: delta.stat } : {}),
+    ...(delta.diffCommand !== undefined ? { diffCommand: delta.diffCommand } : {}),
   };
 }
 
@@ -347,7 +363,7 @@ export class OverseerSentinel {
     current.history.push(
       review === undefined
         ? `#${current.pauses} ${payload.kind} ${decision} (read-only)`
-        : `#${current.pauses} ${payload.kind} ${decision} in ${review.top} (${review.base}): ${review.focus.files.join(", ")}`,
+        : `#${current.pauses} ${payload.kind} ${decision} in ${review.top} (${review.base}): ${reportedDelta(review, payload.final).delta.files.join(", ")}`,
     );
   }
 
@@ -651,7 +667,7 @@ export class OverseerSentinel {
     if (review.focus.files.length === 0) {
       return true;
     }
-    if (review.focus.unreadable || review.full.truncated === true) {
+    if (review.focus.unreadable || review.full.unreadable) {
       return review.checkout.unreadableAcknowledged(review.snapshot, true);
     }
     return !structuralCheckpoints;
@@ -679,7 +695,7 @@ export class OverseerSentinel {
     }
     const answer = await this.pauseForParent(
       launch,
-      this.buildFinalPayload(review.full.truncated === true ? review.full : review.focus, skeptic),
+      this.buildFinalPayload(reportedDelta(review, true).delta, skeptic),
       review,
     );
     return "commands" in answer && answer.commands.length > 0 ? { continue: true } : undefined;

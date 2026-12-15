@@ -198,7 +198,7 @@ export function extractJsonObject(text: string): unknown {
 // Git C-quotes paths with control characters, quotes or backslashes even with
 // core.quotePath=false. Legacy patches may also encode UTF-8 as octal bytes.
 function patchPath(header: string): string {
-  const raw = header.replace(/\t$/u, "");
+  const raw = header.replace(/\t?\r?$/u, "");
   if (!raw.startsWith('"')) {
     return raw;
   }
@@ -245,13 +245,47 @@ function diffByFile(diff: string): Map<string, string[]> {
   return sections;
 }
 
-const normalizeExcerpt = (excerpt: string): string => excerpt.replace(/^[+-]\s?/u, "").trim();
+interface QuotedLine {
+  readonly sign: string | undefined;
+  readonly text: string;
+}
 
-function groundedLine(hunks: readonly string[], quote: string, excerpt: string): boolean {
-  const sign = /^[+-]/u.exec(quote)?.[0];
+function quotedLines(excerpt: string): QuotedLine[] {
+  const lines: QuotedLine[] = [];
+  for (const raw of excerpt.split("\n")) {
+    const line = raw.trim();
+    const sign = /^[+-]/u.exec(line)?.[0];
+    const text = sign === undefined ? line : line.slice(1).trim();
+    if (text !== "") {
+      lines.push({ sign, text });
+    }
+  }
+  return lines;
+}
+
+/** Walk physical patch lines without allocating a line array for a large diff.
+ * Context, hunk headers and end of file all interrupt the match. */
+function matchesAt(hunk: string, start: number, quote: readonly QuotedLine[]): boolean {
+  let offset = start;
+  for (const { sign, text } of quote) {
+    const marker = hunk[offset];
+    if ((marker !== "+" && marker !== "-") || (sign !== undefined && marker !== sign)) {
+      return false;
+    }
+    const newline = hunk.indexOf("\n", offset);
+    const end = newline === -1 ? hunk.length : newline;
+    if (!hunk.slice(offset + 1, end).includes(text)) {
+      return false;
+    }
+    offset = end + 1;
+  }
+  return true;
+}
+
+function groundedExcerpt(hunks: readonly string[], quote: readonly QuotedLine[]): boolean {
   for (const hunk of hunks) {
-    for (const [line] of hunk.matchAll(/^[+-].*$/gmu)) {
-      if ((sign === undefined || line.startsWith(sign)) && line.includes(excerpt, 1)) {
+    for (const match of hunk.matchAll(/\n(?=[+-])/gu)) {
+      if (matchesAt(hunk, match.index + 1, quote)) {
         return true;
       }
     }
@@ -268,18 +302,19 @@ function groundFinding(
   // A literal a/ or b/ directory takes precedence over a Git path prefix.
   const path = finding.file.replace(/^\.\/+/u, "");
   const file = changed.has(path) ? path : path.replace(/^[ab]\//u, "");
-  const excerpt = normalizeExcerpt(finding.excerpt);
+  const quote = quotedLines(finding.excerpt);
+  const length = quote.reduce((sum, line) => sum + line.text.length, 0);
   if (
     !changed.has(file) ||
-    excerpt.length < MIN_EXCERPT_CHARS ||
-    !groundedLine(sections.get(file) ?? [], finding.excerpt, excerpt)
+    length < MIN_EXCERPT_CHARS ||
+    !groundedExcerpt(sections.get(file) ?? [], quote)
   ) {
     return undefined;
   }
   return {
     ...finding,
     file,
-    excerpt,
+    excerpt: quote.map((line) => line.text).join("\n"),
     why: finding.why.trim(),
     blocking: allowBlocking && finding.blocking,
   };
