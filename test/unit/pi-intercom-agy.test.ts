@@ -212,23 +212,21 @@ nodeTest(
   },
 );
 
-nodeTest("quiet agy notes wait for an invocation or a waking Stop batch", () => {
+nodeTest("agy Stop delivers a heads-up on its own and commits it only once", () => {
   const queue = new AgyInboundQueue();
   const committed: string[] = [];
-  queue.enqueue("quiet", "Quiet note", { wake: false, onDrain: () => committed.push("quiet") });
+  queue.enqueue("note", "Overseer heads-up", { onDrain: () => committed.push("note") });
   const stop = { hookEventName: "Stop" };
-  assert.deepEqual(applyHookTransition(stop, queue).response, {});
-  assert.equal(queue.length, 1);
-  queue.enqueue("wake", "Work", { onDrain: () => committed.push("wake") });
   const delivery = applyHookTransition(stop, queue);
   assert.deepEqual(delivery.response, {
     decision: "continue",
-    reason: "Quiet note\n\n---\n\nWork",
+    reason: "Overseer heads-up",
   });
   assert.deepEqual(committed, []);
   assert.ok(delivery.batch);
   delivery.batch.commit();
-  assert.deepEqual(committed, ["quiet", "wake"]);
+  assert.deepEqual(applyHookTransition(stop, queue), { status: "idle", response: {} });
+  assert.deepEqual(committed, ["note"]);
 });
 
 nodeTest("AgyInboundQueue invokes onDrain on commit and onEvict on overflow or clear", () => {

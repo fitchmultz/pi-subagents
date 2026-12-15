@@ -46,8 +46,7 @@ export function applyHookTransition(
     case "PostToolUse":
       return { status: "working", response: {} };
     case "Stop": {
-      const batch =
-        input.terminationReason === "USER_CANCELED" ? undefined : queue.take({ requireWake: true });
+      const batch = input.terminationReason === "USER_CANCELED" ? undefined : queue.take();
       if (batch !== undefined) {
         return { status: "working", batch, response: { decision: "continue", reason: batch.text } };
       }

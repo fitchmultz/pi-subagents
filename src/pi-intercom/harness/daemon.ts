@@ -387,7 +387,7 @@ export class ExternalHarnessHub {
       return;
     }
     if (entry.peer.isIdle) {
-      const batch = entry.peer.queue.take({ requireWake: true });
+      const batch = entry.peer.queue.take();
       if (batch !== undefined) {
         if (
           await writeHookResponse(socket, { response: { wake: true, text: batch.text }, batch })

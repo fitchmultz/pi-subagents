@@ -136,7 +136,7 @@ export function additionalContextResponse(
 }
 
 export function stopResponse(peer: ExternalPeer, retryIdleWake?: () => void): HookDispatchOutcome {
-  const batch = peer.queue.take({ requireWake: true });
+  const batch = peer.queue.take();
   if (!batch) {
     peer.setStatus("idle");
     return { response: {} };
