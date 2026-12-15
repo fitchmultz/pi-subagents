@@ -52,7 +52,7 @@ import {
   writeLiveOverseer,
   writeLiveOverseerContext,
 } from "../../src/agent/overseer.ts";
-import { read, runDirectory, write } from "../../src/agent/storage.ts";
+import { enqueue, read, runDirectory, write } from "../../src/agent/storage.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
@@ -2431,21 +2431,13 @@ nodeIt(
       diffDigest: "non-git",
       since: "entry",
     };
+    const launch = makeLaunch(base, base, { id: "run" });
     const file = path.join(runDirectory(base, "run"), "escalation.json");
     const waiting = pause.wait(base, escalation, () => false, { signal: stop.signal });
     try {
       assert.deepEqual(readEscalation(file), escalation);
-      assert.equal(
-        pause.steer({
-          action: "steer",
-          id: "ordinary",
-          runId: "run",
-          prompt: "Check logs.",
-          createdAt: Date.now(),
-        }),
-        false,
-      );
-      // Let any wake caused by steer drain before aborting, so it can't mask a missing abort listener.
+      enqueue(base, launch, { action: "steer", id: "ordinary", prompt: "Check logs." });
+      // Let any filesystem event from the queued command drain before aborting.
       await nextTurn();
       assert.deepEqual(readEscalation(file), escalation);
       const start = performance.now();

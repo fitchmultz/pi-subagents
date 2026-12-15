@@ -313,10 +313,6 @@ export class OverseerSentinel {
     return this.pause !== undefined;
   }
 
-  steerPaused(command: SteerCommand): boolean {
-    return this.pause?.steer(command) ?? false;
-  }
-
   private async runWithSignal<T>(
     signal: AbortSignal,
     operation: () => Promise<T>,

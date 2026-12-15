@@ -193,10 +193,6 @@ export class EscalationPause {
     this.runId = runId;
   }
 
-  steer(_command: SteerCommand): boolean {
-    return false;
-  }
-
   async wait(
     base: string,
     escalation: Escalation,
