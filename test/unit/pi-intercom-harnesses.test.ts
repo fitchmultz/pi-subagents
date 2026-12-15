@@ -201,8 +201,8 @@ nodeTest(
     assert.equal(commentaryScan.matched, undefined);
     assert.equal(commentaryScan.sawCompleted, false);
 
-    // Exhausting the page budget while nextCursor remains returns an explicit incomplete-search error,
-    // and RPC errors / sudden child exits surface as errors without crashing the host process.
+    // Repeated pagination cursors, RPC errors, and sudden child exits surface as explicit errors
+    // without looping forever or crashing the host process.
     const edgeCodex = path.join(dir, "fake-codex-edge.mjs");
     writeFileSync(
       edgeCodex,
@@ -217,8 +217,8 @@ nodeTest(
         '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "fake" } }) + "\\n");',
         "    return;",
         "  }",
-        '  if (msg.params?.threadId === "thread-deep") {',
-        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [], nextCursor: "more-pages" } }) + "\\n");',
+        '  if (msg.params?.threadId === "thread-cycle") {',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [], nextCursor: "same-cursor" } }) + "\\n");',
         "    return;",
         "  }",
         '  if (msg.params?.threadId === "thread-rpc-error") {',
@@ -236,14 +236,14 @@ nodeTest(
     const edgePool = new CodexAppServerPool();
     t.after(() => edgePool.closeAll());
 
-    const deepRes = await edgePool.readLastMessage({
-      threadId: "thread-deep",
+    const cycleRes = await edgePool.readLastMessage({
+      threadId: "thread-cycle",
       codexHome: dir,
       session: sampleCodexSession(),
       query: { entryId: "turn-far-away" },
     });
-    assert.ok("error" in deepRes);
-    assert.match(deepRes.error, /page limit/);
+    assert.ok("error" in cycleRes);
+    assert.match(cycleRes.error, /repeated a turn-list pagination cursor/);
 
     const rpcErrRes = await edgePool.readLastMessage({
       threadId: "thread-rpc-error",

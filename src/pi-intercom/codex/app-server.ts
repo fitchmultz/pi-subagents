@@ -16,9 +16,7 @@ import { errorMessage, isRecord, isUnknownArray, MAX_TURN_ERROR_LENGTH } from ".
 import { resolveCodexExecutable } from "./wake.ts";
 
 const RPC_TIMEOUT_MS = 10_000;
-const IDLE_CLOSE_MS = 30_000;
-const TURNS_PAGE_LIMIT = 10;
-const MAX_TURN_PAGES = 10;
+const IDLE_CLOSE_MS = 5000;
 const MISSING_CODEX_ENTRY_ERROR =
   "Requested completed assistant response is not in the Codex thread history.";
 
@@ -334,11 +332,11 @@ export class CodexAppServerPool {
   > {
     let scan: CodexTurnScanResult = { sawCompleted: false };
     let cursor: string | undefined;
+    const seenCursors = new Set<string>();
     const conn = await this.getConnection(codexHome);
-    for (let page = 0; page < MAX_TURN_PAGES; page += 1) {
+    for (;;) {
       const result = await conn.request("thread/turns/list", {
         threadId,
-        limit: TURNS_PAGE_LIMIT,
         sortDirection: "desc",
         itemsView: "full",
         ...(cursor !== undefined ? { cursor } : {}),
@@ -354,12 +352,14 @@ export class CodexAppServerPool {
       if (cursor === undefined) {
         return { kind: "ok", scan };
       }
+      if (seenCursors.has(cursor)) {
+        return {
+          kind: "incomplete",
+          error: "Codex app-server repeated a turn-list pagination cursor.",
+        };
+      }
+      seenCursors.add(cursor);
     }
-    return {
-      kind: "incomplete",
-      error:
-        "Codex thread history lookup reached its page limit before finding the requested response.",
-    };
   }
 
   async readLastMessage(options: {
