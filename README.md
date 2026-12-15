@@ -1,210 +1,44 @@
 # pi-subagents
 
-One unified Pi extension for child delegation (`delegate`, `agent_runs`) and
-steering-only peer-to-peer messaging (`intercom`) across local Pi sessions,
-other devices, Google Antigravity (`agy`), Claude Code (`claude`), and
-ChatGPT/Codex (`codex`). Three tools, one agent type, no
-profile bodies, and no additional package needed for `intercom`.
+Ask [Pi](https://pi.dev) to review a change in one session while you work on it in another. You can watch the review, send a correction, or pick up the same conversation later.
 
-```bash
+Intercom also lets you message other Pi sessions, including those on another device. With the [optional adapters](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom.md#antigravity-agy-peer-adapter), you can talk to Claude Code, Codex, and Google Antigravity. Those sessions are messaging peers; Pi runs delegated work in its own child sessions.
+
+## Install and try it
+
+Use official Pi or [Fitch Pi](https://github.com/fitchmultz/pi) 1.9.0 or later with Node.js 24.22.3+ within 24.x or 26.13.1+.
+
+```sh
 pi install npm:@fitchmultz/pi-subagents
+pi
 ```
 
-A main session supplies the child's complete assignment:
+In Pi, ask:
 
-```js
-delegate({
-  prompt:
-    "Inspect the authentication changes. Return concrete defects with file and line evidence. Do not edit files.",
-  name: "auth-review",
-  thinking: "low",
-});
-```
+> Delegate a read-only review of this branch to a child named checkout-review. Look for payment failures the tests miss. While it works, explain how the checkout page handles retries.
 
-Delegation is always asynchronous: tools return a receipt and the completion
-arrives later as a notification. Do other work or end the turn; do not poll.
+Open `/agents` to watch the review. You’ll get the result in your main session when the child finishes. Keep that session running; you don’t need to keep asking for status.
 
-A child can investigate and fix an issue in one assignment. For related work,
-continue the same child to reuse its conversation. If a report-only child needs
-to edit, wait for completion and use
-`agent_runs({ action: "continue", id, readOnly: false, prompt })`.
-Keep the same effort when possible on ChatGPT sign-in: changing `thinking`
-can cause a cache miss even though the conversation is preserved.
+## Working with other sessions
 
-`context: "fresh"` is the default (use for independent parallel lanes or fresh
-cross-family review); `context: "fork"` copies the parent transcript for a short
-same-model follow-up that needs it (and can reuse a warm prompt cache; never fork
-across models). There is no hidden role
-prompt, report-writing suffix, profile selection, or model fallback catalog.
-Optional `thinking` sets the child's effort without changing the parent. Omit it
-to inherit parent effort. Pi clamps the request to the child's model capabilities.
-Live guidance keeps the child's active settings; continuing a settled run inherits
-them by default and can override `readOnly`, `thinking`, and `cwd`.
+- **Continue a task.** Ask Pi to send checkout-review a follow-up. It can steer an active child, continue a saved conversation, or stop a run. Only main sessions can delegate.
+- **Watch without interrupting.** Click a running child in fullscreen mode or use `/agents <run-id>` to revisit a saved run. Enter or Ctrl+O expands a card; Ctrl+P shows assignment and journal details.
+- **Send a message.** Ask Pi to list connected sessions and send one a question. Sending wakes an idle peer. Asking for its last reply does not.
+- **Add review checkpoints.** Turn on `/overseer on` to review child diffs, high-impact shell commands, and delegation calls against your instructions and standing rules. Checks can pause a child or block risky commands and use additional model calls. See [Overseer mode](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md#overseer-mode).
 
-```js
-agent_runs({ action: "list" });
-agent_runs({ action: "inspect", id: "<run-id>" });
-agent_runs({
-  action: "continue",
-  id: "<run-id>",
-  prompt: "Now inspect the refresh-token path. Do not edit.",
-});
-agent_runs({ action: "stop", id: "<run-id>" });
-```
+## Compatibility and limits
 
-## Overseer mode (opt-in)
+Apple Silicon macOS, Linux, and Android/Termux are supported. Windows support is best-effort; please report issues or send a PR. Intercom requires Unix user IDs and Unix sockets, so it won’t run on native Windows. Other devices need [remote messaging setup](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom.md#main-sessions-on-other-devices).
 
-Use `/overseer on` or `/overseer off` on the current session branch. That choice overrides
-`--overseer`, which overrides `subagents.overseer.enabled` in Pi settings (default `false`).
-You can turn it on while children are running. Editing children capture a lightweight Git
-baseline at launch and receive updated owner instructions and standing rules as they work.
+Children use Pi’s tools and your machine’s permissions. Read-only mode disables file-editing tools but doesn’t sandbox shell commands. Don’t install the separate `pi-intercom` package alongside this one: both register the same tool and skill.
 
-Choose the **Overseer reviewer** with `/overseer-reviewer` or `subagents.overseer.reviewer`:
-`auto` (default), `off`, or `provider/model[:thinking]`. `/overseer-judge` and
-`subagents.overseer.judge` remain aliases. `/overseer-model` sets the default **child** model
-instead (`inherit` by default).
+## More docs
 
-- **In the parent**, `delegate`, `agent_runs` continuations with a `prompt`, and `intercom`
-  sends go through immediately. The reviewer checks them in the background against your chat,
-  completed `ask_question` answers, and active `AGENTS.md` rules. A conflict with a binding
-  instruction or hold immediately steers the parent; minor issues arrive as quiet FYIs.
-  High-impact shell commands such as merges, pushes, publishes, and deploys **wait for review**
-  and can be blocked. Casual examples aren't instructions.
-- **In editing children**, the main review happens before the child finishes. Mid-run review
-  starts only after 12 turns that change files or 400 changed diff lines. The reviewer looks
-  for incomplete fixes, unnecessary safeguards, weakened tests, lost behavior, bugs, and
-  leftover artifacts. Blocking findings quote the diff and pause the child. Three consecutive
-  turns with tool errors or an unreadable final diff also pause it. An unrequested full local
-  CI run gets a quiet note. Read-only children skip diff checks but still catch error loops.
+- [Delegation, controls, and saved runs](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md)
+- [Intercom, external agents, and the Node client](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom.md) · [Remote bridge](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom-bridge.md)
+- [Development](https://github.com/fitchmultz/pi-subagents/blob/main/docs/development.md) · [Upgrades](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md#installation-and-upgrade)
+- **For AI agents:** see [AGENTS.md](https://github.com/fitchmultz/pi-subagents/blob/main/AGENTS.md) for the architecture map, invariants, and verification commands. Installed skills: [pi-subagents](https://github.com/fitchmultz/pi-subagents/blob/main/skills/pi-subagents/SKILL.md) and [pi-intercom](https://github.com/fitchmultz/pi-subagents/blob/main/skills/pi-intercom/SKILL.md).
 
-Use the pause notice's `checkpointId` to answer:
+## License
 
-- **Approve:** `agent_runs({ action: "continue", id, checkpointId })` accepts the flagged state.
-- **Steer:** `agent_runs({ action: "continue", id, checkpointId, prompt })` requests corrections.
-  The flagged state stays rejected and must be reviewed again before the child can finish.
-
-A prompt without `checkpointId` queues behind an open pause and returns its details. See the
-[Overseer reference](docs/reference.md#overseer-mode) for the command list, automatic model
-order, worktree tracking, and optional routine checkpoints.
-
-## Talk to agents
-
-```js
-intercom({ action: "list" });
-intercom({ action: "send", to: "auth-review", message: "Focus on token rotation." });
-intercom({ action: "last", to: "auth-review" });
-```
-
-`send` wakes idle peers and steers busy peers at their next tool boundary. `last` reads the peer's last completed assistant response
-without waking it; large responses are paged, not silently truncated. Discovery
-works across project directories and Pi agent directories under the same OS user.
-Main sessions can also list and message main sessions on other devices (`device`
-and `name@device`) and standalone Antigravity (`agy`), Claude Code (`claude`),
-and ChatGPT/Codex (`codex`) sessions.
-`send` resolves `name@this-device` locally. Forwarded notices show the
-bridge mailbox to send back to, or say when there is no Intercom reply address.
-See [device addressing and forwarding](docs/intercom.md#main-sessions-on-other-devices).
-
-A main and its children form one group:
-
-- Every pair within that group can discover and communicate with each other.
-- Main sessions can discover, message, and read other mains.
-- Children cannot discover or address another group's agents—even by exact ID.
-- Only mains can delegate. There is one child level, not recursive spawning.
-
-These are coordination rules, not an OS sandbox against same-user code. A peer
-list contains connected, eligible sessions, not every Pi process on the machine.
-
-Non-model Node.js companions can import
-`@fitchmultz/pi-subagents/intercom-client` for discovery, exact guarded sends,
-pinned last-response pages and original-message receipts. The
-[supported client API](docs/intercom.md#supported-non-model-client) connects only
-to an existing broker; it loads no Pi SDK, model, TUI or conversation journal.
-
-Antigravity (`agy`), Claude Code (`claude`), and ChatGPT/Codex (`codex`)
-sessions can also join the same local Intercom broker as standalone main peers
-via the bundled stdio MCP servers and lifecycle hook helpers
-(`dist/pi-intercom/{agy,claude,codex}/{mcp-server,hook-cli}.js`); see
-[Cross-harness adapters](docs/intercom.md#antigravity-agy-peer-adapter).
-
-## Bundled skills
-
-This single `pi-subagents` extension ships all three tools (`delegate`,
-`agent_runs`, and `intercom`) together with two skills that match tool
-availability (do not install the unrelated third-party `npm:pi-intercom`
-package alongside `@fitchmultz/pi-subagents`, as both claim the `intercom` tool
-and `pi-intercom` skill names):
-[`pi-subagents`](skills/pi-subagents/SKILL.md) covers `delegate` and `agent_runs`,
-which only main sessions receive. [`pi-intercom`](skills/pi-intercom/SKILL.md)
-covers peer-to-peer `intercom` messaging across local, cross-device, and
-Antigravity sessions, which every session has (including children and mains that
-never delegate). Load either with `/skill:pi-subagents` or `/skill:pi-intercom`.
-
-## Watch agents without prompting them
-
-In interactive Pi, an above-editor widget names individual children with circle
-indicators. The widget lists active work (and unreadable runs) only and disappears
-once a full scan finds none. The `/agents` picker hides completed runs; failed,
-stopped, interrupted, and unavailable runs remain visible there.
-Click a named row in fullscreen mode to watch it; `/agents` remains the keyboard
-path. Long result/message cards are collapsed and use Pi's native expansion
-(Ctrl+O by default). Inside `/agents`, Enter or Ctrl+O expands the selected tool card and Ctrl+P (`app.session.togglePath`) toggles assignment/journal details. Use `/agents <run-id>` to watch
-any saved run, including a completed child's native published text, tool calls and results.
-This is read-only: it neither spends a model turn nor dispatches, steers or stops
-work. Unpublished provider token deltas are not a journal stream. Agents still
-own delegation and communication; human observation is not a second workflow UI.
-
-## What stays explicit
-
-Completions steer an active parent at the next tool boundary. An idle completion
-backlog is published in order and starts one parent turn, not one turn per result.
-
-Launch acceptance is not completion. Broker acceptance is not recipient journal
-persistence or a reply. A stop request is not proof of process exit. Saved run
-inspection reports these states separately, and does not invent a successful
-result when a process disappears.
-
-Children use native Pi sessions and the selected host's SDK, resources, tools,
-project instructions, and model configuration. Optional `cwd` and `model`
-overrides belong to a launch; ordinary continuation reuses its saved conversation
-and launch configuration. No user agent Markdown files are edited or consulted
-as profiles. On a fitchmultz/pi fork with the `toolExposure` setting,
-[`subagents.toolExposure`](docs/reference.md#tools-a-child-declares) keeps tools
-that children rarely need out of their requests.
-
-## Migration and documentation
-
-This rebuild deliberately removes the profile editor, workflow/chain/fanout DSL,
-Claude Code backend, custom agent overlays, supervisor-question revival protocol,
-and remote launch/control/catalog APIs. Grok bots retain messaging but lose remote
-spawn/resume/session/transcript/group/broadcast access; those retired commands are
-not bridge-outage symptoms. Update saved bot prompts/routines to correlated
-`send` before cutover.
-
-Existing installations must finish in-flight work and reload **every participating
-Pi session** onto the same approved version before resuming remote traffic. Old
-and new brokers do not forward across namespaces. Keep the prior package and saved
-state for rollback; qualify the helper and Box client/worker as an immutable pair,
-with the companion's offline receipt-reconciliation gate. This repository change
-does not deploy or restart anything.
-
-Upgrades leave the retired SQLite history index in place. The packaged opt-in
-[offline archive command](docs/retired-history-maintenance.md) preserves its complete
-recovery set after owner-enforced quiescence and observable safety checks.
-It never runs during startup/install, deletes data, or reclaims disk space.
-
-- [Tools and lifecycle](docs/reference.md)
-- [Local messaging and broker migration](docs/intercom.md)
-- [Authenticated remote messaging / Grok companion](docs/intercom-bridge.md)
-- [Development and qualification](docs/development.md)
-
-Supports official Pi and the maintained `fitchmultz/pi` fork; see the [Pi requirements](docs/reference.md#installation-and-upgrade).
-The two hosts are qualified separately, including native Android/Termux. Node.js
-is required; see [development prerequisites](docs/development.md). Source
-installs on Android also need an Android-native `tsgo` on PATH; the prebuilt npm
-package does not need a compiler. See
-[native Android/Termux](docs/development.md#native-androidtermux).
-
-Apple Silicon macOS and Linux are actively tested. Windows (`win32`) support is best-effort, without Windows CI or VM testing. Intercom requires Unix user IDs and Unix domain sockets. If you encounter a Windows issue, please file an issue or open a PR.
-
-MIT licensed.
+[MIT](https://github.com/fitchmultz/pi-subagents/blob/main/LICENSE).
