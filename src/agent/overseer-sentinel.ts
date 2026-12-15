@@ -481,10 +481,11 @@ export class OverseerSentinel {
       clearFinalNotes(this.options.base, current);
       return { kind: "disabled" };
     }
-    const { changedFiles, diff, focus, sharedFiles } = skepticEvidence(
+    const { changedFiles, diff, focus, sharedFiles } = await skepticEvidence(
       this.options.base,
       launch,
       review,
+      this.options.signal,
     );
     const guidance = checkpointGuidance(ctx.sessionManager, launch, {
       baseline: this.options.activeRunBaseline(),

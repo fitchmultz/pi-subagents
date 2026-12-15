@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
-import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { TurnEndEvent, UsageRecord } from "@earendil-works/pi-coding-agent";
 import {
@@ -951,14 +951,10 @@ nodeDescribe("overseer controller & owner context", () => {
 });
 
 async function waitForEscalation(escFile: string): Promise<Escalation> {
-  for (let i = 0; i < 50; i++) {
-    const esc = read(escFile, escalationSchema);
-    if (esc !== undefined) {
-      return esc;
-    }
-    await delay(20);
-  }
-  throw new Error(`Timed out waiting for escalation at ${escFile}`);
+  await waitFor(() => fs.existsSync(escFile), `escalation at ${escFile}`);
+  const escalation = read(escFile, escalationSchema);
+  assert.ok(escalation);
+  return escalation;
 }
 
 function assertScorecardContext(prompt: string): void {
@@ -1168,7 +1164,13 @@ nodeDescribe("overseer sentinel checkpoints", () => {
     const attempts: string[] = [];
     const registry = makeStreamRegistry([preferred, fallback], async (model) => {
       attempts.push(model.id);
-      return attempts.length === 1 || attempts.length === 4
+      if (attempts.length === 1) {
+        return {
+          ...fakeAssistant("", "error", "Request failed"),
+          diagnostics: [{ type: "error", timestamp: 0, error: { message: "err", code: 401 } }],
+        };
+      }
+      return attempts.length === 4
         ? fakeAssistant("", "error", "invalid_grant: refresh token expired")
         : fakeAssistant('{"action":"ok","findings":[]}');
     });
@@ -2442,6 +2444,93 @@ nodeIt(
     fs.writeFileSync(siblingPath, "only sibling changed\n");
     await beforeSettle(settleEvent, context);
     assert.equal(prompts.length, 2);
+  },
+);
+
+nodeIt(
+  "shared reviews include codegen and explicit edits, not sibling changes predating a read-only shell turn",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, context, toolResult, turnEnd, beforeSettle } = await startSentinel(t, repo);
+    const sibling = makeLaunch(base, repo, { id: "sibling" });
+    write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+    const prompts = captureReviewPrompts(context);
+    const tool = async (toolName: string, input: Record<string, unknown>) => {
+      await toolResult(
+        {
+          type: "tool_result",
+          toolName,
+          toolCallId: toolName,
+          input,
+          content: [],
+          details: undefined,
+          isError: false,
+        },
+        context,
+      );
+      await turnEnd(makeTurnEvent(toolName), context);
+    };
+
+    // The sibling's file also matches the child's path if Git interprets it as a glob.
+    fs.writeFileSync(path.join(repo, "a1.ts"), "sibling edit\n");
+    fs.writeFileSync(path.join(repo, "a[1].ts"), "explicit edit\n");
+    await tool("edit", { path: "a[1].ts" });
+    execFileSync(process.execPath, ["--version"], { cwd: repo });
+    await tool("bash", { command: "node --version" });
+    const codegen = "require('node:fs').writeFileSync('generated.txt', 'generated content\\n')";
+    execFileSync(process.execPath, ["-e", codegen], { cwd: repo });
+    await tool("bash", { command: `node -e "${codegen}"` });
+    await beforeSettle(settleEvent, context);
+
+    const prompt = prompts[0] ?? "";
+    assert.match(prompt, /## Changed files\na\[1\]\.ts, generated\.txt\n/u);
+    assert.match(prompt, /\+explicit edit/u);
+    assert.match(prompt, /\+generated content/u);
+    assert.doesNotMatch(prompt, /a1\.ts|sibling edit/u);
+  },
+);
+
+nodeIt(
+  "a lost shell-turn baseline keeps generated files visible under the shared-worktree warning",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, context, toolResult, turnEnd, beforeSettle } = await startSentinel(t, repo);
+    const sibling = makeLaunch(base, repo, { id: "sibling" });
+    write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+    const prompts = captureReviewPrompts(context);
+    fs.writeFileSync(path.join(repo, "own.ts"), "explicit edit\n");
+    await toolResult(
+      {
+        type: "tool_result",
+        toolName: "write",
+        toolCallId: "own",
+        input: { path: "own.ts" },
+        content: [],
+        details: undefined,
+        isError: false,
+      },
+      context,
+    );
+    await turnEnd(makeTurnEvent("write"), context);
+    // Prune the temporary snapshot while keeping the committed entry tree available.
+    execFileSync("git", ["prune", "--expire=now"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "output.txt"), "generated file\n");
+    await toolResult(
+      {
+        type: "tool_result",
+        toolName: "background_command",
+        toolCallId: "build",
+        parentToolCallId: "script",
+        input: { action: "start", command: "codegen" },
+        content: [],
+        details: undefined,
+        isError: false,
+      },
+      context,
+    );
+    await turnEnd(makeTurnEvent("codemode"), context);
+    await beforeSettle(settleEvent, context);
+    assert.match(prompts[0] ?? "", /Shared worktree: another sibling[\s\S]*\+generated file/u);
   },
 );
 

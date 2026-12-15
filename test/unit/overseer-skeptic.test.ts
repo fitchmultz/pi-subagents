@@ -23,13 +23,15 @@ nodeTest("only reviewer access and model-selection failures are permanent", () =
     "Invalid API key",
     "authentication failed",
     "HTTP 401",
+    "status 403",
     "403",
     "Permission denied",
     "not an available model",
     "Model 'review' not found",
-    "model does not exist",
+    "model gpt-x does not exist",
     "unsupported model",
-    "deprecated",
+    "deprecated model",
+    "Model gpt-x is not supported",
   ]) {
     assert.equal(isPermanentReviewerFailure(reason), true, reason);
   }
@@ -45,8 +47,31 @@ nodeTest("only reviewer access and model-selection failures are permanent", () =
     "OAuth refresh failed: socket hang up",
     "OAuth token refresh timed out",
     "id=14013",
+    "path /tmp/x does not exist",
+    "warning: feature deprecated",
+    "request id 4013",
+    "port 401",
   ]) {
     assert.equal(isPermanentReviewerFailure(reason), false, reason);
+  }
+  for (const code of [
+    401,
+    403,
+    "invalid_grant",
+    "authentication_error",
+    "invalid_api_key",
+    "model_not_found",
+    "PERMISSION_DENIED",
+    "UNAUTHENTICATED",
+    429,
+    "ECONNRESET",
+  ]) {
+    const diagnostics = [{ type: "error", timestamp: 0, error: { message: "err", code } }];
+    assert.equal(
+      isPermanentReviewerFailure("err", diagnostics),
+      code !== 429 && code !== "ECONNRESET",
+      String(code),
+    );
   }
 });
 

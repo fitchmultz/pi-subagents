@@ -1636,7 +1636,12 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       makeRegistry([preferred, backup], async (model) => {
         attempts.push(model.id);
         return attempts.length === 1
-          ? fakeAssistant([], "error", "Model not found")
+          ? {
+              ...fakeAssistant([], "error", "Request failed"),
+              diagnostics: [
+                { type: "error", timestamp: 0, error: { message: "err", code: "model_not_found" } },
+              ],
+            }
           : fauxAssistantMessage('{"action":"ok","findings":[]}');
       }),
     );

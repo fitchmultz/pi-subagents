@@ -1,4 +1,4 @@
-import { setImmediate, setTimeout as delay } from "node:timers/promises";
+import { setImmediate } from "node:timers/promises";
 import type { AssistantMessage, Tool } from "@earendil-works/pi-ai";
 import type {
   ExtensionAPI,
@@ -39,6 +39,7 @@ import {
   modelLabel,
   nonEmpty,
   resolveCandidates,
+  waitForReviewerRetry,
   type SkepticCandidate,
   type SkepticModelRegistry,
 } from "./overseer-skeptic.ts";
@@ -446,9 +447,13 @@ type AskParentOutcome =
   | { readonly verdict: ParentSkepticVerdict }
   | { readonly failure: JudgeFailure; readonly kind: "permanent" | "transient" | "malformed" };
 
-function providerFailure(model: string, reason: string): AskParentOutcome {
+function providerFailure(
+  model: string,
+  reason: string,
+  diagnostics: AssistantMessage["diagnostics"],
+): AskParentOutcome {
   const failure = { model, reason };
-  if (isPermanentReviewerFailure(reason)) {
+  if (isPermanentReviewerFailure(reason, diagnostics)) {
     return { failure, kind: "permanent" };
   }
   return { failure, kind: /schema|json/iu.test(reason) ? "malformed" : "transient" };
@@ -487,7 +492,11 @@ async function askParentSkeptic(
     throw new Error(`Overseer reviewer '${label}' request was cancelled.`);
   }
   if (message.stopReason === "error") {
-    return providerFailure(label, nonEmpty(message.errorMessage, "model error"));
+    return providerFailure(
+      label,
+      nonEmpty(message.errorMessage, "model error"),
+      message.diagnostics,
+    );
   }
   input.recordUsage?.({
     kind: "overseer_parent_skeptic",
@@ -564,7 +573,7 @@ async function reviewCandidate(
     return first;
   }
   if (first.kind === "transient") {
-    await delay(200, undefined, { signal: input.signal });
+    await waitForReviewerRetry(input.signal);
   }
   input.signal?.throwIfAborted();
   return askParentSkeptic(candidate, input, prompt);

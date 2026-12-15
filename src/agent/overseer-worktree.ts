@@ -4,7 +4,6 @@ import { promisify } from "node:util";
 import type { ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { launchSchema, type Launch, type Escalation } from "./contracts.ts";
-import { scopedPatch } from "./overseer-skeptic.ts";
 import { list, read, runDirectory } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
 import {
@@ -163,6 +162,8 @@ async function switchedHistory(
 
 class Checkout {
   readonly ownFiles = new Set<string>();
+  bashTurnMutated = false;
+  unattributed = false;
   snapshot: TreeSnapshot;
   lastReadable: TreeSnapshot;
   seen: TreeSnapshot;
@@ -207,6 +208,7 @@ class Checkout {
   ): Checkout {
     const replacement = new Checkout(cwd, next, entry, resetBase);
     replacement.touched = this.touched;
+    replacement.unattributed = this.unattributed;
     for (const file of this.ownFiles) {
       replacement.ownFiles.add(file);
     }
@@ -216,7 +218,23 @@ class Checkout {
     return replacement;
   }
 
+  private async attributeShellEdits(next: TreeSnapshot, signal: AbortSignal): Promise<void> {
+    this.bashTurnMutated = false;
+    // Compare adjacent snapshots, not the full patch or the last approved checkpoint.
+    const delta = await diffSnapshots(this.top, this.snapshot, next, { excerptLimit: 0, signal });
+    if (delta.unreadable) {
+      this.unattributed = true;
+      return;
+    }
+    for (const file of delta.files) {
+      this.ownFiles.add(file);
+    }
+  }
+
   async update(cwd: string, next: TreeSnapshot, signal: AbortSignal): Promise<Checkout> {
+    if (this.bashTurnMutated) {
+      await this.attributeShellEdits(next, signal);
+    }
     this.snapshot = next;
     if (!next.isGit || next.unreadable) {
       return this;
@@ -301,28 +319,49 @@ export function shouldSkipFinalPause(
   return !structuralCheckpoints;
 }
 
-export function skepticEvidence(
+async function reviewDeltas(checkout: Checkout, signal: AbortSignal, paths?: readonly string[]) {
+  const { snapshot, top, seen, intended } = checkout;
+  const options = {
+    signal,
+    excerptLimit: ESCALATION_EXCERPT_CHARS,
+    ...(paths === undefined ? {} : { paths }),
+  };
+  const focus = await diffSnapshots(top, seen, snapshot, options);
+  const full =
+    seen.tree === intended.tree ? focus : await diffSnapshots(top, intended, snapshot, options);
+  return { full, focus };
+}
+
+export async function skepticEvidence(
   base: string,
   launch: Launch,
   review: WorktreeReview,
-): {
+  signal: AbortSignal,
+): Promise<{
   changedFiles: string[];
   diff: string;
   focus: string | undefined;
   sharedFiles: number | undefined;
-} {
-  const { full, focus, checkout } = review;
-  const sharedFiles = sharedWorktree(base, launch, review) ? checkout.ownFiles.size : undefined;
-  const scoped = sharedFiles !== undefined && sharedFiles > 0;
-  const scope = (patch: string) => (scoped ? scopedPatch(patch, checkout.ownFiles) : patch);
-  const diff = scope(full.diff);
-  const delta = focus.diff === full.diff ? diff : scope(focus.diff);
-  const files = new Set([...full.files, ...focus.files]);
-  const changedFiles =
-    diff === "" && delta === ""
-      ? []
-      : [...files].filter((file) => !scoped || checkout.ownFiles.has(file));
-  return { changedFiles, diff, focus: delta === diff ? undefined : delta, sharedFiles };
+}> {
+  const { checkout } = review;
+  let { full, focus } = review;
+  let sharedFiles: number | undefined;
+  if (sharedWorktree(base, launch, review)) {
+    sharedFiles = 0;
+    if (!checkout.unattributed && checkout.ownFiles.size > 0) {
+      const scoped = await reviewDeltas(checkout, signal, [...checkout.ownFiles]);
+      if (!scoped.full.unreadable && !scoped.focus.unreadable) {
+        ({ full, focus } = scoped);
+        sharedFiles = checkout.ownFiles.size;
+      }
+    }
+  }
+  return {
+    changedFiles: [...new Set([...full.files, ...focus.files])],
+    diff: full.diff,
+    focus: focus.diff === full.diff ? undefined : focus.diff,
+    sharedFiles,
+  };
 }
 
 /** Entry, acknowledged focus and reviewer verdicts belong to one worktree and comparison base. */
@@ -379,7 +418,11 @@ export class ReviewWorktrees {
       return;
     }
     checkout.touched = true;
-    if (event.isError || event.input.preview === true || !EDIT_TOOLS.has(event.toolName)) {
+    if (!EDIT_TOOLS.has(event.toolName)) {
+      checkout.bashTurnMutated = true;
+      return;
+    }
+    if (event.isError || event.input.preview === true) {
       return;
     }
     for (const file of editedPaths(event)) {
@@ -401,17 +444,7 @@ export class ReviewWorktrees {
 
   private async review(checkout: Checkout): Promise<WorktreeReview> {
     const { snapshot, top } = checkout;
-    const focus = await diffSnapshots(top, checkout.seen, snapshot, {
-      excerptLimit: ESCALATION_EXCERPT_CHARS,
-      signal: this.signal,
-    });
-    const full =
-      checkout.seen.tree === checkout.intended.tree
-        ? focus
-        : await diffSnapshots(top, checkout.intended, snapshot, {
-            excerptLimit: ESCALATION_EXCERPT_CHARS,
-            signal: this.signal,
-          });
+    const { full, focus } = await reviewDeltas(checkout, this.signal);
     const base =
       snapshot.base === undefined
         ? "since entry; PR base unknown"

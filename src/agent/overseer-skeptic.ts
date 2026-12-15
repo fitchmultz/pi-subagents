@@ -305,8 +305,9 @@ function patchPath(header: string): string {
   });
 }
 
-function* patchSections(diff: string) {
-  for (const part of diff.split(/^(?=diff --git )/gmu)) {
+function diffByFile(diff: string): Map<string, string[]> {
+  const sections = new Map<string, string[]>();
+  for (const part of diff.split(/^diff --git /gmu)) {
     const hunk = part.indexOf("\n@@ ");
     if (hunk === -1) {
       continue;
@@ -317,23 +318,6 @@ function* patchSections(diff: string) {
     }
     const target = patchPath(paths[2]);
     const file = (target === "/dev/null" ? patchPath(paths[1]) : target).slice(2);
-    yield { file, part, hunk };
-  }
-}
-
-export function scopedPatch(diff: string, ownFiles: ReadonlySet<string>): string {
-  const parts: string[] = [];
-  for (const { file, part } of patchSections(diff)) {
-    if (ownFiles.has(file)) {
-      parts.push(part);
-    }
-  }
-  return parts.join("");
-}
-
-function diffByFile(diff: string): Map<string, string[]> {
-  const sections = new Map<string, string[]>();
-  for (const { file, part, hunk } of patchSections(diff)) {
     const hunks = sections.get(file) ?? [];
     hunks.push(part.slice(hunk));
     sections.set(file, hunks);
@@ -504,11 +488,39 @@ type AskOutcome =
   | { readonly verdict: SkepticVerdict }
   | { readonly failure: JudgeFailure; readonly kind: "permanent" | "transient" | "validation" };
 
-export function isPermanentReviewerFailure(reason: string): boolean {
-  return /invalid_grant|refresh token[^.\n]{0,20}(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh token|unauthorized|forbidden|invalid[_ ]api[_ ]key|authentication|\b40[13]\b|permission denied|not an available model|model.*not found|does not exist|unsupported model|deprecated/iu.test(
-    reason,
+const PERMANENT_REVIEWER_CODES = new Set([
+  "401",
+  "403",
+  "invalid_grant",
+  "authentication_error",
+  "invalid_api_key",
+  "model_not_found",
+  "permission_denied",
+  "unauthenticated",
+]);
+
+export function isPermanentReviewerFailure(
+  reason: string,
+  diagnostics?: AssistantMessage["diagnostics"],
+): boolean {
+  return (
+    diagnostics?.some(
+      ({ error }) =>
+        error?.code !== undefined && PERMANENT_REVIEWER_CODES.has(String(error.code).toLowerCase()),
+    ) === true ||
+    /(?:status(?:\s*code)?|http)[^\n]{0,16}\b40[13]\b|^\s*40[13]\b/iu.test(reason) ||
+    /not an available model|model[^\n]{0,40}(?:not found|does not exist|deprecated|not supported)|unsupported model|deprecated model/iu.test(
+      reason,
+    ) ||
+    /invalid_grant|refresh token[^.\n]{0,20}(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh token|invalid[_ ]api[_ ]key|authentication[_ ]error|authentication failed|unauthenticated|unauthorized|forbidden|permission[_ ]denied/iu.test(
+      reason,
+    )
   );
 }
+
+// Give transient transport failures a second to recover; malformed verdicts retry immediately.
+export const waitForReviewerRetry = (signal: AbortSignal | undefined): Promise<void> =>
+  delay(1_000, undefined, { signal });
 
 function extractSkepticPayload(
   message: AssistantMessage,
@@ -556,9 +568,13 @@ async function requestSkeptic(
 const isProgrammingError = (error: unknown): boolean =>
   error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError;
 
-function classifyProviderFailure(model: string, reason: string): AskOutcome {
+function classifyProviderFailure(
+  model: string,
+  reason: string,
+  diagnostics?: AssistantMessage["diagnostics"],
+): AskOutcome {
   return {
-    kind: isPermanentReviewerFailure(reason) ? "permanent" : "transient",
+    kind: isPermanentReviewerFailure(reason, diagnostics) ? "permanent" : "transient",
     failure: { model, reason },
   };
 }
@@ -583,7 +599,11 @@ async function askSkeptic(
     throw new Error(`Overseer reviewer '${label}' request was cancelled.`);
   }
   if (message.stopReason === "error") {
-    return classifyProviderFailure(label, nonEmpty(message.errorMessage, "model error"));
+    return classifyProviderFailure(
+      label,
+      nonEmpty(message.errorMessage, "model error"),
+      message.diagnostics,
+    );
   }
   input.recordUsage?.({
     kind: "overseer_skeptic",
@@ -665,7 +685,7 @@ async function askWithRetry(
     return first;
   }
   if (first.kind === "transient") {
-    await delay(200, undefined, { signal: input.signal });
+    await waitForReviewerRetry(input.signal);
   }
   input.signal?.throwIfAborted();
   return askSkeptic(candidate, input);
