@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.123 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs: rewrite README around delegation and Intercom workflows and map architecture in AGENTS.md (#605) ([1048d92](https://github.com/fitchmultz/pi-subagents/commit/1048d927a0783b57e4e3a773d22da986db32212a))
+
+### What's Changed
+
+- docs: rewrite README around human delegation and Intercom workflows and map architecture in AGENTS.md by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/605
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.122...v0.52.123
+
 ## 0.52.122 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
