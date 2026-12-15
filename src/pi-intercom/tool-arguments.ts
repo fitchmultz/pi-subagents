@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { DeviceTarget } from "./devices.ts";
 import { contentProblem } from "./types.ts";
 import { safeLabel } from "./validation.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
@@ -77,14 +78,26 @@ function sendArgumentError(params: IntercomToolParams): ToolResultLike | undefin
   );
 }
 
+function lastCall(to: string, { entryId, offset, limit }: IntercomToolParams): string {
+  return `intercom(${JSON.stringify({ action: "last", to, entryId, offset, limit })})`;
+}
+
+export function remoteLastError(
+  { name, device }: Pick<DeviceTarget, "name" | "device">,
+  params: IntercomToolParams,
+): ToolResultLike {
+  return toolError(
+    `last is local-only. No history read. Run ${lastCall(name, params)} on ${device}.`,
+  );
+}
+
 export function validateIntercomArguments(params: IntercomToolParams): ToolResultLike | undefined {
   if (
     (params.entryId !== undefined || params.offset !== undefined || params.limit !== undefined) &&
     params.action !== "last"
   ) {
-    const { to, entryId, offset, limit } = params;
     return toolError(
-      `'entryId', 'offset', and 'limit' are only valid for action='last'; use intercom(${JSON.stringify({ action: "last", to: to ?? "<peer>", entryId, offset, limit })}).`,
+      `'entryId', 'offset', and 'limit' are only valid for action='last'; use ${lastCall(params.to ?? "<peer>", params)}.`,
     );
   }
   return listingError(params) ?? claimError(params) ?? sendArgumentError(params);

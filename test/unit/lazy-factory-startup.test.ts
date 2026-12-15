@@ -230,6 +230,11 @@ nodeDescribe("lazy extension factory startup", () => {
       for (const tool of ["delegate", "agent_runs", "intercom"]) {
         assert.ok(registered.tools.has(tool), `missing synchronous tool ${tool}`);
       }
+      const intercom = registered.tools.get("intercom")?.definition.description ?? "";
+      assert.match(intercom, /send requests steering/iu);
+      assert.match(intercom, /delivery waits.*prompt preparation or standalone compaction/iu);
+      assert.match(intercom, /Do not send acknowledgements/u);
+      assert.doesNotMatch(intercom, /immediate steering/iu);
 
       // Emitting session_start completes compact-cards preload so subsequent renders use full preview cards.
       const sessionStartHandlers = registered.handlers.get("session_start") ?? [];

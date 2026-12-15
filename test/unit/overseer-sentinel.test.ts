@@ -379,6 +379,8 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
             action: "flag",
             findings: [
               finding(file, "  +added value"),
+              finding(file, "+line1"),
+              finding(file, "-old\n+lin"),
               finding(file, ` +line1${eol} +line2`),
               finding(file, "line1\nline2"),
               finding(file, " -old line\n +line1"),
@@ -396,9 +398,16 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
         assert.ok(checked.ok);
         assert.deepEqual(
           checked.blocking.map((item) => item.excerpt),
-          ["added value", "line1\nline2", "line1\nline2", "old line\nline1", "deleted value"],
+          [
+            "added value",
+            "old\nlin",
+            "line1\nline2",
+            "line1\nline2",
+            "old line\nline1",
+            "deleted value",
+          ],
         );
-        assert.equal(checked.droppedUngrounded, 5);
+        assert.equal(checked.droppedUngrounded, 6);
       },
     );
   }
@@ -569,11 +578,13 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
       responseModel: "gpt-6-luna-actual",
     };
     const models = [haiku, directHaiku, gatewayLuna, luna];
+    let systemPrompt = "";
     const registry: SkepticModelRegistry = {
       getAvailable: () => models,
       find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
       streamSimple: (model, context) => ({
         result: async () => {
+          systemPrompt = context.systemPrompt ?? "";
           asked.push(`${model.provider}/${model.id}`);
           if (model === haiku) {
             return fakeAssistant("", "error", "rate limited");
@@ -623,6 +634,12 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
       "verdict",
       outcome.kind === "unavailable" ? outcome.error : undefined,
     );
+    assert.match(
+      systemPrompt,
+      /`excerpt`.*at least 6 characters.*consecutive `\+` or `-` lines in that file/u,
+    );
+    assert.match(systemPrompt, /deletions.*excluding diff markers.*context lines/iu);
+    assert.match(systemPrompt, /concrete failure or violated constraint in `why`/u);
     assert.deepEqual(asked, [
       "cloudflare-ai-gateway/claude-haiku-5-5",
       "anthropic/claude-haiku-5-5",

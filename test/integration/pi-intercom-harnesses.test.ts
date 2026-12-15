@@ -559,9 +559,15 @@ nodeTest("external tools refuse remote last and abort local sends during resolut
     AbortSignal.abort(),
   );
   assert.equal(cancelled.details?.accepted, false);
-  const remote = await peer.executeTool({ action: "last", to: "worker@there" }, undefined);
+  const remote = await peer.executeTool(
+    { action: "last", to: "worker@there", entryId: "pinned", offset: 42, limit: 17 },
+    undefined,
+  );
   assert.equal(remote.isError, true);
-  assert.match(JSON.stringify(remote.content), /last is local-only\. No history read\./);
+  assert.equal(
+    remote.content[0]?.text,
+    'last is local-only. No history read. Run intercom({"action":"last","to":"worker","entryId":"pinned","offset":42,"limit":17}) on there.',
+  );
   const abort = new AbortController();
   const list = active.listSessions.bind(active);
   t.mock.method(active, "listSessions", async () => {

@@ -6,7 +6,12 @@ import type { IntercomOutbound } from "./outbound.ts";
 import type { IntercomInspection } from "./inspection.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
 import { sendCancelled } from "./outbound-results.ts";
-import { validateIntercomArguments, toolError, toolText } from "./tool-arguments.ts";
+import {
+  remoteLastError,
+  validateIntercomArguments,
+  toolError,
+  toolText,
+} from "./tool-arguments.ts";
 import { normalizeLine } from "./message-format.ts";
 import { errorMessage, MAX_WORKING_ON_LENGTH } from "./validation.ts";
 import type { LastMessageResult, SessionInfo } from "./types.ts";
@@ -118,9 +123,7 @@ export class IntercomTools {
     try {
       const address = this.owners.outbound.destination(params.to);
       if (address?.kind === "remote") {
-        return toolError(
-          `last is local-only. No history read. Run intercom(${JSON.stringify({ action: "last", to: address.name })}) on ${address.device}.`,
-        );
+        return remoteLastError(address, params);
       }
       const name = address?.name ?? params.to;
       const target = (await resolveConnectedTarget(active, name, address?.suffix)) ?? name;
