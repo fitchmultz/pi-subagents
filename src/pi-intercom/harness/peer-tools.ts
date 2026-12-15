@@ -10,7 +10,7 @@ import {
 import { resolveSendTarget } from "../outbound-target.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { sendOptions, toolError, toolText, validateIntercomArguments } from "../tool-arguments.ts";
-import type { SendProgress } from "../tool-results.ts";
+import { failureDetails, type SendProgress } from "../tool-results.ts";
 import type { IntercomTransport } from "../transport.ts";
 import type { LastMessageResult, SendResult } from "../types.ts";
 import {
@@ -32,12 +32,17 @@ export interface ExternalToolPeer {
 
 function formatLastPage(
   result: Exclude<LastMessageResult, { readonly error: string }>,
+  requested = 0,
 ): ToolResultLike {
   const identity = `${result.session.name ?? result.session.id} (${result.session.id})`;
   const page =
     result.entryId === null
       ? "No completed assistant response."
       : `Entry: ${result.entryId}\nCharacters (UTF-16): ${result.offset}–${result.offset + result.text.length} of ${result.totalLength}`;
+  const end =
+    requested > result.totalLength
+      ? `\nOffset ${requested} is past the end; valid offsets: 0–${result.totalLength} (UTF-16 code units).`
+      : "";
   const failure =
     result.latestTurnError === undefined
       ? ""
@@ -51,7 +56,7 @@ function formatLastPage(
       { type: "text", text: result.text },
       {
         type: "text",
-        text: `Session: ${identity}\nStatus: ${result.session.status ?? "unknown"}${failure}\n${page}${next}`,
+        text: `Session: ${identity}\nStatus: ${result.session.status ?? "unknown"}${failure}\n${page}${end}${next}`,
       },
     ],
     details: { ...result },
@@ -121,20 +126,30 @@ async function executeStatus(
 }
 
 async function executeLast(
+  peer: ExternalToolPeer,
   active: IntercomTransport,
   params: IntercomToolParams,
+  signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
   if (params.to === undefined || params.to === "") {
     return toolError("Missing 'to' parameter");
   }
   try {
-    const target = (await resolveConnectedTarget(active, params.to)) ?? params.to;
+    const address = peer.devices.address(params.to);
+    if (address?.kind === "remote") {
+      return toolError(
+        `last is local-only. No history read. Run intercom(${JSON.stringify({ action: "last", to: address.name })}) on ${address.device}.`,
+      );
+    }
+    const { name, suffix } = address ?? { name: params.to, suffix: "" };
+    const target = (await resolveConnectedTarget(active, name, suffix)) ?? name;
+    signal?.throwIfAborted();
     const result = await active.last(target, {
       entryId: params.entryId,
       offset: params.offset,
       limit: params.limit,
     });
-    return "error" in result ? toolError(result.error) : formatLastPage(result);
+    return "error" in result ? toolError(result.error) : formatLastPage(result, params.offset);
   } catch (error) {
     return toolError(`Failed to read last response: ${errorMessage(error)}`);
   }
@@ -152,7 +167,10 @@ function executeClaim(peer: ExternalToolPeer, params: IntercomToolParams): ToolR
   return toolText(`Updated workingOn claim: ${normalized}`, { workingOn: normalized });
 }
 
-function formatSentResult(peer: ExternalToolPeer, to: string, result: SendResult): ToolResultLike {
+function sentResult(peer: ExternalToolPeer, to: string, result: SendResult): ToolResultLike {
+  if (!result.accepted) {
+    return deliveryFailure(to, result);
+  }
   peer.markActivity();
   peer.syncPresence();
   return toolText(
@@ -169,6 +187,32 @@ function formatSentResult(peer: ExternalToolPeer, to: string, result: SendResult
   );
 }
 
+function cancelled(params: IntercomToolParams): ToolResultLike {
+  if (params.action !== "send") {
+    return toolError("Intercom call cancelled.");
+  }
+  return toolError(
+    "Send cancelled. Message not sent.",
+    failureDetails("not_sent", [], {
+      deliveryUnknown: false,
+      accepted: false,
+      delivered: false,
+    }),
+  );
+}
+
+function sendError(
+  error: unknown,
+  progress: SendProgress,
+  signal: AbortSignal | undefined,
+  params: IntercomToolParams,
+): ToolResultLike {
+  if (progress.kind === "not-sent" && signal?.aborted === true) {
+    return cancelled(params);
+  }
+  return sendFailure(error, progress);
+}
+
 async function executeSend(
   peer: ExternalToolPeer,
   active: IntercomTransport,
@@ -182,6 +226,7 @@ async function executeSend(
   let progress: SendProgress = { kind: "not-sent" };
   try {
     const target = await resolveSendTarget(active, peer.devices, to);
+    signal?.throwIfAborted();
     if (target === null) {
       return missingLocalTarget(to);
     }
@@ -189,18 +234,14 @@ async function executeSend(
       return toolError("Cannot message the current session");
     }
     const options = sendOptions(params);
-    const local = typeof target === "string";
     progress = { kind: "unconfirmed" };
-    const result = await (local
+    const result = await (typeof target === "string"
       ? active.send(target, options)
       : peer.devices.send(active, target, { options, signal }));
     progress = { kind: "acknowledged", result };
-    if (!result.accepted) {
-      return deliveryFailure(to, result);
-    }
-    return formatSentResult(peer, to, result);
+    return sentResult(peer, to, result);
   } catch (error) {
-    return sendFailure(error, progress);
+    return sendError(error, progress, signal, params);
   }
 }
 
@@ -215,9 +256,13 @@ export async function executeExternalIntercomTool(
   }
   let active: IntercomTransport;
   try {
+    signal?.throwIfAborted();
     active = await peer.ensureConnected();
+    signal?.throwIfAborted();
   } catch (error) {
-    return toolError(`Intercom not connected: ${errorMessage(error)}`);
+    return signal?.aborted === true
+      ? cancelled(params)
+      : toolError(`Intercom not connected: ${errorMessage(error)}`);
   }
   switch (params.action) {
     case "list":
@@ -225,7 +270,7 @@ export async function executeExternalIntercomTool(
     case "status":
       return await executeStatus(peer, active, params);
     case "last":
-      return await executeLast(active, params);
+      return await executeLast(peer, active, params, signal);
     case "send":
       return await executeSend(peer, active, params, signal);
     case "claim":

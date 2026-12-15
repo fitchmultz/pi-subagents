@@ -24,6 +24,11 @@ export interface PendingInboundBatch {
 export class InboundQueue {
   private readonly items: QueuedInbound[] = [];
   private readonly seenIds = new Set<string>();
+  private outstanding = 0;
+
+  get hasPending(): boolean {
+    return this.items.length > 0 || this.outstanding > 0;
+  }
 
   get length(): number {
     return this.items.length;
@@ -78,6 +83,7 @@ export class InboundQueue {
       return undefined;
     }
     const taken = this.items.splice(0, this.items.length);
+    this.outstanding += 1;
     let settled = false;
     return {
       text: taken.map((item) => item.text).join("\n\n---\n\n"),
@@ -86,6 +92,7 @@ export class InboundQueue {
           return;
         }
         settled = true;
+        this.outstanding -= 1;
         for (const item of taken) {
           item.onDrain?.();
         }
@@ -95,6 +102,7 @@ export class InboundQueue {
           return;
         }
         settled = true;
+        this.outstanding -= 1;
         this.items.unshift(...taken);
         while (this.items.length > MAX_QUEUED_INBOUND) {
           const evicted = this.items.shift();
@@ -105,15 +113,6 @@ export class InboundQueue {
         }
       },
     };
-  }
-
-  drain(options: { readonly requireWake?: boolean | undefined } = {}): string | undefined {
-    const batch = this.take(options);
-    if (!batch) {
-      return undefined;
-    }
-    batch.commit();
-    return batch.text;
   }
 
   clear(): void {

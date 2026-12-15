@@ -1,14 +1,15 @@
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import type { IntercomConfig } from "../config.ts";
+import type { HookDispatchOutcome } from "../harness/daemon-protocol.ts";
 import { ExternalPeer } from "../harness/peer.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import type { IntercomTransport } from "../transport.ts";
 import { sendViaAgentApi } from "./delivery.ts";
-import { applyHookTransition, type AgyHookInput, type AgyHookResponse } from "./inbound-queue.ts";
+import { applyHookTransition, type AgyHookInput } from "./inbound-queue.ts";
 import { agyPeerId, readWakeCredentials } from "./paths.ts";
 import { readAgyLastMessage } from "./transcript.ts";
 
-export type { AgyHookInput, AgyHookResponse } from "./inbound-queue.ts";
+export type { AgyHookInput } from "./inbound-queue.ts";
 
 function nonEmpty(value: string | undefined): string | undefined {
   return value !== undefined && value !== "" ? value : undefined;
@@ -78,17 +79,20 @@ export class AgyPeer {
     this.peer.updateTitle(title, cwd);
   }
 
-  onHookEvent(input: AgyHookInput): AgyHookResponse {
+  onHookEvent(input: AgyHookInput): HookDispatchOutcome {
     this.peer.updateMetadata({
       cwd: nonEmpty(input.cwd) ?? nonEmpty(input.workspacePaths?.[0]),
       transcriptPath: nonEmpty(input.transcriptPath),
       modelName: nonEmpty(input.modelName),
     });
-    const { status, response } = applyHookTransition(input, this.peer.queue);
-    if (status !== undefined) {
-      this.peer.setStatus(status);
+    const outcome = applyHookTransition(input, this.peer.queue);
+    if (outcome.status !== undefined) {
+      this.peer.setStatus(outcome.status);
     }
-    return response;
+    if (input.hookEventName === "Stop" && outcome.batch) {
+      return { ...outcome, onRollback: () => this.peer.setStatus("idle") };
+    }
+    return outcome;
   }
 
   executeTool(

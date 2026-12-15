@@ -188,6 +188,9 @@ nodeTest(
       injectSteps: [{ systemMessage: { systemMessage: "Hello from Pi" } }],
     });
     assert.equal(queue.length, 0);
+    assert.equal(queue.hasPending, true);
+    preInv.batch?.commit();
+    assert.equal(queue.hasPending, false);
 
     queue.enqueue("msg-2", "Queued before stop");
     const stopContinue = applyHookTransition(
@@ -197,6 +200,7 @@ nodeTest(
     assert.equal(stopContinue.status, "working");
     assert.deepEqual(stopContinue.response, { decision: "continue", reason: "Queued before stop" });
 
+    stopContinue.batch?.commit();
     queue.enqueue("msg-3", "Canceled turn should not continue");
     const stopCanceled = applyHookTransition(
       { hookEventName: "Stop", terminationReason: "USER_CANCELED" },
@@ -208,7 +212,26 @@ nodeTest(
   },
 );
 
-nodeTest("AgyInboundQueue invokes onDrain on drain and onEvict on overflow or clear", () => {
+nodeTest("quiet agy notes wait for an invocation or a waking Stop batch", () => {
+  const queue = new AgyInboundQueue();
+  const committed: string[] = [];
+  queue.enqueue("quiet", "Quiet note", { wake: false, onDrain: () => committed.push("quiet") });
+  const stop = { hookEventName: "Stop" };
+  assert.deepEqual(applyHookTransition(stop, queue).response, {});
+  assert.equal(queue.length, 1);
+  queue.enqueue("wake", "Work", { onDrain: () => committed.push("wake") });
+  const delivery = applyHookTransition(stop, queue);
+  assert.deepEqual(delivery.response, {
+    decision: "continue",
+    reason: "Quiet note\n\n---\n\nWork",
+  });
+  assert.deepEqual(committed, []);
+  assert.ok(delivery.batch);
+  delivery.batch.commit();
+  assert.deepEqual(committed, ["quiet", "wake"]);
+});
+
+nodeTest("AgyInboundQueue invokes onDrain on commit and onEvict on overflow or clear", () => {
   const queue = new AgyInboundQueue();
   const drained: string[] = [];
   const evicted: string[] = [];
@@ -228,10 +251,11 @@ nodeTest("AgyInboundQueue invokes onDrain on drain and onEvict on overflow or cl
   assert.equal(queue.remember("notice-0"), true);
   queue.forget("notice-0");
 
-  const batch = queue.drain();
+  const batch = queue.take();
   assert.ok(batch !== undefined);
-  assert.match(batch, /Body 1/);
-  assert.match(batch, /Body 64/);
+  assert.match(batch.text, /Body 1/);
+  assert.match(batch.text, /Body 64/);
+  batch.commit();
   assert.equal(drained.length, 64);
   assert.equal(drained[0], "notice-1");
   assert.equal(drained[63], "notice-64");

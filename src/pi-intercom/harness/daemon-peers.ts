@@ -2,9 +2,12 @@ import type net from "node:net";
 import { defaultCodexHome, type CodexAppServerPool } from "../codex/app-server.ts";
 import { sendViaCodexQueue } from "../codex/wake.ts";
 import type { IntercomConfig } from "../config.ts";
-import { writeJsonLineAndEndAsync, type DaemonHarness } from "./daemon-protocol.ts";
+import {
+  writeJsonLineAndEndAsync,
+  type DaemonHarness,
+  type HookDispatchOutcome,
+} from "./daemon-protocol.ts";
 import { emptyExternalLastResult } from "./delivery.ts";
-import type { PendingInboundBatch } from "./inbound-queue.ts";
 import { ExternalPeer } from "./peer.ts";
 
 const MISSING_CLAUDE_ENTRY_ERROR =
@@ -26,12 +29,6 @@ export interface PeerInitialMetadata {
   readonly transcriptPath?: string | undefined;
   readonly modelName?: string | undefined;
   readonly title?: string | undefined;
-}
-
-export interface HookDispatchOutcome {
-  readonly response: Readonly<Record<string, unknown>>;
-  readonly commit?: (() => void) | undefined;
-  readonly rollback?: (() => void) | undefined;
 }
 
 export function peerKey(harness: DaemonHarness, sessionId: string): string {
@@ -124,28 +121,30 @@ export function createManagedCodexPeer(options: {
   return entry;
 }
 
-export function buildHookDispatchOutcome(options: {
-  readonly entry: ManagedPeer;
-  readonly response: Readonly<Record<string, unknown>>;
-  readonly batch: PendingInboundBatch | undefined;
-  readonly rollbackStatus: string | undefined;
-  readonly clearSuppressOnRollback?: boolean | undefined;
-}): HookDispatchOutcome {
-  const { entry, response, batch, rollbackStatus, clearSuppressOnRollback } = options;
+export function additionalContextResponse(
+  peer: ExternalPeer,
+  hookEventName: string,
+): HookDispatchOutcome {
+  const batch = peer.queue.take();
   if (!batch) {
-    return { response };
+    return { response: {} };
   }
   return {
-    response,
-    commit: () => batch.commit(),
-    rollback: () => {
-      batch.rollback();
-      if (rollbackStatus !== undefined) {
-        entry.peer.setStatus(rollbackStatus);
-      }
-      if (clearSuppressOnRollback === true) {
-        entry.suppressWaitUntil = undefined;
-      }
-    },
+    batch,
+    response: { hookSpecificOutput: { hookEventName, additionalContext: batch.text } },
+  };
+}
+
+export function stopResponse(peer: ExternalPeer): HookDispatchOutcome {
+  const batch = peer.queue.take({ requireWake: true });
+  if (!batch) {
+    peer.setStatus("idle");
+    return { response: {} };
+  }
+  peer.setStatus("working");
+  return {
+    batch,
+    response: { decision: "block", reason: batch.text },
+    onRollback: () => peer.setStatus("idle"),
   };
 }

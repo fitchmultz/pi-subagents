@@ -1,7 +1,9 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { channel } from "node:diagnostics_channel";
 import { once } from "node:events";
+import net from "node:net";
 import {
   chmodSync,
   existsSync,
@@ -16,15 +18,24 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import * as sdk from "@earendil-works/pi-coding-agent";
 import { packageRoot } from "../../src/agent/host.ts";
+import { ParkedChildren } from "../../src/agent/parking.ts";
+import { ownerDirectory, write } from "../../src/agent/storage.ts";
+import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import { agyPeerId } from "../../src/pi-intercom/agy/paths.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { createManagedClaudePeer } from "../../src/pi-intercom/harness/daemon-peers.ts";
+import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
+import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
 import { harnessSubagentsStatusPath } from "../../src/pi-intercom/harness/paths.ts";
 import { externalPeerId } from "../../src/pi-intercom/harness/types.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
-import { json, record, text } from "../support/assertions.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
+import { json, readJson, record, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 
 const execFileAsync = promisify(execFile);
@@ -198,6 +209,7 @@ function readJsonLines(filePath: string): Readonly<Record<string, unknown>>[] {
 }
 
 function installFakeCodexCli(
+  t: TestContext,
   dir: string,
   options: {
     readonly threadTitle?: string | undefined;
@@ -238,8 +250,175 @@ function installFakeCodexCli(
     ].join("\n"),
   );
   chmodSync(exe, 0o755);
+  const previous = process.env.PI_INTERCOM_CODEX_EXE;
+  process.env.PI_INTERCOM_CODEX_EXE = exe;
+  deferCleanup(t, () => {
+    if (previous === undefined) {
+      delete process.env.PI_INTERCOM_CODEX_EXE;
+    } else {
+      process.env.PI_INTERCOM_CODEX_EXE = previous;
+    }
+  });
   return { exe, log };
 }
+
+for (const harness of ["agy", "claude", "codex"] as const) {
+  nodeTest(
+    `${harness} commits a queued child receipt only after the hook socket accepts the batch`,
+    async (t) => {
+      const agentDir = isolatedAgent(t);
+      if (harness === "codex") {
+        installFakeCodexCli(t, agentDir);
+      }
+      const sessionId = "conv-rollback-" + harness;
+      const owner = externalPeerId(harness, sessionId);
+      const base = ownerDirectory(agentDir, owner);
+      const launch = { ...usageLaunch(path.join(agentDir, "child.jsonl")), owner };
+      const dir = path.join(base, launch.id);
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(launch.sessionFile, "");
+      write(path.join(dir, "launch.json"), launch);
+      write(path.join(dir, "result.json"), {
+        id: launch.id,
+        owner,
+        status: "completed",
+        endedAt: 2,
+      });
+      writeFileSync(path.join(dir, "output.txt"), "RETRY_HOOK_BATCH");
+      const receipts = path.join(base, harness + "-receipts.json");
+      const hub = harness === "agy" ? new AgyBridgeHub(process.pid) : new ExternalHarnessHub();
+      const socketPath = await hub.start();
+      assert.ok(socketPath !== null);
+      deferCleanup(t, () => hub.close());
+      const request = async (value: unknown) => {
+        const reply = await readLineFromSocket(socketPath, JSON.stringify(value), 5000);
+        assert.equal(reply.connected, true);
+        return reply.line === undefined ? undefined : record(json(reply.line));
+      };
+      const hook = (event: string) =>
+        request({
+          type: "hook",
+          harness,
+          payload:
+            harness === "agy"
+              ? { conversationId: sessionId, hookEventName: event, cwd: agentDir }
+              : { session_id: sessionId, hook_event_name: event, cwd: agentDir },
+        });
+      await hook(harness === "codex" ? "PreModelRequest" : "SessionStart");
+      await waitFor(async () => {
+        const status =
+          hub instanceof AgyBridgeHub
+            ? await hub.executeTool({ action: "status" }, { conversationId: sessionId }, undefined)
+            : (
+                await request({
+                  type: "tool",
+                  harness,
+                  tool: "intercom",
+                  args: { action: "status" },
+                  context: { sessionId },
+                })
+              )?.result;
+        return JSON.stringify(status).includes("Queued inbound messages: 1") ? true : undefined;
+      });
+      // Fail at the Writable boundary, after the real hub has serialized its admitted batch.
+      const accepted = channel("net.server.socket");
+      let failures = 0;
+      const disconnect = (message: unknown) => {
+        const { socket } = record(message);
+        assert.ok(socket instanceof net.Socket);
+        const writeChunk = socket._write.bind(socket);
+        t.mock.method(
+          socket,
+          "_write",
+          (chunk: Buffer, encoding: BufferEncoding, done: (error?: Error | null) => void) => {
+            if (chunk.includes("RETRY_HOOK_BATCH")) {
+              failures++;
+              done(new Error("hook disconnected"));
+              return;
+            }
+            writeChunk(chunk, encoding, done);
+          },
+        );
+      };
+      accepted.subscribe(disconnect);
+      let failed;
+      try {
+        failed = await hook("Stop");
+      } finally {
+        accepted.unsubscribe(disconnect);
+      }
+      assert.equal(failures, 1);
+      assert.equal(failed, undefined);
+      assert.equal(existsSync(receipts), false);
+      const next = await hook("Stop");
+      assert.equal(next?.decision, harness === "agy" ? "continue" : "block");
+      assert.equal(text(next.reason).split("RETRY_HOOK_BATCH").length, 2);
+      assert.deepEqual(record(readJson(receipts)).completions, [launch.id]);
+      assert.deepEqual(await hook("Stop"), {});
+    },
+  );
+}
+
+nodeTest("Claude pins cannot splice replies across a recreated peer", async (t) => {
+  const cwd = isolatedAgent(t);
+  const config = loadConfig(() => undefined);
+  const makePeer = () => createManagedClaudePeer(config, "pin-generation", { cwd }).peer;
+  const first = makePeer();
+  deferCleanup(t, () => first.close());
+  await first.ensureConnected();
+  const reader = new IntercomClient();
+  deferCleanup(t, () => reader.disconnect());
+  await reader.connect({ cwd, model: "fixture" }, "pin-reader");
+  first.recordCompletedReply("old answer");
+  const page = await reader.last(first.peerId, { limit: 3 });
+  assert.ok(!("error" in page) && page.entryId !== null && page.nextOffset !== undefined);
+  assert.equal(page.text, "old");
+  const left = once(reader, "session_left");
+  await first.close();
+  await left;
+  const second = makePeer();
+  deferCleanup(t, () => second.close());
+  second.recordCompletedReply("new response");
+  assert.equal((await second.ensureConnected()).sessionId, first.peerId);
+  const stale = await reader.last(second.peerId, {
+    entryId: page.entryId,
+    offset: page.nextOffset,
+  });
+  assert.ok("error" in stale, JSON.stringify(stale));
+  assert.match(stale.error, /not cached/);
+  assert.equal(record(await reader.last(second.peerId)).text, "new response");
+});
+
+nodeTest("external tools refuse remote last and abort local sends during resolution", async (t) => {
+  const cwd = isolatedAgent(t);
+  const config = { ...loadConfig(() => undefined), device: "here", otherDevices: ["there"] };
+  const { peer } = createManagedClaudePeer(config, "tool-abort", { cwd });
+  deferCleanup(t, () => peer.close());
+  const active = await peer.ensureConnected();
+  const cancelled = await peer.executeTool(
+    { action: "send", to: "someone", message: "cancelled" },
+    AbortSignal.abort(),
+  );
+  assert.equal(cancelled.details?.accepted, false);
+  const remote = await peer.executeTool({ action: "last", to: "worker@there" }, undefined);
+  assert.equal(remote.isError, true);
+  assert.match(JSON.stringify(remote.content), /last is local-only\. No history read\./);
+  const abort = new AbortController();
+  const list = active.listSessions.bind(active);
+  t.mock.method(active, "listSessions", async () => {
+    const sessions = await list();
+    abort.abort();
+    return sessions;
+  });
+  const sends = t.mock.method(active, "send");
+  const result = await peer.executeTool(
+    { action: "send", to: "worker", message: "do not send" },
+    abort.signal,
+  );
+  assert.equal(result.isError, true);
+  assert.equal(result.details?.accepted, false);
+  assert.equal(sends.mock.callCount(), 0);
+});
 
 nodeTest(
   "Pi, Antigravity, Claude Code, and Codex interoperate end-to-end on discovery, status, claims, last, wake, and messaging",
@@ -250,16 +429,7 @@ nodeTest(
     mkdirSync(codexHome, { recursive: true });
     deferCleanup(t, () => removeTempDir(workspace));
 
-    const fakeCodex = installFakeCodexCli(workspace);
-    const prevCodexExe = process.env.PI_INTERCOM_CODEX_EXE;
-    process.env.PI_INTERCOM_CODEX_EXE = fakeCodex.exe;
-    deferCleanup(t, () => {
-      if (prevCodexExe === undefined) {
-        delete process.env.PI_INTERCOM_CODEX_EXE;
-      } else {
-        process.env.PI_INTERCOM_CODEX_EXE = prevCodexExe;
-      }
-    });
+    const fakeCodex = installFakeCodexCli(t, workspace);
 
     // Start in-process ExternalHarnessHub for deterministic cleanup in this isolated runtime dir.
     const hub = new ExternalHarnessHub({ autoShutdownOnIdle: false });
@@ -410,7 +580,7 @@ nodeTest(
     // - Agy serves transcript.jsonl.
     const claudeLast = await piPeer.last(claudeId);
     assert.ok(!("error" in claudeLast));
-    assert.equal(claudeLast.entryId, "stop-1");
+    assert.match(text(claudeLast.entryId), /^stop-/);
     assert.equal(claudeLast.text, "Claude finalized security review.");
 
     const codexLastFromClaude = await claudeMcp.call("tools/call", {
@@ -496,6 +666,21 @@ nodeTest(
     assert.equal(queuedArgv[3], "--message");
     assert.match(text(queuedArgv[4]), /Wake idle Codex via queue/);
     assert.equal(queuedCall.codexHome, codexHome);
+
+    // An empty newer Stop invalidates only the unpinned fast path.
+    await runHookScript(
+      "src/pi-intercom/codex/hook-cli.ts",
+      {
+        hook_event_name: "Stop",
+        session_id: codexThreadId,
+        turn_id: "newer-turn",
+        last_assistant_message: "  ",
+      },
+      { env: { CODEX_HOME: codexHome } },
+    );
+    const pinned = await piPeer.last(codexId, { entryId: text(codexCachedLast.entryId) });
+    assert.equal(record(pinned).text, "Codex turn complete.");
+    assert.equal(record(await piPeer.last(codexId)).text, "Codex finalized schema patch.");
 
     // Put Claude idle and arm the real `claude/hook-cli.ts wait` asyncRewake process.
     await runHookScript("src/pi-intercom/claude/hook-cli.ts", {
@@ -704,52 +889,168 @@ nodeTest(
   },
 );
 
+function delegationFixture(t: TestContext) {
+  const agentDir = isolatedAgent(t);
+  const testRoot = mkdtempSync(path.join(text(process.env.HOME), "harness-delegate-"));
+  const workspace = path.join(testRoot, "workspace");
+  mkdirSync(workspace, { recursive: true });
+  deferCleanup(t, () => removeTempDir(testRoot));
+
+  writeFileSync(
+    path.join(agentDir, "settings.json"),
+    JSON.stringify({
+      defaultProvider: "single-agent-fixture",
+      defaultModel: "literal-model",
+      defaultThinkingLevel: "medium",
+      extensions: [path.join(repoRoot, "test/fixtures/single-agent-provider.mjs")],
+      defaultProjectTrust: "always",
+      retry: { enabled: false },
+      compaction: { enabled: false },
+    }),
+  );
+
+  const prevPkgDir = process.env.PI_PACKAGE_DIR;
+  const prevTestRoot = process.env.SINGLE_AGENT_TEST_ROOT;
+  const prevOffline = process.env.PI_OFFLINE;
+  process.env.PI_PACKAGE_DIR = packageRoot();
+  process.env.SINGLE_AGENT_TEST_ROOT = testRoot;
+  process.env.PI_OFFLINE = "1";
+  deferCleanup(t, () => {
+    if (prevPkgDir === undefined) {
+      delete process.env.PI_PACKAGE_DIR;
+    } else {
+      process.env.PI_PACKAGE_DIR = prevPkgDir;
+    }
+    if (prevTestRoot === undefined) {
+      delete process.env.SINGLE_AGENT_TEST_ROOT;
+    } else {
+      process.env.SINGLE_AGENT_TEST_ROOT = prevTestRoot;
+    }
+    if (prevOffline === undefined) {
+      delete process.env.PI_OFFLINE;
+    } else {
+      process.env.PI_OFFLINE = prevOffline;
+    }
+  });
+
+  return { workspace, testRoot, agentDir };
+}
+
+nodeTest(
+  "a coalesced registration and wake restores a parked child and delivers retained mail once",
+  { skip: !("readWorkingSession" in sdk) && "official Pi children remain resident" },
+  async (t) => {
+    const { workspace, agentDir, testRoot } = delegationFixture(t);
+    const previous = process.env.SINGLE_AGENT_PARK_CLOCK;
+    process.env.SINGLE_AGENT_PARK_CLOCK = "park";
+    deferCleanup(t, () => {
+      if (previous === undefined) {
+        delete process.env.SINGLE_AGENT_PARK_CLOCK;
+      } else {
+        process.env.SINGLE_AGENT_PARK_CLOCK = previous;
+      }
+    });
+    const makePeer = () =>
+      createManagedClaudePeer(
+        loadConfig(() => undefined),
+        "park-reconnect",
+        { cwd: workspace },
+      ).peer;
+    const first = makePeer();
+    deferCleanup(t, () => first.close());
+    await first.ensureConnected();
+    const sender = new IntercomClient();
+    deferCleanup(t, () => sender.disconnect());
+    await sender.connect(
+      {
+        cwd: workspace,
+        model: "fixture",
+        rootSessionId: first.peerId,
+        parentSessionId: first.peerId,
+      },
+      "sibling",
+    );
+    const launched = await first.executeDelegate(
+      { prompt: "PARK_FIRST", readOnly: true },
+      undefined,
+    );
+    assert.notEqual(launched.isError, true, JSON.stringify(launched.content));
+    const id = text(launched.details?.id);
+    const dir = path.join(ownerDirectory(agentDir, first.peerId), id);
+    const childSession = text(record(readJson(path.join(dir, "launch.json"))).sessionId);
+    const childId = nativePeerId(childSession);
+    await waitFor(() => (existsSync(path.join(dir, "result.json")) ? true : undefined));
+    writeFileSync(path.join(testRoot, "advance-clock"), "");
+    const parked = path.join(dir, "parked.json");
+    await waitFor(() => (existsSync(parked) ? true : undefined), 15_000);
+    const left = once(sender, "session_left");
+    await first.close();
+    await left;
+    assert.equal((await sender.send(childId, { text: "ONE_RETAINED_WAKE" })).queued, true);
+
+    // Hold the real broker's bytes until both length-prefixed frames can enter one data event.
+    const connect = net.connect;
+    let combined = false;
+    const hook = t.mock.method(net, "connect", (endpoint: string) => {
+      const socket = connect(endpoint);
+      const push = socket.push.bind(socket);
+      let bytes: Buffer = Buffer.alloc(0);
+      socket.push = (chunk: unknown) => {
+        if (combined || !Buffer.isBuffer(chunk)) {
+          return push(chunk);
+        }
+        bytes = Buffer.concat([bytes, chunk]);
+        if (bytes.length < 4) {
+          return true;
+        }
+        const second = 4 + bytes.readUInt32BE(0);
+        if (bytes.length < second + 4 || bytes.length < second + 4 + bytes.readUInt32BE(second)) {
+          return true;
+        }
+        assert.equal(record(json(bytes.subarray(4, second).toString())).type, "registered");
+        assert.equal(
+          record(
+            json(bytes.subarray(second + 4, second + 4 + bytes.readUInt32BE(second)).toString()),
+          ).type,
+          "wake",
+        );
+        combined = true;
+        return push(bytes);
+      };
+      return socket;
+    });
+    const wakes = t.mock.method(ParkedChildren.prototype, "wake");
+    const next = makePeer();
+    deferCleanup(t, () => next.close());
+    const active = await next.ensureConnected();
+    hook.mock.restore();
+    assert.equal(combined, true);
+    assert.equal(active.sessionId, first.peerId);
+    const requests = () =>
+      readJsonLines(path.join(testRoot, "requests.jsonl")).filter((r) =>
+        JSON.stringify(r.context).includes("ONE_RETAINED_WAKE"),
+      );
+    await waitFor(() => requests()[0], 15_000);
+    await active.listSessions();
+    assert.equal(existsSync(parked), false);
+    assert.deepEqual(
+      wakes.mock.calls.map((call) => call.arguments[0]),
+      [childId],
+    );
+    assert.equal(requests().length, 1);
+    assert.equal(
+      readJsonLines(path.join(testRoot, "native-actor-starts.jsonl")).filter(
+        (r) => r.sessionId === childSession,
+      ).length,
+      2,
+    );
+  },
+);
+
 nodeTest(
   "Claude Code and Codex delegate native Pi child runs and receive completion wakes with subagent status",
   async (t) => {
-    const agentDir = isolatedAgent(t);
-    const testRoot = mkdtempSync(path.join(text(process.env.HOME), "harness-delegate-"));
-    const workspace = path.join(testRoot, "workspace");
-    mkdirSync(workspace, { recursive: true });
-    deferCleanup(t, () => removeTempDir(testRoot));
-
-    writeFileSync(
-      path.join(agentDir, "settings.json"),
-      JSON.stringify({
-        defaultProvider: "single-agent-fixture",
-        defaultModel: "literal-model",
-        defaultThinkingLevel: "medium",
-        extensions: [path.join(repoRoot, "test/fixtures/single-agent-provider.mjs")],
-        defaultProjectTrust: "always",
-        retry: { enabled: false },
-        compaction: { enabled: false },
-      }),
-    );
-
-    const prevPkgDir = process.env.PI_PACKAGE_DIR;
-    const prevTestRoot = process.env.SINGLE_AGENT_TEST_ROOT;
-    const prevOffline = process.env.PI_OFFLINE;
-    process.env.PI_PACKAGE_DIR = packageRoot();
-    process.env.SINGLE_AGENT_TEST_ROOT = testRoot;
-    process.env.PI_OFFLINE = "1";
-    deferCleanup(t, () => {
-      if (prevPkgDir === undefined) {
-        delete process.env.PI_PACKAGE_DIR;
-      } else {
-        process.env.PI_PACKAGE_DIR = prevPkgDir;
-      }
-      if (prevTestRoot === undefined) {
-        delete process.env.SINGLE_AGENT_TEST_ROOT;
-      } else {
-        process.env.SINGLE_AGENT_TEST_ROOT = prevTestRoot;
-      }
-      if (prevOffline === undefined) {
-        delete process.env.PI_OFFLINE;
-      } else {
-        process.env.PI_OFFLINE = prevOffline;
-      }
-    });
-
+    const { workspace, testRoot, agentDir } = delegationFixture(t);
     const hub = new ExternalHarnessHub({ autoShutdownOnIdle: false });
     await hub.start();
     deferCleanup(t, () => hub.close());
@@ -854,17 +1155,8 @@ nodeTest(
     });
     assert.match(mcpText(inspectResp), /CHILD_LITERAL_RESULT:HOLD:claude/);
 
-    // Codex delegates a native Pi child run and receives completion wake via `codex queue` while idle.
-    const fakeCodex = installFakeCodexCli(testRoot);
-    const prevCodexExe = process.env.PI_INTERCOM_CODEX_EXE;
-    process.env.PI_INTERCOM_CODEX_EXE = fakeCodex.exe;
-    deferCleanup(t, () => {
-      if (prevCodexExe === undefined) {
-        delete process.env.PI_INTERCOM_CODEX_EXE;
-      } else {
-        process.env.PI_INTERCOM_CODEX_EXE = prevCodexExe;
-      }
-    });
+    // A child finishes during inference. Failure hands the batch to the idle queue.
+    const fakeCodex = installFakeCodexCli(t, testRoot);
     await runHookScript("src/pi-intercom/codex/hook-cli.ts", {
       hook_event_name: "SessionStart",
       session_id: codexThreadId,
@@ -889,11 +1181,26 @@ nodeTest(
     assert.equal(existsSync(harnessSubagentsStatusPath("codex", codexThreadId)), true);
 
     await runHookScript("src/pi-intercom/codex/hook-cli.ts", {
-      hook_event_name: "Stop",
+      hook_event_name: "PreModelRequest",
       session_id: codexThreadId,
       cwd: workspace,
     });
     writeFileSync(path.join(testRoot, "release-codex"), "ok");
+    await waitFor(async () => {
+      const status = await codexMcp.call("tools/call", {
+        name: "intercom",
+        arguments: { action: "status" },
+        _meta: { threadId: codexThreadId, sessionId: codexThreadId },
+      });
+      return mcpText(status).includes("Queued inbound messages: 1") ? true : undefined;
+    });
+    await runHookScript("src/pi-intercom/codex/hook-cli.ts", {
+      hook_event_name: "PostModelRequest",
+      status: "failed",
+      error: "quota",
+      session_id: codexThreadId,
+      cwd: workspace,
+    });
     const codexCompletion = await waitFor(() => readJsonLines(fakeCodex.log)[0], 10_000);
     const codexArgv = codexCompletion.argv;
     assert.ok(Array.isArray(codexArgv));
@@ -901,6 +1208,21 @@ nodeTest(
     assert.equal(codexArgv[2], codexThreadId);
     assert.match(text(codexArgv[4]), new RegExp(codexRunId));
     assert.match(text(codexArgv[4]), /CHILD_LITERAL_RESULT:HOLD:codex/);
+    const receipts = path.join(
+      ownerDirectory(agentDir, externalPeerId("codex", codexThreadId)),
+      "codex-receipts.json",
+    );
+    await waitFor(() => (existsSync(receipts) ? true : undefined));
+    assert.deepEqual(record(readJson(receipts)).completions, [codexRunId]);
+    assert.deepEqual(
+      await runHookScript("src/pi-intercom/codex/hook-cli.ts", {
+        hook_event_name: "UserPromptSubmit",
+        session_id: codexThreadId,
+        cwd: workspace,
+      }),
+      {},
+    );
+    assert.equal(readJsonLines(fakeCodex.log).length, 1);
 
     await runHookScript("src/pi-intercom/claude/hook-cli.ts", {
       hook_event_name: "SessionEnd",

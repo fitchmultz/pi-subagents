@@ -2,7 +2,16 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, {
+  appendFileSync,
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import net from "node:net";
 import path from "node:path";
 import { test as nodeTest } from "node:test";
@@ -20,7 +29,14 @@ import { CodexAppServerPool, scanCodexTurnPage } from "../../src/pi-intercom/cod
 import { applyCodexHookEvent, parseCodexHookInput } from "../../src/pi-intercom/codex/hooks.ts";
 import { extractCodexToolContext } from "../../src/pi-intercom/codex/mcp-server.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
-import { isSocketLive, readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
+import { ExternalAgentOwner } from "../../src/pi-intercom/harness/agent-runs.ts";
+import { createManagedClaudePeer } from "../../src/pi-intercom/harness/daemon-peers.ts";
+import { sliceLastPage } from "../../src/pi-intercom/harness/delivery.ts";
+import {
+  isSocketLive,
+  readLineFromSocket,
+  writeJsonLineAndEndAsync,
+} from "../../src/pi-intercom/harness/daemon-protocol.ts";
 import {
   harnessSubagentsStatusPath,
   writeHarnessSubagentsStatus,
@@ -29,7 +45,125 @@ import { ExternalPeer } from "../../src/pi-intercom/harness/peer.ts";
 import { externalPeerId, parseExternalPeerId } from "../../src/pi-intercom/harness/types.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { sessionBusyState } from "../../src/pi-intercom/ui/session-format.ts";
-import { text } from "../support/assertions.ts";
+import { readJson, record, text } from "../support/assertions.ts";
+import { observeReads } from "../support/runtime-fs.ts";
+
+nodeTest("a failed end callback precedes the socket error and is not a delivery", async () => {
+  const socket = new net.Socket();
+  const failure = once(socket, "error");
+  assert.equal(await writeJsonLineAndEndAsync(socket, { reason: "undelivered" }), false);
+  assert.equal(record((await failure)[0]).code, "ERR_SOCKET_CLOSED");
+});
+
+nodeTest("close during owner directory creation leaves no live attachment", async (t) => {
+  const create = () =>
+    new ExternalAgentOwner({
+      owner: "claude-attach-race",
+      cwd: () => text(process.env.HOME),
+      deliverNotice: async () => assert.fail("unexpected delivery"),
+    });
+  const owner = create();
+  mkdirSync(owner.base, { recursive: true });
+  const attachment = path.join(owner.base, "attachment.json");
+  const paused = Promise.withResolvers<undefined>();
+  const release = Promise.withResolvers<undefined>();
+  const mkdir = fs.promises.mkdir;
+  const held = t.mock.method(fs.promises, "mkdir", async (...args: Parameters<typeof mkdir>) => {
+    if (args[0] === owner.base) {
+      paused.resolve(undefined);
+      await release.promise;
+    }
+    return await mkdir(...args);
+  });
+  owner.resumeIfPresent();
+  await paused.promise;
+  const closing = owner.close();
+  release.resolve(undefined);
+  await closing;
+  held.mock.restore();
+  assert.equal(existsSync(attachment), false);
+  const replacement = create();
+  t.after(() => replacement.close());
+  await replacement.runs({ action: "list" });
+  assert.equal(record(readJson(attachment)).attached, true);
+  await replacement.close();
+  assert.equal(record(readJson(attachment)).attached, false);
+});
+
+nodeTest("past EOF returns an empty final external page with the true total", () => {
+  const session = sampleCodexSession();
+  assert.deepEqual(
+    sliceLastPage({ session, entryId: "answer", fullText: "hi", offset: 99, limit: 10 }),
+    {
+      session,
+      entryId: "answer",
+      text: "",
+      offset: 2,
+      totalLength: 2,
+    },
+  );
+});
+
+nodeTest(
+  "Claude Stop scans only appended bytes for AI titles and resets after rotation and truncation",
+  (t) => {
+    const cwd = text(process.env.HOME);
+    const transcriptPath = path.join(cwd, "large-title.jsonl");
+    const title = (aiTitle: string) => JSON.stringify({ type: "ai-title", aiTitle }) + "\n";
+    const history =
+      title("Original") + '{"type":"assistant","text":"large 😀 history"}\n'.repeat(24_000);
+    writeFileSync(transcriptPath, history);
+    const { peer } = createManagedClaudePeer(
+      loadConfig(() => undefined),
+      "claude-title-test",
+      { cwd },
+    );
+    t.after(() => peer.close());
+    const update = t.mock.method(peer, "updateTitle");
+    const stop = () => {
+      applyClaudeHookEvent(
+        peer,
+        { hookEventName: "Stop", transcriptPath },
+        { cancelWaiter: () => undefined, closePeer: () => undefined },
+      );
+      return update.mock.calls.at(-1)?.arguments[0];
+    };
+    const reads: { count: number; position: number | bigint | null }[] = [];
+    observeReads(t, (read) => reads.push(read));
+    assert.equal(stop(), "Original");
+    assert.ok(reads.some((read) => read.position === 0));
+    reads.length = 0;
+    const appended = '{"type":"assistant"}\n';
+    appendFileSync(transcriptPath, appended);
+    assert.equal(stop(), "Original");
+    assert.deepEqual(
+      reads.map(({ position, count }) => [position, count]),
+      [[Buffer.byteLength(history), Buffer.byteLength(appended)]],
+    );
+    reads.length = 0;
+    assert.equal(stop(), "Original");
+    assert.equal(reads.length, 0);
+    appendFileSync(transcriptPath, title("Updated"));
+    assert.equal(stop(), "Updated");
+    const splitTitle = Buffer.from('{"type":"custom-title","customTitle":"Renamed 😀"}\n');
+    const split = splitTitle.indexOf("😀") + 1;
+    appendFileSync(transcriptPath, splitTitle.subarray(0, split));
+    assert.equal(stop(), "Updated");
+    reads.length = 0;
+    const tail = Buffer.concat([splitTitle.subarray(split), Buffer.from(title("Ignored"))]);
+    appendFileSync(transcriptPath, tail);
+    assert.equal(stop(), "Renamed 😀");
+    assert.equal(
+      reads.reduce((total, read) => total + read.count, 0),
+      tail.length,
+    );
+    writeFileSync(transcriptPath, title("Truncated"));
+    assert.equal(stop(), "Truncated");
+    renameSync(transcriptPath, transcriptPath + ".old");
+    writeFileSync(transcriptPath, title("A rotated file with more bytes"));
+    assert.equal(stop(), "A rotated file with more bytes");
+  },
+);
 
 function sampleCodexSession(): SessionInfo {
   return {
@@ -71,6 +205,12 @@ nodeTest(
   (t) => {
     const dir = mkdtempSync(path.join(text(process.env.HOME), "claude-title-"));
     t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const { peer } = createManagedClaudePeer(
+      loadConfig(() => undefined),
+      "title-unit",
+      { cwd: dir },
+    );
+    t.after(() => peer.close());
     const transcript = path.join(dir, "session.jsonl");
     writeFileSync(
       transcript,
@@ -79,14 +219,14 @@ nodeTest(
         JSON.stringify({ type: "custom-title", sessionId: "s1", customTitle: "Auth Reviewer" }),
       ].join("\n") + "\n",
     );
-    assert.equal(readClaudeTranscriptTitle(transcript), "Auth Reviewer");
+    assert.equal(readClaudeTranscriptTitle(peer, transcript), "Auth Reviewer");
 
     const aiOnly = path.join(dir, "ai-only.jsonl");
     writeFileSync(
       aiOnly,
       `${JSON.stringify({ type: "ai-title", sessionId: "s2", aiTitle: "Fallback AI Title" })}\n`,
     );
-    assert.equal(readClaudeTranscriptTitle(aiOnly), "Fallback AI Title");
+    assert.equal(readClaudeTranscriptTitle(peer, aiOnly), "Fallback AI Title");
   },
 );
 
@@ -266,6 +406,58 @@ nodeTest(
 );
 
 nodeTest(
+  "Codex history shares a single sub-relay deadline across pages without closing other pooled reads",
+  async (t) => {
+    const dir = text(process.env.HOME);
+    const exe = path.join(dir, "slow-codex.mjs");
+    writeFileSync(
+      exe,
+      `#!${process.execPath}
+import { createInterface } from "node:readline";
+let pages = 0;
+createInterface({input:process.stdin}).on("line", line => {
+  const {id,method,params} = JSON.parse(line);
+  if(id === undefined) return;
+  const respond = result => console.log(JSON.stringify({id,result}));
+  if(method === "initialize") return respond({});
+  if(method === "thread/read") {
+    setTimeout(()=>respond({thread:{name:"pages: " + pages}}),5250);
+    return;
+  }
+  const page = ++pages;
+  setTimeout(()=>respond({data:[],nextCursor:page<3 ? String(page) : null}), 2600);
+});
+`,
+      { mode: 0o755 },
+    );
+    const prev = process.env.PI_INTERCOM_CODEX_EXE;
+    process.env.PI_INTERCOM_CODEX_EXE = exe;
+    const pool = new CodexAppServerPool();
+    t.after(() => {
+      pool.closeAll();
+      if (prev === undefined) {
+        delete process.env.PI_INTERCOM_CODEX_EXE;
+      } else {
+        process.env.PI_INTERCOM_CODEX_EXE = prev;
+      }
+    });
+    const title = pool.readThreadTitle("other", dir);
+    const started = performance.now();
+    const result = await pool.readLastMessage({
+      threadId: "slow",
+      codexHome: dir,
+      session: sampleCodexSession(),
+      query: {},
+    });
+    const elapsed = performance.now() - started;
+    assert.equal(await title, "pages: 2");
+    assert.ok("error" in result);
+    assert.match(result.error, /timed out/i);
+    assert.ok(elapsed < 5000, `broker deadline exceeded: ${elapsed}ms`);
+  },
+);
+
+nodeTest(
   "isSocketLive and readLineFromSocket use native AbortSignal timeouts and abort propagation",
   async (t) => {
     const dir = mkdtempSync("/tmp/xh-sock-");
@@ -301,6 +493,53 @@ nodeTest(
     controller.abort();
     const aborted = await readLineFromSocket(livePath, '{"type":"ping"}', 500, controller.signal);
     assert.deepEqual(aborted, { connected: false });
+  },
+);
+
+nodeTest(
+  "Codex retries failed turns through idle delivery, preserving notes and cancellation",
+  async (t) => {
+    const deliveries: string[] = [];
+    const result = Promise.withResolvers<{ ok: boolean }>();
+    const peer = new ExternalPeer(
+      "codex-retry",
+      loadConfig(() => undefined),
+      {
+        harness: "codex",
+        wakeStatusNote: () => "fixture",
+        deliverWake: (_id, _title, body, context) => {
+          assert.equal(context.isIdle, true);
+          deliveries.push(body);
+          return result.promise;
+        },
+        readLastMessage: () => assert.fail("unexpected read"),
+      },
+      { cwd: text(process.env.HOME) },
+    );
+    t.after(() => peer.close());
+    const event = (hookEventName: string, status?: string) =>
+      applyCodexHookEvent(peer, { hookEventName, status }, { closePeer: () => undefined });
+    const committed: string[] = [];
+    peer.queue.enqueue("quiet", "Quiet", { wake: false, onDrain: () => committed.push("quiet") });
+    event("PostModelRequest", "failed");
+    assert.equal(peer.queue.length, 1);
+    event("PreModelRequest");
+    peer.queue.enqueue("wake", "Work", { onDrain: () => committed.push("work") });
+    event("Interrupt");
+    assert.equal(peer.queue.length, 2);
+    assert.deepEqual(deliveries, []);
+    event("PreModelRequest");
+    event("PostModelRequest", "failed");
+    assert.deepEqual(deliveries, ["Quiet\n\n---\n\nWork"]);
+    assert.equal(peer.canRetireWhenIdle, false);
+    assert.deepEqual(committed, []);
+    result.resolve({ ok: false });
+    await result.promise;
+    assert.deepEqual(committed, []);
+    const retry = event("UserPromptSubmit");
+    assert.equal(retry.batch?.text, "Quiet\n\n---\n\nWork");
+    retry.batch.commit();
+    assert.deepEqual(committed, ["quiet", "work"]);
   },
 );
 
@@ -362,7 +601,7 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
     parseClaudeHookInput({ hook_event_name: "PreToolUse", tool_name: "Bash" }),
     claudeCallbacks,
   );
-  assert.deepEqual(preTool, {});
+  assert.deepEqual(preTool.response, {});
   assert.equal(claudePeer.currentStatus, "tool: Bash");
 
   const postBatch = applyClaudeHookEvent(
@@ -370,7 +609,9 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
     parseClaudeHookInput({ hook_event_name: "PostToolBatch" }),
     claudeCallbacks,
   );
-  assert.deepEqual(postBatch, {
+  assert.ok(postBatch.batch);
+  postBatch.batch.commit();
+  assert.deepEqual(postBatch.response, {
     hookSpecificOutput: {
       hookEventName: "PostToolBatch",
       additionalContext: "Message for PostToolBatch",
@@ -384,7 +625,9 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
     parseClaudeHookInput({ hook_event_name: "Stop", last_assistant_message: "Done step 1" }),
     claudeCallbacks,
   );
-  assert.deepEqual(stopBlock, { decision: "block", reason: "Message before Stop" });
+  assert.ok(stopBlock.batch);
+  stopBlock.batch.commit();
+  assert.deepEqual(stopBlock.response, { decision: "block", reason: "Message before Stop" });
   assert.equal(claudePeer.currentStatus, "working");
 
   const stopIdle = applyClaudeHookEvent(
@@ -392,7 +635,7 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
     parseClaudeHookInput({ hook_event_name: "Stop", last_assistant_message: "Done step 2" }),
     claudeCallbacks,
   );
-  assert.deepEqual(stopIdle, {});
+  assert.deepEqual(stopIdle.response, {});
   assert.equal(claudePeer.currentStatus, "idle");
 
   applyClaudeHookEvent(
@@ -422,7 +665,9 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
     parseCodexHookInput({ hook_event_name: "PostToolUse", tool_name: "shell" }),
     codexCallbacks,
   );
-  assert.deepEqual(codexPost, {
+  assert.ok(codexPost.batch);
+  codexPost.batch.commit();
+  assert.deepEqual(codexPost.response, {
     hookSpecificOutput: {
       hookEventName: "PostToolUse",
       additionalContext: "Codex PostToolUse msg",
@@ -435,7 +680,9 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
     parseCodexHookInput({ hook_event_name: "Stop", last_assistant_message: "Codex reply" }),
     codexCallbacks,
   );
-  assert.deepEqual(codexStop, { decision: "block", reason: "Codex Stop msg" });
+  assert.ok(codexStop.batch);
+  codexStop.batch.commit();
+  assert.deepEqual(codexStop.response, { decision: "block", reason: "Codex Stop msg" });
 
   // Failed PostModelRequest returns Codex to idle so subsequent messages can wake via codex queue.
   applyCodexHookEvent(
@@ -468,14 +715,16 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
     parseClaudeHookInput({ hook_event_name: "Stop" }),
     claudeCallbacks,
   );
-  assert.deepEqual(quietStop, {});
+  assert.deepEqual(quietStop.response, {});
   assert.equal(noteCommitted, 0);
   const promptDrain = applyClaudeHookEvent(
     claudePeer,
     parseClaudeHookInput({ hook_event_name: "UserPromptSubmit" }),
     claudeCallbacks,
   );
-  assert.deepEqual(promptDrain, {
+  assert.ok(promptDrain.batch);
+  promptDrain.batch.commit();
+  assert.deepEqual(promptDrain.response, {
     hookSpecificOutput: {
       hookEventName: "UserPromptSubmit",
       additionalContext: "Heads-up note only",
@@ -490,14 +739,14 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
       deferredCommits += 1;
     },
   });
-  const batch = codexPeer.takeQueuedInbound();
+  const batch = codexPeer.queue.take();
   assert.ok(batch !== undefined);
   assert.equal(deferredCommits, 0);
   assert.equal(codexPeer.queue.length, 0);
   batch.rollback();
   assert.equal(deferredCommits, 0);
   assert.equal(codexPeer.queue.length, 1);
-  const redelivered = codexPeer.takeQueuedInbound();
+  const redelivered = codexPeer.queue.take();
   assert.ok(redelivered !== undefined);
   assert.equal(redelivered.text, "Must survive failed socket write");
   redelivered.commit();

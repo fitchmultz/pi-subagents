@@ -7,6 +7,7 @@ import { harnessControlSocketPath } from "../broker/paths.ts";
 import type { ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
 import { isRecord } from "../validation.ts";
+import type { PendingInboundBatch } from "./inbound-queue.ts";
 
 export type DaemonHarness = "claude" | "codex";
 
@@ -217,25 +218,63 @@ export function writeJsonLineAndEndAsync(socket: net.Socket, payload: unknown): 
     return Promise.resolve(false);
   }
   return new Promise((resolve) => {
-    let settled = false;
-    const finish = (ok: boolean) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
-      socket.off("error", onFail);
-      socket.off("close", onFail);
-      resolve(ok);
-    };
-    const onFail = () => finish(false);
+    const onFail = () => resolve(false);
     socket.once("error", onFail);
-    socket.once("close", onFail);
+    socket.once("close", () => {
+      socket.off("error", onFail);
+      resolve(false);
+    });
     try {
-      socket.end(`${JSON.stringify(payload)}\n`, () => finish(true));
+      // Writable calls the end callback with the write error before emitting "error".
+      // Keep the listener through close even when that callback settles the promise first.
+      socket.end(`${JSON.stringify(payload)}\n`, (error?: Error | null) =>
+        resolve(error === undefined || error === null),
+      );
     } catch {
-      finish(false);
+      socket.destroy();
+      resolve(false);
     }
   });
+}
+
+/** A hook response carrying queued text must also carry the batch that owns its receipts. */
+export type HookDispatchOutcome =
+  | {
+      readonly response: Readonly<Record<string, never>> | { readonly decision: "allow" };
+      readonly batch?: never;
+      readonly onRollback?: never;
+    }
+  | {
+      readonly response:
+        | {
+            readonly hookSpecificOutput: {
+              readonly hookEventName: string;
+              readonly additionalContext: string;
+            };
+          }
+        | { readonly decision: "block" | "continue"; readonly reason: string }
+        | {
+            readonly injectSteps: readonly {
+              readonly systemMessage: { readonly systemMessage: string };
+            }[];
+          }
+        | { readonly wake: true; readonly text: string };
+      readonly batch: PendingInboundBatch;
+      readonly onRollback?: () => void;
+    };
+
+export async function writeHookResponse(
+  socket: net.Socket,
+  { response, batch, onRollback }: HookDispatchOutcome,
+): Promise<boolean> {
+  const delivered = await writeJsonLineAndEndAsync(socket, response);
+  if (delivered) {
+    batch?.commit();
+  } else {
+    batch?.rollback();
+    onRollback?.();
+  }
+  return delivered;
 }
 
 function parseResponseLine(

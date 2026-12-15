@@ -1,0 +1,3 @@
+- Claude Code, Codex, and Antigravity keep queued messages and child completions when a hook disconnects. Reconnecting a main wakes parked children with pending mail, and closing during startup releases ownership cleanly.
+- Antigravity waits for the next invocation to deliver quiet notes. Codex wakes for queued work after a failed request, refreshes missing Stop replies from history, and stops paging before the broker times out.
+- Claude Code keeps reply pages tied to the same Stop across reconnects and reads only transcript updates when refreshing titles.

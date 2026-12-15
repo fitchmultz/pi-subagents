@@ -1,3 +1,4 @@
+import type { HookDispatchOutcome } from "../harness/daemon-protocol.ts";
 import { InboundQueue, type InboundQueueCallbacks } from "../harness/inbound-queue.ts";
 import { normalizeLine } from "../message-format.ts";
 
@@ -15,33 +16,24 @@ export interface AgyHookInput {
   readonly fullyIdle?: boolean | undefined;
 }
 
-export type AgyHookResponse =
-  | { readonly decision: "allow" }
-  | { readonly decision: "continue"; readonly reason: string }
-  | {
-      readonly injectSteps: readonly {
-        readonly systemMessage: { readonly systemMessage: string };
-      }[];
-    }
-  | Readonly<Record<string, never>>;
-
 export function applyHookTransition(
   input: AgyHookInput,
   queue: InboundQueue,
-): { readonly status?: string | undefined; readonly response: AgyHookResponse } {
+): HookDispatchOutcome & { readonly status?: string } {
   const event = input.hookEventName ?? "";
   switch (event) {
     case "SessionStart":
       return { status: "working", response: {} };
     case "PreInvocation":
     case "PostInvocation": {
-      const queued = queue.drain();
+      const batch = queue.take();
+      if (!batch) {
+        return { status: "working", response: {} };
+      }
       return {
         status: "working",
-        response:
-          queued === undefined
-            ? {}
-            : { injectSteps: [{ systemMessage: { systemMessage: queued } }] },
+        batch,
+        response: { injectSteps: [{ systemMessage: { systemMessage: batch.text } }] },
       };
     }
     case "PreToolUse": {
@@ -54,9 +46,10 @@ export function applyHookTransition(
     case "PostToolUse":
       return { status: "working", response: {} };
     case "Stop": {
-      const queued = input.terminationReason === "USER_CANCELED" ? undefined : queue.drain();
-      if (queued !== undefined) {
-        return { status: "working", response: { decision: "continue", reason: queued } };
+      const batch =
+        input.terminationReason === "USER_CANCELED" ? undefined : queue.take({ requireWake: true });
+      if (batch !== undefined) {
+        return { status: "working", batch, response: { decision: "continue", reason: batch.text } };
       }
       return { status: "idle", response: {} };
     }

@@ -1,4 +1,5 @@
-import type { PendingInboundBatch } from "../harness/inbound-queue.ts";
+import { additionalContextResponse, stopResponse } from "../harness/daemon-peers.ts";
+import type { HookDispatchOutcome } from "../harness/daemon-protocol.ts";
 import type { ExternalPeer } from "../harness/peer.ts";
 import { normalizeLine } from "../message-format.ts";
 import { isRecord } from "../validation.ts";
@@ -21,16 +22,6 @@ export interface CodexHookInput {
   readonly source?: string | undefined;
   readonly reason?: string | undefined;
 }
-
-export type CodexHookResponse =
-  | {
-      readonly hookSpecificOutput: {
-        readonly hookEventName: string;
-        readonly additionalContext: string;
-      };
-    }
-  | { readonly decision: "block"; readonly reason: string }
-  | Readonly<Record<string, never>>;
 
 function optionalString(
   record: Readonly<Record<string, unknown>>,
@@ -64,49 +55,9 @@ export function parseCodexHookInput(raw: unknown): CodexHookInput {
   };
 }
 
-function additionalContextResponse(
-  hookEventName: string,
-  queued: string | undefined,
-): CodexHookResponse {
-  if (queued === undefined) {
-    return {};
-  }
-  return {
-    hookSpecificOutput: {
-      hookEventName,
-      additionalContext: queued,
-    },
-  };
-}
-
 export interface CodexHookCallbacks {
   readonly closePeer: () => void;
   readonly resolveTitle?: (() => string | undefined) | undefined;
-  readonly deferCommit?:
-    | ((batch: PendingInboundBatch, rollbackStatus?: string) => void)
-    | undefined;
-}
-
-function takeOrDrain(
-  peer: ExternalPeer,
-  callbacks: CodexHookCallbacks,
-  options?: {
-    readonly requireWake?: boolean | undefined;
-    readonly rollbackStatus?: string | undefined;
-  },
-): string | undefined {
-  const batch = peer.takeQueuedInbound(
-    options?.requireWake === true ? { requireWake: true } : undefined,
-  );
-  if (!batch) {
-    return undefined;
-  }
-  if (callbacks.deferCommit) {
-    callbacks.deferCommit(batch, options?.rollbackStatus);
-  } else {
-    batch.commit();
-  }
-  return batch.text;
 }
 
 function syncMetadata(peer: ExternalPeer, input: CodexHookInput, title: string | undefined): void {
@@ -122,26 +73,35 @@ function handleStopEvent(
   peer: ExternalPeer,
   input: CodexHookInput,
   callbacks: CodexHookCallbacks,
-): CodexHookResponse {
+): HookDispatchOutcome {
   peer.recordCompletedReply(input.lastAssistantMessage, input.turnId);
   const title = callbacks.resolveTitle?.();
   if (title !== undefined) {
     peer.updateTitle(title);
   }
-  const queued = takeOrDrain(peer, callbacks, { requireWake: true, rollbackStatus: "idle" });
-  if (queued !== undefined) {
-    peer.setStatus("working");
-    return { decision: "block", reason: queued };
+  return stopResponse(peer);
+}
+
+function finishModelRequest(peer: ExternalPeer, input: CodexHookInput): void {
+  if (
+    input.status === "cancelled" ||
+    input.status === "canceled" ||
+    input.status === "interrupted"
+  ) {
+    peer.setStatus("idle");
+  } else if (input.status === "failed" || input.error !== undefined) {
+    peer.recordTurnError(input.error ?? "model request failed", input.turnId);
+    peer.setStatus("idle");
+    // Native queue delivery may outlive the short hook response deadline.
+    peer.deliverQueuedWake();
   }
-  peer.setStatus("idle");
-  return {};
 }
 
 export function applyCodexHookEvent(
   peer: ExternalPeer,
   input: CodexHookInput,
   callbacks: CodexHookCallbacks,
-): CodexHookResponse {
+): HookDispatchOutcome {
   const event = input.hookEventName ?? "";
   switch (event) {
     case "SessionStart":
@@ -150,42 +110,39 @@ export function applyCodexHookEvent(
       }
       syncMetadata(peer, input, callbacks.resolveTitle?.());
       peer.setStatus("idle");
-      return {};
+      return { response: {} };
     case "UserPromptSubmit":
       syncMetadata(peer, input, callbacks.resolveTitle?.());
       peer.setStatus("working");
-      return additionalContextResponse("UserPromptSubmit", takeOrDrain(peer, callbacks));
+      return additionalContextResponse(peer, "UserPromptSubmit");
     case "PreToolUse": {
       syncMetadata(peer, input, undefined);
       const toolName = normalizeLine(input.toolName);
       peer.setStatus(toolName === undefined ? "working" : `tool: ${toolName}`);
-      return {};
+      return { response: {} };
     }
     case "PostToolUse":
       syncMetadata(peer, input, undefined);
       peer.setStatus("working");
-      return additionalContextResponse("PostToolUse", takeOrDrain(peer, callbacks));
+      return additionalContextResponse(peer, "PostToolUse");
     case "PreModelRequest":
       syncMetadata(peer, input, undefined);
       peer.setStatus("thinking");
-      return {};
+      return { response: {} };
     case "PostModelRequest":
       syncMetadata(peer, input, undefined);
-      if (input.status === "failed" || input.error !== undefined) {
-        peer.recordTurnError(input.error ?? "model request failed");
-        peer.setStatus("idle");
-      }
-      return {};
+      finishModelRequest(peer, input);
+      return { response: {} };
     case "Stop":
       syncMetadata(peer, input, undefined);
       return handleStopEvent(peer, input, callbacks);
     case "Interrupt":
       peer.setStatus("idle");
-      return {};
+      return { response: {} };
     case "SessionEnd":
       callbacks.closePeer();
-      return {};
+      return { response: {} };
     default:
-      return {};
+      return { response: {} };
   }
 }

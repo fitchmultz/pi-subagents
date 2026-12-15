@@ -397,10 +397,10 @@ export class ExternalAgentOwner {
     this.reporter.start();
     const nextGeneration = randomUUID();
     await fs.promises.mkdir(this.base, { recursive: true, mode: 0o700 });
-    publishAttachment(this.base, ownIdentity(), nextGeneration, false);
     if (this.isStopping()) {
       throw new Error(`${this.label} session is closing.`);
     }
+    publishAttachment(this.base, ownIdentity(), nextGeneration, false);
     this.generation = nextGeneration;
     this.unsubscribeInventory = subscribeInventory(this.base, () => this.wake());
     this.schedule.pollIn();
@@ -509,12 +509,14 @@ export class ExternalAgentOwner {
     }
   }
 
-  wakeParked(peer: string, registered?: AbortSignal): Promise<WakeResult> {
-    return this.parked.wake(peer, registered);
+  async wakeParked(peer: string, registered?: AbortSignal): Promise<WakeResult> {
+    await this.ensureAttached();
+    return await this.parked.wake(peer, registered);
   }
 
-  parkedHistory(peer: SessionInfo): Promise<NativeHistory | undefined> {
-    return this.parked.history(peer.id);
+  async parkedHistory(peer: SessionInfo): Promise<NativeHistory | undefined> {
+    await this.ensureAttached();
+    return await this.parked.history(peer.id);
   }
 
   private stopTracking(): void {

@@ -5,7 +5,11 @@ import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { loadConfig, type IntercomConfig } from "../config.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
-import { isSocketLive } from "../harness/daemon-protocol.ts";
+import {
+  isSocketLive,
+  writeHookResponse,
+  writeJsonLineAndEnd,
+} from "../harness/daemon-protocol.ts";
 import { isRecord, isUnknownArray } from "../validation.ts";
 import { inspectConversationLineage } from "./delivery.ts";
 import {
@@ -21,7 +25,7 @@ import {
   writeConversationIndex,
   type OwnedEndpoint,
 } from "./paths.ts";
-import { AgyPeer, type AgyHookInput, type AgyHookResponse } from "./peer.ts";
+import { AgyPeer, type AgyHookInput } from "./peer.ts";
 
 const MAX_CONTROL_LINE_BYTES = 256 * 1024;
 const SOCKET_PROBE_TIMEOUT_MS = 250;
@@ -292,35 +296,25 @@ export class AgyBridgeHub {
       }
       handled = true;
       const line = buffer.slice(0, newline);
-      void this.dispatchControlLine(line)
-        .then((response) => {
-          socket.end(`${JSON.stringify(response)}\n`);
-        })
-        .catch(() => {
-          socket.end("{}\n");
-        });
+      void this.dispatchControlLine(socket, line).catch(() => {
+        writeJsonLineAndEnd(socket, {});
+      });
     });
     socket.on("error", () => {
       // Short-lived hook connections may abort on timeout.
     });
   }
 
-  private async dispatchControlLine(line: string): Promise<AgyHookResponse> {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      return {};
+  private async dispatchControlLine(socket: net.Socket, line: string): Promise<void> {
+    const request = parseControlRequest(JSON.parse(line));
+    if (!request || request.type === "title") {
+      if (request) {
+        this.handleTitleUpdate(request);
+      }
+      writeJsonLineAndEnd(socket, {});
+      return;
     }
-    const request = parseControlRequest(parsed);
-    if (!request) {
-      return {};
-    }
-    if (request.type === "title") {
-      this.handleTitleUpdate(request);
-      return {};
-    }
-    return await this.handleHookRequest(request.payload);
+    await this.handleHookRequest(socket, request.payload);
   }
 
   private activeSubagentTool(active: AgyPeer): boolean {
@@ -449,11 +443,12 @@ export class AgyBridgeHub {
     }
   }
 
-  private async handleHookRequest(payload: AgyHookInput): Promise<AgyHookResponse> {
+  private async handleHookRequest(socket: net.Socket, payload: AgyHookInput): Promise<void> {
     const convId = payload.conversationId;
     const isPreTool = payload.hookEventName === "PreToolUse";
     if (!isValidConversationId(convId) || (await this.isSubagentConversation(convId))) {
-      return isPreTool ? { decision: "allow" } : {};
+      writeJsonLineAndEnd(socket, isPreTool ? { decision: "allow" } : {});
+      return;
     }
     const cwd =
       payload.cwd !== undefined && payload.cwd !== "" ? payload.cwd : payload.workspacePaths?.[0];
@@ -462,14 +457,14 @@ export class AgyBridgeHub {
       transcriptPath: payload.transcriptPath,
       modelName: payload.modelName,
     });
-    const response = peer.onHookEvent(payload);
+    const outcome = peer.onHookEvent(payload);
     if (payload.hookEventName === "SessionStart") {
       await peer.ensureConnected().catch(() => {
         // Reconnect timer will retry if broker startup is temporarily unavailable.
       });
     }
+    await writeHookResponse(socket, outcome);
     this.settleHookRetirements(convId, peer, payload);
-    return response;
   }
 
   private handleTitleUpdate(request: ControlTitleRequest): void {
