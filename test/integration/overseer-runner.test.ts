@@ -317,7 +317,7 @@ for (const enabled of [true, false]) {
 }
 
 nodeTest(
-  "unread final notes survive result publication and do not repeat after reopen",
+  "settlement notes arrive inside one completion and do not repeat after reopen",
   async (t) => {
     const repo = makeGitRepo(t);
     const sessions = path.join(repo, ".git", "owner");
@@ -341,10 +341,19 @@ nodeTest(
     const first = notifications(native.context, run.base, owner);
     assert.deepEqual(
       first.notices.map((notice) => notice.message.customType),
-      ["overseer-note", "agent-completion"],
+      ["agent-completion"],
     );
-    assert.equal(first.notices[1]?.id, id);
-    assert.doesNotMatch(text(first.notices[0]?.message.content), /still running/u);
+    assert.equal(first.notices[0]?.id, id);
+    const content = text(first.notices[0].message.content);
+    assert.match(
+      content,
+      /\[Overseer review notes \(non-blocking\) — overseer-skeptic-fixture\/grounded-skeptic\]/u,
+    );
+    assert.match(
+      content,
+      /implemented\.txt: "reasoning=off" — Confirm the default reasoning level\./u,
+    );
+    assert.doesNotMatch(content, /still running/u);
     native.faux.setResponses([fauxAssistantMessage("Reviewed the final note and completion.")]);
     deliver(native.pi, native.context, first.notices);
     await native.session.waitForIdle();
@@ -635,6 +644,10 @@ nodeTest(
     assert.equal(finalEsc.kind, "final_diff");
     const corrected = fs.readFileSync(run.skepticLog, "utf8").split("\n").at(-1) ?? "";
     assert.match(corrected, /#2 skeptic steered/u);
+    assert.match(
+      corrected,
+      /Prior reviewer findings in this run.*steered \[intent_drift\] src\/timer\.ts/u,
+    );
     assert.match(corrected, /Checkpoint #2 correction: FIX_INTERVAL_TO_60S/u);
     assert.ok(finalEsc.diffExcerpt.includes("INTERVAL_MS = 60_000"));
     assert.ok(resolveActiveEscalation(run.base, run.launch, "approved") !== undefined);

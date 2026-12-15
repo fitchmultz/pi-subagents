@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import type {
   Api,
   AssistantMessage,
@@ -15,9 +16,11 @@ import {
   type JudgeCheckpoint,
   type JudgeFailure,
   type Launch,
+  type PriorFinding,
   type SkepticFinding,
 } from "./contracts.ts";
 import { errorText } from "./host.ts";
+import type { SharedScope } from "./overseer-worktree.ts";
 import { activeOverseer, OVERSEER_STATE_FILE, splitModelSpec } from "./overseer.ts";
 import { DirectoryWatch } from "./wake.ts";
 
@@ -76,11 +79,52 @@ export interface SkepticEvaluationInput {
   readonly review?: {
     readonly description: string;
     readonly history: readonly string[];
+    readonly priorFindings: readonly PriorFinding[];
+    readonly tree: string | undefined;
+    readonly sharedScope: SharedScope | undefined;
     readonly focus: string | undefined;
     readonly final: boolean;
   };
   readonly failed: Set<string>;
   readonly signal: AbortSignal | undefined;
+}
+
+export class ReviewerMemory {
+  private findings: (PriorFinding & { readonly top: string })[] = [];
+  checkpoint = 0;
+
+  remember(
+    findings: readonly SkepticFinding[],
+    status: PriorFinding["status"],
+    {
+      top,
+      snapshot,
+    }: { readonly top: string; readonly snapshot: { readonly tree: string | undefined } },
+  ): void {
+    for (const { file, kind, excerpt, why } of findings) {
+      this.findings.push({
+        checkpoint: this.checkpoint,
+        status,
+        file,
+        kind,
+        excerpt,
+        why,
+        tree: snapshot.tree,
+        top,
+      });
+    }
+    this.findings = this.findings.slice(-20);
+  }
+
+  forWorktree(top: string): PriorFinding[] {
+    return this.findings.filter((finding) => finding.top === top);
+  }
+
+  discardPendingNotes(top?: string): void {
+    this.findings = this.findings.filter(
+      (f) => f.status !== "noted" || (top !== undefined && f.top !== top),
+    );
+  }
 }
 
 export interface SkepticVerdict {
@@ -118,7 +162,8 @@ const SKEPTIC_SYSTEM_PROMPT = [
   "Use slop for band-aid workarounds, unnecessary compatibility shims, dead code or speculative safeguards nobody asked for. Use leftover_artifact for stray temporary files, logs or build outputs left in the repo.",
   `STRICT GROUNDING RULE: Name the exact changed \`file\`. In \`excerpt\`, quote at least ${MIN_EXCERPT_CHARS} characters of changed text verbatim from one or more consecutive \`+\` or \`-\` lines in that file. Count additions and deletions, excluding diff markers and surrounding whitespace. Never quote context lines.`,
   'State the concrete failure or violated constraint in `why`. If you cannot ground a finding, return `"action": "ok"` with `"findings": []`.',
-  "Use `blocking: true` when the parent should pause and review now. Reserve `blocking: false` for concrete, actionable bugs, weakened tests, dropped behavior, real duplication, or intent drift worth waking the parent to steer the child. Otherwise return action='ok' with findings=[].",
+  "Mid-run, report only `blocking: true` showstoppers worth pausing the child for now. Save non-blocking observations for settlement.",
+  "At settlement, use `blocking: true` for issues requiring a fix before completion and `blocking: false` for other concrete, actionable findings. Otherwise return action='ok' with findings=[].",
   'Submit your verdict by calling the `report_findings` tool (or if unavailable, respond ONLY with valid JSON: {"action":"ok"|"flag","findings":[...]}).',
 ].join("\n");
 
@@ -143,6 +188,51 @@ export class SkepticUnavailableError extends Error {
   }
 }
 
+function priorFindingsSection(findings: readonly PriorFinding[]): string {
+  return [
+    "## Prior reviewer findings in this run",
+    "Approved or noted: the parent has seen these. Do NOT repeat unless the diff made them materially worse or broke an approved invariant.",
+    "Observed: not yet delivered to the parent. Do not repeat mid-run; at settlement, report if still unresolved in the finished diff.",
+    "Steered: verify whether the child addressed the finding.",
+    ...findings.map(
+      ({ checkpoint, status, file, kind, excerpt, why }) =>
+        `#${checkpoint} ${status} [${kind}] ${file}: ${JSON.stringify(excerpt)} — ${why}`,
+    ),
+  ].join("\n");
+}
+
+function sharedScopeMessage(scope: SharedScope): string {
+  if (scope === "unscoped") {
+    return "Shared worktree: another sibling works here. Ignore unrelated files outside this child's task.";
+  }
+  const { confirmed, inferred } = scope;
+  if (inferred.length === 0) {
+    return `Shared worktree: diff is scoped to the ${confirmed.length} file(s) this child edited.`;
+  }
+  const edits = confirmed.length === 0 ? "(none)" : confirmed.join(", ");
+  return `Shared worktree: confirmed edits by this child: ${edits}. Files observed changing during shell turns (${inferred.join(", ")}) may include concurrent sibling edits; ignore unrelated changes in those paths outside this child's task.`;
+}
+
+function reviewSections(review: NonNullable<SkepticEvaluationInput["review"]>): string[] {
+  const sections: string[] = [];
+  sections.push(
+    `## Reviewed worktree\n${review.description}`,
+    review.final
+      ? "At settlement, evaluate the full intended change as a whole."
+      : "Mid-run, focus on new hunks in the context of the full intended change.",
+  );
+  if (review.history.length > 0) {
+    sections.push(`## Earlier parent checkpoints\n${review.history.join("\n")}`);
+  }
+  if (review.priorFindings.length > 0) {
+    sections.push(priorFindingsSection(review.priorFindings));
+  }
+  if (review.sharedScope !== undefined) {
+    sections.push(sharedScopeMessage(review.sharedScope));
+  }
+  return sections;
+}
+
 function buildSkepticUserMessage(input: SkepticEvaluationInput): string {
   const sections: string[] = [];
   const ownerContext = nonEmpty(input.ownerContext, "");
@@ -164,15 +254,7 @@ function buildSkepticUserMessage(input: SkepticEvaluationInput): string {
   }
   const { review } = input;
   if (review !== undefined) {
-    sections.push(
-      `## Reviewed worktree\n${review.description}`,
-      review.final
-        ? "At settlement, evaluate the full intended change as a whole."
-        : "Mid-run, focus on new hunks in the context of the full intended change.",
-    );
-    if (review.history.length > 0) {
-      sections.push(`## Earlier parent checkpoints\n${review.history.join("\n")}`);
-    }
+    sections.push(...reviewSections(review));
   }
   sections.push(`## Changed files\n${input.changedFiles.join(", ")}`);
   sections.push(
@@ -411,7 +493,45 @@ export function resolveCandidates(
   );
 }
 
-type AskOutcome = { readonly verdict: SkepticVerdict } | { readonly failure: JudgeFailure };
+type AskOutcome =
+  | { readonly verdict: SkepticVerdict }
+  | { readonly failure: JudgeFailure; readonly kind: "permanent" | "transient" | "validation" };
+
+const PERMANENT_REVIEWER_CODES = new Set([
+  "401",
+  "403",
+  "invalid_grant",
+  "authentication_error",
+  "invalid_api_key",
+  "model_not_found",
+  "permission_denied",
+  "unauthenticated",
+]);
+
+export function isPermanentReviewerFailure(
+  reason: string,
+  diagnostics?: AssistantMessage["diagnostics"],
+): boolean {
+  return (
+    diagnostics?.some(
+      ({ error }) =>
+        error?.code !== undefined && PERMANENT_REVIEWER_CODES.has(String(error.code).toLowerCase()),
+    ) === true ||
+    /(?:status(?:\s*code)?|http)[^\n]{0,16}\b40[13]\b|^\s*40[13]\b/iu.test(reason) ||
+    /not an available model|model[^\n]{0,40}(?:not found|does not exist|deprecated|not supported)|unsupported model|deprecated model/iu.test(
+      reason,
+    ) ||
+    /invalid_grant|refresh token[^.\n]{0,20}(?:expired|revoked|invalid)|(?:expired|revoked|invalid) refresh token|invalid[_ ]api[_ ]key|authentication[_ ]error|authentication failed|unauthenticated|unauthorized|forbidden|permission[_ ]denied/iu.test(
+      reason,
+    )
+  );
+}
+
+// Matches pi-ai's provider-retry.ts initial backoff (0.5 s) for after-start stream failures;
+// pre-response HTTP failures are retried by pi-ai via StreamOptions.maxRetries with Retry-After.
+export const REVIEWER_REQUEST_MAX_RETRIES = 2;
+export const waitForReviewerRetry = (signal: AbortSignal | undefined): Promise<void> =>
+  delay(500, undefined, { signal });
 
 function extractSkepticPayload(
   message: AssistantMessage,
@@ -432,12 +552,11 @@ function extractSkepticPayload(
   return { ok: true, payload: assistantText(message) };
 }
 
-async function askSkeptic(
+async function requestSkeptic(
   candidate: SkepticCandidate,
   input: SkepticEvaluationInput,
-): Promise<AskOutcome> {
-  const label = modelLabel(candidate.model, candidate.thinking);
-  const message = await input.modelRegistry
+): Promise<AssistantMessage> {
+  return input.modelRegistry
     .streamSimple(
       candidate.model,
       {
@@ -448,6 +567,7 @@ async function askSkeptic(
         ],
       },
       {
+        maxRetries: REVIEWER_REQUEST_MAX_RETRIES,
         ...(candidate.thinking !== undefined && candidate.model.reasoning
           ? { reasoning: candidate.thinking }
           : {}),
@@ -455,12 +575,47 @@ async function askSkeptic(
       },
     )
     .result();
+}
+
+const isProgrammingError = (error: unknown): boolean =>
+  error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError;
+
+function classifyProviderFailure(
+  model: string,
+  reason: string,
+  diagnostics?: AssistantMessage["diagnostics"],
+): AskOutcome {
+  return {
+    kind: isPermanentReviewerFailure(reason, diagnostics) ? "permanent" : "transient",
+    failure: { model, reason },
+  };
+}
+
+async function askSkeptic(
+  candidate: SkepticCandidate,
+  input: SkepticEvaluationInput,
+): Promise<AskOutcome> {
+  const label = modelLabel(candidate.model, candidate.thinking);
+  let message: AssistantMessage;
+  try {
+    message = await requestSkeptic(candidate, input);
+  } catch (error) {
+    input.signal?.throwIfAborted();
+    if (isProgrammingError(error)) {
+      throw error;
+    }
+    return classifyProviderFailure(label, nonEmpty(errorText(error), "model error"));
+  }
   input.signal?.throwIfAborted();
   if (message.stopReason === "aborted") {
     throw new Error(`Overseer reviewer '${label}' request was cancelled.`);
   }
   if (message.stopReason === "error") {
-    return { failure: { model: label, reason: nonEmpty(message.errorMessage, "model error") } };
+    return classifyProviderFailure(
+      label,
+      nonEmpty(message.errorMessage, "model error"),
+      message.diagnostics,
+    );
   }
   input.recordUsage?.({
     kind: "overseer_skeptic",
@@ -471,6 +626,42 @@ async function askSkeptic(
   return readSkepticVerdict(message, input, label);
 }
 
+function sameFinding(a: PriorFinding, b: SkepticFinding): boolean {
+  if (a.file !== b.file) {
+    return false;
+  }
+  const left = a.excerpt.trim().replaceAll(/\s+/gu, " ");
+  const right = b.excerpt.trim().replaceAll(/\s+/gu, " ");
+  return (
+    left === right ||
+    (Math.min(left.length, right.length) >= 16 && (left.includes(right) || right.includes(left)))
+  );
+}
+
+function alreadyReviewed(
+  finding: SkepticFinding,
+  review: SkepticEvaluationInput["review"],
+): boolean {
+  if (review === undefined) {
+    return false;
+  }
+  if (!finding.blocking) {
+    return review.priorFindings.some(
+      (prior) =>
+        prior.status !== "steered" &&
+        (!review.final || prior.status !== "observed") &&
+        sameFinding(prior, finding),
+    );
+  }
+  const decision = review.priorFindings.findLast(
+    (prior) =>
+      (prior.status === "approved" || prior.status === "steered") && sameFinding(prior, finding),
+  );
+  return (
+    decision?.status === "approved" && decision.tree !== undefined && decision.tree === review.tree
+  );
+}
+
 function readSkepticVerdict(
   message: AssistantMessage,
   input: SkepticEvaluationInput,
@@ -478,22 +669,38 @@ function readSkepticVerdict(
 ): AskOutcome {
   const extracted = extractSkepticPayload(message);
   if (!extracted.ok) {
-    return { failure: { model: label, reason: extracted.reason } };
+    return { failure: { model: label, reason: extracted.reason }, kind: "validation" };
   }
   const focus = input.review?.focus;
   const evidence = focus === undefined ? input.diff : `${input.diff}\n${focus}`;
   const checked = validateGroundedFindings(extracted.payload, input.changedFiles, evidence);
   if (!checked.ok) {
-    return { failure: { model: label, reason: checked.reason } };
+    return { failure: { model: label, reason: checked.reason }, kind: "validation" };
   }
   return {
     verdict: {
       model: label,
-      blocking: checked.blocking,
-      notes: checked.notes,
+      blocking: checked.blocking.filter((f) => !alreadyReviewed(f, input.review)),
+      notes: checked.notes.filter((f) => !alreadyReviewed(f, input.review)),
       droppedUngrounded: checked.droppedUngrounded,
     },
   };
+}
+
+async function askWithRetry(
+  candidate: SkepticCandidate,
+  input: SkepticEvaluationInput,
+): Promise<AskOutcome> {
+  const first = await askSkeptic(candidate, input);
+  input.signal?.throwIfAborted();
+  if ("verdict" in first || first.kind === "permanent") {
+    return first;
+  }
+  if (first.kind === "transient") {
+    await waitForReviewerRetry(input.signal);
+  }
+  input.signal?.throwIfAborted();
+  return askSkeptic(candidate, input);
 }
 
 function verdictOutcome(verdict: SkepticVerdict): "ok" | "flagged" | "notes" {
@@ -515,11 +722,13 @@ async function runSkepticCheckpoint(input: SkepticEvaluationInput): Promise<
   if (spec === "off" || input.changedFiles.length === 0) {
     return { kind: "skipped" };
   }
-  const candidates = resolveCandidates(input.modelRegistry, spec, input.failed);
+  const candidates = resolveCandidates(input.modelRegistry, spec).filter(
+    ({ model, thinking }) => !input.failed.has(modelLabel(model, thinking)),
+  );
   const failures: JudgeFailure[] = [];
   for (const candidate of candidates) {
     input.signal?.throwIfAborted();
-    const asked = await askSkeptic(candidate, input);
+    const asked = await askWithRetry(candidate, input);
     input.signal?.throwIfAborted();
     if ("verdict" in asked) {
       return {
@@ -537,17 +746,23 @@ async function runSkepticCheckpoint(input: SkepticEvaluationInput): Promise<
         },
       };
     }
-    input.failed.add(asked.failure.model);
+    if (asked.kind === "permanent") {
+      input.failed.add(asked.failure.model);
+    }
     failures.push(asked.failure);
   }
+  throw reviewerUnavailable(failures);
+}
+
+function reviewerUnavailable(failures: JudgeFailure[]): SkepticUnavailableError {
   if (failures.length > 0) {
     const summary = failures
       .map((f) => `Overseer reviewer '${f.model}' failed: ${f.reason}.`)
       .join(" ");
-    throw new SkepticUnavailableError(summary, failures);
+    return new SkepticUnavailableError(summary, failures);
   }
   const reason = "No Overseer reviewer model is available.";
-  throw new SkepticUnavailableError(reason, [], reason);
+  return new SkepticUnavailableError(reason, [], reason);
 }
 
 export function isJudgeDisabled(base: string, launch: Pick<Launch, "overseer">): boolean {

@@ -673,10 +673,14 @@ structural checkpoints stay active. Both commands cancel pending parent reviews.
 3. `google/gemini-3.8-flash:medium`
 4. `google/gemini-4-hydrogen:medium`
 
-An explicit `provider/model[:thinking]` selection uses only that model. Completed reviews count
-toward model usage in the session that requested them. The request passes the full diff (never
-silently sliced client-side; provider context-limit errors fall back across `auto` candidates or
-record `judge-unavailable.json`) and exposes a `report_findings` tool validated with
+An explicit `provider/model[:thinking]` selection uses only that model. After a transient
+failure (such as a dropped stream, invalid JSON, or a schema mismatch), Overseer retries
+the same model once. If that fails, `auto` falls back for that review only. Only permanent
+authentication, permission, or model errors demote a reviewer for the child run or parent session.
+
+Completed reviews count toward model usage in the session that requested them. The request
+passes the full diff (never silently sliced client-side; provider context-limit errors fall
+back across `auto` candidates or record `judge-unavailable.json`) and exposes a `report_findings` tool validated with
 `@earendil-works/pi-schema` (falling back to structured JSON text if the model answers in text).
 `validateGroundedFindings` requires each finding to name a changed `file` and quote at least
 6 characters of changed text in `excerpt` verbatim from one or more consecutive `+` or `-` lines
@@ -709,10 +713,15 @@ commands (reads, searches, tests, local commits) skip the gate. A contradiction 
 constraint must quote both the binding instruction and the offending action. An unauthorized
 protection bypass (such as `gh pr merge --admin`, `gh stack merge --admin`, `git commit --no-verify`,
 `git commit -n`, or `git push --no-verify`) must quote a real bypass flag in the action; it doesn't
-require a separate owner quote.
+require a separate owner quote. Owner chat or standing rules can authorize a bypass for a
+specific repository. If admin merges require green gates, the reviewer blocks `--admin` and
+names the unmet condition when a required check or review is pending or failed, a required
+thread remains unresolved, or another required gate is unmet.
 
 For checks, reviews, and unresolved threads, the reviewer uses the latest evidence for the
-exact PR or run and head commit. On Fitch Pi, a watcher completion can recover a missing
+exact PR or run and head commit. An older merge-queue failure doesn't prevent re-entry when
+newer direct results show all required PR checks passed on that head, unless the owner has
+placed a hold. On Fitch Pi, a watcher completion can recover a missing
 verdict from the session's watcher log, even if the matching start was compacted. The log's
 last-write time determines freshness, not the arrival of a delayed notification. A process
 exit alone doesn't prove checks passed or identify the commit checked.
@@ -728,12 +737,16 @@ The main review happens **before settlement**. The reviewer checks the full inte
 against the assignment, owner instructions, standing rules, and parent guidance. It looks for
 fixes that miss the root cause, unnecessary code or speculative safeguards, weakened tests,
 dropped behavior, bugs, and leftover artifacts. Mid-run review focuses on new hunks and runs
-only after **12 mutating turns or 400 changed diff lines** since the previous review.
+only after **12 mutating turns or 400 changed diff lines** since the previous review. When
+children overlap in a worktree, each review covers only files that child edited. The reviewer
+remembers findings noted, approved, or steered during the run so it can skip repeat reports
+and verify requested fixes.
 
 Each finding must name a changed file and quote at least six characters verbatim from that
-file's diff hunks. Ungrounded findings are discarded. Blocking findings pause the child with
-the file, excerpt, and reason. Non-blocking `overseer-note` messages wake an idle parent as
-a follow-up without pausing the child. `agent_runs inspect` shows review outcomes
+file's diff hunks. Ungrounded findings are discarded. Only blocking findings pause the child
+mid-run, with the file, excerpt, and reason. Overseer combines duplicate non-blocking
+observations and delivers them once in the child's completion notice, without a separate
+wake-up. `agent_runs inspect` shows review outcomes
 (`ok`, `flagged`, `notes`, or `unavailable`) and failed model attempts.
 
 These automatic checks also run with the reviewer off:
@@ -743,7 +756,7 @@ These automatic checks also run with the reviewer off:
 - **Unreadable final diff:** an unacknowledged diff that can't be read before settlement
   pauses the child, for example when Git has pruned a snapshot.
 - **Unrequested local CI:** running `npm run ci`, `pnpm ci`, `yarn ci`, or `make ci` without
-  being asked sends the same non-blocking heads-up.
+  being asked sends an immediate non-blocking heads-up, like a parent-action note.
 
 Optional structural checkpoints add a `shape_check` pause on the first turn that changes the
 worktree and a `final_diff` pause for changes since the last approval, even if the reviewer

@@ -100,6 +100,26 @@ function makeRegistry(
   };
 }
 
+function reviewPush(
+  modelRegistry: SkepticModelRegistry,
+  failed: Set<string>,
+  signal?: AbortSignal,
+) {
+  return evaluateParentAction({
+    modelRegistry,
+    judgeSpec: "auto",
+    failed,
+    context: {
+      ownerConversation: "[Owner]\nPush the branch.",
+      ownerTexts: ["Push the branch."],
+      recentAssistantUpdates: [],
+    },
+    evidence: { checks: [], otherVerification: [], peers: [] },
+    action: { kind: "bash", label: "bash", text: "git push origin feature" },
+    signal,
+  });
+}
+
 async function evidencePrompt(
   t: TestContext,
   manager: SessionManager,
@@ -347,8 +367,9 @@ nodeDescribe("parent reviewer verification evidence", () => {
         `NEWEST REVIEW FAILED\n${"failure details\n".repeat(200)}`,
         { isError: true },
       );
-      const prompt = await evidencePrompt(t, manager, "gh pr merge 7 --squash", 2_950);
-      assert.match(prompt, /NEWEST REVIEW FAILED/u);
+      // Leave room for a partial check result after the system prompt and owner policy.
+      const prompt = await evidencePrompt(t, manager, "gh pr merge 7 --squash", 3_230);
+      assert.match(prompt, /NEWEST REVIEW FAILED.*\n\[…\]\n.*failure details/su);
       assert.doesNotMatch(prompt, /OLDER GREEN CHECK/u);
     },
   );
@@ -1463,7 +1484,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
           result: async () => {
             attempts.push(model.id);
             if (attempts.length === 1) {
-              return fakeAssistant([], "error", "First reviewer failed.");
+              return fakeAssistant([], "error", "401 Unauthorized");
             }
             if (attempts.length === 2) {
               started.resolve(options?.signal);
@@ -1594,7 +1615,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     },
   );
 
-  nodeIt("demotes failed automatic reviewers until the reviewer setting changes", async (t) => {
+  nodeIt("demotes unavailable models until the reviewer setting changes", async (t) => {
     const manager = replaySession(t);
     manager.appendMessage({ role: "user", content: "Publish the feature branch.", timestamp: 1 });
     let judge = "auto";
@@ -1615,7 +1636,12 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       makeRegistry([preferred, backup], async (model) => {
         attempts.push(model.id);
         return attempts.length === 1
-          ? fakeAssistant([], "error", "Transient provider error")
+          ? {
+              ...fakeAssistant([], "error", "Request failed"),
+              diagnostics: [
+                { type: "error", timestamp: 0, error: { message: "err", code: "model_not_found" } },
+              ],
+            }
           : fauxAssistantMessage('{"action":"ok","findings":[]}');
       }),
     );
@@ -1750,7 +1776,80 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     );
   }
 
-  nodeIt("falls back from malformed tool arguments and extra-brace JSON text", async () => {
+  nodeIt("retries a dropped stream and limits schema-error fallback to one review", async () => {
+    const primary = makeModel("anthropic", "claude-haiku-5-5");
+    const backup = makeModel("openai", "gpt-6-luna");
+    const failed = new Set<string>();
+    const attempts: string[] = [];
+    const registry = makeRegistry([primary, backup], async (model) => {
+      attempts.push(model.id);
+      if (attempts.length === 1) {
+        return fakeAssistant([], "error", "Anthropic stream ended before message_stop");
+      }
+      if (attempts.length === 3 || attempts.length === 4) {
+        return fauxAssistantMessage('{"action":"ok"}');
+      }
+      return fauxAssistantMessage('{"action":"ok","findings":[]}');
+    });
+    assert.equal((await reviewPush(registry, failed)).kind, "verdict");
+    assert.deepEqual(attempts, [primary.id, primary.id]);
+    assert.equal(failed.size, 0);
+    assert.equal((await reviewPush(registry, failed)).kind, "verdict");
+    assert.deepEqual(attempts.slice(2), [primary.id, primary.id, backup.id]);
+    assert.equal(failed.size, 0);
+    assert.equal((await reviewPush(registry, failed)).kind, "verdict");
+    assert.deepEqual(attempts.slice(5), [primary.id]);
+  });
+
+  nodeIt("cancels a pending network retry without demoting the reviewer", async () => {
+    const controller = new AbortController();
+    const failed = new Set<string>();
+    let attempts = 0;
+    const registry = makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async () => {
+      attempts += 1;
+      setImmediate(() => controller.abort());
+      return fakeAssistant([], "error", "socket hang up");
+    });
+    assert.deepEqual(await reviewPush(registry, failed, controller.signal), { kind: "aborted" });
+    assert.equal(attempts, 1);
+    assert.equal(failed.size, 0);
+  });
+
+  nodeIt("surfaces unexpected stream exceptions without retry or fallback", async () => {
+    const failed = new Set<string>();
+    const attempts: string[] = [];
+    const registry = makeRegistry(
+      [makeModel("anthropic", "claude-haiku-5-5"), makeModel("openai", "gpt-6-luna")],
+      async (model) => {
+        attempts.push(model.id);
+        throw new TypeError("stream implementation error");
+      },
+    );
+    const outcome = await reviewPush(registry, failed);
+    assert.equal(outcome.kind, "unavailable");
+    assert.match(outcome.error, /stream implementation error/u);
+    assert.deepEqual(attempts, ["claude-haiku-5-5"]);
+    assert.equal(failed.size, 0);
+  });
+
+  nodeIt("demotes an OAuth failure before trying the next reviewer without retrying", async () => {
+    const primary = makeModel("anthropic", "claude-haiku-5-5");
+    const backup = makeModel("openai", "gpt-6-luna");
+    const failed = new Set<string>();
+    const attempts: string[] = [];
+    const registry = makeRegistry([primary, backup], async (model) => {
+      attempts.push(model.id);
+      if (model === primary) {
+        return fakeAssistant([], "error", "OAuth refresh failed: invalid_grant");
+      }
+      assert.deepEqual([...failed], ["anthropic/claude-haiku-5-5:medium"]);
+      return fauxAssistantMessage('{"action":"ok","findings":[]}');
+    });
+    assert.equal((await reviewPush(registry, failed)).kind, "verdict");
+    assert.deepEqual(attempts, [primary.id, backup.id]);
+  });
+
+  nodeIt("retries malformed tool arguments and extra-brace JSON text before fallback", async () => {
     const haiku = {
       ...makeModel("anthropic", "claude-haiku-5-5"),
       api: "anthropic-messages",
@@ -1800,6 +1899,8 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     assert.equal(outcome.verdict.model, "openai/gpt-6-luna:medium");
     assert.deepEqual(attempts, [
       "anthropic/claude-haiku-5-5",
+      "anthropic/claude-haiku-5-5",
+      "cloudflare-ai-gateway/gpt-6-luna",
       "cloudflare-ai-gateway/gpt-6-luna",
       "openai/gpt-6-luna",
     ]);
@@ -2053,6 +2154,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         ),
         fauxAssistantMessage("I will narrow the scope."),
         fakeAssistant([], "error", "gateway down"),
+        fakeAssistant([], "error", "gateway down"),
       ]);
 
       const toolCall = native.extensions[0]?.handlers.get("tool_call")?.[0];
@@ -2092,8 +2194,8 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       assert.equal(failOpen, undefined);
       assert.equal(
         native.faux.state.callCount,
-        3,
-        "the shell review attempted the unavailable model",
+        4,
+        "the shell review retried the unavailable model once",
       );
     },
   );
@@ -2298,6 +2400,19 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         /`git commit --no-verify`, `git commit -n`, or `git push --no-verify`/u,
       );
       assert.doesNotMatch(systemPrompt, /`git push -n`/u);
+      assert.match(
+        systemPrompt,
+        /`bypass_protection`.*`\[Owner\]` chat or Standing rules.*target repo/u,
+      );
+      assert.match(
+        systemPrompt,
+        /conditional.*`--admin`.*failed or pending required checks.*unmet required reviews or gates.*unresolved required threads.*proposed head/iu,
+      );
+      assert.match(systemPrompt, /block as `bypass_protection`.*name the unmet gate/iu);
+      assert.match(
+        systemPrompt,
+        /newer direct evidence.*all required PR head checks passed.*exact proposed head.*older merge-queue ejection.*re-entering the queue.*owner hold/iu,
+      );
       assert.match(seenPrompt, /\[Owner answered ask_question\]/u);
       assert.match(seenPrompt, /Recent parent updates since last owner turn/u);
       assert.equal(blocked.block, true);

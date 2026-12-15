@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
-import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
 import type { TurnEndEvent, UsageRecord } from "@earendil-works/pi-coding-agent";
 import {
@@ -41,7 +41,11 @@ import {
   validateGroundedFindings,
   type SkepticModelRegistry,
 } from "../../src/agent/overseer-skeptic.ts";
-import { OverseerSentinel, readOverseerNotes } from "../../src/agent/overseer-sentinel.ts";
+import {
+  OverseerSentinel,
+  readFinalNotes,
+  readOverseerNotes,
+} from "../../src/agent/overseer-sentinel.ts";
 import { ReviewWorktrees } from "../../src/agent/overseer-worktree.ts";
 import {
   activeOverseer,
@@ -596,7 +600,17 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
             return fakeAssistant("", "error", "rate limited");
           }
           if (model === directHaiku) {
-            return streamMalformedAnthropicVerdict(directHaiku, context, "report_findings");
+            const response = await streamMalformedAnthropicVerdict(
+              directHaiku,
+              context,
+              "report_findings",
+            );
+            const call = response.content[0];
+            assert.ok(call?.type === "toolCall" && call.argumentsError !== undefined);
+            return {
+              ...response,
+              content: [{ ...call, argumentsError: `${call.argumentsError} 401 unauthorized` }],
+            };
           }
           if (model === gatewayLuna) {
             return malformed;
@@ -646,9 +660,16 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
     );
     assert.match(systemPrompt, /deletions.*excluding diff markers.*context lines/iu);
     assert.match(systemPrompt, /concrete failure or violated constraint in `why`/u);
+    assert.match(
+      systemPrompt,
+      /Mid-run.*blocking: true.*Save non-blocking observations for settlement/u,
+    );
     assert.deepEqual(asked, [
       "cloudflare-ai-gateway/claude-haiku-5-5",
+      "cloudflare-ai-gateway/claude-haiku-5-5",
       "anthropic/claude-haiku-5-5",
+      "anthropic/claude-haiku-5-5",
+      "cloudflare-ai-gateway/gpt-6-luna",
       "cloudflare-ai-gateway/gpt-6-luna",
       "openai/gpt-6-luna",
     ]);
@@ -656,24 +677,20 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
     assert.equal(outcome.verdict.blocking.length, 1);
     assert.equal(outcome.checkpoint.outcome, "flagged");
     assert.equal(outcome.checkpoint.failed?.length, 3);
-    assert.equal(recorded.length, 3, "count malformed completions but skip transport errors");
-    assert.deepEqual(recorded[1], {
+    assert.equal(recorded.length, 5, "count malformed completions but skip transport errors");
+    assert.deepEqual(recorded[2], {
       kind: "overseer_skeptic",
       provider: "cloudflare-ai-gateway",
       model: "gpt-6-luna-actual",
       usage: malformed.usage,
     });
     assert.equal(outcome.checkpoint.failed[0]?.reason, "rate limited");
-    assert.match(outcome.checkpoint.failed[1]?.reason ?? "", /Received arguments:/u);
-    assert.equal(outcome.checkpoint.failed[2]?.reason, "response did not contain valid JSON");
-    assert.deepEqual(
-      [...failed],
-      [
-        "cloudflare-ai-gateway/claude-haiku-5-5:medium",
-        "anthropic/claude-haiku-5-5:medium",
-        "cloudflare-ai-gateway/gpt-6-luna:medium",
-      ],
+    assert.match(
+      outcome.checkpoint.failed[1]?.reason ?? "",
+      /Received arguments:[\s\S]*401 unauthorized/u,
     );
+    assert.equal(outcome.checkpoint.failed[2]?.reason, "response did not contain valid JSON");
+    assert.deepEqual([...failed], [], "transient errors only affect this checkpoint");
   });
 
   nodeIt(
@@ -934,14 +951,10 @@ nodeDescribe("overseer controller & owner context", () => {
 });
 
 async function waitForEscalation(escFile: string): Promise<Escalation> {
-  for (let i = 0; i < 50; i++) {
-    const esc = read(escFile, escalationSchema);
-    if (esc !== undefined) {
-      return esc;
-    }
-    await delay(20);
-  }
-  throw new Error(`Timed out waiting for escalation at ${escFile}`);
+  await waitFor(() => fs.existsSync(escFile), `escalation at ${escFile}`);
+  const escalation = read(escFile, escalationSchema);
+  assert.ok(escalation);
+  return escalation;
 }
 
 function assertScorecardContext(prompt: string): void {
@@ -1111,15 +1124,54 @@ nodeDescribe("overseer sentinel checkpoints", () => {
     },
   );
 
-  nodeIt("tries a failed automatic child judge last for the rest of that run only", async (t) => {
+  nodeIt(
+    "retries a dropped stream once, falls back, then starts the next checkpoint with the primary",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const { base, launch, context, beforeSettle } = await startSentinel(t, repo);
+      const primary = makeModel("anthropic", "claude-haiku-5-5");
+      const fallback = makeModel("openai", "gpt-6-luna");
+      const attempts: string[] = [];
+      Object.assign(
+        context.modelRegistry,
+        makeStreamRegistry([primary, fallback], async (model) => {
+          attempts.push(model.id);
+          if (attempts.length === 1) {
+            throw new Error("socket reset");
+          }
+          if (attempts.length === 2) {
+            return fakeAssistant("", "error", "stream ended before message_stop");
+          }
+          return fakeAssistant('{"action":"ok","findings":[]}');
+        }),
+      );
+      for (const line of ["first", "second"]) {
+        fs.writeFileSync(path.join(repo, "edit.txt"), line);
+        await beforeSettle(settleEvent, context);
+      }
+      assert.deepEqual(attempts, [primary.id, primary.id, fallback.id, primary.id]);
+      assert.deepEqual(
+        readJudgeCheckpoints(base, launch.id).map((c) => c.failed?.length),
+        [1, undefined],
+      );
+    },
+  );
+
+  nodeIt("immediately skips an unauthorized reviewer for this run only", async (t) => {
     const repo = initGitRepo(t);
     const preferred = makeModel("anthropic", "claude-haiku-5-5");
     const fallback = makeModel("openai", "gpt-6-luna");
     const attempts: string[] = [];
     const registry = makeStreamRegistry([preferred, fallback], async (model) => {
       attempts.push(model.id);
-      return attempts.length === 1 || attempts.length === 4
-        ? fakeAssistant("", "error", "provider temporarily unavailable")
+      if (attempts.length === 1) {
+        return {
+          ...fakeAssistant("", "error", "Request failed"),
+          diagnostics: [{ type: "error", timestamp: 0, error: { message: "err", code: 401 } }],
+        };
+      }
+      return attempts.length === 4
+        ? fakeAssistant("", "error", "invalid_grant: refresh token expired")
         : fakeAssistant('{"action":"ok","findings":[]}');
     });
     const first = await startSentinel(t, repo);
@@ -1132,11 +1184,12 @@ nodeDescribe("overseer sentinel checkpoints", () => {
     await check(first, "second\n");
     assert.deepEqual(attempts, [preferred.id, fallback.id, fallback.id]);
     await check(first, "third\n");
-    assert.deepEqual(attempts.slice(3), [fallback.id, preferred.id]);
+    assert.deepEqual(attempts.slice(3), [fallback.id]);
+    assert.equal(readJudgeCheckpoints(first.base, first.launch.id).at(-1)?.outcome, "unavailable");
     const next = await startSentinel(t, repo);
     Object.assign(next.context.modelRegistry, registry);
     await check(next, "new run\n");
-    assert.deepEqual(attempts.slice(5), [preferred.id]);
+    assert.deepEqual(attempts.slice(4), [preferred.id]);
   });
 
   nodeIt("snapshots only mutations in nested calls and background command starts", async (t) => {
@@ -1330,7 +1383,7 @@ cat
   );
 
   nodeIt(
-    "pauses once for early shape check on substantive edits, skips final_diff when unchanged, and publishes non-blocking notes",
+    "pauses once for early shape check on substantive edits, skips final_diff when unchanged, and discards pending completion notes on steer",
     async (t) => {
       const repo = initGitRepo(t);
       const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-sent-"));
@@ -1463,7 +1516,7 @@ cat
       assertScorecardContext(mid);
       assert.match(mid, /## Incremental review focus[\s\S]*\+The app returns ten/u);
 
-      // New change + final settle -> runs skeptic (emits non-blocking note) and pauses for final_diff!
+      // Save the note for completion while the final structural pause is still open.
       fs.writeFileSync(
         path.join(repo, "src", "follow.ts"),
         `export const extraTimeout = 9999;\n${"// reviewed implementation line\n".repeat(125)}`,
@@ -1481,7 +1534,8 @@ cat
       assert.match(final, /#2 skeptic approved/u);
       assert.match(final, /## Incremental review focus[\s\S]*\+export const extraTimeout/u);
 
-      const notes = readOverseerNotes(base, launch.id);
+      assert.deepEqual(readOverseerNotes(base, launch.id), []);
+      const notes = readFinalNotes(base, launch.id);
       assert.equal(notes.length, 1);
       assert.equal(notes[0]?.findings[0]?.file, "src/follow.ts");
 
@@ -1490,6 +1544,7 @@ cat
         prompt: "Remove extraTimeout",
       });
       assert.deepEqual(await finalPromise, { continue: true });
+      assert.deepEqual(readFinalNotes(base, launch.id), []);
       assert.equal(corrections.length, 1);
 
       assert.equal(readJudgeCheckpoints(base, launch.id).length, 3);
@@ -1507,6 +1562,7 @@ cat
       assert.equal((await waitForEscalation(escFile)).kind, "final_diff");
       resolveActiveEscalation(base, launch, "approved");
       assert.equal(await approvedFinal, undefined);
+      assert.deepEqual(readFinalNotes(base, launch.id), []);
 
       // The approved large focus is no longer the line baseline. An unavailable reviewer
       // consumes its attempt, but never stands in for a verdict at settlement.
@@ -1517,7 +1573,7 @@ cat
         await turnEnd(makeTurnEvent("write"), native.context);
         assert.equal(
           prompts.length,
-          beforeRetry + Math.floor(turn / 12),
+          beforeRetry + 2 * Math.floor(turn / 12),
           `attempt cadence on turn ${turn}`,
         );
       }
@@ -1526,7 +1582,7 @@ cat
       assert.equal((await waitForEscalation(escFile)).kind, "final_diff");
       assert.equal(
         prompts.length,
-        beforeRetry + 2,
+        beforeRetry + 4,
         "settlement retried despite the recent failed attempt",
       );
       resolveActiveEscalation(base, launch, "approved");
@@ -2061,7 +2117,8 @@ cat
       assert.equal(await beforeSettle(settleEvent, native.context), undefined);
       assert.equal(skepticCalls, 1);
       assert.equal(fs.existsSync(escFile), false);
-      assert.equal(readOverseerNotes(base, launch.id).length, 1);
+      assert.deepEqual(readOverseerNotes(base, launch.id), []);
+      assert.equal(readFinalNotes(base, launch.id).length, 1);
 
       // When the skeptic DOES report a grounded blocking finding at settlement, it pauses with kind: "skeptic".
       blockNext = true;
@@ -2072,6 +2129,7 @@ cat
       assert.equal(esc.findings?.length, 1);
       resolveActiveEscalation(base, launch, "approved");
       assert.equal(await blockingSettle, undefined);
+      assert.deepEqual(readFinalNotes(base, launch.id), []);
       assert.equal(skepticCalls, 2);
     },
   );
@@ -2320,6 +2378,395 @@ function captureReviewPrompts(
   );
   return prompts;
 }
+
+nodeIt(
+  "shared checkout reviews scope both patches to successful edits and skip sibling-only changes",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, launch, context, toolResult, beforeSettle } = await startSentinel(
+      t,
+      path.join(repo, "src"),
+    );
+    const sibling = makeLaunch(base, repo, { id: "sibling" });
+    write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+    const prompts = captureReviewPrompts(context);
+    const edit = async (
+      toolName: string,
+      input: Record<string, unknown>,
+      details?: unknown,
+      isError = false,
+    ) =>
+      toolResult(
+        {
+          type: "tool_result",
+          toolName,
+          toolCallId: toolName,
+          input,
+          content: [],
+          details,
+          isError,
+        },
+        context,
+      );
+    const siblingPath = path.join(repo, "sibling.ts");
+    fs.writeFileSync(siblingPath, "foreign change\n");
+    await edit("write", { path: "../sibling.ts" }, undefined, true);
+    await edit("replace_text", { files: [{ path: "../sibling.ts" }], preview: true });
+    await beforeSettle(settleEvent, context);
+    assert.match(prompts[0] ?? "", /Shared worktree: another sibling[\s\S]*\+foreign change/u);
+
+    const names = ["first.ts", "second file.ts", "third.ts", "fourth.ts", "fifth.ts"];
+    for (const name of names) {
+      fs.writeFileSync(path.join(repo, "src", name), `owned ${name}\n`);
+    }
+    await edit("edit", { path: "./first.ts" });
+    await edit("write", { path: path.join(repo, "src", "second file.ts") });
+    await edit("replace_text", { files: [{ path: "third.ts" }] });
+    await edit("write_files", {}, { modifiedFiles: ["fourth.ts"] });
+    await edit("apply_patch", {
+      input: "*** Begin Patch\n*** Add File: fifth.ts\n+owned fifth.ts\n*** End Patch",
+    });
+    write(path.join(runDirectory(base, sibling.id), "result.json"), {
+      id: sibling.id,
+      owner: sibling.owner,
+      status: "completed",
+      endedAt: launch.createdAt + 1,
+    });
+    await beforeSettle(settleEvent, context);
+    const scoped = prompts[1] ?? "";
+    assert.match(scoped, /Shared worktree: diff is scoped to the 5 file/u);
+    assert.doesNotMatch(scoped, /sibling\.ts|foreign change/u);
+    for (const name of names) {
+      assert.ok(scoped.includes(`diff --git a/src/${name} b/src/${name}\n`), name);
+      assert.ok(scoped.includes(`+owned ${name}\n`), name);
+      fs.rmSync(path.join(repo, "src", name));
+    }
+    fs.writeFileSync(siblingPath, "only sibling changed\n");
+    await beforeSettle(settleEvent, context);
+    assert.equal(prompts.length, 2);
+  },
+);
+
+nodeIt(
+  "shared reviews distinguish confirmed edits from codegen and concurrent sibling writes during shell turns",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, context, toolResult, turnEnd, beforeSettle } = await startSentinel(t, repo);
+    const sibling = makeLaunch(base, repo, { id: "sibling" });
+    write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+    const prompts = captureReviewPrompts(context);
+    const tool = async (toolName: string, input: Record<string, unknown>) => {
+      await toolResult(
+        {
+          type: "tool_result",
+          toolName,
+          toolCallId: toolName,
+          input,
+          content: [],
+          details: undefined,
+          isError: false,
+        },
+        context,
+      );
+      await turnEnd(makeTurnEvent(toolName), context);
+    };
+
+    // The sibling's file also matches the child's path if Git interprets it as a glob.
+    fs.writeFileSync(path.join(repo, "a1.ts"), "sibling edit\n");
+    fs.writeFileSync(path.join(repo, "own.ts"), "confirmed change\n");
+    await tool("edit", { path: "own.ts" });
+    fs.writeFileSync(path.join(repo, "a[1].ts"), "explicit edit\n");
+    await tool("edit", { path: "a[1].ts" });
+    fs.writeFileSync(path.join(repo, "concurrent.ts"), "other child\n");
+    execFileSync(process.execPath, ["--version"], { cwd: repo });
+    await tool("bash", { command: "node --version" });
+    const codegen = "require('node:fs').writeFileSync('generated.txt', 'generated content\\n')";
+    execFileSync(process.execPath, ["-e", codegen], { cwd: repo });
+    await tool("bash", { command: `node -e "${codegen}"` });
+    await beforeSettle(settleEvent, context);
+
+    const prompt = prompts[0] ?? "";
+    assert.match(
+      prompt,
+      /## Changed files\na\[1\]\.ts, concurrent\.ts, generated\.txt, own\.ts\n/u,
+    );
+    assert.match(prompt, /confirmed edits by this child: own\.ts, a\[1\]\.ts\. /u);
+    assert.match(
+      prompt,
+      /shell turns \(concurrent\.ts, generated\.txt\) may include concurrent sibling edits; ignore unrelated changes/u,
+    );
+    assert.match(prompt, /\+other child/u);
+    assert.match(prompt, /\+explicit edit/u);
+    assert.match(prompt, /\+generated content/u);
+    assert.doesNotMatch(prompt, /a1\.ts|\+sibling edit/u);
+
+    fs.appendFileSync(path.join(repo, "generated.txt"), "manual correction\n");
+    await tool("edit", { path: "generated.txt" });
+    fs.appendFileSync(path.join(repo, "own.ts"), "formatted\n");
+    await tool("bash", { command: "format own.ts" });
+    await beforeSettle(settleEvent, context);
+    const updated = prompts[1] ?? "";
+    assert.match(updated, /confirmed edits by this child: own\.ts, a\[1\]\.ts, generated\.txt\. /u);
+    assert.match(updated, /shell turns \(concurrent\.ts\) may include concurrent sibling edits/u);
+  },
+);
+
+nodeIt(
+  "a lost shell-turn baseline keeps generated files visible under the shared-worktree warning",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, context, toolResult, turnEnd, beforeSettle } = await startSentinel(t, repo);
+    const sibling = makeLaunch(base, repo, { id: "sibling" });
+    write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+    const prompts = captureReviewPrompts(context);
+    fs.writeFileSync(path.join(repo, "own.ts"), "explicit edit\n");
+    await toolResult(
+      {
+        type: "tool_result",
+        toolName: "write",
+        toolCallId: "own",
+        input: { path: "own.ts" },
+        content: [],
+        details: undefined,
+        isError: false,
+      },
+      context,
+    );
+    await turnEnd(makeTurnEvent("write"), context);
+    // Prune the temporary snapshot while keeping the committed entry tree available.
+    execFileSync("git", ["prune", "--expire=now"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "output.txt"), "generated file\n");
+    await toolResult(
+      {
+        type: "tool_result",
+        toolName: "background_command",
+        toolCallId: "build",
+        parentToolCallId: "script",
+        input: { action: "start", command: "codegen" },
+        content: [],
+        details: undefined,
+        isError: false,
+      },
+      context,
+    );
+    await turnEnd(makeTurnEvent("codemode"), context);
+    await beforeSettle(settleEvent, context);
+    assert.match(prompts[0] ?? "", /Shared worktree: another sibling[\s\S]*\+generated file/u);
+  },
+);
+
+nodeIt(
+  "same-root continuations and earlier isolated runs do not hide generated worktree files",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, launch, context, toolResult, beforeSettle } = await startSentinel(t, repo);
+    const prompts = captureReviewPrompts(context);
+    const earlier = makeLaunch(base, repo, { id: "earlier", createdAt: launch.createdAt - 100 });
+    write(path.join(runDirectory(base, earlier.id), "launch.json"), earlier);
+    write(path.join(runDirectory(base, earlier.id), "result.json"), {
+      id: earlier.id,
+      owner: earlier.owner,
+      status: "completed",
+      endedAt: launch.createdAt - 1,
+    });
+    const sameRoot = makeLaunch(base, repo, { id: "continued", rootId: launch.rootId });
+    write(path.join(runDirectory(base, sameRoot.id), "launch.json"), sameRoot);
+    fs.writeFileSync(path.join(repo, "own.ts"), "child edit\n");
+    fs.writeFileSync(path.join(repo, "generated.ts"), "bash artifact\n");
+    await toolResult(
+      {
+        type: "tool_result",
+        toolName: "write",
+        toolCallId: "write",
+        input: { path: "own.ts" },
+        content: [],
+        details: undefined,
+        isError: false,
+      },
+      context,
+    );
+    await beforeSettle(settleEvent, context);
+    assert.doesNotMatch(prompts[0] ?? "", /Shared worktree/u);
+    assert.match(prompts[0] ?? "", /generated\.ts, own\.ts[\s\S]*\+bash artifact/u);
+  },
+);
+
+nodeIt(
+  "PR-base reviews exclude earlier sibling commits as well as sibling edits in incremental focus",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+    git("branch", "stack-base");
+    git("switch", "-qc", "feature");
+    git("config", "branch.feature.gh-merge-base", "stack-base");
+    fs.writeFileSync(path.join(repo, "src/app.ts"), "previous sibling\n");
+    git("commit", "-qam", "Sibling commit");
+    const { base, launch, context, toolResult, beforeSettle } = await startSentinel(t, repo);
+    const sibling = makeLaunch(base, path.join(repo, "src"), {
+      id: "prior",
+      createdAt: launch.createdAt - 100,
+    });
+    const dir = runDirectory(base, sibling.id);
+    write(path.join(dir, "launch.json"), sibling);
+    write(path.join(dir, "result.json"), {
+      id: sibling.id,
+      owner: sibling.owner,
+      status: "completed",
+      endedAt: launch.createdAt - 1,
+    });
+    fs.writeFileSync(path.join(repo, "src/app.ts"), "later sibling\n");
+    fs.writeFileSync(path.join(repo, "own.ts"), "owned line\n");
+    await toolResult(
+      {
+        type: "tool_result",
+        toolName: "write",
+        toolCallId: "write",
+        input: { path: "own.ts" },
+        content: [],
+        details: undefined,
+        isError: false,
+      },
+      context,
+    );
+    const prompts = captureReviewPrompts(context);
+    await beforeSettle(settleEvent, context);
+    assert.match(
+      prompts[0] ?? "",
+      /Shared worktree: diff is scoped to the 1 file[\s\S]*\+owned line/u,
+    );
+    assert.doesNotMatch(prompts[0] ?? "", /previous sibling|later sibling|src\/app\.ts/u);
+  },
+);
+
+nodeIt(
+  "mid-run observations wake nobody; unresolved notes reach completion once, excluding approved hunks",
+  { timeout: 10_000 },
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, launch, context, turnEnd, beforeSettle, escFile } = await startSentinel(t, repo);
+    const dir = runDirectory(base, launch.id);
+    write(path.join(dir, "launch.json"), launch);
+    const file = "src/app.ts";
+    const unresolved = finding(file, "export const timeout = 60_000;", false);
+    const approved = finding(file, "export const retries = 0;");
+    let calls = 0;
+    const prompts = captureReviewPrompts(context, () => {
+      calls += 1;
+      if (calls === 1) {
+        return [unresolved, { ...approved, blocking: false }];
+      }
+      const repeated = { ...unresolved, kind: "intent_drift", excerpt: "const timeout = 60_000" };
+      return calls === 2
+        ? [repeated, approved]
+        : [repeated, { ...approved, blocking: false, kind: "dropped_behavior" }];
+    });
+    const app = path.join(repo, file);
+    fs.writeFileSync(app, `${unresolved.excerpt}\n${approved.excerpt}\n${"// line\n".repeat(400)}`);
+    await turnEnd(makeTurnEvent("write"), context);
+    assert.match(prompts[0] ?? "", /Mid-run/u);
+    assert.deepEqual(readOverseerNotes(base, launch.id), []);
+    assert.deepEqual(readFinalNotes(base, launch.id), []);
+    assert.deepEqual(notifications(context, base, launch.owner).notices, []);
+    fs.appendFileSync(app, "// extra\n".repeat(400));
+    const pending = Promise.resolve(turnEnd(makeTurnEvent("write"), context));
+    const pause = await waitForEscalation(escFile);
+    assert.equal(pause.findings?.[0]?.excerpt, approved.excerpt);
+    resolveActiveEscalation(base, launch, "approved");
+    await pending;
+    assert.match(
+      prompts[1] ?? "",
+      /## Prior reviewer findings in this run[\s\S]*#1 observed \[bug\] src\/app.ts/u,
+    );
+    assert.deepEqual(
+      readJudgeCheckpoints(base, launch.id).map((c) =>
+        c.outcome === "unavailable" ? -1 : c.noteCount,
+      ),
+      [2, 0],
+    );
+    await beforeSettle(settleEvent, context);
+    assert.match(prompts[2] ?? "", /at settlement, report if still unresolved/u);
+    assert.match(prompts[2] ?? "", /#2 approved \[bug\].*export const retries = 0;/u);
+    assert.deepEqual(
+      readFinalNotes(base, launch.id).flatMap((group) => group.findings.map((f) => f.excerpt)),
+      ["const timeout = 60_000"],
+    );
+    assert.deepEqual(notifications(context, base, launch.owner).notices, []);
+    write(path.join(dir, "result.json"), {
+      id: launch.id,
+      owner: launch.owner,
+      status: "completed",
+      endedAt: Date.now(),
+    });
+    const { notices } = notifications(context, base, launch.owner);
+    assert.deepEqual(
+      notices.map((n) => n.message.customType),
+      ["agent-completion"],
+    );
+    const content = notices[0]?.message.content;
+    assert.ok(typeof content === "string");
+    assert.match(content, /Overseer review notes[\s\S]*const timeout = 60_000/u);
+    assert.doesNotMatch(content, /retries = 0/u);
+    writeLiveOverseer(base, { enabled: true, judge: "off" });
+    const disabled = notifications(context, base, launch.owner).notices[0]?.message.content;
+    assert.ok(typeof disabled === "string");
+    assert.doesNotMatch(disabled, /Overseer review notes/u);
+    await beforeSettle(settleEvent, context);
+    assert.deepEqual(readFinalNotes(base, launch.id), []);
+  },
+);
+
+nodeIt(
+  "a queued turn invalidates pending settlement notes, even when the next diff is empty",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, launch, context, turnEnd, beforeSettle } = await startSentinel(t, repo);
+    const note = finding("extra.ts", "export const stray = true;", false);
+    const prompts = captureReviewPrompts(context, () => [note]);
+    const extra = path.join(repo, note.file);
+    fs.writeFileSync(extra, `${note.excerpt}\n`);
+    await beforeSettle(settleEvent, context);
+    assert.equal(readFinalNotes(base, launch.id).length, 1);
+    await turnEnd(makeTurnEvent("read"), context);
+    assert.deepEqual(readFinalNotes(base, launch.id), []);
+    await beforeSettle(settleEvent, context);
+    assert.equal(prompts.length, 2, "the undelivered verdict was not reused");
+    assert.equal(readFinalNotes(base, launch.id).length, 1);
+    fs.rmSync(extra);
+    await turnEnd(makeTurnEvent("bash"), context);
+    await beforeSettle(settleEvent, context);
+    assert.equal(prompts.length, 2, "the revert left no diff for the reviewer");
+    assert.deepEqual(readFinalNotes(base, launch.id), []);
+  },
+);
+
+nodeIt(
+  "steering rechecks the blocker and keeps an unresolved companion note eligible for settlement",
+  { timeout: 10_000 },
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, launch, context, beforeSettle, escFile } = await startSentinel(t, repo, {
+      queueCorrections: () => undefined,
+    });
+    const blocker = finding("src/app.ts", "export const broken = true;");
+    const note = finding("src/app.ts", "export const timeout = 1;", false);
+    const prompts = captureReviewPrompts(context, () => [blocker, note]);
+    const app = path.join(repo, blocker.file);
+    fs.writeFileSync(app, `${blocker.excerpt}\n${note.excerpt}\n`);
+    for (const id of ["fix", "try-again"]) {
+      const pending = Promise.resolve(beforeSettle(settleEvent, context));
+      const pause = await waitForEscalation(escFile);
+      assert.equal(pause.findings?.[0]?.excerpt, blocker.excerpt);
+      assert.equal(readFinalNotes(base, launch.id)[0]?.findings[0]?.excerpt, note.excerpt);
+      resolveActiveEscalation(base, launch, "steered", { id, prompt: "Remove broken." });
+      assert.deepEqual(await pending, { continue: true });
+      assert.deepEqual(readFinalNotes(base, launch.id), []);
+    }
+    assert.match(prompts[1] ?? "", /#1 steered \[bug\].*export const broken/u);
+    fs.writeFileSync(app, `${note.excerpt}\n`);
+    assert.equal(await beforeSettle(settleEvent, context), undefined);
+    assert.equal(readFinalNotes(base, launch.id)[0]?.findings[0]?.excerpt, note.excerpt);
+  },
+);
 
 nodeIt(
   "a steer rejects the exact tree until the child fixes it, even with the reviewer off",

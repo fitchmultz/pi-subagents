@@ -156,7 +156,7 @@ function trimmed(value: string | undefined): string | undefined {
   return s !== undefined && s.length > 0 ? s : undefined;
 }
 
-function safeRealpath(target: string): string {
+export function safeRealpath(target: string): string {
   try {
     return fs.realpathSync.native(target);
   } catch {
@@ -388,16 +388,29 @@ function isUnreadableDelta(from: TreeSnapshot, to: TreeSnapshot): boolean {
   );
 }
 
-async function runTreeDiff(input: {
-  readonly cwd: string;
-  readonly top: string;
-  readonly fromTree: string;
-  readonly toTree: string;
+interface DiffOptions {
   readonly excerptLimit: number;
   readonly signal: AbortSignal;
-}): Promise<TreeDelta> {
-  const { cwd, top, fromTree, toTree, excerptLimit, signal } = input;
-  const names = await git(top, [...TREE_DIFF, "--name-only", "-z", fromTree, toTree], signal);
+  readonly paths?: readonly string[];
+}
+
+async function runTreeDiff(
+  input: DiffOptions & {
+    readonly cwd: string;
+    readonly top: string;
+    readonly fromTree: string;
+    readonly toTree: string;
+  },
+): Promise<TreeDelta> {
+  const { cwd, top, fromTree, toTree, excerptLimit, signal, paths } = input;
+  const comparison = [fromTree, toTree];
+  if (paths !== undefined) {
+    if (paths.length === 0) {
+      return EMPTY_DELTA;
+    }
+    comparison.push("--", ...paths.map((file) => `:(literal)${file}`));
+  }
+  const names = await git(top, [...TREE_DIFF, "--name-only", "-z", ...comparison], signal);
   if (names === undefined) {
     return UNREADABLE_DELTA;
   }
@@ -405,8 +418,8 @@ async function runTreeDiff(input: {
   if (excerptLimit === 0) {
     return { ...EMPTY_DELTA, files };
   }
-  const stat = await git(top, [...TREE_DIFF, "--numstat", fromTree, toTree], signal);
-  const patch = await runGit(top, [...TREE_DIFF, fromTree, toTree], signal);
+  const stat = await git(top, [...TREE_DIFF, "--numstat", ...comparison], signal);
+  const patch = await runGit(top, [...TREE_DIFF, ...comparison], signal);
   if (patch === undefined || stat === undefined) {
     return UNREADABLE_DELTA;
   }
@@ -438,9 +451,9 @@ export async function diffSnapshots(
   cwd: string,
   from: TreeSnapshot,
   to: TreeSnapshot,
-  { excerptLimit, signal }: { readonly excerptLimit: number; readonly signal: AbortSignal },
+  options: DiffOptions,
 ): Promise<TreeDelta> {
-  signal.throwIfAborted();
+  options.signal.throwIfAborted();
   if (!from.isGit && !to.isGit) {
     return EMPTY_DELTA;
   }
@@ -457,7 +470,6 @@ export async function diffSnapshots(
     top: to.topLevel ?? from.topLevel ?? cwd,
     fromTree,
     toTree,
-    excerptLimit,
-    signal,
+    ...options,
   });
 }
