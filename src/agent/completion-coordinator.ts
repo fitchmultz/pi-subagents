@@ -4,15 +4,13 @@ import type { ExtensionAPI, TurnEndEvent } from "@earendil-works/pi-coding-agent
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
-import { notifications, deliver, flushBuffered, release } from "./notifications.ts";
+import { deliver, flushBuffered, release } from "./notifications.ts";
 import { inspectionReceipt } from "./receipts.ts";
 import type { ToolReply } from "./view.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
 import { subscribeInventory } from "./inventory-events.ts";
-import { observeAlive, type ActorIdentity } from "./process.ts";
-import { actorKey } from "./actor-spawn.ts";
 import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
@@ -31,9 +29,6 @@ export class CompletionCoordinator {
   );
   private inputs: ReadonlySet<string> = new Set();
   private observed = new Map<string, string>();
-  private remoteActors: readonly ActorIdentity[] = [];
-  private readonly observedExits = new Map<string, number>();
-  private checkingActors = false;
   private binding?: AttachmentBinding | undefined;
   private readonly inspections = new Map<string, Inspection[]>();
   private submitted: { id: string; key: string; entryId: string }[] = [];
@@ -96,7 +91,7 @@ export class CompletionCoordinator {
     }
   };
   private readonly recover = (): void => {
-    this.checkRemoteActors();
+    this.watches.checkRemoteActors();
     for (const [file, seen] of this.observed) {
       if (pathStamp(file) !== seen) {
         this.wake();
@@ -107,30 +102,6 @@ export class CompletionCoordinator {
       this.observer.scan();
     }
   };
-  /** A restart can lose the handle that writes exit receipts. A verdict only belongs
-   * to the exact directory, PID and token we observed, even if a scan replaced the list. */
-  private checkRemoteActors(): void {
-    const actors = this.remoteActors;
-    const binding = this.binding;
-    if (actors.length === 0 || this.checkingActors) {
-      return;
-    }
-    this.checkingActors = true;
-    void observeAlive(actors)
-      .then((live) => {
-        if (this.binding === binding) {
-          actors.forEach((claim, index) => {
-            if (live[index] === false) {
-              this.observedExits.set(actorKey(claim), Date.now());
-              this.wake();
-            }
-          });
-        }
-      }, this.wake)
-      .finally(() => {
-        this.checkingActors = false;
-      });
-  }
   readonly scan = (): void => {
     this.schedule.cancelPoll();
     if (this.binding === undefined) {
@@ -151,17 +122,7 @@ export class CompletionCoordinator {
     let showInventory = true;
     let failure: string | undefined;
     try {
-      const { notices, watchPaths, outcome, remoteActors } = notifications(
-        context,
-        base,
-        owner,
-        this.observedExits,
-      );
-      const firstRemote = this.remoteActors.length === 0;
-      this.remoteActors = remoteActors;
-      if (firstRemote) {
-        this.checkRemoteActors();
-      }
+      const { notices, watchPaths, outcome } = this.watches.scan(context, base, owner);
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = outcome.unfinished.length > 0;
@@ -273,8 +234,6 @@ export class CompletionCoordinator {
     this.binding = undefined;
     this.schedule.cancel();
     this.observed.clear();
-    this.remoteActors = [];
-    this.observedExits.clear();
     this.watches.close();
     this.inputs = new Set();
     this.unsubscribeInventory?.();

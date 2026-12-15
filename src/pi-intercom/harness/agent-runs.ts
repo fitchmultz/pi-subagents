@@ -12,7 +12,6 @@ import { prepareHeadlessLaunch } from "../../agent/launch.ts";
 import { assertReasoningChoice } from "../../agent/persistent.ts";
 import {
   hold,
-  notifications,
   release,
   type Completion,
   type CompletionInventory,
@@ -274,6 +273,7 @@ export class ExternalAgentOwner {
   }
 
   private recover(): void {
+    this.watches.checkRemoteActors();
     if (this.statusPublisher.hasStaleState()) {
       this.wake();
       return;
@@ -345,7 +345,7 @@ export class ExternalAgentOwner {
 
   private reconcile(): boolean {
     try {
-      const { notices, awaitedRunIds, watchPaths, outcome } = notifications(
+      const { notices, awaitedRunIds, watchPaths, outcome } = this.watches.scan(
         this.receipts,
         this.base,
         this.owner,

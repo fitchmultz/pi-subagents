@@ -135,7 +135,7 @@ async function executeLast(
     return toolError("Missing 'to' parameter");
   }
   try {
-    const address = peer.devices.address(params.to);
+    const address = peer.devices.destination(params.to);
     if (address?.kind === "remote") {
       return toolError(
         `last is local-only. No history read. Run intercom(${JSON.stringify({ action: "last", to: address.name })}) on ${address.device}.`,

@@ -512,6 +512,7 @@ interface ScanInputs {
   readonly owner: string;
   readonly watchPaths: Set<string>;
   readonly observedExits: ReadonlyMap<string, number> | undefined;
+  readonly retainedExits: Map<string, number>;
 }
 interface Scan extends ScanInputs {
   readonly known: ReadonlyMap<string, Settled>;
@@ -521,9 +522,17 @@ interface Scan extends ScanInputs {
 
 /** Routine scans may prove death immediately, but never wait on a process birth lookup. */
 function observedExit(scan: Scan, claim: ActorIdentity): number | undefined {
-  const exit = exitReceipt(claim.directory, claim)?.at ?? scan.observedExits?.get(actorKey(claim));
-  if (exit !== undefined) {
-    return exit;
+  const receipt = exitReceipt(claim.directory, claim);
+  if (receipt) {
+    return receipt.at;
+  }
+  if (scan.observedExits && scan.observedExits.size > 0) {
+    const key = actorKey(claim);
+    const at = scan.observedExits.get(key);
+    if (at !== undefined) {
+      scan.retainedExits.set(key, at);
+      return at;
+    }
   }
   const local = localActorAlive(claim);
   if (local !== undefined) {
@@ -728,6 +737,7 @@ export interface CompletionInventory {
 interface Reconciliation {
   readonly notices: readonly Completion[];
   readonly remoteActors: readonly ActorIdentity[];
+  readonly retainedExits: Map<string, number>;
   /** A run can switch between waiting on its result and its accounting journal. */
   readonly awaitedRunIds: ReadonlySet<string>;
   readonly watchPaths: ReadonlySet<string>;
@@ -745,8 +755,9 @@ export function notifications(
   const unfinished: Launch[] = [];
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
+  const retainedExits = new Map<string, number>();
   const { runs, awaitedRunIds, failure, remoteActors } = completed(
-    { base, owner, watchPaths, observedExits },
+    { base, owner, watchPaths, observedExits, retainedExits },
     unfinished,
   );
   notices.push(
@@ -787,7 +798,7 @@ export function notifications(
     }
   }
   if (failure) {
-    return { notices, awaitedRunIds, watchPaths, remoteActors, outcome: failure };
+    return { notices, awaitedRunIds, watchPaths, remoteActors, retainedExits, outcome: failure };
   }
   const completedIds = new Set(runs.map((run) => run.id));
   return {
@@ -795,6 +806,7 @@ export function notifications(
     awaitedRunIds,
     watchPaths,
     remoteActors,
+    retainedExits,
     outcome: { kind: "complete", unfinished, completedIds, liveEscalations, liveNotes },
   };
 }

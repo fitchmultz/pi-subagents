@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import path from "node:path";
@@ -19,6 +20,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import * as sdk from "@earendil-works/pi-coding-agent";
+import { localActorAlive } from "../../src/agent/actor-spawn.ts";
+import type { Completion } from "../../src/agent/notifications.ts";
+import { actor, ownIdentity } from "../../src/agent/process.ts";
 import { packageRoot } from "../../src/agent/host.ts";
 import { ParkedChildren } from "../../src/agent/parking.ts";
 import { ownerDirectory, write } from "../../src/agent/storage.ts";
@@ -27,6 +31,7 @@ import { agyPeerId, agyWakeFilePath } from "../../src/pi-intercom/agy/paths.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { ExternalAgentOwner } from "../../src/pi-intercom/harness/agent-runs.ts";
 import { createManagedClaudePeer } from "../../src/pi-intercom/harness/daemon-peers.ts";
 import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
@@ -458,6 +463,90 @@ nodeTest("Claude pins cannot splice replies across a recreated peer", async (t) 
   assert.match(stale.error, /not cached/);
   assert.equal(record(await reader.last(second.peerId)).text, "new response");
 });
+
+nodeTest(
+  "external owner reconciles an admitted child after PID reuse without an exit receipt",
+  { skip: process.platform !== "darwin" && process.platform !== "linux" },
+  async (t) => {
+    const agentDir = isolatedAgent(t);
+    const notices: Completion[] = [];
+    const owner = new ExternalAgentOwner({
+      owner: "claude-recycled",
+      cwd: () => agentDir,
+      deliverNotice: (notice, callbacks) => {
+        notices.push(notice);
+        callbacks.commit();
+        return Promise.resolve();
+      },
+    });
+    const standIn = spawn("/bin/sleep", ["60"], { detached: true, stdio: "ignore" });
+    deferCleanup(t, () => {
+      standIn.kill();
+    });
+    deferCleanup(t, () => owner.close());
+    await once(standIn, "spawn");
+    assert.ok(standIn.pid !== undefined);
+    const live = ownIdentity(standIn.pid);
+    const stale =
+      process.platform === "linux"
+        ? live.identity.replace(/\d+$/, (ticks) => String(BigInt(ticks) - 1n))
+        : live.identity.replace(/\d{4} (\d+)$/, "2000 $1");
+    assert.notEqual(stale, live.identity);
+    const launch = { ...usageLaunch(path.join(agentDir, "child.jsonl")), owner: owner.owner };
+    const dir = path.join(owner.base, launch.id);
+    writeFileSync(launch.sessionFile, "");
+    write(path.join(dir, "launch.json"), launch);
+    write(path.join(dir, "admissions", launch.id + ".json"), {
+      id: launch.id,
+      action: "run",
+      runId: launch.id,
+      at: 1,
+      state: "accepted",
+    });
+    const claimFile = path.join(dir, "actor.lock", "process.json");
+    write(claimFile, { ...live, identity: stale, token: "previous" });
+    utimesSync(claimFile, new Date(0), new Date(0));
+    const claim = actor(owner.base, launch);
+    assert.ok(claim);
+    assert.equal(localActorAlive(claim), undefined);
+    await owner.runs({ action: "list" });
+    owner.scan();
+    assert.equal(owner.hasActiveWork(), true);
+    const notice = await waitFor(() => notices[0], 4000);
+    assert.equal(record(notice.message.details).status, "interrupted");
+    assert.equal(notice.id, launch.id);
+    assert.equal(owner.hasActiveWork(), false);
+    assert.equal(standIn.exitCode, null);
+    assert.equal(standIn.signalCode, null);
+    assert.equal(existsSync(path.join(dir, "result.json")), false);
+    assert.equal(existsSync(path.join(dir, "exit-previous.json")), false);
+    owner.scan();
+    assert.equal(owner.hasActiveWork(), false);
+    assert.equal(notices.length, 1);
+    assert.deepEqual(record(readJson(path.join(owner.base, "claude-receipts.json"))).completions, [
+      launch.id,
+    ]);
+  },
+);
+
+nodeTest(
+  "external last recognizes a configured remote suffix even without a local device",
+  async (t) => {
+    const cwd = isolatedAgent(t);
+    const config = { ...loadConfig(() => undefined), device: undefined, otherDevices: ["there"] };
+    const { peer } = createManagedClaudePeer(config, "remote-only", { cwd });
+    deferCleanup(t, () => peer.close());
+    const active = await peer.ensureConnected();
+    const reads = t.mock.method(active, "last");
+    const result = await peer.executeTool({ action: "last", to: "worker@THERE" }, undefined);
+    assert.equal(result.isError, true);
+    assert.equal(
+      result.content[0]?.text,
+      'last is local-only. No history read. Run intercom({"action":"last","to":"worker"}) on there.',
+    );
+    assert.equal(reads.mock.callCount(), 0);
+  },
+);
 
 nodeTest("external tools refuse remote last and abort local sends during resolution", async (t) => {
   const cwd = isolatedAgent(t);
