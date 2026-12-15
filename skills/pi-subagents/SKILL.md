@@ -15,6 +15,9 @@ loader, role body, chain DSL, or nested delegation.
 
 ## Assignment
 
+Spawn independent assignments as parallel children in one batch, with one
+`delegate` call per assignment.
+
 ```js
 delegate({
   prompt: "Complete assignment with constraints and expected output",
@@ -35,7 +38,7 @@ transcript (which can also reuse a warm prompt cache); never fork across models
 has no native Pi journal to fork; use fresh context.
 A forked child still cannot delegate or ask interactive user questions.
 
-A child can investigate and fix an issue in one assignment. For related work,
+A child can investigate and fix an issue in one assignment. For related follow-ups,
 continue the same child to reuse its conversation. If a report-only child needs
 to edit, wait for completion and use
 `agent_runs({ action: "continue", id, readOnly: false, prompt })`.

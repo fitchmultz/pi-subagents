@@ -15,6 +15,6 @@ export const childToolHelp = {
   resumePersistent:
     "Inherits the settled run's persistent mode. Pass false to select fixed thinking.",
   delegate:
-    "Start a Pi child from a main session. For related follow-ups, continue the same child via agent_runs to reuse its context. Returns a receipt; completion is notified automatically. Do other work or end the turn, don’t poll.",
+    "Start a Pi child from a main session. Spawn independent investigations, edits, or worktrees as parallel children in one batch instead of working serially; for related follow-ups, continue the same child via agent_runs to reuse its context. Returns a receipt; completion is notified automatically. Do other work or end the turn, don’t poll.",
   runs: "Manage your children. Inspect pages by byte offset without interrupting. Continue steers a live child, resumes a checkpoint, or reuses a settled conversation. Only settled runs allow changes to cwd, readOnly, thinking or persistent. Stop requests termination.",
 } as const;

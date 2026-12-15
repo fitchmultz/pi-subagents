@@ -9,6 +9,8 @@ import {
   createProvider,
   fauxAssistantMessage,
   fauxToolCall,
+  getCurrentSystemPrompt,
+  getCurrentTools,
 } from "@earendil-works/pi-ai";
 import {
   createAgentSessionFromServices,
@@ -182,6 +184,35 @@ function writeSettledResult(base: string, launch: Launch): void {
   };
   write(path.join(runDirectory(base, launch.id), "result.json"), result);
 }
+
+nodeTest("delegate and Overseer prompt mains to batch and reuse children", async (t) => {
+  const { session, faux, dispose } = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir: getPiAgentDir(),
+    configure: agents,
+    settings: { subagents: { overseer: { enabled: true, reviewer: "off" } } },
+  });
+  t.after(dispose);
+  let description = "";
+  let prompt = "";
+  faux.setResponses([
+    ({ messages }) => {
+      description =
+        getCurrentTools(messages).find((tool) => tool.name === "delegate")?.description ?? "";
+      prompt = getCurrentSystemPrompt(messages);
+      return fauxAssistantMessage("Done.");
+    },
+  ]);
+  await session.prompt("Plan the work.");
+  assert.match(description, /Spawn independent .* as parallel children in one batch/u);
+  assert.match(description, /continue the same child via agent_runs to reuse its context/u);
+  assert.match(description, /completion is notified automatically.*don’t poll/u);
+  assert.match(prompt, /Spawn independent assignments as parallel children in one batch\./u);
+  assert.match(
+    prompt,
+    /Continue the same child for follow-ups\. Prefer isolated worktrees for edits\./u,
+  );
+});
 
 nodeTest("first-turn agent tools join managed readiness and attachment publication", async (t) => {
   const ready = Promise.withResolvers<boolean>();
