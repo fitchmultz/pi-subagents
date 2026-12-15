@@ -20,6 +20,7 @@ import {
   type SkepticFinding,
 } from "./contracts.ts";
 import { errorText } from "./host.ts";
+import type { SharedScope } from "./overseer-worktree.ts";
 import { activeOverseer, OVERSEER_STATE_FILE, splitModelSpec } from "./overseer.ts";
 import { DirectoryWatch } from "./wake.ts";
 
@@ -80,7 +81,7 @@ export interface SkepticEvaluationInput {
     readonly history: readonly string[];
     readonly priorFindings: readonly PriorFinding[];
     readonly tree: string | undefined;
-    readonly sharedFiles: number | undefined;
+    readonly sharedScope: SharedScope | undefined;
     readonly focus: string | undefined;
     readonly final: boolean;
   };
@@ -200,6 +201,18 @@ function priorFindingsSection(findings: readonly PriorFinding[]): string {
   ].join("\n");
 }
 
+function sharedScopeMessage(scope: SharedScope): string {
+  if (scope === "unscoped") {
+    return "Shared worktree: another sibling works here. Ignore unrelated files outside this child's task.";
+  }
+  const { confirmed, inferred } = scope;
+  if (inferred.length === 0) {
+    return `Shared worktree: diff is scoped to the ${confirmed.length} file(s) this child edited.`;
+  }
+  const edits = confirmed.length === 0 ? "(none)" : confirmed.join(", ");
+  return `Shared worktree: confirmed edits by this child: ${edits}. Files observed changing during shell turns (${inferred.join(", ")}) may include concurrent sibling edits; ignore unrelated changes in those paths outside this child's task.`;
+}
+
 function reviewSections(review: NonNullable<SkepticEvaluationInput["review"]>): string[] {
   const sections: string[] = [];
   sections.push(
@@ -214,12 +227,8 @@ function reviewSections(review: NonNullable<SkepticEvaluationInput["review"]>): 
   if (review.priorFindings.length > 0) {
     sections.push(priorFindingsSection(review.priorFindings));
   }
-  if (review.sharedFiles !== undefined) {
-    sections.push(
-      review.sharedFiles === 0
-        ? "Shared worktree: another sibling works here. Ignore unrelated files outside this child's task."
-        : `Shared worktree: diff is scoped to the ${review.sharedFiles} file(s) this child edited.`,
-    );
+  if (review.sharedScope !== undefined) {
+    sections.push(sharedScopeMessage(review.sharedScope));
   }
   return sections;
 }

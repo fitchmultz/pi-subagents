@@ -2448,7 +2448,7 @@ nodeIt(
 );
 
 nodeIt(
-  "shared reviews include codegen and explicit edits, not sibling changes predating a read-only shell turn",
+  "shared reviews distinguish confirmed edits from codegen and concurrent sibling writes during shell turns",
   async (t) => {
     const repo = initGitRepo(t);
     const { base, context, toolResult, turnEnd, beforeSettle } = await startSentinel(t, repo);
@@ -2473,8 +2473,11 @@ nodeIt(
 
     // The sibling's file also matches the child's path if Git interprets it as a glob.
     fs.writeFileSync(path.join(repo, "a1.ts"), "sibling edit\n");
+    fs.writeFileSync(path.join(repo, "own.ts"), "confirmed change\n");
+    await tool("edit", { path: "own.ts" });
     fs.writeFileSync(path.join(repo, "a[1].ts"), "explicit edit\n");
     await tool("edit", { path: "a[1].ts" });
+    fs.writeFileSync(path.join(repo, "concurrent.ts"), "other child\n");
     execFileSync(process.execPath, ["--version"], { cwd: repo });
     await tool("bash", { command: "node --version" });
     const codegen = "require('node:fs').writeFileSync('generated.txt', 'generated content\\n')";
@@ -2483,10 +2486,28 @@ nodeIt(
     await beforeSettle(settleEvent, context);
 
     const prompt = prompts[0] ?? "";
-    assert.match(prompt, /## Changed files\na\[1\]\.ts, generated\.txt\n/u);
+    assert.match(
+      prompt,
+      /## Changed files\na\[1\]\.ts, concurrent\.ts, generated\.txt, own\.ts\n/u,
+    );
+    assert.match(prompt, /confirmed edits by this child: own\.ts, a\[1\]\.ts\. /u);
+    assert.match(
+      prompt,
+      /shell turns \(concurrent\.ts, generated\.txt\) may include concurrent sibling edits; ignore unrelated changes/u,
+    );
+    assert.match(prompt, /\+other child/u);
     assert.match(prompt, /\+explicit edit/u);
     assert.match(prompt, /\+generated content/u);
-    assert.doesNotMatch(prompt, /a1\.ts|sibling edit/u);
+    assert.doesNotMatch(prompt, /a1\.ts|\+sibling edit/u);
+
+    fs.appendFileSync(path.join(repo, "generated.txt"), "manual correction\n");
+    await tool("edit", { path: "generated.txt" });
+    fs.appendFileSync(path.join(repo, "own.ts"), "formatted\n");
+    await tool("bash", { command: "format own.ts" });
+    await beforeSettle(settleEvent, context);
+    const updated = prompts[1] ?? "";
+    assert.match(updated, /confirmed edits by this child: own\.ts, a\[1\]\.ts, generated\.txt\. /u);
+    assert.match(updated, /shell turns \(concurrent\.ts\) may include concurrent sibling edits/u);
   },
 );
 

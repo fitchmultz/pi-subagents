@@ -127,7 +127,7 @@ nodeTest(
             tree,
             final: true,
             focus: undefined,
-            sharedFiles: undefined,
+            sharedScope: undefined,
           },
           failed: new Set(),
           signal: undefined,

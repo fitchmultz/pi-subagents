@@ -162,6 +162,7 @@ async function switchedHistory(
 
 class Checkout {
   readonly ownFiles = new Set<string>();
+  readonly shellFiles = new Set<string>();
   bashTurnMutated = false;
   unattributed = false;
   snapshot: TreeSnapshot;
@@ -212,6 +213,9 @@ class Checkout {
     for (const file of this.ownFiles) {
       replacement.ownFiles.add(file);
     }
+    for (const file of this.shellFiles) {
+      replacement.shellFiles.add(file);
+    }
     if (next.tree === this.rejectedTree) {
       replacement.rejectedTree = this.rejectedTree;
     }
@@ -227,7 +231,10 @@ class Checkout {
       return;
     }
     for (const file of delta.files) {
-      this.ownFiles.add(file);
+      // A sibling can write during this turn even if the shell only read files.
+      if (!this.ownFiles.has(file)) {
+        this.shellFiles.add(file);
+      }
     }
   }
 
@@ -332,6 +339,10 @@ async function reviewDeltas(checkout: Checkout, signal: AbortSignal, paths?: rea
   return { full, focus };
 }
 
+export type SharedScope =
+  | "unscoped"
+  | { readonly confirmed: readonly string[]; readonly inferred: readonly string[] };
+
 export async function skepticEvidence(
   base: string,
   launch: Launch,
@@ -341,18 +352,21 @@ export async function skepticEvidence(
   changedFiles: string[];
   diff: string;
   focus: string | undefined;
-  sharedFiles: number | undefined;
+  sharedScope: SharedScope | undefined;
 }> {
   const { checkout } = review;
   let { full, focus } = review;
-  let sharedFiles: number | undefined;
+  let sharedScope: SharedScope | undefined;
   if (sharedWorktree(base, launch, review)) {
-    sharedFiles = 0;
-    if (!checkout.unattributed && checkout.ownFiles.size > 0) {
-      const scoped = await reviewDeltas(checkout, signal, [...checkout.ownFiles]);
+    sharedScope = "unscoped";
+    const confirmed = [...checkout.ownFiles];
+    const inferred = [...checkout.shellFiles];
+    const paths = [...confirmed, ...inferred];
+    if (!checkout.unattributed && paths.length > 0) {
+      const scoped = await reviewDeltas(checkout, signal, paths);
       if (!scoped.full.unreadable && !scoped.focus.unreadable) {
         ({ full, focus } = scoped);
-        sharedFiles = checkout.ownFiles.size;
+        sharedScope = { confirmed, inferred };
       }
     }
   }
@@ -360,7 +374,7 @@ export async function skepticEvidence(
     changedFiles: [...new Set([...full.files, ...focus.files])],
     diff: full.diff,
     focus: focus.diff === full.diff ? undefined : focus.diff,
-    sharedFiles,
+    sharedScope,
   };
 }
 
@@ -430,6 +444,7 @@ export class ReviewWorktrees {
       const target = path.join(safeRealpath(path.dirname(absolute)), path.basename(absolute));
       const relative = relativeToTop(checkout.top, target);
       if (relative !== undefined) {
+        checkout.shellFiles.delete(relative);
         checkout.ownFiles.add(relative);
       }
     }

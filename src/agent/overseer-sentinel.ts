@@ -481,7 +481,7 @@ export class OverseerSentinel {
       clearFinalNotes(this.options.base, current);
       return { kind: "disabled" };
     }
-    const { changedFiles, diff, focus, sharedFiles } = await skepticEvidence(
+    const { changedFiles, diff, focus, sharedScope } = await skepticEvidence(
       this.options.base,
       launch,
       review,
@@ -506,7 +506,7 @@ export class OverseerSentinel {
         history: current.history,
         priorFindings: current.priorFindings.forWorktree(review.top),
         tree: review.snapshot.tree,
-        sharedFiles,
+        sharedScope,
         focus,
       },
       failed: current.failedJudges,
