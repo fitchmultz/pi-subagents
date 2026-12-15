@@ -6,6 +6,9 @@ The installed tool schemas are authoritative for optional fields.
 
 ## `delegate`
 
+Spawn independent assignments as parallel children in one batch, with one
+`delegate` call per assignment.
+
 ```js
 delegate({
   prompt: "The complete assignment, including constraints and expected output.",
@@ -72,7 +75,7 @@ Antigravity (`agy`) MCP sessions have no native Pi `.jsonl` journal to fork, so
 they accept `context: "fresh"` (or an omitted/`null` `context`) and reject
 `context: "fork"` explicitly; see [Antigravity (`agy`) peer adapter](intercom.md#antigravity-agy-peer-adapter).
 
-A child can investigate and fix an issue in one assignment. For related work,
+A child can investigate and fix an issue in one assignment. For related follow-ups,
 continue the same child to reuse its conversation. If a report-only child needs
 to edit, wait for completion and use
 `agent_runs({ action: "continue", id, readOnly: false, prompt })`.
