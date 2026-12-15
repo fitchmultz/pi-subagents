@@ -16,7 +16,7 @@ import {
   normalizeSessionInfo,
 } from "../../src/pi-intercom/types.ts";
 import { MAX_TURN_ERROR_LENGTH, MAX_WORKING_ON_LENGTH } from "../../src/pi-intercom/validation.ts";
-import { textAt } from "../support/assertions.ts";
+import { record, text, textAt } from "../support/assertions.ts";
 
 const message = { id: "m1", timestamp: 1, content: { text: "hello" } };
 
@@ -299,6 +299,29 @@ nodeDescribe("intercomSchema strict property validation", () => {
         id: "call-claim",
         name: "intercom",
         arguments: claim,
+      });
+    }
+  });
+
+  nodeIt("describes action-specific fields and leaves content diagnostics to execute", () => {
+    const fields = intercomSchema.properties;
+    for (const field of [fields.scope, fields.children, fields.device]) {
+      assert.match(text(record(field).description), /list/);
+    }
+    for (const field of [fields.entryId, fields.limit, fields.offset]) {
+      assert.match(text(record(field).description), /last/);
+    }
+    for (const invalid of [{ name: "" }, { language: "" }, { content: "\u001b[1mmarked" }]) {
+      validateToolArguments(tool, {
+        type: "toolCall",
+        id: "invalid",
+        name: "intercom",
+        arguments: {
+          action: "send",
+          to: "peer",
+          message: "example",
+          attachments: [{ type: "snippet", name: "file", content: "text", ...invalid }],
+        },
       });
     }
   });

@@ -234,6 +234,43 @@ async function rearm(f: Fixture) {
   await f.current().wait(/"event":"allowlist_reloaded","result":"accepted"/, after);
 }
 
+nodeTest(
+  "one failed SQLite lease neither stalls another mailbox nor survives reconnection",
+  async (t) => {
+    const f = await fixture(t, 2);
+    const bridge = f.current();
+    f.receiver.status = 204;
+    const fingerprint = f.credential(0).fingerprint256.replaceAll(":", "").toUpperCase();
+    const lock = new DatabaseSync(join(f.root, "state", `${fingerprint}.sqlite`));
+    try {
+      lock.exec("BEGIN EXCLUSIVE");
+      const failed = await f.peer.send(f.remoteId(0), { text: "cannot commit" });
+      await bridge.wait(new RegExp(`"messageId":"${failed.id}".*"lossRecorded":false`));
+      await bridge.wait(
+        /"event":"session_closed","name":"bot-0".*"result":"mailbox_storage_failed"/,
+      );
+      const healthy = await queue(f, 1, "Wake while the other database is unavailable");
+      await rearm(f);
+      await f.clock("SIGWINCH");
+      await bridge.wait(new RegExp(`"messageId":"${healthy}".*"result":"accepted"`));
+      await f.api(1).api("ack", { ids: [healthy] });
+    } finally {
+      lock.close();
+    }
+    assert.equal((await f.api(0).api("register", {})).body.sessionId, f.remoteId(0));
+    const first = await queue(f, 0, "Wake the recovered peer");
+    const second = await queue(f, 1, "Wake the unaffected peer again");
+    for (const id of [first, second]) {
+      await f.clock("SIGWINCH");
+      await bridge.wait(new RegExp(`"messageId":"${id}".*"result":"accepted"`));
+    }
+    assert.deepEqual(
+      f.requests.map((request) => request.path),
+      ["/other", "/wake", "/other"],
+    );
+  },
+);
+
 nodeTest("a rejection in flight during re-arm cannot hold the reloaded endpoint", async (t) => {
   const f = await fixture(t);
   f.server.removeAllListeners("request");

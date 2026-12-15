@@ -1,4 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getDeferredBranch } from "../shared/session-entries.ts";
+import { isInboundEntry } from "./inbound-record.ts";
 import type { SendResult } from "./broker/client.ts";
 import type { IntercomTransport } from "./transport.ts";
 import { resolveSendTarget } from "./outbound-target.ts";
@@ -8,19 +10,48 @@ import type { IntercomLifecycle } from "./lifecycle.ts";
 import type { IntercomToolParams, ToolResultLike } from "./runtime-types.ts";
 import { formatAttachments } from "./message-format.ts";
 import type { SendProgress } from "./tool-results.ts";
-import { deliveryFailure, missingLocalTarget, SEND_HINT, sendFailure } from "./outbound-results.ts";
-import type { RemoteDevices } from "./devices.ts";
+import {
+  deliveryFailure,
+  missingLocalTarget,
+  sendCancelled,
+  SEND_HINT,
+  sendFailure,
+} from "./outbound-results.ts";
+import type { DeviceTarget, RemoteDevices } from "./devices.ts";
 import { sendOptions, toolError, toolText } from "./tool-arguments.ts";
 
 type Lifecycle = Readonly<Pick<IntercomLifecycle, "markActivity">>;
 type Connection = Readonly<Pick<IntercomConnection, "syncStatus">>;
-type Devices = Readonly<Pick<RemoteDevices, "address" | "send">>;
+type Devices = Readonly<Pick<RemoteDevices, "address" | "destination" | "send">>;
+
+interface Dispatch {
+  readonly to: string;
+  readonly target: string | DeviceTarget;
+  readonly signal: AbortSignal | undefined;
+}
 
 interface OutboundOwners {
   readonly pi: ExtensionAPI;
   readonly lifecycle: Lifecycle;
   readonly connection: Connection;
   readonly devices: Devices;
+}
+
+/** Harness IDs, displayed prefixes and ordinary names overlap. Only a
+ * received return address proves this is a reply. Keep that fact on reload. */
+function destination(ctx: ExtensionContext, target: Dispatch["target"]): Dispatch["target"] {
+  if (typeof target === "string") {
+    return target;
+  }
+  const address = `${target.name}@${target.device}`.toLowerCase();
+  const reply = getDeferredBranch(ctx.sessionManager).findLast(
+    (entry) =>
+      entry.type === "custom_message" &&
+      entry.customType === "intercom_message" &&
+      isInboundEntry(entry.details) &&
+      entry.details.from.originPeer?.toLowerCase() === address,
+  );
+  return reply ? { ...target, exact: true } : target;
 }
 
 export class IntercomOutbound {
@@ -42,13 +73,14 @@ export class IntercomOutbound {
       timestamp: Date.now(),
     });
   }
-  private messageTarget(params: IntercomToolParams): string | undefined {
-    if ((params.to ?? "") === "" || (params.message ?? "") === "") {
-      return;
-    }
-    return params.to;
+  destination(to: string): ReturnType<Devices["destination"]> {
+    return this.owners.devices.destination(to);
   }
-  private async confirm(params: IntercomToolParams, ctx: ExtensionContext): Promise<boolean> {
+  private async confirm(
+    params: IntercomToolParams,
+    ctx: ExtensionContext,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     if (!this.config.confirmSend || !ctx.hasUI) {
       return true;
     }
@@ -56,6 +88,7 @@ export class IntercomOutbound {
     return await ctx.ui.confirm(
       "Send Message",
       `Send to "${params.to ?? ""}":\n\n${params.message ?? ""}${attachmentText}`,
+      signal ? { signal } : undefined,
     );
   }
   private sent(to: string, params: IntercomToolParams, result: SendResult): ToolResultLike {
@@ -80,28 +113,48 @@ export class IntercomOutbound {
     params: IntercomToolParams,
     call: { readonly ctx: ExtensionContext; readonly signal: AbortSignal | undefined },
   ): Promise<ToolResultLike> {
-    const to = this.messageTarget(params);
+    const to = params.to;
     if (to === undefined) {
       return toolError("Missing 'to' or 'message' parameter");
     }
-    let progress: SendProgress = { kind: "not-sent" };
+    let target: Dispatch["target"] | null;
     try {
-      const target = await resolveSendTarget(active, this.owners.devices, to);
+      call.signal?.throwIfAborted();
+      target = await resolveSendTarget(active, this.owners.devices, to);
+      call.signal?.throwIfAborted();
       if (target === null) {
         return missingLocalTarget(to);
       }
       if (target === active.sessionId) {
         return toolError("Cannot message the current session");
       }
-      if (!(await this.confirm(params, call.ctx))) {
-        return toolText("Message cancelled by user");
+      target = destination(call.ctx, target);
+      if (!(await this.confirm(params, call.ctx, call.signal))) {
+        return sendCancelled();
       }
+    } catch (error) {
+      return call.signal?.aborted === true
+        ? sendCancelled()
+        : sendFailure(error, { kind: "not-sent" });
+    }
+    return await this.dispatch(active, params, { to, target, signal: call.signal });
+  }
+  private async dispatch(
+    active: IntercomTransport,
+    params: IntercomToolParams,
+    { to, target, signal }: Dispatch,
+  ): Promise<ToolResultLike> {
+    let progress: SendProgress = { kind: "not-sent" };
+    try {
       const options = sendOptions(params);
       const local = typeof target === "string";
+      if (signal?.aborted === true) {
+        return sendCancelled();
+      }
       progress = { kind: "unconfirmed" };
       const result = await (local
         ? active.send(target, options)
-        : this.owners.devices.send(active, target, { options, signal: call.signal }));
+        : this.owners.devices.send(active, target, { options, signal }));
       progress = { kind: "acknowledged", result };
       if (!result.accepted) {
         return deliveryFailure(to, result);

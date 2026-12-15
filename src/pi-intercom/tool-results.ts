@@ -1,5 +1,4 @@
 import type { SendResult } from "./types.ts";
-import type { ToolResultLike } from "./runtime-types.ts";
 import { SendError } from "./broker/client-send.ts";
 
 export type SendProgress =
@@ -32,7 +31,7 @@ export function sendErrorFacts(error: unknown, progress: SendProgress): SendErro
 }
 export function sendRecoveryGuidance(facts: SendErrorFacts): string {
   if (facts.deliveryUnknown) {
-    return "Check the recipient before retrying; the original message may still arrive.";
+    return "Delivery unknown. Check the recipient before retrying; the original message may still arrive.";
   }
   return facts.accepted
     ? "The original message was accepted. Check the recipient before sending it again."
@@ -62,27 +61,4 @@ export class RecoveryError extends Error {
 export function recoveryCode(error: unknown, fallback: string): string {
   const cause = error instanceof SendError ? error.cause : error;
   return cause instanceof RecoveryError ? cause.code : fallback;
-}
-export function firstTextContent(result: {
-  readonly content?: readonly { readonly type: string; readonly text?: string }[];
-}): string {
-  return (
-    result.content
-      ?.find((item) => item.type === "text" && typeof item.text === "string")
-      ?.text?.replace(/\*\*/g, "") ?? ""
-  );
-}
-export class ToolExecutionFailure extends Error {
-  readonly details?: Readonly<Record<string, unknown>> | undefined;
-  constructor(message: string, details?: Readonly<Record<string, unknown>>) {
-    super(message);
-    this.details = details;
-  }
-}
-export function throwIfToolError(result: ToolResultLike): ToolResultLike {
-  if (result.isError !== true) {
-    return result;
-  }
-  const text = firstTextContent(result);
-  throw new ToolExecutionFailure(text === "" ? "Tool failed" : text, result.details);
 }

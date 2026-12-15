@@ -72,7 +72,7 @@ export class IntercomLifecycle {
   private workingOnAt: number | undefined;
   private workingOnEntryCount: number | undefined;
   private git: SessionGitContext | undefined;
-  private running = false;
+  private run: "idle" | "active" | { readonly joined: AbortSignal } = "idle";
   private activity = 0;
   private readonly tools = new Map<string, string>();
   private readonly pi: ExtensionAPI;
@@ -243,7 +243,8 @@ export class IntercomLifecycle {
     this.git = undefined;
     this.model = ctx.model?.id ?? "unknown";
     this.syncTurnError(ctx);
-    this.running = false;
+    // Reload may bind after agent_start. Adopt only that specific live run.
+    this.run = ctx.signal ? { joined: ctx.signal } : "idle";
     this.activity = 0;
     this.tools.clear();
     this.transport(null);
@@ -273,7 +274,7 @@ export class IntercomLifecycle {
       this.state.kind === "inactive"
         ? { kind: "inactive", epoch }
         : { kind: "invalidated", epoch, sessionId: this.state.sessionId };
-    this.running = false;
+    this.run = "idle";
     this.tools.clear();
     this.publishContext();
   }
@@ -306,23 +307,23 @@ export class IntercomLifecycle {
       return null;
     }
   }
-  isIdle(ctx: ExtensionContext): boolean {
-    // ponytail: Pi 1.0 has no busy signal during foreign prompt preparation.
-    if (this.running || this.tools.size > 0) {
-      return false;
+  deliveryMode(ctx: ExtensionContext): "trigger" | "steer" | "queue" {
+    // Only agent_start guarantees an owner. Preparation can fail without a settlement
+    // event; manual compaction can block in another extension before our hooks run.
+    // Both SDKs drain steers after agent_start, before the first provider request.
+    if (ctx.isIdle()) {
+      return "trigger";
     }
-    try {
-      return ctx.isIdle();
-    } catch {
-      return false;
-    }
+    return this.run === "active" || (this.run !== "idle" && this.run.joined === ctx.signal)
+      ? "steer"
+      : "queue";
   }
   agentStart(): void {
-    this.running = true;
+    this.run = "active";
     this.tools.clear();
   }
   agentSettled(): void {
-    this.running = false;
+    this.run = "idle";
     this.tools.clear();
   }
   toolStart(id: string, name: string): void {
@@ -346,7 +347,7 @@ export class IntercomLifecycle {
   }
   status(): string {
     const tool = this.tools.values().next().value;
-    let status = this.running ? "thinking" : "idle";
+    let status = this.run !== "idle" ? "thinking" : "idle";
     if (tool !== undefined && tool !== "") {
       status = `tool:${tool}`;
     }

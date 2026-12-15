@@ -26,6 +26,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext, AgentSession } from "@earendil-works/pi-coding-agent";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
+import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import type { ReadonlyDeep as ReadonlyInput } from "type-fest";
 import { Type } from "typebox";
 import { loadSDK, packageRoot } from "../../src/agent/host.ts";
@@ -256,7 +257,9 @@ async function makeSession(
   options: {
     readonly cwd?: string;
     readonly configure?: (pi: ExtensionAPI) => void;
+    readonly fixtureFirst?: boolean;
     readonly hasUI?: boolean;
+    readonly confirm?: ExtensionContext["ui"]["confirm"];
     readonly lineage?: { readonly rootSessionId: string; readonly parentSessionId: string };
     readonly config?: Readonly<Record<string, unknown>>;
     readonly waitForRegistration?: boolean;
@@ -291,6 +294,8 @@ async function makeSession(
     noThemes: true,
     noContextFiles: true,
     systemPrompt: "Deterministic intercom regression fixture.",
+    extensionsOverride: (base) =>
+      options.fixtureFirst === true ? { ...base, extensions: base.extensions.toReversed() } : base,
     additionalExtensionPaths: [
       process.env.PI_INTERCOM_TEST_EXTENSION ?? path.join(repo, "src/pi-intercom/index.ts"),
     ],
@@ -437,7 +442,14 @@ async function makeSession(
   await sender.connect({ name: `sender-${name}`, cwd, model: "fixture", ...options.lineage });
   await session.bindExtensions({
     mode: options.hasUI === true ? "rpc" : "print",
-    ...(options.hasUI === true ? { uiContext: { ...session.extensionRunner.getUIContext() } } : {}),
+    ...(options.hasUI === true
+      ? {
+          uiContext: {
+            ...session.extensionRunner.getUIContext(),
+            ...(options.confirm ? { confirm: options.confirm } : {}),
+          },
+        }
+      : {}),
     onError: (error) => {
       errors.push(error);
     },
@@ -1578,22 +1590,29 @@ nodeTest("native rejected input leaves the active intercom run and idle wait int
 });
 
 nodeTest(
-  "native user preparation preserves both inputs through separate admission or busy-start steering",
+  "before_agent_start mail steers the very first provider request without starting a second run",
   async (t) => {
     const startupRelease = gate(t);
     const userPrompt = "User startup held before the agent runs";
     let beforeStarts = 0;
     let inputHeld = false;
-    const host = { customStartEvents: false };
+    const firstTurnSteers: string[] = [];
     const seen: string[] = [];
     const receiver = await makeSession(t, "startup-queued", {
       configure(pi) {
         pi.on("before_agent_start", async (event) => {
           beforeStarts++;
-          host.customStartEvents = "messageType" in event;
           if ("prompt" in event && event.prompt === userPrompt) {
             inputHeld = true;
             await startupRelease.promise;
+          }
+        });
+        pi.on("turn_start", () => {
+          for (const message of receiver.session.agent.peekQueuedMessages()) {
+            const id = inboundId(message);
+            if (id !== undefined) {
+              firstTurnSteers.push(id);
+            }
           }
         });
       },
@@ -1603,57 +1622,36 @@ nodeTest(
         seen.push(JSON.stringify(context));
         return fauxAssistantMessage("First request handled");
       },
-      (context: unknown) => {
-        seen.push(JSON.stringify(context));
-        return fauxAssistantMessage("Second request handled");
-      },
     ]);
     const running = receiver.session.prompt(userPrompt);
     try {
       await waitFor(() => inputHeld, "held user preparation");
-      const preparationIdle = receiver.context().isIdle();
-      assert.equal(preparationIdle, !host.customStartEvents);
-      receiver.events.push({
-        type: "fixture.user_preparation",
-        idle: preparationIdle,
-        streaming: receiver.session.isStreaming,
-        beforeStarts,
-        providerCalls: receiver.faux.state.callCount,
-      });
+      assert.equal(receiver.context().isIdle(), false);
+      assert.equal(receiver.session.isStreaming, true);
       assert.equal(receiver.faux.state.callCount, 0);
       await receiver.send("startup-queued");
-      if (preparationIdle) {
-        await waitFor(
-          () => receiver.settled() === 1 && receiver.session.isIdle,
-          "separate custom run settlement before user admission",
-        );
-        assert.equal(receiver.faux.state.callCount, 1);
-        assert.equal(receiver.visible("startup-queued").length, 1);
-        const [startupSeen] = seen;
-        assert.ok(startupSeen !== undefined, "expected the startup admission frame");
-        assert.doesNotMatch(startupSeen, /User startup held before the agent runs/);
-        assert.equal(startupSeen.split("message:startup-queued").length - 1, 1);
-      } else {
-        await waitFor(
-          () =>
-            receiver.session.agent
-              .peekQueuedMessages()
-              .some((message) => inboundId(message) === "startup-queued"),
-          "native steering receipt during busy preparation",
-        );
-        assert.equal(receiver.context().isIdle(), false);
-        assert.equal(receiver.faux.state.callCount, 0);
-        assert.equal(receiver.settled(), 0);
-        assert.equal(receiver.visible("startup-queued").length, 0);
-      }
+      const checkpoint = () =>
+        receiver.session.sessionManager
+          .getEntries()
+          .find(
+            (entry) =>
+              entry.type === "custom" &&
+              at(entry.data, "entry", "message", "id") === "startup-queued",
+          );
+      await waitFor(() => checkpoint() !== undefined, "mail during held user preparation");
+      assert.equal(at(checkpoint(), "data", "entry", "stage"), "queued");
+      assert.equal(receiver.context().isIdle(), false);
+      assert.equal(receiver.faux.state.callCount, 0);
+      assert.equal(receiver.settled(), 0);
+      assert.equal(receiver.visible("startup-queued").length, 0);
       assert.equal(beforeStarts, 1, "busy delivery queues without preparing another run");
       startupRelease.resolve();
       await running;
       await receiver.session.waitForIdle();
       assert.equal(beforeStarts, 1);
-      const requests = preparationIdle ? 2 : 1;
-      assert.equal(receiver.faux.state.callCount, requests);
-      assert.equal(receiver.settled(), requests);
+      assert.deepEqual(firstTurnSteers, ["startup-queued"]);
+      assert.equal(receiver.faux.state.callCount, 1);
+      assert.equal(receiver.settled(), 1);
       assert.equal(receiver.visible("startup-queued").length, 1);
       const users = receiver.session.sessionManager
         .getEntries()
@@ -1683,7 +1681,7 @@ nodeTest(
         receiver.events
           .filter((event) => event.type === "extension.message_end" && event.role === "assistant")
           .map((event) => event.stopReason),
-        Array.from({ length: requests }, () => "stop"),
+        ["stop"],
       );
       assert.match(await receiver.status(), /Pending inbound messages: 0/);
       assert.deepEqual(receiver.errors, []);
@@ -1692,17 +1690,93 @@ nodeTest(
         providerContexts: seen,
         settled: receiver.settled(),
       });
-      t.diagnostic(
-        preparationIdle
-          ? "User-only preparation is idle: custom input runs separately, then user admission retains both inputs once."
-          : "Discriminated preparation is busy: native steering preserves both inputs once in the owning request.",
-      );
     } finally {
       startupRelease.resolve();
       await running;
     }
   },
 );
+
+for (const cancel of [false, true]) {
+  nodeTest(
+    `standalone manual compaction queues mail until ${cancel ? "cancellation" : "completion"}`,
+    async (t) => {
+      const entered = gate(t);
+      const release = gate(t);
+      const id = cancel ? "during-cancel" : "during-compact";
+      let starts = 0;
+      const receiver = await makeSession(t, id, {
+        fixtureFirst: true,
+        configure(pi) {
+          pi.on("agent_start", () => {
+            starts++;
+          });
+          pi.on("before_agent_start", (event) => {
+            if ("prompt" in event && event.prompt === "Fail preparation") {
+              // Pi catches errors thrown by handlers. Fail when the SDK consumes the
+              // returned draft, after all before_agent_start handlers have run.
+              return {
+                message: {
+                  customType: "broken-preparation",
+                  display: false,
+                  get content(): string {
+                    throw new Error("Failed to prepare draft");
+                  },
+                },
+              };
+            }
+            return;
+          });
+          pi.on("session_before_compact", async () => {
+            entered.resolve();
+            await release.promise;
+            return cancel ? { cancel: true } : undefined;
+          });
+        },
+      });
+      const seen: string[] = [];
+      receiver.faux.setResponses([
+        fauxAssistantMessage("History to compact"),
+        (context: unknown) => {
+          seen.push(JSON.stringify(context));
+          return fauxAssistantMessage("Handled the mail");
+        },
+      ]);
+      await receiver.session.prompt("Prepare a history");
+      await assert.rejects(receiver.session.prompt("Fail preparation"), /Failed to prepare draft/);
+      assert.equal(starts, 1);
+      assert.equal(receiver.session.isIdle, true);
+      const compact = receiver.session.compact();
+      const done = cancel ? assert.rejects(compact, /cancelled/) : compact;
+      try {
+        await entered.promise;
+        assert.equal(receiver.session.isIdle, false);
+        await receiver.send(id);
+        const checkpoint = () =>
+          receiver.session.sessionManager
+            .getEntries()
+            .find(
+              (entry) => entry.type === "custom" && at(entry.data, "entry", "message", "id") === id,
+            );
+        await waitFor(() => checkpoint() !== undefined, "mail admission during compaction");
+        assert.equal(at(checkpoint(), "data", "entry", "stage"), "queued");
+        assert.equal(receiver.visible(id).length, 0);
+        assert.equal(receiver.faux.state.callCount, 1);
+      } finally {
+        release.resolve();
+        await done;
+      }
+      await waitFor(
+        () => receiver.settled() === 2 && receiver.session.isIdle,
+        "automatic post-compaction wake",
+      );
+      assert.equal(receiver.faux.state.callCount, 2);
+      assert.equal(seen.join("").split(`message:${id}`).length - 1, 1);
+      assert.equal(receiver.visible(id).length, 1);
+      assert.deepEqual(receiver.errors, []);
+    },
+  );
+}
 
 nodeTest(
   "native recovery, compaction, and reload preserve receipts without replaying consumed messages",
@@ -2587,17 +2661,29 @@ nodeTest(
     assert.equal(at(input, "content", "text"), "safe send");
     assert.equal(Object.hasOwn(input, "delivery"), false);
     assert.notEqual((await sending).isError, true);
-    await assert.rejects(
-      executeIntercom(receiver, { action: "send", to: short.slice(0, 7), message: "unsafe" }),
+    assert.match(
+      (
+        await failureOf(
+          executeIntercom(receiver, { action: "send", to: short.slice(0, 7), message: "unsafe" }),
+        )
+      ).message,
       /too short/,
     );
-    await assert.rejects(
-      executeIntercom(receiver, { action: "send", to: "duplicate", message: "ambiguous" }),
+    assert.match(
+      (
+        await failureOf(
+          executeIntercom(receiver, { action: "send", to: "duplicate", message: "ambiguous" }),
+        )
+      ).message,
       /matches multiple sessions/,
     );
     await collision.connect({ name: short, cwd: root, model: "fixture" });
-    await assert.rejects(
-      executeIntercom(receiver, { action: "send", to: short, message: "collision" }),
+    assert.match(
+      (
+        await failureOf(
+          executeIntercom(receiver, { action: "send", to: short, message: "collision" }),
+        )
+      ).message,
       /matches multiple sessions/,
     );
     const safe = target.id.slice(0, 9);
@@ -2612,28 +2698,144 @@ nodeTest(
   },
 );
 
+for (const stage of ["resolution", "confirmation"]) {
+  nodeTest(`local abort during ${stage} is not sent`, async (t) => {
+    const target = `sender-cancel-${stage}`;
+    const controller = new AbortController();
+    const entered = gate(t);
+    const release = gate(t);
+    let dialogSignal: AbortSignal | undefined;
+    let resumeList: (() => void) | undefined;
+    const owner = await makeSession(t, `cancel-${stage}`, {
+      config: { confirmSend: stage === "confirmation" },
+      hasUI: true,
+      confirm: async (_title, _message, options) => {
+        dialogSignal = options?.signal;
+        entered.resolve();
+        await release.promise;
+        return true;
+      },
+    });
+    const frames: unknown[] = [];
+    owner.sender.on("message", (_from, message: unknown) => frames.push(message));
+    if (stage === "resolution") {
+      const write: unknown = Reflect.get(net.Socket.prototype, "write");
+      assert.ok(typeof write === "function");
+      t.mock.method(
+        net.Socket.prototype,
+        "write",
+        function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+          const chunk = args[0];
+          if (
+            Buffer.isBuffer(chunk) &&
+            chunk.subarray(4).toString().includes(`"resolveTarget":"${target}"`)
+          ) {
+            entered.resolve();
+            resumeList = () => {
+              Reflect.apply(write, this, args);
+            };
+            return true;
+          }
+          return Reflect.apply(write, this, args) === true;
+        },
+      );
+    }
+    const sending = registeredTool(owner.session, "intercom").execute(
+      "cancel",
+      { action: "send", to: target, message: "must not arrive" },
+      controller.signal,
+    );
+    await entered.promise;
+    controller.abort();
+    release.resolve();
+    resumeList?.();
+    const result = await sending;
+    await owner.sender.listSessions();
+    assert.deepEqual(frames, []);
+    assert.equal(
+      owner.session.sessionManager
+        .getEntries()
+        .some((entry) => entry.type === "custom" && entry.customType === "intercom_sent"),
+      false,
+    );
+    assert.equal(result.isError, true);
+    assert.match(text(result.content[0]?.text), /not sent/i);
+    assert.equal(at(result, "details", "deliveryUnknown"), false);
+    assert.equal(at(result, "details", "accepted"), false);
+    if (stage === "confirmation") {
+      assert.equal(dialogSignal, controller.signal);
+    }
+  });
+}
+
+nodeTest(
+  "agent loop returns structured invalid_input for control characters and empty labels",
+  async (t) => {
+    const owner = await makeSession(t, "invalid-snippet", { config: { sendTimeoutMs: 500 } });
+    const frames: unknown[] = [];
+    owner.sender.on("message", (_from, message: unknown) => frames.push(message));
+    const invalid = [
+      { path: "message", message: "\u001b[31mtext" },
+      { path: "attachments[0].content", content: "\u001b[31mred" },
+      { path: "attachments[0].language", language: "" },
+      { path: "attachments[0].name", name: "" },
+    ];
+    const calls = invalid.map(({ path: _path, message, ...attachment }) =>
+      fauxToolCall("intercom", {
+        action: "send",
+        to: "sender-invalid-snippet",
+        message: message ?? "test",
+        attachments: [{ type: "snippet", name: "file", content: "text", ...attachment }],
+      }),
+    );
+    owner.faux.setResponses([
+      fauxAssistantMessage(calls, { stopReason: "toolUse" }),
+      fauxAssistantMessage("I will correct the input"),
+    ]);
+    await owner.session.prompt("Check invalid sends");
+    const results = owner.session.sessionManager
+      .getEntries()
+      .flatMap((entry) =>
+        entry.type === "message" && entry.message.role === "toolResult" ? [entry.message] : [],
+      );
+    assert.equal(results.length, invalid.length);
+    for (const [index, { path: field }] of invalid.entries()) {
+      const result = results[index];
+      assertDefined(result);
+      assert.equal(result.isError, true);
+      const details = record(result.details);
+      assert.equal(details.reasonCode, "invalid_input");
+      assert.equal(details.deliveryUnknown, false);
+      assert.equal(details.accepted, false);
+      assert.equal(details.delivered, false);
+      assert.notEqual(text(details.messageId), "");
+      assert.equal(at(details, "nextActions", "0", "action"), "send");
+      const words = text(at(result, "content", "0", "text"));
+      assert.ok(words.includes(field), words);
+      assert.match(words, /not sent.*(remove ANSI|nonempty)/i);
+    }
+    await owner.sender.listSessions();
+    assert.deepEqual(frames, []);
+    assert.deepEqual(owner.errors, []);
+  },
+);
+
 nodeTest(
   "native send preserves delivery uncertainty and its original ID after a lost acknowledgement",
   async (t) => {
-    const sender = await makeSession(t, "lost-send-ack");
-    await assert.rejects(
+    const sender = await makeSession(t, "lost-send-ack", { config: { sendTimeoutMs: 500 } });
+    const tooLarge = await failureOf(
       executeIntercom(sender, {
         action: "send",
         to: "sender-lost-send-ack",
         message: "x".repeat(MAX_FRAME_SIZE_BYTES),
       }),
-      (error: unknown) => {
-        assert.match(text(property(error, "message")), /message too large/);
-        assert.equal(at(error, "details", "accepted"), false);
-        assert.equal(at(error, "details", "delivered"), false);
-        assert.equal(at(error, "details", "deliveryUnknown"), false);
-        assert.doesNotMatch(
-          JSON.stringify(at(error, "details", "nextActions")),
-          /may still arrive/,
-        );
-        return true;
-      },
     );
+    assert.match(tooLarge.message, /message too large/);
+    assert.equal(tooLarge.details.accepted, false);
+    assert.equal(tooLarge.details.delivered, false);
+    assert.equal(tooLarge.details.deliveryUnknown, false);
+    assert.doesNotMatch(JSON.stringify(tooLarge.details.nextActions), /may still arrive/);
     const originalWrite: unknown = Reflect.get(net.Socket.prototype, "write");
     assert.ok(typeof originalWrite === "function");
     const held: Buffer[] = [];
@@ -2670,21 +2872,36 @@ nodeTest(
       },
     );
     const received = once(sender.sender, "message");
-    const sending = executeIntercom(sender, {
-      action: "send",
-      to: "sender-lost-send-ack",
-      message: "Send with a lost acknowledgement",
-    }).then(
-      (value) => ({ value }),
-      (error: unknown) => ({ error }),
-    );
+    sender.faux.setResponses([
+      fauxAssistantMessage(
+        [
+          fauxToolCall("intercom", {
+            action: "send",
+            to: "sender-lost-send-ack",
+            message: "Send with a lost acknowledgement",
+          }),
+        ],
+        { stopReason: "toolUse" },
+      ),
+      fauxAssistantMessage("I will inspect the recipient before retrying."),
+    ]);
+    const sending = sender.session.prompt("Send once");
+
     const question = record(array(await received)[1]);
     assert.equal(at(question, "content", "text"), "Send with a lost acknowledgement");
-    const settled = await sending;
-    assert.ok("error" in settled);
+    await sending;
+    const result = sender.session.sessionManager
+      .getEntries()
+      .find(
+        (entry) =>
+          entry.type === "message" &&
+          entry.message.role === "toolResult" &&
+          entry.message.toolName === "intercom",
+      );
+    assert.equal(at(result, "message", "isError"), true);
     assertDefined(release);
     assert.ok(held.length > 0, "the actual broker acknowledgement reached the held socket");
-    const details = record(record(settled.error).details);
+    const details = record(at(result, "message", "details"));
     assert.equal(details.deliveryUnknown, true);
     assert.equal(details.messageId, question.id);
     assert.equal(Object.hasOwn(details, "accepted"), false);
@@ -2856,20 +3073,16 @@ nodeTest(
     const localList = await list(main, {});
     assert.match(localList, /\*\*Other main sessions \(\d+\):\*\*\n/);
     assert.match(localList, /• device-main \([^\n]+worker_started:\d+[smh] ago\]/);
-    await assert.rejects(
-      list(child, { device: "all" }),
-      /Only a main session reaches other devices/,
-    );
-    await assert.rejects(list(unset, { device: "all" }), (error: unknown) => {
-      const message = text(property(error, "message"));
-      assert.ok(message.startsWith("No devices are configured."), message);
-      assert.ok(message.includes(path.join(agentDir, "intercom", "config.json")), message);
-      assert.ok(message.includes('"device"') && message.includes('"otherDevices"'), message);
-      return true;
-    });
-    await assert.rejects(list(main, { device: "home" }), /"home" is this device/);
-    await assert.rejects(
-      list(main, { device: "elsewhere" }),
+    const refused = async (caller: { readonly session: AgentSession }, device: string) =>
+      (await failureOf(executeIntercom(caller, { action: "list", device }))).message;
+    assert.match(await refused(child, "all"), /Only a main session reaches other devices/);
+    const message = await refused(unset, "all");
+    assert.ok(message.startsWith("No devices are configured."), message);
+    assert.ok(message.includes(path.join(agentDir, "intercom", "config.json")), message);
+    assert.ok(message.includes('"device"') && message.includes('"otherDevices"'), message);
+    assert.match(await refused(main, "home"), /"home" is this device/);
+    assert.match(
+      await refused(main, "elsewhere"),
       /Unknown device "elsewhere". Use "all" or one of: peer, quiet, down, old, broken\./,
     );
     assert.deepEqual(devices.calls(), []);
@@ -3137,13 +3350,88 @@ async function failureOf(call: Promise<unknown>): Promise<{
   readonly message: string;
   readonly details: Readonly<Record<string, unknown>>;
 }> {
-  try {
-    await call;
-  } catch (error) {
-    return { message: text(property(error, "message")), details: record(at(error, "details")) };
-  }
-  return assert.fail("expected the intercom call to fail");
+  const result = record(await call);
+  assert.equal(result.isError, true);
+  return { message: text(at(result, "content", "0", "text")), details: record(result.details) };
 }
+
+nodeTest("list distinguishes peers with and without a last reader", async (t) => {
+  const reader = await makeSession(t, "reader-check");
+  const sessions = await reader.sender.listSessions();
+  const supports = (name: string) =>
+    at(
+      sessions.find((row) => row.name === name),
+      "lastReader",
+    );
+  assert.equal(supports("reader-check"), true);
+  assert.equal(supports("sender-reader-check"), false);
+  const result = await executeIntercom(reader, { action: "list" });
+  assert.match(text(result.content[0]?.text), /• sender-reader-check .*no last reader/);
+  assert.doesNotMatch(text(result.content[0]?.text), /• reader-check .*no last reader/);
+  const lateReader = () => assert.fail("discovery must not issue history requests");
+  reader.sender.on("last_request", lateReader);
+  const advertised = async () =>
+    (await reader.sender.listSessions()).find((row) => row.id === reader.sender.sessionId)
+      ?.lastReader;
+  assert.equal(await advertised(), true);
+  reader.sender.off("last_request", lateReader);
+  assert.equal(await advertised(), false);
+});
+
+nodeTest("last is local-only and qualified self targets stay local", async (t) => {
+  const devices = standInDevices(t);
+  const reader = await makeSession(t, "last-local", {
+    config: { device: "home", otherDevices: ["far"] },
+  });
+  const response = await executeIntercom(reader, { action: "last", to: "other@FAR" });
+  assert.equal(response.isError, true);
+  assert.match(text(response.content[0]?.text), /local.only/i);
+  const peer = await makeSession(t, "self-qualified");
+  const local = await executeIntercom(reader, { action: "last", to: "self-qualified@HOME" });
+  assert.equal(at(local, "details", "entryId"), null);
+  assert.equal(peer.faux.state.callCount, 0);
+  assert.deepEqual(devices.calls(), []);
+});
+
+nodeTest("last reports the end and valid range past empty and non-empty histories", async (t) => {
+  const reader = await makeSession(t, "last-eof");
+  const peer = await makeSession(t, "last-owner");
+  for (const length of [0, 5]) {
+    if (length !== 0) {
+      peer.faux.setResponses([fauxAssistantMessage("A😀BC")]);
+      await peer.session.prompt("Create history");
+    }
+    const result = await executeIntercom(reader, { action: "last", to: "last-owner", offset: 42 });
+    assert.notEqual(result.isError, true);
+    assert.equal(at(result, "details", "offset"), length);
+    assert.equal(at(result, "details", "totalLength"), length);
+    assert.equal(at(result, "details", "nextOffset"), undefined);
+    assert.match(JSON.stringify(result.content), new RegExp(`42.*end.*0–${length}`, "i"));
+  }
+  assert.equal(peer.faux.state.callCount, 1);
+});
+
+nodeTest("wrong-action parameters suggest an exact valid call", async (t) => {
+  const owner = await makeSession(t, "action-guidance");
+  for (const params of [{ limit: 2 }, { offset: 1 }, { entryId: "abc" }]) {
+    const result = await executeIntercom(owner, { action: "list", ...params });
+    assert.equal(result.isError, true);
+    assert.ok(
+      text(result.content[0]?.text).includes(
+        `intercom(${JSON.stringify({ action: "last", to: "<peer>", ...params })})`,
+      ),
+    );
+  }
+  for (const params of [{ children: true }, { scope: "all" }, { device: "far" }]) {
+    const result = await executeIntercom(owner, { action: "last", to: "worker", ...params });
+    assert.equal(result.isError, true);
+    assert.ok(
+      text(result.content[0]?.text).includes(
+        `intercom(${JSON.stringify({ action: "list", to: "worker", ...params })})`,
+      ),
+    );
+  }
+});
 
 nodeTest("native send resolves this device's qualified targets on the local broker", async (t) => {
   const devices = standInDevices(t);
@@ -3180,6 +3468,83 @@ nodeTest("native send resolves this device's qualified targets on the local brok
 });
 
 nodeTest(
+  "departed harness and custom broker reply IDs never fall back to names or prefixes",
+  async (t) => {
+    const devices = standInDevices(t);
+    const far = await farDevice(t, devices, "harness-replies");
+    const home = new RemoteDevices(
+      { device: "home", otherDevices: ["far"], sendTimeoutMs: 8000 },
+      false,
+    );
+    const relay = new IntercomClient();
+    const other = new IntercomClient();
+    t.after(async () => {
+      await Promise.all([relay.disconnect(), other.disconnect()]);
+    });
+    const redirected: unknown[] = [];
+    other.on("message", (_from, message: unknown) => redirected.push(message));
+    await other.connect(
+      { name: "claude-workspace", cwd: root, model: "fixture" },
+      "agy-session-longer",
+    );
+    for (const requested of [
+      "agy-session",
+      "claude-01JA93XYZ",
+      "codex-thread_42",
+      "owner_custom_id",
+      undefined,
+    ]) {
+      await relay.connect({ name: "original", cwd: root, model: "fixture" }, requested);
+      const id = text(relay.sessionId);
+      far.faux.setResponses([fauxAssistantMessage("Handled")]);
+      const receipt = await home.send(
+        relay,
+        { kind: "remote", origin: "home", device: "far", name: "harness-replies" },
+        { options: { text: "Review this change." } },
+      );
+      assert.equal(receipt.delivered, true);
+      await waitFor(
+        () => far.visible(receipt.id).length === 1 && far.session.isIdle,
+        "external sender's mail",
+      );
+      const target = text(at(far.visible(receipt.id)[0], "details", "from", "originPeer"));
+      assert.equal(target, `${id}@home`);
+      await relay.disconnect();
+      // The first address becomes a prefix of the surviving peer. The others become names.
+      if (requested !== "agy-session") {
+        other.updatePresence({ name: id });
+      }
+      await waitFor(
+        async () => !(await other.listSessions()).some((row) => row.id === id),
+        "sender departed",
+      );
+      const result = await executeIntercom(far, {
+        action: "send",
+        to: target,
+        message: "Original sender only",
+      });
+      await other.listSessions();
+      assert.deepEqual(redirected, [], target);
+      assert.equal(result.isError, true);
+      assert.equal(at(result, "details", "deliveryUnknown"), false);
+      assert.match(text(result.content[0]?.text), /original peer.*no longer connected/);
+    }
+    other.updatePresence({ name: "claude-workspace" });
+    await other.listSessions();
+    for (const to of ["claude-workspace@home", "agy-sess@home"]) {
+      const result = await executeIntercom(far, {
+        action: "send",
+        to,
+        message: "A regular name or prefix",
+      });
+      assert.equal(at(result, "details", "delivered"), true);
+    }
+    await other.listSessions();
+    assert.equal(redirected.length, 2);
+  },
+);
+
+nodeTest(
   "native send reaches a main of another device by its name@device target, in both directions",
   async (t) => {
     const devices = standInDevices(t);
@@ -3192,6 +3557,11 @@ nodeTest(
       main.sender,
       main.session.sessionManager.getSessionId(),
     );
+    const duplicate = new IntercomClient();
+    t.after(() => duplicate.disconnect());
+    await duplicate.connect({ name: "home-main", cwd: root, model: "fixture" });
+    const impostor: unknown[] = [];
+    duplicate.on("message", (_from, message: unknown) => impostor.push(message));
     far.faux.setResponses([fauxAssistantMessage("Noted"), fauxAssistantMessage("Noted uppercase")]);
 
     const sent = await executeIntercom(main, {
@@ -3214,9 +3584,11 @@ nodeTest(
     );
     // The recipient reads the sender as a target that it can answer.
     const received = far.visible(sentId)[0];
+    const replyTarget = text(at(received, "details", "from", "originPeer"));
+    assert.equal(replyTarget, `${mainPeer.id}@home`);
     assert.equal(
       at(received, "content"),
-      `**📨 From home-main@home** (Native session cwd: ${mainCwd})\n\nDeploy finished on home.`,
+      `**📨 From home-main@home** (Native session cwd: ${mainCwd}) · Reply via intercom send to \`${replyTarget}\`\n\nDeploy finished on home.`,
     );
     assert.equal(at(received, "details", "from", "model"), "remote-cli");
     assert.equal(at(received, "details", "from", "nativeSender"), true);
@@ -3262,11 +3634,18 @@ nodeTest(
       ["intercom_sent", "far-main@FAR"],
     ]);
 
-    // The name that far read is the target for the way back.
+    main.session.setSessionName("renamed-home");
+    await waitFor(
+      async () =>
+        (await duplicate.listSessions()).some(
+          (row) => row.id === mainPeer.id && row.name === "renamed-home",
+        ),
+      "rename before remote reply",
+    );
     main.faux.setResponses([fauxAssistantMessage("Thanks")]);
     const back = await executeIntercom(far, {
       action: "send",
-      to: "home-main@home",
+      to: replyTarget,
       message: "Rollback is ready.",
     });
     const backId = text(at(back, "details", "messageId"));
@@ -3274,10 +3653,31 @@ nodeTest(
       () => main.visible(backId).length === 1 && main.session.isIdle,
       "the message on home",
     );
+    await duplicate.listSessions();
+    assert.deepEqual(impostor, []);
+    const farPeer = await registeredSession(far.sender, far.session.sessionManager.getSessionId());
     assert.equal(
       at(main.visible(backId)[0], "content"),
-      `**📨 From far-main@far** (Native session cwd: ${path.join(root, "far-main")})\n\nRollback is ready.`,
+      `**📨 From far-main@far** (Native session cwd: ${path.join(root, "far-main")}) · Reply via intercom send to \`${farPeer.id}@far\`\n\nRollback is ready.`,
     );
+    // A departed ID must not fall back to a different session using that ID as a display name.
+    await main.dispose();
+    duplicate.updatePresence({ name: mainPeer.id });
+    await waitFor(async () => {
+      const rows = await duplicate.listSessions();
+      return (
+        !rows.some((row) => row.id === mainPeer.id) && rows.some((row) => row.name === mainPeer.id)
+      );
+    }, "departed ID with a conflicting display name");
+    const departed = await executeIntercom(far, {
+      action: "send",
+      to: replyTarget,
+      message: "Do not redirect.",
+    });
+    await duplicate.listSessions();
+    assert.deepEqual(impostor, []);
+    assert.equal(departed.isError, true);
+    assert.equal(at(departed, "details", "deliveryUnknown"), false);
     assert.deepEqual([...main.errors, ...far.errors], []);
   },
 );
@@ -3568,30 +3968,28 @@ nodeTest(
       },
     ]) {
       // Validate one public tool invocation before the next reuses its session.
-      await assert.rejects(executeIntercom(receiver, params), (error: unknown) => {
-        if (expected !== undefined) {
-          assert.match(text(property(error, "message")), expected);
+      const error = await failureOf(executeIntercom(receiver, params));
+      if (expected !== undefined) {
+        assert.match(text(property(error, "message")), expected);
+      }
+      if (reason !== undefined) {
+        assert.equal(at(error, "details", "reasonCode"), reason);
+        const nextActions = records(at(error, "details", "nextActions"));
+        if (reason === "ambiguous_target") {
+          assert.equal(at(error, "details", "accepted"), false);
+          assert.equal(at(error, "details", "delivered"), false);
+          assert.equal(at(error, "details", "deliveryUnknown"), false);
+          assert.doesNotMatch(JSON.stringify(nextActions), /may still (?:arrive|be seen)/);
         }
-        if (reason !== undefined) {
-          assert.equal(at(error, "details", "reasonCode"), reason);
-          const nextActions = records(at(error, "details", "nextActions"));
-          if (reason === "ambiguous_target") {
-            assert.equal(at(error, "details", "accepted"), false);
-            assert.equal(at(error, "details", "delivered"), false);
-            assert.equal(at(error, "details", "deliveryUnknown"), false);
-            assert.doesNotMatch(JSON.stringify(nextActions), /may still (?:arrive|be seen)/);
-          }
-          if (actions === undefined) {
-            assert.ok(nextActions.length > 0);
-          } else {
-            assert.deepEqual(
-              nextActions.map((action) => action.action),
-              actions,
-            );
-          }
+        if (actions === undefined) {
+          assert.ok(nextActions.length > 0);
+        } else {
+          assert.deepEqual(
+            nextActions.map((action) => action.action),
+            actions,
+          );
         }
-        return true;
-      });
+      }
     }
     const delivered = once(receiver.sender, "message");
     const sent = await executeIntercom(receiver, {
@@ -3784,8 +4182,8 @@ for (const foreground of [false, true]) {
       try {
         if (foreground) {
           // Sender disconnection is ordered after broker exit; the tool owns an actual failed reconnect.
-          await assert.rejects(
-            executeIntercom(receiver, { action: "list" }),
+          assert.match(
+            (await failureOf(executeIntercom(receiver, { action: "list" }))).message,
             /not connected|Failed to list/i,
           );
           const foregroundAttempts = attempts();
@@ -3942,8 +4340,9 @@ nodeTest(
       "updated workingOn with claim age visible in peer list",
     );
 
-    await assert.rejects(
-      executeIntercom(branchPeer, { action: "claim", message: `x${boundary}` }),
+    assert.match(
+      (await failureOf(executeIntercom(branchPeer, { action: "claim", message: `x${boundary}` })))
+        .message,
       /shorten.*256 UTF-16/i,
     );
     assert.match(await listAsPlain(), updatedPattern);
@@ -3985,16 +4384,28 @@ nodeTest(
     );
 
     // Strict argument validation on claim.
-    await assert.rejects(
-      executeIntercom(branchPeer, { action: "claim" }),
+    assert.match(
+      (await failureOf(executeIntercom(branchPeer, { action: "claim" }))).message,
       /Missing 'message' parameter for action='claim'/,
     );
-    await assert.rejects(
-      executeIntercom(branchPeer, { action: "claim", to: "plain-nongit-peer", message: "nope" }),
+    assert.match(
+      (
+        await failureOf(
+          executeIntercom(branchPeer, {
+            action: "claim",
+            to: "plain-nongit-peer",
+            message: "nope",
+          }),
+        )
+      ).message,
       /'to' and 'attachments' are not valid for action='claim'/,
     );
-    await assert.rejects(
-      executeIntercom(branchPeer, { action: "claim", scope: "project", message: "nope" }),
+    assert.match(
+      (
+        await failureOf(
+          executeIntercom(branchPeer, { action: "claim", scope: "project", message: "nope" }),
+        )
+      ).message,
       /'scope' is only valid for action='list' or action='status'/,
     );
     assert.deepEqual([...branchPeer.errors, ...detachedPeer.errors, ...plainPeer.errors], []);
@@ -4043,9 +4454,13 @@ nodeTest(
     const repoPeer = await makeSession(t, "chdir-repo-peer", { cwd: gitRepoDir });
     const worktreePeer = await makeSession(t, "chdir-worktree-peer", { cwd: linkedWorktree });
     const unrelatedPeer = await makeSession(t, "chdir-unrelated-peer", { cwd: otherNonGitDir });
+    let bus: ExtensionAPI["events"] | undefined;
     const mover = await makeSession(t, "chdir-mover", {
       cwd: nonGitDir,
-      configure: registerNativeExecutionCwdOwner,
+      configure(pi) {
+        bus = pi.events;
+        registerNativeExecutionCwdOwner(pi);
+      },
     });
 
     const projectList = async (peer: Awaited<ReturnType<typeof makeSession>>) =>
@@ -4056,6 +4471,18 @@ nodeTest(
     assert.doesNotMatch(beforeSwitch, /• chdir-repo-peer \(/);
     assert.doesNotMatch(beforeSwitch, /• chdir-worktree-peer \(/);
     assert.doesNotMatch(beforeSwitch, /• chdir-unrelated-peer \(/);
+
+    // The command changes the idle directory owner; the observer alone drives discovery.
+    assertDefined(bus);
+    await mover.session.prompt(`/cwd ${linkedWorktree}`);
+    const change = { sessionManager: mover.context().sessionManager, cwd: linkedWorktree };
+    bus.emit("pi-change-working-dir:execution-cwd-changed", change);
+    await waitFor(
+      async () =>
+        /• chdir-mover .*git: alpha-repo \(feat\/linked\)/.test(await projectList(worktreePeer)),
+      "idle cwd event updates branch and project",
+    );
+    assert.equal(mover.faux.state.callCount, 0);
 
     // Switch directory into the Git repository via change_dir.
     mover.faux.setResponses([

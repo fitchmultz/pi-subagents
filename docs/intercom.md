@@ -44,6 +44,11 @@ With `device`, `list` prints the main sessions of the owner's
    are, counted by state, and the call that prints their rows.
    `list` with `children: true` prints one line per child instead.
 
+A local row marked `no last reader` accepts messages but cannot answer `last`.
+Presence field `lastReader` is true or false when known; older peers may omit
+it. An idle `/cwd` change refreshes the peer's directory, project and branch
+when the directory owner publishes the change.
+
 Use `intercom({ action: "claim", message: "..." })` to advertise a short 1-line
 `workingOn` note on your broker presence record without waking any peer (shown
 with claim age in `list`, e.g., `working_on:fixing auth (15m)`). Pass an empty
@@ -221,10 +226,13 @@ Message sent to api-fix@laptop (wakes idle recipients and steers active recipien
 ```
 
 The recipient reads the sender as `<session name>@<sender's device>`, with the
-sender's working directory. That name is the target for a message back:
+sender's working directory. Reply to the exact qualified ID in the header:
+it still identifies the same connected session if the sender changes its name
+or shares it with another main. A reply to an address in your current branch
+fails if that ID has left, even if another session has that name or ID prefix.
 
 ```text
-**📨 From web-build@desk** (Native session cwd: /work/web)
+**📨 From web-build@desk** (Native session cwd: /work/web) · Reply via intercom send to `pi-0a1b2c3d4e5f67890123456789abcdef@desk`
 
 The schema change is merged.
 ```
@@ -352,6 +360,10 @@ target without its `@device` ending, and the message:
 }
 ```
 
+A reply to an exact address from an inbound message uses the same request with
+`"command": "send-exact"`. Only the matching visible peer ID can receive it.
+Older helpers reject that command rather than treating the ID as a name.
+
 A failure is `{ "version": 1, "error": "…" }` with exit status 1. A package
 that lacks a command answers `Unsupported command "<command>".`
 
@@ -410,7 +422,7 @@ intercom({ action: "send", to: "reviewer", message: "Check refresh-token rotatio
 Every Intercom `send` uses **steer** delivery: it wakes a dormant or idle
 recipient or reaches busy work at the next tool boundary. Print-mode recipients
 use the same rule. Inbound native messages display both the sender's name and
-exact peer ID (or `name@device` for cross-device sends) in the header so a peer
+exact peer ID (or `peerId@device` for cross-device sends) in the header so a peer
 that needs to respond can call `intercom({ action: "send", to: "...", message: "..." })`
 directly.
 There are no passive, queued, or replace delivery modes anywhere on Intercom;
@@ -432,7 +444,9 @@ When a local transport send loses its acknowledgement, the tool error retains th
 original `messageId` and reports `deliveryUnknown:true`. It omits `accepted` and
 `delivered` because neither outcome is confirmed. Local validation failures before
 dispatch report `deliveryUnknown:false`, `accepted:false`, and `delivered:false`.
-Neither path retries the message automatically.
+Neither path retries the message automatically. Cancelling while choosing the
+target or confirming a send leaves it unsent. Use plain text without ANSI escapes;
+give each attachment a nonempty name and omit `language` when unknown.
 
 Messages accepted for a parked child remain queued until it returns. If its
 owner reports a failed wake, inspect the child's run for its last recorded wake
@@ -445,6 +459,11 @@ intercom({ action: "last", to: "reviewer" });
 // Follow the returned entryId/nextOffset for large responses:
 intercom({ action: "last", to: "<exact-peer-id>", entryId: "<entry-id>", offset: 16384 });
 ```
+
+Use `entryId`, `offset` and `limit` only with `last`. It reads this device only:
+the configured local suffix is optional; for another device run the call there.
+An offset past the end returns an empty page at the end, the total length and
+the valid offset range, including for empty history.
 
 The native owner reads the last completed assistant response on its active
 branch. This is original assistant text, not a run-status summary. No direct
@@ -612,7 +631,12 @@ is a new input even if its text is identical. This recipient-side deduplication 
 not an end-to-end exactly-once guarantee for arbitrary tool side effects.
 
 Idle recovery preserves admission order within the backlog and wakes
-once on its last item.
+once on its last item. During a standalone `/compact`, incoming messages
+remain queued in the journal until compaction finishes or is cancelled. Pi then
+starts a turn automatically unless there is already a run to steer. During
+prompt preparation, Intercom holds mail until `agent_start`, before Pi reads
+steering messages for the first request. If preparation fails without starting
+the agent, queued mail can still wake the idle session.
 A busy recipient's steer is handed to Pi's native
 queue and consumed at its next tool boundary; no extension probe asks another
 tool to give up the turn.

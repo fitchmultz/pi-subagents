@@ -24,6 +24,10 @@ export interface SessionInfo {
   readonly model: string;
   readonly durableMailbox?: true | undefined;
   readonly nativeSender?: true | undefined;
+  /** Exact native sender on the originating device, independent of the local SSH relay. */
+  readonly originPeer?: string | undefined;
+  /** Omitted by peers predating reader discovery. */
+  readonly lastReader?: boolean | undefined;
   /** Opaque same-repository/worktree identity used for ambient peer awareness. */
   readonly projectId?: string | undefined;
   readonly gitRepo?: string | undefined;
@@ -116,14 +120,27 @@ export interface Attachment {
   readonly content: string;
   readonly language?: string;
 }
-export function isAttachment(value: unknown): value is Attachment {
-  if (!isRecord(value)) {
-    return false;
+function attachmentProblem(value: unknown): string | undefined {
+  if (
+    !isRecord(value) ||
+    (value.type !== "file" && value.type !== "snippet" && value.type !== "context")
+  ) {
+    return "type must be file, snippet or context";
   }
-  const validType = value.type === "file" || value.type === "snippet" || value.type === "context";
-  return (
-    validType && safeLabel(value.name) && safeText(value.content) && optionalLabel(value.language)
-  );
+  if (!safeLabel(value.name)) {
+    return "name must be nonempty single-line text without control characters";
+  }
+  if (!safeText(value.content)) {
+    return "content must be plain text; remove ANSI escapes and control characters";
+  }
+  if (!optionalLabel(value.language)) {
+    return "language must be nonempty single-line text without controls, or omit it";
+  }
+  return;
+}
+
+export function isAttachment(value: unknown): value is Attachment {
+  return attachmentProblem(value) === undefined;
 }
 
 function validMessageOrigin(message: Readonly<Record<string, unknown>>): boolean {
@@ -144,21 +161,30 @@ function validMessageGuard(message: Readonly<Record<string, unknown>>): boolean 
   );
 }
 
-function validContent(value: unknown): boolean {
+export function contentProblem(value: unknown): string | undefined {
   if (!isRecord(value) || !safeText(value.text)) {
-    return false;
+    return "message must be plain text; remove ANSI escapes and control characters";
   }
-  return (
-    value.attachments === undefined ||
-    (isUnknownArray(value.attachments) && value.attachments.every(isAttachment))
-  );
+  if (value.attachments === undefined) {
+    return;
+  }
+  if (!isUnknownArray(value.attachments)) {
+    return "attachments must be an array";
+  }
+  for (const [index, item] of value.attachments.entries()) {
+    const problem = attachmentProblem(item);
+    if (problem !== undefined) {
+      return `attachments[${index}].${problem}`;
+    }
+  }
+  return;
 }
 
 export function isMessage(value: unknown): value is Message {
   if (!isRecord(value) || !safeLabel(value.id) || !finiteNumber(value.timestamp)) {
     return false;
   }
-  return validMessageOrigin(value) && validContent(value.content);
+  return validMessageOrigin(value) && contentProblem(value.content) === undefined;
 }
 
 function validSessionHealth(session: Readonly<Record<string, unknown>>): boolean {
@@ -185,6 +211,17 @@ function validSessionLineage(value: Readonly<Record<string, unknown>>): boolean 
   );
 }
 
+function validCapabilities(value: Readonly<Record<string, unknown>>): boolean {
+  return (
+    validRemoteSessionMetadata(value) &&
+    (value.originPeer === undefined ||
+      (value.nativeSender === true &&
+        safeLabel(value.originPeer) &&
+        /^[\w-]+@[\w.-]+$/.test(value.originPeer))) &&
+    (value.lastReader === undefined || typeof value.lastReader === "boolean")
+  );
+}
+
 export function isSessionRegistration(value: unknown): value is Omit<SessionInfo, "id"> {
   if (!isRecord(value) || !safeLabel(value.cwd) || !safeLabel(value.model)) {
     return false;
@@ -194,7 +231,7 @@ export function isSessionRegistration(value: unknown): value is Omit<SessionInfo
     optionalWorkingOn(value.workingOn) &&
     validSessionLineage(value) &&
     optionalProjectId(value.projectId) &&
-    validRemoteSessionMetadata(value) &&
+    validCapabilities(value) &&
     validSessionHealth(value)
   );
 }

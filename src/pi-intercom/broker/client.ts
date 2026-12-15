@@ -146,6 +146,17 @@ export class IntercomClient extends EventEmitter {
     this.sendTimeoutMs = options.sendTimeoutMs ?? DEFAULT_SEND_TIMEOUT_MS;
     this.listTimeoutMs = options.listTimeoutMs ?? DEFAULT_LIST_TIMEOUT_MS;
     this.lastRequests = new LastMessageRequests(this.listTimeoutMs);
+    // Readers may also be attached or removed after registration.
+    this.on("newListener", (event: string | symbol) => {
+      if (event === "last_request" && this.listenerCount(event) === 0) {
+        this.updatePresence({ lastReader: true });
+      }
+    });
+    this.on("removeListener", (event: string | symbol) => {
+      if (event === "last_request" && this.listenerCount(event) === 0) {
+        this.updatePresence({ lastReader: false });
+      }
+    });
   }
 
   private failPending(error: Readonly<Error>): void {
@@ -242,7 +253,7 @@ export class IntercomClient extends EventEmitter {
       const result = await connection.start(
         {
           type: "register",
-          session,
+          session: { ...session, lastReader: this.listenerCount("last_request") > 0 },
           requestedId,
           lastMessages: true,
           parking: true,
@@ -545,6 +556,7 @@ export class IntercomClient extends EventEmitter {
   }
 
   updatePresence(updates: {
+    readonly lastReader?: boolean;
     readonly applicationGuard?: string | null | undefined;
     readonly name?: string | undefined;
     readonly cwd?: string | undefined;

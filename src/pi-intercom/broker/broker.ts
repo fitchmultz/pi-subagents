@@ -28,6 +28,7 @@ import { LastMessageRelay } from "./last.ts";
 import { canSeeSession, findSessions } from "./targets.ts";
 import { ParkedSessions, reachable, type ParkablePeer } from "./parked.ts";
 import { acceptBrokerConnection, registeredSessionInfo } from "./server-connection.ts";
+import { safeLabel } from "../validation.ts";
 import { guardedDeliveryError } from "./guard.ts";
 import {
   normalizeMessage,
@@ -411,6 +412,13 @@ class IntercomBroker {
     this.scheduleShutdownCheck();
   }
 
+  private listed(entry: ParkablePeer): SessionInfo {
+    // A parked child delegates history to its main. Older peers have unknown reader capability.
+    const reader = entry.parked?.kind === "parked" ? this.parking.reader(entry.info.id) : entry;
+    const lastReader = reader?.lastMessages === true ? reader.info.lastReader : false;
+    return { ...entry.info, lastReader };
+  }
+
   private list(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
     if (typeof msg.requestId !== "string") {
       throw new Error("Invalid list message");
@@ -423,7 +431,7 @@ class IntercomBroker {
       }
       const infos = [...this.sessions.values()]
         .filter((entry) => canSeeSession(session.info, entry.info))
-        .map((entry) => entry.info);
+        .map((entry) => this.listed(entry));
       // Resolve only among visible peers. Ambiguity diagnostics need the entire
       // snapshot to print safe prefixes; older brokers always send that snapshot.
       const match =
@@ -447,10 +455,10 @@ class IntercomBroker {
 
   private send(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
     const message = normalizeMessage(msg.message);
-    if (typeof msg.to !== "string" || !message) {
+    if (!safeLabel(msg.to) || !message) {
       writeMessage(socket, {
         type: "delivery_failed",
-        messageId: message?.id ?? "unknown",
+        messageId: isRecord(msg.message) && safeLabel(msg.message.id) ? msg.message.id : "unknown",
         reason: "Invalid message format",
       });
       return;
@@ -504,6 +512,7 @@ class IntercomBroker {
       "name",
       "cwd",
       "status",
+      "lastReader",
       "model",
       "projectId",
       "startedAt",

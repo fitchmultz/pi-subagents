@@ -7,6 +7,7 @@ import { isExplicitCompactionDetails, type IntercomLifecycle } from "./lifecycle
 import type { IntercomConnection } from "./connection.ts";
 import type { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
+import { isRecord } from "./validation.ts";
 import { inboundIdFromCustomMessage } from "./message-format.ts";
 
 function isExplicitContextReset(event: SessionCompactEvent): boolean {
@@ -73,6 +74,20 @@ export class IntercomSessionEvents {
     this.pi = pi;
     this.owners = owners;
   }
+  private pendingGitRefresh: NodeJS.Immediate | undefined;
+  private scheduleGitRefresh(ctx: ExtensionContext): void {
+    const { lifecycle, connection } = this.owners;
+    if (this.pendingGitRefresh) {
+      return;
+    }
+    const generation = lifecycle.generation;
+    this.pendingGitRefresh = setImmediate(() => {
+      this.pendingGitRefresh = undefined;
+      if (lifecycle.live(ctx, generation)) {
+        connection.refreshGitContext();
+      }
+    });
+  }
   private async start(reason: string, ctx: ExtensionContext): Promise<void> {
     const { lifecycle, connection, delivery } = this.owners;
     const generation = lifecycle.start(ctx);
@@ -85,6 +100,8 @@ export class IntercomSessionEvents {
   private async shutdown(): Promise<void> {
     const { connection, delivery, lifecycle, journal } = this.owners;
     connection.clearTimers();
+    clearImmediate(this.pendingGitRefresh);
+    this.pendingGitRefresh = undefined;
     delivery.clearTimer();
     // Reload keeps the outgoing runner valid until native handoff completes.
     await delivery.drain();
@@ -135,7 +152,9 @@ export class IntercomSessionEvents {
         connection.refreshGitContext();
       }
     });
+    this.pi.on("session_compact_failed", (_event, ctx) => this.resumeQueued(ctx));
     this.pi.on("session_compact", (event, ctx) => {
+      this.resumeQueued(ctx);
       if (
         lifecycle.live(ctx) &&
         isExplicitContextReset(event) &&
@@ -151,6 +170,11 @@ export class IntercomSessionEvents {
       lifecycle.selectModel(event.model.id);
       connection.syncModel(ctx.sessionManager.getSessionId(), event.model.id);
     });
+  }
+  private resumeQueued(ctx: ExtensionContext): void {
+    if (this.owners.lifecycle.live(ctx) && this.owners.journal.queued().length > 0) {
+      this.owners.delivery.schedule(0);
+    }
   }
   private registerTurns(): void {
     const { lifecycle, connection, journal, delivery } = this.owners;
@@ -219,9 +243,15 @@ export class IntercomSessionEvents {
       connection.syncStatus();
       return delivery.flush();
     });
+    this.pi.events.on("pi-change-working-dir:execution-cwd-changed", (event) => {
+      const ctx = lifecycle.live();
+      if (ctx && isRecord(event) && event.sessionManager === ctx.sessionManager) {
+        this.scheduleGitRefresh(ctx);
+      }
+    });
     this.pi.on("tool_result", (event, ctx) => {
       if (event.toolName === "change_dir" && !event.isError && lifecycle.live(ctx)) {
-        connection.refreshGitContext();
+        this.scheduleGitRefresh(ctx);
       }
     });
   }

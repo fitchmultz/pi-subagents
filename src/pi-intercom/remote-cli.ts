@@ -16,7 +16,7 @@ export interface RemoteRequest {
   readonly origin: string;
 }
 export interface RemoteMessage extends RemoteRequest {
-  readonly command: "send";
+  readonly command: "send" | "send-exact";
   readonly device: string;
   readonly from: { readonly id: string; readonly name: string; readonly cwd: string };
   readonly nativeSender?: true;
@@ -59,7 +59,7 @@ export type RemoteReply =
 const REMOTE_ID_PREFIX = "remote-";
 
 async function joinBroker(
-  session: Pick<SessionInfo, "name" | "cwd" | "model" | "nativeSender">,
+  session: Pick<SessionInfo, "name" | "cwd" | "model" | "nativeSender" | "originPeer">,
   id: string,
 ): Promise<IntercomClient | undefined> {
   if (!isOwnedBrokerSocket(getBrokerSocketPath())) {
@@ -157,7 +157,7 @@ function senderOf(from: unknown): RemoteMessage["from"] | undefined {
     return undefined;
   }
   const { id, name, cwd } = from;
-  return typeof id === "string" &&
+  return safeLabel(id) &&
     typeof name === "string" &&
     typeof cwd === "string" &&
     safeLabel(name) &&
@@ -179,7 +179,7 @@ function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {
   }
   return {
     ...request,
-    command: "send",
+    command: request.command === "send-exact" ? "send-exact" : "send",
     device,
     from,
     to,
@@ -218,6 +218,19 @@ async function validateReturnAddress(
   }
 }
 
+async function recipient(client: IntercomClient, request: RemoteMessage): Promise<string | null> {
+  const { to, device } = request;
+  if (request.command !== "send-exact") {
+    return await resolveConnectedTarget(client, to, `@${device}`);
+  }
+  // Check visibility on old brokers too, before dispatch. Do not resolve an
+  // exact address through the convenience name or prefix matcher.
+  if (!(await client.listSessions(to)).some((row) => row.id === to)) {
+    throw new Error(`Not sent: original peer ${to}@${device} is no longer connected.`);
+  }
+  return to;
+}
+
 // Stable sender identity keeps concurrent commands from the same remote sender serialized.
 async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> {
   const request = parseMessage(base, input);
@@ -228,7 +241,9 @@ async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> 
       name: `${from.name}@${origin}`,
       cwd: from.cwd,
       model: REMOTE_CLI_MODEL,
-      ...(request.nativeSender === true ? { nativeSender: request.nativeSender } : {}),
+      ...(request.nativeSender === true
+        ? { nativeSender: request.nativeSender, originPeer: `${from.id}@${origin}` }
+        : {}),
     },
     `${REMOTE_ID_PREFIX}${identity}`,
   );
@@ -238,7 +253,7 @@ async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> 
   let progress: SendProgress = { kind: "not-sent" };
   let peer: string | null = null;
   try {
-    peer = await resolveConnectedTarget(client, to, `@${device}`);
+    peer = await recipient(client, request);
     await validateReturnAddress(client, request.message.returnAddress);
     progress = { kind: "unconfirmed" };
     return { version: 1, receipt: await client.send(peer ?? request.to, request.message) };
@@ -260,6 +275,7 @@ const commands: ReadonlyMap<
 > = new Map([
   ["list", list],
   ["send", deliver],
+  ["send-exact", deliver],
 ]);
 
 function parseRequest(input: string): { readonly request: RemoteRequest; readonly body: Input } {

@@ -43,10 +43,21 @@ export function deliveryFailure(to: string, result: SendResult): ToolResultLike 
     ],
     {
       messageId: result.id,
+      deliveryUnknown: false,
       accepted: result.accepted,
       delivered: false,
       reason: result.reason,
     },
+  );
+}
+export function sendCancelled(): ToolResultLike {
+  return toolError(
+    "Send cancelled. Message not sent.",
+    failureDetails("not_sent", [], {
+      deliveryUnknown: false,
+      accepted: false,
+      delivered: false,
+    }),
   );
 }
 export function missingLocalTarget(to: string): ToolResultLike {
@@ -57,7 +68,7 @@ export function missingLocalTarget(to: string): ToolResultLike {
       { action: "list" },
       { action: "send", guidance: "Retry with an exact active recipient target." },
     ],
-    { accepted: false, delivered: false },
+    { accepted: false, delivered: false, deliveryUnknown: false },
   );
 }
 

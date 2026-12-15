@@ -7,8 +7,8 @@ import { WakeState } from "./bridge-wake-state.ts";
 
 interface Delivery {
   readonly identity: Identity;
-  readonly mailbox: Mailbox;
-  readonly release: () => number;
+  lease: MailboxLease;
+  rearmPending: boolean;
   readonly expires: number;
   readonly bucket: string;
   readonly credential: string;
@@ -66,14 +66,20 @@ export class WakeDeliveries {
   }
 
   session(identity: Identity, expires: number): void {
-    if (
-      !identity.wake ||
-      this.stateDir === undefined ||
-      this.deliveries.has(identity.fingerprint256)
-    ) {
+    if (!identity.wake || this.stateDir === undefined) {
       return;
     }
-    const { mailbox, release } = this.acquireMailbox(identity.fingerprint256, true);
+    const current = this.deliveries.get(identity.fingerprint256);
+    if (current) {
+      if (!current.lease.mailbox.isReusable) {
+        // Replace only storage. In-flight posts, reservations and retry deadlines still belong to this delivery.
+        const previous = current.lease;
+        current.lease = this.acquireMailbox(identity.fingerprint256, true);
+        previous.release();
+        this.changed("membership-change");
+      }
+      return;
+    }
     this.deliveries.set(identity.fingerprint256, {
       identity,
       expires,
@@ -82,8 +88,8 @@ export class WakeDeliveries {
         "sha256",
         JSON.stringify([identity.wake.url, identity.fingerprint256, identity.wake.key]),
       ),
-      mailbox,
-      release,
+      lease: this.acquireMailbox(identity.fingerprint256, true),
+      rearmPending: false,
       controller: new AbortController(),
     });
     // Startup restores every certificate proof synchronously before the scheduled reconciliation.
@@ -119,7 +125,7 @@ export class WakeDeliveries {
   }
 
   private reconcile(): void {
-    for (const [key, candidate] of this.groups()) {
+    for (const [key, candidate] of this.groups().buckets) {
       if (candidate) {
         this.state?.deadline(key);
       } else {
@@ -179,21 +185,36 @@ export class WakeDeliveries {
     let page;
     do {
       // Decode only the retired prefix and the oldest actionable entry, not the whole backlog.
-      page = delivery.mailbox.pendingNotifications(after, 1);
+      page = delivery.lease.mailbox.pendingNotifications(after, 1);
       for (const entry of page.messages) {
         if (actionable(entry)) {
           return entry;
         }
         // Retire only notification intent. Payload/reply obligations require actual ACK/reply.
-        delivery.mailbox.retireNotification(entry.message.id);
+        delivery.lease.mailbox.retireNotification(entry.message.id);
       }
       after = Number(page.nextCursor);
     } while (page.hasMore);
     return undefined;
   }
 
-  private groups(): Map<string, Candidate | undefined> {
-    const groups = new Map<string, Candidate | undefined>();
+  private select(
+    buckets: Map<string, Candidate | undefined>,
+    delivery: Delivery,
+    entry: PendingNotification | undefined,
+  ): void {
+    const key = delivery.bucket;
+    const previous = buckets.get(key);
+    if (
+      !buckets.has(key) ||
+      (entry && (!previous || entry.receivedAt < previous.entry.receivedAt))
+    ) {
+      buckets.set(key, entry ? { delivery, entry } : undefined);
+    }
+  }
+  private groups() {
+    const buckets = new Map<string, Candidate | undefined>();
+    const unreadable = new Set<string>();
     for (const delivery of this.deliveries.values()) {
       if (!this.authorized(delivery)) {
         continue;
@@ -202,16 +223,24 @@ export class WakeDeliveries {
       if (this.state?.held(key, delivery.credential) === true) {
         continue;
       }
-      const entry = this.pending(delivery);
-      const previous = groups.get(key);
-      if (
-        !groups.has(key) ||
-        (entry && (!previous || entry.receivedAt < previous.entry.receivedAt))
-      ) {
-        groups.set(key, entry ? { delivery, entry } : undefined);
+      try {
+        if (delivery.rearmPending) {
+          delivery.lease.mailbox.rearmNotifications();
+          delivery.rearmPending = false;
+        }
+        this.select(buckets, delivery, this.pending(delivery));
+      } catch {
+        // A missing read isn't proof that this endpoint's whole batch was acknowledged.
+        unreadable.add(key);
+        log("wake_delivery", { name: delivery.identity.name, result: "mailbox_unavailable" });
       }
     }
-    return groups;
+    for (const key of unreadable) {
+      if (!buckets.get(key)) {
+        buckets.delete(key);
+      }
+    }
+    return { buckets, retry: unreadable.size > 0 };
   }
 
   private async deliver(): Promise<number> {
@@ -222,7 +251,11 @@ export class WakeDeliveries {
     }
     // ACK can remove the final candidate while its failed completion write still needs recovery.
     state.retrySettlement();
-    for (const [key, candidate] of this.groups()) {
+    const { buckets, retry } = this.groups();
+    if (retry) {
+      next = Date.now() + this.storageBackoff;
+    }
+    for (const [key, candidate] of buckets) {
       if (!candidate) {
         state.retire(key);
         continue;
@@ -257,13 +290,13 @@ export class WakeDeliveries {
       case "transient":
         return "retry";
       case "unclassified":
-        if (!delivery.mailbox.rejectUnclassified(entry.message.id)) {
+        if (!delivery.lease.mailbox.rejectUnclassified(entry.message.id)) {
           return "retry";
         }
         state.retire(delivery.bucket);
         return "parked_unclassified";
       case "message":
-        delivery.mailbox.retireNotification(entry.message.id);
+        delivery.lease.mailbox.retireNotification(entry.message.id);
         state.retire(delivery.bucket);
         return "retired";
       case "receiver":
@@ -349,7 +382,7 @@ export class WakeDeliveries {
     const delivery = this.deliveries.get(fp);
     this.deliveries.delete(fp);
     delivery?.controller.abort();
-    delivery?.release();
+    delivery?.lease.release();
     // Membership removal alone is not an ACK. Reload restores proof-backed replacements first.
     this.changed("membership-change");
   }
@@ -358,7 +391,7 @@ export class WakeDeliveries {
     this.generation++;
     this.state?.rearm();
     for (const delivery of this.deliveries.values()) {
-      delivery.mailbox.rearmNotifications();
+      delivery.rearmPending = true;
     }
     this.changed("mailbox-commit");
   }
@@ -384,7 +417,7 @@ export class WakeDeliveries {
       phase.kind === "running" || phase.kind === "running-dirty" ? phase.task : undefined;
     const task = Promise.resolve(running).then(() => {
       for (const delivery of this.deliveries.values()) {
-        delivery.release();
+        delivery.lease.release();
       }
       this.deliveries.clear();
       this.state?.close();

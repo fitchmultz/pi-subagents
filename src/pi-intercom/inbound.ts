@@ -8,7 +8,7 @@ import type { Message, SessionInfo } from "./types.ts";
 import { formatAttachments } from "./message-format.ts";
 
 type Lifecycle = Readonly<
-  Pick<IntercomLifecycle, "accepts" | "generation" | "isIdle" | "live" | "markActivity">
+  Pick<IntercomLifecycle, "accepts" | "generation" | "deliveryMode" | "live" | "markActivity">
 >;
 type InboundDeliveryHandle = Readonly<
   Pick<InboundDeliveryOwner, "batching" | "queue" | "restoring" | "send">
@@ -41,15 +41,12 @@ export class IntercomInbound {
     if (!active) {
       return;
     }
-    if (this.owners.delivery.batching) {
+    const mode = this.lifecycle.deliveryMode(active);
+    if (this.owners.delivery.batching || mode === "queue") {
       this.owners.delivery.queue(entry);
       return;
     }
-    this.owners.delivery.send(
-      entry,
-      this.lifecycle.isIdle(active) ? "trigger" : "steer",
-      generation,
-    );
+    this.owners.delivery.send(entry, mode, generation);
   }
   /** Counted synchronously so a parking fence observes frames received before its ack. */
   receiving = 0;
