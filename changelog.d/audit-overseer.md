@@ -1,5 +1,0 @@
-- Overseer reviews edits made through codemode and background commands, including edits in worktrees the child has left. (PSA-230)
-- Parent checks cover high-impact background commands and retry the preferred judge on the next action after a temporary failure. (PSA-230)
-- Child reviews accept only changed lines from the named file, even with custom Git settings or non-ASCII paths. Patches over 64 MiB require manual review. (PSA-230)
-- Switching Overseer back on leaves cancelled reviews cancelled. Continuing a settled child uses the current branch’s owner instructions. (PSA-230)
-- Non-blocking notes reach the parent once even when the child finishes before the next scan. (PSA-230)

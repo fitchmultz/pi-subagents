@@ -1,3 +1,0 @@
-- Intercom queues messages during manual compaction and wakes Pi afterward, even if compaction is cancelled. A failed bridge mailbox no longer blocks other peers' wakes.
-- Cross-device messages include the sender's exact reply target. Cancelling before dispatch stops a local send, malformed sends identify the field to fix, and uncertain deliveries keep their original message ID.
-- Intercom marks peers without a last-response reader, explains action-specific arguments and local-only reads, reports the valid range past the last page, and refreshes idle peers after `/cwd`.

@@ -2,6 +2,41 @@
 
 ## [Unreleased]
 
+## 0.52.120 - 2026-12-15
+
+<!-- npm-release:unreleased:start -->
+
+- Parents receive one interruption notice when an admitted child exits without saving a result. Continuing the conversation retires the old wait. (PSA-253)
+- Guidance sent during child startup reaches the delegated turn after input and authentication checks. (PSA-254)
+- Children stop if their owner dies during startup, even inside a stalled extension hook. (PSA-255)
+- A damaged run appears as unavailable without hiding healthy siblings from the run list or background work. (PSA-256)
+- Fitch Pi SDK sessions with different agent directories keep child settings and run records separate. (PSA-257)
+- Run inspection pages fit 50 KiB and 2,000 lines, report out-of-range offsets, and let scripts read failed children alongside successful ones. Stop receipts omit output, cancelled stops do nothing, and retry guidance reflects whether a child is alive. (PSA-258)
+
+- Intercom queues messages during manual compaction and wakes Pi afterward, even if compaction is cancelled. A failed bridge mailbox no longer blocks other peers' wakes.
+- Cross-device messages include the sender's exact reply target. Cancelling before dispatch stops a local send, malformed sends identify the field to fix, and uncertain deliveries keep their original message ID.
+- Intercom marks peers without a last-response reader, explains action-specific arguments and local-only reads, reports the valid range past the last page, and refreshes idle peers after `/cwd`.
+
+- Claude Code, Codex, and Antigravity keep queued messages and child completions when a hook disconnects. Reconnecting a main wakes parked children with pending mail, and closing during startup releases ownership cleanly.
+- Antigravity waits for the next invocation to deliver quiet notes. Codex wakes for queued work after a failed request, refreshes missing Stop replies from history, and stops paging before the broker times out.
+- Claude Code keeps reply pages tied to the same Stop across reconnects and reads only transcript updates when refreshing titles.
+
+- Overseer reviews edits made through codemode and background commands, including edits in worktrees the child has left. (PSA-230)
+- Parent checks cover high-impact background commands and retry the preferred judge on the next action after a temporary failure. (PSA-230)
+- Child reviews accept only changed lines from the named file, even with custom Git settings or non-ASCII paths. Patches over 64 MiB require manual review. (PSA-230)
+- Switching Overseer back on leaves cancelled reviews cancelled. Continuing a settled child uses the current branch’s owner instructions. (PSA-230)
+- Non-blocking notes reach the parent once even when the child finishes before the next scan. (PSA-230)
+
+<!-- npm-release:unreleased:end -->
+
+- fix: resolve Overseer, delegation lifecycle, Intercom delivery, and external harness audit defects (PSA-230, PSA-253–270) (#602) ([711b96b](https://github.com/fitchmultz/pi-subagents/commit/711b96b0d698412e1e6cfd71b1070f04b55560db))
+
+### What's Changed
+
+- fix: resolve Overseer, delegation lifecycle, Intercom delivery, and external harness audit defects (PSA-230, PSA-253–270) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/602
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.119...v0.52.120
+
 ## 0.52.119 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
