@@ -7,6 +7,7 @@ import { assertValid } from "../../src/shared/schema.ts";
 import { isLastMessageResult } from "../../src/pi-intercom/broker/last.ts";
 import { getSanitizedAssistantError } from "../../src/pi-intercom/message-format.ts";
 import { sendFailure } from "../../src/pi-intercom/outbound-results.ts";
+import { EXTERNAL_TOOL_DEFINITIONS } from "../../src/pi-intercom/harness/mcp-server.ts";
 import { remoteLastError } from "../../src/pi-intercom/tool-arguments.ts";
 import { intercomSchema } from "../../src/pi-intercom/tool-schemas.ts";
 import {
@@ -369,6 +370,14 @@ nodeDescribe("intercomSchema strict property validation", () => {
     assert.match(textAt(failed.content), /Run `intercom` with `action: "list"`/);
     assert.match(textAt(failed.content), /Check the recipient before retrying.*may still arrive/);
     assert.equal(failed.details?.deliveryUnknown, true);
+
+    const externalIntercom = EXTERNAL_TOOL_DEFINITIONS.find(({ name }) => name === "intercom");
+    assert.ok(externalIntercom);
+    assert.match(
+      externalIntercom.description,
+      /requests steering: wakes dormant or idle peers and steers busy peers at their next tool boundary; delivery waits through prompt preparation or standalone compaction/u,
+    );
+    assert.doesNotMatch(externalIntercom.description, /immediate steering/u);
 
     const attachmentExtra = {
       action: "send",

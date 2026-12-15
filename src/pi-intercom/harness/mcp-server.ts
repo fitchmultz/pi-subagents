@@ -129,7 +129,7 @@ export const EXTERNAL_TOOL_DEFINITIONS = [
   {
     name: "intercom",
     description:
-      "Communicate with connected local or cross-device Pi, Antigravity (agy), Claude Code (claude), and Codex (codex) agent sessions on pi-intercom. Actions: list, status, send (immediate steering message; wakes idle peers, do not send acknowledgements), last (read a peer's latest completed response without waking it), claim (publish or clear your workingOn summary).",
+      "Communicate with connected local or cross-device Pi, Antigravity (agy), Claude Code (claude), and Codex (codex) agent sessions on pi-intercom. Actions: list, status, send (requests steering: wakes dormant or idle peers and steers busy peers at their next tool boundary; delivery waits through prompt preparation or standalone compaction; do not send acknowledgements), last (read a peer's latest completed response without waking it), claim (publish or clear your workingOn summary).",
     inputSchema: EXTERNAL_INTERCOM_INPUT_SCHEMA,
   },
   {
