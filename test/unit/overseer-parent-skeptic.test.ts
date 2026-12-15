@@ -29,6 +29,7 @@ import {
   type OverseerState,
 } from "../../src/agent/overseer.ts";
 import { record, text } from "../support/assertions.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import {
   createNativeSessionFixture,
   type NativeSessionFixture,
@@ -143,12 +144,8 @@ function replaySession(t: TestContext): SessionManager {
 function nextNote(t: TestContext, pi: ExtensionAPI) {
   type Delivery = Parameters<ExtensionAPI["sendMessage"]>;
   const note = Promise.withResolvers<Delivery>();
-  const send = pi.sendMessage.bind(pi);
   const spy = t.mock.method(pi, "sendMessage", (...delivery: Delivery) => {
     spy.mock.restore();
-    if (delivery[1]?.triggerTurn === false) {
-      send(...delivery);
-    }
     note.resolve(delivery);
   });
   return note.promise;
@@ -2013,7 +2010,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
   );
 
   nodeIt(
-    "delivers non-blocking parent notes without blocking and fails open when models are unavailable",
+    "an async review wakes the idle parent with a follow-up and unavailable reviews fail open",
     async (t) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-note-"));
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -2024,31 +2021,22 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         timestamp: 1,
       });
 
-      const state: OverseerState = { enabled: true, model: "inherit", judge: "auto" };
+      let judge = "auto";
       const native = await createNativeSessionFixture({
         cwd: root,
         agentDir: root,
         sessionManager: manager,
         configure: (pi) => {
-          attachParentSkeptic(pi, () => state);
+          attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge }));
         },
       });
-      t.after(async () => {
-        await native.dispose();
-      });
-
-      const haiku = makeModel("cloudflare-ai-gateway", "claude-haiku-5-5", false);
-      let failMode = false;
-      const registry = makeRegistry([haiku], async () => {
-        if (failMode) {
-          return fakeAssistant([], "error", "gateway down");
-        }
-        return fakeAssistant([
-          {
-            type: "toolCall",
-            id: "tc-note",
-            name: "report_parent_findings",
-            arguments: {
+      t.after(native.dispose);
+      const model = native.faux.getModel();
+      judge = `${model.provider}/${model.id}`;
+      native.faux.setResponses([
+        fauxAssistantMessage(
+          [
+            fauxToolCall("report_parent_findings", {
               action: "block",
               findings: [
                 {
@@ -2059,24 +2047,31 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
                   blocking: false,
                 },
               ],
-            },
-          },
-        ]);
-      });
-      Object.assign(native.context.modelRegistry, registry);
+            }),
+          ],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage("I will narrow the scope."),
+        fakeAssistant([], "error", "gateway down"),
+      ]);
 
       const toolCall = native.extensions[0]?.handlers.get("tool_call")?.[0];
       assert.ok(toolCall !== undefined);
 
-      const note = nextNote(t, native.pi);
+      const send = t.mock.method(native.pi, "sendMessage");
+      assert.equal(native.context.isIdle(), true);
       const res = await coordinationResult(native, "intercom", {
         action: "send",
         to: "dev",
         message: "Refactor every subsystem at once.",
       });
       assert.equal(res, undefined);
-      const [message, options] = await note;
-      assert.deepEqual(options, { triggerTurn: false });
+      await waitFor(() => send.mock.callCount() > 0, "the async reviewer note");
+      const [message, options] = send.mock.calls[0]?.arguments ?? [];
+      assert.equal(message?.customType, "overseer-note");
+      assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+      await native.session.waitForIdle();
+      assert.equal(native.faux.state.callCount, 2, "the reviewer and the awakened parent both ran");
       assert.match(text(message.content), /Overseer reviewer .+intercom send \(dev\)/u);
       assert.ok(
         manager
@@ -2085,7 +2080,6 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         "non-blocking parent note should be journaled without blocking the call",
       );
 
-      failMode = true;
       const failOpen = await toolCall(
         {
           type: "tool_call",
@@ -2096,6 +2090,11 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         native.context,
       );
       assert.equal(failOpen, undefined);
+      assert.equal(
+        native.faux.state.callCount,
+        3,
+        "the shell review attempted the unavailable model",
+      );
     },
   );
 

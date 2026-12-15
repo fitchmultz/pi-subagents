@@ -1,16 +1,12 @@
 const MAX_SEEN_IDS = 512;
 const MAX_QUEUED_INBOUND = 64;
 
-interface QueuedInbound {
+interface QueuedInbound extends InboundQueueCallbacks {
   readonly id: string;
   readonly text: string;
-  readonly wake: boolean;
-  readonly onDrain?: (() => void) | undefined;
-  readonly onEvict?: (() => void) | undefined;
 }
 
 export interface InboundQueueCallbacks {
-  readonly wake?: boolean | undefined;
   readonly onDrain?: (() => void) | undefined;
   readonly onEvict?: (() => void) | undefined;
 }
@@ -32,10 +28,6 @@ export class InboundQueue {
 
   get length(): number {
     return this.items.length;
-  }
-
-  hasWaking(): boolean {
-    return this.items.some((item) => item.wake);
   }
 
   remember(messageId: string): boolean {
@@ -67,19 +59,13 @@ export class InboundQueue {
     this.items.push({
       id,
       text,
-      wake: callbacks?.wake !== false,
       onDrain: callbacks?.onDrain,
       onEvict: callbacks?.onEvict,
     });
   }
 
-  take(
-    options: { readonly requireWake?: boolean | undefined } = {},
-  ): PendingInboundBatch | undefined {
+  take(): PendingInboundBatch | undefined {
     if (this.items.length === 0) {
-      return undefined;
-    }
-    if (options.requireWake === true && !this.hasWaking()) {
       return undefined;
     }
     const taken = this.items.splice(0, this.items.length);

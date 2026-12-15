@@ -15,7 +15,7 @@ import {
   type Escalation,
   type Launch,
 } from "../../src/agent/contracts.ts";
-import { notifications } from "../../src/agent/notifications.ts";
+import { deliver, notifications, settle as settleNotices } from "../../src/agent/notifications.ts";
 import {
   captureSnapshot,
   diffSnapshots,
@@ -2650,7 +2650,15 @@ nodeIt("only unrequested full local CI emits a single non-blocking tripwire note
   const { notices } = notifications(context, base, launch.owner);
   assert.equal(notices.length, 1);
   assert.equal(notices[0]?.message.customType, "overseer-note");
-  assert.equal(notices[0].wake, false);
+  const parent = await createNativeSessionFixture({ cwd: repo, agentDir: base });
+  t.after(parent.dispose);
+  parent.faux.setResponses([fakeAssistant("I'll steer the child toward targeted checks.")]);
+  const send = t.mock.method(parent.pi, "sendMessage");
+  deliver(parent.pi, parent.context, notices);
+  assert.deepEqual(send.mock.calls[0]?.arguments[1], { triggerTurn: true, deliverAs: "followUp" });
+  await parent.session.waitForIdle();
+  assert.equal(parent.faux.state.callCount, 1);
+  settleNotices(launch.owner, false);
   assert.equal(fs.existsSync(child.escFile), false);
   const requested = await startSentinel(t, repo, {
     prompt: "Please run npm run ci before reporting.",

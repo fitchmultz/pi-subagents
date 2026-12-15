@@ -638,11 +638,7 @@ class AgentRuntime {
         this.attachment.kind === "attached" &&
         this.settleRun?.(
           this.owner,
-          context.hasPendingMessages() ||
-            event.context.pendingMessages.some(
-              // Context-only overseer notes wait for the turn-end flush; queued steering still holds admissions.
-              (message) => message.role !== "custom" || message.customType !== "overseer-note",
-            ),
+          context.hasPendingMessages() || event.context.pendingMessages.length > 0,
         ) === true
       ) {
         this.completion?.wake();

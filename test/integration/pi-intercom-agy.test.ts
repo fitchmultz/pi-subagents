@@ -23,6 +23,7 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { packageRoot } from "../../src/agent/host.ts";
+import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { delegateSchema, runsSchema } from "../../src/agent/tool-schemas.ts";
 import { AgyBridgeHub } from "../../src/pi-intercom/agy/hub.ts";
 import {
@@ -912,11 +913,32 @@ nodeTest(
     assert.match(mcpText(runsWhileRunning), new RegExp(`${run1Id} running`));
     assert.match(mcpText(runsWhileRunning), /\[read-only\]/);
 
-    // Install wake credentials, release the child, and verify idle wake via agentapi without duplicate hook delivery.
+    // Publish a tripwire note while the child is held: no completion can wake the parent for it.
     const { wakeLog, wakePath } = installFakeAgentApiWake(workspace, convId);
+    const runDir = runDirectory(ownerDirectory(agentDir, peerId), run1Id);
+    write(path.join(runDir, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "local-ci",
+          runId: run1Id,
+          owner: peerId,
+          at: Date.now(),
+          model: "overseer-tripwire",
+          summary: "Child ran a full local CI suite.",
+          findings: [],
+        },
+      ],
+    });
+    const noteWake = await waitFor(() => readJsonLines(wakeLog)[0], 15_000);
+    assert.ok(Array.isArray(noteWake.argv));
+    assert.match(text(noteWake.argv[2]), /^--title=Overseer heads-up/u);
+    assert.equal(noteWake.argv[3], convId);
+    assert.match(text(noteWake.argv[4]), /Child ran a full local CI suite/u);
+
     writeFileSync(path.join(testRoot, "release-first"), "ok");
 
-    const wakeEntry = await waitFor(() => readJsonLines(wakeLog)[0], 15_000);
+    const wakeEntry = await waitFor(() => readJsonLines(wakeLog)[1], 15_000);
     const wakeArgv = wakeEntry.argv;
     assert.ok(Array.isArray(wakeArgv));
     assert.equal(wakeArgv[0], "agentapi");
