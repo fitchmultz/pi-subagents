@@ -24,7 +24,7 @@ Open `/agents` to watch the review. You’ll get the result in your main session
 - **Continue a task.** Ask Pi to send checkout-review a follow-up. It can steer an active child, continue a saved conversation, or stop a run. Only main sessions can delegate.
 - **Watch without interrupting.** Click a running child in fullscreen mode or use `/agents <run-id>` to revisit a saved run. Enter or Ctrl+O expands a card; Ctrl+P shows assignment and journal details.
 - **Send a message.** Ask Pi to list connected sessions and send one a question. Sending wakes an idle peer. Asking for its last reply does not.
-- **Add review checkpoints.** Turn on `/overseer on` to review child diffs, high-impact shell commands, and delegation calls against your instructions and standing rules. Checks can pause a child or block risky commands and use additional model calls. See [Overseer mode](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md#overseer-mode).
+- **Add review checkpoints.** Turn on `/overseer on` to review child diffs, high-impact shell commands, and delegation calls against your instructions and standing rules. Non-blocking heads-ups wake an idle parent as a follow-up without pausing the child. Blocking findings can pause a child or stop a command. Reviews use additional model calls. See [Overseer mode](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md#overseer-mode).
 
 ## Compatibility and limits
 

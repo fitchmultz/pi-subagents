@@ -127,8 +127,9 @@ The current session branch's `/overseer on` or `/overseer off` takes precedence 
 Delegate parallel work normally. `delegate`, `agent_runs continue` with a `prompt`, and
 `intercom send` don't wait for review. A blocking conflict with owner chat, completed
 `ask_question` answers, or binding `AGENTS.md` rules immediately steers the parent.
-Examples aren't rules.
-Minor notes are FYIs. High-impact shell commands such as merges, pushes, publishes, deploys,
+Examples aren't rules. Non-blocking heads-ups wake an idle parent as a follow-up without
+pausing the child or interrupting a busy parent.
+High-impact shell commands such as merges, pushes, publishes, deploys,
 and destructive Git operations wait for review and can be blocked.
 
 Editing children capture a baseline at launch, so `/overseer on` works mid-run. Review focuses
@@ -136,7 +137,7 @@ on the full change before settlement, including worktrees the child left. Mid-ru
 only after 12 mutating turns or 400 changed diff lines. Check quoted hunks for incomplete fixes,
 unnecessary code or safeguards, weakened tests, lost behavior, bugs, and leftover artifacts. Three
 consecutive tool-error turns or an unreadable final diff pause the child. Unrequested full
-local CI gets a quiet note. Read-only children skip diff checks but still catch error loops.
+local CI sends a non-blocking heads-up. Read-only children skip diff checks but still catch error loops.
 
 Use the active pause notice's `checkpointId`, even after switching branches with `/tree`:
 

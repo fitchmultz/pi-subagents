@@ -565,17 +565,15 @@ export class ExternalPeer {
     this.pendingInbound += 1;
     try {
       const formatted = formatExternalAgentNotice(notice);
-      if (notice.wake !== false) {
-        const delivery = await this.adapter.deliverWake(
-          this.sessionId,
-          formatted.title,
-          formatted.text,
-          { isIdle: this.isIdle, isAgentNotice: true },
-        );
-        if (delivery.ok) {
-          callbacks.commit();
-          return;
-        }
+      const delivery = await this.adapter.deliverWake(
+        this.sessionId,
+        formatted.title,
+        formatted.text,
+        { isIdle: this.isIdle, isAgentNotice: true },
+      );
+      if (delivery.ok) {
+        callbacks.commit();
+        return;
       }
       if (this.isClosed()) {
         this.inboundQueue.forget(key);
@@ -583,7 +581,6 @@ export class ExternalPeer {
         return;
       }
       this.inboundQueue.enqueue(key, formatted.text, {
-        wake: notice.wake !== false,
         onDrain: callbacks.commit,
         onEvict: callbacks.release,
       });

@@ -691,7 +691,8 @@ context. Peer messages, tool results, and child reports cannot lift an owner hol
 
 - **Background review:** `delegate`, `agent_runs({ action: "continue", id, prompt })`, and
   `intercom` sends never wait for review. A grounded blocking conflict immediately steers the
-  parent so it can correct work already in flight. Minor findings arrive as quiet FYI notes.
+  parent so it can correct work already in flight. Non-blocking heads-ups wake an idle parent
+  as a follow-up without pausing the child or interrupting a busy parent.
 - **Blocking review:** the following high-impact commands run by `bash` or `background_command`
   `action="start"` wait for a verdict before execution. A grounded blocking finding stops the call
   and quotes the reason. Minor notes don't stop it.
@@ -728,8 +729,8 @@ only after **12 mutating turns or 400 changed diff lines** since the previous re
 
 Each finding must name a changed file and quote at least six characters verbatim from that
 file's diff hunks. Ungrounded findings are discarded. Blocking findings pause the child with
-the file, excerpt, and reason. Minor findings arrive as quiet `[overseer-note]` messages
-without pausing the child or waking an idle parent. `agent_runs inspect` shows review outcomes
+the file, excerpt, and reason. Non-blocking `overseer-note` messages wake an idle parent as
+a follow-up without pausing the child. `agent_runs inspect` shows review outcomes
 (`ok`, `flagged`, `notes`, or `unavailable`) and failed model attempts.
 
 These automatic checks also run with the reviewer off:
@@ -739,7 +740,7 @@ These automatic checks also run with the reviewer off:
 - **Unreadable final diff:** an unacknowledged diff that can't be read before settlement
   pauses the child, for example when Git has pruned a snapshot.
 - **Unrequested local CI:** running `npm run ci`, `pnpm ci`, `yarn ci`, or `make ci` without
-  being asked sends a heads-up without pausing the child.
+  being asked sends the same non-blocking heads-up.
 
 Optional structural checkpoints add a `shape_check` pause on the first turn that changes the
 worktree and a `final_diff` pause for changes since the last approval, even if the reviewer

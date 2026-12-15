@@ -4,7 +4,7 @@ import type { ExtensionAPI, TurnEndEvent } from "@earendil-works/pi-coding-agent
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
-import { deliver, flushBuffered, release } from "./notifications.ts";
+import { deliver, release } from "./notifications.ts";
 import { inspectionReceipt } from "./receipts.ts";
 import type { ToolReply } from "./view.ts";
 import { pathStamp } from "./wake.ts";
@@ -218,19 +218,12 @@ export class CompletionCoordinator {
   readonly settled = (): void => {
     this.inspections.clear();
     this.submitted = [];
-    if (this.binding === undefined) {
-      return;
-    }
-    flushBuffered(this.binding.owner);
-    if (!fs.existsSync(this.binding.base)) {
+    if (this.binding === undefined || !fs.existsSync(this.binding.base)) {
       return;
     }
     this.scan();
   };
   close(): void {
-    if (this.binding !== undefined) {
-      flushBuffered(this.binding.owner);
-    }
     this.binding = undefined;
     this.schedule.cancel();
     this.observed.clear();

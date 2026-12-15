@@ -309,7 +309,6 @@ nodeTest("formatAgyAgentNotice formats completions, checkpoints, and heads-up no
   const note: Completion = {
     id: "note:run-87654321-bbbb:1",
     owner: "agy-conv-1",
-    wake: false,
     message: {
       customType: "overseer-note",
       content: "Child adjusted test helper scope.",

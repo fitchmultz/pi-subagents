@@ -452,7 +452,7 @@ nodeTest(
 );
 
 nodeTest(
-  "non-blocking overseer notes deliver once without waking and completions deliver cleanly",
+  "a non-blocking Overseer note wakes an idle parent once as a follow-up and completions still deliver",
   async (t) => {
     const h = await fixture(t);
     const base = path.join(h.launch.cwd, "runs");
@@ -481,14 +481,27 @@ nodeTest(
     });
     const first = notifications(h.context, base, launch.owner);
     assert.equal(first.notices.length, 1);
-    assert.equal(first.notices[0]?.wake, false);
+    assert.equal(first.notices[0]?.message.customType, "overseer-note");
+    h.faux.setResponses([
+      fauxAssistantMessage("Reviewed the note."),
+      fauxAssistantMessage("Reviewed the completion."),
+    ]);
+    const send = t.mock.method(h.pi, "sendMessage");
+    assert.equal(h.context.isIdle(), true);
     deliver(h.pi, h.context, first.notices);
-    assert.equal(h.context.isIdle(), true, "non-blocking note must not wake an idle parent");
-    assert.ok(
+    assert.deepEqual(send.mock.calls[0]?.arguments[1], {
+      triggerTurn: true,
+      deliverAs: "followUp",
+    });
+    await h.session.waitForIdle();
+    assert.equal(h.faux.state.callCount, 1);
+    assert.equal(
       h.manager
         .getEntries()
-        .some((entry) => entry.type === "custom_message" && entry.customType === "overseer-note"),
-      "non-blocking note journals immediately when idle so it is durable and not re-sent",
+        .filter((entry) => entry.type === "custom_message" && entry.customType === "overseer-note")
+        .length,
+      1,
+      "the wake publishes exactly one durable note receipt",
     );
     // Releasing admissions at turn end must not duplicate the note on the next scan.
     settle(launch.owner, false);
@@ -506,6 +519,7 @@ nodeTest(
     assert.equal(comp.notices.length, 1);
     deliver(h.pi, h.context, comp.notices);
     await h.session.waitForIdle();
+    assert.equal(h.faux.state.callCount, 2);
     const receipt = published(h.context, launch);
     assert.ok(receipt !== undefined, "the SDK published the queued completion");
     const notice = h.manager.getEntries().find((entry) => entry.id === receipt);
@@ -515,7 +529,7 @@ nodeTest(
 );
 
 nodeTest(
-  "streaming overseer-note stays deduplicated across async turn_end while dropped steering completions still recover",
+  "a queued overseer-note stays deduplicated across async turn_end while a dropped completion recovers",
   async (t) => {
     const root = fs.mkdtempSync(path.join(tmpdir(), "pi-agent-note-race-"));
     const agentDir = getPiAgentDir();
@@ -553,7 +567,8 @@ nodeTest(
         await releaseStream.promise;
         return fauxAssistantMessage("Parent turn complete.");
       },
-      fauxAssistantMessage("Handled recovered completion."),
+      fauxAssistantMessage("Handled the note."),
+      fauxAssistantMessage("Handled the recovered completion."),
     ]);
 
     const services = await createAgentSessionServices({
@@ -582,7 +597,7 @@ nodeTest(
           },
           agents,
           (pi) => {
-            // Later extension (like pi-posthorse) awaiting async I/O in turn_end before _flushPendingCustomMessages.
+            // Later extension (like pi-posthorse) awaiting async I/O in turn_end while queued messages wait.
             pi.on("turn_end", async () => {
               await delay(40);
               asyncTurnEndRan = true;
@@ -613,6 +628,29 @@ nodeTest(
     await streamStarted.promise;
     assert.equal(session.isIdle, false, "parent must be mid-stream when notices arrive");
 
+    write(path.join(base, doneRunId, "result.json"), {
+      id: doneRunId,
+      owner,
+      status: "completed",
+      endedAt: Date.now(),
+    });
+    fs.writeFileSync(path.join(base, doneRunId, "output.txt"), "Completed output");
+    await waitFor(
+      () =>
+        completionDelivery(owner, doneRunId, undefined).kind === "held" &&
+        session.agent
+          .peekQueuedMessages()
+          .some(
+            (message) =>
+              message.role === "custom" &&
+              message.customType === "agent-completion" &&
+              record(message.details).id === doneRunId,
+          ),
+      "the child completion queued during the parent turn",
+    );
+    // Drop only the completion. The note below must stay queued across turn_end.
+    session.clearQueue();
+    const followUp = t.mock.method(session.agent, "followUp");
     write(path.join(base, noteRunId, "overseer-notes.json"), {
       version: 1,
       notes: [
@@ -627,37 +665,29 @@ nodeTest(
               kind: "invented_constraint",
               file: "src/race.ts",
               excerpt: "const x = 1;",
-              why: "Buffered while parent is streaming.",
+              why: "Queued while parent is streaming.",
               blocking: false,
             },
           ],
         },
       ],
     });
-    write(path.join(base, doneRunId, "result.json"), {
-      id: doneRunId,
-      owner,
-      status: "completed",
-      endedAt: Date.now(),
-    });
-    fs.writeFileSync(path.join(base, doneRunId, "output.txt"), "Completed output");
-
     await waitFor(
       () =>
-        completionDelivery(owner, doneRunId, undefined).kind === "held" &&
         completionDelivery(owner, "note:note-race-1", undefined).kind === "held" &&
         session.agent
           .peekQueuedMessages()
           .some(
             (message) =>
               message.role === "custom" &&
-              message.customType === "agent-completion" &&
-              record(message.details).id === doneRunId,
+              message.customType === "overseer-note" &&
+              record(message.details).noteId === "note-race-1",
           ),
-      "both notices admitted and the child completion queued for steering",
+      "the note queued during the parent turn",
     );
-    // Drop the steering completion while the context-only note waits for the turn-end flush.
-    session.clearQueue();
+    assert.equal(completionDelivery(owner, doneRunId, undefined).kind, "held");
+    const queued = followUp.mock.calls[0]?.arguments[0];
+    assert.ok(queued?.role === "custom" && queued.customType === "overseer-note");
 
     releaseStream.resolve(undefined);
     await promptPromise;
@@ -680,7 +710,7 @@ nodeTest(
     assert.equal(
       completionEntries.length,
       1,
-      "dropped steering completion must still recover when _pendingCustomMessages holds an overseer-note",
+      "the dropped completion must recover after the queued note drains",
     );
   },
 );

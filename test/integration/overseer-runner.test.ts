@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { test as nodeTest, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { fileURLToPath } from "node:url";
 import {
@@ -343,10 +344,15 @@ nodeTest(
       ["overseer-note", "agent-completion"],
     );
     assert.equal(first.notices[1]?.id, id);
-    assert.equal(first.notices[0]?.wake, false);
-    assert.doesNotMatch(text(first.notices[0].message.content), /still running/u);
+    assert.doesNotMatch(text(first.notices[0]?.message.content), /still running/u);
+    native.faux.setResponses([fauxAssistantMessage("Reviewed the final note and completion.")]);
     deliver(native.pi, native.context, first.notices);
     await native.session.waitForIdle();
+    assert.equal(
+      native.faux.state.callCount,
+      1,
+      "the final note and completion wake the parent once",
+    );
     settle(owner, false);
     const reopened = SessionManager.open(file, sessions, repo);
     const messages = reopened.getEntries().filter((entry) => entry.type === "custom_message");

@@ -781,10 +781,9 @@ peers (`agy-<conversationId>`) and receive `intercom`, `delegate`, and
   `${PI_CODING_AGENT_DIR:-~/.pi/agent}/intercom/agy-wake/<conversationId>.env`
   (containing loopback `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, and
   optional `ANTIGRAVITY_AGENTAPI_EXE` from a shell `run_command`), inbound
-  `send` messages, child-run completions, and Overseer checkpoint pauses call
+  `send` messages, child-run completions, and Overseer checkpoints and heads-ups call
   `agentapi send-message` to wake idle `agy` sessions and steer active ones at
-  the next tool boundary. Non-blocking Overseer heads-up notes queue without
-  waking an idle session. The wake file is
+  the next tool boundary. Heads-ups do not pause the child. The wake file is
   owned by the shell session, not the MCP server, so MCP restarts leave live
   wake credentials intact. Without wake
   credentials, messages and child notifications queue for hook delivery on the

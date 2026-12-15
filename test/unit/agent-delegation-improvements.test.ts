@@ -771,7 +771,7 @@ nodeTest(
 );
 
 nodeTest(
-  "2E(b): deliver() sends routine agent-completion notices as followUp while preserving steer for agent-escalation notices",
+  "2E(b): deliver() queues completions and Overseer notes as follow-ups while escalations steer",
   async (t) => {
     const root = makeTempDir(t, "pi-subagents-2e-");
     const base = path.join(root, "owner-2e");
@@ -799,7 +799,6 @@ nodeTest(
     const note: Completion = {
       owner: "owner-2e",
       id: "note:note-1",
-      wake: false,
       message: {
         customType: "overseer-note",
         display: true,
@@ -836,7 +835,7 @@ nodeTest(
       },
       {
         customType: "overseer-note",
-        options: { triggerTurn: false },
+        options: { triggerTurn: true, deliverAs: "followUp" },
       },
     ]);
   },

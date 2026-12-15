@@ -709,7 +709,7 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
   );
   assert.equal(codexPeer.currentStatus, "idle");
 
-  // Non-waking Overseer notes (wake: false) never force a Stop block, but still drain on UserPromptSubmit.
+  // Non-waking queue items never force a Stop block, but still drain on UserPromptSubmit.
   let noteCommitted = 0;
   claudePeer.queue.enqueue("n-quiet", "Heads-up note only", {
     wake: false,
