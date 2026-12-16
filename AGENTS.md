@@ -17,7 +17,7 @@ The npm package `@fitchmultz/pi-subagents` loads `dist/index.js` and two skills.
 
 - Human: [README.md](README.md) for installation and first use. `docs/reference.md` covers lifecycle and Overseer; `docs/intercom.md` and `docs/intercom-bridge.md` cover messaging and migration.
 - Agent (runtime): `skills/pi-subagents/SKILL.md` and `skills/pi-intercom/SKILL.md`.
-- Agent (contributor/explorer): `docs/development.md`, `docs/quality-exceptions.md`, `docs/retired-history-maintenance.md` for qualification, policy, and offline archival.
+- Agent (contributor/explorer): `docs/development.md` and `docs/quality-exceptions.md` for qualification and policy.
 
 ## Invariants and gotchas
 

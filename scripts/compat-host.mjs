@@ -5,6 +5,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { findPackageJSON } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import semver from "semver";
 
 const hostPackageJson = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
 if (hostPackageJson === undefined) {
@@ -35,6 +36,12 @@ for (const [name, actual] of expectedHostPaths) {
     );
   }
 }
+// Supported floor is independent of the npm development pin.
+const version = semver.coerce(manifest.version);
+assert.ok(
+  version !== null && semver.gte(version, "1.9.0"),
+  "Selected host is below the supported 1.9.0 floor",
+);
 const expectedVersion = process.env.PI_COMPAT_EXPECTED_VERSION;
 if (expectedVersion !== undefined) {
   assert.equal(manifest.version, expectedVersion);

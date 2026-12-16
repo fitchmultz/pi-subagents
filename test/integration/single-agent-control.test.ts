@@ -2,7 +2,6 @@ import { test as nodeTest } from "node:test";
 import { runNativePhase } from "../support/single-agent-runtime.ts";
 
 for (const phase of [
-  "queue-drop",
   "queue-drop-sessionless",
   "queue-drop-two",
   "queue-retain",

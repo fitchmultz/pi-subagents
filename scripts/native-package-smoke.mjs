@@ -108,7 +108,7 @@ function assertObservations(observations) {
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
-    "Usage: node scripts/native-package-smoke.mjs [package-root]\n\nLoad the single compiled entry using the selected native host. Exercise all three eager package tools and a real actor prompt/toolResult/completion with a credential-free provider, then verify bundled CLI startup and shutdown. No paid model calls.\nExit codes: 0 passed; 1 native execution or cleanup failed.",
+    "Usage: node scripts/native-package-smoke.mjs [package-root] [--cli-only | consumer-directory consumer-script]\n\nLoad the single compiled entry using the selected native host. Exercise all three eager package tools and a real actor prompt/toolResult/completion with a credential-free provider, then verify bundled CLI startup and shutdown. No paid model calls.\nExit codes: 0 passed; 1 native execution or cleanup failed.",
   );
   process.exit(0);
 }
@@ -264,13 +264,36 @@ const runtimeDir = process.env.PI_INTERCOM_RUNTIME_DIR;
 if (runtimeDir === undefined) {
   throw new Error("PI_INTERCOM_RUNTIME_DIR is required");
 }
-try {
-  const deadline = Date.now() + 10_000;
-  while (!existsSync(join(runtimeDir, "broker.pid"))) {
-    assert.ok(brokerError === undefined && Date.now() < deadline, brokerReadinessMessage());
-    // Observe the broker's publication, not a sleep-based startup assumption.
-    await delay(25);
-  }
+/** @param {import("@earendil-works/pi-coding-agent").AgentSessionEvent[]} events */
+function launchId(events) {
+  const starts = events.filter(
+    (event) => event.type === "tool_execution_start" && event.toolName === "delegate",
+  );
+  assert.equal(starts.length, 1, "one real native delegate call, no fabricated wire events");
+  const receipt = events.find(
+    (event) => event.type === "tool_execution_end" && event.toolName === "delegate",
+  );
+  assert.ok(receipt?.type === "tool_execution_end" && !receipt.isError, JSON.stringify(receipt));
+  /** @type {unknown} */ const launchResult = receipt.result;
+  assert.ok(isRecord(launchResult) && isRecord(launchResult.details));
+  assert.equal(launchResult.details.receipt, "launch");
+  assert.ok(typeof launchResult.details.id === "string");
+  return launchResult.details.id;
+}
+
+/** @param {unknown} run */
+function assertRun(run) {
+  assert.ok(isRecord(run) && isRecord(run.output) && typeof run.sessionFile === "string");
+  assert.equal(run.status, "completed");
+  assert.equal(run.output.text, "PACKED_NATIVE_COMPLETE");
+  assert.ok(run.result === undefined || isRecord(run.result));
+  const terminalEntryId = run.result?.terminalEntryId;
+  assert.ok(terminalEntryId === undefined || typeof terminalEntryId === "string");
+  assertChildJournal(run.sessionFile, terminalEntryId, "PACKED_NATIVE_COMPLETE");
+}
+
+/** @param {string} runtime */
+async function verifyActor(runtime) {
   const settingsManager = sdk.SettingsManager.create(root, agentDir, { projectTrusted: true });
   const loader = new sdk.DefaultResourceLoader({
     cwd: root,
@@ -384,28 +407,8 @@ try {
     "PACKED_PARENT_COMPLETE",
     JSON.stringify({ errors, messages: relevantEvents() }),
   );
-  const starts = events.filter(
-    (event) => event.type === "tool_execution_start" && event.toolName === "delegate",
-  );
-  assert.equal(starts.length, 1, "one real native delegate call, no fabricated wire events");
-  const receipt = events.find(
-    (event) => event.type === "tool_execution_end" && event.toolName === "delegate",
-  );
-  assert.ok(receipt?.type === "tool_execution_end" && !receipt.isError, JSON.stringify(receipt));
-  /** @type {unknown} */ const launchResult = receipt.result;
-  assert.ok(isRecord(launchResult) && isRecord(launchResult.details));
-  assert.equal(launchResult.details.receipt, "launch");
-  assert.ok(typeof launchResult.details.id === "string");
-  /** @type {unknown} */
-  const run = (await execute("agent_runs", { action: "inspect", id: launchResult.details.id }))
-    .details;
-  assert.ok(isRecord(run) && isRecord(run.output) && typeof run.sessionFile === "string");
-  assert.equal(run.status, "completed");
-  assert.equal(run.output.text, "PACKED_NATIVE_COMPLETE");
-  assert.ok(run.result === undefined || isRecord(run.result));
-  const terminalEntryId = run.result?.terminalEntryId;
-  assert.ok(terminalEntryId === undefined || typeof terminalEntryId === "string");
-  assertChildJournal(run.sessionFile, terminalEntryId, "PACKED_NATIVE_COMPLETE");
+  const id = launchId(events);
+  assertRun((await execute("agent_runs", { action: "inspect", id })).details);
   assertObservations(observations);
   assert.equal(networkAttempts, 0);
   assert.deepEqual(errors, []);
@@ -440,14 +443,14 @@ try {
     assert.equal(consent.applicationGuard, guard.applicationGuard);
     const consumerHome = join(root, "consumer-home");
     mkdirSync(consumerHome);
-    const brokerPid = Number(readFileSync(join(runtimeDir, "broker.pid"), "utf8").split("\n")[0]);
+    const brokerPid = Number(readFileSync(join(runtime, "broker.pid"), "utf8").split("\n")[0]);
     const consumerOptions = {
       cwd: consumerDir,
       env: {
         HOME: consumerHome,
         PATH: process.env.PATH,
         PI_CODING_AGENT_DIR: join(consumerHome, "agent"),
-        PI_INTERCOM_RUNTIME_DIR: runtimeDir,
+        PI_INTERCOM_RUNTIME_DIR: runtime,
         S3_ROOT: guard.rootSessionId,
         S3_PEER: guard.peerId,
         S3_INCARNATION: guard.incarnation,
@@ -481,6 +484,17 @@ try {
       // The consumer's failure/timeout must never leave this fixture's broker stopped.
       process.kill(brokerPid, "SIGCONT");
     }
+  }
+}
+try {
+  const deadline = Date.now() + 10_000;
+  while (!existsSync(join(runtimeDir, "broker.pid"))) {
+    assert.ok(brokerError === undefined && Date.now() < deadline, brokerReadinessMessage());
+    // Observe the broker's publication, not a sleep-based startup assumption.
+    await delay(25);
+  }
+  if (consumerDir !== "--cli-only") {
+    await verifyActor(runtimeDir);
   }
 
   const marker = join(root, "cli.json");
@@ -556,8 +570,11 @@ export default function(pi) {
   } finally {
     await cliProcesses.stop();
   }
+
   console.log(
-    "[native-package-smoke] one compiled entry; exactly delegate/agent_runs/intercom eager; real native actor prompt, tool result and published completion; selected-host bundled CLI passed (local faux provider, zero paid/network model calls)",
+    consumerDir === "--cli-only"
+      ? "[native-package-smoke] selected-host bundled CLI passed"
+      : "[native-package-smoke] one entry, eager tools, native actor, journal, completion and bundled CLI passed (local faux provider, zero paid/network model calls)",
   );
 } finally {
   clearTimeout(watchdog);

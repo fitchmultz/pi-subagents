@@ -28,10 +28,8 @@
     "tsconfig.build.json",
     "tsconfig.client.json",
     "tsconfig.json",
-    "scripts/archive-retired-history.mjs",
     "scripts/build.mjs",
     "scripts/intercom-bridge-credentials.mjs",
-    "scripts/intercom-bridge-wake-preflight.mjs",
     "scripts/intercom-remote.mjs",
     "scripts/prepare.mjs",
     "scripts/typescript.mjs",
@@ -40,7 +38,6 @@
     "docs/development.md",
     "docs/intercom.md",
     "docs/intercom-bridge.md",
-    "docs/retired-history-maintenance.md",
     "README.md",
     "CHANGELOG.md"
   ],
@@ -76,6 +73,8 @@
     "format": "oxfmt --write .",
     "format:check": "oxfmt --check .",
     "ci": "node quality/acceptance.ts",
+    "ci:static": "node quality/acceptance.ts static",
+    "ci:runtime": "node quality/acceptance.ts runtime",
     "smoke:real-pi": "node scripts/real-pi-smoke.mjs",
     "check:quality": "node quality/check.ts",
     "typecheck:declarations": "node quality/declarations.ts"

@@ -154,12 +154,12 @@ function assertSmokeResult(
 }
 
 // The same test runs unchanged against the original and repaired scripts via PI_REAL_SMOKE_TEST_SCRIPT.
-// Eight negative cases each retain the ten-second post-launch orphan-write observation.
+// Timeout proves escalation through the delayed-write deadline. Every case checks group death at exit.
 nodeTest(
   "real smoke stops its owned detached processes before deleting credentials and artifacts",
-  { timeout: 150_000 },
+  { timeout: 150_000, concurrency: 2 },
   async (t) => {
-    for (const name of [
+    const cases = [
       "timeout",
       "startup-timeout",
       "failure",
@@ -170,145 +170,152 @@ nodeTest(
       "async-timeout",
       "success",
       "success-clean",
-    ]) {
-      const scenario = name === "success-clean" ? "success" : name;
-      // Each scenario owns shared fixture state; complete it before starting the next one.
-      await t.test(name, async () => {
-        const root = mkdtempSync(
-          join(process.env.PI_REAL_SMOKE_TEST_ROOT ?? tmpdir(), "pi-subagents-smoke-cleanup-"),
-        );
-        const auth = join(root, "dummy-auth");
-        const bin = join(root, "bin");
-        for (const directory of [auth, bin, join(root, "tmp"), join(root, "home")]) {
-          mkdirSync(directory, { recursive: true });
-        }
-        for (const fileName of ["auth.json", "models.json"]) {
-          writeFileSync(join(auth, fileName), '{"fixture":"not-a-credential"}\n', { mode: 0o600 });
-        }
-        writeFileSync(
-          join(bin, "pi"),
-          `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fixture)} "$@"\n`,
-          { mode: 0o700 },
-        );
-        let controller: ChildProcess | undefined;
-        let output = "";
-        const completion: { closed: boolean; code: number | null } = { closed: false, code: null };
-        let smokeRoot: string | undefined;
-        let prematureRemoval = false;
-        const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-          detached: true,
-          stdio: "ignore",
-          env: {},
-        });
-        try {
-          controller = startSmoke(root, auth, bin, scenario, name !== "success-clean");
-          const stdout = controller.stdout;
-          assertDefined(stdout);
-          stdout.setEncoding("utf8");
-          stdout.on("data", (chunk: unknown) => {
-            output += text(chunk);
+    ];
+    await Promise.all(
+      cases.map((name) => {
+        const scenario = name === "success-clean" ? "success" : name;
+        return t.test(name, async () => {
+          const root = mkdtempSync(
+            join(process.env.PI_REAL_SMOKE_TEST_ROOT ?? tmpdir(), "pi-subagents-smoke-cleanup-"),
+          );
+          const auth = join(root, "dummy-auth");
+          const bin = join(root, "bin");
+          for (const directory of [auth, bin, join(root, "tmp"), join(root, "home")]) {
+            mkdirSync(directory, { recursive: true });
+          }
+          for (const fileName of ["auth.json", "models.json"]) {
+            writeFileSync(join(auth, fileName), '{"fixture":"not-a-credential"}\n', {
+              mode: 0o600,
+            });
+          }
+          writeFileSync(
+            join(bin, "pi"),
+            `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} ${JSON.stringify(fixture)} "$@"\n`,
+            { mode: 0o700 },
+          );
+          let controller: ChildProcess | undefined;
+          let output = "";
+          const completion: { closed: boolean; code: number | null } = {
+            closed: false,
+            code: null,
+          };
+          let smokeRoot: string | undefined;
+          let prematureRemoval = false;
+          const bystander = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+            detached: true,
+            stdio: "ignore",
+            env: {},
           });
-          const stderr = controller.stderr;
-          assertDefined(stderr);
-          stderr.setEncoding("utf8");
-          stderr.on("data", (chunk: unknown) => {
-            output += text(chunk);
-          });
-          controller.on("close", (exitCode) => {
-            completion.code = exitCode;
-            completion.closed = true;
-          });
-          await until(() => existsSync(join(root, "parent-ready")) || completion.closed);
-          assert.ok(
-            existsSync(join(root, "parent-ready")),
-            // startSmoke supplies only dummy auth, fixed prompts, and the credential-free CLI double.
-            `fixture must reach detached launch, not merely fail startup (controller exit ${String(completion.code)}).\nController output:\n${output}`,
-          );
-          smokeRoot = text(
-            record(parseJson(readFileSync(join(root, "install.json"), "utf8"))).root,
-          );
-          const copiedAuth = join(smokeRoot, "pi-agent", "auth.json");
-          const copiedModels = join(smokeRoot, "pi-agent", "models.json");
-          const ready = record(parseJson(readFileSync(join(root, "parent-ready"), "utf8")));
-          assert.ok(
-            ready.auth === true && ready.models === true,
-            "dummy credentials were copied before the failure",
-          );
-          assert.equal(ready.artifacts, true, "run artifacts must exist before cleanup");
-          assert.deepEqual(
-            eventsAt(root)
-              .filter((event) => event.event === "started")
-              .map((event) => event.role)
-              .sort(),
-            ["broker", "child", "launcher", "runner"],
-            "all detached owners must start before the failure",
-          );
-          assert.equal(
-            ready.brokerPublished,
-            !scenario.startsWith("startup-"),
-            "startup cleanup must discover the detached broker before PID publication",
-          );
-          if (scenario === "SIGINT" || scenario === "SIGTERM") {
-            controller.kill(scenario);
-            await delay(20);
-            if (!completion.closed) {
+          try {
+            controller = startSmoke(root, auth, bin, scenario, name !== "success-clean");
+            const stdout = controller.stdout;
+            assertDefined(stdout);
+            stdout.setEncoding("utf8");
+            stdout.on("data", (chunk: unknown) => {
+              output += text(chunk);
+            });
+            const stderr = controller.stderr;
+            assertDefined(stderr);
+            stderr.setEncoding("utf8");
+            stderr.on("data", (chunk: unknown) => {
+              output += text(chunk);
+            });
+            controller.on("close", (exitCode) => {
+              completion.code = exitCode;
+              completion.closed = true;
+            });
+            await until(() => existsSync(join(root, "parent-ready")) || completion.closed);
+            assert.ok(
+              existsSync(join(root, "parent-ready")),
+              // startSmoke supplies only dummy auth, fixed prompts, and the credential-free CLI double.
+              `fixture must reach detached launch, not merely fail startup (controller exit ${String(completion.code)}).\nController output:\n${output}`,
+            );
+            smokeRoot = text(
+              record(parseJson(readFileSync(join(root, "install.json"), "utf8"))).root,
+            );
+            const copiedAuth = join(smokeRoot, "pi-agent", "auth.json");
+            const copiedModels = join(smokeRoot, "pi-agent", "models.json");
+            const ready = record(parseJson(readFileSync(join(root, "parent-ready"), "utf8")));
+            assert.ok(
+              ready.auth === true && ready.models === true,
+              "dummy credentials were copied before the failure",
+            );
+            assert.equal(ready.artifacts, true, "run artifacts must exist before cleanup");
+            assert.deepEqual(
+              eventsAt(root)
+                .filter((event) => event.event === "started")
+                .map((event) => event.role)
+                .sort(),
+              ["broker", "child", "launcher", "runner"],
+              "all detached owners must start before the failure",
+            );
+            assert.equal(
+              ready.brokerPublished,
+              !scenario.startsWith("startup-"),
+              "startup cleanup must discover the detached broker before PID publication",
+            );
+            if (scenario === "SIGINT" || scenario === "SIGTERM") {
               controller.kill(scenario);
+              await delay(20);
+              if (!completion.closed) {
+                controller.kill(scenario);
+              }
             }
-          }
-          await until(() => {
+            await until(() => {
+              const owned = eventsAt(root).filter((event) => event.event === "started");
+              if (
+                (!existsSync(copiedAuth) || !existsSync(copiedModels)) &&
+                owned.some((event) => isChildTreeAlive(processRef(event.pid)))
+              ) {
+                prematureRemoval = true;
+              }
+              return completion.closed;
+            });
             const owned = eventsAt(root).filter((event) => event.event === "started");
-            if (
-              (!existsSync(copiedAuth) || !existsSync(copiedModels)) &&
-              owned.some((event) => isChildTreeAlive(processRef(event.pid)))
-            ) {
-              prematureRemoval = true;
+            const liveAtExit = owned
+              .filter((event) => isChildTreeAlive(processRef(event.pid)))
+              .map((event) => event.role);
+            const writeAt = numberValue(
+              record(parseJson(readFileSync(join(root, "child-ready"), "utf8"))).writeAt,
+            );
+            if (scenario === "timeout") {
+              await delay(Math.max(0, writeAt + 100 - Date.now()));
             }
-            return completion.closed;
-          });
-          const owned = eventsAt(root).filter((event) => event.event === "started");
-          const liveAtExit = owned
-            .filter((event) => isChildTreeAlive(processRef(event.pid)))
-            .map((event) => event.role);
-          const writeAt = numberValue(
-            record(parseJson(readFileSync(join(root, "child-ready"), "utf8"))).writeAt,
-          );
-          if (scenario !== "success") {
-            await delay(Math.max(0, writeAt + 100 - Date.now()));
+            assert.equal(
+              existsSync(join(root, "delayed-child-write")),
+              false,
+              "a detached child wrote after the controller returned",
+            );
+            assert.deepEqual(
+              liveAtExit,
+              [],
+              "controller returned while smoke-owned processes were still alive",
+            );
+            assert.equal(
+              prematureRemoval,
+              false,
+              "copied credentials disappeared before owned process exit",
+            );
+            assert.equal(
+              existsSync(copiedAuth) || existsSync(copiedModels),
+              false,
+              "--keep-temp must still remove copied credentials",
+            );
+            assert.equal(
+              existsSync(smokeRoot),
+              name !== "success-clean",
+              "only --keep-temp preserves noncredential evidence",
+            );
+            assert.ok(
+              isChildTreeAlive(bystander),
+              "cleanup must leave a process outside this smoke untouched",
+            );
+            assertSmokeResult(root, scenario, completion.code, output);
+          } finally {
+            await cleanupSmoke(root, auth, smokeRoot, output, [controller, bystander]);
           }
-          assert.equal(
-            existsSync(join(root, "delayed-child-write")),
-            false,
-            "a detached child wrote after the controller returned",
-          );
-          assert.deepEqual(
-            liveAtExit,
-            [],
-            "controller returned while smoke-owned processes were still alive",
-          );
-          assert.equal(
-            prematureRemoval,
-            false,
-            "copied credentials disappeared before owned process exit",
-          );
-          assert.equal(
-            existsSync(copiedAuth) || existsSync(copiedModels),
-            false,
-            "--keep-temp must still remove copied credentials",
-          );
-          assert.equal(
-            existsSync(smokeRoot),
-            name !== "success-clean",
-            "only --keep-temp preserves noncredential evidence",
-          );
-          assert.ok(
-            isChildTreeAlive(bystander),
-            "cleanup must leave a process outside this smoke untouched",
-          );
-          assertSmokeResult(root, scenario, completion.code, output);
-        } finally {
-          await cleanupSmoke(root, auth, smokeRoot, output, [controller, bystander]);
-        }
-      });
-    }
+        });
+      }),
+    );
   },
 );

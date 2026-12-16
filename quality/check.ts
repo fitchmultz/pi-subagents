@@ -33,6 +33,8 @@ export function checkQuality(root: string): void {
     lint: "oxlint --type-aware --deny-warnings .",
     "format:check": "oxfmt --check .",
     ci: "node quality/acceptance.ts",
+    "ci:static": "node quality/acceptance.ts static",
+    "ci:runtime": "node quality/acceptance.ts runtime",
   };
   for (const [name, command] of Object.entries(commands)) {
     assert.equal(
