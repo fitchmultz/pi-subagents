@@ -208,6 +208,10 @@ nodeDescribe("loadSDK", () => {
     const manifest = JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" });
     const first = createFakePackage(t, manifest);
     const second = createFakePackage(t, manifest);
+    const companion = path.join(second, "node_modules/@earendil-works/pi-ai");
+    fs.mkdirSync(path.join(companion, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(companion, "package.json"), '{"type":"module"}');
+    fs.writeFileSync(path.join(companion, "dist/index.js"), 'export const source = "second";');
     const selector = path.join(path.dirname(first), "selected");
     fs.symlinkSync(first, selector, "dir");
     fs.writeFileSync(
@@ -217,7 +221,8 @@ nodeDescribe("loadSDK", () => {
     const probe = `
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import { loadSDK, selectWorkerSDK } from "./src/agent/host.ts";
+import { registerHooks } from "node:module";
+import { loadHostAI, loadSDK, selectWorkerSDK } from "./src/agent/host.ts";
 const [selector, first, second] = process.argv.slice(1);
 process.env.PI_PACKAGE_DIR = selector;
 await loadSDK(second);
@@ -228,6 +233,21 @@ fs.unlinkSync(selector);
 fs.symlinkSync(second, selector, "dir");
 assert.equal((await worker.load()).atImport, worker.root);
 assert.equal(process.env.PI_PACKAGE_DIR, worker.root);
+// Like a bundled SDK, publish the host module only after the worker has loaded.
+registerHooks({
+  resolve(id, context, next) {
+    return id === "@earendil-works/pi-ai"
+      ? { url: "pi-virtual:worker-ai", shortCircuit: true }
+      : next(id, context);
+  },
+  load(url, context, next) {
+    return url === "pi-virtual:worker-ai"
+      ? { format: "module", source: "export const source = 'worker';", shortCircuit: true }
+      : next(url, context);
+  },
+});
+assert.equal((await loadHostAI(worker.root)).source, "worker");
+assert.equal((await loadHostAI(second)).source, "second");
 const next = selectWorkerSDK(selector);
 fs.rmSync(second, { recursive: true });
 await assert.rejects(next.load(), /Not a Pi SDK package/);
@@ -383,6 +403,21 @@ assert.equal((await loadSDK(installed)).source, "unbundled-index");
         }),
         { includeBundle: true },
       );
+      const embedded = createFakePackage(
+        t,
+        JSON.stringify({
+          name: "@earendil-works/pi-coding-agent",
+          type: "module",
+          exports: {
+            "./sdk": {
+              types: "./dist/index.d.ts",
+              import: "./dist/bundle/index.js",
+              default: "./dist/bundle/index.js",
+            },
+          },
+        }),
+        { includeBundle: true },
+      );
       const official = createFakePackage(
         t,
         JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
@@ -392,6 +427,7 @@ assert.equal((await loadSDK(installed)).source, "unbundled-index");
       const hostUrl = pathToFileURL(path.join(REPO_ROOT, "src/agent/host.ts")).href;
       const probeScript = `
 import assert from "node:assert/strict";
+import { subscribe } from "node:diagnostics_channel";
 import { registerHooks } from "node:module";
 
 const VIRTUAL_PREFIX = "pi-virtual:";
@@ -420,8 +456,14 @@ try {
   const { loadSDK } = await import(${JSON.stringify(hostUrl)});
   const sdk = await loadSDK(${JSON.stringify(pkgRoot)});
   assert.equal(sdk.source, "virtual-bundled-sdk");
+  const spawned = [];
+  subscribe("child_process", ({ process }) => spawned.push(process.spawnfile));
+  process.env.PI_PACKAGE_DIR = ${JSON.stringify(embedded)};
+  assert.equal((await loadSDK(process.env.PI_PACKAGE_DIR)).source, "bundled-sdk");
+  assert.deepEqual(spawned, [], "a single SDK target should not start a resolver process");
   process.env.PI_PACKAGE_DIR = ${JSON.stringify(override)};
   assert.equal((await loadSDK(process.env.PI_PACKAGE_DIR)).source, "bundled-sdk");
+  assert.equal(spawned.length, 1, "import-only exports still use native ESM resolution");
   assert.equal((await loadSDK(${JSON.stringify(official)})).source, "unbundled-index");
   assert.equal((await loadSDK(${JSON.stringify(unrelated)})).source, "bundled-sdk");
   assert.equal((await loadSDK(${JSON.stringify(missingManifest)})).source, "bundled-sdk");

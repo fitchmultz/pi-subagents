@@ -242,17 +242,41 @@ function isWithinRoot(root: string, target: string): boolean {
   const rel = path.relative(root, fs.realpathSync(target));
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
-function localSDK(root: string): string | undefined {
+function localSDK(root: string, exported: unknown): string | undefined {
   try {
     const resolved = createRequire(path.join(root, "package.json")).resolve(SDK_SPECIFIER);
-    if (resolved.startsWith("pi-virtual:") && launcherPackage() === root) {
-      return resolved;
+    if (resolved.startsWith("pi-virtual:")) {
+      return launcherPackage() === root ? resolved : explicitSDK(root, exported);
     }
     if (path.isAbsolute(resolved) && isWithinRoot(root, resolved)) {
       return pathToFileURL(resolved).href;
     }
   } catch {
     // The require conditions may not select an import-only export.
+  }
+  return undefined;
+}
+
+// A virtual host hook can hide the selected package's native ./sdk resolution.
+// When every runtime condition points to the same plain file, there's no need
+// to launch a second Node process just to rediscover that file.
+function explicitSDK(root: string, exported: unknown): string | undefined {
+  const target = isRecord(exported) ? exported.default : exported;
+  if (
+    typeof target !== "string" ||
+    !/^\.\/(?:[\w-]+\/)*[\w-]+\.[cm]?js$/.test(target) ||
+    target.toLowerCase().split("/").includes("node_modules") ||
+    (isRecord(exported) &&
+      Object.entries(exported).some(
+        ([key, value]) =>
+          key !== "types" && (value !== target || !["import", "default"].includes(key)),
+      ))
+  ) {
+    return undefined;
+  }
+  const file = path.join(root, target);
+  if (fs.statSync(file, { throwIfNoEntry: false })?.isFile() === true && isWithinRoot(root, file)) {
+    return pathToFileURL(file).href;
   }
   return undefined;
 }
@@ -288,7 +312,7 @@ async function sdkSpecifier(root: string): Promise<string> {
   }
   const exported = recordAt(manifest, "exports")?.["./sdk"];
   if (typeof exported === "string" || isRecord(exported) || isUnknownArray(exported)) {
-    const specifier = localSDK(root) ?? (await diskSDK(root));
+    const specifier = localSDK(root, exported) ?? (await diskSDK(root));
     if (specifier !== undefined) {
       return specifier;
     }
@@ -327,6 +351,8 @@ function canonicalSDKRoot(root: string): string {
   return fs.realpathSync(availableSDKRoot(root));
 }
 
+let workerSDKRoot: string | undefined;
+
 /** Bind the worker's assets, companion packages and import to one release. Never reselect on load. */
 export function selectWorkerSDK(root: string): {
   readonly root: string;
@@ -339,6 +365,7 @@ export function selectWorkerSDK(root: string): {
       process.env.PI_PACKAGE_DIR = selected;
       const sdk = await loadExactSDK(selected);
       rememberSDK(sdk);
+      workerSDKRoot = selected;
       return sdk;
     },
   };
@@ -376,8 +403,19 @@ export function runtimeEntry(): string {
   return resolveRuntimeModulePath(import.meta.url, "../index");
 }
 
-/** Resolve pi-ai from the selected SDK, including in detached workers and Antigravity. */
-export async function loadHostAI(sdkRoot: string): Promise<UnknownRecord> {
+function hostAIEntry(sdkRoot: string): string {
+  // Once the selected worker SDK has loaded extensions, its bundle already owns pi-ai.
+  // Never use a package-local peer or the parent's virtual modules for another release.
+  if (workerSDKRoot === sdkRoot) {
+    try {
+      const resolved = import.meta.resolve("@earendil-works/pi-ai");
+      if (resolved.startsWith("pi-virtual:")) {
+        return resolved;
+      }
+    } catch {
+      // Unbundled hosts need not expose pi-ai to this package.
+    }
+  }
   const manifest = findPackageJSON(
     "@earendil-works/pi-ai",
     pathToFileURL(path.join(sdkRoot, "dist/index.js")),
@@ -385,7 +423,12 @@ export async function loadHostAI(sdkRoot: string): Promise<UnknownRecord> {
   if (manifest === undefined) {
     throw new Error(`Cannot locate @earendil-works/pi-ai for Pi host ${sdkRoot}`);
   }
-  const entry = pathToFileURL(path.join(path.dirname(manifest), "dist/index.js")).href;
+  return pathToFileURL(path.join(path.dirname(manifest), "dist/index.js")).href;
+}
+
+/** Resolve pi-ai from the selected SDK, including in detached workers and Antigravity. */
+export async function loadHostAI(sdkRoot: string): Promise<UnknownRecord> {
+  const entry = hostAIEntry(sdkRoot);
   const ai: unknown = await import(entry);
   if (!isRecord(ai)) {
     throw new Error(`Invalid Pi AI module at ${entry}`);

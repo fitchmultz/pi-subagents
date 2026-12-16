@@ -608,13 +608,15 @@ function checkOneSocket(brokerSocket: string): Promise<boolean> {
 
 export async function waitForBroker(timeoutMs = 5000): Promise<void> {
   const start = Date.now();
+  let delay = 2;
   while (Date.now() - start < timeoutMs) {
     // Each probe must finish before the next to avoid parallel socket attempts.
     if (await isBrokerReady()) {
       return;
     }
-    // Polling waits between probes rather than starting an unbounded batch.
-    await sleep(100);
+    // Probe frequently during a cold start, then back off for slow launchers.
+    await sleep(delay);
+    delay = Math.min(delay * 1.1, 100);
   }
   throw new Error(
     `Broker failed to start within timeout. Startup claim: ${brokerSpawnLockPath()}. Live or uncertain owners are not reclaimed.`,
