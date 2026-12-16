@@ -390,85 +390,123 @@ export function childServiceOptions(
   };
 }
 
+interface GuardedTools {
+  api?: ExtensionAPI;
+  reconcile?: GuardOptions["reconcileTools"];
+  project?: (
+    messages: ContextWithSystemEvent["messages"],
+  ) => ContextWithSystemEvent["messages"] | undefined;
+}
+
+export interface PreparedChild {
+  readonly services: Awaited<
+    ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>
+  >;
+  readonly bind: (launch: Launch, hooks: ChildHooks) => GuardedTools;
+}
+
+/** Load project factories before authorization; only the claimed actor can bind its hooks. */
+export async function prepareChildServices(
+  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  target: Pick<Launch, "cwd" | "agentDir" | "trusted" | "entry">,
+  saved: WorkingState | undefined,
+): Promise<PreparedChild> {
+  const options = childServiceOptions(sdk, target, saved);
+  let beforeUserStart: ChildHooks["beforeUserStart"];
+  let bind: ((pi: ExtensionAPI) => void) | undefined;
+  const guardedTools: GuardedTools = {};
+  const services = await sdk.createAgentSessionServices({
+    ...options,
+    resourceLoaderOptions: {
+      ...options.resourceLoaderOptions,
+      // The input hook must run synchronously before other extensions can start
+      // nested prompts, and admission must precede the directory owner's renderer.
+      extensionsOverride(base) {
+        const first = base.extensions.find((ext) => ext.path === "<inline:delegated-input>");
+        if (!first) {
+          throw new Error("Missing child prompt admission extension.");
+        }
+        return {
+          ...base,
+          extensions: [first, ...base.extensions.filter((ext) => ext !== first)],
+        };
+      },
+      extensionFactories: [
+        {
+          name: "delegated-input",
+          hidden: true,
+          factory(pi) {
+            // Pi exposes source only at input. Its first handler runs before the
+            // first await, so each prompt carries its own source through preflight.
+            const source = new AsyncLocalStorage<InputSource>();
+            pi.on("input", (event) => source.enterWith(event.source));
+            pi.on("before_agent_start", (event, ctx) =>
+              event.messageType === "user" && source.getStore() === "interactive"
+                ? beforeUserStart?.(pi, ctx)
+                : undefined,
+            );
+          },
+        },
+        ...options.resourceLoaderOptions.extensionFactories,
+        (pi) => {
+          guardedTools.api = pi;
+          bind?.(pi);
+        },
+      ],
+    },
+  });
+  return {
+    services,
+    bind(launch, hooks): GuardedTools {
+      beforeUserStart = hooks.beforeUserStart;
+      bind = (pi) => {
+        guard(pi, {
+          activeLaunch: hooks.activeLaunch ?? (() => launch),
+          directory: hooks.directory,
+          token: hooks.token,
+          reconcileTools: async (ctx) => {
+            await guardedTools.reconcile?.(ctx);
+          },
+        });
+        pi.on("context_with_system", (event) => {
+          const messages = guardedTools.project?.(event.messages);
+          if (messages !== undefined) {
+            return { messages };
+          }
+          return;
+        });
+        hooks.sentinel?.attach(pi);
+        pi.on("session_start", (_event, ctx) => {
+          hooks.started(pi, ctx);
+        });
+        pi.on("tool_execution_start", hooks.tool);
+        pi.on("tool_execution_update", hooks.tool);
+        pi.on("tool_execution_end", hooks.tool);
+      };
+      if (guardedTools.api) {
+        bind(guardedTools.api);
+      }
+      return guardedTools;
+    },
+  };
+}
+
 export function childRuntime(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   launch: Launch,
   hooks: ChildHooks,
+  initial?: PreparedChild,
 ): CreateAgentSessionRuntimeFactory {
+  let prepared = initial;
   return async ({ sessionManager }) => {
     const restore = hooks.saved ? { workingSession: hooks.saved } : {};
     if (!fs.existsSync(launch.sessionFile)) {
       throw new Error("Missing saved native session; refusing to create another.");
     }
-    const options = childServiceOptions(sdk, launch, hooks.saved);
-    const guardedTools: {
-      api?: ExtensionAPI;
-      reconcile?: GuardOptions["reconcileTools"];
-      project?: (
-        messages: ContextWithSystemEvent["messages"],
-      ) => ContextWithSystemEvent["messages"] | undefined;
-    } = {};
-    const services = await sdk.createAgentSessionServices({
-      ...options,
-      resourceLoaderOptions: {
-        ...options.resourceLoaderOptions,
-        // The input hook must run synchronously before other extensions can start
-        // nested prompts, and admission must precede the directory owner's renderer.
-        extensionsOverride(base) {
-          const first = base.extensions.find((ext) => ext.path === "<inline:delegated-input>");
-          if (!first) {
-            throw new Error("Missing child prompt admission extension.");
-          }
-          return {
-            ...base,
-            extensions: [first, ...base.extensions.filter((ext) => ext !== first)],
-          };
-        },
-        extensionFactories: [
-          {
-            name: "delegated-input",
-            hidden: true,
-            factory(pi) {
-              // Pi exposes source only at input. Its first handler runs before the
-              // first await, so each prompt carries its own source through preflight.
-              const source = new AsyncLocalStorage<InputSource>();
-              pi.on("input", (event) => source.enterWith(event.source));
-              pi.on("before_agent_start", (event, ctx) =>
-                event.messageType === "user" && source.getStore() === "interactive"
-                  ? hooks.beforeUserStart?.(pi, ctx)
-                  : undefined,
-              );
-            },
-          },
-          ...options.resourceLoaderOptions.extensionFactories,
-          (pi) => {
-            guardedTools.api = pi;
-            guard(pi, {
-              activeLaunch: hooks.activeLaunch ?? (() => launch),
-              directory: hooks.directory,
-              token: hooks.token,
-              reconcileTools: async (ctx) => {
-                await guardedTools.reconcile?.(ctx);
-              },
-            });
-            pi.on("context_with_system", (event) => {
-              const messages = guardedTools.project?.(event.messages);
-              if (messages !== undefined) {
-                return { messages };
-              }
-              return;
-            });
-            hooks.sentinel?.attach(pi);
-            pi.on("session_start", (_event, ctx) => {
-              hooks.started(pi, ctx);
-            });
-            pi.on("tool_execution_start", hooks.tool);
-            pi.on("tool_execution_update", hooks.tool);
-            pi.on("tool_execution_end", hooks.tool);
-          },
-        ],
-      },
-    });
+    const child = prepared ?? (await prepareChildServices(sdk, launch, hooks.saved));
+    prepared = undefined;
+    const { services } = child;
+    const guardedTools = child.bind(launch, hooks);
     const loadedExtensions = services.resourceLoader.getExtensions();
     const diagnostics = loadedExtensions.errors;
     if (diagnostics.length > 0) {

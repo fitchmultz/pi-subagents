@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import type { ValidatedTarget } from "./preflight.ts";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredEntries } from "../shared/session-entries.ts";
 import {
@@ -15,7 +16,7 @@ import { errorText, loadHostAI, type loadSDK, selectWorkerSDK } from "./host.ts"
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
-import { childRuntime } from "./child-runtime.ts";
+import { childRuntime, type PreparedChild } from "./child-runtime.ts";
 import {
   applyPersistentMode,
   assertDeadlineRenewable,
@@ -27,7 +28,7 @@ import {
 import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
-import { parkedToken, recordWakeFailure } from "./generation.ts";
+import { parkedToken, recordWakeFailure, workingPath } from "./generation.ts";
 import { runCommandFenced } from "./run-state.ts";
 import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
@@ -613,22 +614,31 @@ class Actor {
     }
     return this.parkOutcome !== "resident";
   }
-  private async start(sdk: Awaited<ReturnType<typeof loadSDK>>, parked: Parking): Promise<Runtime> {
+  private async start(
+    sdk: Awaited<ReturnType<typeof loadSDK>>,
+    parked: Parking,
+    validated?: ValidatedTarget,
+  ): Promise<Runtime> {
     const sessionManager = parked.open();
     let started: LiveActor["context"] | undefined;
     const runtime = await sdk.createAgentSessionRuntime(
-      childRuntime(sdk, this.initial, {
-        directory: this.dir,
-        token: this.token,
-        activeLaunch: () => this.activeLaunch(),
-        saved: parked.saved,
-        beforeUserStart: (pi, ctx) => this.beforeUserStart(pi, ctx),
-        started: (pi, ctx) => {
-          started = { pi, ctx };
+      childRuntime(
+        sdk,
+        this.initial,
+        {
+          directory: this.dir,
+          token: this.token,
+          activeLaunch: () => this.activeLaunch(),
+          saved: parked.saved,
+          beforeUserStart: (pi, ctx) => this.beforeUserStart(pi, ctx),
+          started: (pi, ctx) => {
+            started = { pi, ctx };
+          },
+          tool: (event) => this.actor?.observation.tool(event),
+          sentinel: this.sentinel,
         },
-        tool: (event) => this.actor?.observation.tool(event),
-        sentinel: this.sentinel,
-      }),
+        preparedFor(this.dir, parked, validated),
+      ),
       { cwd: this.initial.cwd, agentDir: this.initial.agentDir, sessionManager },
     );
     try {
@@ -719,7 +729,7 @@ class Actor {
     applyPersistentMode(session, this.initial.persistent === true);
   }
   static async serve(): Promise<void> {
-    const { base, rootId, token, firstId, control } = actorClaim();
+    const { base, rootId, token, firstId, control, validated } = await actorClaim();
     const dir = runDirectory(base, rootId);
     let loaded: Launch | undefined;
     let actor: Actor | undefined;
@@ -728,11 +738,8 @@ class Actor {
     let parkedBeforeOpen: string | undefined;
     try {
       parkedBeforeOpen = parkedToken(dir);
-      loaded = savedLaunch(base, firstId, path.basename(base));
-      if (loaded.rootId !== rootId) {
-        throw new Error("Launch does not belong to the claimed conversation.");
-      }
-      const worker = selectWorkerSDK(loaded.sdk);
+      loaded = claimedLaunch(base, firstId, rootId);
+      const worker = validated ?? selectWorkerSDK(loaded.sdk);
       const initial = withRuntime(loaded, worker.root);
       actor = new Actor(base, initial, token);
       process.on("SIGTERM", actor.stop);
@@ -742,7 +749,7 @@ class Actor {
       const sdk = await worker.load();
       actor.stoppingController.signal.throwIfAborted();
       parked = new Parking(base, initial, token, sdk);
-      runtime = await actor.start(sdk, parked);
+      runtime = await actor.start(sdk, parked, validated);
       await actor.parent.beforeAdmission();
       actor.nextParentCheck = performance.now() + 1000;
       await actor.admitCommands(runtime, parked);
@@ -756,7 +763,7 @@ class Actor {
         previous: parkedBeforeOpen,
         journalOpened: parked !== undefined && !parked.preservesParkedCut,
       });
-      if (loaded?.rootId === rootId) {
+      if (loaded) {
         const launch = actor ? actor.activeLaunch() : loaded;
         saveTerminalResult(base, launch, actor?.stopping === true, reason);
       }
@@ -790,16 +797,42 @@ class Actor {
     this.phase = { kind: "finished" };
     process.off("SIGTERM", this.stop);
     process.off("SIGINT", this.stop);
-    // Native disposal and shutdown publication are complete. Extension handles do not
-    // own this actor's lifetime; preserve its exit code and leave its claim as evidence.
-    process.exit();
   }
 }
-function actorClaim() {
+function claimedLaunch(base: string, firstId: string, rootId: string): Launch {
+  const launch = savedLaunch(base, firstId, path.basename(base));
+  if (launch.rootId !== rootId) {
+    throw new Error("Launch does not belong to the claimed conversation.");
+  }
+  return launch;
+}
+
+function preparedFor(
+  dir: string,
+  parked: Parking,
+  validated?: ValidatedTarget,
+): PreparedChild | undefined {
+  if (!validated) {
+    return;
+  }
+  // A competing wake can replace the cut. A cwd move deliberately opens just the journal.
+  const token = parked.saved && parkedToken(dir);
+  const state = token === undefined ? undefined : workingPath(fs.realpathSync(dir), token);
+  return validated.state === state ? validated.prepared : undefined;
+}
+
+async function actorClaim() {
+  if (process.send) {
+    return (await import("./preflight.ts")).validateRunner();
+  }
   const [base, rootId, token, firstId, control] = process.argv.slice(2);
   if (base === undefined || rootId === undefined || token === undefined || firstId === undefined) {
     throw new Error("Expected saved conversation and actor claim.");
   }
-  return { base, rootId, token, firstId, control };
+  return { base, rootId, token, firstId, control, validated: undefined };
 }
+
 await Actor.serve();
+// Native disposal and shutdown publication are complete. Extension handles do not own
+// the process lifetime, even if an authorized candidate failed before Actor construction.
+process.exit();

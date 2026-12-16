@@ -8,6 +8,7 @@ import { list, read, runDirectory } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
 import {
   captureSnapshot,
+  stillClean,
   diffSnapshots,
   rewrittenHead,
   safeRealpath,
@@ -382,6 +383,9 @@ export async function skepticEvidence(
 export class ReviewWorktrees {
   private readonly checkouts = new Map<string, Checkout>();
   private readonly departed = new Set<string>();
+  private revision = 0;
+  private backgroundWriter = false;
+  private reviewed: Checkout | undefined;
   private active: { readonly cwd: string; readonly key: string } | undefined;
   private readonly excludePaths: readonly string[];
   private readonly signal: AbortSignal;
@@ -408,6 +412,7 @@ export class ReviewWorktrees {
 
   /** Capture the previous checkout before following the new directory. */
   async select(cwd: string, signal: AbortSignal = this.signal): Promise<Checkout> {
+    this.reviewed = undefined;
     const active = this.active;
     if (active !== undefined && active.cwd !== cwd) {
       const prev = await this.capture(active.cwd, active.key, signal);
@@ -504,7 +509,17 @@ export class ReviewWorktrees {
     }
   }
 
+  /** A new turn, tool, pause or judge wait breaks the immediate final-to-terminal handoff. */
+  invalidateFinal(event?: ToolResultEvent): void {
+    this.revision++;
+    this.reviewed = undefined;
+    if (event?.toolName === "background_command" && event.input.action === "start") {
+      this.backgroundWriter = true;
+    }
+  }
+
   async *reviewAll(cwd: string): AsyncGenerator<WorktreeReview> {
+    const revision = this.revision;
     const active = await this.select(cwd);
     for await (const checkout of this.refreshOthers(active, this.signal)) {
       const { snapshot, start, seen } = checkout;
@@ -519,13 +534,22 @@ export class ReviewWorktrees {
         yield this.review(checkout);
       }
     }
+    if (revision === this.revision && !this.backgroundWriter) {
+      this.reviewed = active;
+    }
   }
 
   async changedFiles(
     cwd: string,
     signal: AbortSignal = this.signal,
   ): Promise<string[] | undefined> {
-    const active = await this.select(cwd, signal);
+    // Departed checkouts can still have background writers. Always refresh those.
+    const recent = !this.signal.aborted && this.active?.cwd === cwd ? this.reviewed : undefined;
+    this.reviewed = undefined;
+    const active =
+      recent && (await stillClean(recent.snapshot, signal))
+        ? recent
+        : await this.select(cwd, signal);
     const files = new Set<string>();
     for await (const { snapshot, start, top } of this.refreshOthers(active, signal)) {
       for (const file of (await diffSnapshots(top, start, snapshot, { excerptLimit: 0, signal }))

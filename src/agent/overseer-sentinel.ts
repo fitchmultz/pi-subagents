@@ -336,9 +336,8 @@ export class OverseerSentinel {
     const signal = this.options.signal.aborted
       ? deadline
       : AbortSignal.any([this.options.signal, deadline]);
-    return this.runWithSignal(signal, () =>
-      state.worktrees.changedFiles(executionCwd(pi, ctx), signal),
-    );
+    const cwd = executionCwd(pi, ctx);
+    return this.runWithSignal(signal, () => state.worktrees.changedFiles(cwd, signal));
   }
 
   private ensureState(launch: Launch): RunSentinelState {
@@ -372,6 +371,7 @@ export class OverseerSentinel {
   ): Promise<EscalationAnswer> {
     const current = this.ensureState(launch);
     current.pauses += 1;
+    current.worktrees.invalidateFinal();
     current.toolErrors.clear();
     const escalation = buildEscalation(launch, current, payload, review);
     const pause = new EscalationPause(launch.id);
@@ -481,6 +481,8 @@ export class OverseerSentinel {
       clearFinalNotes(this.options.base, current);
       return { kind: "disabled" };
     }
+    // A reviewer call or a parent pause can leave ample time for other writers.
+    current.worktrees.invalidateFinal();
     const { changedFiles, diff, focus, sharedScope } = await skepticEvidence(
       this.options.base,
       launch,
@@ -633,6 +635,7 @@ export class OverseerSentinel {
     }
     const current = this.ensureState(launch);
     // A new turn means settlement was interrupted, e.g. by queued steering.
+    current.worktrees.invalidateFinal();
     if (current.finalNotes.size > 0) {
       clearFinalNotes(this.options.base, current);
     }
@@ -813,6 +816,7 @@ export class OverseerSentinel {
 
   attach(pi: ExtensionAPI): void {
     pi.on("tool_result", async (event, ctx) => {
+      this.state?.worktrees.invalidateFinal(event);
       if (this.options.activeRunBaseline() === undefined) {
         return;
       }
@@ -828,10 +832,11 @@ export class OverseerSentinel {
         await this.enter(pi, ctx);
       }
       if (mutates(event.toolName, event.input)) {
-        this.state?.worktrees.markActiveTouched(event);
+        const current = this.ensureState(this.options.activeLaunch());
+        current.worktrees.markActiveTouched(event);
         // The outer result's bounded nestedCalls can omit calls or large arguments.
         if (event.parentToolCallId !== undefined) {
-          this.ensureState(this.options.activeLaunch()).nestedMutation = true;
+          current.nestedMutation = true;
         }
       }
     });

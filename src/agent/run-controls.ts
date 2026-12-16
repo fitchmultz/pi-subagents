@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { RunnerPreparation } from "./actor-spawn.ts";
 import {
   commandSchema,
   type Attachment,
@@ -86,10 +87,12 @@ export async function executeOwnerDelegate(ownerCtx: OwnerDelegateContext): Prom
   const { base, shutdown, ctx } = ownerCtx;
   const signal = preparationSignal(shutdown, ownerCtx.signal);
   refuseIfAborted(signal, "Delegation cancelled before launch.");
-  const launch = await ownerCtx.prepareLaunch(signal);
+  using preparation = new RunnerPreparation(signal);
+  const launch = await ownerCtx.prepareLaunch(preparation.signal);
   ownerCtx.assertAttached();
   refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
   enqueue(base, launch, { action: "run" });
+  preparation.bind(launch);
   await ensureActor(base, launch, shutdown);
   ownerCtx.onLaunched?.();
   return renderReceipt(base, launch, ctx, {
@@ -237,8 +240,10 @@ async function retryContinuation(
       `Run ${launch.id} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${launch.id} and the exact saved prompt.`,
     );
   }
-  await assertContinuationMode(base, launch, signal);
+  using preparation = new RunnerPreparation(signal);
+  await assertContinuationMode(base, launch, preparation.signal);
   signal.throwIfAborted();
+  preparation.bind(launch);
   await ensureActor(base, launch, shutdown);
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
 }
@@ -413,16 +418,18 @@ async function continueSettled(
     return existingSuccessor(ownerCtx, current, input);
   }
   const budget = AbortSignal.timeout(CONTINUATION_RESTORE_WAIT_MS);
+  using preparation = new RunnerPreparation(signal);
   let target: Awaited<ReturnType<typeof continuationTarget>>;
   for (;;) {
     const before = await awaitParkRestore(base, launch, signal, budget);
-    target = await continuationTarget(ownerCtx, launch, input, signal);
+    target = await continuationTarget(ownerCtx, launch, input, preparation.signal);
     // An Intercom wake can start, finish or fail during async model preflight.
     const after = await awaitParkRestore(base, launch, signal, budget);
     signal.throwIfAborted();
     if (before === after) {
       break;
     }
+    preparation.discard();
   }
   const { targetCwd, trusted, cwdChanged } = target;
   const overseer = ownerCtx.activeOverseer(launch);
@@ -444,6 +451,7 @@ async function continueSettled(
     return existingSuccessor(ownerCtx, latest(base, launch), input);
   }
   enqueue(base, next, { action: "run" });
+  preparation.bind(next);
   await ensureActor(base, next, shutdown, { replaceLiveActor: cwdChanged });
   const diagnostics = continuationThinkingDiagnostics({
     provider: launch.provider,

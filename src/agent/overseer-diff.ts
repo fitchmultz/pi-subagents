@@ -29,6 +29,7 @@ export interface TreeSnapshot {
   readonly gitDir?: string;
   readonly branch?: string | undefined;
   readonly head?: string | undefined;
+  readonly clean?: boolean;
   readonly base?: { readonly ref: string; readonly commit: string } | undefined;
   readonly intermediate?: string | undefined;
   readonly intermediateKey?: string | undefined;
@@ -187,15 +188,10 @@ function excludedPrefixes(topLevel: string, excludePaths: readonly string[]): st
  */
 async function writeWorkingTree(
   topLevel: string,
+  index: string,
   excluded: readonly string[],
   signal: AbortSignal,
 ): Promise<string | undefined> {
-  const index = trimmed(
-    await git(topLevel, ["rev-parse", "--path-format=absolute", "--git-path", "index"], signal),
-  );
-  if (index === undefined) {
-    return undefined;
-  }
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-"));
   try {
     const env = { ...process.env, GIT_INDEX_FILE: path.join(tempDir, "index") };
@@ -278,20 +274,91 @@ function intermediateOperation(
 
 async function workingTree(
   top: string,
-  excluded: readonly string[],
-  status: string | undefined,
+  index: string,
+  {
+    head,
+    status,
+    excluded,
+  }: { head: string | undefined; status: string | undefined; excluded: readonly string[] },
   signal: AbortSignal,
 ): Promise<string | undefined> {
   if (status === undefined) {
     return undefined;
   }
-  if (status === "") {
-    const clean = trimmed(await git(top, ["rev-parse", "--verify", "HEAD^{tree}"], signal));
+  if (status === "" && head !== undefined) {
+    const clean = trimmed(await git(top, ["rev-parse", "--verify", `${head}^{tree}`], signal));
     if (clean !== undefined) {
       return clean;
     }
   }
-  return writeWorkingTree(top, excluded, signal);
+  return writeWorkingTree(top, index, excluded, signal);
+}
+
+async function gitPaths(cwd: string, signal: AbortSignal) {
+  const index = ["--path-format=absolute", "--git-path", "index"];
+  const paths = await git(
+    cwd,
+    ["rev-parse", "--show-toplevel", "--absolute-git-dir", ...index],
+    signal,
+  );
+  if (paths === undefined) {
+    return [];
+  }
+  const lines = paths.slice(0, -1).split("\n");
+  // rev-parse does not support NUL separators. Disambiguate embedded newlines.
+  return lines.length === 3
+    ? lines
+    : Promise.all(
+        [["--show-toplevel"], ["--absolute-git-dir"], index].map(async (args) =>
+          trimmed(await git(cwd, ["rev-parse", ...args], signal)),
+        ),
+      );
+}
+
+async function statusDetails(cwd: string, signal: AbortSignal) {
+  const raw = await git(
+    cwd,
+    [
+      "--no-optional-locks",
+      "status",
+      "--porcelain=v2",
+      "--branch",
+      "--no-ahead-behind",
+      "-z",
+      "--no-renames",
+      "--untracked-files=all",
+    ],
+    signal,
+  );
+  // Porcelain v2 reports the branch and exact commit against which it checked the index.
+  const oid = raw?.match(/(?:^|\0)# branch\.oid ([^\0]+)\0/u)?.[1];
+  const name = raw?.match(/(?:^|\0)# branch\.head ([^\0]+)\0/u)?.[1];
+  return {
+    head: oid === "(initial)" ? undefined : oid,
+    branch: name === "(detached)" ? undefined : name,
+    status: raw?.replace(/^(?:# [^\0]*\0)+/u, ""),
+  };
+}
+
+/** Settlement hooks can write without a tool call. A clean HEAD is cheap to verify;
+ * a dirty status alone can never prove that file contents are unchanged. */
+export async function stillClean(snapshot: TreeSnapshot, signal: AbortSignal): Promise<boolean> {
+  const { topLevel, gitDir } = snapshot;
+  if (
+    snapshot.clean !== true ||
+    topLevel === undefined ||
+    gitDir === undefined ||
+    snapshot.unreadable
+  ) {
+    return false;
+  }
+  const { status, head, branch } = await statusDetails(topLevel, signal);
+  return (
+    status === "" &&
+    head === snapshot.head &&
+    branch === snapshot.branch &&
+    intermediateOperation(gitDir, head, status) === undefined
+  );
 }
 
 export async function captureSnapshot(
@@ -299,39 +366,30 @@ export async function captureSnapshot(
   excludePaths: readonly string[],
   signal: AbortSignal,
 ): Promise<TreeSnapshot> {
-  const topLevel = trimmed(await git(cwd, ["rev-parse", "--show-toplevel"], signal));
-  const gitDir = trimmed(await git(cwd, ["rev-parse", "--absolute-git-dir"], signal));
-  if (topLevel === undefined || gitDir === undefined) {
+  const [[topLevel, gitDir, index], { head, branch, status }] = await Promise.all([
+    gitPaths(cwd, signal),
+    statusDetails(cwd, signal),
+  ]);
+  if (topLevel === undefined || gitDir === undefined || index === undefined) {
     return NON_GIT;
   }
-  const branch = trimmed(await git(topLevel, ["symbolic-ref", "--quiet", "HEAD"], signal))?.replace(
-    /^refs\/heads\//u,
-    "",
-  );
-  const head = trimmed(await git(topLevel, ["rev-parse", "--verify", "HEAD"], signal));
-  const base =
-    branch !== undefined && head !== undefined
-      ? await comparisonBase(topLevel, branch, head, signal)
-      : undefined;
-  const status = await git(
-    topLevel,
-    [
-      "--no-optional-locks",
-      "status",
-      "--porcelain=v2",
-      "-z",
-      "--no-renames",
-      "--untracked-files=all",
-    ],
-    signal,
-  );
   const intermediate = intermediateOperation(gitDir, head, status);
-  const tree =
+  const [base, tree] = await Promise.all([
+    branch !== undefined && head !== undefined
+      ? comparisonBase(topLevel, branch, head, signal)
+      : undefined,
     intermediate === undefined
-      ? await workingTree(topLevel, excludedPrefixes(topLevel, excludePaths), status, signal)
-      : undefined;
+      ? workingTree(
+          topLevel,
+          index,
+          { head, status, excluded: excludedPrefixes(topLevel, excludePaths) },
+          signal,
+        )
+      : undefined,
+  ]);
   return {
     isGit: true,
+    clean: status === "" && head !== undefined,
     topLevel,
     gitDir,
     branch,
@@ -418,8 +476,10 @@ async function runTreeDiff(
   if (excerptLimit === 0) {
     return { ...EMPTY_DELTA, files };
   }
-  const stat = await git(top, [...TREE_DIFF, "--numstat", ...comparison], signal);
-  const patch = await runGit(top, [...TREE_DIFF, ...comparison], signal);
+  const [stat, patch] = await Promise.all([
+    git(top, [...TREE_DIFF, "--numstat", ...comparison], signal),
+    runGit(top, [...TREE_DIFF, ...comparison], signal),
+  ]);
   if (patch === undefined || stat === undefined) {
     return UNREADABLE_DELTA;
   }

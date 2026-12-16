@@ -2901,6 +2901,93 @@ nodeIt(
 
 nodeDescribe("Overseer worktree attribution", () => {
   nodeIt(
+    "batches metadata without changing the index, branch or working-tree evidence",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const git = (...args: string[]) =>
+        execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+      const signal = new AbortController().signal;
+      const head = git("rev-parse", "HEAD");
+      const branch = git("branch", "--show-current");
+      const cleanTree = git("rev-parse", "HEAD^{tree}");
+      const spawn = t.mock.method(childProcess, "spawn");
+      syncBuiltinESMExports();
+      try {
+        const capture = async () => {
+          spawn.mock.resetCalls();
+          const snapshot = await captureSnapshot(path.join(repo, "src"), [], signal);
+          assert.equal(snapshot.head, head);
+          assert.equal(snapshot.unreadable, false);
+          assert.ok(spawn.mock.calls.filter(({ arguments: [cmd] }) => cmd === "git").length <= 5);
+          return snapshot;
+        };
+        const clean = await capture();
+        assert.equal(clean.branch, branch);
+        assert.equal(clean.tree, cleanTree);
+        fs.writeFileSync(path.join(repo, "staged"), "staged\n");
+        git("add", "staged");
+        fs.writeFileSync(path.join(repo, "src/app.ts"), "unstaged\n");
+        fs.writeFileSync(path.join(repo, "untracked"), "new\n");
+        const status = git("status", "--short");
+        const dirty = await capture();
+        assert.equal(git("status", "--short"), status);
+        assert.deepEqual(
+          (await diffSnapshots(repo, clean, dirty, { excerptLimit: 0, signal })).files,
+          ["src/app.ts", "staged", "untracked"],
+        );
+        git("switch", "--detach", "-q");
+        const detached = await capture();
+        assert.equal(detached.branch, undefined);
+        assert.equal(detached.tree, dirty.tree);
+        const nonGit = await captureSnapshot(os.tmpdir(), [], signal);
+        assert.equal(nonGit.isGit, false);
+        assert.equal(nonGit.unreadable, false);
+      } finally {
+        spawn.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
+  nodeIt("only reuses a completed final scan until another tool runs", async (t) => {
+    const repo = initGitRepo(t);
+    const { beforeSettle, context, toolResult, changedFiles } = await startSentinel(t, repo);
+    await beforeSettle(settleEvent, context);
+    const spawn = t.mock.method(childProcess, "spawn");
+    syncBuiltinESMExports();
+    try {
+      assert.equal(await changedFiles(repo), undefined);
+      assert.equal(
+        spawn.mock.calls.filter(({ arguments: [cmd] }) => cmd === "git").length,
+        1,
+        "only verify clean status after settlement hooks",
+      );
+      await beforeSettle(settleEvent, context);
+      fs.writeFileSync(path.join(repo, "extension.txt"), "after review without a tool\n");
+      assert.deepEqual(await changedFiles(repo), ["extension.txt"]);
+      fs.unlinkSync(path.join(repo, "extension.txt"));
+      await beforeSettle(settleEvent, context);
+      fs.writeFileSync(path.join(repo, "late.txt"), "after review\n");
+      await toolResult(
+        {
+          type: "tool_result",
+          toolName: "write",
+          toolCallId: "late",
+          input: { path: "late.txt", content: "after review\n" },
+          content: [],
+          details: undefined,
+          isError: false,
+        },
+        context,
+      );
+      assert.deepEqual(await changedFiles(repo), ["late.txt"]);
+    } finally {
+      spawn.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+
+  nodeIt(
     "keeps the original diff when a single tool call creates a branch and commits",
     async (t) => {
       const repo = initGitRepo(t);
