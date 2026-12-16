@@ -7,11 +7,12 @@ import { tmpdir } from "node:os";
 
 if (process.argv.includes("--help") || process.argv.includes("-h")) {
   console.log(
-    "Usage: node scripts/check-compat.mjs\n\nRun selected-host full CI and native package checks with actual editor receipts.\nAn owned temporary editor checkout is removed after checks; supplied sources stay read-only.\nEnvironment: PI_EDITOR_RECEIPT_TEST_ROOT optionally supplies a clean frozen Git checkout.\nExamples:\n  npm run check:compat\n  PI_EDITOR_RECEIPT_TEST_ROOT=/path/to/pi-apply-edits npm run check:compat\nExit codes: 0 passed; 1 invalid input, unavailable source or failed checks.",
+    "Usage: node scripts/check-compat.mjs [--phase base|integration [--shard i/N]]\n\nRun selected-host full CI and native package checks with actual editor receipts.\nAn owned temporary editor checkout is removed after checks; supplied sources stay read-only.\nEnvironment: PI_EDITOR_RECEIPT_TEST_ROOT optionally supplies a clean frozen Git checkout.\nExamples:\n  npm run check:compat\n  PI_EDITOR_RECEIPT_TEST_ROOT=/path/to/pi-apply-edits npm run check:compat\nExit codes: 0 passed; 1 invalid input, unavailable source or failed checks.",
   );
   process.exit(0);
 }
-assert.equal(process.argv.length, 2, "Expected no arguments; use --help");
+const phaseArgs = process.argv.slice(2);
+assert.ok(phaseArgs.length === 0 || phaseArgs[0] === "--phase", "Expected --phase; use --help");
 await import("./compat-host.mjs");
 const run = (
   /** @type {string} */ command,
@@ -35,9 +36,10 @@ const run = (
 const git = (/** @type {string} */ cwd, /** @type {string[]} */ args) =>
   run("git", args, { cwd, stdio: ["ignore", "pipe", "inherit"], encoding: "utf8" });
 const root = mkdtempSync(join(tmpdir(), "ps-editor-"));
-const editor = join(root, "source");
+let editor = join(root, "source");
 try {
   const supplied = process.env.PI_EDITOR_RECEIPT_TEST_ROOT;
+  const prepared = supplied !== undefined && process.env.PI_EDITOR_RECEIPT_PREPARED === "1";
   let expectedRef;
   if (supplied !== undefined) {
     const source = resolve(supplied);
@@ -47,8 +49,13 @@ try {
       "",
       "Supplied editor source must be clean",
     );
-    run("git", ["clone", "--no-hardlinks", "--quiet", source, editor]);
-    git(editor, ["checkout", "--quiet", "--detach", expectedRef ?? ""]);
+    if (prepared) {
+      assert.ok(existsSync(join(source, "node_modules")), "Prepared editor lacks dependencies");
+      editor = source;
+    } else {
+      run("git", ["clone", "--no-hardlinks", "--quiet", source, editor]);
+      git(editor, ["checkout", "--quiet", "--detach", expectedRef ?? ""]);
+    }
   } else {
     run("git", [
       "clone",
@@ -71,12 +78,14 @@ try {
     existsSync(join(editor, "extensions", "apply-edits.ts")),
     "Editor source lacks its native extension",
   );
-  // Only the editor's real third-party runtime dependencies; Pi supplies its own peers through the loader.
-  run(
-    "npm",
-    ["ci", "--omit=dev", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund"],
-    { cwd: editor },
-  );
+  if (!prepared) {
+    // Only the editor's real third-party runtime dependencies; Pi supplies its own peers through the loader.
+    run(
+      "npm",
+      ["ci", "--omit=dev", "--ignore-scripts", "--legacy-peer-deps", "--no-audit", "--no-fund"],
+      { cwd: editor },
+    );
+  }
   git(editor, ["diff", "--exit-code"]);
   console.log(
     JSON.stringify({
@@ -88,8 +97,9 @@ try {
     }),
   );
   const env = { ...process.env, PI_EDITOR_RECEIPT_TEST_ROOT: editor };
-  run("npm", ["run", "ci"], { env });
-  run(process.execPath, ["scripts/native-package-smoke.mjs"], { env });
+  run("npm", ["run", ...(phaseArgs.length > 0 ? ["ci:runtime", "--", ...phaseArgs] : ["ci"])], {
+    env,
+  });
 } finally {
   rmSync(root, { recursive: true, force: true });
 }

@@ -1,0 +1,9 @@
+import assert from "node:assert/strict";
+import { test as nodeTest } from "node:test";
+import { errorMessage } from "../../src/shared/unknown.ts";
+
+nodeTest("startup failures retain exact text for non-Error throws", () => {
+  assert.equal(errorMessage("CONTROLLED_SDK_STARTUP_TEXT"), "CONTROLLED_SDK_STARTUP_TEXT");
+  assert.equal(errorMessage(7n), "7");
+  assert.equal(errorMessage(undefined), "undefined");
+});

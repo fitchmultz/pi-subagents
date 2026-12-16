@@ -80,7 +80,7 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
   recordEvent("started");
   process.on("SIGTERM", () => {
     recordEvent("stopping", resourcesPresent());
-    if (role !== "child") {
+    if (role !== "child" || scenario !== "timeout") {
       setTimeout(() => process.exit(0), 150);
     }
   });

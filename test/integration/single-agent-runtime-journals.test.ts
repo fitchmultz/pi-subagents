@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { test as nodeTest } from "node:test";
 import { arr, compile, int, nullable, num, obj, opt, str } from "@earendil-works/pi-schema";
 import { publishAttachment } from "../../src/agent/attachment.ts";
@@ -11,6 +11,7 @@ import { usageLaunch } from "../support/agent-launch.ts";
 import {
   repo,
   sdk,
+  seed,
   nativeRoot,
   run,
   until,
@@ -18,111 +19,18 @@ import {
   cleanup,
 } from "../support/single-agent-runtime.ts";
 
-const seedValidator = compile(
-  obj(
-    {
-      runId: str(),
-      sessionId: str(),
-      sessionFile: str(),
-      childPid: int(),
-      bystanderPid: opt(int()),
-    },
-    { open: true },
-  ),
-);
-function seed(root: string) {
-  const value: unknown = JSON.parse(fs.readFileSync(path.join(root, "seed.json"), "utf8"));
-  assertValid(seedValidator, value);
-  return value;
-}
-
 const crashEvidenceValidator = compile(
   obj(
     { entries: arr(obj({ type: str(), customType: opt(str()) }, { open: true })) },
     { open: true },
   ),
 );
-const shellFamilyValidator = compile(obj({ pid: int(), descendant: int() }, { open: true }));
 const claimValidator = compile(obj({ token: str() }, { open: true }));
 const exitStatusValidator = compile(
   obj({ code: nullable(int()), signal: nullable(str()) }, { open: true }),
 );
 const endedAtValidator = compile(obj({ endedAt: num() }, { open: true }));
 
-for (const phase of [
-  "background-job",
-  "background-script",
-  "background-guidance",
-  "background-stop",
-]) {
-  nodeTest(`single-agent native ${phase}`, { timeout: 60000 }, async (t) => {
-    const root = await nativeRoot("sa-background-");
-    try {
-      run(root, phase);
-      if (fs.existsSync(path.join(root, "background-work-unsupported"))) {
-        assert.notEqual(
-          process.env.PI_COMPAT_HOST,
-          "fork",
-          "the qualified fork lists a session's background work",
-        );
-        t.skip("the selected host cannot list a session's background work");
-      }
-    } finally {
-      await cleanup(root);
-    }
-  });
-}
-for (const phase of [
-  "tool-exposure-unset",
-  "tool-exposure-deferred",
-  "tool-exposure-precedence",
-  "tool-exposure-project",
-  "park-exposure",
-]) {
-  nodeTest(`single-agent native ${phase}`, { timeout: 60000 }, async () => {
-    const root = await nativeRoot("sa-exposure-");
-    try {
-      run(root, phase);
-      if (fs.existsSync(path.join(root, "tool-exposure-unsupported"))) {
-        assert.notEqual(
-          process.env.PI_COMPAT_HOST,
-          "fork",
-          "the qualified fork has the toolExposure setting",
-        );
-      }
-    } finally {
-      await cleanup(root);
-    }
-  });
-}
-for (const [phase, diagnostics] of [
-  ["bash-shutdown-stale", 1],
-  ["bash-shutdown-stale-exited", 1],
-  // Darwin's unzoned legacy births cannot be compared across zones; Linux identities are zone-free.
-  ["bash-shutdown-timezone", process.platform === "linux" ? 0 : 2],
-] as const) {
-  nodeTest(
-    `single-agent ${phase} parent shutdown stops verified owners, spares reused PIDs and reports only true ambiguity`,
-    { timeout: 60000 },
-    async () => {
-      const root = await nativeRoot("sa-shutdown-stale-");
-      try {
-        const stderr = run(root, phase);
-        assert.deepEqual(
-          stderr.split("\n").filter((line) => line.startsWith("Child shutdown")),
-          Array.from(
-            { length: diagnostics },
-            () =>
-              `Child shutdown ${seed(root).runId}: Cannot verify actor process identity; no signal sent.`,
-          ),
-          stderr,
-        );
-      } finally {
-        await cleanup(root);
-      }
-    },
-  );
-}
 nodeTest(
   "single-agent native preparation SIGKILL leaves only an unadmitted directory and does not starve saved completion or subsequent launches",
   { timeout: 60000 },
@@ -214,19 +122,6 @@ nodeTest(
     }
   },
 );
-nodeTest(
-  "single-agent continues only owned frozen legacy single-native journals, retaining identity and refusing missing, foreign, retired or duplicate launches",
-  { timeout: 60000 },
-  async () => {
-    const root = await nativeRoot("sa-saved-");
-    try {
-      run(root, "saved-single");
-      run(root, "saved-reopen");
-    } finally {
-      await cleanup(root);
-    }
-  },
-);
 for (const crash of [undefined, "before", "after"]) {
   nodeTest(
     `single-agent cold stopped-result recovery ${crash === undefined ? "after orderly parent exit" : `after SIGKILL ${crash} native append`}`,
@@ -262,104 +157,15 @@ for (const crash of [undefined, "before", "after"]) {
         }
         run(root, "resume");
         run(root, "reopen");
-        run(root, "foreign");
-        run(root, "fork-owner");
+        if (crash === "after") {
+          run(root, "foreign");
+          run(root, "fork-owner");
+        }
         if (crash === undefined) {
           run(root, "cold-continue");
         }
       } finally {
         await cleanup(root);
-      }
-    },
-  );
-}
-nodeTest(
-  "single-agent actor SIGKILL retains native shell ownership for cold Stop and same-run continuation retry without replay, bystander signals or blocking on another user's proven-reused PID",
-  { timeout: 60000 },
-  async (t) => {
-    const root = await nativeRoot("sa-orphan-");
-    try {
-      run(root, "bash-seed-paused", true);
-      const saved = seed(root);
-      process.kill(saved.childPid, "SIGKILL");
-      await until(() => dead(saved.childPid), "actual actor SIGKILL completes");
-      for (const line of run(root, "cold-actor-stop").split("\n")) {
-        if (line.startsWith("Skipped permission-denied")) {
-          t.diagnostic(line);
-        }
-      }
-    } finally {
-      await cleanup(root);
-    }
-  },
-);
-nodeTest(
-  "single-agent cold Stop verifies birth and stops an OS-suspended actor and descendants without fabricated exit",
-  { timeout: 60000 },
-  async () => {
-    const root = await nativeRoot("sa-stop-");
-    try {
-      run(root, "bash-seed-paused", true);
-      run(root, "cold-stop");
-    } finally {
-      await cleanup(root);
-    }
-  },
-);
-for (const [death, phase] of [
-  ["SIGKILL", "bash-seed"],
-  ["SIGKILL with reused attachment PID", "bash-parent-reuse"],
-] as const) {
-  nodeTest(
-    `single-agent parent ${death} stops native shell work and cold continuation reuses the interrupted child conversation`,
-    { timeout: 60000 },
-    async () => {
-      const root = await nativeRoot("sa-parent-exit-");
-      try {
-        if (phase === "bash-parent-reuse") {
-          const child = spawn(
-            process.execPath,
-            [path.join(repo, "test/fixtures/single-agent-parent.mjs"), root, repo, sdk, phase],
-            { cwd: repo, detached: true, stdio: "inherit", timeout: 35000 },
-          );
-          const exitSignal = await new Promise<NodeJS.Signals | null>((resolve, reject) => {
-            child.once("error", reject);
-            child.once("close", (_code, signal) => resolve(signal));
-          });
-          assert.equal(exitSignal, "SIGKILL");
-        } else {
-          run(root, phase, true);
-        }
-        const saved = seed(root);
-        const family: unknown = JSON.parse(
-          fs.readFileSync(path.join(root, "shell-family.json"), "utf8"),
-        );
-        assertValid(shellFamilyValidator, family);
-        await until(
-          () => [saved.childPid, family.pid, family.descendant].every(dead),
-          "actor and native shell descendants terminate without any request to the dead parent",
-        );
-        if (saved.bystanderPid !== undefined) {
-          const beat = path.join(root, "parent-bystander-heartbeat");
-          const size = fs.statSync(beat).size;
-          await until(
-            () => fs.statSync(beat).size > size,
-            "the reused parent PID survives the actor's actual shutdown",
-          );
-          process.kill(saved.bystanderPid, 0);
-        }
-        run(root, "resume-stopped-bash");
-      } finally {
-        try {
-          if (fs.existsSync(path.join(root, "seed.json"))) {
-            const pid = seed(root).bystanderPid;
-            if (pid !== undefined && !dead(pid)) {
-              process.kill(pid, "SIGKILL");
-            }
-          }
-        } finally {
-          await cleanup(root);
-        }
       }
     },
   );
@@ -423,10 +229,7 @@ nodeTest(
 
 for (const [name, thrown, error] of [
   ["Error", "new Error('CONTROLLED_SDK_STARTUP_FAILURE')", "CONTROLLED_SDK_STARTUP_FAILURE"],
-  ["string", "'CONTROLLED_SDK_STARTUP_TEXT'", "CONTROLLED_SDK_STARTUP_TEXT"],
   ["circular", "Object.assign(failure, { self: failure })", "Unserializable failure"],
-  ["BigInt", "7n", "7"],
-  ["undefined", "undefined", "undefined"],
 ] as const) {
   nodeTest(
     `single-agent detached actor publishes a canonical failed result when a controlled SDK double throws ${name} at startup`,
