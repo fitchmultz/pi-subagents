@@ -1,7 +1,6 @@
 import type net from "node:net";
 import { defaultCodexHome, type CodexAppServerPool } from "../codex/app-server.ts";
 import { trySteerCodexDaemon } from "../codex/daemon-steer.ts";
-import { readTrustedCodexHooksMtimeMs } from "../codex/install-hooks.ts";
 import { sendViaCodexQueue } from "../codex/wake.ts";
 import type { IntercomConfig } from "../config.ts";
 import {
@@ -95,7 +94,7 @@ export function createManagedCodexPeer(options: {
     if (entry.codexHooksObserved === true) {
       return true;
     }
-    const installedAt = readTrustedCodexHooksMtimeMs(entry.codexHome);
+    const installedAt = await appServers.trustedCodexHooksMtimeMs(entry.codexHome);
     if (installedAt === undefined) {
       return false;
     }
@@ -126,12 +125,14 @@ export function createManagedCodexPeer(options: {
           entry.codexHooksObserved === true
             ? "Idle wake: Ready (codex queue). Codex steering hooks active."
             : "No Codex hooks observed for this thread. Run node dist/pi-intercom/codex/install-hooks.js, then start a new thread or restart Codex.",
-        deliverWake: async (id, _title, text, context) => {
+        deliverWake: async (id, _title, text) => {
           const steered = await trySteerCodexDaemon(id, text, entry.codexHome);
           if (steered.ok) {
             return steered;
           }
-          if (!context.isIdle) {
+          // Stop may have marked the peer idle while the daemon request was in flight.
+          const { isIdle } = entry.peer;
+          if (!isIdle) {
             return { ok: false, reason: "session_busy" };
           }
           if ((await hasCodexHooks()) && (await appServers.hasActiveTurn(id, entry.codexHome))) {

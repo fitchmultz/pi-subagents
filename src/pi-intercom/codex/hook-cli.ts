@@ -1,7 +1,7 @@
 import { parseJsonRecord, readStdinText, sendHubRequest } from "../harness/daemon-protocol.ts";
 import { resolveHarnessOwnerPid } from "../harness/process-owner.ts";
 
-const HOOK_TIMEOUT_MS = 6000;
+const HOOK_TIMEOUT_MS = 2000;
 
 export async function runCodexHookCli(): Promise<number> {
   const raw = await readStdinText();

@@ -1,17 +1,19 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { readFileSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
+import { CodexAppServerPool } from "../../src/pi-intercom/codex/app-server.ts";
 import { trySteerCodexDaemon } from "../../src/pi-intercom/codex/daemon-steer.ts";
 import {
   checkCodexHooks,
+  hasTrustedSteeringHooks,
   installCodexHooks,
-  readTrustedCodexHooksMtimeMs,
 } from "../../src/pi-intercom/codex/install-hooks.ts";
-import { readJson, record, records } from "../support/assertions.ts";
+import { json, readJson, record, records } from "../support/assertions.ts";
 import { shortCodexHome, startCodexDaemon } from "../support/codex-daemon.ts";
+import { deferCleanup } from "../support/cleanup.ts";
 
 nodeTest("Codex daemon absence is a local no-op", async (t) => {
   assert.deepEqual(await trySteerCodexDaemon("thread", "message", shortCodexHome(t)), {
@@ -25,10 +27,13 @@ for (const mode of ["active", "idle", "noTurn", "rejected", "stall"] as const) {
     const home = shortCodexHome(t);
     const daemon = await startCodexDaemon(t, home, mode);
     const message = "test 🐈".repeat(11000);
+    const started = performance.now();
     const outcome = await trySteerCodexDaemon("thread", message, home);
     assert.equal(outcome.ok, mode === "active", outcome.reason);
     await daemon.closed;
     if (mode === "stall") {
+      const elapsed = performance.now() - started;
+      assert.ok(elapsed >= 1400 && elapsed < 3000, `Expected a 1500ms timeout, got ${elapsed}ms`);
       assert.deepEqual(
         daemon.calls.map((call) => call.method),
         ["initialize"],
@@ -38,12 +43,26 @@ for (const mode of ["active", "idle", "noTurn", "rejected", "stall"] as const) {
     const steer = mode === "active" || mode === "rejected";
     assert.deepEqual(
       daemon.calls.map((call) => call.method),
-      ["initialize", "initialized", "thread/read", ...(steer ? ["turn/steer"] : [])],
+      [
+        "initialize",
+        "initialized",
+        "thread/read",
+        ...(mode === "idle" ? [] : ["thread/turns/list"]),
+        ...(steer ? ["turn/steer"] : []),
+      ],
     );
-    assert.deepEqual(daemon.calls[2]?.params, { threadId: "thread", includeTurns: true });
+    assert.deepEqual(daemon.calls[2]?.params, { threadId: "thread" });
     assert.deepEqual(daemon.pongs, ["hello"]);
-    if (steer) {
+    if (mode !== "idle") {
       assert.deepEqual(daemon.calls[3]?.params, {
+        threadId: "thread",
+        sortDirection: "desc",
+        limit: 1,
+        itemsView: "summary",
+      });
+    }
+    if (steer) {
+      assert.deepEqual(daemon.calls[4]?.params, {
         threadId: "thread",
         expectedTurnId: "current",
         input: [{ type: "text", text: message }],
@@ -52,80 +71,119 @@ for (const mode of ["active", "idle", "noTurn", "rejected", "stall"] as const) {
   });
 }
 
-function fakeCodex(home: string): string {
+const command = "node '/new install/pi-intercom/codex/hook-cli.js'";
+const other = { enabled: false, trusted_hash: "leave-alone" };
+const unrelated = { matcher: "Bash", hooks: [{ type: "command", command: "other" }] };
+
+// Codex owns configuration storage. The fixture persists RPC edits, reports
+// an additional system-only key, and resolves hook trust afresh on every list.
+function fakeCodex(t: TestContext) {
+  const home = shortCodexHome(t);
   const exe = join(home, "fake-codex.mjs");
+  const file = join(home, "hooks.json");
+  const config = join(home, "native-config.json");
+  const log = join(home, "requests.jsonl");
   writeFileSync(
     exe,
     `#!${process.execPath}
 import { createInterface } from 'node:readline';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, appendFileSync } from 'node:fs';
 import { join } from 'node:path';
 const home = process.env.CODEX_HOME;
 const file = join(home, 'hooks.json');
-const config = readFileSync(join(home, 'config.toml'), 'utf8');
-const hooks = [];
+const configFile = join(home, 'native-config.json');
+const log = join(home, 'requests.jsonl');
+const user = JSON.parse(readFileSync(configFile, 'utf8'));
+const flag = name => existsSync(join(home, name));
 if (process.argv[2] !== 'app-server') process.exit(1);
-for (const [event, groups] of Object.entries(JSON.parse(readFileSync(file,'utf8')).hooks)) {
-  groups.forEach((group, i) => group.hooks.forEach((hook, j) => {
-    const eventName = event[0].toLowerCase() + event.slice(1);
-    const key = realpathSync(file) + ':' + eventName.replace(/[A-Z]/g, letter => '_' + letter.toLowerCase()) + ':' + i + ':' + j;
-    const currentHash = 'sha256:' + eventName + i + j;
-    const section = config.split('[hooks.state.' + JSON.stringify(key) + ']')[1]?.split('[')[0] ?? '';
-    const trusted = section.includes('trusted_hash = ' + JSON.stringify(currentHash));
-    hooks.push({ key, eventName, source: 'user', handlerType: hook.type, command: hook.command, currentHash,
-      enabled: !section.includes('enabled = false'), trustStatus: trusted ? 'trusted' : 'untrusted' });
-  }));
+function list() {
+  const hooks = [];
+  const groups = existsSync(file) ? JSON.parse(readFileSync(file,'utf8')).hooks : {};
+  for (const [event, entries] of Object.entries(groups)) {
+    entries.forEach((group, i) => group.hooks.forEach((hook, j) => {
+      const eventName = event[0].toLowerCase() + event.slice(1);
+      const key = 'opaque.' + eventName + ':' + i + ':' + j;
+      const currentHash = 'sha256:' + eventName + i + j;
+      const state = user.hooks.state[key];
+      hooks.push({ key, eventName, source: 'user', handlerType: hook.type, command: hook.command, currentHash,
+        matcher: group.matcher ?? null, additionalContextLimit: hook.additionalContextLimit ?? null,
+        enabled: state?.enabled === true, trustStatus: state?.trusted_hash === currentHash ? 'trusted' : 'untrusted' });
+    }));
+  }
+  hooks.push({ key: 'plugin', source: 'plugin', handlerType:'command', command:'node /old/pi-intercom/codex/hook-cli.js' });
+  const warnings = flag('warn') ? ['invalid matcher'] : [];
+  const errors = flag('reject-trust') && user.hooks.state['opaque.postToolUse:0:0'] ? ['post-write verification failed'] : [];
+  return {data:[{hooks: user.features.hooks ? hooks : [], warnings, errors}]};
 }
-hooks.push({ ...hooks[0], key: 'not-user', source: 'plugin', command: 'node /old/pi-intercom/codex/hook-cli.js' });
+function rpc(method, params) {
+  if (method === 'initialize') return {};
+  if (method === 'hooks/list') return list();
+  if (method === 'config/read') {
+    const config = structuredClone(user);
+    if (!flag('no-layers')) config.hooks.state.system = { enabled: false };
+    const layers = params.includeLayers && !flag('no-layers') ? [{name:{type:'user'},config:user}] : undefined;
+    return {config,layers};
+  }
+  if (method !== 'config/batchWrite') throw new Error(method);
+  for (const {keyPath,mergeStrategy,value} of params.edits) {
+    if (keyPath === 'features.hooks') user.features.hooks = value;
+    else if (keyPath === 'hooks.state' && mergeStrategy === 'upsert') Object.assign(user.hooks.state, value);
+    else if (keyPath === 'hooks.state' && mergeStrategy === 'replace') user.hooks.state = value;
+    else throw new Error('bad edit');
+  }
+  writeFileSync(configFile, JSON.stringify(user));
+  return {status: 'ok'};
+}
 for await (const line of createInterface({input: process.stdin})) {
-  const {id, method} = JSON.parse(line);
+  const {id,method,params} = JSON.parse(line);
   if (id === undefined) continue;
-  const warnings = existsSync(join(home,'warn')) ? ['invalid matcher'] : [];
-  const result = method === 'hooks/list' ? {data:[{hooks, warnings, errors:[]}]} : {};
-  console.log(JSON.stringify({id,result}));
+  appendFileSync(log,JSON.stringify({pid:process.pid,method,params})+'\\n');
+  console.log(JSON.stringify({id,result:rpc(method,params)}));
 }
 `,
     { mode: 0o755 },
   );
-  return exe;
+  const setConfig = (enabled: boolean, state: Record<string, unknown>) =>
+    writeFileSync(config, JSON.stringify({ features: { hooks: enabled }, hooks: { state } }));
+  setConfig(false, { other });
+  const calls = () => readFileSync(log, "utf8").trim().split("\n").map(json);
+  const edits = () =>
+    calls()
+      .filter((call) => call.method === "config/batchWrite")
+      .flatMap((call) => records(record(call.params).edits));
+  const state = () => record(record(record(readJson(config)).hooks).state);
+  const options = { codexHome: home, codexExe: exe, hookCommand: command };
+  return { home, file, config, log, options, setConfig, state, calls, edits };
 }
 
 nodeTest(
-  "Codex install preserves user hooks and TOML, retires moved keys and verifies authoritative hashes",
+  "Codex installs nine hooks using one native config session, upserts trust and skips unchanged writes",
   async (t) => {
-    const home = shortCodexHome(t);
-    const file = join(home, "hooks.json");
-    const config = join(home, "config.toml");
-    const command = "node '/new install/pi-intercom/codex/hook-cli.js'";
-    const own = { type: "command", command: "node /old/pi-intercom/codex/hook-cli.js" };
-    const user = { type: "command", command: "node /my/hooks.js" };
-    const unrelated = { matcher: "Bash", hooks: [user] };
-    writeFileSync(
-      file,
-      JSON.stringify({
-        metadata: "keep",
-        hooks: {
-          PreToolUse: [{ matcher: "Bash", hooks: [user, own] }],
-          PostToolUse: [unrelated, { matcher: "Read", hooks: [own] }],
-          Stop: [unrelated],
-        },
-      }),
-    );
-    const key = realpathSync(file);
-    const unrelatedState = `[hooks.state."${key}:pre_tool_use:0:0"]\nenabled = false\ntrusted_hash = "mine"\n`;
-    const other = `# shared config\ndeveloper_instructions = """\n[features]\nhooks = false\n"""\n[projects."/work"]\ntrust_level = "trusted"\n${unrelatedState}`;
-    writeFileSync(
-      config,
-      `${other}[features] # overrides\n  hooks  = false  # keep this\nother = true\n[hooks.state."${key}:pre_tool_use:0:1"]\nenabled = true\ntrusted_hash = "stale"\n[hooks.state."${key}:post_tool_use:1:0"]\nenabled = false\ntrusted_hash = "old" # update here\n`,
-    );
-    const options = { codexHome: home, codexExe: fakeCodex(home), hookCommand: command };
-    assert.equal(readTrustedCodexHooksMtimeMs(home), undefined);
+    const { file, options, calls, edits, state } = fakeCodex(t);
+    writeFileSync(file, JSON.stringify({ metadata: "keep", hooks: { Stop: [unrelated] } }));
     await installCodexHooks(options);
+    assert.equal(new Set(calls().map((call) => call.pid)).size, 1);
+    assert.deepEqual(
+      calls().map((call) => call.method),
+      [
+        "initialize",
+        "config/read",
+        "config/batchWrite",
+        "hooks/list",
+        "hooks/list",
+        "config/batchWrite",
+        "config/read",
+        "hooks/list",
+      ],
+    );
+    assert.deepEqual(calls()[1]?.params, { includeLayers: true });
+    assert.deepEqual(calls().at(-2)?.params, { includeLayers: false });
+    assert.deepEqual(calls()[3]?.params, { cwds: [options.codexHome] });
     const document = record(readJson(file));
     assert.equal(document.metadata, "keep");
     const hooks = record(document.hooks);
     const context = ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"];
-    const all = [
+    const events = [
       ...context,
       "PreModelRequest",
       "PostModelRequest",
@@ -134,34 +192,93 @@ nodeTest(
       "SessionEnd",
     ];
     assert.equal(Object.keys(hooks).length, 9);
-    for (const event of all) {
-      const expected = {
+    for (const event of events) {
+      const handler = {
         type: "command",
         command,
         ...(context.includes(event) ? { additionalContextLimit: 0 } : {}),
       };
-      const preserved = ["PreToolUse", "PostToolUse", "Stop"].includes(event) ? [unrelated] : [];
-      assert.deepEqual(records(hooks[event]), [...preserved, { hooks: [expected] }]);
+      assert.deepEqual(hooks[event], [
+        ...(event === "Stop" ? [unrelated] : []),
+        { hooks: [handler] },
+      ]);
     }
-    const installed = readFileSync(config, "utf8");
-    assert.ok(
-      installed.startsWith(
-        `${other}[features] # overrides\n  hooks  = true  # keep this\nother = true\n`,
-      ),
-    );
-    assert.ok(
-      installed.includes(
-        `[hooks.state."${key}:post_tool_use:1:0"]\nenabled = true\ntrusted_hash = "sha256:postToolUse10" # update here`,
-      ),
-    );
-    assert.doesNotMatch(installed, /stale|not-user|pre_tool_use:0:1/);
-    const mtime = statSync(file).mtimeMs;
-    assert.equal(readTrustedCodexHooksMtimeMs(home), mtime);
+    const [feature, trust] = edits();
+    assert.deepEqual(feature, { keyPath: "features.hooks", mergeStrategy: "replace", value: true });
+    assert.equal(trust?.keyPath, "hooks.state");
+    assert.equal(trust.mergeStrategy, "upsert");
+    assert.equal(Object.keys(record(trust.value)).length, 9);
+    assert.deepEqual(state()["opaque.stop:1:0"], { enabled: true, trusted_hash: "sha256:stop10" });
+    assert.deepEqual(state().other, other);
+    assert.equal(Object.keys(state()).length, 10);
+    utimesSync(file, 1700000000, 1700000000);
     await installCodexHooks(options);
     await checkCodexHooks(options);
-    assert.equal(readFileSync(config, "utf8"), installed);
+    assert.equal(edits().length, 2);
+    assert.equal(statSync(file).mtimeMs, 1700000000000);
     assert.deepEqual(readJson(file), document);
-    assert.equal(readTrustedCodexHooksMtimeMs(home), mtime);
+  },
+);
+
+for (const layers of [true, false]) {
+  nodeTest(
+    `Codex replaces stale trust keys without copying unrelated layers (layers: ${layers})`,
+    async (t) => {
+      const { home, file, options, setConfig, edits, state } = fakeCodex(t);
+      if (!layers) {
+        writeFileSync(join(home, "no-layers"), "");
+      }
+      const old = { type: "command", command: "node /old/pi-intercom/codex/hook-cli.js" };
+      writeFileSync(
+        file,
+        JSON.stringify({
+          hooks: { PreToolUse: [{ ...unrelated, hooks: [...unrelated.hooks, old] }] },
+        }),
+      );
+      setConfig(true, { other, "opaque.preToolUse:0:1": { enabled: true, trusted_hash: "stale" } });
+      await installCodexHooks(options);
+      assert.equal(edits().length, 1);
+      assert.equal(edits()[0]?.mergeStrategy, "replace");
+      assert.equal(state()["opaque.preToolUse:0:1"], undefined);
+      assert.equal(state().system, undefined);
+      assert.deepEqual(state().other, other);
+      assert.deepEqual(state()["opaque.preToolUse:1:0"], {
+        enabled: true,
+        trusted_hash: "sha256:preToolUse10",
+      });
+      assert.deepEqual(record(record(readJson(file)).hooks).PreToolUse, [
+        unrelated,
+        { hooks: [{ type: "command", command, additionalContextLimit: 0 }] },
+      ]);
+    },
+  );
+}
+
+for (const existing of [true, false]) {
+  nodeTest(
+    `Failed native verification restores ${existing ? "existing" : "absent"} hooks.json`,
+    async (t) => {
+      const { home, file, options } = fakeCodex(t);
+      const original = '{ "hooks": {} }\r\n';
+      if (existing) {
+        writeFileSync(file, original);
+        utimesSync(file, 1700000000, 1700000000);
+      }
+      writeFileSync(join(home, "reject-trust"), "");
+      await assert.rejects(installCodexHooks(options), /post-write verification failed/);
+      assert.equal(existsSync(file), existing);
+      if (existing) {
+        assert.equal(readFileSync(file, "utf8"), original);
+        assert.equal(statSync(file).mtimeMs, 1700000000000);
+      }
+    },
+  );
+}
+
+nodeTest(
+  "Codex verification rejects warnings, disabled features, missing and untrusted hooks, and explicit missing binaries",
+  async (t) => {
+    const { home, file, options, setConfig, state } = fakeCodex(t);
     const check = (exe = options.codexExe) =>
       execFileSync(
         process.execPath,
@@ -177,14 +294,16 @@ nodeTest(
         ],
         { stdio: "pipe", encoding: "utf8" },
       );
+    await assert.rejects(checkCodexHooks(options), /not enabled/);
+    await installCodexHooks(options);
     assert.match(check(), /trusted/);
     assert.throws(() => check(join(home, "missing-codex")), /missing-codex.*ENOENT/);
-    writeFileSync(config, installed.replace("sha256:postToolUse10", ""));
-    assert.equal(readTrustedCodexHooksMtimeMs(home), undefined);
+    const trusted = state();
+    setConfig(true, { ...trusted, "opaque.stop:0:0": { enabled: true, trusted_hash: "stale" } });
     assert.throws(check, /untrusted/);
-    writeFileSync(config, installed);
-    writeFileSync(file, JSON.stringify({ hooks: { ...hooks, Stop: [unrelated] } }));
-    assert.equal(readTrustedCodexHooksMtimeMs(home), undefined);
+    setConfig(true, trusted);
+    const document = record(readJson(file));
+    writeFileSync(file, JSON.stringify({ hooks: { ...record(document.hooks), Stop: [] } }));
     assert.throws(check, /Stop/);
     writeFileSync(file, JSON.stringify(document));
     writeFileSync(join(home, "warn"), "");
@@ -192,45 +311,61 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "Codex hook activation time follows trust changes, not unrelated configuration edits",
-  async (t) => {
-    const home = shortCodexHome(t);
-    const file = join(home, "hooks.json");
-    const config = join(home, "config.toml");
-    const options = { codexHome: home, codexExe: fakeCodex(home) };
-    writeFileSync(file, '{"hooks":{}}');
-    writeFileSync(config, "[features]\nhooks = true\n");
-    await installCodexHooks(options);
-    const previous = readFileSync(file, "utf8");
-    utimesSync(file, 1700000000, 1700000000);
-    writeFileSync(config, "[features]\nhooks = true\n");
-    assert.equal(readTrustedCodexHooksMtimeMs(home), undefined);
-    await installCodexHooks(options);
-    assert.equal(readFileSync(file, "utf8"), previous);
-    const trusted = statSync(file).mtimeMs;
-    assert.ok(trusted > 1700000000000);
-    assert.equal(readTrustedCodexHooksMtimeMs(home), trusted);
-    writeFileSync(config, '\n[projects."/new"]\ntrust_level = "trusted"\n', { flag: "a" });
-    const later = new Date(trusted + 60000);
-    utimesSync(config, later, later);
-    assert.ok(statSync(config).mtimeMs > trusted);
-    assert.equal(readTrustedCodexHooksMtimeMs(home), trusted);
-  },
-);
+nodeTest("Trusted steering requires enabled user command hooks at all three boundaries", () => {
+  const hooks = ["preToolUse", "postToolUse", "stop"].map((eventName) => ({
+    eventName,
+    command,
+    source: "user",
+    handlerType: "command",
+    enabled: true,
+    trustStatus: "trusted",
+  }));
+  assert.equal(hasTrustedSteeringHooks({ data: [{ hooks }] }), true);
+  for (const invalid of [
+    { enabled: false },
+    { source: "plugin" },
+    { handlerType: "prompt" },
+    { trustStatus: "untrusted" },
+    { command: "other" },
+  ]) {
+    assert.equal(
+      hasTrustedSteeringHooks({
+        data: [{ hooks: [...hooks.slice(0, 2), { ...hooks[2], ...invalid }] }],
+      }),
+      false,
+    );
+  }
+});
 
 nodeTest(
-  "Codex feature insertion preserves trailing comments and unrelated TOML-only escapes",
+  "The hub consults native hook trust only when hooks.json exists and dates activation by that file",
   async (t) => {
-    const home = shortCodexHome(t);
-    const config = join(home, "config.toml");
-    const before = "[features]\nother = true\n";
-    const after =
-      '\n# Memory behavior\n[memories]\nuse_memories = true\n[hooks.state."other\\U00000021"]\nenabled = false\n';
-    writeFileSync(join(home, "hooks.json"), '{"hooks":{}}');
-    writeFileSync(config, before + after);
-    await installCodexHooks({ codexHome: home, codexExe: fakeCodex(home) });
-    assert.ok(readFileSync(config, "utf8").startsWith(`${before}hooks = true\n${after}`));
-    assert.equal(readTrustedCodexHooksMtimeMs(home), statSync(join(home, "hooks.json")).mtimeMs);
+    const { file, options, home, log, setConfig, config } = fakeCodex(t);
+    const previous = process.env.PI_INTERCOM_CODEX_EXE;
+    process.env.PI_INTERCOM_CODEX_EXE = options.codexExe;
+    const pool = new CodexAppServerPool();
+    deferCleanup(t, () => {
+      pool.closeAll();
+      if (previous === undefined) {
+        delete process.env.PI_INTERCOM_CODEX_EXE;
+      } else {
+        process.env.PI_INTERCOM_CODEX_EXE = previous;
+      }
+    });
+    assert.equal(await pool.trustedCodexHooksMtimeMs(home), undefined);
+    assert.equal(existsSync(log), false);
+    await installCodexHooks(options);
+    const original = readFileSync(file, "utf8");
+    utimesSync(file, 1700000000, 1700000000);
+    setConfig(true, { other });
+    await installCodexHooks(options);
+    const activated = statSync(file).mtimeMs;
+    assert.ok(activated > 1700000000000);
+    assert.equal(readFileSync(file, "utf8"), original);
+    const later = new Date(activated + 60000);
+    utimesSync(config, later, later);
+    assert.equal(await pool.trustedCodexHooksMtimeMs(home), activated);
+    writeFileSync(file, '{"hooks":{}}');
+    assert.equal(await pool.trustedCodexHooksMtimeMs(home), undefined);
   },
 );

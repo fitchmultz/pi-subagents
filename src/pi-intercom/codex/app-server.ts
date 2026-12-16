@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
@@ -14,9 +15,12 @@ import {
   type SessionInfo,
 } from "../types.ts";
 import { errorMessage, isRecord, isUnknownArray, MAX_TURN_ERROR_LENGTH } from "../validation.ts";
+import { hasTrustedSteeringHooks } from "./hook-state.ts";
 import { resolveCodexExecutable } from "./wake.ts";
 
 const RPC_TIMEOUT_MS = 10_000;
+const DESKTOP_CODEX =
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
 export const CODEX_INITIALIZE = {
   clientInfo: { name: "pi-intercom", version: "1.0" },
   capabilities: { experimentalApi: true },
@@ -168,6 +172,17 @@ class CodexAppServerConnection {
     this.proc.once("close", () => this.failAll(new Error("codex app-server exited")));
   }
 
+  async initialize(): Promise<this> {
+    try {
+      await this.request("initialize", CODEX_INITIALIZE);
+      this.notify("initialized");
+      return this;
+    } catch (error) {
+      this.close();
+      throw error;
+    }
+  }
+
   private clearIdleTimer(): void {
     if (this.idleTimer !== null) {
       clearTimeout(this.idleTimer);
@@ -290,16 +305,47 @@ class CodexAppServerConnection {
   }
 }
 
-// Each read needs a fresh config snapshot, including any newly granted hook trust.
-export async function listCodexHooks(codexHome: string, executable: string): Promise<unknown> {
-  const conn = new CodexAppServerConnection(codexHome, () => undefined, executable);
+export type CodexRequest = (
+  method: string,
+  params: Readonly<Record<string, unknown>>,
+) => Promise<unknown>;
+
+export async function withCodexAppServer<T>(
+  codexHome: string,
+  executable: string | undefined,
+  fn: (request: CodexRequest) => Promise<T>,
+): Promise<T> {
+  const open = (exe: string) =>
+    new CodexAppServerConnection(codexHome, () => undefined, exe).initialize();
+  let conn: CodexAppServerConnection;
   try {
-    await conn.request("initialize", CODEX_INITIALIZE);
-    conn.notify("initialized");
-    return await conn.request("hooks/list", { cwds: [codexHome] });
+    conn = await open(resolveCodexExecutable(executable));
+  } catch (error) {
+    if (
+      executable !== undefined ||
+      process.platform !== "darwin" ||
+      !isRecord(error) ||
+      error.code !== "ENOENT" ||
+      !existsSync(DESKTOP_CODEX)
+    ) {
+      throw error;
+    }
+    conn = await open(DESKTOP_CODEX);
+  }
+  try {
+    return await fn((method, params) => conn.request(method, params));
   } finally {
     conn.close();
   }
+}
+
+export function latestTurnParams(threadId: string): Readonly<Record<string, unknown>> {
+  return { threadId, sortDirection: "desc", limit: 1, itemsView: "summary" };
+}
+
+export function activeTurnSummary(result: unknown): Readonly<Record<string, unknown>> | undefined {
+  const latest = isRecord(result) && isUnknownArray(result.data) ? result.data[0] : undefined;
+  return isRecord(latest) && latest.status === "inProgress" ? latest : undefined;
 }
 
 interface CodexThreadInfo {
@@ -335,16 +381,7 @@ export class CodexAppServerPool {
       }
     });
     this.active.set(codexHome, conn);
-    const ready = conn
-      .request("initialize", CODEX_INITIALIZE)
-      .then(() => {
-        conn.notify("initialized");
-        return conn;
-      })
-      .catch((error: unknown) => {
-        conn.close();
-        throw error;
-      });
+    const ready = conn.initialize();
     this.connections.set(codexHome, ready);
     return ready;
   }
@@ -373,17 +410,27 @@ export class CodexAppServerPool {
     }
   }
 
+  async trustedCodexHooksMtimeMs(codexHome = defaultCodexHome()): Promise<number | undefined> {
+    const path = join(codexHome, "hooks.json");
+    if (!existsSync(path)) {
+      return undefined;
+    }
+    try {
+      const deadline = AbortSignal.timeout(1500);
+      const conn = await wait(this.getConnection(codexHome), deadline);
+      const result = await conn.request("hooks/list", { cwds: [codexHome] }, deadline);
+      return hasTrustedSteeringHooks(result) ? statSync(path).mtimeMs : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   async hasActiveTurn(threadId: string, codexHome = defaultCodexHome()): Promise<boolean> {
     try {
       const deadline = AbortSignal.timeout(1500);
       const conn = await wait(this.getConnection(codexHome), deadline);
-      const result = await conn.request(
-        "thread/turns/list",
-        { threadId, sortDirection: "desc", limit: 1, itemsView: "summary" },
-        deadline,
-      );
-      const latest = isRecord(result) && isUnknownArray(result.data) ? result.data[0] : undefined;
-      return isRecord(latest) && latest.status === "inProgress";
+      const result = await conn.request("thread/turns/list", latestTurnParams(threadId), deadline);
+      return activeTurnSummary(result) !== undefined;
     } catch {
       return false;
     }

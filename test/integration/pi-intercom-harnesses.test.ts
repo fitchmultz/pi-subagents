@@ -10,7 +10,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  realpathSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -247,6 +246,14 @@ function installFakeCodexCli(
       '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { userAgent: "fake-codex" } }) + "\\n");',
       "      return;",
       "    }",
+      '    if (msg.method === "hooks/list") {',
+      '      const hooks = ["preToolUse", "postToolUse", "stop"].map(eventName => ({',
+      '        eventName, source: "user", handlerType: "command", command: "node /dist/pi-intercom/codex/hook-cli.js",',
+      '        enabled: true, trustStatus: "trusted",',
+      "      }));",
+      '      process.stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ hooks, warnings: [], errors: [] }] } }) + "\\n");',
+      "      return;",
+      "    }",
       '    if (msg.method === "thread/read") {',
       ...(options.delayTitle === true ? ["      setTimeout(() => {"] : []),
       `      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: msg.params.threadId, name: ${JSON.stringify(threadTitle)}, preview: ${JSON.stringify(threadTitle)}, createdAt: ${options.createdAt ?? 1} } } }) + "\\n");`,
@@ -281,38 +288,40 @@ function installFakeCodexCli(
 }
 
 function trustedCodexHome(home: string): void {
-  const hook = [
-    { hooks: [{ type: "command", command: "node /dist/pi-intercom/codex/hook-cli.js" }] },
-  ];
   const file = path.join(home, "hooks.json");
-  writeFileSync(
-    file,
-    JSON.stringify({ hooks: { PreToolUse: hook, PostToolUse: hook, Stop: hook } }),
-  );
-  const config = path.join(home, "config.toml");
-  writeFileSync(
-    config,
-    `[features]\nhooks = true\n[hooks.state."${realpathSync(file)}:post_tool_use:0:0"]\nenabled = true\ntrusted_hash = "sha256:example"\n`,
-  );
-  for (const name of [file, config]) {
-    utimesSync(name, 1700000000, 1700000000);
-  }
+  writeFileSync(file, "{}");
+  utimesSync(file, 1700000000, 1700000000);
 }
 
-for (const mode of ["observed", "recent", "legacy", "daemon-idle", "daemon-busy"] as const) {
+async function assertCodexQueued(log: string, threadId: string, message: string): Promise<void> {
+  const queued = await waitFor(() => readJsonLines(log)[0]);
+  assert.ok(Array.isArray(queued.argv));
+  assert.deepEqual(queued.argv.slice(0, 4), ["queue", "--thread", threadId, "--message"]);
+  assert.ok(text(queued.argv[4]).includes(message));
+}
+
+for (const mode of [
+  "observed",
+  "recent",
+  "legacy",
+  "daemon-idle",
+  "daemon-busy",
+  "daemon-stop",
+] as const) {
   nodeTest(`Codex steering with an active turn: ${mode}`, async (t) => {
     const cwd = isolatedAgent(t);
     const home = shortCodexHome(t);
     const fake = installFakeCodexCli(t, home, {
-      active: true,
+      active: mode !== "daemon-stop",
       createdAt: mode === "recent" ? 1700000001 : 1600000000,
       delayTitle: mode === "recent",
     });
     if (mode === "legacy" || mode === "recent") {
       trustedCodexHome(home);
     }
+    const daemonMode = mode === "daemon-stop" ? "stopping" : "active";
     const daemon = mode.startsWith("daemon-")
-      ? await startCodexDaemon(t, home, "active")
+      ? await startCodexDaemon(t, home, daemonMode)
       : undefined;
     const hub = new ExternalHarnessHub({ autoShutdownOnIdle: false });
     const socket = await hub.start();
@@ -362,17 +371,26 @@ for (const mode of ["observed", "recent", "legacy", "daemon-idle", "daemon-busy"
     if (mode === "recent") {
       assert.notEqual(initial.name, "Codex Builder", "deliver before the background title arrives");
     }
-    if (mode === "daemon-busy") {
+    if (mode === "daemon-busy" || mode === "daemon-stop") {
       await hook("PreModelRequest");
       await presence("thinking");
     }
     const message = `Steering for ${mode}`;
     assert.equal((await sender.send(target, { text: message })).accepted, true);
+    if (mode === "daemon-stop") {
+      assert.ok(daemon);
+      await waitFor(() => daemon.calls.find((rpc) => rpc.method === "thread/read"));
+      assert.deepEqual(await hook("Stop"), {});
+      await presence("idle");
+      daemon.releaseRead();
+      await daemon.closed;
+      assert.deepEqual(daemon.pongs, ["hello"]);
+      await assertCodexQueued(fake.log, threadId, message);
+      assert.deepEqual(await hook("PreToolUse"), {});
+      return;
+    }
     if (mode === "legacy") {
-      const queued = await waitFor(() => readJsonLines(fake.log)[0]);
-      assert.ok(Array.isArray(queued.argv));
-      assert.deepEqual(queued.argv.slice(0, 4), ["queue", "--thread", threadId, "--message"]);
-      assert.match(text(queued.argv[4]), /Steering for legacy/);
+      await assertCodexQueued(fake.log, threadId, message);
       return;
     }
     if (daemon) {
