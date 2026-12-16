@@ -366,18 +366,19 @@ function pendingOverseerNotices(
   let seenEsc: ReadonlySet<string> | undefined;
   let seenNotes: ReadonlySet<string> | undefined;
   const { where } = receipts;
-  const notices: Completion[] = [];
+  const escalations: Completion[] = [];
+  const notes: Completion[] = [];
   const collectNotes = (id: string, loaded: Launch | undefined): void => {
-    const notes = readOverseerNotes(base, id);
-    if (notes.length === 0) {
+    const foundNotes = readOverseerNotes(base, id);
+    if (foundNotes.length === 0) {
       return;
     }
-    for (const note of notes) {
+    for (const note of foundNotes) {
       liveNotes.add(note.id);
     }
     seenNotes ??= receipts.notes();
     const launch = loaded ?? launchAt(base, id, owner);
-    notices.push(...collectNoteNotices({ launch, notes, where, seen: seenNotes }));
+    notes.push(...collectNoteNotices({ launch, notes: foundNotes, where, seen: seenNotes }));
   };
   for (const launch of unfinished) {
     const found = inspectRunEscalation(base, launch, watchPaths);
@@ -386,7 +387,7 @@ function pendingOverseerNotices(
       seenEsc ??= receipts.escalations();
       const notice = collectEscalationNotice({ found, owner, where, seen: seenEsc });
       if (notice !== undefined) {
-        notices.push(notice);
+        escalations.push(notice);
       }
     }
     watchPaths.add(path.join(runDirectory(base, launch.id), "overseer-notes.json"));
@@ -399,7 +400,7 @@ function pendingOverseerNotices(
       collectNotes(run.id, run.loaded?.launch);
     }
   }
-  return notices;
+  return [...escalations, ...notes];
 }
 
 interface PendingJournal {

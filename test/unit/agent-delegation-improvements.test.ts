@@ -861,3 +861,90 @@ nodeTest(
     ]);
   },
 );
+
+nodeTest(
+  "notifications() queues blocking escalations ahead of routine Overseer notes across unfinished runs",
+  async (t) => {
+    const root = makeTempDir(t, "pi-subagents-esc-priority-");
+    const owner = "owner-esc-priority";
+    const base = path.join(root, owner);
+    fs.mkdirSync(base, { recursive: true });
+
+    const runA = "11111111-1111-4111-8111-111111111111";
+    const runB = "22222222-2222-4222-8222-222222222222";
+    const launchA = makeLaunch(base, owner, runA, root);
+    const launchB = makeLaunch(base, owner, runB, root);
+    const overseer = { enabled: true as const, judge: "auto" as const };
+    write(path.join(runDirectory(base, runA), "launch.json"), { ...launchA, overseer });
+    write(path.join(runDirectory(base, runB), "launch.json"), { ...launchB, overseer });
+
+    write(path.join(runDirectory(base, runA), "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-run-a",
+          runId: runA,
+          owner,
+          at: Date.now(),
+          model: "test-provider/test-model",
+          findings: [
+            {
+              kind: "invented_constraint",
+              file: "src/a.ts",
+              excerpt: "const a = 1;",
+              why: "Non-blocking heads-up on run A.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    write(path.join(runDirectory(base, runB), "escalation.json"), {
+      id: "esc-run-b",
+      runId: runB,
+      owner,
+      at: Date.now(),
+      pauseNumber: 1,
+      kind: "skeptic",
+      summary: "Blocking pause on run B.",
+      changedFiles: ["src/b.ts"],
+      diffExcerpt: "+const b = 2;",
+      diffDigest: "digest-b",
+      since: "launch",
+    });
+
+    const sessionManager = SessionManager.inMemory(root);
+    const rec = notifications({ sessionManager }, base, owner);
+    assert.deepEqual(
+      rec.notices.map((notice) => ({ id: notice.id, customType: notice.message.customType })),
+      [
+        { id: "escalation:esc-run-b", customType: "agent-escalation" },
+        { id: "note:note-run-a", customType: "overseer-note" },
+      ],
+    );
+
+    const { pi, ctx } = await createBoundSession(t, {
+      cwd: root,
+      agentDir: root,
+      sessionManager,
+    });
+    const sent: Array<{ customType: string; options: unknown }> = [];
+    const spyPi: ExtensionAPI = {
+      ...pi,
+      sendMessage: (message, options) => {
+        sent.push({ customType: message.customType, options });
+      },
+    };
+    deliver(spyPi, { ...ctx, isIdle: () => false }, rec.notices);
+    assert.deepEqual(sent, [
+      {
+        customType: "agent-escalation",
+        options: { triggerTurn: true, deliverAs: "steer" },
+      },
+      {
+        customType: "overseer-note",
+        options: { triggerTurn: true, deliverAs: "steer" },
+      },
+    ]);
+  },
+);
