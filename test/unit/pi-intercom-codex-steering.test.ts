@@ -103,7 +103,7 @@ function list() {
     entries.forEach((group, i) => group.hooks.forEach((hook, j) => {
       const eventName = event[0].toLowerCase() + event.slice(1);
       const key = 'opaque.' + eventName + ':' + i + ':' + j;
-      const currentHash = 'sha256:' + eventName + i + j;
+      const currentHash = 'sha256:' + eventName + i + j + (hook.command.includes('/old/') ? ':old' : '');
       const state = user.hooks.state[key];
       hooks.push({ key, eventName, source: 'user', handlerType: hook.type, command: hook.command, currentHash,
         matcher: group.matcher ?? null, additionalContextLimit: hook.additionalContextLimit ?? null,
@@ -112,7 +112,8 @@ function list() {
   }
   hooks.push({ key: 'plugin', source: 'plugin', handlerType:'command', command:'node /old/pi-intercom/codex/hook-cli.js' });
   const warnings = flag('warn') ? ['invalid matcher'] : [];
-  const errors = flag('reject-trust') && user.hooks.state['opaque.postToolUse:0:0'] ? ['post-write verification failed'] : [];
+  const postState = user.hooks.state['opaque.postToolUse:0:0'];
+  const errors = flag('reject-trust') && postState && !String(postState.trusted_hash).endsWith(':old') ? ['post-write verification failed'] : [];
   return {data:[{hooks: user.features.hooks ? hooks : [], warnings, errors}]};
 }
 function rpc(method, params) {
@@ -256,20 +257,26 @@ for (const layers of [true, false]) {
 
 for (const existing of [true, false]) {
   nodeTest(
-    `Failed native verification restores ${existing ? "existing" : "absent"} hooks.json`,
+    `Failed native verification restores ${existing ? "existing trusted hooks and trust state" : "absent hooks.json and prior trust state"}`,
     async (t) => {
-      const { home, file, options } = fakeCodex(t);
-      const original = '{ "hooks": {} }\r\n';
+      const { home, file, options, state } = fakeCodex(t);
+      const oldCommand = "node /old/pi-intercom/codex/hook-cli.js";
+      let original: string | undefined;
+      let priorState: Record<string, unknown> = { other };
       if (existing) {
-        writeFileSync(file, original);
+        await installCodexHooks({ ...options, hookCommand: oldCommand });
         utimesSync(file, 1700000000, 1700000000);
+        original = readFileSync(file, "utf8");
+        priorState = state();
       }
       writeFileSync(join(home, "reject-trust"), "");
       await assert.rejects(installCodexHooks(options), /post-write verification failed/);
       assert.equal(existsSync(file), existing);
+      assert.deepEqual(state(), priorState);
       if (existing) {
         assert.equal(readFileSync(file, "utf8"), original);
         assert.equal(statSync(file).mtimeMs, 1700000000000);
+        await checkCodexHooks({ ...options, hookCommand: oldCommand });
       }
     },
   );

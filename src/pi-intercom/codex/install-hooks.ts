@@ -223,6 +223,25 @@ export async function checkCodexHooks(options: HookOptions = {}): Promise<void> 
   );
 }
 
+async function rollback(options: {
+  readonly request: CodexRequest;
+  readonly priorState: JsonObject;
+  readonly wroteHooks: boolean;
+  readonly wroteTrust: boolean;
+  readonly restoreHooks: () => void;
+}): Promise<void> {
+  if (options.wroteHooks) {
+    options.restoreHooks();
+  }
+  if (options.wroteTrust) {
+    await options
+      .request("config/batchWrite", {
+        edits: [{ keyPath: "hooks.state", mergeStrategy: "replace", value: options.priorState }],
+      })
+      .catch(() => undefined);
+  }
+}
+
 export async function installCodexHooks(options: HookOptions = {}): Promise<void> {
   const home = resolve(options.codexHome ?? defaultCodexHome());
   mkdirSync(home, { recursive: true });
@@ -232,13 +251,16 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
   const updated = mergedHooks(original, command);
   const hooksChanged = original !== updated;
   await withCodexAppServer(home, options.codexExe, async (request) => {
-    const enable = !enabled(await readConfig(request, true));
+    const initial = await readConfig(request, true);
+    const priorState = userHookState(initial);
+    const enable = !enabled(initial);
     if (enable) {
       await request("config/batchWrite", {
         edits: [{ keyPath: "features.hooks", mergeStrategy: "replace", value: true }],
       });
     }
     const previous = (await listHooks(request, home, command)).map(hookKey);
+    let wroteTrust = false;
     try {
       if (hooksChanged) {
         writeFileSync(path, updated, { mode: 0o600 });
@@ -249,6 +271,7 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
       const trust = stale.length > 0 || !hooks.every(isTrustedHook);
       if (trust) {
         await trustHooks(request, hashes, stale);
+        wroteTrust = true;
       }
       await verify(request, home, command);
       if (!hooksChanged && (enable || trust)) {
@@ -256,9 +279,13 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
         utimesSync(path, now, now);
       }
     } catch (error) {
-      if (hooksChanged) {
-        restore();
-      }
+      await rollback({
+        request,
+        priorState,
+        wroteHooks: hooksChanged,
+        wroteTrust,
+        restoreHooks: restore,
+      });
       throw error;
     }
   });
