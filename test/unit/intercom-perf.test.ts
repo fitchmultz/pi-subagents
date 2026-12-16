@@ -1266,4 +1266,48 @@ rl.on("line", (line) => {
       assert.deepEqual(main2Wakes, [childId]);
     },
   );
+
+  nodeIt(
+    "warm connect-first startup rejects a symlinked runtime directory before connecting",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const { runtimeDir } = await startIsolatedBroker(t);
+      const linkParent = makeTempDir(t, "symlink-rt-");
+      const symlinkDir = path.join(linkParent, "link");
+      fs.symlinkSync(runtimeDir, symlinkDir);
+      const saved = process.env.PI_INTERCOM_RUNTIME_DIR;
+      process.env.PI_INTERCOM_RUNTIME_DIR = symlinkDir;
+      t.after(() => {
+        if (saved === undefined) {
+          delete process.env.PI_INTERCOM_RUNTIME_DIR;
+        } else {
+          process.env.PI_INTERCOM_RUNTIME_DIR = saved;
+        }
+      });
+
+      let connectCalls = 0;
+      await assert.rejects(
+        connectOrSpawnBroker(process.execPath, [], {
+          create: () => {
+            const next = new IntercomClient();
+            registerDisconnect(t, next);
+            return next;
+          },
+          connect: async (next) => {
+            connectCalls += 1;
+            await next.connect(
+              { name: "symlink-probe", cwd: REPO_ROOT, model: "fixture", status: "idle" },
+              "symlink-probe-1",
+            );
+          },
+          isCurrent: () => true,
+          discard: async (next) => {
+            await next.disconnect().catch(() => undefined);
+          },
+        }),
+        /symlink/i,
+      );
+      assert.equal(connectCalls, 0);
+    },
+  );
 });

@@ -545,6 +545,7 @@ export async function connectOrSpawnBroker<T extends ConnectableBrokerClient>(
   brokerArgs: readonly string[],
   handlers: ConnectFirstHandlers<T>,
 ): Promise<T> {
+  prepareBrokerSocketPath();
   const first = handlers.create();
   let connected = false;
   try {
