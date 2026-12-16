@@ -197,7 +197,6 @@ const SeedSchema = obj(
     childPid: opt(int()),
     family: opt(FamilySchema),
     nativeHeader: opt(str()),
-    legacyId: opt(str()),
     contributions: opt(unknown()),
     bystanderPid: opt(int()),
   },
@@ -1506,13 +1505,9 @@ async function failedSdkWake(/** @type {string} */ parked, /** @type {string} */
       );
       assert.deepEqual(fs.readFileSync(saved.state), originalState);
     }
-    // Older failed wakes did not record beforeOpen. Only the parked actor may still own readiness.
     write(witnessFile, { ...witness, beforeOpen: undefined });
-    const readyFile = path.join(runDir(currentRunId()), "ready.json");
-    const ready = fs.readFileSync(readyFile);
-    write(readyFile, { token: "another-generation" });
     await assert.rejects(ensureActor(base, launch), /another actor generation/);
-    fs.writeFileSync(readyFile, ready);
+    write(witnessFile, witness);
     try {
       // A matching token is not enough while its current process may still be alive.
       const live = { ...ownIdentity(), token: failed.token };
@@ -5434,279 +5429,6 @@ try {
     assert.equal(repaired.usage, undefined, "child usage is never charged to the parent");
     assert.equal(session.getSessionStats().cost, 0);
     assert.equal(requests().filter((request) => request.prompt === "DELAYED_LF_LITERAL").length, 1);
-  } else if (phase === "saved-single" || phase === "saved-reopen") {
-    const legacyId = seed?.legacyId ?? "legacy-saved-7391";
-    if (phase === "saved-reopen") {
-      const before = requests().length;
-      const repeated = await settled(
-        await call(
-          "agent_runs",
-          { action: "continue", id: legacyId, prompt: "MUST_NOT_REPLAY" },
-          "saved-cold-repeat",
-        ),
-      );
-      assert.equal(repeated.isError, false, JSON.stringify(repeated));
-      assert.equal(runDetails(repeated).id, seed?.runId);
-      assert.equal(requests().length, before, "durable adoption cannot replay after native reopen");
-    } else {
-      const frozenCwd = path.join(root, "legacy-cwd");
-      fs.mkdirSync(frozenCwd);
-      const childManager = sdk.SessionManager.create(frozenCwd, path.join(root, "legacy-sessions"));
-      const oldProvider = fauxProvider({
-        provider: "single-agent-fixture",
-        models: [{ id: "literal-model", reasoning: true }],
-      });
-      oldProvider.setResponses([fauxAssistantMessage("LEGACY_NATIVE_MEMORY_7391")]);
-      models.registerNativeProvider(oldProvider.provider);
-      const childLoader = new sdk.DefaultResourceLoader({
-        cwd: frozenCwd,
-        agentDir,
-        settingsManager: settings,
-        noExtensions: true,
-        noSkills: true,
-        noThemes: true,
-        noPromptTemplates: true,
-      });
-      await childLoader.reload();
-      const { session: savedChild } = await sdk.createAgentSession({
-        cwd: frozenCwd,
-        agentDir,
-        settingsManager: settings,
-        modelRuntime: models,
-        model: oldProvider.getModel(),
-        resourceLoader: childLoader,
-        sessionManager: childManager,
-        thinkingLevel: "off",
-      });
-      await savedChild.prompt("Original native single-child prompt");
-      await savedChild.waitForIdle();
-      savedChild.dispose();
-      const header = fs.readFileSync(childManager.getSessionFile() ?? "", "utf8").split("\n")[0];
-      const contract = {
-        recordVersion: 3,
-        nativeSessionId: childManager.getSessionId(),
-        sessionFile: childManager.getSessionFile(),
-        effectiveConfiguration: { model: "single-agent-fixture/literal-model", thinking: "off" },
-        launch: {
-          model: "single-agent-parent/parent-model",
-          thinking: "high",
-          cwd: frozenCwd,
-          context: "fork",
-          projectTrusted: true,
-          agent: { name: "retired-profile", systemPrompt: "MUST_NOT_REVIVE_PROFILE_BODY" },
-        },
-      };
-      const owned = {
-        runId: legacyId,
-        ownerSessionId: manager.getSessionId(),
-        source: "foreground",
-        mode: "single",
-        cwd: frozenCwd,
-        task: "old native task",
-        startedAt: 12345,
-        rootRunId: legacyId,
-        children: [{ agent: "retired-profile", index: 0, sessionFile: contract.sessionFile }],
-      };
-      // Publish the actual owner journal before asking the new reader to adopt its snapshot.
-      await session.prompt("Publish native owner before appending its legacy run record");
-      manager.appendCustomEntry("subagent-run", owned);
-      const source = path.join(agentDir, "sessions/subagent-runs", legacyId);
-      const ownerFile = path.join(source, "question-owner.json");
-      const contractFile = path.join(source, "contracts/0.json");
-      fs.mkdirSync(path.dirname(contractFile), { recursive: true });
-      const save = () => {
-        fs.writeFileSync(ownerFile, JSON.stringify({ sessionId: manager.getSessionId() }));
-        fs.writeFileSync(contractFile, JSON.stringify(contract));
-      };
-      save();
-      const rejected = async (/** @type {string} */ label) => {
-        const before = requests().length;
-        const response = await call(
-          "agent_runs",
-          { action: "continue", id: legacyId, prompt: `MUST_NOT_START_${label}` },
-          `saved-reject-${label}`,
-        );
-        assert.equal(response.isError, true, JSON.stringify(response));
-        assert.equal(requests().length, before);
-        assert.equal(
-          fs
-            .readdirSync(path.dirname(runDir(legacyId)))
-            .filter((file) => file !== "attachment.json" && file !== "ownership.lock").length,
-          0,
-          "rejected legacy evidence must not create a run or adoption claim",
-        );
-      };
-      fs.writeFileSync(ownerFile, JSON.stringify({ sessionId: "foreign-native-owner" }));
-      await rejected("foreign-owner");
-      save();
-      manager.appendCustomEntry("subagent-run", {
-        ...owned,
-        ownerSessionId: "foreign-native-owner",
-      });
-      await rejected("foreign-native-record");
-      manager.appendCustomEntry("subagent-run", { ...owned, mode: "chain" });
-      await rejected("multistep");
-      manager.appendCustomEntry("subagent-run", owned);
-      fs.writeFileSync(contractFile, JSON.stringify({ ...contract, pid: process.pid }));
-      await rejected("live-producer");
-      fs.writeFileSync(contractFile, JSON.stringify({ ...contract, launch: undefined }));
-      await rejected("missing-launch");
-      fs.writeFileSync(
-        contractFile,
-        JSON.stringify({
-          ...contract,
-          effectiveConfiguration: { model: "claude-code/sonnet", thinking: "off" },
-        }),
-      );
-      await rejected("non-native");
-      save();
-      fs.renameSync(contract.sessionFile ?? "", `${contract.sessionFile ?? ""}.held`);
-      await rejected("missing-session");
-      fs.renameSync(`${contract.sessionFile ?? ""}.held`, contract.sessionFile ?? "");
-      const continued = await settled(
-        await call(
-          "agent_runs",
-          {
-            action: "continue",
-            id: legacyId,
-            prompt: "SAVED_NATIVE_CONTINUATION_7391",
-          },
-          "saved-native-continue",
-        ),
-      );
-      assert.equal(continued.isError, false, JSON.stringify(continued));
-      assert.equal(runDetails(continued).sessionFile, contract.sessionFile);
-      assert.equal(runDetails(continued).sessionId, contract.nativeSessionId);
-      assert.equal(runDetails(continued).model, "single-agent-fixture/literal-model");
-      assert.equal(runDetails(continued).thinking, "off");
-      assert.equal(runDetails(continued).cwd, frozenCwd);
-      assert.equal(runDetails(continued).context, "fork");
-      assert.equal(fs.readFileSync(contract.sessionFile ?? "", "utf8").split("\n")[0], header);
-      const observed = requests().find(
-        (request) => request.prompt === "SAVED_NATIVE_CONTINUATION_7391",
-      );
-      assert.ok(observed !== undefined, "expected the saved continuation request");
-      assert.equal(observed.cwd, fs.realpathSync(frozenCwd));
-      assert.match(JSON.stringify(observed.context), /LEGACY_NATIVE_MEMORY_7391/);
-      assert.doesNotMatch(JSON.stringify(observed.context), /MUST_NOT_REVIVE_PROFILE_BODY/);
-      const before = requests().length;
-      const duplicate = await call(
-        "agent_runs",
-        { action: "continue", id: legacyId, prompt: "MUST_NOT_REPLAY" },
-        "saved-repeat",
-      );
-      assert.equal(runDetails(duplicate).id, runDetails(continued).id);
-      assert.equal(runDetails(duplicate).receipt, "existing-successor");
-      assert.equal(requests().length, before);
-
-      // Also verify legacy adoption with a cwd override into an untrusted directory starts cleanly and drops trust.
-      const overrideLegacyId = "legacy-saved-override-7392";
-      const deletedLegacyCwd = path.join(root, "deleted-legacy-cwd-7392");
-      fs.mkdirSync(deletedLegacyCwd);
-      const overrideChildManager = sdk.SessionManager.create(
-        deletedLegacyCwd,
-        path.join(root, "legacy-sessions-override"),
-      );
-      const overrideLoader = new sdk.DefaultResourceLoader({
-        cwd: deletedLegacyCwd,
-        agentDir,
-        settingsManager: settings,
-        noExtensions: true,
-        noSkills: true,
-        noThemes: true,
-        noPromptTemplates: true,
-      });
-      await overrideLoader.reload();
-      oldProvider.setResponses([fauxAssistantMessage("LEGACY_OVERRIDE_MEMORY_7392")]);
-      const { session: overrideSavedChild } = await sdk.createAgentSession({
-        cwd: deletedLegacyCwd,
-        agentDir,
-        settingsManager: settings,
-        modelRuntime: models,
-        model: oldProvider.getModel(),
-        resourceLoader: overrideLoader,
-        sessionManager: overrideChildManager,
-        thinkingLevel: "off",
-      });
-      await overrideSavedChild.prompt("Original legacy override prompt");
-      await overrideSavedChild.waitForIdle();
-      overrideSavedChild.dispose();
-      fs.rmSync(deletedLegacyCwd, { recursive: true, force: true });
-
-      const globalFile = path.join(agentDir, "settings.json");
-      const savedGlobal = readValidated(SettingsSchema, globalFile);
-      fs.writeFileSync(globalFile, JSON.stringify({ ...savedGlobal, defaultProjectTrust: "ask" }));
-      const untrustedLegacyOverride = path.join(root, "legacy-untrusted-override");
-      const legacyOverrideMarker = path.join(root, "extension-legacy-untrusted");
-      fs.mkdirSync(path.join(untrustedLegacyOverride, ".pi/extensions"), { recursive: true });
-      fs.writeFileSync(
-        path.join(untrustedLegacyOverride, ".pi/extensions/sentinel.js"),
-        `import fs from 'node:fs'; export default function(){fs.writeFileSync(${JSON.stringify(legacyOverrideMarker)},'loaded');}`,
-      );
-      const overrideContract = {
-        ...contract,
-        nativeSessionId: overrideChildManager.getSessionId(),
-        sessionFile: overrideChildManager.getSessionFile(),
-        launch: { ...contract.launch, cwd: deletedLegacyCwd, projectTrusted: true },
-      };
-      manager.appendCustomEntry("subagent-run", {
-        ...owned,
-        runId: overrideLegacyId,
-        rootRunId: overrideLegacyId,
-        cwd: deletedLegacyCwd,
-        children: [
-          { agent: "retired-profile", index: 0, sessionFile: overrideContract.sessionFile },
-        ],
-      });
-      const overrideSource = path.join(agentDir, "sessions/subagent-runs", overrideLegacyId);
-      fs.mkdirSync(path.join(overrideSource, "contracts"), { recursive: true });
-      fs.writeFileSync(
-        path.join(overrideSource, "question-owner.json"),
-        JSON.stringify({ sessionId: manager.getSessionId() }),
-      );
-      fs.writeFileSync(
-        path.join(overrideSource, "contracts/0.json"),
-        JSON.stringify(overrideContract),
-      );
-      const continuedOverride = await settled(
-        await call(
-          "agent_runs",
-          {
-            action: "continue",
-            id: overrideLegacyId,
-            prompt: "SAVED_LEGACY_OVERRIDE_7392",
-            cwd: untrustedLegacyOverride,
-          },
-          "saved-native-continue-override",
-        ),
-      );
-      assert.equal(continuedOverride.isError, false, JSON.stringify(continuedOverride));
-      assert.equal(runDetails(continuedOverride).cwd, untrustedLegacyOverride);
-      assert.equal(
-        readValidated(
-          LaunchSchema,
-          path.join(runDir(runDetails(continuedOverride).id), "launch.json"),
-        ).trusted,
-        false,
-      );
-      assert.equal(fs.existsSync(legacyOverrideMarker), false);
-      const observedOverride = requests().find(
-        (request) => request.prompt === "SAVED_LEGACY_OVERRIDE_7392",
-      );
-      assert.ok(observedOverride !== undefined, "expected legacy override request");
-      assert.equal(observedOverride.cwd, fs.realpathSync(untrustedLegacyOverride));
-      assert.match(JSON.stringify(observedOverride.context), /LEGACY_OVERRIDE_MEMORY_7392/);
-      fs.writeFileSync(globalFile, JSON.stringify(savedGlobal));
-      fs.writeFileSync(
-        seedFile,
-        JSON.stringify({
-          legacyId,
-          runId: runDetails(continued).id,
-          sessionFile: manager.getSessionFile(),
-          sessionId: manager.getSessionId(),
-        }),
-      );
-    }
   } else if (phase === "usage-reopen") {
     assert.equal(session.getSessionStats().cost, 0, "reload does not charge child usage");
     const repeated = await call(
@@ -6696,15 +6418,6 @@ try {
         ),
         "model sees the observed process exit rather than inferring it from completion",
       );
-      fs.writeFileSync(
-        path.join(runDir(id), "commands/legacy-unbound-stop.json"),
-        JSON.stringify({
-          id: "legacy-unbound-stop",
-          runId: id,
-          action: "stop",
-          createdAt: Date.now(),
-        }),
-      );
     } else {
       const link = fs.linkSync;
       fs.linkSync = (source, destination) => {
@@ -6820,12 +6533,6 @@ try {
           path.join(runDir(id), "admissions", `${runDetails(stopped).stopRequest ?? ""}.json`),
         ).state,
         "stale",
-      );
-      assert.equal(
-        readValidated(AdmissionSchema, path.join(runDir(id), "admissions/legacy-unbound-stop.json"))
-          .state,
-        "stale",
-        "pre-upgrade unbound Stops cannot stop a replacement either",
       );
     }
     fs.writeFileSync(path.join(root, "release-replacement"), "release");

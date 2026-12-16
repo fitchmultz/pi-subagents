@@ -90,7 +90,7 @@ export class NativeJournal {
   private checkInitial(before: fs.BigIntStats, after: fs.BigIntStats, policy: JournalPolicy): void {
     if (
       journalStamp(after) !== this.stamp &&
-      (policy !== "live" || !nativeAppend(before, after, this.records[0]?.value))
+      (policy !== "live" || !liveJournalContinuous(before, after, this.records[0]?.value))
     ) {
       throw new Error("Journal changed while indexing; refresh history.");
     }
@@ -119,7 +119,7 @@ export class NativeJournal {
   private checkGeneration(stat: fs.BigIntStats): void {
     if (
       journalStamp(stat) !== this.stamp &&
-      !nativeAppend(this.observed, stat, this.records[0]?.value)
+      !liveJournalContinuous(this.observed, stat, this.records[0]?.value)
     ) {
       throw new Error("Native journal was replaced or truncated; reopen this conversation.");
     }
@@ -130,7 +130,9 @@ export class NativeJournal {
     try {
       const stat = fs.fstatSync(fd, { bigint: true });
       this.checkGeneration(stat);
-      if (journalStamp(stat) === this.stamp && this.indexed) {
+      if (stat.size === this.observed.size && this.indexed) {
+        this.observed = stat;
+        this.stamp = journalStamp(stat);
         return false;
       }
       const previous = this.records.length;
@@ -239,10 +241,8 @@ export class NativeJournal {
     }
   }
 }
-/** Native v3 writers append after attachment; loading older formats can rewrite in place.
- * Outside prefix edits followed by same-inode growth are not an append-only operation.
- */
-export function nativeAppend(
+/** Live v3 writers only append. On ext4 the timestamps can advance before the size does. */
+function liveJournalContinuous(
   before: fs.BigIntStats,
   after: fs.BigIntStats,
   header: UnknownRecord | undefined,
@@ -252,8 +252,16 @@ export function nativeAppend(
     header.version === 3 &&
     before.dev === after.dev &&
     before.ino === after.ino &&
-    after.size > before.size
+    after.size >= before.size
   );
+}
+/** Receipt and usage caches must invalidate on same-size edits. */
+export function nativeAppend(
+  before: fs.BigIntStats,
+  after: fs.BigIntStats,
+  header: UnknownRecord | undefined,
+): boolean {
+  return after.size > before.size && liveJournalContinuous(before, after, header);
 }
 export function journalStamp(stat: fs.BigIntStats): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;

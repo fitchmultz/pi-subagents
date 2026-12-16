@@ -17,6 +17,7 @@ import net from "node:net";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as nodeTest, type TestContext } from "node:test";
+import { isChildProcessZombie } from "../../src/shared/post-exit-stdio-guard.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import {
   createMessageReader,
@@ -91,32 +92,6 @@ async function parkedPair(t: TestContext) {
   };
 }
 
-nodeTest(
-  "ordinary startup preserves pre-version parked mail; explicit upgrade replaces the drained broker",
-  async (t) => {
-    isolatedAgent(t);
-    const old = await startBroker(t);
-    const exited = once(old, "exit");
-    const file = pidPath();
-    const legacy = readFileSync(file, "utf8").replace(/^version .*\n/m, "");
-    writeFileSync(file, legacy);
-    assert.doesNotMatch(legacy, /^version /m);
-    const peers = await parkedPair(t);
-    const mail = await peers.queue();
-    await Promise.all([
-      spawnBrokerIfNeeded(process.execPath, []),
-      spawnBrokerIfNeeded(process.execPath, []),
-    ]);
-    assert.equal(readFileSync(file, "utf8"), legacy);
-    await peers.resume(mail);
-    const result = json((await runNode(process.execPath, [entry, "--upgrade"])).stdout);
-    assert.equal(result.status, "upgraded");
-    assert.equal(result.previousVersion, null);
-    stopReplacement(t, Number.parseInt(readFileSync(file, "utf8"), 10));
-    assert.deepEqual(await exited, [0, null]);
-  },
-);
-
 function preloadFlags(script: string): string[] {
   return ["--import", `data:text/javascript,${encodeURIComponent(script)}`];
 }
@@ -172,51 +147,6 @@ function observeClaimRead(lock: string, condition: string, pause: string): strin
     }; syncBuiltinESMExports();`;
 }
 
-for (const boundary of ["before termination", "after listener switch"] as const) {
-  nodeTest(`interrupted legacy upgrade ${boundary} leaves one recoverable owner`, async (t) => {
-    isolatedAgent(t);
-    const old = await startBroker(t);
-    const file = pidPath();
-    writeFileSync(file, readFileSync(file, "utf8").replace(/^version .*\n/m, ""));
-    const socket = prepareBrokerSocketPath();
-    const preload = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
-      const kill = process.kill.bind(process), rename = fs.renameSync;
-      process.kill = (pid, signal) => {
-        if (${JSON.stringify(boundary)} === 'before termination' && signal === 'SIGTERM') kill(process.pid, 'SIGKILL');
-        return kill(pid, signal);
-      };
-      fs.renameSync = (from, to) => {
-        rename(from, to);
-        if (${JSON.stringify(boundary)} === 'after listener switch' && to === ${JSON.stringify(socket)}) kill(process.pid, 'SIGKILL');
-      }; syncBuiltinESMExports();`;
-    const exited = once(old, "exit");
-    const candidate = spawn(
-      process.execPath,
-      [...preloadFlags(preload), entry, "--replace-pid", String(old.pid)],
-      { detached: true, stdio: "ignore" },
-    );
-    assert.deepEqual(await once(candidate, "exit"), [null, "SIGKILL"]);
-    assertDefined(candidate.pid);
-    const temp = `${file}.${candidate.pid}.tmp`;
-    const privateSocket = path.join(path.dirname(file), `c${candidate.pid}`);
-    assert.ok(existsSync(temp));
-    if (boundary === "before termination") {
-      assert.equal(Number.parseInt(readFileSync(file, "utf8"), 10), old.pid);
-      assert.ok(statSync(privateSocket).isSocket());
-      const client = new IntercomClient();
-      await client.connect({ cwd: process.cwd(), model: "legacy" });
-      await client.disconnect();
-      old.kill("SIGTERM");
-    }
-    assert.deepEqual(await exited, [0, null]);
-    assert.ok(!existsSync(file));
-    await spawnBrokerIfNeeded(process.execPath, []);
-    stopReplacement(t, Number.parseInt(readFileSync(file, "utf8"), 10));
-    assert.ok(!existsSync(temp));
-    assert.ok(!existsSync(privateSocket));
-  });
-}
-
 // Suspend a real candidate after importing the snapshot, immediately before its commit request.
 async function holdCandidate(
   t: TestContext,
@@ -224,40 +154,31 @@ async function holdCandidate(
   previous: { readonly pid?: number | undefined },
   recovery = "",
 ) {
-  const marker = path.join(text(process.env.PI_CODING_AGENT_DIR), "prepared");
-  const gate = `${marker}.fifo`;
-  await runNode("mkfifo", [gate]);
   const preload = `${recovery}
     import { Socket } from 'node:net';
-    import { readFileSync, writeFileSync } from 'node:fs';
+    import { readFileSync, writeSync } from 'node:fs';
     const write = Socket.prototype.write;
     Socket.prototype.write = function(frame, ...args) {
       if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"ready_to_commit"}') {
-        writeFileSync(${JSON.stringify(marker)}, '');
-        readFileSync(${JSON.stringify(gate)});
+        writeSync(1, 'ready_to_commit\\n');
+        readFileSync(0);
       }
       return write.call(this, frame, ...args);
     };`;
   const child = spawn(
     process.execPath,
-    [
-      "--import",
-      `data:text/javascript,${encodeURIComponent(preload)}`,
-      candidate,
-      "--replace-pid",
-      String(previous.pid),
-    ],
-    { detached: true, stdio: "ignore" },
+    [...preloadFlags(preload), candidate, "--replace-pid", String(previous.pid)],
+    { detached: true, stdio: "pipe" },
   );
-  const exited = once(child, "exit");
   deferCleanup(t, async () => {
-    if (child.exitCode === null && child.signalCode === null) {
+    if (child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, "exit");
       child.kill("SIGKILL");
+      await exited;
     }
-    await exited;
   });
-  await waitFor(() => existsSync(marker), "candidate received complete parked snapshot");
-  return { child, exited, resume: () => writeFileSync(gate, "resume") };
+  await waitForBrokerOutput(child, "ready_to_commit");
+  return { child, exited: once(child, "exit"), resume: () => child.stdin.end() };
 }
 
 nodeTest("invalid replacement launcher fails fast without spawning a retry storm", async (t) => {
@@ -415,37 +336,26 @@ nodeTest("automatic startup cold-spawns when the incumbent shuts down on idle", 
 
 nodeTest("zombie incumbent death after snapshot preserves parked mail", async (t) => {
   isolatedAgent(t);
-  const dir = text(process.env.PI_CODING_AGENT_DIR);
-  const oldEntry = release(t, "0.52.80");
-  const pidMarker = path.join(dir, "zombie-old-pid");
-  const script = [
-    'import { spawn } from "node:child_process";',
-    'import { writeFileSync } from "node:fs";',
-    `const child = spawn(process.execPath, [${JSON.stringify(oldEntry)}], { detached: true, stdio: ["ignore", "pipe", "pipe"] });`,
-    `child.stdout.once("data", () => writeFileSync(${JSON.stringify(pidMarker)}, String(child.pid)));`,
-    "setInterval(() => {}, 60000);",
-  ].join("\n");
-  const parent = spawn(process.execPath, ["--input-type=module", "-e", script], {
-    env: process.env,
-    stdio: "ignore",
-  });
-  assertDefined(parent.pid);
-  const parentPid = parent.pid;
-  deferCleanup(t, () => {
-    try {
-      process.kill(parentPid, "SIGCONT");
-    } catch {
-      // Parent may already have exited.
-    }
-    parent.kill("SIGKILL");
-  });
-  await waitFor(() => existsSync(pidMarker), "paused parent started old broker");
-  const oldPid = Number(readFileSync(pidMarker, "utf8"));
+  // Forward the broker's own readiness signal and let the parent reap it even
+  // when setup fails before we can stop the parent and kill the incumbent.
+  const parent = await startBroker(t, release(t, "0.52.80"), [
+    "--input-type=module",
+    "-e",
+    `import { spawn } from "node:child_process";
+     const child = spawn(process.execPath, [process.argv[1]], { detached: true, stdio: "inherit" });
+     process.on("SIGTERM", () => child.kill("SIGKILL"));`,
+  ]);
+  const oldPid = Number.parseInt(readFileSync(pidPath(), "utf8"), 10);
+  assert.ok(oldPid > 0);
   const peers = await parkedPair(t);
   const mail = await peers.queue();
   const candidate = await holdCandidate(t, entry, { pid: oldPid });
-  process.kill(parentPid, "SIGSTOP");
+  deferCleanup(t, () => {
+    parent.kill("SIGCONT");
+  });
+  parent.kill("SIGSTOP");
   process.kill(oldPid, "SIGKILL");
+  await waitFor(() => isChildProcessZombie(oldPid), "incumbent became a zombie");
   candidate.resume();
   await waitFor(
     () => Number.parseInt(readFileSync(pidPath(), "utf8"), 10) === candidate.child.pid,
@@ -823,16 +733,58 @@ nodeTest("a newer cold starter waits for PID publication and upgrades the winner
 
 function isolatedAgent(t: TestContext): void {
   const previous = process.env.PI_CODING_AGENT_DIR;
+  const previousRuntime = text(process.env.PI_INTERCOM_RUNTIME_DIR);
   const directory = mkdtempSync(path.join(text(process.env.HOME), "broker-"));
+  const runtime = mkdtempSync(path.join(path.dirname(previousRuntime), "i"));
   process.env.PI_CODING_AGENT_DIR = directory;
+  process.env.PI_INTERCOM_RUNTIME_DIR = runtime;
   deferCleanup(t, () => {
     if (previous === undefined) {
       delete process.env.PI_CODING_AGENT_DIR;
     } else {
       process.env.PI_CODING_AGENT_DIR = previous;
     }
+    process.env.PI_INTERCOM_RUNTIME_DIR = previousRuntime;
+    removeTempDir(runtime);
     removeTempDir(directory);
   });
+}
+
+async function waitForBrokerOutput(child: ChildProcess, expected: string): Promise<void> {
+  let stdout = "";
+  let stderr = "";
+  let failure: Error | undefined;
+  const onStdout = (chunk: Buffer) => {
+    stdout += chunk.toString();
+  };
+  const onStderr = (chunk: Buffer) => {
+    stderr += chunk.toString();
+  };
+  const onError = (error: Error) => {
+    failure = error;
+  };
+  const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+    failure ??= new Error(
+      `Broker exited (${String(code ?? signal)}) before ${expected}: ${stderr}`,
+    );
+  };
+  child.once("error", onError);
+  child.once("close", onClose);
+  child.stdout?.on("data", onStdout);
+  child.stderr?.on("data", onStderr);
+  try {
+    await waitFor(() => {
+      if (failure) {
+        throw failure;
+      }
+      return stdout.includes(expected);
+    }, expected);
+  } finally {
+    child.off("error", onError);
+    child.off("close", onClose);
+    child.stdout?.off("data", onStdout);
+    child.stderr?.off("data", onStderr);
+  }
 }
 
 async function startBroker(
@@ -844,9 +796,9 @@ async function startBroker(
     detached: true,
     stdio: ["ignore", "pipe", "pipe"],
   });
-  const exited = once(broker, "exit");
   deferCleanup(t, async () => {
-    if (broker.exitCode === null && broker.signalCode === null) {
+    if (broker.pid !== undefined && broker.exitCode === null && broker.signalCode === null) {
+      const exited = once(broker, "exit");
       broker.kill("SIGTERM");
       const killTimer = setTimeout(() => {
         if (broker.exitCode === null && broker.signalCode === null) {
@@ -861,15 +813,7 @@ async function startBroker(
       }
     }
   });
-  await new Promise<void>((resolve, reject) => {
-    broker.once("error", reject);
-    broker.stdout.on("data", (chunk: Buffer) => {
-      if (chunk.toString().includes("broker started")) {
-        resolve();
-      }
-    });
-    broker.once("exit", () => reject(new Error("Broker exited before readiness")));
-  });
+  await waitForBrokerOutput(broker, "broker started");
   return broker;
 }
 
@@ -924,7 +868,7 @@ for (const outcome of ["complete", "broker-error", "identity", "disconnect", "ti
     await new Promise<void>((resolve) => {
       server.listen(serverPath, resolve);
     });
-    const client = new IntercomClient();
+    const client = new IntercomClient(outcome === "timeout" ? { listTimeoutMs: 500 } : {});
     const errors: Error[] = [];
     client.on("error", (error: Error) => {
       errors.push(error);

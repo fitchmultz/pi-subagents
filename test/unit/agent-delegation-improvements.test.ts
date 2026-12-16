@@ -19,7 +19,6 @@ import { deliver, notifications, type Completion } from "../../src/agent/notific
 import { nativeModelThinking } from "../../src/agent/preflight.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
-import { savedContinuation } from "../../src/agent/saved.ts";
 import {
   isHexRunPrefix,
   resolveRunId,
@@ -581,65 +580,6 @@ nodeTest(
       executeOwnerRuns(ownerCtx, { action: "inspect", id: "deadbee" }),
       /Missing saved launch/,
     );
-
-    // Legacy savedContinuation also rejects ambiguous >=8-char prefixes with full IDs.
-    const ownerDir = path.join(root, "legacy-owner");
-    fs.mkdirSync(ownerDir, { recursive: true });
-    const manager = SessionManager.create(root, ownerDir);
-    const ownerId = manager.getSessionId();
-    const leg1 = "cafebabe-1111-4111-8111-111111111111";
-    const leg2 = "cafebabe-2222-4222-8222-222222222222";
-    manager.appendMessage({
-      role: "user",
-      content: [{ type: "text", text: "seed" }],
-      timestamp: Date.now(),
-    });
-    manager.appendCustomEntry("subagent-run", { runId: leg1, ownerSessionId: ownerId });
-    manager.appendCustomEntry("subagent-run", { runId: leg2, ownerSessionId: ownerId });
-    const { ctx } = await createBoundSession(t, {
-      cwd: root,
-      agentDir: ownerDir,
-      sessionManager: manager,
-    });
-    await assert.rejects(
-      savedContinuation({
-        id: "cafebabe",
-        prompt: "resume",
-        context: ctx,
-        base,
-        agentDir: root,
-      }),
-      new RegExp(`Ambiguous run ID prefix "cafebabe".*${leg1}.*${leg2}`),
-    );
-    // Cross-source collision: one native run + one saved legacy run sharing an 8-char prefix
-    // must fail fast as ambiguous on continue instead of silently routing to the native run.
-    const nativeCross = "feedface-1111-4111-8111-111111111111";
-    const legacyCross = "feedface-2222-4222-8222-222222222222";
-    const crossBase = path.join(root, ownerId);
-    fs.mkdirSync(crossBase, { recursive: true });
-    makeLaunch(crossBase, ownerId, nativeCross, root);
-    manager.appendCustomEntry("subagent-run", { runId: legacyCross, ownerSessionId: ownerId });
-    let continueSavedCalled = false;
-    await assert.rejects(
-      executeOwnerRuns(
-        {
-          base: crossBase,
-          owner: ownerId,
-          shutdown: new AbortController().signal,
-          ctx,
-          activeOverseer: () => undefined,
-          report: () => undefined,
-          scanCompletions: () => undefined,
-          continueSaved: async () => {
-            continueSavedCalled = true;
-            return { content: [{ type: "text", text: "unexpected" }], details: {} };
-          },
-        },
-        { action: "continue", id: "feedface", prompt: "resume" },
-      ),
-      new RegExp(`Ambiguous run ID prefix "feedface".*${nativeCross}.*${legacyCross}`),
-    );
-    assert.equal(continueSavedCalled, false);
   },
 );
 

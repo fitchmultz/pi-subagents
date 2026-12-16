@@ -12,9 +12,26 @@ import {
   runEscalation,
   runStatusOf,
 } from "./run-state.ts";
-import { adoptedJournal } from "./saved.ts";
-import { launchAt, list, read, runDirectory } from "./storage.ts";
+import { launchAt, list, read, runDirectory, safeId } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
+
+function adoptedJournal(base: string, launch: Launch): boolean {
+  const root = launchAt(base, launch.rootId, launch.owner);
+  if (
+    root.id !== root.rootId ||
+    root.predecessor === undefined ||
+    !path.isAbsolute(root.sessionFile) ||
+    path.extname(root.sessionFile) !== ".jsonl" ||
+    root.sessionFile !== launch.sessionFile ||
+    root.sessionId !== launch.sessionId
+  ) {
+    return false;
+  }
+  return (
+    read(path.join(base, `legacy-${safeId(root.predecessor)}.json`), successorSchema)?.id ===
+    root.id
+  );
+}
 
 type Roots = Map<string, ReturnType<typeof actor>>;
 type Commit = (live: ReadonlyMap<string, boolean>) => void;

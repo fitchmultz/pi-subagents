@@ -101,24 +101,14 @@ export function runAdmission(base: string, launch: Launch, load = readAdmission)
   return admission?.id === launch.id && admission.action === "run" ? "admitted" : "pending";
 }
 
-/** A failed startup can have a result without ever adopting the new project.
- * Older cuts did not record cwd; follow the chain back to the last admitted launch. */
-export function pendingCwdMove(base: string, launch: Launch, predecessor?: Launch): boolean {
-  let source = predecessor ?? launch;
-  const parked = parkedAuthority(conversation(base, launch));
-  const seen = new Set<string>();
-  while (source.predecessor !== undefined && source.id !== source.rootId) {
-    if (seen.has(source.id)) {
-      throw new Error("Cyclic saved continuation.");
-    }
-    seen.add(source.id);
-    const previous = savedLaunch(base, source.predecessor, launch.owner);
-    if (!parked || parked.cwd !== undefined || runAdmission(base, source) === "admitted") {
-      break;
-    }
-    source = previous;
+/** A failed startup can settle without ever adopting the new project. */
+export function pendingCwdMove(base: string, launch: Launch): boolean {
+  // Only non-root successors have a native predecessor whose ownership we must verify.
+  if (launch.id !== launch.rootId && launch.predecessor !== undefined) {
+    savedLaunch(base, launch.predecessor, launch.owner);
   }
-  return parked !== undefined && !sameDirectory(parked.cwd ?? source.cwd, launch.cwd);
+  const parked = parkedAuthority(conversation(base, launch));
+  return parked !== undefined && !sameDirectory(parked.cwd, launch.cwd);
 }
 
 export function runState(result: Result | undefined, admission: Admission): RunState {

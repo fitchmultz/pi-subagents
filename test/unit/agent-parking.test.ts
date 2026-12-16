@@ -71,10 +71,17 @@ function parkedFixture(
   const authority = path.join(dir, "parked.json");
   const state = path.join(dir, `working-${token}.json`);
   const now = Date.now();
-  // Maintenance uses snapshot metadata; it must not load this legacy payload.
+  // Maintenance uses snapshot metadata; it must not load this payload.
   fs.writeFileSync(state, Buffer.alloc(bytes));
   fs.utimesSync(state, now / 1000, (now - ageMs) / 1000);
-  write(authority, { token, state, digest: "digest", sessionId: launch.sessionId, leafId: null });
+  write(authority, {
+    token,
+    cwd: launch.cwd,
+    state,
+    digest: "digest",
+    sessionId: launch.sessionId,
+    leafId: null,
+  });
   write(path.join(dir, "launch.json"), launch);
   if (malformedResult) {
     write(path.join(dir, "result.json"), {});
@@ -161,47 +168,42 @@ nodeTest("prunes orphaned snapshots without deleting current parking authority",
   assert.ok(fs.existsSync(state));
 });
 
-nodeTest("only a dead failed wake can hand off the last ready actor's parked state", (t) => {
-  const { launch, runDir } = fixture(t);
-  const parked = parkedFixture(runDir, launch);
-  const failed = { pid: 1234, token: "failed" };
-  const receipt = path.join(runDir, "wake-failure-failed.json");
-  const ready = path.join(runDir, "ready.json");
-  const handoff = (alive = false, expected = failed.token) =>
-    handoffToken(generation(runDir, failed), alive, expected);
-  write(ready, { token: parked.token });
-  assert.equal(handoff(), undefined, "no wake failure");
-  const failure = { at: Date.now(), reason: "extension failed to load" };
-  write(receipt, failure);
-  assert.equal(handoff(), parked.token, "pre-fix receipt");
-  assert.equal(handoff(true), undefined);
-  assert.equal(handoff(false, "other"), undefined);
-  write(receipt, { ...failure, journalOpened: true });
-  assert.equal(handoff(), undefined, "journal open can never hand off parked state");
-  write(receipt, failure);
-  write(ready, { token: "other" });
-  assert.equal(handoff(), undefined);
-  fs.unlinkSync(ready);
-  assert.equal(handoff(), undefined, "no readiness evidence");
-  write(receipt, {
-    ...failure,
-    beforeOpen: { actorToken: failed.token, parkedToken: parked.token },
-  });
-  assert.equal(handoff(), parked.token, "explicit handoff");
-  assert.equal(handoff(true), undefined);
+nodeTest(
+  "only a dead failed wake with explicit before-open evidence can hand off parked state",
+  (t) => {
+    const { launch, runDir } = fixture(t);
+    const parked = parkedFixture(runDir, launch);
+    const failed = { pid: 1234, token: "failed" };
+    const receipt = path.join(runDir, "wake-failure-failed.json");
+    const ready = path.join(runDir, "ready.json");
+    const handoff = (alive = false, expected = failed.token) =>
+      handoffToken(generation(runDir, failed), alive, expected);
+    write(ready, { token: parked.token });
+    assert.equal(handoff(), undefined, "no wake failure");
+    const failure = { at: Date.now(), reason: "extension failed to load" };
+    write(receipt, failure);
+    assert.equal(handoff(), undefined, "parked readiness alone cannot authorize handoff");
+    const beforeOpen = { actorToken: failed.token, parkedToken: parked.token };
+    write(receipt, { ...failure, beforeOpen, journalOpened: true });
+    assert.equal(handoff(), undefined, "journal open can never hand off parked state");
+    write(receipt, { ...failure, beforeOpen });
+    assert.equal(handoff(), parked.token, "explicit handoff");
+    assert.equal(handoff(true), undefined);
+    assert.equal(handoff(false, "other"), undefined);
 
-  // Adoption failed to remove parked.json after the waking actor published readiness.
-  write(ready, { token: failed.token });
-  assert.equal(handoff(), undefined, "readiness overrides even an explicit handoff");
-  recordWakeFailure(runDir, failed.token, "adoption failed", {
-    previous: parked.token,
-    journalOpened: false,
-  });
-  const recorded = generation(runDir, failed).wakeFailure;
-  assert.equal(recorded?.reason, "adoption failed");
-  assert.equal(recorded.beforeOpen, undefined);
-  assert.equal(handoff(), undefined);
-});
+    // Adoption failed to remove parked.json after the waking actor published readiness.
+    write(ready, { token: failed.token });
+    assert.equal(handoff(), undefined, "readiness overrides even an explicit handoff");
+    recordWakeFailure(runDir, failed.token, "adoption failed", {
+      previous: parked.token,
+      journalOpened: false,
+    });
+    const recorded = generation(runDir, failed).wakeFailure;
+    assert.equal(recorded?.reason, "adoption failed");
+    assert.equal(recorded.beforeOpen, undefined);
+    assert.equal(handoff(), undefined);
+  },
+);
 
 nodeTest(
   "a pending cwd move cannot wake or hand off a parked child after journal open",
@@ -234,14 +236,7 @@ nodeTest(
     assert.deepEqual(list(base), published);
     assert.equal(fs.existsSync(path.join(base, next.id, "successor.json")), false);
 
-    // Older runners omitted both fields. Even a caller holding the root must check the latest move.
-    write(path.join(runDir, `wake-failure-${failed.token}.json`), {
-      at: failure.at,
-      reason: failure.reason,
-    });
     assert.throws(() => parkFailure(base, launch, failed), /another actor generation/);
-    await assert.rejects(resume(base, next), /another actor generation/);
-    assert.deepEqual(list(base), published);
     await assert.rejects(wakeActor(base, launch), /another actor generation/);
     assert.ok(fs.existsSync(parked.authority));
     assert.ok(fs.existsSync(parked.state));
@@ -544,7 +539,7 @@ nodeTest(
   "a settled startup failure cannot turn an unadmitted move into a same-project wake",
   async (t) => {
     const { agentDir, base, launch, runDir } = fixture(t);
-    const parked = parkedFixture(runDir, launch);
+    parkedFixture(runDir, launch);
     const move = successor(base, launch, "move", { cwd: agentDir });
     assert.ok(move);
     write(path.join(base, move.id, "result.json"), {
@@ -566,22 +561,12 @@ nodeTest(
         cwd: launch.cwd,
       }) + "\n",
     );
-    for (const cwd of [undefined, launch.cwd]) {
-      write(parked.authority, {
-        token: parked.token,
-        state: parked.state,
-        digest: "digest",
-        sessionId: launch.sessionId,
-        leafId: null,
-        cwd,
-      });
-      assert.equal(pendingCwdMove(base, move, move), true);
-      assert.equal(pendingCwdMove(base, retry), true);
-      await assert.rejects(wakeActor(base, retry), /No parked working state/);
-      const parking = new Parking(base, retry, "retry", sdk);
-      assert.equal(parking.open().getCwd(), agentDir);
-      assert.equal(parking.saved, undefined);
-    }
+    assert.equal(pendingCwdMove(base, move), true);
+    assert.equal(pendingCwdMove(base, retry), true);
+    await assert.rejects(wakeActor(base, retry), /No parked working state/);
+    const parking = new Parking(base, retry, "retry", sdk);
+    assert.equal(parking.open().getCwd(), agentDir);
+    assert.equal(parking.saved, undefined);
   },
 );
 

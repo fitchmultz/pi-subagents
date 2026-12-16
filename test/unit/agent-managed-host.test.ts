@@ -285,11 +285,9 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
   const base = ownerDirectory(agentDir, owner);
   const id = "12345678-1234-4234-8234-123456789abc";
   const shortId = "1234567";
-  const foreignId = "23456789-1234-4234-8234-123456789abc";
   const settled = writeLaunch(base, owner, id);
   fs.writeFileSync(settled.sessionFile, "", { flag: "wx" });
   writeSettledResult(base, settled);
-  sessionManager.appendCustomEntry("subagent-run", { runId: foreignId, ownerSessionId: "foreign" });
 
   const core = createFauxCore({
     api: "anthropic-messages",
@@ -305,7 +303,6 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
         fauxToolCall("delegate", { prompt: "child", model: "NULL" }),
         fauxToolCall("delegate", { prompt: "child", model: "delegate-recovery/missing" }),
         fauxToolCall("agent_runs", { action: "continue", id: shortId, prompt: "resume" }),
-        fauxToolCall("agent_runs", { action: "continue", id: foreignId, prompt: "resume" }),
         fauxToolCall("agent_runs", { action: "continue", id }),
       ],
       { stopReason: "toolUse" },
@@ -351,7 +348,7 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
   const results = session.messages.filter((message) => message.role === "toolResult");
   assert.deepEqual(
     results.map((result) => result.isError),
-    Array.from({ length: 7 }, () => true),
+    Array.from({ length: 6 }, () => true),
   );
   const messages = results.map((result) => textAt(result.content));
   assert.equal(messages[0], "Recovered arguments reached the tool hook.");
@@ -364,17 +361,10 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
   assert.match(messages[3] ?? "", /Omit model to inherit the session or Overseer default/);
   assert.match(messages[3] ?? "", /Available models: delegate-recovery\/active-model/);
   const missingMessage = messages[4] ?? "";
-  assert.match(missingMessage, /Missing saved native owner run; nothing was launched/);
+  assert.match(missingMessage, /Missing saved launch/);
   assert.ok(missingMessage.includes(shortId));
   assert.match(missingMessage, /agent_runs list.*full run UUID.*unique prefix.*8 hex digits/);
-  const foreignMessage = messages[5] ?? "";
-  assert.match(
-    foreignMessage,
-    /Foreign legacy run belongs to another session; this session cannot continue it/,
-  );
-  assert.ok(foreignMessage.includes(foreignId));
-  assert.doesNotMatch(foreignMessage, /action: "list"/);
-  assert.match(messages[6] ?? "", /Pass prompt or use action: "inspect".*paused at a checkpoint/);
+  assert.match(messages[5] ?? "", /Pass prompt or use action: "inspect".*paused at a checkpoint/);
   assert.deepEqual(list(base), [id]);
 });
 

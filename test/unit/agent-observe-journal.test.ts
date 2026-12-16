@@ -64,6 +64,29 @@ nodeTest(
   },
 );
 
+nodeTest("live v3 timestamps can advance before appended bytes become visible", async () => {
+  const { root, file } = fixture();
+  try {
+    fs.appendFileSync(file, entry("a", null, { role: "user", content: "first" }));
+    const journal = new ConversationJournal(file, "child-session");
+    const [first] = journal.entries();
+    assert.ok(first);
+    const next = new Date(fs.statSync(file).mtimeMs + 2000);
+    fs.utimesSync(file, next, next);
+    assert.equal((await journal.page(first)).message.content, "first");
+    assert.equal(journal.native.refresh(), false);
+    fs.appendFileSync(file, entry("b", "a", { role: "user", content: "second" }));
+    assert.equal(journal.native.refresh(), true);
+    assert.deepEqual(
+      journal.entries().map((record) => record.value.id),
+      ["a", "b"],
+    );
+    assert.equal(journal.native.refresh(), false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 nodeTest(
   "selected native conversation indexes only published appends and retains branch ancestry",
   async () => {

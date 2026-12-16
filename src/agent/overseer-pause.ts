@@ -2,11 +2,9 @@ import { addAbortListener } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession } from "@earendil-works/pi-coding-agent";
-import { arr, int, num, obj, oneOf, opt, str, union, unknown } from "@earendil-works/pi-schema";
 import {
   escalationResolutionSchema,
   escalationSchema,
-  toolErrorTurnSchema,
   type Command,
   type Escalation,
   type EscalationResolution,
@@ -17,50 +15,8 @@ import { DirectoryWatch, Wake } from "./wake.ts";
 import { OVERSEER_STATE_FILE } from "./overseer.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 
-/** Pre-V2 escalation payload written by children launched before the checkpoint redesign. */
-const legacyEscalationSchema = obj(
-  {
-    id: str(),
-    runId: str(),
-    owner: str(),
-    at: num(),
-    strikes: int({ minimum: 1 }),
-    kind: oneOf(["scope_violation", "branch_violation", "primitive_violation", "loop_violation"]),
-    summary: str(),
-    changedFiles: arr(str()),
-    diffExcerpt: str(),
-    diffDigest: str(),
-    since: opt(oneOf(["launch", "approval"])),
-    stat: opt(str()),
-    diffCommand: opt(str()),
-    steers: opt(int({ minimum: 0 })),
-    toolErrorTurns: opt(arr(toolErrorTurnSchema)),
-    classifierReview: opt(unknown()),
-  },
-  { open: true },
-);
-
-const anyEscalationSchema = union([escalationSchema, legacyEscalationSchema]);
-
-function legacyKind(kind: string, classifierReview: unknown): Escalation["kind"] {
-  if (kind === "loop_violation") {
-    return "tool_errors";
-  }
-  return classifierReview !== undefined ? "skeptic" : "final_diff";
-}
-
 export function readEscalation(file: string): Escalation | undefined {
-  const parsed = read(file, anyEscalationSchema);
-  if (parsed === undefined || "pauseNumber" in parsed) {
-    return parsed;
-  }
-  const { strikes, kind, since, classifierReview, ...rest } = parsed;
-  return {
-    ...rest,
-    pauseNumber: strikes,
-    kind: legacyKind(kind, classifierReview),
-    since: since === "approval" ? "checkpoint" : "launch",
-  };
+  return read(file, escalationSchema);
 }
 
 export const OVERSEER_CORRECTION = "overseer-correction";
