@@ -48,21 +48,18 @@ export function isInboundEntry(value: unknown): value is InboundMessageEntry {
   return (
     isSessionRegistration(value.from) &&
     isJournalMessage(value.message, sender) &&
-    typeof value.bodyText === "string" &&
-    (value.replyCommand === undefined || typeof value.replyCommand === "string")
+    typeof value.bodyText === "string"
   );
 }
 function isPendingInbound(value: unknown): value is PendingInboundMessage {
   if (!isRecord(value)) {
     return false;
   }
-  const stage = value.stage === "queued" || value.stage === "native";
-  const flush =
-    value.flushDelivery === undefined ||
-    value.flushDelivery === "auto" ||
-    value.flushDelivery === "passive" ||
-    value.flushDelivery === "steer";
-  return stage && flush && typeof value.receivedAt === "number" && isInboundEntry(value);
+  return (
+    (value.stage === "queued" || value.stage === "native") &&
+    typeof value.receivedAt === "number" &&
+    isInboundEntry(value)
+  );
 }
 export function isInboundCheckpoint(
   value: unknown,
@@ -75,10 +72,7 @@ export function isInboundCheckpoint(
   }
   return (
     typeof value.messageId === "string" &&
-    (value.stage === "queued" ||
-      value.stage === "native" ||
-      value.stage === "discarded" ||
-      value.stage === "reply-retired")
+    (value.stage === "queued" || value.stage === "native" || value.stage === "discarded")
   );
 }
 /** Unvalidated: lets a receipt skip checkpoints for other messages before full validation. */

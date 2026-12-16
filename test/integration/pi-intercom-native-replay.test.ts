@@ -1277,10 +1277,9 @@ nodeTest("native abort during restored busy handoff recovers cleared steers once
       sessionId: manager.getSessionId(),
       entry: {
         from,
-        message: { id, timestamp: Date.now(), delivery: "steer", content: { text: id } },
+        message: { id, timestamp: Date.now(), content: { text: id } },
         bodyText: id,
         stage: "queued",
-        flushDelivery: "steer",
         receivedAt: Date.now(),
       },
     });
@@ -1874,14 +1873,10 @@ nodeTest(
 );
 
 nodeTest(
-  "native inbound header shows sender name and exact peer ID without reply hints and tolerates legacy wire and journal ask metadata",
+  "native inbound header shows sender name and exact peer ID without reply hints",
   async (t) => {
-    const receiver = await makeSession(t, "sender-header-legacy");
-    receiver.faux.setResponses([
-      fauxAssistantMessage("Handled plain send"),
-      fauxAssistantMessage("Handled legacy wire ask"),
-      fauxAssistantMessage("Handled post-reload send"),
-    ]);
+    const receiver = await makeSession(t, "sender-header");
+    receiver.faux.setResponses([fauxAssistantMessage("Handled plain send")]);
     await receiver.send("plain-named-send", { text: "Check schema migration." });
     await waitFor(
       () => receiver.visible("plain-named-send").length === 1 && receiver.session.isIdle,
@@ -1889,93 +1884,12 @@ nodeTest(
     );
     const plainContent = text(at(receiver.visible("plain-named-send")[0], "content"));
     const senderId = text(receiver.sender.sessionId);
-    const senderCwd = path.join(root, "sender-header-legacy");
+    const senderCwd = path.join(root, "sender-header");
     assert.equal(
       plainContent,
-      `**📨 From sender-sender-header-legacy** (id: \`${senderId}\`, Native session cwd: ${senderCwd})\n\nCheck schema migration.`,
+      `**📨 From sender-sender-header** (id: \`${senderId}\`, Native session cwd: ${senderCwd})\n\nCheck schema migration.`,
     );
     assert.doesNotMatch(plainContent, /action: "reply"|To reply, use/);
-
-    // Live Grok Boxes or older clients may still send optional expectsReply/replyTo on the wire.
-    const legacySocket = net.connect(getBrokerSocketPath());
-    t.after(() => legacySocket.destroy());
-    await once(legacySocket, "connect");
-    const legacyFrames: Record<string, unknown>[] = [];
-    legacySocket.on(
-      "data",
-      createMessageReader(
-        (frame) => legacyFrames.push(record(frame)),
-        () => legacySocket.destroy(),
-      ),
-    );
-    writeMessage(legacySocket, {
-      type: "register",
-      requestedId: "legacy-wire-peer",
-      session: { name: "legacy-wire-sender", cwd: senderCwd, model: "fixture" },
-    });
-    await waitFor(
-      () => legacyFrames.some((frame) => frame.type === "registered"),
-      "legacy wire peer",
-    );
-    writeMessage(legacySocket, {
-      type: "send",
-      to: "sender-header-legacy",
-      message: {
-        id: "legacy-wire-ask",
-        timestamp: Date.now(),
-        content: { text: "Status update?" },
-        expectsReply: true,
-        replyTo: "historical-parent-id",
-      },
-    });
-    await waitFor(
-      () => receiver.visible("legacy-wire-ask").length === 1 && receiver.session.isIdle,
-      "legacy wire ask delivered as plain steer",
-    );
-    const legacyContent = text(at(receiver.visible("legacy-wire-ask")[0], "content"));
-    assert.equal(
-      legacyContent,
-      `**📨 From legacy-wire-sender** (id: \`legacy-wire-peer\`, Native session cwd: ${senderCwd})\n\nStatus update?`,
-    );
-    assert.doesNotMatch(legacyContent, /action: "reply"|To reply, use/);
-
-    // Historical journal checkpoints containing replyCommand and reply-retired restore cleanly across reload.
-    const sessionId = receiver.session.sessionManager.getSessionId();
-    receiver.session.sessionManager.appendCustomEntry("intercom_delivery", {
-      sessionId,
-      entry: {
-        from: { id: senderId, name: "legacy-sender", cwd: root, model: "fixture" },
-        message: {
-          id: "historical-retired-ask",
-          timestamp: Date.now(),
-          expectsReply: true,
-          replyTo: "older-msg",
-          content: { text: "Historical ask" },
-        },
-        replyCommand: 'intercom({ action: "reply", message: "..." })',
-        bodyText: "Historical ask",
-        stage: "queued",
-        flushDelivery: "auto",
-        receivedAt: Date.now(),
-      },
-    });
-    receiver.session.sessionManager.appendCustomEntry("intercom_delivery", {
-      sessionId,
-      messageId: "historical-retired-ask",
-      stage: "reply-retired",
-    });
-    receiver.session.sessionManager.appendCustomEntry("intercom_delivery", {
-      sessionId,
-      messageId: "historical-retired-ask",
-      stage: "discarded",
-    });
-    await receiver.session.reload();
-    await receiver.send("after-legacy-reload", { text: "Still healthy after reload" });
-    await waitFor(
-      () => receiver.visible("after-legacy-reload").length === 1 && receiver.session.isIdle,
-      "post-reload send",
-    );
-    assert.equal(receiver.visible("historical-retired-ask").length, 0);
     assert.deepEqual(receiver.errors, []);
   },
 );
@@ -2933,33 +2847,21 @@ function standInDevices(t: TestContext) {
   const bin = path.join(fixture, "bin");
   const installed = ".pi/agent/git/github.com/fitchmultz/pi-subagents/dist/pi-intercom";
   const cli = path.join(fixture, "home", installed);
-  const olderCli = path.join(fixture, "older-home", installed);
   // Short, like every socket directory. `quiet` is never created, so no broker can run in it.
   const quietRuntime = path.join(text(process.env.PI_INTERCOM_RUNTIME_DIR), "quiet");
   const farRuntime = path.join(text(process.env.PI_INTERCOM_RUNTIME_DIR), "far");
-  for (const directory of [bin, cli, olderCli, path.join(fixture, "old-home")]) {
+  for (const directory of [bin, cli, path.join(fixture, "old-home")]) {
     mkdirSync(directory, { recursive: true });
   }
-  for (const directory of [cli, olderCli]) {
-    writeFileSync(path.join(directory, "package.json"), JSON.stringify({ type: "module" }));
-  }
+  writeFileSync(path.join(cli, "package.json"), JSON.stringify({ type: "module" }));
   // The installed command of a device: this checkout's source, at the installed path.
   writeFileSync(
     path.join(cli, "remote-cli.js"),
     `import ${JSON.stringify(pathToFileURL(path.join(repo, "src/pi-intercom/remote-cli.ts")).href)};\n`,
   );
-  // The answer of a release whose command only lists: it has no entry for another command.
-  writeFileSync(
-    path.join(olderCli, "remote-cli.js"),
-    `import { text } from "node:stream/consumers";
-const { command } = JSON.parse(await text(process.stdin));
-console.log(JSON.stringify({ version: 1, error: \`Unsupported command \${JSON.stringify(command)}.\` }));
-process.exitCode = 1;
-`,
-  );
   const scripts = {
     node: `#!/bin/sh\nexec '${process.execPath}' "$@"\n`,
-    // `down` does not answer. `old` has no command installed and `older` one that only lists.
+    // `down` does not answer. `old` has no command installed.
     // `quiet` runs no broker. `broken` has a socket directory that the command refuses.
     // `far` is a device with its own broker. `drop` and `fade` are `far` behind a connection
     // that is lost while the command runs: `drop` once the device has the request, and
@@ -2972,7 +2874,6 @@ export HOME='${fixture}/home'
 case "$device" in
   down) echo "ssh: connect to host down port 22: Operation timed out" >&2; exit 255 ;;
   old) export HOME='${fixture}/old-home' ;;
-  older) export HOME='${fixture}/older-home' ;;
   quiet) export PI_INTERCOM_RUNTIME_DIR='${quietRuntime}' ;;
   broken) export PI_INTERCOM_RUNTIME_DIR=relative ;;
   far | drop | fade) export PI_INTERCOM_RUNTIME_DIR='${farRuntime}' ;;
@@ -3216,7 +3117,6 @@ nodeTest("forwarded PR feedback advertises only a verified bridge mailbox", asyn
         from: { id: "pr-review", name: "pr-review", cwd: root },
         to: "review-recipient",
         message: { text: "PR feedback", messageId, returnAddress },
-        timeoutMs: 120_000,
       }),
     });
     assert.ifError(result.error);
@@ -3483,10 +3383,7 @@ nodeTest(
   async (t) => {
     const devices = standInDevices(t);
     const far = await farDevice(t, devices, "harness-replies");
-    const home = new RemoteDevices(
-      { device: "home", otherDevices: ["far"], sendTimeoutMs: 8000 },
-      false,
-    );
+    const home = new RemoteDevices({ device: "home", otherDevices: ["far"] }, false);
     const relay = new IntercomClient();
     const other = new IntercomClient();
     t.after(async () => {
@@ -3615,7 +3512,6 @@ nodeTest(
           nativeSender: true,
           to: "far-main",
           message: { text: "Deploy finished on home.", messageId: sentId },
-          timeoutMs: 8_000,
         },
       ],
     );
@@ -3837,7 +3733,7 @@ nodeTest(
     const far = await farDevice(t, devices, "far-quiet");
     const config = {
       device: "home",
-      otherDevices: ["far", "down", "old", "older", "quiet", "drop"],
+      otherDevices: ["far", "down", "old", "quiet", "drop"],
     };
     const main = await makeSession(t, "home-sender", { config });
     const rootSessionId = main.session.sessionManager.getSessionId();
@@ -3884,10 +3780,6 @@ nodeTest(
       [
         "x@old",
         "Not sent to old: its pi-subagents has no cross-device command; update pi-subagents there",
-      ],
-      [
-        "x@older",
-        "Not sent to older: its pi-subagents is older than this command; update pi-subagents there",
       ],
       ["x@quiet", "Not sent to quiet: no Pi session is connected there"],
     ] as const) {

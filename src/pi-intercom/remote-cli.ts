@@ -22,7 +22,6 @@ export interface RemoteMessage extends RemoteRequest {
   readonly nativeSender?: true;
   readonly to: string;
   readonly message: SendOptions;
-  readonly timeoutMs?: number;
 }
 export type RemoteSession = Pick<
   SessionInfo,
@@ -167,14 +166,9 @@ function senderOf(from: unknown): RemoteMessage["from"] | undefined {
 }
 
 function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {
-  const { device, to, timeoutMs, nativeSender } = input;
+  const { device, to, nativeSender } = input;
   const from = senderOf(input.from);
-  if (
-    !isAddressName(device) ||
-    from === undefined ||
-    typeof to !== "string" ||
-    (timeoutMs !== undefined && typeof timeoutMs !== "number")
-  ) {
+  if (!isAddressName(device) || from === undefined || typeof to !== "string") {
     throw new Error("Expected a device, a sender, a target and a message.");
   }
   return {
@@ -185,7 +179,6 @@ function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {
     to,
     message: sendOptions(input.message, nativeSender === true),
     ...(nativeSender === true ? { nativeSender } : {}),
-    ...(typeof timeoutMs === "number" ? { timeoutMs } : {}),
   };
 }
 

@@ -59,11 +59,6 @@ function database(stateDir: string, fingerprint: string): DatabaseSync {
       );
       INSERT OR IGNORE INTO losses VALUES(1, 0);
     `);
-    const columns = db.prepare("PRAGMA table_info(mailbox)").all();
-    if (!columns.some((column) => isRecord(column) && column.name === "ask")) {
-      db.exec("ALTER TABLE mailbox ADD COLUMN ask INTEGER NOT NULL DEFAULT 0;");
-    }
-    db.exec("CREATE INDEX IF NOT EXISTS asks ON mailbox(ask) WHERE ask=1 AND acked=0;");
     return db;
   } catch (error) {
     db.close();
@@ -219,8 +214,7 @@ export class Mailbox {
     return this.stored(() => {
       try {
         const payload = JSON.stringify(envelope);
-        // Retain `ask = 0` so pre-upgrade mailboxes (`ask INTEGER NOT NULL` without DEFAULT)
-        // and prior-release bridge rollbacks (`docs/intercom-bridge.md`) keep working in place.
+        // Existing mailboxes may require an explicit value for the NOT NULL ask column.
         const inserted = sql.run`INSERT OR IGNORE INTO mailbox(id,envelope,bytes,ask,receivedAt,notified) VALUES(${envelope.message.id},${payload},${Buffer.byteLength(payload)},0,${Date.now()},${this.notifications ? 0 : 1})`;
         this.phase = { kind: "open" };
         return inserted.changes === 0 ? "duplicate" : "stored";

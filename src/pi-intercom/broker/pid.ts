@@ -29,7 +29,6 @@ import {
   readProcessClock,
 } from "../../shared/post-exit-stdio-guard.ts";
 
-/** Keep the numeric PID and native identity first for older readers. */
 export function brokerPidRecord(): string {
   const identity = readChildProcessIdentity(process.pid);
   const clock = readProcessClock();
@@ -72,7 +71,7 @@ type BrokerOwner =
       readonly pid: number;
       readonly identity: string;
       readonly hasNativeIdentity: boolean;
-      readonly version?: string;
+      readonly version: string;
     }
   | { readonly kind: "uncertain"; readonly reason: string };
 
@@ -156,8 +155,8 @@ export async function observeBrokerOwner(pidPath: string): Promise<BrokerOwner> 
 function liveOwner(raw: string, pid: number, observed: string | undefined): BrokerOwner {
   const identity = raw.split("\n")[1] ?? "";
   const versions = raw.split("\n").filter((line) => /^version\b/.test(line));
-  const version = versions[0]?.slice("version ".length);
-  if (versions.length > 1 || (version !== undefined && !isBrokerVersion(version))) {
+  const version = versions[0]?.match(/^version (.+)$/)?.[1];
+  if (versions.length !== 1 || !isBrokerVersion(version)) {
     return { kind: "uncertain", reason: "Invalid broker version record" };
   }
   return {
@@ -165,7 +164,7 @@ function liveOwner(raw: string, pid: number, observed: string | undefined): Brok
     pid,
     identity,
     hasNativeIdentity: identity !== "" && observed === identity,
-    ...(version === undefined ? {} : { version }),
+    version,
   };
 }
 

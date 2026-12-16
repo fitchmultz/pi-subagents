@@ -236,7 +236,7 @@ nodeTest("a delayed candidate cannot replace the winner after its starter dies",
 });
 
 nodeTest(
-  "shared runtime routes across agent directories/cwds/temp roots without taking over old brokers",
+  "shared runtime routes across agent directories, working directories and temporary roots",
   async () => {
     const home = text(process.env.HOME);
     const runtime = text(process.env.PI_INTERCOM_RUNTIME_DIR);
@@ -249,23 +249,6 @@ nodeTest(
     for (const directory of [agentA, agentB, cwdA, cwdB, tmpA, tmpB]) {
       mkdirSync(directory, { recursive: true });
     }
-    // Construct the previous release's path independently of the new path implementation.
-    const digest = createHash("sha256")
-      .update(`${process.getuid?.() ?? "unsupported"}:${agentA}`)
-      .digest("hex")
-      .slice(0, 16);
-    const preferred = path.join(tmpA, `pi-intercom-${digest}`, "broker.sock");
-    const oldSocket =
-      Buffer.byteLength(preferred) <= 100
-        ? preferred
-        : path.join("/tmp", `pi-intercom-${digest}`, "broker.sock");
-    mkdirSync(path.dirname(oldSocket), { recursive: true });
-    const oldServer = net.createServer((socket) => {
-      socket.destroy();
-    });
-    oldServer.listen(oldSocket);
-    await once(oldServer, "listening");
-    const oldIdentity = lstatSync(oldSocket);
     const peers: ChildProcess[] = [];
     let brokerPid: number | undefined;
     let warnings = "";
@@ -316,9 +299,6 @@ nodeTest(
       assertRecord(delivery.message);
       assertRecord(delivery.message.content);
       assert.equal(delivery.message.content.text, "exact native peer");
-      assert.match(warnings, /peers are not part of shared same-user discovery until they reload/);
-      assert.equal(lstatSync(oldSocket).ino, oldIdentity.ino);
-      assert.equal(lstatSync(oldSocket).mode, oldIdentity.mode);
       assert.equal(lstatSync(path.join(runtime, "broker.sock")).mode & 0o777, 0o600);
 
       const duplicate = spawn(
@@ -351,7 +331,6 @@ nodeTest(
       );
       process.kill(brokerPid, 0);
       await request(first, "list");
-      assert.equal(lstatSync(oldSocket).ino, oldIdentity.ino);
     } finally {
       await Promise.all(
         peers.map(async (child) => {
@@ -376,9 +355,6 @@ nodeTest(
           await delay(10);
         }
       }
-      oldServer.close();
-      await once(oldServer, "close");
-      rmSync(path.dirname(oldSocket), { recursive: true, force: true });
       rmSync(runtime, { recursive: true, force: true });
     }
   },

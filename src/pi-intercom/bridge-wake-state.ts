@@ -2,9 +2,6 @@ import { lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import type { DatabaseSync, SQLTagStore } from "node:sqlite";
 import { privateDatabase, privateFile, runSql, stateDirectory } from "./bridge-storage.ts";
-import { readBridgeFile } from "./bridge-files.ts";
-import { isRecord, isUnknownArray } from "../shared/unknown.ts";
-import { object } from "./bridge-protocol.ts";
 import { WakeOwner, WAKE_OWNER_FILE, stoppedWakeOwner } from "./bridge-wake-owner.ts";
 
 const HOUR_MS = 3600000;
@@ -12,10 +9,6 @@ const LIMIT = 20;
 const RETRY_MS = 30000;
 const MAX_BACKOFF_MS = 300000;
 const FILE = "wake-quota.sqlite";
-const ATTEMPTS = `CREATE TABLE wake_attempts(
-  sequence INTEGER PRIMARY KEY, attemptedAt INTEGER NOT NULL,
-  settledAt INTEGER, owner TEXT,
-  CHECK(settledAt IS NOT NULL OR owner IS NOT NULL))`;
 
 function integer(value: unknown): number {
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
@@ -56,7 +49,6 @@ export class WakeState {
         this.initialize();
       }
       this.verify();
-      this.migrate();
       this.owner = this.createOwner();
     } catch (error) {
       db.close();
@@ -70,11 +62,11 @@ export class WakeState {
       throw new Error("Wake ledger is corrupt.");
     }
     const meta = db.prepare("SELECT version, clock FROM wake_meta WHERE singleton=1").get();
-    if (!meta || (meta.version !== 1 && meta.version !== 2)) {
+    if (meta?.version !== 2) {
       throw new Error("Unsupported wake ledger.");
     }
     integer(meta.clock);
-    this.verifyAttempts(meta.version);
+    this.verifyAttempts();
     for (const row of db.prepare("SELECT due, backoff FROM wake_batches").all()) {
       integer(row.due);
       const backoff = integer(row.backoff);
@@ -98,18 +90,13 @@ export class WakeState {
     }
   }
 
-  private verifyAttempts(version: number): void {
-    for (const row of this.db.prepare("SELECT attemptedAt FROM wake_attempts").all()) {
-      integer(row.attemptedAt);
-    }
-    if (version !== 2) {
-      return;
-    }
+  private verifyAttempts(): void {
     for (const row of this.db
       .prepare("SELECT attemptedAt, settledAt, owner FROM wake_attempts")
       .all()) {
+      const attemptedAt = integer(row.attemptedAt);
       if (row.settledAt !== null) {
-        if (integer(row.settledAt) < integer(row.attemptedAt)) {
+        if (integer(row.settledAt) < attemptedAt) {
           throw new Error("Invalid wake completion time.");
         }
       } else if (typeof row.owner !== "string" || !WAKE_OWNER_FILE.test(row.owner)) {
@@ -119,80 +106,17 @@ export class WakeState {
   }
 
   private initialize(): void {
-    // Timestamped legacy outcomes omit crash-before-log attempts. Verified preflight may provide
-    // complete history plus a bounded unknown reservation; absent proof reserves the full hour.
-    const legacy = readdirSync(this.stateDir).some(
-      (name) => name !== FILE && (name.endsWith(".sqlite") || name.startsWith("presence-")),
-    );
-    const now = Date.now();
-    const attempts = this.history(now) ?? (legacy ? Array<number>(LIMIT).fill(now) : []);
     this.db.exec(`BEGIN IMMEDIATE;
       CREATE TABLE wake_meta(singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL, clock INTEGER NOT NULL);
-      ${ATTEMPTS};
-      CREATE TABLE wake_batches(bucket TEXT PRIMARY KEY, due INTEGER NOT NULL, backoff INTEGER NOT NULL);`);
-    this.db.prepare("INSERT INTO wake_meta VALUES(1,2,?)").run(now);
-    const insert = this.db.prepare("INSERT INTO wake_attempts(attemptedAt,settledAt) VALUES(?,?)");
-    for (const timestamp of attempts) {
-      insert.run(timestamp, timestamp);
-    }
+      CREATE TABLE wake_attempts(
+        sequence INTEGER PRIMARY KEY, attemptedAt INTEGER NOT NULL,
+        settledAt INTEGER, owner TEXT,
+        CHECK(settledAt IS NOT NULL OR owner IS NOT NULL));
+      CREATE TABLE wake_batches(bucket TEXT PRIMARY KEY, due INTEGER NOT NULL, backoff INTEGER NOT NULL);
+      CREATE TABLE wake_holds(policy TEXT PRIMARY KEY);
+      CREATE TABLE wake_retry_after(bucket TEXT PRIMARY KEY, due INTEGER NOT NULL);`);
+    this.db.prepare("INSERT INTO wake_meta VALUES(1,2,?)").run(Date.now());
     this.db.exec("COMMIT");
-  }
-
-  private migrate(): void {
-    this.transaction(() => {
-      this.db.exec(`CREATE TABLE IF NOT EXISTS wake_holds(policy TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS wake_retry_after(bucket TEXT PRIMARY KEY, due INTEGER NOT NULL);`);
-      if (this.db.prepare("SELECT version FROM wake_meta").get()?.version !== 1) {
-        return;
-      }
-      // V1 timestamps precede COMMIT/connect/TLS, so none prove when a POST finished.
-      // Stop all old writers before upgrading; the new CHECK also denies their old INSERT shape.
-      const now = Math.max(
-        Date.now(),
-        integer(this.db.prepare("SELECT clock FROM wake_meta").get()?.clock),
-      );
-      this.db.exec(`ALTER TABLE wake_attempts RENAME TO wake_attempts_v1; ${ATTEMPTS};`);
-      this.db
-        .prepare(`INSERT INTO wake_attempts(sequence,attemptedAt,settledAt)
-        SELECT sequence,attemptedAt,MAX(attemptedAt,?) FROM wake_attempts_v1`)
-        .run(now);
-      this.db.exec("DROP TABLE wake_attempts_v1");
-      this.db.prepare("UPDATE wake_meta SET version=2,clock=?").run(now);
-    });
-  }
-
-  private history(now: number): number[] | undefined {
-    const path = join(this.stateDir, "wake-history.json");
-    let input: unknown;
-    try {
-      privateFile(path);
-      input = JSON.parse(readBridgeFile(path, true, 1024 * 1024).toString("utf8"));
-    } catch (error) {
-      if (isRecord(error) && error.code === "ENOENT") {
-        return;
-      }
-      throw error;
-    }
-    const raw = object(input, ["coveredSince", "stoppedAt", "attempts", "unknownAttempts"]);
-    const coveredSince = integer(raw.coveredSince);
-    const stoppedAt = integer(raw.stoppedAt);
-    const unknownAttempts = integer(raw.unknownAttempts);
-    if (
-      coveredSince > stoppedAt - HOUR_MS ||
-      stoppedAt > now ||
-      unknownAttempts > LIMIT ||
-      !isUnknownArray(raw.attempts) ||
-      raw.attempts.length > 10000
-    ) {
-      throw new Error("Invalid legacy wake history; never reset prior usage.");
-    }
-    const attempts = raw.attempts.map(integer);
-    if (attempts.some((timestamp) => timestamp < coveredSince || timestamp > stoppedAt)) {
-      throw new Error("Attempt outside attested history coverage.");
-    }
-    return attempts
-      .filter((timestamp) => timestamp > now - HOUR_MS)
-      .concat(Array<number>(unknownAttempts).fill(now));
   }
 
   private validate(): void {
