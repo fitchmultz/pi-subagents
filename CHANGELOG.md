@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## 0.52.126 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(overseer): reviewer memory, completion notes, shared-worktree scoping, and transient retry (#608) ([2bbd9f6](https://github.com/fitchmultz/pi-subagents/commit/2bbd9f6b99f71289b6b94ca9692d574c0b5010d6))
+
+### What's Changed
+
+- feat(overseer): reviewer memory, completion notes, shared-worktree scoping, and transient retry by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/608
+- fix(intercom): steer active Codex sessions instead of queueing follow-ups by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/609
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.125...v0.52.126
+
 ## 0.52.125 - 2026-12-15
 
 <!-- npm-release:unreleased:start -->
