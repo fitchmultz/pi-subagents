@@ -17,7 +17,11 @@ import {
   type CompletionInventory,
   type ReceiptSource,
 } from "../../agent/notifications.ts";
-import { activeOverseer } from "../../agent/overseer.ts";
+import {
+  activeOverseer,
+  readGlobalOverseerEnabled,
+  resolveAgentDir,
+} from "../../agent/overseer.ts";
 import { ParkedChildren } from "../../agent/parking.ts";
 import { ownIdentity } from "../../agent/process.ts";
 import {
@@ -33,7 +37,6 @@ import { pathStamp } from "../../agent/wake.ts";
 import { BackgroundReporter } from "../../shared/background-reporting.ts";
 import type { WakeResult } from "../../shared/parking.ts";
 import { isRecord } from "../../shared/unknown.ts";
-import { getPiAgentDir } from "../agent-dir.ts";
 import type { NativeHistory } from "../last-message.ts";
 import type { ToolResultLike } from "../runtime-types.ts";
 import { toolError } from "../tool-arguments.ts";
@@ -180,6 +183,7 @@ export class ExternalAgentOwner {
   readonly base: string;
   private readonly label: string;
   private readonly agentDir: string;
+  private readonly initialGlobalOverseer: boolean | null;
   private readonly cwd: () => string;
   private readonly deliverNotice: ExternalNoticeDeliverer;
   private readonly reporter = new BackgroundReporter(() => undefined);
@@ -201,6 +205,7 @@ export class ExternalAgentOwner {
   constructor(options: {
     readonly harness?: HarnessKind | undefined;
     readonly sessionId?: string | undefined;
+    readonly initialGlobalOverseer?: boolean | null | undefined;
     readonly owner: string;
     readonly cwd: () => string;
     readonly deliverNotice: ExternalNoticeDeliverer;
@@ -211,7 +216,11 @@ export class ExternalAgentOwner {
     this.owner = options.owner;
     this.cwd = options.cwd;
     this.deliverNotice = options.deliverNotice;
-    this.agentDir = path.resolve(getPiAgentDir());
+    this.agentDir = resolveAgentDir();
+    this.initialGlobalOverseer =
+      options.initialGlobalOverseer !== undefined
+        ? options.initialGlobalOverseer
+        : (readGlobalOverseerEnabled(this.agentDir) ?? null);
     this.base = ownerDirectory(this.agentDir, this.owner);
     this.receipts = new ExternalReceiptLedger(this.base, this.harness);
     this.watches = new CompletionWatches(this.reporter, this.wake);
@@ -461,6 +470,7 @@ export class ExternalAgentOwner {
             base: this.base,
             owner: this.owner,
             agentDir: this.agentDir,
+            globalOverseerEnabled: this.initialGlobalOverseer,
             executionCwd: this.cwd(),
             onDiagnostic: (message) => {
               diagnostics.push(message);

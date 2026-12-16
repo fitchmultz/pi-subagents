@@ -114,8 +114,17 @@ launcher still stops children when it exits.
 
 ## Overseer
 
-The current session branch's `/overseer on` or `/overseer off` takes precedence over
-`--overseer`, then `subagents.overseer.enabled` in Pi settings (default `false`).
+`/overseer` toggles the current branch; `/overseer on`, `/overseer off`, and
+`/overseer status` set or check it. `/overseer global` toggles the default for **new
+sessions**: new Pi launches, `/new`, and `/fork` without a branch override. It also
+accepts `on`, `off`, `status`, or `reset` (`--global` works too, e.g. `/overseer on --global`).
+Active and existing sessions stay unchanged across `/tree`, `/reload`, `/resume`,
+and managed `/restart`.
+
+The branch choice takes precedence over `--overseer`, then the global override in
+`<agentDir>/subagents-overseer.json`, then `subagents.overseer.enabled` in Pi settings
+(default `false`). `/overseer global reset` clears the override to use Pi settings.
+
 `/overseer-reviewer` or
 `subagents.overseer.reviewer` selects the **Overseer reviewer**: `auto` (medium reasoning),
 `off`, or `provider/model[:thinking]`. `/overseer-judge` and `subagents.overseer.judge` are aliases.

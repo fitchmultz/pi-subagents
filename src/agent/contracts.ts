@@ -33,6 +33,17 @@ export const overseerLaunchSchema = obj(
 );
 export type OverseerLaunch = Static<typeof overseerLaunchSchema>;
 
+export const overseerGlobalStateSchema = obj(
+  {
+    version: lit(1),
+    enabled: opt(bool()),
+    updatedAt: num(),
+    history: opt(arr(obj({ at: num(), enabled: nullable(bool()) }, { open: true }))),
+  },
+  { open: true },
+);
+export type OverseerGlobalState = Static<typeof overseerGlobalStateSchema>;
+
 export const overseerLiveStateSchema = obj(
   {
     version: lit(1),

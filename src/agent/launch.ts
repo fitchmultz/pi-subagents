@@ -373,10 +373,11 @@ export async function prepareHeadlessLaunch(options: {
   base: string;
   owner: string;
   agentDir: string;
+  globalOverseerEnabled?: boolean | null | undefined;
   executionCwd: string;
   onDiagnostic?: ((message: string) => void) | undefined;
 }): Promise<Launch> {
-  const { input, base, owner, agentDir } = options;
+  const { input, base, owner, agentDir, globalOverseerEnabled } = options;
   options.signal?.throwIfAborted();
   assertReasoningChoice(input);
   if (input.context === "fork") {
@@ -391,7 +392,12 @@ export async function prepareHeadlessLaunch(options: {
   const target = { cwd, trusted, agentDir, owner, sdk: sdkRoot, entry: runtimeEntry() };
   const selection = await preflight(
     target,
-    { kind: "headless", input: modelInput(input), base },
+    {
+      kind: "headless",
+      input: modelInput(input),
+      base,
+      ...(globalOverseerEnabled === undefined ? {} : { globalOverseerEnabled }),
+    },
     options.signal,
   );
   for (const diagnostic of selection.diagnostics ?? []) {

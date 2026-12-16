@@ -1,5 +1,4 @@
 import * as fs from "node:fs";
-import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
 import type {
@@ -26,10 +25,9 @@ import { ownIdentity } from "./process.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
 import { ownerDirectory } from "./storage.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
-import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
-import { OverseerController } from "./overseer.ts";
+import { OverseerController, resolveAgentDir } from "./overseer.ts";
 import { registerAgentsCommand } from "./observe-command.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import type { CompletionCoordinator, ObserverFactory } from "./completion-coordinator.ts";
@@ -237,8 +235,7 @@ class AgentRuntime {
       next: context.sessionManager.getSessionFile(),
     });
     claimRetainedHandoff(handoff, this.runtime);
-    const profile: unknown = Reflect.get(context, "agentDir");
-    const agentDir = path.resolve(typeof profile === "string" ? profile : getPiAgentDir());
+    const agentDir = resolveAgentDir(context);
     const binding = { context, owner, agentDir, base: ownerDirectory(agentDir, owner), host };
     this.deferredAttachment = undefined;
     if (this.child) {

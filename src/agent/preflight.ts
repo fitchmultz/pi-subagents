@@ -7,7 +7,17 @@ import { Writable } from "node:stream";
 import { format } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
-import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import {
+  arr,
+  bool,
+  lit,
+  nullable,
+  obj,
+  opt,
+  str,
+  union,
+  type Static,
+} from "@earendil-works/pi-schema";
 import { assertValid } from "../shared/schema.ts";
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { isRecord } from "../shared/unknown.ts";
@@ -25,6 +35,7 @@ import {
   OVERSEER_STATE_FILE,
   overseerFromSettings,
   prepareOverseerFromState,
+  readGlobalOverseerEnabled,
   splitModelSpec,
 } from "./overseer.ts";
 import {
@@ -58,7 +69,12 @@ const requestSchema = obj({
       defaultThinking: opt(thinkingSchema),
       parent: opt(obj({ provider: str(), id: str() })),
     }),
-    obj({ kind: lit("headless"), input: modelInput, base: str() }),
+    obj({
+      kind: lit("headless"),
+      input: modelInput,
+      base: str(),
+      globalOverseerEnabled: opt(nullable(bool())),
+    }),
     obj({
       kind: lit("continue"),
       provider: str(),
@@ -266,8 +282,18 @@ export function selectedModel(
   };
 }
 
-function resolveHeadlessOverseer(base: string, rawSettings: unknown) {
-  const fromSettings = overseerFromSettings(isRecord(rawSettings) ? rawSettings : undefined);
+function resolveHeadlessOverseer(
+  base: string,
+  agentDir: string,
+  rawSettings: unknown,
+  // A null snapshot means the owner started without an override.
+  globalOverseerEnabled: boolean | null | undefined = readGlobalOverseerEnabled(agentDir),
+) {
+  const fromSettings = overseerFromSettings(
+    isRecord(rawSettings) ? rawSettings : undefined,
+    false,
+    globalOverseerEnabled ?? undefined,
+  );
   const live = read(path.join(base, OVERSEER_STATE_FILE), overseerLiveStateSchema);
   return prepareOverseerFromState(
     live === undefined
@@ -430,7 +456,12 @@ async function resolveChoice(
     return resolveContinuation({ sdk, ai: await loadHostAI(request.sdk) }, services, choice, saved);
   }
   if (choice.kind === "headless") {
-    const prepared = resolveHeadlessOverseer(choice.base, services.settingsManager.getSettings());
+    const prepared = resolveHeadlessOverseer(
+      choice.base,
+      request.agentDir,
+      services.settingsManager.getSettings(),
+      choice.globalOverseerEnabled,
+    );
     const chosen = await resolveHeadlessSelection(sdk, services, choice.input, prepared);
     if (choice.input.persistent === true) {
       assertPersistentModel(sdk, await loadHostAI(request.sdk), chosen.model);
