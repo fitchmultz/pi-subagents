@@ -399,14 +399,12 @@ export class Session {
     return peers;
   }
   private async target(to: string, signal: AbortSignal): Promise<SessionInfo> {
-    const trimmed = to.trim();
-    const direct = await this.peers(signal, trimmed);
-    if (direct.length > 0) {
-      return resolveBridgeTarget(direct, to, this.client.sessionId);
+    const nativeId = nativePeerId(to);
+    const byNative = await this.peers(signal, nativeId);
+    if (byNative.some((peer) => peer.id === nativeId)) {
+      return resolveBridgeTarget(byNative, to, this.client.sessionId);
     }
-    const nativeId = nativePeerId(trimmed);
-    const byNative = nativeId === trimmed ? direct : await this.peers(signal, nativeId);
-    return resolveBridgeTarget(byNative, to, this.client.sessionId);
+    return resolveBridgeTarget(await this.peers(signal, to.trim()), to, this.client.sessionId);
   }
   async send(
     peer: string,

@@ -481,6 +481,10 @@ async function inspectTarget(input: unknown, candidate: boolean) {
     return {
       selection,
       prepared,
+      cwd: request.cwd,
+      agentDir: request.agentDir,
+      trusted: request.trusted,
+      entry: request.entry,
       state: parked?.state,
       root: worker.root,
       load: () => Promise.resolve(sdk),

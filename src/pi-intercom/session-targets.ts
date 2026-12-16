@@ -189,7 +189,7 @@ async function readGitFilePointer(
     if (rawTarget === undefined || rawTarget === "") {
       return { kind: "fallback" };
     }
-    const gitDir = path.resolve(dir, rawTarget);
+    const gitDir = await canonicalPath(path.resolve(dir, rawTarget));
     return { kind: "found", headPath: path.join(gitDir, "HEAD") };
   } catch {
     return { kind: "fallback" };
@@ -239,14 +239,23 @@ async function walkForGitDir(dir: string, startDir: string): Promise<NativeGitLo
 }
 
 async function findNativeGitLocation(cwd: string): Promise<NativeGitLocation> {
-  const startDir = normalizedPath(cwd);
+  const lexicalDir = normalizedPath(cwd);
+  let startDir: string;
   try {
-    await lstat(startDir);
+    startDir = await realpath(lexicalDir);
   } catch (error) {
     if (hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR")) {
       return { kind: "none" };
     }
-    return { kind: "fallback" };
+    startDir = lexicalDir;
+    try {
+      await lstat(startDir);
+    } catch (lstatError) {
+      if (hasErrorCode(lstatError, "ENOENT") || hasErrorCode(lstatError, "ENOTDIR")) {
+        return { kind: "none" };
+      }
+      return { kind: "fallback" };
+    }
   }
   return await walkForGitDir(startDir, startDir);
 }

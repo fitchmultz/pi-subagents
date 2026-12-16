@@ -170,6 +170,7 @@ interface UpgradeControl {
 
 class IntercomBroker {
   private readonly sessions = new Map<string, ParkablePeer>();
+  private readonly lowerSessionIds = new Map<string, Set<string>>();
   private readonly sockets = new Set<net.Socket>();
   private control: UpgradeControl | undefined;
   private serving = false;
@@ -186,6 +187,39 @@ class IntercomBroker {
     this.server = net.createServer(this.handleConnection.bind(this));
   }
 
+  private indexSessionId(id: string): void {
+    const lower = id.toLowerCase();
+    const bucket = this.lowerSessionIds.get(lower);
+    if (bucket !== undefined) {
+      bucket.add(id);
+    } else {
+      this.lowerSessionIds.set(lower, new Set([id]));
+    }
+  }
+
+  private setSession(id: string, peer: ParkablePeer): void {
+    this.sessions.set(id, peer);
+    this.indexSessionId(id);
+  }
+
+  private deleteSession(id: string): void {
+    this.sessions.delete(id);
+    const lower = id.toLowerCase();
+    const bucket = this.lowerSessionIds.get(lower);
+    if (bucket === undefined) {
+      return;
+    }
+    bucket.delete(id);
+    if (bucket.size === 0) {
+      this.lowerSessionIds.delete(lower);
+    }
+  }
+
+  private clearSessions(): void {
+    this.sessions.clear();
+    this.lowerSessionIds.clear();
+  }
+
   async start(replacePid?: number): Promise<void> {
     const previous = replacePid === undefined ? undefined : await takeoverOwner(replacePid);
     const candidate = candidatePaths(PID_PATH, process.pid);
@@ -200,6 +234,9 @@ class IntercomBroker {
       this.publication = new BrokerPublication(PID_PATH, this.socketPath, path);
       if (previous?.version !== undefined) {
         await prepareHandoff(this.sessions, candidate, this.publication, previous);
+        for (const id of this.sessions.keys()) {
+          this.indexSessionId(id);
+        }
       } else {
         await publishWithoutHandoff(this.publication, previous);
       }
@@ -374,7 +411,7 @@ class IntercomBroker {
     const { id, resumed } = this.parking.claim(msg.requestedId, registered);
     const info: SessionInfo = { ...registered, id };
     assertSessionInfoFitsFrame(info);
-    this.sessions.set(id, {
+    this.setSession(id, {
       socket,
       info,
       lastMessages: msg.lastMessages === true,
@@ -406,11 +443,11 @@ class IntercomBroker {
     }
     this.lastMessages.disconnected(sessionId);
     if (!this.parking.closed(sessionId)) {
-      this.sessions.delete(sessionId);
+      this.deleteSession(sessionId);
       this.broadcast({ type: "session_left", sessionId }, session.info);
-      for (const orphan of this.parking.evictOrphansForMain(session.info)) {
+      for (const orphan of this.parking.mainDisconnected(session.info, socket)) {
         this.lastMessages.disconnected(orphan.info.id);
-        this.sessions.delete(orphan.info.id);
+        this.deleteSession(orphan.info.id);
         this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
       }
     }
@@ -424,12 +461,27 @@ class IntercomBroker {
     return { ...entry.info, lastReader };
   }
 
+  private uniqueExactSession(
+    session: ParkablePeer,
+    resolveTarget: unknown,
+  ): SessionInfo | undefined {
+    if (typeof resolveTarget !== "string") {
+      return undefined;
+    }
+    const trimmed = resolveTarget.trim();
+    if (this.lowerSessionIds.get(trimmed.toLowerCase())?.size !== 1) {
+      return undefined;
+    }
+    const exact = this.sessions.get(trimmed);
+    return exact !== undefined && canSeeSession(session.info, exact.info)
+      ? this.listed(exact)
+      : undefined;
+  }
+
   private listedRows(session: ParkablePeer, resolveTarget: unknown): readonly SessionInfo[] {
-    if (typeof resolveTarget === "string") {
-      const exact = this.sessions.get(resolveTarget.trim());
-      if (exact !== undefined && canSeeSession(session.info, exact.info)) {
-        return [this.listed(exact)];
-      }
+    const exact = this.uniqueExactSession(session, resolveTarget);
+    if (exact !== undefined) {
+      return [exact];
     }
     const infos = [...this.sessions.values()]
       .filter((entry) => canSeeSession(session.info, entry.info))
@@ -654,7 +706,7 @@ class IntercomBroker {
         }),
       );
     }
-    this.sessions.clear();
+    this.clearSessions();
     this.publication?.remove();
     // Exit closes the listener without net.Server.close unlinking a successor socket.
     void Promise.all(flushed).then(

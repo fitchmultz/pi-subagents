@@ -1,7 +1,7 @@
 import { spawn } from "child_process";
 import { observeChildProcessStatus } from "../../shared/post-exit-stdio-guard.ts";
 import { brokerPackageVersion, compareVersions } from "./version.ts";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "path";
 import net from "net";
@@ -518,7 +518,11 @@ async function tryUpgradeAfterConnect<T extends ConnectableBrokerClient>(
   handlers: ConnectFirstHandlers<T>,
 ): Promise<T | undefined> {
   if (!brokerNeedsUpgrade(client.brokerVersion)) {
-    handlers.warning?.(undefined);
+    const migrationWarning =
+      handlers.warning !== undefined && hasPreviousBrokerArtifact()
+        ? await previousBrokerWarning()
+        : undefined;
+    handlers.warning?.(migrationWarning);
     return client;
   }
   let replaced: boolean;
@@ -582,6 +586,25 @@ export async function assertBrokerCanStart(): Promise<void> {
   await stopUnhealthyBrokerBeforeSpawn();
 }
 
+function previousBrokerPidPath(): string {
+  return join(getPiAgentDir(), "intercom", "broker.pid");
+}
+
+function pathPresent(target: string): boolean {
+  try {
+    return lstatSync(target, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+function hasPreviousBrokerArtifact(): boolean {
+  return (
+    getPreviousBrokerSocketPaths().some((socketPath) => pathPresent(socketPath)) ||
+    pathPresent(previousBrokerPidPath())
+  );
+}
+
 async function previousBrokerWarning(): Promise<string | undefined> {
   const previousSockets = getPreviousBrokerSocketPaths();
   for (const socketPath of previousSockets) {
@@ -590,7 +613,7 @@ async function previousBrokerWarning(): Promise<string | undefined> {
       return "An older agent-directory Intercom broker is still running. Its peers are not part of shared same-user discovery until they reload with the updated extension. Existing sessions and accepted work are untouched; no legacy fallback is used.";
     }
   }
-  const previous = await observeBrokerOwner(join(getPiAgentDir(), "intercom", "broker.pid"));
+  const previous = await observeBrokerOwner(previousBrokerPidPath());
   if (previous.kind !== "absent") {
     const owner = previous.kind === "live" ? `PID ${previous.pid}` : "with uncertain PID identity";
     return `Older Intercom broker ${owner} may still own accepted work. Its peers need to reload with the updated extension to join shared same-user discovery. Nothing was stopped or replaced; no legacy fallback is used.`;

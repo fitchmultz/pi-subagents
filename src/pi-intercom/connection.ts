@@ -261,53 +261,78 @@ export class IntercomConnection {
     this.publishGitContext({ ...currentGit, gitBranch: parsed.branch });
     return true;
   }
-  private async resolveHeadEntry(
+  private async tryForceGitHead(
     cwd: string,
     ctx: ExtensionContext,
     generation: number,
-  ): Promise<{ readonly headPath: string | null; readonly headContent: string | null } | null> {
-    const cached = this.gitHeadCache;
-    if (cached !== null && cached.cwd === cwd) {
-      return cached;
-    }
-    const snapshot = await readNativeGitHeadSnapshot(cwd);
-    if (snapshot === null || !this.lifecycle.live(ctx, generation)) {
-      return null;
-    }
-    this.gitHeadCache = { cwd, headPath: snapshot.headPath, headContent: snapshot.headContent };
-    return this.gitHeadCache;
-  }
-  private async isNonGitUnchanged(cwd: string, force: boolean): Promise<boolean> {
-    if (!force) {
-      return true;
-    }
-    // After a shell tool in a non-git dir, re-check natively (e.g. `git init`).
-    const latest = await readNativeGitHeadSnapshot(cwd);
-    return latest !== null && latest.headPath === null;
-  }
-  private async tryReadCachedHead(
-    cwd: string,
-    ctx: ExtensionContext,
-    generation: number,
-    entry: {
-      readonly headPath: string;
-      readonly headContent: string | null;
-      readonly cached: boolean;
-    },
+    currentGit: SessionGitContext,
   ): Promise<boolean> {
-    const currentGit = this.lifecycle.gitContext;
-    if (currentGit?.cwd !== cwd) {
+    const cached = this.gitHeadCache;
+    if (cached === null || cached.cwd !== cwd) {
       return false;
     }
+    const latest = await readNativeGitHeadSnapshot(cwd);
+    if (!this.lifecycle.live(ctx, generation)) {
+      return true;
+    }
+    if (latest === null || latest.headPath !== cached.headPath) {
+      return false;
+    }
+    if (latest.headPath === null || latest.headContent === cached.headContent) {
+      return true;
+    }
+    return this.tryNativeHeadBranchUpdate(
+      cwd,
+      latest.headPath,
+      currentGit,
+      latest.headContent ?? "",
+    );
+  }
+  private async tryReadCachedHead(
+    ctx: ExtensionContext,
+    generation: number,
+    currentGit: SessionGitContext,
+    cached: { readonly headPath: string; readonly headContent: string | null },
+  ): Promise<boolean> {
     try {
-      const raw = entry.cached ? await readFile(entry.headPath, "utf8") : (entry.headContent ?? "");
-      if (!this.lifecycle.live(ctx, generation) || (entry.cached && raw === entry.headContent)) {
+      const raw = await readFile(cached.headPath, "utf8");
+      if (!this.lifecycle.live(ctx, generation) || raw === cached.headContent) {
         return true;
       }
-      return this.tryNativeHeadBranchUpdate(cwd, entry.headPath, currentGit, raw);
+      return this.tryNativeHeadBranchUpdate(currentGit.cwd, cached.headPath, currentGit, raw);
     } catch {
       return false;
     }
+  }
+  private async tryUncachedNativeHead(
+    cwd: string,
+    ctx: ExtensionContext,
+    generation: number,
+    currentGit: SessionGitContext,
+  ): Promise<boolean> {
+    const snapshot = await readNativeGitHeadSnapshot(cwd);
+    if (!this.lifecycle.live(ctx, generation)) {
+      return true;
+    }
+    if (snapshot === null) {
+      return false;
+    }
+    if (snapshot.headPath === null) {
+      if (currentGit.gitRepo !== undefined || currentGit.gitBranch !== undefined) {
+        return false;
+      }
+      this.gitHeadCache = { cwd, headPath: null, headContent: null };
+      return true;
+    }
+    if (currentGit.gitRepo === undefined) {
+      return false;
+    }
+    return this.tryNativeHeadBranchUpdate(
+      cwd,
+      snapshot.headPath,
+      currentGit,
+      snapshot.headContent ?? "",
+    );
   }
   private async tryCachedGitHead(
     cwd: string,
@@ -315,22 +340,24 @@ export class IntercomConnection {
     generation: number,
     force: boolean,
   ): Promise<boolean> {
-    if (this.lifecycle.gitContext?.cwd !== cwd) {
+    const currentGit = this.lifecycle.gitContext;
+    if (currentGit?.cwd !== cwd) {
       return false;
     }
-    const hadCache = this.gitHeadCache !== null && this.gitHeadCache.cwd === cwd;
-    const entry = await this.resolveHeadEntry(cwd, ctx, generation);
-    if (entry === null) {
-      return false;
+    if (force) {
+      return await this.tryForceGitHead(cwd, ctx, generation, currentGit);
     }
-    if (entry.headPath === null) {
-      return await this.isNonGitUnchanged(cwd, force);
+    const cached = this.gitHeadCache;
+    if (cached !== null && cached.cwd === cwd) {
+      if (cached.headPath === null) {
+        return true;
+      }
+      return await this.tryReadCachedHead(ctx, generation, currentGit, {
+        headPath: cached.headPath,
+        headContent: cached.headContent,
+      });
     }
-    return await this.tryReadCachedHead(cwd, ctx, generation, {
-      headPath: entry.headPath,
-      headContent: entry.headContent,
-      cached: hadCache,
-    });
+    return await this.tryUncachedNativeHead(cwd, ctx, generation, currentGit);
   }
   private async refreshGitContextIfChanged(force: boolean): Promise<void> {
     const ctx = this.lifecycle.live();

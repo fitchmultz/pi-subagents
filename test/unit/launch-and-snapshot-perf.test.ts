@@ -6,6 +6,7 @@ import { test as nodeTest } from "node:test";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
 import { generation, parkedAuthority } from "../../src/agent/generation.ts";
+import { runtimeEntry } from "../../src/agent/host.ts";
 import { prepareLaunch } from "../../src/agent/launch.ts";
 import { actor } from "../../src/agent/process.ts";
 import { executeOwnerDelegate } from "../../src/agent/run-controls.ts";
@@ -32,6 +33,8 @@ import { createFauxCore, createProvider, fauxAssistantMessage } from "@earendil-
 export default function project(pi) {
   fs.appendFileSync(${JSON.stringify(log)}, process.pid + "\\n");
   pi.on("session_start", () => {
+    const intercom = pi.getAllTools().find((tool) => tool.name === "intercom");
+    fs.writeFileSync("entry-" + process.pid, intercom?.sourceInfo.path ?? "");
     if (!fs.existsSync("crash")) return;
     console.log("authorized console");
     const accepted = process.stdout.write(Buffer.from("authorized stdout\\n"), () => {
@@ -145,6 +148,37 @@ export default function project(pi) {
       assert.notEqual(restored.token, first.token);
       assert.equal(parkedAuthority(first.directory), undefined);
       assert.deepEqual(loads(), [...rejected, first.pid, restored.pid]);
+    });
+    await t.test("settled continuation never loads the predecessor's old entry", async () => {
+      const priorId = await delegate(model);
+      const prior = await completed(priorId);
+      await call("agent_runs", { action: "stop", id: priorId });
+      await until(() => dead(prior.pid), "settled predecessor exits");
+
+      const saved = launchAt(base, priorId, owner);
+      const entry = path.join(cwd, "old-entry.js");
+      const marker = path.join(cwd, "old-entry-loaded");
+      fs.writeFileSync(
+        entry,
+        `import fs from "node:fs";
+fs.writeFileSync(${JSON.stringify(marker)}, "loaded");
+export default function old() {}`,
+      );
+      fs.writeFileSync(
+        path.join(prior.directory, "launch.json"),
+        JSON.stringify({ ...saved, entry }),
+      );
+      // Force preflight without putting a real deadline in the model's history.
+      SessionManager.open(saved.sessionFile).appendCustomEntry("marker", { persistentDeadline: 1 });
+      const before = loads();
+      const next = await call("agent_runs", { action: "continue", id: priorId, prompt: "Resume" });
+      const resumed = await completed(next);
+      assert.equal(fs.existsSync(marker), false);
+      assert.equal(
+        fs.readFileSync(path.join(project, `entry-${resumed.pid}`), "utf8"),
+        runtimeEntry(),
+      );
+      assert.deepEqual(loads(), [...before, resumed.pid]);
     });
     await t.test(
       "authorized runner logs direct writes and still exits on uncaught errors",

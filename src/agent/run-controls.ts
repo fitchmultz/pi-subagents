@@ -11,7 +11,7 @@ import {
   type OverseerLaunch,
 } from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
-import { loadSDK } from "./host.ts";
+import { loadSDK, runtimeEntry } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import {
   assertContinuationMode,
@@ -394,6 +394,7 @@ async function continuationTarget(
     base,
     {
       ...launch,
+      entry: runtimeEntry(),
       cwd: targetCwd ?? launch.cwd,
       trusted: trusted ?? launch.trusted,
       persistent: input.persistent ?? launch.persistent ?? false,

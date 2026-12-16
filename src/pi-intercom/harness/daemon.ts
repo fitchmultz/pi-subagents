@@ -268,9 +268,6 @@ export class ExternalHarnessHub {
   }
 
   private refreshCodexTitle(entry: ManagedPeer): void {
-    if (entry.peer.hasTitle) {
-      return;
-    }
     void this.codexAppServers
       .readThreadInfo(entry.sessionId, entry.codexHome)
       .then(({ title, createdAtMs }) => {
@@ -657,7 +654,9 @@ export class ExternalHarnessHub {
     if (entry.codexHooksObserved === true && entry.peer.isIdle) {
       entry.peer.setStatus("working");
     }
-    this.refreshCodexTitle(entry);
+    if (!entry.peer.hasTitle) {
+      this.refreshCodexTitle(entry);
+    }
     return entry;
   }
 

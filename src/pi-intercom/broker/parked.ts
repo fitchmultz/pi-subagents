@@ -171,27 +171,52 @@ export class ParkedSessions<T extends ParkablePeer> {
     const parked = session?.parked;
     if (session && parked) {
       if (parked.kind === "fenced") {
+        if (
+          session.info.parentSessionId !== undefined &&
+          parked.retained.length === 0 &&
+          !this.hasLiveMain(session)
+        ) {
+          session.parked = undefined;
+          return false;
+        }
         session.parked = { ...parked, kind: "parked", wake: { kind: "idle" } };
       }
       this.wake(session);
     }
     return parked !== undefined;
   }
-  private isOrphanForMain(entry: T, departedMain: SessionInfo, rootId: string): boolean {
+  private belongsToMain(entry: T, departedMain: SessionInfo, rootId: string): boolean {
     if (entry.info.parentSessionId === undefined) {
       return false;
     }
+    return (
+      entry.info.rootSessionId === rootId ||
+      entry.info.parentSessionId === departedMain.id ||
+      entry.info.parentSessionId === rootId
+    );
+  }
+  private isOrphanForMain(entry: T, departedMain: SessionInfo, rootId: string): boolean {
     if (entry.parked?.kind !== "parked" || entry.parked.retained.length > 0) {
       return false;
     }
-    const belongs =
-      entry.info.rootSessionId === rootId ||
-      entry.info.parentSessionId === departedMain.id ||
-      entry.info.parentSessionId === rootId;
-    return belongs && this.main(entry) === undefined;
+    return this.belongsToMain(entry, departedMain, rootId) && !this.hasLiveMain(entry);
   }
-  /** Evict exited parked children with no retained input once their parent main disconnects. */
-  evictOrphansForMain(departedMain: SessionInfo): readonly T[] {
+  private shouldReassignWake(
+    entry: T,
+    departedMain: SessionInfo,
+    departedSocket: net.Socket,
+    rootId: string,
+  ): boolean {
+    if (entry.parked?.kind !== "parked" || entry.parked.retained.length === 0) {
+      return false;
+    }
+    const attempt = wakeAttempt(entry.parked);
+    return attempt
+      ? attempt.owner === departedSocket
+      : this.belongsToMain(entry, departedMain, rootId);
+  }
+  /** Evict empty orphaned parked children and reassign pending wakes to a surviving main. */
+  mainDisconnected(departedMain: SessionInfo, departedSocket: net.Socket): readonly T[] {
     if (departedMain.parentSessionId !== undefined) {
       return [];
     }
@@ -200,6 +225,8 @@ export class ParkedSessions<T extends ParkablePeer> {
     for (const entry of this.sessions.values()) {
       if (this.isOrphanForMain(entry, departedMain, rootId)) {
         evicted.push(entry);
+      } else if (this.shouldReassignWake(entry, departedMain, departedSocket, rootId)) {
+        this.wake(entry);
       }
     }
     return evicted;
@@ -300,17 +327,50 @@ export class ParkedSessions<T extends ParkablePeer> {
         : { ...frame, reason: "Wake failed; inspect the agent run for details." },
     );
   }
-  private main(child: T): T | undefined {
+  private matchesMain(candidate: T, child: T): boolean {
+    if (candidate.parked !== undefined || candidate.info.parentSessionId !== undefined) {
+      return false;
+    }
+    const candidateRoot = candidate.info.rootSessionId ?? candidate.info.id;
     const rootId = child.info.rootSessionId;
-    if (rootId === undefined || rootId === "") {
+    const parentId = child.info.parentSessionId;
+    return (
+      (rootId !== undefined && rootId !== "" && candidateRoot === rootId) ||
+      (parentId !== undefined &&
+        parentId !== "" &&
+        (candidate.info.id === parentId || candidateRoot === parentId))
+    );
+  }
+  private hasLiveMain(child: T): boolean {
+    if (this.main(child) !== undefined) {
+      return true;
+    }
+    for (const candidate of this.sessions.values()) {
+      if (this.matchesMain(candidate, child)) {
+        return true;
+      }
+    }
+    return false;
+  }
+  private directMain(key: string | undefined, child: T): T | undefined {
+    if (key === undefined || key === "") {
       return undefined;
     }
-    const main = this.sessions.get(nativePeerId(rootId)) ?? this.sessions.get(rootId);
-    return main?.parking === true &&
-      main.parked === undefined &&
-      main.info.parentSessionId === undefined &&
-      (main.info.rootSessionId ?? main.info.id) === rootId
-      ? main
-      : undefined;
+    const direct = this.sessions.get(nativePeerId(key)) ?? this.sessions.get(key);
+    return direct?.parking === true && this.matchesMain(direct, child) ? direct : undefined;
+  }
+  private main(child: T): T | undefined {
+    const direct =
+      this.directMain(child.info.rootSessionId, child) ??
+      this.directMain(child.info.parentSessionId, child);
+    if (direct !== undefined) {
+      return direct;
+    }
+    for (const candidate of this.sessions.values()) {
+      if (candidate.parking && this.matchesMain(candidate, child)) {
+        return candidate;
+      }
+    }
+    return undefined;
   }
 }

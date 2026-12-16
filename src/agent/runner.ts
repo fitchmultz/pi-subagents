@@ -637,7 +637,7 @@ class Actor {
           tool: (event) => this.actor?.observation.tool(event),
           sentinel: this.sentinel,
         },
-        preparedFor(this.dir, parked, validated),
+        preparedFor(this.initial, this.dir, parked, validated),
       ),
       { cwd: this.initial.cwd, agentDir: this.initial.agentDir, sessionManager },
     );
@@ -808,11 +808,18 @@ function claimedLaunch(base: string, firstId: string, rootId: string): Launch {
 }
 
 function preparedFor(
+  initial: Launch,
   dir: string,
   parked: Parking,
   validated?: ValidatedTarget,
 ): PreparedChild | undefined {
-  if (!validated) {
+  if (
+    !validated ||
+    validated.cwd !== initial.cwd ||
+    validated.agentDir !== initial.agentDir ||
+    validated.trusted !== initial.trusted ||
+    validated.entry !== initial.entry
+  ) {
     return;
   }
   // A competing wake can replace the cut. A cwd move deliberately opens just the journal.
