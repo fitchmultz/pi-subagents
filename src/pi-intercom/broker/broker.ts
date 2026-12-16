@@ -436,6 +436,14 @@ class IntercomBroker {
     this.parking.registered(id, resumed);
   }
 
+  private evictExpiredOrphans(): void {
+    for (const orphan of this.parking.evictExpiredOrphans()) {
+      this.lastMessages.disconnected(orphan.info.id);
+      this.deleteSession(orphan.info.id);
+      this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
+    }
+  }
+
   private removeSession(sessionId: string, socket: net.Socket): void {
     const session = this.sessions.get(sessionId);
     if (session?.socket !== socket) {
@@ -445,12 +453,9 @@ class IntercomBroker {
     if (!this.parking.closed(sessionId)) {
       this.deleteSession(sessionId);
       this.broadcast({ type: "session_left", sessionId }, session.info);
-      for (const orphan of this.parking.mainDisconnected(session.info, socket)) {
-        this.lastMessages.disconnected(orphan.info.id);
-        this.deleteSession(orphan.info.id);
-        this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
-      }
+      this.parking.mainDisconnected(session.info, socket);
     }
+    this.evictExpiredOrphans();
     this.scheduleShutdownCheck();
   }
 
@@ -499,6 +504,7 @@ class IntercomBroker {
     }
     const requestId = msg.requestId;
     try {
+      this.evictExpiredOrphans();
       const session = this.sessions.get(currentId);
       if (!session) {
         throw new Error("Sender session not found");

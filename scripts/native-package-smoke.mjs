@@ -204,14 +204,14 @@ export default function(pi) {
       assert.equal(result?.isError ?? false, false);
       assert.equal(result?.toolName, child ? "packed_probe" : "delegate");
       // The parent gets only an honest launch receipt; the child's outcome arrives later.
-      assert.ok(result.content.some(part => part.type === "text" && (child ? part.text.includes("PACKED_TOOL_RESULT") : part.text.includes("Launch accepted") && !part.text.includes("PACKED_NATIVE_COMPLETE"))));
+      assert.ok(result.content.some(part => part.type === "text" && (child ? part.text.includes("PACKED_TOOL_RESULT") : part.text.includes('"receipt":"launch"') && !part.text.includes("PACKED_NATIVE_COMPLETE"))));
       observe({ consumedResult: true, calls: faux.state.callCount });
       return fauxAssistantMessage(child ? "PACKED_NATIVE_COMPLETE" : "PACKED_LAUNCH_RECEIPT_SEEN");
     },
     ...(child ? [] : [(context) => {
       const notice = context.messages.at(-1);
       const text = typeof notice.content === "string" ? notice.content : notice.content.map(part => part.text ?? "").join("");
-      assert.match(text, /: completed\\. \\[\\d+ turns?, \\d+ compactions?, \\$\\d+\\.\\d{2}\\] \\nPACKED_NATIVE_COMPLETE\\n/, text);
+      assert.match(text, /: completed\\. \\[\\d+ turns?, \\d+ compactions?, \\$\\d+\\.\\d{2}\\] \\nPACKED_NATIVE_COMPLETE(?:\\n|$)/, text);
       observe({ consumedCompletion: true, calls: faux.state.callCount });
       return fauxAssistantMessage("PACKED_PARENT_COMPLETE");
     }, ...(process.env.PI_SMOKE_EXPECT_STEER === "1" ? [(context) => {

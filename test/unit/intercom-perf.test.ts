@@ -13,6 +13,7 @@ import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
 import { getPreviousBrokerSocketPaths } from "../../src/pi-intercom/broker/paths.ts";
 import { connectOrSpawnBroker, isBrokerRunning } from "../../src/pi-intercom/broker/spawn.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
@@ -25,6 +26,7 @@ import { formatSendReceipt } from "../../src/pi-intercom/outbound-results.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
 import {
   nativePeerId,
+  parseNativeGitHead,
   readNativeGitHeadSnapshot,
   resolveSessionTarget,
 } from "../../src/pi-intercom/session-targets.ts";
@@ -144,71 +146,129 @@ function installCountingWrapper(t: TestContext, dir: string, binary: string): ()
 
 nodeDescribe("Track 3 Intercom performance optimizations", () => {
   nodeIt(
-    "evicts orphaned parked children with empty retained queues on main disconnect while keeping retained mail",
+    "preserves parked children during main reload grace window and evicts empty orphans after TTL expiry",
     async (t) => {
+      // 1. Live broker: immediate main disconnect preserves parked children for sibling mail + returning main.
       await startIsolatedBroker(t);
-      const observer = new IntercomClient();
+      const sibling = new IntercomClient();
       const main = new IntercomClient();
-      const emptyChild = new IntercomClient();
-      const retainedChild = new IntercomClient();
-      for (const client of [observer, main, emptyChild, retainedChild]) {
+      const child = new IntercomClient();
+      for (const client of [sibling, main, child]) {
         registerDisconnect(t, client);
       }
 
-      const rootId = "main-evict-root";
-      const emptyId = "child-evict-empty";
-      const retainedId = "child-evict-retained";
+      const rootId = "main-reload-root";
+      const childId = "child-reload-keep";
       const base = { cwd: REPO_ROOT, model: "fixture", status: "idle" };
 
-      await observer.connect(
-        { ...base, name: "observer", rootSessionId: "observer-root" },
-        "observer-peer",
-      );
       await main.connect({ ...base, name: "main-parent", rootSessionId: rootId }, rootId);
-      await emptyChild.connect(
-        { ...base, name: "child-empty", rootSessionId: rootId, parentSessionId: rootId },
-        emptyId,
+      await sibling.connect(
+        { ...base, name: "sibling-peer", rootSessionId: rootId, parentSessionId: rootId },
+        "sibling-peer-id",
       );
-      await retainedChild.connect(
-        { ...base, name: "child-retained", rootSessionId: rootId, parentSessionId: rootId },
-        retainedId,
+      await child.connect(
+        { ...base, name: "child-parked", rootSessionId: rootId, parentSessionId: rootId },
+        childId,
       );
 
-      assert.equal(await emptyChild.park(), true);
-      assert.equal(await retainedChild.park(), true);
-      await emptyChild.disconnect();
-      await retainedChild.disconnect();
+      assert.equal(await child.park(), true);
+      await child.disconnect();
 
-      // Queue one message to retainedChild so it must survive main disconnect.
-      const receipt = await main.send(retainedId, { text: "must survive disconnect" });
+      const mainLeft = once(sibling, "session_left");
+      await main.disconnect();
+      await mainLeft;
+
+      // Sibling queues mail while parent main is briefly disconnected (e.g. /reload).
+      const receipt = await sibling.send(childId, { text: "reload retained wake" });
       assert.equal(receipt.accepted, true);
       assert.equal(receipt.queued, true);
 
-      // Disconnect the parent main session.
-      await main.disconnect();
+      const returningMain = new IntercomClient();
+      registerDisconnect(t, returningMain);
+      const wakeEvent = once(returningMain, "wake");
+      await returningMain.connect({ ...base, name: "main-parent", rootSessionId: rootId }, rootId);
+      assert.deepEqual(await wakeEvent, [childId]);
 
-      // Reconnect a main with the same lineage and inspect visible children.
-      const reconnectedMain = new IntercomClient();
-      registerDisconnect(t, reconnectedMain);
-      const wakeEvent = once(reconnectedMain, "wake");
-      await reconnectedMain.connect(
-        { ...base, name: "main-parent", rootSessionId: rootId },
-        rootId,
-      );
+      // 2. ParkedSessions TTL: empty orphans survive <10m, clear on mail/returning main, evict >=10m.
+      let clock = 1_000_000;
+      t.mock.method(Date, "now", () => clock);
+      const liveSocket = (): net.Socket => {
+        const sock = new net.Socket();
+        sock.write = () => true;
+        t.after(() => sock.destroy());
+        return sock;
+      };
+      const sessions = new Map<string, ParkablePeer>();
+      const parking = new ParkedSessions(sessions, () => null);
+      const makePeer = (
+        id: string,
+        parentSessionId?: string,
+      ): ParkablePeer & { readonly socket: net.Socket } => ({
+        lastMessages: true,
+        receiptReads: true,
+        socket: liveSocket(),
+        info: {
+          id,
+          name: id,
+          cwd: REPO_ROOT,
+          model: "fixture",
+          status: "idle",
+          lastSeen: clock,
+          rootSessionId: "ttl-root",
+          ...(parentSessionId === undefined ? {} : { parentSessionId }),
+        },
+        parking: true,
+        wakeResults: true,
+        wakeNotices: true,
+      });
 
-      const sessions = await reconnectedMain.listSessions();
-      const ids = new Set(sessions.map((s) => s.id));
+      const mainA = makePeer("ttl-main-a");
+      const mainB = makePeer("ttl-main-b");
+      const emptyChild = makePeer("ttl-child-empty", "ttl-root");
+      const mailChild = makePeer("ttl-child-mail", "ttl-root");
+      const fencedChild = makePeer("ttl-child-fenced", "ttl-root");
+      for (const peer of [mainA, mainB, emptyChild, mailChild, fencedChild]) {
+        sessions.set(peer.info.id, peer);
+      }
+
+      // Park emptyChild & mailChild while mains are live; fence fencedChild.
+      assert.equal(parking.handle(emptyChild.socket, emptyChild.info.id, { type: "park" }), true);
+      assert.equal(parking.handle(mailChild.socket, mailChild.info.id, { type: "park" }), true);
+      assert.equal(parking.handle(fencedChild.socket, fencedChild.info.id, { type: "park" }), true);
+      assert.equal(parking.closed(emptyChild.info.id), true);
+      assert.equal(parking.closed(mailChild.info.id), true);
+
+      // Disconnecting mainA while mainB is live must NOT start orphan countdown.
+      sessions.delete(mainA.info.id);
+      parking.mainDisconnected(mainA.info, mainA.socket);
+      clock += 20 * 60_000;
+      assert.deepEqual(parking.evictExpiredOrphans(clock), []);
+
+      // Disconnecting last live main (mainB) starts orphan countdown on parked empty children.
+      sessions.delete(mainB.info.id);
+      parking.mainDisconnected(mainB.info, mainB.socket);
+      // Closing fencedChild after last main left also starts its orphan countdown without immediate eviction.
+      assert.equal(parking.closed(fencedChild.info.id), true);
+
+      // Retained mail arriving during grace period rescues mailChild from eviction.
+      clock += 5 * 60_000;
+      assert.deepEqual(parking.evictExpiredOrphans(clock), []);
       assert.equal(
-        ids.has(emptyId),
-        false,
-        "orphaned parked child with 0 retained mail must be evicted",
+        parking.retain(mailChild, mainA.info, {
+          id: "msg-1",
+          content: { text: "keep alive" },
+          timestamp: clock,
+        }),
+        true,
       );
-      assert.equal(ids.has(retainedId), true, "parked child with retained mail must be preserved");
-      assert.deepEqual(
-        await wakeEvent,
-        [retainedId],
-        "preserved parked child still wakes returning main",
-      );
+
+      // Past 10m TTL: emptyChild and fencedChild evict; mailChild survives.
+      clock += 5 * 60_000;
+      const expiredIds = parking
+        .evictExpiredOrphans(clock)
+        .map((peer) => peer.info.id)
+        .sort();
+      assert.deepEqual(expiredIds, ["ttl-child-empty", "ttl-child-fenced"]);
     },
   );
 
@@ -765,131 +825,6 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
   );
 
   nodeIt(
-    "keeps parked children alive when one of two live mains sharing a root disconnects and evicts only after the last main leaves",
-    async (t) => {
-      await startIsolatedBroker(t);
-      const main1 = new IntercomClient();
-      const main2 = new IntercomClient();
-      const child = new IntercomClient();
-      for (const client of [main1, main2, child]) {
-        registerDisconnect(t, client);
-      }
-
-      const rootId = "shared-root-main";
-      const childId = "child-shared-root-1";
-      const base = { cwd: REPO_ROOT, model: "fixture", status: "idle" };
-
-      await main1.connect({ ...base, name: "main-1", rootSessionId: rootId }, rootId);
-      await main2.connect({ ...base, name: "main-2", rootSessionId: rootId }, rootId);
-      assert.notEqual(
-        main1.sessionId,
-        main2.sessionId,
-        "second live main sharing a root receives a distinct broker ID",
-      );
-
-      await child.connect(
-        { ...base, name: "shared-child", rootSessionId: rootId, parentSessionId: rootId },
-        childId,
-      );
-      assert.equal(await child.park(), true);
-      await child.disconnect();
-
-      const main1Left = once(main2, "session_left");
-      await main1.disconnect();
-      await main1Left;
-
-      const visibleToMain2 = await main2.listSessions();
-      assert.equal(
-        visibleToMain2.some((s) => s.id === childId),
-        true,
-        "parked child must survive while a second live main shares its root",
-      );
-
-      // Once the last remaining live main disconnects, the empty parked child is evicted.
-      await main2.disconnect();
-      const main3 = new IntercomClient();
-      registerDisconnect(t, main3);
-      await main3.connect({ ...base, name: "main-3", rootSessionId: rootId }, rootId);
-      const visibleToMain3 = await main3.listSessions();
-      assert.equal(
-        visibleToMain3.some((s) => s.id === childId),
-        false,
-        "parked child with 0 retained mail must be evicted after the last live main leaves",
-      );
-    },
-  );
-
-  nodeIt(
-    "evicts a fenced child on close when its main already disconnected, while keeping fenced children with retained mail",
-    async (t) => {
-      await startIsolatedBroker(t);
-      const observer = new IntercomClient();
-      const main = new IntercomClient();
-      const emptyFenced = new IntercomClient();
-      const retainedFenced = new IntercomClient();
-      for (const client of [observer, main, emptyFenced, retainedFenced]) {
-        registerDisconnect(t, client);
-      }
-
-      const rootId = "fenced-orphan-root";
-      const emptyId = "child-fenced-empty";
-      const retainedId = "child-fenced-retained";
-      const base = { cwd: REPO_ROOT, model: "fixture", status: "idle" };
-
-      await observer.connect(
-        { ...base, name: "observer", rootSessionId: "obs-fenced-root" },
-        "obs-fenced-peer",
-      );
-      await main.connect({ ...base, name: "fenced-main", rootSessionId: rootId }, rootId);
-      await emptyFenced.connect(
-        { ...base, name: "empty-fenced", rootSessionId: rootId, parentSessionId: rootId },
-        emptyId,
-      );
-      await retainedFenced.connect(
-        { ...base, name: "retained-fenced", rootSessionId: rootId, parentSessionId: rootId },
-        retainedId,
-      );
-
-      // Both children enter `fenced` state while still connected.
-      assert.equal(await emptyFenced.park(), true);
-      assert.equal(await retainedFenced.park(), true);
-
-      // Queue one message to retainedFenced before main disconnects.
-      const receipt = await main.send(retainedId, { text: "keep fenced child" });
-      assert.equal(receipt.accepted, true);
-      assert.equal(receipt.queued, true);
-
-      // Main disconnects BEFORE either fenced child closes its socket.
-      const mainLeft = once(observer, "session_left");
-      await main.disconnect();
-      await mainLeft;
-
-      // Now both fenced children close their sockets.
-      await emptyFenced.disconnect();
-      await retainedFenced.disconnect();
-
-      const returningMain = new IntercomClient();
-      registerDisconnect(t, returningMain);
-      const wakeEvent = once(returningMain, "wake");
-      await returningMain.connect({ ...base, name: "fenced-main", rootSessionId: rootId }, rootId);
-
-      const sessions = await returningMain.listSessions();
-      const ids = new Set(sessions.map((s) => s.id));
-      assert.equal(
-        ids.has(emptyId),
-        false,
-        "fenced child with 0 retained mail must be evicted immediately when closing without a live main",
-      );
-      assert.equal(
-        ids.has(retainedId),
-        true,
-        "fenced child with retained mail must remain parked for a returning main",
-      );
-      assert.deepEqual(await wakeEvent, [retainedId]);
-    },
-  );
-
-  nodeIt(
     "warm connect-first startup still emits the legacy-namespace migration warning when a legacy broker socket is live",
     { skip: process.platform === "win32" },
     async (t) => {
@@ -1308,6 +1243,70 @@ rl.on("line", (line) => {
         { message: `Unsafe intercom socket directory: ${symlinkDir}` },
       );
       assert.equal(connectCalls, 0);
+    },
+  );
+
+  nodeIt(
+    "reftable repositories bypass native .git/HEAD caching and track branch switches via git",
+    async (t) => {
+      assert.deepEqual(parseNativeGitHead("ref: refs/heads/.invalid\n"), { kind: "unknown" });
+
+      const root = makeTempDir(t, "reftable-repo-");
+      const repo = path.join(root, "reftable-proj");
+      fs.mkdirSync(repo, { recursive: true });
+      try {
+        execFileSync("git", ["init", "-q", "--ref-format=reftable", "-b", "main", repo], {
+          stdio: "ignore",
+        });
+      } catch {
+        t.skip("git on this host does not support --ref-format=reftable");
+        return;
+      }
+
+      assert.equal(await readNativeGitHeadSnapshot(repo), null);
+
+      await startIsolatedBroker(t);
+      let piRef: ExtensionAPI | undefined;
+      const native = await createNativeSessionFixture({
+        cwd: repo,
+        agentDir: getPiAgentDir(),
+        configure: (pi) => {
+          piRef = pi;
+        },
+      });
+      t.after(() => native.dispose());
+      assert.ok(piRef);
+
+      const config = loadConfig();
+      const lifecycle = new IntercomLifecycle(piRef, config);
+      const reporter = new BackgroundReporter(() => lifecycle.live());
+      const connection = new IntercomConnection(
+        lifecycle,
+        config,
+        {
+          receipt: () => ({ error: "receipt_not_found" }),
+          incoming: async () => undefined,
+          parkedHistory: async () => undefined,
+          wake: async () => ({ status: "failed", reason: "unused" }),
+        },
+        reporter,
+      );
+      t.after(() => connection.shutdown());
+
+      lifecycle.start(native.context);
+      await connection.ensure();
+      assert.equal(lifecycle.gitContext?.gitRepo, "reftable-proj");
+      assert.equal(lifecycle.gitContext.gitBranch, "main");
+
+      execFileSync("git", ["-C", repo, "checkout", "-q", "-b", "reftable-feature"], {
+        stdio: "ignore",
+      });
+      connection.refreshGitContext();
+      await waitFor(
+        () => lifecycle.gitContext?.gitBranch === "reftable-feature",
+        "reftable branch switch updates via git rev-parse instead of stale .invalid stub",
+      );
+      assert.equal(lifecycle.gitContext.gitBranch, "reftable-feature");
     },
   );
 });

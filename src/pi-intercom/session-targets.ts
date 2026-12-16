@@ -162,8 +162,13 @@ export type NativeGitHead =
   | { readonly kind: "detached"; readonly sha: string }
   | { readonly kind: "unknown" };
 
+const REFTABLE_HEAD_STUB = "ref: refs/heads/.invalid";
+
 export function parseNativeGitHead(raw: string): NativeGitHead {
   const line = raw.trim();
+  if (line === REFTABLE_HEAD_STUB) {
+    return { kind: "unknown" };
+  }
   if (line.startsWith("ref: refs/heads/")) {
     const branch = safeBranch(line.slice("ref: refs/heads/".length).trim());
     return branch !== undefined ? { kind: "branch", branch } : { kind: "unknown" };
@@ -317,6 +322,9 @@ export async function readNativeGitHeadSnapshot(
   }
   try {
     const headContent = await readFile(location.headPath, "utf8");
+    if (headContent.trim() === REFTABLE_HEAD_STUB) {
+      return null;
+    }
     return { headPath: location.headPath, headContent };
   } catch {
     return null;
