@@ -2,7 +2,8 @@ import { spy, useFakeTimers } from "sinon";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { ChildProcess } from "node:child_process";
 import { subscribe } from "node:diagnostics_channel";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import writeFileAtomic from "write-file-atomic";
 
 // Clock jumps can time out native probes and launch detached broker candidates.
 // Join them before this helper exits, while the fixture's keeper still owns the live broker.
@@ -44,7 +45,7 @@ function advance(milliseconds: number): void {
       // Replaying every intermediate timer can expire Undici's connect timeout before real TLS I/O.
       if (clockFile !== undefined) {
         // Persist the advanced wall time before running callbacks, including injected SIGKILL.
-        writeFileSync(clockFile, String(Date.now() + milliseconds));
+        writeFileAtomic.sync(clockFile, String(Date.now() + milliseconds));
       }
       clock.jump(milliseconds);
       await clock.tickAsync(0);

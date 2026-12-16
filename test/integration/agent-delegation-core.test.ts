@@ -28,6 +28,7 @@ for (const managed of [false, true]) {
     `worker death during session_start with ${managed ? "surviving launcher" : "no launcher"}`,
     async () => {
       const root = await nativeRoot("sa-start-");
+      let failure: Error | undefined;
       try {
         run(root, managed ? "startup-death-managed" : "startup-death", true);
         const pid = Number(fs.readFileSync(path.join(root, "entered")));
@@ -47,8 +48,25 @@ for (const managed of [false, true]) {
           assert.equal(fs.existsSync(requests), false);
           assert.equal(fs.existsSync(path.join(directory, "ready.json")), false);
         }
+      } catch (error) {
+        failure = error instanceof Error ? error : new Error(String(error));
       } finally {
-        await cleanup(root);
+        if (managed) {
+          for (const file of fs.readdirSync(root, { recursive: true })) {
+            if (typeof file === "string" && file.endsWith("/attachment.json")) {
+              fs.rmSync(path.join(root, file), { force: true });
+            }
+          }
+        }
+        try {
+          await cleanup(root);
+        } catch (cleanupError) {
+          failure ??=
+            cleanupError instanceof Error ? cleanupError : new Error(String(cleanupError));
+        }
+      }
+      if (failure !== undefined) {
+        throw failure;
       }
     },
   );
