@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## 0.52.130 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.129 from 266518dfa844502dd0549caa4f58bc026b54c06c. Includes all changes since v0.52.126; the original release records remain unchanged.
+
+- test(cleanup): guard teardown SIGKILL against ESRCH and Linux zombie reaping (#614) ([0109e0a](https://github.com/fitchmultz/pi-subagents/commit/0109e0a76e8c3b2787161ece6111383d3ef29c31))
+
+### What's Changed
+
+- fix(agent,intercom): always deliver all subagent and Overseer messages as steering by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/610
+- test(overseer): write polled fixture files atomically by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/611
+- test(overseer): use write-file-atomic for non-empty polled fixture writes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/612
+- test(cleanup): guard teardown SIGKILL against ESRCH and Linux zombie reaping by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/614
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.126...v0.52.130
+
 ## 0.52.129 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
