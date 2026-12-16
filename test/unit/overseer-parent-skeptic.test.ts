@@ -2111,7 +2111,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
   );
 
   nodeIt(
-    "an async review wakes the idle parent with a follow-up and unavailable reviews fail open",
+    "an async review wakes the idle parent with a steer and unavailable reviews fail open",
     async (t) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-note-"));
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -2171,7 +2171,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       await waitFor(() => send.mock.callCount() > 0, "the async reviewer note");
       const [message, options] = send.mock.calls[0]?.arguments ?? [];
       assert.equal(message?.customType, "overseer-note");
-      assert.deepEqual(options, { triggerTurn: true, deliverAs: "followUp" });
+      assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
       await native.session.waitForIdle();
       assert.equal(native.faux.state.callCount, 2, "the reviewer and the awakened parent both ran");
       assert.match(text(message.content), /Overseer reviewer .+intercom send \(dev\)/u);

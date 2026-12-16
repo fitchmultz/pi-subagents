@@ -771,7 +771,7 @@ nodeTest(
 );
 
 nodeTest(
-  "2E(b): deliver() queues completions and Overseer notes as follow-ups while escalations steer",
+  "2E(b): deliver() always delivers completions, escalations, and Overseer notes via steer",
   async (t) => {
     const root = makeTempDir(t, "pi-subagents-2e-");
     const base = path.join(root, "owner-2e");
@@ -789,7 +789,6 @@ nodeTest(
     const escalation: Completion = {
       owner: "owner-2e",
       id: "escalation:esc-1",
-      deliverAs: "steer",
       message: {
         customType: "agent-escalation",
         display: true,
@@ -823,11 +822,12 @@ nodeTest(
       isIdle: () => false,
     };
 
-    deliver(spyPi, busyCtx, [...rec.notices, escalation, note]);
+    const batch = [...rec.notices, escalation, note];
+    deliver(spyPi, busyCtx, batch);
     assert.deepEqual(sent, [
       {
         customType: "agent-completion",
-        options: { triggerTurn: true, deliverAs: "followUp" },
+        options: { triggerTurn: true, deliverAs: "steer" },
       },
       {
         customType: "agent-escalation",
@@ -835,7 +835,28 @@ nodeTest(
       },
       {
         customType: "overseer-note",
-        options: { triggerTurn: true, deliverAs: "followUp" },
+        options: { triggerTurn: true, deliverAs: "steer" },
+      },
+    ]);
+
+    sent.length = 0;
+    const idleCtx: ExtensionContext = {
+      ...ctx,
+      isIdle: () => true,
+    };
+    deliver(spyPi, idleCtx, batch);
+    assert.deepEqual(sent, [
+      {
+        customType: "agent-completion",
+        options: { triggerTurn: false, deliverAs: "steer" },
+      },
+      {
+        customType: "agent-escalation",
+        options: { triggerTurn: false, deliverAs: "steer" },
+      },
+      {
+        customType: "overseer-note",
+        options: { triggerTurn: true, deliverAs: "steer" },
       },
     ]);
   },

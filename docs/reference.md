@@ -492,7 +492,7 @@ inventory event. Ordinary sessions with saved runs attach during startup.
 Retained completion recovery runs about 200 ms later or on an explicit
 reconciliation, not on the awaited startup path. That delay is not a delivery
 deadline. A short-lived main may exit before recovery, and a prompt started
-immediately after startup may receive the recovered backlog as follow-up input.
+immediately after startup may receive the recovered backlog as steering input.
 Managed launchers still gate attachment on accepted host readiness.
 One session has one live main: a startup that finds another live main's attachment
 record refuses to attach instead of overwriting it, so the owning main keeps its
@@ -525,20 +525,13 @@ directory, a stop or a deferred run starts a scan. A one-second recovery check
 rechecks the directory for changes even when a control pipe handles parent death.
 Without a watch, actors poll every 100 ms as before.
 
-Routine completion notices use follow-up delivery so a busy parent finishes its
-current tool chain before reading them (Overseer checkpoint escalations still
-use steering). An idle backlog is published before one wakeup.
+All subagent completion notices, Overseer checkpoint escalations, and Overseer
+notes (both blocking and non-blocking) are always delivered as steering messages
+so a busy parent receives them at its next tool boundary instead of waiting in a
+follow-up queue. An idle backlog is published before one wakeup.
 This avoids separately deferred settlement wakeups replaying the same result.
 New-runtime backlogs are sorted by completion time, then launch time and ID—not
 directory order. A later scan cannot reorder messages already admitted to Pi.
-
-On Fitch Pi with follow-up acknowledgements, a full, successful direct
-`agent_runs inspect` can replace its still-queued completion. Pi must publish
-the unmodified tool result and include it in the next successful model request.
-The parent records a receipt so reopening the session does not resend the
-report. Overseer runs, partial pages, nested calls (including `codemode`),
-filtered results and aborted requests keep normal completion delivery. Official Pi continues
-to deliver the queued follow-up.
 
 Admission is still not publication or model consumption. Native physical receipts
 suppress redelivery across reload/resume, and dropped queues can recover. A
@@ -697,9 +690,9 @@ explicit holds from examples or suggestions. Assistant prompts give short replie
 context. Peer messages, tool results, and child reports cannot lift an owner hold or waive a rule.
 
 - **Background review:** `delegate`, `agent_runs({ action: "continue", id, prompt })`, and
-  `intercom` sends never wait for review. A grounded blocking conflict immediately steers the
-  parent so it can correct work already in flight. Non-blocking heads-ups wake an idle parent
-  as a follow-up without pausing the child or interrupting a busy parent.
+  `intercom` sends never wait for review. Both grounded blocking conflicts and non-blocking
+  heads-ups are always delivered as steering messages (waking an idle parent or steering a busy
+  parent at its next tool boundary), without pausing the child on non-blocking heads-ups.
 - **Blocking review:** the following high-impact commands run by `bash` or `background_command`
   `action="start"` wait for a verdict before execution. A grounded blocking finding stops the call
   and quotes the reason. Minor notes don't stop it.

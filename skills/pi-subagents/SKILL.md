@@ -69,10 +69,12 @@ use `thinking` with an omitted model or literal ID. If both the field and a nati
 suffix set `thinking`, they must match. Never retry another model silently.
 
 Every launch, continuation and guidance call returns a receipt; no tool waits for
-child completion. Continue useful independent work; when child evidence gates the
-next step, end the turn and let the completion notice resume you rather than
-polling `inspect`. A launch receipt is not completion. Review actual outputs and
-validation evidence before accepting the result.
+child completion. All subagent completion notices, escalations, and Overseer notes
+(blocking and non-blocking) are always delivered as steering messages (waking an idle
+parent or steering a busy parent at its next tool boundary). Continue useful independent
+work; when child evidence gates the next step, end the turn and let the completion notice
+resume you rather than polling `inspect`. A launch receipt is not completion. Review actual
+outputs and validation evidence before accepting the result.
 
 Keep the main session running for completion delivery. A one-shot print
 invocation exits after its final turn and stops any remaining children.
@@ -132,8 +134,9 @@ Only permanent auth or model errors demote an `auto` reviewer for the child run 
 Delegate parallel work normally. `delegate`, `agent_runs continue` with a `prompt`, and
 `intercom send` don't wait for review. A blocking conflict with owner chat, completed
 `ask_question` answers, or binding `AGENTS.md` rules immediately steers the parent.
-Examples aren't rules. Parent-action heads-ups wake an idle parent immediately as a follow-up without
-pausing the child or interrupting a busy parent.
+Examples aren't rules. Both blocking conflicts and non-blocking parent-action heads-ups are
+always delivered as steering messages (waking an idle parent or steering a busy parent at its
+next tool boundary); non-blocking heads-ups do not pause the child.
 High-impact shell commands such as merges, pushes, publishes, deploys,
 and destructive Git operations wait for review and can be blocked. Standing repo rules can
 authorize `--admin` once required gates pass on the proposed head.

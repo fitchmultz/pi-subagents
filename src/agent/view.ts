@@ -23,7 +23,7 @@ import {
   runDirectory,
   savedLaunch,
 } from "./storage.ts";
-import { published, reportKey } from "./notifications.ts";
+import { published } from "./notifications.ts";
 import { exitReceipt, generation } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
 import {
@@ -58,7 +58,6 @@ export interface ToolReply {
   details: unknown;
   structuredContent?: string;
   isError?: boolean;
-  inspection?: { id: string; key: string; text: string };
 }
 
 interface RunSummary {
@@ -204,7 +203,7 @@ function processView(
 }
 
 // Keep room for a useful output page even when diagnostics or checkpoint evidence are huge.
-// The same exact prefix is used for the byte cursor, the model, and inspection receipts.
+// The same exact prefix is used for the byte cursor and the model.
 const MAX_BYTES = 50 * 1024;
 const MAX_LINES = 2000;
 
@@ -668,11 +667,8 @@ export function renderInspection(
   const page = outputView(details.outputFile, input, header);
   details.output = page;
   const text = header + outputText(details.id, page, input.offset);
-  const key =
-    details.nativeReceipt === null ? reportKey(details.result, details.output) : undefined;
   return {
     ...toolResult(details, text),
-    ...(key === undefined ? {} : { inspection: { id: launch.id, key, text } }),
     isError: false,
   };
 }

@@ -272,12 +272,11 @@ export class InboundDeliveryOwner {
   }
   private messageOptions(delivery: InboundDelivery): {
     readonly triggerTurn?: boolean;
-    readonly deliverAs?: "steer";
+    readonly deliverAs: "steer";
   } {
-    if (delivery === "trigger") {
-      return { triggerTurn: true };
-    }
-    return { deliverAs: "steer" };
+    return delivery === "trigger"
+      ? { triggerTurn: true, deliverAs: "steer" }
+      : { deliverAs: "steer" };
   }
   send(
     entry: InboundMessageEntry,

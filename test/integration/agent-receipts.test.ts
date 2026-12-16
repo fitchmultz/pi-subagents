@@ -8,13 +8,20 @@ import { tmpdir } from "node:os";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { test as nodeTest, type TestContext } from "node:test";
-import { createFauxCore, createProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
+import {
+  createFauxCore,
+  createProvider,
+  fauxAssistantMessage,
+  fauxToolCall,
+  type TranscriptContext,
+} from "@earendil-works/pi-ai";
 import {
   createAgentSessionFromServices,
   createAgentSessionServices,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
 import { match, spy, stub } from "sinon";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import agents from "../../src/agent/index.ts";
@@ -452,7 +459,7 @@ nodeTest(
 );
 
 nodeTest(
-  "a non-blocking Overseer note wakes an idle parent once as a follow-up and completions still deliver",
+  "a non-blocking Overseer note wakes an idle parent once as a steer and completions still deliver",
   async (t) => {
     const h = await fixture(t);
     const base = path.join(h.launch.cwd, "runs");
@@ -491,7 +498,7 @@ nodeTest(
     deliver(h.pi, h.context, first.notices);
     assert.deepEqual(send.mock.calls[0]?.arguments[1], {
       triggerTurn: true,
-      deliverAs: "followUp",
+      deliverAs: "steer",
     });
     await h.session.waitForIdle();
     assert.equal(h.faux.state.callCount, 1);
@@ -648,8 +655,9 @@ nodeTest(
           ),
       "the child completion queued during the parent turn",
     );
-    // Drop only the completion. The note below must stay queued across turn_end.
+    // Drop only the completion. The note below must stay steered across turn_end.
     session.clearQueue();
+    const steer = t.mock.method(session.agent, "steer");
     const followUp = t.mock.method(session.agent, "followUp");
     write(path.join(base, noteRunId, "overseer-notes.json"), {
       version: 1,
@@ -665,7 +673,7 @@ nodeTest(
               kind: "invented_constraint",
               file: "src/race.ts",
               excerpt: "const x = 1;",
-              why: "Queued while parent is streaming.",
+              why: "Steered while parent is streaming.",
               blocking: false,
             },
           ],
@@ -686,8 +694,9 @@ nodeTest(
       "the note queued during the parent turn",
     );
     assert.equal(completionDelivery(owner, doneRunId, undefined).kind, "held");
-    const queued = followUp.mock.calls[0]?.arguments[0];
+    const queued = steer.mock.calls[0]?.arguments[0];
     assert.ok(queued?.role === "custom" && queued.customType === "overseer-note");
+    assert.equal(followUp.mock.callCount(), 0, "overseer-note must never use followUp");
 
     releaseStream.resolve(undefined);
     await promptPromise;
@@ -1136,5 +1145,161 @@ nodeTest(
       ["z-original", "a-continuation"],
       "removed receipts renotify unchanged history chronologically",
     );
+  },
+);
+
+nodeTest(
+  "subagent completions and non-blocking Overseer notes steer mid-tool-loop and never wait in followUp",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(tmpdir(), "pi-agent-loop-steer-"));
+    const agentDir = getPiAgentDir();
+    const manager = SessionManager.create(root, path.join(root, "sessions"));
+    const owner = manager.getSessionId();
+    const base = ownerDirectory(agentDir, owner);
+    const runId = "mid-loop-child";
+    const childLaunch = {
+      ...usageLaunch(path.join(root, "unused-child.jsonl")),
+      id: runId,
+      rootId: runId,
+      owner,
+      overseer: { enabled: true as const, judge: "auto" as const },
+    };
+    write(path.join(base, runId, "launch.json"), childLaunch);
+
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir,
+      sessionManager: manager,
+      configure(pi) {
+        agents(pi);
+        pi.registerTool({
+          name: "loop_step",
+          label: "Loop step",
+          description: "Simulate ongoing multi-turn parent tool work",
+          parameters: Type.Object({ step: Type.Number() }),
+          async execute(_callId, params) {
+            return {
+              content: [{ type: "text", text: `Completed step ${String(params.step)}` }],
+              details: {},
+            };
+          },
+        });
+      },
+    });
+    const { session, faux } = native;
+    t.after(async () => {
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      await native.dispose();
+      fs.rmSync(base, { recursive: true, force: true });
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const steer = t.mock.method(session.agent, "steer");
+    const followUp = t.mock.method(session.agent, "followUp");
+    const seenPerTurn: Array<{ notes: number; completions: number }> = [];
+    const countNotices = (context: TranscriptContext) => ({
+      notes: context.messages.filter((message) =>
+        JSON.stringify(message.content).includes("Non-blocking heads-up during active tool loop."),
+      ).length,
+      completions: context.messages.filter((message) =>
+        JSON.stringify(message.content).includes("Mid-loop child finished."),
+      ).length,
+    });
+
+    faux.setResponses([
+      async () => {
+        write(path.join(base, runId, "overseer-notes.json"), {
+          version: 1,
+          notes: [
+            {
+              id: "loop-note-1",
+              runId,
+              owner,
+              at: Date.now(),
+              model: "cloudflare-ai-gateway/claude-haiku-5-5",
+              findings: [
+                {
+                  kind: "invented_constraint",
+                  file: "src/loop.ts",
+                  excerpt: "const guard = true;",
+                  why: "Non-blocking heads-up during active tool loop.",
+                  blocking: false,
+                },
+              ],
+            },
+          ],
+        });
+        fs.writeFileSync(path.join(base, runId, "output.txt"), "Mid-loop child finished.");
+        write(path.join(base, runId, "result.json"), {
+          id: runId,
+          owner,
+          status: "completed",
+          endedAt: Date.now(),
+        });
+        await waitFor(
+          () => steer.mock.callCount() >= 2,
+          "both non-blocking note and completion steered before first tool boundary",
+        );
+        // Never stop with stopReason="stop": keep the parent in a continuous tool loop.
+        return fauxAssistantMessage(fauxToolCall("loop_step", { step: 1 }), {
+          stopReason: "toolUse",
+        });
+      },
+      (context: TranscriptContext) => {
+        seenPerTurn.push(countNotices(context));
+        return fauxAssistantMessage(fauxToolCall("loop_step", { step: 2 }), {
+          stopReason: "toolUse",
+        });
+      },
+      (context: TranscriptContext) => {
+        seenPerTurn.push(countNotices(context));
+        return fauxAssistantMessage("Received both steered notices inside the active tool loop.");
+      },
+    ]);
+
+    await session.prompt("Work continuously");
+    await session.waitForIdle();
+
+    assert.equal(followUp.mock.callCount(), 0, "notices must never queue in followUp");
+    const steeredTypes = new Set(
+      steer.mock.calls.map((call) => {
+        const [msg] = call.arguments;
+        return msg.role === "custom" ? msg.customType : undefined;
+      }),
+    );
+    assert.ok(steeredTypes.has("overseer-note"), "non-blocking Overseer note must steer");
+    assert.ok(steeredTypes.has("agent-completion"), "subagent completion must steer");
+    assert.deepEqual(
+      seenPerTurn,
+      [
+        { notes: 1, completions: 0 },
+        { notes: 1, completions: 1 },
+      ],
+      "both notices must be delivered at consecutive tool boundaries before any stop turn",
+    );
+  },
+);
+
+nodeTest(
+  "historical agent-inspection-receipt entries on disk still suppress redelivery",
+  async (t) => {
+    const h = await fixture(t);
+    const base = path.join(h.launch.cwd, "runs");
+    write(path.join(base, h.launch.id, "launch.json"), h.launch);
+    write(path.join(base, h.launch.id, "result.json"), {
+      id: h.launch.id,
+      owner: h.launch.owner,
+      status: "completed",
+      endedAt: Date.now(),
+    });
+    const receiptId = h.manager.appendCustomEntry("agent-inspection-receipt", {
+      version: 1,
+      owner: h.launch.owner,
+      id: h.launch.id,
+      completed: true,
+      entryId: "legacy-tool-result",
+    });
+    assert.equal(published(h.context, h.launch), receiptId);
+    assert.deepEqual(notifications(h.context, base, h.launch.owner).notices, []);
   },
 );
