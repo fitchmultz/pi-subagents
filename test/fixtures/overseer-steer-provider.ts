@@ -19,6 +19,17 @@ function requestCwd(context: TranscriptContext): string {
   return getCurrentSystemMessage(context.messages)?.sections?.cwd ?? "";
 }
 
+function writeFileAtomic(filePath: string, content: string): void {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, content);
+    fs.renameSync(tmpPath, filePath);
+  } catch (error) {
+    fs.rmSync(tmpPath, { force: true });
+    throw error;
+  }
+}
+
 function auditResponses(pi: ExtensionAPI, cwd: string) {
   const markerPath = (name: string) => path.join(cwd, ".git", name);
   const modeFile = markerPath("audit-mode");
@@ -59,7 +70,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     const nativeWait = mock.method(AgentSession.prototype, "waitForIdle");
     mock.method(AgentSession.prototype, "waitForIdle", function (this: AgentSession) {
       if (!this.isIdle && fs.existsSync(markerPath("wake-streaming"))) {
-        fs.writeFileSync(markerPath("actor-joined-wake"), "");
+        writeFileAtomic(markerPath("actor-joined-wake"), "");
         joined.resolve(undefined);
       }
       return nativeWait.call(this);
@@ -95,7 +106,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
   let followUp = false;
   pi.on("agent_settled", () => {
     if (wasWake) {
-      fs.writeFileSync(markerPath("wake-settled"), "");
+      writeFileAtomic(markerPath("wake-settled"), "");
       if (mode === "preflight-queued" && !followUp) {
         followUp = true;
         pi.sendMessage(
@@ -111,7 +122,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
       if (mode === "timeout") {
         fs.writeFileSync(path.join(cwd, "terminal-edit.txt"), "edited\n");
       }
-      fs.writeFileSync(markerPath("arm-git"), "");
+      writeFileAtomic(markerPath("arm-git"), "");
     }
   });
   const wakeWrite = async () => {
@@ -124,7 +135,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
     return fauxAssistantMessage([fauxToolCall("write", { path: file, content: "Wake edit.\n" })]);
   };
   const wakeResponse = async () => {
-    fs.writeFileSync(markerPath("wake-streaming"), "");
+    writeFileAtomic(markerPath("wake-streaming"), "");
     if (mode === "preflight-user" || followUp) {
       return wakeWrite();
     }
@@ -152,7 +163,7 @@ function auditResponses(pi: ExtensionAPI, cwd: string) {
       return wakeResponse();
     }
     if (hasMessage(input, "AUDIT_EDIT_AFTER_WAKE")) {
-      fs.writeFileSync(markerPath("delegated-cwd"), requestCwd(context));
+      writeFileAtomic(markerPath("delegated-cwd"), requestCwd(context));
       return fauxAssistantMessage([
         fauxToolCall("write", { path: "first-turn.md", content: "Delegated edit after wake.\n" }),
       ]);
@@ -210,7 +221,7 @@ export default function fixture(pi: ExtensionAPI): void {
         const verdict = blocked ? "BLOCKED" : "WRITTEN";
         if (idleWakeInFlight) {
           idleWakeInFlight = false;
-          fs.writeFileSync(idleResultFile, verdict);
+          writeFileAtomic(idleResultFile, verdict);
         }
         return fauxAssistantMessage(`LANE_RESULT:${verdict}:REASONING=${reasoning}`);
       }
@@ -257,7 +268,7 @@ export default function fixture(pi: ExtensionAPI): void {
     laneSkeptic.setResponses(
       Array.from({ length: 4 }, () => async (context: TranscriptContext) => {
         const text = JSON.stringify(context.messages);
-        fs.writeFileSync(skepticLog, text);
+        writeFileAtomic(skepticLog, text);
         if (text.includes("PROMOTE_IMPLEMENT_WITH_NOTE")) {
           return fauxAssistantMessage(
             JSON.stringify({
@@ -413,7 +424,7 @@ export default function fixture(pi: ExtensionAPI): void {
   skeptic.setResponses([
     async (context) => {
       const text = JSON.stringify(context.messages);
-      fs.writeFileSync(skepticLog, text);
+      writeFileAtomic(skepticLog, text);
       if (text.includes("INTERVAL_MS = 5 * 60_000")) {
         return fauxAssistantMessage(
           JSON.stringify({
@@ -433,7 +444,8 @@ export default function fixture(pi: ExtensionAPI): void {
       return fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] }));
     },
     async (context) => {
-      fs.appendFileSync(skepticLog, `\n${JSON.stringify(context.messages)}`);
+      const previous = fs.existsSync(skepticLog) ? fs.readFileSync(skepticLog, "utf8") : "";
+      writeFileAtomic(skepticLog, `${previous}\n${JSON.stringify(context.messages)}`);
       return fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] }));
     },
     async () => fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] })),
