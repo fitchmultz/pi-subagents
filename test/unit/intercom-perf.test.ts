@@ -1305,7 +1305,7 @@ rl.on("line", (line) => {
             await next.disconnect().catch(() => undefined);
           },
         }),
-        /symlink/i,
+        { message: `Unsafe intercom socket directory: ${symlinkDir}` },
       );
       assert.equal(connectCalls, 0);
     },
