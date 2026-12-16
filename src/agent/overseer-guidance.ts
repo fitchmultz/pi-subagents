@@ -1,6 +1,6 @@
 import type { UserMessage } from "@earendil-works/pi-ai";
 import type { CustomMessageEntry, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { isInboundEntry } from "../pi-intercom/inbound-record.ts";
+import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
 import type { Launch } from "./contracts.ts";
@@ -28,12 +28,9 @@ function parentCustomText(
   if (entry.customType === OVERSEER_CORRECTION) {
     return takeCorrection(entry, corrections);
   }
-  const details: unknown = entry.details;
-  return entry.customType === "intercom_message" &&
-    isInboundEntry(details) &&
-    details.from.rootSessionId === owner &&
-    details.from.parentSessionId === undefined
-    ? details.message.content.text
+  const peer = entry.customType === "intercom_message" ? readInboundEntry(entry) : undefined;
+  return peer?.from.rootSessionId === owner && peer.from.parentSessionId === undefined
+    ? peer.message.content.text
     : undefined;
 }
 

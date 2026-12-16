@@ -41,12 +41,58 @@ export function sameDirectory(a: string, b: string): boolean {
   }
 }
 
+function editDistance(target: string, name: string): number {
+  // One row of Levenshtein distances, updated left to right.
+  const row = Array.from({ length: target.length + 1 }, (_, i) => i);
+  let left = target.length;
+  for (let i = 0; i < name.length; i++) {
+    let diagonal = i;
+    for (const [j, above] of row.entries()) {
+      left =
+        j === 0
+          ? i + 1
+          : Math.min(above + 1, left + 1, diagonal + Number(name[i] !== target[j - 1]));
+      row[j] = left;
+      diagonal = above;
+    }
+  }
+  return left;
+}
+
+function missingCwdHint(cwd: string): string {
+  let missing = cwd;
+  let nearest = "";
+  try {
+    while (path.dirname(missing) !== missing) {
+      const parent = path.dirname(missing);
+      if (fs.statSync(parent, { throwIfNoEntry: false })?.isDirectory() === true) {
+        nearest = ` Nearest directory: ${parent}.`;
+        const target = path.basename(missing).toLowerCase();
+        const names = fs
+          .readdirSync(parent, { withFileTypes: true })
+          .filter((entry) => entry.isDirectory())
+          .map(({ name }) => ({ name, distance: editDistance(target, name.toLowerCase()) }))
+          .sort((a, b) =>
+            a.distance === b.distance ? a.name.localeCompare(b.name) : a.distance - b.distance,
+          )
+          .slice(0, 6)
+          .map(({ name }) => name);
+        return names.length > 0 ? `${nearest} Nearby directories: ${names.join(", ")}.` : nearest;
+      }
+      missing = parent;
+    }
+  } catch {
+    // An unreadable directory must not mask the original ENOENT.
+  }
+  return nearest;
+}
+
 function unavailableCwdError(error: unknown, cwd: string, label: string, hint: string): Error {
   const code = error instanceof Error && "code" in error ? error.code : undefined;
   const detail = error instanceof Error ? error.message : String(error);
   const problem =
     code === "ENOENT"
-      ? `${label} working directory does not exist: ${cwd}.`
+      ? `${label} working directory does not exist: ${cwd}.${missingCwdHint(cwd)}`
       : `${label} working directory is unavailable (${cwd}): ${detail}.`;
   return Object.assign(
     new Error(`${problem}${hint}`, { cause: error }),

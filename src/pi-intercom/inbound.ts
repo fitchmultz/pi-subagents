@@ -5,7 +5,6 @@ import type { InboundJournal } from "./inbound-journal.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { InboundMessageEntry } from "./runtime-types.ts";
 import type { Message, SessionInfo } from "./types.ts";
-import { formatAttachments } from "./message-format.ts";
 
 type Lifecycle = Readonly<
   Pick<IntercomLifecycle, "accepts" | "generation" | "deliveryMode" | "live" | "markActivity">
@@ -27,14 +26,6 @@ export class IntercomInbound {
   constructor(lifecycle: Lifecycle, owners: InboundOwners) {
     this.lifecycle = lifecycle;
     this.owners = owners;
-  }
-  private entry(from: SessionInfo, message: Message): InboundMessageEntry {
-    const attachments = message.content.attachments;
-    return {
-      from,
-      message,
-      bodyText: `${message.content.text}${attachments !== undefined && attachments.length > 0 ? formatAttachments(attachments) : ""}`,
-    };
   }
   private admit(entry: InboundMessageEntry, live: ExtensionContext, generation: number): void {
     const active = this.lifecycle.live(live, generation);
@@ -77,7 +68,7 @@ export class IntercomInbound {
     }
     // Peer metadata never grants user authority.
     const message = input.human ? { ...input, human: undefined } : input;
-    const entry = this.entry(from, message);
+    const entry = { from, message };
     if (!this.owners.journal.owns(entry)) {
       return;
     }

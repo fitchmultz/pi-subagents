@@ -17,6 +17,27 @@ import {
 } from "@earendil-works/pi-tui";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.ts";
 import { actionText } from "./tui-action.ts";
+import { isRecord, recordAt } from "./unknown.ts";
+
+function messageText({ content, customType, details }: Parameters<MessageRenderer>[0]): string {
+  const text =
+    typeof content === "string"
+      ? content
+      : content
+          .filter((block) => block.type === "text")
+          .map((block) => block.text)
+          .join("\n");
+  if (text !== "" || !isRecord(details)) {
+    return text;
+  }
+  if (customType === "agent-completion") {
+    const page = recordAt(details, "page");
+    return typeof page?.text === "string" ? page.text : text;
+  }
+  return customType === "intercom_message" && typeof details.bodyText === "string"
+    ? details.bodyText
+    : text;
+}
 
 function preview(
   content: Component,
@@ -91,13 +112,7 @@ export function createCompactMessageRenderers(
       const { outputPad } = options;
       const compactView: unknown = Reflect.get(options, "compactView");
       const nativeClick = compactView !== undefined;
-      const text =
-        typeof message.content === "string"
-          ? message.content
-          : message.content
-              .filter((block) => block.type === "text")
-              .map((block) => block.text)
-              .join("\n");
+      const text = messageText(message);
       const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
       const markdown = new Markdown(text, 0, 0, getMarkdownTheme(), {
         color: (line) => theme.fg("customMessageText", line),

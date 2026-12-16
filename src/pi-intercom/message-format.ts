@@ -12,6 +12,10 @@ export function formatAttachments(attachments: readonly Attachment[]): string {
     .join("");
 }
 
+export function formatMessageBody({ content }: Message): string {
+  return content.text + formatAttachments(content.attachments ?? []);
+}
+
 export function formatForwardedNoticeHeader(
   from: SessionInfo,
   message: Message,

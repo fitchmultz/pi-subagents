@@ -125,6 +125,22 @@ nodeDescribe("registerCompactMessages", () => {
     assert.equal(handlers.size, 0);
   });
 
+  nodeIt("prefers visible content and falls back to legacy journal text", async () => {
+    const { renderer } = await setupRenderer();
+    for (const [type, details] of [
+      ["intercom_message", { bodyText: "legacy body" }],
+      ["agent-completion", { page: { text: "legacy body" } }],
+    ] as const) {
+      const render = (content: string) =>
+        plainLines(
+          new CustomMessageComponent({ ...makeMessage(content, type), details }, renderer),
+        ).join("\n");
+      assert.match(render(""), /legacy body/);
+      assert.match(render("current body"), /current body/);
+      assert.doesNotMatch(render("current body"), /legacy body/);
+    }
+  });
+
   nodeIt(
     "toggles only the clicked message and clears stale overrides on global changes when compactView is undefined",
     async () => {

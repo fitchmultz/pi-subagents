@@ -11,6 +11,7 @@ import {
 import type { RemoteDevices } from "./devices.ts";
 import { toolError, toolText } from "./tool-arguments.ts";
 import { errorMessage } from "./validation.ts";
+import { formatMessageBody } from "./message-format.ts";
 type Journal = Readonly<Pick<InboundJournal, "entries" | "reconcileConsumed">>;
 type Devices = Readonly<Pick<RemoteDevices, "list">>;
 
@@ -67,7 +68,7 @@ export class IntercomInspection {
       const pending = this.journal.entries();
       const lines = pending.map(
         (entry) =>
-          `- ${entry.from.name === undefined || entry.from.name === "" ? entry.from.id : entry.from.name} [${entry.message.id}] (${entry.stage === "queued" ? "queued; not yet delivered to model" : "delivered to model queue; not yet consumed"})\n${entry.bodyText}`,
+          `- ${entry.from.name === undefined || entry.from.name === "" ? entry.from.id : entry.from.name} [${entry.message.id}] (${entry.stage === "queued" ? "queued; not yet delivered to model" : "delivered to model queue; not yet consumed"})\n${formatMessageBody(entry.message)}`,
       );
       const text =
         pending.length > 0

@@ -710,6 +710,32 @@ nodeTest(
   },
 );
 
+nodeTest("completion journals store the output once and retain the next byte cursor", (t) => {
+  const base = makeTempDir(t, "completion-page-");
+  const sessionManager = SessionManager.inMemory(base);
+  const launch = makeLaunch(base, sessionManager.getSessionId(), "paged", base);
+  writeResult(base, launch, "completed");
+  const output = "only-once\n" + "雪".repeat(12000);
+  fs.writeFileSync(path.join(runDirectory(base, launch.id), "output.txt"), output);
+  const [notice] = notifications({ sessionManager }, base, launch.owner).notices;
+  assert.ok(notice);
+  const { customType, content, details } = notice.message;
+  const id = sessionManager.appendCustomMessageEntry(customType, content, true, details);
+  const entry = sessionManager.getEntry(id);
+  assert.ok(entry?.type === "custom_message" && typeof entry.content === "string");
+  assert.equal(JSON.stringify(entry).split("only-once").length, 2);
+  const page = recordAt(entry.details, "page");
+  assert.equal(page?.offset, 0);
+  assert.equal(page.size, Buffer.byteLength(output));
+  assert.equal(page.nextOffset, 32767);
+  assert.ok(
+    entry.content.includes(
+      `${output.slice(0, 10929)}\n[More output: agent_runs inspect id=paged offset=32767;`,
+    ),
+  );
+  assert.equal(notifications({ sessionManager }, base, launch.owner).notices.length, 0);
+});
+
 nodeTest(
   "2E(b): deliver() always delivers completions, escalations, and Overseer notes via steer",
   async (t) => {

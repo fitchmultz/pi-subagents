@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import { basename } from "node:path";
 import type { Completion } from "../../agent/notifications.ts";
 import {
-  formatAttachments,
+  formatMessageBody,
   formatForwardedNoticeHeader,
   normalizeLine,
 } from "../message-format.ts";
@@ -37,7 +37,7 @@ export function formatExternalInboundMessage(
   message: Message,
   options: { readonly replyTarget?: string | undefined } = {},
 ): string {
-  const body = `${message.content.text}${formatAttachments(message.content.attachments ?? [])}`;
+  const body = formatMessageBody(message);
   const forwarded = formatForwardedNoticeHeader(from, message);
   if (forwarded !== undefined) {
     return `${forwarded}\n\n${body}`;

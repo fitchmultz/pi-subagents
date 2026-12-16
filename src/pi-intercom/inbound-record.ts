@@ -1,10 +1,11 @@
+import { readMessageText } from "../shared/message-text.ts";
 import { isMessage, isSessionRegistration, type Message } from "./types.ts";
 import type {
   InboundCheckpoint,
   InboundMessageEntry,
   PendingInboundMessage,
 } from "./runtime-types.ts";
-import { finiteNumber, isRecord } from "./validation.ts";
+import { finiteNumber, isRecord, nonNegativeInteger } from "./validation.ts";
 
 export function publicationMetadata(message: Message): Pick<Message, "guard" | "replyHint"> {
   return {
@@ -40,7 +41,7 @@ function isJournalMessage(value: unknown, sender: string): value is Message {
     ? isLocalJournalMessage(value)
     : isMessage(value);
 }
-export function isInboundEntry(value: unknown): value is InboundMessageEntry {
+function isInboundEntry(value: unknown): value is InboundMessageEntry {
   if (!isRecord(value) || !isRecord(value.from) || typeof value.from.id !== "string") {
     return false;
   }
@@ -48,9 +49,43 @@ export function isInboundEntry(value: unknown): value is InboundMessageEntry {
   return (
     isSessionRegistration(value.from) &&
     isJournalMessage(value.message, sender) &&
-    typeof value.bodyText === "string"
+    (value.bodyText === undefined || typeof value.bodyText === "string")
   );
 }
+
+/** Visible messages keep the transport metadata, but only the checkpoint needs attachments. */
+export function readInboundEntry({
+  content,
+  details,
+}: {
+  content: unknown;
+  details?: unknown;
+}): InboundMessageEntry | undefined {
+  if (!isRecord(details) || !isRecord(details.message)) {
+    return;
+  }
+  const text = readMessageText(content, details);
+  const entry =
+    text === undefined
+      ? details
+      : { from: details.from, message: { ...details.message, content: { text } } };
+  return isInboundEntry(entry) ? entry : undefined;
+}
+
+export function inboundBodyText(content: unknown, details: unknown): string | undefined {
+  if (!isRecord(details)) {
+    return;
+  }
+  if (
+    typeof content === "string" &&
+    nonNegativeInteger(details.textStart) &&
+    details.textStart <= content.length
+  ) {
+    return content.slice(details.textStart);
+  }
+  return typeof details.bodyText === "string" ? details.bodyText : undefined;
+}
+
 function isPendingInbound(value: unknown): value is PendingInboundMessage {
   if (!isRecord(value)) {
     return false;

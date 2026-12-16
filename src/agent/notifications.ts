@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { completionReceipts, escalationReceipts, noteReceipts } from "./receipts.ts";
 import { readOutputPage } from "../shared/output-page.ts";
+import { textSpan } from "../shared/message-text.ts";
 import { journalStamp } from "../shared/native-journal.ts";
 import { errorMessage, isRecord } from "../shared/unknown.ts";
 import {
@@ -208,20 +209,27 @@ function notification(base: string, launch: Launch, result: Result): Completion 
   const live = activeOverseer(base, launch);
   const hint = judgeUnavailableHint(base, launch, live);
   const review = finalNotesHint(base, launch, live);
+  const header = `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n`;
   return {
     owner: launch.owner,
     id: launch.id,
     message: {
       customType: "agent-completion",
       display: true,
-      content: `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n${page?.text ?? ""}${more}${hint}${review}`,
+      content: `${header}${page?.text ?? ""}${more}${hint}${review}`,
       details: {
         owner: launch.owner,
         id: launch.id,
         completed: true,
         result: withoutContributions(result),
         outputFile: file,
-        page,
+        // File cursors are bytes; the output span indexes the displayed JS string.
+        page: page && {
+          offset: page.offset,
+          nextOffset: page.nextOffset,
+          size: page.size,
+          ...textSpan(header, page.text),
+        },
       },
     },
   };
