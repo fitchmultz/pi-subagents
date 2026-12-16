@@ -307,7 +307,6 @@ const deferred = [
   "agent/launch.ts",
   "agent/run-controls.ts",
   "agent/overseer-parent-skeptic.ts",
-  "agent/saved.ts",
   "agent/shutdown.ts",
   "pi-intercom/outbound.ts",
   "pi-intercom/inspection.ts",

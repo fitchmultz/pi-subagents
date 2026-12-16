@@ -59,12 +59,8 @@ const agentModules = {
   launch: lazyModule(() => import("./launch.ts")),
   notifications: lazyModule(() => import("./notifications.ts")),
   overseerParentSkeptic: lazyModule(() => import("./overseer-parent-skeptic.ts")),
-  process: lazyModule(() => import("./process.ts")),
   runControls: lazyModule(() => import("./run-controls.ts")),
-  saved: lazyModule(() => import("./saved.ts")),
   shutdown: lazyModule(() => import("./shutdown.ts")),
-  storage: lazyModule(() => import("./storage.ts")),
-  view: lazyModule(() => import("./view.ts")),
 };
 
 const tuiAgentModules = {
@@ -497,66 +493,6 @@ class AgentRuntime {
         }
       : undefined;
   }
-  private async continueSaved(
-    input: RunsInput & { id: string },
-    context: ExtensionContext,
-    signal: AbortSignal,
-  ) {
-    if (input.prompt === undefined) {
-      throw new Error("continue requires the entire new prompt.");
-    }
-    const [
-      { ensureActor },
-      { savedContinuation },
-      { continuationThinkingDiagnostics },
-      { enqueue },
-      { renderReceipt },
-      { executionCwd, resolveDelegatedCwd },
-    ] = await Promise.all([
-      agentModules.process(),
-      agentModules.saved(),
-      agentModules.launch(),
-      agentModules.storage(),
-      agentModules.view(),
-      agentModules.cwd(),
-    ]);
-    const cwd =
-      input.cwd !== undefined
-        ? resolveDelegatedCwd(executionCwd(this.pi, context), input.cwd, "Continuation")
-        : undefined;
-    const { launch, kind, previousThinking } = await savedContinuation({
-      signal,
-      id: input.id,
-      prompt: input.prompt,
-      cwd,
-      readOnly: input.readOnly,
-      thinking: input.thinking,
-      persistent: input.persistent,
-      overseer: this.activeOverseerLaunch(),
-      context,
-      base: this.base,
-      agentDir: this.binding.agentDir,
-    });
-    if (kind === "created") {
-      signal.throwIfAborted();
-      enqueue(this.base, launch, { action: "run" });
-      await ensureActor(this.base, launch, this.shutdown.signal);
-    }
-    const diagnostics =
-      kind === "created" && previousThinking !== undefined
-        ? continuationThinkingDiagnostics({
-            provider: launch.provider,
-            modelId: launch.model,
-            previousThinking,
-            nextThinking: input.thinking,
-            ctx: context,
-          })
-        : [];
-    return renderReceipt(this.base, launch, this.ctx, {
-      receipt: kind === "created" ? "continuation" : "existing-successor",
-      ...(diagnostics.length > 0 ? { diagnostics } : {}),
-    });
-  }
   private async runs(input: RunsInput, signal: AbortSignal | undefined, context: ExtensionContext) {
     signal?.throwIfAborted();
     await this.awaitAttachment();
@@ -579,8 +515,6 @@ class AgentRuntime {
         standingRules: () => this.overseer.currentStandingRules,
         scanCompletions: () => this.completion?.scan(),
         report: (message) => this.reporter.report(undefined, message),
-        continueSaved: (savedInput, preparation) =>
-          this.continueSaved(savedInput, context, preparation),
       },
       input,
       signal,

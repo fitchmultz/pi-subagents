@@ -105,7 +105,7 @@ nodeTest("broker release ordering is numeric and follows semver prerelease prece
 });
 
 nodeTest(
-  "legacy PID alias to a real Linux thread cannot be a broker process",
+  "PID alias to a real Linux thread cannot be a broker process",
   { skip: process.platform !== "linux" },
   async () => {
     const dir = pidDir;
@@ -131,9 +131,10 @@ nodeTest(
       assert.equal(identity.tgid, process.pid);
       assert.notEqual(identity.tid, process.pid);
       process.kill(identity.tid, 0); // Native signal-0 succeeds for this non-process TID.
-      writeFileSync(pidPath, String(identity.tid));
+      const record = `${identity.tid}\nversion ${brokerPackageVersion()}\n`;
+      writeFileSync(pidPath, record);
       await stopUnhealthyBrokerBeforeSpawn();
-      assert.equal(readFileSync(pidPath, "utf8"), String(identity.tid));
+      assert.equal(readFileSync(pidPath, "utf8"), record);
       process.kill(identity.tid, 0); // Guard neither signals nor removes the alias.
     } finally {
       const exited = once(worker, "exit");
@@ -143,19 +144,6 @@ nodeTest(
     }
   },
 );
-
-nodeTest("legacy numeric live process remains ambiguous and blocking", async () => {
-  const dir = pidDir;
-  fs.mkdirSync(dir, { recursive: true });
-  const pidPath = path.join(dir, "broker.pid");
-  try {
-    writeFileSync(pidPath, String(process.pid));
-    await assert.rejects(stopUnhealthyBrokerBeforeSpawn(), /refusing to spawn a second broker/);
-    assert.equal(readFileSync(pidPath, "utf8"), String(process.pid));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
 
 nodeTest("an unreadable broker PID record cannot authorize another broker", async () => {
   fs.mkdirSync(pidDir, { recursive: true });
@@ -180,7 +168,6 @@ nodeTest(
     const pidPath = path.join(dir, "broker.pid");
     try {
       const record = brokerPidRecord();
-      assert.equal(Number.parseInt(record, 10), process.pid, "legacy reader compatibility");
       const [pid, line] = record.trim().split("\n");
       assert.ok(pid !== undefined && line !== undefined, "expected a pid line and identity line");
       const [version, boot, namespace, clock, start] = line.split(" ");
@@ -397,7 +384,7 @@ nodeTest(
   },
 );
 
-nodeTest("upgrade receipt identifies the newer running owner", async () => {
+nodeTest("upgrade requires a valid owner version and reports a newer running owner", async () => {
   const currentVersion = brokerPackageVersion();
   const [major = "0"] = currentVersion.split(".");
   const newerVersion = `${String(Number(major) + 1)}.0.0`;
@@ -410,10 +397,12 @@ nodeTest("upgrade receipt identifies the newer running owner", async () => {
   try {
     await once(child.stdout, "data");
     const file = path.join(pidDir, "broker.pid");
-    writeFileSync(
-      file,
-      readFileSync(file, "utf8").replace(/^version .*$/m, `version ${newerVersion}`),
-    );
+    const record = readFileSync(file, "utf8");
+    for (const invalid of ["", "version malformed", "version 0.52.130\nversion 0.52.131"]) {
+      writeFileSync(file, record.replace(/^version .*$/m, invalid));
+      await assert.rejects(upgradeRunningBroker(), /ownership is uncertain; refusing takeover/);
+    }
+    writeFileSync(file, record.replace(/^version .*$/m, `version ${newerVersion}`));
     assert.deepEqual(await upgradeRunningBroker(), {
       status: "up-to-date",
       version: newerVersion,
@@ -424,12 +413,6 @@ nodeTest("upgrade receipt identifies the newer running owner", async () => {
     child.kill("SIGTERM");
     await exited;
   }
-});
-
-nodeTest("getBrokerLaunchSpec maps the legacy tsx default to native Node", () => {
-  const spec = getBrokerLaunchSpec("/repo/broker.ts", "npx", ["--no-install", "tsx"]);
-  assert.equal(spec.command, process.execPath);
-  assert.deepEqual(spec.args, ["/repo/broker.ts"]);
 });
 
 nodeTest("getBrokerLaunchSpec uses custom broker command", () => {
@@ -456,7 +439,7 @@ nodeTest("spawn guard fails loud instead of killing a live unhealthy broker PID"
   });
 
   try {
-    writeFileSync(pidPath, "12345");
+    writeFileSync(pidPath, `12345\nversion ${brokerPackageVersion()}\n`);
     await assert.rejects(
       () => stopUnhealthyBrokerBeforeSpawn(),
       /refusing to spawn a second broker/,

@@ -2,26 +2,8 @@ import { hash } from "node:crypto";
 import * as fs from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
-import { getPiAgentDir } from "../agent-dir.ts";
 
 const MAX_UNIX_SOCKET_PATH_BYTES = 100;
-
-function agentDigest(agentDir: string, uid?: number): string {
-  return hash("sha256", uid === undefined ? agentDir : `${uid}:${agentDir}`, "hex").slice(0, 16);
-}
-
-/** Old agent-directory namespaces are inspected for migration, never used for routing. */
-export function getPreviousBrokerSocketPaths(): readonly string[] {
-  const agentDir = getPiAgentDir();
-  const suffix = `pi-intercom-${agentDigest(agentDir, process.getuid?.())}`;
-  const preferred = join(tmpdir(), suffix, "broker.sock");
-  return [
-    Buffer.byteLength(preferred) <= MAX_UNIX_SOCKET_PATH_BYTES
-      ? preferred
-      : join("/tmp", suffix, "broker.sock"),
-    join(tmpdir(), `pi-intercom-${agentDigest(agentDir)}.sock`),
-  ];
-}
 
 export function isOwnedBrokerSocket(socketPath: string): boolean {
   try {

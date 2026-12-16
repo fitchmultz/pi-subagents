@@ -1,20 +1,27 @@
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
-import { runNativePhase } from "../support/single-agent-runtime.ts";
+import { loadSDK } from "../../src/agent/host.ts";
+import { runNativePhase, sdk } from "../support/single-agent-runtime.ts";
+
+const canPark = typeof (await loadSDK(sdk)).writeWorkingSession === "function";
+if (process.env.PI_COMPAT_HOST === "fork") {
+  assert.ok(canPark, "the qualified fork saves working sessions");
+}
 
 for (const phase of [
   "park",
-  "park-pruned",
+  ...(canPark ? ["park-pruned", "park-sdk-outcome", "park-failed"] : []),
   "park-wake-outcome",
-  "park-sdk-outcome",
   "park-shells",
-  "park-failed",
   "park-command",
   "dropped-hints",
 ]) {
   nodeTest(`single-agent native ${phase}`, { timeout: 60000 }, async () => {
-    const stderr = await runNativePhase(phase);
-    if (phase === "park-wake-outcome" || phase === "park-sdk-outcome") {
+    // On hosts without working sessions, exercise the resident fallback once through
+    // the selected SDK symlink, retaining the no-spurious-wake assertion.
+    const fixture = !canPark && phase === "park" ? "park-sdk-outcome" : phase;
+    const stderr = await runNativePhase(fixture);
+    if (fixture === "park-wake-outcome" || fixture === "park-sdk-outcome") {
       assert.doesNotMatch(
         stderr,
         /Agent wake:/,

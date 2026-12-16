@@ -241,15 +241,7 @@ export function normalizeSessionInfo(value: unknown): SessionInfo | null {
     return null;
   }
   const id = value.id;
-  const { topics: _topics, subscriptions: _subscriptions, ...clean } = value;
-  if (isSessionRegistration(clean)) {
-    return { ...clean, id };
-  }
-  if (!("projectId" in clean)) {
-    return null;
-  }
-  const { projectId: _projectId, ...withoutProjectId } = clean;
-  return isSessionRegistration(withoutProjectId) ? { ...withoutProjectId, id } : null;
+  return isSessionRegistration(value) ? { ...value, id } : null;
 }
 
 export interface SendResult {

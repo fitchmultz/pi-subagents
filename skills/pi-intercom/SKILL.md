@@ -111,8 +111,6 @@ context. Use ordinary run completion for delegated handoff, not duplicate sends.
 
 If a target disappears, list again.
 
-Old agent-directory brokers may coexist during migration; updated sessions use
-the same-user broker. Do not kill another broker or change runtime configuration
-to force discovery. Only intercom-connected eligible sessions appear, not all
+Only eligible sessions connected to the same-user broker appear, not all
 open Pi processes. See [local messaging](../../docs/intercom.md) for broker and
 persistence contracts.

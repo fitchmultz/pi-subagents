@@ -436,8 +436,7 @@ export const commandSchema = union([
     {
       ...commandBaseFields,
       action: lit("stop"),
-      // Historical unbound Stops parse but cannot target any current actor.
-      actorToken: opt(str()),
+      actorToken: str(),
     },
     { open: true },
   ),
@@ -460,7 +459,7 @@ export type Waiting = Static<typeof waitingSchema>;
 export const parkedSchema = obj(
   {
     token: str(),
-    cwd: opt(str({ minLength: 1 })),
+    cwd: str({ minLength: 1 }),
     state: str(),
     digest: str(),
     sessionId: str(),

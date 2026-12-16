@@ -33,9 +33,41 @@ jobs:
       official-version: ${{ needs.plan.outputs.official-version }}
       fork-ref: ${{ needs.plan.outputs.fork-ref }}
 
-  checks:
-    needs: [plan, prepare]
+  coverage:
+    needs: plan
     if: needs.plan.outputs.release == 'true'
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    runs-on: ubuntu-latest
+    outputs:
+      covered: ${{ steps.evidence.outputs.covered }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ">=24.22.3 <25"
+          package-manager-cache: false
+      - id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REF: ${{ needs.plan.outputs.source }}
+          RELEASE_SOURCE: ${{ needs.plan.outputs.release-source }}
+          OFFICIAL_VERSION: ${{ needs.plan.outputs.official-version }}
+          FORK_REF: ${{ needs.plan.outputs.fork-ref }}
+          AUTOMATION_REF: ${{ needs.plan.outputs.automation-ref }}
+        run: |
+          result=$(node .github/scripts/release-coverage.mjs)
+          jq -r .reason <<< "$result"
+          echo "covered=$(jq -r .covered <<< "$result")" >> "$GITHUB_OUTPUT"
+
+  checks:
+    needs: [plan, prepare, coverage]
+    if: needs.plan.outputs.release == 'true' && needs.coverage.outputs.covered != 'true'
     permissions:
       actions: read
       contents: read
@@ -50,8 +82,11 @@ jobs:
 
   qualification:
     name: Release qualification
-    needs: [plan, prepare, checks]
-    if: needs.plan.outputs.release == 'true'
+    needs: [plan, prepare, coverage, checks]
+    if: >-
+      !cancelled() && needs.plan.outputs.release == 'true' && needs.prepare.result == 'success' &&
+      needs.coverage.result == 'success' && (needs.checks.result == 'success' ||
+      (needs.coverage.outputs.covered == 'true' && needs.checks.result == 'skipped'))
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -76,6 +111,30 @@ jobs:
         with:
           name: npm-fork-host-${{ needs.plan.outputs.source }}
           path: ${{ runner.temp }}/fork-package
+      - if: needs.coverage.outputs.covered == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.source }}
+          path: extension
+          persist-credentials: false
+      - name: Verify and exercise the retained release package on both hosts
+        if: needs.coverage.outputs.covered == 'true'
+        env:
+          SOURCE_REF: ${{ needs.plan.outputs.source }}
+          RELEASE_SOURCE: ${{ needs.plan.outputs.release-source }}
+          OFFICIAL_VERSION: ${{ needs.plan.outputs.official-version }}
+          PI_FORK_REF: ${{ needs.plan.outputs.fork-ref }}
+          PI_RELEASE_CANDIDATE: ${{ runner.temp }}/npm-candidate
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$(git -C extension rev-parse HEAD)" = "$SOURCE_REF"
+          node automation/scripts/npm-release.mjs verify \
+            --artifact "$PI_RELEASE_CANDIDATE" --source-ref "$SOURCE_REF" \
+            --release-source "$RELEASE_SOURCE" --official-version "$OFFICIAL_VERSION" --fork-ref "$PI_FORK_REF"
+          PM="$(node -p 'require("./automation/package.json").packageManager')"
+          npm exec --yes --package="$PM" -- npm install --global "$PM"
+          node extension/.github/scripts/ci-host.mjs official "$OFFICIAL_VERSION" automation extension --phase sanity
+          node extension/.github/scripts/ci-host.mjs fork "$RUNNER_TEMP/fork-package" automation extension --phase sanity
       - name: Bind package qualification to the retained candidate
         env:
           SOURCE_REF: ${{ needs.plan.outputs.source }}

@@ -1279,27 +1279,3 @@ nodeTest(
     );
   },
 );
-
-nodeTest(
-  "historical agent-inspection-receipt entries on disk still suppress redelivery",
-  async (t) => {
-    const h = await fixture(t);
-    const base = path.join(h.launch.cwd, "runs");
-    write(path.join(base, h.launch.id, "launch.json"), h.launch);
-    write(path.join(base, h.launch.id, "result.json"), {
-      id: h.launch.id,
-      owner: h.launch.owner,
-      status: "completed",
-      endedAt: Date.now(),
-    });
-    const receiptId = h.manager.appendCustomEntry("agent-inspection-receipt", {
-      version: 1,
-      owner: h.launch.owner,
-      id: h.launch.id,
-      completed: true,
-      entryId: "legacy-tool-result",
-    });
-    assert.equal(published(h.context, h.launch), receiptId);
-    assert.deepEqual(notifications(h.context, base, h.launch.owner).notices, []);
-  },
-);

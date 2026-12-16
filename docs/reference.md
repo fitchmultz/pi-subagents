@@ -184,9 +184,7 @@ only if an actor is still running. With no live actor, a mismatched prompt is
 refused and nothing will restart automatically. A missing queued command or
 ambiguous process claim requires inspection rather than automatic replay. If the prompt
 was lost from context, read its exact value from `launch.json` beside the run's
-reported `outputFile`; do not reconstruct or paraphrase it. For adopted legacy
-runs, retry using the canonical run ID returned by the existing-successor receipt,
-not the retired legacy handle.
+reported `outputFile`; do not reconstruct or paraphrase it.
 Cancellation before delegation preparation starts refuses the delegation.
 Cancellation during preparation is checked after the launch and Run command are
 saved: the actor is not started, and the same exact-prompt retry can start that
@@ -621,13 +619,6 @@ relative symlinks to complete, private `.data` files beside them. Keep the entir
 run directory, including those backing files and relative links, when backing up
 or moving saved state; they are not disposable staging files. Existing regular
 records remain readable and are never replaced by a competing exclusive writer.
-
-Finish in-flight work before migrating from the old workflow engine. Preserve the
-prior package, native sessions, and durable state for rollback. Old profile files
-are left untouched but no longer configure delegation. Chain/fanout orchestration,
-acceptance loops, profile administration, canned output paths, custom workflow
-UI, and durable supervisor-question revival are retired, not silently translated
-into ordinary messaging.
 
 No package update implicitly grants deployment, publication, a global model/auth
 change, or permission to restart a live bridge. Remote messaging requires the

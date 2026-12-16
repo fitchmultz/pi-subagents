@@ -6,38 +6,20 @@ import type { Projection } from "../shared/json-projection.ts";
 import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 
-const inspectionReceipt = "agent-inspection-receipt";
-
-const detailFields = new Set(["version", "owner", "id", "completed", "receivedResult"]);
-function detailsProjection(
-  details: readonly (string | number)[],
-  customType?: unknown,
-): boolean | number {
-  if (details[0] !== "details" && !(details[0] === "data" && customType === inspectionReceipt)) {
-    return false;
-  }
-  if (details.length === 1) {
-    return true;
-  }
-  return details.length === 2 && detailFields.has(String(details[1])) ? 4096 : false;
-}
-const receiptProjection: Projection = (keys, root) => {
+const detailFields = new Set(["owner", "id", "completed"]);
+const receiptProjection: Projection = (keys) => {
   if (keys.length === 0) {
     return true;
   }
-  if (["type", "id", "customType", "version"].includes(String(keys[0]))) {
-    return keys.length === 1 ? 4096 : false;
+  if (keys[0] === "details") {
+    if (keys.length === 1) {
+      return true;
+    }
+    return keys.length === 2 && detailFields.has(String(keys[1])) ? 4096 : false;
   }
-  if (keys[0] !== "message") {
-    return detailsProjection(keys, root?.customType);
-  }
-  if (keys.length === 1) {
-    return true;
-  }
-  if (["role", "toolName", "isError"].includes(String(keys[1]))) {
-    return keys.length === 2 ? 4096 : false;
-  }
-  return detailsProjection(keys.slice(1));
+  return keys.length === 1 && ["type", "id", "customType", "version"].includes(String(keys[0]))
+    ? 4096
+    : false;
 };
 
 interface ReceiptIndex {
@@ -50,31 +32,11 @@ interface ReceiptIndex {
 const indexes = new Map<string, ReceiptIndex>();
 type Prefix = Pick<ReceiptIndex, "end" | "entries" | "completions">;
 
-function toolCompletion(message: unknown): unknown {
-  return isRecord(message) &&
-    message.role === "toolResult" &&
-    (message.toolName === "delegate" || message.toolName === "agent_runs") &&
-    isRecord(message.details) &&
-    message.details.receivedResult === true
-    ? message.details
-    : undefined;
-}
-function completionDetails(entry: UnknownRecord): unknown {
-  if (
-    entry.type === "custom" &&
-    entry.customType === inspectionReceipt &&
-    isRecord(entry.data) &&
-    entry.data.version === 1
-  ) {
-    return entry.data;
-  }
-  if (entry.type === "custom_message" && entry.customType === "agent-completion") {
-    return entry.details;
-  }
-  return entry.type === "message" ? toolCompletion(entry.message) : undefined;
-}
 function recordCompletionReceipt(journal: Prefix, owner: string, entry: UnknownRecord): void {
-  const details = completionDetails(entry);
+  if (entry.type !== "custom_message" || entry.customType !== "agent-completion") {
+    return;
+  }
+  const { details } = entry;
   if (
     isRecord(details) &&
     details.owner === owner &&

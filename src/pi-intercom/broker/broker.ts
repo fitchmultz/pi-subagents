@@ -2,7 +2,6 @@ import net from "net";
 import { chmodSync, rmSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { once } from "node:events";
-import { readChildProcessIdentity } from "../../shared/post-exit-stdio-guard.ts";
 import { brokerPackageVersion, compareVersions, isBrokerVersion } from "./version.ts";
 import { prepareHandoff, sendParked } from "./handoff.ts";
 import { join } from "path";
@@ -21,7 +20,6 @@ import {
   takeoverOwner,
   upgradeRunningBroker,
   waitForBroker,
-  waitForOwnerExit,
 } from "./spawn.ts";
 import { acquireSpawnClaim } from "./spawn-claim.ts";
 import { LastMessageRelay } from "./last.ts";
@@ -58,28 +56,6 @@ function resolvedWorkingOnUpdatedAt(
     return Date.now();
   }
   return undefined;
-}
-
-async function publishWithoutHandoff(
-  publication: BrokerPublication,
-  previous?: Awaited<ReturnType<typeof takeoverOwner>>,
-): Promise<void> {
-  if (previous === undefined) {
-    publication.publish();
-    return;
-  }
-  const confirmed = await takeoverOwner(previous.pid);
-  if (confirmed.identity !== previous.identity || confirmed.version !== undefined) {
-    throw new Error("Broker changed before legacy upgrade");
-  }
-  if (readChildProcessIdentity(previous.pid) !== previous.identity) {
-    throw new Error("Legacy broker identity changed before shutdown");
-  }
-  process.kill(previous.pid, "SIGTERM");
-  if (!(await waitForOwnerExit(previous, 5000))) {
-    throw new Error("Legacy broker has not exited; refusing to publish");
-  }
-  publication.publish();
 }
 
 function upgradeCandidatePid(msg: UnknownRecord): number {
@@ -234,13 +210,13 @@ class IntercomBroker {
     try {
       chmodSync(path, 0o600);
       this.publication = new BrokerPublication(PID_PATH, this.socketPath, path);
-      if (previous?.version !== undefined) {
+      if (previous !== undefined) {
         await prepareHandoff(this.sessions, candidate, this.publication, previous);
         for (const id of this.sessions.keys()) {
           this.indexSessionId(id);
         }
       } else {
-        await publishWithoutHandoff(this.publication, previous);
+        this.publication.publish();
       }
     } catch (error) {
       for (const socket of this.sockets) {

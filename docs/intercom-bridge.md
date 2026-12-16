@@ -96,11 +96,9 @@ be owned 0700 and be symlink-free. Example:
 
 The optional owned 0600 `wake.envFile` contains `GROK_WAKE_WEBHOOK_URL` (HTTPS,
 no URL credentials/fragment) and `GROK_WAKE_WEBHOOK_KEY`. Wake requires durable
-`stateDir`. Omit wake for a polling-only client. Omit `stateDir` only for legacy
+`stateDir`. Omit wake for a polling-only client. Omit `stateDir` only for
 volatile messaging: 256 messages / 4 MiB, no cold presence or wake recovery.
-The retired client `launch` key is accepted but ignored, with one metadata warning
-per configuration load. Its paths and policies are not read or executed and it
-grants no capability; remove it when convenient. Other unknown fields still fail
+The client `launch` key is ignored. Other unknown fields still fail
 closed, with a bounded, control-free field name in the diagnostic. No credentials
 or configuration files are automatically rewritten.
 
@@ -122,8 +120,8 @@ KeepAlive restarts a terminated helper; boot out the service to stay stopped.
 
 Ordinary session startup and durable presence read `brokerCommand` and `brokerArgs`
 from `<PI_CODING_AGENT_DIR>/intercom/config.json` and start a missing broker. When
-`brokerCommand` resolves to `process.execPath`, they upgrade an older **versioned**
-broker (0.52.88 and later) in place once its PID record proves native identity;
+`brokerCommand` resolves to `process.execPath`, they upgrade an older broker
+in place once its PID record proves native identity and version;
 custom `brokerCommand` launchers attach with a warning until `--upgrade` is run.
 Because the successor binds `c<pid>`, receives parked children and queued messages,
 and atomically renames onto `broker.sock` before `{ type: "reconnect" }` is sent,
@@ -136,12 +134,10 @@ Termux coreutils `mv --exchange --no-copy` to swap each endpoint atomically,
 keeping the original inode for rollback. Both brokers need this support for
 the first live exchange; an older Android broker can also exit normally when idle.
 
-Startup leaves a pre-version broker (0.52.87 and earlier) running. It cannot transfer
-parked children or queued messages. Drain that work first, then explicitly run
-`node dist/pi-intercom/broker/broker.js --upgrade` (which honors `intercom/config.json`'s
-`brokerCommand` and `brokerArgs`). This command also upgrades older versioned brokers
-without starting an idle broker. Its JSON receipt reports `upgraded`, `up-to-date`,
-or `not-running`. Legacy volatile messaging does not start a broker.
+Run `node dist/pi-intercom/broker/broker.js --upgrade` to upgrade a running
+broker with the configured `brokerCommand` and `brokerArgs`. Its JSON receipt
+reports `upgraded`, `up-to-date`, or `not-running`. Neither this command nor
+volatile messaging starts a missing broker.
 
 ## Protocol and maintained client
 

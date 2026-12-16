@@ -1995,49 +1995,6 @@ cat
   );
 
   nodeIt(
-    "normalizes legacy pre-V2 escalation payloads without suppressing structural pauses when judge is off",
-    async (t) => {
-      const repo = initGitRepo(t);
-      const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-legacy-esc-"));
-      t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-      const launch = makeLaunch(base, repo, { overseer: { enabled: true, judge: "off" } });
-      const dir = runDirectory(base, launch.id);
-      fs.writeFileSync(path.join(dir, "launch.json"), JSON.stringify(launch));
-      const file = path.join(dir, "escalation.json");
-      fs.writeFileSync(
-        file,
-        JSON.stringify({
-          id: "esc-legacy-1",
-          runId: launch.id,
-          owner: launch.owner,
-          at: 123,
-          strikes: 2,
-          kind: "scope_violation",
-          summary: "Edited README.md outside scope",
-          changedFiles: ["README.md"],
-          diffExcerpt: "+change",
-          diffDigest: "abc123",
-          since: "approval",
-        }),
-      );
-      const parsed = readEscalation(file);
-      assert.ok(parsed !== undefined);
-      assert.equal(parsed.pauseNumber, 2);
-      assert.equal(parsed.kind, "final_diff");
-      assert.equal(parsed.since, "checkpoint");
-      assert.deepEqual(parsed.changedFiles, ["README.md"]);
-
-      const native = await createNativeSessionFixture({ cwd: repo, agentDir: base });
-      t.after(async () => {
-        await native.dispose();
-      });
-      const rec = notifications(native.context, base, launch.owner);
-      assert.equal(rec.notices.length, 1);
-      assert.equal(rec.notices[0]?.message.customType, "agent-escalation");
-    },
-  );
-
-  nodeIt(
     "defaults structuralCheckpoints to false: skips shape_check and clean final_diff, pausing only on grounded blocking skeptic findings",
     async (t) => {
       const repo = initGitRepo(t);
@@ -2200,7 +2157,7 @@ cat
   );
 
   nodeIt(
-    "activeOverseer preserves launch.overseer.structuralCheckpoints when pre-upgrade overseer.json omits it, and judgeUnavailableHint reflects the active mode",
+    "live structuralCheckpoints overrides the launch and judgeUnavailableHint reflects the active mode",
     async (t) => {
       const repo = initGitRepo(t);
       const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-compat-"));
@@ -2213,16 +2170,6 @@ cat
         id: "run-default",
         overseer: { enabled: true, judge: "auto" },
       });
-
-      // Pre-upgrade overseer.json without structuralCheckpoints must not wipe launch.overseer.structuralCheckpoints: true.
-      write(path.join(base, OVERSEER_STATE_FILE), {
-        version: 1,
-        enabled: true,
-        judge: "auto",
-        updatedAt: Date.now(),
-      });
-      assert.equal(activeOverseer(base, launchStructural).structuralCheckpoints, true);
-      assert.equal(activeOverseer(base, launchDefault).structuralCheckpoints, false);
 
       // Explicit live structuralCheckpoints: false overrides launch.overseer.structuralCheckpoints: true.
       writeLiveOverseer(base, { enabled: true, judge: "auto", structuralCheckpoints: false });

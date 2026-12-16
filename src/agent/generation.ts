@@ -18,7 +18,6 @@ import { read, safeId, write } from "./storage.ts";
  */
 export interface GenerationEvidence {
   readonly token: string | undefined;
-  readonly lastReadyToken: string | undefined;
   /** This exact generation published native readiness. */
   readonly ready: boolean;
   /** Parking preparation started; a launcher waits for exit or a removed marker. */
@@ -78,7 +77,6 @@ export function generation(
   const lastReadyToken = readyToken(dir);
   return {
     token,
-    lastReadyToken,
     ready: token !== undefined && lastReadyToken === token,
     parking: fs.existsSync(parkingMarker(dir)),
     stopping: token !== undefined && fs.existsSync(path.join(dir, `stopping-${token}.json`)),
@@ -130,18 +128,11 @@ export function recordWakeFailure(
   write(path.join(dir, `wake-failure-${actorToken}.json`), failure);
 }
 
-/** A legacy wake on a pending move may have opened the journal instead of the cut. */
-function legacyHandoff(evidence: GenerationEvidence, pendingMove: boolean): string | undefined {
-  const parked = evidence.parked?.token;
-  return !pendingMove && evidence.lastReadyToken === parked ? parked : undefined;
-}
-
 /** Only the dead actor's failed wake can hand an unadopted parked cut forward. */
 export function handoffToken(
   evidence: GenerationEvidence,
   actorAlive: boolean,
   expected: string,
-  pendingMove = false,
 ): string | undefined {
   const failure = evidence.wakeFailure;
   if (
@@ -153,11 +144,7 @@ export function handoffToken(
   ) {
     return undefined;
   }
-  if (failure.beforeOpen) {
-    return failure.beforeOpen.actorToken === expected ? failure.beforeOpen.parkedToken : undefined;
-  }
-  // Older actors omitted beforeOpen after in-memory restore. Readiness precedes adoption.
-  return legacyHandoff(evidence, pendingMove);
+  return failure.beforeOpen?.actorToken === expected ? failure.beforeOpen.parkedToken : undefined;
 }
 
 /** Why a spawned actor never became usable, or undefined while it may still publish readiness. */

@@ -38,7 +38,8 @@ assert.ok(isRecord(packageJson.devDependencies));
 const packageName = packageJson.name;
 const piPin = packageJson.devDependencies["@earendil-works/pi-coding-agent"];
 assert.ok(typeof piPin === "string");
-const candidate = process.argv[2] !== undefined ? resolve(process.argv[2]) : undefined;
+const tarball = process.argv[2] ?? process.env.PI_COMPAT_TARBALL;
+const candidate = tarball === undefined ? undefined : resolve(tarball);
 const root = mkdtempSync(join(tmpdir(), "ps-package-"));
 const packDir = join(root, "pack");
 mkdirSync(packDir);
@@ -238,12 +239,6 @@ async function verifyRuntime(
     root,
   );
   assert.match(help, /Usage: node scripts\/intercom-bridge-credentials.mjs/);
-  const maintenanceHelp = run(
-    process.execPath,
-    [join(packageRoot, "scripts/archive-retired-history.mjs"), "--help"],
-    root,
-  );
-  assert.match(maintenanceHelp, /Offline-only opt-in maintenance/);
   verifyAgyObserverRuntime(packageRoot);
   process.stdout.write(
     run(
@@ -251,10 +246,14 @@ async function verifyRuntime(
       [
         fileURLToPath(new URL("./native-package-smoke.mjs", import.meta.url)),
         packageRoot,
-        consumerDir,
-        fileURLToPath(
-          new URL("../test/fixtures/intercom-client-consumer.test-d.mts", import.meta.url),
-        ),
+        ...(packageRoot === consumerDir
+          ? ["--cli-only"]
+          : [
+              consumerDir,
+              fileURLToPath(
+                new URL("../test/fixtures/intercom-client-consumer.test-d.mts", import.meta.url),
+              ),
+            ]),
       ],
       root,
       {
@@ -436,7 +435,6 @@ try {
     "dist/pi-intercom/harness/daemon.js",
     "src/index.ts",
     "src/agent/index.ts",
-    "docs/retired-history-maintenance.md",
     "skills/pi-subagents/SKILL.md",
     "skills/pi-intercom/SKILL.md",
   ]) {
@@ -445,10 +443,8 @@ try {
   assert.deepEqual(
     [...paths].filter((path) => path.startsWith("scripts/")).sort(),
     [
-      "scripts/archive-retired-history.mjs",
       "scripts/build.mjs",
       "scripts/intercom-bridge-credentials.mjs",
-      "scripts/intercom-bridge-wake-preflight.mjs",
       "scripts/intercom-remote.mjs",
       "scripts/prepare.mjs",
       "scripts/typescript.mjs",
@@ -469,7 +465,7 @@ try {
     await verifyRuntime(packageRoot);
   }
   console.log(
-    `[package-smoke] ${pack.name}@${pack.version}: ${pack.files.length} files; one entry, zero profiles/prompts; runtime-only npm and standalone native actors passed`,
+    `[package-smoke] ${pack.name}@${pack.version}: ${pack.files.length} files; one entry, zero profiles/prompts; runtime-only npm and standalone CLI passed; npm native actor passed`,
   );
 } catch (error) {
   console.error(

@@ -250,7 +250,6 @@ A failure says whether the message left this device:
 | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
 | `Not sent to <device>: unreachable (…)`                                                         | `ssh` could not connect or log in. Nothing was sent.                                                                              |
 | `Not sent to <device>: its pi-subagents has no cross-device command; update pi-subagents there` | The device answered. This package is not installed there, or it has no cross-device command. Nothing was sent.                    |
-| `Not sent to <device>: its pi-subagents is older than this command; update pi-subagents there`  | The device answered. Its package lists sessions and does not send yet. Nothing was sent.                                          |
 | `Not sent to <device>: no Pi session is connected there`                                        | The device answered. No broker runs there. Nothing was sent.                                                                      |
 | `Message to "<target>" was not delivered: …`                                                    | The other device has no connected session for that target, or refused it. Nothing was sent.                                       |
 | `Target "<target>" is too short` or `matches multiple sessions`                                 | The other device found more than one session. The text lists the targets to use, each with its `@device` ending.                  |
@@ -649,7 +648,7 @@ transport connection and native tool activity remain separate from context valid
 The native tests own these contracts; neither a timer nor a source-string test is
 publication evidence.
 
-## Shared broker and migration
+## Shared broker and upgrades
 
 Default files on macOS/Linux:
 
@@ -679,18 +678,6 @@ configuration fails without falling back to another namespace. Set it consistent
 for every process intended to share that isolated broker. Tests must always use
 an owned isolated directory, never the user's ordinary shared socket.
 
-Old releases used agent-directory-specific brokers. Updated sessions join the
-new shared namespace; old sessions stay on their old brokers until they load the
-updated extension. Startup warns when it detects an old broker for the current
-agent directory. It does not kill, modify, take over, or silently route back to
-that broker. During migration, old and new peers may therefore be invisible to
-each other. Finish accepted work before upgrading; do not force broker shutdown
-to make discovery appear complete. During an authorized cutover, inventory and
-reload every participating Pi session on that Mac before resuming bridge traffic,
-then verify the expected exact peers from both mains and the helper. The warning
-only detects old brokers for the current agent directory; it cannot certify that
-all old sessions elsewhere have migrated.
-
 The predictable macOS/Linux `/tmp` namespace is independent of caller HOME/TMPDIR, which is
 needed for same-user discovery across differently configured sessions. A foreign
 user who pre-creates that path can deny availability, but cannot be adopted as the
@@ -705,35 +692,32 @@ owner. PID checks are conservative, including permission-denied cases. Linux
 records include native boot/namespace/start identity to reject proven PID reuse.
 macOS records use the shared process-group birth identity and a UTC birth strictly
 after the observed record publication time; Android uses the shared boot-qualified
-monotonic clock and conservative elapsed-age bound, never wall time;
-ambiguous legacy numeric PIDs remain blocking. A process is never killed merely
-to recover broker startup.
+monotonic clock and conservative elapsed-age bound, never wall time.
+A process is never killed merely to recover broker startup.
 
 Startup distinguishes absent, live and uncertain ownership. An unreadable or
 invalid PID record is uncertain, not permission to launch another broker.
 A startup claim stays owned while its process is live, regardless of age.
 Only a proven exited or replaced owner permits reclaiming it. Claims carry
-the same native process identity and Android clock as broker PID records. Legacy or incomparable
-identities remain blocking; a timestamp alone cannot prove PID reuse.
+the same native process identity and Android clock as broker PID records.
+Incomparable identities remain blocking; a timestamp alone cannot prove PID reuse.
 Each broker keeps the claim's file descriptor open and releases only the same
 device/inode, leaving a replacement claim untouched. Shutdown likewise removes
 only the socket inode it bound and the PID inode it published; a successor's
 endpoint files remain intact.
 
-Broker PID records end with `version <semver>` (0.52.88 and later). All starters
+Broker PID records must end with a valid `version <semver>`. All starters
 (Pi sessions, `agy` peers, durable bridge presence, and `--upgrade`) read
 `brokerCommand` and `brokerArgs` from `<PI_CODING_AGENT_DIR>/intercom/config.json`.
 When the configured `brokerCommand` resolves to the running Node binary
 (`process.execPath`), session startup and durable presence automatically upgrade
-an older versioned broker in place, preserving `brokerArgs`. When a custom
+an older broker in place, preserving `brokerArgs`. When a custom
 `brokerCommand` is configured, automatic startup attaches to the existing broker
 and emits a one-time warning instead of overriding the configured launcher;
 run `node dist/pi-intercom/broker/broker.js --upgrade` to upgrade explicitly
-under the configured `brokerCommand` and `brokerArgs`. Pre-version brokers
-(0.52.87 and earlier) lack live handoff support, so automatic startup leaves
-them running until idle or drained and replaced via `--upgrade`.
+under the configured `brokerCommand` and `brokerArgs`.
 
-In-place versioned upgrades bind a candidate socket (`c<pid>`) and stage a PID
+In-place upgrades bind a candidate socket (`c<pid>`) and stage a PID
 record (`broker.pid.<pid>.tmp`) under `broker.spawn.lock`, ask the incumbent to
 freeze admissions (`prepare_upgrade`), stream parked children and queued mail
 over the local socket, atomically `rename` `c<pid>` onto `broker.sock` and

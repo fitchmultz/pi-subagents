@@ -1,19 +1,17 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from "node:fs";
-import { availableParallelism, tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { isRecord } from "../src/shared/unknown.ts";
 
-// ponytail: integration is sized for the 3-vCPU macOS hosted runner, where the suite takes
-// about 840-910 s; lower it once the test campaign shrinks the suite.
 const DEFAULT_TIMEOUT_MS = { unit: 300_000, integration: 1_200_000 };
 
 function usage() {
   console.log(
-    `Usage: node scripts/run-tests.mjs [unit|integration|all] [options] [test files...]\n\nRuns the local TypeScript test suites through Node's test runner.\n\nModes:\n  unit         Run test/unit/*.test.ts by default\n  integration  Run test/integration/*.test.ts by default\n  all          Run unit, then integration (no explicit files)\n\nOptions:\n  --timeout-ms <ms>  Per-suite watchdog timeout in milliseconds\n  --fork             Run unit tests against Fitch Pi instead of the project dependencies\n  --fork-dir <path>  Select a built Fitch Pi checkout or package directory (implies --fork)\n  -h, --help         Show this help\n\nEnvironment:\n  PI_FORK_DIR         Fork directory when --fork-dir is omitted (default: pi --build-info)\n  PI_TEST_TIMEOUT_MS  Per-suite timeout when --timeout-ms is omitted (default: unit 300000, integration 1200000)\n\nExit codes:\n  0  selected suite(s) passed\n  1  tests failed, timed out, or could not start\n  2  invalid arguments`,
+    `Usage: node scripts/run-tests.mjs [unit|integration|all] [options] [test files...]\n\nRuns the local TypeScript test suites through Node's test runner.\n\nModes:\n  unit         Run test/unit/*.test.ts by default\n  integration  Run test/integration/*.test.ts by default\n  all          Run unit, then integration (no explicit files)\n\nOptions:\n  --shard <i/n>      Run integration shard i of n (1-based)\n  --timeout-ms <ms>  Per-suite watchdog timeout in milliseconds\n  --fork             Run unit tests against Fitch Pi instead of the project dependencies\n  --fork-dir <path>  Select a built Fitch Pi checkout or package directory (implies --fork)\n  -h, --help         Show this help\n\nEnvironment:\n  PI_FORK_DIR         Fork directory when --fork-dir is omitted (default: pi --build-info)\n  PI_TEST_TIMEOUT_MS  Per-suite timeout when --timeout-ms is omitted (default: unit 300000, integration 1200000)\n\nExit codes:\n  0  selected suite(s) passed\n  1  tests failed, timed out, or could not start\n  2  invalid arguments`,
   );
 }
 
@@ -42,6 +40,7 @@ function parseCommandLine(argv) {
       allowPositionals: true,
       options: {
         help: { type: "boolean", short: "h" },
+        shard: { type: "string" },
         "timeout-ms": { type: "string" },
         fork: { type: "boolean" },
         "fork-dir": { type: "string" },
@@ -193,6 +192,46 @@ function testFiles(/** @type {string} */ dir, /** @type {string[]} */ files) {
     .map((name) => join(dir, name));
 }
 
+// Approximate relative costs. Discovery, not this list, determines suite membership.
+const priorities = new Map([
+  ["single-agent-runtime-journals", 45],
+  ["single-agent-control", 40],
+  ["single-agent-runtime-death", 35],
+  ["single-agent-lifecycle", 32],
+  ["single-agent-configuration", 30],
+  ["single-agent-parking", 28],
+  ["single-agent-runtime-features", 24],
+  ["pi-intercom-native-replay", 22],
+  ["real-pi-smoke-cleanup", 18],
+  ["pi-intercom-broker", 16],
+  ["overseer-runner", 14],
+  ["agent-observe", 12],
+  ["pi-intercom-runtime", 10],
+]);
+const weight = (/** @type {string} */ file) => priorities.get(basename(file, ".test.ts")) ?? 3;
+
+function integrationFiles(/** @type {string[]} */ files, /** @type {string | undefined} */ shard) {
+  const ordered = testFiles("test/integration", files).sort((a, b) => weight(b) - weight(a));
+  if (shard === undefined) {
+    return ordered;
+  }
+  const [index = 0, total = 0] = shard.split("/").map(Number);
+  if (!/^[1-9]\d*\/[1-9]\d*$/.test(shard) || index > total || total > ordered.length) {
+    console.error("Expected --shard i/n with 1 <= i <= n <= integration file count.");
+    process.exit(2);
+  }
+  const bins = Array.from({ length: total }, () => ({
+    cost: 0,
+    files: /** @type {string[]} */ ([]),
+  }));
+  for (const file of ordered) {
+    const lightest = bins.reduce((a, b) => (a.cost <= b.cost ? a : b));
+    lightest.files.push(file);
+    lightest.cost += weight(file);
+  }
+  return bins[index - 1]?.files ?? [];
+}
+
 function sanitizedEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -218,14 +257,11 @@ function sanitizedEnv() {
 /**
  * @param {string} label
  * @param {string[]} files
- * @param {{ timeoutMs: number, hostEnv: NodeJS.ProcessEnv, concurrency?: number }} options
+ * @param {{ timeoutMs: number, hostEnv: NodeJS.ProcessEnv, integration?: boolean }} options
  */
-function runNodeTest(label, files, { timeoutMs, hostEnv, concurrency }) {
+function runNodeTest(label, files, { timeoutMs, hostEnv, integration = false }) {
   const args = [
-    ...(concurrency !== undefined && concurrency !== 0
-      ? [`--test-concurrency=${concurrency}`]
-      : []),
-    "--test",
+    integration ? join(import.meta.dirname, "run-integration.mjs") : "--test",
     ...files,
   ];
   const startedAt = Date.now();
@@ -292,6 +328,10 @@ if (mode === "all" && files.length > 0) {
   console.error("Select unit or integration when passing test files.");
   process.exit(2);
 }
+if (values.shard !== undefined && mode !== "integration") {
+  console.error("--shard requires integration mode.");
+  process.exit(2);
+}
 const useFork = values.fork === true || values["fork-dir"] !== undefined;
 if (useFork && mode !== "unit") {
   console.error(
@@ -309,10 +349,10 @@ const unit = () =>
     hostEnv,
   });
 const integration = () =>
-  runNodeTest("integration tests", testFiles("test/integration", files), {
+  runNodeTest("integration tests", integrationFiles(files, values.shard), {
     timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.integration,
     hostEnv,
-    concurrency: Math.min(4, Math.max(1, availableParallelism())),
+    integration: true,
   });
 
 let status;

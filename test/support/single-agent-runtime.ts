@@ -6,7 +6,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { findPackageJSON } from "node:module";
 import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
-import { compile, int, obj, str } from "@earendil-works/pi-schema";
+import { compile, int, obj, opt, str } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
 import { killIfPresent } from "./cleanup.ts";
 
@@ -22,6 +22,29 @@ const brokerValidator = compile(
   obj({ pid: int(), sessionId: str({ minLength: 1 }) }, { open: true }),
 );
 const pidValidator = compile(obj({ pid: int() }, { open: true }));
+
+const seedValidator = compile(
+  obj(
+    {
+      runId: str(),
+      sessionId: str(),
+      sessionFile: str(),
+      childPid: int(),
+      bystanderPid: opt(int()),
+    },
+    { open: true },
+  ),
+);
+export function seed(root: string): {
+  runId: string;
+  sessionId: string;
+  childPid: number;
+  bystanderPid?: number | undefined;
+} {
+  const value: unknown = JSON.parse(fs.readFileSync(path.join(root, "seed.json"), "utf8"));
+  assertValid(seedValidator, value);
+  return value;
+}
 
 export async function runNativePhase(phase: string): Promise<string> {
   const root = await nativeRoot("sa-native-");

@@ -511,14 +511,13 @@ export async function assertContinuationMode(
   base: string,
   launch: Launch,
   signal?: AbortSignal,
-  predecessor?: Launch,
 ): Promise<void> {
   signal?.throwIfAborted();
   if (await validateResident(base, launch)) {
     return;
   }
   const dir = conversation(base, launch);
-  const restore = parkedFile(dir) && !pendingCwdMove(base, launch, predecessor);
+  const restore = parkedFile(dir) && !pendingCwdMove(base, launch);
   if (
     !restore &&
     launch.persistent !== true &&

@@ -401,8 +401,7 @@ export function parkFailure(base: string, launch: Launch, exited?: OwnedProcess)
   if (live && !exited) {
     return;
   }
-  const moving = pendingCwdMove(base, latest(base, launch));
-  if (handoffToken(evidence, live, (exited ?? restoring).token, moving) !== parkedToken) {
+  if (handoffToken(evidence, live, (exited ?? restoring).token) !== parkedToken) {
     throw new Error(
       "Parked working state belongs to another actor generation; nothing was reopened.",
     );

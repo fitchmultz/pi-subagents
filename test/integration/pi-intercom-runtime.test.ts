@@ -52,7 +52,6 @@ async function brokerFixture(t: TestContext) {
     broker.once("exit", () => reject(new Error("Broker exited before readiness")));
   });
   return {
-    exited,
     async client(name: string, presence: Partial<Omit<SessionInfo, "id" | "name">> = {}) {
       const client = new IntercomClient();
       clients.push(client);
@@ -125,12 +124,6 @@ nodeTest(
     assert.deepEqual(frames, []);
   },
 );
-
-nodeTest("broker exits when no session ever registers", { timeout: 10000 }, async (t) => {
-  const fixture = await brokerFixture(t);
-  const [code] = array(await fixture.exited);
-  assert.equal(code, 0);
-});
 
 nodeTest(
   "broker returns a clean delivery failure when forwarding would exceed the frame cap",

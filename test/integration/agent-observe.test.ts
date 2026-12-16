@@ -10,6 +10,7 @@ import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import {
   Container,
   ProcessTerminal,
+  ScrollView,
   stripTerminalSequences,
   TuiAltScreen,
   TuiMainScreen,
@@ -373,9 +374,16 @@ async function exerciseReading(options: {
     screen.renderNow();
     return true;
   };
-  let sent = 0;
-  const keyUntil = (key: string, text: string, repeats = 1) =>
-    until(
+  const keyUntil = (key: string, text: string, repeats = 1) => {
+    const overlay = overlays.lastCall;
+    assertDefined(overlay);
+    const transcript = activeTranscript();
+    const scroll = components(overlay.args[0]).find(
+      (component) => component instanceof ScrollView && component.children.includes(transcript),
+    );
+    assert.ok(scroll instanceof ScrollView);
+    let previous: { version: number; top: number } | undefined;
+    return until(
       () => {
         if (!renderHydrated()) {
           return false;
@@ -383,17 +391,20 @@ async function exerciseReading(options: {
         if (shown().includes(text)) {
           return true;
         }
-        if (Date.now() - sent >= 100) {
-          sent = Date.now();
-          for (let index = 0; index < repeats; index++) {
-            terminal.send(key);
-          }
+        // Uniform wrapped lines can look identical across several pages.
+        if (previous?.version === transcript.version && previous.top === scroll.scrollTop) {
+          return false;
+        }
+        previous = { version: transcript.version, top: scroll.scrollTop };
+        for (let index = 0; index < repeats; index++) {
+          terminal.send(key);
         }
         return false;
       },
       `keyboard reaches ${text}`,
       shown,
     );
+  };
   const command = options.mode.getUserInput().then((text) => options.session.prompt(text));
   terminal.send(`/agents ${a.id}`);
   terminal.send("\r");
@@ -763,9 +774,12 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       const overlays = spy(screenPrototype, "showOverlay");
       t.after(() => overlays.restore());
       const work: { prompt?: Promise<void>; disposed: boolean } = { disposed: false };
+      const release = (name: string) =>
+        fs.writeFileSync(path.join(root, `release-${name}`), "release");
       t.after(async () => {
-        fs.writeFileSync(path.join(root, "release-child"), "release");
-        fs.writeFileSync(path.join(root, "release-parent"), "release");
+        for (const name of ["child", "stream-start", "stream-middle", "parent"]) {
+          release(name);
+        }
         try {
           await work.prompt;
         } finally {
@@ -1013,9 +1027,11 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       terminal.clear();
       const updates = spy(sdk.AssistantMessageComponent.prototype, "updateContent");
       t.after(() => updates.restore());
-      fs.writeFileSync(path.join(root, "release-child"), "release");
+      release("child");
       await until(
-        () => terminal.text().includes("CHILD_STREAM_START"),
+        () =>
+          fs.existsSync(path.join(root, "gate-stream-start")) &&
+          visible().includes("CHILD_STREAM_START"),
         "native assistant tokens render before message publication",
         visible,
       );
@@ -1024,9 +1040,12 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         /CHILD_STREAM_START/,
         "visible assistant text is genuinely live",
       );
-      assert.match(terminal.text(), /CHILD_THINKING_FACT/);
+      assert.match(visible(), /CHILD_THINKING_FACT/);
+      release("stream-start");
       await until(
-        () => terminal.text().includes("Child streaming row 20"),
+        () =>
+          fs.existsSync(path.join(root, "gate-stream-middle")) &&
+          visible().includes("Child streaming row 20"),
         "the live answer keeps growing below its completed thinking",
         visible,
       );
@@ -1048,6 +1067,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         1,
         "answer revisions reuse one native assistant component",
       );
+      release("stream-middle");
       await until(
         () =>
           terminal.text().includes("CHILD_TOOL_ERROR_FACT") &&
@@ -1120,7 +1140,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       );
       assert.doesNotMatch(terminal.text(), /\.jsonl/, "journal paths stay behind Details");
       assert.equal(requests(root), calls + 1, "direct watching is also non-waking");
-      fs.writeFileSync(path.join(root, "release-parent"), "release");
+      release("parent");
       await work.prompt;
       await runtime.session.waitForIdle();
       terminal.send("\x1b");
@@ -1226,46 +1246,40 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         assert.doesNotMatch(shortHeader, /to expand|to collapse/, "short cards have no false hint");
       }
       const manager = runtime.session.sessionManager;
-      const legacyId = "legacy-observed";
-      const legacy = sdk.SessionManager.create(root, path.join(root, "legacy-sessions"));
-      legacy.appendMessage(fauxAssistantMessage("LEGACY_PUBLISHED_ACTIVITY"));
-      const originalFile = legacy.getSessionFile();
+      // A root already adopted by 0.52.130 keeps its native journal outside agent-runs.
+      const external = sdk.SessionManager.create(root, path.join(root, "external-sessions"));
+      external.appendMessage(fauxAssistantMessage("LEGACY_PUBLISHED_ACTIVITY"));
+      const originalFile = external.getSessionFile();
       assert.ok(originalFile !== undefined);
       const original = fs.readFileSync(originalFile, "utf8");
       const inode = fs.statSync(originalFile).ino;
-      manager.appendCustomEntry("subagent-run", {
-        runId: legacyId,
-        ownerSessionId: manager.getSessionId(),
-        mode: "single",
-        children: [{ index: 0, sessionFile: originalFile }],
-      });
-      const source = path.join(agentDir, "sessions/subagent-runs", legacyId);
-      write(path.join(source, "question-owner.json"), { sessionId: manager.getSessionId() });
-      write(path.join(source, "contracts/0.json"), {
-        sessionFile: originalFile,
-        nativeSessionId: legacy.getSessionId(),
-        launch: {
-          cwd: root,
-          context: "fresh",
-          model: "observe-fixture/native-observe",
-          thinking: "off",
-        },
+      const adopted = {
+        ...usageLaunch(originalFile),
+        id: "adopted-native",
+        rootId: "adopted-native",
+        predecessor: "legacy-observed",
+        owner: manager.getSessionId(),
+        cwd: root,
+        agentDir,
+        sdk: sdkRoot,
+        entry: launch.entry,
+        sessionId: external.getSessionId(),
+        provider: "observe-fixture",
+        model: "native-observe",
+      };
+      const adoptedDir = path.join(base, adopted.id);
+      const commands = path.join(adoptedDir, "commands");
+      fs.mkdirSync(commands, { recursive: true });
+      write(path.join(base, `legacy-${adopted.predecessor}.json`), { id: adopted.id });
+      write(path.join(adoptedDir, "launch.json"), adopted);
+      write(path.join(adoptedDir, "result.json"), {
+        id: adopted.id,
+        owner: adopted.owner,
+        status: "completed",
+        endedAt: Date.now(),
       });
       const runs = runtime.session.agent.state.tools.find((tool) => tool.name === "agent_runs");
       assert.ok(runs !== undefined);
-      const adopted = record(
-        (
-          await runs.execute("adopt-observed", {
-            action: "continue",
-            id: legacyId,
-            prompt: "Continue the original native child",
-          })
-        ).details,
-      );
-      assert.equal(adopted.sessionFile, originalFile);
-      assert.equal(adopted.sessionId, legacy.getSessionId());
-      assert.ok(typeof adopted.id === "string");
-      const commands = path.join(base, adopted.id, "commands");
       // The parent's completion notice turn must settle before observation counts requests.
       const finished = async (id: string) => {
         await until(
@@ -1326,7 +1340,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       await finished(continued.id);
       assert.equal(continued.rootId, adopted.id);
       assert.equal(continued.sessionFile, originalFile);
-      assert.equal(continued.sessionId, legacy.getSessionId());
+      assert.equal(continued.sessionId, external.getSessionId());
       await watch(continued.id, "LEGACY_PUBLISHED_ACTIVITY");
       assert.ok(fs.readFileSync(originalFile, "utf8").startsWith(original));
       assert.equal(
@@ -1341,18 +1355,15 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
           "neither adoption nor later continuation copies the native evidence",
         );
       }
-      const savedLaunch = record(
-        JSON.parse(fs.readFileSync(path.join(base, adopted.id, "launch.json"), "utf8")),
-      );
       write(path.join(base, "foreign-owner/launch.json"), {
-        ...savedLaunch,
+        ...adopted,
         id: "foreign-owner",
         owner: "another-native-parent",
       });
       await watch("foreign-owner", "Saved child metadata is unavailable", false);
       fs.rmSync(path.join(base, "foreign-owner"), { recursive: true });
       write(path.join(base, "unadopted-path/launch.json"), {
-        ...savedLaunch,
+        ...adopted,
         id: "unadopted-path",
         rootId: "unadopted-path",
       });
@@ -1362,7 +1373,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       const foreignFile = foreign.getSessionFile();
       assert.ok(foreignFile !== undefined);
       write(path.join(base, "changed-adopted-path/launch.json"), {
-        ...savedLaunch,
+        ...adopted,
         id: "changed-adopted-path",
         sessionFile: foreignFile,
       });
@@ -1437,7 +1448,6 @@ nodeTest(
         rootId: id,
         owner,
         sessionId: native.getSessionId(),
-        prompt: "large task ".repeat(15000),
       };
       write(path.join(dir, "launch.json"), launch);
       write(path.join(dir, "actor.lock/process.json"), identity);
@@ -1445,10 +1455,10 @@ nodeTest(
         id: "guidance",
         runId: id,
         action: "steer",
-        prompt: "large guidance ".repeat(15000),
+        prompt: "private guidance",
         createdAt: 1,
       });
-      fs.writeFileSync(path.join(dir, "output.txt"), "PRIVATE_OUTPUT".repeat(10000));
+      fs.writeFileSync(path.join(dir, "output.txt"), "PRIVATE_OUTPUT");
       if (complete) {
         write(path.join(dir, "result.json"), { id, owner, status: "completed", endedAt: 1 });
       }
