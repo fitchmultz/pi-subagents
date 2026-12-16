@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.134 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(overseer): add global on/off toggle for new sessions (#617) ([e36088e](https://github.com/fitchmultz/pi-subagents/commit/e36088e86d3e188b47d645d819ab5eb796a6b8ce))
+
+### What's Changed
+
+- feat(overseer): add global on/off toggle for new sessions by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/617
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.133...v0.52.134
+
 ## 0.52.133 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
