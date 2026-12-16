@@ -291,6 +291,12 @@ function savedOwnerBaseline(
   }
 }
 
+function sessionCreatedAt(sessionManager: ExtensionContext["sessionManager"]): number {
+  const getHeader: unknown = Reflect.get(sessionManager, "getHeader");
+  const header = typeof getHeader === "function" ? sessionManager.getHeader() : null;
+  return Date.parse(header?.timestamp ?? "");
+}
+
 function initialGlobalEnabled(
   ctx: ExtensionContext,
   sessionId: string,
@@ -306,7 +312,7 @@ function initialGlobalEnabled(
   if (saved !== undefined) {
     return saved.enabled;
   }
-  const createdAt = Date.parse(ctx.sessionManager.getHeader()?.timestamp ?? "");
+  const createdAt = sessionCreatedAt(ctx.sessionManager);
   if (!restored && event.reason === "startup") {
     return startupGlobalEnabled(agentDir, createdAt);
   }
