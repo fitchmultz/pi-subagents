@@ -34,8 +34,6 @@ const NOT_RUN: ReadonlyMap<unknown, string> = new Map([
   [NOT_INSTALLED, "its pi-subagents has no cross-device command; update pi-subagents there"],
   [127, "node is not on the PATH of its SSH commands"],
 ]);
-const UNSUPPORTED = /^Unsupported command /;
-const OLDER = "its pi-subagents is older than this command; update pi-subagents there";
 const CHECK_FIRST = "Check the recipient before retrying; it may still arrive.";
 
 export type DeviceListing =
@@ -240,12 +238,7 @@ function exchange(device: string, messageId: string, reply: Reply): Exchange {
   }
   return {
     kind: "not-sent",
-    error: notSent(
-      messageId,
-      UNSUPPORTED.test(reply.error)
-        ? new Error(`Not sent to ${device}: ${OLDER}`)
-        : refusal(reply.error, reply.code),
-    ),
+    error: notSent(messageId, refusal(reply.error, reply.code)),
   };
 }
 
@@ -256,7 +249,7 @@ function refusal(words: string, code: unknown): Error {
 type Access =
   | { readonly self: string; readonly others: readonly string[] }
   | { readonly refusal: string };
-type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices" | "sendTimeoutMs">;
+type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices">;
 
 function access(config: DeviceConfig, child: boolean): Access {
   if (child) {
@@ -374,8 +367,6 @@ export class RemoteDevices {
       nativeSender: true,
       to: target.name,
       message: { ...options, messageId },
-      // Older remote-cli builds still validate numeric timeoutMs on send requests.
-      timeoutMs: this.config.sendTimeoutMs,
     };
     const exit = await run(target.device, request, signal);
     const reply = replyOf(exit);

@@ -1,7 +1,6 @@
 import { closeSync, constants, fstatSync, openSync, renameSync, writeSync } from "node:fs";
 import { hasErrorCode } from "../shared/unknown.ts";
 
-/** Keeps each generation within what scripts/intercom-bridge-wake-preflight.mjs reads. */
 export const AUDIT_GENERATION_BYTES = 8 * 1024 * 1024;
 
 interface Generation {

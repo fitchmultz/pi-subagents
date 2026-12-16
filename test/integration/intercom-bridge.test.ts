@@ -401,16 +401,7 @@ nodeTest(
       const activeBroker = broker;
       const { url, api, host } = await bridgeApi(activeBridge, credential);
       assert.equal(host, "127.0.0.1");
-      assert.equal(
-        activeBridge
-          .output()
-          .trim()
-          .split("\n")
-          .map(json)
-          .filter((row) => row.event === "deprecated_config_field").length,
-        1,
-        "legacy launch policy produces one metadata warning, not a startup failure",
-      );
+      assert.doesNotMatch(activeBridge.output(), /deprecated_config_field/);
       assert.ok(!activeBridge.output().includes("LEGACY_LAUNCH_SENTINEL_NOT_FOR_LOGS"));
 
       await t.test("mutual authentication, least privilege and real remote CLI", async () => {
@@ -1903,10 +1894,11 @@ nodeTest(
         ).stdout,
       );
     try {
-      const legacyDbPath = join(root, `${"A".repeat(64)}.sqlite`);
-      const legacyDb = new DatabaseSync(legacyDbPath);
+      // An inherited mailbox can require ask on every insert without providing a default.
+      const dbPath = join(root, `${"A".repeat(64)}.sqlite`);
+      const inherited = new DatabaseSync(dbPath);
       try {
-        legacyDb.exec(`
+        inherited.exec(`
           CREATE TABLE mailbox(
             sequence INTEGER PRIMARY KEY AUTOINCREMENT,
             id TEXT NOT NULL UNIQUE,
@@ -1917,96 +1909,25 @@ nodeTest(
             ask INTEGER NOT NULL,
             notified INTEGER NOT NULL DEFAULT 1
           );
-          CREATE INDEX asks ON mailbox(ask) WHERE ask=1 AND acked=0;
-          INSERT INTO mailbox(id,envelope,bytes,receivedAt,acked,ask,notified)
-          VALUES('pre-psa-231','{"from":{"id":"saved-sender","cwd":"/fixture","model":"fixture"},"message":{"id":"pre-psa-231","timestamp":0,"expectsReply":true,"replyTo":"old","content":{"text":"migrated row"}}}',180,100,0,1,0);
         `);
       } finally {
-        legacyDb.close();
+        inherited.close();
       }
-      chmodSync(legacyDbPath, 0o600);
+      chmodSync(dbPath, 0o600);
       const first = await run(`
       const from = {id:"saved-sender",cwd:"/fixture",model:"fixture"};
-      const migrated = mailbox.page(0,256);
       mailbox.add({from,message:{id:"notice",timestamp:1,content:{text:"notice payload"}}});
-      mailbox.add({from,message:{id:"ask",timestamp:2,content:{text:"ask payload"}}});
-      const ack = mailbox.ack(["pre-psa-231","notice","ask"]);
-      console.log(JSON.stringify({migrated,ack,inbox:mailbox.page(0,256),wake:mailbox.pendingNotifications()}));
+      mailbox.add({from,message:{id:"second",timestamp:2,content:{text:"second payload"}}});
+      const ack = mailbox.ack(["notice","second"]);
+      console.log(JSON.stringify({ack,inbox:mailbox.page(0,256),wake:mailbox.pendingNotifications()}));
     `);
-      const [migratedRow] = messages(record(first.migrated));
-      assertDefined(migratedRow);
-      assert.equal(migratedRow.message.id, "pre-psa-231");
-      assert.equal(Object.hasOwn(record(migratedRow.message), "expectsReply"), false);
-      assert.equal(Object.hasOwn(record(migratedRow.message), "replyTo"), false);
-      const migratedDb = new DatabaseSync(join(root, `${"A".repeat(64)}.sqlite`));
-      try {
-        const columns = migratedDb.prepare("PRAGMA table_info(mailbox)").all();
-        assert.equal(
-          columns.some((col) => col.name === "ask"),
-          true,
-          "retains ask column so prior-release bridge rollback stays openable",
-        );
-        // Simulate rolling back to the prior compiled bridge release (`CREATE INDEX asks` + `INSERT ... ask`).
-        migratedDb.exec("CREATE INDEX IF NOT EXISTS asks ON mailbox(ask) WHERE ask=1 AND acked=0;");
-        migratedDb
-          .prepare(
-            'INSERT INTO mailbox(id,envelope,bytes,ask,receivedAt,notified) VALUES(\'rollback-probe\',\'{"from":{"id":"saved-sender","cwd":"/fixture","model":"fixture"},"message":{"id":"rollback-probe","timestamp":5,"content":{"text":"rollback"}}}\',140,1,200,1)',
-          )
-          .run();
-        migratedDb.prepare("DELETE FROM mailbox WHERE id='rollback-probe'").run();
-      } finally {
-        migratedDb.close();
-      }
-      // Also verify an intermediate database lacking `ask` restores the column and `asks` index on open.
-      const asklessDbPath = join(root, `${"B".repeat(64)}.sqlite`);
-      const asklessDb = new DatabaseSync(asklessDbPath);
-      try {
-        asklessDb.exec(`
-          CREATE TABLE mailbox(
-            sequence INTEGER PRIMARY KEY AUTOINCREMENT,
-            id TEXT NOT NULL UNIQUE,
-            envelope TEXT,
-            bytes INTEGER NOT NULL,
-            receivedAt INTEGER NOT NULL,
-            acked INTEGER NOT NULL DEFAULT 0,
-            notified INTEGER NOT NULL DEFAULT 1
-          );
-        `);
-      } finally {
-        asklessDb.close();
-      }
-      chmodSync(asklessDbPath, 0o600);
-      await exec(process.execPath, [
-        "--input-type=module",
-        "-e",
-        `import { Mailbox } from ${JSON.stringify(module)};
-           const mb = new Mailbox(${JSON.stringify(root)}, ${JSON.stringify("B".repeat(64))}, true);
-           mb.add({from:{id:"s",cwd:"/f",model:"m"},message:{id:"restored",timestamp:1,content:{text:"ok"}}});
-           mb.close();`,
-      ]);
-      const restoredDb = new DatabaseSync(asklessDbPath);
-      try {
-        const cols = restoredDb.prepare("PRAGMA table_info(mailbox)").all();
-        assert.equal(
-          cols.some((col) => col.name === "ask"),
-          true,
-        );
-        const idxs = restoredDb.prepare("PRAGMA index_list(mailbox)").all();
-        assert.equal(
-          idxs.some((idx) => idx.name === "asks"),
-          true,
-        );
-      } finally {
-        restoredDb.close();
-      }
-      assert.deepEqual(record(first.ack).acked, ["pre-psa-231", "notice", "ask"]);
+      assert.deepEqual(record(first.ack).acked, ["notice", "second"]);
       assert.deepEqual(messages(record(first.inbox)), []);
       assert.deepEqual(record(first.wake).messages, []);
       const second = await run(`
       const restored = mailbox.pendingNotifications();
-      mailbox.retireNotification("pre-psa-231");
       mailbox.retireNotification("notice");
-      mailbox.retireNotification("ask");
+      mailbox.retireNotification("second");
       const from = {id:"saved-sender",cwd:"/fixture",model:"fixture"};
       const replay = mailbox.add({from,message:{id:"notice",timestamp:3,content:{text:"do not resurrect"}}});
       mailbox.add({from,message:{id:"notify-first",timestamp:4,content:{text:"reverse order"}}});
@@ -2018,7 +1939,7 @@ nodeTest(
       mailbox.ack(["notify-first"]);
       mailbox.add({from,message:{id:"ack-first",timestamp:5,content:{text:"retained legacy intent"}}});
       // Legacy storage can retain notification intent after the payload was ACKed.
-      const db = new DatabaseSync(${JSON.stringify(join(root, `${"A".repeat(64)}.sqlite`))});
+      const db = new DatabaseSync(${JSON.stringify(dbPath)});
       try {
         db.prepare("UPDATE mailbox SET acked=1 WHERE id=?").run("ack-first");
       } finally {
@@ -2045,7 +1966,7 @@ nodeTest(
       assert.deepEqual(messages(record(second.inbox)), []);
       assert.deepEqual(record(second.wake).messages, []);
       const group = ["group-1", "group-2", "group-3"];
-      const db = new DatabaseSync(join(root, `${"A".repeat(64)}.sqlite`));
+      const db = new DatabaseSync(dbPath);
       try {
         // A real SQLite failure on the middle ID's acked write, after earlier IDs were updated.
         db.exec(

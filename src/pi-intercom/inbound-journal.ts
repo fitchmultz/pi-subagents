@@ -16,7 +16,6 @@ import {
   type ReceiptResult,
 } from "./types.ts";
 import { inboundIdFromCustomMessage } from "./message-format.ts";
-import { isRecord } from "./validation.ts";
 
 /** Owns durable delivery stages, receipts and completion tombstones. */
 type Lifecycle = Readonly<Pick<IntercomLifecycle, "currentSessionId" | "live">>;
@@ -237,9 +236,6 @@ export class InboundJournal {
       }
       return;
     }
-    if (data.stage === "reply-retired") {
-      return;
-    }
     if (data.stage === "discarded") {
       this.consume(data.messageId);
       return;
@@ -255,21 +251,8 @@ export class InboundJournal {
       if (id !== undefined) {
         this.consume(id);
       }
-      return;
-    }
-    if (item.type !== "custom") {
-      return;
-    }
-    if (item.customType === INBOUND_CHECKPOINT_TYPE) {
+    } else if (item.type === "custom" && item.customType === INBOUND_CHECKPOINT_TYPE) {
       this.restoreCheckpoint(item.data);
-      return;
-    }
-    if (
-      item.customType === "intercom_received" &&
-      isRecord(item.data) &&
-      typeof item.data.messageId === "string"
-    ) {
-      this.consume(item.data.messageId);
     }
   }
   *restore(ctx: ExtensionContext, generation: number): Generator<void, void> {
@@ -294,8 +277,7 @@ export class InboundJournal {
     return (
       (entry.type === "custom_message" &&
         ["intercom_message", "subagent-human-message"].includes(entry.customType)) ||
-      (entry.type === "custom" &&
-        [INBOUND_CHECKPOINT_TYPE, "intercom_received"].includes(entry.customType))
+      (entry.type === "custom" && entry.customType === INBOUND_CHECKPOINT_TYPE)
     );
   }
   private recentEntries(

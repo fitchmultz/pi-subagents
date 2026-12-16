@@ -10,12 +10,10 @@ import {
   agentObservationSocketPath,
   getBrokerRuntimeDir,
   getBrokerSocketPath,
-  getPreviousBrokerSocketPaths,
   isOwnedBrokerSocket,
   prepareBrokerSocketPath,
   preparePrivateSocketPath,
 } from "../../src/pi-intercom/broker/paths.ts";
-import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 
 function restoreEnvironment(t: TestContext): void {
   const original = { ...process.env };
@@ -68,21 +66,28 @@ nodeTest(
   "explicit runtime namespace binds observation and isolates without fallback",
   async (t) => {
     restoreEnvironment(t);
+    using root = fs.mkdtempDisposableSync(
+      join(process.platform === "android" ? tmpdir() : "/tmp", "ic-"),
+    );
+    const runtimeDir = join(root.path, "isolated");
+    process.env.PI_INTERCOM_RUNTIME_DIR = runtimeDir;
     const socketPath = preparePrivateSocketPath(agentObservationSocketPath("test-namespace"));
     const server = net.createServer();
     try {
       server.listen(socketPath);
       await once(server, "listening");
+      assert.equal(isOwnedBrokerSocket(socketPath), true);
+      const link = join(root.path, "link");
+      fs.symlinkSync(socketPath, link);
+      assert.equal(isOwnedBrokerSocket(link), false);
     } finally {
       if (server.listening) {
         const closed = once(server, "close");
         server.close();
         await closed;
       }
-      fs.rmdirSync(dirname(socketPath));
     }
-    const runtimeDir = join(process.env.HOME ?? "", "isolated");
-    process.env.PI_INTERCOM_RUNTIME_DIR = runtimeDir;
+    assert.equal(getBrokerRuntimeDir(), runtimeDir);
     assert.equal(getBrokerSocketPath(), join(runtimeDir, "broker.sock"));
     assert.equal(fs.existsSync(runtimeDir), false, "path lookup does not publish a directory");
     for (const invalid of ["relative", "", `/tmp/${"long/".repeat(30)}`]) {
@@ -115,48 +120,5 @@ nodeTest(
     assert.equal(repaired.mode & 0o777n, 0o700n);
     assert.equal(prepareBrokerSocketPath(), join(runtimeDir, "broker.sock"));
     assert.equal(fs.statSync(runtimeDir, { bigint: true }).ctimeNs, repaired.ctimeNs);
-  },
-);
-
-nodeTest(
-  "client never falls back to either live previous namespace or mutates its socket",
-  async (t) => {
-    restoreEnvironment(t);
-    process.env.PI_CODING_AGENT_DIR = join(process.env.HOME ?? "", "old-agent");
-    // Keep the historical socket path short on macOS as well.
-    process.env.TMPDIR = process.platform === "android" ? tmpdir() : "/tmp";
-    for (const legacyPath of getPreviousBrokerSocketPaths()) {
-      fs.mkdirSync(dirname(legacyPath), { recursive: true });
-      const server = net.createServer((socket) => {
-        socket.destroy();
-      });
-      server.listen(legacyPath);
-      // Readiness comes from the real listener, not a delay.
-      await once(server, "listening");
-      const before = fs.lstatSync(legacyPath);
-      const client = new IntercomClient();
-      try {
-        await assert.rejects(
-          client.connect({ name: "new-client", cwd: "/tmp", model: "test" }),
-          /broker socket is unavailable/,
-        );
-        assert.equal(client.sessionId, null);
-        assert.equal(isOwnedBrokerSocket(legacyPath), true);
-        const link = `${legacyPath}.link`;
-        fs.symlinkSync(legacyPath, link);
-        assert.equal(isOwnedBrokerSocket(link), false);
-        fs.unlinkSync(link);
-        assert.equal(fs.lstatSync(legacyPath).ino, before.ino);
-        assert.equal(fs.lstatSync(legacyPath).mode, before.mode);
-      } finally {
-        server.close();
-        await once(server, "close");
-        fs.rmSync(legacyPath, { force: true });
-        if (legacyPath.endsWith("/broker.sock")) {
-          fs.rmdirSync(dirname(legacyPath));
-        }
-      }
-    }
-    assert.equal(getBrokerRuntimeDir(), process.env.PI_INTERCOM_RUNTIME_DIR);
   },
 );

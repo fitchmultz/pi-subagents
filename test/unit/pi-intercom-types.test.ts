@@ -53,23 +53,16 @@ nodeDescribe("pi-intercom wire validation", () => {
       isSessionRegistration({ cwd: "/repo", model: "model", projectId: "not-a-project-id" }),
       false,
     );
-    assert.equal(isSessionRegistration({ cwd: "/repo", model: "model", startedAt: "1" }), false);
-  });
-
-  nodeIt("drops malformed project ids from older broker session info", () => {
-    assert.deepEqual(
+    assert.equal(
       normalizeSessionInfo({
         id: "session-1",
         cwd: "/repo",
         model: "model",
         projectId: "malformed",
       }),
-      { id: "session-1", cwd: "/repo", model: "model" },
-    );
-    assert.equal(
-      normalizeSessionInfo({ id: "session-1", cwd: 1, model: "model", projectId: "malformed" }),
       null,
     );
+    assert.equal(isSessionRegistration({ cwd: "/repo", model: "model", startedAt: "1" }), false);
   });
 
   nodeIt("accepts native sender metadata only for a remote command peer", () => {
@@ -92,34 +85,13 @@ nodeDescribe("pi-intercom wire validation", () => {
     assert.equal(isAttachment({ type: "file", name: "bad\nname", content: "ok" }), false);
   });
 
-  nodeIt("accepts valid returnAddress and strips legacy wire fields during normalization", () => {
+  nodeIt("validates and preserves returnAddress during normalization", () => {
     const notice = { ...message, returnAddress: "grok-bot-fitch-os" };
     assert.equal(isMessage(notice), true);
     for (const returnAddress of ["", "grok-bot@desk", "grok-bot\nreply", " grok-bot", 1]) {
       assert.equal(isMessage({ ...notice, returnAddress }), false);
     }
-    assert.deepEqual(
-      normalizeMessage({
-        ...notice,
-        expectsReply: true,
-        replyTo: "some-ask",
-        passive: true,
-        delivery: "queue",
-        queueMode: "replace",
-        threadId: "legacy-thread",
-      }),
-      notice,
-    );
-    assert.deepEqual(
-      normalizeSessionInfo({
-        id: "session-1",
-        cwd: "/repo",
-        model: "model",
-        topics: [{ topic: "old" }],
-        subscriptions: [{ topic: "old" }],
-      }),
-      { id: "session-1", cwd: "/repo", model: "model" },
-    );
+    assert.deepEqual(normalizeMessage(notice), notice);
   });
 
   nodeIt("rejects invalid session counters and labels", () => {

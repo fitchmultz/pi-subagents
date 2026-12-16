@@ -14,7 +14,6 @@ import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
-import { getPreviousBrokerSocketPaths } from "../../src/pi-intercom/broker/paths.ts";
 import { connectOrSpawnBroker, isBrokerRunning } from "../../src/pi-intercom/broker/spawn.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { IntercomConnection } from "../../src/pi-intercom/connection.ts";
@@ -422,10 +421,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
 
       // RemoteDevices.send uses explicit `from` without calling sender.listSessions().
       let listCalls = 0;
-      const devices = new RemoteDevices(
-        { device: "home", otherDevices: ["far"], sendTimeoutMs: 1000 },
-        false,
-      );
+      const devices = new RemoteDevices({ device: "home", otherDevices: ["far"] }, false);
       const fakeSender = {
         sessionId: "exact-peer-0",
         listSessions: async () => {
@@ -833,56 +829,6 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       await impostor.listSessions(); // Socket barrier: any delivery to impostor precedes this reply.
       assert.deepEqual(deliveredToReal, ["deliver to native id"]);
       assert.deepEqual(deliveredToImpostor, []);
-    },
-  );
-
-  nodeIt(
-    "warm connect-first startup still emits the legacy-namespace migration warning when a legacy broker socket is live",
-    { skip: process.platform === "win32" },
-    async (t) => {
-      await startIsolatedBroker(t);
-      const legacySocket = getPreviousBrokerSocketPaths()[0];
-      assert.ok(legacySocket !== undefined);
-      fs.mkdirSync(path.dirname(legacySocket), { recursive: true, mode: 0o700 });
-      fs.rmSync(legacySocket, { force: true });
-
-      const legacyServer = net.createServer();
-      await new Promise<void>((resolve, reject) => {
-        legacyServer.once("error", reject);
-        legacyServer.listen(legacySocket, () => resolve());
-      });
-      t.after(async () => {
-        await new Promise<void>((resolve) => {
-          legacyServer.close(() => resolve());
-        });
-        fs.rmSync(legacySocket, { force: true });
-      });
-
-      const warnings: Array<string | undefined> = [];
-      const client = await connectOrSpawnBroker(process.execPath, [], {
-        create: () => {
-          const next = new IntercomClient();
-          registerDisconnect(t, next);
-          return next;
-        },
-        connect: (next) =>
-          next.connect(
-            { name: "warm-legacy-check", cwd: REPO_ROOT, model: "fixture", status: "idle" },
-            "warm-legacy-peer",
-          ),
-        discard: async (next) => {
-          await next.disconnect();
-        },
-        isCurrent: () => true,
-        warning: (message) => warnings.push(message),
-      });
-      assert.equal(client.isConnected(), true);
-      assert.equal(warnings.length, 1);
-      assert.match(
-        warnings[0] ?? "",
-        /older agent-directory Intercom broker/i,
-        "warm current broker must still surface live legacy-namespace warning",
-      );
     },
   );
 
