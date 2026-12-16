@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { compile, int, obj, str } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
+import { killIfPresent } from "./cleanup.ts";
 
 export const repo = fileURLToPath(new URL("../../", import.meta.url));
 const manifest = findPackageJSON("@earendil-works/pi-coding-agent", import.meta.url);
@@ -154,7 +155,7 @@ function stopShells(root: string): void {
       assertValid(pidValidator, value);
       // Permission-denied claims name another user's process; never signal them.
       if (signalable(value.pid)) {
-        process.kill(-value.pid, "SIGKILL");
+        killIfPresent(-value.pid);
       }
     }
   }
@@ -197,7 +198,7 @@ export async function cleanup(root: string): Promise<void> {
     try {
       for (const pid of pids) {
         if (!dead(pid)) {
-          process.kill(-pid, "SIGKILL");
+          killIfPresent(-pid);
         }
       }
       stopShells(root);

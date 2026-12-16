@@ -1,5 +1,6 @@
 import { rmSync } from "node:fs";
 import type { TestContext } from "node:test";
+import { hasErrorCode } from "../../src/shared/unknown.ts";
 
 const stacks = new WeakMap<TestContext, AsyncDisposableStack>();
 
@@ -23,4 +24,14 @@ export function deferCleanup(t: TestContext, cleanup: () => PromiseLike<void> | 
 
 export function removeTempDir(directory: string): void {
   rmSync(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+}
+
+export function killIfPresent(target: number, signal: NodeJS.Signals = "SIGKILL"): void {
+  try {
+    process.kill(target, signal);
+  } catch (error) {
+    if (!hasErrorCode(error, "ESRCH")) {
+      throw error;
+    }
+  }
 }
