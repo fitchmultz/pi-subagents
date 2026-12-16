@@ -661,7 +661,7 @@ function handleParentOutcome(
         content: [headline, ...formatParentFindings(findings)].join("\n"),
         details: { scope: "parent", action: action.label, findings },
       },
-      { triggerTurn: true, deliverAs: urgent ? "steer" : "followUp" },
+      { triggerTurn: true, deliverAs: "steer" },
     );
   }
   return undefined;

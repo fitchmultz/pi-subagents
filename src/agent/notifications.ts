@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -125,9 +124,7 @@ export function published(ctx: ExtensionContext, launch: Launch): string | undef
 export interface Completion {
   readonly owner: string;
   readonly id: string;
-  /** Completions and heads-up notes follow up; escalations steer. */
-  readonly deliverAs?: "followUp" | "steer" | undefined;
-  readonly message: Parameters<ExtensionAPI["sendMessage"]>[0] & { readonly followUpKey?: string };
+  readonly message: Parameters<ExtensionAPI["sendMessage"]>[0];
 }
 
 export function deliver(
@@ -140,9 +137,9 @@ export function deliver(
     hold(notice.owner, notice.id);
     try {
       pi.sendMessage(notice.message, {
-        // Wake once with the whole batch when idle. While busy, queue every notice.
+        // Wake once with the whole batch when idle. While busy, steer every notice.
         triggerTurn: !idle || index === notices.length - 1,
-        deliverAs: notice.deliverAs ?? "followUp",
+        deliverAs: "steer",
       });
     } catch (error) {
       release(notice.owner, notice.id);
@@ -185,27 +182,6 @@ function finalNotesHint(
     .join("");
 }
 
-/** Only interchangeable, complete successful reports may replace a wake. */
-export function reportKey(
-  result: Result | undefined,
-  page: ReturnType<typeof readOutputPage> | undefined,
-): string | undefined {
-  if (
-    result?.status !== "completed" ||
-    result.error !== undefined ||
-    page === undefined ||
-    page.text.length === 0 ||
-    page.offset !== 0 ||
-    page.nextOffset !== undefined ||
-    Buffer.byteLength(page.text) !== page.size
-  ) {
-    return;
-  }
-  return createHash("sha256")
-    .update(JSON.stringify([result.owner, result.id, result.endedAt, result.telemetry, page.text]))
-    .digest("hex");
-}
-
 function interruption(launch: Launch): Completion {
   const { owner, id } = launch;
   return {
@@ -232,14 +208,11 @@ function notification(base: string, launch: Launch, result: Result): Completion 
   const live = activeOverseer(base, launch);
   const hint = judgeUnavailableHint(base, launch, live);
   const review = finalNotesHint(base, launch, live);
-  // The Overseer reviewer consumes child reports as separate evidence.
-  const key = live.enabled ? undefined : reportKey(result, page);
   return {
     owner: launch.owner,
     id: launch.id,
     message: {
       customType: "agent-completion",
-      ...(key === undefined ? {} : { followUpKey: key }),
       display: true,
       content: `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n${page?.text ?? ""}${more}${hint}${review}\nNative journal: ${launch.sessionFile}`,
       details: {
@@ -272,7 +245,6 @@ function escalationNotice(launch: Launch, escalation: Escalation): Completion {
   return {
     owner: launch.owner,
     id: `escalation:${escalation.id}`,
-    deliverAs: "steer",
     message: {
       customType: "agent-escalation",
       display: true,
@@ -394,18 +366,19 @@ function pendingOverseerNotices(
   let seenEsc: ReadonlySet<string> | undefined;
   let seenNotes: ReadonlySet<string> | undefined;
   const { where } = receipts;
-  const notices: Completion[] = [];
+  const escalations: Completion[] = [];
+  const notes: Completion[] = [];
   const collectNotes = (id: string, loaded: Launch | undefined): void => {
-    const notes = readOverseerNotes(base, id);
-    if (notes.length === 0) {
+    const foundNotes = readOverseerNotes(base, id);
+    if (foundNotes.length === 0) {
       return;
     }
-    for (const note of notes) {
+    for (const note of foundNotes) {
       liveNotes.add(note.id);
     }
     seenNotes ??= receipts.notes();
     const launch = loaded ?? launchAt(base, id, owner);
-    notices.push(...collectNoteNotices({ launch, notes, where, seen: seenNotes }));
+    notes.push(...collectNoteNotices({ launch, notes: foundNotes, where, seen: seenNotes }));
   };
   for (const launch of unfinished) {
     const found = inspectRunEscalation(base, launch, watchPaths);
@@ -414,7 +387,7 @@ function pendingOverseerNotices(
       seenEsc ??= receipts.escalations();
       const notice = collectEscalationNotice({ found, owner, where, seen: seenEsc });
       if (notice !== undefined) {
-        notices.push(notice);
+        escalations.push(notice);
       }
     }
     watchPaths.add(path.join(runDirectory(base, launch.id), "overseer-notes.json"));
@@ -427,7 +400,7 @@ function pendingOverseerNotices(
       collectNotes(run.id, run.loaded?.launch);
     }
   }
-  return notices;
+  return [...escalations, ...notes];
 }
 
 interface PendingJournal {

@@ -4326,7 +4326,7 @@ try {
             type: "toolCall",
             id,
             name: "agent_runs",
-            // A full inspection consumes the first report. Keep both follow-ups unread.
+            // Exercise a real tool boundary inside the active tool loop.
             arguments: { action: "inspect", id: runId ?? "", length: 4 },
           },
         ],
@@ -4428,8 +4428,8 @@ try {
       await heldParent;
       assert.deepEqual(
         deliverySteps.map((step) => step.receipts),
-        [0, 0, 1, 2],
-        "routine completions queue as followUp after the active tool loop rather than interrupting mid-loop",
+        [1, 2],
+        "completions deliver as steering at tool boundaries during the active tool loop",
       );
       for (const step of deliverySteps) {
         assert.deepEqual(

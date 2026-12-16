@@ -6,7 +6,7 @@ import type { Projection } from "../shared/json-projection.ts";
 import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 
-export const inspectionReceipt = "agent-inspection-receipt";
+const inspectionReceipt = "agent-inspection-receipt";
 
 const detailFields = new Set(["version", "owner", "id", "completed", "receivedResult"]);
 function detailsProjection(

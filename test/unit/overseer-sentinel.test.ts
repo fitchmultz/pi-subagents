@@ -3102,7 +3102,7 @@ nodeIt("only unrequested full local CI emits a single non-blocking tripwire note
   parent.faux.setResponses([fakeAssistant("I'll steer the child toward targeted checks.")]);
   const send = t.mock.method(parent.pi, "sendMessage");
   deliver(parent.pi, parent.context, notices);
-  assert.deepEqual(send.mock.calls[0]?.arguments[1], { triggerTurn: true, deliverAs: "followUp" });
+  assert.deepEqual(send.mock.calls[0]?.arguments[1], { triggerTurn: true, deliverAs: "steer" });
   await parent.session.waitForIdle();
   assert.equal(parent.faux.state.callCount, 1);
   settleNotices(launch.owner, false);
