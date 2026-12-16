@@ -5,6 +5,7 @@ import type {
   ProjectedSessionEntry,
   SessionMessageEntry,
 } from "@earendil-works/pi-coding-agent";
+import { inboundBodyText } from "../pi-intercom/inbound-record.ts";
 import { normalizeSessionInfo } from "../pi-intercom/types.ts";
 import { safeLabel } from "../pi-intercom/validation.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
@@ -189,7 +190,8 @@ function childReport(entry: CustomMessageEntry): string | undefined {
 
 function peerReport(entry: CustomMessageEntry): string | undefined {
   const details: unknown = entry.details;
-  if (!isRecord(details) || typeof details.bodyText !== "string") {
+  const body = inboundBodyText(entry.content, details);
+  if (!isRecord(details) || body === undefined) {
     return undefined;
   }
   const from = normalizeSessionInfo(details.from);
@@ -200,7 +202,7 @@ function peerReport(entry: CustomMessageEntry): string | undefined {
   return observation(
     entry,
     `intercom_message from ${evidenceExcerpt(label, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`,
-    evidenceExcerpt(details.bodyText),
+    evidenceExcerpt(body),
   );
 }
 

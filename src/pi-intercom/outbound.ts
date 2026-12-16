@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
-import { isInboundEntry } from "./inbound-record.ts";
+import { readInboundEntry } from "./inbound-record.ts";
 import type { SendResult } from "./broker/client.ts";
 import type { IntercomTransport } from "./transport.ts";
 import { resolveSendTarget } from "./outbound-target.ts";
@@ -51,8 +51,7 @@ function destination(ctx: ExtensionContext, target: Dispatch["target"]): Dispatc
     (entry) =>
       entry.type === "custom_message" &&
       entry.customType === "intercom_message" &&
-      isInboundEntry(entry.details) &&
-      entry.details.from.originPeer?.toLowerCase() === address,
+      readInboundEntry(entry)?.from.originPeer?.toLowerCase() === address,
   );
   return reply ? { ...target, exact: true } : target;
 }

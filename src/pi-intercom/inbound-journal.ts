@@ -195,7 +195,8 @@ export class InboundJournal {
       this.setStage(pending, stage);
       return;
     }
-    const saved: PendingInboundMessage = { ...entry, stage, receivedAt: Date.now() };
+    const { from, message } = entry;
+    const saved: PendingInboundMessage = { from, message, stage, receivedAt: Date.now() };
     this.keep(saved);
     this.checkpoint({ entry: saved });
   }
@@ -231,8 +232,9 @@ export class InboundJournal {
       return;
     }
     if ("entry" in data) {
-      if (!this.retired.has(data.entry.message.id)) {
-        this.keep({ ...data.entry });
+      const { from, message, stage, receivedAt } = data.entry;
+      if (!this.retired.has(message.id)) {
+        this.keep({ from, message, stage, receivedAt });
       }
       return;
     }

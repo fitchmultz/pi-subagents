@@ -26,6 +26,7 @@ import {
   unknown,
 } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
+import { readMessageText } from "../../src/shared/message-text.ts";
 import { hasErrorCode, isRecord, isUnknownArray, recordAt } from "../../src/shared/unknown.ts";
 /** @import * as Storage from "../../src/agent/storage.ts" */
 
@@ -1093,8 +1094,16 @@ const IntercomJournalEntrySchema = obj(
   {
     type: opt(str()),
     customType: opt(str()),
+    content: str(),
     details: obj(
-      { message: obj({ content: obj({ text: str() }, { open: true }) }, { open: true }) },
+      {
+        from: obj({ id: str(), cwd: str(), model: str() }, { open: true }),
+        message: obj({ id: str(), timestamp: num() }, { open: true }),
+        textStart: int({ minimum: 0 }),
+        textEnd: int({ minimum: 0 }),
+        stage: opt(oneOf(["queued", "native"])),
+        receivedAt: opt(num()),
+      },
       { open: true },
     ),
   },
@@ -1358,7 +1367,17 @@ function publishedJournal(/** @type {string} */ sessionFile) {
 function intercomTexts(/** @type {string} */ sessionFile) {
   return publishedJournal(sessionFile)
     .filter((entry) => entry.type === "custom_message" && entry.customType === "intercom_message")
-    .map((entry) => parseValidated(IntercomJournalEntrySchema, entry).details.message.content.text);
+    .map((entry) => {
+      const { content, details } = parseValidated(IntercomJournalEntrySchema, entry);
+      assert.equal("bodyText" in details, false);
+      assert.equal("content" in details.message, false);
+      const text = readMessageText(content, details);
+      assert.ok(
+        text !== undefined && content.endsWith(`\n\n${text}`),
+        "expected the wake message in content",
+      );
+      return text;
+    });
 }
 async function failedWake(
   /** @type {string} */ parked,

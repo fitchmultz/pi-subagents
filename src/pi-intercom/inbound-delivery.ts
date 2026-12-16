@@ -7,9 +7,10 @@ import type {
   PendingInboundMessage,
 } from "./runtime-types.ts";
 import { runCooperatively } from "../shared/cooperative.ts";
+import { textSpan } from "../shared/message-text.ts";
 import { asError } from "./validation.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
-import { formatForwardedNoticeHeader } from "./message-format.ts";
+import { formatForwardedNoticeHeader, formatMessageBody } from "./message-format.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
 type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "deliveryMode" | "live">;
@@ -329,11 +330,14 @@ export class InboundDeliveryOwner {
     const publication = hint
       ? `\n\nTo publish a correlated reply, use ${hint.tool} with commandId ${hint.commandId}.`
       : "";
+    const header = `${senderHeader(entry)}${publication}\n\n`;
+    const { content, ...message } = entry.message;
     return {
       customType: "intercom_message",
-      content: `${senderHeader(entry)}${publication}\n\n${entry.bodyText}`,
+      content: header + formatMessageBody(entry.message),
       display: true,
-      details: { ...entry, bodyText: entry.bodyText },
+      // The transport text excludes formatted attachments, even when it contains their delimiters.
+      details: { ...entry, message, ...textSpan(header, content.text) },
     };
   }
   async redeliver(ctx: ExtensionContext, generation: number): Promise<void> {

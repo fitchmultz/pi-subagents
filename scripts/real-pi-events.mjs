@@ -1,5 +1,6 @@
 // Decode the RPC evidence used by the standalone live smoke without requiring local Pi peers.
 import assert from "node:assert/strict";
+import { readMessageText } from "../src/shared/message-text.ts";
 import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
 
 /** @typedef {Record<string, unknown>} RpcEvent */
@@ -33,14 +34,17 @@ function sessionReceipt(details, tool, index) {
   return { id, name, sessionFile, context, predecessor, receipt, tool, index };
 }
 
-function completionNotice(/** @type {unknown} */ details, /** @type {number} */ index) {
+function completionNotice(
+  /** @type {RpcEvent} */ { details, content },
+  /** @type {number} */ index,
+) {
   assert.ok(isRecord(details));
   const { id, result, page } = details;
   assert.ok(id === undefined || typeof id === "string");
   assert.ok(result === undefined || isRecord(result));
   assert.ok(page === undefined || isRecord(page));
   const status = result?.status;
-  const text = page?.text;
+  const text = readMessageText(content, page) ?? page?.text;
   assert.ok(status === undefined || typeof status === "string");
   assert.ok(text === undefined || typeof text === "string");
   return { id, index, result: { status }, page: { text } };
@@ -55,7 +59,7 @@ function addMessage(
     return;
   }
   if (message.customType === "agent-completion" && message.details !== undefined) {
-    const notice = completionNotice(message.details, index);
+    const notice = completionNotice(message, index);
     view.notices.set(notice.id, notice);
   } else if (message.role === "assistant") {
     const content = message.content ?? [];

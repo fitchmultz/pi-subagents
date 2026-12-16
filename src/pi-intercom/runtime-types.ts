@@ -3,7 +3,6 @@ import type { Attachment, Message, SessionInfo } from "./types.ts";
 export interface InboundMessageEntry {
   readonly from: SessionInfo;
   readonly message: Message;
-  readonly bodyText: string;
 }
 export interface PendingInboundMessage extends InboundMessageEntry {
   readonly stage: "queued" | "native";

@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { loadNativeAI } from "../support/native-host.ts";
 import { loadSDK, packageRoot } from "../../src/agent/host.ts";
 import { record } from "../support/assertions.ts";
-import { isInboundCheckpoint, isInboundEntry } from "../../src/pi-intercom/inbound-record.ts";
+import { isInboundCheckpoint, readInboundEntry } from "../../src/pi-intercom/inbound-record.ts";
 
 const [modeArgument, directoryArgument, sourceSession] = process.argv.slice(2);
 const send = process.send?.bind(process);
@@ -128,9 +128,8 @@ const summary = async () => {
       .filter((entry) => entry.type === "custom_message")
       .filter((entry) => entry.customType === "intercom_message")
       .map((entry) => {
-        /** @type {unknown} */
-        const details = entry.details;
-        assert.ok(isInboundEntry(details), "expected a visible native inbound entry");
+        const details = readInboundEntry(entry);
+        assert.ok(details, "expected a visible native inbound entry");
         return details.message.id;
       }),
     provenance: Object.fromEntries(

@@ -4,13 +4,84 @@ import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { OVERSEER_ENTRY_TYPE, OverseerController } from "../../src/agent/overseer.ts";
+import { checkpointGuidance } from "../../src/agent/overseer-guidance.ts";
+import { captureParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import intercom from "../../src/pi-intercom/index.ts";
+import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
 import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
+import { IntercomInbound } from "../../src/pi-intercom/inbound.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
 import { readLastMessage } from "../../src/pi-intercom/last-message.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
+import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+
+nodeTest("Intercom replays one durable body per checkpoint and visible message", async (t) => {
+  const sessionManager = SessionManager.inMemory();
+  const native = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir: getPiAgentDir(),
+    sessionManager,
+  });
+  t.after(native.dispose);
+  const lifecycle = {
+    generation: 1,
+    currentSessionId: sessionManager.getSessionId(),
+    live: () => native.context,
+    accepts: () => true,
+    markActivity: () => undefined,
+    deliveryMode: () => "steer" as const,
+  };
+  const journal = new InboundJournal(native.pi, lifecycle);
+  const hooks = { syncStatus: () => undefined, reporter: new BackgroundReporter(lifecycle.live) };
+  const delivery = new InboundDeliveryOwner(native.pi, lifecycle, journal, hooks);
+  const inbound = new IntercomInbound(lifecycle, { delivery, journal, connection: hooks });
+  const from = { id: "peer", cwd: "/tmp", model: "test", rootSessionId: "parent" };
+  const text = "Continue 🐝\n\n---\n📎 not an attachment";
+  await inbound.receive(native.context, from, {
+    id: "new",
+    timestamp: 1,
+    guard: { rootSessionId: "child", peerId: "child", incarnation: "one", applicationGuard: "ok" },
+    replyHint: { tool: "publish_reply", commandId: "12345678-0000-4000-8000-000000000000" },
+    content: { text, attachments: [{ type: "snippet", name: "note", content: "attached text" }] },
+  });
+  const [checkpoint, visible] = sessionManager
+    .getEntries()
+    .filter(
+      (entry) =>
+        (entry.type === "custom" || entry.type === "custom_message") &&
+        entry.customType.startsWith("intercom_"),
+    );
+  assert.ok(checkpoint?.type === "custom" && visible?.type === "custom_message");
+  for (const entry of [checkpoint, visible]) {
+    assert.equal(JSON.stringify(entry).split("Continue 🐝").length, 2);
+    assert.equal(JSON.stringify(entry).split("attached text").length, 2);
+  }
+  assert.ok(typeof visible.content === "string");
+  assert.match(visible.content, /To publish a correlated reply, use publish_reply/);
+  assert.match(captureParentEvidence(sessionManager).peers[0] ?? "", /attached text/);
+  sessionManager.appendCustomMessageEntry("intercom_message", "old header\n\nold", true, {
+    from,
+    message: { id: "old", timestamp: 2, content: { text: "old" } },
+    bodyText: "old",
+  });
+  assert.deepEqual(
+    checkpointGuidance(sessionManager, usageLaunch("fixture"), {
+      baseline: new Set(),
+      admittedCorrections: new Map(),
+    }),
+    [text, "old"],
+  );
+  journal.reset();
+  Array.from(journal.restore(native.context, 1));
+  assert.equal(journal.size, 0);
+  assert.equal(
+    journal.owns({ from, message: { id: "new", timestamp: 1, content: { text } } }),
+    false,
+  );
+});
 
 nodeTest("Intercom last reads only the active suffix and defers screenshot data", (t) => {
   const manager = SessionManager.inMemory();
@@ -143,7 +214,6 @@ nodeTest(
           content: { text: "ping" },
           timestamp: 2,
         },
-        bodyText: "ping",
       },
       "queued",
     );
@@ -197,7 +267,6 @@ nodeTest(
           content: { text: "ping" },
           timestamp: 2,
         },
-        bodyText: "ping",
       },
       "queued",
     );

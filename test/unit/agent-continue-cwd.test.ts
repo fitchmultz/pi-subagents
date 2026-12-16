@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import type { Launch, Result } from "../../src/agent/contracts.ts";
-import { executionCwd, initializeCwd } from "../../src/agent/cwd.ts";
+import { executionCwd, initializeCwd, resolveDelegatedCwd } from "../../src/agent/cwd.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import {
   continuationThinkingDiagnostics,
@@ -21,6 +21,36 @@ import { enqueue, write } from "../../src/agent/storage.ts";
 import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
 import { text } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+
+nodeTest("missing delegate cwd suggests directories beside the first missing component", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "delegate-cwd-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const name of ["feature", "features", "a", "b", "c", "d", "e", "f", "g", "nested"]) {
+    fs.mkdirSync(path.join(root, name));
+  }
+  fs.writeFileSync(path.join(root, "featur"), "");
+  assert.throws(
+    () => resolveDelegatedCwd(root, path.join("featre", "nested")),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal("code" in error && error.code, "ENOENT");
+      assert.ok(
+        error.message.startsWith(
+          `Delegation working directory does not exist: ${path.join(root, "featre", "nested")}.`,
+        ),
+      );
+      assert.ok(error.message.includes(`Nearest directory: ${root}.`));
+      const names = error.message.split("Nearby directories: ")[1]?.split(", ");
+      assert.ok(names);
+      assert.deepEqual(names.slice(0, 2), ["feature", "features"]);
+      assert.equal(names.length, 6);
+      return true;
+    },
+  );
+  assert.throws(() => resolveDelegatedCwd(root, "feature/missing"), {
+    message: `Delegation working directory does not exist: ${path.join(root, "feature", "missing")}. Nearest directory: ${path.join(root, "feature")}.`,
+  });
+});
 
 function buildLaunch(options: {
   readonly id: string;
