@@ -249,6 +249,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       parking.mainDisconnected(mainB.info, mainB.socket);
       // Closing fencedChild after last main left also starts its orphan countdown without immediate eviction.
       assert.equal(parking.closed(fencedChild.info.id), true);
+      assert.equal(parking.nextOrphanExpiryAt(), clock + 10 * 60_000);
 
       // Retained mail arriving during grace period rescues mailChild from eviction.
       clock += 5 * 60_000;
@@ -262,13 +263,24 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
         true,
       );
 
-      // Past 10m TTL: emptyChild and fencedChild evict; mailChild survives.
-      clock += 5 * 60_000;
+      // Past 10m TTL with no intervening list: evicting before main reconnect prevents revival.
+      clock += 6 * 60_000;
       const expiredIds = parking
         .evictExpiredOrphans(clock)
         .map((peer) => peer.info.id)
         .sort();
       assert.deepEqual(expiredIds, ["ttl-child-empty", "ttl-child-fenced"]);
+      for (const id of expiredIds) {
+        sessions.delete(id);
+      }
+      assert.equal(parking.nextOrphanExpiryAt(), undefined);
+      // Returning main reconnects after expiry: evicted children do not reappear; mailChild wakes.
+      const returnedMain = makePeer("ttl-main-returned");
+      sessions.set(returnedMain.info.id, returnedMain);
+      parking.registered(returnedMain.info.id);
+      assert.equal(sessions.has("ttl-child-empty"), false);
+      assert.equal(sessions.has("ttl-child-fenced"), false);
+      assert.equal(sessions.has("ttl-child-mail"), true);
     },
   );
 

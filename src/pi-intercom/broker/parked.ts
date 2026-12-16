@@ -238,6 +238,25 @@ export class ParkedSessions<T extends ParkablePeer> {
       }
     }
   }
+  /** Earliest orphan expiry timestamp (ms), or undefined when no empty parked child is orphaned. */
+  nextOrphanExpiryAt(): number | undefined {
+    let earliest: number | undefined;
+    for (const entry of this.sessions.values()) {
+      const parked = entry.parked;
+      if (
+        parked?.kind === "parked" &&
+        parked.retained.length === 0 &&
+        parked.orphanedAt !== undefined &&
+        !this.hasLiveMain(entry)
+      ) {
+        const deadline = parked.orphanedAt + ORPHAN_PARKED_TTL_MS;
+        if (earliest === undefined || deadline < earliest) {
+          earliest = deadline;
+        }
+      }
+    }
+    return earliest;
+  }
   /** Return empty orphaned parked children whose grace period has expired. */
   evictExpiredOrphans(now = Date.now()): readonly T[] {
     const expired: T[] = [];

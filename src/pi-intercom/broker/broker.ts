@@ -179,6 +179,8 @@ class IntercomBroker {
   private readonly parking = new ParkedSessions(this.sessions, this.deliverMessage.bind(this));
   private readonly server: net.Server;
   private shutdownTimer: NodeJS.Timeout | null = null;
+  private orphanTimer: NodeJS.Timeout | null = null;
+  private nextOrphanSweepAt: number | null = null;
   private readonly socketPath: string;
   private publication?: BrokerPublication;
 
@@ -407,6 +409,7 @@ class IntercomBroker {
   }
 
   private register(socket: net.Socket, msg: UnknownRecord, setId: (id: string) => void): void {
+    this.flushExpiredOrphans();
     const registered = registeredSessionInfo(msg, this.sessions);
     const { id, resumed } = this.parking.claim(msg.requestedId, registered);
     const info: SessionInfo = { ...registered, id };
@@ -434,13 +437,51 @@ class IntercomBroker {
       ...(msg.guardedDelivery === 1 ? { guardedDelivery: 1 } : {}),
     });
     this.parking.registered(id, resumed);
+    this.scheduleOrphanSweep();
+  }
+
+  private clearOrphanTimer(): void {
+    if (this.orphanTimer) {
+      clearTimeout(this.orphanTimer);
+      this.orphanTimer = null;
+    }
+    this.nextOrphanSweepAt = null;
+  }
+
+  private scheduleOrphanSweep(): void {
+    this.clearOrphanTimer();
+    const nextAt = this.parking.nextOrphanExpiryAt();
+    if (nextAt === undefined) {
+      return;
+    }
+    this.nextOrphanSweepAt = nextAt;
+    this.orphanTimer = setTimeout(
+      () => {
+        this.orphanTimer = null;
+        this.nextOrphanSweepAt = null;
+        this.evictExpiredOrphans();
+      },
+      Math.max(0, nextAt - Date.now()),
+    );
+    this.orphanTimer.unref();
+  }
+
+  private flushExpiredOrphans(): void {
+    if (this.nextOrphanSweepAt !== null && Date.now() >= this.nextOrphanSweepAt) {
+      this.evictExpiredOrphans();
+    }
   }
 
   private evictExpiredOrphans(): void {
-    for (const orphan of this.parking.evictExpiredOrphans()) {
+    const expired = this.parking.evictExpiredOrphans();
+    for (const orphan of expired) {
       this.lastMessages.disconnected(orphan.info.id);
       this.deleteSession(orphan.info.id);
       this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
+    }
+    this.scheduleOrphanSweep();
+    if (expired.length > 0) {
+      this.scheduleShutdownCheck();
     }
   }
 
@@ -455,7 +496,8 @@ class IntercomBroker {
       this.broadcast({ type: "session_left", sessionId }, session.info);
       this.parking.mainDisconnected(session.info, socket);
     }
-    this.evictExpiredOrphans();
+    this.flushExpiredOrphans();
+    this.scheduleOrphanSweep();
     this.scheduleShutdownCheck();
   }
 
@@ -504,7 +546,7 @@ class IntercomBroker {
     }
     const requestId = msg.requestId;
     try {
-      this.evictExpiredOrphans();
+      this.flushExpiredOrphans();
       const session = this.sessions.get(currentId);
       if (!session) {
         throw new Error("Sender session not found");
@@ -524,6 +566,7 @@ class IntercomBroker {
   }
 
   private send(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
+    this.flushExpiredOrphans();
     const message = normalizeMessage(msg.message);
     if (!safeLabel(msg.to) || !message) {
       writeMessage(socket, {
@@ -663,8 +706,14 @@ class IntercomBroker {
     const refused =
       guardedDeliveryError(this.sessions, toId, message) ??
       this.validateDeliveryPayload(from, message);
-    if (refused !== null || this.parking.retain(target, from, message)) {
+    if (refused !== null) {
       return refused;
+    }
+    if (this.parking.retain(target, from, message)) {
+      if (this.orphanTimer !== null) {
+        this.scheduleOrphanSweep();
+      }
+      return null;
     }
     if (!reachable(target)) {
       return "Recipient disconnected before delivery";
@@ -691,6 +740,7 @@ class IntercomBroker {
       return;
     }
     this.stopping = true;
+    this.clearOrphanTimer();
     console.log("Broker shutting down");
     const flushed: Promise<void>[] = [];
     for (const socket of this.sockets) {
