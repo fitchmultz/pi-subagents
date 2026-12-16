@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## 0.52.129 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.128 from 946f98535b66b02413c0d51ed49e69a6a99da9ec. Includes all changes since v0.52.126; the original release records remain unchanged.
+
+- test(overseer): use write-file-atomic for non-empty polled fixture writes (#612) ([0262ad0](https://github.com/fitchmultz/pi-subagents/commit/0262ad049d423358ae8bed3cfe1cf05f1a1d3a13))
+
+### What's Changed
+
+- fix(agent,intercom): always deliver all subagent and Overseer messages as steering by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/610
+- test(overseer): write polled fixture files atomically by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/611
+- test(overseer): use write-file-atomic for non-empty polled fixture writes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/612
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.126...v0.52.129
+
 ## 0.52.128 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
