@@ -9,6 +9,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { mock } from "node:test";
 import writeFileAtomic from "write-file-atomic";
 import { registeredSession } from "../support/native-readiness.ts";
+import { killIfPresent } from "../support/cleanup.ts";
 import { loadNativeAI } from "../support/native-host.ts";
 import { loadSDK, runtimeEntry } from "../../src/agent/host.ts";
 import {
@@ -3475,7 +3476,7 @@ try {
       assert.equal(fs.existsSync(path.join(runDir(id), "result.json")), false);
     } finally {
       if (!dead(pid)) {
-        process.kill(-pid, "SIGKILL");
+        killIfPresent(-pid);
       }
     }
     const continued = await settled(

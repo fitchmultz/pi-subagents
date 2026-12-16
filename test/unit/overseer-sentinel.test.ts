@@ -58,9 +58,10 @@ import {
 } from "../../src/agent/overseer.ts";
 import { enqueue, read, runDirectory, write } from "../../src/agent/storage.ts";
 import { waitFor } from "../support/native-readiness.ts";
+import { killIfPresent } from "../support/cleanup.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { streamMalformedAnthropicVerdict } from "../support/overseer-verdict.ts";
-import { isChildProcessZombie } from "../../src/shared/post-exit-stdio-guard.ts";
+import { readChildProcessStatus } from "../../src/shared/post-exit-stdio-guard.ts";
 import { hasErrorCode } from "../../src/shared/unknown.ts";
 
 function initGitRepo(t: TestContext): string {
@@ -1336,9 +1337,13 @@ cat
       fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const a = 2;\n");
       const pending = Promise.resolve(beforeSettle(settleEvent, native.context));
       const live = (pid: number): boolean => {
+        const status = readChildProcessStatus(pid);
+        if (status === undefined || status.zombie === true) {
+          return false;
+        }
         try {
           process.kill(pid, 0);
-          return !isChildProcessZombie(pid);
+          return true;
         } catch (error) {
           if (hasErrorCode(error, "ESRCH")) {
             return false;
@@ -1371,9 +1376,7 @@ cat
       } finally {
         stop.abort();
         for (const pid of helperPids) {
-          if (live(pid)) {
-            process.kill(pid, "SIGKILL");
-          }
+          killIfPresent(pid);
         }
         await pending;
         execFileSync("git", ["config", "--unset", "filter.audit.clean"], { cwd: repo });

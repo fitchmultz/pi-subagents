@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 import { test as nodeTest, type TestContext } from "node:test";
 import { assertRecord, records, text } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
+import { killIfPresent } from "../support/cleanup.ts";
 import { NativeDebugger } from "../support/native-debugger.ts";
 import type { UnknownRecord } from "../../src/shared/unknown.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
@@ -138,7 +139,7 @@ async function setup(t: TestContext) {
     const actors = new Set([...a.actors, ...b.actors]);
     for (const pid of actors) {
       if (alive(pid)) {
-        process.kill(-pid, "SIGKILL");
+        killIfPresent(-pid);
       }
     }
     await Promise.all([a.stop(), b.stop()]);
