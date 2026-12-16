@@ -51,9 +51,9 @@ nodeTest(
     const list = () => executeOwnerRuns(owner, { action: "list" });
     const saved = {
       ...launch,
-      prompt: "private".repeat(10000),
-      standingRules: "private rules",
-      ownerContext: "private history",
+      prompt: "secret-prompt".repeat(10000),
+      standingRules: "secret-rules",
+      ownerContext: "secret-history",
     };
     write(path.join(dir, "launch.json"), saved);
     write(path.join(base, "second", "launch.json"), {
@@ -61,7 +61,7 @@ nodeTest(
       id: "second",
       predecessor: launch.id,
     });
-    const command = enqueue(base, saved, { action: "steer", prompt: "private steer" });
+    const command = enqueue(base, saved, { action: "steer", prompt: "secret-steer" });
     write(path.join(dir, "admissions", `${command}.json`), { id: command, action: "steer", at: 3 });
     const stats = t.mock.method(fs, "statSync");
     const opens = t.mock.method(fs, "openSync");
@@ -86,7 +86,7 @@ nodeTest(
       ["interrupted", "interrupted"],
     );
     assert.equal(records(rows.find((row) => row.id === "run")?.guidance)[0]?.state, "accepted");
-    assert.doesNotMatch(JSON.stringify(first), /private/);
+    assert.doesNotMatch(JSON.stringify(first), /secret-/);
     const receiptId = manager.appendCustomMessageEntry("agent-completion", "done", false, {
       owner: ctx.owner,
       id: "run",
