@@ -854,22 +854,20 @@ external-harness hub daemon and receive `intercom`, `delegate`, and
   `_meta["x-codex-turn-metadata"]` (safe under shared/lazy MCP servers),
   refuses internal Codex subagents (`parent_thread_id`, `subagent_kind`, or
   `threadId !== sessionId`), and refuses `context: "fork"` on `delegate`.
-- **Lifecycle hooks (`dist/pi-intercom/codex/hook-cli.js`)**: Configured in
-  `~/.codex/hooks.json` (with `[features] hooks = true`, approved once via
-  `/hooks`) for `SessionStart`, `UserPromptSubmit`, `PreToolUse`,
-  `PostToolUse`, `PreModelRequest`, `PostModelRequest`, `Stop`, `Interrupt`,
-  and `SessionEnd`. Auto-registers threads before lazy MCP startup, keeps live
-  `working` / `thinking` / `tool: <name>` / `idle` status, `lastTurnError`, and
-  thread titles (via `codex app-server` `thread/read`) synchronized, injects
-  queued inbound messages via `hookSpecificOutput.additionalContext` while busy
-  and `{ decision: "block", reason }` on `Stop`, and unregisters on
-  `SessionEnd`.
-- **Native idle wake (`codex queue`)**: When a Codex peer is idle, inbound
-  Intercom messages and child completions call
-  `codex queue --thread <threadId> --message <text>` (respecting `CODEX_HOME`),
-  waking loaded idle CLI and ChatGPT Desktop threads via Codex's native durable
-  queue and falling back to hook delivery if queueing fails. While busy,
-  messages route through the hook queue for immediate tool-boundary steering.
+- **Setup:** From the installed package, run `node dist/pi-intercom/codex/install-hooks.js`
+  to merge and trust the nine Intercom lifecycle hooks in `CODEX_HOME` (default
+  `~/.codex`). Run `node dist/pi-intercom/codex/install-hooks.js --check` to verify
+  without changing them. Start a new thread or restart Codex to load the hooks.
+- **Active turns:** Intercom tries the CLI daemon's `turn/steer` first, even
+  during thinking or child waits. On Desktop and daemonless CLI, `PreToolUse`
+  (except review-only calls) and `PostToolUse` inject pending messages at the
+  next tool boundary. `Stop` blocks completion if mail remains. `SessionStart`
+  and `UserPromptSubmit` also drain pending mail. Hooks keep registration,
+  status, titles and turn errors current.
+- **Idle wake:** `codex queue` wakes loaded idle threads or leaves a follow-up
+  for older threads without hooks. It cannot steer a running turn. When a
+  hooked thread looks idle, Intercom checks its latest turn first and keeps
+  messages for hook delivery if that turn is still in progress.
 - **Zero-turn `last`**: Serves `intercom({ action: "last", to: "<codex>" })`
   from the cached `Stop.last_assistant_message` hook payload first, falling
   back to Codex's documented `app-server` `thread/turns/list` API (with

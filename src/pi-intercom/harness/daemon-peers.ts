@@ -1,5 +1,7 @@
 import type net from "node:net";
 import { defaultCodexHome, type CodexAppServerPool } from "../codex/app-server.ts";
+import { trySteerCodexDaemon } from "../codex/daemon-steer.ts";
+import { readTrustedCodexHooksMtimeMs } from "../codex/install-hooks.ts";
 import { sendViaCodexQueue } from "../codex/wake.ts";
 import type { IntercomConfig } from "../config.ts";
 import {
@@ -20,6 +22,8 @@ export interface ManagedPeer {
   readonly peer: ExternalPeer;
   ownerPid?: number | undefined;
   codexHome?: string | undefined;
+  codexHooksObserved?: boolean | undefined;
+  codexThreadCreatedAtMs?: number | undefined;
   waiter?: net.Socket | undefined;
   suppressWaitUntil?: number | undefined;
 }
@@ -87,6 +91,27 @@ export function createManagedCodexPeer(options: {
   const { config, appServers, sessionId, codexHome, initial } = options;
   const key = peerKey("codex", sessionId);
   const resolvedHome = codexHome !== undefined && codexHome !== "" ? codexHome : defaultCodexHome();
+  async function hasCodexHooks(): Promise<boolean> {
+    if (entry.codexHooksObserved === true) {
+      return true;
+    }
+    const installedAt = readTrustedCodexHooksMtimeMs(entry.codexHome);
+    if (installedAt === undefined) {
+      return false;
+    }
+    // MCP registration can publish the peer before the first title read finishes.
+    if (entry.codexThreadCreatedAtMs === undefined) {
+      const info = await appServers.readThreadInfo(sessionId, entry.codexHome);
+      entry.codexThreadCreatedAtMs ??= info.createdAtMs;
+      if (info.title !== undefined) {
+        entry.peer.updateTitle(info.title);
+      }
+    }
+    return (
+      entry.codexThreadCreatedAtMs !== undefined && installedAt <= entry.codexThreadCreatedAtMs
+    );
+  }
+
   const entry: ManagedPeer = {
     key,
     harness: "codex",
@@ -97,9 +122,23 @@ export function createManagedCodexPeer(options: {
       config,
       {
         harness: "codex",
-        wakeStatusNote: () => "Idle wake: Ready (codex queue + hook steering)",
+        wakeStatusNote: () =>
+          entry.codexHooksObserved === true
+            ? "Idle wake: Ready (codex queue). Codex steering hooks active."
+            : "No Codex hooks observed for this thread. Run node dist/pi-intercom/codex/install-hooks.js, then start a new thread or restart Codex.",
         deliverWake: async (id, _title, text, context) => {
+          const steered = await trySteerCodexDaemon(id, text, entry.codexHome);
+          if (steered.ok) {
+            return steered;
+          }
           if (!context.isIdle) {
+            return { ok: false, reason: "session_busy" };
+          }
+          if ((await hasCodexHooks()) && (await appServers.hasActiveTurn(id, entry.codexHome))) {
+            entry.peer.setStatus("working");
+          }
+          // A hook may have started a turn while the native probes were in flight.
+          if (!entry.peer.isIdle) {
             return { ok: false, reason: "session_busy" };
           }
           return await sendViaCodexQueue(id, text, {

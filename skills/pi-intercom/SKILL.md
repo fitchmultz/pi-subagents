@@ -52,6 +52,17 @@ loader, separate child supervisor tool, workflow UI, or topic registry.
    model consumption, a reply, completion, or process exit. Do not replay an
    uncertain side effect merely because its response was lost.
 
+## Codex steering
+
+The CLI daemon accepts `turn/steer` during a turn. Desktop and daemonless CLI
+receive mail at `PreToolUse`, `PostToolUse`, or `Stop`. Intercom checks for an
+active turn before using `codex queue` to wake an apparently idle hooked thread.
+Older threads without hooks may receive only a follow-up.
+
+From the installed package, run `node dist/pi-intercom/codex/install-hooks.js`
+to install and trust the hooks, or add `--check` to verify them. Start a new
+thread or restart Codex after installation.
+
 ## Topology
 
 A main and its children form one group. Every pair inside it can communicate.

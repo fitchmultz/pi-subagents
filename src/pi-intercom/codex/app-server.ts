@@ -17,6 +17,10 @@ import { errorMessage, isRecord, isUnknownArray, MAX_TURN_ERROR_LENGTH } from ".
 import { resolveCodexExecutable } from "./wake.ts";
 
 const RPC_TIMEOUT_MS = 10_000;
+export const CODEX_INITIALIZE = {
+  clientInfo: { name: "pi-intercom", version: "1.0" },
+  capabilities: { experimentalApi: true },
+};
 // Leave time for the response to cross the broker's five-second last relay.
 const HISTORY_TIMEOUT_MS = 4_000;
 const IDLE_CLOSE_MS = 5000;
@@ -146,9 +150,9 @@ class CodexAppServerConnection {
   private idleTimer: NodeJS.Timeout | null = null;
   private readonly onClose: () => void;
 
-  constructor(codexHome: string, onClose: () => void) {
+  constructor(codexHome: string, onClose: () => void, executable = resolveCodexExecutable()) {
     this.onClose = onClose;
-    this.proc = spawn(resolveCodexExecutable(), ["app-server"], {
+    this.proc = spawn(executable, ["app-server"], {
       stdio: ["pipe", "pipe", "ignore"],
       env: {
         ...process.env,
@@ -160,7 +164,8 @@ class CodexAppServerConnection {
     this.rl = createInterface({ input: this.proc.stdout });
     this.rl.on("line", (line) => this.handleLine(line));
     this.proc.once("error", (error) => this.close(error));
-    this.proc.once("exit", () => this.failAll(new Error("codex app-server exited")));
+    // close follows spawn errors (including ENOENT) and the final stdout read.
+    this.proc.once("close", () => this.failAll(new Error("codex app-server exited")));
   }
 
   private clearIdleTimer(): void {
@@ -285,6 +290,30 @@ class CodexAppServerConnection {
   }
 }
 
+// Each read needs a fresh config snapshot, including any newly granted hook trust.
+export async function listCodexHooks(codexHome: string, executable: string): Promise<unknown> {
+  const conn = new CodexAppServerConnection(codexHome, () => undefined, executable);
+  try {
+    await conn.request("initialize", CODEX_INITIALIZE);
+    conn.notify("initialized");
+    return await conn.request("hooks/list", { cwds: [codexHome] });
+  } finally {
+    conn.close();
+  }
+}
+
+interface CodexThreadInfo {
+  readonly title?: string | undefined;
+  readonly createdAtMs?: number | undefined;
+}
+
+function timestampMs(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return value < 1e12 ? value * 1000 : value;
+}
+
 /**
  * Lazy pool of documented `codex app-server` stdio clients keyed by `CODEX_HOME`, used for
  * `thread/read` (titles) and `thread/turns/list` (zero-turn `last` replies) without touching
@@ -307,10 +336,7 @@ export class CodexAppServerPool {
     });
     this.active.set(codexHome, conn);
     const ready = conn
-      .request("initialize", {
-        clientInfo: { name: "pi-intercom", version: "1.0" },
-        capabilities: { experimentalApi: true },
-      })
+      .request("initialize", CODEX_INITIALIZE)
       .then(() => {
         conn.notify("initialized");
         return conn;
@@ -327,16 +353,39 @@ export class CodexAppServerPool {
     threadId: string,
     codexHome: string = defaultCodexHome(),
   ): Promise<string | undefined> {
+    return (await this.readThreadInfo(threadId, codexHome)).title;
+  }
+
+  async readThreadInfo(
+    threadId: string,
+    codexHome: string = defaultCodexHome(),
+  ): Promise<CodexThreadInfo> {
     try {
       const conn = await this.getConnection(codexHome);
       const result = await conn.request("thread/read", { threadId });
       if (!isRecord(result) || !isRecord(result.thread)) {
-        return undefined;
+        return {};
       }
       const raw = nonEmptyString(result.thread.name) ?? nonEmptyString(result.thread.preview);
-      return normalizeLine(raw);
+      return { title: normalizeLine(raw), createdAtMs: timestampMs(result.thread.createdAt) };
     } catch {
-      return undefined;
+      return {};
+    }
+  }
+
+  async hasActiveTurn(threadId: string, codexHome = defaultCodexHome()): Promise<boolean> {
+    try {
+      const deadline = AbortSignal.timeout(1500);
+      const conn = await wait(this.getConnection(codexHome), deadline);
+      const result = await conn.request(
+        "thread/turns/list",
+        { threadId, sortDirection: "desc", limit: 1, itemsView: "summary" },
+        deadline,
+      );
+      const latest = isRecord(result) && isUnknownArray(result.data) ? result.data[0] : undefined;
+      return isRecord(latest) && latest.status === "inProgress";
+    } catch {
+      return false;
     }
   }
 

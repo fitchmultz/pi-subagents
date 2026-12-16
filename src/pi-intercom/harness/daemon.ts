@@ -269,10 +269,15 @@ export class ExternalHarnessHub {
 
   private refreshCodexTitle(entry: ManagedPeer): void {
     void this.codexAppServers
-      .readThreadTitle(entry.sessionId, entry.codexHome)
-      .then((title) => {
-        if (!this.closed && this.peers.get(entry.key) === entry && title !== undefined) {
-          entry.peer.updateTitle(title);
+      .readThreadInfo(entry.sessionId, entry.codexHome)
+      .then(({ title, createdAtMs }) => {
+        const current = this.peers.get(entry.key);
+        if (this.closed || current !== entry) {
+          return;
+        }
+        current.codexThreadCreatedAtMs ??= createdAtMs;
+        if (title !== undefined) {
+          current.peer.updateTitle(title);
         }
       })
       .catch(() => {
@@ -504,6 +509,7 @@ export class ExternalHarnessHub {
       ownerPid,
       codexHome: resolvedHome,
     });
+    entry.codexHooksObserved = true;
     const outcome = applyCodexHookEvent(entry.peer, input, {
       closePeer: () => this.retirePeerByKey(entry.key),
     });
@@ -645,6 +651,9 @@ export class ExternalHarnessHub {
     entry.peer.updateMetadata({
       modelName: context.model,
     });
+    if (entry.codexHooksObserved === true && entry.peer.isIdle) {
+      entry.peer.setStatus("working");
+    }
     this.refreshCodexTitle(entry);
     return entry;
   }

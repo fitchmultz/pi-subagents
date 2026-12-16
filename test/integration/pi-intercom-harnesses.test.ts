@@ -10,6 +10,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -42,9 +43,12 @@ import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { json, readJson, record, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
+import { shortCodexHome, startCodexDaemon } from "../support/codex-daemon.ts";
 
 const execFileAsync = promisify(execFile);
 const repoRoot = fileURLToPath(new URL("../../", import.meta.url));
+// Never inherit a live control socket, even when the caller exports CODEX_HOME.
+process.env.CODEX_HOME = path.join(text(process.env.HOME), ".codex");
 
 function isolatedAgent(t: TestContext): string {
   const previous = process.env.PI_CODING_AGENT_DIR;
@@ -219,6 +223,9 @@ function installFakeCodexCli(
   options: {
     readonly threadTitle?: string | undefined;
     readonly turnText?: string | undefined;
+    readonly createdAt?: number | undefined;
+    readonly active?: boolean | undefined;
+    readonly delayTitle?: boolean | undefined;
   } = {},
 ): { readonly exe: string; readonly log: string } {
   const log = path.join(dir, "codex-queue.jsonl");
@@ -241,10 +248,16 @@ function installFakeCodexCli(
       "      return;",
       "    }",
       '    if (msg.method === "thread/read") {',
-      `      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: msg.params.threadId, name: ${JSON.stringify(threadTitle)}, preview: ${JSON.stringify(threadTitle)} } } }) + "\\n");`,
+      ...(options.delayTitle === true ? ["      setTimeout(() => {"] : []),
+      `      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: msg.params.threadId, name: ${JSON.stringify(threadTitle)}, preview: ${JSON.stringify(threadTitle)}, createdAt: ${options.createdAt ?? 1} } } }) + "\\n");`,
+      ...(options.delayTitle === true ? ["      }, 500);"] : []),
       "      return;",
       "    }",
       '    if (msg.method === "thread/turns/list") {',
+      '      if (msg.params.itemsView === "summary" && msg.params.limit === 1 && msg.params.sortDirection === "desc") {',
+      `        process.stdout.write(JSON.stringify({ id: msg.id, result: { data: [{ status: "${options.active === true ? "inProgress" : "completed"}" }] } }) + "\\n");`,
+      "        return;",
+      "      }",
       `      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { data: [{ id: "codex-turn-1", status: "completed", error: null, items: [{ type: "agentMessage", phase: "final_answer", text: ${JSON.stringify(turnText)} }] }], nextCursor: null } }) + "\\n");`,
       "    }",
       "  });",
@@ -265,6 +278,124 @@ function installFakeCodexCli(
     }
   });
   return { exe, log };
+}
+
+function trustedCodexHome(home: string): void {
+  const hook = [
+    { hooks: [{ type: "command", command: "node /dist/pi-intercom/codex/hook-cli.js" }] },
+  ];
+  const file = path.join(home, "hooks.json");
+  writeFileSync(
+    file,
+    JSON.stringify({ hooks: { PreToolUse: hook, PostToolUse: hook, Stop: hook } }),
+  );
+  const config = path.join(home, "config.toml");
+  writeFileSync(
+    config,
+    `[features]\nhooks = true\n[hooks.state."${realpathSync(file)}:post_tool_use:0:0"]\nenabled = true\ntrusted_hash = "sha256:example"\n`,
+  );
+  for (const name of [file, config]) {
+    utimesSync(name, 1700000000, 1700000000);
+  }
+}
+
+for (const mode of ["observed", "recent", "legacy", "daemon-idle", "daemon-busy"] as const) {
+  nodeTest(`Codex steering with an active turn: ${mode}`, async (t) => {
+    const cwd = isolatedAgent(t);
+    const home = shortCodexHome(t);
+    const fake = installFakeCodexCli(t, home, {
+      active: true,
+      createdAt: mode === "recent" ? 1700000001 : 1600000000,
+      delayTitle: mode === "recent",
+    });
+    if (mode === "legacy" || mode === "recent") {
+      trustedCodexHome(home);
+    }
+    const daemon = mode.startsWith("daemon-")
+      ? await startCodexDaemon(t, home, "active")
+      : undefined;
+    const hub = new ExternalHarnessHub({ autoShutdownOnIdle: false });
+    const socket = await hub.start();
+    assert.ok(socket !== null);
+    deferCleanup(t, () => hub.close());
+    const sender = new IntercomClient();
+    deferCleanup(t, () => sender.disconnect());
+    const threadId = `thread-${mode}`;
+    const target = externalPeerId("codex", threadId);
+    const request = async (body: Record<string, unknown>) => {
+      const reply = await readLineFromSocket(
+        socket,
+        JSON.stringify({ harness: "codex", ...body }),
+        5000,
+      );
+      return json(text(reply.line));
+    };
+    const hook = (event: string) =>
+      request({
+        type: "hook",
+        codexHome: home,
+        payload: { hook_event_name: event, session_id: threadId, cwd },
+      });
+    const status = () =>
+      request({
+        type: "tool",
+        tool: "intercom",
+        args: { action: "status" },
+        context: { threadId, cwd, codexHome: home },
+      });
+    if (mode === "observed" || daemon) {
+      await hook("SessionStart");
+    } else {
+      assert.match(JSON.stringify(await status()), /install-hooks\.js/);
+    }
+    await sender.connect({ cwd, model: "fixture" }, `sender-${mode}`);
+    const presence = (expected: string, waitForTitle = true) =>
+      waitFor(async () =>
+        (await sender.listSessions()).find(
+          (row) =>
+            row.id === target &&
+            (!waitForTitle || row.name === "Codex Builder") &&
+            row.status === expected,
+        ),
+      );
+    const initial = await presence("idle", mode !== "recent");
+    if (mode === "recent") {
+      assert.notEqual(initial.name, "Codex Builder", "deliver before the background title arrives");
+    }
+    if (mode === "daemon-busy") {
+      await hook("PreModelRequest");
+      await presence("thinking");
+    }
+    const message = `Steering for ${mode}`;
+    assert.equal((await sender.send(target, { text: message })).accepted, true);
+    if (mode === "legacy") {
+      const queued = await waitFor(() => readJsonLines(fake.log)[0]);
+      assert.ok(Array.isArray(queued.argv));
+      assert.deepEqual(queued.argv.slice(0, 4), ["queue", "--thread", threadId, "--message"]);
+      assert.match(text(queued.argv[4]), /Steering for legacy/);
+      return;
+    }
+    if (daemon) {
+      const call = await waitFor(() => daemon.calls.find((rpc) => rpc.method === "turn/steer"));
+      await daemon.closed;
+      const params = record(call.params);
+      assert.equal(params.threadId, threadId);
+      assert.equal(params.expectedTurnId, "current");
+      assert.match(JSON.stringify(params.input), /Steering for daemon/);
+      assert.deepEqual(await hook("PostToolUse"), {});
+    } else {
+      await presence("working");
+      const event = mode === "observed" ? "PreToolUse" : "PostToolUse";
+      const context = record((await hook(event)).hookSpecificOutput);
+      assert.equal(context.hookEventName, event);
+      assert.ok(text(context.additionalContext).includes(message));
+      assert.deepEqual(await hook("Stop"), {});
+      await presence("idle");
+      assert.match(JSON.stringify(await status()), /steering hooks active/);
+      await presence("working");
+    }
+    assert.deepEqual(readJsonLines(fake.log), []);
+  });
 }
 
 // Hold the native push until the test has inspected the uncommitted receipt.
@@ -1216,6 +1347,7 @@ nodeTest(
   "Claude Code and Codex delegate native Pi child runs and receive completion wakes with subagent status",
   async (t) => {
     const { workspace, testRoot, agentDir } = delegationFixture(t);
+    const fakeCodex = installFakeCodexCli(t, testRoot);
     const hub = new ExternalHarnessHub({ autoShutdownOnIdle: false });
     await hub.start();
     deferCleanup(t, () => hub.close());
@@ -1321,7 +1453,6 @@ nodeTest(
     assert.match(mcpText(inspectResp), /CHILD_LITERAL_RESULT:HOLD:claude/);
 
     // A child finishes during inference. Failure hands the batch to the idle queue.
-    const fakeCodex = installFakeCodexCli(t, testRoot);
     await runHookScript("src/pi-intercom/codex/hook-cli.ts", {
       hook_event_name: "SessionStart",
       session_id: codexThreadId,
