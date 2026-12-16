@@ -1039,10 +1039,13 @@ nodeTest(
       const triggerFile = path.join(repo, ".git", "trigger-idle-wake");
       const resultFile = path.join(repo, ".git", "idle-wake-result");
       fs.writeFileSync(triggerFile, "");
-      const verdict = await until(
-        () => (fs.existsSync(resultFile) ? fs.readFileSync(resultFile, "utf8") : undefined),
-        "idle wake write verdict",
-      );
+      const verdict = await until(() => {
+        if (!fs.existsSync(resultFile)) {
+          return;
+        }
+        const value = fs.readFileSync(resultFile, "utf8").trim();
+        return value === "" ? undefined : value;
+      }, "idle wake write verdict");
       assert.equal(verdict, scenario.expectedIdle);
       assert.equal(
         fs.existsSync(path.join(repo, "idle-wake.txt")),
