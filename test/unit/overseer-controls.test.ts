@@ -151,13 +151,13 @@ async function startController(
   t: TestContext,
   enabled = true,
   configure?: (pi: ExtensionAPI) => void,
-  restore?: {
+  fixture?: {
     base: string;
     manager: SessionManager;
-    event: SessionStartEvent & { restoredFromWorkingSession?: true };
+    event?: SessionStartEvent & { restoredFromWorkingSession?: true };
   },
 ) {
-  const { base, manager } = restore ?? ownerSession();
+  const { base, manager } = fixture ?? ownerSession();
   let controller: OverseerController | undefined;
   const native = await createNativeSessionFixture({
     cwd: manager.getCwd(),
@@ -165,7 +165,7 @@ async function startController(
     sessionManager: manager,
     // The first dispatch must be the restore event, not an automatic startup
     // that has already cached this session ID and overwritten its owner state.
-    bindExtensions: restore === undefined,
+    bindExtensions: fixture?.event === undefined,
     settings: { subagents: { overseer: { enabled, reviewer } } },
     configure: (pi) => {
       configure?.(pi);
@@ -175,13 +175,13 @@ async function startController(
   });
   t.after(async () => {
     await native.dispose();
-    if (restore === undefined) {
+    if (fixture === undefined) {
       fs.rmSync(base, { recursive: true, force: true });
     }
   });
   assert.ok(controller);
-  if (restore !== undefined) {
-    await native.session.extensionRunner.emit(restore.event);
+  if (fixture?.event !== undefined) {
+    await native.session.extensionRunner.emit(fixture.event);
   }
   return { base, manager, controller, session: native.session, faux: native.faux };
 }
@@ -270,6 +270,23 @@ nodeTest(
   },
 );
 
+function durableOwner(agentDir: string) {
+  const manager = SessionManager.create(agentDir, path.join(agentDir, "sessions"));
+  const base = ownerDirectory(agentDir, manager.getSessionId());
+  fs.mkdirSync(base, { recursive: true });
+  return { manager, base };
+}
+
+function evictGlobalHistory(t: TestContext, agentDir: string, initial: boolean) {
+  const before = Date.now();
+  for (let i = 0; i < 65; i++) {
+    t.mock.timers.tick(1);
+    writeGlobalOverseerEnabled(agentDir, i % 2 === 0 ? !initial : initial);
+  }
+  assert.equal(readGlobalOverseerEnabled(agentDir), !initial);
+  assert.equal(readGlobalOverseerEnabledAt(agentDir, before), undefined);
+}
+
 for (const [label, event] of [
   ["cross-process /resume", { type: "session_start", reason: "resume" }],
   ["cold pi --resume", { type: "session_start", reason: "startup" }],
@@ -279,49 +296,113 @@ for (const [label, event] of [
   ],
 ] as const) {
   nodeTest(
-    `${label} restores the saved owner before using the historical global default`,
+    `${label} restores the saved baseline, never the previous branch's live enabled value`,
     async (t) => {
       const { agentDir } = isolatedProfile(t);
       t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
-      for (const [historical, saved, expected] of [
-        [true, undefined, true],
-        [false, undefined, false],
-        [true, false, false],
-        [false, true, true],
-      ] as const) {
+      const journal = (
+        historical: boolean | undefined,
+        live?: { enabled: boolean; baselineGlobalEnabled?: boolean | null },
+      ) => {
         writeGlobalOverseerEnabled(agentDir, historical);
         t.mock.timers.tick(10);
         // No controller has seen this ID. Only the journal and optional live
         // owner file survive, just as they would in a different Pi process.
-        const original = SessionManager.create(agentDir, path.join(agentDir, "sessions"));
+        const { manager: original, base } = durableOwner(agentDir);
         const file = original.getSessionFile();
         assert.ok(file !== undefined);
         write(file, original.getHeader());
-        const base = ownerDirectory(agentDir, original.getSessionId());
-        fs.mkdirSync(base, { recursive: true });
-        if (saved !== undefined) {
-          write(path.join(base, "overseer.json"), {
+        const stateFile = path.join(base, "overseer.json");
+        if (live !== undefined) {
+          write(stateFile, {
             version: 1,
-            enabled: saved,
+            ...live,
             judge: reviewer,
             updatedAt: Date.now(),
           });
         }
+        return async (settings: boolean, expected: boolean) => {
+          const manager = SessionManager.open(file);
+          assert.equal(manager.getSessionId(), original.getSessionId());
+          const owner = await startController(t, settings, undefined, { base, manager, event });
+          assert.equal(owner.controller.current.judge, reviewer);
+          checkEnabled(owner, expected);
+          assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, historical ?? null);
+        };
+      };
+
+      // Legacy files only record the active branch. Use creation-time history.
+      for (const historical of [true, false]) {
+        const missing = journal(historical);
+        const legacy = journal(historical, { enabled: !historical });
         t.mock.timers.tick(10);
         writeGlobalOverseerEnabled(agentDir, !historical);
-        // A saved owner must win even when history and today's default agree.
-        if (saved !== undefined) {
-          writeGlobalOverseerEnabled(agentDir, historical);
-        }
-        const manager = SessionManager.open(file);
-        assert.equal(manager.getSessionId(), original.getSessionId());
-        const owner = await startController(t, !expected, undefined, { base, manager, event });
-        assert.equal(owner.controller.current.judge, reviewer);
-        checkEnabled(owner, expected);
+        await missing(!historical, historical);
+        await legacy(!historical, historical);
       }
+
+      // An explicit null means use settings, even when a change in the same
+      // millisecond would make a historical lookup return the opposite value.
+      const tied = journal(undefined, { enabled: false, baselineGlobalEnabled: null });
+      writeGlobalOverseerEnabled(agentDir, false);
+      await tied(true, true);
+
+      const settingsOn = journal(undefined, { enabled: false, baselineGlobalEnabled: null });
+      const settingsOff = journal(undefined, { enabled: true, baselineGlobalEnabled: null });
+      const savedOff = journal(false, { enabled: true, baselineGlobalEnabled: false });
+      const savedOn = journal(true, { enabled: false, baselineGlobalEnabled: true });
+      evictGlobalHistory(t, agentDir, true);
+      await savedOn(false, true);
+      await settingsOn(true, true);
+      writeGlobalOverseerEnabled(agentDir, true);
+      await savedOff(true, false);
+      await settingsOff(false, false);
     },
   );
 }
+
+nodeTest(
+  "cold resume keeps /overseer off on its branch but /tree restores on after global history eviction",
+  async (t) => {
+    const { agentDir } = isolatedProfile(t);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    writeGlobalOverseerEnabled(agentDir, true);
+    const original = await startController(t, false, undefined, durableOwner(agentDir));
+    const { session, manager, base } = original;
+    checkEnabled(original, true);
+    await session.prompt("Shared history before the branch override.");
+    const root = manager.getLeafId();
+    assert.ok(root !== null);
+    await session.prompt("/overseer off");
+    const branch = manager.getLeafId();
+    assert.notEqual(branch, root);
+    checkEnabled(original, false);
+    const stateFile = path.join(base, "overseer.json");
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, true);
+
+    evictGlobalHistory(t, agentDir, true);
+    const file = manager.getSessionFile();
+    assert.ok(file !== undefined);
+    // Discard only this fixture's process-local entry. The new controller must
+    // reconstruct the baseline from disk before it replays the branch toggle.
+    const baselines: unknown = Reflect.get(
+      globalThis,
+      Symbol.for("pi-subagents.overseer-session-baseline"),
+    );
+    assert.ok(baselines instanceof Map);
+    assert.equal(baselines.delete(manager.getSessionId()), true);
+    const reopened = SessionManager.open(file);
+    assert.equal(reopened.getSessionId(), manager.getSessionId());
+    assert.equal(reopened.getLeafId(), branch);
+    const resumed = await startController(t, false, undefined, { base, manager: reopened });
+    checkEnabled(resumed, false);
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, true);
+    await resumed.session.navigateTree(root, { summarize: false });
+    assert.equal(reopened.getLeafId(), root);
+    checkEnabled(resumed, true);
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, true);
+  },
+);
 
 nodeTest("startup rebind keeps the active session's absent global override", async (t) => {
   isolatedProfile(t);

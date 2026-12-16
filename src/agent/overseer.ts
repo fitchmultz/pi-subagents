@@ -112,7 +112,9 @@ export interface ActiveOverseer {
 
 export function writeLiveOverseer(
   base: string,
-  state: Pick<OverseerState, "enabled" | "judge" | "structuralCheckpoints">,
+  state: Pick<OverseerState, "enabled" | "judge" | "structuralCheckpoints"> & {
+    readonly baselineGlobalEnabled?: boolean | null | undefined;
+  },
 ): void {
   if (!fs.existsSync(base)) {
     return;
@@ -120,6 +122,9 @@ export function writeLiveOverseer(
   write(path.join(base, OVERSEER_STATE_FILE), {
     version: 1 as const,
     enabled: state.enabled,
+    ...(state.baselineGlobalEnabled === undefined
+      ? {}
+      : { baselineGlobalEnabled: state.baselineGlobalEnabled }),
     judge: state.judge,
     reviewer: state.judge,
     structuralCheckpoints: state.structuralCheckpoints === true,
@@ -270,10 +275,17 @@ function startupGlobalEnabled(agentDir: string, createdAt: number): boolean | un
     : state?.enabled;
 }
 
-function savedOwnerEnabled(agentDir: string, sessionId: string): boolean | undefined {
+function savedOwnerBaseline(
+  agentDir: string,
+  sessionId: string,
+): { readonly found: true; readonly enabled: boolean | undefined } | undefined {
   try {
     const file = path.join(ownerDirectory(agentDir, sessionId), OVERSEER_STATE_FILE);
-    return read(file, overseerLiveStateSchema)?.enabled;
+    const live = read(file, overseerLiveStateSchema);
+    // Live enabled follows the branch. A null baseline means there was no global override.
+    return live?.baselineGlobalEnabled === undefined
+      ? undefined
+      : { found: true, enabled: live.baselineGlobalEnabled ?? undefined };
   } catch {
     return undefined;
   }
@@ -290,9 +302,9 @@ function initialGlobalEnabled(
   if (!restored && ["new", "fork"].includes(event.reason)) {
     return readGlobalOverseerEnabled(agentDir);
   }
-  const live = savedOwnerEnabled(agentDir, sessionId);
-  if (live !== undefined) {
-    return live;
+  const saved = savedOwnerBaseline(agentDir, sessionId);
+  if (saved !== undefined) {
+    return saved.enabled;
   }
   const createdAt = Date.parse(ctx.sessionManager.getHeader()?.timestamp ?? "");
   if (!restored && event.reason === "startup") {
@@ -307,22 +319,25 @@ function sessionDefaults(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   event: SessionStartEvent | "tree",
-): OverseerState {
+): { state: OverseerState; baselineGlobalEnabled: boolean | null } {
   const sessionId = ctx.sessionManager.getSessionId();
   const settings = hostSettings(pi);
   const flagEnabled = pi.getFlag("overseer") === true;
-  if (sessionBaselines.has(sessionId) || event === "tree") {
-    return overseerFromSettings(settings, flagEnabled, sessionBaselines.get(sessionId));
-  }
-  const globalEnabled = initialGlobalEnabled(ctx, sessionId, event);
-  if (sessionBaselines.size >= 256) {
-    const oldest = sessionBaselines.keys().next();
-    if (oldest.done !== true) {
-      sessionBaselines.delete(oldest.value);
+  let globalEnabled = sessionBaselines.get(sessionId);
+  if (!sessionBaselines.has(sessionId) && event !== "tree") {
+    globalEnabled = initialGlobalEnabled(ctx, sessionId, event);
+    if (sessionBaselines.size >= 256) {
+      const oldest = sessionBaselines.keys().next();
+      if (oldest.done !== true) {
+        sessionBaselines.delete(oldest.value);
+      }
     }
+    sessionBaselines.set(sessionId, globalEnabled);
   }
-  sessionBaselines.set(sessionId, globalEnabled);
-  return overseerFromSettings(settings, flagEnabled, globalEnabled);
+  return {
+    state: overseerFromSettings(settings, flagEnabled, globalEnabled),
+    baselineGlobalEnabled: globalEnabled ?? null,
+  };
 }
 
 function branchState(
@@ -419,6 +434,7 @@ export class OverseerController {
     judge: DEFAULT_OVERSEER_JUDGE,
     structuralCheckpoints: false,
   };
+  private baselineGlobalEnabled: boolean | null | undefined;
   private standingRules: string | undefined;
   private contextPending = false;
   private cancelParentReviews: (() => void) | undefined;
@@ -489,7 +505,7 @@ export class OverseerController {
       return;
     }
     this.syncLiveContext(ctx, base);
-    writeLiveOverseer(base, this.state);
+    writeLiveOverseer(base, { ...this.state, baselineGlobalEnabled: this.baselineGlobalEnabled });
   }
 
   private shouldPublishOnSync(base: string): boolean {
@@ -517,7 +533,9 @@ export class OverseerController {
   ): Promise<void> | undefined {
     this.cancelParentReviews?.();
     this.contextPending = false;
-    this.state = branchState(ctx.sessionManager, sessionDefaults(this.pi, ctx, event));
+    const defaults = sessionDefaults(this.pi, ctx, event);
+    this.baselineGlobalEnabled = defaults.baselineGlobalEnabled;
+    this.state = branchState(ctx.sessionManager, defaults.state);
     this.render(ctx);
     const base = this.attachedBase?.();
     if (base !== undefined) {

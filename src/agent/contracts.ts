@@ -48,6 +48,7 @@ export const overseerLiveStateSchema = obj(
   {
     version: lit(1),
     enabled: bool(),
+    baselineGlobalEnabled: opt(nullable(bool())),
     judge: str({ minLength: 1 }),
     reviewer: opt(str({ minLength: 1 })),
     structuralCheckpoints: opt(bool()),
