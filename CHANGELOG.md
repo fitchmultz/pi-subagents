@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.127 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(agent,intercom): always deliver all subagent and Overseer messages as steering (#610) ([6f56fbb](https://github.com/fitchmultz/pi-subagents/commit/6f56fbb934b2010aba1297c820d49a4df92787c0))
+
+### What's Changed
+
+- fix(agent,intercom): always deliver all subagent and Overseer messages as steering by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/610
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.126...v0.52.127
+
 ## 0.52.126 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
