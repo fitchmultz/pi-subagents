@@ -511,6 +511,7 @@ export class OverseerController {
   private shouldPublishOnSync(base: string): boolean {
     return (
       this.state.enabled ||
+      this.baselineGlobalEnabled === false ||
       this.state.judge !== DEFAULT_OVERSEER_JUDGE ||
       this.state.structuralCheckpoints === true ||
       fs.existsSync(path.join(base, OVERSEER_STATE_FILE))

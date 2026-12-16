@@ -155,9 +155,11 @@ async function startController(
     base: string;
     manager: SessionManager;
     event?: SessionStartEvent & { restoredFromWorkingSession?: true };
+    reviewer?: string | undefined;
   },
 ) {
   const { base, manager } = fixture ?? ownerSession();
+  const configuredReviewer = fixture && "reviewer" in fixture ? fixture.reviewer : reviewer;
   let controller: OverseerController | undefined;
   const native = await createNativeSessionFixture({
     cwd: manager.getCwd(),
@@ -166,7 +168,14 @@ async function startController(
     // The first dispatch must be the restore event, not an automatic startup
     // that has already cached this session ID and overwritten its owner state.
     bindExtensions: fixture?.event === undefined,
-    settings: { subagents: { overseer: { enabled, reviewer } } },
+    settings: {
+      subagents: {
+        overseer: {
+          enabled,
+          ...(configuredReviewer === undefined ? {} : { reviewer: configuredReviewer }),
+        },
+      },
+    },
     configure: (pi) => {
       configure?.(pi);
       controller = new OverseerController(pi, () => base);
@@ -401,6 +410,44 @@ nodeTest(
     assert.equal(reopened.getLeafId(), root);
     checkEnabled(resumed, true);
     assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, true);
+  },
+);
+
+nodeTest(
+  "a fresh default-judge owner persists global off across history eviction without branch commands",
+  async (t) => {
+    const { agentDir } = isolatedProfile(t);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    writeGlobalOverseerEnabled(agentDir, false);
+    const { base, manager } = durableOwner(agentDir);
+    const original = await startController(t, true, undefined, {
+      base,
+      manager,
+      reviewer: undefined,
+    });
+    const stateFile = path.join(base, "overseer.json");
+    checkEnabled(original, false);
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, false);
+    await original.session.prompt("Flush header with no branch toggle.");
+    const file = manager.getSessionFile();
+    assert.ok(file !== undefined);
+
+    evictGlobalHistory(t, agentDir, false);
+    writeGlobalOverseerEnabled(agentDir, true);
+    const baselines: unknown = Reflect.get(
+      globalThis,
+      Symbol.for("pi-subagents.overseer-session-baseline"),
+    );
+    assert.ok(baselines instanceof Map);
+    assert.equal(baselines.delete(manager.getSessionId()), true);
+    const reopened = SessionManager.open(file);
+    const resumed = await startController(t, true, undefined, {
+      base,
+      manager: reopened,
+      reviewer: undefined,
+    });
+    checkEnabled(resumed, false);
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, false);
   },
 );
 
