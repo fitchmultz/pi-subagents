@@ -3,8 +3,8 @@ import type { RemoteDevices } from "../devices.ts";
 import { normalizeLine } from "../message-format.ts";
 import {
   deliveryFailure,
+  formatSendReceipt,
   missingLocalTarget,
-  SEND_HINT,
   sendFailure,
 } from "../outbound-results.ts";
 import { resolveSendTarget } from "../outbound-target.ts";
@@ -18,7 +18,7 @@ import {
 } from "../tool-arguments.ts";
 import { failureDetails, type SendProgress } from "../tool-results.ts";
 import type { IntercomTransport } from "../transport.ts";
-import type { LastMessageResult, SendResult } from "../types.ts";
+import type { LastMessageResult, SendResult, SessionInfo } from "../types.ts";
 import {
   formatDeviceListings,
   formatSessionListSections,
@@ -34,6 +34,7 @@ export interface ExternalToolPeer {
   readonly setWorkingOn: (value: string | undefined) => void;
   readonly markActivity: () => void;
   readonly syncPresence: () => void;
+  readonly senderInfo?: () => Pick<SessionInfo, "id" | "name" | "cwd">;
 }
 
 function formatLastPage(
@@ -177,18 +178,13 @@ function sentResult(peer: ExternalToolPeer, to: string, result: SendResult): Too
   }
   peer.markActivity();
   peer.syncPresence();
-  return toolText(
-    result.queued === true
-      ? `Message queued for ${to} (${result.reason ?? "queued"})`
-      : `Message sent to ${to}${SEND_HINT}`,
-    {
-      messageId: result.id,
-      accepted: result.accepted,
-      delivered: result.delivered,
-      queued: result.queued === true,
-      reasonCode: result.queued === true ? "message_queued" : "message_accepted",
-    },
-  );
+  return toolText(formatSendReceipt(to, result), {
+    messageId: result.id,
+    accepted: result.accepted,
+    delivered: result.delivered,
+    queued: result.queued === true,
+    reasonCode: result.queued === true ? "message_queued" : "message_accepted",
+  });
 }
 
 function cancelled(params: IntercomToolParams): ToolResultLike {
@@ -217,6 +213,22 @@ function sendError(
   return sendFailure(error, progress);
 }
 
+async function dispatchExternalSend(
+  peer: ExternalToolPeer,
+  active: IntercomTransport,
+  target: string | Exclude<Awaited<ReturnType<typeof resolveSendTarget>>, string | null>,
+  call: { readonly params: IntercomToolParams; readonly signal: AbortSignal | undefined },
+): Promise<SendResult> {
+  const options = sendOptions(call.params);
+  return typeof target === "string"
+    ? await active.send(target, options)
+    : await peer.devices.send(active, target, {
+        options,
+        signal: call.signal,
+        from: peer.senderInfo?.(),
+      });
+}
+
 async function executeSend(
   peer: ExternalToolPeer,
   active: IntercomTransport,
@@ -237,11 +249,8 @@ async function executeSend(
     if (target === active.sessionId) {
       return toolError("Cannot message the current session");
     }
-    const options = sendOptions(params);
     progress = { kind: "unconfirmed" };
-    const result = await (typeof target === "string"
-      ? active.send(target, options)
-      : peer.devices.send(active, target, { options, signal }));
+    const result = await dispatchExternalSend(peer, active, target, { params, signal });
     progress = { kind: "acknowledged", result };
     return sentResult(peer, to, result);
   } catch (error) {

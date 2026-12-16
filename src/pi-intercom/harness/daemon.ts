@@ -268,6 +268,9 @@ export class ExternalHarnessHub {
   }
 
   private refreshCodexTitle(entry: ManagedPeer): void {
+    if (entry.peer.hasTitle) {
+      return;
+    }
     void this.codexAppServers
       .readThreadInfo(entry.sessionId, entry.codexHome)
       .then(({ title, createdAtMs }) => {

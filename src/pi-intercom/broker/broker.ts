@@ -408,6 +408,11 @@ class IntercomBroker {
     if (!this.parking.closed(sessionId)) {
       this.sessions.delete(sessionId);
       this.broadcast({ type: "session_left", sessionId }, session.info);
+      for (const orphan of this.parking.evictOrphansForMain(session.info)) {
+        this.lastMessages.disconnected(orphan.info.id);
+        this.sessions.delete(orphan.info.id);
+        this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
+      }
     }
     this.scheduleShutdownCheck();
   }
@@ -417,6 +422,23 @@ class IntercomBroker {
     const reader = entry.parked?.kind === "parked" ? this.parking.reader(entry.info.id) : entry;
     const lastReader = reader?.lastMessages === true ? reader.info.lastReader : false;
     return { ...entry.info, lastReader };
+  }
+
+  private listedRows(session: ParkablePeer, resolveTarget: unknown): readonly SessionInfo[] {
+    if (typeof resolveTarget === "string") {
+      const exact = this.sessions.get(resolveTarget.trim());
+      if (exact !== undefined && canSeeSession(session.info, exact.info)) {
+        return [this.listed(exact)];
+      }
+    }
+    const infos = [...this.sessions.values()]
+      .filter((entry) => canSeeSession(session.info, entry.info))
+      .map((entry) => this.listed(entry));
+    // Resolve only among visible peers. Ambiguity diagnostics need the entire
+    // snapshot to print safe prefixes; older brokers always send that snapshot.
+    const match =
+      typeof resolveTarget === "string" ? resolveSessionTarget(infos, resolveTarget) : undefined;
+    return match?.status === "found" || match?.status === "none" ? match.matches : infos;
   }
 
   private list(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
@@ -429,18 +451,8 @@ class IntercomBroker {
       if (!session) {
         throw new Error("Sender session not found");
       }
-      const infos = [...this.sessions.values()]
-        .filter((entry) => canSeeSession(session.info, entry.info))
-        .map((entry) => this.listed(entry));
-      // Resolve only among visible peers. Ambiguity diagnostics need the entire
-      // snapshot to print safe prefixes; older brokers always send that snapshot.
-      const match =
-        typeof msg.resolveTarget === "string"
-          ? resolveSessionTarget(infos, msg.resolveTarget)
-          : undefined;
-      const rows = match?.status === "found" || match?.status === "none" ? match.matches : infos;
-      const frames = sessionListFrames(requestId, rows, msg.stream === true);
-      for (const frame of frames) {
+      const rows = this.listedRows(session, msg.resolveTarget);
+      for (const frame of sessionListFrames(requestId, rows, msg.stream === true)) {
         writeMessage(socket, frame);
       }
     } catch (error) {

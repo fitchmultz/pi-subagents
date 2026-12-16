@@ -867,7 +867,7 @@ nodeTest(
     });
     assert.match(mcpText(codexClaimResp), /Updated workingOn claim: Implementing queue watcher/);
 
-    // Claude list shows Pi, Agy, and Codex (including Codex working_on and Agy working -> state:busy).
+    // Claude list shows Pi, Agy, and Codex (including Codex working_on and Agy working).
     const claudeListResp = await claudeMcp.call("tools/call", {
       name: "intercom",
       arguments: { action: "list" },
@@ -875,7 +875,7 @@ nodeTest(
     });
     const claudeListText = mcpText(claudeListResp);
     assert.match(claudeListText, /pi-coordinator/);
-    assert.match(claudeListText, /agy-.*state:busy/);
+    assert.match(claudeListText, /agy-.*\[working\]/);
     assert.match(claudeListText, /Codex Builder.*working_on:Implementing queue watcher/);
 
     // Codex list shows Pi, Agy, and Claude (including Claude working_on and tool status).
@@ -886,7 +886,10 @@ nodeTest(
     });
     const codexListText = mcpText(codexListResp);
     assert.match(codexListText, /pi-coordinator/);
-    assert.match(codexListText, /Claude Reviewer.*working_on:Auditing OAuth tokens.*state:busy/);
+    assert.match(
+      codexListText,
+      /Claude Reviewer.*tool: mcp__pi-intercom__intercom.*working_on:Auditing OAuth tokens/,
+    );
 
     // 6. Zero-turn `last` across all 3 external harnesses:
     // - Claude serves cached Stop.last_assistant_message directly (zero transcript lag).

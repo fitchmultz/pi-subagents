@@ -105,7 +105,6 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     lifecycle,
     config,
     {
-      restoring: () => delivery.restoring,
       receipt: (query) => journal.receipt(query),
       incoming: (ctx, from, message) => inbound.receive(ctx, from, message),
       parkedHistory: (peer) => parkedHistory(pi, peer.id),

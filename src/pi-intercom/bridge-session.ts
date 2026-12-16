@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { IntercomClient } from "./broker/client.ts";
-import { resolveSessionGitContext } from "./session-targets.ts";
+import { nativePeerId, resolveSessionGitContext } from "./session-targets.ts";
 import type { Message, SendResult, SessionInfo } from "./types.ts";
 import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
 import type { Identity } from "./bridge-config.ts";
@@ -383,11 +383,11 @@ export class Session {
       return await wait(request(this.client), signal);
     }
   }
-  private async peers(signal: AbortSignal): Promise<SessionInfo[]> {
+  private async peers(signal: AbortSignal, resolveTarget?: string): Promise<SessionInfo[]> {
     this.guard(signal);
     let peers: SessionInfo[];
     try {
-      peers = await this.brokerRequest(signal, (client) => client.listSessions());
+      peers = await this.brokerRequest(signal, (client) => client.listSessions(resolveTarget));
     } catch (error) {
       cancelled(signal);
       if (hasErrorCode(error, "list_timeout")) {
@@ -399,7 +399,14 @@ export class Session {
     return peers;
   }
   private async target(to: string, signal: AbortSignal): Promise<SessionInfo> {
-    return resolveBridgeTarget(await this.peers(signal), to, this.client.sessionId);
+    const trimmed = to.trim();
+    const direct = await this.peers(signal, trimmed);
+    if (direct.length > 0) {
+      return resolveBridgeTarget(direct, to, this.client.sessionId);
+    }
+    const nativeId = nativePeerId(trimmed);
+    const byNative = nativeId === trimmed ? direct : await this.peers(signal, nativeId);
+    return resolveBridgeTarget(byNative, to, this.client.sessionId);
   }
   async send(
     peer: string,

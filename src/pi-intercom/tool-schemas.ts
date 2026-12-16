@@ -7,54 +7,38 @@ export const intercomSchema = Type.Object(
     action: StringEnum(["list", "send", "status", "last", "claim"] as const),
     scope: Type.Optional(
       StringEnum(["project", "all"] as const, {
-        description: "list/status: all (default) or project (repo and worktrees); omit with device",
+        description: "list/status: all (default) or project; omit with device",
       }),
     ),
-    children: Type.Optional(
-      Type.Boolean({ description: "local list only: print child rows instead of a count" }),
-    ),
-    device: Type.Optional(
-      Type.String({
-        description: "list only: mains on another device (alias) or all; omit scope and children",
-      }),
-    ),
+    children: Type.Optional(Type.Boolean({ description: "list: print child rows" })),
+    device: Type.Optional(Type.String({ description: "list: remote alias or all" })),
     to: Type.Optional(
-      Type.String({ minLength: 1, description: "send/last: name or ID; list: name or ID filter" }),
+      Type.String({ minLength: 1, description: "send/last: target; list: filter" }),
     ),
     message: Type.Optional(
-      Type.String({
-        description:
-          "Text for send, or workingOn note for claim (one line, max 256 UTF-16 code units after normalization; empty clears)",
-      }),
+      Type.String({ description: "send text, or claim note (≤256 chars; empty clears)" }),
     ),
     attachments: Type.Optional(
       Type.Array(
         Type.Object(
           {
             type: StringEnum(["file", "snippet", "context"] as const),
-            name: Type.String({ description: "Nonempty name" }),
+            name: Type.String(),
             content: Type.String(),
-            language: Type.Optional(Type.String({ description: "Omit if unknown" })),
+            language: Type.Optional(Type.String()),
           },
           { additionalProperties: false },
         ),
-        { description: "send only: plain text without ANSI escapes" },
+        { description: "send: plain text (no ANSI)" },
       ),
     ),
-    entryId: Type.Optional(
-      Type.String({
-        minLength: 1,
-        description: "last only: pin a completed response (default latest)",
-      }),
-    ),
-    offset: Type.Optional(
-      Type.Integer({ minimum: 0, description: "last only: UTF-16 code units (default 0)" }),
-    ),
+    entryId: Type.Optional(Type.String({ minLength: 1, description: "last: response ID" })),
+    offset: Type.Optional(Type.Integer({ minimum: 0, description: "last: UTF-16 offset" })),
     limit: Type.Optional(
       Type.Integer({
         minimum: 1,
         maximum: LAST_MESSAGE_PAGE_LIMIT,
-        description: `last only: UTF-16 code units (default and max ${LAST_MESSAGE_PAGE_LIMIT})`,
+        description: `last: UTF-16 page size (max ${LAST_MESSAGE_PAGE_LIMIT})`,
       }),
     ),
   },

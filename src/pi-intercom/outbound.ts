@@ -12,21 +12,24 @@ import { formatAttachments } from "./message-format.ts";
 import type { SendProgress } from "./tool-results.ts";
 import {
   deliveryFailure,
+  formatSendReceipt,
   missingLocalTarget,
   sendCancelled,
-  SEND_HINT,
   sendFailure,
 } from "./outbound-results.ts";
 import type { DeviceTarget, RemoteDevices } from "./devices.ts";
 import { sendOptions, toolError, toolText } from "./tool-arguments.ts";
 
-type Lifecycle = Readonly<Pick<IntercomLifecycle, "markActivity">>;
+type Lifecycle = Readonly<
+  Pick<IntercomLifecycle, "currentCwd" | "gitContext" | "identity" | "markActivity">
+>;
 type Connection = Readonly<Pick<IntercomConnection, "syncStatus">>;
 type Devices = Readonly<Pick<RemoteDevices, "address" | "destination" | "send">>;
 
 interface Dispatch {
   readonly to: string;
   readonly target: string | DeviceTarget;
+  readonly ctx: ExtensionContext;
   readonly signal: AbortSignal | undefined;
 }
 
@@ -95,18 +98,13 @@ export class IntercomOutbound {
     this.owners.lifecycle.markActivity();
     this.recordSent(to, sendOptions(params), result);
     this.owners.connection.syncStatus();
-    return toolText(
-      result.queued === true
-        ? `Message queued for ${to} (${result.reason ?? "queued"})`
-        : `Message sent to ${to}${SEND_HINT}`,
-      {
-        messageId: result.id,
-        accepted: result.accepted,
-        delivered: result.delivered,
-        queued: result.queued === true,
-        reasonCode: result.queued === true ? "message_queued" : "message_accepted",
-      },
-    );
+    return toolText(formatSendReceipt(to, result), {
+      messageId: result.id,
+      accepted: result.accepted,
+      delivered: result.delivered,
+      queued: result.queued === true,
+      reasonCode: result.queued === true ? "message_queued" : "message_accepted",
+    });
   }
   async send(
     active: IntercomTransport,
@@ -137,12 +135,20 @@ export class IntercomOutbound {
         ? sendCancelled()
         : sendFailure(error, { kind: "not-sent" });
     }
-    return await this.dispatch(active, params, { to, target, signal: call.signal });
+    return await this.dispatch(active, params, { to, target, ctx: call.ctx, signal: call.signal });
+  }
+  private senderInfo(active: IntercomTransport, ctx: ExtensionContext) {
+    if (active.sessionId === null) {
+      return;
+    }
+    const { name } = this.owners.lifecycle.identity(ctx.sessionManager.getSessionId());
+    const cwd = this.owners.lifecycle.gitContext?.cwd ?? this.owners.lifecycle.currentCwd(ctx);
+    return { id: active.sessionId, ...(name !== undefined ? { name } : {}), cwd };
   }
   private async dispatch(
     active: IntercomTransport,
     params: IntercomToolParams,
-    { to, target, signal }: Dispatch,
+    { to, target, ctx, signal }: Dispatch,
   ): Promise<ToolResultLike> {
     let progress: SendProgress = { kind: "not-sent" };
     try {
@@ -154,7 +160,11 @@ export class IntercomOutbound {
       progress = { kind: "unconfirmed" };
       const result = await (local
         ? active.send(target, options)
-        : this.owners.devices.send(active, target, { options, signal }));
+        : this.owners.devices.send(active, target, {
+            options,
+            signal,
+            from: this.senderInfo(active, ctx),
+          }));
       progress = { kind: "acknowledged", result };
       if (!result.accepted) {
         return deliveryFailure(to, result);

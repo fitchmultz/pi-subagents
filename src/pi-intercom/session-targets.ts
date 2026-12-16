@@ -1,6 +1,8 @@
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
+import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
+import { hasErrorCode } from "../shared/unknown.ts";
 import { safeLabel } from "./validation.ts";
 
 export interface TargetIdentity {
@@ -96,6 +98,14 @@ async function runGit(
   return value !== undefined && value !== "" ? value : undefined;
 }
 
+async function canonicalPath(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    return normalizedPath(target);
+  }
+}
+
 async function resolveGitCommonDirectory(
   cwd: string,
   signal?: AbortSignal,
@@ -105,7 +115,9 @@ async function resolveGitCommonDirectory(
     ["rev-parse", "--path-format=absolute", "--git-common-dir"],
     signal,
   );
-  return gitDirectory === undefined ? undefined : normalizedPath(path.resolve(cwd, gitDirectory));
+  return gitDirectory === undefined
+    ? undefined
+    : await canonicalPath(path.resolve(cwd, gitDirectory));
 }
 
 function repoNameFromGitCommonDirectory(gitDirectory: string): string | undefined {
@@ -145,6 +157,100 @@ function parseCombinedGitLines(
   return rawDir !== "" && rawBranch !== "" ? { rawDir, rawBranch } : undefined;
 }
 
+export type NativeGitHead =
+  | { readonly kind: "branch"; readonly branch: string }
+  | { readonly kind: "detached"; readonly sha: string }
+  | { readonly kind: "unknown" };
+
+export function parseNativeGitHead(raw: string): NativeGitHead {
+  const line = raw.trim();
+  if (line.startsWith("ref: refs/heads/")) {
+    const branch = safeBranch(line.slice("ref: refs/heads/".length).trim());
+    return branch !== undefined ? { kind: "branch", branch } : { kind: "unknown" };
+  }
+  if (/^[0-9a-f]{40,64}$/i.test(line)) {
+    return { kind: "detached", sha: line };
+  }
+  return { kind: "unknown" };
+}
+
+type NativeGitLocation =
+  | { readonly kind: "found"; readonly headPath: string }
+  | { readonly kind: "none" }
+  | { readonly kind: "fallback" };
+
+async function readGitFilePointer(
+  dir: string,
+  dotGit: string,
+): Promise<{ readonly kind: "found"; readonly headPath: string } | { readonly kind: "fallback" }> {
+  try {
+    const content = await readFile(dotGit, "utf8");
+    const rawTarget = /^gitdir:\s*(.+)$/m.exec(content)?.[1]?.trim();
+    if (rawTarget === undefined || rawTarget === "") {
+      return { kind: "fallback" };
+    }
+    const gitDir = path.resolve(dir, rawTarget);
+    return { kind: "found", headPath: path.join(gitDir, "HEAD") };
+  } catch {
+    return { kind: "fallback" };
+  }
+}
+
+async function inspectDotGit(
+  dir: string,
+): Promise<
+  | { readonly kind: "found"; readonly headPath: string }
+  | { readonly kind: "missing" }
+  | { readonly kind: "fallback" }
+> {
+  const dotGit = path.join(dir, ".git");
+  let stat;
+  try {
+    stat = await lstat(dotGit);
+  } catch (error) {
+    return hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR")
+      ? { kind: "missing" }
+      : { kind: "fallback" };
+  }
+  if (stat.isDirectory()) {
+    return { kind: "found", headPath: path.join(dotGit, "HEAD") };
+  }
+  return stat.isFile() ? await readGitFilePointer(dir, dotGit) : { kind: "fallback" };
+}
+
+async function walkForGitDir(dir: string, startDir: string): Promise<NativeGitLocation> {
+  const inspected = await inspectDotGit(dir);
+  if (inspected.kind !== "missing") {
+    return inspected;
+  }
+  const parent = path.dirname(dir);
+  if (parent === dir) {
+    try {
+      const headStat = await lstat(path.join(startDir, "HEAD"));
+      if (headStat.isFile()) {
+        return { kind: "fallback" };
+      }
+    } catch {
+      // Not a bare repository.
+    }
+    return { kind: "none" };
+  }
+  return await walkForGitDir(parent, startDir);
+}
+
+async function findNativeGitLocation(cwd: string): Promise<NativeGitLocation> {
+  const startDir = normalizedPath(cwd);
+  try {
+    await lstat(startDir);
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR")) {
+      return { kind: "none" };
+    }
+    return { kind: "fallback" };
+  }
+  return await walkForGitDir(startDir, startDir);
+}
+
 async function resolveGitRepoAndBranch(
   cwd: string,
   signal?: AbortSignal,
@@ -159,7 +265,7 @@ async function resolveGitRepoAndBranch(
   );
   const parsed = combined.ok ? parseCombinedGitLines(combined.lines) : undefined;
   if (parsed !== undefined) {
-    const gitDirectory = normalizedPath(path.resolve(cwd, parsed.rawDir));
+    const gitDirectory = await canonicalPath(path.resolve(cwd, parsed.rawDir));
     const gitBranch =
       parsed.rawBranch === "HEAD"
         ? safeBranch(await runGit(cwd, ["rev-parse", "--short", "HEAD"], signal))
@@ -181,11 +287,38 @@ export async function resolveSessionProjectId(cwd: string): Promise<string> {
   return projectIdFromGitCommonDirectory(cwd, await resolveGitCommonDirectory(cwd));
 }
 
-export async function resolveSessionGitContext(
+export interface NativeGitHeadSnapshot {
+  readonly headPath: string | null;
+  readonly headContent: string | null;
+}
+
+/**
+ * Inspect `.git/HEAD` natively in Node without spawning `git`.
+ * Returns `null` when the directory needs a full `git` probe (bare repo, unreadable, etc.).
+ */
+export async function readNativeGitHeadSnapshot(
   cwd: string,
-  signal?: AbortSignal,
-): Promise<SessionGitContext> {
-  const { gitDirectory, gitBranch } = await resolveGitRepoAndBranch(cwd, signal);
+): Promise<NativeGitHeadSnapshot | null> {
+  const location = await findNativeGitLocation(cwd);
+  if (location.kind === "none") {
+    return { headPath: null, headContent: null };
+  }
+  if (location.kind === "fallback") {
+    return null;
+  }
+  try {
+    const headContent = await readFile(location.headPath, "utf8");
+    return { headPath: location.headPath, headContent };
+  } catch {
+    return null;
+  }
+}
+
+function buildGitContext(
+  cwd: string,
+  gitDirectory: string | undefined,
+  gitBranch: string | undefined,
+): SessionGitContext {
   const projectId = projectIdFromGitCommonDirectory(cwd, gitDirectory);
   if (gitDirectory === undefined) {
     return { cwd, projectId };
@@ -197,6 +330,14 @@ export async function resolveSessionGitContext(
     ...(gitRepo !== undefined ? { gitRepo } : {}),
     ...(gitBranch !== undefined ? { gitBranch } : {}),
   };
+}
+
+export async function resolveSessionGitContext(
+  cwd: string,
+  signal?: AbortSignal,
+): Promise<SessionGitContext> {
+  const { gitDirectory, gitBranch } = await resolveGitRepoAndBranch(cwd, signal);
+  return buildGitContext(cwd, gitDirectory, gitBranch);
 }
 
 function normalizedNames(sessions: readonly TargetIdentity[]): Set<string> {

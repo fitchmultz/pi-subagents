@@ -327,26 +327,44 @@ export class RemoteDevices {
     }
     return { ...destination, origin: this.access.self };
   }
-  async send(
+  private async resolveSender(
     sender: Sender,
-    target: DeviceTarget,
-    message: { readonly options: Options; readonly signal?: AbortSignal | undefined },
-  ): Promise<SendResult> {
-    const { options, signal } = message;
-    const messageId = options.messageId ?? randomUUID();
-    sendPacket({ to: target.name, messageId, options });
-    let from: SessionInfo | undefined;
+    messageId: string,
+    explicit?: Pick<SessionInfo, "id" | "name" | "cwd">,
+  ): Promise<Pick<SessionInfo, "id" | "name" | "cwd">> {
+    if (explicit !== undefined) {
+      return explicit;
+    }
     try {
-      from = (await sender.listSessions()).find((session) => session.id === sender.sessionId);
+      const listed =
+        sender.sessionId !== null
+          ? await sender.listSessions(sender.sessionId)
+          : await sender.listSessions();
+      const from = listed.find((session) => session.id === sender.sessionId);
       if (from === undefined) {
         throw new Error("Current session is missing from intercom session list.");
       }
+      return from;
     } catch (error) {
       throw new SendError(
         { kind: "not-sent", messageId },
         error instanceof Error ? error : new Error("Unknown sender"),
       );
     }
+  }
+  async send(
+    sender: Sender,
+    target: DeviceTarget,
+    message: {
+      readonly options: Options;
+      readonly signal?: AbortSignal | undefined;
+      readonly from?: Pick<SessionInfo, "id" | "name" | "cwd"> | undefined;
+    },
+  ): Promise<SendResult> {
+    const { options, signal } = message;
+    const messageId = options.messageId ?? randomUUID();
+    sendPacket({ to: target.name, messageId, options });
+    const from = await this.resolveSender(sender, messageId, message.from);
     const request: RemoteMessage = {
       version: 1,
       command: target.exact ? "send-exact" : "send",
