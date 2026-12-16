@@ -201,8 +201,8 @@ nodeTest(
     assert.deepEqual(
       receipts().map((entry) => entry.content),
       [
-        `Agent run earlier: completed. \nLiteral earlier output\nNative journal: ${path.join(root, "unused-child.jsonl")}`,
-        `Agent run later: completed. \nLiteral later output\nNative journal: ${path.join(root, "unused-child.jsonl")}`,
+        `Agent run earlier: completed. \nLiteral earlier output`,
+        `Agent run later: completed. \nLiteral later output`,
       ],
     );
     await runs.execute("after-recovery", { action: "inspect", id: "earlier" });

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { RunnerPreparation } from "./actor-spawn.ts";
 import {
   commandSchema,
   type Attachment,
@@ -10,7 +11,7 @@ import {
   type OverseerLaunch,
 } from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
-import { loadSDK } from "./host.ts";
+import { loadSDK, runtimeEntry } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import {
   assertContinuationMode,
@@ -32,13 +33,15 @@ import {
   conversation,
   enqueue,
   hasSavedLaunch,
+  inventoryReader,
   latest,
   launchAt,
-  list,
   matchingRunIds,
+  runDirectories,
   read,
   resolveRunId,
   runDirectory,
+  RUN_ID_HELP,
   safeId,
   successor,
 } from "./storage.ts";
@@ -86,10 +89,12 @@ export async function executeOwnerDelegate(ownerCtx: OwnerDelegateContext): Prom
   const { base, shutdown, ctx } = ownerCtx;
   const signal = preparationSignal(shutdown, ownerCtx.signal);
   refuseIfAborted(signal, "Delegation cancelled before launch.");
-  const launch = await ownerCtx.prepareLaunch(signal);
+  using preparation = new RunnerPreparation(signal);
+  const launch = await ownerCtx.prepareLaunch(preparation.signal);
   ownerCtx.assertAttached();
   refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
   enqueue(base, launch, { action: "run" });
+  preparation.bind(launch);
   await ensureActor(base, launch, shutdown);
   ownerCtx.onLaunched?.();
   return renderReceipt(base, launch, ctx, {
@@ -142,6 +147,7 @@ export async function releaseRetainedAttachments(
 }
 
 export interface OwnerRunContext {
+  readonly inventoryScope?: object;
   readonly base: string;
   readonly owner: string;
   readonly shutdown: AbortSignal;
@@ -174,32 +180,35 @@ function resolveContinuationCwd(
   return undefined;
 }
 
+function overrideConflicts(launch: Launch, input: RunsInput, cwd: boolean): string[] {
+  const conflicts: string[] = cwd ? ["cwd"] : [];
+  if (input.readOnly !== undefined && input.readOnly !== (launch.readOnly === true)) {
+    conflicts.push("readOnly");
+  }
+  if (
+    input.thinking !== undefined &&
+    (launch.persistent === true || input.thinking !== launch.thinking)
+  ) {
+    conflicts.push("thinking");
+  }
+  if (input.persistent !== undefined && input.persistent !== (launch.persistent === true)) {
+    conflicts.push("persistent");
+  }
+  return conflicts;
+}
+
 function assertRetryOverridesUnchanged(
   ownerCtx: OwnerRunContext,
   launch: Launch,
   input: RunsInput,
 ): void {
-  if (
+  const cwd =
     input.cwd !== undefined &&
-    !repeatsCwdReset(launch, resolveCwd(parentExecutionCwd(ownerCtx), input.cwd))
-  ) {
+    !repeatsCwdReset(launch, resolveCwd(parentExecutionCwd(ownerCtx), input.cwd));
+  const conflicts = overrideConflicts(launch, input, cwd);
+  if (conflicts.length > 0) {
     throw new Error(
-      `Run ${launch.id} is awaiting native admission in ${launch.cwd}; cwd cannot be changed while retrying an unadmitted run. Omit cwd to replay the saved directory choice.`,
-    );
-  }
-  if (input.readOnly !== undefined && input.readOnly !== (launch.readOnly === true)) {
-    throw new Error(
-      `Run ${launch.id} is awaiting native admission; readOnly cannot be changed while retrying an unadmitted run.`,
-    );
-  }
-  if (input.thinking !== undefined && input.thinking !== launch.thinking) {
-    throw new Error(
-      `Run ${launch.id} is awaiting native admission; thinking cannot be changed while retrying an unadmitted run.`,
-    );
-  }
-  if (input.persistent !== undefined && input.persistent !== (launch.persistent === true)) {
-    throw new Error(
-      `Run ${launch.id} is awaiting native admission; persistent cannot be changed while retrying an unadmitted run.`,
+      `Run ${launch.id} is awaiting native admission in ${launch.cwd}; ${conflicts.join(", ")} cannot be changed while retrying an unadmitted run. Omit these fields to replay the saved choices.`,
     );
   }
 }
@@ -237,8 +246,10 @@ async function retryContinuation(
       `Run ${launch.id} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${launch.id} and the exact saved prompt.`,
     );
   }
-  await assertContinuationMode(base, launch, signal);
+  using preparation = new RunnerPreparation(signal);
+  await assertContinuationMode(base, launch, preparation.signal);
   signal.throwIfAborted();
+  preparation.bind(launch);
   await ensureActor(base, launch, shutdown);
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
 }
@@ -249,6 +260,10 @@ function rejectClosedCheckpoint(id: string, checkpointId: string | undefined): v
       `No active Overseer pause for run ${id}; checkpoint ${checkpointId} is already closed.`,
     );
   }
+}
+
+function resumeCheckpoint(id: string, checkpointId: string): string {
+  return `Approve with agent_runs({ action: "continue", id: ${JSON.stringify(id)}, checkpointId: ${JSON.stringify(checkpointId)} }); add prompt to steer instead.`;
 }
 
 function queueGuidance(
@@ -266,7 +281,7 @@ function queueGuidance(
       [
         `Run ${launch.id} is paused on Overseer checkpoint ${active.id}.`,
         ...checkpointEvidenceLines(active),
-        `Pass checkpointId: "${active.id}" to approve or include it with a prompt to steer.`,
+        resumeCheckpoint(launch.id, active.id),
       ].join("\n"),
     );
   }
@@ -274,10 +289,11 @@ function queueGuidance(
   return renderReceipt(base, launch, ctx, {
     receipt: "guidance",
     command,
+    ...(active ? { checkpointId: active.id } : {}),
     note:
       active === undefined
         ? "Guidance queued, not actual completion or model consumption."
-        : `Run paused: ${active.summary}\nSteer queued until you answer the pause with checkpointId: "${active.id}".`,
+        : `Steer queued behind pause: ${active.summary}\n${resumeCheckpoint(launch.id, active.id)}`,
   });
 }
 
@@ -313,11 +329,13 @@ function continuePausedCheckpoint(
     return renderReceipt(base, launch, ctx, {
       receipt: "guidance",
       command: steer.id,
+      checkpointId: active.id,
       note: "Checkpoint released with steering correction (re-review required before settling).",
     });
   }
   return renderReceipt(base, launch, ctx, {
     receipt: "checkpoint-approved",
+    checkpointId: active.id,
     note: "Checkpoint approved; child released to continue.",
   });
 }
@@ -333,7 +351,7 @@ function continueLiveGuidance(
   } else if (input.checkpointId !== undefined) {
     if (input.checkpointId !== active.id) {
       throw new Error(
-        `Checkpoint ${input.checkpointId} does not match active pause ${active.id} for run ${launch.id}.`,
+        `Checkpoint ${input.checkpointId} does not match active pause ${active.id}. ${resumeCheckpoint(launch.id, active.id)}`,
       );
     }
     return continuePausedCheckpoint(ownerCtx, launch, active, input.prompt);
@@ -342,24 +360,10 @@ function continueLiveGuidance(
 }
 
 function rejectGuidanceOverrides(launch: Launch, input: RunsInput): void {
-  if (input.persistent !== undefined && input.persistent !== (launch.persistent === true)) {
+  const conflicts = overrideConflicts(launch, input, input.cwd !== undefined);
+  if (conflicts.length > 0) {
     throw new Error(
-      `Cannot change persistent while steering a live or paused child run (${launch.id}). persistent can only be changed when resuming a settled run.`,
-    );
-  }
-  if (input.cwd !== undefined) {
-    throw new Error(
-      `Cannot change cwd while steering a live or paused child run (${launch.id}). cwd can only be changed when resuming a settled run.`,
-    );
-  }
-  if (input.readOnly !== undefined && input.readOnly !== (launch.readOnly === true)) {
-    throw new Error(
-      `Cannot change readOnly while steering a live or paused child run (${launch.id}). readOnly can only be changed when resuming a settled run.`,
-    );
-  }
-  if (input.thinking !== undefined && input.thinking !== launch.thinking) {
-    throw new Error(
-      `Cannot change thinking while steering a live or paused child run (${launch.id}). thinking can only be changed when resuming a settled run.`,
+      `Cannot change ${conflicts.join(", ")} while steering a live or paused child run (${launch.id}). Omit these fields; change them only when resuming a settled run.`,
     );
   }
 }
@@ -390,6 +394,7 @@ async function continuationTarget(
     base,
     {
       ...launch,
+      entry: runtimeEntry(),
       cwd: targetCwd ?? launch.cwd,
       trusted: trusted ?? launch.trusted,
       persistent: input.persistent ?? launch.persistent ?? false,
@@ -413,16 +418,18 @@ async function continueSettled(
     return existingSuccessor(ownerCtx, current, input);
   }
   const budget = AbortSignal.timeout(CONTINUATION_RESTORE_WAIT_MS);
+  using preparation = new RunnerPreparation(signal);
   let target: Awaited<ReturnType<typeof continuationTarget>>;
   for (;;) {
     const before = await awaitParkRestore(base, launch, signal, budget);
-    target = await continuationTarget(ownerCtx, launch, input, signal);
+    target = await continuationTarget(ownerCtx, launch, input, preparation.signal);
     // An Intercom wake can start, finish or fail during async model preflight.
     const after = await awaitParkRestore(base, launch, signal, budget);
     signal.throwIfAborted();
     if (before === after) {
       break;
     }
+    preparation.discard();
   }
   const { targetCwd, trusted, cwdChanged } = target;
   const overseer = ownerCtx.activeOverseer(launch);
@@ -444,6 +451,7 @@ async function continueSettled(
     return existingSuccessor(ownerCtx, latest(base, launch), input);
   }
   enqueue(base, next, { action: "run" });
+  preparation.bind(next);
   await ensureActor(base, next, shutdown, { replaceLiveActor: cwdChanged });
   const diagnostics = continuationThinkingDiagnostics({
     provider: launch.provider,
@@ -466,7 +474,6 @@ async function continueRun(
 ): Promise<ToolReply> {
   signal.throwIfAborted();
   const { base } = ownerCtx;
-  assertReasoningChoice(input, launch.persistent);
   if (!fs.existsSync(launch.sessionFile)) {
     throw new Error("Missing saved native session; no process was launched.");
   }
@@ -476,6 +483,7 @@ async function continueRun(
     rejectGuidanceOverrides(launch, input);
     return continueLiveGuidance(ownerCtx, launch, input);
   }
+  assertReasoningChoice(input, launch.persistent);
   rejectClosedCheckpoint(launch.id, input.checkpointId);
   if (input.prompt === undefined) {
     throw new Error(CONTINUE_PROMPT_REQUIRED);
@@ -511,7 +519,6 @@ function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {
 
 export function assertContinueOnlyOverrides(input: RunsInput): void {
   if (input.action === "continue") {
-    assertReasoningChoice(input);
     return;
   }
   if (input.checkpointId !== undefined) {
@@ -566,18 +573,21 @@ export async function executeOwnerRuns(
   signal.throwIfAborted();
   assertContinueOnlyOverrides(input);
   if (input.action === "list") {
-    const all = list(base).map((id) => {
-      try {
-        return launchAt(base, id, owner);
-      } catch {
-        return { id, status: "unavailable" as const };
-      }
-    });
-    return renderInventory(base, all, ctx, input);
+    const reader = inventoryReader(ownerCtx.inventoryScope ?? ownerCtx.shutdown, base, owner);
+    const all = runDirectories(base)
+      .map((id) => {
+        try {
+          return reader.launch(id);
+        } catch {
+          return { id, status: "unavailable" as const };
+        }
+      })
+      .filter((entry) => entry !== undefined);
+    return renderInventory(base, all, ctx, { ...input, reader });
   }
   ownerCtx.scanCompletions();
-  if (input.id === undefined) {
-    throw new Error("id is required.");
+  if (input.id === undefined || input.id.trim() === "") {
+    throw new Error(`id is required. ${RUN_ID_HELP}`);
   }
   if (input.action === "continue" && ownerCtx.continueSaved !== undefined) {
     const target = resolveContinueTarget(ownerCtx, input.id);

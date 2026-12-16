@@ -194,9 +194,10 @@ nodeTest("Stop queues and reports a cooperative request without confirming exit"
     },
     { action: "stop", id: launch.id },
   );
-  assert.match(textAt(reply.content), /Cooperative stop requested/);
+  assert.match(textAt(reply.content), /Stop requested; exit unconfirmed/);
   assert.doesNotMatch(textAt(reply.content), /No matching live actor/);
   assertRecord(reply.details);
+  assert.match(String(reply.details.note), /Cooperative stop requested/);
   assert.equal(reply.details.stopAcknowledged, false);
   assertRecord(reply.details.process);
   assert.equal(reply.details.process.exitKnown, false);

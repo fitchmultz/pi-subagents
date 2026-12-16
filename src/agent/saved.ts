@@ -29,6 +29,7 @@ import {
   launchAt,
   read,
   runDirectory,
+  RUN_ID_HELP,
   safeId,
   write,
 } from "./storage.ts";
@@ -94,7 +95,7 @@ function ownedRun(context: ExtensionContext, id: string) {
   const found = findOwnedRun(journal, id, owner);
   if (found === undefined) {
     throw new Error(
-      `Missing saved native owner run; nothing was launched. Requested id: ${JSON.stringify(id)}. Use agent_runs with action: "list" and copy the exact full run UUID (or an unambiguous >=8-char hex prefix).`,
+      `Missing saved native owner run; nothing was launched. Requested id: ${JSON.stringify(id)}. ${RUN_ID_HELP}`,
     );
   }
   if (found.data.ownerSessionId !== owner) {

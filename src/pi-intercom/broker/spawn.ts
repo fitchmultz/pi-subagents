@@ -1,7 +1,7 @@
 import { spawn } from "child_process";
 import { observeChildProcessStatus } from "../../shared/post-exit-stdio-guard.ts";
 import { brokerPackageVersion, compareVersions } from "./version.ts";
-import { existsSync } from "node:fs";
+import { existsSync, lstatSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "path";
 import net from "net";
@@ -38,6 +38,9 @@ type Owner = Awaited<ReturnType<typeof runningOwner>>;
 type LiveOwner = Extract<Owner, { kind: "live" }>;
 function older(owner: LiveOwner): boolean {
   return owner.version === undefined || compareVersions(brokerPackageVersion(), owner.version) > 0;
+}
+export function brokerNeedsUpgrade(version: string | null): boolean {
+  return version === null || compareVersions(brokerPackageVersion(), version) > 0;
 }
 
 /** Recheck the socket and the native birth while the replacement owns the spawn claim. */
@@ -389,9 +392,9 @@ async function prepareRunningBroker(
   launch: Launch,
   migrationWarning: string | undefined,
   warning: (message?: string) => void,
-): Promise<boolean> {
+): Promise<"not-running" | "unchanged" | "replaced"> {
   if (!(await isBrokerRunning())) {
-    return false;
+    return "not-running";
   }
   let firstRead = await readClaimOrderedOwner();
   if (firstRead.claiming && firstRead.owner.kind === "absent") {
@@ -400,17 +403,21 @@ async function prepareRunningBroker(
   }
   if (launch.command !== process.execPath) {
     warning(migrationWarning ?? skippedUpgradeWarning(launch, firstRead.owner));
-    return true;
+    return "unchanged";
   }
   const upgrade = await upgradeHealthyBroker(launch, false, firstRead);
   if (upgrade?.status === "not-running") {
-    return false;
+    return "not-running";
   }
   warning(migrationWarning);
-  return true;
+  return upgrade?.status === "upgraded" ? "replaced" : "unchanged";
 }
 
-export async function spawnBrokerIfNeeded(
+/**
+ * Ensure a healthy broker is running at the current package version, returning `true` when
+ * a broker was spawned or upgraded in place (so an existing client should reconnect).
+ */
+export async function ensureBrokerReady(
   brokerCommand: string,
   brokerArgs: readonly string[],
   warning: (message?: string) => void = (message) => {
@@ -418,13 +425,14 @@ export async function spawnBrokerIfNeeded(
       console.warn(message);
     }
   },
-): Promise<void> {
+): Promise<boolean> {
   prepareBrokerSocketPath();
   const migrationWarning = await previousBrokerWarning();
 
   const launch = getBrokerLaunchSpec(brokerRuntimePath(), brokerCommand, brokerArgs);
-  if (await prepareRunningBroker(launch, migrationWarning, warning)) {
-    return;
+  const running = await prepareRunningBroker(launch, migrationWarning, warning);
+  if (running !== "not-running") {
+    return running === "replaced";
   }
 
   warning(migrationWarning);
@@ -446,9 +454,9 @@ export async function spawnBrokerIfNeeded(
     // Otherwise fail promptly so the connection owner can retry a failed launch.
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
       isBrokerReady()
-        .then((running) => {
+        .then((ready) => {
           cleanup();
-          if (running) {
+          if (ready) {
             resolve();
           } else {
             const exit = signal === null ? `code ${code ?? "unknown"}` : `signal ${signal}`;
@@ -480,6 +488,88 @@ export async function spawnBrokerIfNeeded(
       warning(deferredWarning);
     }
   }
+  return true;
+}
+
+export async function spawnBrokerIfNeeded(
+  brokerCommand: string,
+  brokerArgs: readonly string[],
+  warning?: (message?: string) => void,
+): Promise<void> {
+  await ensureBrokerReady(brokerCommand, brokerArgs, warning);
+}
+interface ConnectableBrokerClient {
+  readonly brokerVersion: string | null;
+  readonly isConnected: () => boolean;
+}
+
+export interface ConnectFirstHandlers<T extends ConnectableBrokerClient> {
+  readonly create: () => T;
+  readonly connect: (client: T) => Promise<void>;
+  readonly discard: (client: T) => Promise<void>;
+  readonly isCurrent: (client: T) => boolean;
+  readonly warning?: (message?: string) => void;
+}
+
+async function tryUpgradeAfterConnect<T extends ConnectableBrokerClient>(
+  client: T,
+  brokerCommand: string,
+  brokerArgs: readonly string[],
+  handlers: ConnectFirstHandlers<T>,
+): Promise<T | undefined> {
+  if (!brokerNeedsUpgrade(client.brokerVersion)) {
+    const migrationWarning =
+      handlers.warning !== undefined && hasPreviousBrokerArtifact()
+        ? await previousBrokerWarning()
+        : undefined;
+    handlers.warning?.(migrationWarning);
+    return client;
+  }
+  let replaced: boolean;
+  try {
+    replaced = await ensureBrokerReady(brokerCommand, brokerArgs, handlers.warning);
+  } catch (error) {
+    await handlers.discard(client);
+    throw toError(error);
+  }
+  if (!replaced && handlers.isCurrent(client) && client.isConnected()) {
+    return client;
+  }
+  await handlers.discard(client);
+  return undefined;
+}
+
+/** Connect directly to a warm broker first; spawn or upgrade only on miss or older version. */
+export async function connectOrSpawnBroker<T extends ConnectableBrokerClient>(
+  brokerCommand: string,
+  brokerArgs: readonly string[],
+  handlers: ConnectFirstHandlers<T>,
+): Promise<T> {
+  prepareBrokerSocketPath();
+  const first = handlers.create();
+  let connected = false;
+  try {
+    await handlers.connect(first);
+    connected = true;
+  } catch {
+    await handlers.discard(first);
+  }
+  if (connected) {
+    const kept = await tryUpgradeAfterConnect(first, brokerCommand, brokerArgs, handlers);
+    if (kept !== undefined) {
+      return kept;
+    }
+  } else {
+    await ensureBrokerReady(brokerCommand, brokerArgs, handlers.warning);
+  }
+  const second = handlers.create();
+  try {
+    await handlers.connect(second);
+    return second;
+  } catch (error) {
+    await handlers.discard(second);
+    throw toError(error);
+  }
 }
 
 async function isBrokerReady(): Promise<boolean> {
@@ -497,6 +587,25 @@ export async function assertBrokerCanStart(): Promise<void> {
   await stopUnhealthyBrokerBeforeSpawn();
 }
 
+function previousBrokerPidPath(): string {
+  return join(getPiAgentDir(), "intercom", "broker.pid");
+}
+
+function pathPresent(target: string): boolean {
+  try {
+    return lstatSync(target, { throwIfNoEntry: false }) !== undefined;
+  } catch {
+    return true;
+  }
+}
+
+function hasPreviousBrokerArtifact(): boolean {
+  return (
+    getPreviousBrokerSocketPaths().some((socketPath) => pathPresent(socketPath)) ||
+    pathPresent(previousBrokerPidPath())
+  );
+}
+
 async function previousBrokerWarning(): Promise<string | undefined> {
   const previousSockets = getPreviousBrokerSocketPaths();
   for (const socketPath of previousSockets) {
@@ -505,7 +614,7 @@ async function previousBrokerWarning(): Promise<string | undefined> {
       return "An older agent-directory Intercom broker is still running. Its peers are not part of shared same-user discovery until they reload with the updated extension. Existing sessions and accepted work are untouched; no legacy fallback is used.";
     }
   }
-  const previous = await observeBrokerOwner(join(getPiAgentDir(), "intercom", "broker.pid"));
+  const previous = await observeBrokerOwner(previousBrokerPidPath());
   if (previous.kind !== "absent") {
     const owner = previous.kind === "live" ? `PID ${previous.pid}` : "with uncertain PID identity";
     return `Older Intercom broker ${owner} may still own accepted work. Its peers need to reload with the updated extension to join shared same-user discovery. Nothing was stopped or replaced; no legacy fallback is used.`;

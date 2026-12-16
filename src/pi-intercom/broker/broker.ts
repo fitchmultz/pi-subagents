@@ -170,6 +170,7 @@ interface UpgradeControl {
 
 class IntercomBroker {
   private readonly sessions = new Map<string, ParkablePeer>();
+  private readonly lowerSessionIds = new Map<string, Set<string>>();
   private readonly sockets = new Set<net.Socket>();
   private control: UpgradeControl | undefined;
   private serving = false;
@@ -178,12 +179,47 @@ class IntercomBroker {
   private readonly parking = new ParkedSessions(this.sessions, this.deliverMessage.bind(this));
   private readonly server: net.Server;
   private shutdownTimer: NodeJS.Timeout | null = null;
+  private orphanTimer: NodeJS.Timeout | null = null;
+  private nextOrphanSweepAt: number | null = null;
   private readonly socketPath: string;
   private publication?: BrokerPublication;
 
   constructor() {
     this.socketPath = prepareBrokerSocketPath();
     this.server = net.createServer(this.handleConnection.bind(this));
+  }
+
+  private indexSessionId(id: string): void {
+    const lower = id.toLowerCase();
+    const bucket = this.lowerSessionIds.get(lower);
+    if (bucket !== undefined) {
+      bucket.add(id);
+    } else {
+      this.lowerSessionIds.set(lower, new Set([id]));
+    }
+  }
+
+  private setSession(id: string, peer: ParkablePeer): void {
+    this.sessions.set(id, peer);
+    this.indexSessionId(id);
+  }
+
+  private deleteSession(id: string): void {
+    this.sessions.delete(id);
+    const lower = id.toLowerCase();
+    const bucket = this.lowerSessionIds.get(lower);
+    if (bucket === undefined) {
+      return;
+    }
+    bucket.delete(id);
+    if (bucket.size === 0) {
+      this.lowerSessionIds.delete(lower);
+    }
+  }
+
+  private clearSessions(): void {
+    this.sessions.clear();
+    this.lowerSessionIds.clear();
   }
 
   async start(replacePid?: number): Promise<void> {
@@ -200,6 +236,9 @@ class IntercomBroker {
       this.publication = new BrokerPublication(PID_PATH, this.socketPath, path);
       if (previous?.version !== undefined) {
         await prepareHandoff(this.sessions, candidate, this.publication, previous);
+        for (const id of this.sessions.keys()) {
+          this.indexSessionId(id);
+        }
       } else {
         await publishWithoutHandoff(this.publication, previous);
       }
@@ -370,11 +409,12 @@ class IntercomBroker {
   }
 
   private register(socket: net.Socket, msg: UnknownRecord, setId: (id: string) => void): void {
+    this.flushExpiredOrphans();
     const registered = registeredSessionInfo(msg, this.sessions);
     const { id, resumed } = this.parking.claim(msg.requestedId, registered);
     const info: SessionInfo = { ...registered, id };
     assertSessionInfoFitsFrame(info);
-    this.sessions.set(id, {
+    this.setSession(id, {
       socket,
       info,
       lastMessages: msg.lastMessages === true,
@@ -397,6 +437,52 @@ class IntercomBroker {
       ...(msg.guardedDelivery === 1 ? { guardedDelivery: 1 } : {}),
     });
     this.parking.registered(id, resumed);
+    this.scheduleOrphanSweep();
+  }
+
+  private clearOrphanTimer(): void {
+    if (this.orphanTimer) {
+      clearTimeout(this.orphanTimer);
+      this.orphanTimer = null;
+    }
+    this.nextOrphanSweepAt = null;
+  }
+
+  private scheduleOrphanSweep(): void {
+    this.clearOrphanTimer();
+    const nextAt = this.parking.nextOrphanExpiryAt();
+    if (nextAt === undefined) {
+      return;
+    }
+    this.nextOrphanSweepAt = nextAt;
+    this.orphanTimer = setTimeout(
+      () => {
+        this.orphanTimer = null;
+        this.nextOrphanSweepAt = null;
+        this.evictExpiredOrphans();
+      },
+      Math.max(0, nextAt - Date.now()),
+    );
+    this.orphanTimer.unref();
+  }
+
+  private flushExpiredOrphans(): void {
+    if (this.nextOrphanSweepAt !== null && Date.now() >= this.nextOrphanSweepAt) {
+      this.evictExpiredOrphans();
+    }
+  }
+
+  private evictExpiredOrphans(): void {
+    const expired = this.parking.evictExpiredOrphans();
+    for (const orphan of expired) {
+      this.lastMessages.disconnected(orphan.info.id);
+      this.deleteSession(orphan.info.id);
+      this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
+    }
+    this.scheduleOrphanSweep();
+    if (expired.length > 0) {
+      this.scheduleShutdownCheck();
+    }
   }
 
   private removeSession(sessionId: string, socket: net.Socket): void {
@@ -406,9 +492,12 @@ class IntercomBroker {
     }
     this.lastMessages.disconnected(sessionId);
     if (!this.parking.closed(sessionId)) {
-      this.sessions.delete(sessionId);
+      this.deleteSession(sessionId);
       this.broadcast({ type: "session_left", sessionId }, session.info);
+      this.parking.mainDisconnected(session.info, socket);
     }
+    this.flushExpiredOrphans();
+    this.scheduleOrphanSweep();
     this.scheduleShutdownCheck();
   }
 
@@ -419,28 +508,51 @@ class IntercomBroker {
     return { ...entry.info, lastReader };
   }
 
+  private uniqueExactSession(
+    session: ParkablePeer,
+    resolveTarget: unknown,
+  ): SessionInfo | undefined {
+    if (typeof resolveTarget !== "string") {
+      return undefined;
+    }
+    const trimmed = resolveTarget.trim();
+    if (this.lowerSessionIds.get(trimmed.toLowerCase())?.size !== 1) {
+      return undefined;
+    }
+    const exact = this.sessions.get(trimmed);
+    return exact !== undefined && canSeeSession(session.info, exact.info)
+      ? this.listed(exact)
+      : undefined;
+  }
+
+  private listedRows(session: ParkablePeer, resolveTarget: unknown): readonly SessionInfo[] {
+    const exact = this.uniqueExactSession(session, resolveTarget);
+    if (exact !== undefined) {
+      return [exact];
+    }
+    const infos = [...this.sessions.values()]
+      .filter((entry) => canSeeSession(session.info, entry.info))
+      .map((entry) => this.listed(entry));
+    // Resolve only among visible peers. Ambiguity diagnostics need the entire
+    // snapshot to print safe prefixes; older brokers always send that snapshot.
+    const match =
+      typeof resolveTarget === "string" ? resolveSessionTarget(infos, resolveTarget) : undefined;
+    return match?.status === "found" || match?.status === "none" ? match.matches : infos;
+  }
+
   private list(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
     if (typeof msg.requestId !== "string") {
       throw new Error("Invalid list message");
     }
     const requestId = msg.requestId;
     try {
+      this.flushExpiredOrphans();
       const session = this.sessions.get(currentId);
       if (!session) {
         throw new Error("Sender session not found");
       }
-      const infos = [...this.sessions.values()]
-        .filter((entry) => canSeeSession(session.info, entry.info))
-        .map((entry) => this.listed(entry));
-      // Resolve only among visible peers. Ambiguity diagnostics need the entire
-      // snapshot to print safe prefixes; older brokers always send that snapshot.
-      const match =
-        typeof msg.resolveTarget === "string"
-          ? resolveSessionTarget(infos, msg.resolveTarget)
-          : undefined;
-      const rows = match?.status === "found" || match?.status === "none" ? match.matches : infos;
-      const frames = sessionListFrames(requestId, rows, msg.stream === true);
-      for (const frame of frames) {
+      const rows = this.listedRows(session, msg.resolveTarget);
+      for (const frame of sessionListFrames(requestId, rows, msg.stream === true)) {
         writeMessage(socket, frame);
       }
     } catch (error) {
@@ -454,6 +566,7 @@ class IntercomBroker {
   }
 
   private send(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
+    this.flushExpiredOrphans();
     const message = normalizeMessage(msg.message);
     if (!safeLabel(msg.to) || !message) {
       writeMessage(socket, {
@@ -593,8 +706,14 @@ class IntercomBroker {
     const refused =
       guardedDeliveryError(this.sessions, toId, message) ??
       this.validateDeliveryPayload(from, message);
-    if (refused !== null || this.parking.retain(target, from, message)) {
+    if (refused !== null) {
       return refused;
+    }
+    if (this.parking.retain(target, from, message)) {
+      if (this.orphanTimer !== null) {
+        this.scheduleOrphanSweep();
+      }
+      return null;
     }
     if (!reachable(target)) {
       return "Recipient disconnected before delivery";
@@ -621,6 +740,7 @@ class IntercomBroker {
       return;
     }
     this.stopping = true;
+    this.clearOrphanTimer();
     console.log("Broker shutting down");
     const flushed: Promise<void>[] = [];
     for (const socket of this.sockets) {
@@ -642,7 +762,7 @@ class IntercomBroker {
         }),
       );
     }
-    this.sessions.clear();
+    this.clearSessions();
     this.publication?.remove();
     // Exit closes the listener without net.Server.close unlinking a successor socket.
     void Promise.all(flushed).then(

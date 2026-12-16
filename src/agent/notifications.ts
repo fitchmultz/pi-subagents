@@ -214,7 +214,7 @@ function notification(base: string, launch: Launch, result: Result): Completion 
     message: {
       customType: "agent-completion",
       display: true,
-      content: `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n${page?.text ?? ""}${more}${hint}${review}\nNative journal: ${launch.sessionFile}`,
+      content: `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n${page?.text ?? ""}${more}${hint}${review}`,
       details: {
         owner: launch.owner,
         id: launch.id,

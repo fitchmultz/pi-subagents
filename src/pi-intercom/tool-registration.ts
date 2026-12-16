@@ -13,7 +13,7 @@ export function registerIntercomTools(
     name: "intercom",
     label: "Intercom",
     description:
-      "Message connected local, cross-device (`@device`), Antigravity (`agy`), Claude Code (`claude`), and Codex (`codex`) peers on Intercom. Send requests steering: it wakes dormant or idle peers and steers busy peers at their next tool boundary. Delivery waits through prompt preparation or standalone compaction. Do not send acknowledgements: a send wakes an idle peer. List shows mains with target IDs, git repo/branch, optional workingOn claims, and counts children (`device` lists mains on other devices; `to` filters by name or ID). Claim sets or clears (empty message) your 1-line workingOn note in list without waking peers. Status shows connection and inbound queue. Last pages a local peer's last completed response without waking it; skip peers marked no last reader. Broker acceptance is not recipient persistence, consumption or completion.",
+      "Message local, `@device`, `agy`, `claude`, and `codex` peers. `list`: mains + child count (filter with `to`/`children`/`device`). `send`: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements; acceptance ≠ delivery/completion. `last`: page local peer's last reply without waking (skip `no last reader`). `claim`: set/clear 1-line `workingOn` note. `status`: connection & queue.",
     parameters: intercomSchema,
     ...(compactCards !== undefined ? { renderResult: compactCards.renderCompactResult } : {}),
     async execute(...[, params, signal, , ctx]) {

@@ -5,9 +5,9 @@ import { readOutputPage } from "../shared/output-page.ts";
 import { actor, alive, observeAlive, type ActorIdentity } from "./process.ts";
 import { localActorAlive } from "./actor-spawn.ts";
 import {
-  admissionSchema,
   wakeFailureSchema,
   type Escalation,
+  type Exit,
   type JudgeCheckpoint,
   type Launch,
   type Result,
@@ -17,13 +17,17 @@ import {
 import type { RunsInput } from "./tool-schemas.ts";
 import {
   conversation,
-  latest,
+  latestSaved,
+  inventoryFiles,
+  type InventoryReader,
   read,
+  readAdmission,
   readCommandMetadata,
   runDirectory,
   savedLaunch,
 } from "./storage.ts";
 import { published } from "./notifications.ts";
+import { completionReceipts } from "./receipts.ts";
 import { exitReceipt, generation } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
 import {
@@ -105,8 +109,17 @@ type Receipt =
       readonly receipt: "continuation" | "existing-successor";
       readonly diagnostics?: readonly string[] | undefined;
     }
-  | { readonly receipt: "guidance"; readonly command: string; readonly note: string }
-  | { readonly receipt: "checkpoint-approved"; readonly note: string }
+  | {
+      readonly receipt: "guidance";
+      readonly command: string;
+      readonly note: string;
+      readonly checkpointId?: string;
+    }
+  | {
+      readonly receipt: "checkpoint-approved";
+      readonly note: string;
+      readonly checkpointId: string;
+    }
   | {
       readonly stopRequest?: string | undefined;
       readonly stopAcknowledged: false;
@@ -148,7 +161,7 @@ function conversationSettled(
 ): boolean {
   let active = launch;
   try {
-    active = latest(base, launch, loaded);
+    active = latestSaved(base, launch, loaded);
   } catch {
     return false;
   }
@@ -185,11 +198,11 @@ function processView(
   launch: Launch,
   result: Result | undefined,
   options: {
-    readonly observed?: { identity: ActorIdentity; live: boolean } | undefined;
+    readonly observed?: { identity: ActorIdentity | undefined; live: boolean };
     readonly loaded?: ReadonlyMap<string, Launch> | undefined;
   } = {},
 ) {
-  const identity = options.observed?.identity ?? actor(base, launch);
+  const identity = options.observed ? options.observed.identity : actor(base, launch);
   const exit = identity ? exitReceipt(identity.directory, identity) : undefined;
   const live =
     identity !== undefined && exit === undefined && observedLive(identity, options.observed?.live);
@@ -236,6 +249,10 @@ function guidanceView(
   base: string,
   rootId: string,
   launches: readonly Launch[],
+  reader: Pick<InventoryReader, "command" | "admission"> = {
+    command: readCommandMetadata,
+    admission: readAdmission,
+  },
 ): Map<string, Guidance[]> {
   const runs = new Map<string, Guidance[]>(launches.map((launch) => [launch.id, []]));
   const directory = runDirectory(base, rootId);
@@ -246,15 +263,12 @@ function guidanceView(
   fs.readdirSync(dir)
     .filter((file) => file.endsWith(".json"))
     .forEach((file) => {
-      const command = readCommandMetadata(path.join(dir, file));
+      const command = reader.command(path.join(dir, file));
       const guidance = command && runs.get(command.runId);
       if (command?.action !== "steer" || !guidance) {
         return;
       }
-      const admission = read(
-        path.join(directory, "admissions", `${command.id}.json`),
-        admissionSchema,
-      );
+      const admission = reader.admission(path.join(directory, "admissions", `${command.id}.json`));
       guidance.push({
         id: command.id,
         runId: command.runId,
@@ -267,16 +281,36 @@ function guidanceView(
   return runs;
 }
 
-async function inventoryProcess(
-  base: string,
-  launch: Launch,
-  loaded?: ReadonlyMap<string, Launch>,
-) {
-  const identity = actor(base, launch);
-  const observed = identity
-    ? { identity, live: (await observeAlive([identity]))[0] === true }
-    : undefined;
-  return processView(base, launch, undefined, { observed, loaded });
+// Retain published identities and exit receipts, never a liveness verdict.
+const actors = inventoryFiles<ActorIdentity>();
+const exits = inventoryFiles<Exit>();
+function processObserver(base: string, loaded: ReadonlyMap<string, Launch>, scope: object) {
+  const actorFile = actors(scope);
+  const exitFile = exits(scope);
+  const processes = new Map<string, Promise<ReturnType<typeof processView>>>();
+  const observe = async (launch: Launch) => {
+    const root = conversationRoot(base, launch.rootId, launch, loaded);
+    const file = path.join(conversation(base, root), "actor.lock", "process.json");
+    const identity = actorFile(file, () => actor(base, root));
+    if (identity) {
+      const exit = exitFile(path.join(identity.directory, `exit-${identity.token}.json`), () =>
+        exitReceipt(identity.directory, identity),
+      );
+      if (exit?.pid === identity.pid) {
+        return { live: false, state: "exited" as const, exit: { ...exit }, exitKnown: true };
+      }
+    }
+    const live = identity !== undefined && (await observeAlive([identity]))[0] === true;
+    return processView(base, root, undefined, { observed: { identity, live }, loaded });
+  };
+  return (launch: Launch) => {
+    let process = processes.get(launch.rootId);
+    if (!process) {
+      process = observe(launch);
+      processes.set(launch.rootId, process);
+    }
+    return process;
+  };
 }
 
 function runFacts(
@@ -284,12 +318,13 @@ function runFacts(
   launch: Launch,
   result: Result | undefined,
   options: {
-    ctx?: ExtensionContext | undefined;
+    nativeReceipt?: string | undefined;
+    reader?: InventoryReader | undefined;
     process?: ReturnType<typeof processView> | undefined;
   },
 ) {
   const process = options.process ?? processView(base, launch, result);
-  const admission = runAdmission(base, launch);
+  const admission = runAdmission(base, launch, options.reader?.admission);
   const state = runState(result, admission);
   const status = runStatus(base, launch, state, process.live);
   return {
@@ -312,7 +347,7 @@ function runFacts(
     status,
     completed: result !== undefined,
     result,
-    nativeReceipt: options.ctx ? (published(options.ctx, launch) ?? null) : null,
+    nativeReceipt: options.nativeReceipt ?? null,
     process,
     sessionId: launch.sessionId,
     sessionFile: launch.sessionFile,
@@ -324,7 +359,8 @@ function metadata(
   launch: Launch,
   result: Result | undefined,
   options: {
-    ctx?: ExtensionContext | undefined;
+    nativeReceipt?: string | undefined;
+    reader?: InventoryReader | undefined;
     guidance: Guidance[];
     process?: ReturnType<typeof processView>;
   },
@@ -376,10 +412,19 @@ async function summaries(
   base: string,
   page: readonly InventoryEntry[],
   ctx: ExtensionContext | undefined,
-  loaded: ReadonlyMap<string, Launch>,
+  options: { observe: ReturnType<typeof processObserver>; reader?: InventoryReader | undefined },
 ): Promise<InventoryRow[]> {
   // Share the command scan and actor observation within each conversation, never across failures.
   const launches = page.filter((entry): entry is Launch => !("status" in entry));
+  const firstLaunch = launches[0];
+  let receipts: ReadonlyMap<string, string | undefined> | undefined;
+  if (ctx && firstLaunch) {
+    try {
+      receipts = completionReceipts(ctx.sessionManager, firstLaunch.owner);
+    } catch {
+      // Publication is unknown; the run files still determine each row's status.
+    }
+  }
   const conversations = new Map<
     string,
     {
@@ -393,10 +438,9 @@ async function summaries(
       continue;
     }
     try {
-      const root = conversationRoot(base, rootId, first, loaded);
       conversations.set(rootId, {
-        process: await inventoryProcess(base, root, loaded),
-        guidance: guidanceView(base, rootId, group),
+        process: await options.observe(first),
+        guidance: guidanceView(base, rootId, group, options.reader),
       });
     } catch {
       // No trustworthy shared metadata for this conversation.
@@ -411,8 +455,11 @@ async function summaries(
       return unavailable(launch.id);
     }
     try {
-      const view = metadata(base, launch, readCanonicalResult(base, launch), {
-        ctx,
+      const load = () => readCanonicalResult(base, launch);
+      const result = options.reader ? options.reader.result(launch.id, load) : load();
+      const view = metadata(base, launch, result, {
+        nativeReceipt: receipts?.get(launch.id),
+        reader: options.reader,
         guidance: shared.guidance.get(launch.id) ?? [],
         process: shared.process,
       });
@@ -443,14 +490,49 @@ export function renderReceipt(
   receipt: Receipt,
 ): ToolReply {
   const result = readCanonicalResult(base, launch);
-  const details = { ...runFacts(base, launch, result, { ctx }), ...receipt };
-  const model = { ...details, result: receiptResult(result) };
-  return toolResult(details, JSON.stringify(model, null, 2));
+  const facts = runFacts(base, launch, result, { nativeReceipt: ctx && published(ctx, launch) });
+  const {
+    owner: _owner,
+    cwd: _cwd,
+    sessionFile: _file,
+    completed: _completed,
+    rootId,
+    context,
+    nativeReceipt,
+    ...fields
+  } = facts;
+  const model = {
+    ...fields,
+    rootId: rootId === launch.id ? undefined : rootId,
+    context: context === "fresh" ? undefined : context,
+    nativeReceipt: nativeReceipt ?? undefined,
+    result: receiptResult(result),
+    ...receipt,
+    note: receiptNote(receipt),
+  };
+  return toolResult({ ...facts, ...receipt }, JSON.stringify(model));
+}
+
+function receiptNote(receipt: Receipt): string | undefined {
+  if ("stopAcknowledged" in receipt) {
+    return receipt.stopRequest === undefined ? receipt.note : "Stop requested; exit unconfirmed.";
+  }
+  switch (receipt.receipt) {
+    case "launch":
+      return "Completion arrives automatically.";
+    case "guidance":
+      return receipt.checkpointId === undefined ? "Queued; consumption unconfirmed." : receipt.note;
+    case "checkpoint-approved":
+    case "continuation":
+    case "existing-successor":
+      return;
+  }
 }
 
 async function inventoryOrder(
   base: string,
   entries: readonly InventoryEntry[],
+  observe: ReturnType<typeof processObserver>,
 ): Promise<InventoryEntry[]> {
   const running: Launch[] = [];
   const history: InventoryEntry[] = [];
@@ -466,7 +548,7 @@ async function inventoryOrder(
       continue;
     }
     try {
-      const { live } = await inventoryProcess(base, launch);
+      const { live } = await observe(launch);
       const status = runStatus(base, launch, { kind: "saved-unadmitted" }, live);
       (status === "running" ? running : history).push(launch);
     } catch {
@@ -488,23 +570,39 @@ function waitingMark({ work }: Waiting): string {
   return `[waiting on ${JSON.stringify(work[0]?.description ?? "")}${more}]`;
 }
 
-function inventoryRow(run: InventoryRow): string {
+function compactUsage(telemetry: RunTelemetry | undefined): string {
+  if (!telemetry) {
+    return "";
+  }
+  const { turns, compactions, costUsd } = telemetry;
+  const compacted = compactions === 0 ? "" : ` ${compactions}c`;
+  return `${turns}t${compacted} $${costUsd.toFixed(2)}`;
+}
+
+function inventoryRow(
+  run: InventoryRow,
+  models: ReadonlyMap<string, string>,
+  endTime: string,
+  allReadOnly: boolean,
+): string {
   if (run.status === "unavailable") {
     return `${run.id} unavailable`;
   }
   return [
     run.id,
     run.status,
-    run.result ? utc(run.result.endedAt) : "-",
-    run.model,
-    run.name === undefined ? "(unnamed)" : JSON.stringify(run.name),
-    ...(run.persistent === true ? [`[${persistentLabel(run.elapsed)}]`] : []),
-    ...(run.telemetry === undefined ? [] : [`[${telemetryText(run.telemetry)}]`]),
-    ...(run.readOnly === true ? ["[read-only]"] : []),
-    ...(run.waiting ? [waitingMark(run.waiting)] : []),
-    ...(run.escalation ? [`[paused: ${pauseLabel(run.escalation)}]`] : []),
-    ...(run.lastWakeFailure ? ["[wake failed: inspect]"] : []),
-  ].join(" ");
+    endTime,
+    models.get(run.model),
+    run.name === undefined ? "" : JSON.stringify(run.name),
+    run.persistent === true ? `[${persistentLabel(run.elapsed)}]` : "",
+    compactUsage(run.telemetry),
+    !allReadOnly && run.readOnly === true ? "[read-only]" : "",
+    run.waiting ? waitingMark(run.waiting) : "",
+    run.escalation ? `[paused: ${pauseLabel(run.escalation)}]` : "",
+    run.lastWakeFailure ? "[wake failed: inspect]" : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 function inventoryText({ runs, offset, nextOffset, total }: Inventory): string {
@@ -513,18 +611,38 @@ function inventoryText({ runs, offset, nextOffset, total }: Inventory): string {
       ? "No saved agent runs."
       : `No agent runs at offset ${offset}; ${total} saved.`;
   }
+  const rows = runs.filter((run): run is RunSummary => run.status !== "unavailable");
+  const allReadOnly =
+    rows.length > 1 && rows.length === runs.length && rows.every((row) => row.readOnly === true);
+  let day: string | undefined;
+  const names = [...new Set(rows.map((run) => run.model))];
+  const models = new Map(names.map((name, i) => [name, names.length === 1 ? "" : `M${i + 1}`]));
+  const legend = [...models]
+    .map(([name, alias]) => (alias === "" ? name : `${alias}=${name}`))
+    .join("; ");
   return [
-    `Agent runs ${offset + 1}-${offset + runs.length} of ${total}: running first, then newest first. Columns: id, status, end time (UTC), model, name.`,
-    `${nextOffset === undefined ? "" : `Next page: agent_runs list offset=${nextOffset}. `}Every field of one run: agent_runs inspect id=<id>.`,
-    ...runs.map(inventoryRow),
-  ].join("\n");
+    `Runs ${offset + 1}-${offset + runs.length}/${total}: running first, newest first; ended UTC; t=turns c=compactions`,
+    allReadOnly ? `${legend}; all [read-only]` : legend,
+    ...runs.map((run) => {
+      const end = run.status === "unavailable" || !run.result ? "" : utc(run.result.endedAt);
+      const date = end.slice(0, 10);
+      const heading = date !== "" && date !== day ? `${date}\n` : "";
+      if (date !== "") {
+        day = date;
+      }
+      return heading + inventoryRow(run, models, end.slice(11, 16), allReadOnly);
+    }),
+    nextOffset === undefined ? "" : `Next: agent_runs list offset=${nextOffset}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 export async function renderInventory(
   base: string,
   launches: readonly InventoryEntry[],
   ctx: ExtensionContext | undefined,
-  input: Pick<RunsInput, "offset">,
+  input: Pick<RunsInput, "offset"> & { reader?: InventoryReader },
 ): Promise<ToolReply> {
   const offset = input.offset ?? 0;
   const loaded = new Map(
@@ -532,8 +650,12 @@ export async function renderInventory(
       .filter((entry): entry is Launch => !("status" in entry))
       .map((launch) => [launch.id, launch]),
   );
-  const ordered = await inventoryOrder(base, launches);
-  const runs = await summaries(base, ordered.slice(offset, offset + 50), ctx, loaded);
+  const observe = processObserver(base, loaded, input.reader?.scope ?? {});
+  const ordered = await inventoryOrder(base, launches, observe);
+  const runs = await summaries(base, ordered.slice(offset, offset + 50), ctx, {
+    observe,
+    reader: input.reader,
+  });
   const details: Inventory = {
     runs,
     offset,
@@ -604,14 +726,18 @@ function processSummaryText(state: ProcessState): string {
   }
 }
 
-function inspectionHeader(details: RunView, sectionLines: readonly string[]): string {
+function inspectionHeader(
+  details: RunView,
+  sectionLines: readonly string[],
+  continuation: boolean,
+): string {
   const guidance = details.guidance
     .map((command) => `  ${command.id}: ${command.state} at ${utc(command.at)}`)
     .join("\n");
   return [
     `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummaryText(details.process.state)}.`,
     ...escalationLines(details.escalation),
-    identityText(details),
+    continuation ? "" : identityText(details),
     ...sectionLines,
     ...waitingLines(details.waiting),
     receiptText(details),
@@ -619,12 +745,15 @@ function inspectionHeader(details: RunView, sectionLines: readonly string[]): st
     details.lastWakeFailure
       ? `Last wake failure at ${new Date(details.lastWakeFailure.at).toISOString()}: ${details.lastWakeFailure.reason} Retained intercom messages may still arrive after a later wake.`
       : "",
-    `Guidance (latest 20):\n${guidance.length > 0 ? guidance : "  none"}`,
-    "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
+    guidance.length > 0 && `Guidance (latest 20):\n${guidance}`,
+    guidance.length > 0 &&
+      "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
     details.result?.error ?? "",
-    `Native journal: ${details.sessionFile}`,
-    `Output file: ${details.outputFile}`,
-  ].join("\n");
+    continuation ? "" : `Native journal: ${details.sessionFile}`,
+    continuation ? "" : `Output file: ${details.outputFile}`,
+  ]
+    .filter(Boolean)
+    .join("\n");
 }
 
 function outputText(id: string, page: RunView["output"], offset = 0): string {
@@ -649,7 +778,7 @@ export function renderInspection(
   input: Pick<RunsInput, "offset" | "length"> = {},
 ): ToolReply {
   const view = metadata(base, launch, readResult(base, launch), {
-    ctx,
+    nativeReceipt: ctx && published(ctx, launch),
     guidance: guidanceView(base, launch.rootId, [launch]).get(launch.id) ?? [],
   });
   const judge = inspectJudgeCheckpoints(base, launch.id, utc);
@@ -663,7 +792,7 @@ export function renderInspection(
     details.telemetry === undefined
       ? judge.lines
       : [`Usage: ${telemetryText(details.telemetry)}.`, ...judge.lines];
-  const header = boundedHeader(inspectionHeader(details, lines));
+  const header = boundedHeader(inspectionHeader(details, lines, (input.offset ?? 0) > 0));
   const page = outputView(details.outputFile, input, header);
   details.output = page;
   const text = header + outputText(details.id, page, input.offset);

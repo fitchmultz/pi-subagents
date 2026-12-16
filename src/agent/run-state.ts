@@ -2,7 +2,6 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
-  admissionSchema,
   escalationResolutionSchema,
   resultSchema,
   successorSchema,
@@ -17,7 +16,7 @@ import { readEscalation } from "./overseer-pause.ts";
 import { sameDirectory } from "./cwd.ts";
 import { parkedAuthority } from "./generation.ts";
 import { deadlineExceeded } from "./persistent.ts";
-import { conversation, read, runDirectory, savedLaunch } from "./storage.ts";
+import { conversation, read, readAdmission, runDirectory, savedLaunch } from "./storage.ts";
 
 type Admission = "pending" | "admitted";
 export type RunState =
@@ -97,11 +96,8 @@ export function runCommandFenced(base: string, id: string): boolean {
 }
 
 /** Admission and result publication are separate durable facts. */
-export function runAdmission(base: string, launch: Launch): Admission {
-  const admission = read(
-    path.join(conversation(base, launch), "admissions", `${launch.id}.json`),
-    admissionSchema,
-  );
+export function runAdmission(base: string, launch: Launch, load = readAdmission): Admission {
+  const admission = load(path.join(conversation(base, launch), "admissions", `${launch.id}.json`));
   return admission?.id === launch.id && admission.action === "run" ? "admitted" : "pending";
 }
 
@@ -170,11 +166,9 @@ function hasSuccessor(base: string, launch: Launch): boolean {
 }
 
 export function runStatus(base: string, launch: Launch, state: RunState, live: boolean): RunStatus {
-  return runStatusOf(
-    state.kind === "settled" ? state.result : undefined,
-    live,
-    hasSuccessor(base, launch),
-  );
+  return state.kind === "settled"
+    ? state.result.status
+    : runStatusOf(undefined, live, hasSuccessor(base, launch));
 }
 
 export function runWaiting(base: string, launch: Launch, status: RunStatus): Waiting | undefined {

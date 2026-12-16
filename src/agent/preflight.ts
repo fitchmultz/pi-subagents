@@ -1,13 +1,18 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fork } from "node:child_process";
+import { Console } from "node:console";
+import { addAbortListener, once } from "node:events";
+import { Writable } from "node:stream";
+import { format } from "node:util";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { arr, bool, lit, obj, opt, str, union, type Static } from "@earendil-works/pi-schema";
 import { assertValid } from "../shared/schema.ts";
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { isRecord } from "../shared/unknown.ts";
-import { childEnvironment } from "./actor-spawn.ts";
+import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
+import { childEnvironment, RunnerPreparation } from "./actor-spawn.ts";
 import {
   overseerLaunchSchema,
   overseerLiveStateSchema,
@@ -30,7 +35,7 @@ import {
   hasHostedDeadline,
   reasoningSnapshot,
 } from "./persistent.ts";
-import { read } from "./storage.ts";
+import { read, runDirectory } from "./storage.ts";
 
 const modelInput = obj({
   model: opt(str()),
@@ -84,22 +89,36 @@ export async function preflight(
 ): Promise<Selection> {
   signal?.throwIfAborted();
   const { cwd, agentDir, sdk, entry, trusted } = target;
-  const worker = fork(resolveRuntimeModulePath(import.meta.url, "./preflight"), {
-    cwd,
-    signal,
-    killSignal: "SIGKILL",
-    env: childEnvironment(target),
-    execArgv: [],
-    stdio: ["ignore", "ignore", "ignore", "ipc"],
-  });
+  const env = childEnvironment(target);
+  const candidate =
+    choice.kind === "headless" ? undefined : RunnerPreparation.validate(signal, cwd, env);
+  const worker =
+    candidate ??
+    fork(resolveRuntimeModulePath(import.meta.url, "./preflight"), {
+      cwd,
+      signal,
+      killSignal: "SIGKILL",
+      env,
+      execArgv: [],
+      stdio: ["ignore", "ignore", "ignore", "ipc"],
+    });
+  using _abort =
+    candidate && signal
+      ? addAbortListener(signal, () => trySignalChildTree(candidate, "SIGKILL"))
+      : undefined;
   const reply = await new Promise<unknown>((resolve, reject) => {
     let message: unknown;
     worker.once("error", reject);
     worker.once("message", (value: unknown) => {
       message = value;
+      if (candidate) {
+        resolve(value);
+      }
     });
     worker.once("close", (code, exitSignal) => {
-      if (code === 0 && message !== undefined) {
+      if (signal?.aborted === true) {
+        reject(new DOMException("Child model preflight aborted.", "AbortError"));
+      } else if (code === 0 && message !== undefined) {
         resolve(message);
       } else {
         reject(
@@ -438,26 +457,106 @@ async function resolveChoice(
   return { model: reasoningSnapshot(chosen.model), thinking: chosen.thinking };
 }
 
-async function inspect(input: Request): Promise<Selection> {
+async function inspectTarget(input: unknown, candidate: boolean) {
+  assertValid(requestSchema, input);
   const worker = selectWorkerSDK(input.sdk);
   const request = { ...input, sdk: worker.root };
   const sdk = await worker.load();
   const { choice } = request;
-  const saved =
+  const parked =
     choice.kind === "continue" && choice.parkedDir !== undefined
       ? (await import("./parking.ts")).parkedState(choice.parkedDir, choice, sdk.readWorkingSession)
-          ?.saved
       : undefined;
+  const saved = parked?.saved;
   if (choice.kind === "continue" && saved) {
     assertLaunchModel(choice, saved.model);
   }
-  const { childServiceOptions } = await import("./child-runtime.ts");
-  const services = await sdk.createAgentSessionServices(childServiceOptions(sdk, request, saved));
+  const { childServiceOptions, prepareChildServices } = await import("./child-runtime.ts");
+  const prepared = candidate ? await prepareChildServices(sdk, request, saved) : undefined;
+  const services =
+    prepared?.services ??
+    (await sdk.createAgentSessionServices(childServiceOptions(sdk, request, saved)));
   try {
-    return await resolveChoice(sdk, services, request, saved);
+    const selection = await resolveChoice(sdk, services, request, saved);
+    return {
+      selection,
+      prepared,
+      cwd: request.cwd,
+      agentDir: request.agentDir,
+      trusted: request.trusted,
+      entry: request.entry,
+      state: parked?.state,
+      root: worker.root,
+      load: () => Promise.resolve(sdk),
+    };
   } finally {
     await services.modelRuntime.settleCredentialWrites();
   }
+}
+
+const authorizationSchema = obj({
+  type: lit("authorize"),
+  base: str(),
+  rootId: str(),
+  token: str(),
+  firstId: str(),
+  control: opt(str()),
+});
+
+export type ValidatedTarget = Awaited<ReturnType<typeof inspectTarget>>;
+
+function redirectRunnerLog(log: string): void {
+  // A detached runner can exit immediately after writing. Match file-backed stdio:
+  // append synchronously, leaving encoding, callbacks and backpressure to Writable.
+  const fd = fs.openSync(log, "a", 0o600);
+  const output = new Writable({
+    write(chunk: Buffer, _encoding, done) {
+      try {
+        fs.appendFileSync(fd, chunk);
+        done();
+      } catch (error) {
+        done(error instanceof Error ? error : new Error(String(error)));
+      }
+    },
+  });
+  globalThis.console = new Console(output);
+  process.stdout.write = output.write.bind(output);
+  process.stderr.write = output.write.bind(output);
+  // Node also reports fatal unhandled rejections here. Registering an
+  // unhandledRejection listener would prevent the default fatal exit.
+  process.on("uncaughtExceptionMonitor", (error, origin) => {
+    fs.appendFileSync(fd, `${origin}: ${format(error)}\n`);
+  });
+}
+
+/** No journal or actor ownership until the parent has published both and handed us its claim. */
+export async function validateRunner(): Promise<
+  Static<typeof authorizationSchema> & { validated: ValidatedTarget }
+> {
+  const cancel = () => process.exit(1);
+  process.once("disconnect", cancel);
+  if (!process.connected) {
+    process.exit(1);
+  }
+  const input: unknown = (await once(process, "message"))[0];
+  const validated = await inspectTarget(input, true).catch(async (error: unknown) => {
+    await new Promise<void>((resolve) => {
+      process.send?.({ error: errorText(error) }, () => resolve());
+    });
+    process.exit(1);
+  });
+  const message = new Promise<unknown>((resolve) => {
+    process.once("message", (value: unknown) => {
+      process.off("disconnect", cancel);
+      resolve(value);
+    });
+  });
+  process.send?.(validated.selection);
+  const claim = await message;
+  assertValid(authorizationSchema, claim);
+  // The detached probe could not open the runner log before publication.
+  redirectRunnerLog(path.join(runDirectory(claim.base, claim.rootId), "runner.log"));
+  return { ...claim, validated };
 }
 
 if (import.meta.main) {
@@ -467,10 +566,9 @@ if (import.meta.main) {
     process.send?.(reply, (error) => process.exit(error ? 1 : 0));
   };
   process.once("message", (value: unknown) => {
-    const result = Promise.try(() => {
-      assertValid(requestSchema, value);
-      return inspect(value);
-    });
-    void result.then(finish, (error: unknown) => finish({ error: errorText(error) }));
+    void inspectTarget(value, false).then(
+      ({ selection }) => finish(selection),
+      (error: unknown) => finish({ error: errorText(error) }),
+    );
   });
 }

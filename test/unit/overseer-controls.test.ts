@@ -23,7 +23,7 @@ import { escalationReceipts, noteReceipts } from "../../src/agent/receipts.ts";
 import { executeOwnerRuns, type OwnerRunContext } from "../../src/agent/run-controls.ts";
 import { read, runDirectory, write } from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { record, text, textAt } from "../support/assertions.ts";
+import { json, record, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 const reviewer = "openai/gpt-6-luna:medium";
@@ -361,7 +361,7 @@ nodeTest(
     }
     await assert.rejects(
       executeOwnerRuns(ctx, { action: "continue", id, checkpointId: "stale" }),
-      /Checkpoint stale does not match active pause active-checkpoint/u,
+      /Checkpoint stale does not match active pause active-checkpoint.*agent_runs\(\{ action: "continue", id: "child", checkpointId: "active-checkpoint" \}\).*add prompt/u,
     );
     assertOpen();
   },
@@ -384,7 +384,12 @@ for (const parent of ["native", "external"] as const) {
       const receipt = text(record(reply.details).note);
       assert.ok(receipt.includes(`checkpointId: "${checkpoint.id}"`));
       assert.ok(receipt.includes(checkpoint.summary));
-      assert.match(textAt(reply.content), /queued/u);
+      const model = json(textAt(reply.content));
+      assert.equal(model.checkpointId, checkpoint.id);
+      assert.match(
+        text(model.note),
+        /queued[\s\S]*agent_runs\(\{ action: "continue", id: "child", checkpointId: "active-checkpoint" \}\)/u,
+      );
       const commandId = text(record(reply.details).command);
       const command = read(path.join(dir, "commands", `${commandId}.json`), commandSchema);
       assert.equal(command?.action, "steer");
@@ -405,6 +410,7 @@ for (const verdict of ["approved", "steered"] as const) {
         ctx,
         verdict === "approved" ? input : { ...input, prompt },
       );
+      assert.equal(json(textAt(reply.content)).checkpointId, checkpoint.id);
       const saved = read(resolution, escalationResolutionSchema);
       assert.equal(saved?.escalationId, checkpoint.id);
       assert.equal(saved.verdict, verdict);

@@ -366,7 +366,7 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
   const missingMessage = messages[4] ?? "";
   assert.match(missingMessage, /Missing saved native owner run; nothing was launched/);
   assert.ok(missingMessage.includes(shortId));
-  assert.match(missingMessage, /agent_runs with action: "list".*exact full run UUID/);
+  assert.match(missingMessage, /agent_runs list.*full run UUID.*unique prefix.*8 hex digits/);
   const foreignMessage = messages[5] ?? "";
   assert.match(
     foreignMessage,

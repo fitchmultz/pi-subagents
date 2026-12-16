@@ -572,6 +572,7 @@ class AgentRuntime {
         base: this.base,
         owner: this.owner,
         shutdown: this.shutdown.signal,
+        inventoryScope: this.binding,
         ctx: this.ctx,
         executionCwd: () => executionCwd(this.pi, context),
         activeOverseer: () => this.activeOverseerLaunch() ?? null,

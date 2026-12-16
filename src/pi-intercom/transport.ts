@@ -38,6 +38,14 @@ const NULLABLE_PRESENCE_FIELDS: ReadonlySet<(typeof PRESENCE_FIELDS)[number]> = 
   "applicationGuard",
 ]);
 
+function withPresenceField<K extends (typeof PRESENCE_FIELDS)[number]>(
+  base: PresencePatch,
+  field: K,
+  value: PresencePatch[K],
+): PresencePatch {
+  return { ...base, [field]: value };
+}
+
 /** Tracks last-sent broker presence fields so identical updates skip redundant wire traffic. */
 export class PresenceDeduper {
   private sent: Map<(typeof PRESENCE_FIELDS)[number], PresenceValue> | null = null;
@@ -59,29 +67,35 @@ export class PresenceDeduper {
     this.sent = null;
   }
 
-  recordIfChanged(patch: PresencePatch): boolean {
+  /** Return only the fields that changed since the last seed/delta, or `null` if unchanged. */
+  delta(patch: PresencePatch): PresencePatch | null {
     const sent = this.sent;
-    let changed = sent === null;
-    if (sent !== null) {
+    if (sent === null) {
+      const next = new Map<(typeof PRESENCE_FIELDS)[number], PresenceValue>();
       for (const field of PRESENCE_FIELDS) {
         const value = patch[field];
-        if (value !== undefined && !Object.is(sent.get(field), value)) {
-          changed = true;
-          break;
+        if (value !== undefined) {
+          next.set(field, value);
         }
       }
+      this.sent = next;
+      return patch;
     }
-    if (!changed) {
-      return false;
-    }
-    const next = sent ?? new Map<(typeof PRESENCE_FIELDS)[number], PresenceValue>();
+    let changes: PresencePatch =
+      patch.lastReader === undefined ? {} : { lastReader: patch.lastReader };
+    let changed = patch.lastReader !== undefined;
     for (const field of PRESENCE_FIELDS) {
       const value = patch[field];
-      if (value !== undefined) {
-        next.set(field, value);
+      if (value !== undefined && !Object.is(sent.get(field), value)) {
+        changes = withPresenceField(changes, field, value);
+        sent.set(field, value);
+        changed = true;
       }
     }
-    this.sent = next;
-    return true;
+    return changed ? changes : null;
+  }
+
+  recordIfChanged(patch: PresencePatch): boolean {
+    return this.delta(patch) !== null;
   }
 }

@@ -27,7 +27,7 @@ export const CODEX_INITIALIZE = {
 };
 // Leave time for the response to cross the broker's five-second last relay.
 const HISTORY_TIMEOUT_MS = 4_000;
-const IDLE_CLOSE_MS = 5000;
+const IDLE_CLOSE_MS = 5_000;
 const MISSING_CODEX_ENTRY_ERROR =
   "Requested completed assistant response is not in the Codex thread history.";
 

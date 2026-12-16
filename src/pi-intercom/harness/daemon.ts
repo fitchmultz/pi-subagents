@@ -654,7 +654,9 @@ export class ExternalHarnessHub {
     if (entry.codexHooksObserved === true && entry.peer.isIdle) {
       entry.peer.setStatus("working");
     }
-    this.refreshCodexTitle(entry);
+    if (!entry.peer.hasTitle) {
+      this.refreshCodexTitle(entry);
+    }
     return entry;
   }
 

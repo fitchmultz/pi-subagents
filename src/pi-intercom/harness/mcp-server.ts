@@ -32,18 +32,13 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   action: union([lit("list"), lit("send"), lit("status"), lit("last"), lit("claim")]),
   scope: opt(
     union([lit("project"), lit("all")], {
-      description: "all (default) or project (repo and worktrees)",
+      description: "list/status: all (default) or project; omit with device",
     }),
   ),
-  children: opt(bool({ description: "list: print child rows instead of a count" })),
-  device: opt(str({ description: "list: mains on another device (alias) or all" })),
-  to: opt(str({ description: "Session name or ID" })),
-  message: opt(
-    str({
-      description:
-        "Text for send, or workingOn note for claim (one line, max 256 UTF-16 code units after normalization; empty clears)",
-    }),
-  ),
+  children: opt(bool({ description: "list: print child rows" })),
+  device: opt(str({ description: "list: remote alias or all" })),
+  to: opt(str({ description: "send/last: target; list: filter" })),
+  message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),
   attachments: opt(
     arr(
       obj({
@@ -54,9 +49,11 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
       }),
     ),
   ),
-  entryId: opt(str()),
-  offset: opt(int({ minimum: 0, description: "UTF-16 characters" })),
-  limit: opt(int({ minimum: 1, maximum: 16384 })),
+  entryId: opt(str({ description: "last: response ID" })),
+  offset: opt(int({ minimum: 0, description: "last: UTF-16 offset" })),
+  limit: opt(
+    int({ minimum: 1, maximum: 16384, description: "last: UTF-16 page size (max 16384)" }),
+  ),
 });
 
 export const EXTERNAL_DELEGATE_INPUT_SCHEMA = obj({
@@ -135,7 +132,7 @@ export const EXTERNAL_TOOL_DEFINITIONS = [
   {
     name: "intercom",
     description:
-      "Communicate with connected local or cross-device Pi, Antigravity (agy), Claude Code (claude), and Codex (codex) agent sessions on pi-intercom. Actions: list, status, send (requests steering: wakes dormant or idle peers and steers busy peers at their next tool boundary; delivery waits through prompt preparation or standalone compaction; do not send acknowledgements), last (read a peer's latest completed response without waking it), claim (publish or clear your workingOn summary).",
+      "Message local, @device, agy, claude, and codex peers. list: mains + child count (to/children/device). send: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements; acceptance ≠ delivery/completion. last: read local peer's last reply without waking (skip no last reader). claim: set/clear 1-line workingOn note. status: connection & queue.",
     inputSchema: EXTERNAL_INTERCOM_INPUT_SCHEMA,
   },
   {

@@ -1,7 +1,8 @@
+import { readFile } from "node:fs/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { IntercomClient } from "./broker/client.ts";
 import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "./transport.ts";
-import { spawnBrokerIfNeeded } from "./broker/spawn.ts";
+import { connectOrSpawnBroker } from "./broker/spawn.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
 import type { Message, SessionInfo, ReceiptQuery, ReceiptResult } from "./types.ts";
@@ -10,6 +11,8 @@ import { readLastMessage, type NativeHistory } from "./last-message.ts";
 import { asError } from "./validation.ts";
 import {
   nativePeerId,
+  parseNativeGitHead,
+  readNativeGitHeadSnapshot,
   resolveSessionGitContext,
   type SessionGitContext,
 } from "./session-targets.ts";
@@ -34,7 +37,6 @@ type Lifecycle = Pick<
   Pick<Readonly<IntercomLifecycle>, "setWorkingOn" | "snapshot" | "transport" | "updateGitContext">;
 
 interface ConnectionHooks {
-  readonly restoring: () => Promise<void> | undefined;
   readonly receipt: (query: ReceiptQuery) => ReceiptResult;
   readonly incoming: (ctx: ExtensionContext, from: SessionInfo, message: Message) => Promise<void>;
   /** A main answers for and wakes its exited parked children. */
@@ -75,6 +77,11 @@ export class IntercomConnection {
     readonly controller: AbortController;
     readonly promise: Promise<void>;
   } | null = null;
+  private gitHeadCache: {
+    readonly cwd: string;
+    readonly headPath: string | null;
+    readonly headContent: string | null;
+  } | null = null;
   private readonly reporter: BackgroundReporter;
   constructor(
     lifecycle: Lifecycle,
@@ -108,6 +115,7 @@ export class IntercomConnection {
   }
   start(ctx: ExtensionContext, generation: number): void {
     this.attempt = 0;
+    this.gitHeadCache = null;
     this.clearTimers();
     this.scheduleStartup(ctx, generation);
   }
@@ -177,8 +185,12 @@ export class IntercomConnection {
     };
   }
   private sendPresence(patch: PresencePatch): void {
-    if (this.client && this.presence.recordIfChanged(patch)) {
-      this.client.updatePresence(patch);
+    if (!this.client) {
+      return;
+    }
+    const delta = this.presence.delta(patch);
+    if (delta !== null) {
+      this.client.updatePresence(delta);
     }
   }
   syncIdentity(sessionId: string): void {
@@ -215,8 +227,12 @@ export class IntercomConnection {
       });
     }
   }
-  refreshGitContext(): void {
-    this.startGitRefresh().catch(() => {
+  refreshGitContext(options: { readonly force?: boolean } = {}): void {
+    const task =
+      options.force === false
+        ? this.refreshGitContextIfChanged(false)
+        : this.refreshGitContextIfChanged(true);
+    task.catch(() => {
       /* Git context refresh is best-effort and never interrupts session work. */
     });
   }
@@ -231,6 +247,130 @@ export class IntercomConnection {
       gitBranch: git.gitBranch ?? null,
     });
   }
+  private tryNativeHeadBranchUpdate(
+    cwd: string,
+    headPath: string,
+    currentGit: SessionGitContext,
+    raw: string,
+  ): boolean {
+    const parsed = parseNativeGitHead(raw);
+    if (parsed.kind !== "branch") {
+      return false;
+    }
+    this.gitHeadCache = { cwd, headPath, headContent: raw };
+    this.publishGitContext({ ...currentGit, gitBranch: parsed.branch });
+    return true;
+  }
+  private async tryForceGitHead(
+    cwd: string,
+    ctx: ExtensionContext,
+    generation: number,
+    currentGit: SessionGitContext,
+  ): Promise<boolean> {
+    const cached = this.gitHeadCache;
+    if (cached === null || cached.cwd !== cwd) {
+      return false;
+    }
+    const latest = await readNativeGitHeadSnapshot(cwd);
+    if (!this.lifecycle.live(ctx, generation)) {
+      return true;
+    }
+    if (latest === null || latest.headPath !== cached.headPath) {
+      return false;
+    }
+    if (latest.headPath === null || latest.headContent === cached.headContent) {
+      return true;
+    }
+    return this.tryNativeHeadBranchUpdate(
+      cwd,
+      latest.headPath,
+      currentGit,
+      latest.headContent ?? "",
+    );
+  }
+  private async tryReadCachedHead(
+    ctx: ExtensionContext,
+    generation: number,
+    currentGit: SessionGitContext,
+    cached: { readonly headPath: string; readonly headContent: string | null },
+  ): Promise<boolean> {
+    try {
+      const raw = await readFile(cached.headPath, "utf8");
+      if (!this.lifecycle.live(ctx, generation) || raw === cached.headContent) {
+        return true;
+      }
+      return this.tryNativeHeadBranchUpdate(currentGit.cwd, cached.headPath, currentGit, raw);
+    } catch {
+      return false;
+    }
+  }
+  private async tryUncachedNativeHead(
+    cwd: string,
+    ctx: ExtensionContext,
+    generation: number,
+    currentGit: SessionGitContext,
+  ): Promise<boolean> {
+    const snapshot = await readNativeGitHeadSnapshot(cwd);
+    if (!this.lifecycle.live(ctx, generation)) {
+      return true;
+    }
+    if (snapshot === null) {
+      return false;
+    }
+    if (snapshot.headPath === null) {
+      if (currentGit.gitRepo !== undefined || currentGit.gitBranch !== undefined) {
+        return false;
+      }
+      this.gitHeadCache = { cwd, headPath: null, headContent: null };
+      return true;
+    }
+    if (currentGit.gitRepo === undefined) {
+      return false;
+    }
+    return this.tryNativeHeadBranchUpdate(
+      cwd,
+      snapshot.headPath,
+      currentGit,
+      snapshot.headContent ?? "",
+    );
+  }
+  private async tryCachedGitHead(
+    cwd: string,
+    ctx: ExtensionContext,
+    generation: number,
+    force: boolean,
+  ): Promise<boolean> {
+    const currentGit = this.lifecycle.gitContext;
+    if (currentGit?.cwd !== cwd) {
+      return false;
+    }
+    if (force) {
+      return await this.tryForceGitHead(cwd, ctx, generation, currentGit);
+    }
+    const cached = this.gitHeadCache;
+    if (cached !== null && cached.cwd === cwd) {
+      if (cached.headPath === null) {
+        return true;
+      }
+      return await this.tryReadCachedHead(ctx, generation, currentGit, {
+        headPath: cached.headPath,
+        headContent: cached.headContent,
+      });
+    }
+    return await this.tryUncachedNativeHead(cwd, ctx, generation, currentGit);
+  }
+  private async refreshGitContextIfChanged(force: boolean): Promise<void> {
+    const ctx = this.lifecycle.live();
+    if (!this.client || !ctx) {
+      return;
+    }
+    const generation = this.lifecycle.generation;
+    const cwd = this.lifecycle.currentCwd(ctx);
+    if (await this.tryCachedGitHead(cwd, ctx, generation, force)) {
+      return;
+    }
+    await this.startGitRefresh();
+  }
   private async runGitRefresh(
     ctx: ExtensionContext,
     generation: number,
@@ -238,8 +378,15 @@ export class IntercomConnection {
     controller: AbortController,
   ): Promise<void> {
     try {
-      const git = await resolveSessionGitContext(cwd, controller.signal);
+      const [git, snapshot] = await Promise.all([
+        resolveSessionGitContext(cwd, controller.signal),
+        readNativeGitHeadSnapshot(cwd),
+      ]);
       if (this.gitRefresh?.controller === controller && this.lifecycle.live(ctx, generation)) {
+        this.gitHeadCache =
+          snapshot === null
+            ? null
+            : { cwd: git.cwd, headPath: snapshot.headPath, headContent: snapshot.headContent };
         this.publishGitContext(git);
       }
     } catch {
@@ -418,26 +565,61 @@ export class IntercomConnection {
     });
     return next;
   }
+  private reportOlderBroker(message?: string): void {
+    if (message === undefined) {
+      this.reporter.recover("older-broker");
+    } else {
+      this.reporter.report("older-broker", message, "warning");
+    }
+  }
+  private async discardClient(client: IntercomClient): Promise<void> {
+    if (this.client === client) {
+      this.client = null;
+    }
+    // A failed registration still owns its socket.
+    await client.disconnect().catch((cleanupError: unknown) => {
+      this.reporter.report(
+        "connection-cleanup",
+        `Intercom failed connection cleanup: ${asError(cleanupError).message}`,
+      );
+    });
+  }
+  private async connectOrSpawn(
+    registration: Omit<SessionInfo, "id">,
+    peerId: string,
+  ): Promise<IntercomClient> {
+    return await connectOrSpawnBroker(this.config.brokerCommand, this.config.brokerArgs, {
+      create: () => this.createClient(),
+      connect: (client) => client.connect(registration, peerId),
+      discard: (client) => this.discardClient(client),
+      isCurrent: (client) => this.client === client,
+      warning: (message) => this.reportOlderBroker(message),
+    });
+  }
   private async connect(
     ctx: ExtensionContext,
     generation: number,
     sessionId: string,
   ): Promise<IntercomTransport> {
-    const next = this.createClient();
+    const cwd = this.lifecycle.currentCwd(ctx);
+    const [registration, headSnapshot] = await Promise.all([
+      this.lifecycle.registration(),
+      readNativeGitHeadSnapshot(cwd),
+    ]);
+    if (!this.lifecycle.live(ctx, generation)) {
+      throw new Error("Intercom runtime no longer active");
+    }
+    if (headSnapshot !== null && this.lifecycle.gitContext?.cwd === cwd) {
+      this.gitHeadCache = {
+        cwd,
+        headPath: headSnapshot.headPath,
+        headContent: headSnapshot.headContent,
+      };
+    }
+    const next = await this.connectOrSpawn(registration, nativePeerId(sessionId));
     try {
-      const [, registration] = await Promise.all([
-        spawnBrokerIfNeeded(this.config.brokerCommand, this.config.brokerArgs, (message) => {
-          if (message === undefined) {
-            this.reporter.recover("older-broker");
-          } else {
-            this.reporter.report("older-broker", message, "warning");
-          }
-        }),
-        this.lifecycle.registration(),
-      ]);
-      await next.connect(registration, nativePeerId(sessionId));
       if (!this.lifecycle.live(ctx, generation)) {
-        await next.disconnect();
+        await this.discardClient(next);
         throw new Error("Intercom runtime no longer active");
       }
       this.client = next;
@@ -448,25 +630,12 @@ export class IntercomConnection {
       this.reporter.recover("connection-cleanup");
       return next;
     } catch (error) {
-      if (this.client === next) {
-        this.client = null;
-      }
-      // A failed registration still owns its socket.
-      await next.disconnect().catch((cleanupError: unknown) => {
-        this.reporter.report(
-          "connection-cleanup",
-          `Intercom failed connection cleanup: ${asError(cleanupError).message}`,
-        );
-      });
+      await this.discardClient(next);
       throw asError(error);
     }
   }
   async ensure(): Promise<IntercomTransport> {
     const generation = this.lifecycle.generation;
-    const restoring = this.hooks.restoring();
-    if (restoring) {
-      await restoring;
-    }
     const ctx = this.lifecycle.live();
     if (!ctx || generation !== this.lifecycle.generation) {
       throw new Error("Intercom shutting down");
@@ -512,6 +681,7 @@ export class IntercomConnection {
     this.cancelWakes();
     this.gitRefresh?.controller.abort();
     this.gitRefresh = null;
+    this.gitHeadCache = null;
     const task =
       this.acquisition.kind === "connecting" || this.acquisition.kind === "shutdown"
         ? this.acquisition.task

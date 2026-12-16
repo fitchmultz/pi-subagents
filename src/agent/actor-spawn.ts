@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, fork, spawn } from "node:child_process";
 import { Socket } from "node:net";
 import {
   readChildProcessIdentity,
@@ -68,6 +68,89 @@ export function childEnvironment(
   });
 }
 
+// A request can share a shutdown signal with concurrent launches. Give each preparation
+// its own identity, then transfer it to the exact launch that won publication.
+const preparations = new WeakMap<AbortSignal | Launch, RunnerPreparation>();
+
+export class RunnerPreparation {
+  readonly signal: AbortSignal;
+  private launch?: Launch;
+  private worker: ChildProcess | undefined;
+
+  constructor(signal: AbortSignal) {
+    this.signal = AbortSignal.any([signal]);
+    preparations.set(this.signal, this);
+  }
+
+  bind(launch: Launch): void {
+    if (this.worker) {
+      this.launch = launch;
+      preparations.set(launch, this);
+    }
+  }
+
+  static validate(
+    signal: AbortSignal | undefined,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+  ): ChildProcess | undefined {
+    const preparation = signal && preparations.get(signal);
+    if (!preparation) {
+      return undefined;
+    }
+    // fd 3 remains reserved for the owner's lifetime pipe after IPC is detached.
+    preparation.worker = fork(resolveRuntimeModulePath(import.meta.url, "./runner"), {
+      cwd,
+      env,
+      detached: true,
+      execArgv: [],
+      stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
+    });
+    return preparation.worker;
+  }
+
+  claim(dir: string, claim: LaunchClaim, control: string | undefined): SpawnOutcome {
+    const child = this.worker;
+    if (
+      !child ||
+      !child.connected ||
+      child.pid === undefined ||
+      child.exitCode !== null ||
+      child.signalCode !== null
+    ) {
+      throw saveSpawnFailure(dir, new Error("Validated child exited before authorization."));
+    }
+    claim.spawned();
+    child.on("error", (error) => saveSpawnFailure(dir, error));
+    return { kind: "spawned", child, pid: child.pid, control };
+  }
+
+  authorize(claim: object): void {
+    const child = this.worker;
+    if (child) {
+      child.send({ type: "authorize", ...claim });
+      this.worker = undefined;
+      child.disconnect();
+    }
+  }
+
+  discard(): void {
+    const child = this.worker;
+    this.worker = undefined;
+    if (child && child.exitCode === null && child.signalCode === null) {
+      trySignalChildTree(child, "SIGKILL");
+    }
+  }
+
+  [Symbol.dispose](): void {
+    preparations.delete(this.signal);
+    if (this.launch) {
+      preparations.delete(this.launch);
+    }
+    this.discard();
+  }
+}
+
 export interface LaunchClaim {
   readonly spawned: () => void;
   readonly release: () => void;
@@ -87,7 +170,12 @@ function saveSpawnFailure(dir: string, error: Error): Error {
   }
 }
 type SpawnOutcome =
-  | { readonly kind: "spawned"; readonly child: ChildProcess; readonly pid: number }
+  | {
+      readonly kind: "spawned";
+      readonly child: ChildProcess;
+      readonly pid: number;
+      readonly control?: string | undefined;
+    }
   | { readonly kind: "failed"; readonly failure: Promise<Error> };
 
 /** Starts the runner, or names the failure that prevented a usable process. */
@@ -105,6 +193,10 @@ function startRunner(
     owner?.attached === true && owner.pid === process.pid && owner.lifetime !== undefined
       ? `${owner.pid}:${owner.lifetime}`
       : undefined;
+  const candidate = preparations.get(launch);
+  if (candidate) {
+    return candidate.claim(dir, claim, control);
+  }
   const log = fs.openSync(path.join(dir, "runner.log"), "a", 0o600);
   let child: ChildProcess;
   try {
@@ -180,5 +272,12 @@ export async function spawnActor(
     identity: readChildProcessIdentity(pid) ?? "unverified",
     token,
     ...(clock !== undefined ? { clock } : {}),
+  });
+  preparations.get(launch)?.authorize({
+    base,
+    rootId: launch.rootId,
+    token,
+    firstId: launch.id,
+    control: outcome.control,
   });
 }

@@ -1611,7 +1611,6 @@ function probeCalled(/** @type {boolean} */ declared) {
 }
 /** A waiting run as its parent sees it: the list row, the inspection and the absent result. */
 function backgroundRun(/** @type {string} */ id) {
-  const model = "single-agent-fixture/literal-model";
   const signal = new AbortController().signal;
   const inspect = () => runsTool().execute("background-inspect", { action: "inspect", id }, signal);
   const row = async () =>
@@ -1619,7 +1618,7 @@ function backgroundRun(/** @type {string} */ id) {
       .split("\n")
       .find((line) => line.startsWith(`${id} `)) ?? "";
   const escaped = (/** @type {string} */ text) => text.replaceAll(/[()[\]$.*|\\]/g, "\\$&");
-  const running = `${escaped(`${id} running - ${model} (unnamed)`)}(?: \\[\\d+ turns?, \\d+ compactions?, \\$\\d+\\.\\d{2}\\])? ${escaped("[waiting on ")}`;
+  const running = `${escaped(`${id} running`)}(?: \\d+t(?: \\d+c)? \\$\\d+\\.\\d{2})? ${escaped("[waiting on ")}`;
   const waitingRow =
     phase === "background-script"
       ? new RegExp(`^${running}"[^"\\n]+"\\]$`)
@@ -2500,7 +2499,7 @@ try {
           id,
           owner: manager.getSessionId(),
           status: "completed",
-          endedAt: index * 1000,
+          endedAt: index * 60_000,
           contributions: [],
         }),
       );
@@ -2604,17 +2603,18 @@ try {
     assert.ok(io.bytes < 100 * (256 * 1024 + 1024), `command bytes read: ${io.bytes}`);
     // Running first, then newest first: the held child precedes 51 newer settled runs.
     const settledRow = (/** @type {number} */ index) =>
-      `inventory-${index} completed 1970-01-01T00:00:${String(index).padStart(2, "0")}Z single-agent-fixture/literal-model (unnamed)`;
-    const columns =
-      "running first, then newest first. Columns: id, status, end time (UTC), model, name.";
-    const inspectHint = "Every field of one run: agent_runs inspect id=<id>.";
+      `inventory-${index} completed 00:${String(index).padStart(2, "0")}`;
+    const columns = "running first, newest first; ended UTC; t=turns c=compactions";
+    const model = "single-agent-fixture/literal-model";
     assert.equal(
       text,
       [
-        `Agent runs 1-50 of 52: ${columns}`,
-        `Next page: agent_runs list offset=50. ${inspectHint}`,
-        `${heldId} running - single-agent-fixture/literal-model "held inventory" [0 turns, 0 compactions, $0.00]`,
+        `Runs 1-50/52: ${columns}`,
+        model,
+        `${heldId} running "held inventory" 0t $0.00`,
+        "1970-01-01",
         ...Array.from({ length: 49 }, (_, position) => settledRow(50 - position)),
+        "Next: agent_runs list offset=50",
       ].join("\n"),
       "the model reads one line per run",
     );
@@ -2723,7 +2723,7 @@ try {
     const last = await call("agent_runs", { action: "list", offset: 50 }, "inventory-next-page");
     assert.equal(
       last.content.map((block) => (block.type === "text" ? block.text : "")).join("\n"),
-      [`Agent runs 51-52 of 52: ${columns}`, inspectHint, settledRow(1), settledRow(0)].join("\n"),
+      [`Runs 51-52/52: ${columns}`, model, "1970-01-01", settledRow(1), settledRow(0)].join("\n"),
     );
     assert.deepEqual(
       runsDetails(last).runs.map((run) => run.id),
@@ -5755,7 +5755,7 @@ try {
       runsDetails(liveList).runs.find((run) => run.id === liveId)?.telemetry,
       liveTelemetry,
     );
-    assert.match(contentText(liveList), /1 turn, 0 compactions, \$0\.25/);
+    assert.match(contentText(liveList), /1t \$0\.25/);
     assert.match(contentText(liveInspect), /1 turn, 0 compactions, \$0\.25/);
     fs.writeFileSync(path.join(root, "release-usage"), "");
     const first = await settled(receipt, "background child completion is physically published");
@@ -5788,7 +5788,7 @@ try {
       runsDetails(finalList).runs.find((run) => run.id === liveId)?.telemetry,
       finalTelemetry,
     );
-    assert.match(contentText(finalList), /35 turns, 0 compactions, \$8\.75/);
+    assert.match(contentText(finalList), /35t \$8\.75/);
     const usageNotice = sdk.SessionManager.open(manager.getSessionFile() ?? "")
       .getEntries()
       .filter(isCustomMessageEntry)
