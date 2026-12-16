@@ -22,6 +22,10 @@ type WakeState =
   | { readonly kind: "waking"; readonly attempt: WakeAttempt };
 const ORPHAN_PARKED_TTL_MS = 10 * 60_000;
 
+interface LiveMainIndex {
+  readonly ids: ReadonlySet<string>;
+  readonly roots: ReadonlySet<string>;
+}
 type Parked = {
   readonly retained: Retained;
   lastFailure?: string | undefined;
@@ -215,12 +219,17 @@ export class ParkedSessions<T extends ParkablePeer> {
       ? attempt.owner === departedSocket
       : this.belongsToMain(entry, departedMain, rootId);
   }
-  private isEmptyOrphan(entry: T, departedMain: SessionInfo, rootId: string): boolean {
+  private isEmptyOrphan(
+    entry: T,
+    departedMain: SessionInfo,
+    rootId: string,
+    liveMains: LiveMainIndex,
+  ): boolean {
     return (
       entry.parked?.kind === "parked" &&
       entry.parked.retained.length === 0 &&
       this.belongsToMain(entry, departedMain, rootId) &&
-      !this.hasLiveMain(entry)
+      !this.hasLiveMainInIndex(entry, liveMains)
     );
   }
   /** Mark empty orphaned parked children for TTL expiry and reassign pending wakes. */
@@ -230,8 +239,12 @@ export class ParkedSessions<T extends ParkablePeer> {
     }
     const rootId = departedMain.rootSessionId ?? departedMain.id;
     const now = Date.now();
+    const liveMains = this.liveMainIndex();
     for (const entry of this.sessions.values()) {
-      if (this.isEmptyOrphan(entry, departedMain, rootId) && entry.parked?.kind === "parked") {
+      if (
+        this.isEmptyOrphan(entry, departedMain, rootId, liveMains) &&
+        entry.parked?.kind === "parked"
+      ) {
         entry.parked.orphanedAt ??= now;
       } else if (this.shouldReassignWake(entry, departedMain, departedSocket, rootId)) {
         this.wake(entry);
@@ -240,6 +253,7 @@ export class ParkedSessions<T extends ParkablePeer> {
   }
   /** Earliest orphan expiry timestamp (ms), or undefined when no empty parked child is orphaned. */
   nextOrphanExpiryAt(): number | undefined {
+    const liveMains = this.liveMainIndex();
     let earliest: number | undefined;
     for (const entry of this.sessions.values()) {
       const parked = entry.parked;
@@ -247,7 +261,7 @@ export class ParkedSessions<T extends ParkablePeer> {
         parked?.kind === "parked" &&
         parked.retained.length === 0 &&
         parked.orphanedAt !== undefined &&
-        !this.hasLiveMain(entry)
+        !this.hasLiveMainInIndex(entry, liveMains)
       ) {
         const deadline = parked.orphanedAt + ORPHAN_PARKED_TTL_MS;
         if (earliest === undefined || deadline < earliest) {
@@ -259,6 +273,7 @@ export class ParkedSessions<T extends ParkablePeer> {
   }
   /** Return empty orphaned parked children whose grace period has expired. */
   evictExpiredOrphans(now = Date.now()): readonly T[] {
+    const liveMains = this.liveMainIndex();
     const expired: T[] = [];
     for (const entry of this.sessions.values()) {
       const parked = entry.parked;
@@ -267,7 +282,7 @@ export class ParkedSessions<T extends ParkablePeer> {
         parked.retained.length === 0 &&
         parked.orphanedAt !== undefined &&
         now - parked.orphanedAt >= ORPHAN_PARKED_TTL_MS &&
-        !this.hasLiveMain(entry)
+        !this.hasLiveMainInIndex(entry, liveMains)
       ) {
         expired.push(entry);
       }
@@ -386,6 +401,27 @@ export class ParkedSessions<T extends ParkablePeer> {
       (parentId !== undefined &&
         parentId !== "" &&
         (candidate.info.id === parentId || candidateRoot === parentId))
+    );
+  }
+  private liveMainIndex(): LiveMainIndex {
+    const ids = new Set<string>();
+    const roots = new Set<string>();
+    for (const candidate of this.sessions.values()) {
+      if (candidate.parked === undefined && candidate.info.parentSessionId === undefined) {
+        ids.add(candidate.info.id);
+        roots.add(candidate.info.rootSessionId ?? candidate.info.id);
+      }
+    }
+    return { ids, roots };
+  }
+  private hasLiveMainInIndex(child: T, index: LiveMainIndex): boolean {
+    const rootId = child.info.rootSessionId;
+    const parentId = child.info.parentSessionId;
+    return (
+      (rootId !== undefined && rootId !== "" && index.roots.has(rootId)) ||
+      (parentId !== undefined &&
+        parentId !== "" &&
+        (index.ids.has(parentId) || index.roots.has(parentId)))
     );
   }
   private hasLiveMain(child: T): boolean {
