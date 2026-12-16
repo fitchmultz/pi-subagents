@@ -1,4 +1,5 @@
 import { spawn, type ChildProcessByStdio } from "node:child_process";
+import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface, type Interface as ReadlineInterface } from "node:readline";
@@ -14,9 +15,16 @@ import {
   type SessionInfo,
 } from "../types.ts";
 import { errorMessage, isRecord, isUnknownArray, MAX_TURN_ERROR_LENGTH } from "../validation.ts";
+import { hasTrustedSteeringHooks } from "./hook-state.ts";
 import { resolveCodexExecutable } from "./wake.ts";
 
 const RPC_TIMEOUT_MS = 10_000;
+const DESKTOP_CODEX =
+  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
+export const CODEX_INITIALIZE = {
+  clientInfo: { name: "pi-intercom", version: "1.0" },
+  capabilities: { experimentalApi: true },
+};
 // Leave time for the response to cross the broker's five-second last relay.
 const HISTORY_TIMEOUT_MS = 4_000;
 const IDLE_CLOSE_MS = 5000;
@@ -146,9 +154,9 @@ class CodexAppServerConnection {
   private idleTimer: NodeJS.Timeout | null = null;
   private readonly onClose: () => void;
 
-  constructor(codexHome: string, onClose: () => void) {
+  constructor(codexHome: string, onClose: () => void, executable = resolveCodexExecutable()) {
     this.onClose = onClose;
-    this.proc = spawn(resolveCodexExecutable(), ["app-server"], {
+    this.proc = spawn(executable, ["app-server"], {
       stdio: ["pipe", "pipe", "ignore"],
       env: {
         ...process.env,
@@ -160,7 +168,19 @@ class CodexAppServerConnection {
     this.rl = createInterface({ input: this.proc.stdout });
     this.rl.on("line", (line) => this.handleLine(line));
     this.proc.once("error", (error) => this.close(error));
-    this.proc.once("exit", () => this.failAll(new Error("codex app-server exited")));
+    // close follows spawn errors (including ENOENT) and the final stdout read.
+    this.proc.once("close", () => this.failAll(new Error("codex app-server exited")));
+  }
+
+  async initialize(): Promise<this> {
+    try {
+      await this.request("initialize", CODEX_INITIALIZE);
+      this.notify("initialized");
+      return this;
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   private clearIdleTimer(): void {
@@ -285,6 +305,61 @@ class CodexAppServerConnection {
   }
 }
 
+export type CodexRequest = (
+  method: string,
+  params: Readonly<Record<string, unknown>>,
+) => Promise<unknown>;
+
+export async function withCodexAppServer<T>(
+  codexHome: string,
+  executable: string | undefined,
+  fn: (request: CodexRequest) => Promise<T>,
+): Promise<T> {
+  const open = (exe: string) =>
+    new CodexAppServerConnection(codexHome, () => undefined, exe).initialize();
+  let conn: CodexAppServerConnection;
+  try {
+    conn = await open(resolveCodexExecutable(executable));
+  } catch (error) {
+    if (
+      executable !== undefined ||
+      process.platform !== "darwin" ||
+      !isRecord(error) ||
+      error.code !== "ENOENT" ||
+      !existsSync(DESKTOP_CODEX)
+    ) {
+      throw error;
+    }
+    conn = await open(DESKTOP_CODEX);
+  }
+  try {
+    return await fn((method, params) => conn.request(method, params));
+  } finally {
+    conn.close();
+  }
+}
+
+export function latestTurnParams(threadId: string): Readonly<Record<string, unknown>> {
+  return { threadId, sortDirection: "desc", limit: 1, itemsView: "summary" };
+}
+
+export function activeTurnSummary(result: unknown): Readonly<Record<string, unknown>> | undefined {
+  const latest = isRecord(result) && isUnknownArray(result.data) ? result.data[0] : undefined;
+  return isRecord(latest) && latest.status === "inProgress" ? latest : undefined;
+}
+
+interface CodexThreadInfo {
+  readonly title?: string | undefined;
+  readonly createdAtMs?: number | undefined;
+}
+
+function timestampMs(value: unknown): number | undefined {
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    return undefined;
+  }
+  return value < 1e12 ? value * 1000 : value;
+}
+
 /**
  * Lazy pool of documented `codex app-server` stdio clients keyed by `CODEX_HOME`, used for
  * `thread/read` (titles) and `thread/turns/list` (zero-turn `last` replies) without touching
@@ -306,19 +381,7 @@ export class CodexAppServerPool {
       }
     });
     this.active.set(codexHome, conn);
-    const ready = conn
-      .request("initialize", {
-        clientInfo: { name: "pi-intercom", version: "1.0" },
-        capabilities: { experimentalApi: true },
-      })
-      .then(() => {
-        conn.notify("initialized");
-        return conn;
-      })
-      .catch((error: unknown) => {
-        conn.close();
-        throw error;
-      });
+    const ready = conn.initialize();
     this.connections.set(codexHome, ready);
     return ready;
   }
@@ -327,16 +390,49 @@ export class CodexAppServerPool {
     threadId: string,
     codexHome: string = defaultCodexHome(),
   ): Promise<string | undefined> {
+    return (await this.readThreadInfo(threadId, codexHome)).title;
+  }
+
+  async readThreadInfo(
+    threadId: string,
+    codexHome: string = defaultCodexHome(),
+  ): Promise<CodexThreadInfo> {
     try {
       const conn = await this.getConnection(codexHome);
       const result = await conn.request("thread/read", { threadId });
       if (!isRecord(result) || !isRecord(result.thread)) {
-        return undefined;
+        return {};
       }
       const raw = nonEmptyString(result.thread.name) ?? nonEmptyString(result.thread.preview);
-      return normalizeLine(raw);
+      return { title: normalizeLine(raw), createdAtMs: timestampMs(result.thread.createdAt) };
+    } catch {
+      return {};
+    }
+  }
+
+  async trustedCodexHooksMtimeMs(codexHome = defaultCodexHome()): Promise<number | undefined> {
+    const path = join(codexHome, "hooks.json");
+    if (!existsSync(path)) {
+      return undefined;
+    }
+    try {
+      const deadline = AbortSignal.timeout(1500);
+      const conn = await wait(this.getConnection(codexHome), deadline);
+      const result = await conn.request("hooks/list", { cwds: [codexHome] }, deadline);
+      return hasTrustedSteeringHooks(result) ? statSync(path).mtimeMs : undefined;
     } catch {
       return undefined;
+    }
+  }
+
+  async hasActiveTurn(threadId: string, codexHome = defaultCodexHome()): Promise<boolean> {
+    try {
+      const deadline = AbortSignal.timeout(1500);
+      const conn = await wait(this.getConnection(codexHome), deadline);
+      const result = await conn.request("thread/turns/list", latestTurnParams(threadId), deadline);
+      return activeTurnSummary(result) !== undefined;
+    } catch {
+      return false;
     }
   }
 

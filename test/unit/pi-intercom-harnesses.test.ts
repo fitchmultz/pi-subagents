@@ -251,7 +251,7 @@ nodeTest(
         "    return;",
         "  }",
         '  if (msg.method === "thread/read") {',
-        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: msg.params.threadId, name: "AppServer Thread Title", preview: "Preview fallback" } } }) + "\\n");',
+        '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: msg.params.threadId, name: "AppServer Thread Title", preview: "Preview fallback", createdAt: msg.params.threadId === "millis" ? 1700000000123 : 1700000000 } } }) + "\\n");',
         "    return;",
         "  }",
         '  if (msg.method === "thread/turns/list") {',
@@ -283,6 +283,12 @@ nodeTest(
     });
 
     assert.equal(await pool.readThreadTitle(threadId, dir), "AppServer Thread Title");
+    assert.deepEqual(await pool.readThreadInfo(threadId, dir), {
+      title: "AppServer Thread Title",
+      createdAtMs: 1700000000000,
+    });
+    assert.equal((await pool.readThreadInfo("millis", dir)).createdAtMs, 1700000000123);
+    assert.equal(await pool.hasActiveTurn(threadId, dir), false);
 
     const page1 = await pool.readLastMessage({
       threadId,
@@ -681,6 +687,37 @@ nodeTest("Claude Code and Codex hook transitions drain inbound messages cleanly"
     },
     resolveTitle: () => "Codex Task",
   };
+  const dispatch = (hook_event_name: string, review_only?: boolean) =>
+    applyCodexHookEvent(
+      codexPeer,
+      parseCodexHookInput({ hook_event_name, tool_name: "shell", review_only }),
+      codexCallbacks,
+    );
+  codexPeer.queue.enqueue("start", "Context for resumed thread");
+  const start = dispatch("SessionStart");
+  assert.deepEqual(start.response, {
+    hookSpecificOutput: {
+      hookEventName: "SessionStart",
+      additionalContext: "Context for resumed thread",
+    },
+  });
+  assert.ok(start.batch);
+  start.batch.commit();
+  dispatch("PreModelRequest");
+  codexPeer.queue.enqueue("pre", "Review the migration first");
+  assert.deepEqual(dispatch("PreToolUse", true), { response: {} });
+  assert.equal(codexPeer.currentStatus, "thinking");
+  const pre = dispatch("PreToolUse");
+  assert.equal(codexPeer.currentStatus, "tool: shell");
+  assert.deepEqual(pre.response, {
+    hookSpecificOutput: {
+      hookEventName: "PreToolUse",
+      additionalContext: "Review the migration first",
+    },
+  });
+  assert.ok(pre.batch);
+  pre.batch.commit();
+  assert.deepEqual(dispatch("PreToolUse", false), { response: {} });
   codexPeer.queue.enqueue("c1", "Codex PostToolUse msg");
   const codexPost = applyCodexHookEvent(
     codexPeer,

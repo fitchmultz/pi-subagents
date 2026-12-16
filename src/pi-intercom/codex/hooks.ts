@@ -15,6 +15,7 @@ export interface CodexHookInput {
   readonly turnId?: string | undefined;
   readonly agentId?: string | undefined;
   readonly toolName?: string | undefined;
+  readonly reviewOnly?: boolean | undefined;
   readonly toolUseId?: string | undefined;
   readonly lastAssistantMessage?: string | undefined;
   readonly status?: string | undefined;
@@ -46,6 +47,7 @@ export function parseCodexHookInput(raw: unknown): CodexHookInput {
     turnId: optionalString(raw, "turn_id"),
     agentId: optionalString(raw, "agent_id"),
     toolName: optionalString(raw, "tool_name"),
+    reviewOnly: raw.review_only === true,
     toolUseId: optionalString(raw, "tool_use_id"),
     lastAssistantMessage: optionalString(raw, "last_assistant_message"),
     status: optionalString(raw, "status"),
@@ -110,16 +112,19 @@ export function applyCodexHookEvent(
       }
       syncMetadata(peer, input, callbacks.resolveTitle?.());
       peer.setStatus("idle");
-      return { response: {} };
+      return additionalContextResponse(peer, event);
     case "UserPromptSubmit":
       syncMetadata(peer, input, callbacks.resolveTitle?.());
       peer.setStatus("working");
       return additionalContextResponse(peer, "UserPromptSubmit");
     case "PreToolUse": {
+      if (input.reviewOnly === true) {
+        return { response: {} };
+      }
       syncMetadata(peer, input, undefined);
       const toolName = normalizeLine(input.toolName);
       peer.setStatus(toolName === undefined ? "working" : `tool: ${toolName}`);
-      return { response: {} };
+      return additionalContextResponse(peer, event);
     }
     case "PostToolUse":
       syncMetadata(peer, input, undefined);
