@@ -276,6 +276,18 @@ nodeTest(
         }),
       /Cannot change thinking while steering a live or paused child run/,
     );
+    await assert.rejects(
+      executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+        action: "continue",
+        id: liveId,
+        prompt: "Do not enqueue",
+        cwd: ".",
+        readOnly: true,
+        thinking: "high",
+        persistent: true,
+      }),
+      /Cannot change cwd, readOnly, thinking, persistent while steering.*Omit these fields/,
+    );
     const sameOverridesSteer = await executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
       action: "continue",
       id: liveId,

@@ -5,13 +5,9 @@ description: "Delegate one complete assignment to a native Pi child; inspect, co
 
 # Pi delegation
 
-Use the eager `delegate` and `agent_runs` tools from `@fitchmultz/pi-subagents`
-(which also bundles the eager `intercom` tool—no additional package is needed
-for Intercom; avoid loading the unrelated third-party `npm:pi-intercom` package
-alongside it). Main Antigravity (`agy`), Claude Code (`claude`), and ChatGPT/Codex (`codex`)
-sessions also receive `delegate` and `agent_runs` alongside `intercom` via the
-bundled harness MCP adapters. There is one agent type and no profile discovery,
-loader, role body, chain DSL, or nested delegation.
+Main Pi, Antigravity, Claude Code and Codex sessions get `delegate`, `agent_runs`
+and `intercom` from `@fitchmultz/pi-subagents`. Don't install the unrelated
+`npm:pi-intercom` alongside it. Children cannot delegate or ask interactive questions.
 
 ## Assignment
 
@@ -30,13 +26,9 @@ Supply the complete prompt: relevant original requirements, settled decisions or
 readable references, scope and files, authority and non-goals, verification venue,
 expected result, and stop boundary. Do not rely on a hidden profile to add them.
 
-Use `context: "fresh"` (the default) for independent parallel lanes or fresh
-cross-family adversarial review: each turn of a fork carries the parent transcript
-again. Use `context: "fork"` for a short same-model follow-up that needs the parent
-transcript (which can also reuse a warm prompt cache); never fork across models
-(different models may miss the parent prompt cache). Antigravity
-has no native Pi journal to fork; use fresh context.
-A forked child still cannot delegate or ask interactive user questions.
+Use `context: "fresh"` (default) for independent or cross-model work and Antigravity.
+Fork (`context: "fork"`) only when a same-model child needs the parent transcript.
+Each turn carries it again, though a warm prompt cache can help.
 
 A child can investigate and fix an issue in one assignment. For related follow-ups,
 continue the same child to reuse its conversation. If a report-only child needs
@@ -68,13 +60,10 @@ exports it; a literal model ID wins before suffix parsing. Without that host API
 use `thinking` with an omitted model or literal ID. If both the field and a native
 suffix set `thinking`, they must match. Never retry another model silently.
 
-Every launch, continuation and guidance call returns a receipt; no tool waits for
-child completion. All subagent completion notices, escalations, and Overseer notes
-(blocking and non-blocking) are always delivered as steering messages (waking an idle
-parent or steering a busy parent at its next tool boundary). Continue useful independent
-work; when child evidence gates the next step, end the turn and let the completion notice
-resume you rather than polling `inspect`. A launch receipt is not completion. Review actual
-outputs and validation evidence before accepting the result.
+Launch, continuation and guidance return receipts, not completion. Completions,
+escalations and Overseer notes steer a busy parent at the next tool boundary or
+wake an idle one. Do independent work or end the turn; don't poll. Verify actual
+outputs and checks before accepting results.
 
 Keep the main session running for completion delivery. A one-shot print
 invocation exits after its final turn and stops any remaining children.
@@ -82,7 +71,9 @@ invocation exits after its final turn and stops any remaining children.
 ## Controls
 
 - `agent_runs({action:"list"})` discovers this native main's saved runs: one
-  line per run, running first, then newest first.
+  line per run, running first, then newest first. Use the full UUID or a unique
+  prefix with at least eight hex digits, never the display name. Only `inspect`
+  shows the native journal path; start at offset 0 for paths and lineage.
 - `inspect` reads a run by ID, including failed runs. Follow the returned byte
   offset for more output; metadata counts toward the 50 KiB / 2,000-line limit.
 - An `interrupted` notice means the child exited without saving a result. Check
@@ -159,8 +150,7 @@ Use the active pause notice's `checkpointId`, even after switching branches with
 - **Steer:** `agent_runs({ action: "continue", id, checkpointId, prompt })` requests corrections.
   The flagged tree stays rejected and must be reviewed again before settlement.
 
-A prompt without `checkpointId` queues behind the pause and returns its details. Read them
-and answer that checkpoint explicitly.
+Without `checkpointId`, guidance queues behind the pause. Answer the returned checkpoint explicitly.
 
 ## Coordination and delivery
 

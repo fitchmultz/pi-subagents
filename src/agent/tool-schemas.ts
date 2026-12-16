@@ -17,21 +17,19 @@ export const delegateSchema = Type.Object(
     model: Type.Optional(
       Type.String({
         minLength: 1,
-        description:
-          "Exact provider/model. Omit to inherit the parent model unless Overseer sets a default.",
+        description: "Exact provider/model (default: Overseer model or parent).",
       }),
     ),
     thinking: Type.Optional(
       StringEnum(THINKING_LEVELS, {
         description:
-          "Defaults to parent effort for the same model, or the target model's configured modelThinkingLevels default (falling back to parent effort) unless an effort suffix or Overseer default applies.",
+          "Without suffix or Overseer default: parent effort; different models use modelThinkingLevels first.",
       }),
     ),
     persistent: Type.Optional(Type.Boolean({ description: childToolHelp.persistent })),
     context: Type.Optional(
       StringEnum(["fresh", "fork"] as const, {
-        description:
-          '"fresh" (default) starts independently. Use "fork" only for a same-model child that needs the parent transcript.',
+        description: "Default fresh. Fork only for same-model work needing parent history.",
       }),
     ),
     readOnly: Type.Optional(
@@ -80,15 +78,14 @@ export const runsSchema = Type.Object(
     offset: Type.Optional(
       Type.Integer({
         minimum: 0,
-        description: "Rows for list, output bytes for inspect (default 0).",
+        description: "List rows or inspect bytes (default 0).",
       }),
     ),
     length: Type.Optional(
       Type.Integer({
         minimum: 4,
         maximum: 262144,
-        description:
-          "Requested output bytes (default 32768, max 262144). Replies fit 50 KiB and 2000 lines; follow the returned offset.",
+        description: "Inspect bytes (default 32768). Follow next offset (50 KiB/2000 lines).",
       }),
     ),
   },

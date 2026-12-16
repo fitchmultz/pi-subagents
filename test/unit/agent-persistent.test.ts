@@ -21,7 +21,7 @@ import { enqueue, launchAt, list, ownerDirectory, write } from "../../src/agent/
 import type { Launch } from "../../src/agent/contracts.ts";
 import { renderInspection, renderInventory } from "../../src/agent/view.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
-import { json, text, textAt } from "../support/assertions.ts";
+import { json, record, text, textAt } from "../support/assertions.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { dead, until } from "../support/single-agent-runtime.ts";
 
@@ -378,11 +378,13 @@ nodeTest(
     await session.bindExtensions({ mode: "print" });
     const owner = sessionManager.getSessionId();
     const base = ownerDirectory(agentDir, owner);
-    const call = async (name: string, args: object, signal?: AbortSignal) => {
+    const execute = async (name: string, args: object, signal?: AbortSignal) => {
       const tool = session.agent.state.tools.find((candidate) => candidate.name === name);
       assert.ok(tool);
-      return textAt((await tool.execute("test", args, signal)).content);
+      return tool.execute("test", args, signal);
     };
+    const call = async (name: string, args: object, signal?: AbortSignal) =>
+      textAt((await execute(name, args, signal)).content);
     const delegate = (args: object) => call("delegate", { prompt: "Start", ...args });
     const run = (id: string, args: object) =>
       call("agent_runs", { action: "continue", id, prompt: "Continue", ...args });
@@ -462,8 +464,12 @@ export default async function blocked() {
     assert.deepEqual(list(base), []);
 
     fs.writeFileSync(hold, "");
-    const receipt = json(await delegate({ model: astra, persistent: true }));
+    const reply = await execute("delegate", { prompt: "Start", model: astra, persistent: true });
+    const receipt = json(textAt(reply.content));
+    const sessionFile = text(record(reply.details).sessionFile);
+    assert.equal(receipt.sessionFile, undefined);
     const id = text(receipt.id);
+    assert.equal(sessionFile, launchAt(base, id, owner).sessionFile);
     assert.equal(receipt.persistent, true);
     assert.equal(receipt.thinking, undefined);
     const settled = (key: string) => fs.existsSync(path.join(base, key, "result.json"));
@@ -505,8 +511,8 @@ export default async function blocked() {
         syncBuiltinESMExports();
       }),
     );
-    assert.ok(!reads.mock.calls.some(({ arguments: args }) => args[0] === receipt.sessionFile));
-    assert.ok(!streams.mock.calls.some(({ arguments: args }) => args[0] === receipt.sessionFile));
+    assert.ok(!reads.mock.calls.some(({ arguments: args }) => args[0] === sessionFile));
+    assert.ok(!streams.mock.calls.some(({ arguments: args }) => args[0] === sessionFile));
     assert.equal(fixed.thinking, "low");
     assert.deepEqual(await result(text(fixed.id)), {
       persistent: false,
