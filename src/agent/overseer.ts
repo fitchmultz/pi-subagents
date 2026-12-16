@@ -5,28 +5,95 @@ import type {
   ExtensionAPI,
   ExtensionCommandContext,
   ExtensionContext,
+  SessionStartEvent,
   UsageRecord,
 } from "@earendil-works/pi-coding-agent";
+import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
-import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
+import { errorMessage, isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import {
+  overseerGlobalStateSchema,
   overseerLiveContextSchema,
   overseerLiveStateSchema,
   THINKING_LEVELS,
   type Launch,
+  type OverseerGlobalState,
   type OverseerLaunch,
   type OverseerLiveContext,
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { captureOwnerContext, formatStandingRules } from "./overseer-owner-context.ts";
-import { read, write } from "./storage.ts";
+import { ownerDirectory, read, write } from "./storage.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 
 export const OVERSEER_ENTRY_TYPE = "subagents-overseer";
+export const OVERSEER_GLOBAL_STATE_FILE = "subagents-overseer.json";
 export const OVERSEER_STATE_FILE = "overseer.json";
 export const OVERSEER_CONTEXT_FILE = "overseer-context.json";
 export const DEFAULT_OVERSEER_MODEL = "inherit";
 export const DEFAULT_OVERSEER_JUDGE = "auto";
+
+export function resolveAgentDir(ctx?: Pick<ExtensionContext, "cwd">): string {
+  const profile: unknown = ctx === undefined ? undefined : Reflect.get(ctx, "agentDir");
+  return path.resolve(
+    typeof profile === "string" && profile.trim() !== "" ? profile : getPiAgentDir(),
+  );
+}
+
+function readGlobalOverseerState(agentDir: string): OverseerGlobalState | undefined {
+  try {
+    const file = path.join(agentDir, OVERSEER_GLOBAL_STATE_FILE);
+    return read(file, overseerGlobalStateSchema);
+  } catch {
+    return undefined;
+  }
+}
+
+export function readGlobalOverseerEnabled(agentDir: string): boolean | undefined {
+  return readGlobalOverseerState(agentDir)?.enabled;
+}
+
+function globalHistory(state: OverseerGlobalState) {
+  return state.history ?? [{ at: state.updatedAt, enabled: state.enabled ?? null }];
+}
+
+function globalEnabledAt(state: OverseerGlobalState, createdAt: number): boolean | undefined {
+  let latest = -Infinity;
+  let enabled: boolean | undefined;
+  for (const entry of globalHistory(state)) {
+    // For changes in the same millisecond, the last write wins.
+    if (entry.at <= createdAt && entry.at >= latest) {
+      latest = entry.at;
+      enabled = entry.enabled ?? undefined;
+    }
+  }
+  return enabled;
+}
+
+export function readGlobalOverseerEnabledAt(
+  agentDir: string,
+  createdAt: number,
+): boolean | undefined {
+  const state = readGlobalOverseerState(agentDir);
+  return state === undefined ? undefined : globalEnabledAt(state, createdAt);
+}
+
+export function writeGlobalOverseerEnabled(agentDir: string, enabled: boolean | undefined): void {
+  const file = path.join(agentDir, OVERSEER_GLOBAL_STATE_FILE);
+  const prev = readGlobalOverseerState(agentDir);
+  if (enabled === undefined && prev === undefined && !fs.existsSync(file)) {
+    return;
+  }
+  const now = Date.now();
+  const history = prev === undefined ? [] : globalHistory(prev);
+  history.push({ at: now, enabled: enabled ?? null });
+  write(file, {
+    version: 1 as const,
+    ...(enabled === undefined ? {} : { enabled }),
+    updatedAt: now,
+    history: history.slice(-64),
+  });
+}
 
 export function overseerUsageRecorder(
   pi: Pick<ExtensionAPI, "appendUsage">,
@@ -45,7 +112,9 @@ export interface ActiveOverseer {
 
 export function writeLiveOverseer(
   base: string,
-  state: Pick<OverseerState, "enabled" | "judge" | "structuralCheckpoints">,
+  state: Pick<OverseerState, "enabled" | "judge" | "structuralCheckpoints"> & {
+    readonly baselineGlobalEnabled?: boolean | null | undefined;
+  },
 ): void {
   if (!fs.existsSync(base)) {
     return;
@@ -53,6 +122,9 @@ export function writeLiveOverseer(
   write(path.join(base, OVERSEER_STATE_FILE), {
     version: 1 as const,
     enabled: state.enabled,
+    ...(state.baselineGlobalEnabled === undefined
+      ? {}
+      : { baselineGlobalEnabled: state.baselineGlobalEnabled }),
     judge: state.judge,
     reviewer: state.judge,
     structuralCheckpoints: state.structuralCheckpoints === true,
@@ -149,9 +221,7 @@ export function splitModelSpec(model: string): {
 export { captureOwnerContext };
 export { captureOwnerBranchContext, type OwnerBranchContext } from "./overseer-owner-context.ts";
 
-function hostSettings(
-  pi: Pick<ExtensionAPI, "getFlag" | "getSettings">,
-): UnknownRecord | undefined {
+function hostSettings(pi: Pick<ExtensionAPI, "getSettings">): UnknownRecord | undefined {
   try {
     const res: unknown = pi.getSettings();
     return isRecord(res) ? res : undefined;
@@ -163,10 +233,11 @@ function hostSettings(
 export function overseerFromSettings(
   settings: UnknownRecord | undefined,
   flagEnabled = false,
+  globalEnabled?: boolean,
 ): OverseerState {
   const cfg: UnknownRecord = recordAt(recordAt(settings, "subagents"), "overseer") ?? {};
   return {
-    enabled: flagEnabled || cfg.enabled === true,
+    enabled: flagEnabled || (globalEnabled ?? cfg.enabled === true),
     model: normModel(cfg.model ?? cfg.worker, DEFAULT_OVERSEER_MODEL),
     judge: strOr(cfg.reviewer ?? cfg.judge, DEFAULT_OVERSEER_JUDGE),
     structuralCheckpoints: cfg.structuralCheckpoints === true,
@@ -187,15 +258,99 @@ export function prepareOverseerFromState(state: OverseerState): PreparedOverseer
   };
 }
 
-function defaults(pi: Pick<ExtensionAPI, "getFlag" | "getSettings">): OverseerState {
-  return overseerFromSettings(hostSettings(pi), pi.getFlag("overseer") === true);
+// Session replacement can recreate both the extension and the session manager.
+const BASELINE_KEY = Symbol.for("pi-subagents.overseer-session-baseline");
+type SessionBaselines = Map<string, boolean | undefined>;
+const host: typeof globalThis & { [BASELINE_KEY]?: SessionBaselines } = globalThis;
+if (!(host[BASELINE_KEY] instanceof Map)) {
+  host[BASELINE_KEY] = new Map();
+}
+const sessionBaselines = host[BASELINE_KEY];
+
+function startupGlobalEnabled(agentDir: string, createdAt: number): boolean | undefined {
+  // A cold --resume or --continue also reports "startup".
+  const state = readGlobalOverseerState(agentDir);
+  return state !== undefined && Number.isFinite(createdAt) && createdAt < state.updatedAt
+    ? globalEnabledAt(state, createdAt)
+    : state?.enabled;
+}
+
+function savedOwnerBaseline(
+  agentDir: string,
+  sessionId: string,
+): { readonly found: true; readonly enabled: boolean | undefined } | undefined {
+  try {
+    const file = path.join(ownerDirectory(agentDir, sessionId), OVERSEER_STATE_FILE);
+    const live = read(file, overseerLiveStateSchema);
+    // Live enabled follows the branch. A null baseline means there was no global override.
+    return live?.baselineGlobalEnabled === undefined
+      ? undefined
+      : { found: true, enabled: live.baselineGlobalEnabled ?? undefined };
+  } catch {
+    return undefined;
+  }
+}
+
+function sessionCreatedAt(sessionManager: ExtensionContext["sessionManager"]): number {
+  const getHeader: unknown = Reflect.get(sessionManager, "getHeader");
+  const header = typeof getHeader === "function" ? sessionManager.getHeader() : null;
+  return Date.parse(header?.timestamp ?? "");
+}
+
+function initialGlobalEnabled(
+  ctx: ExtensionContext,
+  sessionId: string,
+  event: SessionStartEvent,
+): boolean | undefined {
+  const agentDir = resolveAgentDir(ctx);
+  const restored =
+    "restoredFromWorkingSession" in event && event.restoredFromWorkingSession === true;
+  if (!restored && ["new", "fork"].includes(event.reason)) {
+    return readGlobalOverseerEnabled(agentDir);
+  }
+  const saved = savedOwnerBaseline(agentDir, sessionId);
+  if (saved !== undefined) {
+    return saved.enabled;
+  }
+  const createdAt = sessionCreatedAt(ctx.sessionManager);
+  if (!restored && event.reason === "startup") {
+    return startupGlobalEnabled(agentDir, createdAt);
+  }
+  return Number.isFinite(createdAt)
+    ? readGlobalOverseerEnabledAt(agentDir, createdAt)
+    : readGlobalOverseerEnabled(agentDir);
+}
+
+function sessionDefaults(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  event: SessionStartEvent | "tree",
+): { state: OverseerState; baselineGlobalEnabled: boolean | null } {
+  const sessionId = ctx.sessionManager.getSessionId();
+  const settings = hostSettings(pi);
+  const flagEnabled = pi.getFlag("overseer") === true;
+  let globalEnabled = sessionBaselines.get(sessionId);
+  if (!sessionBaselines.has(sessionId) && event !== "tree") {
+    globalEnabled = initialGlobalEnabled(ctx, sessionId, event);
+    if (sessionBaselines.size >= 256) {
+      const oldest = sessionBaselines.keys().next();
+      if (oldest.done !== true) {
+        sessionBaselines.delete(oldest.value);
+      }
+    }
+    sessionBaselines.set(sessionId, globalEnabled);
+  }
+  return {
+    state: overseerFromSettings(settings, flagEnabled, globalEnabled),
+    baselineGlobalEnabled: globalEnabled ?? null,
+  };
 }
 
 function branchState(
-  pi: Pick<ExtensionAPI, "getFlag" | "getSettings">,
-  { sessionManager }: Pick<ExtensionContext, "sessionManager">,
+  sessionManager: ExtensionContext["sessionManager"],
+  baseline: OverseerState,
 ): OverseerState {
-  let cur = defaults(pi);
+  let cur = baseline;
   for (const e of getDeferredBranch(sessionManager)) {
     if (isRecord(e) && e.type === "custom" && e.customType === OVERSEER_ENTRY_TYPE) {
       const d = e.data;
@@ -223,6 +378,48 @@ function completions(
   return out.length > 0 ? out : null;
 }
 
+const toggleChoices = {
+  on: "Turn on Overseer for this session",
+  off: "Turn off Overseer for this session",
+  status: "Show this session and the default for new sessions",
+  global: "Toggle Overseer for new sessions only",
+  "global on": "Turn on Overseer for new sessions only",
+  "global off": "Turn off Overseer for new sessions only",
+  "global status": "Show the default for new sessions and this session",
+  "global reset": "Use Pi settings for new sessions",
+};
+
+function parseToggle(args: string) {
+  const tokens = args.trim().toLowerCase().split(/\s+/u).filter(Boolean);
+  const isGlobal = (token: string): boolean => token === "global" || token === "--global";
+  const verbs = tokens.filter((token) => !isGlobal(token));
+  const scopes = tokens.length - verbs.length;
+  if (scopes > 1 || verbs.length > 1) {
+    return null;
+  }
+  const global = scopes === 1;
+  const [verb = ""] = verbs;
+  if (verb !== "" && !Object.hasOwn(toggleChoices, global ? `global ${verb}` : verb)) {
+    return null;
+  }
+  return { global, verb };
+}
+
+function toggleCompletions(prefix: string) {
+  const input = prefix.trimStart().toLowerCase().replace(/\s+/gu, " ");
+  const alias = input.startsWith("--");
+  const query = alias ? input.slice(2) : input;
+  const items = Object.entries(toggleChoices)
+    .filter(([value]) => value.startsWith(query) && (!alias || value.startsWith("global")))
+    .map(([choice, description]) => {
+      // Pi replaces the entire argument string, even when completing just the verb.
+      const value = alias ? `--${choice}` : choice;
+      const label = query.startsWith("global ") ? choice.slice("global ".length) : choice;
+      return { value, label, description };
+    });
+  return items.length > 0 ? items : null;
+}
+
 const validSpec = (s: string): boolean => {
   const i = s.indexOf("/");
   return i > 0 && i < s.length - 1 && !/\s/u.test(s);
@@ -243,6 +440,7 @@ export class OverseerController {
     judge: DEFAULT_OVERSEER_JUDGE,
     structuralCheckpoints: false,
   };
+  private baselineGlobalEnabled: boolean | null | undefined;
   private standingRules: string | undefined;
   private contextPending = false;
   private cancelParentReviews: (() => void) | undefined;
@@ -313,12 +511,13 @@ export class OverseerController {
       return;
     }
     this.syncLiveContext(ctx, base);
-    writeLiveOverseer(base, this.state);
+    writeLiveOverseer(base, { ...this.state, baselineGlobalEnabled: this.baselineGlobalEnabled });
   }
 
   private shouldPublishOnSync(base: string): boolean {
     return (
       this.state.enabled ||
+      this.baselineGlobalEnabled === false ||
       this.state.judge !== DEFAULT_OVERSEER_JUDGE ||
       this.state.structuralCheckpoints === true ||
       fs.existsSync(path.join(base, OVERSEER_STATE_FILE))
@@ -335,10 +534,15 @@ export class OverseerController {
     );
   }
 
-  private sync(ctx: ExtensionContext): Promise<void> | undefined {
+  private sync(
+    ctx: ExtensionContext,
+    event: SessionStartEvent | "tree",
+  ): Promise<void> | undefined {
     this.cancelParentReviews?.();
     this.contextPending = false;
-    this.state = branchState(this.pi, ctx);
+    const defaults = sessionDefaults(this.pi, ctx, event);
+    this.baselineGlobalEnabled = defaults.baselineGlobalEnabled;
+    this.state = branchState(ctx.sessionManager, defaults.state);
     this.render(ctx);
     const base = this.attachedBase?.();
     if (base !== undefined) {
@@ -370,27 +574,61 @@ export class OverseerController {
     }
   }
 
-  private line(): string {
-    return this.state.enabled
-      ? `Overseer mode: on (model: ${this.state.model}, reviewer: ${this.state.judge})`
-      : `Overseer mode: off (configured model: ${this.state.model}, reviewer: ${this.state.judge})`;
+  private line(newSessions: boolean): string {
+    const { enabled, model, judge } = this.state;
+    const scope =
+      this.pi.getFlag("overseer") === true && !newSessions
+        ? "global: off, --overseer flag active"
+        : `new sessions: ${newSessions ? "on" : "off"}`;
+    return `Overseer mode: ${enabled ? "on" : "off"} (${scope}; model: ${model}, reviewer: ${judge})`;
+  }
+
+  private setGlobal(
+    ctx: ExtensionCommandContext,
+    agentDir: string,
+    next: boolean | undefined,
+    fromSettings: boolean,
+  ): void {
+    try {
+      writeGlobalOverseerEnabled(agentDir, next);
+    } catch (error) {
+      ctx.ui.notify(`Could not save the global Overseer default: ${errorMessage(error)}`, "error");
+      return;
+    }
+    const current = this.state.enabled ? "on" : "off";
+    ctx.ui.notify(
+      next === undefined
+        ? `Global overseer default reset to Pi settings (${fromSettings ? "on" : "off"}; new sessions only; this session: ${current})`
+        : `Global overseer default: ${next ? "on" : "off"} (new sessions only; this session ${this.state.enabled === next ? "is" : "stays"} ${current})`,
+      "info",
+    );
   }
 
   private async onToggle(args: string, ctx: ExtensionCommandContext): Promise<void> {
-    const tok = args.trim().toLowerCase();
-    if (tok === "status") {
-      ctx.ui.notify(this.line(), "info");
+    const parsed = parseToggle(args);
+    if (parsed === null) {
+      ctx.ui.notify(
+        "Usage: /overseer [on|off|status] or /overseer global [on|off|status|reset]",
+        "warning",
+      );
       return;
     }
-    if (tok !== "" && tok !== "on" && tok !== "off") {
-      ctx.ui.notify("Usage: /overseer [on|off|status]", "warning");
+    const { global, verb } = parsed;
+    const agentDir = resolveAgentDir(ctx);
+    const fromSettings = overseerFromSettings(hostSettings(this.pi)).enabled;
+    const newSessions = readGlobalOverseerEnabled(agentDir) ?? fromSettings;
+    if (verb === "status") {
+      ctx.ui.notify(this.line(newSessions), "info");
       return;
     }
-    const saved = this.save(
-      { ...this.state, enabled: tok === "" ? !this.state.enabled : tok === "on" },
-      ctx,
-    );
-    ctx.ui.notify(this.line(), "info");
+    const current = global ? newSessions : this.state.enabled;
+    const enabled = verb === "" ? !current : verb === "on";
+    if (global) {
+      this.setGlobal(ctx, agentDir, verb === "reset" ? undefined : enabled, fromSettings);
+      return;
+    }
+    const saved = this.save({ ...this.state, enabled }, ctx);
+    ctx.ui.notify(this.line(newSessions), "info");
     await Promise.all([saved, this.ensureParentSkeptic()]);
   }
 
@@ -402,7 +640,7 @@ export class OverseerController {
       return Promise.resolve();
     }
     if (low === "reset") {
-      const model = defaults(this.pi).model;
+      const model = overseerFromSettings(hostSettings(this.pi)).model;
       const saved = this.save({ ...this.state, model }, ctx);
       ctx.ui.notify(`Overseer model reset to ${model}`, "info");
       return saved;
@@ -432,7 +670,7 @@ export class OverseerController {
       return;
     }
     if (low === "reset") {
-      const judge = defaults(this.pi).judge;
+      const judge = overseerFromSettings(hostSettings(this.pi)).judge;
       const saved = this.save({ ...this.state, judge }, ctx);
       ctx.ui.notify(`Overseer reviewer reset to ${judge}`, "info");
       await Promise.all([saved, this.ensureParentSkeptic()]);
@@ -461,11 +699,11 @@ export class OverseerController {
       type: "boolean",
       default: false,
     });
-    this.pi.on("session_start", (_e, ctx) => {
+    this.pi.on("session_start", (event, ctx) => {
       this.standingRules = undefined;
-      return this.sync(ctx);
+      return this.sync(ctx, event);
     });
-    this.pi.on("session_tree", (_e, ctx) => this.sync(ctx));
+    this.pi.on("session_tree", (_e, ctx) => this.sync(ctx, "tree"));
     this.pi.on("before_agent_start", async (event) => {
       const { sections } = event.systemPromptOptions;
       this.standingRules = formatStandingRules(event.systemPromptOptions.contextFiles);
@@ -492,8 +730,8 @@ export class OverseerController {
     this.pi.on("context", (_event, ctx) => this.flushContext(ctx));
     this.pi.on("turn_end", (_event, ctx) => this.flushContext(ctx));
     this.pi.registerCommand("overseer", {
-      description: "Toggle or inspect overseer mode (/overseer [on|off|status])",
-      getArgumentCompletions: (p) => completions(p, ["on", "off", "status"]),
+      description: "Set or inspect Overseer for this session or globally for new sessions",
+      getArgumentCompletions: toggleCompletions,
       handler: (args, ctx) => this.onToggle(args, ctx),
     });
     this.pi.registerCommand("overseer-model", {

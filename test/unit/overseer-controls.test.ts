@@ -5,7 +5,12 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import {
+  SessionManager,
+  type AgentSession,
+  type ExtensionAPI,
+  type SessionStartEvent,
+} from "@earendil-works/pi-coding-agent";
 import { obj } from "@earendil-works/pi-schema";
 import {
   commandSchema,
@@ -16,18 +21,35 @@ import {
   type Launch,
 } from "../../src/agent/contracts.ts";
 import { deliver, notifications, settle } from "../../src/agent/notifications.ts";
-import { OverseerController, overseerFromSettings } from "../../src/agent/overseer.ts";
+import {
+  OverseerController,
+  overseerFromSettings,
+  readGlobalOverseerEnabled,
+  readGlobalOverseerEnabledAt,
+  writeGlobalOverseerEnabled,
+} from "../../src/agent/overseer.ts";
 import { EscalationPause, readEscalation } from "../../src/agent/overseer-pause.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { escalationReceipts, noteReceipts } from "../../src/agent/receipts.ts";
 import { executeOwnerRuns, type OwnerRunContext } from "../../src/agent/run-controls.ts";
-import { read, runDirectory, write } from "../../src/agent/storage.ts";
+import { ownerDirectory, read, runDirectory, write } from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { json, record, text, textAt } from "../support/assertions.ts";
+import { json, readJson, record, records, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 const reviewer = "openai/gpt-6-luna:medium";
 const alternate = "google/gemini-4-hydrogen:medium";
+
+nodeTest("Overseer precedence is CLI flag, global override, Pi settings, then off", () => {
+  const off = { subagents: { overseer: { enabled: false } } };
+  const on = { subagents: { overseer: { enabled: true } } };
+  assert.equal(overseerFromSettings(off, true, false).enabled, true);
+  assert.equal(overseerFromSettings(off, false, true).enabled, true);
+  assert.equal(overseerFromSettings(on, false, false).enabled, false);
+  assert.equal(overseerFromSettings(on, false, undefined).enabled, true);
+  assert.equal(overseerFromSettings(off, false, undefined).enabled, false);
+  assert.equal(overseerFromSettings(undefined).enabled, false);
+});
 
 nodeTest(
   "--overseer enables a disabled configuration; reviewer takes precedence over legacy judge",
@@ -53,18 +75,107 @@ function ownerSession() {
   return { base, manager: SessionManager.create(base, path.join(base, "sessions")) };
 }
 
+function isolatedProfile(t: TestContext) {
+  const previous = process.env.PI_CODING_AGENT_DIR;
+  const agentDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-profile-"));
+  // Official Pi resolves the profile from the environment, Fitch Pi from the session.
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  t.after(() => {
+    if (previous === undefined) {
+      delete process.env.PI_CODING_AGENT_DIR;
+    } else {
+      process.env.PI_CODING_AGENT_DIR = previous;
+    }
+    fs.rmSync(agentDir, { recursive: true, force: true });
+  });
+  return { agentDir, file: path.join(agentDir, "subagents-overseer.json") };
+}
+
+nodeTest("global Overseer storage distinguishes off from missing, reset and invalid data", (t) => {
+  const { agentDir, file } = isolatedProfile(t);
+  assert.equal(readGlobalOverseerEnabled(agentDir), undefined);
+  writeGlobalOverseerEnabled(agentDir, undefined);
+  assert.equal(fs.existsSync(file), false);
+  for (const enabled of [true, false]) {
+    writeGlobalOverseerEnabled(agentDir, enabled);
+    assert.equal(record(readJson(file)).enabled, enabled);
+    assert.equal(readGlobalOverseerEnabled(agentDir), enabled);
+  }
+  writeGlobalOverseerEnabled(agentDir, undefined);
+  const reset = record(readJson(file));
+  assert.equal(Object.hasOwn(reset, "enabled"), false);
+  assert.deepEqual(
+    records(reset.history).map((entry) => entry.enabled),
+    [true, false, null],
+  );
+  assert.equal(readGlobalOverseerEnabled(agentDir), undefined);
+  for (const invalid of ['{"enabled":', '{"version":1,"enabled":"false","updatedAt":1}']) {
+    fs.writeFileSync(file, invalid);
+    assert.equal(readGlobalOverseerEnabled(agentDir), undefined);
+  }
+});
+
+nodeTest("global history resolves the default at session creation, including after reset", (t) => {
+  const { agentDir, file } = isolatedProfile(t);
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  writeGlobalOverseerEnabled(agentDir, true);
+  t.mock.timers.tick(1000);
+  writeGlobalOverseerEnabled(agentDir, false);
+  t.mock.timers.tick(1000);
+  writeGlobalOverseerEnabled(agentDir, undefined);
+  assert.deepEqual(record(readJson(file)).history, [
+    { at: 1000, enabled: true },
+    { at: 2000, enabled: false },
+    { at: 3000, enabled: null },
+  ]);
+  assert.equal(readGlobalOverseerEnabledAt(agentDir, 999), undefined);
+  assert.equal(readGlobalOverseerEnabledAt(agentDir, 1500), true);
+  assert.equal(readGlobalOverseerEnabledAt(agentDir, 2000), false);
+  assert.equal(readGlobalOverseerEnabledAt(agentDir, 2500), false);
+  assert.equal(readGlobalOverseerEnabledAt(agentDir, 3001), undefined);
+});
+
+nodeTest("reset keeps the last 64 global changes including the reset itself", (t) => {
+  const { agentDir, file } = isolatedProfile(t);
+  const history = Array.from({ length: 64 }, (_, i) => ({ at: i + 1, enabled: i % 2 === 0 }));
+  write(file, { version: 1, enabled: false, updatedAt: 64, history });
+  t.mock.timers.enable({ apis: ["Date"], now: 65 });
+  writeGlobalOverseerEnabled(agentDir, undefined);
+  assert.deepEqual(record(readJson(file)).history, [
+    ...history.slice(1),
+    { at: 65, enabled: null },
+  ]);
+});
+
 async function startController(
   t: TestContext,
   enabled = true,
   configure?: (pi: ExtensionAPI) => void,
+  fixture?: {
+    base: string;
+    manager: SessionManager;
+    event?: SessionStartEvent & { restoredFromWorkingSession?: true };
+    reviewer?: string | undefined;
+  },
 ) {
-  const { base, manager } = ownerSession();
+  const { base, manager } = fixture ?? ownerSession();
+  const configuredReviewer = fixture && "reviewer" in fixture ? fixture.reviewer : reviewer;
   let controller: OverseerController | undefined;
   const native = await createNativeSessionFixture({
-    cwd: base,
-    agentDir: base,
+    cwd: manager.getCwd(),
+    agentDir: process.env.PI_CODING_AGENT_DIR ?? base,
     sessionManager: manager,
-    settings: { subagents: { overseer: { enabled, reviewer } } },
+    // The first dispatch must be the restore event, not an automatic startup
+    // that has already cached this session ID and overwritten its owner state.
+    bindExtensions: fixture?.event === undefined,
+    settings: {
+      subagents: {
+        overseer: {
+          enabled,
+          ...(configuredReviewer === undefined ? {} : { reviewer: configuredReviewer }),
+        },
+      },
+    },
     configure: (pi) => {
       configure?.(pi);
       controller = new OverseerController(pi, () => base);
@@ -73,16 +184,438 @@ async function startController(
   });
   t.after(async () => {
     await native.dispose();
-    fs.rmSync(base, { recursive: true, force: true });
+    if (fixture === undefined) {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
   });
   assert.ok(controller);
+  if (fixture?.event !== undefined) {
+    await native.session.extensionRunner.emit(fixture.event);
+  }
   return { base, manager, controller, session: native.session, faux: native.faux };
 }
 
+type Owner = Awaited<ReturnType<typeof startController>>;
+
+function checkEnabled({ base, controller }: Owner, enabled: boolean) {
+  assert.equal(controller.current.enabled, enabled);
+  assert.equal(read(path.join(base, "overseer.json"), overseerLiveStateSchema)?.enabled, enabled);
+}
+
+async function checkNotice(
+  t: TestContext,
+  session: AgentSession,
+  args: string,
+  expected: RegExp,
+  level: "info" | "warning" | "error" = "info",
+) {
+  const notify = t.mock.method(session.extensionRunner.getUIContext(), "notify");
+  try {
+    await session.prompt(`/overseer ${args}`);
+    assert.equal(notify.mock.callCount(), 1, args);
+    const call = notify.mock.calls[0];
+    assert.ok(call);
+    assert.equal(call.arguments[1], level);
+    assert.match(call.arguments[0], expected);
+  } finally {
+    notify.mock.restore();
+  }
+}
+
+async function checkAcrossTreeAndReload(owner: Owner, enabled: boolean) {
+  const { session, manager } = owner;
+  await session.prompt("Shared history.");
+  const root = manager.getLeafId();
+  assert.ok(root !== null);
+  await session.prompt("Another turn.");
+  assert.notEqual(manager.getLeafId(), root);
+  await session.navigateTree(root, { summarize: false });
+  assert.equal(manager.getLeafId(), root);
+  checkEnabled(owner, enabled);
+  await session.extensionRunner.emit({ type: "session_start", reason: "reload" });
+  checkEnabled(owner, enabled);
+}
+
 nodeTest(
-  "the registered --overseer flag applies on startup without overriding a saved branch toggle",
+  "global on and off affect only new sessions, never active owners, /tree or /reload",
   async (t) => {
-    const { session, controller } = await startController(t, false);
+    const { file } = isolatedProfile(t);
+    const a = await startController(t, false);
+    const b = await startController(t, false);
+    checkEnabled(a, false);
+    checkEnabled(b, false);
+    const initialA = a.manager.getEntryCount();
+    await checkNotice(
+      t,
+      a.session,
+      "global on",
+      /Global overseer default: on .*new sessions only; this session stays off/u,
+    );
+    assert.equal(record(readJson(file)).enabled, true);
+    assert.equal(a.manager.getEntryCount(), initialA);
+    checkEnabled(a, false);
+    checkEnabled(b, false);
+    await checkAcrossTreeAndReload(b, false);
+
+    a.manager.newSession();
+    await a.session.extensionRunner.emit({ type: "session_start", reason: "new" });
+    checkEnabled(a, true);
+    const c = await startController(t, false);
+    checkEnabled(c, true);
+    const initialC = c.manager.getEntryCount();
+    await checkNotice(
+      t,
+      c.session,
+      "global off",
+      /Global overseer default: off .*new sessions only; this session stays on/u,
+    );
+    assert.equal(record(readJson(file)).enabled, false);
+    assert.equal(c.manager.getEntryCount(), initialC);
+    checkEnabled(c, true);
+    await checkAcrossTreeAndReload(c, true);
+    checkEnabled(a, true);
+    const d = await startController(t, false);
+    checkEnabled(d, false);
+  },
+);
+
+function durableOwner(agentDir: string) {
+  const manager = SessionManager.create(agentDir, path.join(agentDir, "sessions"));
+  const base = ownerDirectory(agentDir, manager.getSessionId());
+  fs.mkdirSync(base, { recursive: true });
+  return { manager, base };
+}
+
+function evictGlobalHistory(t: TestContext, agentDir: string, initial: boolean) {
+  const before = Date.now();
+  for (let i = 0; i < 65; i++) {
+    t.mock.timers.tick(1);
+    writeGlobalOverseerEnabled(agentDir, i % 2 === 0 ? !initial : initial);
+  }
+  assert.equal(readGlobalOverseerEnabled(agentDir), !initial);
+  assert.equal(readGlobalOverseerEnabledAt(agentDir, before), undefined);
+}
+
+for (const [label, event] of [
+  ["cross-process /resume", { type: "session_start", reason: "resume" }],
+  ["cold pi --resume", { type: "session_start", reason: "startup" }],
+  [
+    "managed /restart",
+    { type: "session_start", reason: "startup", restoredFromWorkingSession: true },
+  ],
+] as const) {
+  nodeTest(
+    `${label} restores the saved baseline, never the previous branch's live enabled value`,
+    async (t) => {
+      const { agentDir } = isolatedProfile(t);
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      const journal = (
+        historical: boolean | undefined,
+        live?: { enabled: boolean; baselineGlobalEnabled?: boolean | null },
+      ) => {
+        writeGlobalOverseerEnabled(agentDir, historical);
+        t.mock.timers.tick(10);
+        // No controller has seen this ID. Only the journal and optional live
+        // owner file survive, just as they would in a different Pi process.
+        const { manager: original, base } = durableOwner(agentDir);
+        const file = original.getSessionFile();
+        assert.ok(file !== undefined);
+        write(file, original.getHeader());
+        const stateFile = path.join(base, "overseer.json");
+        if (live !== undefined) {
+          write(stateFile, {
+            version: 1,
+            ...live,
+            judge: reviewer,
+            updatedAt: Date.now(),
+          });
+        }
+        return async (settings: boolean, expected: boolean) => {
+          const manager = SessionManager.open(file);
+          assert.equal(manager.getSessionId(), original.getSessionId());
+          const owner = await startController(t, settings, undefined, { base, manager, event });
+          assert.equal(owner.controller.current.judge, reviewer);
+          checkEnabled(owner, expected);
+          assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, historical ?? null);
+        };
+      };
+
+      // Legacy files only record the active branch. Use creation-time history.
+      for (const historical of [true, false]) {
+        const missing = journal(historical);
+        const legacy = journal(historical, { enabled: !historical });
+        t.mock.timers.tick(10);
+        writeGlobalOverseerEnabled(agentDir, !historical);
+        await missing(!historical, historical);
+        await legacy(!historical, historical);
+      }
+
+      // An explicit null means use settings, even when a change in the same
+      // millisecond would make a historical lookup return the opposite value.
+      const tied = journal(undefined, { enabled: false, baselineGlobalEnabled: null });
+      writeGlobalOverseerEnabled(agentDir, false);
+      await tied(true, true);
+
+      const settingsOn = journal(undefined, { enabled: false, baselineGlobalEnabled: null });
+      const settingsOff = journal(undefined, { enabled: true, baselineGlobalEnabled: null });
+      const savedOff = journal(false, { enabled: true, baselineGlobalEnabled: false });
+      const savedOn = journal(true, { enabled: false, baselineGlobalEnabled: true });
+      evictGlobalHistory(t, agentDir, true);
+      await savedOn(false, true);
+      await settingsOn(true, true);
+      writeGlobalOverseerEnabled(agentDir, true);
+      await savedOff(true, false);
+      await settingsOff(false, false);
+    },
+  );
+}
+
+nodeTest(
+  "cold resume keeps /overseer off on its branch but /tree restores on after global history eviction",
+  async (t) => {
+    const { agentDir } = isolatedProfile(t);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    writeGlobalOverseerEnabled(agentDir, true);
+    const original = await startController(t, false, undefined, durableOwner(agentDir));
+    const { session, manager, base } = original;
+    checkEnabled(original, true);
+    await session.prompt("Shared history before the branch override.");
+    const root = manager.getLeafId();
+    assert.ok(root !== null);
+    await session.prompt("/overseer off");
+    const branch = manager.getLeafId();
+    assert.notEqual(branch, root);
+    checkEnabled(original, false);
+    const stateFile = path.join(base, "overseer.json");
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, true);
+
+    evictGlobalHistory(t, agentDir, true);
+    const file = manager.getSessionFile();
+    assert.ok(file !== undefined);
+    // Discard only this fixture's process-local entry. The new controller must
+    // reconstruct the baseline from disk before it replays the branch toggle.
+    const baselines: unknown = Reflect.get(
+      globalThis,
+      Symbol.for("pi-subagents.overseer-session-baseline"),
+    );
+    assert.ok(baselines instanceof Map);
+    assert.equal(baselines.delete(manager.getSessionId()), true);
+    const reopened = SessionManager.open(file);
+    assert.equal(reopened.getSessionId(), manager.getSessionId());
+    assert.equal(reopened.getLeafId(), branch);
+    const resumed = await startController(t, false, undefined, { base, manager: reopened });
+    checkEnabled(resumed, false);
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, true);
+    await resumed.session.navigateTree(root, { summarize: false });
+    assert.equal(reopened.getLeafId(), root);
+    checkEnabled(resumed, true);
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, true);
+  },
+);
+
+nodeTest(
+  "a fresh default-judge owner persists global off across history eviction without branch commands",
+  async (t) => {
+    const { agentDir } = isolatedProfile(t);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    writeGlobalOverseerEnabled(agentDir, false);
+    const { base, manager } = durableOwner(agentDir);
+    const original = await startController(t, true, undefined, {
+      base,
+      manager,
+      reviewer: undefined,
+    });
+    const stateFile = path.join(base, "overseer.json");
+    checkEnabled(original, false);
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, false);
+    await original.session.prompt("Flush header with no branch toggle.");
+    const file = manager.getSessionFile();
+    assert.ok(file !== undefined);
+
+    evictGlobalHistory(t, agentDir, false);
+    writeGlobalOverseerEnabled(agentDir, true);
+    const baselines: unknown = Reflect.get(
+      globalThis,
+      Symbol.for("pi-subagents.overseer-session-baseline"),
+    );
+    assert.ok(baselines instanceof Map);
+    assert.equal(baselines.delete(manager.getSessionId()), true);
+    const reopened = SessionManager.open(file);
+    const resumed = await startController(t, true, undefined, {
+      base,
+      manager: reopened,
+      reviewer: undefined,
+    });
+    checkEnabled(resumed, false);
+    assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, false);
+  },
+);
+
+nodeTest("startup rebind keeps the active session's absent global override", async (t) => {
+  isolatedProfile(t);
+  // Force a timestamp tie: rereading history would incorrectly pick the latest change.
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const owner = await startController(t, false);
+  await owner.session.prompt("/overseer global on");
+  await owner.session.extensionRunner.emit({ type: "session_start", reason: "startup" });
+  checkEnabled(owner, false);
+  checkEnabled(await startController(t, false), true);
+});
+
+nodeTest(
+  "/new then a global change and /resume keep the original session's baseline",
+  async (t) => {
+    const { agentDir } = isolatedProfile(t);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    writeGlobalOverseerEnabled(agentDir, true);
+    const owner = await startController(t, false);
+    const { manager, session } = owner;
+    await session.prompt("Save the first session.");
+    const first = manager.getSessionFile();
+    assert.ok(first !== undefined);
+    const firstId = manager.getSessionId();
+    checkEnabled(owner, true);
+    manager.newSession();
+    assert.notEqual(manager.getSessionId(), firstId);
+    await session.extensionRunner.emit({ type: "session_start", reason: "new" });
+    await session.prompt("/overseer global off");
+    assert.equal(readGlobalOverseerEnabled(agentDir), false);
+    await session.prompt("/overseer off");
+    checkEnabled(owner, false);
+    manager.setSessionFile(first);
+    assert.equal(manager.getSessionId(), firstId);
+    await session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+    checkEnabled(owner, true);
+  },
+);
+
+for (const [globalEnabled, command] of [
+  [true, "off"],
+  [false, "on"],
+] as const) {
+  nodeTest(`/overseer ${command} overrides the global default only for this session`, async (t) => {
+    const { agentDir, file } = isolatedProfile(t);
+    writeGlobalOverseerEnabled(agentDir, globalEnabled);
+    const owner = await startController(t, !globalEnabled);
+    checkEnabled(owner, globalEnabled);
+    await checkNotice(
+      t,
+      owner.session,
+      command,
+      globalEnabled
+        ? /Overseer mode: off \(new sessions: on;/u
+        : /Overseer mode: on \(new sessions: off;/u,
+    );
+    checkEnabled(owner, !globalEnabled);
+    await owner.session.extensionRunner.emit({ type: "session_start", reason: "reload" });
+    checkEnabled(owner, !globalEnabled);
+    assert.equal(record(readJson(file)).enabled, globalEnabled);
+    checkEnabled(await startController(t, !globalEnabled), globalEnabled);
+  });
+}
+
+nodeTest(
+  "global aliases toggle the default, status reports both scopes and reset restores Pi settings",
+  async (t) => {
+    const { file } = isolatedProfile(t);
+    const owner = await startController(t, true);
+    const { session, manager } = owner;
+    const initial = manager.getLeafId();
+    for (const [args, enabled] of [
+      ["global", false],
+      ["on --global", true],
+      ["off --global", false],
+      ["--global", true],
+      ["global off", false],
+      ["on global", true],
+      ["global", false],
+      ["global", true],
+      ["off --global", false],
+    ] as const) {
+      await session.prompt(`/overseer ${args}`);
+      assert.equal(record(readJson(file)).enabled, enabled, args);
+      assert.equal(manager.getLeafId(), initial, args);
+      checkEnabled(owner, true);
+    }
+    await checkNotice(t, session, "global status", /Overseer mode: on \(new sessions: off;/u);
+    assert.equal(record(readJson(file)).enabled, false);
+    checkEnabled(await startController(t, true), false);
+    await checkNotice(
+      t,
+      session,
+      "global reset",
+      /reset to Pi settings \(on; new sessions only; this session: on\)/u,
+    );
+    const reset = record(readJson(file));
+    assert.equal(Object.hasOwn(reset, "enabled"), false);
+    assert.deepEqual(records(reset.history).at(-1), { at: reset.updatedAt, enabled: null });
+    assert.equal(manager.getLeafId(), initial);
+    checkEnabled(await startController(t, true), true);
+  },
+);
+
+nodeTest(
+  "invalid Overseer scopes warn and a failed global write reports an error without changing the session",
+  async (t) => {
+    const { file } = isolatedProfile(t);
+    const owner = await startController(t, false);
+    const { session, manager } = owner;
+    const initial = manager.getLeafId();
+    for (const args of ["reset", "global foo", "global --global on"]) {
+      await checkNotice(t, session, args, /Usage: \/overseer .*\/overseer global /u, "warning");
+      assert.equal(fs.existsSync(file), false);
+    }
+    // A directory at the target path prevents atomic replacement even as root.
+    fs.mkdirSync(file);
+    await checkNotice(
+      t,
+      session,
+      "global on",
+      /Could not save the global Overseer default: .+/u,
+      "error",
+    );
+    assert.ok(fs.statSync(file).isDirectory());
+    assert.equal(manager.getLeafId(), initial);
+    checkEnabled(owner, false);
+  },
+);
+
+nodeTest(
+  "Overseer argument completions preserve the global prefix in the replacement text",
+  async (t) => {
+    const { session } = await startController(t);
+    const complete = session.extensionRunner.getCommand("overseer")?.getArgumentCompletions;
+    assert.ok(complete);
+    const globalValues = ["global", "global on", "global off", "global status", "global reset"];
+    assert.deepEqual(
+      (await complete(""))?.map((item) => item.value),
+      ["on", "off", "status", ...globalValues],
+    );
+    assert.deepEqual(
+      (await complete("gl"))?.map((item) => item.value),
+      globalValues,
+    );
+    for (const scope of ["global", "--global"]) {
+      assert.equal((await complete(scope))?.[0]?.value, scope);
+      const prefix = `${scope} `;
+      assert.deepEqual(
+        (await complete(prefix))?.map(({ value, label }) => [value, label]),
+        ["on", "off", "status", "reset"].map((verb) => [prefix + verb, verb]),
+      );
+    }
+    assert.deepEqual(
+      (await complete("on"))?.map((item) => item.value),
+      ["on"],
+    );
+  },
+);
+
+nodeTest(
+  "the registered --overseer flag beats global off on startup but not a saved branch toggle",
+  async (t) => {
+    const { agentDir } = isolatedProfile(t);
+    writeGlobalOverseerEnabled(agentDir, false);
+    const { session, controller, manager } = await startController(t, false);
     const runner = session.extensionRunner;
     assert.equal(controller.current.enabled, false);
     assert.equal(runner.getFlags().get("overseer")?.type, "boolean");
@@ -90,7 +623,17 @@ nodeTest(
     await runner.emit({ type: "session_start", reason: "startup" });
     assert.equal(controller.current.enabled, true);
     assert.equal(controller.current.judge, reviewer);
+    await checkNotice(
+      t,
+      session,
+      "status",
+      /Overseer mode: on \(global: off, --overseer flag active;/u,
+    );
     await session.prompt("/overseer off");
+    assert.equal(controller.current.enabled, false);
+    const saved = manager.getLeafEntry();
+    assert.ok(saved?.type === "custom" && saved.customType === "subagents-overseer");
+    assert.equal(record(saved.data).enabled, false);
     await runner.emit({ type: "session_start", reason: "reload" });
     assert.equal(controller.current.enabled, false);
   },

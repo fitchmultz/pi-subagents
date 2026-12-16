@@ -627,9 +627,20 @@ separate authenticated bridge setup and coordinated companion migration.
 
 ## Overseer mode
 
-`/overseer` toggles the current session branch; `/overseer on` and `/overseer off` set it
-explicitly. The branch choice overrides the `--overseer` launch flag, which overrides
-`subagents.overseer.enabled` in Pi settings (default `false`).
+`/overseer` toggles Overseer on the current session branch. Use `/overseer on` or
+`/overseer off` to set it explicitly and `/overseer status` to check it.
+
+`/overseer global` toggles the default for **new sessions**: new Pi launches, `/new`,
+and `/fork` without a branch override. Active and existing sessions stay unchanged
+across `/tree`, `/reload`, `/resume`, and managed `/restart`.
+
+Use `/overseer global on`, `/overseer global off`, or `/overseer global status` to set
+or check it. You can also use `--global`, as in `/overseer on --global`.
+
+The branch choice overrides the `--overseer` launch flag, which overrides the global
+default saved in `<agentDir>/subagents-overseer.json` (typically
+`~/.pi/agent/subagents-overseer.json`). `/overseer global reset` clears that override
+and falls back to `subagents.overseer.enabled` in Pi settings (default `false`).
 
 - `/overseer-reviewer` or `subagents.overseer.reviewer` selects the **Overseer reviewer**:
   `auto` (default), `off`, or `provider/model[:thinking]`. `/overseer-judge` and
