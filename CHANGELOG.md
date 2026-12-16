@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.132 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.131 from 6eb00b6d8d0c43aec8423d3d293c8c5bd64fe8cc. Includes all changes since v0.52.130; the original release records remain unchanged.
+
+- fix: resolve CI flakes, drop pre-0.52.130 compat, and streamline CI/integration suite (#615) ([7c8c1a2](https://github.com/fitchmultz/pi-subagents/commit/7c8c1a246428e99f67abab2c9d5e370d32a2b31e))
+
+### What's Changed
+
+- perf: optimize child launch, run inventory, receipts, and Intercom efficiency by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/613
+- fix: resolve CI flakes, drop pre-0.52.130 compat, and streamline CI/integration suite by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/615
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.130...v0.52.132
+
 ## 0.52.131 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
