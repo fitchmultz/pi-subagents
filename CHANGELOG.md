@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.135 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: deduplicate agent/intercom journal text and add missing-cwd sibling hints (#618) ([d6164b8](https://github.com/fitchmultz/pi-subagents/commit/d6164b8ebbdbfa8e1665423d73889319929ac722))
+
+### What's Changed
+
+- perf: deduplicate agent/intercom journal text and add missing-cwd sibling hints by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/618
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.134...v0.52.135
+
 ## 0.52.134 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
