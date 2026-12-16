@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.136 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- refactor(overseer): call getHeader directly and drop arbitrary history/baseline caps (#619) ([f0a6c65](https://github.com/fitchmultz/pi-subagents/commit/f0a6c65b35cda2c2b066cd9660fac859c0ed076b))
+
+### What's Changed
+
+- refactor(overseer): call getHeader directly and drop arbitrary history/baseline caps by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/619
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.135...v0.52.136
+
 ## 0.52.135 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
