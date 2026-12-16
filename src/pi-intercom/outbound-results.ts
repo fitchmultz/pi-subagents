@@ -72,5 +72,10 @@ export function missingLocalTarget(to: string): ToolResultLike {
   );
 }
 
-export const SEND_HINT =
-  " (wakes idle recipients and steers active recipients at the next tool boundary)";
+export function formatSendReceipt(to: string, result: SendResult): string {
+  if (result.queued === true) {
+    return `Message queued for ${to} (${result.reason ?? "queued"})`;
+  }
+  const id = result.id.length > 8 ? result.id.slice(0, 8) : result.id;
+  return `Message sent to ${to} (${id})`;
+}

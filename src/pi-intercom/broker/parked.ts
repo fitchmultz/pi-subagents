@@ -177,6 +177,33 @@ export class ParkedSessions<T extends ParkablePeer> {
     }
     return parked !== undefined;
   }
+  private isOrphanForMain(entry: T, departedMain: SessionInfo, rootId: string): boolean {
+    if (entry.info.parentSessionId === undefined) {
+      return false;
+    }
+    if (entry.parked?.kind !== "parked" || entry.parked.retained.length > 0) {
+      return false;
+    }
+    const belongs =
+      entry.info.rootSessionId === rootId ||
+      entry.info.parentSessionId === departedMain.id ||
+      entry.info.parentSessionId === rootId;
+    return belongs && this.main(entry) === undefined;
+  }
+  /** Evict exited parked children with no retained input once their parent main disconnects. */
+  evictOrphansForMain(departedMain: SessionInfo): readonly T[] {
+    if (departedMain.parentSessionId !== undefined) {
+      return [];
+    }
+    const rootId = departedMain.rootSessionId ?? departedMain.id;
+    const evicted: T[] = [];
+    for (const entry of this.sessions.values()) {
+      if (this.isOrphanForMain(entry, departedMain, rootId)) {
+        evicted.push(entry);
+      }
+    }
+    return evicted;
+  }
   /**
    * Exited parked children keep identities while some live session remains. Input already
    * admitted for one keeps the broker until a returning main wakes it.

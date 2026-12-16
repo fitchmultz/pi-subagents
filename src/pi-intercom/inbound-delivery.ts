@@ -65,9 +65,12 @@ interface DeliveryWork {
 type DeliveryPhase = DeliveryWork &
   ({ readonly kind: "active" } | { readonly kind: "draining"; readonly task: Promise<void> });
 
+const QUEUE_FALLBACK_DELAYS_MS = [200, 500, 1000, 2000] as const;
+
 /** Owns cooperative inbound batches, restoration and the flush timer. */
 export class InboundDeliveryOwner {
   private timer: NodeJS.Timeout | null = null;
+  private queueBackoffStep = 0;
   private phase: DeliveryPhase = {
     kind: "active",
     restoration: { kind: "idle" },
@@ -120,6 +123,7 @@ export class InboundDeliveryOwner {
   }
   reset(): void {
     this.phase = { kind: "active", restoration: { kind: "idle" }, batch: { kind: "idle" } };
+    this.queueBackoffStep = 0;
     this.clearTimer();
   }
   async start(ctx: ExtensionContext, reason: string, generation: number): Promise<void> {
@@ -154,6 +158,9 @@ export class InboundDeliveryOwner {
     if (!this.lifecycle.live()) {
       return;
     }
+    if (delayMs === 0) {
+      this.queueBackoffStep = 0;
+    }
     const generation = this.lifecycle.generation;
     this.clearTimer();
     this.timer = setTimeout(() => {
@@ -167,13 +174,25 @@ export class InboundDeliveryOwner {
     }, delayMs);
     this.timer.unref();
   }
-  queue(entry: InboundMessageEntry, delayMs = 200): void {
+  private scheduleQueueFallback(): void {
+    const delayMs =
+      QUEUE_FALLBACK_DELAYS_MS[
+        Math.min(this.queueBackoffStep, QUEUE_FALLBACK_DELAYS_MS.length - 1)
+      ] ?? 2000;
+    this.queueBackoffStep += 1;
+    this.schedule(delayMs);
+  }
+  queue(entry: InboundMessageEntry, delayMs?: number): void {
     if (!this.journal.owns(entry)) {
       return;
     }
     this.journal.remember(entry, "queued");
     this.hooks.syncStatus();
-    this.schedule(delayMs);
+    if (delayMs !== undefined) {
+      this.schedule(delayMs);
+    } else {
+      this.scheduleQueueFallback();
+    }
   }
   private runBatch(deliver: () => Promise<void>, generation: number): Promise<void> {
     if (this.batchTask) {
@@ -251,6 +270,9 @@ export class InboundDeliveryOwner {
     if (this.batchTask) {
       return this.batchTask;
     }
+    if (this.journal.size === 0) {
+      return;
+    }
     const entries = this.journal.queued();
     const ctx = this.lifecycle.live();
     if (entries.length === 0 || !ctx || !this.live(generation)) {
@@ -259,9 +281,10 @@ export class InboundDeliveryOwner {
     const mode = this.lifecycle.deliveryMode(ctx);
     if (mode === "queue") {
       // session_compact fires before the SDK clears busy, and later hooks may still be awaiting.
-      this.schedule();
+      this.scheduleQueueFallback();
       return;
     }
+    this.queueBackoffStep = 0;
     if (mode === "trigger") {
       return this.runBatch(
         () => runCooperatively(this.sendTriggerLast(entries, generation)),

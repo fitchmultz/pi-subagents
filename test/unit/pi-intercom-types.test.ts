@@ -375,7 +375,7 @@ nodeDescribe("intercomSchema strict property validation", () => {
     assert.ok(externalIntercom);
     assert.match(
       externalIntercom.description,
-      /requests steering: wakes dormant or idle peers and steers busy peers at their next tool boundary; delivery waits through prompt preparation or standalone compaction/u,
+      /wakes idle or steers busy peers \(waits through prep\/compaction\)/u,
     );
     assert.doesNotMatch(externalIntercom.description, /immediate steering/u);
 

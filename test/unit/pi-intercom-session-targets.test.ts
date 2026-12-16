@@ -260,10 +260,11 @@ nodeTest(
       { scope: "project" },
     );
 
-    assert.match(listing, /• Worker \(aaaaaaaa\) — .*\[self, target:aaaaaaaa, /);
-    assert.match(listing, /• solo \(cccccccc\) — /);
-    assert.match(listing, /• Unnamed session \(dddddddd\) — /);
-    assert.match(listing, /• Unnamed session \(eeeeeeee\) — /);
+    assert.match(listing, /• Worker \(aaaaaaaa\) — \/repo \(fixture\) \[self, target:aaaaaaaa\]/);
+    assert.match(listing, /▸ \/repo \[same cwd\]/);
+    assert.match(listing, /• solo \(cccccccc\) \(fixture\)/);
+    assert.match(listing, /• Unnamed session \(dddddddd\) \(fixture\)/);
+    assert.match(listing, /• Unnamed session \(eeeeeeee\) \(fixture\)/);
     assert.match(listing, /1 session in other projects hidden/);
     assert.doesNotMatch(listing, /target:(?:bbbbbbbb|cccccccc|dddddddd|eeeeeeee)/);
   },
@@ -309,7 +310,7 @@ nodeTest(
       "\n\n",
     );
     assert.match(rows ?? "", counted);
-    assert.deepEqual(rowNames(rows), ["kid-idle", "kid-busy", "kid-unknown", "kid-idle-2"]);
+    assert.deepEqual(rowNames(rows), ["kid-idle", "kid-idle-2", "kid-unknown", "kid-busy"]);
 
     const projectOnly = formatSessionListSections(group, "lead0000-1", { scope: "project" });
     assert.match(projectOnly, /\*\*Child sessions in your group \(3: 2 idle, 1 unknown\):\*\* /);
@@ -321,13 +322,13 @@ nodeTest(
     assert.doesNotMatch(formatSessionListSections(mainsOnly, "lead0000-1"), /child sessions/i);
     assert.match(
       formatSessionListSections(mainsOnly, "lead0000-1", { children: true }),
-      /\n\n\*\*Child sessions in your group \(0\):\*\*\n\n/,
+      /\n\n\*\*Child sessions in your group \(0\):\*\*$/,
     );
   },
 );
 
 nodeTest(
-  "formatSessionListSections renders worker_started age when startedAt is positive and omits absent or zero values",
+  "formatSessionListSections omits redundant state/worker_started/fresh last_seen and retains activity and errors",
   (t) => {
     const now = 1_000_000_000;
     t.mock.timers.enable({ apis: ["Date"], now });
@@ -365,15 +366,13 @@ nodeTest(
       "aaaaaaaa-1111",
     );
 
+    assert.match(listing, /• restarted-main \(aaaaaaaa\) — \/repo \(fixture\) \[self, idle\]/);
+    assert.match(listing, /▸ \/repo \[same cwd\]/);
     assert.match(
       listing,
-      /• restarted-main \(aaaaaaaa\) — .*\[self, idle, state:idle, last_intercom_activity:none, last_seen:2s ago, worker_started:45s ago\]/,
+      /• older-worker \(bbbbbbbb\) \(fixture\) \[idle, last_intercom_activity:2m ago, last_turn_error:401 Unauthorized\]/,
     );
-    assert.match(
-      listing,
-      /• older-worker \(bbbbbbbb\) — .*\[same native session cwd, idle, state:idle, last_intercom_activity:2m ago, last_seen:5s ago, worker_started:2h ago, last_turn_error:401 Unauthorized\]/,
-    );
-    assert.doesNotMatch(listing, /• legacy-peer[^\n]*worker_started:/);
+    assert.doesNotMatch(listing, /worker_started:|state:|last_intercom_activity:none|last_seen:/);
     assert.doesNotMatch(listing, /• restarted-main[^\n]*last_turn_error:/);
   },
 );
@@ -423,11 +422,11 @@ nodeTest(
 
     assert.match(
       listing,
-      /• branch-peer \(aaaaaaaa\) — Native session cwd: \/worktrees\/psa-203 \(fixture\) · git: pi-subagents \(feat\/psa-203\) \[self, idle, working_on:PSA-203 session visibility, state:idle/,
+      /• branch-peer \(aaaaaaaa\) — \/worktrees\/psa-203 \(fixture\) · git: pi-subagents \(feat\/psa-203\) \[self, idle, working_on:PSA-203 session visibility\]/,
     );
     assert.match(
       listing,
-      /• detached-peer \(bbbbbbbb\) — Native session cwd: \/worktrees\/detached \(fixture\) · git: pi-subagents \(a1b2c3d\) \[idle, state:idle/,
+      /• detached-peer \(bbbbbbbb\) — \/worktrees\/detached \(fixture\) · git: pi-subagents \(a1b2c3d\) \[idle\]/,
     );
     assert.doesNotMatch(listing, /• detached-peer[^\n]*working_on:/);
     assert.doesNotMatch(listing, /• plain-peer[^\n]*git:/);
@@ -468,8 +467,8 @@ nodeTest(
       "aaaaaaaa-1111",
     );
 
-    assert.match(listing, /working_on:fixing auth \(15m\), state:idle/);
-    assert.match(listing, /working_on:old migration \(2h\), state:idle/);
+    assert.match(listing, /working_on:fixing auth \(15m\)\]/);
+    assert.match(listing, /working_on:old migration \(2h\)\]/);
   },
 );
 
@@ -510,16 +509,16 @@ nodeTest(
       { device: "phone", failure: "unreachable (connect to host phone port 22: timed out)" },
       { device: "old-box", failure: "not listed: its pi-subagents has no cross-device command" },
     ];
-    const busyTags = "state:busy, last_intercom_activity:none, last_seen:5s ago";
     const footer =
       "**Other devices:** send reaches a main there by its target above, which ends in @device. last reads only the sessions of this device.";
     assert.equal(
       formatDeviceListings(listings),
       [
         "**Main sessions on laptop (3):**",
-        "• api-fix@laptop (pi-aaaaa@laptop) — Native session cwd: /work/api (fixture) [idle, state:idle, last_intercom_activity:2m ago, last_seen:2h ago, worker_started:30m ago]",
-        `• web-build@laptop (pi-bbbbb@laptop) — Native session cwd: /work/web (fixture) [tool:bash, target:pi-bbbbb@laptop, ${busyTags}]`,
-        `• Web-Build@laptop (pi-ccccc@laptop) — Native session cwd: /work/web (fixture) [tool:bash, target:pi-ccccc@laptop, ${busyTags}]`,
+        "• api-fix@laptop (pi-aaaaa@laptop) — /work/api (fixture) [idle, last_intercom_activity:2m ago, last_seen:2h ago]",
+        "▸ /work/web",
+        "• web-build@laptop (pi-bbbbb@laptop) (fixture) [tool:bash, target:pi-bbbbb@laptop]",
+        "• Web-Build@laptop (pi-ccccc@laptop) (fixture) [tool:bash, target:pi-ccccc@laptop]",
         "",
         "**Main sessions on desk (0):** no Pi session is connected there.",
         "",
@@ -534,7 +533,7 @@ nodeTest(
       formatDeviceListings(listings.slice(0, 2), " API "),
       [
         '**Main sessions on laptop matching "API" (1 of 3):**',
-        "• api-fix@laptop (pi-aaaaa@laptop) — Native session cwd: /work/api (fixture) [idle, state:idle, last_intercom_activity:2m ago, last_seen:2h ago, worker_started:30m ago]",
+        "• api-fix@laptop (pi-aaaaa@laptop) — /work/api (fixture) [idle, last_intercom_activity:2m ago, last_seen:2h ago]",
         "",
         "**Main sessions on desk (0):** no Pi session is connected there.",
         "",
@@ -547,7 +546,7 @@ nodeTest(
         formatDeviceListings([laptop, { ...laptop, device: "desk" }], copied),
         [
           `**Main sessions on laptop matching ${JSON.stringify(copied)} (1 of 3):**`,
-          "• api-fix@laptop (pi-aaaaa@laptop) — Native session cwd: /work/api (fixture) [idle, state:idle, last_intercom_activity:2m ago, last_seen:2h ago, worker_started:30m ago]",
+          "• api-fix@laptop (pi-aaaaa@laptop) — /work/api (fixture) [idle, last_intercom_activity:2m ago, last_seen:2h ago]",
           "",
           `**Main sessions on desk matching ${JSON.stringify(copied)} (0 of 3):**`,
           "",

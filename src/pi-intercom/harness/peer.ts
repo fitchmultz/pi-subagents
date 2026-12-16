@@ -7,18 +7,14 @@ import type { WakeResult } from "../../shared/parking.ts";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { IntercomClient } from "../broker/client.ts";
 import type { NativeReadQuery } from "../broker/last.ts";
-import { spawnBrokerIfNeeded } from "../broker/spawn.ts";
+import { connectOrSpawnBroker } from "../broker/spawn.ts";
 import type { IntercomConfig } from "../config.ts";
 import { RemoteDevices } from "../devices.ts";
 import { readLastMessage } from "../last-message.ts";
 import { normalizeLine, previewText } from "../message-format.ts";
 import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
-import {
-  formatSessionTarget,
-  resolveSessionGitContext,
-  type SessionGitContext,
-} from "../session-targets.ts";
+import { resolveSessionGitContext, type SessionGitContext } from "../session-targets.ts";
 import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "../transport.ts";
 import {
   isLastMessageQuery,
@@ -186,6 +182,10 @@ export class ExternalPeer {
     return this.status === "idle";
   }
 
+  get hasTitle(): boolean {
+    return this.title !== undefined;
+  }
+
   get queue(): InboundQueue {
     return this.inboundQueue;
   }
@@ -297,8 +297,9 @@ export class ExternalPeer {
       lastTurnError: this.cachedError?.error ?? null,
       ...this.gitPresence(),
     };
-    if (this.presence.recordIfChanged(patch)) {
-      this.client.updatePresence(patch);
+    const delta = this.presence.delta(patch);
+    if (delta !== null) {
+      this.client.updatePresence(delta);
     }
   }
 
@@ -473,15 +474,36 @@ export class ExternalPeer {
     }
   }
 
+  private async discardClient(client: IntercomClient): Promise<void> {
+    if (this.client === client) {
+      this.cancelWakes();
+      this.client = null;
+      this.presence.reset();
+    }
+    await client.disconnect().catch(() => {
+      // Ignore cleanup failures for a failed connection attempt.
+    });
+  }
+
+  private async connectOrSpawn(registration: Omit<SessionInfo, "id">): Promise<IntercomClient> {
+    return await connectOrSpawnBroker(this.config.brokerCommand, this.config.brokerArgs, {
+      create: () => {
+        const client = this.createClient();
+        // A parked wake can follow registered in the very same socket read.
+        this.client = client;
+        return client;
+      },
+      connect: (client) => client.connect(registration, this.peerId),
+      discard: (client) => this.discardClient(client),
+      isCurrent: (client) => this.client === client,
+    });
+  }
+
   private async connectOnce(): Promise<IntercomTransport> {
-    const next = this.createClient();
+    this.gitContext = await resolveSessionGitContext(this.cwd);
+    const registration = this.registration();
+    const next = await this.connectOrSpawn(registration);
     try {
-      await spawnBrokerIfNeeded(this.config.brokerCommand, this.config.brokerArgs);
-      this.gitContext = await resolveSessionGitContext(this.cwd);
-      const registration = this.registration();
-      // A parked wake can follow registered in the very same socket read.
-      this.client = next;
-      await next.connect(registration, this.peerId);
       if (this.closed) {
         throw new Error(`${this.label} intercom peer is closed.`);
       }
@@ -493,32 +515,17 @@ export class ExternalPeer {
       this.syncPresence();
       return next;
     } catch (error) {
-      if (this.client === next) {
-        this.cancelWakes();
-        this.client = null;
-        this.presence.reset();
-      }
-      await next.disconnect().catch(() => {
-        // Ignore cleanup failures for a failed connection attempt.
-      });
+      await this.discardClient(next);
       throw asError(error);
     }
   }
 
-  private async resolveReplyTargetLabel(from: SessionInfo): Promise<string> {
+  private resolveReplyTargetLabel(from: SessionInfo): string {
     const name = nonEmpty(from.name);
     if (from.model === REMOTE_CLI_MODEL && from.nativeSender === true && name !== undefined) {
       return name;
     }
-    if (!this.client || !this.client.isConnected()) {
-      return from.id;
-    }
-    try {
-      const sessions = await this.client.listSessions();
-      return formatSessionTarget(from, sessions);
-    } catch {
-      return from.id;
-    }
+    return from.id;
   }
 
   private async handleIncomingMessage(from: SessionInfo, message: Message): Promise<void> {
@@ -531,7 +538,7 @@ export class ExternalPeer {
     this.pendingInbound += 1;
     try {
       this.markActivity();
-      const replyTarget = await this.resolveReplyTargetLabel(from);
+      const replyTarget = this.resolveReplyTargetLabel(from);
       const formatted = formatExternalInboundMessage(from, message, { replyTarget });
       const title = formatExternalInboundTitle(from);
       const delivery = await this.adapter.deliverWake(this.sessionId, title, formatted, {
@@ -807,6 +814,7 @@ export class ExternalPeer {
       },
       markActivity: () => this.markActivity(),
       syncPresence: () => this.syncPresence(),
+      senderInfo: () => this.sessionSnapshot(),
     };
     return await executeExternalIntercomTool(toolPeer, params, signal);
   }

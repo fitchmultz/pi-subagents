@@ -52,7 +52,7 @@ type Connection = Readonly<
 >;
 type Journal = Readonly<
   Pick<InboundJournal, "clearNative" | "consume" | "queued" | "reconcileConsumed" | "reset">
->;
+> & { readonly size?: number };
 type InboundDeliveryHandle = Readonly<
   Pick<
     InboundDeliveryOwner,
@@ -66,10 +66,28 @@ interface SessionOwners {
   readonly delivery: InboundDeliveryHandle;
   readonly journal: Journal;
 }
+const NON_GIT_TOOLS: ReadonlySet<string> = new Set([
+  "read",
+  "grep",
+  "find",
+  "ls",
+  "replace_text",
+  "write_files",
+  "apply_patch",
+  "intercom",
+  "notes",
+  "delegate",
+  "agent_runs",
+  "tool_search",
+  "get_context_remaining",
+  "new_context",
+]);
+
 /** Native phase ordering is centralized here; each resource is cleaned by its owner. */
 export class IntercomSessionEvents {
   private readonly pi: ExtensionAPI;
   private readonly owners: SessionOwners;
+  private gitMayHaveChanged = false;
   constructor(pi: ExtensionAPI, owners: SessionOwners) {
     this.pi = pi;
     this.owners = owners;
@@ -90,15 +108,16 @@ export class IntercomSessionEvents {
   }
   private async start(reason: string, ctx: ExtensionContext): Promise<void> {
     const { lifecycle, connection, delivery } = this.owners;
+    this.gitMayHaveChanged = false;
     const generation = lifecycle.start(ctx);
     connection.clearTimers();
-    await delivery.start(ctx, reason, generation);
-    if (lifecycle.live(ctx, generation)) {
-      connection.start(ctx, generation);
-    }
+    const restoreTask = delivery.start(ctx, reason, generation);
+    connection.start(ctx, generation);
+    await restoreTask;
   }
   private async shutdown(): Promise<void> {
     const { connection, delivery, lifecycle, journal } = this.owners;
+    this.gitMayHaveChanged = false;
     connection.clearTimers();
     clearImmediate(this.pendingGitRefresh);
     this.pendingGitRefresh = undefined;
@@ -185,17 +204,20 @@ export class IntercomSessionEvents {
       this.syncExplicitContextReset(ctx);
       connection.syncIdentity(ctx.sessionManager.getSessionId());
     });
-    this.pi.on("turn_end", (event) => {
-      if (!lifecycle.live()) {
+    this.pi.on("turn_end", (event, ctx) => {
+      if (!lifecycle.live(ctx)) {
         return;
       }
-      // Pi exposes the next batch, not every custom queued item. Empty proves all cleared.
-      // ponytail: selective queue removal is unobservable; upgrade to a complete native snapshot if added.
-      if (event.context.pendingMessages.length === 0) {
-        journal.clearNative();
-      }
-      if (journal.queued().length > 0) {
-        delivery.schedule(0);
+      if (journal.size !== 0) {
+        // Prefer ctx.hasPendingMessages() to avoid building BoundaryContextPreview when
+        // pending messages are already known; fall back to event.context.pendingMessages
+        // only when empty (official Pi tracks steer custom messages on the agent queue).
+        if (!ctx.hasPendingMessages() && event.context.pendingMessages.length === 0) {
+          journal.clearNative();
+        }
+        if (journal.queued().length > 0) {
+          delivery.schedule(0);
+        }
       }
     });
     this.pi.on("message_end", (event) => {
@@ -217,7 +239,9 @@ export class IntercomSessionEvents {
       this.syncExplicitContextReset(ctx);
       lifecycle.agentSettled();
       connection.syncStatus();
-      connection.refreshGitContext();
+      const forceGitRefresh = this.gitMayHaveChanged;
+      this.gitMayHaveChanged = false;
+      connection.refreshGitContext({ force: forceGitRefresh });
       await delivery.redeliver(ctx, generation);
       if (lifecycle.live(ctx, generation) && journal.queued().length > 0) {
         delivery.schedule(0);
@@ -231,6 +255,9 @@ export class IntercomSessionEvents {
     this.pi.on("tool_execution_start", (event) => {
       if (!lifecycle.live()) {
         return;
+      }
+      if (!NON_GIT_TOOLS.has(event.toolName)) {
+        this.gitMayHaveChanged = true;
       }
       lifecycle.toolStart(event.toolCallId, event.toolName);
       connection.syncStatus();

@@ -2201,8 +2201,8 @@ nodeTest(
       2,
       "the child and its main; children are counted",
     );
-    assert.equal(listed.split("**Delivery:**").length - 1, 1, "one delivery hint for all peers");
-    assert.equal(listed.split("↳").length - 1, 1, "only the current session keeps its own hint");
+    assert.equal(listed.split("**Delivery:**").length - 1, 0, "compact list omits static footer");
+    assert.equal(listed.split("↳").length - 1, 0, "compact list omits redundant self-target hint");
     const withRows = await listText(child, { children: true });
     assert.equal(withRows.split("\n• ").length - 1, 5, "the child, its main and three children");
     assert.ok(
@@ -2212,7 +2212,7 @@ nodeTest(
     const siblings = await listText(child, { to: "GROUP-SIBLING" });
     assert.match(
       siblings,
-      /\*\*Main sessions matching "GROUP-SIBLING" \(0 of 1; omit `to` to list all\):\*\*\n\n\*\*Other child sessions in your group matching "GROUP-SIBLING" \(2 of 3\):\*\*\n• /,
+      /\*\*Main sessions matching "GROUP-SIBLING" \(0 of 1; omit `to` to list all\):\*\*\n\n\*\*Other child sessions in your group matching "GROUP-SIBLING" \(2 of 3\):\*\*\n(?:▸ [^\n]+\n)?• /,
     );
     assert.equal(siblings.split("\n• ").length - 1, 3, "the child and the two matching children");
     const filtered = await listText(child, { to: "GROUP-MAIN" });
@@ -3072,7 +3072,8 @@ nodeTest(
     // Without `device` the list is the local one, and nothing is run.
     const localList = await list(main, {});
     assert.match(localList, /\*\*Other main sessions \(\d+\):\*\*\n/);
-    assert.match(localList, /• device-main \([^\n]+worker_started:\d+[smh] ago\]/);
+    assert.match(localList, /• device-main \([^\n]+\[self, idle\]/);
+    assert.doesNotMatch(localList, /worker_started:/);
     const refused = async (caller: { readonly session: AgentSession }, device: string) =>
       (await failureOf(executeIntercom(caller, { action: "list", device }))).message;
     assert.match(await refused(child, "all"), /Only a main session reaches other devices/);
@@ -3091,22 +3092,15 @@ nodeTest(
     assert.equal(blocks.length, 6, "five devices and the closing line");
     const [peer = "", quiet, down, old, broken, footer] = blocks;
     // The bridge mailbox is addressable; transient command peers and children are not listed.
-    const rows = peer.split("\n").slice(1);
+    const rows = peer.split("\n").filter((line) => line.startsWith("• "));
     assert.equal(peer.split("\n")[0], `**Main sessions on peer (${rows.length}):**`);
     const mainRow = rows.find((row) => row.startsWith("• device-main@peer ("));
     assertDefined(mainRow);
-    assert.match(
-      mainRow,
-      new RegExp(
-        `^• device-main@peer \\(pi-[0-9a-f]{5,}@peer\\) — Native session cwd: ${path.join(root, "device-main")} \\(\\S+\\) \\[idle, state:idle, last_intercom_activity:none, last_seen:\\d+s ago, worker_started:\\d+[smh] ago\\]$`,
-      ),
-    );
+    assert.ok(peer.includes(`▸ ${path.join(root, "device-main")}`));
+    assert.match(mainRow, /^• device-main@peer \(pi-[0-9a-f]{5,}@peer\) \(\S+\) \[idle\]$/);
     assert.ok(rows.some((row) => row.startsWith("• device-unset@peer (")));
     assert.ok(rows.some((row) => row.startsWith("• fixture-host@peer (")));
-    assert.doesNotMatch(
-      rows.find((row) => row.startsWith("• fixture-host@peer (")) ?? "",
-      /worker_started:/,
-    );
+    assert.doesNotMatch(peer, /worker_started:/);
     assert.ok(rows.some((row) => row.startsWith("• bridge-bot@peer (")));
     assert.doesNotMatch(peer, /device-child|intercom-list|\(remote-cli\)/);
     assert.equal(quiet, "**Main sessions on quiet (0):** no Pi session is connected there.");
@@ -3422,12 +3416,20 @@ nodeTest("last reports the end and valid range past empty and non-empty historie
 
 nodeTest("wrong-action parameters suggest an exact valid call", async (t) => {
   const owner = await makeSession(t, "action-guidance");
-  for (const params of [{ limit: 2 }, { offset: 1 }, { entryId: "abc" }]) {
+  for (const params of [{ limit: 2 }, { offset: 1 }]) {
     const result = await executeIntercom(owner, { action: "list", ...params });
+    assert.equal(result.isError, true);
+    assert.match(
+      text(result.content[0]?.text),
+      /limit\/offset apply only to action:"last"; use to or omit children:true to narrow list/,
+    );
+  }
+  {
+    const result = await executeIntercom(owner, { action: "list", entryId: "abc" });
     assert.equal(result.isError, true);
     assert.ok(
       text(result.content[0]?.text).includes(
-        `intercom(${JSON.stringify({ action: "last", to: "<peer>", ...params })})`,
+        `intercom(${JSON.stringify({ action: "last", to: "<peer>", entryId: "abc" })})`,
       ),
     );
   }
@@ -3578,11 +3580,8 @@ nodeTest(
       to: "far-main@far",
       message: "Deploy finished on home.",
     });
-    assert.equal(
-      sent.content[0]?.text,
-      "Message sent to far-main@far (wakes idle recipients and steers active recipients at the next tool boundary)",
-    );
     const sentId = text(at(sent, "details", "messageId"));
+    assert.equal(sent.content[0]?.text, `Message sent to far-main@far (${sentId.slice(0, 8)})`);
     assert.deepEqual(
       [at(sent, "details", "accepted"), at(sent, "details", "delivered")],
       [true, true],
@@ -4009,7 +4008,7 @@ nodeTest(
     assert.equal(Object.hasOwn(record(array(await delivered)[1]), "delivery"), false);
     assert.match(
       JSON.stringify(sent.content),
-      /wakes idle recipients and steers active recipients at the next tool boundary/,
+      /Message sent to sender-invalid-options \([0-9a-f-]{8}\)/,
     );
     assert.deepEqual(receiver.errors, []);
   },
@@ -4331,7 +4330,7 @@ nodeTest(
     assert.equal(claimed.content[0]?.text, "Updated workingOn claim: PSA-203 session visibility");
     assert.equal(at(claimed, "details", "workingOn"), "PSA-203 session visibility");
     await waitFor(
-      async () => /working_on:PSA-203 session visibility \(\d+[smh]\),/.test(await listAsPlain()),
+      async () => /working_on:PSA-203 session visibility \(\d+[smh]\)\]/.test(await listAsPlain()),
       "claimed workingOn with claim age visible in peer list",
     );
     assert.equal(plainPeer.faux.state.callCount, 0, "claim must not wake idle peers");
@@ -4343,7 +4342,7 @@ nodeTest(
       message: `  ${boundary}\n`,
     });
     assert.equal(updated.content[0]?.text, `Updated workingOn claim: ${boundary}`);
-    const updatedPattern = new RegExp(`working_on:${boundary} \\(\\d+[smh]\\),`);
+    const updatedPattern = new RegExp(`working_on:${boundary} \\(\\d+[smh]\\)\\]`);
     await waitFor(
       async () => updatedPattern.test(await listAsPlain()),
       "updated workingOn with claim age visible in peer list",
@@ -4371,7 +4370,7 @@ nodeTest(
       message: "Temporary detached task",
     });
     await waitFor(
-      async () => /working_on:Temporary detached task \(\d+[smh]\),/.test(await listAsPlain()),
+      async () => /working_on:Temporary detached task \(\d+[smh]\)\]/.test(await listAsPlain()),
       "detached peer workingOn with claim age visible before disconnect",
     );
     await detachedPeer.dispose();
@@ -4476,7 +4475,7 @@ nodeTest(
       (await executeIntercom(peer, { action: "list", scope: "project" })).content[0]?.text ?? "";
 
     const beforeSwitch = await projectList(mover);
-    assert.ok(beforeSwitch.includes(`Native session cwd: ${nonGitDir}`));
+    assert.ok(beforeSwitch.includes(nonGitDir));
     assert.doesNotMatch(beforeSwitch, /• chdir-repo-peer \(/);
     assert.doesNotMatch(beforeSwitch, /• chdir-worktree-peer \(/);
     assert.doesNotMatch(beforeSwitch, /• chdir-unrelated-peer \(/);
@@ -4506,8 +4505,8 @@ nodeTest(
       const listing = await projectList(repoPeer);
       return (
         listing.includes(`• chdir-mover (`) &&
-        listing.includes(`Native session cwd: ${gitRepoDir}`) &&
-        listing.includes("· git: alpha-repo (main) [")
+        listing.includes(gitRepoDir) &&
+        listing.includes("git: alpha-repo (main)")
       );
     }, "repo peer sees mover in project scope with updated cwd and git context");
 
@@ -4515,9 +4514,9 @@ nodeTest(
     assert.match(inRepoList, /• chdir-repo-peer \(/);
     assert.match(inRepoList, /• chdir-worktree-peer \(/);
     assert.doesNotMatch(inRepoList, /• chdir-unrelated-peer \(/);
-    assert.ok(inRepoList.includes(`Native session cwd: ${gitRepoDir}`));
-    assert.ok(inRepoList.includes("· git: alpha-repo (main) ["));
-    assert.doesNotMatch(inRepoList, new RegExp(`Native session cwd: ${nonGitDir}`));
+    assert.ok(inRepoList.includes(gitRepoDir));
+    assert.ok(inRepoList.includes("git: alpha-repo (main)"));
+    assert.doesNotMatch(inRepoList, new RegExp(nonGitDir.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
 
     // Switch back out to the non-Git directory and confirm project scope and git metadata clear.
     mover.faux.setResponses([
@@ -4534,8 +4533,8 @@ nodeTest(
     }, "repo peer no longer matches mover in project scope after leaving repo");
 
     const afterLeave = await projectList(mover);
-    assert.ok(afterLeave.includes(`Native session cwd: ${nonGitDir}`));
-    assert.doesNotMatch(afterLeave, /· git: alpha-repo/);
+    assert.ok(afterLeave.includes(nonGitDir));
+    assert.doesNotMatch(afterLeave, /git: alpha-repo/);
     assert.doesNotMatch(afterLeave, /• chdir-repo-peer \(/);
     assert.doesNotMatch(afterLeave, /• chdir-worktree-peer \(/);
     assert.deepEqual(

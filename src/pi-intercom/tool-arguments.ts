@@ -91,16 +91,31 @@ export function remoteLastError(
   );
 }
 
-export function validateIntercomArguments(params: IntercomToolParams): ToolResultLike | undefined {
-  if (
-    (params.entryId !== undefined || params.offset !== undefined || params.limit !== undefined) &&
-    params.action !== "last"
-  ) {
+function lastPagingError(params: IntercomToolParams): ToolResultLike | undefined {
+  if (params.action === "last") {
+    return;
+  }
+  const hasPageParam = params.offset !== undefined || params.limit !== undefined;
+  if (params.action === "list" && params.entryId === undefined && hasPageParam) {
+    return toolError(
+      `limit/offset apply only to action:"last"; use to or omit children:true to narrow list.`,
+    );
+  }
+  if (params.entryId !== undefined || hasPageParam) {
     return toolError(
       `'entryId', 'offset', and 'limit' are only valid for action='last'; use ${lastCall(params.to ?? "<peer>", params)}.`,
     );
   }
-  return listingError(params) ?? claimError(params) ?? sendArgumentError(params);
+  return;
+}
+
+export function validateIntercomArguments(params: IntercomToolParams): ToolResultLike | undefined {
+  return (
+    lastPagingError(params) ??
+    listingError(params) ??
+    claimError(params) ??
+    sendArgumentError(params)
+  );
 }
 export function sendOptions(params: IntercomToolParams): {
   readonly text: string;

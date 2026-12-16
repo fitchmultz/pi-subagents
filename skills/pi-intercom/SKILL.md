@@ -15,42 +15,37 @@ sessions via the bundled MCP adapters (which also expose `delegate` and
 `agent_runs` to main sessions). There is no
 loader, separate child supervisor tool, workflow UI, or topic registry.
 
-1. Use `intercom({action:"list"})` before choosing a peer. It prints the main
-   sessions first (including connected Antigravity `agy-*`, Claude Code
-   `claude-*`, and Codex `codex-*` sessions plus bridge
-   mailboxes), then the child sessions of your group as one count line. A child
-   is a valid target by name or ID without its row; `children:true` prints the
-   rows. Rows include `git: <repo> (<branch>)` when the peer is inside a Git
-   repository (branch name or detached short SHA), `working_on:<note>` when the
-   peer set a claim, `worker_started:<age>` (the current worker process age,
-   refreshed on `pi restart`), and `last_turn_error:<error>` when the peer's
-   most recent assistant turn failed. Default discovery spans projects and agent
-   directories under the
-   same OS user; optional `scope:"project"` filters to this repository and its
-   worktrees, and optional `to` keeps the sessions whose name or ID contains it,
-   child rows included.
-2. Pick the exact displayed target. Names are not unique; resolve ambiguity rather
-   than guessing. The current session is not a peer target.
-3. Choose the lightest operation. The lightest is no message: do not send
-   acknowledgements, thanks or receipts. Send only what the peer must act on or
-   must know to avoid a mistake. When a message you receive needs no action, do
-   not reply and do not restate it.
-   - `send` requests steering. It wakes a dormant or idle peer and steers a busy
-     peer at its next tool boundary. Delivery waits through prompt preparation
-     or standalone compaction. When you need an answer from a peer, send your
-     question and end your turn (or continue other work); the peer responds
-     with `send` to the name or exact ID in your inbound header.
-   - `last`: original last completed assistant text, without waking a local peer.
-     Skip rows marked `no last reader`. Only `last` takes `entryId`, `offset` or `limit`;
-     unpinned reads also report `Latest turn failed (<entryId>): <error>` when a
-     newer assistant turn on the active branch failed.
-   - `status`: connection, peer health and inbound queue state.
-   - `claim`: set or clear (`message:""`) a short 1-line `workingOn` note on
-     your presence record in `list` without waking any peer. Notes over 256 UTF-16
-     code units after normalization are rejected; the previous note stays visible.
-4. Handle the actual outcome. Broker acceptance is not recipient persistence,
-   model consumption, a reply, completion, or process exit. Do not replay an
-   uncertain side effect merely because its response was lost.
+1. Use `intercom({action:"list"})` before choosing a peer. It prints mains
+   first (including `agy-*`, `claude-*`, `codex-*`, and bridge mailboxes)
+   grouped by git repo/branch + cwd, then your group's children as one count
+   line. Children are valid targets by name or ID without printing rows;
+   `children:true` prints rows (folding idle children unseen >10m into one
+   summary line; pass `to` to search/print matching rows, including folded
+   ones). Rows show `git: <repo> (<branch>)` in Git repos, `working_on:<note>`
+   when claimed, `last_seen:<age>` when stale or parked, and
+   `last_turn_error:<error>` after a failed turn. Default scope spans projects
+   and agent directories under the same OS user; `scope:"project"` filters to
+   this repo and its worktrees. `limit`/`offset` apply only to `action:"last"`.
+2. Pick the exact displayed target. Names are not unique; resolve ambiguity
+   rather than guessing. The current session is not a peer target.
+3. Choose the lightest operation. Do not send acknowledgements, thanks, or
+   receipts; send only what the peer must act on or know. When a received
+   message needs no action, do not reply or restate it.
+   - `send`: wakes dormant/idle peers and steers busy peers at the next tool
+     boundary (waiting through prompt preparation or standalone compaction).
+     When awaiting an answer, end your turn or do other work; the peer replies
+     to the name or exact ID in your inbound header.
+   - `last`: original last completed assistant text without waking a local peer
+     (skip `no last reader`). Supports `entryId`, `offset`, `limit`; unpinned
+     reads also report `Latest turn failed (<entryId>): <error>` when a newer
+     assistant turn on the active branch failed.
+   - `status`: connection, peer health, and inbound queue state.
+   - `claim`: set or clear (`message:""`) a 1-line `workingOn` note (≤256
+     UTF-16 code units after normalization) in `list` without waking peers;
+     oversized notes are rejected and keep the previous note.
+4. Broker acceptance is not recipient persistence, model consumption, a reply,
+   completion, or process exit. Do not replay an uncertain side effect merely
+   because its response was lost.
 
 ## Codex steering
 
