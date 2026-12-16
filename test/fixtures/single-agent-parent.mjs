@@ -7,6 +7,7 @@ import { syncBuiltinESMExports } from "node:module";
 import childProcess, { spawn, spawnSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { mock } from "node:test";
+import writeFileAtomic from "write-file-atomic";
 import { registeredSession } from "../support/native-readiness.ts";
 import { loadNativeAI } from "../support/native-host.ts";
 import { loadSDK, runtimeEntry } from "../../src/agent/host.ts";
@@ -100,8 +101,9 @@ if (gate) {
     `
     import fs from "node:fs";
     import { setTimeout as delay } from "node:timers/promises";
+    import writeFileAtomic from ${JSON.stringify(import.meta.resolve("write-file-atomic"))};
     export default pi => pi.on(${JSON.stringify(phase === "early-guidance" ? "input" : "session_start")}, async () => {
-      fs.writeFileSync(${JSON.stringify(path.join(root, "entered"))}, String(process.pid));
+      writeFileAtomic.sync(${JSON.stringify(path.join(root, "entered"))}, String(process.pid));
       while (!fs.existsSync(${JSON.stringify(path.join(root, "release-gate"))})) await delay(20);
     });`,
   );
@@ -3146,7 +3148,7 @@ try {
           return fs.existsSync(file) ? shellPolls() : [];
         };
         const advance = async (/** @type {number} */ elapsed) => {
-          fs.writeFileSync(path.join(root, "advance-clock"), String(elapsed));
+          writeFileAtomic.sync(path.join(root, "advance-clock"), String(elapsed));
           await until(
             () =>
               fs.existsSync(path.join(root, "clock-advanced")) &&

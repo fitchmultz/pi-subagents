@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { loadNativeAI } from "../support/native-host.ts";
 import { setTimeout as delay } from "node:timers/promises";
 import { mock } from "node:test";
+import writeFileAtomic from "write-file-atomic";
 import { traceReadSync, traceReaddirSync } from "../support/strict-fixture-fs.ts";
 
 /** @param {unknown} value */
@@ -304,7 +305,7 @@ export default async function fixture(
           // Integer origins keep pinned idle intervals exact across floating-point boundaries.
           pinned ??= Math.ceil(from + (now() - from) * 1000);
           queueMicrotask(() => {
-            fs.writeFileSync(path.join(root, "clock-advanced"), elapsed);
+            writeFileAtomic.sync(path.join(root, "clock-advanced"), elapsed, { fsync: false });
           });
           return pinned + Number(elapsed);
         }
@@ -695,7 +696,7 @@ export default async function fixture(
       const result = await toolContext.executeTool("delegate", {
         prompt: "UNAUTHORIZED_NESTED_CHILD",
       });
-      fs.writeFileSync(path.join(root, "nested-result.json"), JSON.stringify(result));
+      writeFileAtomic.sync(path.join(root, "nested-result.json"), JSON.stringify(result));
       return { content: [{ type: "text", text: JSON.stringify(result) }], details: undefined };
     },
   });

@@ -172,6 +172,7 @@ export async function cleanup(root: string): Promise<void> {
       "boundary",
       "replacement",
       "foreground",
+      "gate",
       "publication",
       "job",
     ]) {
