@@ -6,13 +6,16 @@ import { readJsonProjection } from "../shared/journal-frames.ts";
 import type { Projection } from "../shared/json-projection.ts";
 import { stableManagedGitPath } from "../shared/runtime-module-path.ts";
 import { assertValid } from "../shared/schema.ts";
+import { journalStamp } from "../shared/native-journal.ts";
 import {
+  admissionSchema,
   COMMAND_METADATA_KEYS,
   commandMetadataSchema,
   launchSchema,
   successorSchema,
   type Command,
   type Launch,
+  type Result,
   type OverseerLaunch,
 } from "./contracts.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
@@ -120,6 +123,7 @@ export function runDirectory(base: string, id: string): string {
 }
 
 const MIN_RUN_PREFIX_HEX = 8;
+export const RUN_ID_HELP = `Use agent_runs list and copy the full run UUID or a unique prefix of at least ${MIN_RUN_PREFIX_HEX} hex digits, not the display name.`;
 
 export function isHexRunPrefix(id: string): boolean {
   return (
@@ -150,7 +154,11 @@ export function ambiguousRunPrefixError(id: string, matches: readonly string[]):
 }
 
 export function resolveRunId(base: string, id: string): string {
-  safeId(id);
+  try {
+    safeId(id);
+  } catch {
+    throw new Error(`Invalid run ID. ${RUN_ID_HELP}`);
+  }
   if (hasSavedLaunch(base, id)) {
     return id;
   }
@@ -162,7 +170,7 @@ export function resolveRunId(base: string, id: string): string {
   if (matches.length > 1) {
     throw ambiguousRunPrefixError(id, matches);
   }
-  return id;
+  throw new Error(`Missing saved launch for ${JSON.stringify(id)}. ${RUN_ID_HELP}`);
 }
 
 export function savedLaunch(base: string, id: string, owner: string): Launch {
@@ -302,7 +310,7 @@ function* launchChain(
   }
 }
 
-export function latest(
+export function latestSaved(
   base: string,
   initial: Launch,
   loaded?: ReadonlyMap<string, Launch>,
@@ -311,6 +319,11 @@ export function latest(
   for (const launch of launchChain(base, initial, loaded)) {
     last = launch;
   }
+  return last;
+}
+
+export function latest(base: string, initial: Launch): Launch {
+  const last = latestSaved(base, initial);
   return last === initial ? initial : withRuntime(last);
 }
 
@@ -351,15 +364,150 @@ export function readCommandMetadata(
 }
 
 export function commandIdentity(file: string): string | undefined {
-  try {
-    const stat = fs.statSync(file, { bigint: true });
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
-  } catch (error) {
-    if (missing(error)) {
-      return;
-    }
-    throw error;
+  const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  return stat && journalStamp(stat);
+}
+
+export function readAdmission(file: string): Static<typeof admissionSchema> | undefined {
+  return read(file, admissionSchema);
+}
+
+type FileFacts<T> = Map<string, { stamp: string; value: T }>;
+type FileReader<T> = (file: string, load: () => T | undefined) => T | undefined;
+
+// Each attachment retains only successful, stable reads visited in the current listing.
+// A fresh map also prevents an overlapping or detached listing from repopulating a new one.
+export function inventoryFiles<T>(): (scope: object) => FileReader<T> {
+  const caches = new WeakMap<object, FileFacts<T>>();
+  return (scope) => {
+    const previous = caches.get(scope);
+    const next: FileFacts<T> = new Map();
+    caches.set(scope, next);
+    return (file, load) => fact(previous, next, file, load);
+  };
+}
+
+// stat follows Termux publication links.
+function fact<T>(
+  previous: FileFacts<T> | undefined,
+  next: FileFacts<T>,
+  file: string,
+  load: () => T | undefined,
+): T | undefined {
+  const stamp = commandIdentity(file);
+  if (stamp === undefined) {
+    return;
   }
+  const cached = previous?.get(file);
+  if (cached?.stamp === stamp) {
+    next.set(file, cached);
+    return cached.value;
+  }
+  const value = load();
+  if (value !== undefined && commandIdentity(file) === stamp) {
+    // Projected strings may be slices of a large JSON chunk containing prompts or billing data.
+    next.set(file, { stamp, value: structuredClone(value) });
+  }
+  return value;
+}
+
+// Only for inventory: the process and telemetry readers accept Launch, but need no prompt,
+// standing rules, owner transcript, reviewer configuration or unknown extension fields.
+function inventoryLaunch(launch: Launch): Launch {
+  return {
+    version: launch.version,
+    id: launch.id,
+    rootId: launch.rootId,
+    owner: launch.owner,
+    cwd: launch.cwd,
+    agentDir: launch.agentDir,
+    sdk: launch.sdk,
+    entry: launch.entry,
+    sessionFile: launch.sessionFile,
+    sessionId: launch.sessionId,
+    context: launch.context,
+    provider: launch.provider,
+    model: launch.model,
+    thinking: launch.thinking,
+    trusted: launch.trusted,
+    createdAt: launch.createdAt,
+    prompt: "",
+    ...(launch.name === undefined ? {} : { name: launch.name.slice(0, 256) }),
+    ...(launch.predecessor === undefined ? {} : { predecessor: launch.predecessor }),
+    ...(launch.readOnly === true ? { readOnly: true } : {}),
+    ...(launch.persistent === true ? { persistent: true } : {}),
+  };
+}
+
+function inventoryResult(result: Result | undefined): Result | undefined {
+  if (!result) {
+    return;
+  }
+  const { id, owner, status, endedAt, error, telemetry } = result;
+  return {
+    id,
+    owner,
+    status,
+    endedAt,
+    ...(error === undefined ? {} : { error: error.slice(0, 2048) }),
+    ...(telemetry === undefined ? {} : { telemetry }),
+  };
+}
+
+const launches = inventoryFiles<Launch>();
+const results = inventoryFiles<Result>();
+const commands = inventoryFiles<Static<typeof commandMetadataSchema>>();
+const admissions = inventoryFiles<Static<typeof admissionSchema>>();
+
+export interface InventoryReader {
+  readonly scope: object;
+  readonly launch: (id: string) => Launch | undefined;
+  readonly result: (id: string, load: () => Result | undefined) => Result | undefined;
+  readonly command: typeof readCommandMetadata;
+  readonly admission: typeof readAdmission;
+}
+
+export function inventoryReader(scope: object, base: string, owner: string): InventoryReader {
+  const launchFile = launches(scope);
+  const resultFile = results(scope);
+  const command = commands(scope);
+  const admission = admissions(scope);
+  return {
+    scope,
+    launch(id: string) {
+      // Directory entries can include unrelated folders. Check membership before parsing the ID.
+      const file = path.join(base, id, "launch.json");
+      const launch = launchFile(file, () => inventoryLaunch(savedLaunch(base, id, owner)));
+      if (!launch && !fs.lstatSync(file, { throwIfNoEntry: false })) {
+        return;
+      }
+      if (!launch || launch.owner !== owner) {
+        throw new Error("Missing saved launch or foreign run owner.");
+      }
+      return launch;
+    },
+    result(id: string, load: () => Result | undefined) {
+      const file = path.join(runDirectory(base, id), "result.json");
+      const result = resultFile(file, () => inventoryResult(load()));
+      if (result && result.owner !== owner) {
+        throw new Error("Foreign canonical result identity.");
+      }
+      return result?.telemetry ? { ...result, telemetry: { ...result.telemetry } } : result;
+    },
+    command(file: string) {
+      return command(file, () => readCommandMetadata(file));
+    },
+    admission(file: string) {
+      return admission(file, () => {
+        const value = readAdmission(file);
+        if (!value) {
+          return;
+        }
+        const { id, action, at, state } = value;
+        return { id, action, at, ...(state === undefined ? {} : { state }) };
+      });
+    },
+  };
 }
 
 export function enqueue(
@@ -390,15 +538,17 @@ export function enqueue(
 }
 
 export function list(base: string): string[] {
+  return runDirectories(base).filter(
+    (id) =>
+      fs.lstatSync(path.join(base, id, "launch.json"), { throwIfNoEntry: false }) !== undefined,
+  );
+}
+
+export function runDirectories(base: string): string[] {
   try {
     return fs
       .readdirSync(base, { withFileTypes: true })
-      .filter(
-        (e) =>
-          e.isDirectory() &&
-          fs.lstatSync(path.join(base, e.name, "launch.json"), { throwIfNoEntry: false }) !==
-            undefined,
-      )
+      .filter((e) => e.isDirectory())
       .map((e) => e.name);
   } catch (error) {
     if (missing(error)) {

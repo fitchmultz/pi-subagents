@@ -98,10 +98,10 @@ export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): 
 }
 
 const PROMPT_SECTION = [
-  "Overseer mode is active. Discuss architecture, verify existing language and package primitives before delegating, and keep direct edits to small scripts or surgical fixes.",
+  "Overseer: discuss architecture and check language/package primitives before delegating. Edit directly only for small scripts or surgical fixes.",
   "Spawn independent assignments as parallel children in one batch. Continue the same child for follow-ups. Prefer isolated worktrees for edits.",
-  "The Overseer reviewer checks irreversible shell commands before they run and can block conflicts with owner instructions or standing rules. Delegation, steering and Intercom reviews run asynchronously and send non-blocking heads-ups.",
-  'Children review changes before shipping and can pause for findings, repeated tool errors or configured structural checkpoints. Answer the exact pause with agent_runs({ action: "continue", id, checkpointId }): omit prompt to approve or add prompt to steer and require another review. Use action: "stop" to stop the run.',
+  "Review can block irreversible commands that conflict with owner instructions or standing rules. Delegation, steering and Intercom reviews are asynchronous.",
+  'Children pause for review findings, repeated tool errors or configured structural checkpoints. Use agent_runs({ action: "continue", id, checkpointId }) with the active ID: omit prompt to approve, add prompt to steer and require re-review. Stop with action: "stop".',
 ].join("\n");
 
 export interface OverseerState {
