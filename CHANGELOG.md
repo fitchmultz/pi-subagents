@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.131 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: optimize child launch, run inventory, receipts, and Intercom efficiency (#613) ([082472e](https://github.com/fitchmultz/pi-subagents/commit/082472e4ad9d4632b731d566bfa86d170af6b16f))
+
+### What's Changed
+
+- perf: optimize child launch, run inventory, receipts, and Intercom efficiency by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/613
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.130...v0.52.131
+
 ## 0.52.130 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
