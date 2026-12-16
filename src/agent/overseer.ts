@@ -91,7 +91,7 @@ export function writeGlobalOverseerEnabled(agentDir: string, enabled: boolean | 
     version: 1 as const,
     ...(enabled === undefined ? {} : { enabled }),
     updatedAt: now,
-    history: history.slice(-64),
+    history,
   });
 }
 
@@ -291,12 +291,6 @@ function savedOwnerBaseline(
   }
 }
 
-function sessionCreatedAt(sessionManager: ExtensionContext["sessionManager"]): number {
-  const getHeader: unknown = Reflect.get(sessionManager, "getHeader");
-  const header = typeof getHeader === "function" ? sessionManager.getHeader() : null;
-  return Date.parse(header?.timestamp ?? "");
-}
-
 function initialGlobalEnabled(
   ctx: ExtensionContext,
   sessionId: string,
@@ -312,7 +306,7 @@ function initialGlobalEnabled(
   if (saved !== undefined) {
     return saved.enabled;
   }
-  const createdAt = sessionCreatedAt(ctx.sessionManager);
+  const createdAt = Date.parse(ctx.sessionManager.getHeader()?.timestamp ?? "");
   if (!restored && event.reason === "startup") {
     return startupGlobalEnabled(agentDir, createdAt);
   }
@@ -332,12 +326,6 @@ function sessionDefaults(
   let globalEnabled = sessionBaselines.get(sessionId);
   if (!sessionBaselines.has(sessionId) && event !== "tree") {
     globalEnabled = initialGlobalEnabled(ctx, sessionId, event);
-    if (sessionBaselines.size >= 256) {
-      const oldest = sessionBaselines.keys().next();
-      if (oldest.done !== true) {
-        sessionBaselines.delete(oldest.value);
-      }
-    }
     sessionBaselines.set(sessionId, globalEnabled);
   }
   return {

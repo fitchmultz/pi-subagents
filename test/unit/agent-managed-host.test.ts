@@ -91,6 +91,7 @@ async function worker(
     sessionManager: {
       getSessionId: () => sessionId,
       getSessionFile: () => sessionFile,
+      getHeader: () => null,
       getBranch: () => [],
       getLeafId: () => null,
     },

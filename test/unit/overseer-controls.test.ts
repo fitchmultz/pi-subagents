@@ -22,6 +22,7 @@ import {
 } from "../../src/agent/contracts.ts";
 import { deliver, notifications, settle } from "../../src/agent/notifications.ts";
 import {
+  OVERSEER_GLOBAL_STATE_FILE,
   OverseerController,
   overseerFromSettings,
   readGlobalOverseerEnabled,
@@ -135,16 +136,15 @@ nodeTest("global history resolves the default at session creation, including aft
   assert.equal(readGlobalOverseerEnabledAt(agentDir, 3001), undefined);
 });
 
-nodeTest("reset keeps the last 64 global changes including the reset itself", (t) => {
+nodeTest("reset appends to full global history without evicting earlier toggles", (t) => {
   const { agentDir, file } = isolatedProfile(t);
-  const history = Array.from({ length: 64 }, (_, i) => ({ at: i + 1, enabled: i % 2 === 0 }));
-  write(file, { version: 1, enabled: false, updatedAt: 64, history });
-  t.mock.timers.enable({ apis: ["Date"], now: 65 });
+  const history = Array.from({ length: 65 }, (_, i) => ({ at: i + 1, enabled: i % 2 === 0 }));
+  write(file, { version: 1, enabled: false, updatedAt: 65, history });
+  t.mock.timers.enable({ apis: ["Date"], now: 66 });
   writeGlobalOverseerEnabled(agentDir, undefined);
-  assert.deepEqual(record(readJson(file)).history, [
-    ...history.slice(1),
-    { at: 65, enabled: null },
-  ]);
+  assert.deepEqual(record(readJson(file)).history, [...history, { at: 66, enabled: null }]);
+  assert.equal(readGlobalOverseerEnabledAt(agentDir, 1), true);
+  assert.equal(readGlobalOverseerEnabledAt(agentDir, 66), undefined);
 });
 
 async function startController(
@@ -286,13 +286,17 @@ function durableOwner(agentDir: string) {
   return { manager, base };
 }
 
-function evictGlobalHistory(t: TestContext, agentDir: string, initial: boolean) {
+function clearGlobalHistory(t: TestContext, agentDir: string, next: boolean) {
   const before = Date.now();
-  for (let i = 0; i < 65; i++) {
-    t.mock.timers.tick(1);
-    writeGlobalOverseerEnabled(agentDir, i % 2 === 0 ? !initial : initial);
-  }
-  assert.equal(readGlobalOverseerEnabled(agentDir), !initial);
+  t.mock.timers.tick(10);
+  // Replace global state without historical entries so only a persisted owner
+  // baseline can distinguish the session's original global default.
+  write(path.join(agentDir, OVERSEER_GLOBAL_STATE_FILE), {
+    version: 1,
+    enabled: next,
+    updatedAt: Date.now(),
+  });
+  assert.equal(readGlobalOverseerEnabled(agentDir), next);
   assert.equal(readGlobalOverseerEnabledAt(agentDir, before), undefined);
 }
 
@@ -360,10 +364,10 @@ for (const [label, event] of [
       const settingsOff = journal(undefined, { enabled: true, baselineGlobalEnabled: null });
       const savedOff = journal(false, { enabled: true, baselineGlobalEnabled: false });
       const savedOn = journal(true, { enabled: false, baselineGlobalEnabled: true });
-      evictGlobalHistory(t, agentDir, true);
+      clearGlobalHistory(t, agentDir, false);
       await savedOn(false, true);
       await settingsOn(true, true);
-      writeGlobalOverseerEnabled(agentDir, true);
+      clearGlobalHistory(t, agentDir, true);
       await savedOff(true, false);
       await settingsOff(false, false);
     },
@@ -371,7 +375,7 @@ for (const [label, event] of [
 }
 
 nodeTest(
-  "cold resume keeps /overseer off on its branch but /tree restores on after global history eviction",
+  "cold resume keeps /overseer off on its branch but /tree restores on even without global history",
   async (t) => {
     const { agentDir } = isolatedProfile(t);
     t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
@@ -389,7 +393,7 @@ nodeTest(
     const stateFile = path.join(base, "overseer.json");
     assert.equal(record(readJson(stateFile)).baselineGlobalEnabled, true);
 
-    evictGlobalHistory(t, agentDir, true);
+    clearGlobalHistory(t, agentDir, false);
     const file = manager.getSessionFile();
     assert.ok(file !== undefined);
     // Discard only this fixture's process-local entry. The new controller must
@@ -414,7 +418,7 @@ nodeTest(
 );
 
 nodeTest(
-  "a fresh default-judge owner persists global off across history eviction without branch commands",
+  "a fresh default-judge owner persists global off even without global history or branch commands",
   async (t) => {
     const { agentDir } = isolatedProfile(t);
     t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
@@ -432,8 +436,7 @@ nodeTest(
     const file = manager.getSessionFile();
     assert.ok(file !== undefined);
 
-    evictGlobalHistory(t, agentDir, false);
-    writeGlobalOverseerEnabled(agentDir, true);
+    clearGlobalHistory(t, agentDir, true);
     const baselines: unknown = Reflect.get(
       globalThis,
       Symbol.for("pi-subagents.overseer-session-baseline"),
