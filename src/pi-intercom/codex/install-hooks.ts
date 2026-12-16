@@ -224,21 +224,39 @@ export async function checkCodexHooks(options: HookOptions = {}): Promise<void> 
 }
 
 async function rollback(options: {
+  readonly cause: unknown;
   readonly request: CodexRequest;
   readonly priorState: JsonObject;
   readonly wroteHooks: boolean;
   readonly wroteTrust: boolean;
   readonly restoreHooks: () => void;
 }): Promise<void> {
+  const failures: Error[] = [];
   if (options.wroteHooks) {
-    options.restoreHooks();
+    try {
+      options.restoreHooks();
+    } catch (error) {
+      failures.push(
+        new Error(`Failed to restore hooks.json: ${errorMessage(error)}`, { cause: error }),
+      );
+    }
   }
   if (options.wroteTrust) {
-    await options
-      .request("config/batchWrite", {
+    try {
+      await options.request("config/batchWrite", {
         edits: [{ keyPath: "hooks.state", mergeStrategy: "replace", value: options.priorState }],
-      })
-      .catch(() => undefined);
+      });
+    } catch (error) {
+      failures.push(
+        new Error(`Failed to restore Codex hooks.state: ${errorMessage(error)}`, { cause: error }),
+      );
+    }
+  }
+  if (failures.length > 0) {
+    throw new AggregateError(
+      [options.cause, ...failures],
+      `${errorMessage(options.cause)}; rollback failed: ${failures.map(errorMessage).join("; ")}`,
+    );
   }
 }
 
@@ -280,6 +298,7 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
       }
     } catch (error) {
       await rollback({
+        cause: error,
         request,
         priorState,
         wroteHooks: hooksChanged,

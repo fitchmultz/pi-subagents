@@ -127,6 +127,9 @@ function rpc(method, params) {
   }
   if (method !== 'config/batchWrite') throw new Error(method);
   for (const {keyPath,mergeStrategy,value} of params.edits) {
+    if (keyPath === 'hooks.state' && mergeStrategy === 'replace' && flag('fail-rollback')) {
+      throw new Error('rollback write rejected');
+    }
     if (keyPath === 'features.hooks') user.features.hooks = value;
     else if (keyPath === 'hooks.state' && mergeStrategy === 'upsert') Object.assign(user.hooks.state, value);
     else if (keyPath === 'hooks.state' && mergeStrategy === 'replace') user.hooks.state = value;
@@ -281,6 +284,20 @@ for (const existing of [true, false]) {
     },
   );
 }
+
+nodeTest("Failed hooks.state rollback surfaces both errors via AggregateError", async (t) => {
+  const { home, options } = fakeCodex(t);
+  await installCodexHooks({ ...options, hookCommand: "node /old/pi-intercom/codex/hook-cli.js" });
+  writeFileSync(join(home, "reject-trust"), "");
+  writeFileSync(join(home, "fail-rollback"), "");
+  await assert.rejects(installCodexHooks(options), (error: unknown) => {
+    assert.ok(error instanceof AggregateError);
+    assert.equal(error.errors.length, 2);
+    assert.match(error.message, /post-write verification failed/);
+    assert.match(error.message, /Failed to restore Codex hooks\.state/);
+    return true;
+  });
+});
 
 nodeTest(
   "Codex verification rejects warnings, disabled features, missing and untrusted hooks, and explicit missing binaries",
