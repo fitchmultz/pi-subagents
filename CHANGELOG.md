@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## 0.52.133 - 2026-12-16
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.132 from 2a43f57f97cc30ea7f55d89caf9356de2fad9813. Includes all changes since v0.52.130; the original release records remain unchanged.
+
+- fix(ci): run npm publish after covered release qualification (#616) ([1de607c](https://github.com/fitchmultz/pi-subagents/commit/1de607c33a9e85f53af900333093c5d537fd3bcb))
+
+### What's Changed
+
+- perf: optimize child launch, run inventory, receipts, and Intercom efficiency by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/613
+- fix: resolve CI flakes, drop pre-0.52.130 compat, and streamline CI/integration suite by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/615
+- fix(ci): run npm publish after covered release qualification by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/616
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.130...v0.52.133
+
 ## 0.52.132 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
