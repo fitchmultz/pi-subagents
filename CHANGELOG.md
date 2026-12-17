@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.146 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Skip identical Overseer retries when Responses rejects an oversized input field (#629) ([9b34917](https://github.com/fitchmultz/pi-subagents/commit/9b34917ca6fb86b5c1ebc7b7711e164b928a215b))
+
+### What's Changed
+
+- Skip identical Overseer retries for oversized Responses input fields by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/629
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.145...v0.52.146
+
 ## 0.52.145 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
