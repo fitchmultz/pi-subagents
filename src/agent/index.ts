@@ -22,6 +22,7 @@ import { isChild, errorText, managedHost, preloadSDK, shutdownMode } from "./hos
 import { serveParked } from "./parking.ts";
 import type { Attachment, Launch } from "./contracts.ts";
 import { ownIdentity } from "./process.ts";
+import { RunnerStandby } from "./actor-spawn.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
 import { ownerDirectory } from "./storage.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
@@ -93,6 +94,7 @@ class AgentRuntime {
   private unsubscribeDeferredInventory: (() => void) | undefined;
   private warmup: NodeJS.Immediate | undefined;
   private readonly shutdown = new AbortController();
+  private readonly standby = new RunnerStandby();
   private readonly child = isChild();
   private readonly pi: ExtensionAPI;
   private readonly overseer: OverseerController;
@@ -385,6 +387,7 @@ class AgentRuntime {
     this.clearDeferredInventory();
     clearImmediate(this.warmup);
     this.warmup = undefined;
+    this.standby.close();
     this.reporter.shutdown();
     this.completion?.close();
     this.shutdown.abort();
@@ -452,6 +455,7 @@ class AgentRuntime {
     this.overseer.syncLiveContext(context);
     return executeOwnerDelegate({
       base: this.base,
+      standby: this.standby,
       shutdown: this.shutdown.signal,
       signal,
       ctx: this.ctx,

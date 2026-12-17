@@ -146,20 +146,38 @@ export function scanJournal(
   }
 }
 
+function fullRecord(source: string): UnknownRecord {
+  let value: unknown;
+  try {
+    value = JSON.parse(source);
+  } catch {
+    // Do not expose the input excerpt JSON.parse includes in diagnostics.
+    throw new SyntaxError("Invalid JSON record");
+  }
+  if (!isRecord(value)) {
+    throw new SyntaxError("Owner records must be objects");
+  }
+  return value;
+}
+
 /** Compact owner reads never hydrate transcript arrays or historical output strings. */
-export function readJsonProjection(file: string, select: Projection): UnknownRecord {
+export function readJsonProjection(file: string, select?: Projection): UnknownRecord {
   // ponytail: selected frozen schemas and acceptance values fit their consumer's
   // heap, including arbitrary property names; discarded owner messages do not.
   const fd = fs.openSync(file, "r");
   const decoder = new TextDecoder("utf8", { fatal: true });
-  const projection = new JsonProjection(select, undefined, () => Infinity);
   try {
     const end = fs.fstatSync(fd).size;
     const bytes = Buffer.allocUnsafe(Math.min(64 * 1024, end));
+    const projection = new JsonProjection(select ?? (() => true), undefined, () => Infinity);
     for (let offset = 0; offset < end;) {
       const count = fs.readSync(fd, bytes, 0, Math.min(bytes.length, end - offset), offset);
       if (count === 0) {
         throw new Error("JSON file truncated while reading");
+      }
+      if (select === undefined && count === end) {
+        // A complete single-frame record needs neither projection nor streaming.
+        return fullRecord(decoder.decode(bytes));
       }
       projection.write(decoder.decode(bytes.subarray(0, count), { stream: true }));
       offset += count;

@@ -29,7 +29,7 @@ export function missing(error: unknown): boolean {
 export function read<T>(
   file: string,
   schema: Schema<T> | Validator<T>,
-  select: Projection = () => true,
+  select?: Projection,
 ): T | undefined {
   let value: unknown;
   try {
@@ -377,8 +377,9 @@ type FileReader<T> = (file: string, load: () => T | undefined) => T | undefined;
 
 // Each attachment retains only successful, stable reads visited in the current listing.
 // A fresh map also prevents an overlapping or detached listing from repopulating a new one.
-export function inventoryFiles<T>(): (scope: object) => FileReader<T> {
-  const caches = new WeakMap<object, FileFacts<T>>();
+export function inventoryFiles<T>(
+  caches = new WeakMap<object, FileFacts<T>>(),
+): (scope: object) => FileReader<T> {
   return (scope) => {
     const previous = caches.get(scope);
     const next: FileFacts<T> = new Map();
@@ -458,9 +459,18 @@ const launches = inventoryFiles<Launch>();
 const results = inventoryFiles<Result>();
 const commands = inventoryFiles<Static<typeof commandMetadataSchema>>();
 const admissions = inventoryFiles<Static<typeof admissionSchema>>();
+const membership = new WeakMap<object, FileFacts<readonly string[]>>();
+const directories = inventoryFiles(membership);
+
+/** Local publications also invalidate membership on coarse-timestamp filesystems. */
+export function invalidateInventoryMembership(scope: object): void {
+  membership.delete(scope);
+}
 
 export interface InventoryReader {
   readonly scope: object;
+  readonly ids: readonly string[];
+  readonly commandNames: (directory: string) => readonly string[];
   readonly launch: (id: string) => Launch | undefined;
   readonly result: (id: string, load: () => Result | undefined) => Result | undefined;
   readonly command: typeof readCommandMetadata;
@@ -472,8 +482,13 @@ export function inventoryReader(scope: object, base: string, owner: string): Inv
   const resultFile = results(scope);
   const command = commands(scope);
   const admission = admissions(scope);
+  const directory = directories(scope);
   return {
     scope,
+    // Directory stamps prove membership only. An in-place edit (or a file
+    // replaced inside a run) never changes the owner's directory stamp.
+    ids: directory(base, () => runDirectories(base)) ?? [],
+    commandNames: (dir) => directory(dir, () => fs.readdirSync(dir)) ?? [],
     launch(id: string) {
       // Directory entries can include unrelated folders. Check membership before parsing the ID.
       const file = path.join(base, id, "launch.json");

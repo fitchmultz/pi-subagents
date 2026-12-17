@@ -1,6 +1,8 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import childProcess, { type ChildProcess, type ForkOptions } from "node:child_process";
 import * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -15,6 +17,102 @@ import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { json, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { dead, until } from "../support/single-agent-runtime.ts";
+
+nodeTest(
+  "a standby binds one launch only, then shutdown retires its unassigned replacement",
+  async (t) => {
+    const cwd = text(process.env.HOME);
+    const agentDir = getPiAgentDir();
+    const marker = path.join(cwd, "child-factories");
+    const extensions = path.join(agentDir, "extensions");
+    fs.mkdirSync(extensions, { recursive: true });
+    const file = path.join(extensions, "standby.js");
+    fs.writeFileSync(
+      file,
+      `
+import fs from "node:fs";
+import { fauxProvider, fauxAssistantMessage } from "@earendil-works/pi-ai";
+export default function fixture(pi) {
+  fs.appendFileSync(${JSON.stringify(marker)}, JSON.stringify([process.pid, process.cwd(), process.env.PI_CODING_AGENT_DIR, process.env.PI_INTERCOM_PARENT_SESSION_ID]) + "\\n");
+  const model = fauxProvider();
+  model.setResponses([fauxAssistantMessage("assigned")]);
+  pi.registerProvider(model.provider);
+}`,
+    );
+    t.after(() => fs.rmSync(file, { force: true }));
+    const workers: ChildProcess[] = [];
+    const fork = childProcess.fork;
+    const observed = t.mock.method(
+      childProcess,
+      "fork",
+      (entry: string | URL, args: readonly string[], options: ForkOptions) => {
+        const child = fork(entry, args, options);
+        if (args.includes("--standby")) {
+          child.once("message", (message: unknown) => {
+            if (message === "ready") {
+              workers.push(child);
+            }
+          });
+        }
+        return child;
+      },
+    );
+    syncBuiltinESMExports();
+    t.after(() => {
+      observed.mock.restore();
+      syncBuiltinESMExports();
+    });
+    const manager = SessionManager.create(cwd, path.join(agentDir, "sessions"));
+    const native = await createNativeSessionFixture({
+      cwd,
+      agentDir,
+      sessionManager: manager,
+      configure: agents,
+    });
+    const owner = manager.getSessionId();
+    const base = ownerDirectory(agentDir, owner);
+    try {
+      const delegate = native.session.agent.state.tools.find((entry) => entry.name === "delegate");
+      assert.ok(delegate);
+      // Non-delegating sessions pay zero standby RSS; the first delegation warms a spare for follow-ups.
+      assert.equal(workers.length, 0);
+      const firstReceipt = await delegate.execute("cold", { prompt: "First", readOnly: true });
+      const firstId = text(json(textAt(firstReceipt.content)).id);
+      await until(
+        () => fs.existsSync(path.join(base, firstId, "result.json")),
+        "initial cold completion",
+      );
+      await until(() => workers.length === 1, "unassigned SDK worker ready after first delegation");
+      fs.rmSync(marker, { force: true });
+      const receipt = await delegate.execute("warm", { prompt: "Start", readOnly: true });
+      const id = text(json(textAt(receipt.content)).id);
+      const current = actor(base, launchAt(base, id, owner));
+      assert.ok(current);
+      assert.equal(current.pid, workers[0]?.pid);
+      await until(
+        () => fs.existsSync(path.join(base, id, "result.json")),
+        "assigned native completion",
+      );
+      assert.equal(
+        json(fs.readFileSync(path.join(base, id, "result.json"), "utf8")).status,
+        "completed",
+      );
+      await until(() => workers.length === 2, "standby replenished");
+      assert.notEqual(workers[1]?.pid, current.pid);
+      assert.equal(
+        fs.readFileSync(marker, "utf8").trim(),
+        JSON.stringify([current.pid, fs.realpathSync(cwd), agentDir, owner]),
+      );
+    } finally {
+      await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      await native.dispose();
+    }
+    await until(
+      () => workers.every((child) => child.exitCode !== null || child.signalCode !== null),
+      "assigned and idle workers exited",
+    );
+  },
+);
 
 nodeTest(
   "cross-directory delegation validates and executes the target provider in one runner",

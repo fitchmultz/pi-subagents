@@ -615,10 +615,10 @@ export class OverseerSentinel {
     reviews: readonly WorktreeReview[],
   ): Promise<void> {
     const steers = current.steers;
-    for (const review of reviews) {
+    for (const [index, review] of reviews.entries()) {
       review.checkout.turnsSinceAttempt += 1;
       await this.checkTurnDelta(launch, session, review);
-      if (current.steers !== steers || !this.canReview(launch)) {
+      if (current.steers !== steers || (index + 1 < reviews.length && !this.canReview(launch))) {
         return;
       }
     }

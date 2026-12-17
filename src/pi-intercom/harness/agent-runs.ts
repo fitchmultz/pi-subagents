@@ -30,7 +30,7 @@ import {
   executeOwnerRuns,
   releaseOwnerAttachment,
 } from "../../agent/run-controls.ts";
-import { ownerDirectory, read, write } from "../../agent/storage.ts";
+import { invalidateInventoryMembership, ownerDirectory, read, write } from "../../agent/storage.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { renderInventory, type ToolReply } from "../../agent/view.ts";
 import { pathStamp } from "../../agent/wake.ts";
@@ -411,7 +411,10 @@ export class ExternalAgentOwner {
     }
     publishAttachment(this.base, ownIdentity(), nextGeneration, false);
     this.generation = nextGeneration;
-    this.unsubscribeInventory = subscribeInventory(this.base, () => this.wake());
+    this.unsubscribeInventory = subscribeInventory(this.base, () => {
+      invalidateInventoryMembership(this.shutdown.signal);
+      this.wake();
+    });
     this.schedule.pollIn();
   }
 

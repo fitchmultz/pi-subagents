@@ -28,7 +28,7 @@ import {
 } from "./storage.ts";
 import { published } from "./notifications.ts";
 import { completionReceipts } from "./receipts.ts";
-import { exitReceipt, generation } from "./generation.ts";
+import { exitReceipt, stoppingGeneration } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
 import {
   accountingState,
@@ -206,7 +206,7 @@ function processView(
   const exit = identity ? exitReceipt(identity.directory, identity) : undefined;
   const live =
     identity !== undefined && exit === undefined && observedLive(identity, options.observed?.live);
-  const stopping = live && generation(identity.directory, identity).stopping;
+  const stopping = live && stoppingGeneration(identity.directory, identity.token);
   return {
     live,
     state: processState({ base, launch, result, live, stopping, loaded: options.loaded }),
@@ -249,18 +249,17 @@ function guidanceView(
   base: string,
   rootId: string,
   launches: readonly Launch[],
-  reader: Pick<InventoryReader, "command" | "admission"> = {
+  reader: Pick<InventoryReader, "command" | "admission" | "commandNames"> = {
     command: readCommandMetadata,
     admission: readAdmission,
+    commandNames: (dir) => (fs.existsSync(dir) ? fs.readdirSync(dir) : []),
   },
 ): Map<string, Guidance[]> {
   const runs = new Map<string, Guidance[]>(launches.map((launch) => [launch.id, []]));
   const directory = runDirectory(base, rootId);
   const dir = path.join(directory, "commands");
-  if (!fs.existsSync(dir)) {
-    return runs;
-  }
-  fs.readdirSync(dir)
+  reader
+    .commandNames(dir)
     .filter((file) => file.endsWith(".json"))
     .forEach((file) => {
       const command = reader.command(path.join(dir, file));
@@ -300,7 +299,9 @@ function processObserver(base: string, loaded: ReadonlyMap<string, Launch>, scop
         return { live: false, state: "exited" as const, exit: { ...exit }, exitKnown: true };
       }
     }
-    const live = identity !== undefined && (await observeAlive([identity]))[0] === true;
+    const live =
+      identity !== undefined &&
+      (localActorAlive(identity) ?? (await observeAlive([identity]))[0] === true);
     return processView(base, root, undefined, { observed: { identity, live }, loaded });
   };
   return (launch: Launch) => {
@@ -771,16 +772,33 @@ function outputText(id: string, page: RunView["output"], offset = 0): string {
   return `\n${page.text}${more}`;
 }
 
+function inspectionMetadata(
+  base: string,
+  launch: Launch,
+  ctx: ExtensionContext | undefined,
+  scanCompletions?: () => void,
+) {
+  const result = readResult(base, launch);
+  const process = processView(base, launch, result);
+  // A live run with no result cannot have a completion to publish. The native
+  // coordinator already watches siblings, so inspecting it needn't rescan them.
+  if (!ctx || result !== undefined || !process.live) {
+    scanCompletions?.();
+  }
+  return metadata(base, launch, result, {
+    process,
+    nativeReceipt: ctx && published(ctx, launch),
+    guidance: guidanceView(base, launch.rootId, [launch]).get(launch.id) ?? [],
+  });
+}
+
 export function renderInspection(
   base: string,
   launch: Launch,
   ctx?: ExtensionContext,
-  input: Pick<RunsInput, "offset" | "length"> = {},
+  input: Pick<RunsInput, "offset" | "length"> & { scanCompletions?: () => void } = {},
 ): ToolReply {
-  const view = metadata(base, launch, readResult(base, launch), {
-    nativeReceipt: ctx && published(ctx, launch),
-    guidance: guidanceView(base, launch.rootId, [launch]).get(launch.id) ?? [],
-  });
+  const view = inspectionMetadata(base, launch, ctx, input.scanCompletions);
   const judge = inspectJudgeCheckpoints(base, launch.id, utc);
   const details: RunView = {
     ...view,

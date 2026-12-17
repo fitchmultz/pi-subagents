@@ -8,6 +8,7 @@ import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
 import { subscribeInventory } from "./inventory-events.ts";
+import { invalidateInventoryMembership } from "./storage.ts";
 import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
@@ -43,6 +44,7 @@ export class CompletionCoordinator {
   start(binding: AttachmentBinding): void {
     this.binding = binding;
     this.unsubscribeInventory = subscribeInventory(binding.base, (runId) => {
+      invalidateInventoryMembership(binding);
       if (runId !== undefined) {
         this.observer?.prioritize(runId);
       }

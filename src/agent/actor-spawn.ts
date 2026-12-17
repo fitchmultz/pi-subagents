@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ChildProcess, fork, spawn } from "node:child_process";
 import { Socket } from "node:net";
+import { isDeepStrictEqual } from "node:util";
 import {
   readChildProcessIdentity,
   readProcessClock,
@@ -10,8 +11,8 @@ import {
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { attachmentSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { assertSpawnCwd } from "./cwd.ts";
-import { conversation, read, write } from "./storage.ts";
-import { errorText, tryAvailableSDKRoot } from "./host.ts";
+import { commandIdentity, conversation, read, write } from "./storage.ts";
+import { errorText, packageRoot, tryAvailableSDKRoot } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 
 type ActorKey = Pick<ProcessIdentity, "token" | "pid"> & { readonly directory: string };
@@ -48,9 +49,7 @@ export function signalLocalActor(identity: ActorKey, signal: NodeJS.Signals): bo
   return child && child.exitCode === null && child.signalCode === null && child.kill(signal);
 }
 
-export function childEnvironment(
-  launch: Pick<Launch, "sdk" | "agentDir" | "owner">,
-): NodeJS.ProcessEnv {
+function runtimeEnvironment(sdk: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (
@@ -60,12 +59,163 @@ export function childEnvironment(
       delete env[key];
     }
   }
-  return Object.assign(env, {
-    PI_PACKAGE_DIR: tryAvailableSDKRoot(launch.sdk) ?? launch.sdk,
+  delete env.PI_CODING_AGENT_DIR;
+  delete env.PI_INTERCOM_ROOT_SESSION_ID;
+  delete env.PI_INTERCOM_PARENT_SESSION_ID;
+  env.PI_PACKAGE_DIR = tryAvailableSDKRoot(sdk) ?? sdk;
+  return env;
+}
+
+export function childEnvironment(
+  launch: Pick<Launch, "sdk" | "agentDir" | "owner">,
+): NodeJS.ProcessEnv {
+  return Object.assign(runtimeEnvironment(launch.sdk), {
     PI_CODING_AGENT_DIR: launch.agentDir,
     PI_INTERCOM_ROOT_SESSION_ID: launch.owner,
     PI_INTERCOM_PARENT_SESSION_ID: launch.owner,
   });
+}
+
+// fd 3 remains reserved for the owner's lifetime pipe after IPC is detached.
+function forkRunner(cwd: string, env: NodeJS.ProcessEnv, args: string[] = []): ChildProcess {
+  return fork(resolveRuntimeModulePath(import.meta.url, "./runner"), args, {
+    cwd,
+    env,
+    detached: true,
+    execArgv: [],
+    stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
+  });
+}
+
+interface Standby {
+  readonly child: ChildProcess;
+  readonly env: NodeJS.ProcessEnv;
+  readonly runtime: string;
+  readonly timer: NodeJS.Timeout;
+  ready: boolean;
+}
+
+// A CLI upgrade can replace Node or repoint an installed SDK while Pi stays open.
+function runtimeIdentity(sdk: string): string {
+  return JSON.stringify([
+    process.execPath,
+    commandIdentity(process.execPath),
+    sdk,
+    commandIdentity(path.join(sdk, "package.json")),
+    commandIdentity(resolveRuntimeModulePath(import.meta.url, "./runner")),
+  ]);
+}
+
+/** One unassigned SDK process per main. Never return an assigned worker to the pool. */
+export class RunnerStandby {
+  private idle: Standby | undefined;
+  private refill: NodeJS.Immediate | undefined;
+
+  warm(): void {
+    if (this.idle) {
+      return;
+    }
+    try {
+      const sdk = fs.realpathSync(packageRoot());
+      const env = runtimeEnvironment(sdk);
+      const runtime = runtimeIdentity(sdk);
+      const child = forkRunner(sdk, env, ["--standby"]);
+      const slot: Standby = {
+        child,
+        env,
+        runtime,
+        ready: false,
+        // Match Codemode's 45s standby worker idle TTL so active delegation bursts reuse it without holding idle RAM.
+        timer: setTimeout(() => this.close(), 45_000).unref(),
+      };
+      this.idle = slot;
+      const release = () => {
+        if (this.idle === slot) {
+          clearTimeout(slot.timer);
+          this.idle = undefined;
+        }
+      };
+      child.once("error", release);
+      child.once("exit", release);
+      child.once("message", (message: unknown) => {
+        slot.ready = message === "ready";
+      });
+      const control = child.stdio[3];
+      if (control instanceof Socket) {
+        control.unref();
+      }
+      child.channel?.unref();
+      child.unref();
+    } catch {
+      // Optional speculation must not prevent a real launch from reporting its own failure.
+    }
+  }
+
+  take(cwd: string, env: NodeJS.ProcessEnv): ChildProcess | undefined {
+    const slot = this.idle;
+    if (!slot) {
+      this.replenish();
+      return;
+    }
+    const {
+      PI_CODING_AGENT_DIR: agentDir,
+      PI_INTERCOM_PARENT_SESSION_ID: owner,
+      PI_INTERCOM_ROOT_SESSION_ID: root,
+      ...runtime
+    } = env;
+    if (!this.matches(slot, runtime)) {
+      this.close();
+      this.replenish();
+      return;
+    }
+    const { child } = slot;
+    if (!slot.ready || !child.connected || child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
+    clearTimeout(slot.timer);
+    this.idle = undefined;
+    this.replenish();
+    child.ref();
+    child.channel?.ref();
+    child.send({ cwd, agentDir, owner, root });
+    return child;
+  }
+
+  private matches(slot: Standby, env: NodeJS.ProcessEnv): boolean {
+    try {
+      if (env.PI_PACKAGE_DIR === undefined) {
+        return false;
+      }
+      const sdk = fs.realpathSync(env.PI_PACKAGE_DIR);
+      return (
+        runtimeIdentity(sdk) === slot.runtime &&
+        isDeepStrictEqual({ ...env, PI_PACKAGE_DIR: sdk }, slot.env)
+      );
+    } catch {
+      // The normal launcher can still select an available release after an update.
+      return false;
+    }
+  }
+
+  private replenish(): void {
+    this.refill ??= setImmediate(() => {
+      this.refill = undefined;
+      this.warm();
+    }).unref();
+  }
+
+  close(): void {
+    clearImmediate(this.refill);
+    this.refill = undefined;
+    const slot = this.idle;
+    if (slot) {
+      clearTimeout(slot.timer);
+      this.idle = undefined;
+      if (slot.child.connected) {
+        slot.child.disconnect();
+      }
+    }
+  }
 }
 
 // A request can share a shutdown signal with concurrent launches. Give each preparation
@@ -74,15 +224,18 @@ const preparations = new WeakMap<AbortSignal | Launch, RunnerPreparation>();
 
 export class RunnerPreparation {
   readonly signal: AbortSignal;
+  private readonly standby: RunnerStandby | undefined;
   private launch?: Launch;
   private worker: ChildProcess | undefined;
 
-  constructor(signal: AbortSignal) {
+  constructor(signal: AbortSignal, standby?: RunnerStandby) {
     this.signal = AbortSignal.any([signal]);
+    this.standby = standby;
     preparations.set(this.signal, this);
   }
 
   bind(launch: Launch): void {
+    this.worker ??= this.standby?.take(launch.cwd, childEnvironment(launch));
     if (this.worker) {
       this.launch = launch;
       preparations.set(launch, this);
@@ -98,18 +251,21 @@ export class RunnerPreparation {
     if (!preparation) {
       return undefined;
     }
-    // fd 3 remains reserved for the owner's lifetime pipe after IPC is detached.
-    preparation.worker = fork(resolveRuntimeModulePath(import.meta.url, "./runner"), {
-      cwd,
-      env,
-      detached: true,
-      execArgv: [],
-      stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
-    });
+    preparation.worker = preparation.standby?.take(cwd, env) ?? forkRunner(cwd, env);
     return preparation.worker;
   }
 
-  claim(dir: string, claim: LaunchClaim, control: string | undefined): SpawnOutcome {
+  claim(
+    authorization: {
+      readonly base: string;
+      readonly rootId: string;
+      readonly token: string;
+      readonly firstId: string;
+      readonly control: string | undefined;
+    },
+    dir: string,
+    claim: LaunchClaim,
+  ): SpawnOutcome {
     const child = this.worker;
     if (
       !child ||
@@ -120,18 +276,13 @@ export class RunnerPreparation {
     ) {
       throw saveSpawnFailure(dir, new Error("Validated child exited before authorization."));
     }
+    // Authorize atomically with claim.spawned() so a started actor still runs if process.json fails later.
     claim.spawned();
+    this.worker = undefined;
     child.on("error", (error) => saveSpawnFailure(dir, error));
-    return { kind: "spawned", child, pid: child.pid, control };
-  }
-
-  authorize(claim: object): void {
-    const child = this.worker;
-    if (child) {
-      child.send({ type: "authorize", ...claim });
-      this.worker = undefined;
-      child.disconnect();
-    }
+    child.send({ type: "authorize", ...authorization });
+    child.disconnect();
+    return { kind: "spawned", child, pid: child.pid };
   }
 
   discard(): void {
@@ -174,7 +325,6 @@ type SpawnOutcome =
       readonly kind: "spawned";
       readonly child: ChildProcess;
       readonly pid: number;
-      readonly control?: string | undefined;
     }
   | { readonly kind: "failed"; readonly failure: Promise<Error> };
 
@@ -195,7 +345,17 @@ function startRunner(
       : undefined;
   const candidate = preparations.get(launch);
   if (candidate) {
-    return candidate.claim(dir, claim, control);
+    return candidate.claim(
+      {
+        base,
+        rootId: launch.rootId,
+        token,
+        firstId: launch.id,
+        control,
+      },
+      dir,
+      claim,
+    );
   }
   const log = fs.openSync(path.join(dir, "runner.log"), "a", 0o600);
   let child: ChildProcess;
@@ -272,12 +432,5 @@ export async function spawnActor(
     identity: readChildProcessIdentity(pid) ?? "unverified",
     token,
     ...(clock !== undefined ? { clock } : {}),
-  });
-  preparations.get(launch)?.authorize({
-    base,
-    rootId: launch.rootId,
-    token,
-    firstId: launch.id,
-    control: outcome.control,
   });
 }

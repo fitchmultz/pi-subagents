@@ -69,6 +69,10 @@ function readyToken(dir: string): string | undefined {
   return read(path.join(dir, "ready.json"), readySchema)?.token;
 }
 
+export function stoppingGeneration(dir: string, token: string): boolean {
+  return fs.existsSync(path.join(dir, `stopping-${token}.json`));
+}
+
 export function generation(
   dir: string,
   identity: GenerationIdentity | undefined,
@@ -79,7 +83,7 @@ export function generation(
     token,
     ready: token !== undefined && lastReadyToken === token,
     parking: fs.existsSync(parkingMarker(dir)),
-    stopping: token !== undefined && fs.existsSync(path.join(dir, `stopping-${token}.json`)),
+    stopping: token !== undefined && stoppingGeneration(dir, token),
     exit: identity === undefined ? undefined : exitReceipt(dir, identity),
     parked: parkedAuthority(dir),
     parkedFile: parkedFile(dir),
