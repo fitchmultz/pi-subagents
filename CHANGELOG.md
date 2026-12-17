@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.140 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+
 - Overseer reviews committed changes after a clean linked worktree is removed without asking the parent to inspect a missing diff (PSA-273).
+
+<!-- npm-release:unreleased:end -->
+
+- Keep Overseer reviewing committed changes after clean linked worktree removal (#623) ([9b33558](https://github.com/fitchmultz/pi-subagents/commit/9b3355821ef2629129c4ee4cf222a43ef6ad2c6f))
+
+### What's Changed
+
+- Keep Overseer reviewing committed changes after clean linked worktree removal by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/623
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.139...v0.52.140
 
 ## 0.52.139 - 2026-12-17
 
