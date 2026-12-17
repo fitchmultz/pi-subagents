@@ -1,1 +1,0 @@
-- Overseer keeps recent check results with their PR and commit when several checks compete for space in a parent review.

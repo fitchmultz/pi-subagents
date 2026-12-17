@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.149 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+
+- Overseer keeps recent check results with their PR and commit when several checks compete for space in a parent review.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep recent check results and their targets together in Overseer reviews (#633) ([085e95b](https://github.com/fitchmultz/pi-subagents/commit/085e95bee105dce3ea694e1e25c68ae46438f7eb))
+
+### What's Changed
+
+- Keep recent check results and their targets together in Overseer reviews by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/633
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.148...v0.52.149
+
 ## 0.52.148 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
