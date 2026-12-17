@@ -18,6 +18,7 @@ export const PARENT_EVIDENCE_BUDGET = {
 
 export interface VerificationCheck {
   readonly text: string;
+  readonly expand?: ((budget: number) => string) | undefined;
   readonly terminalWatcher: boolean;
 }
 
@@ -107,30 +108,31 @@ export function fitStandingRuleSections(sections: readonly string[], budget: num
 function fitVerificationChecks(checks: readonly VerificationCheck[], budget: number): string[] {
   const full = checks.map(({ text }) => text);
   const used = checks.reduce((total, { text }) => total + text.length + 2, 0);
-  if (used <= budget || checks.length < 2) {
-    return full;
-  }
   const watcher = checks.find(({ terminalWatcher }) => terminalWatcher);
-  // Preserve the latest terminal receipt and the other watchers' shares. Pool
-  // half of each direct check's share for complete results, newest first.
-  const count = checks.length - (watcher === undefined ? 0 : 1);
-  const available = budget - checks.length * 2;
-  const share = Math.floor((available - (watcher?.text.length ?? 0)) / count);
-  const floor = Math.floor(share / 2);
-  if ((watcher === undefined ? floor : share) < MIN_RECENT_UPDATE_BUDGET_CHARS) {
+  if (checks.length < 2 || watcher === undefined) {
     return full;
   }
-  const reserve = (check: VerificationCheck) =>
-    check === watcher
-      ? check.text.length
-      : Math.min(
-          check.text.length,
-          check.terminalWatcher ? share : Math.max(MIN_RECENT_UPDATE_BUDGET_CHARS, floor),
-        );
+  // Preserve the latest terminal receipt, other watcher excerpts and complete
+  // checks. Pool half of the oversized rows' shares for fresh results.
+  const available = budget - checks.length * 2;
+  const share = Math.floor((available - watcher.text.length) / (checks.length - 1));
+  if (share < MIN_RECENT_UPDATE_BUDGET_CHARS) {
+    return full;
+  }
+  const floor = Math.max(MIN_RECENT_UPDATE_BUDGET_CHARS, Math.floor(share / 2));
+  const reserve = (check: VerificationCheck) => {
+    const fits = used <= budget || check.text.length <= share;
+    if (check === watcher || (fits && check.expand === undefined)) {
+      return check.text.length;
+    }
+    return check.terminalWatcher ? share : Math.min(check.text.length, floor);
+  };
   let spare = available - checks.reduce((total, check) => total + reserve(check), 0);
   return checks.map((check) => {
     const allowance = reserve(check) + spare;
-    const row = evidenceExcerpt(check.text, allowance);
+    const text =
+      allowance > check.text.length ? (check.expand?.(allowance) ?? check.text) : check.text;
+    const row = evidenceExcerpt(text, allowance);
     spare = allowance - row.length;
     return row;
   });

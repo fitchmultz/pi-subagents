@@ -709,6 +709,52 @@ nodeDescribe("parent reviewer verification evidence", () => {
   );
 
   nodeIt(
+    "keeps a fitting recent check intact under pressure with and without a terminal watcher",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
+      for (let i = 0; i < 10; i++) {
+        appendEvidenceTool(
+          manager,
+          "bash",
+          { command: `gh pr checks ${i + 20}` },
+          "older job details ".repeat(100),
+        );
+      }
+      const pending = JSON.stringify({
+        headRefOid: "b".repeat(40),
+        statusCheckRollup: Array.from({ length: 12 }, (_, i) => ({
+          name: `Job ${i}`,
+          status: i === 6 ? "IN_PROGRESS" : "COMPLETED",
+          conclusion: i === 6 ? null : "SUCCESS",
+        })),
+      });
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: "gh pr view 7 --json headRefOid,statusCheckRollup" },
+        pending,
+      );
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: "gh pr checks 8" },
+        "unrelated job details ".repeat(700),
+      );
+      const prompt = await evidencePrompt(t, manager, "gh pr merge 7");
+      assert.ok(prompt.includes(pending));
+      appendEvidenceTool(
+        manager,
+        "read",
+        { path: "/jobs/lib/output.log" },
+        readyVerdict("https://github.com/example/lib/pull/8", "c".repeat(40)),
+      );
+      const withWatcher = await evidencePrompt(t, manager, "gh pr merge 7");
+      assert.ok(withWatcher.includes(pending));
+    },
+  );
+
+  nodeIt(
     "keeps composite check results with their targets ahead of older checks and a reserved watcher",
     async (t) => {
       const manager = replaySession(t);
