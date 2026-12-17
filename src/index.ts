@@ -6,7 +6,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Component } from "@earendil-works/pi-tui";
 import agents from "./agent/index.ts";
-import { isChild, preloadSDK } from "./agent/host.ts";
+import { isChild, rememberSDK } from "./agent/host.ts";
 import intercom from "./pi-intercom/index.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./shared/compact-card-preview.ts";
 import type * as CompactCardsMod from "./shared/compact-cards.ts";
@@ -98,6 +98,9 @@ function createCompactCardsBridge(): {
     // with undefined exports instead of rethrowing (unjs/jiti#487).
     loading ??= (async () => {
       const cards = await import("./shared/compact-cards.ts");
+      // The main renderer already imports the running Pi namespace. Bind it before
+      // the first branch capture, without another import or startup barrier.
+      rememberSDK(cards.hostSDK);
       loaded = cards;
       if (registeredTypes.length > 0) {
         populateRenderers(cards, registeredTypes);
@@ -179,12 +182,7 @@ export default function extension(pi: ExtensionAPI): void {
   // Resume can render saved cards immediately after session_start. Preload their renderers
   // without blocking the factory, and finish before the first transcript render.
   void ensureLoaded().catch(() => undefined);
-  pi.on("session_start", () => {
-    // Prime the exact SDK namespace Pi already loaded through the entrypoint's alias.
-    // Don't wait for it here: early SDK consumers join the same pending import.
-    preloadSDK(() => import("@earendil-works/pi-coding-agent"));
-    return ensureLoaded();
-  });
+  pi.on("session_start", () => ensureLoaded());
   agents(pi, { compactCards });
   intercom(pi, compactCards);
 }

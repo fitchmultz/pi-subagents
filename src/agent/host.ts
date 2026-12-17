@@ -134,6 +134,7 @@ export type WorkerSDK = Pick<
   | "createToolSearchExtension"
   | "openWorkingSession"
   | "parseSessionEntries"
+  | "parseReplyBlock"
   | "readWorkingSession"
   | "resolveGitPackagePath"
   | "resolveModelReference"
@@ -240,9 +241,16 @@ export function packageRoot(): string {
 let resolvedSDK: HostSDK | undefined;
 let pendingSDK: Promise<void> | undefined;
 let pendingTicket = 0;
+let replyParser: HostSDK["parseReplyBlock"];
+
+function bindCapabilities(sdk: WorkerSDK): void {
+  useGitPackageResolver(sdk.resolveGitPackagePath);
+  replyParser = sdk.parseReplyBlock;
+}
+
 function bindSDK(sdk: HostSDK): void {
   resolvedSDK = sdk;
-  useGitPackageResolver(sdk.resolveGitPackagePath);
+  bindCapabilities(sdk);
 }
 export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   const ticket = ++pendingTicket;
@@ -266,21 +274,14 @@ export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   pendingSDK = undefined;
   bindSDK(sdk);
 }
-export function preloadSDK(
-  load: () => Promise<HostSDK> = () => import("@earendil-works/pi-coding-agent"),
-): void {
+export function preloadSDK(): void {
   if (resolvedSDK === undefined && pendingSDK === undefined) {
-    rememberSDK(load());
+    rememberSDK(import("@earendil-works/pi-coding-agent"));
   }
 }
 
-export function prepareOwnerReplies(): Promise<void> | undefined {
-  preloadSDK();
-  return pendingSDK;
-}
-
 export function parseOwnerReply(text: string): ReplyBlock | null {
-  return resolvedSDK?.parseReplyBlock?.(text) ?? null;
+  return replyParser?.(text) ?? null;
 }
 
 function isWithinRoot(root: string, target: string): boolean {
@@ -414,7 +415,7 @@ export function selectWorkerSDK(root: string): {
     async load(): Promise<WorkerSDK> {
       process.env.PI_PACKAGE_DIR = selected;
       const sdk = await loadExactSDK(selected, "worker");
-      useGitPackageResolver(sdk.resolveGitPackagePath);
+      bindCapabilities(sdk);
       workerSDKRoot = selected;
       return sdk;
     },
