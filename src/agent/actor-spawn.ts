@@ -282,7 +282,7 @@ export class RunnerPreparation {
     child.on("error", (error) => saveSpawnFailure(dir, error));
     child.send({ type: "authorize", ...authorization });
     child.disconnect();
-    return { kind: "spawned", child, pid: child.pid, control: authorization.control };
+    return { kind: "spawned", child, pid: child.pid };
   }
 
   discard(): void {
@@ -325,7 +325,6 @@ type SpawnOutcome =
       readonly kind: "spawned";
       readonly child: ChildProcess;
       readonly pid: number;
-      readonly control?: string | undefined;
     }
   | { readonly kind: "failed"; readonly failure: Promise<Error> };
 
