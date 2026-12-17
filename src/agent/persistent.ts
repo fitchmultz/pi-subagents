@@ -1,7 +1,7 @@
 import type { AgentSession, SessionContext } from "@earendil-works/pi-coding-agent";
 import { isRecord, isUnknownArray, recordAt } from "../shared/unknown.ts";
 import type { Launch, ProcessIdentity } from "./contracts.ts";
-import type { loadSDK } from "./host.ts";
+import type { WorkerSDK } from "./host.ts";
 
 const HOST_REQUIRED =
   "persistent: true requires Fitch Pi persistent mode support on the active host.";
@@ -43,11 +43,7 @@ export function assertReasoningChoice(
   );
 }
 
-export function assertPersistentModel(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
-  ai: object,
-  model: ReasoningModel,
-): void {
+export function assertPersistentModel(sdk: WorkerSDK, ai: object, model: ReasoningModel): void {
   const supports: unknown = Reflect.get(ai, "supportsPersistentMode");
   const advertised = advertisesPersistentMode(model);
   if (

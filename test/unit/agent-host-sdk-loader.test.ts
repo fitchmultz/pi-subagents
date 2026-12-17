@@ -52,7 +52,7 @@ nodeDescribe("loadSDK", () => {
     const headless = host({ ...sdk, "./headless": { import: "./dist/bundle/headless.js" } });
     fs.writeFileSync(
       path.join(headless, "dist/bundle/headless.js"),
-      'export const source = "headless";',
+      `export const source = "headless"; export const getPackageDir = () => ${JSON.stringify(fs.realpathSync(headless))};`,
     );
     const probe = `
 import assert from "node:assert/strict";
@@ -60,6 +60,8 @@ import { loadSDK, selectWorkerSDK } from "./src/agent/host.ts";
 const [full, headless] = process.argv.slice(1);
 assert.equal((await selectWorkerSDK(headless).load()).source, "headless");
 assert.equal((await loadSDK(headless)).source, "bundled-sdk");
+delete process.env.PI_PACKAGE_DIR;
+assert.equal((await loadSDK(headless)).source, "bundled-sdk", "workers never prime the viewer cache");
 assert.equal((await selectWorkerSDK(full).load()).source, "bundled-sdk");
 `;
     const result = spawnSync(

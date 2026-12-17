@@ -9,7 +9,11 @@ import type * as SDK from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readIntercomLineage } from "../pi-intercom/identity.ts";
-import { resolveRuntimeModulePath, useGitPackageResolver } from "../shared/runtime-module-path.ts";
+import {
+  type GitPackageResolver,
+  resolveRuntimeModulePath,
+  useGitPackageResolver,
+} from "../shared/runtime-module-path.ts";
 import {
   hasErrorCode,
   isRecord,
@@ -84,8 +88,10 @@ type HostSDK = Omit<
   | "openWorkingSession"
   | "createBackgroundCommandExtension"
   | "createChangeWorkingDirExtension"
+  | "resolveGitPackagePath"
   | "resolveRequestModel"
 > & {
+  resolveGitPackagePath?: GitPackageResolver;
   readWorkingSession?: (file: string) => WorkingState;
   writeWorkingSession?: (file: string, state: WorkingState) => void;
   openWorkingSession?: (state: WorkingState) => SDK.SessionManager;
@@ -104,6 +110,31 @@ type HostSDK = Omit<
     | { status: "resolved"; model: Model<Api>; thinkingLevel?: ThinkingLevel }
     | { status: "ambiguous" | "not-found" };
 };
+
+/** Workers can rely only on session APIs shared by the full and headless entries. */
+export type WorkerSDK = Pick<
+  HostSDK,
+  | "AgentSession"
+  | "ModelRegistry"
+  | "SessionManager"
+  | "SettingsManager"
+  | "buildSessionContext"
+  | "createAgentSessionFromServices"
+  | "createAgentSessionRuntime"
+  | "createAgentSessionServices"
+  | "createBackgroundCommandExtension"
+  | "createChangeWorkingDirExtension"
+  | "createCodemodeExtension"
+  | "createMcpExtension"
+  | "createToolSearchExtension"
+  | "openWorkingSession"
+  | "parseSessionEntries"
+  | "readWorkingSession"
+  | "resolveGitPackagePath"
+  | "resolveModelReference"
+  | "resolveRequestModel"
+  | "writeWorkingSession"
+>;
 
 function packageManifest(root: string): UnknownRecord | undefined {
   try {
@@ -206,7 +237,7 @@ let pendingSDK: Promise<void> | undefined;
 let pendingTicket = 0;
 function bindSDK(sdk: HostSDK): void {
   resolvedSDK = sdk;
-  useGitPackageResolver(sdk);
+  useGitPackageResolver(sdk.resolveGitPackagePath);
 }
 export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   const ticket = ++pendingTicket;
@@ -360,15 +391,15 @@ let workerSDKRoot: string | undefined;
 /** Bind the worker's assets, companion packages and import to one release. Never reselect on load. */
 export function selectWorkerSDK(root: string): {
   readonly root: string;
-  readonly load: () => Promise<HostSDK>;
+  readonly load: () => Promise<WorkerSDK>;
 } {
   const selected = canonicalSDKRoot(root);
   return {
     root: selected,
-    async load(): Promise<HostSDK> {
+    async load(): Promise<WorkerSDK> {
       process.env.PI_PACKAGE_DIR = selected;
-      const sdk = await loadExactSDK(selected, ["headless", "sdk"]);
-      rememberSDK(sdk);
+      const sdk = await loadExactSDK(selected, "worker");
+      useGitPackageResolver(sdk.resolveGitPackagePath);
       workerSDKRoot = selected;
       return sdk;
     },
@@ -393,15 +424,19 @@ export async function loadSDK(root: string): Promise<HostSDK> {
       }
     }
   }
-  // The parent's viewer needs the interactive components omitted by ./headless.
-  return loadExactSDK(selected, ["sdk"]);
+  return loadExactSDK(selected, "full");
 }
 
-async function loadExactSDK(selected: string, entries: readonly string[]): Promise<HostSDK> {
-  const specifier = await sdkSpecifier(selected, entries);
+type SDKByMode = { worker: WorkerSDK; full: HostSDK };
+async function loadExactSDK<Mode extends keyof SDKByMode>(
+  selected: string,
+  mode: Mode,
+): Promise<SDKByMode[Mode]> {
+  // The parent's viewer needs the interactive components omitted by ./headless.
+  const specifier = await sdkSpecifier(selected, mode === "worker" ? ["headless", "sdk"] : ["sdk"]);
   // Selected host SDK, not a second package-local runtime hidden behind Jiti aliases.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: selected host module must retain its runtime identity.
-  const sdk: HostSDK = await import(specifier);
+  const sdk: SDKByMode[Mode] = await import(specifier);
   return sdk;
 }
 export function runtimeEntry(): string {

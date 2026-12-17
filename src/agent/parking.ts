@@ -6,7 +6,7 @@ import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent
 import { stableManagedGitPath } from "../shared/runtime-module-path.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import type { Launch, Parked } from "./contracts.ts";
-import { errorText, loadSDK, runtimeEntry, type WorkingState } from "./host.ts";
+import { errorText, loadSDK, runtimeEntry, type WorkerSDK, type WorkingState } from "./host.ts";
 import {
   conversation,
   latest,
@@ -53,11 +53,10 @@ import {
 import { nativePeerId } from "../pi-intercom/session-targets.ts";
 import type { NativeHistory } from "../pi-intercom/last-message.ts";
 
-type SDK = Awaited<ReturnType<typeof loadSDK>>;
-type Restore = NonNullable<SDK["readWorkingSession"]>;
-export type Runtime = Awaited<ReturnType<SDK["createAgentSessionRuntime"]>>;
+type Restore = NonNullable<WorkerSDK["readWorkingSession"]>;
+export type Runtime = Awaited<ReturnType<WorkerSDK["createAgentSessionRuntime"]>>;
 export type ParkOutcome = "resident" | "exit-parked" | "exit-failed";
-type SessionManager = Parameters<SDK["createAgentSessionRuntime"]>[1]["sessionManager"];
+type SessionManager = Parameters<WorkerSDK["createAgentSessionRuntime"]>[1]["sessionManager"];
 type OpenSource =
   | { readonly kind: "journal"; readonly obsoleteParked?: Parked | undefined }
   | { readonly kind: "parked"; readonly state: string; readonly saved: WorkingState };
@@ -243,8 +242,8 @@ export class Parking {
   private readonly base: string;
   private readonly launch: Launch;
   private readonly token: string;
-  private readonly sdk: SDK;
-  constructor(base: string, launch: Launch, token: string, sdk: SDK) {
+  private readonly sdk: WorkerSDK;
+  constructor(base: string, launch: Launch, token: string, sdk: WorkerSDK) {
     this.base = base;
     this.launch = launch;
     this.token = token;

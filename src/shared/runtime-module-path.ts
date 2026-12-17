@@ -6,9 +6,10 @@ import { isRecord } from "./unknown.ts";
 const generation = /^\.pi-git-[a-zA-Z0-9]{6}$/;
 
 // Use the SDK Pi already loaded. Standalone bridges have no host peer to import.
-let resolveGitPackagePath: unknown;
-export function useGitPackageResolver(codingAgent: object): void {
-  resolveGitPackagePath = Reflect.get(codingAgent, "resolveGitPackagePath");
+export type GitPackageResolver = (filePath: string) => string;
+let resolveGitPackagePath: GitPackageResolver | undefined;
+export function useGitPackageResolver(resolve: GitPackageResolver | undefined): void {
+  resolveGitPackagePath = resolve;
 }
 
 function checkout(filePath: string): string | undefined {
@@ -120,9 +121,9 @@ function localManagedGitPath(filePath: string, runtime: boolean): string {
 
 /** Fitch Pi pins the importing process to a checkout. New processes need its live selector. */
 export function stableManagedGitPath(filePath: string, runtime = false): string {
-  if (typeof resolveGitPackagePath === "function") {
-    const resolved: unknown = Reflect.apply(resolveGitPackagePath, undefined, [filePath]);
-    if (typeof resolved === "string" && (resolved !== filePath || !runtime)) {
+  if (resolveGitPackagePath !== undefined) {
+    const resolved = resolveGitPackagePath(filePath);
+    if (resolved !== filePath || !runtime) {
       return resolved;
     }
   }
