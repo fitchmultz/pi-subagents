@@ -125,7 +125,8 @@ export class RunnerStandby {
         env,
         runtime,
         ready: false,
-        timer: setTimeout(() => this.close(), 5 * 60_000).unref(),
+        // Match Codemode's 45s standby worker idle TTL so active delegation bursts reuse it without holding idle RAM.
+        timer: setTimeout(() => this.close(), 45_000).unref(),
       };
       this.idle = slot;
       const release = () => {
@@ -254,7 +255,17 @@ export class RunnerPreparation {
     return preparation.worker;
   }
 
-  claim(dir: string, claim: LaunchClaim, control: string | undefined): SpawnOutcome {
+  claim(
+    authorization: {
+      readonly base: string;
+      readonly rootId: string;
+      readonly token: string;
+      readonly firstId: string;
+      readonly control: string | undefined;
+    },
+    dir: string,
+    claim: LaunchClaim,
+  ): SpawnOutcome {
     const child = this.worker;
     if (
       !child ||
@@ -265,18 +276,13 @@ export class RunnerPreparation {
     ) {
       throw saveSpawnFailure(dir, new Error("Validated child exited before authorization."));
     }
+    // Authorize atomically with claim.spawned() so a started actor still runs if process.json fails later.
     claim.spawned();
+    this.worker = undefined;
     child.on("error", (error) => saveSpawnFailure(dir, error));
-    return { kind: "spawned", child, pid: child.pid, control };
-  }
-
-  authorize(claim: object): void {
-    const child = this.worker;
-    if (child) {
-      child.send({ type: "authorize", ...claim });
-      this.worker = undefined;
-      child.disconnect();
-    }
+    child.send({ type: "authorize", ...authorization });
+    child.disconnect();
+    return { kind: "spawned", child, pid: child.pid, control: authorization.control };
   }
 
   discard(): void {
@@ -340,7 +346,17 @@ function startRunner(
       : undefined;
   const candidate = preparations.get(launch);
   if (candidate) {
-    return candidate.claim(dir, claim, control);
+    return candidate.claim(
+      {
+        base,
+        rootId: launch.rootId,
+        token,
+        firstId: launch.id,
+        control,
+      },
+      dir,
+      claim,
+    );
   }
   const log = fs.openSync(path.join(dir, "runner.log"), "a", 0o600);
   let child: ChildProcess;
@@ -417,12 +433,5 @@ export async function spawnActor(
     identity: readChildProcessIdentity(pid) ?? "unverified",
     token,
     ...(clock !== undefined ? { clock } : {}),
-  });
-  preparations.get(launch)?.authorize({
-    base,
-    rootId: launch.rootId,
-    token,
-    firstId: launch.id,
-    control: outcome.control,
   });
 }

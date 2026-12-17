@@ -282,7 +282,6 @@ class AgentRuntime {
       preloadSDK();
       // Pin the package's modules after attachment yields; first use can load them sooner.
       warmAgentModules(mode, this.reporter);
-      this.standby.warm();
     }).unref();
   }
   private queueAttachment(binding: AttachmentBinding): Promise<void> {

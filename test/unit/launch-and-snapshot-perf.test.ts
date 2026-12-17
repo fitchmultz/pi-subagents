@@ -72,10 +72,18 @@ export default function fixture(pi) {
     const owner = manager.getSessionId();
     const base = ownerDirectory(agentDir, owner);
     try {
-      await until(() => workers.length === 1, "unassigned SDK worker ready");
-      assert.equal(fs.existsSync(marker), false);
       const delegate = native.session.agent.state.tools.find((entry) => entry.name === "delegate");
       assert.ok(delegate);
+      // Non-delegating sessions pay zero standby RSS; the first delegation warms a spare for follow-ups.
+      assert.equal(workers.length, 0);
+      const firstReceipt = await delegate.execute("cold", { prompt: "First", readOnly: true });
+      const firstId = text(json(textAt(firstReceipt.content)).id);
+      await until(
+        () => fs.existsSync(path.join(base, firstId, "result.json")),
+        "initial cold completion",
+      );
+      await until(() => workers.length === 1, "unassigned SDK worker ready after first delegation");
+      fs.rmSync(marker, { force: true });
       const receipt = await delegate.execute("warm", { prompt: "Start", readOnly: true });
       const id = text(json(textAt(receipt.content)).id);
       const current = actor(base, launchAt(base, id, owner));
