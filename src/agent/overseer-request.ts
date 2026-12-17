@@ -3,12 +3,15 @@ import type {
   Api,
   AssistantMessage,
   Context,
+  getOverflowPatterns,
+  isContextOverflow,
   Model,
   ModelsSimpleStreamOptions,
   ThinkingLevel,
   Tool,
 } from "@earendil-works/pi-ai";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
+import { loadHostAI, packageRoot } from "./host.ts";
 import { recordPhase } from "./timing.ts";
 
 const REVIEWER_REQUEST_MAX_RETRIES = 2;
@@ -76,29 +79,83 @@ export interface ReviewerPrompt {
   readonly tail: string;
 }
 
-const OVERFLOW =
+const BASE_OVERFLOW =
   /\b(?:(?:input|prompt)(?:[ _-]is)?[ _-]too[ _-]long|context[ _-]length[ _-]exceeded|(?:input|request) exceeds (?:the )?(?:maximum )?context (?:length|window)|maximum context length is \d+ tokens)\b/iu;
 
-export function oversizedRequest(
-  reason: string,
-  diagnostics?: AssistantMessage["diagnostics"],
-): boolean {
+interface OverflowAI {
+  getOverflowPatterns: typeof getOverflowPatterns;
+  isContextOverflow: typeof isContextOverflow;
+}
+
+let overflowAI: Promise<OverflowAI | undefined> | undefined;
+
+function hasOverflowAI(ai: unknown): ai is OverflowAI {
   return (
-    OVERFLOW.test(reason) ||
-    diagnostics?.some(
+    isRecord(ai) &&
+    typeof ai.getOverflowPatterns === "function" &&
+    typeof ai.isContextOverflow === "function"
+  );
+}
+
+async function loadOverflowAI(): Promise<OverflowAI | undefined> {
+  try {
+    const ai = await loadHostAI(packageRoot());
+    if (hasOverflowAI(ai)) {
+      return ai;
+    }
+  } catch {
+    // Bundled hosts may expose pi-ai only through the extension loader.
+  }
+  const ai = await import("@earendil-works/pi-ai").catch(() => undefined);
+  return hasOverflowAI(ai) ? ai : undefined;
+}
+
+// The raw patterns omit Pi's rate-limit exclusions. Bedrock also exposes
+// "ThrottlingException: Too many tokens" before Pi formats the error.
+const transientError =
+  /ThrottlingException|^(?:Throttling error|Service unavailable):|rate limit|too many requests/iu;
+
+function overflowText(ai: OverflowAI | undefined, reason: string, code = ""): boolean {
+  const patterns = [...(ai?.getOverflowPatterns() ?? []), BASE_OVERFLOW];
+  return (
+    !transientError.test(reason) &&
+    !transientError.test(code) &&
+    patterns.some((pattern) => pattern.test(reason) || pattern.test(code))
+  );
+}
+
+export async function oversizedRequest(failure: string | AssistantMessage): Promise<boolean> {
+  overflowAI ??= loadOverflowAI();
+  const ai = await overflowAI;
+  if (typeof failure === "string") {
+    return overflowText(ai, failure);
+  }
+  const reason = failure.errorMessage ?? "";
+  if (failure.stopReason !== "error" || transientError.test(reason)) {
+    return false;
+  }
+  return (
+    ai?.isContextOverflow(failure) === true ||
+    BASE_OVERFLOW.test(reason) ||
+    failure.diagnostics?.some(
       ({ error }) =>
-        error !== undefined && (OVERFLOW.test(String(error.code)) || OVERFLOW.test(error.message)),
+        error !== undefined && overflowText(ai, error.message, String(error.code ?? "")),
     ) === true
   );
 }
 
-// Pi marks the final user block by default. Move that exact marker (including
-// its provider-selected TTL), leaving disabled caches and other payloads alone.
+// Pi marks the last content block. A trailing effort message can carry the
+// marker itself or have empty content and leave it on the user tail.
 function cacheReviewerPrefix(payload: unknown): unknown {
-  if (!isRecord(payload) || !isUnknownArray(payload.messages) || payload.messages.length !== 1) {
+  if (!isRecord(payload) || !isUnknownArray(payload.messages)) {
     return;
   }
-  const [user] = payload.messages;
+  const breakpoint = takeBreakpoint(payload.messages);
+  if (!breakpoint) {
+    return;
+  }
+  const { messages, cache_control } = breakpoint;
+  const [user] = messages;
   if (
     !isRecord(user) ||
     user.role !== "user" ||
@@ -107,26 +164,33 @@ function cacheReviewerPrefix(payload: unknown): unknown {
   ) {
     return;
   }
-  return moveBreakpoint(payload, user, user.content);
-}
-
-function moveBreakpoint(
-  payload: Record<string, unknown>,
-  user: Record<string, unknown>,
-  content: readonly unknown[],
-) {
-  const [prefix, tail] = content;
-  if (
-    !isRecord(prefix) ||
-    prefix.type !== "text" ||
-    !isRecord(tail) ||
-    tail.type !== "text" ||
-    !isRecord(tail.cache_control)
-  ) {
+  const [prefix, tail] = user.content;
+  if (!isTextBlock(prefix) || !isTextBlock(tail)) {
     return;
   }
-  const { cache_control, ...rest } = tail;
-  return { ...payload, messages: [{ ...user, content: [{ ...prefix, cache_control }, rest] }] };
+  messages[0] = { ...user, content: [{ ...prefix, cache_control }, tail] };
+  return { ...payload, messages };
+}
+
+function isTextBlock(block: unknown): block is Record<string, unknown> {
+  return isRecord(block) && block.type === "text";
+}
+
+function takeBreakpoint(messages: readonly unknown[]) {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const last = messages[index];
+    if (!isRecord(last) || !isUnknownArray(last.content) || last.content.length === 0) {
+      continue;
+    }
+    const block = last.content.at(-1);
+    if (!isRecord(block) || !isRecord(block.cache_control)) {
+      return;
+    }
+    const { cache_control, ...rest } = block;
+    const content = last.content.with(last.content.length - 1, rest);
+    return { cache_control, messages: messages.with(index, { ...last, content }) };
+  }
+  return;
 }
 
 export async function requestReviewer(

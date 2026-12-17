@@ -545,13 +545,14 @@ function extractSkepticPayload(
 const isProgrammingError = (error: unknown): boolean =>
   error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError;
 
-function classifyProviderFailure(
+async function classifyProviderFailure(
   model: string,
-  reason: string,
-  diagnostics?: AssistantMessage["diagnostics"],
-): AskOutcome {
+  error: string | AssistantMessage,
+): Promise<AskOutcome> {
+  const reason = typeof error === "string" ? error : nonEmpty(error.errorMessage, "model error");
+  const diagnostics = typeof error === "string" ? undefined : error.diagnostics;
   const failure = { model, reason };
-  if (oversizedRequest(reason, diagnostics)) {
+  if (await oversizedRequest(error)) {
     return { kind: "oversized", failure };
   }
   return {
@@ -584,11 +585,7 @@ async function askSkeptic(
     throw new Error(`Overseer reviewer '${label}' request was cancelled.`);
   }
   if (message.stopReason === "error") {
-    return classifyProviderFailure(
-      label,
-      nonEmpty(message.errorMessage, "model error"),
-      message.diagnostics,
-    );
+    return classifyProviderFailure(label, message);
   }
   input.recordUsage?.({
     kind: "overseer_skeptic",

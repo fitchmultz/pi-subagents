@@ -474,16 +474,16 @@ type AskParentOutcome =
       readonly kind: "permanent" | "transient" | "malformed" | "oversized";
     };
 
-function providerFailure(
+async function providerFailure(
   model: string,
-  reason: string,
-  diagnostics: AssistantMessage["diagnostics"],
-): AskParentOutcome {
+  message: AssistantMessage,
+): Promise<AskParentOutcome> {
+  const reason = nonEmpty(message.errorMessage, "model error");
   const failure = { model, reason };
-  if (oversizedRequest(reason, diagnostics)) {
+  if (await oversizedRequest(message)) {
     return { failure, kind: "oversized" };
   }
-  if (isPermanentReviewerFailure(reason, diagnostics)) {
+  if (isPermanentReviewerFailure(reason, message.diagnostics)) {
     return { failure, kind: "permanent" };
   }
   return { failure, kind: /schema|json/iu.test(reason) ? "malformed" : "transient" };
@@ -505,7 +505,7 @@ async function askParentSkeptic(
   } catch (error) {
     input.signal?.throwIfAborted();
     const reason = errorText(error);
-    if (!oversizedRequest(reason)) {
+    if (!(await oversizedRequest(reason))) {
       throw error;
     }
     return { kind: "oversized", failure: { model: label, reason } };
@@ -515,11 +515,7 @@ async function askParentSkeptic(
     throw new Error(`Overseer reviewer '${label}' request was cancelled.`);
   }
   if (message.stopReason === "error") {
-    return providerFailure(
-      label,
-      nonEmpty(message.errorMessage, "model error"),
-      message.diagnostics,
-    );
+    return providerFailure(label, message);
   }
   input.recordUsage?.({
     kind: "overseer_parent_skeptic",
