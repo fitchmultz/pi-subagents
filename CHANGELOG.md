@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.145 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+
 - Child agents start faster and use less memory on Fitch Pi by skipping the interactive interface.
+
+<!-- npm-release:unreleased:end -->
+
+- perf: start child agents with the headless SDK on Fitch Pi (#628) ([d0bf661](https://github.com/fitchmultz/pi-subagents/commit/d0bf6618f555512217d458c572f5176e4161df96))
+
+### What's Changed
+
+- perf: start child agents with the headless SDK on Fitch Pi by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/628
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.144...v0.52.145
 
 ## 0.52.144 - 2026-12-17
 
