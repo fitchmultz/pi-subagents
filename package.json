@@ -83,27 +83,27 @@
     "@earendil-works/pi-schema": "1.10.0",
     "semver": "7.8.6",
     "sh-syntax": "0.8.7",
-    "ws": "8.23.2"
+    "ws": "8.23.3"
   },
   "devDependencies": {
     "@earendil-works/pi-agent-core": "1.10.0",
     "@earendil-works/pi-ai": "1.10.0",
     "@earendil-works/pi-coding-agent": "1.10.0",
     "@earendil-works/pi-tui": "1.10.0",
-    "@types/node": "24.19.4",
+    "@types/node": "24.19.5",
     "@types/semver": "7.8.0",
     "@types/sinon": "22.0.2",
     "@types/write-file-atomic": "4.0.3",
     "@types/ws": "8.18.2",
     "jsonc-parser": "3.3.1",
-    "oxc-parser": "0.162.0",
-    "oxfmt": "0.82.0",
-    "oxlint": "1.97.0",
+    "oxc-parser": "0.163.0",
+    "oxfmt": "0.83.0",
+    "oxlint": "1.98.0",
     "sinon": "22.1.0",
-    "tsrs": "7.1.0-beta.tsrs8",
-    "type-fest": "5.10.0",
-    "typebox": "1.4.8",
-    "typescript": "7.0.2",
+    "tsrs": "7.1.0-rc.5",
+    "type-fest": "6.0.3",
+    "typebox": "1.4.10",
+    "typescript": "7.1.2",
     "write-file-atomic": "8.0.0"
   },
   "peerDependencies": {
@@ -131,7 +131,10 @@
     }
   },
   "overrides": {
-    "minimatch": "11.0.10"
+    "@earendil-works/pi-coding-agent": {
+      "semver": "$semver"
+    },
+    "minimatch": "11.0.15"
   },
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"

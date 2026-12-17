@@ -1,10 +1,10 @@
-import { spawn } from "child_process";
+import { spawn } from "node:child_process";
 import { observeChildProcessStatus } from "../../shared/post-exit-stdio-guard.ts";
 import { brokerPackageVersion, compareVersions, isBrokerVersion } from "./version.ts";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "path";
-import net from "net";
+import { dirname, join } from "node:path";
+import net from "node:net";
 import { loadConfig } from "../config.ts";
 import {
   getBrokerRuntimeDir,

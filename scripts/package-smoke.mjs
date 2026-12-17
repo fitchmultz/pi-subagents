@@ -156,7 +156,12 @@ function verifyRemoteCommand(/** @type {string} */ packageRoot) {
 
 function verifyDeclarations(/** @type {string} */ consumerDir) {
   const contract = join(consumerDir, "public-client.test-d.ts");
+  const consumer = join(consumerDir, "intercom-client-consumer.test-d.mts");
   cpSync(new URL("../test/fixtures/intercom-client-contract.test-d.ts", import.meta.url), contract);
+  cpSync(
+    new URL("../test/fixtures/intercom-client-consumer.test-d.mts", import.meta.url),
+    consumer,
+  );
   const compiler = compilerInvocation();
   run(
     compiler.command,
@@ -165,6 +170,10 @@ function verifyDeclarations(/** @type {string} */ consumerDir) {
       "--ignoreConfig",
       "--noEmit",
       "--strict",
+      "--skipLibCheck",
+      "false",
+      "--exactOptionalPropertyTypes",
+      "--noUncheckedIndexedAccess",
       "--target",
       "ES2025",
       "--module",
@@ -176,9 +185,11 @@ function verifyDeclarations(/** @type {string} */ consumerDir) {
       "--typeRoots",
       fileURLToPath(new URL("../node_modules/@types", import.meta.url)),
       contract,
+      consumer,
     ],
     consumerDir,
   );
+  return consumer;
 }
 
 async function verifyHostSdk(
@@ -213,7 +224,7 @@ async function verifyRuntime(
   /** @type {unknown} */
   const manifest = JSON.parse(readFileSync(join(packageRoot, "package.json"), "utf8"));
   verifyManifest(manifest);
-  verifyDeclarations(consumerDir);
+  const consumer = verifyDeclarations(consumerDir);
   verifyRemoteCommand(packageRoot);
   // compat-host verifies this specifier resolves to the selected native graph.
   const sdk = await import("@earendil-works/pi-coding-agent");
@@ -246,14 +257,7 @@ async function verifyRuntime(
       [
         fileURLToPath(new URL("./native-package-smoke.mjs", import.meta.url)),
         packageRoot,
-        ...(packageRoot === consumerDir
-          ? ["--cli-only"]
-          : [
-              consumerDir,
-              fileURLToPath(
-                new URL("../test/fixtures/intercom-client-consumer.test-d.mts", import.meta.url),
-              ),
-            ]),
+        ...(packageRoot === consumerDir ? ["--cli-only"] : [consumerDir, consumer]),
       ],
       root,
       {

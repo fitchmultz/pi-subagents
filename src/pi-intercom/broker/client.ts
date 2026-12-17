@@ -1,6 +1,6 @@
-import { EventEmitter } from "events";
-import type net from "net";
-import { randomUUID } from "crypto";
+import { EventEmitter } from "node:events";
+import type net from "node:net";
+import { randomUUID } from "node:crypto";
 import { writeMessage } from "./framing.ts";
 import { SendError, sendPacket } from "./client-send.ts";
 import {

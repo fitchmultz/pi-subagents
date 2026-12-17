@@ -119,9 +119,8 @@ export function harnessStateDir(harness: HarnessKind): string {
 }
 
 export function harnessSubagentsStatusPath(harness: HarnessKind, sessionId: string): string {
-  const raw = sessionId;
   if (!isValidExternalSessionId(sessionId)) {
-    throw new Error(`Invalid ${harnessDisplayLabel(harness)} session ID: ${raw}`);
+    throw new Error(`Invalid ${harnessDisplayLabel(harness)} session ID: ${sessionId}`);
   }
   return join(harnessStateDir(harness), `subagents-${sessionId}.json`);
 }

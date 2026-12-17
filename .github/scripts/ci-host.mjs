@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { parseArgs } from "node:util";
+import { isDeepStrictEqual, parseArgs } from "node:util";
 import { isRecord } from "../../src/shared/unknown.ts";
 
 /**
@@ -54,9 +54,8 @@ const { prepareHost, selectDevelopmentHost } = await import(
 function assertOfficialProvenance(host, expected) {
   assert.ok(isRecord(expected.provenance));
   for (const key of ["version", "integrity", "tarball", "installer"]) {
-    assert.deepEqual(
-      host.provenance[key],
-      expected.provenance[key],
+    assert.ok(
+      isDeepStrictEqual(host.provenance[key], expected.provenance[key]),
       `Official host ${key} differs from the candidate`,
     );
   }
@@ -85,7 +84,7 @@ try {
     assert.ok(isRecord(release));
     const { filename, hosts } = release;
     assert.ok(typeof filename === "string" && isRecord(hosts));
-    assert.equal(basename(filename), filename, "Candidate filename must be local to the artifact");
+    assert.ok(basename(filename) === filename, "Candidate filename must be local to the artifact");
     const expected = hosts[flavor];
     assert.ok(isRecord(expected), `Candidate did not record a ${flavor} host`);
     tarball = join(candidate, filename);

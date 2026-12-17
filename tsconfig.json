@@ -17,6 +17,7 @@
     "checkJs": true,
     "types": ["node"],
     "noUnusedLocals": true,
+    "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true,
     "noImplicitOverride": true,
     "noUncheckedIndexedAccess": true,

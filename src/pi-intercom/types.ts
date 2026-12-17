@@ -10,6 +10,7 @@ import {
   optionalTurnError,
   optionalWorkingOn,
   safeLabel,
+  type SafeLabel,
   safeText,
 } from "./validation.ts";
 
@@ -180,7 +181,7 @@ export function contentProblem(value: unknown): string | undefined {
   return;
 }
 
-export function isMessage(value: unknown): value is Message {
+export function isMessage(value: unknown): value is Message & { readonly id: SafeLabel } {
   if (!isRecord(value) || !safeLabel(value.id) || !finiteNumber(value.timestamp)) {
     return false;
   }
@@ -282,7 +283,7 @@ export const LAST_MESSAGE_PAGE_LIMIT = 16384;
 function optionalEntryId(value: unknown): boolean {
   return value === undefined || (typeof value === "string" && value.length > 0);
 }
-export function isLastMessageQuery(value: unknown): value is LastMessageQuery {
+export function isLastMessageQuery(value: unknown): boolean {
   return (
     isRecord(value) &&
     value.messageId === undefined &&

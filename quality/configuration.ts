@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parse, printParseErrorCode, type ParseError } from "jsonc-parser";
 import { isRecord } from "../src/shared/unknown.ts";
 
@@ -22,6 +23,8 @@ export function checkCompiler(config: Record<string, unknown>): void {
   const options = config.compilerOptions;
   for (const flag of [
     "strict",
+    "noUnusedLocals",
+    "noUnusedParameters",
     "noImplicitReturns",
     "noFallthroughCasesInSwitch",
     "noImplicitOverride",
@@ -51,6 +54,7 @@ export function checkCompiler(config: Record<string, unknown>): void {
 }
 
 export function checkConfiguration(root: string, files: readonly string[]): void {
+  assert.ok(!files.includes("oxlint-suppressions.json"), "Bulk lint suppressions are forbidden");
   const { ignorePatterns } = readJson(root, ".oxfmtrc.json");
   const otherOwners = new Set(["package-lock.json", "dist/**", "dist.staging*/**"]);
   assert.ok(
@@ -66,16 +70,15 @@ export function checkConfiguration(root: string, files: readonly string[]): void
       /(?:^|\/)(?:\.oxlint|\.oxfmt|oxlint\.config|tsconfig).*\.(?:jsonc?|[cm]?[jt]s)$/.test(file) ||
       /(?:^|\/)\.(?:eslint|oxfmt|prettier)ignore$/.test(file),
   );
-  assert.deepEqual(
-    compositions,
-    [
+  assert.ok(
+    isDeepStrictEqual(compositions, [
       ".oxfmtrc.json",
       ".oxlintrc.json",
       "tsconfig.build.json",
       "tsconfig.client.json",
       "tsconfig.json",
-    ],
-    "Review nested configuration and compiler coverage explicitly",
+    ]),
+    `Review nested configuration and compiler coverage explicitly: ${compositions.join(", ")}`,
   );
   const fileSet = new Set(files);
   const shadowedClaude = files.filter((file) => {

@@ -45,7 +45,10 @@ export function isHarnessKind(value: unknown): value is HarnessKind {
   return value === "agy" || value === "claude" || value === "codex";
 }
 
-export function isValidExternalSessionId(value: unknown): value is string {
+declare const externalSessionId: unique symbol;
+type ExternalSessionId = string & { readonly [externalSessionId]: true };
+
+export function isValidExternalSessionId(value: unknown): value is ExternalSessionId {
   return typeof value === "string" && EXTERNAL_SESSION_ID_RE.test(value);
 }
 
@@ -61,7 +64,7 @@ export function harnessDisplayLabel(harness: HarnessKind): string {
 }
 
 export function externalPeerId(harness: HarnessKind, sessionId: string): string {
-  if (!EXTERNAL_SESSION_ID_RE.test(sessionId)) {
+  if (!isValidExternalSessionId(sessionId)) {
     throw new Error(`Invalid ${harnessDisplayLabel(harness)} session ID: ${sessionId}`);
   }
   return `${harness}-${sessionId}`;

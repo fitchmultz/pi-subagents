@@ -18,7 +18,7 @@ export class BackgroundReporter {
     this.phase = { kind: "running" };
   }
   shutdown(): void {
-    let console = false;
+    let console: boolean;
     try {
       console = this.context()?.hasUI === false;
     } catch {

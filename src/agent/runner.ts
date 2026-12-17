@@ -122,7 +122,7 @@ class Actor {
           ? this.work.baseline
           : undefined,
       isStopping: () => this.stopping,
-      admitPending: () => this.pending().forEach((command) => this.accept(command)),
+      admitPending: () => this.admitPending(),
       admitInlineSteer: (command) => admitInlineSteer(this.dir, this.started, command),
       queueCorrections: (commands) => queueCorrections(this.requireActor().session, commands),
     });
@@ -416,6 +416,11 @@ class Actor {
     }
     return withRuntime(launch, this.initial.sdk);
   }
+  private admitPending(): void {
+    for (const command of this.pending()) {
+      this.accept(command);
+    }
+  }
   private admitGuidance(launch: Launch): void {
     for (const command of this.pending()) {
       if (command.action === "steer" && command.runId === launch.id) {
@@ -556,7 +561,7 @@ class Actor {
     return this.exiting && this.work.kind === "idle" && (this.actor?.session.isIdle ?? true);
   }
   /** Durable command readiness, not elapsed time, defines admission. */
-  private async admitCommands(runtime: Runtime, parked: Parking): Promise<void> {
+  async #admitCommands(runtime: Runtime, parked: Parking): Promise<void> {
     // Queued commands create this directory; otherwise pending() does and the next pass arms.
     const directory = path.join(this.dir, "commands");
     const commands = new DirectoryWatch(directory, () => true, this.wake.raise);
@@ -566,7 +571,7 @@ class Actor {
         const watch = commands.ensure();
         if ((this.wake.take() || this.deferredRun || watch !== "watching") && !this.exiting) {
           this.deferredRun = false;
-          this.pending().forEach((command) => this.accept(command));
+          this.admitPending();
         }
         if (await this.park(runtime, parked)) {
           return;
@@ -614,11 +619,7 @@ class Actor {
     }
     return this.parkOutcome !== "resident";
   }
-  private async start(
-    sdk: WorkerSDK,
-    parked: Parking,
-    validated?: ValidatedTarget,
-  ): Promise<Runtime> {
+  async #start(sdk: WorkerSDK, parked: Parking, validated?: ValidatedTarget): Promise<Runtime> {
     const sessionManager = parked.open();
     let started: LiveActor["context"] | undefined;
     const runtime = await sdk.createAgentSessionRuntime(
@@ -749,10 +750,10 @@ class Actor {
       const sdk = await worker.load();
       actor.stoppingController.signal.throwIfAborted();
       parked = new Parking(base, initial, token, sdk);
-      runtime = await actor.start(sdk, parked, validated);
+      runtime = await actor.#start(sdk, parked, validated);
       await actor.parent.beforeAdmission();
       actor.nextParentCheck = performance.now() + 1000;
-      await actor.admitCommands(runtime, parked);
+      await actor.#admitCommands(runtime, parked);
       if (actor.work.kind === "running") {
         await actor.work.task;
       }
@@ -768,10 +769,12 @@ class Actor {
         saveTerminalResult(base, launch, actor?.stopping === true, reason);
       }
     } finally {
-      await actor?.finish(runtime);
+      if (actor) {
+        await actor.#finish(runtime);
+      }
     }
   }
-  private async finish(runtime: Runtime | undefined): Promise<void> {
+  async #finish(runtime: Runtime | undefined): Promise<void> {
     this.parent.cancel();
     // Stop's cancellations need the session's job monitor, which disposal ends. Keep signal
     // handlers installed through runtime.dispose() and shutdown publication so a delayed

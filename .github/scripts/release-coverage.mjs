@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { isRecord, isUnknownArray, recordAt } from "../../src/shared/unknown.ts";
 
 /** @typedef {{sourceRef:string, releaseSource:string, officialVersion:string, forkRef:string, automationRef:string}} ReleasePlan */
@@ -59,8 +60,11 @@ function verifyBump(api, { sourceRef, releaseSource }) {
   const before = manifests(api, releaseSource);
   const after = manifests(api, sourceRef);
   assert.notEqual(before.version, after.version, "No version bump");
-  assert.deepEqual(before.manifest, after.manifest, "Package changed beyond its version");
-  assert.deepEqual(before.lock, after.lock, "Lockfile changed beyond its version");
+  assert.ok(
+    isDeepStrictEqual(before.manifest, after.manifest),
+    "Package changed beyond its version",
+  );
+  assert.ok(isDeepStrictEqual(before.lock, after.lock), "Lockfile changed beyond its version");
 }
 
 /** @param {Lookup} api @param {string} releaseSource */

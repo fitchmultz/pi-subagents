@@ -654,7 +654,9 @@ function pruneGeneration(dir: string, token: string, apply: boolean): number {
     const files = deadPublication(path.join(ledger, name), token);
     if (files.length > 0) {
       if (apply) {
-        files.forEach((item) => fs.rmSync(item, { force: true }));
+        files.forEach((item) => {
+          fs.rmSync(item, { force: true });
+        });
       }
       count++;
     }
@@ -797,7 +799,7 @@ function expiredParkingFile(
     return undefined;
   }
   const latestDir = runDirectory(base, latest(base, launch).id);
-  let settled = false;
+  let settled: boolean;
   try {
     settled = read(path.join(latestDir, "result.json"), resultSchema) !== undefined;
   } catch {
