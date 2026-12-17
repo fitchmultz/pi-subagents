@@ -1,6 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, getDeferredEntry } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
+import { parseOwnerReply } from "./host.ts";
 import { evidenceExcerpt } from "./overseer-parent-prompt-budget.ts";
 
 const MAX_OWNER_CHARS = 40_000;
@@ -35,8 +36,10 @@ interface AskQuestionAnswer {
 
 /** Chronological owner conversation extracted from a parent session branch. */
 export interface OwnerBranchContext {
-  /** Ordered `[Assistant before owner reply]`, `[Owner]`, and `[Owner answered ask_question]` entries. */
+  /** Chronological owner turns with supporting assistant or quoted context. */
   readonly ownerConversation: string;
+  /** Drop supporting quotations before shortening any owner decisions. */
+  readonly withoutQuotes?: string;
   /** Verbatim owner-authored strings (`user` chat replies and completed `ask_question` answers) eligible for grounding. */
   readonly ownerTexts: readonly string[];
   /** Visible assistant messages emitted after the latest owner turn (context only; never owner authority). */
@@ -45,7 +48,7 @@ export interface OwnerBranchContext {
 
 function extractMessageText(content: unknown): string {
   if (typeof content === "string") {
-    return content.trim();
+    return content;
   }
   if (!Array.isArray(content)) {
     return "";
@@ -56,8 +59,7 @@ function extractMessageText(content: unknown): string {
         ? [block.text]
         : [],
     )
-    .join("\n")
-    .trim();
+    .join("\n");
 }
 
 function selectedOptionsAnswer(selected: unknown): string {
@@ -119,7 +121,7 @@ function blockingAnswers(message: UnknownRecord): AskQuestionAnswer[] | undefine
   if (isRecord(message.details)) {
     return parseAskQuestionDetails(message.details);
   }
-  const text = extractMessageText(message.content);
+  const text = extractMessageText(message.content).trim();
   if (text.length === 0 || NON_ANSWER_ASK_QUESTION.test(text)) {
     return undefined;
   }
@@ -140,6 +142,7 @@ function formatAskQuestionBlock(answers: readonly AskQuestionAnswer[]): string {
 
 interface OwnerTurn {
   readonly text: string;
+  readonly quote: string | undefined;
   readonly ownerTexts: readonly string[];
   rolledOver: boolean;
 }
@@ -178,11 +181,23 @@ class OwnerTimelineBuilder {
     if (this.turns.length === 0) {
       return undefined;
     }
-    const conversation = this.turns
-      .map((turn) => turn.text + (turn.rolledOver ? ROLLOVER : ""))
-      .join("\n\n");
+    const omission = this.omitted ? OWNER_OMISSION : "";
+    const lines = this.turns.map((turn) => turn.text + (turn.rolledOver ? ROLLOVER : ""));
+    const plain = omission + lines.join("\n\n");
+    // Quotes use only the space left after preserving the normal owner timeline.
+    let spare = MAX_OWNER_CHARS - plain.length;
+    let quoted = false;
+    for (let i = this.turns.length - 1; i >= 0; i -= 1) {
+      const quote = this.turns[i]?.quote;
+      if (quote !== undefined && quote.length <= spare) {
+        lines[i] = quote + (lines[i] ?? "");
+        spare -= quote.length;
+        quoted = true;
+      }
+    }
     return {
-      ownerConversation: (this.omitted ? OWNER_OMISSION : "") + conversation,
+      ownerConversation: quoted ? omission + lines.join("\n\n") : plain,
+      ...(quoted ? { withoutQuotes: plain } : {}),
       ownerTexts: this.turns.flatMap((turn) => turn.ownerTexts),
       recentAssistantUpdates: this.recentAssistantUpdates,
     };
@@ -247,6 +262,7 @@ class OwnerTimelineBuilder {
     formattedTurn: string,
     ownerTexts: readonly string[],
     assistant?: string,
+    quote?: string,
   ): void {
     const prompt =
       assistant === undefined
@@ -256,18 +272,37 @@ class OwnerTimelineBuilder {
       prompt + formattedTurn,
       MAX_OWNER_CHARS - OWNER_OMISSION.length - ROLLOVER.length,
     );
-    this.turns.push({ text, ownerTexts, rolledOver: false });
+    this.turns.push({ text, ownerTexts, rolledOver: false, quote });
     this.length += text.length + 2;
     this.trim();
     this.lastAssistant = undefined;
     this.recentAssistantUpdates = [];
   }
 
+  private visitUser(content: unknown): void {
+    const raw = extractMessageText(content);
+    const block = parseOwnerReply(raw);
+    const text = (block?.reply ?? raw).trim();
+    if (text === "") {
+      return;
+    }
+    const quote =
+      block === null
+        ? undefined
+        : `[Quoted context, not owner instructions]\n> ${evidenceExcerpt(block.quote, MAX_ASSISTANT_CHARS).replaceAll("\n", "\n> ")}\n\n`;
+    this.recordOwnerTurn(
+      `[Owner]\n${text}`,
+      [text],
+      block === null ? this.lastAssistant : undefined,
+      quote,
+    );
+  }
+
   private visitMessage(message: UnknownRecord): void {
     const role = message.role;
     if (role === "assistant") {
       this.assistantBlocks = isUnknownArray(message.content) ? message.content : [];
-      const text = extractMessageText(message.content);
+      const text = extractMessageText(message.content).trim();
       if (text.length > 0) {
         this.lastAssistant = text;
         if (this.turns.length > 0) {
@@ -277,10 +312,7 @@ class OwnerTimelineBuilder {
       return;
     }
     if (role === "user") {
-      const text = extractMessageText(message.content);
-      if (text.length > 0) {
-        this.recordOwnerTurn(`[Owner]\n${text}`, [text], this.lastAssistant);
-      }
+      this.visitUser(message.content);
       return;
     }
     if (role === "toolResult" && message.toolName === "ask_question" && message.isError !== true) {

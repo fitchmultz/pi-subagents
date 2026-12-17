@@ -21,6 +21,7 @@ import {
   type OverseerLaunch,
   type OverseerLiveContext,
 } from "./contracts.ts";
+import { prepareOwnerReplies } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import {
   BranchCache,
@@ -546,10 +547,7 @@ export class OverseerController {
     );
   }
 
-  private sync(
-    ctx: ExtensionContext,
-    event: SessionStartEvent | "tree",
-  ): Promise<void> | undefined {
+  private async sync(ctx: ExtensionContext, event: SessionStartEvent | "tree"): Promise<void> {
     this.cancelParentReviews?.();
     this.owner.clear();
     this.contextPending = false;
@@ -557,6 +555,10 @@ export class OverseerController {
     this.baselineGlobalEnabled = defaults.baselineGlobalEnabled;
     this.state = branchState(ctx.sessionManager, defaults.state);
     this.render(ctx);
+    // Join the main host import before caching the resumed branch's owner text.
+    if (this.state.enabled) {
+      await prepareOwnerReplies();
+    }
     const base = this.attachedBase?.();
     if (base !== undefined) {
       this.publishLive(base, ctx);
@@ -580,6 +582,9 @@ export class OverseerController {
       reviewer: next.judge,
     });
     this.render(ctx);
+    if (next.enabled) {
+      await prepareOwnerReplies();
+    }
     const base = this.attachedBase?.() ?? (await this.ensureLiveBase?.());
     if (base !== undefined) {
       this.publishLive(base, ctx, true);

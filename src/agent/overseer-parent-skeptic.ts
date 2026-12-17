@@ -407,6 +407,7 @@ function buildParentUserMessage(
   const sections = standingRuleSections(input.standingRules);
   const rulesChars = standingRuleChars(sections);
   const conversation = input.context.ownerConversation;
+  const decisions = input.context.withoutQuotes ?? conversation;
   const fixedChars =
     PARENT_SKEPTIC_SYSTEM_PROMPT.length +
     actionHeading.length +
@@ -416,7 +417,7 @@ function buildParentUserMessage(
   const available = Math.max(0, Math.floor(contextWindow * 2) - fixedChars);
   const allocation = parentPromptBudget(
     available,
-    conversation.length,
+    decisions.length,
     rulesChars,
     input.action.text.length,
   );
@@ -433,9 +434,10 @@ function buildParentUserMessage(
   const policyBudget = remaining - allocation.actionMinimum;
   const globalChars = sections[0]?.length ?? 0;
   const globalReserve = Math.min(globalChars, Math.max(0, policyBudget - allocation.ownerMinimum));
+  const ownerBudget = Math.max(allocation.ownerMinimum, policyBudget - globalReserve);
   const owner = fitOwnerConversation(
-    conversation,
-    Math.max(allocation.ownerMinimum, policyBudget - globalReserve),
+    conversation.length > ownerBudget ? decisions : conversation,
+    ownerBudget,
   );
   const policy = fitStandingRuleSections(sections, Math.max(0, policyBudget - owner.length));
   const afterPolicy = remaining - owner.length - policy.length;

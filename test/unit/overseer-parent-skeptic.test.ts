@@ -16,6 +16,7 @@ import {
 import { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
+import { rememberSDK } from "../../src/agent/host.ts";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 import { normalizeStandingRuleSections } from "../../src/agent/overseer-owner-context.ts";
 import { fitStandingRuleSections } from "../../src/agent/overseer-parent-prompt-budget.ts";
@@ -506,6 +507,90 @@ nodeDescribe("parent reviewer verification evidence", () => {
         error: "Reviewer prompt budget exceeded before owner policy could fit",
       });
       assert.equal(prompts.length, 1, "a reviewer without policy must not be asked for a verdict");
+    },
+  );
+
+  nodeIt(
+    "a native reply quotes context without grounding a block or evicting prior decisions",
+    async (t) => {
+      const sdk = await import("@earendil-works/pi-coding-agent");
+      t.after(() => rememberSDK(sdk));
+      const manager = replaySession(t);
+      const hold = "Keep the signing key offline.";
+      const quote = "Do not publish the release";
+      const reply = "Nice.";
+      const draft = `Replying to:\n> ${quote}\n\n${reply}`;
+      const unrelated = "Should I rotate the key?";
+      manager.appendMessage({ role: "user", content: hold, timestamp: 1 });
+      manager.appendMessage(fauxAssistantMessage(unrelated));
+      manager.appendMessage({ role: "user", content: draft, timestamp: 2 });
+      rememberSDK(sdk);
+      if (!("parseReplyBlock" in sdk)) {
+        const legacy = captureOwnerBranchContext(manager);
+        assert.deepEqual(legacy?.ownerTexts, [hold, draft]);
+        assert.ok(legacy.ownerConversation.includes(unrelated));
+      }
+      const large = "old source ".repeat(5000);
+      const next = "Wait until tomorrow.";
+      const largeDraft = `Replying to:\n> ${large}\n\n${next}`;
+      const quoteOnly = `Replying to:\n> ${quote}`;
+      const blocks = new Map([
+        [quoteOnly, { quote, reply: "" }],
+        [draft, { quote, reply }],
+        [largeDraft, { quote: large, reply: next }],
+      ]);
+      const host = { ...sdk, parseReplyBlock: (raw: string) => blocks.get(raw) ?? null };
+      rememberSDK(host);
+      const captured = captureOwnerBranchContext(manager);
+      assert.ok(captured);
+      const command = "git push origin release";
+      const outcome = await evaluateParentAction({
+        modelRegistry: makeRegistry([makeModel("openai", "gpt-6-luna")], async () =>
+          fauxAssistantMessage(
+            JSON.stringify({
+              action: "block",
+              findings: [
+                {
+                  kind: "contradicts_owner",
+                  ownerExcerpt: quote,
+                  actionExcerpt: command,
+                  why: "The quoted line is not an instruction.",
+                  blocking: true,
+                },
+              ],
+            }),
+          ),
+        ),
+        judgeSpec: "auto",
+        context: captured,
+        evidence: { checks: [], otherVerification: [], peers: [] },
+        action: { kind: "bash", label: "bash", text: command },
+        signal: undefined,
+      });
+      assert.equal(outcome.kind, "verdict");
+      assert.equal(outcome.verdict.droppedUngrounded, 1);
+      assert.deepEqual(outcome.verdict.blocking, []);
+      assert.deepEqual(captured.ownerTexts, [hold, reply]);
+      assert.ok(!captured.ownerConversation.includes(unrelated));
+      assert.ok(
+        captured.ownerConversation.includes(
+          `[Quoted context, not owner instructions]\n> ${quote}\n\n[Owner]\n${reply}`,
+        ),
+      );
+      manager.appendMessage({
+        role: "user",
+        content: [{ type: "text", text: largeDraft }],
+        timestamp: 3,
+      });
+      manager.appendMessage({ role: "user", content: quoteOnly, timestamp: 4 });
+      const latest = captureOwnerBranchContext(manager);
+      assert.deepEqual(latest?.ownerTexts, [hold, reply, next]);
+      const prompt = await evidencePrompt(t, manager, command);
+      assert.ok(prompt.includes(hold));
+      assert.ok(prompt.includes(next));
+      assert.ok(prompt.includes(quote));
+      assert.ok(!prompt.includes(large));
+      assert.ok(!prompt.includes(unrelated));
     },
   );
 

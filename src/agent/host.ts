@@ -78,9 +78,12 @@ type NativeWorkingState = typeof SDK extends { readWorkingSession: (file: string
 export type WorkingState = [NativeWorkingState] extends [never]
   ? LocalWorkingState
   : NativeWorkingState;
-// Working sessions stay optional even when the selected graph declares them, so both hosts
-// keep one checked path. The native resolver and the background command extension are
-// optional until official Pi exports them.
+interface ReplyBlock {
+  readonly quote: string;
+  readonly reply: string;
+}
+
+// Fork-only capabilities stay optional even when the selected graph declares them.
 type HostSDK = Omit<
   typeof SDK,
   | "readWorkingSession"
@@ -90,7 +93,9 @@ type HostSDK = Omit<
   | "createChangeWorkingDirExtension"
   | "resolveGitPackagePath"
   | "resolveRequestModel"
+  | "parseReplyBlock"
 > & {
+  parseReplyBlock?: (text: string) => ReplyBlock | null;
   resolveGitPackagePath?: GitPackageResolver;
   readWorkingSession?: (file: string) => WorkingState;
   writeWorkingSession?: (file: string, state: WorkingState) => void;
@@ -268,6 +273,16 @@ export function preloadSDK(
     rememberSDK(load());
   }
 }
+
+export function prepareOwnerReplies(): Promise<void> | undefined {
+  preloadSDK();
+  return pendingSDK;
+}
+
+export function parseOwnerReply(text: string): ReplyBlock | null {
+  return resolvedSDK?.parseReplyBlock?.(text) ?? null;
+}
+
 function isWithinRoot(root: string, target: string): boolean {
   const rel = path.relative(root, fs.realpathSync(target));
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
