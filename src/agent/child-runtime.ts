@@ -144,7 +144,10 @@ function orderedGenerateContentDeclarations(
 function unannotatedGuardedDescription({ name, description }: Tool): string {
   // The transcript contains the final declaration. Pi's Codemode loadout adds this
   // footer again when it prepares the child's registered tools.
-  const footer = description.lastIndexOf(`\n\nCodemode: \`tools.${name}(args)\` resolves to `);
+  const footer = Math.max(
+    description.lastIndexOf(`\n\nCodemode: \`tools.${name}(args)\` resolves to `),
+    description.lastIndexOf("\n\nCodemode returns "),
+  );
   return footer < 0 ? description : description.slice(0, footer);
 }
 

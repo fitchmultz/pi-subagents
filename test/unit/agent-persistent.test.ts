@@ -228,8 +228,7 @@ export default function fixture(pi) {
         if (fs.existsSync("handled")) {
           fs.unlinkSync("handled");
           fs.writeFileSync("wake-renewal", String(options.renewPersistentDeadline === true));
-        }
-        if (fs.existsSync("expire")) {
+        } else if (fs.existsSync("expire")) {
           fs.unlinkSync("expire");
           reply.stopReason = "length";
           reply.rawStopReason = "incomplete.reasoning_deadline_exceeded";

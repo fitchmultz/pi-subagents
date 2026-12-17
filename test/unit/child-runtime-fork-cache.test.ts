@@ -934,8 +934,9 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       const parentDeclaration = parentTools.findLast((tool) => tool.name === name);
       const declaration = childTools.findLast((tool) => tool.name === name);
       assert.ok(parentDeclaration !== undefined && declaration !== undefined);
-      const parentHints = [...parentDeclaration.description.matchAll(/\n\nCodemode: /gu)].length;
-      const childHints = [...declaration.description.matchAll(/\n\nCodemode: /gu)].length;
+      const hint = /\n\nCodemode(?:: | returns )/gu;
+      const parentHints = [...parentDeclaration.description.matchAll(hint)].length;
+      const childHints = [...declaration.description.matchAll(hint)].length;
       if (name === "ask_question") {
         assert.equal(childHints, 1, "structured ask_question must have exactly one Codemode hint");
       } else {
