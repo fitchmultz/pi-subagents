@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.139 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: read Overseer restore status across both Pi event types (#622) ([e536fde](https://github.com/fitchmultz/pi-subagents/commit/e536fde6541d0d4e39a908548fdac46b054e9c68))
+
+### What's Changed
+
+- Fix Overseer restore detection lint on Fitch Pi by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/622
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.138...v0.52.139
+
 ## 0.52.138 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
