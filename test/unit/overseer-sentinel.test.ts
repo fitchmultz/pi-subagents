@@ -2949,6 +2949,23 @@ nodeDescribe("Overseer worktree attribution", () => {
     },
   );
 
+  for (const ref of ["tag", "branch"]) {
+    nodeIt(`does not trust an uncaptured amend kept by a local ${ref}`, async (t) => {
+      const { linked, git } = linkedWorktree(t);
+      git("-C", linked, "commit", "--allow-empty", "-qm", "Captured commit");
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(linked);
+      fs.writeFileSync(path.join(linked, "src/app.ts"), "amended work\n");
+      git("-C", linked, "commit", "--amend", "-qam", "Unreviewed change");
+      git(ref, "keep-amend", "topic");
+      git("worktree", "remove", linked);
+      git("branch", "-D", "topic");
+      const review = await finalReview(trees, linked, linked);
+      assert.deepEqual(review.focus.files, [UNREADABLE_DIFF_MARKER]);
+      assert.equal(shouldSkipFinalPause(review, false, false), false);
+    });
+  }
+
   for (const loss of [
     "standalone",
     "dirty",

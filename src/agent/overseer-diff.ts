@@ -7,6 +7,7 @@ import type { Writable } from "node:stream";
 import { promisify } from "node:util";
 import { isRecord } from "../shared/unknown.ts";
 import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
+import { unchangedHistory } from "./overseer-commits.ts";
 import { missing } from "./storage.ts";
 
 const execFileAsync = promisify(execFile);
@@ -437,12 +438,12 @@ function currentGitDir(top: string): string {
   return safeRealpath(pointer === undefined ? dotGit : path.resolve(top, pointer));
 }
 
-// An amend shares the original parents. Ignore older siblings and reachable
-// squashes; a newly orphaned sibling could be the child's replacement commit.
+// An amend shares the original parents. Local refs cannot establish that a
+// fresh sibling is a published squash of the exact tree we're reviewing.
 async function possibleAmend(
   common: string,
-  [timestamp, oid]: readonly string[],
-  capturedAt: number,
+  [timestamp, oid, tree]: readonly string[],
+  { capturedAt, original }: { capturedAt: number; original: readonly string[] },
   signal: AbortSignal,
 ): Promise<boolean> {
   if (oid === undefined || timestamp === undefined) {
@@ -453,32 +454,30 @@ async function possibleAmend(
   if ((written ?? (Number(timestamp) + 1) * 1000) < capturedAt) {
     return false;
   }
-  const query = ["for-each-ref", `--contains=${oid}`, "--count=1", "--format=%(refname)"];
+  if (tree !== original[2]) {
+    return true;
+  }
+  const query = [
+    "for-each-ref",
+    `--contains=${oid}`,
+    "--count=1",
+    "--format=%(refname)",
+    "refs/remotes",
+  ];
   const ref = await git(common, [`--git-dir=${common}`, ...query], signal);
   return trimmed(ref) === undefined;
 }
 
-/** Removing a branch or detached worktree can leave a new commit with no ref or
- * reflog. Walk the object store once, before accepting the retired snapshot. */
-async function unchangedHistory(
+async function unchangedBatch(
   common: string,
-  head: string,
+  commits: readonly string[],
   capturedAt: number,
   signal: AbortSignal,
 ): Promise<boolean> {
-  const dir = `--git-dir=${common}`;
-  const batch = ["--batch-all-objects", "--unordered", "--batch-check=%(objecttype) %(objectname)"];
-  const objects = await git(common, [dir, "cat-file", ...batch], signal);
-  if (objects === undefined) {
-    return false;
-  }
-  const commits = Array.from(objects.matchAll(/^commit ([0-9a-f]+)$/gmu), (match) => match[1]);
-  const history = await runGit(
-    common,
-    [dir, "--no-replace-objects", "rev-list", "--timestamp", "--no-walk", "--parents", "--stdin"],
-    signal,
-    { input: `${commits.join("\n")}\n` },
-  );
+  const [head] = commits;
+  const list = ["rev-list", "--no-walk", "--no-commit-header", "--format=%ct %H %T %P", "--stdin"];
+  const args = [`--git-dir=${common}`, "--no-replace-objects", ...list];
+  const history = await runGit(common, args, signal, { input: `${commits.join("\n")}\n` });
   if (typeof history !== "string") {
     return false;
   }
@@ -490,15 +489,15 @@ async function unchangedHistory(
   if (original === undefined || rows.length !== commits.length) {
     return false;
   }
-  const parents = original.slice(2).join(" ");
+  const parents = original.slice(3).join(" ");
   for (const row of rows) {
-    if (row[2] === head) {
+    if (row[3] === head) {
       return false;
     }
-    if (row === original || row.slice(2).join(" ") !== parents) {
+    if (row === original || row.slice(3).join(" ") !== parents) {
       continue;
     }
-    if (await possibleAmend(common, row, capturedAt, signal)) {
+    if (await possibleAmend(common, row, { capturedAt, original }, signal)) {
       return false;
     }
   }
@@ -578,9 +577,10 @@ async function retiredGitDir(
   if (snapshot.retired === true) {
     return common;
   }
-  return (await unchangedHistory(common, snapshot.head, snapshot.capturedAt ?? 0, signal))
-    ? common
-    : undefined;
+  const unchanged = await unchangedHistory(common, snapshot.head, signal, (commits) =>
+    unchangedBatch(common, commits, snapshot.capturedAt ?? 0, signal),
+  );
+  return unchanged ? common : undefined;
 }
 
 /** Settlement hooks can write without a tool call. A clean HEAD is cheap to verify;
