@@ -2,8 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.141 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+
 - Overseer keeps filenames relative to the removed worktree even when its parent path includes a symlink.
 - Intercom upgrades wait for the running broker to recover when a replacement crashes before confirming the handoff.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep removed worktree paths relative and let Intercom upgrades recover after a crash (#624) ([269ad6e](https://github.com/fitchmultz/pi-subagents/commit/269ad6e856a3bd5244d3abbcd6c82bd79c1ba5f9))
+
+### What's Changed
+
+- Keep removed worktree paths relative and let Intercom upgrades recover after a crash by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/624
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.140...v0.52.141
 
 ## 0.52.140 - 2026-12-17
 
