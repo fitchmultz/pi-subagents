@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.143 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf(subagents,overseer): demand-driven child prewarm, parallel diff/lazy patch, fast oversized fallback, and prompt caching (#626) ([9f31da1](https://github.com/fitchmultz/pi-subagents/commit/9f31da1ebc135ab022805495c8abd69d55b88dd8))
+
+### What's Changed
+
+- perf(subagents,overseer): demand-driven child prewarm, parallel diff/lazy patch, fast oversized fallback, and prompt caching by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/626
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.142...v0.52.143
+
 ## 0.52.142 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
