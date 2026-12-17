@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.142 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+
 - Overseer keeps global instructions and owner messages ahead of large repository `AGENTS.md` files when space is tight.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep global instructions and owner chat intact in Overseer reviews of large repositories (#625) ([861ebc6](https://github.com/fitchmultz/pi-subagents/commit/861ebc684ea39bc14e4e1f9d89380e71874aa7f7))
+
+### What's Changed
+
+- Keep global instructions and owner chat intact in Overseer reviews of large repositories by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/625
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.141...v0.52.142
 
 ## 0.52.141 - 2026-12-17
 
