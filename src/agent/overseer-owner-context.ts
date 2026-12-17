@@ -282,20 +282,25 @@ class OwnerTimelineBuilder {
   private visitUser(content: unknown): void {
     const raw = extractMessageText(content);
     const block = parseOwnerReply(raw);
-    const text = (block?.reply ?? raw).trim();
-    if (text === "") {
+    if (block === null) {
+      const text = raw.trim();
+      if (text !== "") {
+        this.recordOwnerTurn(`[Owner]\n${text}`, [text], this.lastAssistant);
+      }
       return;
     }
-    const quote =
-      block === null
-        ? undefined
-        : `[Quoted context, not owner instructions]\n> ${evidenceExcerpt(block.quote, MAX_ASSISTANT_CHARS).replaceAll("\n", "\n> ")}\n\n`;
-    this.recordOwnerTurn(
-      `[Owner]\n${text}`,
-      [text],
-      block === null ? this.lastAssistant : undefined,
-      quote,
-    );
+    // Each answer has its own source and evidence boundary, including unquoted introductory prose.
+    for (const part of block.parts ?? [block]) {
+      const text = part.reply.trim();
+      if (text === "") {
+        continue;
+      }
+      const quote =
+        part.quote === null
+          ? undefined
+          : `[Quoted context, not owner instructions]\n> ${evidenceExcerpt(part.quote, MAX_ASSISTANT_CHARS).replaceAll("\n", "\n> ")}\n\n`;
+      this.recordOwnerTurn(`[Owner]\n${text}`, [text], undefined, quote);
+    }
   }
 
   private visitMessage(message: UnknownRecord): void {

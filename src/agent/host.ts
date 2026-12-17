@@ -81,6 +81,7 @@ export type WorkingState = [NativeWorkingState] extends [never]
 interface ReplyBlock {
   readonly quote: string;
   readonly reply: string;
+  readonly parts?: readonly { readonly quote: string | null; readonly reply: string }[];
 }
 
 // Fork-only capabilities stay optional even when the selected graph declares them.
