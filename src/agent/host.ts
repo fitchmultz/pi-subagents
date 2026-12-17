@@ -21,7 +21,6 @@ import {
 export { errorMessage as errorText } from "../shared/unknown.ts";
 
 const PACKAGE_NAME = "@earendil-works/pi-coding-agent";
-const SDK_SPECIFIER = `${PACKAGE_NAME}/sdk`;
 const execFileAsync = promisify(execFile);
 
 /** Native fork lifetime owner; structural detection keeps official Pi supported. */
@@ -242,9 +241,9 @@ function isWithinRoot(root: string, target: string): boolean {
   const rel = path.relative(root, fs.realpathSync(target));
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
-function localSDK(root: string, exported: unknown): string | undefined {
+function localSDK(root: string, specifier: string, exported: unknown): string | undefined {
   try {
-    const resolved = createRequire(path.join(root, "package.json")).resolve(SDK_SPECIFIER);
+    const resolved = createRequire(path.join(root, "package.json")).resolve(specifier);
     if (resolved.startsWith("pi-virtual:")) {
       return launcherPackage() === root ? resolved : explicitSDK(root, exported);
     }
@@ -257,7 +256,7 @@ function localSDK(root: string, exported: unknown): string | undefined {
   return undefined;
 }
 
-// A virtual host hook can hide the selected package's native ./sdk resolution.
+// A virtual host hook can hide the selected package's native SDK resolution.
 // When every runtime condition points to the same plain file, there's no need
 // to launch a second Node process just to rediscover that file.
 function explicitSDK(root: string, exported: unknown): string | undefined {
@@ -281,7 +280,7 @@ function explicitSDK(root: string, exported: unknown): string | undefined {
   return undefined;
 }
 
-async function diskSDK(root: string): Promise<string | undefined> {
+async function diskSDK(root: string, specifier: string): Promise<string | undefined> {
   try {
     // The bundled host's global hook can hide a different package's own export.
     // A fresh Node resolver sees that package's import conditions without the hook.
@@ -290,7 +289,7 @@ async function diskSDK(root: string): Promise<string | undefined> {
       [
         "--input-type=module",
         "--eval",
-        `process.stdout.write(import.meta.resolve(${JSON.stringify(SDK_SPECIFIER)}))`,
+        `process.stdout.write(import.meta.resolve(${JSON.stringify(specifier)}))`,
       ],
       { cwd: root, env: { ...process.env, NODE_OPTIONS: "" } },
     );
@@ -300,21 +299,26 @@ async function diskSDK(root: string): Promise<string | undefined> {
       return url;
     }
   } catch {
-    // This installation has no loadable ./sdk target.
+    // This installation has no loadable target for this subpath.
   }
   return undefined;
 }
 
-async function sdkSpecifier(root: string): Promise<string> {
+async function sdkSpecifier(root: string, entries: readonly string[]): Promise<string> {
   const manifest = packageManifest(root);
   if (manifest === undefined) {
     throw new Error(`Not a Pi SDK package: ${root}`);
   }
-  const exported = recordAt(manifest, "exports")?.["./sdk"];
-  if (typeof exported === "string" || isRecord(exported) || isUnknownArray(exported)) {
-    const specifier = localSDK(root, exported) ?? (await diskSDK(root));
-    if (specifier !== undefined) {
-      return specifier;
+  const exports = recordAt(manifest, "exports");
+  for (const entry of entries) {
+    const exported = exports?.[`./${entry}`];
+    if (typeof exported !== "string" && !isRecord(exported) && !isUnknownArray(exported)) {
+      continue;
+    }
+    const specifier = `${PACKAGE_NAME}/${entry}`;
+    const resolved = localSDK(root, specifier, exported) ?? (await diskSDK(root, specifier));
+    if (resolved !== undefined) {
+      return resolved;
     }
   }
   const fallback = path.join(root, "dist/index.js");
@@ -363,7 +367,7 @@ export function selectWorkerSDK(root: string): {
     root: selected,
     async load(): Promise<HostSDK> {
       process.env.PI_PACKAGE_DIR = selected;
-      const sdk = await loadExactSDK(selected);
+      const sdk = await loadExactSDK(selected, ["headless", "sdk"]);
       rememberSDK(sdk);
       workerSDKRoot = selected;
       return sdk;
@@ -389,11 +393,12 @@ export async function loadSDK(root: string): Promise<HostSDK> {
       }
     }
   }
-  return loadExactSDK(selected);
+  // The parent's viewer needs the interactive components omitted by ./headless.
+  return loadExactSDK(selected, ["sdk"]);
 }
 
-async function loadExactSDK(selected: string): Promise<HostSDK> {
-  const specifier = await sdkSpecifier(selected);
+async function loadExactSDK(selected: string, entries: readonly string[]): Promise<HostSDK> {
+  const specifier = await sdkSpecifier(selected, entries);
   // Selected host SDK, not a second package-local runtime hidden behind Jiti aliases.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: selected host module must retain its runtime identity.
   const sdk: HostSDK = await import(specifier);

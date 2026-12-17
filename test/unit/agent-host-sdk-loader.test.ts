@@ -40,6 +40,39 @@ function createFakePackage(
 }
 
 nodeDescribe("loadSDK", () => {
+  nodeIt("workers prefer ./headless, then ./sdk, while the viewer keeps the full SDK", (t) => {
+    const host = (exports: Record<string, unknown>) =>
+      createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module", exports }),
+        { includeBundle: true },
+      );
+    const sdk = { "./sdk": "./dist/bundle/index.js" };
+    const full = host(sdk);
+    const headless = host({ ...sdk, "./headless": { import: "./dist/bundle/headless.js" } });
+    fs.writeFileSync(
+      path.join(headless, "dist/bundle/headless.js"),
+      'export const source = "headless";',
+    );
+    const probe = `
+import assert from "node:assert/strict";
+import { loadSDK, selectWorkerSDK } from "./src/agent/host.ts";
+const [full, headless] = process.argv.slice(1);
+assert.equal((await selectWorkerSDK(headless).load()).source, "headless");
+assert.equal((await loadSDK(headless)).source, "bundled-sdk");
+assert.equal((await selectWorkerSDK(full).load()).source, "bundled-sdk");
+`;
+    const result = spawnSync(
+      process.execPath,
+      ["--input-type=module", "-e", probe, full, headless],
+      {
+        cwd: REPO_ROOT,
+        encoding: "utf8",
+      },
+    );
+    assert.equal(result.status, 0, result.stderr);
+  });
+
   nodeIt(
     "selects exports['./sdk'] natively for string and { types, import, default } targets",
     async (t) => {

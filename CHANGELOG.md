@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Child agents start faster and use less memory on Fitch Pi by skipping the interactive interface.
+
 ## 0.52.144 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
