@@ -769,8 +769,11 @@ Overseer follows `change_dir`, even within a tool batch. Each Git worktree has i
 snapshot and last approval. Clean snapshots use the `HEAD` tree; dirty snapshots include
 untracked files through a private Git index. When an otherwise unchanged checkout follows its
 remote upstream, Overseer moves the entry baseline only if both Git reflogs confirm the
-fast-forward and no explicit comparison base applies. Local commits, including pushed ones,
-remain in review. Switching Git branches resets the comparison
+fast-forward and no explicit comparison base applies. A topic without local commits can also
+rebase directly onto a verified fetched tip. Overseer then compares against the new commit,
+so edits restored by Git's autostash remain in review, even in files changed upstream.
+Explicit bases and prior checkpoint decisions take precedence. Local commits, including
+pushed ones, remain in review. Switching Git branches resets the comparison
 base without losing approvals for unchanged work across commit amends or new branch cuts.
 Before settlement, Overseer takes fresh snapshots of **every tracked worktree**, including
 ones the child has left. If a child removes a clean linked worktree, Overseer can still

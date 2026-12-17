@@ -2907,8 +2907,12 @@ function linkedWorktree(t: TestContext, repo = initGitRepo(t)) {
   return { repo, linked, git };
 }
 
-function trackingWorktrees(t: TestContext) {
+function trackingWorktrees(t: TestContext, app?: string) {
   const upstream = initGitRepo(t);
+  if (app !== undefined) {
+    fs.writeFileSync(path.join(upstream, "src/app.ts"), app);
+    execFileSync("git", ["commit", "-qam", "Shared starting point"], { cwd: upstream });
+  }
   const repo = `${upstream}-shared`;
   t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
   execFileSync("git", ["clone", "-q", "--origin", "source", upstream, repo]);
@@ -2922,7 +2926,14 @@ function trackingWorktrees(t: TestContext) {
     git("fetch", "-q", "source");
     git("merge", "--ff-only", "-q", "@{upstream}");
   };
-  return { repo, linked, git, upstream, advance };
+  return {
+    repo,
+    linked,
+    git,
+    upstream,
+    advance,
+    source: git("rev-parse", "--abbrev-ref", "@{upstream}").trim(),
+  };
 }
 
 async function finalReview(trees: ReviewWorktrees, cwd: string, top: string) {
@@ -2935,6 +2946,100 @@ async function finalReview(trees: ReviewWorktrees, cwd: string, top: string) {
 }
 
 nodeDescribe("Overseer worktree attribution", () => {
+  nodeIt(
+    "reviews just the local hunks after an untracked topic rebases with autostash",
+    async (t) => {
+      const base = "first\nsecond\nthird\nfourth\nlast\n";
+      const { linked, git, upstream, advance, source } = trackingWorktrees(t, base);
+      const { context, toolResult, turnEnd, beforeSettle, changedFiles } = await startSentinel(
+        t,
+        linked,
+      );
+      const prompts = captureReviewPrompts(context);
+      const shell = async (command: string) => {
+        await toolResult(
+          {
+            type: "tool_result",
+            toolName: "bash",
+            toolCallId: command,
+            input: { command },
+            content: [],
+            details: undefined,
+            isError: false,
+          },
+          context,
+        );
+        await turnEnd(makeTurnEvent("bash"), context);
+      };
+      fs.writeFileSync(path.join(linked, "src/app.ts"), base.replace("last", "local hunk"));
+      fs.writeFileSync(path.join(linked, "local.txt"), "untracked work\n");
+      await turnEnd(makeTurnEvent("write"), context);
+      fs.writeFileSync(path.join(upstream, "src/app.ts"), base.replace("first", "upstream hunk"));
+      advance();
+      git("-C", linked, "rebase", "--autostash", source);
+      await shell(`git rebase --autostash ${source}`);
+      assert.deepEqual(await changedFiles(linked), ["local.txt", "src/app.ts"]);
+      git("-C", linked, "commit", "-qam", "Keep the local hunk");
+      git("-C", linked, "add", "local.txt");
+      git("-C", linked, "commit", "-qm", "Include the new file");
+      git("-C", linked, "push", "-qu", "source", "topic");
+      await shell("git push -u source topic");
+      await beforeSettle(settleEvent, context);
+      assert.equal(prompts.length, 1);
+      const prompt = prompts[0] ?? "";
+      assert.match(prompt, /\+local hunk/u);
+      assert.match(prompt, /\+untracked work/u);
+      assert.doesNotMatch(prompt, /\+upstream hunk|sibling\.txt/u);
+      assert.deepEqual(await changedFiles(linked), ["local.txt", "src/app.ts"]);
+    },
+  );
+
+  nodeIt("a rebased topic still includes replayed local commits after push", async (t) => {
+    const { linked, git, advance, source } = trackingWorktrees(t);
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(linked);
+    fs.writeFileSync(path.join(linked, "src/app.ts"), "local commit\n");
+    git("-C", linked, "commit", "-qam", "Local work");
+    advance();
+    git("-C", linked, "rebase", "-q", source);
+    git("-C", linked, "push", "-qu", "source", "topic");
+    const review = await trees.reviewActive(linked);
+    assert.match(review.full.diff, /\+local commit/u);
+    assert.equal(shouldRunSkeptic(review, true), true);
+  });
+
+  for (const checkpoint of ["explicit base", "approval", "rejection"]) {
+    nodeIt(`a rebased topic preserves the ${checkpoint}`, async (t) => {
+      const { linked, git, advance, source } = trackingWorktrees(t);
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      const original = git("rev-parse", "HEAD").trim();
+      if (checkpoint === "explicit base") {
+        git("config", "branch.topic.gh-merge-base", original);
+      }
+      await trees.select(linked);
+      fs.writeFileSync(path.join(linked, "src/app.ts"), "pending change\n");
+      const before = await trees.reviewActive(linked);
+      if (checkpoint === "approval") {
+        await trees.acknowledge(before);
+      } else if (checkpoint === "rejection") {
+        trees.markRejected(before);
+      }
+      advance();
+      git("-C", linked, "rebase", "-q", "--autostash", source);
+      const review = await trees.reviewActive(linked);
+      assert.match(review.full.diff, /\+pending change/u);
+      if (checkpoint === "approval") {
+        assert.deepEqual(review.focus.files, ["sibling.txt"]);
+        assert.equal(review.checkout.acknowledged, true);
+      } else if (checkpoint === "rejection") {
+        assert.equal(review.checkout.rejectedTree, before.snapshot.tree);
+      } else {
+        assert.equal(review.snapshot.base?.commit, original);
+        assert.match(review.full.diff, /\+unrelated update/u);
+      }
+    });
+  }
+
   nodeIt(
     "reviews only the child's linked commit when a sibling fast-forwards the launch checkout",
     async (t) => {

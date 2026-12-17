@@ -242,10 +242,13 @@ class Checkout {
     return replacement;
   }
 
-  private async attributeShellEdits(next: TreeSnapshot, signal: AbortSignal): Promise<void> {
+  private async attributeShellEdits(
+    next: TreeSnapshot,
+    signal: AbortSignal,
+    from = this.snapshot,
+  ): Promise<void> {
     this.bashTurnMutated = false;
-    // Compare adjacent snapshots, not the full patch or the last approved checkpoint.
-    const delta = await diffSnapshots(this.top, this.snapshot, next, { excerptLimit: 0, signal });
+    const delta = await diffSnapshots(this.top, from, next, { excerptLimit: 0, signal });
     if (delta.unreadable) {
       this.unattributed = true;
       return;
@@ -260,10 +263,10 @@ class Checkout {
 
   private async followsUpstream(next: TreeSnapshot, signal: AbortSignal): Promise<boolean> {
     const previous = this.snapshot;
-    if (!cleanSnapshot(previous) || !cleanSnapshot(next) || previous.head === next.head) {
+    const { branch, head, commonGitDir } = previous;
+    if (head === undefined || next.head === undefined || head === next.head) {
       return false;
     }
-    const { branch, head, commonGitDir } = previous;
     if (branch === undefined || branch !== next.branch || commonGitDir === undefined) {
       return false;
     }
@@ -273,12 +276,15 @@ class Checkout {
     const advances = await trackedAdvances(historyReader(commonGitDir, signal), head, {
       branch,
       head: next.head,
+      clean: cleanSnapshot(previous) && cleanSnapshot(next),
     });
     return advances.has(next.head);
   }
 
-  private get unchangedEntry(): boolean {
+  private canRefreshEntry(next: TreeSnapshot): boolean {
     return (
+      !this.snapshot.unreadable &&
+      !next.unreadable &&
       !this.editPending &&
       this.rejectedTree === undefined &&
       this.entry.clean === true &&
@@ -289,10 +295,17 @@ class Checkout {
   }
 
   async update(cwd: string, next: TreeSnapshot, signal: AbortSignal): Promise<Checkout> {
-    // A shell result may be just a status check. Refresh an untouched checkout
-    // before inferring shell edits, never over local work or a pending review.
-    if (this.unchangedEntry && (await this.followsUpstream(next, signal))) {
-      return this.replacement(cwd, next, next, false);
+    // Refresh only the committed baseline. Autostash can leave local edits in
+    // the sampled tree, including edits to files also changed upstream.
+    if (this.canRefreshEntry(next) && (await this.followsUpstream(next, signal))) {
+      const entry = cleanSnapshot(next)
+        ? next
+        : { ...(await branchEntry(cwd, next, signal)), clean: true };
+      const checkout = this.replacement(cwd, next, entry, false);
+      if (this.bashTurnMutated) {
+        await checkout.attributeShellEdits(next, signal, entry);
+      }
+      return checkout;
     }
     if (this.bashTurnMutated) {
       await this.attributeShellEdits(next, signal);
