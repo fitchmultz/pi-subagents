@@ -20,6 +20,7 @@ import {
   type Escalation,
   type Launch,
 } from "../../src/agent/contracts.ts";
+import { rememberSDK } from "../../src/agent/host.ts";
 import { deliver, notifications, settle } from "../../src/agent/notifications.ts";
 import {
   captureOwnerBranchContext,
@@ -816,6 +817,41 @@ nodeTest(
     assert.ok(!sibling.includes(answer));
     await session.navigateTree(tip, { summarize: false });
     assert.equal(read(file, overseerLiveContextSchema)?.ownerContext, after);
+  },
+);
+
+nodeTest(
+  "steering a reply updates live child intent with the quoted source instead of the adjacent assistant",
+  async (t) => {
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    t.after(() => rememberSDK(sdk));
+    const quote = "Should I run the integration tests?";
+    const reply = "Only the focused ones.";
+    const draft = `Replying to:\n> ${quote}\n\n${reply}`;
+    const host = {
+      ...sdk,
+      parseReplyBlock: (raw: string) => (raw === draft ? { quote, reply } : null),
+    };
+    rememberSDK(host);
+    const { base, session, faux, manager } = await startController(t);
+    const file = path.join(base, "overseer-context.json");
+    let snapshot: string | undefined;
+    faux.setResponses([
+      async () => {
+        await session.steer(draft);
+        return fauxAssistantMessage("Should I deploy?");
+      },
+      () => {
+        snapshot = read(file, overseerLiveContextSchema)?.ownerContext;
+        return fauxAssistantMessage("Reviewed.");
+      },
+    ]);
+    await session.prompt("Check the tests.");
+    assert.equal(
+      snapshot,
+      `[Owner]\nCheck the tests.\n\n[Quoted context, not owner instructions]\n> ${quote}\n\n[Owner]\n${reply}`,
+    );
+    assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, ["Check the tests.", reply]);
   },
 );
 

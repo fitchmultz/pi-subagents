@@ -78,9 +78,12 @@ type NativeWorkingState = typeof SDK extends { readWorkingSession: (file: string
 export type WorkingState = [NativeWorkingState] extends [never]
   ? LocalWorkingState
   : NativeWorkingState;
-// Working sessions stay optional even when the selected graph declares them, so both hosts
-// keep one checked path. The native resolver and the background command extension are
-// optional until official Pi exports them.
+interface ReplyBlock {
+  readonly quote: string;
+  readonly reply: string;
+}
+
+// Fork-only capabilities stay optional even when the selected graph declares them.
 type HostSDK = Omit<
   typeof SDK,
   | "readWorkingSession"
@@ -90,7 +93,9 @@ type HostSDK = Omit<
   | "createChangeWorkingDirExtension"
   | "resolveGitPackagePath"
   | "resolveRequestModel"
+  | "parseReplyBlock"
 > & {
+  parseReplyBlock?: (text: string) => ReplyBlock | null;
   resolveGitPackagePath?: GitPackageResolver;
   readWorkingSession?: (file: string) => WorkingState;
   writeWorkingSession?: (file: string, state: WorkingState) => void;
@@ -129,6 +134,7 @@ export type WorkerSDK = Pick<
   | "createToolSearchExtension"
   | "openWorkingSession"
   | "parseSessionEntries"
+  | "parseReplyBlock"
   | "readWorkingSession"
   | "resolveGitPackagePath"
   | "resolveModelReference"
@@ -235,9 +241,16 @@ export function packageRoot(): string {
 let resolvedSDK: HostSDK | undefined;
 let pendingSDK: Promise<void> | undefined;
 let pendingTicket = 0;
+let replyParser: HostSDK["parseReplyBlock"];
+
+function bindCapabilities(sdk: WorkerSDK): void {
+  useGitPackageResolver(sdk.resolveGitPackagePath);
+  replyParser = sdk.parseReplyBlock;
+}
+
 function bindSDK(sdk: HostSDK): void {
   resolvedSDK = sdk;
-  useGitPackageResolver(sdk.resolveGitPackagePath);
+  bindCapabilities(sdk);
 }
 export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   const ticket = ++pendingTicket;
@@ -261,13 +274,16 @@ export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   pendingSDK = undefined;
   bindSDK(sdk);
 }
-export function preloadSDK(
-  load: () => Promise<HostSDK> = () => import("@earendil-works/pi-coding-agent"),
-): void {
+export function preloadSDK(): void {
   if (resolvedSDK === undefined && pendingSDK === undefined) {
-    rememberSDK(load());
+    rememberSDK(import("@earendil-works/pi-coding-agent"));
   }
 }
+
+export function parseOwnerReply(text: string): ReplyBlock | null {
+  return replyParser?.(text) ?? null;
+}
+
 function isWithinRoot(root: string, target: string): boolean {
   const rel = path.relative(root, fs.realpathSync(target));
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
@@ -399,7 +415,7 @@ export function selectWorkerSDK(root: string): {
     async load(): Promise<WorkerSDK> {
       process.env.PI_PACKAGE_DIR = selected;
       const sdk = await loadExactSDK(selected, "worker");
-      useGitPackageResolver(sdk.resolveGitPackagePath);
+      bindCapabilities(sdk);
       workerSDKRoot = selected;
       return sdk;
     },

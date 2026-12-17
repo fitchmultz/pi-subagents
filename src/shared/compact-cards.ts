@@ -19,6 +19,8 @@ import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.
 import { actionText } from "./tui-action.ts";
 import { isRecord, recordAt } from "./unknown.ts";
 
+export * as hostSDK from "@earendil-works/pi-coding-agent";
+
 function messageText({ content, customType, details }: Parameters<MessageRenderer>[0]): string {
   const text =
     typeof content === "string"
