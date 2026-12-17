@@ -7,7 +7,7 @@ import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { PriorFinding } from "../../src/agent/contracts.ts";
-import { requestReviewer } from "../../src/agent/overseer-request.ts";
+import { oversizedRequest, requestReviewer } from "../../src/agent/overseer-request.ts";
 import {
   evaluateLiveSkeptic,
   isPermanentReviewerFailure,
@@ -65,6 +65,52 @@ nodeTest("reviewer caches the prefix with or without trailing effort messages", 
       prompt: { prefix: "stable", tail: "changing" },
     },
   );
+});
+
+nodeTest("reviewer recognizes provider overflows but keeps throttling retryable", () => {
+  for (const [reason, expected] of [
+    ["prompt is too long: 213462 tokens > 200000 maximum", true],
+    [
+      "The input token count (1196265) exceeds the maximum number of tokens allowed (1048575)",
+      true,
+    ],
+    ["This model's maximum prompt length is 131072 but the request contains 537812 tokens", true],
+    ["Prompt contains 9000 tokens, too large for model with 8192 maximum context length", true],
+    ["413 Payload Too Large", true],
+    ["ThrottlingException: Too many tokens", false],
+    ["Throttling error: Too many tokens", false],
+    ["Rate limit: token limit exceeded", false],
+  ] as const) {
+    const message = fauxAssistantMessage("", { stopReason: "error", errorMessage: reason });
+    assert.equal(oversizedRequest(reason), expected, reason);
+    assert.equal(oversizedRequest(message), expected, reason);
+    assert.equal(
+      oversizedRequest({
+        ...message,
+        errorMessage: "model error",
+        diagnostics: [{ type: "error", timestamp: 0, error: { message: reason } }],
+      }),
+      expected,
+      reason,
+    );
+  }
+});
+
+nodeTest("reviewer distinguishes diagnostic overflow and throttling codes", () => {
+  const message = fauxAssistantMessage("", { stopReason: "error", errorMessage: "model error" });
+  for (const [code, reason, expected] of [
+    ["context_length_exceeded", "Bad request", true],
+    ["ThrottlingException", "Too many tokens", false],
+  ] as const) {
+    assert.equal(
+      oversizedRequest({
+        ...message,
+        diagnostics: [{ type: "error", timestamp: 0, error: { code, message: reason } }],
+      }),
+      expected,
+      code,
+    );
+  }
 });
 
 nodeTest("only reviewer access and model-selection failures are permanent", () => {

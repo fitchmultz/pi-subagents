@@ -474,16 +474,13 @@ type AskParentOutcome =
       readonly kind: "permanent" | "transient" | "malformed" | "oversized";
     };
 
-function providerFailure(
-  model: string,
-  reason: string,
-  diagnostics: AssistantMessage["diagnostics"],
-): AskParentOutcome {
+function providerFailure(model: string, message: AssistantMessage): AskParentOutcome {
+  const reason = nonEmpty(message.errorMessage, "model error");
   const failure = { model, reason };
-  if (oversizedRequest(reason, diagnostics)) {
+  if (oversizedRequest(message)) {
     return { failure, kind: "oversized" };
   }
-  if (isPermanentReviewerFailure(reason, diagnostics)) {
+  if (isPermanentReviewerFailure(reason, message.diagnostics)) {
     return { failure, kind: "permanent" };
   }
   return { failure, kind: /schema|json/iu.test(reason) ? "malformed" : "transient" };
@@ -515,11 +512,7 @@ async function askParentSkeptic(
     throw new Error(`Overseer reviewer '${label}' request was cancelled.`);
   }
   if (message.stopReason === "error") {
-    return providerFailure(
-      label,
-      nonEmpty(message.errorMessage, "model error"),
-      message.diagnostics,
-    );
+    return providerFailure(label, message);
   }
   input.recordUsage?.({
     kind: "overseer_parent_skeptic",

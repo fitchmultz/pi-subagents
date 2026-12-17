@@ -1,12 +1,14 @@
 import { addAbortListener } from "node:events";
-import type {
-  Api,
-  AssistantMessage,
-  Context,
-  Model,
-  ModelsSimpleStreamOptions,
-  ThinkingLevel,
-  Tool,
+import {
+  type Api,
+  type AssistantMessage,
+  type Context,
+  getOverflowPatterns,
+  isContextOverflow,
+  type Model,
+  type ModelsSimpleStreamOptions,
+  type ThinkingLevel,
+  type Tool,
 } from "@earendil-works/pi-ai";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { recordPhase } from "./timing.ts";
@@ -76,18 +78,31 @@ export interface ReviewerPrompt {
   readonly tail: string;
 }
 
-const OVERFLOW =
-  /\b(?:(?:input|prompt)(?:[ _-]is)?[ _-]too[ _-]long|context[ _-]length[ _-]exceeded|(?:input|request) exceeds (?:the )?(?:maximum )?context (?:length|window)|maximum context length is \d+ tokens)\b/iu;
+const overflowPatterns = getOverflowPatterns();
+// The raw patterns omit Pi's rate-limit exclusions. Bedrock also exposes
+// "ThrottlingException: Too many tokens" before Pi formats the error.
+const transientError =
+  /ThrottlingException|^(?:Throttling error|Service unavailable):|rate limit|too many requests/iu;
 
-export function oversizedRequest(
-  reason: string,
-  diagnostics?: AssistantMessage["diagnostics"],
-): boolean {
+function overflowText(reason: string, code = ""): boolean {
   return (
-    OVERFLOW.test(reason) ||
-    diagnostics?.some(
-      ({ error }) =>
-        error !== undefined && (OVERFLOW.test(String(error.code)) || OVERFLOW.test(error.message)),
+    !transientError.test(reason) &&
+    !transientError.test(code) &&
+    overflowPatterns.some((pattern) => pattern.test(reason) || pattern.test(code))
+  );
+}
+
+export function oversizedRequest(failure: string | AssistantMessage): boolean {
+  if (typeof failure === "string") {
+    return overflowText(failure);
+  }
+  if (failure.stopReason !== "error" || transientError.test(failure.errorMessage ?? "")) {
+    return false;
+  }
+  return (
+    isContextOverflow(failure) ||
+    failure.diagnostics?.some(
+      ({ error }) => error !== undefined && overflowText(error.message, String(error.code ?? "")),
     ) === true
   );
 }
