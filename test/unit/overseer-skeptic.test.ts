@@ -81,6 +81,15 @@ nodeTest("reviewer recognizes provider overflows but keeps throttling retryable"
     ["Input is too long", true],
     ["Request exceeds the maximum context length", true],
     ["prompt_too_long", true],
+    ["[string_above_max_length] Invalid request", true],
+    [
+      "Invalid 'input[14].content[3].text': string too long. Expected a string with maximum length 90, but got a string with length 100 instead.",
+      true,
+    ],
+    ["Invalid 'metadata.note': string too long.", false],
+    ["Invalid 'input[1].content[0].text': unknown error", false],
+    ["string too long", false],
+    ["Rate limit: [string_above_max_length]", false],
     ["ThrottlingException: Input is too long", false],
     ["ThrottlingException: Too many tokens", false],
     ["Throttling error: Too many tokens", false],
@@ -135,6 +144,8 @@ nodeTest("reviewer distinguishes diagnostic overflow and throttling codes", asyn
   for (const [code, reason, expected] of [
     ["context_length_exceeded", "Bad request", true],
     ["prompt_too_long", "Bad request", true],
+    ["string_above_max_length", "Invalid request", true],
+    ["string_above_max_length", "Too many requests", false],
     ["ThrottlingException", "Too many tokens", false],
   ] as const) {
     assert.equal(
@@ -293,6 +304,7 @@ nodeTest(
     const models = [
       { ...native.faux.getModel(), provider: "anthropic", id: "claude-haiku-5-5" },
       { ...native.faux.getModel(), provider: "openai", id: "gpt-6-luna" },
+      { ...native.faux.getModel(), provider: "google", id: "gemini-3.8-flash" },
     ];
     const calls: string[] = [];
     const failed = new Set<string>();
@@ -323,6 +335,21 @@ nodeTest(
                       "400 invalid_request_error: input is too long for requested model",
                   });
                 }
+                if (model.provider === "openai") {
+                  return {
+                    ...fauxAssistantMessage("", {
+                      stopReason: "error",
+                      errorMessage: "Bad request",
+                    }),
+                    diagnostics: [
+                      {
+                        type: "error",
+                        timestamp: 0,
+                        error: { code: "string_above_max_length", message: "Invalid request" },
+                      },
+                    ],
+                  };
+                }
                 return fauxAssistantMessage('{"action":"ok","findings":[]}');
               },
             }),
@@ -341,10 +368,10 @@ nodeTest(
     assert.equal((await review("large")).kind, "verdict");
     const elapsed = performance.now() - start;
     assert.equal((await review("small")).kind, "verdict");
-    assert.deepEqual(calls, ["anthropic", "openai", "anthropic"]);
+    assert.deepEqual(calls, ["anthropic", "openai", "google", "anthropic"]);
     assert.ok(elapsed < 500);
     assert.equal(failed.size, 0);
-    assert.equal(phases.length, 3);
+    assert.equal(phases.length, 4);
     for (const phase of phases) {
       assert.ok(phase !== null && typeof phase === "object" && "inferenceMs" in phase);
       assert.ok(Object.values(phase).every(Number.isFinite));

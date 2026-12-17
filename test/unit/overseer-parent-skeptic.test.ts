@@ -2184,6 +2184,30 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     );
   }
 
+  nodeIt(
+    "tries each Responses route once for an oversized input field and keeps both eligible",
+    async () => {
+      const gateway = makeModel("cloudflare-ai-gateway", "gpt-6-luna");
+      const direct = makeModel("openai", "gpt-6-luna");
+      const fallback = makeModel("google", "gemini-3.8-flash");
+      const attempts: string[] = [];
+      const failed = new Set<string>();
+      const registry = makeRegistry([gateway, direct, fallback], async (model) => {
+        attempts.push(model.provider);
+        if (model === gateway) {
+          throw new Error("[string_above_max_length] Invalid request");
+        }
+        if (model === direct) {
+          return fakeAssistant([], "error", "Invalid 'input[7].content[0].text': string too long.");
+        }
+        return fauxAssistantMessage('{"action":"ok","findings":[]}');
+      });
+      assert.equal((await reviewPush(registry, failed)).kind, "verdict");
+      assert.deepEqual(attempts, [gateway.provider, direct.provider, fallback.provider]);
+      assert.equal(failed.size, 0);
+    },
+  );
+
   nodeIt("retries a dropped stream and limits schema-error fallback to one review", async () => {
     const primary = makeModel("anthropic", "claude-haiku-5-5");
     const backup = makeModel("openai", "gpt-6-luna");
