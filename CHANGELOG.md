@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.152 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+
+- Android ARM64 development checkouts use the pinned TypeScript compiler from npm. Git installs without development dependencies still use native `tsgo`.
+
+<!-- npm-release:unreleased:end -->
+
+- Adopt Strict Oxlint and Oxfmt v6 and use pinned TypeScript on Android ARM64 (#636) ([c516d17](https://github.com/fitchmultz/pi-subagents/commit/c516d177aa449aab5aa2bd4a205d74871b340bf2))
+
+### What's Changed
+
+- Adopt Strict Oxlint and Oxfmt v6 and use pinned TypeScript on Android ARM64 by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/636
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.151...v0.52.152
+
 ## 0.52.151 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
