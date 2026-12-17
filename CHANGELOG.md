@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.137 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: cut Intercom broker wait and child boot latency (#620) ([ace2a95](https://github.com/fitchmultz/pi-subagents/commit/ace2a959b885919a496a95ad036e03c4b7b86f30))
+
+### What's Changed
+
+- perf: speed up cold Intercom broker startup and subagent child boot by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/620
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.136...v0.52.137
+
 ## 0.52.136 - 2026-12-16
 
 <!-- npm-release:unreleased:start -->
