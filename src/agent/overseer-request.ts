@@ -78,7 +78,9 @@ export interface ReviewerPrompt {
   readonly tail: string;
 }
 
-const overflowPatterns = getOverflowPatterns();
+const overflowFallback =
+  /\b(?:input is too long|request exceeds the maximum context length|prompt_too_long)\b/iu;
+const overflowPatterns = [...getOverflowPatterns(), overflowFallback];
 // The raw patterns omit Pi's rate-limit exclusions. Bedrock also exposes
 // "ThrottlingException: Too many tokens" before Pi formats the error.
 const transientError =
@@ -101,6 +103,7 @@ export function oversizedRequest(failure: string | AssistantMessage): boolean {
   }
   return (
     isContextOverflow(failure) ||
+    overflowFallback.test(failure.errorMessage ?? "") ||
     failure.diagnostics?.some(
       ({ error }) => error !== undefined && overflowText(error.message, String(error.code ?? "")),
     ) === true

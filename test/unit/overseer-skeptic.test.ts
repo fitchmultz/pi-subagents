@@ -77,6 +77,10 @@ nodeTest("reviewer recognizes provider overflows but keeps throttling retryable"
     ["This model's maximum prompt length is 131072 but the request contains 537812 tokens", true],
     ["Prompt contains 9000 tokens, too large for model with 8192 maximum context length", true],
     ["413 Payload Too Large", true],
+    ["Input is too long", true],
+    ["Request exceeds the maximum context length", true],
+    ["prompt_too_long", true],
+    ["ThrottlingException: Input is too long", false],
     ["ThrottlingException: Too many tokens", false],
     ["Throttling error: Too many tokens", false],
     ["Rate limit: token limit exceeded", false],
@@ -100,6 +104,7 @@ nodeTest("reviewer distinguishes diagnostic overflow and throttling codes", () =
   const message = fauxAssistantMessage("", { stopReason: "error", errorMessage: "model error" });
   for (const [code, reason, expected] of [
     ["context_length_exceeded", "Bad request", true],
+    ["prompt_too_long", "Bad request", true],
     ["ThrottlingException", "Too many tokens", false],
   ] as const) {
     assert.equal(
