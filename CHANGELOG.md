@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.144 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(overseer): cache the reviewer prefix across Anthropic effort messages (#627) ([e9d786b](https://github.com/fitchmultz/pi-subagents/commit/e9d786b58bd23e8b8041dd44c3cc2ad6b1b517cb))
+
+### What's Changed
+
+- fix(overseer): cache the reviewer prefix across Anthropic effort messages by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/627
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.143...v0.52.144
+
 ## 0.52.143 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
