@@ -38,6 +38,7 @@ interface Check {
   readonly observedAt: number;
   readonly order: number;
   readonly text: string;
+  readonly expand?: VerificationCheck["expand"];
   readonly verdictKey: string | undefined;
 }
 
@@ -262,14 +263,14 @@ class EvidenceCollector {
       );
     const seen = new Set<string>();
     const rows: VerificationCheck[] = [];
-    for (const { verdictKey, text } of checks) {
+    for (const { verdictKey, text, expand } of checks) {
       if (verdictKey !== undefined) {
         if (seen.has(verdictKey)) {
           continue;
         }
         seen.add(verdictKey);
       }
-      rows.push({ text, terminalWatcher: verdictKey !== undefined });
+      rows.push({ text, expand, terminalWatcher: verdictKey !== undefined });
     }
     return rows;
   }
@@ -305,8 +306,6 @@ class EvidenceCollector {
       job?.cwd === undefined ? "" : `; watcher cwd=${evidenceExcerpt(job.cwd, MAX_TARGET_CHARS)}`;
     const source = `${target} (isError=${message.isError})${cwd}`;
     const order = this.order;
-    const render = (): string =>
-      observation(entry, source, inline?.text ?? evidenceExcerpt(textContent(message.content)));
     if (inline !== undefined) {
       this.inlineVerdicts.set(inline.logFile, {
         entry: { id: entry.id, timestamp: entry.timestamp },
@@ -321,10 +320,24 @@ class EvidenceCollector {
       const observedAt = observationTime(entry.timestamp);
       rememberCheck(this.checks, {
         verdictKey,
-        render: () => ({ observedAt, order, verdictKey, text: render() }),
+        render: () => {
+          const body = inline?.text ?? textContent(message.content).trim();
+          const clipped = inline === undefined && body.length > PARENT_EVIDENCE_BUDGET.resultChars;
+          return {
+            observedAt,
+            order,
+            verdictKey,
+            text: observation(entry, source, clipped ? evidenceExcerpt(body) : body),
+            expand: clipped
+              ? (budget) => observation(entry, source, evidenceExcerpt(body, budget))
+              : undefined,
+          };
+        },
       });
     } else {
-      remember(this.other, render);
+      remember(this.other, () =>
+        observation(entry, source, evidenceExcerpt(textContent(message.content))),
+      );
     }
   }
 

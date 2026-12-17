@@ -18,6 +18,7 @@ export const PARENT_EVIDENCE_BUDGET = {
 
 export interface VerificationCheck {
   readonly text: string;
+  readonly expand?: ((budget: number) => string) | undefined;
   readonly terminalWatcher: boolean;
 }
 
@@ -107,22 +108,34 @@ export function fitStandingRuleSections(sections: readonly string[], budget: num
 function fitVerificationChecks(checks: readonly VerificationCheck[], budget: number): string[] {
   const full = checks.map(({ text }) => text);
   const used = checks.reduce((total, { text }) => total + text.length + 2, 0);
-  if (used <= budget || checks.length < 2) {
-    return full;
-  }
   const watcher = checks.find(({ terminalWatcher }) => terminalWatcher);
-  if (watcher === undefined) {
+  if (checks.length < 2 || watcher === undefined) {
     return full;
   }
-  // Reserve a complete terminal verdict before sharing the rest among check excerpts.
-  // Keep the original observation order; reservation is never evidence of recency.
-  const share = Math.floor((budget - watcher.text.length - 2) / (checks.length - 1)) - 2;
+  // Preserve the latest terminal receipt, other watcher excerpts and complete
+  // checks. Pool half of the oversized rows' shares for fresh results.
+  const available = budget - checks.length * 2;
+  const share = Math.floor((available - watcher.text.length) / (checks.length - 1));
   if (share < MIN_RECENT_UPDATE_BUDGET_CHARS) {
     return full;
   }
-  return checks.map((check) =>
-    check === watcher ? check.text : evidenceExcerpt(check.text, share),
-  );
+  const floor = Math.max(MIN_RECENT_UPDATE_BUDGET_CHARS, Math.floor(share / 2));
+  const reserve = (check: VerificationCheck) => {
+    const fits = used <= budget || check.text.length <= share;
+    if (check === watcher || (fits && check.expand === undefined)) {
+      return check.text.length;
+    }
+    return check.terminalWatcher ? share : Math.min(check.text.length, floor);
+  };
+  let spare = available - checks.reduce((total, check) => total + reserve(check), 0);
+  return checks.map((check) => {
+    const allowance = reserve(check) + spare;
+    const text =
+      allowance > check.text.length ? (check.expand?.(allowance) ?? check.text) : check.text;
+    const row = evidenceExcerpt(text, allowance);
+    spare = allowance - row.length;
+    return row;
+  });
 }
 
 export function formatVerificationSection(
