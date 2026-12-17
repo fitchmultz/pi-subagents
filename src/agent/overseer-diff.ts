@@ -3,9 +3,11 @@ import { addAbortListener } from "node:events";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import type { Writable } from "node:stream";
 import { promisify } from "node:util";
 import { isRecord } from "../shared/unknown.ts";
 import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
+import { unchangedHistory } from "./overseer-commits.ts";
 import { missing } from "./storage.ts";
 
 const execFileAsync = promisify(execFile);
@@ -28,6 +30,9 @@ export interface TreeSnapshot {
   readonly isGit: boolean;
   readonly topLevel: string | undefined;
   readonly gitDir?: string;
+  readonly commonGitDir?: string | undefined;
+  readonly capturedAt?: number;
+  readonly retired?: true;
   readonly branch?: string | undefined;
   readonly head?: string | undefined;
   readonly clean?: boolean;
@@ -76,11 +81,26 @@ const UNREADABLE_DELTA: TreeDelta = {
   unreadable: true,
 };
 
+function writeGitInput(stdin: Writable | null, input: string | undefined, stop: () => void): void {
+  if (input !== undefined && stdin !== null) {
+    stdin.on("error", stop);
+    stdin.end(input);
+  }
+}
+
 async function runGit(
   cwd: string,
   args: readonly string[],
   signal: AbortSignal,
-  { env, trace }: { env?: NodeJS.ProcessEnv | undefined; trace?: Buffer[] | undefined } = {},
+  {
+    env,
+    trace,
+    input,
+  }: {
+    env?: NodeJS.ProcessEnv | undefined;
+    trace?: Buffer[] | undefined;
+    input?: string;
+  } = {},
 ): Promise<string | typeof OUTPUT_LIMIT | undefined> {
   signal.throwIfAborted();
   const windows = process.platform === "win32";
@@ -88,7 +108,7 @@ async function runGit(
     cwd,
     env,
     detached: !windows,
-    stdio: ["ignore", "pipe", "ignore", trace ? "pipe" : "ignore"],
+    stdio: [input === undefined ? "ignore" : "pipe", "pipe", "ignore", trace ? "pipe" : "ignore"],
   });
   const closed = new Promise<number | null>((resolve, reject) => {
     child.once("error", reject);
@@ -117,6 +137,7 @@ async function runGit(
     child.stdout?.destroy();
   };
   const abort = addAbortListener(signal, stop);
+  writeGitInput(child.stdin, input, stop);
   if (trace) {
     child.stdio[3]?.on("data", (chunk: Buffer) => trace.push(chunk));
   }
@@ -305,24 +326,39 @@ async function workingTree(
 }
 
 async function gitPaths(cwd: string, signal: AbortSignal) {
-  const index = ["--path-format=absolute", "--git-path", "index"];
-  const paths = await git(
-    cwd,
-    ["rev-parse", "--show-toplevel", "--absolute-git-dir", ...index],
-    signal,
-  );
+  const command = ["rev-parse", "--path-format=absolute"];
+  const queries = [
+    ["--show-toplevel"],
+    ["--absolute-git-dir"],
+    ["--git-common-dir"],
+    ["--git-path", "index"],
+  ];
+  const paths = await git(cwd, [...command, ...queries.flat()], signal);
   if (paths === undefined) {
-    return [];
+    return;
   }
   const lines = paths.slice(0, -1).split("\n");
   // rev-parse does not support NUL separators. Disambiguate embedded newlines.
-  return lines.length === 3
-    ? lines
-    : Promise.all(
-        [["--show-toplevel"], ["--absolute-git-dir"], index].map(async (args) =>
-          trimmed(await git(cwd, ["rev-parse", ...args], signal)),
-        ),
-      );
+  const [topLevel, gitDir, commonGitDir, index] =
+    lines.length === queries.length
+      ? lines
+      : await Promise.all(
+          queries.map(async (args) => trimmed(await git(cwd, [...command, ...args], signal))),
+        );
+  if (
+    topLevel === undefined ||
+    gitDir === undefined ||
+    commonGitDir === undefined ||
+    index === undefined
+  ) {
+    return;
+  }
+  return {
+    topLevel,
+    gitDir: safeRealpath(gitDir),
+    commonGitDir: safeRealpath(commonGitDir),
+    index,
+  };
 }
 
 async function statusDetails(cwd: string, signal: AbortSignal, trace?: Buffer[]) {
@@ -402,17 +438,160 @@ function currentGitDir(top: string): string {
   return safeRealpath(pointer === undefined ? dotGit : path.resolve(top, pointer));
 }
 
+// An amend shares the original parents. Local refs cannot establish that a
+// fresh sibling is a published squash of the exact tree we're reviewing.
+async function possibleAmend(
+  common: string,
+  [timestamp, oid, tree]: readonly string[],
+  { capturedAt, original }: { capturedAt: number; original: readonly string[] },
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (oid === undefined || timestamp === undefined) {
+    return true;
+  }
+  const file = path.join(common, "objects", oid.slice(0, 2), oid.slice(2));
+  const written = fs.statSync(file, { throwIfNoEntry: false })?.mtimeMs;
+  if ((written ?? (Number(timestamp) + 1) * 1000) < capturedAt) {
+    return false;
+  }
+  if (tree !== original[2]) {
+    return true;
+  }
+  const query = [
+    "for-each-ref",
+    `--contains=${oid}`,
+    "--count=1",
+    "--format=%(refname)",
+    "refs/remotes",
+  ];
+  const ref = await git(common, [`--git-dir=${common}`, ...query], signal);
+  return trimmed(ref) === undefined;
+}
+
+async function unchangedBatch(
+  common: string,
+  commits: readonly string[],
+  capturedAt: number,
+  signal: AbortSignal,
+): Promise<boolean> {
+  const [head] = commits;
+  const list = ["rev-list", "--no-walk", "--no-commit-header", "--format=%ct %H %T %P", "--stdin"];
+  const args = [`--git-dir=${common}`, "--no-replace-objects", ...list];
+  const history = await runGit(common, args, signal, { input: `${commits.join("\n")}\n` });
+  if (typeof history !== "string") {
+    return false;
+  }
+  const rows = history
+    .trimEnd()
+    .split("\n")
+    .map((row) => row.split(" "));
+  const original = rows.find(([, oid]) => oid === head);
+  if (original === undefined || rows.length !== commits.length) {
+    return false;
+  }
+  const parents = original.slice(3).join(" ");
+  for (const row of rows) {
+    if (row[3] === head) {
+      return false;
+    }
+    if (row === original || row.slice(3).join(" ") !== parents) {
+      continue;
+    }
+    if (await possibleAmend(common, row, { capturedAt, original }, signal)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+type CleanSnapshot = TreeSnapshot & {
+  topLevel: string;
+  gitDir: string;
+  tree: string;
+  head: string;
+};
+
+function cleanSnapshot(snapshot: TreeSnapshot): snapshot is CleanSnapshot {
+  return (
+    snapshot.isGit &&
+    snapshot.clean === true &&
+    !snapshot.unreadable &&
+    snapshot.topLevel !== undefined &&
+    snapshot.gitDir !== undefined &&
+    snapshot.tree !== undefined &&
+    snapshot.head !== undefined
+  );
+}
+
+async function unchangedRefs(
+  common: string,
+  branch: string | undefined,
+  head: string,
+  signal: AbortSignal,
+): Promise<boolean> {
+  if (branch === undefined) {
+    return true;
+  }
+  const local = `refs/heads/${branch}`;
+  const remote = `refs/remotes/origin/${branch}`;
+  const refs = await git(
+    common,
+    [`--git-dir=${common}`, "for-each-ref", "--format=%(refname) %(objectname)", local, remote],
+    signal,
+  );
+  if (refs === undefined) {
+    return false;
+  }
+  return refs.split("\n").every((row) => {
+    const [ref, oid] = row.split(" ");
+    return (ref !== local && ref !== remote) || oid === head;
+  });
+}
+
+function removedWorktree(snapshot: CleanSnapshot, common: string): boolean {
+  return (
+    common !== snapshot.gitDir &&
+    !fs.existsSync(snapshot.topLevel) &&
+    !fs.existsSync(snapshot.gitDir) &&
+    fs.existsSync(common)
+  );
+}
+
+/** A removed checkout has no HEAD or index. Only its last clean, captured tree is
+ * reviewable, and only after Git has removed the linked worktree's admin entry. */
+async function retiredGitDir(
+  snapshot: TreeSnapshot,
+  signal: AbortSignal,
+): Promise<string | undefined> {
+  const common = snapshot.commonGitDir;
+  if (!cleanSnapshot(snapshot) || common === undefined || !removedWorktree(snapshot, common)) {
+    return undefined;
+  }
+  const [object, refsMatch] = await Promise.all([
+    git(common, [`--git-dir=${common}`, "cat-file", "-e", `${snapshot.tree}^{tree}`], signal),
+    unchangedRefs(common, snapshot.branch, snapshot.head, signal),
+  ]);
+  if (object === undefined || !refsMatch) {
+    return undefined;
+  }
+  if (snapshot.retired === true) {
+    return common;
+  }
+  const unchanged = await unchangedHistory(common, snapshot.head, signal, (commits) =>
+    unchangedBatch(common, commits, snapshot.capturedAt ?? 0, signal),
+  );
+  return unchanged ? common : undefined;
+}
+
 /** Settlement hooks can write without a tool call. A clean HEAD is cheap to verify;
  * a dirty status alone can never prove that file contents are unchanged. */
 export async function stillClean(snapshot: TreeSnapshot, signal: AbortSignal): Promise<boolean> {
-  const { topLevel, gitDir } = snapshot;
-  if (
-    snapshot.clean !== true ||
-    topLevel === undefined ||
-    gitDir === undefined ||
-    snapshot.unreadable
-  ) {
+  if (!cleanSnapshot(snapshot)) {
     return false;
+  }
+  const { topLevel, gitDir } = snapshot;
+  if (!fs.existsSync(topLevel)) {
+    return (await retiredGitDir(snapshot, signal)) !== undefined;
   }
   const { status, head, branch } = await statusDetails(topLevel, signal);
   return (
@@ -423,15 +602,12 @@ export async function stillClean(snapshot: TreeSnapshot, signal: AbortSignal): P
   );
 }
 
-function reusable(
-  snapshot?: TreeSnapshot,
-): snapshot is TreeSnapshot & { topLevel: string; gitDir: string } {
+function reusable(snapshot?: TreeSnapshot): snapshot is CleanSnapshot {
   return (
-    snapshot?.clean === true &&
-    snapshot.tree !== undefined &&
+    snapshot !== undefined &&
+    cleanSnapshot(snapshot) &&
+    snapshot.retired !== true &&
     snapshot.base === undefined &&
-    snapshot.topLevel !== undefined &&
-    snapshot.gitDir !== undefined &&
     ["GIT_DIR", "GIT_WORK_TREE", "GIT_TRACE2_EVENT", "GIT_TRACE2_CONFIG_PARAMS"].every(
       (key) => process.env[key] === undefined,
     )
@@ -455,6 +631,14 @@ function verified(
 }
 
 async function discover(cwd: string, signal: AbortSignal, previous?: TreeSnapshot) {
+  if (previous !== undefined && !fs.existsSync(cwd)) {
+    signal.throwIfAborted();
+    const snapshot: TreeSnapshot =
+      (await retiredGitDir(previous, signal)) === undefined
+        ? NON_GIT
+        : { ...previous, retired: true };
+    return { snapshot };
+  }
   if (reusable(previous)) {
     const trace: Buffer[] = [];
     const details = await statusDetails(cwd, signal, trace);
@@ -473,15 +657,16 @@ export async function captureSnapshot(
   signal: AbortSignal,
   previous?: TreeSnapshot,
 ): Promise<TreeSnapshot> {
+  const capturedAt = Date.now();
   const discovery = await discover(cwd, signal, previous);
   if (discovery.snapshot) {
     return discovery.snapshot;
   }
-  const [topLevel, gitDir, index] = discovery.paths;
-  const { head, branch, status } = discovery.details;
-  if (topLevel === undefined || gitDir === undefined || index === undefined) {
+  if (discovery.paths === undefined) {
     return NON_GIT;
   }
+  const { topLevel, gitDir, commonGitDir, index } = discovery.paths;
+  const { head, branch, status } = discovery.details;
   const intermediate = intermediateOperation(gitDir, head, status);
   const [base, tree] = await Promise.all([
     comparisonBase(topLevel, branch, head, signal),
@@ -499,6 +684,8 @@ export async function captureSnapshot(
     clean: status === "" && head !== undefined,
     topLevel,
     gitDir,
+    commonGitDir,
+    ...(commonGitDir === gitDir ? {} : { capturedAt }),
     branch,
     head,
     base,
@@ -559,15 +746,27 @@ interface DiffOptions {
   readonly paths?: readonly string[];
 }
 
+async function diffLocation(top: string, snapshot: TreeSnapshot, signal: AbortSignal) {
+  if (fs.existsSync(top)) {
+    return { directory: top, command: TREE_DIFF };
+  }
+  const common = await retiredGitDir(snapshot, signal);
+  return common === undefined
+    ? undefined
+    : { directory: common, command: [`--git-dir=${common}`, ...TREE_DIFF] };
+}
+
 async function runTreeDiff(
   input: DiffOptions & {
     readonly cwd: string;
     readonly top: string;
+    readonly directory: string;
+    readonly command: readonly string[];
     readonly fromTree: string;
     readonly toTree: string;
   },
 ): Promise<TreeDelta> {
-  const { cwd, top, fromTree, toTree, excerptLimit, signal, paths } = input;
+  const { cwd, top, directory, command, fromTree, toTree, excerptLimit, signal, paths } = input;
   const comparison = [fromTree, toTree];
   if (paths !== undefined) {
     if (paths.length === 0) {
@@ -575,7 +774,7 @@ async function runTreeDiff(
     }
     comparison.push("--", ...paths.map((file) => `:(literal)${file}`));
   }
-  const names = await git(top, [...TREE_DIFF, "--name-only", "-z", ...comparison], signal);
+  const names = await git(directory, [...command, "--name-only", "-z", ...comparison], signal);
   if (names === undefined) {
     return UNREADABLE_DELTA;
   }
@@ -584,8 +783,8 @@ async function runTreeDiff(
     return { ...EMPTY_DELTA, files };
   }
   const [stat, patch] = await Promise.all([
-    git(top, [...TREE_DIFF, "--numstat", ...comparison], signal),
-    runGit(top, [...TREE_DIFF, ...comparison], signal),
+    git(directory, [...command, "--numstat", ...comparison], signal),
+    runGit(directory, [...command, ...comparison], signal),
   ]);
   if (patch === undefined || stat === undefined) {
     return UNREADABLE_DELTA;
@@ -629,12 +828,18 @@ export async function diffSnapshots(
   }
   const fromTree = from.tree ?? "";
   const toTree = to.tree ?? "";
+  const top = to.topLevel ?? from.topLevel ?? cwd;
+  const location = await diffLocation(top, to, options.signal);
+  if (location === undefined) {
+    return UNREADABLE_DELTA;
+  }
   if (fromTree === toTree) {
     return EMPTY_DELTA;
   }
   return runTreeDiff({
     cwd,
-    top: to.topLevel ?? from.topLevel ?? cwd,
+    top,
+    ...location,
     fromTree,
     toTree,
     ...options,

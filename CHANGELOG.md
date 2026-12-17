@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Overseer reviews committed changes after a clean linked worktree is removed without asking the parent to inspect a missing diff (PSA-273).
+
 ## 0.52.139 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->

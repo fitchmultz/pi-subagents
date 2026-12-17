@@ -19,6 +19,7 @@ import { deliver, notifications, settle as settleNotices } from "../../src/agent
 import {
   captureSnapshot,
   diffSnapshots,
+  stillClean,
   UNREADABLE_DIFF_MARKER,
 } from "../../src/agent/overseer-diff.ts";
 import {
@@ -46,7 +47,11 @@ import {
   readFinalNotes,
   readOverseerNotes,
 } from "../../src/agent/overseer-sentinel.ts";
-import { ReviewWorktrees } from "../../src/agent/overseer-worktree.ts";
+import {
+  ReviewWorktrees,
+  shouldRunSkeptic,
+  shouldSkipFinalPause,
+} from "../../src/agent/overseer-worktree.ts";
 import {
   activeOverseer,
   captureOwnerContext,
@@ -2849,7 +2854,175 @@ nodeIt(
   },
 );
 
+function linkedWorktree(t: TestContext) {
+  const repo = initGitRepo(t);
+  const linked = `${fs.realpathSync(repo)}-child`;
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+  git("worktree", "add", "-qb", "topic", linked);
+  t.after(() => fs.rmSync(linked, { recursive: true, force: true }));
+  return { repo, linked, git };
+}
+
+async function finalReview(trees: ReviewWorktrees, cwd: string, top: string) {
+  for await (const review of trees.reviewAll(cwd)) {
+    if (review.top === top) {
+      return review;
+    }
+  }
+  return assert.fail(`Missing review for ${top}`);
+}
+
 nodeDescribe("Overseer worktree attribution", () => {
+  nodeIt("reviews the exact committed patch after clean linked worktree removal", async (t) => {
+    const { repo, linked, git } = linkedWorktree(t);
+    const { signal } = new AbortController();
+    const trees = new ReviewWorktrees([], signal);
+    const src = path.join(linked, "src");
+    const entry = (await trees.select(src)).snapshot;
+    fs.writeFileSync(path.join(src, "app.ts"), "export const a = 2;\n");
+    git("-C", linked, "commit", "-qam", "Implement feature");
+    const patch = git("diff", "HEAD", "topic");
+    const committed = (await trees.select(src)).snapshot;
+    await trees.select(repo);
+    git("merge", "--no-ff", "-qm", "Merge feature", "topic");
+    git("worktree", "remove", linked);
+    git("branch", "-D", "topic");
+
+    const retired = await captureSnapshot(src, [], signal, committed);
+    assert.deepEqual(retired, { ...committed, retired: true });
+    assert.equal(await stillClean(retired, signal), true);
+    const delta = await diffSnapshots(src, entry, retired, { signal, excerptLimit: 3000 });
+    assert.deepEqual(delta.files, ["app.ts"]);
+    assert.equal(delta.unreadable, false);
+    assert.equal(delta.diff, patch);
+
+    const review = await finalReview(trees, repo, linked);
+    assert.equal(review.full.diff, patch);
+    assert.equal(review.focus.diff, patch);
+    assert.equal(shouldRunSkeptic(review, true), true);
+    assert.equal(shouldSkipFinalPause(review, false, false), true);
+    assert.equal(shouldSkipFinalPause(review, true, false), false);
+    await trees.acknowledge(review);
+    const approved = await finalReview(trees, repo, linked);
+    assert.deepEqual(approved.focus.files, []);
+    assert.equal(shouldRunSkeptic(approved, true), true);
+    assert.equal(shouldSkipFinalPause(approved, false, true), true);
+    assert.deepEqual(await trees.changedFiles(repo), ["src/app.ts"]);
+  });
+
+  nodeIt(
+    "runs final Skeptic once after a cleanup shell turn removes the active worktree",
+    async (t) => {
+      const { linked, git } = linkedWorktree(t);
+      const { context, turnEnd, toolResult, beforeSettle, changedFiles, escFile } =
+        await startSentinel(t, linked);
+      const prompts = captureReviewPrompts(context);
+      fs.writeFileSync(path.join(linked, "src/app.ts"), "export const a = 42;\n");
+      git("-C", linked, "commit", "-qam", "Implement feature");
+      await turnEnd(makeTurnEvent("bash"), context);
+      git("worktree", "remove", linked);
+      await toolResult(
+        {
+          type: "tool_result",
+          toolName: "bash",
+          toolCallId: "cleanup",
+          input: { command: `git worktree remove ${linked}` },
+          content: [],
+          details: undefined,
+          isError: false,
+        },
+        context,
+      );
+      await turnEnd(makeTurnEvent("bash"), context);
+      let settled = false;
+      const final = Promise.resolve(beforeSettle(settleEvent, context)).finally(() => {
+        settled = true;
+      });
+      await waitFor(() => settled || fs.existsSync(escFile), "settlement or false cleanup pause");
+      assert.equal(settled, true);
+      await final;
+      await beforeSettle(settleEvent, context);
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0] ?? "", /-export const a = 1;\n\+export const a = 42;/u);
+      assert.equal(fs.existsSync(escFile), false);
+      assert.deepEqual(await changedFiles(linked), ["src/app.ts"]);
+    },
+  );
+
+  for (const ref of ["tag", "branch"]) {
+    nodeIt(`does not trust an uncaptured amend kept by a local ${ref}`, async (t) => {
+      const { linked, git } = linkedWorktree(t);
+      git("-C", linked, "commit", "--allow-empty", "-qm", "Captured commit");
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(linked);
+      fs.writeFileSync(path.join(linked, "src/app.ts"), "amended work\n");
+      git("-C", linked, "commit", "--amend", "-qam", "Unreviewed change");
+      git(ref, "keep-amend", "topic");
+      git("worktree", "remove", linked);
+      git("branch", "-D", "topic");
+      const review = await finalReview(trees, linked, linked);
+      assert.deepEqual(review.focus.files, [UNREADABLE_DIFF_MARKER]);
+      assert.equal(shouldSkipFinalPause(review, false, false), false);
+    });
+  }
+
+  for (const loss of [
+    "standalone",
+    "dirty",
+    "unpruned admin",
+    "advanced branch",
+    "advanced origin",
+    "deleted branch",
+    "detached HEAD",
+    "detached after capture",
+    "amended then deleted",
+    "pruned tree",
+  ]) {
+    nodeIt(`fails closed after worktree loss: ${loss}`, async (t) => {
+      const { repo, linked, git } = linkedWorktree(t);
+      const cwd = loss === "standalone" ? fs.realpathSync(repo) : linked;
+      if (loss === "detached HEAD") {
+        git("-C", linked, "switch", "-q", "--detach");
+      }
+      if (loss === "amended then deleted" || loss === "advanced origin") {
+        git("-C", linked, "commit", "--allow-empty", "-qm", "Captured commit");
+      }
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(cwd);
+      if (loss === "detached after capture") {
+        git("-C", linked, "switch", "-q", "--detach");
+      }
+      if (loss === "advanced origin") {
+        git("worktree", "remove", linked);
+        git("update-ref", "refs/remotes/origin/topic", "HEAD");
+      } else if (loss === "standalone" || loss === "unpruned admin") {
+        fs.rmSync(cwd, { recursive: true });
+      } else {
+        fs.writeFileSync(path.join(linked, "src/app.ts"), "unreviewed\n");
+        if (loss === "dirty") {
+          await trees.select(cwd);
+        } else {
+          const amend = loss === "amended then deleted" ? ["--amend"] : [];
+          git("-C", linked, "commit", ...amend, "-qam", "Unreviewed change");
+          if (loss === "pruned tree") {
+            await trees.select(cwd);
+          }
+        }
+        git("worktree", "remove", "--force", linked);
+        if (["deleted branch", "amended then deleted", "pruned tree"].includes(loss)) {
+          git("branch", "-D", "topic");
+        }
+        if (loss === "pruned tree") {
+          git("prune", "--expire=now");
+        }
+      }
+      const review = await finalReview(trees, cwd, cwd);
+      assert.equal(review.full.unreadable, true);
+      assert.deepEqual(review.focus.files, [UNREADABLE_DIFF_MARKER]);
+      assert.equal(shouldSkipFinalPause(review, false, false), false);
+    });
+  }
+
   nodeIt(
     "reuses clean trees only while the checkout, branch configuration and operation stay unchanged",
     async (t) => {
