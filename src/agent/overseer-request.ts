@@ -1,16 +1,17 @@
 import { addAbortListener } from "node:events";
-import {
-  type Api,
-  type AssistantMessage,
-  type Context,
+import type {
+  Api,
+  AssistantMessage,
+  Context,
   getOverflowPatterns,
   isContextOverflow,
-  type Model,
-  type ModelsSimpleStreamOptions,
-  type ThinkingLevel,
-  type Tool,
+  Model,
+  ModelsSimpleStreamOptions,
+  ThinkingLevel,
+  Tool,
 } from "@earendil-works/pi-ai";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
+import { loadHostAI, packageRoot } from "./host.ts";
 import { recordPhase } from "./timing.ts";
 
 const REVIEWER_REQUEST_MAX_RETRIES = 2;
@@ -80,32 +81,65 @@ export interface ReviewerPrompt {
 
 const overflowFallback =
   /\b(?:input is too long|request exceeds the maximum context length|prompt_too_long)\b/iu;
-const overflowPatterns = [...getOverflowPatterns(), overflowFallback];
+
+interface OverflowAI {
+  getOverflowPatterns: typeof getOverflowPatterns;
+  isContextOverflow: typeof isContextOverflow;
+}
+
+let overflowAI: Promise<OverflowAI | undefined> | undefined;
+
+function hasOverflowAI(ai: unknown): ai is OverflowAI {
+  return (
+    isRecord(ai) &&
+    typeof ai.getOverflowPatterns === "function" &&
+    typeof ai.isContextOverflow === "function"
+  );
+}
+
+async function loadOverflowAI(): Promise<OverflowAI | undefined> {
+  try {
+    const ai = await loadHostAI(packageRoot());
+    if (hasOverflowAI(ai)) {
+      return ai;
+    }
+  } catch {
+    // Bundled hosts may expose pi-ai only through the extension loader.
+  }
+  const ai = await import("@earendil-works/pi-ai").catch(() => undefined);
+  return hasOverflowAI(ai) ? ai : undefined;
+}
+
 // The raw patterns omit Pi's rate-limit exclusions. Bedrock also exposes
 // "ThrottlingException: Too many tokens" before Pi formats the error.
 const transientError =
   /ThrottlingException|^(?:Throttling error|Service unavailable):|rate limit|too many requests/iu;
 
-function overflowText(reason: string, code = ""): boolean {
+function overflowText(ai: OverflowAI | undefined, reason: string, code = ""): boolean {
+  const patterns = [...(ai?.getOverflowPatterns() ?? []), overflowFallback];
   return (
     !transientError.test(reason) &&
     !transientError.test(code) &&
-    overflowPatterns.some((pattern) => pattern.test(reason) || pattern.test(code))
+    patterns.some((pattern) => pattern.test(reason) || pattern.test(code))
   );
 }
 
-export function oversizedRequest(failure: string | AssistantMessage): boolean {
+export async function oversizedRequest(failure: string | AssistantMessage): Promise<boolean> {
+  overflowAI ??= loadOverflowAI();
+  const ai = await overflowAI;
   if (typeof failure === "string") {
-    return overflowText(failure);
+    return overflowText(ai, failure);
   }
-  if (failure.stopReason !== "error" || transientError.test(failure.errorMessage ?? "")) {
+  const reason = failure.errorMessage ?? "";
+  if (failure.stopReason !== "error" || transientError.test(reason)) {
     return false;
   }
   return (
-    isContextOverflow(failure) ||
-    overflowFallback.test(failure.errorMessage ?? "") ||
+    ai?.isContextOverflow(failure) === true ||
+    overflowFallback.test(reason) ||
     failure.diagnostics?.some(
-      ({ error }) => error !== undefined && overflowText(error.message, String(error.code ?? "")),
+      ({ error }) =>
+        error !== undefined && overflowText(ai, error.message, String(error.code ?? "")),
     ) === true
   );
 }

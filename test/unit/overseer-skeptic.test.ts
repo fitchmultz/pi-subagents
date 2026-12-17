@@ -67,7 +67,7 @@ nodeTest("reviewer caches the prefix with or without trailing effort messages", 
   );
 });
 
-nodeTest("reviewer recognizes provider overflows but keeps throttling retryable", () => {
+nodeTest("reviewer recognizes provider overflows but keeps throttling retryable", async () => {
   for (const [reason, expected] of [
     ["prompt is too long: 213462 tokens > 200000 maximum", true],
     [
@@ -86,10 +86,10 @@ nodeTest("reviewer recognizes provider overflows but keeps throttling retryable"
     ["Rate limit: token limit exceeded", false],
   ] as const) {
     const message = fauxAssistantMessage("", { stopReason: "error", errorMessage: reason });
-    assert.equal(oversizedRequest(reason), expected, reason);
-    assert.equal(oversizedRequest(message), expected, reason);
+    assert.equal(await oversizedRequest(reason), expected, reason);
+    assert.equal(await oversizedRequest(message), expected, reason);
     assert.equal(
-      oversizedRequest({
+      await oversizedRequest({
         ...message,
         errorMessage: "model error",
         diagnostics: [{ type: "error", timestamp: 0, error: { message: reason } }],
@@ -100,7 +100,7 @@ nodeTest("reviewer recognizes provider overflows but keeps throttling retryable"
   }
 });
 
-nodeTest("reviewer distinguishes diagnostic overflow and throttling codes", () => {
+nodeTest("reviewer distinguishes diagnostic overflow and throttling codes", async () => {
   const message = fauxAssistantMessage("", { stopReason: "error", errorMessage: "model error" });
   for (const [code, reason, expected] of [
     ["context_length_exceeded", "Bad request", true],
@@ -108,7 +108,7 @@ nodeTest("reviewer distinguishes diagnostic overflow and throttling codes", () =
     ["ThrottlingException", "Too many tokens", false],
   ] as const) {
     assert.equal(
-      oversizedRequest({
+      await oversizedRequest({
         ...message,
         diagnostics: [{ type: "error", timestamp: 0, error: { code, message: reason } }],
       }),

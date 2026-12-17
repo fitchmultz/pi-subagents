@@ -474,10 +474,13 @@ type AskParentOutcome =
       readonly kind: "permanent" | "transient" | "malformed" | "oversized";
     };
 
-function providerFailure(model: string, message: AssistantMessage): AskParentOutcome {
+async function providerFailure(
+  model: string,
+  message: AssistantMessage,
+): Promise<AskParentOutcome> {
   const reason = nonEmpty(message.errorMessage, "model error");
   const failure = { model, reason };
-  if (oversizedRequest(message)) {
+  if (await oversizedRequest(message)) {
     return { failure, kind: "oversized" };
   }
   if (isPermanentReviewerFailure(reason, message.diagnostics)) {
@@ -502,7 +505,7 @@ async function askParentSkeptic(
   } catch (error) {
     input.signal?.throwIfAborted();
     const reason = errorText(error);
-    if (!oversizedRequest(reason)) {
+    if (!(await oversizedRequest(reason))) {
       throw error;
     }
     return { kind: "oversized", failure: { model: label, reason } };

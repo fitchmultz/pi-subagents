@@ -545,11 +545,14 @@ function extractSkepticPayload(
 const isProgrammingError = (error: unknown): boolean =>
   error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError;
 
-function classifyProviderFailure(model: string, error: string | AssistantMessage): AskOutcome {
+async function classifyProviderFailure(
+  model: string,
+  error: string | AssistantMessage,
+): Promise<AskOutcome> {
   const reason = typeof error === "string" ? error : nonEmpty(error.errorMessage, "model error");
   const diagnostics = typeof error === "string" ? undefined : error.diagnostics;
   const failure = { model, reason };
-  if (oversizedRequest(error)) {
+  if (await oversizedRequest(error)) {
     return { kind: "oversized", failure };
   }
   return {
