@@ -7,7 +7,7 @@ import type { Writable } from "node:stream";
 import { promisify } from "node:util";
 import { isRecord } from "../shared/unknown.ts";
 import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
-import { unchangedHistory } from "./overseer-commits.ts";
+import { checkedCommitBatch, unchangedHistory, type ReadGit } from "./overseer-commits.ts";
 import { missing } from "./storage.ts";
 
 const execFileAsync = promisify(execFile);
@@ -445,6 +445,11 @@ function currentGitDir(top: string): string {
   return safeRealpath(pointer === undefined ? dotGit : path.resolve(top, pointer));
 }
 
+export function historyReader(common: string, signal: AbortSignal): ReadGit {
+  return (args: string[]) =>
+    git(common, [`--git-dir=${common}`, "--no-replace-objects", ...args], signal);
+}
+
 // An amend shares the original parents. Local refs cannot establish that a
 // fresh sibling is a published squash of the exact tree we're reviewing.
 async function possibleAmend(
@@ -481,30 +486,18 @@ async function unchangedBatch(
   capturedAt: number,
   signal: AbortSignal,
 ): Promise<boolean> {
-  const [head] = commits;
   const list = ["rev-list", "--no-walk", "--no-commit-header", "--format=%ct %H %T %P", "--stdin"];
   const args = [`--git-dir=${common}`, "--no-replace-objects", ...list];
   const history = await runGit(common, args, signal, { input: `${commits.join("\n")}\n` });
   if (typeof history !== "string") {
     return false;
   }
-  const rows = history
-    .trimEnd()
-    .split("\n")
-    .map((row) => row.split(" "));
-  const original = rows.find(([, oid]) => oid === head);
-  if (original === undefined || rows.length !== commits.length) {
+  const batch = await checkedCommitBatch(historyReader(common, signal), commits, history);
+  if (batch === undefined) {
     return false;
   }
-  const parents = original.slice(3).join(" ");
-  for (const row of rows) {
-    if (row[3] === head) {
-      return false;
-    }
-    if (row === original || row.slice(3).join(" ") !== parents) {
-      continue;
-    }
-    if (await possibleAmend(common, row, { capturedAt, original }, signal)) {
+  for (const row of batch.siblings) {
+    if (await possibleAmend(common, row, { capturedAt, original: batch.original }, signal)) {
       return false;
     }
   }
@@ -518,7 +511,7 @@ type CleanSnapshot = TreeSnapshot & {
   head: string;
 };
 
-function cleanSnapshot(snapshot: TreeSnapshot): snapshot is CleanSnapshot {
+export function cleanSnapshot(snapshot: TreeSnapshot): snapshot is CleanSnapshot {
   return (
     snapshot.isGit &&
     snapshot.clean === true &&

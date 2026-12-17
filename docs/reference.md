@@ -767,11 +767,15 @@ found nothing or is off. An unchanged approved tree doesn't prompt a second paus
 
 Overseer follows `change_dir`, even within a tool batch. Each Git worktree has its own entry
 snapshot and last approval. Clean snapshots use the `HEAD` tree; dirty snapshots include
-untracked files through a private Git index. Switching Git branches resets the comparison
+untracked files through a private Git index. When an otherwise unchanged checkout follows its
+remote upstream, Overseer moves the entry baseline only if both Git reflogs confirm the
+fast-forward and no explicit comparison base applies. Local commits, including pushed ones,
+remain in review. Switching Git branches resets the comparison
 base without losing approvals for unchanged work across commit amends or new branch cuts.
 Before settlement, Overseer takes fresh snapshots of **every tracked worktree**, including
 ones the child has left. If a child removes a clean linked worktree, Overseer can still
-review its last captured commit using the repository's shared Git objects. A dirty snapshot,
+review its last captured commit using the repository's shared Git objects. A verified upstream
+fast-forward in another checkout doesn't count as a lost local commit. A dirty snapshot,
 missing evidence, or signs of an uncaptured commit still trigger the unreadable-diff check.
 
 Pause notices name the worktree and show changes since entry, a new comparison base, or the

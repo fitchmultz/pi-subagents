@@ -2899,13 +2899,30 @@ nodeIt(
   },
 );
 
-function linkedWorktree(t: TestContext) {
-  const repo = initGitRepo(t);
+function linkedWorktree(t: TestContext, repo = initGitRepo(t)) {
   const linked = `${fs.realpathSync(repo)}-child`;
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
   git("worktree", "add", "-qb", "topic", linked);
   t.after(() => fs.rmSync(linked, { recursive: true, force: true }));
   return { repo, linked, git };
+}
+
+function trackingWorktrees(t: TestContext) {
+  const upstream = initGitRepo(t);
+  const repo = `${upstream}-shared`;
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  execFileSync("git", ["clone", "-q", "--origin", "source", upstream, repo]);
+  const { linked, git } = linkedWorktree(t, repo);
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.com");
+  const advance = () => {
+    fs.appendFileSync(path.join(upstream, "sibling.txt"), "unrelated update\n");
+    git("-C", upstream, "add", ".");
+    git("-C", upstream, "commit", "-qm", "Update");
+    git("fetch", "-q", "source");
+    git("merge", "--ff-only", "-q", "@{upstream}");
+  };
+  return { repo, linked, git, upstream, advance };
 }
 
 async function finalReview(trees: ReviewWorktrees, cwd: string, top: string) {
@@ -2918,6 +2935,135 @@ async function finalReview(trees: ReviewWorktrees, cwd: string, top: string) {
 }
 
 nodeDescribe("Overseer worktree attribution", () => {
+  nodeIt(
+    "reviews only the child's linked commit when a sibling fast-forwards the launch checkout",
+    async (t) => {
+      const { repo, linked, git, advance } = trackingWorktrees(t);
+      const { context, toolResult, turnEnd, beforeSettle, changedFiles } = await startSentinel(
+        t,
+        repo,
+      );
+      const prompts = captureReviewPrompts(context);
+      const child = { ...context, cwd: linked };
+      const event = {
+        type: "tool_result" as const,
+        content: [],
+        details: undefined,
+        isError: false,
+      };
+      git("status", "--short");
+      await toolResult(
+        {
+          ...event,
+          toolName: "bash",
+          toolCallId: "status",
+          input: { command: "git status --short" },
+        },
+        context,
+      );
+      await turnEnd(makeTurnEvent("bash"), context);
+      await toolResult(
+        { ...event, toolName: "change_dir", toolCallId: "move", input: { path: linked } },
+        child,
+      );
+      advance();
+      fs.writeFileSync(path.join(linked, "src/app.ts"), "child implementation\n");
+      git("-C", linked, "commit", "-qam", "Implement feature");
+      await toolResult(
+        {
+          ...event,
+          toolName: "bash",
+          toolCallId: "commit",
+          input: { command: "git commit -am 'Implement feature'" },
+        },
+        child,
+      );
+      await turnEnd(makeTurnEvent("bash"), child);
+      await beforeSettle(settleEvent, child);
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0] ?? "", /\+child implementation/u);
+      assert.doesNotMatch(prompts[0] ?? "", /sibling\.txt/u);
+      assert.deepEqual(await changedFiles(linked), ["src/app.ts"]);
+    },
+  );
+
+  nodeIt(
+    "recognizes a fetched successor after removing an unchanged linked checkout",
+    async (t) => {
+      const { repo, linked, git, advance } = trackingWorktrees(t);
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(repo);
+      await trees.select(linked);
+      await trees.reviewTurn(linked);
+      advance();
+      advance();
+      await trees.select(repo);
+      git("worktree", "remove", linked);
+      git("branch", "-D", "topic");
+      assert.equal(await trees.changedFiles(repo), undefined);
+      const reviews = [];
+      for await (const review of trees.reviewAll(repo)) {
+        reviews.push(review.full.files);
+      }
+      assert.deepEqual(reviews, [[]]);
+    },
+  );
+
+  nodeIt("a tracked fast-forward does not excuse a lost local successor", async (t) => {
+    const { linked, git, advance } = trackingWorktrees(t);
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(linked);
+    advance();
+    fs.writeFileSync(path.join(linked, "src/app.ts"), "unreviewed work\n");
+    git("-C", linked, "commit", "-qam", "Local change");
+    git("worktree", "remove", linked);
+    git("branch", "-D", "topic");
+    const review = await finalReview(trees, linked, linked);
+    assert.deepEqual(review.full.files, [UNREADABLE_DIFF_MARKER]);
+    assert.equal(shouldSkipFinalPause(review, false, false), false);
+  });
+
+  nodeIt("infers shell edits from the refreshed checkout, not the fetched files", async (t) => {
+    const { repo, git, advance } = trackingWorktrees(t);
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(repo);
+    const shell = (command: string) =>
+      trees.markActiveTouched({
+        type: "tool_result",
+        toolName: "bash",
+        toolCallId: command,
+        input: { command },
+        content: [],
+        details: undefined,
+        isError: false,
+      });
+    advance();
+    git("status", "--short");
+    shell("git status --short");
+    const updated = await trees.reviewActive(repo);
+    assert.deepEqual(updated.focus.files, []);
+    assert.equal(shouldRunSkeptic(updated, true), false);
+    const script = "require('node:fs').writeFileSync('generated', 'output')";
+    execFileSync(process.execPath, ["-e", script], { cwd: repo });
+    shell(`node -e "${script}"`);
+    const review = await trees.reviewActive(repo);
+    assert.deepEqual([...review.checkout.shellFiles], ["generated"]);
+    assert.deepEqual(review.full.files, ["generated"]);
+    assert.equal(shouldRunSkeptic(review, true), true);
+  });
+
+  nodeIt("keeps local commits even after a push updates the remote-tracking ref", async (t) => {
+    const { repo, git, upstream } = trackingWorktrees(t);
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(repo);
+    fs.writeFileSync(path.join(repo, "src/app.ts"), "local commit\n");
+    git("commit", "-qam", "Local change");
+    git("-C", upstream, "switch", "--detach", "-q");
+    git("push", "-q", "source", "HEAD");
+    assert.equal(git("rev-parse", "HEAD"), git("rev-parse", "@{upstream}"));
+    assert.deepEqual((await trees.reviewActive(repo)).full.files, ["src/app.ts"]);
+  });
+
   nodeIt("keeps paths relative after removing a worktree under a symlinked parent", async (t) => {
     const { repo, linked, git } = linkedWorktree(t);
     const alias = path.join(repo, "alias");
