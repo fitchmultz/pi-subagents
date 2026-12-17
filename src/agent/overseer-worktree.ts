@@ -165,6 +165,7 @@ class Checkout {
   readonly ownFiles = new Set<string>();
   readonly shellFiles = new Set<string>();
   bashTurnMutated = false;
+  editPending = false;
   unattributed = false;
   snapshot: TreeSnapshot;
   lastReadable: TreeSnapshot;
@@ -196,6 +197,12 @@ class Checkout {
     this.since = resetBase && snapshot.base !== undefined ? "base" : "entry";
     this.start = this.since === "base" ? this.intended : this.entry;
     this.seen = this.start;
+  }
+
+  get captureBaseline(): TreeSnapshot | undefined {
+    // A successful edit is positive evidence of a write. A shell call alone may
+    // just be the cleanup that removed an already captured clean checkout.
+    return this.editPending ? undefined : this.snapshot;
   }
 
   private comparison(snapshot: TreeSnapshot): TreeSnapshot {
@@ -247,6 +254,7 @@ class Checkout {
     if (!next.isGit || next.unreadable) {
       return this;
     }
+    this.editPending = false;
     const previous = this.lastReadable;
     if (await switchedHistory(cwd, previous, next, signal)) {
       return this.replacement(cwd, next, await branchEntry(cwd, next, signal), false);
@@ -399,8 +407,8 @@ export class ReviewWorktrees {
     previousKey?: string,
     signal: AbortSignal = this.signal,
   ): Promise<{ key: string; checkout: Checkout }> {
-    const prior = previousKey === undefined ? undefined : this.checkouts.get(previousKey)?.snapshot;
-    const snapshot = await captureSnapshot(cwd, this.excludePaths, signal, prior);
+    const known = previousKey === undefined ? undefined : this.checkouts.get(previousKey);
+    const snapshot = await captureSnapshot(cwd, this.excludePaths, signal, known?.captureBaseline);
     const key = snapshot.gitDir ?? previousKey ?? cwd;
     const previous = this.checkouts.get(key);
     const checkout =
@@ -450,6 +458,7 @@ export class ReviewWorktrees {
       const target = path.join(safeRealpath(path.dirname(absolute)), path.basename(absolute));
       const relative = relativeToTop(checkout.top, target);
       if (relative !== undefined) {
+        checkout.editPending = true;
         checkout.shellFiles.delete(relative);
         checkout.ownFiles.add(relative);
       }
@@ -581,7 +590,7 @@ export class ReviewWorktrees {
     // Retry a transient unreadable or lost repository at the reviewed path only.
     const next =
       snapshot.unreadable || (!snapshot.isGit && checkout.seen.isGit)
-        ? await captureSnapshot(top, this.excludePaths, this.signal)
+        ? await captureSnapshot(top, this.excludePaths, this.signal, checkout.captureBaseline)
         : snapshot;
     if (!next.unreadable && next.gitDir === checkout.seen.gitDir) {
       checkout.snapshot = next;

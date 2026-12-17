@@ -770,7 +770,9 @@ snapshot and last approval. Clean snapshots use the `HEAD` tree; dirty snapshots
 untracked files through a private Git index. Switching Git branches resets the comparison
 base without losing approvals for unchanged work across commit amends or new branch cuts.
 Before settlement, Overseer takes fresh snapshots of **every tracked worktree**, including
-ones the child has left.
+ones the child has left. If a child removes a clean linked worktree, Overseer can still
+review its last captured commit using the repository's shared Git objects. A dirty snapshot,
+missing evidence, or signs of an uncaptured commit still trigger the unreadable-diff check.
 
 Pause notices name the worktree and show changes since entry, a new comparison base, or the
 last approval there. For the full intended change, Overseer uses the merge base of `HEAD` and
