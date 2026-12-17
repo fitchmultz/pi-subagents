@@ -86,17 +86,22 @@ export function fitStandingRuleSections(sections: readonly string[], budget: num
   }
   const remaining = budget - first.length;
   const slots = Math.floor(remaining / (RULE_SEPARATOR.length + 1));
-  const later = sections.slice(1, 1 + slots);
-  let available = remaining - later.length * RULE_SEPARATOR.length;
   // Fit shortest files first so unused shares flow to larger files, then restore load order.
-  const byLength = [...later.entries()].sort(([, a], [, b]) => a.length - b.length);
-  for (const [position, [index, section]] of byLength.entries()) {
+  const later = sections
+    .slice(1)
+    .map((text, index) => ({ text, index }))
+    .sort((a, b) => a.text.length - b.text.length)
+    .slice(0, slots);
+  let available = remaining - later.length * RULE_SEPARATOR.length;
+  for (const [position, section] of later.entries()) {
     const share = Math.floor(available / (later.length - position));
-    const fitted = section.length <= share ? section : evidenceExcerpt(section, share);
-    later[index] = fitted;
-    available -= fitted.length;
+    if (section.text.length > share) {
+      section.text = evidenceExcerpt(section.text, share);
+    }
+    available -= section.text.length;
   }
-  return [first, ...later].join(RULE_SEPARATOR);
+  later.sort((a, b) => a.index - b.index);
+  return [first, ...later.map((section) => section.text)].join(RULE_SEPARATOR);
 }
 
 function fitVerificationChecks(checks: readonly VerificationCheck[], budget: number): string[] {

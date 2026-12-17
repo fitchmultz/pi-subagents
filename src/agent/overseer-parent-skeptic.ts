@@ -387,7 +387,10 @@ function fitOwnerConversation(conversation: string, budget: number): string {
 }
 
 function standingRuleSections(rules: ParentSkepticInput["standingRules"]): readonly string[] {
-  return typeof rules === "string" ? [rules] : (rules ?? []);
+  if (typeof rules === "string") {
+    return rules.length > 0 ? [rules] : [];
+  }
+  return rules ?? [];
 }
 
 function buildParentUserMessage(

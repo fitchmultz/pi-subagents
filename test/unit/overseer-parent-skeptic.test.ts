@@ -15,7 +15,7 @@ import {
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
-import { formatStandingRules } from "../../src/agent/overseer-owner-context.ts";
+import { normalizeStandingRuleSections } from "../../src/agent/overseer-owner-context.ts";
 import { fitStandingRuleSections } from "../../src/agent/overseer-parent-prompt-budget.ts";
 import {
   attachParentSkeptic,
@@ -862,31 +862,54 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
   };
   const globalSection = `### /user/AGENTS.md\n${globalFile.content}`;
 
-  nodeIt("joins distinct non-empty instruction files verbatim", () => {
-    assert.equal(formatStandingRules(undefined), undefined);
-    assert.equal(formatStandingRules([{ path: "AGENTS.md", content: " " }]), undefined);
-    const rules = formatStandingRules([
+  nodeIt("keeps distinct non-empty instruction files in load order", () => {
+    assert.deepEqual(normalizeStandingRuleSections(undefined), []);
+    const sections = normalizeStandingRuleSections([
+      { path: "AGENTS.md", content: " " },
       { path: "/user/AGENTS.md", content: "Always verify checks." },
       { path: "/user/AGENTS.md", content: "Discard duplicate." },
       { path: "/repo/AGENTS.md", content: " Keep PRs focused. " },
     ]);
-    assert.equal(
-      rules,
-      "### /user/AGENTS.md\nAlways verify checks.\n\n### /repo/AGENTS.md\nKeep PRs focused.",
-    );
+    assert.deepEqual(sections, [
+      "### /user/AGENTS.md\nAlways verify checks.",
+      "### /repo/AGENTS.md\nKeep PRs focused.",
+    ]);
   });
+
+  async function standingRuleSession(t: TestContext, repoContent: string) {
+    const manager = replaySession(t);
+    let controller: OverseerController | undefined;
+    const native = await createNativeSessionFixture({
+      cwd: manager.getCwd(),
+      agentDir: manager.getCwd(),
+      sessionManager: manager,
+      settings: { subagents: { overseer: { enabled: true, reviewer: "auto" } } },
+      configure(pi) {
+        pi.on("before_agent_start", ({ systemPromptOptions }) => {
+          systemPromptOptions.contextFiles.push(globalFile, {
+            path: "/repo/AGENTS.md",
+            content: repoContent,
+          });
+        });
+        controller = new OverseerController(pi);
+        controller.register();
+      },
+    });
+    t.after(native.dispose);
+    assert.ok(controller);
+    return { native, controller };
+  }
 
   for (const size of [60_000, 250_000]) {
     nodeIt(
       `keeps global rules intact beside ${size} repository characters in child reviews`,
-      () => {
-        const rules = formatStandingRules([
-          globalFile,
-          {
-            path: "/repo/AGENTS.md",
-            content: `Keep PRs focused. ${"x".repeat(size)} No local CI.`,
-          },
-        ]);
+      async (t) => {
+        const { native, controller } = await standingRuleSession(
+          t,
+          `Keep PRs focused. ${"x".repeat(size)} No local CI.`,
+        );
+        await native.session.prompt("Prepare the release.");
+        const rules = controller.currentStandingRules;
         assert.ok(rules !== undefined);
         assert.ok(rules.startsWith(`${globalSection}\n\n### /repo/AGENTS.md\nKeep PRs focused.`));
         assert.ok(rules.endsWith("No local CI."));
@@ -897,15 +920,12 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
 
   nodeIt("shares remaining space across files without clipping a small subdirectory policy", () => {
     const subdir = "Check the module.\n".repeat(55).trim();
-    const rules = formatStandingRules(
-      [
-        globalFile,
-        { path: "/repo/AGENTS.md", content: `Start ${"x".repeat(100_000)} End` },
-        { path: "/repo/module/AGENTS.md", content: subdir },
-      ],
-      18_000,
-    );
-    assert.ok(rules !== undefined);
+    const sections = normalizeStandingRuleSections([
+      globalFile,
+      { path: "/repo/AGENTS.md", content: `Start ${"x".repeat(100_000)} End` },
+      { path: "/repo/module/AGENTS.md", content: subdir },
+    ]);
+    const rules = fitStandingRuleSections(sections, 18_000);
     assert.ok(rules.startsWith(`${globalSection}\n\n### /repo/AGENTS.md\nStart `));
     assert.ok(rules.endsWith(` End\n\n### /repo/module/AGENTS.md\n${subdir}`));
     assert.equal(rules.length, 18_000);
@@ -919,27 +939,19 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
     assert.equal(fitStandingRuleSections(sections, 9), "global\n\nr");
   });
 
+  nodeIt("keeps the shortest files in load order when only some separators fit", () => {
+    const sections = ["global", "large repository", "ab", "c"];
+    assert.equal(fitStandingRuleSections(sections, 13), "global\n\nab\n\nc");
+  });
+
   nodeIt(
     "keeps global authority and owner turns in a tight review and grounds against complete files",
     async (t) => {
-      const manager = replaySession(t);
       const repoRule = "Wait for the release check.";
-      const native = await createNativeSessionFixture({
-        cwd: manager.getCwd(),
-        agentDir: manager.getCwd(),
-        sessionManager: manager,
-        settings: { subagents: { overseer: { enabled: true, reviewer: "auto" } } },
-        configure(pi) {
-          pi.on("before_agent_start", ({ systemPromptOptions }) => {
-            systemPromptOptions.contextFiles.push(globalFile, {
-              path: "/repo/AGENTS.md",
-              content: `${"x".repeat(125_000)}\n${repoRule}\n${"y".repeat(125_000)}`,
-            });
-          });
-          new OverseerController(pi).register();
-        },
-      });
-      t.after(native.dispose);
+      const { native } = await standingRuleSession(
+        t,
+        `${"x".repeat(125_000)}\n${repoRule}\n${"y".repeat(125_000)}`,
+      );
       const first = `Prepare this release. ${"Check each package. ".repeat(45)}Report failures.`;
       native.faux.setResponses([
         fauxAssistantMessage("Which branch?"),
