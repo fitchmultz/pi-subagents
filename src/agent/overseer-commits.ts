@@ -37,15 +37,52 @@ async function fastForwarded(
   return oldest?.trim() === from;
 }
 
+async function firstParentRange(git: ReadGit, from: string, tip: string): Promise<string[]> {
+  const range = await git(["rev-list", "--first-parent", "--boundary", `${from}..${tip}`]);
+  const commits = range?.trimEnd().split("\n") ?? [];
+  // An ancestor reached only via a merge's side branch isn't this checkout's line.
+  return commits.pop() === `-${from}` ? commits : [];
+}
+
+// A new topic may have no upstream yet. Only a completed rebase directly from
+// entry to the fetched commit (no replayed commits) can move its comparison.
+async function rebasedRange(
+  git: ReadGit,
+  from: string,
+  { branch, head }: { branch: string; head: string },
+  refs: string,
+): Promise<string[]> {
+  const remotes = refs.split("\n").filter((row) => row.startsWith("refs/remotes/"));
+  if (remotes.length === 0) {
+    return [];
+  }
+  const ref = `refs/heads/${branch}`;
+  const log = await git(["reflog", "show", "-2", "--format=%H %gs", ref]);
+  if (log?.startsWith(`${head} rebase (finish): ${ref} onto ${head}\n${from} `) !== true) {
+    return [];
+  }
+  const commits = await firstParentRange(git, from, head);
+  for (const row of remotes) {
+    const [remote, tip] = row.split(" ");
+    if (
+      remote !== undefined &&
+      tip === head &&
+      commits.length > 0 &&
+      (await fastForwarded(git, remote, { from, tip, distance: commits.length }))
+    ) {
+      return commits;
+    }
+  }
+  return [];
+}
+
 async function verifiedRange(
   git: ReadGit,
   from: string,
   { ref, tip, upstream }: { ref: string; tip: string; upstream: string },
 ): Promise<string[]> {
-  const range = await git(["rev-list", "--first-parent", "--boundary", `${from}..${tip}`]);
-  const commits = range?.trimEnd().split("\n") ?? [];
-  // An ancestor reached only via a merge's side branch isn't this checkout's line.
-  if (commits.pop() !== `-${from}`) {
+  const commits = await firstParentRange(git, from, tip);
+  if (commits.length === 0) {
     return [];
   }
   const change = { from, tip, distance: commits.length };
@@ -73,18 +110,25 @@ function* trackingPairs(refs: string, local: string | undefined) {
 export async function trackedAdvances(
   git: ReadGit,
   from: string,
-  checkout?: { branch: string; head: string },
+  checkout?: { branch: string; head: string; clean: boolean },
 ): Promise<ReadonlySet<string>> {
   const local = checkout === undefined ? undefined : `refs/heads/${checkout.branch}`;
-  const refs = await git([
-    "for-each-ref",
-    "--format=%(refname) %(objectname) %(if)%(worktreepath)%(then)%(upstream)%(end)",
-    checkout === undefined ? `--contains=${from}` : `--points-at=${checkout.head}`,
-    local ?? "refs/heads",
-    "refs/remotes",
-  ]);
+  const refs =
+    (await git([
+      "for-each-ref",
+      "--format=%(refname) %(objectname) %(if)%(worktreepath)%(then)%(upstream)%(end)",
+      checkout === undefined ? `--contains=${from}` : `--points-at=${checkout.head}`,
+      local ?? "refs/heads",
+      "refs/remotes",
+    ])) ?? "";
+  if (checkout !== undefined) {
+    const rebased = await rebasedRange(git, from, checkout, refs);
+    if (rebased.length > 0 || !checkout.clean) {
+      return new Set(rebased);
+    }
+  }
   const advances = new Set<string>();
-  for (const pair of trackingPairs(refs ?? "", local)) {
+  for (const pair of trackingPairs(refs, local)) {
     for (const oid of await verifiedRange(git, from, pair)) {
       advances.add(oid);
     }
