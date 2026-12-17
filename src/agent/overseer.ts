@@ -24,6 +24,7 @@ import {
 import { notifyInventory } from "./inventory-events.ts";
 import {
   BranchCache,
+  STEERED_QUESTION_REPLY,
   captureOwnerBranchContext,
   captureOwnerContext,
   type OwnerBranchContext,
@@ -730,9 +731,12 @@ export class OverseerController {
       }
     });
     // Pi emits turn_start, message_end and tool_result before the corresponding
-    // journal append. Read finalized user messages at request time and answers at turn end.
+    // journal append. Refresh from the admitted branch before the next request or at turn end.
     this.pi.on("message_end", ({ message }) => {
-      if (message.role === "user") {
+      if (
+        message.role === "user" ||
+        (message.role === "custom" && message.customType === STEERED_QUESTION_REPLY)
+      ) {
         this.contextPending = true;
       }
     });

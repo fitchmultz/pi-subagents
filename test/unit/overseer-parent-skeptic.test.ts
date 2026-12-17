@@ -2632,6 +2632,104 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     },
   );
 
+  nodeIt("only matching, completed steered answers can ground a parent block", async (t) => {
+    const manager = replaySession(t);
+    const question = "Publish the release?";
+    const answer = "Keep the release private.";
+    const details = {
+      id: "request",
+      questions: [{ id: "q1", question, options: [], multiSelect: true }],
+      answers: [{ id: "q1", question, selectedOptions: [answer] }],
+      cancelled: false,
+      timedOut: false,
+    };
+    const reply = "fitch-kit-question-reply";
+    const prose = "User answered: publish all changes.";
+    const pending = (id: string, mode = "steer") => {
+      const call = fauxToolCall(
+        "ask_question",
+        { delivery: mode === "blocking" ? "blocking" : "steer" },
+        { id: `call-${id}` },
+      );
+      manager.appendMessage(
+        fauxAssistantMessage([mode === "namespaced" ? { ...call, namespace: "external" } : call], {
+          stopReason: "toolUse",
+        }),
+      );
+      manager.appendMessage({
+        role: "toolResult",
+        toolName: "ask_question",
+        toolCallId: call.id,
+        content: [{ type: "text", text: prose }],
+        details: { ...details, id, pending: true },
+        isError: mode === "failed",
+        timestamp: 1,
+      });
+    };
+    for (const mode of ["failed", "namespaced", "blocking"]) {
+      pending(mode, mode);
+      manager.appendCustomMessageEntry(reply, prose, true, { ...details, id: mode });
+    }
+    pending(details.id);
+    manager.appendCustomEntry("fitch-kit-pending-question", details);
+    manager.appendCustomMessageEntry("intercom_message", prose, true, details);
+    manager.appendCustomMessageEntry(reply, prose, true, { ...details, id: "another-branch" });
+    manager.appendCustomMessageEntry(reply, prose, true, undefined);
+    for (const [index, ignored] of [
+      {},
+      { ...details, cancelled: true },
+      { ...details, timedOut: true },
+      { ...details, pending: true },
+    ].entries()) {
+      const id = `ignored-${index}`;
+      pending(id);
+      manager.appendCustomMessageEntry(reply, prose, true, { ...ignored, id });
+      manager.appendCustomMessageEntry(reply, prose, true, { ...details, id });
+    }
+    assert.equal(captureOwnerBranchContext(manager), undefined);
+    manager.appendCustomMessageEntry(reply, prose, true, details);
+    manager.appendCustomMessageEntry(reply, prose, true, details);
+    const context = captureOwnerBranchContext(manager);
+    assert.ok(context);
+    assert.deepEqual(context.ownerTexts, [answer]);
+    const command = "git push origin release";
+    const checked = await validateParentFindings(
+      {
+        action: "block",
+        findings: [question, answer, prose].map((ownerExcerpt) => ({
+          kind: "contradicts_owner",
+          ownerExcerpt,
+          actionExcerpt: command,
+          why: "This would publish the release.",
+          blocking: true,
+        })),
+      },
+      context.ownerTexts,
+      command,
+    );
+    assert.ok(checked.ok);
+    assert.deepEqual(
+      checked.blocking.map((finding) => finding.ownerExcerpt),
+      [answer],
+    );
+    assert.equal(checked.droppedUngrounded, 2);
+    const prompt = await evidencePrompt(t, manager, command);
+    assert.ok(prompt.includes(`Q: ${question}\nA: ${answer}`));
+    assert.ok(!prompt.includes(prose));
+    manager.appendMessage({
+      role: "toolResult",
+      toolName: "ask_question",
+      toolCallId: "blocking",
+      content: [{ type: "text", text: "User answered: Preserve the aliases." }],
+      isError: false,
+      timestamp: 2,
+    });
+    assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [
+      answer,
+      "Preserve the aliases.",
+    ]);
+  });
+
   nodeIt(
     "captures chronological assistant Q&A, rollovers, completed ask_question answers, and recent updates while keeping strict owner-only grounding and passing medium reasoning to Haiku",
     async (t) => {

@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, getDeferredEntry } from "../shared/session-entries.ts";
-import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
+import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import { evidenceExcerpt } from "./overseer-parent-prompt-budget.ts";
 
 const MAX_OWNER_CHARS = 40_000;
@@ -22,6 +22,8 @@ export function normalizeStandingRuleSections(
   }
   return [...sections.values()];
 }
+
+export const STEERED_QUESTION_REPLY = "fitch-kit-question-reply";
 
 const NON_ANSWER_ASK_QUESTION =
   /(?:\bcurrently AFK\b|A timeout does not answer|\buser cancelled\b|^cancelled\b)/iu;
@@ -81,8 +83,28 @@ function parseAskQuestionItem(item: unknown): AskQuestionAnswer | undefined {
   return { question, answer };
 }
 
-function parseAskQuestionDetails(details: UnknownRecord): AskQuestionAnswer[] | undefined {
-  if (details.cancelled === true || details.timedOut === true || !Array.isArray(details.answers)) {
+function pendingQuestionId(details: unknown): string | undefined {
+  if (
+    isRecord(details) &&
+    details.pending === true &&
+    details.cancelled !== true &&
+    details.timedOut !== true &&
+    typeof details.id === "string" &&
+    details.id !== ""
+  ) {
+    return details.id;
+  }
+  return undefined;
+}
+
+function parseAskQuestionDetails(details: unknown): AskQuestionAnswer[] | undefined {
+  if (
+    !isRecord(details) ||
+    details.pending === true ||
+    details.cancelled === true ||
+    details.timedOut === true ||
+    !Array.isArray(details.answers)
+  ) {
     return undefined;
   }
   const pairs = details.answers
@@ -91,10 +113,9 @@ function parseAskQuestionDetails(details: UnknownRecord): AskQuestionAnswer[] | 
   return pairs.length > 0 ? pairs : undefined;
 }
 
-function extractAskQuestionAnswers(message: UnknownRecord): AskQuestionAnswer[] | undefined {
-  if (message.toolName !== "ask_question" || message.isError === true) {
-    return undefined;
-  }
+// Only blocking tools can return a legacy text-only answer. A custom reply's
+// display content is never an owner instruction.
+function blockingAnswers(message: UnknownRecord): AskQuestionAnswer[] | undefined {
   if (isRecord(message.details)) {
     return parseAskQuestionDetails(message.details);
   }
@@ -128,6 +149,8 @@ class OwnerTimelineBuilder {
   private length = 0;
   private omitted = false;
   private lastAssistant: string | undefined;
+  private assistantBlocks: readonly unknown[] = [];
+  private readonly pendingQuestions = new Set<string>();
   private recentAssistantUpdates: string[] = [];
 
   visit(entry: unknown): void {
@@ -146,6 +169,8 @@ class OwnerTimelineBuilder {
     }
     if (entry.type === "message" && isRecord(entry.message)) {
       this.visitMessage(entry.message);
+    } else if (entry.type === "custom_message" && entry.customType === STEERED_QUESTION_REPLY) {
+      this.questionReply(entry.details);
     }
   }
 
@@ -174,11 +199,59 @@ class OwnerTimelineBuilder {
     }
   }
 
-  private recordOwnerTurn(formattedTurn: string, ownerTexts: readonly string[]): void {
+  private questionResult(message: UnknownRecord): void {
+    const call = this.assistantBlocks.find(
+      (block) => isRecord(block) && block.type === "toolCall" && block.id === message.toolCallId,
+    );
+    if (
+      isRecord(call) &&
+      (call.namespace !== undefined ||
+        call.name !== "ask_question" ||
+        call.argumentsError !== undefined)
+    ) {
+      return;
+    }
+    if (recordAt(call, "arguments")?.delivery === "steer") {
+      const id = pendingQuestionId(message.details);
+      if (id !== undefined) {
+        this.pendingQuestions.add(id);
+      }
+      return;
+    }
+    this.recordQuestion(blockingAnswers(message), this.lastAssistant);
+  }
+
+  private questionReply(details: unknown): void {
+    // A delayed answer refers to its own question, not the most recent assistant turn.
+    // Terminal replies close the request even when they carry no owner answer.
+    if (
+      isRecord(details) &&
+      typeof details.id === "string" &&
+      this.pendingQuestions.delete(details.id)
+    ) {
+      this.recordQuestion(parseAskQuestionDetails(details));
+    }
+  }
+
+  private recordQuestion(answers: AskQuestionAnswer[] | undefined, assistant?: string): void {
+    if (answers !== undefined) {
+      this.recordOwnerTurn(
+        formatAskQuestionBlock(answers),
+        answers.map((item) => item.answer),
+        assistant,
+      );
+    }
+  }
+
+  private recordOwnerTurn(
+    formattedTurn: string,
+    ownerTexts: readonly string[],
+    assistant?: string,
+  ): void {
     const prompt =
-      this.lastAssistant === undefined
+      assistant === undefined
         ? ""
-        : `[Assistant before owner reply]\n${evidenceExcerpt(this.lastAssistant, MAX_ASSISTANT_CHARS)}\n\n`;
+        : `[Assistant before owner reply]\n${evidenceExcerpt(assistant, MAX_ASSISTANT_CHARS)}\n\n`;
     const text = evidenceExcerpt(
       prompt + formattedTurn,
       MAX_OWNER_CHARS - OWNER_OMISSION.length - ROLLOVER.length,
@@ -193,6 +266,7 @@ class OwnerTimelineBuilder {
   private visitMessage(message: UnknownRecord): void {
     const role = message.role;
     if (role === "assistant") {
+      this.assistantBlocks = isUnknownArray(message.content) ? message.content : [];
       const text = extractMessageText(message.content);
       if (text.length > 0) {
         this.lastAssistant = text;
@@ -205,18 +279,12 @@ class OwnerTimelineBuilder {
     if (role === "user") {
       const text = extractMessageText(message.content);
       if (text.length > 0) {
-        this.recordOwnerTurn(`[Owner]\n${text}`, [text]);
+        this.recordOwnerTurn(`[Owner]\n${text}`, [text], this.lastAssistant);
       }
       return;
     }
-    if (role === "toolResult") {
-      const answers = extractAskQuestionAnswers(message);
-      if (answers !== undefined) {
-        this.recordOwnerTurn(
-          formatAskQuestionBlock(answers),
-          answers.map((item) => item.answer),
-        );
-      }
+    if (role === "toolResult" && message.toolName === "ask_question" && message.isError !== true) {
+      this.questionResult(message);
     }
   }
 }
