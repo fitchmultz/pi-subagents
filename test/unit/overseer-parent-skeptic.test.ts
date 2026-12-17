@@ -709,6 +709,58 @@ nodeDescribe("parent reviewer verification evidence", () => {
   );
 
   nodeIt(
+    "keeps composite check results with their targets ahead of older checks and a reserved watcher",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
+      const head = "a".repeat(40);
+      const url = "https://github.com/example/app/pull/7";
+      const other = "https://github.com/example/lib/pull/8";
+      appendEvidenceTool(
+        manager,
+        "read",
+        { path: "/jobs/lib/output.log" },
+        readyVerdict(other, head),
+      );
+      for (let i = 0; i < 9; i++) {
+        appendEvidenceTool(
+          manager,
+          "bash",
+          { command: `gh pr checks ${i + 20}` },
+          "old detail ".repeat(200),
+        );
+      }
+      const code = `await show(tools.bash({command:"node watch-pr.mjs ${url}"}), tools.bash({command:"gh pr view ${other}"}))`;
+      const result = JSON.stringify({ output: readyVerdict(url, head) });
+      appendEvidenceTool(
+        manager,
+        "codemode",
+        { code },
+        `${"progress ".repeat(500)}\n${result}\n${"detail ".repeat(80)}`,
+      );
+      const command = `gh pr merge ${url}`;
+      const prompt = await evidencePrompt(t, manager, command);
+      assert.ok(prompt.includes(result));
+      assert.ok(prompt.includes(`READY\n  pr: ${other}\n  commit: ${head}`));
+
+      const failure = JSON.stringify({ url, head, required: "FAILED" });
+      appendEvidenceTool(manager, "codemode", { code }, "SUPERSEDED CHECK");
+      const id = manager.getLeafId();
+      assert.ok(id !== null);
+      manager.appendContextEdit(id, {
+        content: [
+          { type: "text", text: `${"output ".repeat(80)}${failure}${"detail ".repeat(80)}` },
+        ],
+      });
+      const updated = await evidencePrompt(t, manager, command);
+      assert.doesNotMatch(updated, /SUPERSEDED CHECK/u);
+      assert.ok(updated.includes(failure));
+      assert.ok(updated.indexOf(failure) < updated.indexOf(result));
+      assert.ok(updated.includes(`READY\n  pr: ${other}\n  commit: ${head}`));
+    },
+  );
+
+  nodeIt(
     "does not spend a tight prompt budget on an older pass after a newer result does not fit",
     async (t) => {
       const manager = replaySession(t);

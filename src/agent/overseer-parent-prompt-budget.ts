@@ -111,18 +111,29 @@ function fitVerificationChecks(checks: readonly VerificationCheck[], budget: num
     return full;
   }
   const watcher = checks.find(({ terminalWatcher }) => terminalWatcher);
-  if (watcher === undefined) {
+  // Preserve the latest terminal receipt and the other watchers' shares. Pool
+  // half of each direct check's share for complete results, newest first.
+  const count = checks.length - (watcher === undefined ? 0 : 1);
+  const available = budget - checks.length * 2;
+  const share = Math.floor((available - (watcher?.text.length ?? 0)) / count);
+  const floor = Math.floor(share / 2);
+  if ((watcher === undefined ? floor : share) < MIN_RECENT_UPDATE_BUDGET_CHARS) {
     return full;
   }
-  // Reserve a complete terminal verdict before sharing the rest among check excerpts.
-  // Keep the original observation order; reservation is never evidence of recency.
-  const share = Math.floor((budget - watcher.text.length - 2) / (checks.length - 1)) - 2;
-  if (share < MIN_RECENT_UPDATE_BUDGET_CHARS) {
-    return full;
-  }
-  return checks.map((check) =>
-    check === watcher ? check.text : evidenceExcerpt(check.text, share),
-  );
+  const reserve = (check: VerificationCheck) =>
+    check === watcher
+      ? check.text.length
+      : Math.min(
+          check.text.length,
+          check.terminalWatcher ? share : Math.max(MIN_RECENT_UPDATE_BUDGET_CHARS, floor),
+        );
+  let spare = available - checks.reduce((total, check) => total + reserve(check), 0);
+  return checks.map((check) => {
+    const allowance = reserve(check) + spare;
+    const row = evidenceExcerpt(check.text, allowance);
+    spare = allowance - row.length;
+    return row;
+  });
 }
 
 export function formatVerificationSection(
