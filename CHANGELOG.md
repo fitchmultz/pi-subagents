@@ -2,7 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.147 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+
 - Overseer no longer attributes verified upstream fast-forwards in a shared checkout to a child or mistakes them for lost work after linked checkout removal.
+
+<!-- npm-release:unreleased:end -->
+
+- Ground Overseer reviews in branch-matched steered question answers (#630) ([dad0d6e](https://github.com/fitchmultz/pi-subagents/commit/dad0d6e2e2cd5ed7900613c1fb4c75bc565c7248))
+
+### What's Changed
+
+- Include steered question answers in Overseer reviews by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/630
+- Keep verified upstream fast-forwards out of Overseer child reviews by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/631
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.146...v0.52.147
 
 ## 0.52.146 - 2026-12-17
 
