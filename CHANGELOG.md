@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.151 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep each quoted reply paired with its answer in Overseer reviews (#635) ([0d3bc6d](https://github.com/fitchmultz/pi-subagents/commit/0d3bc6dff5608b1e719796faa2c404dd4db50ea8))
+
+### What's Changed
+
+- Keep each quoted reply paired with its answer in Overseer reviews by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/635
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.150...v0.52.151
+
 ## 0.52.150 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
