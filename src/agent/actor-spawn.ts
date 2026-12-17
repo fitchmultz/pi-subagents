@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ChildProcess, fork, spawn } from "node:child_process";
@@ -13,6 +14,7 @@ import { attachmentSchema, type Launch, type ProcessIdentity } from "./contracts
 import { assertSpawnCwd } from "./cwd.ts";
 import { commandIdentity, conversation, read, write } from "./storage.ts";
 import { errorText, packageRoot, tryAvailableSDKRoot } from "./host.ts";
+import { recordPhase } from "./timing.ts";
 import { notifyInventory } from "./inventory-events.ts";
 
 type ActorKey = Pick<ProcessIdentity, "token" | "pid"> & { readonly directory: string };
@@ -91,8 +93,11 @@ interface Standby {
   readonly child: ChildProcess;
   readonly env: NodeJS.ProcessEnv;
   readonly runtime: string;
-  readonly timer: NodeJS.Timeout;
-  ready: boolean;
+  id: string;
+  readonly ready: Promise<void>;
+  readonly discard: () => void;
+  readonly release: () => void;
+  state: "warming" | "ready" | "assigned" | "discarded";
 }
 
 // A CLI upgrade can replace Node or repoint an installed SDK while Pi stays open.
@@ -106,39 +111,76 @@ function runtimeIdentity(sdk: string): string {
   ]);
 }
 
-/** One unassigned SDK process per main. Never return an assigned worker to the pool. */
+/** A slot belongs to one streamed content index, then to at most one tool invocation. */
 export class RunnerStandby {
-  private idle: Standby | undefined;
-  private refill: NodeJS.Immediate | undefined;
+  private readonly slots = new Map<number, Standby>();
 
-  warm(): void {
-    if (this.idle) {
+  update(index: number, id: string | undefined, signal: AbortSignal | undefined): void {
+    const old = this.slots.get(index);
+    if (old?.id === id) {
       return;
     }
+    // Some providers name the call before assigning its final ID.
+    if (old?.id === "" && id !== undefined) {
+      old.id = id;
+      return;
+    }
+    old?.discard();
+    if (id === undefined || signal?.aborted === true) {
+      return;
+    }
+    this.warm(index, id, signal);
+  }
+
+  private warm(index: number, id: string, signal: AbortSignal | undefined): void {
     try {
+      const start = performance.now();
       const sdk = fs.realpathSync(packageRoot());
       const env = runtimeEnvironment(sdk);
       const runtime = runtimeIdentity(sdk);
       const child = forkRunner(sdk, env, ["--standby"]);
+      const { promise, resolve } = Promise.withResolvers<undefined>();
+      const release = () => {
+        this.slots.delete(index);
+        abort?.[Symbol.dispose]();
+        child.off("error", discard);
+        child.off("exit", discard);
+        child.off("disconnect", discard);
+        resolve(undefined);
+      };
+      const discard = () => {
+        if (slot.state === "assigned" || slot.state === "discarded") {
+          return;
+        }
+        slot.state = "discarded";
+        release();
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill();
+        }
+      };
       const slot: Standby = {
+        id,
         child,
         env,
         runtime,
-        ready: false,
-        // Match Codemode's 45s standby worker idle TTL so active delegation bursts reuse it without holding idle RAM.
-        timer: setTimeout(() => this.close(), 45_000).unref(),
+        ready: promise,
+        state: "warming",
+        discard,
+        release,
       };
-      this.idle = slot;
-      const release = () => {
-        if (this.idle === slot) {
-          clearTimeout(slot.timer);
-          this.idle = undefined;
-        }
-      };
-      child.once("error", release);
-      child.once("exit", release);
+      const abort = signal && addAbortListener(signal, discard);
+      this.slots.set(index, slot);
+      child.once("error", discard);
+      child.once("exit", discard);
+      child.once("disconnect", discard);
       child.once("message", (message: unknown) => {
-        slot.ready = message === "ready";
+        if (slot.state !== "warming" || message !== "ready") {
+          discard();
+          return;
+        }
+        slot.state = "ready";
+        recordPhase("ready", start);
+        resolve(undefined);
       });
       const control = child.stdio[3];
       if (control instanceof Socket) {
@@ -146,38 +188,69 @@ export class RunnerStandby {
       }
       child.channel?.unref();
       child.unref();
+      recordPhase("prewarm", start);
     } catch {
       // Optional speculation must not prevent a real launch from reporting its own failure.
     }
   }
 
-  take(cwd: string, env: NodeJS.ProcessEnv): ChildProcess | undefined {
-    const slot = this.idle;
+  retain(ids: ReadonlySet<string>): void {
+    for (const slot of this.slots.values()) {
+      if (!ids.has(slot.id)) {
+        slot.discard();
+      }
+    }
+  }
+
+  discard(id: string): void {
+    this.find(id)?.discard();
+  }
+
+  private find(id: string): Standby | undefined {
+    return this.slots.values().find((slot) => slot.id === id);
+  }
+
+  async take(
+    id: string,
+    signal: AbortSignal,
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+  ): Promise<ChildProcess | undefined> {
+    const start = performance.now();
+    const slot = this.find(id);
     if (!slot) {
-      this.replenish();
+      recordPhase("runnerWait", start, false);
       return;
     }
+    // Once a real caller is waiting, readiness must keep a headless Node
+    // host alive even if no other referenced handles remain.
+    const { child } = slot;
+    child.ref();
+    child.channel?.ref();
+    using _abort = addAbortListener(signal, slot.discard);
+    await slot.ready;
+    signal.throwIfAborted();
     const {
       PI_CODING_AGENT_DIR: agentDir,
       PI_INTERCOM_PARENT_SESSION_ID: owner,
       PI_INTERCOM_ROOT_SESSION_ID: root,
       ...runtime
     } = env;
-    if (!this.matches(slot, runtime)) {
-      this.close();
-      this.replenish();
+    if (
+      slot.state !== "ready" ||
+      !child.connected ||
+      child.exitCode !== null ||
+      child.signalCode !== null ||
+      !this.matches(slot, runtime)
+    ) {
+      slot.discard();
+      recordPhase("runnerWait", start, false);
       return;
     }
-    const { child } = slot;
-    if (!slot.ready || !child.connected || child.exitCode !== null || child.signalCode !== null) {
-      return;
-    }
-    clearTimeout(slot.timer);
-    this.idle = undefined;
-    this.replenish();
-    child.ref();
-    child.channel?.ref();
+    slot.state = "assigned";
+    slot.release();
     child.send({ cwd, agentDir, owner, root });
+    recordPhase("runnerWait", start, true);
     return child;
   }
 
@@ -197,23 +270,9 @@ export class RunnerStandby {
     }
   }
 
-  private replenish(): void {
-    this.refill ??= setImmediate(() => {
-      this.refill = undefined;
-      this.warm();
-    }).unref();
-  }
-
   close(): void {
-    clearImmediate(this.refill);
-    this.refill = undefined;
-    const slot = this.idle;
-    if (slot) {
-      clearTimeout(slot.timer);
-      this.idle = undefined;
-      if (slot.child.connected) {
-        slot.child.disconnect();
-      }
+    for (const slot of this.slots.values()) {
+      slot.discard();
     }
   }
 }
@@ -224,34 +283,51 @@ const preparations = new WeakMap<AbortSignal | Launch, RunnerPreparation>();
 
 export class RunnerPreparation {
   readonly signal: AbortSignal;
-  private readonly standby: RunnerStandby | undefined;
+  private readonly standby: { runners: RunnerStandby; id: string } | undefined;
   private launch?: Launch;
   private worker: ChildProcess | undefined;
 
-  constructor(signal: AbortSignal, standby?: RunnerStandby) {
+  constructor(signal: AbortSignal, standby?: { runners: RunnerStandby; id: string }) {
     this.signal = AbortSignal.any([signal]);
     this.standby = standby;
     preparations.set(this.signal, this);
   }
 
+  private take(cwd: string, env: NodeJS.ProcessEnv) {
+    return this.standby?.runners.take(this.standby.id, this.signal, cwd, env);
+  }
+
+  // Join before writing the launch journal, so an abort while waiting cannot
+  // leave an unqueued run or publish an owner snapshot from an earlier leaf.
+  static async join(
+    signal: AbortSignal | undefined,
+    target: Pick<Launch, "cwd" | "sdk" | "agentDir" | "owner">,
+  ): Promise<void> {
+    const preparation = signal && preparations.get(signal);
+    if (preparation?.standby && !preparation.worker) {
+      preparation.worker = await preparation.take(target.cwd, childEnvironment(target));
+    }
+  }
+
   bind(launch: Launch): void {
-    this.worker ??= this.standby?.take(launch.cwd, childEnvironment(launch));
     if (this.worker) {
       this.launch = launch;
       preparations.set(launch, this);
     }
   }
 
-  static validate(
+  static async validate(
     signal: AbortSignal | undefined,
     cwd: string,
     env: NodeJS.ProcessEnv,
-  ): ChildProcess | undefined {
+  ): Promise<ChildProcess | undefined> {
     const preparation = signal && preparations.get(signal);
     if (!preparation) {
       return undefined;
     }
-    preparation.worker = preparation.standby?.take(cwd, env) ?? forkRunner(cwd, env);
+    preparation.worker ??= await preparation.take(cwd, env);
+    preparation.signal.throwIfAborted();
+    preparation.worker ??= forkRunner(cwd, env);
     return preparation.worker;
   }
 
@@ -298,6 +374,7 @@ export class RunnerPreparation {
     if (this.launch) {
       preparations.delete(this.launch);
     }
+    this.standby?.runners.discard(this.standby.id);
     this.discard();
   }
 }

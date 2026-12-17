@@ -15,6 +15,7 @@ import {
   type ReasoningModel,
 } from "./persistent.ts";
 import { nativeModelThinking, preflight, selectedModel, type ModelContext } from "./preflight.ts";
+import { RunnerPreparation } from "./actor-spawn.ts";
 import { generation, parkedFile } from "./generation.ts";
 import { pendingCwdMove } from "./run-state.ts";
 import { actor, inspectActorClaim, possiblyLive } from "./process.ts";
@@ -38,11 +39,13 @@ function ownerSnapshot(
   overseer: OverseerLaunch | null | undefined,
   manager: LaunchContext["sessionManager"] | undefined,
   standingRules: string | undefined,
+  capture?: () => string | undefined,
 ): Pick<Launch, "ownerContext" | "standingRules"> {
   if (overseer?.enabled !== true) {
     return {};
   }
-  const ownerContext = manager === undefined ? undefined : captureOwnerContext(manager);
+  const read = capture ?? (() => manager && captureOwnerContext(manager));
+  const ownerContext = read();
   return {
     ...(ownerContext !== undefined ? { ownerContext } : {}),
     ...(standingRules !== undefined ? { standingRules } : {}),
@@ -282,6 +285,7 @@ interface PrepareLaunchOptions {
   defaultModel?: string | undefined;
   defaultThinking?: ThinkingLevel | undefined;
   overseer?: OverseerLaunch | undefined;
+  captureOwner?: () => string | undefined;
   standingRules?: string | undefined;
   onDiagnostic?: ((message: string) => void) | undefined;
 }
@@ -316,6 +320,7 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
   const trusted = resolveTargetTrust(sdk, cwd, agentDir, context);
   const target = { cwd, trusted, agentDir, owner, sdk: sdkRoot, entry: runtimeEntry() };
   const selection = await selectLaunchModel(options, sdk, target);
+  await RunnerPreparation.join(options.signal, target);
   const inherited = await launchBranch(options, sdkRoot, sdk, selection.model);
   reportForkCacheDiagnostics({
     input,
@@ -354,7 +359,12 @@ export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Laun
     provider: selection.model.provider,
     model: selection.model.id,
     thinking: selection.thinking,
-    ...ownerSnapshot(options.overseer, context.sessionManager, options.standingRules),
+    ...ownerSnapshot(
+      options.overseer,
+      context.sessionManager,
+      options.standingRules,
+      options.captureOwner,
+    ),
     ...optionalLaunchFields({
       name: input.name,
       readOnly: input.readOnly,

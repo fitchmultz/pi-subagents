@@ -7,11 +7,13 @@ import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:t
 import {
   fauxAssistantMessage,
   fauxToolCall,
+  normalizeContext,
   type Api,
   type AssistantMessage,
   type FauxResponseFactory,
   type Model,
 } from "@earendil-works/pi-ai";
+import { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
@@ -23,13 +25,16 @@ import {
   extractParentAction,
   validateParentFindings,
 } from "../../src/agent/overseer-parent-skeptic.ts";
-import type { SkepticModelRegistry } from "../../src/agent/overseer-skeptic.ts";
+import {
+  evaluateLiveSkeptic,
+  type SkepticModelRegistry,
+} from "../../src/agent/overseer-skeptic.ts";
 import {
   captureOwnerBranchContext,
   OverseerController,
   type OverseerState,
 } from "../../src/agent/overseer.ts";
-import { record, text } from "../support/assertions.ts";
+import { json, record, text } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import {
   createNativeSessionFixture,
@@ -155,6 +160,188 @@ async function evidencePrompt(
   assert.notEqual(seen, "");
   return seen;
 }
+
+nodeIt(
+  "same-leaf parent reviews share extraction but refresh owner answers and branch generations",
+  async (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "Check the release.", timestamp: 1 });
+    const jobId = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+    const url = "https://github.com/fitchmultz/pi-oracle/pull/112";
+    const head = "43f3ba73698c1051d313b9b992fd62c1c7e3db08";
+    const logFile = path.join(
+      manager.getSessionDir(),
+      "background-commands",
+      manager.getSessionId(),
+      jobId,
+      "output.log",
+    );
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    appendWatcherNotice(manager, { url, head, logFile, jobId, cwd: manager.getCwd() });
+    const native = await createNativeSessionFixture({
+      cwd: manager.getCwd(),
+      agentDir: manager.getCwd(),
+      sessionManager: manager,
+      configure: (pi) => {
+        attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
+      },
+    });
+    t.after(native.dispose);
+    const prompts: string[] = [];
+    const siblings = Promise.withResolvers<undefined>();
+    Object.assign(
+      native.context.modelRegistry,
+      makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_, prompt) => {
+        prompts.push(prompt);
+        if (prompts.length === 1) {
+          fs.writeFileSync(logFile, readyVerdict(url, head));
+        }
+        if (prompts.length === 2) {
+          siblings.resolve(undefined);
+        }
+        await siblings.promise;
+        return fakeAssistant([{ type: "text", text: '{"action":"ok","findings":[]}' }]);
+      }),
+    );
+    const handler = native.extensions[0]?.handlers.get("tool_call")?.[0];
+    assert.ok(handler);
+    const review = () =>
+      handler(
+        {
+          type: "tool_call",
+          toolCallId: "push",
+          toolName: "bash",
+          input: { command: "git push origin feature" },
+        },
+        native.context,
+      );
+    const projected = t.mock.method(manager, "buildSessionProjection");
+    const branches = t.mock.method(manager, "getBranch");
+    await Promise.all([review(), review()]);
+    assert.equal(prompts.length, 2);
+    assert.doesNotMatch(prompts[0] ?? "", /\n  READY/u);
+    assert.match(prompts[1] ?? "", /\n  READY/u);
+    assert.equal(projected.mock.calls.length, 1);
+    assert.equal(branches.mock.calls.length, 1);
+    manager.appendMessage({ role: "user", content: "Hold this push.", timestamp: 2 });
+    await review();
+    assert.match(prompts.at(-1) ?? "", /Hold this push/u);
+    assert.equal(projected.mock.calls.length, 2);
+    await native.session.extensionRunner.emit({
+      type: "session_tree",
+      oldLeafId: null,
+      newLeafId: manager.getLeafId(),
+    });
+    await review();
+    assert.equal(projected.mock.calls.length, 3);
+  },
+);
+
+nodeIt(
+  "Anthropic moves the wire cache marker to the stable prefix without changing either reviewer prompt",
+  async (t) => {
+    const base = replaySession(t).getCwd();
+    const model = {
+      ...makeModel("anthropic", "claude-haiku-5-5"),
+      api: "anthropic-messages",
+      compat: { supportsStrictTools: true },
+    } satisfies Model<"anthropic-messages">;
+    const prompts: string[] = [];
+    const payloads: unknown[] = [];
+    for (const selected of [makeModel("anthropic", model.id), model]) {
+      const registry: SkepticModelRegistry = {
+        getAvailable: () => [selected],
+        find: () => selected,
+        streamSimple: (_, context, options) => {
+          if (selected !== model) {
+            const content = context.messages[0]?.content;
+            assert.ok(typeof content === "string");
+            prompts.push(content);
+            return { result: async () => fauxAssistantMessage('{"action":"ok","findings":[]}') };
+          }
+          return streamSimple(model, normalizeContext(context), {
+            ...options,
+            apiKey: "test-key",
+            cacheRetention: "short",
+            fetch: async (_url, init) => {
+              const body = init?.body;
+              assert.ok(typeof body === "string");
+              payloads.push(json(body).messages);
+              const events = [
+                { type: "message_start", message: { model: model.id, usage: { input_tokens: 1 } } },
+                {
+                  type: "content_block_start",
+                  index: 0,
+                  content_block: { type: "text", text: "" },
+                },
+                {
+                  type: "content_block_delta",
+                  index: 0,
+                  delta: { type: "text_delta", text: '{"action":"ok","findings":[]}' },
+                },
+                { type: "content_block_stop", index: 0 },
+                {
+                  type: "message_delta",
+                  delta: { stop_reason: "end_turn" },
+                  usage: { output_tokens: 1 },
+                },
+                { type: "message_stop" },
+              ];
+              return new Response(
+                events
+                  .map((event) => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`)
+                  .join(""),
+                { headers: { "content-type": "text/event-stream" } },
+              );
+            },
+          });
+        },
+      };
+
+      assert.equal((await reviewPush(registry, new Set())).kind, "verdict");
+      assert.equal(
+        (
+          await evaluateLiveSkeptic(
+            base,
+            { overseer: { enabled: true, judge: "auto" } },
+            {
+              modelRegistry: registry,
+              judgeSpec: "auto",
+              ownerContext: "Owner",
+              standingRules: "Policy",
+              taskPrompt: "Task",
+              guidance: ["New guidance"],
+              changedFiles: ["file"],
+              diff: "+change",
+              failed: new Set(),
+              signal: undefined,
+            },
+          )
+        ).kind,
+        "verdict",
+      );
+    }
+    assert.equal(prompts.length, 2);
+    assert.deepEqual(
+      payloads,
+      prompts.map((prompt, index) => {
+        const split = prompt.indexOf(
+          index === 0 ? "\n\n## Proposed parent action" : "\n\n## Later parent guidance",
+        );
+        assert.ok(split > 0);
+        return [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: prompt.slice(0, split), cache_control: { type: "ephemeral" } },
+              { type: "text", text: prompt.slice(split) },
+            ],
+          },
+        ];
+      }),
+    );
+  },
+);
 
 function replaySession(t: TestContext): SessionManager {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-parent-evidence-"));

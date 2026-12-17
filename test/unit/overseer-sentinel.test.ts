@@ -60,6 +60,7 @@ import {
   splitModelSpec,
   writeLiveOverseer,
   writeLiveOverseerContext,
+  readLiveOverseerContext,
 } from "../../src/agent/overseer.ts";
 import { enqueue, read, runDirectory, write } from "../../src/agent/storage.ts";
 import { waitFor } from "../support/native-readiness.ts";
@@ -240,6 +241,39 @@ function makeStreamRegistry(
 }
 
 nodeDescribe("overseer-diff", () => {
+  nodeIt(
+    "issues all immutable diff queries before awaiting Git, and skips patches on small ordinary turns",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const fixture = await startSentinel(t, repo);
+      const signal = new AbortController().signal;
+      const before = await captureSnapshot(repo, [], signal);
+      fs.writeFileSync(path.join(repo, "tiny.txt"), "small edit\n");
+      const after = await captureSnapshot(repo, [], signal);
+      const spawn = t.mock.method(childProcess, "spawn");
+      syncBuiltinESMExports();
+      try {
+        const pending = diffSnapshots(repo, before, after, { signal, excerptLimit: 3000 });
+        await Promise.resolve();
+        const started = spawn.mock.calls.length;
+        const delta = await pending;
+        assert.match(delta.diff, /small edit/u);
+        assert.equal(started, 3);
+        spawn.mock.resetCalls();
+        await fixture.turnEnd(makeTurnEvent("write"), fixture.context);
+        const queries = spawn.mock.calls.flatMap(({ arguments: [, args] }) =>
+          args.includes("--no-ext-diff") ? [args] : [],
+        );
+        assert.equal(queries.length, 2);
+        assert.ok(queries.some((args) => args.includes("--name-only")));
+        assert.ok(queries.some((args) => args.includes("--numstat")));
+        assert.deepEqual(readJudgeCheckpoints(fixture.base, fixture.launch.id), []);
+      } finally {
+        spawn.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
   nodeIt("keeps departed edits across read-only turns before the first review", async (t) => {
     const first = initGitRepo(t);
     const next = initGitRepo(t);
@@ -860,6 +894,17 @@ nodeDescribe("overseer controller & owner context", () => {
       const command = native.extensions[0]?.commands.get("overseer");
       assert.ok(command !== undefined && controller !== undefined);
       await command.handler("on", native.session.extensionRunner.createCommandContext());
+      native.session.sessionManager.appendMessage({
+        role: "user",
+        content: "Preserve this owner decision.",
+        timestamp: 1,
+      });
+      const branches = t.mock.method(native.session.sessionManager, "getBranch");
+      const detached = controller.syncLiveContext(native.context);
+      assert.match(detached ?? "", /Preserve this owner decision/u);
+      assert.equal(controller.syncLiveContext(native.context, root), detached);
+      assert.equal(readLiveOverseerContext(root)?.ownerContext, detached);
+      assert.equal(branches.mock.calls.length, 1);
       const prepared = controller.prepareDelegation({ prompt: "Build feature X" });
       assert.deepEqual(prepared, { overseer: { enabled: true, judge: "auto" } });
 

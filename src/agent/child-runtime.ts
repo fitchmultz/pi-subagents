@@ -1,3 +1,4 @@
+import { recordPhase } from "./timing.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import * as fs from "node:fs";
 import type * as PiAI from "@earendil-works/pi-ai";
@@ -414,6 +415,7 @@ export async function prepareChildServices(
   target: Pick<Launch, "cwd" | "agentDir" | "trusted" | "entry">,
   saved: WorkingState | undefined,
 ): Promise<PreparedChild> {
+  const started = performance.now();
   const options = childServiceOptions(sdk, target, saved);
   let beforeUserStart: ChildHooks["beforeUserStart"];
   let bind: ((pi: ExtensionAPI) => void) | undefined;
@@ -441,6 +443,13 @@ export async function prepareChildServices(
           factory(pi) {
             // Pi exposes source only at input. Its first handler runs before the
             // first await, so each prompt carries its own source through preflight.
+            let recordedFirstRequest = false;
+            pi.on("before_provider_request", () => {
+              if (!recordedFirstRequest) {
+                recordedFirstRequest = true;
+                recordPhase("firstRequest", started);
+              }
+            });
             const source = new AsyncLocalStorage<InputSource>();
             pi.on("input", (event) => source.enterWith(event.source));
             pi.on("before_agent_start", (event, ctx) =>
@@ -458,6 +467,7 @@ export async function prepareChildServices(
       ],
     },
   });
+  recordPhase("services", started);
   return {
     services,
     bind(launch, hooks): GuardedTools {

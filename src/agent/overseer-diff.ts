@@ -46,6 +46,7 @@ export interface TreeSnapshot {
 export type TreeDelta = {
   readonly files: readonly string[];
   readonly diff: string;
+  readonly materialize?: () => Promise<TreeDelta>;
   readonly stat: string;
   readonly diffCommand: string | undefined;
   readonly lineCount: number;
@@ -73,11 +74,8 @@ const EMPTY_DELTA: TreeDelta = {
 };
 
 const UNREADABLE_DELTA: TreeDelta = {
+  ...EMPTY_DELTA,
   files: [UNREADABLE_DIFF_MARKER],
-  diff: "",
-  stat: "",
-  diffCommand: undefined,
-  lineCount: 0,
   unreadable: true,
 };
 
@@ -751,6 +749,7 @@ function isUnreadableDelta(from: TreeSnapshot, to: TreeSnapshot): boolean {
 
 interface DiffOptions {
   readonly excerptLimit: number;
+  readonly deferPatch?: boolean;
   readonly signal: AbortSignal;
   readonly paths?: readonly string[];
 }
@@ -783,43 +782,50 @@ async function runTreeDiff(
     }
     comparison.push("--", ...paths.map((file) => `:(literal)${file}`));
   }
-  const names = await git(directory, [...command, "--name-only", "-z", ...comparison], signal);
-  if (names === undefined) {
-    return UNREADABLE_DELTA;
-  }
-  const files = repoRelativeFiles(cwd, top, names);
+  const list = git(directory, [...command, "--name-only", "-z", ...comparison], signal);
   if (excerptLimit === 0) {
-    return { ...EMPTY_DELTA, files };
+    const names = await list;
+    return names === undefined
+      ? UNREADABLE_DELTA
+      : { ...EMPTY_DELTA, files: repoRelativeFiles(cwd, top, names) };
   }
-  const [stat, patch] = await Promise.all([
+  const readPatch = () => runGit(directory, [...command, ...comparison], signal);
+  const [names, stat, patch] = await Promise.all([
+    list,
     git(directory, [...command, "--numstat", ...comparison], signal),
-    runGit(directory, [...command, ...comparison], signal),
+    input.deferPatch === true ? undefined : readPatch(),
   ]);
-  if (patch === undefined || stat === undefined) {
+  if (names === undefined || stat === undefined) {
     return UNREADABLE_DELTA;
   }
   const metadata = {
-    files,
+    files: repoRelativeFiles(cwd, top, names),
     stat: stat.trimEnd(),
-    diffCommand:
-      patch === OUTPUT_LIMIT || patch.length > excerptLimit
-        ? treeDiffCommand(fromTree, toTree)
-        : undefined,
     lineCount: countDiffLines(stat),
   };
-  if (patch === OUTPUT_LIMIT) {
+  const complete = (value: Awaited<ReturnType<typeof readPatch>>): TreeDelta => {
+    if (value === undefined) {
+      return UNREADABLE_DELTA;
+    }
+    if (value === OUTPUT_LIMIT) {
+      return {
+        ...metadata,
+        diffCommand: treeDiffCommand(fromTree, toTree),
+        diff: "(git patch truncated: exceeds the 64 MiB output limit)",
+        unreadable: true,
+        truncated: true,
+      };
+    }
     return {
       ...metadata,
-      diff: "(git patch truncated: exceeds the 64 MiB output limit)",
-      unreadable: true,
-      truncated: true,
+      diffCommand: value.length > excerptLimit ? treeDiffCommand(fromTree, toTree) : undefined,
+      diff: value,
+      unreadable: false,
     };
-  }
-  return {
-    ...metadata,
-    diff: patch,
-    unreadable: false,
   };
+  return input.deferPatch === true
+    ? { ...EMPTY_DELTA, ...metadata, materialize: async () => complete(await readPatch()) }
+    : complete(patch);
 }
 
 export async function diffSnapshots(

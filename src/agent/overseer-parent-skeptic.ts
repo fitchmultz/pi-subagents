@@ -18,8 +18,10 @@ import {
   type OverseerState,
 } from "./overseer.ts";
 import { hasProtectionBypassFlag, isHighImpactBash } from "./overseer-bash-gate.ts";
-import { OWNER_OMISSION } from "./overseer-owner-context.ts";
-import { captureParentEvidence } from "./overseer-parent-evidence.ts";
+import { oversizedRequest, requestReviewer, type ReviewerPrompt } from "./overseer-request.ts";
+import { recordPhase } from "./timing.ts";
+import { BranchCache, OWNER_OMISSION } from "./overseer-owner-context.ts";
+import { type ParentEvidence, prepareParentEvidence } from "./overseer-parent-evidence.ts";
 import {
   evidenceExcerpt,
   fitStandingRuleSections,
@@ -41,7 +43,6 @@ import {
   modelLabel,
   nonEmpty,
   resolveCandidates,
-  REVIEWER_REQUEST_MAX_RETRIES,
   waitForReviewerRetry,
   type SkepticCandidate,
   type SkepticModelRegistry,
@@ -108,7 +109,7 @@ export interface ParentSkepticInput {
   readonly failed?: Set<string>;
   readonly standingRules?: string | readonly string[] | undefined;
   readonly context: OwnerBranchContext;
-  readonly evidence: ReturnType<typeof captureParentEvidence>;
+  readonly evidence: ParentEvidence;
   readonly action: ParentAction;
   readonly signal: AbortSignal | undefined;
 }
@@ -396,7 +397,7 @@ function standingRuleSections(rules: ParentSkepticInput["standingRules"]): reado
 function buildParentUserMessage(
   input: ParentSkepticInput,
   contextWindow: number,
-): string | undefined {
+): ReviewerPrompt | undefined {
   const actionHeading = `## Proposed parent action (${input.action.label})\n`;
   const sections = standingRuleSections(input.standingRules);
   const rulesChars = standingRuleChars(sections);
@@ -447,9 +448,10 @@ function buildParentUserMessage(
     input.context.recentAssistantUpdates,
     Math.max(0, budget - peerSection.length - RECENT_HEADING.length),
   );
-  return [
-    policy === "" ? "" : RULES_HEADING + policy,
-    OWNER_HEADING + owner,
+  const prefix = [policy === "" ? "" : RULES_HEADING + policy, OWNER_HEADING + owner]
+    .filter((section) => section !== "")
+    .join("\n\n");
+  const tail = [
     verificationSection,
     peerSection,
     recentBody === undefined ? "" : RECENT_HEADING + recentBody,
@@ -457,11 +459,15 @@ function buildParentUserMessage(
   ]
     .filter((section) => section !== "")
     .join("\n\n");
+  return { prefix, tail };
 }
 
 type AskParentOutcome =
   | { readonly verdict: ParentSkepticVerdict }
-  | { readonly failure: JudgeFailure; readonly kind: "permanent" | "transient" | "malformed" };
+  | {
+      readonly failure: JudgeFailure;
+      readonly kind: "permanent" | "transient" | "malformed" | "oversized";
+    };
 
 function providerFailure(
   model: string,
@@ -469,6 +475,9 @@ function providerFailure(
   diagnostics: AssistantMessage["diagnostics"],
 ): AskParentOutcome {
   const failure = { model, reason };
+  if (oversizedRequest(reason, diagnostics)) {
+    return { failure, kind: "oversized" };
+  }
   if (isPermanentReviewerFailure(reason, diagnostics)) {
     return { failure, kind: "permanent" };
   }
@@ -478,32 +487,24 @@ function providerFailure(
 async function askParentSkeptic(
   candidate: SkepticCandidate,
   input: ParentSkepticInput,
-  content: string,
+  content: ReviewerPrompt,
 ): Promise<AskParentOutcome> {
   const label = modelLabel(candidate.model, candidate.thinking);
-  const message = await input.modelRegistry
-    .streamSimple(
-      candidate.model,
-      {
-        systemPrompt: PARENT_SKEPTIC_SYSTEM_PROMPT,
-        tools: [REPORT_PARENT_FINDINGS_TOOL],
-        messages: [
-          {
-            role: "user",
-            content,
-            timestamp: Date.now(),
-          },
-        ],
-      },
-      {
-        maxRetries: REVIEWER_REQUEST_MAX_RETRIES,
-        ...(candidate.thinking !== undefined && candidate.model.reasoning
-          ? { reasoning: candidate.thinking }
-          : {}),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      },
-    )
-    .result();
+  let message: AssistantMessage;
+  try {
+    message = await requestReviewer(candidate, input, {
+      systemPrompt: PARENT_SKEPTIC_SYSTEM_PROMPT,
+      tool: REPORT_PARENT_FINDINGS_TOOL,
+      prompt: content,
+    });
+  } catch (error) {
+    input.signal?.throwIfAborted();
+    const reason = errorText(error);
+    if (!oversizedRequest(reason)) {
+      throw error;
+    }
+    return { kind: "oversized", failure: { model: label, reason } };
+  }
   input.signal?.throwIfAborted();
   if (message.stopReason === "aborted") {
     throw new Error(`Overseer reviewer '${label}' request was cancelled.`);
@@ -582,10 +583,10 @@ export async function evaluateParentAction(
 async function reviewCandidate(
   candidate: SkepticCandidate,
   input: ParentSkepticInput,
-  prompt: string,
+  prompt: ReviewerPrompt,
 ): Promise<AskParentOutcome> {
   const first = await askParentSkeptic(candidate, input, prompt);
-  if ("verdict" in first || first.kind === "permanent") {
+  if ("verdict" in first || first.kind === "permanent" || first.kind === "oversized") {
     return first;
   }
   if (first.kind === "transient") {
@@ -685,13 +686,17 @@ export function attachParentSkeptic(
   pi: ExtensionAPI,
   currentState: () => OverseerState,
   getStandingRules?: () => ParentSkepticInput["standingRules"],
+  owner = new BranchCache<OwnerBranchContext | undefined>(),
 ): () => void {
   const recordUsage = overseerUsageRecorder(pi);
+  const projection = new BranchCache<ReturnType<typeof prepareParentEvidence>>();
   let reviews = new AbortController();
   const failed = new Set<string>();
   let judge: string | undefined;
 
   const cancelPending = () => {
+    owner.clear();
+    projection.clear();
     reviews.abort();
     reviews = new AbortController();
     failed.clear();
@@ -714,10 +719,13 @@ export function attachParentSkeptic(
       ctx.signal === undefined ? reviewSignal : AbortSignal.any([ctx.signal, reviewSignal]);
     const standingRules = getStandingRules?.();
     const run = async (action: ParentAction) => {
-      const context = captureOwnerBranchContext(ctx.sessionManager);
+      const start = performance.now();
+      const context = owner.read(ctx.sessionManager, captureOwnerBranchContext);
       if (context === undefined && (standingRules?.length ?? 0) === 0) {
         return;
       }
+      const evidence = projection.read(ctx.sessionManager, prepareParentEvidence)();
+      recordPhase("evidence", start);
       const outcome = await evaluateParentAction({
         modelRegistry: ctx.modelRegistry,
         recordUsage,
@@ -725,7 +733,7 @@ export function attachParentSkeptic(
         failed,
         standingRules,
         context: context ?? { ownerConversation: "", ownerTexts: [], recentAssistantUpdates: [] },
-        evidence: captureParentEvidence(ctx.sessionManager),
+        evidence,
         action,
         signal,
       });

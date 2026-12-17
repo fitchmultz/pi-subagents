@@ -70,7 +70,7 @@ function refuseIfAborted(signal: AbortSignal, message: string): void {
 }
 
 export interface OwnerDelegateContext {
-  readonly standby?: RunnerStandby;
+  readonly standby?: { runners: RunnerStandby; id: string };
   readonly base: string;
   readonly shutdown: AbortSignal;
   readonly signal: AbortSignal | undefined;

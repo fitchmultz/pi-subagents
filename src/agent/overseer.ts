@@ -23,7 +23,10 @@ import {
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import {
+  BranchCache,
+  captureOwnerBranchContext,
   captureOwnerContext,
+  type OwnerBranchContext,
   MAX_RULE_CHARS,
   normalizeStandingRuleSections,
 } from "./overseer-owner-context.ts";
@@ -429,6 +432,7 @@ type ParentSkepticModule = {
     pi: ExtensionAPI,
     getState: () => OverseerState,
     getStandingRules: () => readonly string[],
+    owner: BranchCache<OwnerBranchContext | undefined>,
   ) => () => void;
 };
 
@@ -444,6 +448,7 @@ export class OverseerController {
   private contextPending = false;
   private cancelParentReviews: (() => void) | undefined;
   private skepticPromise: Promise<void> | undefined;
+  private readonly owner = new BranchCache<OwnerBranchContext | undefined>();
   private readonly pi: ExtensionAPI;
   private readonly attachedBase: (() => string | undefined) | undefined;
   private readonly loadParentSkeptic: () => Promise<ParentSkepticModule>;
@@ -472,6 +477,7 @@ export class OverseerController {
         this.pi,
         () => this.state,
         () => this.standingRuleSections,
+        this.owner,
       );
     })();
     return this.skepticPromise;
@@ -487,14 +493,18 @@ export class OverseerController {
       : fitStandingRuleSections(this.standingRuleSections, MAX_RULE_CHARS);
   }
 
-  syncLiveContext(ctx: ExtensionContext, base = this.attachedBase?.()): void {
-    if (!this.state.enabled || base === undefined) {
+  syncLiveContext(ctx: ExtensionContext, base = this.attachedBase?.()): string | undefined {
+    if (!this.state.enabled) {
       return;
     }
-    writeLiveOverseerContext(base, {
-      ownerContext: captureOwnerContext(ctx.sessionManager),
-      standingRules: this.currentStandingRules,
-    });
+    const ownerContext = this.owner.read(
+      ctx.sessionManager,
+      captureOwnerBranchContext,
+    )?.ownerConversation;
+    if (base !== undefined) {
+      writeLiveOverseerContext(base, { ownerContext, standingRules: this.currentStandingRules });
+    }
+    return ownerContext;
   }
 
   private flushContext(ctx: ExtensionContext): void {
@@ -540,6 +550,7 @@ export class OverseerController {
     event: SessionStartEvent | "tree",
   ): Promise<void> | undefined {
     this.cancelParentReviews?.();
+    this.owner.clear();
     this.contextPending = false;
     const defaults = sessionDefaults(this.pi, ctx, event);
     this.baselineGlobalEnabled = defaults.baselineGlobalEnabled;
