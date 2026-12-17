@@ -176,42 +176,23 @@ function notRunningReceipt(): UpgradeReceipt {
   return { status: "not-running", version: brokerPackageVersion() };
 }
 
-function isSettledLive(
-  owner: Owner,
-  claiming: boolean,
-  sawActiveClaim: boolean,
-): owner is LiveOwner {
-  return (
-    owner.kind === "live" && (!claiming || (!sawActiveClaim && brokerNeedsUpgrade(owner.version)))
-  );
-}
-
-async function waitForSettledOwner(
-  deadline: number,
-  initial?: ClaimOrderedOwner,
-): Promise<LiveOwner | undefined> {
-  let firstRead = initial;
-  let sawActiveClaim = false;
+async function waitForSettledOwner(deadline: number, initial: ClaimOrderedOwner): Promise<Owner> {
+  if (!initial.claiming) {
+    return initial.owner;
+  }
   let rollbackDeadline: number | undefined;
   while (Date.now() < deadline) {
-    const { claiming, owner } = firstRead ?? (await readClaimOrderedOwner());
-    firstRead = undefined;
-    if (isSettledLive(owner, claiming, sawActiveClaim)) {
+    await sleep(25);
+    const { claiming, owner } = await readClaimOrderedOwner();
+    if (claiming) {
+      rollbackDeadline = undefined;
+      continue;
+    }
+    // The claim can lapse before the incumbent handles EOF and restores a readable broker.pid.
+    rollbackDeadline ??= Math.min(deadline, Date.now() + 2_000);
+    if (owner.kind === "live" || Date.now() >= rollbackDeadline) {
       return owner;
     }
-    if (claiming) {
-      sawActiveClaim = true;
-      rollbackDeadline = undefined;
-    } else if (owner.kind === "uncertain" || !sawActiveClaim) {
-      return undefined;
-    } else {
-      // A candidate can exit just before the incumbent restores broker.pid during rollback.
-      rollbackDeadline ??= Math.min(deadline, Date.now() + 250);
-      if (Date.now() >= rollbackDeadline) {
-        return undefined;
-      }
-    }
-    await sleep(25);
   }
   throw new Error("Broker upgrade did not settle within timeout.");
 }
@@ -221,8 +202,13 @@ async function upgradeHealthyBroker(
   firstRead?: ClaimOrderedOwner,
 ): Promise<UpgradeReceipt | undefined> {
   const deadline = Date.now() + 8000;
-  const initial = await waitForSettledOwner(deadline, firstRead);
-  if (initial === undefined) {
+  const read = firstRead ?? (await readClaimOrderedOwner());
+  // An older incumbent can still be upgraded while another launcher contends for its claim.
+  const initial =
+    read.owner.kind === "live" && brokerNeedsUpgrade(read.owner.version)
+      ? read.owner
+      : await waitForSettledOwner(deadline, read);
+  if (initial.kind !== "live") {
     return;
   }
   if (!brokerNeedsUpgrade(initial.version)) {
@@ -235,27 +221,23 @@ async function nextUpgradeOwner(
   deadline: number,
   initialPid: number,
 ): Promise<LiveOwner | "not-running"> {
+  let read = await readClaimOrderedOwner();
   while (Date.now() < deadline) {
-    const initialRead = await readClaimOrderedOwner();
-    if (initialRead.claiming) {
-      await sleep(25);
-      continue;
+    const owner = await waitForSettledOwner(deadline, read);
+    if (owner.kind === "live") {
+      return owner;
     }
-    if (initialRead.owner.kind === "live") {
-      return initialRead.owner;
-    }
-    if (initialRead.owner.kind === "absent") {
+    if (owner.kind === "absent") {
       const connectable = await isBrokerRunning();
       // A cold starter can claim and publish while the async socket probe is in flight.
-      const afterProbe = await readClaimOrderedOwner();
-      if (afterProbe.claiming) {
-        await sleep(25);
+      read = await readClaimOrderedOwner();
+      if (read.claiming) {
         continue;
       }
-      if (afterProbe.owner.kind === "live") {
-        return afterProbe.owner;
+      if (read.owner.kind === "live") {
+        return read.owner;
       }
-      if (afterProbe.owner.kind === "absent" && !connectable) {
+      if (read.owner.kind === "absent" && !connectable) {
         return "not-running";
       }
     }

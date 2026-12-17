@@ -2873,6 +2873,28 @@ async function finalReview(trees: ReviewWorktrees, cwd: string, top: string) {
 }
 
 nodeDescribe("Overseer worktree attribution", () => {
+  nodeIt("keeps paths relative after removing a worktree under a symlinked parent", async (t) => {
+    const { repo, linked, git } = linkedWorktree(t);
+    const alias = path.join(repo, "alias");
+    fs.symlinkSync(path.dirname(linked), alias, "dir");
+    const cwd = path.join(alias, path.basename(linked));
+    const { signal } = new AbortController();
+    const base = await captureSnapshot(cwd, [], signal);
+    fs.writeFileSync(path.join(cwd, "a.txt"), "new file\n");
+    git("-C", cwd, "add", "a.txt");
+    git("-C", cwd, "commit", "-qm", "Add file");
+    const clean = await captureSnapshot(cwd, [], signal);
+    assert.equal(clean.topLevel, linked);
+    git("worktree", "remove", linked);
+    git("branch", "-D", "topic");
+
+    const retired = await captureSnapshot(cwd, [], signal, clean);
+    assert.equal(retired.retired, true);
+    const delta = await diffSnapshots(cwd, base, retired, { signal, excerptLimit: 3000 });
+    assert.equal(delta.unreadable, false);
+    assert.deepEqual(delta.files, ["a.txt"]);
+  });
+
   nodeIt("reviews the exact committed patch after clean linked worktree removal", async (t) => {
     const { repo, linked, git } = linkedWorktree(t);
     const { signal } = new AbortController();

@@ -183,10 +183,19 @@ function trimmed(value: string | undefined): string | undefined {
 }
 
 export function safeRealpath(target: string): string {
-  try {
-    return fs.realpathSync.native(target);
-  } catch {
-    return path.resolve(target);
+  // A removed worktree can still have a symlinked parent. Resolve the surviving prefix.
+  let ancestor = target;
+  for (;;) {
+    try {
+      const real = fs.realpathSync.native(ancestor);
+      return ancestor === target ? real : path.join(real, path.relative(ancestor, target));
+    } catch {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) {
+        return path.resolve(target);
+      }
+      ancestor = parent;
+    }
   }
 }
 
