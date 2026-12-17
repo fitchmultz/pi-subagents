@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.150 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+
+- Overseer keeps local edits in review without blaming a child for upstream changes when a new topic rebases directly onto a fetched commit.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep fetched changes out of Overseer reviews after a topic rebase with autostash (#634) ([2173354](https://github.com/fitchmultz/pi-subagents/commit/21733542c03a21f1c1245717749d6a3fc60916e6))
+
+### What's Changed
+
+- Keep fetched changes out of Overseer reviews after a topic rebase with autostash by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/634
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.149...v0.52.150
+
 ## 0.52.149 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->

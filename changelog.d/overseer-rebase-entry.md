@@ -1,1 +1,0 @@
-- Overseer keeps local edits in review without blaming a child for upstream changes when a new topic rebases directly onto a fetched commit.
