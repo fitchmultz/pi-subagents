@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Overseer keeps global instructions and owner messages ahead of large repository `AGENTS.md` files when space is tight.
+
 ## 0.52.141 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->

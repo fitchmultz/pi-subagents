@@ -63,6 +63,47 @@ export function evidenceExcerpt(text: string, budget = PARENT_EVIDENCE_BUDGET.re
   return `${trimmed.slice(0, available - tail)}${gap}${trimmed.slice(-tail)}`;
 }
 
+const RULE_SEPARATOR = "\n\n";
+
+export function standingRuleChars(sections: readonly string[]): number {
+  return sections.reduce(
+    (total, section, index) => total + section.length + (index === 0 ? 0 : RULE_SEPARATOR.length),
+    0,
+  );
+}
+
+export function fitStandingRuleSections(sections: readonly string[], budget: number): string {
+  const first = sections[0];
+  if (first === undefined || budget <= 0) {
+    return "";
+  }
+  if (standingRuleChars(sections) <= budget) {
+    return sections.join(RULE_SEPARATOR);
+  }
+  // Pi loads global instructions first. Never excerpt them to make room for local rules.
+  if (first.length > budget) {
+    return evidenceExcerpt(first, budget);
+  }
+  const remaining = budget - first.length;
+  const slots = Math.floor(remaining / (RULE_SEPARATOR.length + 1));
+  // Fit shortest files first so unused shares flow to larger files, then restore load order.
+  const later = sections
+    .slice(1)
+    .map((text, index) => ({ text, index }))
+    .sort((a, b) => a.text.length - b.text.length)
+    .slice(0, slots);
+  let available = remaining - later.length * RULE_SEPARATOR.length;
+  for (const [position, section] of later.entries()) {
+    const share = Math.floor(available / (later.length - position));
+    if (section.text.length > share) {
+      section.text = evidenceExcerpt(section.text, share);
+    }
+    available -= section.text.length;
+  }
+  later.sort((a, b) => a.index - b.index);
+  return [first, ...later.map((section) => section.text)].join(RULE_SEPARATOR);
+}
+
 function fitVerificationChecks(checks: readonly VerificationCheck[], budget: number): string[] {
   const full = checks.map(({ text }) => text);
   const used = checks.reduce((total, { text }) => total + text.length + 2, 0);

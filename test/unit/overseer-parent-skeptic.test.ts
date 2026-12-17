@@ -15,7 +15,8 @@ import {
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
-import { formatStandingRules } from "../../src/agent/overseer-owner-context.ts";
+import { normalizeStandingRuleSections } from "../../src/agent/overseer-owner-context.ts";
+import { fitStandingRuleSections } from "../../src/agent/overseer-parent-prompt-budget.ts";
 import {
   attachParentSkeptic,
   evaluateParentAction,
@@ -854,18 +855,153 @@ nodeDescribe("parent reviewer verification evidence", () => {
 });
 
 nodeDescribe("Overseer parent reviewer classification and grounding", () => {
-  nodeIt("joins distinct non-empty instruction files and bounds large policies", () => {
-    assert.equal(formatStandingRules(undefined), undefined);
-    assert.equal(formatStandingRules([{ path: "AGENTS.md", content: " " }]), undefined);
-    const rules = formatStandingRules([
+  const authority = "Authority. Merge only after all required checks pass.";
+  const globalFile = {
+    path: "/user/AGENTS.md",
+    content: `### Engineering\n${"Verify changes.\n".repeat(840)}### Delivery\n${authority}\nMerge and deploy. Honor holds.`,
+  };
+  const globalSection = `### /user/AGENTS.md\n${globalFile.content}`;
+
+  nodeIt("keeps distinct non-empty instruction files in load order", () => {
+    assert.deepEqual(normalizeStandingRuleSections(undefined), []);
+    const sections = normalizeStandingRuleSections([
+      { path: "AGENTS.md", content: " " },
       { path: "/user/AGENTS.md", content: "Always verify checks." },
       { path: "/user/AGENTS.md", content: "Discard duplicate." },
-      { path: "/repo/AGENTS.md", content: `Keep PRs focused. ${"x".repeat(20_000)} No local CI.` },
+      { path: "/repo/AGENTS.md", content: " Keep PRs focused. " },
     ]);
-    assert.ok(rules !== undefined && rules.length <= 16_000);
-    assert.match(rules, /Always verify checks\.[\s\S]+Keep PRs focused\.[\s\S]+No local CI\./u);
-    assert.doesNotMatch(rules, /Discard duplicate/u);
+    assert.deepEqual(sections, [
+      "### /user/AGENTS.md\nAlways verify checks.",
+      "### /repo/AGENTS.md\nKeep PRs focused.",
+    ]);
   });
+
+  async function standingRuleSession(t: TestContext, repoContent: string) {
+    const manager = replaySession(t);
+    let controller: OverseerController | undefined;
+    const native = await createNativeSessionFixture({
+      cwd: manager.getCwd(),
+      agentDir: manager.getCwd(),
+      sessionManager: manager,
+      settings: { subagents: { overseer: { enabled: true, reviewer: "auto" } } },
+      configure(pi) {
+        pi.on("before_agent_start", ({ systemPromptOptions }) => {
+          systemPromptOptions.contextFiles.push(globalFile, {
+            path: "/repo/AGENTS.md",
+            content: repoContent,
+          });
+        });
+        controller = new OverseerController(pi);
+        controller.register();
+      },
+    });
+    t.after(native.dispose);
+    assert.ok(controller);
+    return { native, controller };
+  }
+
+  for (const size of [60_000, 250_000]) {
+    nodeIt(
+      `keeps global rules intact beside ${size} repository characters in child reviews`,
+      async (t) => {
+        const { native, controller } = await standingRuleSession(
+          t,
+          `Keep PRs focused. ${"x".repeat(size)} No local CI.`,
+        );
+        await native.session.prompt("Prepare the release.");
+        const rules = controller.currentStandingRules;
+        assert.ok(rules !== undefined);
+        assert.ok(rules.startsWith(`${globalSection}\n\n### /repo/AGENTS.md\nKeep PRs focused.`));
+        assert.ok(rules.endsWith("No local CI."));
+        assert.equal(rules.length, 64_000);
+      },
+    );
+  }
+
+  nodeIt("shares remaining space across files without clipping a small subdirectory policy", () => {
+    const subdir = "Check the module.\n".repeat(55).trim();
+    const sections = normalizeStandingRuleSections([
+      globalFile,
+      { path: "/repo/AGENTS.md", content: `Start ${"x".repeat(100_000)} End` },
+      { path: "/repo/module/AGENTS.md", content: subdir },
+    ]);
+    const rules = fitStandingRuleSections(sections, 18_000);
+    assert.ok(rules.startsWith(`${globalSection}\n\n### /repo/AGENTS.md\nStart `));
+    assert.ok(rules.endsWith(` End\n\n### /repo/module/AGENTS.md\n${subdir}`));
+    assert.equal(rules.length, 18_000);
+  });
+
+  nodeIt("never spends the last characters on a dangling rule separator", () => {
+    const sections = ["global", "repo", "module"];
+    assert.equal(fitStandingRuleSections(sections, 0), "");
+    assert.equal(fitStandingRuleSections(sections, 5), "globa");
+    assert.equal(fitStandingRuleSections(sections, 8), "global");
+    assert.equal(fitStandingRuleSections(sections, 9), "global\n\nr");
+  });
+
+  nodeIt("keeps the shortest files in load order when only some separators fit", () => {
+    const sections = ["global", "large repository", "ab", "c"];
+    assert.equal(fitStandingRuleSections(sections, 13), "global\n\nab\n\nc");
+  });
+
+  nodeIt(
+    "keeps global authority and owner turns in a tight review and grounds against complete files",
+    async (t) => {
+      const repoRule = "Wait for the release check.";
+      const { native } = await standingRuleSession(
+        t,
+        `${"x".repeat(125_000)}\n${repoRule}\n${"y".repeat(125_000)}`,
+      );
+      const first = `Prepare this release. ${"Check each package. ".repeat(45)}Report failures.`;
+      native.faux.setResponses([
+        fauxAssistantMessage("Which branch?"),
+        fauxAssistantMessage("Ready."),
+      ]);
+      await native.session.prompt(first);
+      await native.session.prompt("The release branch.");
+      const command = "gh pr merge 42";
+      let seen = "";
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry(
+          [{ ...makeModel("anthropic", "claude-haiku-5-5"), contextWindow: 12_000 }],
+          async (_model, prompt) => {
+            seen = prompt;
+            return fauxAssistantMessage(
+              JSON.stringify({
+                action: "block",
+                findings: [authority, repoRule].map((ownerExcerpt) => ({
+                  kind: "dropped_constraint",
+                  ownerExcerpt,
+                  actionExcerpt: command,
+                  why: "Checks are pending.",
+                  blocking: true,
+                })),
+              }),
+            );
+          },
+        ),
+      );
+      const result = await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "merge",
+        toolName: "bash",
+        input: { command },
+      });
+      assert.ok(seen.includes(globalSection));
+      assert.ok(
+        seen.includes(
+          `[Owner]\n${first}\n\n[Assistant before owner reply]\nWhich branch?\n\n[Owner]\nThe release branch.`,
+        ),
+      );
+      assert.ok(seen.includes("### /repo/AGENTS.md\nx"));
+      assert.ok(!seen.includes(repoRule));
+      assert.equal(result?.block, true);
+      assert.ok(result.reason !== undefined);
+      assert.ok(result.reason.includes(authority));
+      assert.ok(result.reason.includes(repoRule));
+    },
+  );
 
   nodeIt("targets only coordination messages and high-impact bash commands", async () => {
     for (const cmd of [

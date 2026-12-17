@@ -22,6 +22,7 @@ import { OWNER_OMISSION } from "./overseer-owner-context.ts";
 import { captureParentEvidence } from "./overseer-parent-evidence.ts";
 import {
   evidenceExcerpt,
+  fitStandingRuleSections,
   formatEvidenceSection,
   formatVerificationSection,
   MAX_ACTION_CHARS,
@@ -30,6 +31,7 @@ import {
   PARENT_EVIDENCE_BUDGET,
   RECENT_UPDATES_MAX_CHARS,
   RECENT_UPDATES_MAX_ITEMS,
+  standingRuleChars,
 } from "./overseer-parent-prompt-budget.ts";
 import {
   assistantText,
@@ -104,7 +106,7 @@ export interface ParentSkepticInput {
   readonly recordUsage?: (record: UsageRecord) => void;
   readonly judgeSpec: string;
   readonly failed?: Set<string>;
-  readonly standingRules?: string | undefined;
+  readonly standingRules?: string | readonly string[] | undefined;
   readonly context: OwnerBranchContext;
   readonly evidence: ReturnType<typeof captureParentEvidence>;
   readonly action: ParentAction;
@@ -384,24 +386,32 @@ function fitOwnerConversation(conversation: string, budget: number): string {
   return OWNER_OMISSION + (boundary < 0 ? tail : tail.slice(boundary + 2));
 }
 
+function standingRuleSections(rules: ParentSkepticInput["standingRules"]): readonly string[] {
+  if (typeof rules === "string") {
+    return rules.length > 0 ? [rules] : [];
+  }
+  return rules ?? [];
+}
+
 function buildParentUserMessage(
   input: ParentSkepticInput,
   contextWindow: number,
 ): string | undefined {
   const actionHeading = `## Proposed parent action (${input.action.label})\n`;
-  const rules = input.standingRules ?? "";
+  const sections = standingRuleSections(input.standingRules);
+  const rulesChars = standingRuleChars(sections);
   const conversation = input.context.ownerConversation;
   const fixedChars =
     PARENT_SKEPTIC_SYSTEM_PROMPT.length +
     actionHeading.length +
     OWNER_HEADING.length +
-    (rules.length > 0 ? RULES_HEADING.length : 0) +
+    (rulesChars > 0 ? RULES_HEADING.length : 0) +
     10; // section separators
   const available = Math.max(0, Math.floor(contextWindow * 2) - fixedChars);
   const allocation = parentPromptBudget(
     available,
     conversation.length,
-    rules.length,
+    rulesChars,
     input.action.text.length,
   );
   if (allocation === undefined) {
@@ -415,8 +425,13 @@ function buildParentUserMessage(
   );
   const remaining = available - verificationSection.length;
   const policyBudget = remaining - allocation.actionMinimum;
-  const policy = evidenceExcerpt(rules, policyBudget - allocation.ownerMinimum);
-  const owner = fitOwnerConversation(conversation, policyBudget - policy.length);
+  const globalChars = sections[0]?.length ?? 0;
+  const globalReserve = Math.min(globalChars, Math.max(0, policyBudget - allocation.ownerMinimum));
+  const owner = fitOwnerConversation(
+    conversation,
+    Math.max(allocation.ownerMinimum, policyBudget - globalReserve),
+  );
+  const policy = fitStandingRuleSections(sections, Math.max(0, policyBudget - owner.length));
   const afterPolicy = remaining - owner.length - policy.length;
   const action = evidenceExcerpt(input.action.text, Math.min(MAX_ACTION_CHARS, afterPolicy));
   const budget = Math.min(
@@ -518,11 +533,10 @@ async function readParentVerdict(
   if (!extracted.ok) {
     return { failure: { model: label, reason: extracted.reason }, kind: "malformed" };
   }
+  const sections = standingRuleSections(input.standingRules);
   const checked = await validateParentFindings(
     extracted.payload,
-    input.standingRules === undefined
-      ? input.context.ownerTexts
-      : [...input.context.ownerTexts, input.standingRules],
+    [...input.context.ownerTexts, ...sections],
     input.action.text,
   );
   if (!checked.ok) {
@@ -551,7 +565,7 @@ export async function evaluateParentAction(
 ): Promise<ParentSkepticOutcome> {
   if (
     input.judgeSpec === "off" ||
-    (input.context.ownerTexts.length === 0 && input.standingRules === undefined)
+    (input.context.ownerTexts.length === 0 && (input.standingRules?.length ?? 0) === 0)
   ) {
     return { kind: "skipped" };
   }
@@ -670,7 +684,7 @@ function handleParentOutcome(
 export function attachParentSkeptic(
   pi: ExtensionAPI,
   currentState: () => OverseerState,
-  getStandingRules?: () => string | undefined,
+  getStandingRules?: () => ParentSkepticInput["standingRules"],
 ): () => void {
   const recordUsage = overseerUsageRecorder(pi);
   let reviews = new AbortController();
@@ -701,7 +715,7 @@ export function attachParentSkeptic(
     const standingRules = getStandingRules?.();
     const run = async (action: ParentAction) => {
       const context = captureOwnerBranchContext(ctx.sessionManager);
-      if (context === undefined && standingRules === undefined) {
+      if (context === undefined && (standingRules?.length ?? 0) === 0) {
         return;
       }
       const outcome = await evaluateParentAction({
