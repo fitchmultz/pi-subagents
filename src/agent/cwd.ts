@@ -7,7 +7,7 @@ import type {
   ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "./contracts.ts";
-import type { loadSDK } from "./host.ts";
+import type { WorkerSDK } from "./host.ts";
 import { read, write } from "./storage.ts";
 
 type Request = {
@@ -137,9 +137,7 @@ export function localCwdOwner(source: { source: string; path: string }): boolean
 }
 
 /** Built-in session cwd extension when the selected Pi host exports it. */
-export function changeWorkingDirExtension(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
-): ExtensionFactory | undefined {
+export function changeWorkingDirExtension(sdk: WorkerSDK): ExtensionFactory | undefined {
   return typeof sdk.createChangeWorkingDirExtension === "function"
     ? sdk.createChangeWorkingDirExtension()
     : undefined;

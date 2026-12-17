@@ -30,7 +30,13 @@ import {
   thinkingSchema,
   type Launch,
 } from "./contracts.ts";
-import { errorText, loadHostAI, type loadSDK, selectWorkerSDK, type WorkingState } from "./host.ts";
+import {
+  errorText,
+  loadHostAI,
+  selectWorkerSDK,
+  type WorkerSDK,
+  type WorkingState,
+} from "./host.ts";
 import {
   OVERSEER_STATE_FILE,
   overseerFromSettings,
@@ -197,7 +203,7 @@ function modelRecoveryHint(registry: ModelRegistryView, provider: string): strin
 function resolveExplicitModel(
   spec: string,
   registry: ModelRegistryView,
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sdk: WorkerSDK,
   persistent = false,
 ) {
   const slash = spec.indexOf("/");
@@ -257,7 +263,7 @@ export function selectedModel(
     thinking: ThinkingLevel | ((model: NonNullable<ModelContext["model"]>) => ThinkingLevel);
   },
   context: ModelContext,
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sdk: WorkerSDK,
 ): { model: NonNullable<ModelContext["model"]>; thinking: ThinkingLevel } {
   const { input, defaultModel, defaultThinking, thinking } = options;
   const inherited = (model: NonNullable<ModelContext["model"]>) =>
@@ -307,9 +313,7 @@ function resolveHeadlessOverseer(
   );
 }
 
-type HeadlessServices = Awaited<
-  ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>
->;
+type HeadlessServices = Awaited<ReturnType<WorkerSDK["createAgentSessionServices"]>>;
 
 function collectHeadlessDiagnostics(
   services: HeadlessServices,
@@ -349,7 +353,7 @@ function withHeadlessDiagnostics(error: unknown, diagnostics: readonly string[])
 }
 
 function resolveExplicitHeadlessSelection(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sdk: WorkerSDK,
   services: HeadlessServices,
   input: ModelInput,
   prepared: ReturnType<typeof prepareOverseerFromState>,
@@ -378,7 +382,7 @@ function resolveExplicitHeadlessSelection(
 }
 
 async function resolveHeadlessSelection(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sdk: WorkerSDK,
   services: HeadlessServices,
   input: ModelInput,
   prepared: ReturnType<typeof prepareOverseerFromState>,
@@ -415,10 +419,8 @@ async function resolveHeadlessSelection(
   }
 }
 
-type SDK = Awaited<ReturnType<typeof loadSDK>>;
-
 async function resolveContinuation(
-  { sdk, ai }: { sdk: SDK; ai: object },
+  { sdk, ai }: { sdk: WorkerSDK; ai: object },
   services: HeadlessServices,
   choice: Extract<Request["choice"], { kind: "continue" }>,
   saved: WorkingState | undefined,
@@ -446,7 +448,7 @@ async function resolveContinuation(
 }
 
 async function resolveChoice(
-  sdk: SDK,
+  sdk: WorkerSDK,
   services: HeadlessServices,
   request: Request,
   saved: WorkingState | undefined,

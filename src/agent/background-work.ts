@@ -6,7 +6,7 @@ import type {
   ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import type { Launch, Waiting } from "./contracts.ts";
-import type { loadSDK } from "./host.ts";
+import type { WorkerSDK } from "./host.ts";
 import { actor, observeAlive } from "./process.ts";
 import { completionReceipts } from "./receipts.ts";
 import type * as RunState from "./run-state.ts";
@@ -121,9 +121,7 @@ export function reporting(session: AgentSession): session is Reporting {
   return typeof Reflect.get(session, "getBackgroundWork") === "function";
 }
 /** The host's `background_command`, only where a run can wait for the jobs it starts. */
-export function backgroundCommands(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
-): ExtensionFactory | undefined {
+export function backgroundCommands(sdk: WorkerSDK): ExtensionFactory | undefined {
   return typeof Reflect.get(sdk.AgentSession.prototype, "getBackgroundWork") === "function"
     ? sdk.createBackgroundCommandExtension?.({ hostWaits: true })
     : undefined;

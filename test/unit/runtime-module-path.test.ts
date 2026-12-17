@@ -10,7 +10,7 @@ import {
   resolveRuntimeModulePath,
   stableManagedGitPath,
 } from "../../src/shared/runtime-module-path.ts";
-import { rememberSDK } from "../../src/agent/host.ts";
+import { selectWorkerSDK } from "../../src/agent/host.ts";
 import { withRuntime } from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 
@@ -22,7 +22,7 @@ const paths = [
   ["pi-intercom/broker/spawn", "./broker", "pi-intercom/broker/broker"],
 ] as const;
 
-nodeTest("managed runtime paths follow the selector across a Git checkout swap", (t) => {
+nodeTest("worker runtime paths follow the selector across a Git checkout swap", async (t) => {
   const root = fs.mkdtempSync(join(tmpdir(), "pi checkout-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const old = join(root, ".pi-git-Ab12Cd");
@@ -38,7 +38,9 @@ nodeTest("managed runtime paths follow the selector across a Git checkout swap",
   assert.equal(stableManagedGitPath(file), join(live, "dist", "index.js"));
   fs.unlinkSync(join(state, "stamp"));
   fs.writeFileSync(join(state, "owner"), "pi-subagents");
-  rememberSDK(codingAgent);
+  t.mock.property(process, "env", { ...process.env });
+  delete process.env.PI_PACKAGE_DIR;
+  await selectWorkerSDK(codingAgent.getPackageDir()).load();
   // Fitch Pi can resolve from the owner alone. Official Pi still needs the local stamp.
   const native = typeof Reflect.get(codingAgent, "resolveGitPackagePath") === "function";
   assert.equal(stableManagedGitPath(file), native ? join(live, "dist", "index.js") : file);

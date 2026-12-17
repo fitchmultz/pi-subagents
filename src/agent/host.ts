@@ -9,7 +9,11 @@ import type * as SDK from "@earendil-works/pi-coding-agent";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { readIntercomLineage } from "../pi-intercom/identity.ts";
-import { resolveRuntimeModulePath, useGitPackageResolver } from "../shared/runtime-module-path.ts";
+import {
+  type GitPackageResolver,
+  resolveRuntimeModulePath,
+  useGitPackageResolver,
+} from "../shared/runtime-module-path.ts";
 import {
   hasErrorCode,
   isRecord,
@@ -21,7 +25,6 @@ import {
 export { errorMessage as errorText } from "../shared/unknown.ts";
 
 const PACKAGE_NAME = "@earendil-works/pi-coding-agent";
-const SDK_SPECIFIER = `${PACKAGE_NAME}/sdk`;
 const execFileAsync = promisify(execFile);
 
 /** Native fork lifetime owner; structural detection keeps official Pi supported. */
@@ -85,8 +88,10 @@ type HostSDK = Omit<
   | "openWorkingSession"
   | "createBackgroundCommandExtension"
   | "createChangeWorkingDirExtension"
+  | "resolveGitPackagePath"
   | "resolveRequestModel"
 > & {
+  resolveGitPackagePath?: GitPackageResolver;
   readWorkingSession?: (file: string) => WorkingState;
   writeWorkingSession?: (file: string, state: WorkingState) => void;
   openWorkingSession?: (state: WorkingState) => SDK.SessionManager;
@@ -105,6 +110,31 @@ type HostSDK = Omit<
     | { status: "resolved"; model: Model<Api>; thinkingLevel?: ThinkingLevel }
     | { status: "ambiguous" | "not-found" };
 };
+
+/** Workers can rely only on session APIs shared by the full and headless entries. */
+export type WorkerSDK = Pick<
+  HostSDK,
+  | "AgentSession"
+  | "ModelRegistry"
+  | "SessionManager"
+  | "SettingsManager"
+  | "buildSessionContext"
+  | "createAgentSessionFromServices"
+  | "createAgentSessionRuntime"
+  | "createAgentSessionServices"
+  | "createBackgroundCommandExtension"
+  | "createChangeWorkingDirExtension"
+  | "createCodemodeExtension"
+  | "createMcpExtension"
+  | "createToolSearchExtension"
+  | "openWorkingSession"
+  | "parseSessionEntries"
+  | "readWorkingSession"
+  | "resolveGitPackagePath"
+  | "resolveModelReference"
+  | "resolveRequestModel"
+  | "writeWorkingSession"
+>;
 
 function packageManifest(root: string): UnknownRecord | undefined {
   try {
@@ -207,7 +237,7 @@ let pendingSDK: Promise<void> | undefined;
 let pendingTicket = 0;
 function bindSDK(sdk: HostSDK): void {
   resolvedSDK = sdk;
-  useGitPackageResolver(sdk);
+  useGitPackageResolver(sdk.resolveGitPackagePath);
 }
 export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   const ticket = ++pendingTicket;
@@ -242,9 +272,9 @@ function isWithinRoot(root: string, target: string): boolean {
   const rel = path.relative(root, fs.realpathSync(target));
   return rel !== "" && rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
 }
-function localSDK(root: string, exported: unknown): string | undefined {
+function localSDK(root: string, specifier: string, exported: unknown): string | undefined {
   try {
-    const resolved = createRequire(path.join(root, "package.json")).resolve(SDK_SPECIFIER);
+    const resolved = createRequire(path.join(root, "package.json")).resolve(specifier);
     if (resolved.startsWith("pi-virtual:")) {
       return launcherPackage() === root ? resolved : explicitSDK(root, exported);
     }
@@ -257,7 +287,7 @@ function localSDK(root: string, exported: unknown): string | undefined {
   return undefined;
 }
 
-// A virtual host hook can hide the selected package's native ./sdk resolution.
+// A virtual host hook can hide the selected package's native SDK resolution.
 // When every runtime condition points to the same plain file, there's no need
 // to launch a second Node process just to rediscover that file.
 function explicitSDK(root: string, exported: unknown): string | undefined {
@@ -281,7 +311,7 @@ function explicitSDK(root: string, exported: unknown): string | undefined {
   return undefined;
 }
 
-async function diskSDK(root: string): Promise<string | undefined> {
+async function diskSDK(root: string, specifier: string): Promise<string | undefined> {
   try {
     // The bundled host's global hook can hide a different package's own export.
     // A fresh Node resolver sees that package's import conditions without the hook.
@@ -290,7 +320,7 @@ async function diskSDK(root: string): Promise<string | undefined> {
       [
         "--input-type=module",
         "--eval",
-        `process.stdout.write(import.meta.resolve(${JSON.stringify(SDK_SPECIFIER)}))`,
+        `process.stdout.write(import.meta.resolve(${JSON.stringify(specifier)}))`,
       ],
       { cwd: root, env: { ...process.env, NODE_OPTIONS: "" } },
     );
@@ -300,21 +330,26 @@ async function diskSDK(root: string): Promise<string | undefined> {
       return url;
     }
   } catch {
-    // This installation has no loadable ./sdk target.
+    // This installation has no loadable target for this subpath.
   }
   return undefined;
 }
 
-async function sdkSpecifier(root: string): Promise<string> {
+async function sdkSpecifier(root: string, entries: readonly string[]): Promise<string> {
   const manifest = packageManifest(root);
   if (manifest === undefined) {
     throw new Error(`Not a Pi SDK package: ${root}`);
   }
-  const exported = recordAt(manifest, "exports")?.["./sdk"];
-  if (typeof exported === "string" || isRecord(exported) || isUnknownArray(exported)) {
-    const specifier = localSDK(root, exported) ?? (await diskSDK(root));
-    if (specifier !== undefined) {
-      return specifier;
+  const exports = recordAt(manifest, "exports");
+  for (const entry of entries) {
+    const exported = exports?.[`./${entry}`];
+    if (typeof exported !== "string" && !isRecord(exported) && !isUnknownArray(exported)) {
+      continue;
+    }
+    const specifier = `${PACKAGE_NAME}/${entry}`;
+    const resolved = localSDK(root, specifier, exported) ?? (await diskSDK(root, specifier));
+    if (resolved !== undefined) {
+      return resolved;
     }
   }
   const fallback = path.join(root, "dist/index.js");
@@ -356,15 +391,15 @@ let workerSDKRoot: string | undefined;
 /** Bind the worker's assets, companion packages and import to one release. Never reselect on load. */
 export function selectWorkerSDK(root: string): {
   readonly root: string;
-  readonly load: () => Promise<HostSDK>;
+  readonly load: () => Promise<WorkerSDK>;
 } {
   const selected = canonicalSDKRoot(root);
   return {
     root: selected,
-    async load(): Promise<HostSDK> {
+    async load(): Promise<WorkerSDK> {
       process.env.PI_PACKAGE_DIR = selected;
-      const sdk = await loadExactSDK(selected);
-      rememberSDK(sdk);
+      const sdk = await loadExactSDK(selected, "worker");
+      useGitPackageResolver(sdk.resolveGitPackagePath);
       workerSDKRoot = selected;
       return sdk;
     },
@@ -389,14 +424,19 @@ export async function loadSDK(root: string): Promise<HostSDK> {
       }
     }
   }
-  return loadExactSDK(selected);
+  return loadExactSDK(selected, "full");
 }
 
-async function loadExactSDK(selected: string): Promise<HostSDK> {
-  const specifier = await sdkSpecifier(selected);
+type SDKByMode = { worker: WorkerSDK; full: HostSDK };
+async function loadExactSDK<Mode extends keyof SDKByMode>(
+  selected: string,
+  mode: Mode,
+): Promise<SDKByMode[Mode]> {
+  // The parent's viewer needs the interactive components omitted by ./headless.
+  const specifier = await sdkSpecifier(selected, mode === "worker" ? ["headless", "sdk"] : ["sdk"]);
   // Selected host SDK, not a second package-local runtime hidden behind Jiti aliases.
   // oxlint-disable-next-line typescript/no-unsafe-assignment -- QX-004: selected host module must retain its runtime identity.
-  const sdk: HostSDK = await import(specifier);
+  const sdk: SDKByMode[Mode] = await import(specifier);
   return sdk;
 }
 export function runtimeEntry(): string {

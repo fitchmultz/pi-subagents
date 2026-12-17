@@ -15,7 +15,7 @@ import type {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "./contracts.ts";
-import { loadHostAI, type loadSDK, type WorkingState } from "./host.ts";
+import { loadHostAI, type WorkerSDK, type WorkingState } from "./host.ts";
 import { assertPersistentModel } from "./persistent.ts";
 import { shellCommand } from "./shell-command.ts";
 import { changeWorkingDirExtension, localCwdOwner } from "./cwd.ts";
@@ -92,7 +92,7 @@ type BranchReader = {
 };
 
 function parentToolDeclarations(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sdk: WorkerSDK,
   sessionManager: BranchReader,
   { getCurrentTools }: HostTools,
   launch: Launch,
@@ -360,7 +360,7 @@ interface ChildHooks {
 
 /** Both admission and the actual worker load the target project's providers this way. */
 export function childServiceOptions(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sdk: WorkerSDK,
   launch: Pick<Launch, "cwd" | "agentDir" | "trusted" | "entry">,
   saved: WorkingState | undefined,
 ): Parameters<typeof sdk.createAgentSessionServices>[0] & {
@@ -403,15 +403,13 @@ interface GuardedTools {
 }
 
 export interface PreparedChild {
-  readonly services: Awaited<
-    ReturnType<Awaited<ReturnType<typeof loadSDK>>["createAgentSessionServices"]>
-  >;
+  readonly services: Awaited<ReturnType<WorkerSDK["createAgentSessionServices"]>>;
   readonly bind: (launch: Launch, hooks: ChildHooks) => GuardedTools;
 }
 
 /** Load project factories before authorization; only the claimed actor can bind its hooks. */
 export async function prepareChildServices(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sdk: WorkerSDK,
   target: Pick<Launch, "cwd" | "agentDir" | "trusted" | "entry">,
   saved: WorkingState | undefined,
 ): Promise<PreparedChild> {
@@ -505,7 +503,7 @@ export async function prepareChildServices(
 }
 
 export function childRuntime(
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
+  sdk: WorkerSDK,
   launch: Launch,
   hooks: ChildHooks,
   initial?: PreparedChild,

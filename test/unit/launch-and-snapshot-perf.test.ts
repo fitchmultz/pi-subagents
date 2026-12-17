@@ -160,6 +160,18 @@ export default function fixture(pi) {
     });
     const owner = manager.getSessionId();
     const base = ownerDirectory(agentDir, owner);
+    // Direct tool calls leave the owner idle. Record completions without starting
+    // a new assistant turn that would retire the other calls' standby workers.
+    const sendMessage = native.pi.sendMessage.bind(native.pi);
+    t.mock.method(
+      native.pi,
+      "sendMessage",
+      (...[message, options]: Parameters<typeof sendMessage>) =>
+        sendMessage(
+          message,
+          message.customType === "agent-completion" ? { ...options, triggerTurn: false } : options,
+        ),
+    );
     try {
       const delegate = native.session.agent.state.tools.find((entry) => entry.name === "delegate");
       assert.ok(delegate);

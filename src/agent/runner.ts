@@ -12,7 +12,7 @@ import {
 import { commandIdentity, withRuntime, read, runDirectory, savedLaunch, write } from "./storage.ts";
 import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
-import { errorText, loadHostAI, type loadSDK, selectWorkerSDK } from "./host.ts";
+import { errorText, loadHostAI, selectWorkerSDK, type WorkerSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { UsageIndex } from "./usage.ts";
 import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
@@ -615,7 +615,7 @@ class Actor {
     return this.parkOutcome !== "resident";
   }
   private async start(
-    sdk: Awaited<ReturnType<typeof loadSDK>>,
+    sdk: WorkerSDK,
     parked: Parking,
     validated?: ValidatedTarget,
   ): Promise<Runtime> {
