@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.138 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- perf: prewarm single-use child runners and reduce snapshot and inventory I/O (#621) ([8714b0c](https://github.com/fitchmultz/pi-subagents/commit/8714b0c7ce113dad5acfee5337dfbfcd0912710c))
+
+### What's Changed
+
+- perf: prewarm single-use child runners and reduce snapshot and inventory I/O by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/621
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.137...v0.52.138
+
 ## 0.52.137 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
