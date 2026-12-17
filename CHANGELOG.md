@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Overseer no longer attributes verified upstream fast-forwards in a shared checkout to a child or mistakes them for lost work after linked checkout removal.
+
 ## 0.52.146 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->

@@ -4,6 +4,125 @@ import type { Readable } from "node:stream";
 // Bound both rev-list's input and its parent rows independently of repo size.
 const BATCH_SIZE = 4096;
 
+export type ReadGit = (args: string[]) => Promise<string | undefined>;
+
+// Committing and pushing also advances both refs. Require Git's fast-forward
+// records all the way back to the sampled HEAD, including between snapshots.
+async function fastForwarded(
+  git: ReadGit,
+  ref: string,
+  { from, tip, distance }: { from: string; tip: string; distance: number },
+): Promise<boolean> {
+  // Each fast-forward must advance at least one commit. No earlier reflog
+  // entries can be part of this range.
+  const history = await git(["reflog", "show", `-${distance}`, "--format=%H %gs", ref]);
+  if (history === undefined || !history.startsWith(`${tip} `)) {
+    return false;
+  }
+  const action = ref.startsWith("refs/remotes/")
+    ? /^(?:fetch|pull)\b.*: fast-forward$/u
+    : /^(?:merge|pull)\b.*: Fast-forward$/u;
+  const rows = history.trimEnd().split("\n");
+  for (const row of rows) {
+    if (row.startsWith(`${from} `)) {
+      return true;
+    }
+    if (!action.test(row.slice(row.indexOf(" ") + 1))) {
+      return false;
+    }
+  }
+  // Clone may pack the initial remote-tracking ref without a reflog entry.
+  // Git still knows the old value of the first recorded fetch.
+  const oldest = await git(["rev-parse", "--verify", `${ref}@{${rows.length}}`]);
+  return oldest?.trim() === from;
+}
+
+async function verifiedRange(
+  git: ReadGit,
+  from: string,
+  { ref, tip, upstream }: { ref: string; tip: string; upstream: string },
+): Promise<string[]> {
+  const range = await git(["rev-list", "--first-parent", "--boundary", `${from}..${tip}`]);
+  const commits = range?.trimEnd().split("\n") ?? [];
+  // An ancestor reached only via a merge's side branch isn't this checkout's line.
+  if (commits.pop() !== `-${from}`) {
+    return [];
+  }
+  const change = { from, tip, distance: commits.length };
+  const [merged, fetched] = await Promise.all([
+    fastForwarded(git, ref, change),
+    fastForwarded(git, upstream, change),
+  ]);
+  return merged && fetched ? commits : [];
+}
+
+function* trackingPairs(refs: string, local: string | undefined) {
+  const rows = refs.split("\n").map((row) => row.split(" "));
+  const tips = new Map(rows.map(([ref, tip]) => [ref, tip]));
+  for (const [ref, tip, upstream] of rows) {
+    if (ref === undefined || tip === undefined || upstream?.startsWith("refs/remotes/") !== true) {
+      continue;
+    }
+    if ((local !== undefined && ref !== local) || tips.get(upstream) !== tip) {
+      continue;
+    }
+    yield { ref, tip, upstream };
+  }
+}
+
+export async function trackedAdvances(
+  git: ReadGit,
+  from: string,
+  checkout?: { branch: string; head: string },
+): Promise<ReadonlySet<string>> {
+  const local = checkout === undefined ? undefined : `refs/heads/${checkout.branch}`;
+  const refs = await git([
+    "for-each-ref",
+    "--format=%(refname) %(objectname) %(if)%(worktreepath)%(then)%(upstream)%(end)",
+    checkout === undefined ? `--contains=${from}` : `--points-at=${checkout.head}`,
+    local ?? "refs/heads",
+    "refs/remotes",
+  ]);
+  const advances = new Set<string>();
+  for (const pair of trackingPairs(refs ?? "", local)) {
+    for (const oid of await verifiedRange(git, from, pair)) {
+      advances.add(oid);
+    }
+  }
+  return advances;
+}
+
+// A removed checkout may have followed the same fast-forward and committed
+// on top of any of its commits. Check every batch against the entire range,
+// independent of Git's object enumeration order.
+export function checkedCommitBatch(
+  advances: ReadonlySet<string>,
+  commits: readonly string[],
+  history: string,
+): { original: string[]; siblings: string[][] } | undefined {
+  const rows = history
+    .trimEnd()
+    .split("\n")
+    .map((row) => row.split(" "));
+  const [head] = commits;
+  const original = rows.find(([, oid]) => oid === head);
+  if (head === undefined || original === undefined || rows.length !== commits.length) {
+    return;
+  }
+  for (const [, oid, , parent] of rows) {
+    if (
+      parent !== undefined &&
+      (parent === head || advances.has(parent)) &&
+      (oid === undefined || !advances.has(oid))
+    ) {
+      return;
+    }
+  }
+  const parents = original.slice(3).join(" ");
+  const siblings = rows.filter((row) => row !== original && row.slice(3).join(" ") === parents);
+  return { original, siblings };
+}
+
 async function* commitIds(stdout: Readable): AsyncGenerator<string> {
   let partial = "";
   for await (const chunk of stdout) {

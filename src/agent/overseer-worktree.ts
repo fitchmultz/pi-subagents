@@ -7,11 +7,14 @@ import { launchSchema, type Launch, type Escalation } from "./contracts.ts";
 import { recordPhase } from "./timing.ts";
 import { list, read, runDirectory } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
+import { trackedAdvances } from "./overseer-commits.ts";
 import {
   captureSnapshot,
+  cleanSnapshot,
   stillClean,
   diffSnapshots,
   rewrittenHead,
+  historyReader,
   safeRealpath,
   type TreeDelta,
   type TreeSnapshot,
@@ -255,7 +258,42 @@ class Checkout {
     }
   }
 
+  private async followsUpstream(next: TreeSnapshot, signal: AbortSignal): Promise<boolean> {
+    const previous = this.snapshot;
+    if (!cleanSnapshot(previous) || !cleanSnapshot(next) || previous.head === next.head) {
+      return false;
+    }
+    const { branch, head, commonGitDir } = previous;
+    if (branch === undefined || branch !== next.branch || commonGitDir === undefined) {
+      return false;
+    }
+    if (previous.base !== undefined || next.base !== undefined) {
+      return false;
+    }
+    const advances = await trackedAdvances(historyReader(commonGitDir, signal), head, {
+      branch,
+      head: next.head,
+    });
+    return advances.has(next.head);
+  }
+
+  private get unchangedEntry(): boolean {
+    return (
+      !this.editPending &&
+      this.rejectedTree === undefined &&
+      this.entry.clean === true &&
+      this.entry.head === this.snapshot.head &&
+      this.seen.tree === this.entry.tree &&
+      this.start.tree === this.entry.tree
+    );
+  }
+
   async update(cwd: string, next: TreeSnapshot, signal: AbortSignal): Promise<Checkout> {
+    // A shell result may be just a status check. Refresh an untouched checkout
+    // before inferring shell edits, never over local work or a pending review.
+    if (this.unchangedEntry && (await this.followsUpstream(next, signal))) {
+      return this.replacement(cwd, next, next, false);
+    }
     if (this.bashTurnMutated) {
       await this.attributeShellEdits(next, signal);
     }
@@ -264,6 +302,14 @@ class Checkout {
       return this;
     }
     this.editPending = false;
+    return this.updateComparison(cwd, next, signal);
+  }
+
+  private async updateComparison(
+    cwd: string,
+    next: TreeSnapshot,
+    signal: AbortSignal,
+  ): Promise<Checkout> {
     const previous = this.lastReadable;
     if (await switchedHistory(cwd, previous, next, signal)) {
       return this.replacement(cwd, next, await branchEntry(cwd, next, signal), false);
