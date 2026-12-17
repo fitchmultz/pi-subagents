@@ -7,11 +7,65 @@ import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { PriorFinding } from "../../src/agent/contracts.ts";
+import { requestReviewer } from "../../src/agent/overseer-request.ts";
 import {
   evaluateLiveSkeptic,
   isPermanentReviewerFailure,
 } from "../../src/agent/overseer-skeptic.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+
+nodeTest("reviewer caches the prefix with or without trailing effort messages", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skeptic-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+  t.after(native.dispose);
+  const model = { ...native.faux.getModel(), api: "anthropic-messages", reasoning: true };
+  await requestReviewer(
+    { model, thinking: "medium" },
+    {
+      signal: undefined,
+      modelRegistry: {
+        getAvailable: () => [model],
+        find: () => model,
+        streamSimple: (_, context, options) => ({
+          result: async () => {
+            const rewrite = options?.onPayload;
+            assert.ok(rewrite);
+            const prefix = { type: "text", text: "stable" };
+            const tail = { type: "text", text: "\n\nchanging" };
+            const marker = { type: "ephemeral", ttl: "1h" };
+            const user = { role: "user", content: [prefix, tail] };
+            const cached = { ...user, content: [{ ...prefix, cache_control: marker }, tail] };
+            const marked = { ...user, content: [prefix, { ...tail, cache_control: marker }] };
+            const effort = { role: "system", content: [], output_config: { effort: "medium" } };
+            assert.deepEqual(context.messages[0]?.content, user.content);
+            for (const trailing of [[], [effort]]) {
+              assert.deepEqual(await rewrite({ messages: [marked, ...trailing] }, model), {
+                messages: [cached, ...trailing],
+              });
+            }
+            const block = { type: "text", text: "effort: medium" };
+            const system = { role: "system", content: [block] };
+            const disabled = { messages: [user, system] };
+            const original = structuredClone(disabled);
+            assert.equal(await rewrite(disabled, model), undefined);
+            assert.deepEqual(disabled, original);
+            const last = { ...system, content: [{ ...block, cache_control: marker }] };
+            assert.deepEqual(await rewrite({ messages: [user, last] }, model), {
+              messages: [cached, system],
+            });
+            return fauxAssistantMessage("");
+          },
+        }),
+      },
+    },
+    {
+      systemPrompt: "Review",
+      tool: { name: "review", description: "Review", parameters: {} },
+      prompt: { prefix: "stable", tail: "changing" },
+    },
+  );
+});
 
 nodeTest("only reviewer access and model-selection failures are permanent", () => {
   for (const reason of [

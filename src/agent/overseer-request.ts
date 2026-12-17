@@ -92,13 +92,18 @@ export function oversizedRequest(
   );
 }
 
-// Pi marks the final user block by default. Move that exact marker (including
-// its provider-selected TTL), leaving disabled caches and other payloads alone.
+// Pi marks the last content block. A trailing effort message can carry the
+// marker itself or have empty content and leave it on the user tail.
 function cacheReviewerPrefix(payload: unknown): unknown {
-  if (!isRecord(payload) || !isUnknownArray(payload.messages) || payload.messages.length !== 1) {
+  if (!isRecord(payload) || !isUnknownArray(payload.messages)) {
     return;
   }
-  const [user] = payload.messages;
+  const breakpoint = takeBreakpoint(payload.messages);
+  if (!breakpoint) {
+    return;
+  }
+  const { messages, cache_control } = breakpoint;
+  const [user] = messages;
   if (
     !isRecord(user) ||
     user.role !== "user" ||
@@ -107,26 +112,33 @@ function cacheReviewerPrefix(payload: unknown): unknown {
   ) {
     return;
   }
-  return moveBreakpoint(payload, user, user.content);
-}
-
-function moveBreakpoint(
-  payload: Record<string, unknown>,
-  user: Record<string, unknown>,
-  content: readonly unknown[],
-) {
-  const [prefix, tail] = content;
-  if (
-    !isRecord(prefix) ||
-    prefix.type !== "text" ||
-    !isRecord(tail) ||
-    tail.type !== "text" ||
-    !isRecord(tail.cache_control)
-  ) {
+  const [prefix, tail] = user.content;
+  if (!isTextBlock(prefix) || !isTextBlock(tail)) {
     return;
   }
-  const { cache_control, ...rest } = tail;
-  return { ...payload, messages: [{ ...user, content: [{ ...prefix, cache_control }, rest] }] };
+  messages[0] = { ...user, content: [{ ...prefix, cache_control }, tail] };
+  return { ...payload, messages };
+}
+
+function isTextBlock(block: unknown): block is Record<string, unknown> {
+  return isRecord(block) && block.type === "text";
+}
+
+function takeBreakpoint(messages: readonly unknown[]) {
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const last = messages[index];
+    if (!isRecord(last) || !isUnknownArray(last.content) || last.content.length === 0) {
+      continue;
+    }
+    const block = last.content.at(-1);
+    if (!isRecord(block) || !isRecord(block.cache_control)) {
+      return;
+    }
+    const { cache_control, ...rest } = block;
+    const content = last.content.with(last.content.length - 1, rest);
+    return { cache_control, messages: messages.with(index, { ...last, content }) };
+  }
+  return;
 }
 
 export async function requestReviewer(
