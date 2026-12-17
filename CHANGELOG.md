@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.148 - 2026-12-17
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep quoted replies separate from owner instructions in Overseer (#632) ([1f5653a](https://github.com/fitchmultz/pi-subagents/commit/1f5653a2d3119067b23aca2aa8aa4ced00fa42be))
+
+### What's Changed
+
+- Keep quoted replies separate from owner instructions in Overseer by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/632
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.147...v0.52.148
+
 ## 0.52.147 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
