@@ -1,0 +1,1 @@
+- Android ARM64 development checkouts use the pinned TypeScript compiler from npm. Git installs without development dependencies still use native `tsgo`.

@@ -616,8 +616,9 @@ committed npm lockfile. The build publishes a complete staged `dist/`; failed
 compilation does not destroy the previous working tree. Do not rebuild a checkout
 while active sessions load its files.
 
-On native Android, source installation and verification require an Android build
-of `tsgo` on PATH. The prebuilt npm installation needs no compiler. See
+Android ARM64 development checkouts use the pinned npm compiler. Git installs
+without development dependencies need a native `tsgo` on PATH. The prebuilt npm
+installation needs no compiler. See
 [Android development](development.md#native-androidtermux).
 
 Where the filesystem denies hard links, exclusive saved-run records are atomic

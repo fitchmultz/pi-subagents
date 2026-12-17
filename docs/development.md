@@ -1,8 +1,8 @@
 # Development
 
-Node.js requirements and scripts live in `package.json`; compiler, lint, formatter, and directive invariants are enforced by `npm run check:quality` (`quality/check.ts`).
+Node.js requirements and scripts live in `package.json`. `npm run check:quality` verifies compiler options, source coverage, formatter ownership, test isolation and directive authorization. See the [adoption evidence and quality exceptions](https://github.com/fitchmultz/pi-subagents/blob/main/docs/quality-exceptions.md).
 
-The supported `./intercom-client` export exposes a `development` types condition pointing at `./src/intercom-client.ts` so cold lint and typechecks run without a prior build, while packed-consumer checks validate the emitted default `.d.ts` export.
+The supported `./intercom-client` export exposes a `development` types condition pointing at `./src/intercom-client.ts` so cold lint and typechecks run without a prior build. `npm run smoke:package` checks both consumer fixtures against the emitted default `.d.ts` export with library checking enabled, then runs the external client against an isolated broker.
 
 ## Local checks and fork qualification
 
@@ -17,7 +17,7 @@ Native Intercom replay and its restart processes use `PI_PACKAGE_DIR`, which the
 ## Native Android/Termux
 
 - Use app-private storage, not `/sdcard`.
-- TypeScript's npm package omits an Android ARM64 `tsgo` binary, so source installs, `build`, and `typecheck` invoke an Android-native `tsgo` from `PATH` (`scripts/typescript.mjs`); the prebuilt npm tarball needs no compiler.
+- Android ARM64 checkouts with development dependencies use TypeScript's npm compiler. Without it, or on other Android architectures, provide a native `tsgo` on `PATH` for source builds. The prebuilt npm tarball needs no compiler.
 - Default broker and observation sockets use `$PREFIX/tmp` on Termux (falling back to `os.tmpdir()`), keeping paths within the 100-byte Unix-domain socket limit.
 - Android process-reuse checks compare native elapsed age against a saved monotonic bound qualified by boot ID and time namespace; legacy records without clock evidence fail closed.
 - Because `tsrs` publishes no Android binary, type-aware Oxlint runs on macOS/Linux and in hosted CI.

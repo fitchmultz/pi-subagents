@@ -32,6 +32,7 @@ The npm package `@fitchmultz/pi-subagents` loads `dist/index.js` and two skills.
 
 ## Verification
 
+- Follow the [current Strict Oxlint and Oxfmt standard](https://fitchhub.com/standards/oxlint-oxfmt.md). Keep the [adoption record and scoped exceptions](docs/quality-exceptions.md) tied to verified revisions.
 - Docs: `npm run format:check` and `npm run check:quality`. `npm run smoke:package` checks packaged files and isolated actors.
 - Run narrow checks locally for behavior the change can affect (`npm run lint`, `npm run format:check`, `npm run typecheck`, `npm run check:quality`, and targeted `scripts/run-tests.mjs` suites). Keep full `npm run ci` in hosted CI, and never edit source or tests while checks run in that checkout.
 - Qualify official Pi and `fitchmultz/pi` separately (`npm run test:fork` redirects `@earendil-works/pi-*` and `typebox` to the installed fork build without mutating `node_modules`); matching version numbers do not prove matching runtime behavior.

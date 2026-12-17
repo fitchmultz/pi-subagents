@@ -1,6 +1,22 @@
-# Quality exceptions
+# Quality standard and exceptions
 
-Decisions follow Section 2 of the [Strict Oxlint and Oxfmt Engineering Standard v5.8](https://fitchhub.com/standards/oxlint-oxfmt/v5.8.md) (`oxlint 1.96.0`, `tsrs 7.1.0-beta.tsrs8`, `typescript 7.0.2`). [`quality/directives.ts`](../quality/directives.ts) (`npm run check:quality`) and [`test/unit/strict-oxlint-policy.test.ts`](../test/unit/strict-oxlint-policy.test.ts) bind each `oxlint-disable-next-line` directive to its exact file, rule, enclosing owner, and AST operation, with zero range or file disables.
+## [Strict Oxlint and Oxfmt v6.0](https://fitchhub.com/standards/oxlint-oxfmt/v6.0.md)
+
+Use `npm ci` and the [locked tools](../package-lock.json) on the [supported Node versions](../package.json). The [CI workflow](../.github/workflows/pi-compatibility.yml) partitions `npm run ci` into a static build and checks, then package, unit and integration tests on official Pi and Fitch Pi. The compatibility check requires every selected lane.
+
+- [Oxlint](../.oxlintrc.json) retains the Node plugin, four-parameter production limit and viewer host-import boundary. Test suites, fixtures and support use test limits. Only suite patterns get the `node:test` registration aliases. The package smokes and their host assertion helper keep production limits but use the test predicate setting: Node's equality assertions compare actual values even when their static types agree.
+- The root [NodeNext project](../tsconfig.json) checks TS and JS. `skipLibCheck` isolates dependency errors (including TS1543 on Pi AI's generated JSON imports). The declaration gate checks handwritten declarations separately without skipping dependencies. The build and client configs only emit; their `noCheck` does not replace the root compiler or the [installed consumer checks](development.md).
+- [Oxfmt](../.oxfmtrc.json) owns supported maintained files. npm owns the lockfile; the [build](../scripts/build.mjs) stages and replaces untracked runtime and declaration outputs. There are no standalone templates.
+
+### Adoption evidence at [4da3513a](https://github.com/fitchmultz/pi-subagents/commit/4da3513a2db09a2d244ff6eb6b16a1d93a4ad99e)
+
+On macOS arm64, Node 26.15.1 and npm 12.2.3, a frozen install resolved Oxlint 1.98.0, tsrs 7.1.0-rc.5, Oxfmt 0.83.0 and TypeScript 7.1.2. `git ls-files` matched `oxlint --debug=files .` and `tsc --listFilesOnly` on all 349 maintained sources: 196 runtime, 18 scripts, 8 quality tools, 2 hidden CI scripts, 78 suites, 20 support and 27 fixtures. They included 31 JS files and no handwritten declarations. `--showConfig`, `check:quality`, lint, format (including explicit source paths), typecheck, the declaration gate, build and packed official Pi smoke passed.
+
+In a disposable copy, a floating call to the public client from hidden JS failed typed lint without `dist`. So did an unawaited context subtest, an unrelated Promise, a discarded `forEach` return and an unused disable. Removing the four type-test directives exposed only the private import, forbidden spawn, missing guard and missing message ID diagnostics. Removing all lint directives exposed exactly the reviewed operations below.
+
+## Directive policy
+
+[`quality/directives.ts`](../quality/directives.ts) (`npm run check:quality`) and [`test/unit/strict-oxlint-policy.test.ts`](../test/unit/strict-oxlint-policy.test.ts) bind each `oxlint-disable-next-line` directive to its exact file, rule, enclosing owner and AST operation. Oxlint rejects unused directives. Range, file and bulk suppressions are forbidden.
 
 ## QX-003 Shared native event mutation (`no-param-reassign`)
 
@@ -13,7 +29,7 @@ Decisions follow Section 2 of the [Strict Oxlint and Oxfmt Engineering Standard 
 Computed `await import(url)` returns `any` in TypeScript. Static specifiers would resolve the checkout's `devDependencies` and TypeScript source instead of the caller-selected Pi host (`src/agent/host.ts`, `src/agent/observe-layout.ts`, `test/support/native-host.ts`), workflow-pinned CI automation (`.github/scripts/ci-host.mjs`), or packed emitted `dist/` modules (`scripts/package-smoke.mjs`, `test/fixtures/single-agent-*.mjs`).
 
 - **Remaining protection:** Each site assigns immediately into the authoritative SDK or module interface while keeping downstream `no-unsafe-call`, `no-unsafe-member-access`, `no-unsafe-argument`, `no-unsafe-return`, and `no-unsafe-type-assertion` rules active, and `quality/directives.ts` rejects moving a directive to any other computed import.
-- **Lost detection and unverified safety assumptions:** Assigning to a typed interface does not prove at compile time that the dynamically loaded module implements that ABI (including class private brands, overloads, generics, or return contracts) or guard against substituted code at `url`. Safety assumes trusted installed/emitted artifacts, validated caller-selected Pi host roots, and workflow-pinned CI automation (`1f78bd6585d8a5570f0226cca0b6877c9f4dd9c2`).
+- **Lost detection and unverified safety assumptions:** Assigning to a typed interface does not prove at compile time that the dynamically loaded module implements that ABI (including class private brands, overloads, generics, or return contracts) or guard against substituted code at `url`. Safety assumes trusted installed/emitted artifacts, validated caller-selected Pi host roots, and the exact CI automation revision selected and recorded by the qualification workflow.
 - **Compensating verification:** `packageRoot` validates SDK package identity before companion resolution (`src/agent/host.ts`, `test/support/native-host.ts`); [`scripts/package-smoke.mjs`](../scripts/package-smoke.mjs) and [`scripts/check-compat.mjs`](../scripts/check-compat.mjs) (`npm run smoke:package`, `npm run check:compat`) verify exact host/SDK identity, detached runtime validation on `@earendil-works/pi-schema` without loading `typebox`, and real emitted `dist/` consumers; hosted CI qualification exercises `.github/scripts/ci-host.mjs` across official Pi and `fitchmultz/pi`. Revisit on module-path, SDK ABI, build-output, automation-revision, or native computed-import typing changes.
 
 ## QX-005 Pre-import home isolation (`import/no-unassigned-import`)
