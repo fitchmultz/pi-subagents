@@ -79,8 +79,11 @@ export interface ReviewerPrompt {
   readonly tail: string;
 }
 
-const BASE_OVERFLOW =
-  /\b(?:(?:input|prompt)(?:[ _-]is)?[ _-]too[ _-]long|context[ _-]length[ _-]exceeded|(?:input|request) exceeds (?:the )?(?:maximum )?context (?:length|window)|maximum context length is \d+ tokens)\b/iu;
+const REVIEWER_OVERFLOWS = [
+  /\b(?:(?:input|prompt)(?:[ _-]is)?[ _-]too[ _-]long|context[ _-]length[ _-]exceeded|(?:input|request) exceeds (?:the )?(?:maximum )?context (?:length|window)|maximum context length is \d+ tokens)\b/iu,
+  // Responses can reject a single text field before checking the model's token budget.
+  /\bstring_above_max_length\b|\bInvalid 'input\[\d+\]\.content\[\d+\]\.text': string too long\b/iu,
+];
 
 interface OverflowAI {
   getOverflowPatterns: typeof getOverflowPatterns;
@@ -116,7 +119,7 @@ const transientError =
   /ThrottlingException|^(?:Throttling error|Service unavailable):|rate limit|too many requests/iu;
 
 function overflowText(ai: OverflowAI | undefined, reason: string, code = ""): boolean {
-  const patterns = [...(ai?.getOverflowPatterns() ?? []), BASE_OVERFLOW];
+  const patterns = [...(ai?.getOverflowPatterns() ?? []), ...REVIEWER_OVERFLOWS];
   return (
     !transientError.test(reason) &&
     !transientError.test(code) &&
@@ -136,7 +139,7 @@ export async function oversizedRequest(failure: string | AssistantMessage): Prom
   }
   return (
     ai?.isContextOverflow(failure) === true ||
-    BASE_OVERFLOW.test(reason) ||
+    REVIEWER_OVERFLOWS.some((pattern) => pattern.test(reason)) ||
     failure.diagnostics?.some(
       ({ error }) =>
         error !== undefined && overflowText(ai, error.message, String(error.code ?? "")),
