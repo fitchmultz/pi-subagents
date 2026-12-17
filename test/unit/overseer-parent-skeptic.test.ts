@@ -161,32 +161,42 @@ async function evidencePrompt(
   return seen;
 }
 
+async function siblingGates(t: TestContext, owner: string) {
+  const manager = replaySession(t);
+  manager.appendMessage({ role: "user", content: owner, timestamp: 1 });
+  const jobId = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+  const url = "https://github.com/fitchmultz/pi-oracle/pull/112";
+  const head = "43f3ba73698c1051d313b9b992fd62c1c7e3db08";
+  const logFile = path.join(
+    manager.getSessionDir(),
+    "background-commands",
+    manager.getSessionId(),
+    jobId,
+    "output.log",
+  );
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  appendWatcherNotice(manager, { url, head, logFile, jobId, cwd: manager.getCwd() });
+  const native = await createNativeSessionFixture({
+    cwd: manager.getCwd(),
+    agentDir: manager.getCwd(),
+    sessionManager: manager,
+    configure: (pi) => {
+      attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
+    },
+  });
+  t.after(native.dispose);
+  const handler = native.extensions[0]?.handlers.get("tool_call")?.[0];
+  assert.ok(handler);
+  return { manager, native, handler, logFile, verdict: readyVerdict(url, head) };
+}
+
 nodeIt(
   "same-leaf parent reviews share extraction but refresh owner answers and branch generations",
   async (t) => {
-    const manager = replaySession(t);
-    manager.appendMessage({ role: "user", content: "Check the release.", timestamp: 1 });
-    const jobId = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
-    const url = "https://github.com/fitchmultz/pi-oracle/pull/112";
-    const head = "43f3ba73698c1051d313b9b992fd62c1c7e3db08";
-    const logFile = path.join(
-      manager.getSessionDir(),
-      "background-commands",
-      manager.getSessionId(),
-      jobId,
-      "output.log",
+    const { manager, native, handler, logFile, verdict } = await siblingGates(
+      t,
+      "Check the release.",
     );
-    fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    appendWatcherNotice(manager, { url, head, logFile, jobId, cwd: manager.getCwd() });
-    const native = await createNativeSessionFixture({
-      cwd: manager.getCwd(),
-      agentDir: manager.getCwd(),
-      sessionManager: manager,
-      configure: (pi) => {
-        attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
-      },
-    });
-    t.after(native.dispose);
     const prompts: string[] = [];
     const siblings = Promise.withResolvers<undefined>();
     Object.assign(
@@ -194,7 +204,7 @@ nodeIt(
       makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_, prompt) => {
         prompts.push(prompt);
         if (prompts.length === 1) {
-          fs.writeFileSync(logFile, readyVerdict(url, head));
+          fs.writeFileSync(logFile, verdict);
         }
         if (prompts.length === 2) {
           siblings.resolve(undefined);
@@ -203,8 +213,6 @@ nodeIt(
         return fakeAssistant([{ type: "text", text: '{"action":"ok","findings":[]}' }]);
       }),
     );
-    const handler = native.extensions[0]?.handlers.get("tool_call")?.[0];
-    assert.ok(handler);
     const review = () =>
       handler(
         {
@@ -234,6 +242,83 @@ nodeIt(
     });
     await review();
     assert.equal(projected.mock.calls.length, 3);
+  },
+);
+
+nodeIt(
+  "identical Bash gates share one live review while each caller controls its own cancellation",
+  async (t) => {
+    const ownerExcerpt = "Do not push this branch.";
+    const command = "git push origin feature";
+    const { manager, native, handler, logFile, verdict } = await siblingGates(t, ownerExcerpt);
+    fs.writeFileSync(logFile, verdict);
+    const review = (toolCallId: string, signal: AbortSignal) =>
+      handler(
+        { type: "tool_call", toolCallId, toolName: "bash", input: { command } },
+        { ...native.context, signal },
+      );
+    const model = makeModel("anthropic", "claude-haiku-5-5");
+    for (const cancel of ["both", "neither", "first"]) {
+      const pending = Promise.withResolvers<AssistantMessage>();
+      const signals: (AbortSignal | undefined)[] = [];
+      let selections = 0;
+      const registry: SkepticModelRegistry = {
+        getAvailable: () => {
+          selections += 1;
+          return [model];
+        },
+        find: () => undefined,
+        streamSimple: (_model, context, options) => {
+          assert.match(text(context.messages[0]?.content), /\n  READY/u);
+          signals.push(options?.signal);
+          return { result: () => pending.promise };
+        },
+      };
+      Object.assign(native.context.modelRegistry, registry);
+      const first = new AbortController();
+      const second = new AbortController();
+      const a = review("a", first.signal);
+      await waitFor(() => signals.length === 1, "first gate reached provider");
+      const b = review("b", second.signal);
+      await waitFor(() => selections === 2, "both gates selected reviewers");
+      assert.equal(signals.length, 1);
+      if (cancel !== "neither") {
+        first.abort();
+        assert.equal(await a, undefined);
+        assert.equal(signals[0]?.aborted, false);
+      }
+      if (cancel === "both") {
+        second.abort();
+        assert.equal(await b, undefined);
+        assert.equal(signals[0]?.aborted, true);
+        pending.resolve(fakeAssistant([], "aborted"));
+        continue;
+      }
+      pending.resolve(
+        fauxAssistantMessage(
+          JSON.stringify({
+            action: "block",
+            findings: [
+              {
+                kind: "contradicts_owner",
+                ownerExcerpt,
+                actionExcerpt: command,
+                why: "The owner forbids pushing.",
+                blocking: true,
+              },
+            ],
+          }),
+        ),
+      );
+      const block = record(await b);
+      assert.equal(block.block, true);
+      assert.match(text(block.reason), /The owner forbids pushing/u);
+      if (cancel === "neither") {
+        assert.deepEqual(await a, block);
+      }
+      assert.equal(signals.length, 1);
+    }
+    assert.equal(manager.getEntries().filter((entry) => entry.type === "usage").length, 2);
   },
 );
 

@@ -1,3 +1,4 @@
+import { addAbortListener } from "node:events";
 import type {
   Api,
   AssistantMessage,
@@ -9,6 +10,51 @@ import type {
 } from "@earendil-works/pi-ai";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { recordPhase } from "./timing.ts";
+
+const REVIEWER_REQUEST_MAX_RETRIES = 2;
+
+interface PendingReview<T> {
+  readonly controller: AbortController;
+  readonly result: Promise<T>;
+  waiters: number;
+}
+
+/** One branch projection owns these evaluations. Never retain a settled verdict. */
+export class InFlightReviews<T> {
+  private readonly pending = new Map<string, PendingReview<T>>();
+
+  async run(
+    key: string,
+    signal: AbortSignal,
+    evaluate: (shared: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    signal.throwIfAborted();
+    const review = this.pending.get(key) ?? this.start(key, evaluate);
+    review.waiters += 1;
+    const cancelled = Promise.withResolvers<never>();
+    using _abort = addAbortListener(signal, () => {
+      cancelled.reject(signal.reason);
+      review.waiters -= 1;
+      if (review.waiters === 0 && this.pending.get(key) === review) {
+        this.pending.delete(key);
+        review.controller.abort();
+      }
+    });
+    return await Promise.race([review.result, cancelled.promise]);
+  }
+
+  private start(key: string, evaluate: (shared: AbortSignal) => Promise<T>): PendingReview<T> {
+    const controller = new AbortController();
+    const result = evaluate(controller.signal).finally(() => {
+      if (this.pending.get(key)?.controller === controller) {
+        this.pending.delete(key);
+      }
+    });
+    const review = { controller, result, waiters: 0 };
+    this.pending.set(key, review);
+    return review;
+  }
+}
 
 export interface SkepticModelRegistry {
   readonly getAvailable: () => readonly Model<Api>[];
@@ -113,7 +159,7 @@ export async function requestReviewer(
           ],
         },
         {
-          maxRetries: 2,
+          maxRetries: REVIEWER_REQUEST_MAX_RETRIES,
           ...(split ? { onPayload: cacheReviewerPrefix } : {}),
           ...(candidate.thinking !== undefined && candidate.model.reasoning
             ? { reasoning: candidate.thinking }
