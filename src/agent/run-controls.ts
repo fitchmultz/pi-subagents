@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { RunnerPreparation } from "./actor-spawn.ts";
+import { RunnerPreparation, type RunnerStandby } from "./actor-spawn.ts";
 import {
   commandSchema,
   type Attachment,
@@ -33,7 +33,7 @@ import {
   inventoryReader,
   latest,
   launchAt,
-  runDirectories,
+  savedLaunch,
   read,
   resolveRunId,
   runDirectory,
@@ -70,6 +70,7 @@ function refuseIfAborted(signal: AbortSignal, message: string): void {
 }
 
 export interface OwnerDelegateContext {
+  readonly standby?: RunnerStandby;
   readonly base: string;
   readonly shutdown: AbortSignal;
   readonly signal: AbortSignal | undefined;
@@ -84,7 +85,7 @@ export async function executeOwnerDelegate(ownerCtx: OwnerDelegateContext): Prom
   const { base, shutdown, ctx } = ownerCtx;
   const signal = preparationSignal(shutdown, ownerCtx.signal);
   refuseIfAborted(signal, "Delegation cancelled before launch.");
-  using preparation = new RunnerPreparation(signal);
+  using preparation = new RunnerPreparation(signal, ownerCtx.standby);
   const launch = await ownerCtx.prepareLaunch(preparation.signal);
   ownerCtx.assertAttached();
   refuseIfAborted(signal, "Delegation cancelled after preparation; no run was started.");
@@ -540,7 +541,7 @@ export async function executeOwnerRuns(
   assertContinueOnlyOverrides(input);
   if (input.action === "list") {
     const reader = inventoryReader(ownerCtx.inventoryScope ?? ownerCtx.shutdown, base, owner);
-    const all = runDirectories(base)
+    const all = reader.ids
       .map((id) => {
         try {
           return reader.launch(id);
@@ -551,15 +552,18 @@ export async function executeOwnerRuns(
       .filter((entry) => entry !== undefined);
     return renderInventory(base, all, ctx, { ...input, reader });
   }
-  ownerCtx.scanCompletions();
   if (input.id === undefined || input.id.trim() === "") {
     throw new Error(`id is required. ${RUN_ID_HELP}`);
   }
   const resolvedId = resolveRunId(base, input.id);
-  const original = launchAt(base, resolvedId, owner);
   if (input.action === "inspect") {
-    return renderInspection(base, original, ctx, input);
+    return renderInspection(base, savedLaunch(base, resolvedId, owner), ctx, {
+      ...input,
+      scanCompletions: ownerCtx.scanCompletions,
+    });
   }
+  ownerCtx.scanCompletions();
+  const original = launchAt(base, resolvedId, owner);
   const launch = latest(base, original);
   if (input.action === "stop") {
     signal.throwIfAborted();

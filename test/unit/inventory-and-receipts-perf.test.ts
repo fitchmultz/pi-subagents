@@ -65,11 +65,13 @@ nodeTest(
     write(path.join(dir, "admissions", `${command}.json`), { id: command, action: "steer", at: 3 });
     const stats = t.mock.method(fs, "statSync");
     const opens = t.mock.method(fs, "openSync");
+    const listings = t.mock.method(fs, "readdirSync");
     const journals = t.mock.method(native.context.sessionManager, "getSessionFile");
     syncBuiltinESMExports();
     t.after(() => {
       stats.mock.restore();
       opens.mock.restore();
+      listings.mock.restore();
       syncBuiltinESMExports();
     });
     const opened = (file: string) =>
@@ -94,11 +96,13 @@ nodeTest(
     });
     opens.mock.resetCalls();
     stats.mock.resetCalls();
+    listings.mock.resetCalls();
     journals.mock.resetCalls();
     const next = await list();
     assert.equal(journals.mock.callCount(), 1);
     assert.equal(probes(), 1);
     assert.equal(opened(path.join(dir, "launch.json")), 0);
+    assert.equal(listings.mock.callCount(), 0, "unchanged owner and command directories");
     assert.equal(opened(path.join(dir, "commands", `${command}.json`)), 0);
     assert.equal(opened(path.join(dir, "admissions", `${command}.json`)), 0);
     assert.equal(
@@ -106,6 +110,9 @@ nodeTest(
         ?.nativeReceipt,
       receiptId,
     );
+    const followUp = enqueue(base, saved, { action: "steer", prompt: "Follow-up" });
+    const changed = records(record((await list()).details).runs).find((row) => row.id === "run");
+    assert.ok(records(changed?.guidance).some((entry) => entry.id === followUp));
     write(actorFile, { pid: process.pid, token: "old", identity: "unverified" });
     const exitFile = path.join(dir, "exit-old.json");
     write(exitFile, { pid: process.pid, code: 0, signal: null, at: 3 });

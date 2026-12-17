@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { isRecord } from "../shared/unknown.ts";
 import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
 import { missing } from "./storage.ts";
 
@@ -79,7 +80,7 @@ async function runGit(
   cwd: string,
   args: readonly string[],
   signal: AbortSignal,
-  env?: NodeJS.ProcessEnv,
+  { env, trace }: { env?: NodeJS.ProcessEnv | undefined; trace?: Buffer[] | undefined } = {},
 ): Promise<string | typeof OUTPUT_LIMIT | undefined> {
   signal.throwIfAborted();
   const windows = process.platform === "win32";
@@ -87,7 +88,7 @@ async function runGit(
     cwd,
     env,
     detached: !windows,
-    stdio: ["ignore", "pipe", "ignore"],
+    stdio: ["ignore", "pipe", "ignore", trace ? "pipe" : "ignore"],
   });
   const closed = new Promise<number | null>((resolve, reject) => {
     child.once("error", reject);
@@ -113,10 +114,13 @@ async function runGit(
   };
   const stop = (): void => {
     termination ??= terminate();
-    child.stdout.destroy();
+    child.stdout?.destroy();
   };
   const abort = addAbortListener(signal, stop);
-  child.stdout.on("data", (chunk: Buffer) => {
+  if (trace) {
+    child.stdio[3]?.on("data", (chunk: Buffer) => trace.push(chunk));
+  }
+  child.stdout?.on("data", (chunk: Buffer) => {
     bytes += chunk.length;
     if (bytes > GIT_OUTPUT_LIMIT) {
       output.capped = true;
@@ -148,7 +152,7 @@ async function git(
   signal: AbortSignal,
   env?: NodeJS.ProcessEnv,
 ): Promise<string | undefined> {
-  const result = await runGit(cwd, args, signal, env);
+  const result = await runGit(cwd, args, signal, { env });
   return typeof result === "string" ? result : undefined;
 }
 
@@ -215,10 +219,13 @@ async function writeWorkingTree(
 
 async function comparisonBase(
   cwd: string,
-  branch: string,
-  head: string,
+  branch: string | undefined,
+  head: string | undefined,
   signal: AbortSignal,
 ): Promise<TreeSnapshot["base"]> {
+  if (branch === undefined || head === undefined) {
+    return;
+  }
   const ref = trimmed(
     await git(cwd, ["config", "--get", `branch.${branch}.gh-merge-base`], signal),
   );
@@ -256,13 +263,16 @@ function intermediateOperation(
     ];
     return { label: "rebase in progress", key: parts.join(":") };
   }
-  if (fs.existsSync(path.join(gitDir, "MERGE_HEAD"))) {
-    return {
-      label: "merge in progress",
-      key: `merge:${head ?? ""}:${readGitFile(gitDir, "MERGE_HEAD")}`,
-    };
+  for (const marker of ["MERGE_HEAD", "CHERRY_PICK_HEAD"]) {
+    if (fs.existsSync(path.join(gitDir, marker))) {
+      const operation = marker === "MERGE_HEAD" ? "merge" : "cherry-pick";
+      return {
+        label: `${operation} in progress`,
+        key: `${operation}:${head ?? ""}:${readGitFile(gitDir, marker)}`,
+      };
+    }
   }
-  const conflicts = status?.split("\0").filter((record) => record.startsWith("u ")) ?? [];
+  const conflicts = (status ?? "").split("\0").filter((record) => record.startsWith("u "));
   if (conflicts.length > 0) {
     return {
       label: "unresolved index conflicts",
@@ -315,10 +325,11 @@ async function gitPaths(cwd: string, signal: AbortSignal) {
       );
 }
 
-async function statusDetails(cwd: string, signal: AbortSignal) {
-  const raw = await git(
+async function statusDetails(cwd: string, signal: AbortSignal, trace?: Buffer[]) {
+  const output = await runGit(
     cwd,
     [
+      ...(trace ? ["-c", "status.aheadBehind=false"] : []),
       "--no-optional-locks",
       "status",
       "--porcelain=v2",
@@ -329,7 +340,22 @@ async function statusDetails(cwd: string, signal: AbortSignal) {
       "--untracked-files=all",
     ],
     signal,
+    {
+      trace,
+      env: trace
+        ? {
+            ...process.env,
+            GIT_TRACE2_EVENT: "3",
+            GIT_TRACE2_EVENT_NESTING: "0",
+            GIT_TRACE2_CONFIG_PARAMS: "status.aheadbehind,branch.*.gh-merge-base",
+          }
+        : undefined,
+    },
   );
+  return parseStatus(typeof output === "string" ? output : undefined);
+}
+
+function parseStatus(raw: string | undefined) {
   // Porcelain v2 reports the branch and exact commit against which it checked the index.
   const oid = raw?.match(/(?:^|\0)# branch\.oid ([^\0]+)\0/u)?.[1];
   const name = raw?.match(/(?:^|\0)# branch\.head ([^\0]+)\0/u)?.[1];
@@ -338,6 +364,42 @@ async function statusDetails(cwd: string, signal: AbortSignal) {
     branch: name === "(detached)" ? undefined : name,
     status: raw?.replace(/^(?:# [^\0]*\0)+/u, ""),
   };
+}
+
+// Git's Trace2 def_repo and def_param events let status prove which checkout and
+// branch configuration it used, including conditional includes. Missing events
+// fall back to full discovery. Never reuse a moving comparison ref.
+function unchangedCheckout(trace: Buffer[], snapshot: TreeSnapshot): boolean {
+  const events = [];
+  try {
+    for (const line of Buffer.concat(trace).toString().split("\n")) {
+      if (!line.includes('"def_repo"') && !line.includes('"def_param"')) {
+        continue;
+      }
+      const event: unknown = JSON.parse(line);
+      if (isRecord(event)) {
+        events.push(event);
+      }
+    }
+  } catch {
+    return false;
+  }
+  const repositories = events.filter((event) => event.event === "def_repo");
+  return (
+    repositories.length === 1 &&
+    repositories[0]?.worktree === snapshot.topLevel &&
+    events.some((event) => event.param === "status.aheadbehind" && event.scope === "command") &&
+    !events.some((event) => event.param === `branch.${snapshot.branch ?? ""}.gh-merge-base`)
+  );
+}
+
+function currentGitDir(top: string): string {
+  const dotGit = path.join(top, ".git");
+  const pointer =
+    fs.statSync(dotGit, { throwIfNoEntry: false })?.isFile() === true
+      ? readGitFile(top, ".git").match(/^gitdir: (.+)$/u)?.[1]
+      : undefined;
+  return safeRealpath(pointer === undefined ? dotGit : path.resolve(top, pointer));
 }
 
 /** Settlement hooks can write without a tool call. A clean HEAD is cheap to verify;
@@ -361,23 +423,68 @@ export async function stillClean(snapshot: TreeSnapshot, signal: AbortSignal): P
   );
 }
 
+function reusable(
+  snapshot?: TreeSnapshot,
+): snapshot is TreeSnapshot & { topLevel: string; gitDir: string } {
+  return (
+    snapshot?.clean === true &&
+    snapshot.tree !== undefined &&
+    snapshot.base === undefined &&
+    snapshot.topLevel !== undefined &&
+    snapshot.gitDir !== undefined &&
+    ["GIT_DIR", "GIT_WORK_TREE", "GIT_TRACE2_EVENT", "GIT_TRACE2_CONFIG_PARAMS"].every(
+      (key) => process.env[key] === undefined,
+    )
+  );
+}
+
+function verified(
+  snapshot: TreeSnapshot & { topLevel: string; gitDir: string },
+  details: ReturnType<typeof parseStatus>,
+  trace: Buffer[],
+): boolean {
+  const { status, head, branch } = details;
+  return (
+    status === "" &&
+    head === snapshot.head &&
+    branch === snapshot.branch &&
+    unchangedCheckout(trace, snapshot) &&
+    currentGitDir(snapshot.topLevel) === snapshot.gitDir &&
+    intermediateOperation(snapshot.gitDir, head, status) === undefined
+  );
+}
+
+async function discover(cwd: string, signal: AbortSignal, previous?: TreeSnapshot) {
+  if (reusable(previous)) {
+    const trace: Buffer[] = [];
+    const details = await statusDetails(cwd, signal, trace);
+    if (verified(previous, details, trace)) {
+      return { snapshot: previous };
+    }
+    return { paths: await gitPaths(cwd, signal), details };
+  }
+  const [paths, details] = await Promise.all([gitPaths(cwd, signal), statusDetails(cwd, signal)]);
+  return { paths, details };
+}
+
 export async function captureSnapshot(
   cwd: string,
   excludePaths: readonly string[],
   signal: AbortSignal,
+  previous?: TreeSnapshot,
 ): Promise<TreeSnapshot> {
-  const [[topLevel, gitDir, index], { head, branch, status }] = await Promise.all([
-    gitPaths(cwd, signal),
-    statusDetails(cwd, signal),
-  ]);
+  const discovery = await discover(cwd, signal, previous);
+  if (discovery.snapshot) {
+    return discovery.snapshot;
+  }
+  const [topLevel, gitDir, index] = discovery.paths;
+  const { head, branch, status } = discovery.details;
   if (topLevel === undefined || gitDir === undefined || index === undefined) {
     return NON_GIT;
   }
   const intermediate = intermediateOperation(gitDir, head, status);
   const [base, tree] = await Promise.all([
-    branch !== undefined && head !== undefined
-      ? comparisonBase(topLevel, branch, head, signal)
-      : undefined,
+    comparisonBase(topLevel, branch, head, signal),
     intermediate === undefined
       ? workingTree(
           topLevel,

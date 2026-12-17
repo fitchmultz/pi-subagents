@@ -103,6 +103,11 @@ or forking sessions in place (`/new`, `/resume`, `/fork`) detaches the previous
 session while keeping its active background children running; exiting the parent
 process stops its children, including active work, and preserves their saved conversations.
 
+A Pi main session can keep one spare Node process with the Pi SDK loaded. The
+spare has no project, session or Intercom identity until a delegation uses it.
+It serves one child only. An unused spare exits after five minutes or when
+the parent shuts down. Delegation doesn't wait for a spare to become ready.
+
 `readOnly: true` disables repository file-editing tools (`edit`, `write`, `replace_text`,
 `write_files`, `apply_patch`) and limits `notes` to `list`, `read`, and `search`.
 Shell commands are not OS-sandboxed.

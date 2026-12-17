@@ -2851,6 +2851,36 @@ nodeIt(
 
 nodeDescribe("Overseer worktree attribution", () => {
   nodeIt(
+    "reuses clean trees only while the checkout, branch configuration and operation stay unchanged",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const git = (...args: string[]) =>
+        execFileSync("git", args, { cwd: repo, encoding: "utf8" }).trim();
+      const branch = git("branch", "--show-current");
+      const signal = new AbortController().signal;
+      const trees = new ReviewWorktrees([], signal);
+      const initial = (await trees.select(repo)).snapshot;
+      const repeated = (await trees.select(repo)).snapshot;
+      assert.deepEqual(repeated, initial);
+      const include = path.join(repo, ".git", "branch-config");
+      git("config", "include.path", include);
+      git("config", "--file", include, `branch.${branch}.gh-merge-base`, "HEAD");
+      assert.equal((await trees.select(repo)).snapshot.base?.commit, git("rev-parse", "HEAD"));
+      git("config", "--unset", "include.path");
+      assert.equal((await trees.select(repo)).snapshot.base, undefined);
+      const marker = path.join(repo, ".git", "CHERRY_PICK_HEAD");
+      fs.writeFileSync(marker, `${git("rev-parse", "HEAD")}\n`);
+      assert.equal((await trees.select(repo)).snapshot.intermediate, "cherry-pick in progress");
+      fs.unlinkSync(marker);
+      await trees.select(repo);
+      fs.writeFileSync(path.join(repo, "external"), "one\n");
+      const first = await trees.reviewActive(repo);
+      assert.deepEqual(first.focus.files, ["external"]);
+      fs.writeFileSync(path.join(repo, "external"), "two\n");
+      assert.notEqual((await trees.reviewActive(repo)).snapshot.tree, first.snapshot.tree);
+    },
+  );
+  nodeIt(
     "batches metadata without changing the index, branch or working-tree evidence",
     async (t) => {
       const repo = initGitRepo(t);

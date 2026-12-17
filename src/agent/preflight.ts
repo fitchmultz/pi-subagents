@@ -534,6 +534,8 @@ const authorizationSchema = obj({
   control: opt(str()),
 });
 
+const assignmentSchema = obj({ cwd: str(), agentDir: str(), owner: str(), root: str() });
+
 export type ValidatedTarget = Awaited<ReturnType<typeof inspectTarget>>;
 
 function redirectRunnerLog(log: string): void {
@@ -562,14 +564,34 @@ function redirectRunnerLog(log: string): void {
 
 /** No journal or actor ownership until the parent has published both and handed us its claim. */
 export async function validateRunner(): Promise<
-  Static<typeof authorizationSchema> & { validated: ValidatedTarget }
+  Static<typeof authorizationSchema> & { validated: ValidatedTarget | undefined }
 > {
   const cancel = () => process.exit(1);
   process.once("disconnect", cancel);
   if (!process.connected) {
     process.exit(1);
   }
+  if (process.argv[2] === "--standby") {
+    const sdk = process.env.PI_PACKAGE_DIR;
+    if (sdk === undefined || sdk === "") {
+      throw new Error("Missing standby SDK.");
+    }
+    await selectWorkerSDK(sdk).load();
+    process.send?.("ready");
+    const assignment: unknown = (await once(process, "message"))[0];
+    assertValid(assignmentSchema, assignment);
+    process.chdir(assignment.cwd);
+    process.env.PI_CODING_AGENT_DIR = assignment.agentDir;
+    process.env.PI_INTERCOM_ROOT_SESSION_ID = assignment.root;
+    process.env.PI_INTERCOM_PARENT_SESSION_ID = assignment.owner;
+  }
   const input: unknown = (await once(process, "message"))[0];
+  if (isRecord(input) && input.type === "authorize") {
+    assertValid(authorizationSchema, input);
+    process.off("disconnect", cancel);
+    redirectRunnerLog(path.join(runDirectory(input.base, input.rootId), "runner.log"));
+    return { ...input, validated: undefined };
+  }
   const validated = await inspectTarget(input, true).catch(async (error: unknown) => {
     await new Promise<void>((resolve) => {
       process.send?.({ error: errorText(error) }, () => resolve());

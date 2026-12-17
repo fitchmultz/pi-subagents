@@ -399,7 +399,8 @@ export class ReviewWorktrees {
     previousKey?: string,
     signal: AbortSignal = this.signal,
   ): Promise<{ key: string; checkout: Checkout }> {
-    const snapshot = await captureSnapshot(cwd, this.excludePaths, signal);
+    const prior = previousKey === undefined ? undefined : this.checkouts.get(previousKey)?.snapshot;
+    const snapshot = await captureSnapshot(cwd, this.excludePaths, signal, prior);
     const key = snapshot.gitDir ?? previousKey ?? cwd;
     const previous = this.checkouts.get(key);
     const checkout =
