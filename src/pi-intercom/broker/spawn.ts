@@ -202,11 +202,11 @@ async function waitForSettledOwner(
     if (claiming) {
       sawActiveClaim = true;
       rollbackDeadline = undefined;
-    } else if (owner.kind === "uncertain" || !sawActiveClaim) {
+    } else if (!sawActiveClaim) {
       return undefined;
     } else {
-      // A candidate can exit just before the incumbent restores broker.pid during rollback.
-      rollbackDeadline ??= Math.min(deadline, Date.now() + 250);
+      // The claim can lapse before the incumbent handles EOF and restores a readable broker.pid.
+      rollbackDeadline ??= Math.min(deadline, Date.now() + 2_000);
       if (Date.now() >= rollbackDeadline) {
         return undefined;
       }

@@ -26,12 +26,8 @@ import {
 } from "../../src/pi-intercom/broker/framing.ts";
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { waitFor } from "../support/native-readiness.ts";
-import {
-  isBrokerRunning,
-  spawnBrokerIfNeeded,
-  upgradeRunningBroker,
-} from "../../src/pi-intercom/broker/spawn.ts";
-import { array, assertDefined, json, record, text } from "../support/assertions.ts";
+import { isBrokerRunning, spawnBrokerIfNeeded } from "../../src/pi-intercom/broker/spawn.ts";
+import { array, assertDefined, json, numberValue, record, text } from "../support/assertions.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import type { LastMessageQuery, Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
@@ -147,20 +143,20 @@ function observeClaimRead(lock: string, condition: string, pause: string): strin
     }; syncBuiltinESMExports();`;
 }
 
-// Suspend a real candidate after importing the snapshot, immediately before its commit request.
+// Suspend a real candidate immediately before sending the selected handshake frame.
 async function holdCandidate(
   t: TestContext,
   candidate: string,
   previous: { readonly pid?: number | undefined },
-  recovery = "",
+  { recovery = "", frame = "ready_to_commit" } = {},
 ) {
   const preload = `${recovery}
     import { Socket } from 'node:net';
     import { readFileSync, writeSync } from 'node:fs';
     const write = Socket.prototype.write;
     Socket.prototype.write = function(frame, ...args) {
-      if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"ready_to_commit"}') {
-        writeSync(1, 'ready_to_commit\\n');
+      if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"${frame}"}') {
+        writeSync(1, '${frame}\\n');
         readFileSync(0);
       }
       return write.call(this, frame, ...args);
@@ -177,7 +173,7 @@ async function holdCandidate(
       await exited;
     }
   });
-  await waitForBrokerOutput(child, "ready_to_commit");
+  await waitForBrokerOutput(child, frame);
   return { child, exited: once(child, "exit"), resume: () => child.stdin.end() };
 }
 
@@ -371,48 +367,35 @@ nodeTest(
   async (t) => {
     isolatedAgent(t);
     const old = await startBroker(t, release(t, "0.52.80"));
-    const dir = text(process.env.PI_CODING_AGENT_DIR);
-    const marker = path.join(dir, "before-puback");
-    const gate = path.join(dir, "puback.fifo");
-    await runNode("mkfifo", [gate]);
-    const preload = [
-      'import { Socket } from "node:net";',
-      'import { readFileSync, writeFileSync } from "node:fs";',
-      "const write = Socket.prototype.write;",
-      "Socket.prototype.write = function(frame, ...args) {",
-      `  if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"publication_ack"}') {`,
-      `    writeFileSync(${JSON.stringify(marker)}, "");`,
-      `    readFileSync(${JSON.stringify(gate)});`,
-      "  }",
-      "  return write.call(this, frame, ...args);",
-      "};",
-    ].join("\n");
-    const candidate = spawn(
-      process.execPath,
-      [...preloadFlags(preload), entry, "--replace-pid", String(old.pid)],
-      { detached: true, stdio: "ignore" },
+    const candidate = await holdCandidate(t, entry, old, { frame: "publication_ack" });
+    const file = pidPath();
+    const lock = path.join(path.dirname(file), "broker.spawn.lock");
+    const claimRead = await brokerGate(t, "upgrader observed the active publication claim");
+    const upgrade = configuredUpgrade(
+      [],
+      `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      let reads = 0;
+      ${observeClaimRead(lock, "++reads === 2", claimRead.pause)}`,
     );
-    const exited = once(candidate, "exit");
-    deferCleanup(t, async () => {
-      if (candidate.exitCode === null && candidate.signalCode === null) {
-        candidate.kill("SIGKILL");
-      }
-      await exited;
-    });
-    await waitFor(() => existsSync(marker), "candidate paused before publication_ack");
-    let settled = false;
-    const job = upgradeRunningBroker().then((receipt) => {
-      settled = true;
-      return receipt;
-    });
-    await delay(250);
-    assert.equal(settled, false);
-    candidate.kill("SIGKILL");
-    const receipt = await job;
+    await claimRead.reached();
+    assert.equal(Number.parseInt(readFileSync(file, "utf8"), 10), candidate.child.pid);
+    // Delay the incumbent's EOF handler and expose an incomplete PID record until rollback.
+    old.kill("SIGSTOP");
+    try {
+      candidate.child.kill("SIGKILL");
+      await candidate.exited;
+      writeFileSync(file, "");
+      claimRead.resume();
+      await delay(400);
+      assert.equal(readFileSync(file, "utf8"), "");
+    } finally {
+      old.kill("SIGCONT");
+    }
+    const receipt = json((await upgrade).stdout);
     assert.equal(receipt.status, "upgraded");
     assert.notEqual(receipt.pid, old.pid);
-    assert.notEqual(receipt.pid, candidate.pid);
-    stopReplacement(t, receipt.pid);
+    assert.notEqual(receipt.pid, candidate.child.pid);
+    stopReplacement(t, numberValue(receipt.pid));
   },
 );
 
@@ -530,7 +513,7 @@ for (const failure of [
         return rename(from, to);
       }; syncBuiltinESMExports();`
       : "";
-    const candidate = await holdCandidate(t, entry, old, recovery);
+    const candidate = await holdCandidate(t, entry, old, { recovery });
     candidate.resume();
     await waitFor(() => existsSync(marker), "incumbent reached the socket rename");
     assert.equal(Number.parseInt(readFileSync(marker, "utf8"), 10), old.pid);

@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Overseer keeps filenames relative to the removed worktree even when its parent path includes a symlink.
+- Intercom upgrades wait for the running broker to recover when a replacement crashes before confirming the handoff.
+
 ## 0.52.140 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
