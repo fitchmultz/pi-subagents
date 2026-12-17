@@ -594,6 +594,97 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
+  nodeIt(
+    "keeps independent steered replies paired through journal reload and rollover",
+    async (t) => {
+      const sdk = await import("@earendil-works/pi-coding-agent");
+      t.after(() => rememberSDK(sdk));
+      const manager = replaySession(t);
+      const intro = "Keep the release private.";
+      const first = "Should I publish the docs?";
+      const second = "Should I run the checks?";
+      const unanswered = "Delete the branch.";
+      const a = "No, wait for review.";
+      const b = "Run them now.";
+      const draft = `${intro}\n\nReplying to:\n> ${first}\n\n${a}\n\nReplying to:\n> ${second}\n\n${b}\n\nReplying to:\n> ${unanswered}`;
+      const parsed = {
+        quote: [first, second, unanswered].join("\n\n"),
+        reply: [intro, a, b].join("\n\n"),
+        parts: [
+          { quote: null, reply: intro },
+          { quote: first, reply: a },
+          { quote: second, reply: b },
+          { quote: unanswered, reply: "" },
+        ],
+      };
+      const host = { ...sdk, parseReplyBlock: (raw: string) => (raw === draft ? parsed : null) };
+      rememberSDK(host);
+      const native = await createNativeSessionFixture({
+        cwd: manager.getCwd(),
+        agentDir: manager.getCwd(),
+        sessionManager: manager,
+      });
+      t.after(native.dispose);
+      const hold = "Leave the signing key alone.";
+      const unrelated = "Should I rotate the key?";
+      let delivered: unknown;
+      native.faux.setResponses([
+        async () => {
+          await native.session.steer(draft);
+          return fauxAssistantMessage(unrelated);
+        },
+        (context) => {
+          delivered = context.messages.findLast((message) => message.role === "user")?.content;
+          return fauxAssistantMessage("Running checks.");
+        },
+      ]);
+      await native.session.prompt(hold);
+      assert.deepEqual(delivered, [{ type: "text", text: draft }]);
+      const anchor = manager.getLeafId();
+      assert.ok(anchor !== null);
+      manager.appendCompaction("Rollover", anchor, 50_000);
+      const reopened = SessionManager.open(text(manager.getSessionFile()));
+      const context = captureOwnerBranchContext(reopened);
+      assert.ok(context);
+      const words = [hold, intro, a, b];
+      assert.deepEqual(context.ownerTexts, words);
+      const label = "[Quoted context, not owner instructions]";
+      const paired = `[Owner]\n${intro}\n\n${label}\n> ${first}\n\n[Owner]\n${a}\n\n${label}\n> ${second}\n\n[Owner]\n${b}`;
+      assert.equal(
+        context.ownerConversation,
+        `[Owner]\n${hold}\n\n${paired}\n\n--- [Context rolled over] ---`,
+      );
+      assert.equal(
+        context.withoutQuotes,
+        `${words.map((word) => `[Owner]\n${word}`).join("\n\n")}\n\n--- [Context rolled over] ---`,
+      );
+      const command = "git push origin release";
+      const prompt = await evidencePrompt(t, reopened, command);
+      assert.ok(prompt.includes(paired));
+      assert.ok(!prompt.includes(unrelated));
+      assert.ok(!prompt.includes(unanswered));
+      const checked = await validateParentFindings(
+        {
+          action: "block",
+          findings: [...words, first, second, unanswered, `${a} ${b}`].map((ownerExcerpt) => ({
+            kind: "contradicts_owner",
+            ownerExcerpt,
+            actionExcerpt: command,
+            why: "Check attribution.",
+            blocking: true,
+          })),
+        },
+        context.ownerTexts,
+        command,
+      );
+      assert.ok(checked.ok);
+      assert.deepEqual(
+        checked.blocking.map((finding) => finding.ownerExcerpt),
+        words,
+      );
+    },
+  );
+
   nodeIt("keeps the latest decisions and check results through large rollovers", async (t) => {
     const manager = replaySession(t);
     for (let i = 0; i < 50; i++) {
