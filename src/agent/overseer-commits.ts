@@ -11,10 +11,11 @@ export type ReadGit = (args: string[]) => Promise<string | undefined>;
 async function fastForwarded(
   git: ReadGit,
   ref: string,
-  from: string,
-  tip: string,
+  { from, tip, distance }: { from: string; tip: string; distance: number },
 ): Promise<boolean> {
-  const history = await git(["reflog", "show", "--format=%H %gs", ref]);
+  // Each fast-forward must advance at least one commit. No earlier reflog
+  // entries can be part of this range.
+  const history = await git(["reflog", "show", `-${distance}`, "--format=%H %gs", ref]);
   if (history === undefined || !history.startsWith(`${tip} `)) {
     return false;
   }
@@ -36,18 +37,23 @@ async function fastForwarded(
   return oldest?.trim() === from;
 }
 
-async function onTrackedBranch(
+async function verifiedRange(
   git: ReadGit,
   from: string,
-  to: string,
-  tip: string,
-): Promise<boolean> {
-  if (tip === to) {
-    return (await git(["merge-base", "--is-ancestor", from, to])) !== undefined;
+  { ref, tip, upstream }: { ref: string; tip: string; upstream: string },
+): Promise<string[]> {
+  const range = await git(["rev-list", "--first-parent", "--boundary", `${from}..${tip}`]);
+  const commits = range?.trimEnd().split("\n") ?? [];
+  // An ancestor reached only via a merge's side branch isn't this checkout's line.
+  if (commits.pop() !== `-${from}`) {
+    return [];
   }
-  // Don't excuse a lost side-branch commit merely because it was merged.
-  const chain = await git(["rev-list", "--first-parent", `${from}..${tip}`]);
-  return chain?.split("\n").includes(to) === true;
+  const change = { from, tip, distance: commits.length };
+  const [merged, fetched] = await Promise.all([
+    fastForwarded(git, ref, change),
+    fastForwarded(git, upstream, change),
+  ]);
+  return merged && fetched ? commits : [];
 }
 
 function* trackingPairs(refs: string, local: string | undefined) {
@@ -64,40 +70,36 @@ function* trackingPairs(refs: string, local: string | undefined) {
   }
 }
 
-export async function trackedAdvance(
+export async function trackedAdvances(
   git: ReadGit,
   from: string,
-  to: string,
-  branch?: string,
-): Promise<boolean> {
-  const local = branch === undefined ? undefined : `refs/heads/${branch}`;
+  checkout?: { branch: string; head: string },
+): Promise<ReadonlySet<string>> {
+  const local = checkout === undefined ? undefined : `refs/heads/${checkout.branch}`;
   const refs = await git([
     "for-each-ref",
-    "--format=%(refname) %(objectname) %(upstream)",
-    local === undefined ? `--contains=${to}` : `--points-at=${to}`,
+    "--format=%(refname) %(objectname) %(if)%(worktreepath)%(then)%(upstream)%(end)",
+    checkout === undefined ? `--contains=${from}` : `--points-at=${checkout.head}`,
     local ?? "refs/heads",
     "refs/remotes",
   ]);
-  for (const { ref, tip, upstream } of trackingPairs(refs ?? "", local)) {
-    const [merged, fetched] = await Promise.all([
-      fastForwarded(git, ref, from, tip),
-      fastForwarded(git, upstream, from, tip),
-    ]);
-    if (merged && fetched && (await onTrackedBranch(git, from, to, tip))) {
-      return true;
+  const advances = new Set<string>();
+  for (const pair of trackingPairs(refs ?? "", local)) {
+    for (const oid of await verifiedRange(git, from, pair)) {
+      advances.add(oid);
     }
   }
-  return false;
+  return advances;
 }
 
-// After linked checkout removal, a direct successor in the shared object
-// database may instead belong to another checkout's tracked fast-forward.
-// Any other successor still prevents retirement. Siblings need an amend check.
-export async function checkedCommitBatch(
-  git: ReadGit,
+// A removed checkout may have followed the same fast-forward and committed
+// on top of any of its commits. Check every batch against the entire range,
+// independent of Git's object enumeration order.
+export function checkedCommitBatch(
+  advances: ReadonlySet<string>,
   commits: readonly string[],
   history: string,
-): Promise<{ original: string[]; siblings: string[][] } | undefined> {
+): { original: string[]; siblings: string[][] } | undefined {
   const rows = history
     .trimEnd()
     .split("\n")
@@ -108,7 +110,11 @@ export async function checkedCommitBatch(
     return;
   }
   for (const [, oid, , parent] of rows) {
-    if (parent === head && (oid === undefined || !(await trackedAdvance(git, head, oid)))) {
+    if (
+      parent !== undefined &&
+      (parent === head || advances.has(parent)) &&
+      (oid === undefined || !advances.has(oid))
+    ) {
       return;
     }
   }

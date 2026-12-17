@@ -7,7 +7,12 @@ import type { Writable } from "node:stream";
 import { promisify } from "node:util";
 import { isRecord } from "../shared/unknown.ts";
 import { trySignalChildTree } from "../shared/post-exit-stdio-guard.ts";
-import { checkedCommitBatch, unchangedHistory, type ReadGit } from "./overseer-commits.ts";
+import {
+  checkedCommitBatch,
+  trackedAdvances,
+  unchangedHistory,
+  type ReadGit,
+} from "./overseer-commits.ts";
 import { missing } from "./storage.ts";
 
 const execFileAsync = promisify(execFile);
@@ -483,7 +488,7 @@ async function possibleAmend(
 async function unchangedBatch(
   common: string,
   commits: readonly string[],
-  capturedAt: number,
+  { capturedAt, advances }: { capturedAt: number; advances: ReadonlySet<string> },
   signal: AbortSignal,
 ): Promise<boolean> {
   const list = ["rev-list", "--no-walk", "--no-commit-header", "--format=%ct %H %T %P", "--stdin"];
@@ -492,7 +497,7 @@ async function unchangedBatch(
   if (typeof history !== "string") {
     return false;
   }
-  const batch = await checkedCommitBatch(historyReader(common, signal), commits, history);
+  const batch = checkedCommitBatch(advances, commits, history);
   if (batch === undefined) {
     return false;
   }
@@ -577,8 +582,9 @@ async function retiredGitDir(
   if (snapshot.retired === true) {
     return common;
   }
+  const advances = await trackedAdvances(historyReader(common, signal), snapshot.head);
   const unchanged = await unchangedHistory(common, snapshot.head, signal, (commits) =>
-    unchangedBatch(common, commits, snapshot.capturedAt ?? 0, signal),
+    unchangedBatch(common, commits, { capturedAt: snapshot.capturedAt ?? 0, advances }, signal),
   );
   return unchanged ? common : undefined;
 }

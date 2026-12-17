@@ -3009,19 +3009,27 @@ nodeDescribe("Overseer worktree attribution", () => {
     },
   );
 
-  nodeIt("a tracked fast-forward does not excuse a lost local successor", async (t) => {
-    const { linked, git, advance } = trackingWorktrees(t);
-    const trees = new ReviewWorktrees([], new AbortController().signal);
-    await trees.select(linked);
-    advance();
-    fs.writeFileSync(path.join(linked, "src/app.ts"), "unreviewed work\n");
-    git("-C", linked, "commit", "-qam", "Local change");
-    git("worktree", "remove", linked);
-    git("branch", "-D", "topic");
-    const review = await finalReview(trees, linked, linked);
-    assert.deepEqual(review.full.files, [UNREADABLE_DIFF_MARKER]);
-    assert.equal(shouldSkipFinalPause(review, false, false), false);
-  });
+  for (const base of ["entry", "upstream tip", "intermediate upstream commit"]) {
+    nodeIt(`a tracked fast-forward does not excuse lost local work on the ${base}`, async (t) => {
+      const { linked, git, advance } = trackingWorktrees(t);
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(linked);
+      advance();
+      if (base !== "entry") {
+        git("-C", linked, "merge", "--ff-only", "-q", git("branch", "--show-current").trim());
+      }
+      if (base === "intermediate upstream commit") {
+        advance();
+      }
+      fs.writeFileSync(path.join(linked, "src/app.ts"), "unreviewed work\n");
+      git("-C", linked, "commit", "-qam", "Local change");
+      git("worktree", "remove", linked);
+      git("branch", "-D", "topic");
+      const review = await finalReview(trees, linked, linked);
+      assert.deepEqual(review.full.files, [UNREADABLE_DIFF_MARKER]);
+      assert.equal(shouldSkipFinalPause(review, false, false), false);
+    });
+  }
 
   nodeIt("infers shell edits from the refreshed checkout, not the fetched files", async (t) => {
     const { repo, git, advance } = trackingWorktrees(t);

@@ -7,7 +7,7 @@ import { launchSchema, type Launch, type Escalation } from "./contracts.ts";
 import { recordPhase } from "./timing.ts";
 import { list, read, runDirectory } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
-import { trackedAdvance } from "./overseer-commits.ts";
+import { trackedAdvances } from "./overseer-commits.ts";
 import {
   captureSnapshot,
   cleanSnapshot,
@@ -267,11 +267,14 @@ class Checkout {
     if (branch === undefined || branch !== next.branch || commonGitDir === undefined) {
       return false;
     }
-    return (
-      previous.base === undefined &&
-      next.base === undefined &&
-      trackedAdvance(historyReader(commonGitDir, signal), head, next.head, branch)
-    );
+    if (previous.base !== undefined || next.base !== undefined) {
+      return false;
+    }
+    const advances = await trackedAdvances(historyReader(commonGitDir, signal), head, {
+      branch,
+      head: next.head,
+    });
+    return advances.has(next.head);
   }
 
   private get unchangedEntry(): boolean {
