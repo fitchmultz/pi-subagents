@@ -1,5 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -98,6 +99,35 @@ nodeTest("reviewer recognizes provider overflows but keeps throttling retryable"
       reason,
     );
   }
+});
+
+nodeTest("detached reviewer recognizes overflow without Pi helpers", () => {
+  const probe = `
+import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
+let blocked = false;
+registerHooks({
+  resolve(id, context, next) {
+    if (id === "@earendil-works/pi-ai") {
+      blocked = true;
+      throw new Error("No extension loader");
+    }
+    return next(id, context);
+  },
+});
+const { oversizedRequest } = await import("./src/agent/overseer-request.ts");
+assert.equal(await oversizedRequest("prompt is too long"), true);
+assert.ok(blocked, "native patterns unavailable");
+assert.equal(await oversizedRequest({ stopReason: "error", errorMessage: "prompt is too long" }), true);
+assert.equal(await oversizedRequest({
+  stopReason: "error",
+  diagnostics: [{ error: { code: "context_length_exceeded", message: "Bad request" } }],
+}), true);
+assert.equal(await oversizedRequest("ThrottlingException: Too many tokens"), false);
+`;
+  execFileSync(process.execPath, ["--input-type=module", "-e", probe], {
+    env: { ...process.env, PI_PACKAGE_DIR: import.meta.filename },
+  });
 });
 
 nodeTest("reviewer distinguishes diagnostic overflow and throttling codes", async () => {

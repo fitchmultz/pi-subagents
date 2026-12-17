@@ -79,8 +79,8 @@ export interface ReviewerPrompt {
   readonly tail: string;
 }
 
-const overflowFallback =
-  /\b(?:input is too long|request exceeds the maximum context length|prompt_too_long)\b/iu;
+const BASE_OVERFLOW =
+  /\b(?:(?:input|prompt)(?:[ _-]is)?[ _-]too[ _-]long|context[ _-]length[ _-]exceeded|(?:input|request) exceeds (?:the )?(?:maximum )?context (?:length|window)|maximum context length is \d+ tokens)\b/iu;
 
 interface OverflowAI {
   getOverflowPatterns: typeof getOverflowPatterns;
@@ -116,7 +116,7 @@ const transientError =
   /ThrottlingException|^(?:Throttling error|Service unavailable):|rate limit|too many requests/iu;
 
 function overflowText(ai: OverflowAI | undefined, reason: string, code = ""): boolean {
-  const patterns = [...(ai?.getOverflowPatterns() ?? []), overflowFallback];
+  const patterns = [...(ai?.getOverflowPatterns() ?? []), BASE_OVERFLOW];
   return (
     !transientError.test(reason) &&
     !transientError.test(code) &&
@@ -136,7 +136,7 @@ export async function oversizedRequest(failure: string | AssistantMessage): Prom
   }
   return (
     ai?.isContextOverflow(failure) === true ||
-    overflowFallback.test(reason) ||
+    BASE_OVERFLOW.test(reason) ||
     failure.diagnostics?.some(
       ({ error }) =>
         error !== undefined && overflowText(ai, error.message, String(error.code ?? "")),
