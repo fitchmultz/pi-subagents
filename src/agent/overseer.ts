@@ -291,14 +291,20 @@ function savedOwnerBaseline(
   }
 }
 
+function isRestoredWorkingSession(event: {
+  readonly type: "session_start";
+  readonly restoredFromWorkingSession?: boolean;
+}): boolean {
+  return event.restoredFromWorkingSession === true;
+}
+
 function initialGlobalEnabled(
   ctx: ExtensionContext,
   sessionId: string,
   event: SessionStartEvent,
 ): boolean | undefined {
   const agentDir = resolveAgentDir(ctx);
-  const restored =
-    "restoredFromWorkingSession" in event && event.restoredFromWorkingSession === true;
+  const restored = isRestoredWorkingSession(event);
   if (!restored && ["new", "fork"].includes(event.reason)) {
     return readGlobalOverseerEnabled(agentDir);
   }
