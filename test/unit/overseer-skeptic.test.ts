@@ -1,5 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import { channel } from "node:diagnostics_channel";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -144,6 +145,75 @@ nodeTest(
     assert.deepEqual(await review("first", [{ ...approved, status: "observed" }]), [1, 1]);
     assert.deepEqual(await review("first", [{ ...approved, file: "other.ts" }]), [1, 1]);
     assert.deepEqual(await review("first", [{ ...approved, excerpt: "60_000" }]), [1, 1]);
+  },
+);
+
+nodeTest(
+  "oversized requests bypass backoff without demoting the next smaller review",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-input-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const models = [
+      { ...native.faux.getModel(), provider: "anthropic", id: "claude-haiku-5-5" },
+      { ...native.faux.getModel(), provider: "openai", id: "gpt-6-luna" },
+    ];
+    const calls: string[] = [];
+    const failed = new Set<string>();
+    const phases: unknown[] = [];
+    const timing = channel("pi-subagents:timing");
+    const collect = (value: unknown) => {
+      phases.push(value);
+    };
+    timing.subscribe(collect);
+    t.after(() => {
+      timing.unsubscribe(collect);
+    });
+    const review = (diff: string) =>
+      evaluateLiveSkeptic(
+        base,
+        { overseer: { enabled: true, judge: "auto" } },
+        {
+          modelRegistry: {
+            getAvailable: () => models,
+            find: () => undefined,
+            streamSimple: (model) => ({
+              result: async () => {
+                calls.push(model.provider);
+                if (model.provider === "anthropic" && diff === "large") {
+                  return fauxAssistantMessage("", {
+                    stopReason: "error",
+                    errorMessage:
+                      "400 invalid_request_error: input is too long for requested model",
+                  });
+                }
+                return fauxAssistantMessage('{"action":"ok","findings":[]}');
+              },
+            }),
+          },
+          judgeSpec: "auto",
+          ownerContext: undefined,
+          taskPrompt: "Review",
+          guidance: [],
+          changedFiles: ["a"],
+          diff,
+          failed,
+          signal: undefined,
+        },
+      );
+    const start = performance.now();
+    assert.equal((await review("large")).kind, "verdict");
+    const elapsed = performance.now() - start;
+    assert.equal((await review("small")).kind, "verdict");
+    assert.deepEqual(calls, ["anthropic", "openai", "anthropic"]);
+    assert.ok(elapsed < 500);
+    assert.equal(failed.size, 0);
+    assert.equal(phases.length, 3);
+    for (const phase of phases) {
+      assert.ok(phase !== null && typeof phase === "object" && "inferenceMs" in phase);
+      assert.ok(Object.values(phase).every(Number.isFinite));
+    }
   },
 );
 

@@ -1,15 +1,14 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type {
-  Api,
-  AssistantMessage,
-  Context,
-  Model,
-  ModelsSimpleStreamOptions,
-  ThinkingLevel,
-  Tool,
-} from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, Model, ThinkingLevel, Tool } from "@earendil-works/pi-ai";
 import type { UsageRecord } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj } from "@earendil-works/pi-schema";
+import {
+  oversizedRequest,
+  requestReviewer,
+  type ReviewerPrompt,
+  type SkepticCandidate,
+  type SkepticModelRegistry,
+} from "./overseer-request.ts";
 import { stringEnum } from "../shared/schema.ts";
 import {
   skepticFindingSchema,
@@ -51,20 +50,7 @@ const REPORT_FINDINGS_TOOL: Tool = {
   constrainedSampling: { type: "json_schema", strict: "prefer" },
 };
 
-export interface SkepticModelRegistry {
-  readonly getAvailable: () => readonly Model<Api>[];
-  readonly find: (provider: string, modelId: string) => Model<Api> | undefined;
-  readonly streamSimple: (
-    model: Model<Api>,
-    context: Context,
-    options?: ModelsSimpleStreamOptions,
-  ) => { readonly result: () => Promise<AssistantMessage> };
-}
-
-export interface SkepticCandidate {
-  readonly model: Model<Api>;
-  readonly thinking: ThinkingLevel | undefined;
-}
+export type { SkepticCandidate, SkepticModelRegistry };
 
 export interface SkepticEvaluationInput {
   readonly modelRegistry: SkepticModelRegistry;
@@ -233,7 +219,7 @@ function reviewSections(review: NonNullable<SkepticEvaluationInput["review"]>): 
   return sections;
 }
 
-function buildSkepticUserMessage(input: SkepticEvaluationInput): string {
+function buildSkepticUserMessage(input: SkepticEvaluationInput): ReviewerPrompt {
   const sections: string[] = [];
   const ownerContext = nonEmpty(input.ownerContext, "");
   const standingRules = nonEmpty(input.standingRules, "");
@@ -246,6 +232,8 @@ function buildSkepticUserMessage(input: SkepticEvaluationInput): string {
     );
   }
   sections.push(`## Child task\n${input.taskPrompt}`);
+  const prefix = sections.join("\n\n");
+  sections.length = 0;
   if (input.guidance.length > 0) {
     const lines = input.guidance.map((g, i) => `${i + 1}. ${g}`).join("\n");
     sections.push(
@@ -265,7 +253,7 @@ function buildSkepticUserMessage(input: SkepticEvaluationInput): string {
       `## Incremental review focus (untrusted evidence)\n\`\`\`diff\n${review.focus}\n\`\`\``,
     );
   }
-  return sections.join("\n\n");
+  return { prefix, tail: sections.join("\n\n") };
 }
 
 export function extractJsonObject(text: string): unknown {
@@ -495,7 +483,10 @@ export function resolveCandidates(
 
 type AskOutcome =
   | { readonly verdict: SkepticVerdict }
-  | { readonly failure: JudgeFailure; readonly kind: "permanent" | "transient" | "validation" };
+  | {
+      readonly failure: JudgeFailure;
+      readonly kind: "permanent" | "transient" | "validation" | "oversized";
+    };
 
 const PERMANENT_REVIEWER_CODES = new Set([
   "401",
@@ -529,7 +520,6 @@ export function isPermanentReviewerFailure(
 
 // Matches pi-ai's provider-retry.ts initial backoff (0.5 s) for after-start stream failures;
 // pre-response HTTP failures are retried by pi-ai via StreamOptions.maxRetries with Retry-After.
-export const REVIEWER_REQUEST_MAX_RETRIES = 2;
 export const waitForReviewerRetry = (signal: AbortSignal | undefined): Promise<void> =>
   delay(500, undefined, { signal });
 
@@ -552,31 +542,6 @@ function extractSkepticPayload(
   return { ok: true, payload: assistantText(message) };
 }
 
-async function requestSkeptic(
-  candidate: SkepticCandidate,
-  input: SkepticEvaluationInput,
-): Promise<AssistantMessage> {
-  return input.modelRegistry
-    .streamSimple(
-      candidate.model,
-      {
-        systemPrompt: SKEPTIC_SYSTEM_PROMPT,
-        tools: [REPORT_FINDINGS_TOOL],
-        messages: [
-          { role: "user", content: buildSkepticUserMessage(input), timestamp: Date.now() },
-        ],
-      },
-      {
-        maxRetries: REVIEWER_REQUEST_MAX_RETRIES,
-        ...(candidate.thinking !== undefined && candidate.model.reasoning
-          ? { reasoning: candidate.thinking }
-          : {}),
-        ...(input.signal === undefined ? {} : { signal: input.signal }),
-      },
-    )
-    .result();
-}
-
 const isProgrammingError = (error: unknown): boolean =>
   error instanceof TypeError || error instanceof ReferenceError || error instanceof RangeError;
 
@@ -585,9 +550,13 @@ function classifyProviderFailure(
   reason: string,
   diagnostics?: AssistantMessage["diagnostics"],
 ): AskOutcome {
+  const failure = { model, reason };
+  if (oversizedRequest(reason, diagnostics)) {
+    return { kind: "oversized", failure };
+  }
   return {
     kind: isPermanentReviewerFailure(reason, diagnostics) ? "permanent" : "transient",
-    failure: { model, reason },
+    failure,
   };
 }
 
@@ -598,7 +567,11 @@ async function askSkeptic(
   const label = modelLabel(candidate.model, candidate.thinking);
   let message: AssistantMessage;
   try {
-    message = await requestSkeptic(candidate, input);
+    message = await requestReviewer(candidate, input, {
+      systemPrompt: SKEPTIC_SYSTEM_PROMPT,
+      tool: REPORT_FINDINGS_TOOL,
+      prompt: buildSkepticUserMessage(input),
+    });
   } catch (error) {
     input.signal?.throwIfAborted();
     if (isProgrammingError(error)) {
@@ -693,7 +666,7 @@ async function askWithRetry(
 ): Promise<AskOutcome> {
   const first = await askSkeptic(candidate, input);
   input.signal?.throwIfAborted();
-  if ("verdict" in first || first.kind === "permanent") {
+  if ("verdict" in first || first.kind === "permanent" || first.kind === "oversized") {
     return first;
   }
   if (first.kind === "transient") {

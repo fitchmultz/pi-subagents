@@ -64,7 +64,7 @@ interface CompletionVerdict {
   readonly writtenAt?: number | undefined;
 }
 
-interface ParentEvidence {
+export interface ParentEvidence {
   readonly checks: readonly VerificationCheck[];
   readonly otherVerification: readonly string[];
   readonly peers: readonly string[];
@@ -223,7 +223,7 @@ class EvidenceCollector {
     this.session = session;
   }
 
-  capture(): ParentEvidence {
+  collect(): void {
     for (const { sourceEntry, messages } of this.session.buildSessionProjection().entries) {
       this.order += 1;
       const [message] = messages;
@@ -239,6 +239,9 @@ class EvidenceCollector {
         this.compacted = true;
       }
     }
+  }
+
+  render(): ParentEvidence {
     return {
       checks: this.renderChecks(),
       otherVerification: this.other.toReversed().map((render) => render()),
@@ -431,5 +434,12 @@ class EvidenceCollector {
 
 /** Evidence is scoped to Pi's active, compaction-aware branch; it never feeds owner grounding. */
 export function captureParentEvidence(session: ParentSession): ParentEvidence {
-  return new EvidenceCollector(session).capture();
+  return prepareParentEvidence(session)();
+}
+
+// Keep watcher log reads live even when siblings share the same projection.
+export function prepareParentEvidence(session: ParentSession): () => ParentEvidence {
+  const collector = new EvidenceCollector(session);
+  collector.collect();
+  return () => collector.render();
 }

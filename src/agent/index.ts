@@ -441,6 +441,7 @@ class AgentRuntime {
     }
   }
   private async delegate(
+    toolCallId: string,
     input: DelegateInput,
     signal: AbortSignal | undefined,
     context: ExtensionContext,
@@ -452,10 +453,9 @@ class AgentRuntime {
       agentModules.cwd(),
     ]);
     const diagnostics: string[] = [];
-    this.overseer.syncLiveContext(context);
     return executeOwnerDelegate({
       base: this.base,
-      standby: this.standby,
+      standby: { runners: this.standby, id: toolCallId },
       shutdown: this.shutdown.signal,
       signal,
       ctx: this.ctx,
@@ -466,6 +466,7 @@ class AgentRuntime {
           signal: preparation,
           input,
           context,
+          captureOwner: () => this.overseer.syncLiveContext(context),
           standingRules: this.overseer.currentStandingRules,
           base: this.base,
           owner: this.owner,
@@ -530,7 +531,49 @@ class AgentRuntime {
         "subagent-notify",
       ]);
       this.overseer.register();
-      this.pi.on("session_tree", () => this.completion?.wake());
+      this.pi.on("session_tree", () => {
+        this.standby.close();
+        this.completion?.wake();
+      });
+      this.pi.on("session_start", () => this.standby.close());
+      this.pi.on("message_start", ({ message }) => {
+        if (message.role === "assistant") {
+          this.standby.close();
+        }
+      });
+      this.pi.on("message_update", ({ assistantMessageEvent: event }, ctx) => {
+        if (
+          event.type === "toolcall_start" ||
+          event.type === "toolcall_delta" ||
+          event.type === "toolcall_end"
+        ) {
+          const block =
+            event.type === "toolcall_end"
+              ? event.toolCall
+              : event.partial.content[event.contentIndex];
+          this.standby.update(
+            event.contentIndex,
+            block?.type === "toolCall" && block.name === "delegate" ? block.id : undefined,
+            ctx.signal,
+          );
+        }
+      });
+      this.pi.on("message_end", ({ message }) => {
+        if (message.role === "assistant") {
+          if (message.stopReason === "aborted" || message.stopReason === "error") {
+            this.standby.close();
+          } else {
+            this.standby.retain(
+              new Set(
+                message.content.flatMap((block) =>
+                  block.type === "toolCall" && block.name === "delegate" ? [block.id] : [],
+                ),
+              ),
+            );
+          }
+        }
+      });
+      this.pi.on("agent_end", () => this.standby.close());
       registerAgentsCommand(this.pi, async () => {
         if (this.attachment.kind === "deferred" && !this.stopping) {
           await this.awaitAttachment().catch(() => {
@@ -542,6 +585,7 @@ class AgentRuntime {
         return this.completion?.getObserver();
       });
       this.pi.on("tool_execution_end", (event) => {
+        this.standby.discard(event.toolCallId);
         if (
           this.ctx?.mode === "tui" &&
           (event.toolName === "delegate" || event.toolName === "agent_runs")
@@ -560,6 +604,7 @@ class AgentRuntime {
     );
     this.pi.on("session_start", (event, context) => this.start(context, event));
     this.pi.on("turn_end", (event, context) => {
+      this.standby.close();
       if (
         this.attachment.kind === "attached" &&
         this.settleRun?.(
@@ -608,7 +653,7 @@ class AgentRuntime {
     }
     registerAgentTools(this.pi, {
       child: this.child,
-      executeDelegate: (...args) => this.delegate(args[1], args[2], args[4]),
+      executeDelegate: (...args) => this.delegate(args[0], args[1], args[2], args[4]),
       executeRuns: (...args) => this.runs(args[1], args[2], args[4]),
       ...(this.child || this.compactCards === undefined
         ? {}

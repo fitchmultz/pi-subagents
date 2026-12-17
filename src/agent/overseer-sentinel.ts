@@ -22,16 +22,17 @@ import {
 } from "./contracts.ts";
 import { executionCwd } from "./cwd.ts";
 import { unwrapCommandTokens } from "./overseer-bash-wrappers.ts";
-import type { TreeDelta } from "./overseer-diff.ts";
 import {
   ESCALATION_EXCERPT_CHARS,
   ReviewWorktrees,
+  materializeTurn,
   mutates,
   nestedDirectoryChange,
   reportedDelta,
   shouldRunSkeptic,
   shouldSkipFinalPause,
   unchangedRejection,
+  unavailableReason,
   skepticEvidence,
   type WorktreeReview,
 } from "./overseer-worktree.ts";
@@ -43,6 +44,7 @@ import {
   ToolErrorWindow,
   turnToolCalls,
 } from "./overseer-evidence.ts";
+import { recordPhase } from "./timing.ts";
 import { checkpointGuidance, type CheckpointCorrection } from "./overseer-guidance.ts";
 import { EscalationPause, type EscalationAnswer, type SteerCommand } from "./overseer-pause.ts";
 import {
@@ -202,18 +204,6 @@ function appendOverseerNote(base: string, note: OverseerNote): void {
   notifyInventory(base, note.runId);
 }
 
-const shouldTriggerShapeCheck = (state: RunSentinelState, delta: TreeDelta): boolean =>
-  !state.shapeChecked && !delta.unreadable && delta.files.length > 0;
-
-function reviewContext(base: string, launch: Launch) {
-  const { ownerContext, standingRules } = readLiveOverseerContext(base) ?? launch;
-  return { ownerContext, standingRules };
-}
-
-function unavailableReason(delta: TreeDelta): string {
-  return delta.truncated === true ? "patch exceeds 64 MiB" : "git snapshot unreadable or pruned";
-}
-
 function structuralTurnPayload(
   current: RunSentinelState,
   review: WorktreeReview,
@@ -228,7 +218,7 @@ function structuralTurnPayload(
       summary: `Working-tree diff is unavailable (${unavailableReason(delta)}); inspect changes before continuing.`,
     };
   }
-  if (!shouldTriggerShapeCheck(current, delta)) {
+  if (current.shapeChecked || delta.files.length === 0) {
     return undefined;
   }
   const plural = delta.files.length === 1 ? "" : "s";
@@ -483,6 +473,7 @@ export class OverseerSentinel {
     }
     // A reviewer call or a parent pause can leave ample time for other writers.
     current.worktrees.invalidateFinal();
+    const started = performance.now();
     const { changedFiles, diff, focus, sharedScope } = await skepticEvidence(
       this.options.base,
       launch,
@@ -493,11 +484,14 @@ export class OverseerSentinel {
       baseline: this.options.activeRunBaseline(),
       admittedCorrections: current.admittedCorrections,
     });
+    const { ownerContext, standingRules } = readLiveOverseerContext(this.options.base) ?? launch;
+    recordPhase("evidence", started);
     const outcome = await evaluateLiveSkeptic(this.options.base, launch, {
       modelRegistry: ctx.modelRegistry,
       recordUsage: overseerUsageRecorder(pi),
       judgeSpec: live.judge,
-      ...reviewContext(this.options.base, launch),
+      ownerContext,
+      standingRules,
       taskPrompt: launch.prompt,
       guidance,
       changedFiles,
@@ -555,16 +549,18 @@ export class OverseerSentinel {
   private async checkTurnDelta(
     launch: Launch,
     session: SkepticSession,
-    review: WorktreeReview,
+    summary: WorktreeReview,
   ): Promise<void> {
-    const delta = review.focus;
-    if (launch.readOnly === true || delta.files.length === 0) {
+    if (launch.readOnly === true) {
+      return;
+    }
+    const checkpoints = this.structuralCheckpointsEnabled(launch);
+    const review = await materializeTurn(summary, checkpoints);
+    if (!review) {
       return;
     }
     const current = this.ensureState(launch);
-    const structural = this.structuralCheckpointsEnabled(launch)
-      ? structuralTurnPayload(current, review)
-      : undefined;
+    const structural = checkpoints ? structuralTurnPayload(current, review) : undefined;
     if (structural !== undefined) {
       await this.pauseForParent(launch, structural, review);
       return;

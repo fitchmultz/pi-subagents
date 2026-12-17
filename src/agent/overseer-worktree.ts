@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import type { ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { launchSchema, type Launch, type Escalation } from "./contracts.ts";
+import { recordPhase } from "./timing.ts";
 import { list, read, runDirectory } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
 import {
@@ -65,6 +66,10 @@ export function nestedDirectoryChange(event: TurnEndEvent): boolean {
   );
 }
 
+export function unavailableReason(delta: TreeDelta): string {
+  return delta.truncated === true ? "patch exceeds 64 MiB" : "git snapshot unreadable or pruned";
+}
+
 export function unchangedRejection({ checkout, snapshot }: WorktreeReview): boolean {
   return checkout.rejectedTree !== undefined && checkout.rejectedTree === snapshot.tree;
 }
@@ -82,8 +87,12 @@ function alreadyJudged(review: WorktreeReview, final: boolean): boolean {
 }
 
 export function shouldRunSkeptic(review: WorktreeReview, final: boolean): boolean {
+  return (review.full.diff !== "" || review.focus.diff !== "") && checkpointDue(review, final);
+}
+
+function checkpointDue(review: WorktreeReview, final: boolean): boolean {
   const { full, focus, checkout } = review;
-  if (full.unreadable || (full.diff === "" && focus.diff === "") || focus.unreadable) {
+  if (full.unreadable || focus.unreadable) {
     return false;
   }
   if (alreadyJudged(review, final)) {
@@ -335,17 +344,47 @@ export function shouldSkipFinalPause(
   return !structuralCheckpoints;
 }
 
-async function reviewDeltas(checkout: Checkout, signal: AbortSignal, paths?: readonly string[]) {
+async function reviewDeltas(
+  checkout: Checkout,
+  signal: AbortSignal,
+  paths?: readonly string[],
+  deferPatch = false,
+) {
+  const start = performance.now();
   const { snapshot, top, seen, intended } = checkout;
   const options = {
     signal,
     excerptLimit: ESCALATION_EXCERPT_CHARS,
+    deferPatch,
     ...(paths === undefined ? {} : { paths }),
   };
-  const focus = await diffSnapshots(top, seen, snapshot, options);
-  const full =
-    seen.tree === intended.tree ? focus : await diffSnapshots(top, intended, snapshot, options);
+  const pending = diffSnapshots(top, seen, snapshot, options);
+  const [focus, full] = await Promise.all([
+    pending,
+    seen.tree === intended.tree ? pending : diffSnapshots(top, intended, snapshot, options),
+  ]);
+  recordPhase("diff", start);
   return { full, focus };
+}
+
+// Structural checks must still see unreadable patches, including a huge
+// single-line change with tiny numstat. Other turns only need paths and churn.
+export async function materializeTurn(
+  review: WorktreeReview,
+  structural: boolean,
+): Promise<WorktreeReview | undefined> {
+  const { focus, full } = review;
+  if (focus.files.length === 0 || (!structural && !checkpointDue(review, false))) {
+    return;
+  }
+  const start = performance.now();
+  const focusPatch = focus.materialize?.() ?? focus;
+  const [incremental, intendedChange] = await Promise.all([
+    focusPatch,
+    focus === full ? focusPatch : (full.materialize?.() ?? full),
+  ]);
+  recordPhase("diff", start);
+  return { ...review, full: intendedChange, focus: incremental };
 }
 
 export type SharedScope =
@@ -472,9 +511,9 @@ export class ReviewWorktrees {
     }
   }
 
-  private async review(checkout: Checkout): Promise<WorktreeReview> {
+  private async review(checkout: Checkout, deferPatch = false): Promise<WorktreeReview> {
     const { snapshot, top } = checkout;
-    const { full, focus } = await reviewDeltas(checkout, this.signal);
+    const { full, focus } = await reviewDeltas(checkout, this.signal, undefined, deferPatch);
     const base =
       snapshot.base === undefined
         ? "since entry; PR base unknown"
@@ -483,9 +522,9 @@ export class ReviewWorktrees {
   }
 
   /** A tool-error pause inspects only the active checkout, leaving the rest queued. */
-  async reviewActive(cwd: string): Promise<WorktreeReview> {
+  async reviewActive(cwd: string, deferPatch = false): Promise<WorktreeReview> {
     const active = await this.select(cwd);
-    const review = await this.review(active);
+    const review = await this.review(active, deferPatch);
     if (this.active !== undefined) {
       this.departed.delete(this.active.key);
     }
@@ -496,13 +535,13 @@ export class ReviewWorktrees {
     if (cwd === undefined) {
       return [];
     }
-    const active = await this.reviewActive(cwd);
+    const active = await this.reviewActive(cwd, true);
     active.checkout.touched = true;
     const reviews = [active];
     for (const key of this.departed) {
       const checkout = this.checkouts.get(key);
       if (checkout !== undefined) {
-        reviews.push(await this.review(checkout));
+        reviews.push(await this.review(checkout, true));
       }
       this.departed.delete(key);
     }

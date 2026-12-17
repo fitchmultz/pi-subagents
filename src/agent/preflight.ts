@@ -107,7 +107,7 @@ export async function preflight(
   const { cwd, agentDir, sdk, entry, trusted } = target;
   const env = childEnvironment(target);
   const candidate =
-    choice.kind === "headless" ? undefined : RunnerPreparation.validate(signal, cwd, env);
+    choice.kind === "headless" ? undefined : await RunnerPreparation.validate(signal, cwd, env);
   const worker =
     candidate ??
     fork(resolveRuntimeModulePath(import.meta.url, "./preflight"), {

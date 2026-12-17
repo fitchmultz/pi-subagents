@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getDeferredBranch } from "../shared/session-entries.ts";
+import { getDeferredBranch, getDeferredEntry } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
 import { evidenceExcerpt } from "./overseer-parent-prompt-budget.ts";
 
@@ -234,6 +234,44 @@ export function captureOwnerBranchContext(
     builder.visit(entry);
   }
   return builder.build();
+}
+
+type Manager = ExtensionContext["sessionManager"];
+
+// Pi's append-only projection changes with the active leaf. A reload can keep
+// both IDs but replaces the underlying journal entries, so check identity too.
+export class BranchCache<T> {
+  private snapshot:
+    | {
+        manager: Manager;
+        session: string;
+        leaf: string | null;
+        entry: ReturnType<Manager["getEntry"]>;
+        value: T;
+      }
+    | undefined;
+
+  read(manager: Manager, capture: (session: Manager) => T): T {
+    const session = manager.getSessionId();
+    const leaf = manager.getLeafId();
+    const entry = leaf === null ? undefined : getDeferredEntry(manager, leaf);
+    const previous = this.snapshot;
+    if (
+      previous?.manager === manager &&
+      previous.session === session &&
+      previous.leaf === leaf &&
+      previous.entry === entry
+    ) {
+      return previous.value;
+    }
+    const value = capture(manager);
+    this.snapshot = { manager, session, leaf, entry, value };
+    return value;
+  }
+
+  clear(): void {
+    this.snapshot = undefined;
+  }
 }
 
 /** Captures chronological owner conversation text from the parent session branch for child reviewers. */

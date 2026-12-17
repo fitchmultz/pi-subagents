@@ -5,10 +5,13 @@ import * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
+import { fauxAssistantMessage, fauxToolCall, fauxProvider } from "@earendil-works/pi-ai";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
 import { generation, parkedAuthority } from "../../src/agent/generation.ts";
-import { runtimeEntry } from "../../src/agent/host.ts";
+import { packageRoot, runtimeEntry } from "../../src/agent/host.ts";
+import { RunnerStandby, RunnerPreparation } from "../../src/agent/actor-spawn.ts";
+import { preflight } from "../../src/agent/preflight.ts";
 import { prepareLaunch } from "../../src/agent/launch.ts";
 import { actor } from "../../src/agent/process.ts";
 import { executeOwnerDelegate } from "../../src/agent/run-controls.ts";
@@ -18,8 +21,92 @@ import { json, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { dead, until } from "../support/single-agent-runtime.ts";
 
+nodeTest("preflight validates the exact joined SDK worker without another fork", async (t) => {
+  const cwd = text(process.env.HOME);
+  const agentDir = path.join(cwd, "joined-agent");
+  const marker = path.join(agentDir, "pid");
+  fs.mkdirSync(path.join(agentDir, "extensions"), { recursive: true });
+  fs.writeFileSync(
+    path.join(agentDir, "extensions", "probe.js"),
+    `
+    import fs from "node:fs";
+    import { fauxProvider } from "@earendil-works/pi-ai";
+    export default function probe(pi){
+      const model=fauxProvider();
+      pi.registerProvider(model.provider);
+      fs.writeFileSync(${JSON.stringify(marker)},String(process.pid));
+    }`,
+  );
+  const target = {
+    cwd,
+    agentDir,
+    sdk: packageRoot(),
+    owner: "joined",
+    trusted: true,
+    entry: runtimeEntry(),
+  };
+  const fork = t.mock.method(childProcess, "fork");
+  syncBuiltinESMExports();
+  const runners = new RunnerStandby();
+  const signal = new AbortController().signal;
+  try {
+    runners.update(0, "joined", signal);
+    const worker = fork.mock.calls[0]?.result;
+    assert.ok(worker?.pid !== undefined);
+    {
+      using preparation = new RunnerPreparation(signal, { runners, id: "joined" });
+      await RunnerPreparation.join(preparation.signal, target);
+      assert.equal(fs.existsSync(marker), false);
+      const model = fauxProvider().getModel();
+      await preflight(
+        target,
+        { kind: "native", input: { model: `${model.provider}/${model.id}` }, thinking: "low" },
+        preparation.signal,
+      );
+      assert.equal(fs.readFileSync(marker, "utf8"), String(worker.pid));
+      assert.equal(fork.mock.calls.length, 1);
+    }
+    await until(
+      () => worker.exitCode !== null || worker.signalCode !== null,
+      "unpublished validating runner exited",
+    );
+  } finally {
+    runners.close();
+    for (const { result } of fork.mock.calls) {
+      if (result?.exitCode === null && result.signalCode === null) {
+        result.kill();
+      }
+    }
+    fork.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+nodeTest("a waiting delegate keeps the host alive until SDK readiness", () => {
+  const spawnModule = new URL("../../src/agent/actor-spawn.ts", import.meta.url);
+  const hostModule = new URL("../../src/agent/host.ts", import.meta.url);
+  const probe = childProcess.execFileSync(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `
+    import {RunnerStandby,childEnvironment} from ${JSON.stringify(spawnModule.href)};
+    import {packageRoot} from ${JSON.stringify(hostModule.href)};
+    const pool=new RunnerStandby();
+    pool.update(0,"call");
+    const child=await pool.take("call",new AbortController().signal,process.cwd(),childEnvironment({sdk:packageRoot(),agentDir:process.env.HOME,owner:"probe"}));
+    child.disconnect();
+    console.log(child.pid);
+  `,
+    ],
+    { encoding: "utf8" },
+  );
+  assert.match(probe.trim(), /^\d+$/u);
+});
+
 nodeTest(
-  "a standby binds one launch only, then shutdown retires its unassigned replacement",
+  "streaming joins one SDK worker per delegate; cancellation and shutdown retire only unassigned workers",
   async (t) => {
     const cwd = text(process.env.HOME);
     const agentDir = getPiAgentDir();
@@ -41,6 +128,7 @@ export default function fixture(pi) {
     );
     t.after(() => fs.rmSync(file, { force: true }));
     const workers: ChildProcess[] = [];
+    const ready = new Set<ChildProcess>();
     const fork = childProcess.fork;
     const observed = t.mock.method(
       childProcess,
@@ -48,9 +136,10 @@ export default function fixture(pi) {
       (entry: string | URL, args: readonly string[], options: ForkOptions) => {
         const child = fork(entry, args, options);
         if (args.includes("--standby")) {
+          workers.push(child);
           child.once("message", (message: unknown) => {
             if (message === "ready") {
-              workers.push(child);
+              ready.add(child);
             }
           });
         }
@@ -74,35 +163,90 @@ export default function fixture(pi) {
     try {
       const delegate = native.session.agent.state.tools.find((entry) => entry.name === "delegate");
       assert.ok(delegate);
-      // Non-delegating sessions pay zero standby RSS; the first delegation warms a spare for follow-ups.
+      const update = async (names: string[], index: number, id = String(index)) => {
+        const partial = fauxAssistantMessage(
+          names.map((name, i) => fauxToolCall(name, {}, { id: i === index ? id : String(i) })),
+        );
+        await native.session.extensionRunner.emit({
+          type: "message_update",
+          message: partial,
+          assistantMessageEvent: { type: "toolcall_start", partial, contentIndex: index },
+        });
+      };
+      await update(["read"], 0);
       assert.equal(workers.length, 0);
-      const firstReceipt = await delegate.execute("cold", { prompt: "First", readOnly: true });
-      const firstId = text(json(textAt(firstReceipt.content)).id);
+      await update(["delegate"], 0, "idle");
+      const idle = workers[0];
+      assert.ok(idle);
+      await until(() => ready.has(idle), "unassigned SDK ready");
+      assert.equal(fs.existsSync(marker), false);
+      await native.session.extensionRunner.emit({
+        type: "session_tree",
+        newLeafId: null,
+        oldLeafId: null,
+      });
       await until(
-        () => fs.existsSync(path.join(base, firstId, "result.json")),
-        "initial cold completion",
+        () => idle.exitCode !== null || idle.signalCode !== null,
+        "branch change retired worker",
       );
-      await until(() => workers.length === 1, "unassigned SDK worker ready after first delegation");
-      fs.rmSync(marker, { force: true });
-      const receipt = await delegate.execute("warm", { prompt: "Start", readOnly: true });
-      const id = text(json(textAt(receipt.content)).id);
-      const current = actor(base, launchAt(base, id, owner));
-      assert.ok(current);
-      assert.equal(current.pid, workers[0]?.pid);
+      workers.shift();
+      ready.clear();
+      const names = ["delegate", "delegate", "delegate"];
+      for (const index of [0, 0, 1, 2]) {
+        await update(names, index);
+      }
+      assert.equal(workers.length, 3);
+      assert.equal(ready.size, 0);
+      assert.equal(fs.existsSync(marker), false);
+      const receipts = await Promise.all(
+        names.map((_, index) =>
+          delegate.execute(String(index), { prompt: "Start", readOnly: true }),
+        ),
+      );
+      const ids = receipts.map((receipt) => text(json(textAt(receipt.content)).id));
+      const pids = ids.map((id) => actor(base, launchAt(base, id, owner))?.pid);
+      assert.equal(new Set(pids).size, 3);
+      assert.deepEqual(
+        pids,
+        workers.map((worker) => worker.pid),
+      );
       await until(
-        () => fs.existsSync(path.join(base, id, "result.json")),
-        "assigned native completion",
+        () => ids.every((id) => fs.existsSync(path.join(base, id, "result.json"))),
+        "all native completions",
       );
-      assert.equal(
-        json(fs.readFileSync(path.join(base, id, "result.json"), "utf8")).status,
-        "completed",
+      for (const id of ids) {
+        assert.equal(
+          json(fs.readFileSync(path.join(base, id, "result.json"), "utf8")).status,
+          "completed",
+        );
+      }
+      assert.deepEqual(
+        fs.readFileSync(marker, "utf8").trim().split("\n").toSorted(),
+        pids.map((pid) => JSON.stringify([pid, fs.realpathSync(cwd), agentDir, owner])).toSorted(),
       );
-      await until(() => workers.length === 2, "standby replenished");
-      assert.notEqual(workers[1]?.pid, current.pid);
-      assert.equal(
-        fs.readFileSync(marker, "utf8").trim(),
-        JSON.stringify([current.pid, fs.realpathSync(cwd), agentDir, owner]),
+      const cold = await delegate.execute("0", { prompt: "Cold", readOnly: true });
+      const coldId = text(json(textAt(cold.content)).id);
+      await until(() => fs.existsSync(path.join(base, coldId, "result.json")), "cold completion");
+      assert.ok(!pids.includes(actor(base, launchAt(base, coldId, owner))?.pid));
+      assert.equal(workers.length, 3);
+      await update(["delegate"], 0, "replaced");
+      await update(["bash"], 0, "other");
+      await update(["delegate"], 0, "aborted");
+      await native.session.extensionRunner.emitMessageEnd({
+        type: "message_end",
+        message: fauxAssistantMessage("", { stopReason: "aborted" }),
+      });
+      await update(["delegate"], 0, "unexecuted");
+      await native.session.extensionRunner.emit({ type: "agent_end", messages: [] });
+      assert.equal(workers.length, 6);
+      await until(
+        () =>
+          workers.slice(3).every((child) => child.exitCode !== null || child.signalCode !== null),
+        "unused workers exited before shutdown",
       );
+      await update(["delegate"], 0, "shutdown");
+      assert.equal(workers.length, 7);
+      assert.equal(fs.readFileSync(marker, "utf8").trim().split("\n").length, 4);
     } finally {
       await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
       await native.dispose();
