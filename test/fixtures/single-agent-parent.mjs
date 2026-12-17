@@ -95,7 +95,10 @@ const exposureCases = {
   },
 };
 const exposure = exposureCases[phase];
-const gate = phase === "early-guidance" || phase.startsWith("startup-death");
+const gate =
+  phase === "early-guidance" ||
+  phase === "stop-before-admission" ||
+  phase.startsWith("startup-death");
 const gateFile = path.join(root, "startup-gate.mjs");
 if (gate) {
   fs.writeFileSync(
@@ -5772,8 +5775,8 @@ try {
       }),
     );
   } else if (phase === "stop-before-admission") {
-    // The Run command is durable while the actor is still booting; the token-matching
-    // Stop lands before the actor's first admission pass, so one batch admits both.
+    // Hold session_start until Run and the matching Stop are both durable.
+    // Otherwise the actor can start the prompt before the parent queues Stop.
     const launched = await call(
       "delegate",
       { prompt: "HOLD:stop-batch", model: "single-agent-fixture/literal-model" },
@@ -5782,7 +5785,14 @@ try {
     const id = runDetails(launched).id;
     const launch = readValidated(LaunchSchema, path.join(runDir(id), "launch.json"));
     const actor = readActorIdentity(runDir(id));
-    enqueue(path.dirname(runDir(id)), launch, { action: "stop", actorToken: actor.token });
+    try {
+      const entered = path.join(root, "entered");
+      await until(() => fs.existsSync(entered), "native session_start entered");
+      assert.equal(Number(fs.readFileSync(entered)), actor.pid);
+      enqueue(path.dirname(runDir(id)), launch, { action: "stop", actorToken: actor.token });
+    } finally {
+      fs.writeFileSync(path.join(root, "release-gate"), "");
+    }
     const stopped = runDetails(await settled(id, "Stop fences the batched run before its prompt"));
     assert.ok(stopped.result !== undefined, "the stopped run publishes a result");
     assert.equal(stopped.result.status, "stopped");
