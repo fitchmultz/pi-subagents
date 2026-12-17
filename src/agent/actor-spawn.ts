@@ -293,7 +293,7 @@ export class RunnerPreparation {
     preparations.set(this.signal, this);
   }
 
-  private take(cwd: string, env: NodeJS.ProcessEnv) {
+  #take(cwd: string, env: NodeJS.ProcessEnv) {
     return this.standby?.runners.take(this.standby.id, this.signal, cwd, env);
   }
 
@@ -305,7 +305,7 @@ export class RunnerPreparation {
   ): Promise<void> {
     const preparation = signal && preparations.get(signal);
     if (preparation?.standby && !preparation.worker) {
-      preparation.worker = await preparation.take(target.cwd, childEnvironment(target));
+      preparation.worker = await preparation.#take(target.cwd, childEnvironment(target));
     }
   }
 
@@ -325,7 +325,7 @@ export class RunnerPreparation {
     if (!preparation) {
       return undefined;
     }
-    preparation.worker ??= await preparation.take(cwd, env);
+    preparation.worker ??= await preparation.#take(cwd, env);
     preparation.signal.throwIfAborted();
     preparation.worker ??= forkRunner(cwd, env);
     return preparation.worker;

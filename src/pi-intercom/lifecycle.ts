@@ -121,11 +121,7 @@ export class IntercomLifecycle {
       result?: { readonly cwd?: unknown; readonly error?: unknown };
     } = { sessionManager: ctx.sessionManager };
     this.pi.events.emit("pi-change-working-dir:resolve-execution-cwd", request);
-    if (
-      request.result?.error === undefined &&
-      typeof request.result?.cwd === "string" &&
-      safeLabel(request.result.cwd)
-    ) {
+    if (request.result?.error === undefined && safeLabel(request.result?.cwd)) {
       return request.result.cwd;
     }
     return ctx.cwd;
@@ -168,10 +164,7 @@ export class IntercomLifecycle {
       if (
         !isContextTarget(request.target) ||
         !this.matches(request.target) ||
-        !(
-          request.revision === null ||
-          (typeof request.revision === "string" && safeLabel(request.revision))
-        )
+        !(request.revision === null || safeLabel(request.revision))
       ) {
         request.respond({ error: "context_changed" });
         return;

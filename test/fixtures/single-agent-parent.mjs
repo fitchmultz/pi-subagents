@@ -2282,7 +2282,9 @@ try {
     );
     console.log("post-admission command I/O:", JSON.stringify(counters));
     assert.deepEqual(counters, { opens: 0, bytes: 0 });
-    receipts.forEach((file, index) => assert.deepEqual(fs.readFileSync(file), frozen[index]));
+    receipts.forEach((file, index) => {
+      assert.deepEqual(fs.readFileSync(file), frozen[index]);
+    });
     assert.deepEqual(
       requests().map((request) => request.prompt),
       ["POLL_LITERAL"],
@@ -4665,9 +4667,9 @@ try {
         runDetails(continued).output?.text ?? "",
         "CHILD_LITERAL_RESULT:REPAIRED_CWD_LITERAL",
       );
-      names.forEach((name, index) =>
-        assert.deepEqual(fs.readFileSync(path.join(runDir(id), name)), frozen[index]),
-      );
+      names.forEach((name, index) => {
+        assert.deepEqual(fs.readFileSync(path.join(runDir(id), name)), frozen[index]);
+      });
       const rename = fs.renameSync;
       let faults = 0;
       fs.renameSync = (source, destination) => {
@@ -4740,9 +4742,9 @@ try {
       assert.equal(requests().filter((r) => r.prompt === "HOLD:publication").length, 1);
       assert.equal(requests().filter((r) => r.prompt === "PUBLICATION_RETRY_LITERAL").length, 1);
       assert.equal(requestFor("PUBLICATION_RETRY_LITERAL").pid, ready.pid);
-      names.forEach((name, index) =>
-        assert.deepEqual(fs.readFileSync(path.join(runDir(orphan.id), name)), originalBytes[index]),
-      );
+      names.forEach((name, index) => {
+        assert.deepEqual(fs.readFileSync(path.join(runDir(orphan.id), name)), originalBytes[index]);
+      });
     }
   } else if (phase === "delegate-read-only") {
     const target = path.join(cwd, "scope-target");
@@ -6287,9 +6289,9 @@ try {
         ],
         "each distinct accepted invocation executes exactly once; rejected intent executes only after explicit retry",
       );
-      names.forEach((name, index) =>
-        assert.deepEqual(fs.readFileSync(path.join(runDir(first), name)), frozen[index]),
-      );
+      names.forEach((name, index) => {
+        assert.deepEqual(fs.readFileSync(path.join(runDir(first), name)), frozen[index]);
+      });
       const physical = fs
         .readFileSync(runDetails(initial).sessionFile ?? "", "utf8")
         .trim()
@@ -6562,9 +6564,9 @@ try {
       "completed",
       "old Stop must not mark successor stopped",
     );
-    ["launch.json", "result.json", "output.txt"].forEach((name, index) =>
-      assert.deepEqual(fs.readFileSync(path.join(runDir(id), name)), frozen[index]),
-    );
+    ["launch.json", "result.json", "output.txt"].forEach((name, index) => {
+      assert.deepEqual(fs.readFileSync(path.join(runDir(id), name)), frozen[index]);
+    });
     globalThis.setTimeout = originalTimeout;
   } else if (exposure !== undefined) {
     const launched = await call(

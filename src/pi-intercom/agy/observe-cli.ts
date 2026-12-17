@@ -177,7 +177,7 @@ function resolveFlagOwner(owner: string): ResolvedObserverTarget {
 
 function resolveFlagConversation(conversationId: string): ResolvedObserverTarget {
   if (!isValidConversationId(conversationId)) {
-    throw new Error(`Invalid Antigravity conversation ID: ${String(conversationId)}`);
+    throw new Error(`Invalid Antigravity conversation ID: ${conversationId}`);
   }
   return { conversationId, source: "flag" };
 }

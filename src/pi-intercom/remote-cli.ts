@@ -156,13 +156,7 @@ function senderOf(from: unknown): RemoteMessage["from"] | undefined {
     return undefined;
   }
   const { id, name, cwd } = from;
-  return safeLabel(id) &&
-    typeof name === "string" &&
-    typeof cwd === "string" &&
-    safeLabel(name) &&
-    safeLabel(cwd)
-    ? { id, name, cwd }
-    : undefined;
+  return safeLabel(id) && safeLabel(name) && safeLabel(cwd) ? { id, name, cwd } : undefined;
 }
 
 function parseMessage(request: RemoteRequest, input: Input): RemoteMessage {

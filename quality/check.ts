@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isRecord } from "../src/shared/unknown.ts";
 import { checkConfiguration, checkCompiler, readJson } from "./configuration.ts";
-import { checkDirectives } from "./directives.ts";
+import { checkDirectiveFiles, checkDirectives } from "./directives.ts";
 import {
   inventory,
   sourcePattern,
@@ -43,12 +43,12 @@ export function checkQuality(root: string): void {
       `Required acceptance command ${name} or its scope changed`,
     );
   }
-  for (const file of files.filter((name) => sourcePattern.test(name))) {
+  const sources = files.filter((name) => sourcePattern.test(name));
+  checkDirectiveFiles(sources);
+  for (const file of sources) {
     checkDirectives(file, readFileSync(join(root, file), "utf8"));
   }
-  console.log(
-    `Quality policy: ${files.filter((file) => sourcePattern.test(file)).length} maintained source files covered.`,
-  );
+  console.log(`Quality policy: ${sources.length} maintained source files covered.`);
 }
 
 if (import.meta.main) {

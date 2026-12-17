@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test as nodeTest } from "node:test";
 import { checkCompiler, checkConfiguration, readJson } from "../../quality/configuration.ts";
-import { checkDirectives } from "../../quality/directives.ts";
+import { checkDirectiveFiles, checkDirectives } from "../../quality/directives.ts";
+import { inventory } from "../../quality/inventory.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
 
 const root = join(import.meta.dirname, "../..");
@@ -25,6 +26,10 @@ nodeTest("source configuration requires reviewed compiler projects and formatter
     `// Local formatting settings\n${JSON.stringify({ ...formatter, printWidth: 90 })}`,
   );
   checkConfiguration(directory, files);
+  assert.throws(
+    () => checkConfiguration(directory, [...files, "oxlint-suppressions.json"]),
+    /Bulk lint suppressions/,
+  );
   assert.throws(
     () => checkConfiguration(directory, [...files, "tools/oxlint.config.ts"]),
     /nested configuration/,
@@ -48,6 +53,8 @@ nodeTest("the compiler checker rejects individual strict-family downgrades", () 
   checkCompiler(config);
   for (const flag of [
     "strict",
+    "noUnusedLocals",
+    "noUnusedParameters",
     "checkJs",
     "noUncheckedIndexedAccess",
     "exactOptionalPropertyTypes",
@@ -68,6 +75,12 @@ nodeTest(
   () => {
     const file = "src/agent/host.ts";
     const source = readFileSync(join(root, file), "utf8");
+    const files = inventory(root);
+    checkDirectiveFiles(files);
+    assert.throws(
+      () => checkDirectiveFiles(files.filter((name) => name !== file)),
+      /stale exception file/,
+    );
     checkDirectives(file, source);
     assert.throws(() => checkDirectives("src/copied.ts", source), /unauthorized directive/);
     const directive = source.split("\n").find((line) => line.includes("oxlint-disable-next-line"));
@@ -103,13 +116,19 @@ nodeTest(
     checkDirectives("src/example.ts", 'export const example = "// oxlint-disable no-debugger";');
     for (const directive of [
       "// oxlint-disable no-debugger",
+      "// oxlint-disable-next-line no-debugger no-void -- QX-003: more than one rule",
       "/* eslint-disable no-debugger */",
       "// @ts-ignore",
       "// @ts-nocheck",
+      "/// @TS-NOCHECK",
+      "// @ts-ignore123",
+      "/*\n * @ts-ignore */",
+      "//// @ts-expect-error: unexpected debugger",
       "// prettier-ignore",
       "// oxlint-disable-next-line no-debugger -- QX-999: unauthorized",
     ]) {
       assert.throws(() => checkDirectives("src/example.ts", directive + "\ndebugger;"));
+      assert.throws(() => checkDirectives("scripts/example.mjs", directive + "\ndebugger;"));
     }
   },
 );
@@ -118,6 +137,7 @@ nodeTest("negative type tests require explained compiler-checked expectations", 
   const source =
     '// @ts-expect-error deliberate incompatible primitive assignment\nconst bad: number = "wrong";';
   checkDirectives("test/fixtures/consumer.test-d.ts", source);
+  checkDirectives("test/fixtures/consumer.spec-d.mts", source);
   assert.throws(() => checkDirectives("src/consumer.ts", source), /negative type tests/);
   assert.throws(
     () =>

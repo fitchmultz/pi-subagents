@@ -1,10 +1,10 @@
-import net from "net";
+import net from "node:net";
 import { chmodSync, rmSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { once } from "node:events";
 import { brokerPackageVersion, compareVersions, isBrokerVersion } from "./version.ts";
 import { prepareHandoff, sendParked } from "./handoff.ts";
-import { join } from "path";
+import { join } from "node:path";
 import {
   frameSizeError,
   intercomMessageSizeBytes,

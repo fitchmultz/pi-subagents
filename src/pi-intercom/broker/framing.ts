@@ -1,4 +1,4 @@
-import type { Socket } from "net";
+import type { Socket } from "node:net";
 import { errorMessage } from "../../shared/unknown.ts";
 
 export const MAX_FRAME_SIZE_BYTES = 1024 * 1024;

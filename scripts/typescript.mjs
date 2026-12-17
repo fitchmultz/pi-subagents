@@ -4,15 +4,20 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 
 /**
- * Android's npm compiler package is not published; use its installed native compiler.
+ * Prefer the pinned npm compiler, including Android ARM64. Source installs
+ * without development dependencies on Termux can use their native tsgo.
  * @param {string} [script]
  * @returns {{ command: string, args: string[] }}
  */
 export function compilerInvocation(script) {
-  if (script === undefined && process.platform === "android") {
+  const compiler = script ?? join(process.cwd(), "node_modules", "typescript", "bin", "tsc");
+  if (
+    script === undefined &&
+    process.platform === "android" &&
+    (process.arch !== "arm64" || !existsSync(compiler))
+  ) {
     return { command: "tsgo", args: [] };
   }
-  const compiler = script ?? join(process.cwd(), "node_modules", "typescript", "bin", "tsc");
   if (!existsSync(compiler)) {
     throw new Error(`typescript is not installed at ${compiler}; run npm install first.`);
   }
@@ -26,7 +31,7 @@ if (import.meta.main) {
   });
   if (result.error) {
     console.error(
-      process.platform === "android"
+      compiler.command === "tsgo"
         ? `Cannot run native TypeScript: install an Android build of tsgo on PATH. ${result.error.message}`
         : result.error.message,
     );

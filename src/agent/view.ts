@@ -159,7 +159,7 @@ function conversationSettled(
   result: Result | undefined,
   loaded?: ReadonlyMap<string, Launch>,
 ): boolean {
-  let active = launch;
+  let active: Launch;
   try {
     active = latestSaved(base, launch, loaded);
   } catch {

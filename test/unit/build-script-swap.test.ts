@@ -120,33 +120,46 @@ nodeTest(
     }),
 );
 
-nodeTest("build.mjs: Android uses a native tsgo on PATH without an npm platform compiler", () =>
-  withFixture(async (dir) => {
-    const bin = join(dir, "bin");
-    mkdirSync(bin);
-    writeFileSync(
-      join(bin, "tsgo"),
-      `#!${process.execPath}\nprocess.env.TSC_STUB_MARKER = "native Android compiler";\nawait import(${JSON.stringify(pathToFileURL(tscStub).href)});\n`,
-      { mode: 0o700 },
-    );
-    const platform = join(dir, "android.mjs");
-    writeFileSync(platform, 'Object.defineProperty(process, "platform", { value: "android" });\n');
-    rmSync(join(dir, "node_modules"), { recursive: true });
-    const result = spawnSync(
-      process.execPath,
-      ["--import", pathToFileURL(platform).href, buildScript],
-      {
-        cwd: dir,
-        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ""}` },
-        encoding: "utf8",
-      },
-    );
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(
-      readFileSync(join(dir, "dist/index.js"), "utf8"),
-      'export const built = "native Android compiler";\n',
-    );
-  }),
+nodeTest(
+  "build.mjs: Android ARM64 prefers the pinned compiler and supports tsgo without dev dependencies",
+  () =>
+    withFixture(async (dir) => {
+      const bin = join(dir, "bin");
+      mkdirSync(bin);
+      writeFileSync(
+        join(bin, "tsgo"),
+        `#!${process.execPath}\nprocess.env.TSC_STUB_MARKER = "native Android compiler";\nawait import(${JSON.stringify(pathToFileURL(tscStub).href)});\n`,
+        { mode: 0o700 },
+      );
+      const platform = join(dir, "android.mjs");
+      writeFileSync(
+        platform,
+        'Object.defineProperties(process, {platform: { value: "android" }, arch: { value: "arm64" }});\n',
+      );
+      const build = () =>
+        spawnSync(process.execPath, ["--import", pathToFileURL(platform).href, buildScript], {
+          cwd: dir,
+          env: {
+            ...process.env,
+            PATH: `${bin}:${process.env.PATH ?? ""}`,
+            TSC_STUB_MARKER: "pinned compiler",
+          },
+          encoding: "utf8",
+        });
+      const pinned = build();
+      assert.equal(pinned.status, 0, pinned.stderr);
+      assert.equal(
+        readFileSync(join(dir, "dist/index.js"), "utf8"),
+        'export const built = "pinned compiler";\n',
+      );
+      rmSync(join(dir, "node_modules"), { recursive: true });
+      const result = build();
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(
+        readFileSync(join(dir, "dist/index.js"), "utf8"),
+        'export const built = "native Android compiler";\n',
+      );
+    }),
 );
 
 nodeTest("build.mjs: failed compile preserves the previous dist and cleans staging", () =>

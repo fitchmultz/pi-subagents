@@ -1,5 +1,5 @@
-import type net from "net";
-import { randomUUID } from "crypto";
+import type net from "node:net";
+import { randomUUID } from "node:crypto";
 import type { Message, SessionInfo } from "../types.ts";
 import { nativePeerId } from "../session-targets.ts";
 import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";

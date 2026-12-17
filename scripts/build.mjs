@@ -6,7 +6,7 @@
  * publication renames the last-good tree back. Replacement is two renames, not an atomic exchange:
  * a concurrent reader can briefly find no dist/, but never a partial tree.
  * Usage: `npm run build`; also invoked by scripts/prepare.mjs during install lifecycles, which may pass
- * the path of a throwaway compiler's `bin/tsc` as the first argument. Android uses native tsgo.
+ * the path of a throwaway compiler's `bin/tsc` as the first argument.
  * Invariants/Assumptions: deleting `dist/` is safe generated output.
  */
 

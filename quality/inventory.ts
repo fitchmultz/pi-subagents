@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { run } from "./process.ts";
 import { compilerFiles } from "./compiler.ts";
@@ -35,7 +35,8 @@ export function inventory(root: string): string[] {
 
 export function isTest(file: string): boolean {
   return (
-    /(?:^|\/)(?:__tests__|test)\//.test(file) || /\.(?:test|spec|test-d)\.[cm]?[jt]sx?$/.test(file)
+    /(?:^|\/)(?:__tests__|test)\//.test(file) ||
+    /\.(?:test|spec|test-d|spec-d)\.[cm]?[jt]sx?$/.test(file)
   );
 }
 
@@ -68,14 +69,23 @@ export function checkMembership(
       return resolve(root, file);
     }),
   );
+  // tsc prints absolute paths from the physical cwd (e.g. /private/tmp on macOS).
+  const programRoot = realpathSync(root);
+  const program = new Set(
+    run(process.execPath, ["scripts/typescript.mjs", "--listFilesOnly"], root)
+      .trim()
+      .split(/\r?\n/)
+      .map((file) => resolve(programRoot, file)),
+  );
   const linted = new Set(
-    run(process.execPath, ["node_modules/oxlint/bin/oxlint", "--debug", "files", "."], root)
+    run(process.execPath, ["node_modules/oxlint/bin/oxlint", "--debug=files", "."], root)
       .trim()
       .split("\n")
       .map((file) => resolve(root, file.trim())),
   );
   for (const file of files.filter((name) => sourcePattern.test(name))) {
     assert.ok(members.has(resolve(root, file)), `${file}: missing compiler coverage`);
+    assert.ok(program.has(resolve(programRoot, file)), `${file}: absent from the compiler program`);
     assert.ok(linted.has(resolve(root, file)), `${file}: missing native lint coverage`);
   }
   const ignored = spawnSync("git", ["check-ignore", "--no-index", "-z", "--stdin"], {

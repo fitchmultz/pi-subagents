@@ -54,7 +54,10 @@ export interface AgentApiInvocation {
   readonly prefixArgs: readonly string[];
 }
 
-export function isValidConversationId(value: unknown): value is string {
+declare const conversationIdBrand: unique symbol;
+type ConversationId = string & { readonly [conversationIdBrand]: true };
+
+export function isValidConversationId(value: unknown): value is ConversationId {
   return typeof value === "string" && CONVERSATION_ID_RE.test(value);
 }
 

@@ -398,7 +398,7 @@ export default async function fixture(
   const respond = async (
     /** @type {import("@earendil-works/pi-ai").TranscriptContext} */ context,
     /** @type {import("@earendil-works/pi-ai").SimpleStreamOptions | undefined} */ options,
-    /** @type {import("@earendil-works/pi-ai").FauxProviderState} */ state,
+    /** @type {import("@earendil-works/pi-ai").FauxProviderState} */ _state,
     /** @type {import("@earendil-works/pi-ai").Model<string>} */ model,
   ) => {
     const user = context.messages.findLast((message) => message.role === "user");

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { posix } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { parseSync, Visitor, type Node, type ParseResult } from "oxc-parser";
 
 interface Site {
@@ -228,6 +229,13 @@ function operations(parsed: ParseResult, source: string): Operation[] {
   return found;
 }
 
+export function checkDirectiveFiles(files: readonly string[]): void {
+  const maintained = new Set(files);
+  for (const { file } of sites) {
+    assert.ok(maintained.has(file), `${file}: stale exception file`);
+  }
+}
+
 function checkComment(file: string, value: string): void {
   assert.ok(
     !/^(?:eslint-(?:disable|enable)|oxlint-(?:enable|disable(?!-next-line))|oxlint\s|(?:prettier|oxfmt)-ignore)\b/.test(
@@ -235,15 +243,25 @@ function checkComment(file: string, value: string): void {
     ),
     `${file}: unapproved inline configuration: ${value}`,
   );
-  assert.ok(!/^@ts-(?:ignore|nocheck)\b/.test(value), `${file}: compiler suppression is forbidden`);
-  if (value.startsWith("@ts-expect-error")) {
+  // TypeScript recognizes extra leading slashes and the last line of a block
+  // comment. File pragmas are case insensitive; line directives match prefixes.
+  const directive =
+    value
+      .split(/[\r\n\u2028\u2029]/u)
+      .at(-1)
+      ?.replace(/^\s*[/*]*\s*/, "") ?? "";
+  assert.ok(
+    !/^@ts-nocheck/i.test(directive) && !directive.startsWith("@ts-ignore"),
+    `${file}: compiler suppression is forbidden`,
+  );
+  if (directive.startsWith("@ts-expect-error")) {
     assert.match(
       file,
-      /\.test-d\.[cm]?ts$/,
+      /\.(?:test|spec)-d\.[cm]?ts$/,
       "Expected compiler failures belong in negative type tests",
     );
     assert.ok(
-      value.slice("@ts-expect-error".length).trim().length >= 10,
+      directive.slice("@ts-expect-error".length).trim().length >= 10,
       `${file}: explain the expected type error`,
     );
   }
@@ -291,9 +309,8 @@ export function checkDirectives(file: string, source: string): void {
     assert.ok(!seen.has(site), `${file}: duplicated exception operation: ${site.selector}`);
     seen.add(site);
   }
-  assert.equal(
-    seen.size,
-    expected.length,
+  assert.ok(
+    seen.size === expected.length,
     `${file}: stale exception operation; remove its record or restore the reviewed contract`,
   );
   checkImports(file, parsed);
@@ -363,5 +380,8 @@ function checkNativeReceiver(parsed: ParseResult, source: string): void {
     },
   }).visit(parsed.program);
   assert.equal(permitted.length, 2, "Native exec is captured and invoked once");
-  assert.deepEqual(references, permitted, "Native exec cannot escape or acquire an unbound caller");
+  assert.ok(
+    isDeepStrictEqual(references, permitted),
+    "Native exec cannot escape or acquire an unbound caller",
+  );
 }

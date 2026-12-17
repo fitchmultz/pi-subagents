@@ -48,7 +48,11 @@ export function safeText(value: unknown): value is string {
   return typeof value === "string" && !UNSAFE_TEXT_CONTROLS.test(value);
 }
 
-export function safeLabel(value: unknown): value is string {
+// A rejected label can still be a string. Narrow only to validated protocol labels.
+declare const label: unique symbol;
+export type SafeLabel = string & { readonly [label]: true };
+
+export function safeLabel(value: unknown): value is SafeLabel {
   return typeof value === "string" && value.length > 0 && !UNSAFE_LABEL_CONTROLS.test(value);
 }
 
@@ -66,7 +70,7 @@ export function optionalLabel(value: unknown): boolean {
 }
 
 export function validTurnError(value: unknown): value is string {
-  return typeof value === "string" && safeLabel(value) && value.length <= MAX_TURN_ERROR_LENGTH;
+  return safeLabel(value) && value.length <= MAX_TURN_ERROR_LENGTH;
 }
 
 export function optionalTurnError(value: unknown): boolean {
@@ -74,7 +78,7 @@ export function optionalTurnError(value: unknown): boolean {
 }
 
 export function validWorkingOn(value: unknown): value is string {
-  return typeof value === "string" && safeLabel(value) && value.length <= MAX_WORKING_ON_LENGTH;
+  return safeLabel(value) && value.length <= MAX_WORKING_ON_LENGTH;
 }
 
 export function optionalWorkingOn(value: unknown): boolean {
