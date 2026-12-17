@@ -11,7 +11,7 @@ import {
   type ExtensionAPI,
   type SessionStartEvent,
 } from "@earendil-works/pi-coding-agent";
-import { obj } from "@earendil-works/pi-schema";
+import { obj, str } from "@earendil-works/pi-schema";
 import {
   commandSchema,
   escalationResolutionSchema,
@@ -22,6 +22,8 @@ import {
 } from "../../src/agent/contracts.ts";
 import { deliver, notifications, settle } from "../../src/agent/notifications.ts";
 import {
+  captureOwnerBranchContext,
+  captureOwnerContext,
   OVERSEER_GLOBAL_STATE_FILE,
   OverseerController,
   overseerFromSettings,
@@ -725,6 +727,95 @@ nodeTest(
     assert.equal(fs.existsSync(file), false);
     await session.prompt("/overseer on");
     assert.match(read(file, overseerLiveContextSchema)?.ownerContext ?? "", /Use release\./u);
+  },
+);
+
+nodeTest(
+  "a steered answer is journaled on its branch and reaches child reviewers before the next request",
+  async (t) => {
+    const question = "Which target should be kept?";
+    const questions = [{ id: "target", question, options: [], multiSelect: false }];
+    const answer = "Keep the preview deployment.";
+    const id = "request-a";
+    const { base, manager, session, faux } = await startController(t, true, (pi) => {
+      pi.registerTool({
+        name: "ask_question",
+        label: "Ask",
+        description: "Ask without blocking",
+        parameters: obj({ delivery: str() }),
+        execute: async () => {
+          pi.appendEntry("fitch-kit-pending-question", { id, questions });
+          return {
+            content: [{ type: "text", text: "Waiting for a reply." }],
+            details: { id, pending: true },
+          };
+        },
+      });
+    });
+    const file = path.join(base, "overseer-context.json");
+    const snapshots: (string | undefined)[] = [];
+    const request = "Check the deployment.";
+    const unrelated = "Should I archive the logs?";
+    const details = {
+      id,
+      questions,
+      answers: [{ id: "target", question, answer, wasCustom: true }],
+      cancelled: false,
+      timedOut: false,
+    };
+    faux.setResponses([
+      fauxAssistantMessage([fauxToolCall("ask_question", { delivery: "steer" })], {
+        stopReason: "toolUse",
+      }),
+      async () => {
+        snapshots.push(read(file, overseerLiveContextSchema)?.ownerContext);
+        await session.sendCustomMessage(
+          {
+            customType: "fitch-kit-question-reply",
+            display: true,
+            content: "Rendered reply is not owner text.",
+            details,
+          },
+          { deliverAs: "steer", triggerTurn: true },
+        );
+        return fauxAssistantMessage(unrelated);
+      },
+      () => {
+        snapshots.push(read(file, overseerLiveContextSchema)?.ownerContext);
+        return fauxAssistantMessage("Updating preview.");
+      },
+    ]);
+    await session.prompt(request);
+    const before = `[Owner]\n${request}`;
+    const after = `${before}\n\n[Owner answered ask_question]\nQ: ${question}\nA: ${answer}`;
+    const journal = SessionManager.open(text(manager.getSessionFile()));
+    const entry = journal
+      .getBranch()
+      .find(
+        (item) => item.type === "custom_message" && item.customType === "fitch-kit-question-reply",
+      );
+    assert.ok(entry?.type === "custom_message" && entry.parentId !== null);
+    assert.deepEqual(entry.details, details);
+    assert.deepEqual(snapshots, [before, after]);
+    assert.deepEqual(captureOwnerBranchContext(journal), {
+      ownerConversation: after,
+      ownerTexts: [request, answer],
+      recentAssistantUpdates: ["Updating preview."],
+    });
+    const tip = manager.getLeafId();
+    assert.ok(tip !== null);
+    await session.navigateTree(entry.parentId, { summarize: false });
+    assert.equal(captureOwnerContext(manager), before);
+    assert.equal(read(file, overseerLiveContextSchema)?.ownerContext, before);
+    const siblingRequest = "Review the draft instead.";
+    faux.setResponses([fauxAssistantMessage("Checking draft.")]);
+    await session.prompt(siblingRequest);
+    assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [request, siblingRequest]);
+    const sibling = read(file, overseerLiveContextSchema)?.ownerContext ?? "";
+    assert.ok(sibling.includes(siblingRequest));
+    assert.ok(!sibling.includes(answer));
+    await session.navigateTree(tip, { summarize: false });
+    assert.equal(read(file, overseerLiveContextSchema)?.ownerContext, after);
   },
 );
 
