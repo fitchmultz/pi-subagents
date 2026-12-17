@@ -22,7 +22,12 @@ import {
   type OverseerLiveContext,
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
-import { captureOwnerContext, formatStandingRules } from "./overseer-owner-context.ts";
+import {
+  captureOwnerContext,
+  MAX_RULE_CHARS,
+  normalizeStandingRuleSections,
+} from "./overseer-owner-context.ts";
+import { fitStandingRuleSections } from "./overseer-parent-prompt-budget.ts";
 import { ownerDirectory, read, write } from "./storage.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 
@@ -423,7 +428,7 @@ type ParentSkepticModule = {
   readonly attachParentSkeptic: (
     pi: ExtensionAPI,
     getState: () => OverseerState,
-    getStandingRules: () => string | undefined,
+    getStandingRules: () => readonly string[],
   ) => () => void;
 };
 
@@ -435,7 +440,7 @@ export class OverseerController {
     structuralCheckpoints: false,
   };
   private baselineGlobalEnabled: boolean | null | undefined;
-  private standingRules: string | undefined;
+  private standingRuleSections: readonly string[] = [];
   private contextPending = false;
   private cancelParentReviews: (() => void) | undefined;
   private skepticPromise: Promise<void> | undefined;
@@ -466,7 +471,7 @@ export class OverseerController {
       this.cancelParentReviews = attachParentSkeptic(
         this.pi,
         () => this.state,
-        () => this.standingRules,
+        () => this.standingRuleSections,
       );
     })();
     return this.skepticPromise;
@@ -477,7 +482,9 @@ export class OverseerController {
   }
 
   get currentStandingRules(): string | undefined {
-    return this.standingRules;
+    return this.standingRuleSections.length === 0
+      ? undefined
+      : fitStandingRuleSections(this.standingRuleSections, MAX_RULE_CHARS);
   }
 
   syncLiveContext(ctx: ExtensionContext, base = this.attachedBase?.()): void {
@@ -486,7 +493,7 @@ export class OverseerController {
     }
     writeLiveOverseerContext(base, {
       ownerContext: captureOwnerContext(ctx.sessionManager),
-      standingRules: this.standingRules,
+      standingRules: this.currentStandingRules,
     });
   }
 
@@ -694,13 +701,15 @@ export class OverseerController {
       default: false,
     });
     this.pi.on("session_start", (event, ctx) => {
-      this.standingRules = undefined;
+      this.standingRuleSections = [];
       return this.sync(ctx, event);
     });
     this.pi.on("session_tree", (_e, ctx) => this.sync(ctx, "tree"));
     this.pi.on("before_agent_start", async (event) => {
       const { sections } = event.systemPromptOptions;
-      this.standingRules = formatStandingRules(event.systemPromptOptions.contextFiles);
+      this.standingRuleSections = normalizeStandingRuleSections(
+        event.systemPromptOptions.contextFiles,
+      );
       this.contextPending = true;
       if (this.state.enabled) {
         sections.overseer = PROMPT_SECTION;

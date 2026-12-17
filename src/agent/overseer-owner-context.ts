@@ -1,27 +1,34 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord, type UnknownRecord } from "../shared/unknown.ts";
-import { evidenceExcerpt } from "./overseer-parent-prompt-budget.ts";
+import { evidenceExcerpt, fitStandingRuleSections } from "./overseer-parent-prompt-budget.ts";
 
 const MAX_OWNER_CHARS = 40_000;
 const MAX_ASSISTANT_CHARS = 1_200;
-const MAX_RULE_CHARS = 16_000;
+export const MAX_RULE_CHARS = 64_000;
 const ROLLOVER = "\n\n--- [Context rolled over] ---";
 export const OWNER_OMISSION =
   "[Earlier pre-rollover owner turns omitted to stay within reviewer budget.]\n\n";
 
-export function formatStandingRules(
-  contextFiles: readonly { readonly path: string; readonly content: string }[] | undefined,
-): string | undefined {
+type ContextFiles = readonly { readonly path: string; readonly content: string }[] | undefined;
+
+export function normalizeStandingRuleSections(contextFiles: ContextFiles): readonly string[] {
   const sections = new Map<string, string>();
   for (const { path, content } of contextFiles ?? []) {
-    if (!sections.has(path) && content.trim().length > 0) {
-      sections.set(path, `### ${path}\n${content.trim()}`);
+    const trimmed = content.trim();
+    if (!sections.has(path) && trimmed.length > 0) {
+      sections.set(path, `### ${path}\n${trimmed}`);
     }
   }
-  return sections.size === 0
-    ? undefined
-    : evidenceExcerpt([...sections.values()].join("\n\n"), MAX_RULE_CHARS);
+  return [...sections.values()];
+}
+
+export function formatStandingRules(
+  contextFiles: ContextFiles,
+  maxChars = MAX_RULE_CHARS,
+): string | undefined {
+  const sections = normalizeStandingRuleSections(contextFiles);
+  return sections.length === 0 ? undefined : fitStandingRuleSections(sections, maxChars);
 }
 
 const NON_ANSWER_ASK_QUESTION =
