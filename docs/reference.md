@@ -591,7 +591,10 @@ preview, including output that wraps from one long logical line. Pi's native car
 click and configured expand-tools key (`app.tools.expand`, Ctrl+O by default) reveal
 the full output. Child completion, escalation, notification, and Intercom message
 cards use the same four-visual-line preview; cards with at most four visual lines
-show no expand hint. Clicking a message card toggles only that card—through the
+show no expand hint. On the maintained Pi fork, closed `intercom_message`,
+`agent-completion`, and `agent-escalation` cards inside an open compact Activity
+group show a sender/agent/status heading and preview line before expanding.
+Clicking a message card toggles only that card—through the
 per-card header action on official Pi, or through native card click on the
 maintained Pi fork, where the header itself is plain text so left clicks bubble
 to the native card (including under `compactView`). Pressing `app.tools.expand`
