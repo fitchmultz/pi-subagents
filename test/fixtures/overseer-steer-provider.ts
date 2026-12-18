@@ -389,6 +389,7 @@ export default function fixture(pi: ExtensionAPI): void {
         ]);
       }
       if (hasMessage(context, "FIX_INTERVAL_TO_60S")) {
+        writeFileAtomic.sync(`${skepticLog}.worker`, JSON.stringify(context.messages));
         fs.writeFileSync(path.join(cwd, "src", "timer.ts"), "export const INTERVAL_MS = 60_000;\n");
         return fauxAssistantMessage("FIXED_AFTER_FINAL_STEER");
       }

@@ -123,7 +123,11 @@ class Actor {
           : undefined,
       isStopping: () => this.stopping,
       admitPending: () => this.admitPending(),
-      admitInlineSteer: (command) => admitInlineSteer(this.dir, this.started, command),
+      admitInlineSteer: (command) => {
+        admitInlineSteer(this.dir, this.started, command);
+        // Only earlier ordinary steers may precede this matching checkpoint correction.
+        this.admitGuidance(this.activeLaunch(), command.createdAt);
+      },
       queueCorrections: (commands) => queueCorrections(this.requireActor().session, commands),
     });
   }
@@ -421,14 +425,14 @@ class Actor {
       this.accept(command);
     }
   }
-  private admitGuidance(launch: Launch): void {
+  private admitGuidance(launch: Launch, beforeCorrection?: number): void {
     for (const command of this.pending()) {
       if (command.action === "steer" && command.runId === launch.id) {
-        this.accept(command);
+        this.accept(command, beforeCorrection);
       }
     }
   }
-  private accept(command: Command): void {
+  private accept(command: Command, beforeCorrection?: number): void {
     const { session } = this.requireActor();
     const receipt = path.join(this.dir, "admissions", `${command.id}.json`);
     const launch = this.commandLaunch(command);
@@ -446,7 +450,7 @@ class Actor {
       this.deferredRun = true;
       return;
     }
-    const disposition = this.disposition(command, launch, session);
+    const disposition = this.disposition(command, launch, session, beforeCorrection);
     if (disposition === "pending") {
       return;
     }
@@ -471,12 +475,15 @@ class Actor {
     command: Command,
     launch: Launch,
     session: AgentSession,
+    beforeCorrection?: number,
   ): "accepted" | "pending" | "stale" {
     switch (command.action) {
       case "stop":
         return command.actorToken !== this.token ? "stale" : "accepted";
-      case "steer":
-        return this.guidanceDisposition(launch, session);
+      case "steer": {
+        const earlier = beforeCorrection !== undefined && command.createdAt < beforeCorrection;
+        return this.guidanceDisposition(launch, session, earlier);
+      }
       case "run":
         return "accepted";
     }
@@ -484,6 +491,7 @@ class Actor {
   private guidanceDisposition(
     launch: Launch,
     session: AgentSession,
+    precedesCorrection: boolean,
   ): "accepted" | "pending" | "stale" {
     const work = this.work;
     if (
@@ -495,7 +503,7 @@ class Actor {
       return "stale";
     }
     // Keep guidance on disk during preflight and until a checkpoint is explicitly resolved.
-    if (work.baseline === undefined || this.sentinel.isPaused()) {
+    if (work.baseline === undefined || (this.sentinel.isPaused() && !precedesCorrection)) {
       return "pending";
     }
     return session.isIdle && work.wait === undefined ? "stale" : "accepted";
