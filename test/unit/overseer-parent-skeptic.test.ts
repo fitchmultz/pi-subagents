@@ -2084,6 +2084,59 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
     },
   );
 
+  nodeIt("a deferred delegation review keeps its prompt when the next run starts", async (t) => {
+    const base = { path: "workspace.md", content: "Use the workspace release process." };
+    const late = "Require the final smoke test.";
+    const stale = "Merge without waiting.";
+    const { native, controller } = await standingRuleSession(t, stale);
+    native.pi.on("before_agent_start", (event) => {
+      const options = event.systemPromptOptions;
+      options.contextFiles =
+        event.messageType === "user" && event.prompt === "First run"
+          ? [
+              ...options.contextFiles.filter((file) => file.path !== "/repo/AGENTS.md"),
+              { path: "check.md", content: late },
+            ]
+          : [base];
+    });
+    await native.session.prompt("Prepare the release.");
+    const runner = native.session.extensionRunner;
+    const start = (prompt: string) =>
+      runner.emitBeforeAgentStart(
+        { messageType: "user", prompt },
+        { cwd: native.context.cwd, contextFiles: [base] },
+      );
+    const prompts: string[] = [];
+    const seen = Promise.withResolvers<undefined>();
+    Object.assign(
+      native.context.modelRegistry,
+      makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_model, prompt) => {
+        prompts.push(prompt);
+        seen.resolve(undefined);
+        return fauxAssistantMessage('{"action":"ok","findings":[]}');
+      }),
+    );
+    await start("First run");
+    const childRules = controller.currentStandingRules;
+    await coordinationResult(native, "delegate", { prompt: "Merge the release." });
+    await start("Next run");
+    assert.equal(prompts.length, 0);
+    await seen.promise;
+    await runner.emitToolCall({
+      type: "tool_call",
+      toolCallId: "next",
+      toolName: "bash",
+      input: { command: "gh pr merge 42" },
+    });
+    assert.equal(prompts.length, 2);
+    const rules = [base.content, authority, late, stale];
+    const present = (source = "") => rules.filter((rule) => source.includes(rule));
+    assert.deepEqual(present(childRules), [base.content, authority, late]);
+    assert.deepEqual(present(prompts[0]), [base.content, authority, late]);
+    assert.deepEqual(present(controller.currentStandingRules), [base.content]);
+    assert.deepEqual(present(prompts[1]), [base.content]);
+  });
+
   nodeIt("targets only coordination messages and high-impact bash commands", async () => {
     for (const cmd of [
       "gh-personal pr merge 497 --squash",
@@ -2599,7 +2652,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
           attachParentSkeptic(
             pi,
             () => ({ enabled: true, model: "inherit", judge: "auto" }),
-            () => rules,
+            () => () => rules,
           );
         },
       });
@@ -3914,7 +3967,7 @@ nodeIt(
         attachParentSkeptic(
           pi,
           () => ({ enabled: true, model: "inherit", judge: "auto" }),
-          (_ctx, cwd) => {
+          () => (cwd) => {
             ruleCwds.push(cwd);
             return cwd === path.resolve(repoB) ? [repoBRule] : [];
           },
