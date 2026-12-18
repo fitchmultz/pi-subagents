@@ -193,7 +193,13 @@ function interruption(launch: Launch): Completion {
       display: true,
       content: `Child run ${id}: interrupted. The child exited after admission without saving a result. Work may be partial; nothing was replayed. Check agent_runs inspect id=${id} before continuing.`,
       // completed identifies a terminal notice in the native receipt index, not a saved Result.
-      details: { owner, id, completed: true, status: "interrupted" },
+      details: {
+        owner,
+        id,
+        ...(launch.name === undefined ? {} : { name: launch.name }),
+        completed: true,
+        status: "interrupted",
+      },
     },
   };
 }
@@ -220,6 +226,7 @@ function notification(base: string, launch: Launch, result: Result): Completion 
       details: {
         owner: launch.owner,
         id: launch.id,
+        ...(launch.name === undefined ? {} : { name: launch.name }),
         completed: true,
         result: withoutContributions(result),
         outputFile: file,
@@ -267,6 +274,7 @@ function escalationNotice(launch: Launch, escalation: Escalation): Completion {
       details: {
         owner: launch.owner,
         id: launch.id,
+        ...(launch.name === undefined ? {} : { name: launch.name }),
         escalationId: escalation.id,
         escalation,
       },

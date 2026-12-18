@@ -19,6 +19,8 @@ import {
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { registerCompactMessages } from "../../src/shared/compact-cards.ts";
+import { textSpan } from "../../src/shared/message-text.ts";
+import { REMOTE_CLI_MODEL } from "../../src/pi-intercom/remote-metadata.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 
 function makeMessage(content: string, customType = "intercom_message") {
@@ -75,6 +77,7 @@ function clickHeader(
 async function setupRenderer(): Promise<{
   readonly handlers: ReadonlyMap<string, readonly unknown[]>;
   readonly renderer: MessageRenderer;
+  readonly renderers: ReadonlyMap<string, MessageRenderer>;
   readonly theme: Theme;
 }> {
   initTheme("dark");
@@ -89,7 +92,12 @@ async function setupRenderer(): Promise<{
     noContextFiles: true,
     extensionFactories: [
       (pi) => {
-        registerCompactMessages(pi, ["intercom_message", "agent-completion"]);
+        registerCompactMessages(pi, [
+          "intercom_message",
+          "agent-completion",
+          "agent-escalation",
+          "overseer-note",
+        ]);
       },
     ],
   });
@@ -115,6 +123,7 @@ async function setupRenderer(): Promise<{
   return {
     handlers: extension.handlers,
     renderer,
+    renderers: extension.messageRenderers,
     theme: activeTheme,
   };
 }
@@ -290,6 +299,203 @@ nodeDescribe("registerCompactMessages", () => {
       assert.match(plainLines(componentA).join("\n"), /one-line-8/);
       componentA.setExpanded(false);
       assert.doesNotMatch(plainLines(componentA).join("\n"), /one-line-8/);
+    },
+  );
+
+  const compactOptions: MessageRenderOptions & { compactView: boolean } = {
+    expanded: false,
+    outputPad: 1,
+    compactView: true,
+    keyHint,
+    keyText,
+  };
+
+  const nonBlank = (component: Component, width: number): string[] =>
+    plainLines(component, width)
+      .map((line) => line.trim())
+      .filter((line) => line !== "");
+
+  function makeIntercomFixture(model = "google/gemini-4-neon") {
+    const forwarded = model === REMOTE_CLI_MODEL;
+    const header = forwarded
+      ? "**📨 Forwarded by relay-cli** · Reply via intercom send\n\n"
+      : "**📨 From peer-worker-alpha** (id: `pi-1234567890abcdef`, Native session cwd: /tmp/a)\n\n";
+    const body = "Verify 32 MiB payload limit on 4K frames.\nSecond line.";
+    return {
+      ...makeMessage(header + body, "intercom_message"),
+      details: {
+        from: {
+          id: forwarded ? "remote-1234" : "pi-1234567890abcdef",
+          name: forwarded ? "relay-cli" : "peer-worker-alpha",
+          cwd: "/tmp/a",
+          model,
+        },
+        message: { id: "msg-1", timestamp: 1 },
+        ...textSpan(header, body),
+      },
+    };
+  }
+
+  nodeIt("renders two-row compact summaries for intercom, completion, and escalation", async () => {
+    const { renderers, theme } = await setupRenderer();
+    const intercomRenderer = renderers.get("intercom_message");
+    const completionRenderer = renderers.get("agent-completion");
+    const escalationRenderer = renderers.get("agent-escalation");
+    assert.ok(intercomRenderer !== undefined);
+    assert.ok(completionRenderer !== undefined);
+    assert.ok(escalationRenderer !== undefined);
+
+    const intercomMsg = makeIntercomFixture();
+    for (const width of [50, 120]) {
+      const card: Component | undefined = intercomRenderer(intercomMsg, compactOptions, theme);
+      assert.ok(card !== undefined);
+      const rows = nonBlank(card, width);
+      assert.equal(rows.length, 2);
+      assert.match(rows[0] ?? "", /^📨 From peer-worker-alpha$/);
+      assert.match(rows[1] ?? "", /Verify 32 MiB payload limit/);
+      assert.equal(clickHeader(card, "From peer-worker-alpha", width).click, undefined);
+    }
+
+    const forwardedCard = intercomRenderer(
+      makeIntercomFixture(REMOTE_CLI_MODEL),
+      compactOptions,
+      theme,
+    );
+    assert.ok(forwardedCard !== undefined);
+    assert.match(nonBlank(forwardedCard, 80)[0] ?? "", /^📨 Forwarded by relay-cli$/);
+
+    const failedHeader =
+      "Agent run 89d68340-8d71-4eb8-96e2-78bb06546829: failed. Build exited 101\n";
+    const failedCard = completionRenderer(
+      {
+        ...makeMessage(`${failedHeader}Compiled 14 crates.`, "agent-completion"),
+        details: {
+          id: "89d68340-8d71-4eb8-96e2-78bb06546829",
+          name: "build-worker",
+          result: { status: "failed", error: "Build exited 101: unresolved import" },
+          page: textSpan(failedHeader, "Compiled 14 crates."),
+        },
+      },
+      compactOptions,
+      theme,
+    );
+    assert.ok(failedCard !== undefined);
+    assert.deepEqual(nonBlank(failedCard, 80), [
+      "Agent build-worker · failed",
+      "Build exited 101: unresolved import",
+    ]);
+
+    const completedHeader = "Agent run 4a98d3c9-cd65-4e1c-b411-66fd06f75823: completed.\n";
+    const completedCard = completionRenderer(
+      {
+        ...makeMessage(`${completedHeader}All 18 tests pass.`, "agent-completion"),
+        details: {
+          id: "4a98d3c9-cd65-4e1c-b411-66fd06f75823",
+          result: { status: "completed" },
+          page: textSpan(completedHeader, "All 18 tests pass."),
+        },
+      },
+      compactOptions,
+      theme,
+    );
+    assert.ok(completedCard !== undefined);
+    assert.deepEqual(nonBlank(completedCard, 80), [
+      "Agent 4a98d3c9 · completed",
+      "All 18 tests pass.",
+    ]);
+
+    const escalationCard = escalationRenderer(
+      {
+        ...makeMessage("[Overseer pause #1] Run 89d68340 (fix-worker)", "agent-escalation"),
+        details: {
+          id: "89d68340-8d71-4eb8-96e2-78bb06546829",
+          name: "fix-worker",
+          escalation: {
+            pauseNumber: 1,
+            summary: "Flagged 2 concerns.",
+            findings: [{ file: "src/worker.ts", why: "Removed retry backoff" }],
+          },
+        },
+      },
+      compactOptions,
+      theme,
+    );
+    assert.ok(escalationCard !== undefined);
+    assert.deepEqual(nonBlank(escalationCard, 80), [
+      "Overseer pause #1 · fix-worker",
+      "src/worker.ts: Removed retry backoff",
+    ]);
+  });
+
+  nodeIt(
+    "preserves expanded details, official/legacy fallbacks, and click toggle on fork hosts",
+    async () => {
+      const { renderers, theme } = await setupRenderer();
+      const intercomRenderer = renderers.get("intercom_message");
+      const noteRenderer = renderers.get("overseer-note");
+      assert.ok(intercomRenderer !== undefined);
+      assert.ok(noteRenderer !== undefined);
+
+      const intercomMsg = makeIntercomFixture();
+      const expanded = intercomRenderer(intercomMsg, { ...compactOptions, expanded: true }, theme);
+      assert.ok(expanded !== undefined);
+      assert.match(plainLines(expanded, 100).join("\n"), /pi-1234567890abcdef/);
+
+      for (const fallbackOptions of [
+        { expanded: false, outputPad: 1, keyHint, keyText },
+        { ...compactOptions, compactView: false },
+      ]) {
+        const card = intercomRenderer(intercomMsg, fallbackOptions, theme);
+        assert.ok(card !== undefined);
+        assert.match(plainLines(card, 100).join("\n"), /\[intercom_message\]/);
+      }
+
+      // Unsupported record without a valid visible textSpan never redisplays nested message.content.text.
+      const unsupported = intercomRenderer(
+        {
+          ...makeMessage("raw body", "intercom_message"),
+          details: {
+            from: { id: "pi-1", name: "peer", cwd: "/tmp", model: "google/gemini-4-neon" },
+            message: { id: "m1", timestamp: 1, content: { text: "hidden nested text" } },
+          },
+        },
+        compactOptions,
+        theme,
+      );
+      assert.ok(unsupported !== undefined);
+      const unsupportedText = plainLines(unsupported, 80).join("\n");
+      assert.match(unsupportedText, /\[intercom_message\]/);
+      assert.doesNotMatch(unsupportedText, /hidden nested text/);
+
+      const noteCard = noteRenderer(
+        makeMessage("Heads-up note.", "overseer-note"),
+        compactOptions,
+        theme,
+      );
+      assert.ok(noteCard !== undefined);
+      assert.match(plainLines(noteCard, 80).join("\n"), /\[overseer-note\]/);
+
+      const hostComponent = new CustomMessageComponent(intercomMsg, intercomRenderer);
+      const setCompactView: unknown = Reflect.get(hostComponent, "setCompactView");
+      if (process.env.PI_COMPAT_HOST === "fork") {
+        assert.equal(
+          typeof setCompactView,
+          "function",
+          "Fitch Pi CustomMessageComponent must expose setCompactView",
+        );
+      }
+      if (typeof setCompactView === "function") {
+        Reflect.apply(setCompactView, hostComponent, [true]);
+        assert.equal(nonBlank(hostComponent, 80).length, 2);
+        clickHeader(hostComponent, "From peer-worker-alpha", 80);
+        assert.match(plainLines(hostComponent, 80).join("\n"), /Second line\./);
+        clickHeader(hostComponent, "[intercom_message]", 80);
+        assert.equal(nonBlank(hostComponent, 80).length, 2);
+      } else {
+        const officialText = plainLines(hostComponent, 80).join("\n");
+        assert.match(officialText, /\[intercom_message\]/);
+        assert.match(officialText, /Verify 32 MiB payload limit/);
+      }
     },
   );
 });

@@ -12,10 +12,15 @@ import {
   Markdown,
   Spacer,
   Text,
+  TruncatedText,
   truncateToWidth,
   type Component,
 } from "@earendil-works/pi-tui";
+import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
+import { normalizeLine } from "../pi-intercom/message-format.ts";
+import { REMOTE_CLI_MODEL } from "../pi-intercom/remote-metadata.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.ts";
+import { readMessageText } from "./message-text.ts";
 import { actionText } from "./tui-action.ts";
 import { isRecord, recordAt } from "./unknown.ts";
 
@@ -104,6 +109,156 @@ export const renderCompactResult: NonNullable<ToolDefinition["renderResult"]> = 
     context.keyHint("app.tools.expand", "to expand"),
   );
 
+function shortRunId(value: unknown): string | undefined {
+  const id = normalizeLine(value);
+  return id === undefined || id.length <= 8 ? id : id.slice(0, 8);
+}
+
+interface CompactCardSummary {
+  readonly title: string;
+  readonly body?: string | undefined;
+}
+
+function intercomCompactSummary(
+  message: Parameters<MessageRenderer>[0],
+  theme: Theme,
+): CompactCardSummary | undefined {
+  if (readMessageText(message.content, message.details) === undefined) {
+    return undefined;
+  }
+  const entry = readInboundEntry(message);
+  if (entry === undefined) {
+    return undefined;
+  }
+  const sender = normalizeLine(entry.from.name) ?? normalizeLine(entry.from.id);
+  if (sender === undefined) {
+    return undefined;
+  }
+  const forwarded = entry.from.model === REMOTE_CLI_MODEL && entry.from.nativeSender !== true;
+  const heading = forwarded ? `📨 Forwarded by ${sender}` : `📨 From ${sender}`;
+  const body = normalizeLine(entry.message.content.text);
+  return {
+    title: theme.fg("customMessageLabel", theme.bold(heading)),
+    ...(body === undefined ? {} : { body: theme.fg("customMessageText", body) }),
+  };
+}
+
+function completionStatusColor(
+  status: "completed" | "failed" | "stopped" | "interrupted",
+): "success" | "error" | "warning" {
+  if (status === "completed") {
+    return "success";
+  }
+  return status === "failed" ? "error" : "warning";
+}
+
+type CompletionDisposition = "completed" | "failed" | "stopped" | "interrupted";
+
+function completionDisposition(value: unknown): CompletionDisposition | undefined {
+  return value === "completed" ||
+    value === "failed" ||
+    value === "stopped" ||
+    value === "interrupted"
+    ? value
+    : undefined;
+}
+
+function completionBody(
+  message: Parameters<MessageRenderer>[0],
+  status: CompletionDisposition,
+  error: string | undefined,
+  theme: Theme,
+): string | undefined {
+  if (error !== undefined) {
+    return theme.fg(status === "failed" ? "error" : "warning", error);
+  }
+  const output = normalizeLine(readMessageText(message.content, recordAt(message.details, "page")));
+  return output === undefined ? undefined : theme.fg("customMessageText", output);
+}
+
+function completionCompactSummary(
+  message: Parameters<MessageRenderer>[0],
+  theme: Theme,
+): CompactCardSummary | undefined {
+  const { details } = message;
+  if (!isRecord(details)) {
+    return undefined;
+  }
+  const result = recordAt(details, "result");
+  const status = completionDisposition(result === undefined ? details.status : result.status);
+  const actor = normalizeLine(details.name) ?? shortRunId(details.id) ?? shortRunId(result?.id);
+  if (status === undefined || actor === undefined) {
+    return undefined;
+  }
+  const title = `${theme.fg("customMessageLabel", theme.bold(`Agent ${actor}`))} ${theme.fg("dim", "·")} ${theme.fg(completionStatusColor(status), status)}`;
+  const body = completionBody(message, status, normalizeLine(result?.error), theme);
+  return { title, ...(body === undefined ? {} : { body }) };
+}
+
+function firstFindingReason(escalation: Readonly<Record<string, unknown>>): string | undefined {
+  const first: unknown = Array.isArray(escalation.findings) ? escalation.findings[0] : undefined;
+  if (!isRecord(first)) {
+    return undefined;
+  }
+  const file = normalizeLine(first.file);
+  const why = normalizeLine(first.why);
+  return file !== undefined && why !== undefined ? `${file}: ${why}` : undefined;
+}
+
+function pauseNumberLabel(value: unknown): string {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 ? ` #${value}` : "";
+}
+
+function escalationCompactSummary(
+  message: Parameters<MessageRenderer>[0],
+  theme: Theme,
+): CompactCardSummary | undefined {
+  const { details } = message;
+  const escalation = recordAt(details, "escalation");
+  if (!isRecord(details) || escalation === undefined) {
+    return undefined;
+  }
+  const actor =
+    normalizeLine(details.name) ?? shortRunId(details.id) ?? shortRunId(escalation.runId);
+  const reason = firstFindingReason(escalation) ?? normalizeLine(escalation.summary);
+  if (actor === undefined || reason === undefined) {
+    return undefined;
+  }
+  const heading = `Overseer pause${pauseNumberLabel(escalation.pauseNumber)}`;
+  const title = `${theme.fg("warning", theme.bold(heading))} ${theme.fg("dim", "·")} ${theme.fg("customMessageLabel", theme.bold(actor))}`;
+  return { title, body: theme.fg("customMessageText", reason) };
+}
+
+function compactCardSummary(
+  type: string,
+  message: Parameters<MessageRenderer>[0],
+  theme: Theme,
+): CompactCardSummary | undefined {
+  switch (type) {
+    case "intercom_message":
+      return intercomCompactSummary(message, theme);
+    case "agent-completion":
+      return completionCompactSummary(message, theme);
+    case "agent-escalation":
+      return escalationCompactSummary(message, theme);
+    default:
+      return undefined;
+  }
+}
+
+function renderCompactSummaryCard(
+  summary: CompactCardSummary,
+  outputPad: number,
+  theme: Theme,
+): Component {
+  const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
+  box.addChild(new TruncatedText(summary.title, 0, 0));
+  if (summary.body !== undefined) {
+    box.addChild(new TruncatedText(summary.body, 0, 0));
+  }
+  return box;
+}
+
 export function createCompactMessageRenderers(
   types: readonly string[],
 ): Map<string, MessageRenderer> {
@@ -113,6 +268,12 @@ export function createCompactMessageRenderers(
     renderers.set(type, (message, options, theme) => {
       const { outputPad } = options;
       const compactView: unknown = Reflect.get(options, "compactView");
+      if (compactView === true && !options.expanded) {
+        const summary = compactCardSummary(type, message, theme);
+        if (summary !== undefined) {
+          return renderCompactSummaryCard(summary, outputPad, theme);
+        }
+      }
       const nativeClick = compactView !== undefined;
       const text = messageText(message);
       const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
