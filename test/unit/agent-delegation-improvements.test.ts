@@ -412,7 +412,7 @@ nodeTest(
         const journal = {
           clearNative: () => undefined,
           consume: () => undefined,
-          queued: () => [],
+          hasQueued: false,
           reconcileConsumed: () => undefined,
           reset: () => undefined,
         };

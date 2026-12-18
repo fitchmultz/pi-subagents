@@ -51,7 +51,7 @@ type Connection = Readonly<
   >
 >;
 type Journal = Readonly<
-  Pick<InboundJournal, "clearNative" | "consume" | "queued" | "reconcileConsumed" | "reset">
+  Pick<InboundJournal, "clearNative" | "consume" | "hasQueued" | "reconcileConsumed" | "reset">
 > & { readonly size?: number };
 type InboundDeliveryHandle = Readonly<
   Pick<
@@ -191,7 +191,7 @@ export class IntercomSessionEvents {
     });
   }
   private resumeQueued(ctx: ExtensionContext): void {
-    if (this.owners.lifecycle.live(ctx) && this.owners.journal.queued().length > 0) {
+    if (this.owners.lifecycle.live(ctx) && this.owners.journal.hasQueued) {
       this.owners.delivery.schedule(0);
     }
   }
@@ -215,7 +215,7 @@ export class IntercomSessionEvents {
         if (!ctx.hasPendingMessages() && event.context.pendingMessages.length === 0) {
           journal.clearNative();
         }
-        if (journal.queued().length > 0) {
+        if (journal.hasQueued) {
           delivery.schedule(0);
         }
       }
@@ -243,7 +243,7 @@ export class IntercomSessionEvents {
       this.gitMayHaveChanged = false;
       connection.refreshGitContext({ force: forceGitRefresh });
       await delivery.redeliver(ctx, generation);
-      if (lifecycle.live(ctx, generation) && journal.queued().length > 0) {
+      if (lifecycle.live(ctx, generation) && journal.hasQueued) {
         delivery.schedule(0);
       }
     });

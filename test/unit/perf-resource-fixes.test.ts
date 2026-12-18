@@ -357,7 +357,7 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
           const journal = {
             clearNative: () => undefined,
             consume: () => undefined,
-            queued: () => [],
+            hasQueued: false,
             reconcileConsumed: () => undefined,
             reset: () => undefined,
           };
