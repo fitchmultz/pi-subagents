@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.158 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+
 - Delegation waits for Pi to finish closing the temporary session used to select a model.
+
+<!-- npm-release:unreleased:end -->
+
+- fix: await Pi session cleanup before finishing delegation preflight (#643) ([bf88722](https://github.com/fitchmultz/pi-subagents/commit/bf887220556524abe8220b58865cb6c026fd1f53))
+
+### What's Changed
+
+- Wait for session cleanup before finishing delegation preflight by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/643
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.157...v0.52.158
 
 ## 0.52.157 - 2026-12-18
 
