@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   fauxAssistantMessage,
   fauxToolCall,
@@ -3884,7 +3885,7 @@ nodeIt(
   async (t) => {
     const { native } = await siblingGates(t, "Merge only repo-a.");
     const repoA = path.join(native.context.cwd, "repo-a");
-    const repoB = path.join(native.context.cwd, "repo-b");
+    const repoB = path.join(native.context.cwd, "repo-b ");
     const gate = Promise.withResolvers<undefined>();
     const prompts: string[] = [];
     Object.assign(
@@ -3897,7 +3898,7 @@ nodeIt(
         await gate.promise;
         return fauxAssistantMessage(
           JSON.stringify(
-            prompt.includes(`cwd=${path.resolve(repoB)}`)
+            prompt.includes(`cwd=${JSON.stringify(repoB)}`)
               ? {
                   action: "block",
                   findings: [
@@ -3922,7 +3923,10 @@ nodeIt(
         toolName: "background_command",
         input: { action: "start", cwd, command: "gh pr merge 42 --squash" },
       });
-    const [resA, resB] = await Promise.all([start("bg-a", repoA), start("bg-b", repoB)]);
+    const [resA, resB] = await Promise.all([
+      start("bg-a", repoA),
+      start("bg-b", pathToFileURL(repoB).href),
+    ]);
     assert.equal(prompts.length, 2);
     assert.equal(resA, undefined);
     assert.equal(resB?.block, true);

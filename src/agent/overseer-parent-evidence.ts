@@ -1,5 +1,6 @@
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import type {
   CustomMessageEntry,
@@ -144,7 +145,7 @@ function watcherSource(
   cwd?: string,
 ): string {
   const launch = evidenceExcerpt(command, MAX_TARGET_CHARS).replace(/\s+/gu, " ");
-  const worktree = cwd === undefined ? "" : `; cwd=${evidenceExcerpt(cwd, MAX_TARGET_CHARS)}`;
+  const worktree = reviewDirectory(cwd);
   return `background-command-complete job=${id} status=${status} exitCode=${exitCode ?? "unknown"}; watcher launch=${launch}${worktree}`;
 }
 
@@ -170,66 +171,31 @@ function rememberCheck(rows: CheckCandidate[], candidate: CheckCandidate): void 
   remember(rows, candidate);
 }
 
-function nonEmptyString(record: Record<string, unknown>, key: string): string | undefined {
-  const value = record[key];
-  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+function directoryField(value: unknown, key: "workingDirectory" | "cwd"): string | undefined {
+  const field = isRecord(value) ? value[key] : undefined;
+  return typeof field === "string" && field.length > 0 ? field : undefined;
 }
 
 function stampedTargetCwd(details: unknown): string | undefined {
-  if (!isRecord(details)) {
+  return directoryField(details, "workingDirectory") ?? directoryField(details, "cwd");
+}
+
+// Background commands use Pi's shell path forms. Delegated directories are literal paths.
+function requestedDirectory(toolName: string, input: unknown): string | undefined {
+  if (toolName === "bash") {
     return undefined;
   }
-  return nonEmptyString(details, "workingDirectory") ?? nonEmptyString(details, "cwd");
-}
-
-function currentCwd(pi: ExtensionAPI, ctx: ExtensionContext): string | undefined {
-  try {
-    const cwd = executionCwd(pi, ctx).trim();
-    return cwd.length > 0 && path.isAbsolute(cwd) ? path.resolve(cwd) : undefined;
-  } catch {
-    return undefined;
+  const directory = directoryField(input, "cwd");
+  if (toolName !== "background_command" || directory === undefined) {
+    return directory;
   }
-}
-
-function resolveExplicitCwd(
-  base: () => string | undefined,
-  requested: string | undefined,
-  allowTilde: boolean,
-): string | undefined {
-  if (requested === undefined) {
-    return base();
+  if (directory.startsWith("file://")) {
+    return fileURLToPath(directory);
   }
-  const target =
-    allowTilde && (requested === "~" || /^~[/\\]/u.test(requested))
-      ? path.join(os.homedir(), requested.slice(1))
-      : requested;
-  if (path.isAbsolute(target)) {
-    return path.resolve(target);
+  if (directory === "~" || directory.startsWith("~/") || directory.startsWith(`~${path.sep}`)) {
+    return path.join(os.homedir(), directory.slice(2));
   }
-  const parent = base();
-  return parent === undefined ? undefined : resolveCwd(parent, target);
-}
-
-function resolveCoordinationCwd(
-  base: () => string | undefined,
-  event: {
-    readonly toolName: string;
-    readonly input: Record<string, unknown>;
-    readonly details?: unknown;
-  },
-): string | undefined {
-  const stamped = stampedTargetCwd(event.details);
-  if (stamped !== undefined) {
-    return path.isAbsolute(stamped) ? path.resolve(stamped) : undefined;
-  }
-  const requested = nonEmptyString(event.input, "cwd");
-  if (event.toolName === "delegate") {
-    return resolveExplicitCwd(base, requested, false);
-  }
-  if (event.toolName === "agent_runs" && event.input.action === "continue") {
-    return requested === undefined ? undefined : resolveExplicitCwd(base, requested, false);
-  }
-  return undefined;
+  return directory;
 }
 
 export function resolveParentActionCwd(
@@ -241,24 +207,43 @@ export function resolveParentActionCwd(
     readonly details?: unknown;
   },
 ): string | undefined {
-  const base = () => currentCwd(pi, ctx);
-  if (event.toolName === "bash") {
-    return base();
+  if (event.toolName === "intercom") {
+    return undefined;
   }
-  if (event.toolName === "background_command") {
-    return resolveExplicitCwd(base, nonEmptyString(event.input, "cwd"), true);
+  const stamped = stampedTargetCwd(event.details);
+  if (stamped !== undefined) {
+    return path.isAbsolute(stamped) ? path.resolve(stamped) : undefined;
   }
-  return resolveCoordinationCwd(base, event);
+  try {
+    const target = requestedDirectory(event.toolName, event.input);
+    // An unstamped continuation without an override stays in its own directory, not the parent's.
+    if (event.toolName === "agent_runs" && target === undefined) {
+      return undefined;
+    }
+    if (target !== undefined && path.isAbsolute(target)) {
+      return path.resolve(target);
+    }
+    return resolveCwd(executionCwd(pi, ctx), target);
+  } catch {
+    // The directory owner can be unavailable. Don't attribute work to a guessed directory.
+    return undefined;
+  }
 }
 
-function formatToolCwd(toolName: string, details: unknown, job: WatcherJob | undefined): string {
-  if (job?.cwd !== undefined) {
-    return `; watcher cwd=${evidenceExcerpt(job.cwd, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`;
+export function reviewDirectory(cwd: string | undefined, label = "cwd"): string {
+  if (cwd === undefined) {
+    return "";
   }
-  const cwd = toolName === "read" ? undefined : stampedTargetCwd(details);
-  return cwd === undefined
-    ? ""
-    : `; cwd=${evidenceExcerpt(cwd, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`;
+  // Whitespace can be part of the directory name, including its last character.
+  const name = /\s/u.test(cwd) ? JSON.stringify(cwd) : cwd;
+  return `; ${label}=${evidenceExcerpt(name, MAX_TARGET_CHARS).replaceAll("\n", " ")}`;
+}
+
+function toolDirectory(name: string, details: unknown, job: WatcherJob | undefined): string {
+  if (job?.cwd !== undefined) {
+    return reviewDirectory(job.cwd, "watcher cwd");
+  }
+  return name === "read" ? "" : reviewDirectory(stampedTargetCwd(details));
 }
 
 function summarizeCall({ name, arguments: args }: ToolCall): string {
@@ -404,7 +389,7 @@ class EvidenceCollector {
     const target = summarizeCall(call);
     const { inline, job } =
       message.isError || message !== entry.message ? {} : this.inlineWatcher(call, message);
-    const cwd = formatToolCwd(
+    const cwd = toolDirectory(
       call.name,
       message === entry.message ? message.details : undefined,
       job,

@@ -30,6 +30,7 @@ import {
   type ParentEvidence,
   prepareParentEvidence,
   resolveParentActionCwd,
+  reviewDirectory,
 } from "./overseer-parent-evidence.ts";
 import {
   evidenceExcerpt,
@@ -413,10 +414,7 @@ function buildParentUserMessage(
   input: ParentSkepticInput,
   contextWindow: number,
 ): ReviewerPrompt | undefined {
-  const cwd =
-    input.action.cwd === undefined
-      ? ""
-      : `; cwd=${evidenceExcerpt(input.action.cwd, PARENT_EVIDENCE_BUDGET.targetChars).replace(/\s+/gu, " ")}`;
+  const cwd = reviewDirectory(input.action.cwd);
   const speaker =
     input.action.kind === "bash"
       ? ""

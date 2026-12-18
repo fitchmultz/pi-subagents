@@ -708,6 +708,13 @@ Owner decisions take priority over assistant excerpts and quotes when space is t
 The reviewer keeps questions paired with short replies like “yes” where they fit.
 Peer messages, tool results, and child reports cannot lift an owner hold or waive a rule.
 
+When Fitch Kit records a question asked inside Codemode, the reviewer uses the actual answer
+even if the script never prints it. A reply sent later belongs to its original question.
+
+The reviewer sees the proposed working directory and the directories Pi recorded for earlier
+checks. On Fitch Pi it also sees the instructions already delivered for that directory. A
+check in one repository does not establish that the same PR number passed in another.
+
 - **Background review:** `delegate`, `agent_runs({ action: "continue", id, prompt })`, and
   `intercom` sends never wait for review. Both grounded blocking conflicts and non-blocking
   heads-ups are always delivered as steering messages (waking an idle parent or steering a busy
