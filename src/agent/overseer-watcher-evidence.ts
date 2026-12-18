@@ -28,6 +28,7 @@ export interface WatcherJob {
   readonly logFile: string;
   readonly cwd: string | undefined;
   readonly outputTail: string | undefined;
+  readonly finishedAt: string | undefined;
 }
 
 export function watcherJob(details: unknown): WatcherJob | undefined {
@@ -47,6 +48,7 @@ export function watcherJob(details: unknown): WatcherJob | undefined {
     logFile: details.logFile,
     cwd: typeof details.cwd === "string" ? details.cwd : undefined,
     outputTail: typeof details.outputTail === "string" ? details.outputTail : undefined,
+    finishedAt: typeof details.finishedAt === "string" ? details.finishedAt : undefined,
   };
 }
 
@@ -192,7 +194,7 @@ export function watcherVerdict(output: string): string | undefined {
 /** Never open the path supplied by a journal message: derive it from active session ownership. */
 export function readWatcherVerdict(
   session: WatcherSession,
-  { id, logFile }: WatcherCompletion,
+  { id, logFile }: Pick<WatcherCompletion, "id" | "logFile">,
   receiptLogFile: string,
 ): { readonly text: string; readonly writtenAt: number } | undefined {
   const sessionId = session.getSessionId();

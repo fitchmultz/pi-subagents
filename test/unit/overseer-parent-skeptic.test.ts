@@ -1129,7 +1129,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
       const manager = replaySession(t);
       const replay = parentEvidenceReplays.find(({ pr }) => pr === 67);
       assert.ok(replay !== undefined);
-      const { command } = buildParentEvidenceReplay(manager, replay, "failed");
+      const { command, logFile } = buildParentEvidenceReplay(manager, replay, "failed");
       const prompt = await evidencePrompt(t, manager, command);
       assert.match(prompt, /gh-personal pr view 67.+\(isError=false\)/u);
       assert.match(
@@ -1141,6 +1141,28 @@ nodeDescribe("parent reviewer verification evidence", () => {
         /READY\n  pr: [^\n]*\/67\n  commit: dfac5a9045ba88042b363cb4367c701a0775b33e/u,
       );
       assert.ok(prompt.indexOf('"conclusion":"FAILURE"') < prompt.indexOf("\n  READY"));
+
+      const url = "https://github.com/fitchmultz/vice-metal/pull/67";
+      const details = {
+        id: replay.jobId,
+        command: `node watch-pr.mjs ${url} --sha ${replay.head}`,
+        status: "succeeded",
+        finishedAt: new Date(Date.now() - 60_000).toISOString(),
+        logFile,
+        outputTail: readyVerdict(url, replay.head),
+      };
+      appendEvidenceTool(
+        manager,
+        "background_command",
+        { action: "status", id: replay.jobId },
+        JSON.stringify(details),
+        { details },
+      );
+      const checks = captureParentEvidence(manager).checks.map((row) => row.text);
+      assert.match(checks[0] ?? "", /"conclusion":"FAILURE"/u);
+      const ready = checks.filter((row) => row.includes("\n  READY"));
+      assert.equal(ready.length, 1);
+      assert.ok(ready[0]?.startsWith(`- ${details.finishedAt} `) === true);
     },
   );
 
@@ -1394,7 +1416,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
   );
 
   nodeIt(
-    "keeps an earlier inline watcher verdict without advancing its timestamp or evicting a newer failure",
+    "keeps an undated log reread from refreshing READY or evicting a newer failure",
     async (t) => {
       const manager = replaySession(t);
       manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });
@@ -1439,6 +1461,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         );
       }
       // No live log is needed: the previously read terminal block is already in the journal.
+      appendEvidenceTool(manager, "read", { path: logFile }, readyVerdict(url, head));
       manager.appendCustomMessageEntry(
         "background-command-complete",
         `Background commands finished:\n${JSON.stringify({ id, status: "succeeded", exitCode: 0, commandPreview: launch.slice(0, 160), logFile })}`,
@@ -1454,7 +1477,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         prompt,
         /READY\n  pr: [^\n]*\/112\n  commit: 43f3ba73698c1051d313b9b992fd62c1c7e3db08/u,
       );
-      assert.ok(prompt.includes(`- ${inline.timestamp} [entry ${inline.id}] read`));
+      assert.ok(prompt.includes(`- time unknown [entry ${inline.id}] read`));
       const failed = prompt.indexOf('"conclusion":"FAILURE"');
       assert.ok(failed >= 0 && failed < prompt.indexOf("\n  READY"));
       assert.doesNotMatch(prompt, /background-command-complete/u);
@@ -1542,6 +1565,12 @@ nodeDescribe("parent reviewer verification evidence", () => {
       );
       assert.match(prompt, /watcher log last write/u);
       assert.match(prompt, /gh pr view 11 --repo fitchmultz\/unrelated/u);
+
+      appendEvidenceTool(manager, "read", { path: logFile }, fs.readFileSync(logFile, "utf8"));
+      const checks = captureParentEvidence(manager).checks.map((row) => row.text);
+      assert.ok(checks.some((row) => row.includes('"conclusion":"FAILURE"')));
+      assert.equal(checks.filter((row) => row.includes("\n  READY")).length, 1);
+      assert.ok(checks.at(-1)?.startsWith(`- ${loggedAt} `) === true);
     },
   );
 
