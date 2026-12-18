@@ -804,5 +804,7 @@ can approve or steer that pause:
 A routine steer without `checkpointId` queues while a pause is open and returns the active
 checkpoint details. It cannot release the pause. When the parent corrects that checkpoint,
 the child's next model turn sees earlier queued guidance first, then the correction, then
-any newer guidance already queued. Delivery receipts are scoped to the active session branch,
+any newer guidance already queued. The child sees assignments and steers as parent guidance,
+not direct user authorization. The correction also identifies the parent agent in the child's
+transcript. Delivery receipts are scoped to the active session branch,
 so switching branches with `/tree` surfaces open pauses there too.

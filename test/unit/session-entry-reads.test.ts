@@ -5,6 +5,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { OVERSEER_ENTRY_TYPE, OverseerController } from "../../src/agent/overseer.ts";
 import { checkpointGuidance } from "../../src/agent/overseer-guidance.ts";
+import { OVERSEER_CORRECTION } from "../../src/agent/overseer-pause.ts";
 import { captureParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import intercom from "../../src/pi-intercom/index.ts";
 import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
@@ -17,6 +18,31 @@ import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+
+nodeTest("checkpoint guidance matches admitted IDs and exact new or legacy text once", () => {
+  const manager = SessionManager.inMemory();
+  const prompt = "Keep the existing choice.\nChange only the title.";
+  const labeled = `Parent agent checkpoint correction:\n${prompt}`;
+  const append = (commandId: string, content: string) =>
+    manager.appendCustomMessageEntry(OVERSEER_CORRECTION, content, true, { commandId });
+  manager.appendMessage({ role: "user", content: labeled, timestamp: 1 });
+  append("unknown", labeled);
+  append("changed", `${labeled} `);
+  append("current", labeled);
+  append("current", labeled);
+  append("legacy", prompt);
+  assert.deepEqual(
+    checkpointGuidance(manager, usageLaunch("fixture"), {
+      baseline: new Set(),
+      admittedCorrections: new Map([
+        ["changed", { prompt, checkpoint: 1 }],
+        ["current", { prompt, checkpoint: 2 }],
+        ["legacy", { prompt, checkpoint: 3 }],
+      ]),
+    }),
+    [labeled, `Checkpoint #2 correction: ${prompt}`, `Checkpoint #3 correction: ${prompt}`],
+  );
+});
 
 nodeTest("Intercom replays one durable body per checkpoint and visible message", async (t) => {
   const sessionManager = SessionManager.inMemory();

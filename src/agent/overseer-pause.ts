@@ -109,12 +109,16 @@ function pauseResolution(file: string, id: string): EscalationResolution | undef
   return resolution?.escalationId === id ? resolution : undefined;
 }
 
+export function formatCheckpointCorrection(prompt: string): string {
+  return `Parent agent checkpoint correction:\n${prompt}`;
+}
+
 export function queueCorrections(session: AgentSession, commands: readonly SteerCommand[]): void {
   const { agent } = session;
   const messages = commands.map(({ id, prompt }) => ({
     role: "custom" as const,
     customType: OVERSEER_CORRECTION,
-    content: prompt,
+    content: formatCheckpointCorrection(prompt),
     display: true,
     details: { commandId: id },
     timestamp: Date.now(),

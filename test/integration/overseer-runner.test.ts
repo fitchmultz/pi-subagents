@@ -657,7 +657,10 @@ nodeTest(
     const corrected = fs.readFileSync(run.skepticLog, "utf8").split("\n").at(-1) ?? "";
     const expected = ["FIX_INTERVAL_TO_30S", "FIX_INTERVAL_TO_60S", "REPORT_INTERVAL"];
     const markers = /FIX_INTERVAL_TO_\d+S|REPORT_INTERVAL/gu;
-    assert.deepEqual(fs.readFileSync(`${run.skepticLog}.worker`, "utf8").match(markers), expected);
+    const worker = fs.readFileSync(`${run.skepticLog}.worker`, "utf8");
+    assert.deepEqual(worker.match(markers), expected);
+    assert.ok(worker.includes("Parent agent checkpoint correction:\\nFIX_INTERVAL_TO_60S"));
+    assert.match(worker, /assignment and steers.*parent agent.*not direct user authorization/u);
     const journal = SessionManager.open(run.launch.sessionFile)
       .getBranch()
       .flatMap((entry) => {
@@ -665,12 +668,12 @@ nodeTest(
           return JSON.stringify(entry.message.content).match(markers) ?? [];
         }
         return entry.type === "custom_message" && entry.customType === OVERSEER_CORRECTION
-          ? [`correction: ${text(entry.content)}`]
+          ? [text(entry.content)]
           : [];
       });
     assert.deepEqual(journal, [
       "FIX_INTERVAL_TO_30S",
-      "correction: FIX_INTERVAL_TO_60S",
+      "Parent agent checkpoint correction:\nFIX_INTERVAL_TO_60S",
       "REPORT_INTERVAL",
     ]);
     assert.deepEqual(corrected.match(markers), expected);

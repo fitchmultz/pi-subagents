@@ -4,7 +4,7 @@ import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
 import type { Launch } from "./contracts.ts";
-import { OVERSEER_CORRECTION } from "./overseer-pause.ts";
+import { formatCheckpointCorrection, OVERSEER_CORRECTION } from "./overseer-pause.ts";
 
 export interface CheckpointCorrection {
   readonly prompt: string;
@@ -43,7 +43,12 @@ function takeCorrection(
     return undefined;
   }
   const correction = remaining.get(details.commandId);
-  if (correction === undefined || correction.prompt !== entry.content) {
+  // Older journals stored the raw prompt. Match either complete representation, never a prefix.
+  if (
+    correction === undefined ||
+    (entry.content !== correction.prompt &&
+      entry.content !== formatCheckpointCorrection(correction.prompt))
+  ) {
     return undefined;
   }
   remaining.delete(details.commandId);
