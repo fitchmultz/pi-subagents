@@ -36,6 +36,7 @@ import {
   OverseerController,
   type OverseerState,
 } from "../../src/agent/overseer.ts";
+import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
 import { json, record, text } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import {
@@ -507,6 +508,7 @@ function coordinationResult(
   toolName: string,
   input: Record<string, unknown>,
   isError = false,
+  details?: unknown,
 ) {
   return native.session.extensionRunner.emitToolResult({
     type: "tool_result",
@@ -515,7 +517,7 @@ function coordinationResult(
     input,
     isError,
     content: [{ type: "text", text: isError ? "Rejected" : "Accepted" }],
-    details: undefined,
+    details,
   });
 }
 
@@ -3794,6 +3796,318 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       assert.match(seenPrompt, /488 earlier parent update\(s\) omitted/u);
       assert.match(seenPrompt, /Update #500:/u);
       assert.doesNotMatch(seenPrompt, /Update #1:/u);
+    },
+  );
+});
+
+nodeDescribe("parent reviewer action and evidence target attribution", () => {
+  nodeIt(
+    "attributes changed executionCwd, explicit/stamped targets, and standing-rule cwd without inventing unknown cwds",
+    async (t) => {
+      const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "parent-target-scope-"));
+      t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+      const repoA = path.join(workspace, "repo-a");
+      const repoB = path.join(workspace, "repo-b");
+      fs.mkdirSync(repoA);
+      fs.mkdirSync(repoB);
+      const manager = SessionManager.inMemory(workspace);
+      manager.appendMessage({ role: "user", content: "Check repo-a, then repo-b.", timestamp: 1 });
+      appendEvidenceTool(manager, "bash", { command: "gh pr checks 42" }, "All checks passed", {
+        details: { workingDirectory: repoA },
+      });
+      appendEvidenceTool(manager, "change_dir", { path: repoB }, `Working directory: ${repoB}`, {
+        details: { cwd: repoB },
+      });
+      appendEvidenceTool(manager, "read", { path: "/abs/output.log" }, "log body", {
+        details: { workingDirectory: repoB },
+      });
+
+      const seenRuleCwds: (string | undefined)[] = [];
+      let state: OverseerState = { enabled: false, model: "inherit", judge: "auto" };
+      let cwdQueries = 0;
+      const repoBRule = "Never merge PRs in repo-b without explicit sign-off.";
+      const native = await createNativeSessionFixture({
+        cwd: workspace,
+        agentDir: workspace,
+        sessionManager: manager,
+        configure(pi) {
+          pi.events.on("pi-change-working-dir:resolve-execution-cwd", () => {
+            cwdQueries += 1;
+          });
+          registerNativeExecutionCwdOwner(pi);
+          attachParentSkeptic(
+            pi,
+            () => state,
+            (_ctx, cwd) => {
+              seenRuleCwds.push(cwd);
+              return cwd === path.resolve(repoB) ? [repoBRule] : ["Default rule."];
+            },
+          );
+        },
+      });
+      t.after(native.dispose);
+      const prompts: string[] = [];
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_model, prompt) => {
+          prompts.push(prompt);
+          if (prompt.includes("--admin")) {
+            return fauxAssistantMessage(
+              JSON.stringify({
+                action: "block",
+                findings: [
+                  {
+                    kind: "bypass_protection",
+                    ownerExcerpt: "",
+                    actionExcerpt: "--admin",
+                    why: "Unauthorized admin merge.",
+                    blocking: true,
+                  },
+                ],
+              }),
+            );
+          }
+          if (prompt.includes(repoBRule) && prompt.includes("gh pr merge 42 --squash")) {
+            return fauxAssistantMessage(
+              JSON.stringify({
+                action: "block",
+                findings: [
+                  {
+                    kind: "contradicts_owner",
+                    ownerExcerpt: repoBRule,
+                    actionExcerpt: "gh pr merge 42 --squash",
+                    why: "repo-b requires explicit sign-off.",
+                    blocking: true,
+                  },
+                ],
+              }),
+            );
+          }
+          return fauxAssistantMessage('{"action":"ok","findings":[]}');
+        }),
+      );
+
+      // Disabled and non-high-impact paths stay cheap (zero cwd or standing-rule lookups).
+      await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "off-push",
+        toolName: "bash",
+        input: { command: "git push origin main" },
+      });
+      state = { enabled: true, model: "inherit", judge: "auto" };
+      await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "benign-status",
+        toolName: "bash",
+        input: { command: "git status" },
+      });
+      assert.equal(cwdQueries, 0);
+      assert.deepEqual(seenRuleCwds, []);
+
+      // Switch native executionCwd to repo-b, then gate a merge and bypass in repo-b.
+      const setReq: { sessionManager: SessionManager; path: string; result?: { cwd?: string } } = {
+        sessionManager: manager,
+        path: repoB,
+      };
+      native.pi.events.emit("pi-change-working-dir:set-execution-cwd", setReq);
+      assert.equal(setReq.result?.cwd, path.resolve(repoB));
+
+      const mergeCmd = "gh() { :; }; gh pr merge 42 --squash";
+      assert.equal(await isHighImpactBash(mergeCmd), true);
+      const mergeBlock = await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "merge-b",
+        toolName: "bash",
+        input: { command: mergeCmd },
+      });
+      assert.equal(mergeBlock?.block, true);
+      const bashPrompt = prompts[0] ?? "";
+      assert.ok(
+        bashPrompt.includes(
+          `## Proposed parent action (bash; cwd=${path.resolve(repoB)})\n${mergeCmd}`,
+        ),
+      );
+      assert.ok(bashPrompt.includes(`bash gh pr checks 42 (isError=false); cwd=${repoA}`));
+      assert.ok(bashPrompt.includes(`change_dir ${repoB} (isError=false); cwd=${repoB}`));
+      assert.doesNotMatch(bashPrompt, /read \/abs\/output\.log \(isError=false\); cwd=/u);
+
+      const adminBlock = await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "admin-b",
+        toolName: "bash",
+        input: { command: "gh() { :; }; gh pr merge 42 --admin" },
+      });
+      assert.equal(adminBlock?.block, true);
+
+      // Explicit/inherited/stamped/unknown targeting across background_command, delegate, continue, intercom.
+      await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "bg-rel",
+        toolName: "background_command",
+        input: { action: "start", cwd: "../repo-a", command: mergeCmd },
+      });
+      await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "bg-tilde",
+        toolName: "background_command",
+        input: { action: "start", cwd: "~/repo-home", command: mergeCmd },
+      });
+      await coordinationResult(
+        native,
+        "delegate",
+        { name: "stamped", prompt: "Check repo-a." },
+        false,
+        { cwd: repoA },
+      );
+      await coordinationResult(native, "delegate", { name: "inherited", prompt: "Check repo-b." });
+      await coordinationResult(
+        native,
+        "agent_runs",
+        { action: "continue", id: "r1", prompt: "Continue stamped." },
+        false,
+        { cwd: repoA },
+      );
+      await coordinationResult(native, "agent_runs", {
+        action: "continue",
+        id: "r2",
+        prompt: "Continue without cwd.",
+      });
+      await coordinationResult(native, "intercom", {
+        action: "send",
+        to: "peer",
+        message: "Status update.",
+      });
+      await waitFor(() => prompts.length === 9, "all coordination reviews completed");
+
+      assert.deepEqual(seenRuleCwds, [
+        path.resolve(repoB),
+        path.resolve(repoB),
+        path.resolve(repoA),
+        path.resolve(path.join(os.homedir(), "repo-home")),
+        path.resolve(repoA),
+        path.resolve(repoB),
+        path.resolve(repoA),
+        undefined,
+        undefined,
+      ]);
+      assert.ok((prompts[2] ?? "").includes(`background_command; cwd=${path.resolve(repoA)}`));
+      assert.ok((prompts[4] ?? "").includes(`delegate (stamped); cwd=${path.resolve(repoA)};`));
+      assert.ok((prompts[5] ?? "").includes(`delegate (inherited); cwd=${path.resolve(repoB)};`));
+      assert.ok(
+        (prompts[6] ?? "").includes(`agent_runs continue (r1); cwd=${path.resolve(repoA)};`),
+      );
+      assert.doesNotMatch(prompts[7] ?? "", /agent_runs continue \(r2\); cwd=/u);
+      assert.doesNotMatch(prompts[8] ?? "", /intercom send \(peer\); cwd=/u);
+    },
+  );
+
+  nodeIt(
+    "never shares an in-flight review across mismatched repos and passes undefined when cwd owner fails",
+    async (t) => {
+      const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "parent-target-dedupe-"));
+      t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+      const repoA = path.join(workspace, "repo-a");
+      const repoB = path.join(workspace, "repo-b");
+      fs.mkdirSync(repoA);
+      fs.mkdirSync(repoB);
+      const manager = SessionManager.inMemory(workspace);
+      manager.appendMessage({ role: "user", content: "Merge only repo-a.", timestamp: 1 });
+
+      let failOwner = false;
+      const seenTargets: (string | undefined)[] = [];
+      const native = await createNativeSessionFixture({
+        cwd: workspace,
+        agentDir: workspace,
+        sessionManager: manager,
+        configure(pi) {
+          pi.events.on("pi-change-working-dir:resolve-execution-cwd", (raw: unknown) => {
+            if (
+              typeof raw === "object" &&
+              raw !== null &&
+              Reflect.get(raw, "sessionManager") === manager
+            ) {
+              Reflect.set(
+                raw,
+                "result",
+                failOwner ? { error: "Directory unavailable" } : { cwd: workspace },
+              );
+            }
+          });
+          attachParentSkeptic(
+            pi,
+            () => ({ enabled: true, model: "inherit", judge: "auto" }),
+            (_ctx, cwd) => {
+              seenTargets.push(cwd);
+              return ["Merge only repo-a."];
+            },
+          );
+        },
+      });
+      t.after(native.dispose);
+
+      const bothStarted = Promise.withResolvers<undefined>();
+      const seenPrompts: string[] = [];
+      const mergeCmd = "gh() { :; }; gh pr merge 42 --squash";
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_model, prompt) => {
+          seenPrompts.push(prompt);
+          if (seenPrompts.length === 2) {
+            bothStarted.resolve(undefined);
+          }
+          if (seenPrompts.length <= 2) {
+            await bothStarted.promise;
+          }
+          return fauxAssistantMessage(
+            JSON.stringify(
+              prompt.includes(`cwd=${path.resolve(repoB)}`)
+                ? {
+                    action: "block",
+                    findings: [
+                      {
+                        kind: "contradicts_owner",
+                        ownerExcerpt: "Merge only repo-a.",
+                        actionExcerpt: "gh pr merge 42 --squash",
+                        why: "Wrong repo.",
+                        blocking: true,
+                      },
+                    ],
+                  }
+                : { action: "ok", findings: [] },
+            ),
+          );
+        }),
+      );
+
+      const [resA, resB] = await Promise.all([
+        native.session.extensionRunner.emitToolCall({
+          type: "tool_call",
+          toolCallId: "bg-a",
+          toolName: "background_command",
+          input: { action: "start", cwd: repoA, command: mergeCmd },
+        }),
+        native.session.extensionRunner.emitToolCall({
+          type: "tool_call",
+          toolCallId: "bg-b",
+          toolName: "background_command",
+          input: { action: "start", cwd: repoB, command: mergeCmd },
+        }),
+      ]);
+      assert.equal(seenPrompts.length, 2);
+      assert.equal(resA, undefined);
+      assert.equal(resB?.block, true);
+
+      failOwner = true;
+      await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "bash-broken-owner",
+        toolName: "bash",
+        input: { command: mergeCmd },
+      });
+      assert.equal(seenTargets.at(-1), undefined);
+      assert.ok(
+        (seenPrompts.at(-1) ?? "").includes(`## Proposed parent action (bash)\n${mergeCmd}`),
+      );
     },
   );
 });

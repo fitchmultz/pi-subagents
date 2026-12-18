@@ -1,6 +1,9 @@
+import * as os from "node:os";
+import * as path from "node:path";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import type {
   CustomMessageEntry,
+  ExtensionAPI,
   ExtensionContext,
   ProjectedSessionEntry,
   SessionMessageEntry,
@@ -10,6 +13,7 @@ import { normalizeSessionInfo } from "../pi-intercom/types.ts";
 import { safeLabel } from "../pi-intercom/validation.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
+import { executionCwd, resolveCwd } from "./cwd.ts";
 import {
   evidenceExcerpt,
   PARENT_EVIDENCE_BUDGET,
@@ -26,7 +30,14 @@ import {
   type WatcherJob,
 } from "./overseer-watcher-evidence.ts";
 
-const TOOL_NAMES = new Set(["bash", "read", "background_command", "agent_runs", "codemode"]);
+const TOOL_NAMES = new Set([
+  "bash",
+  "read",
+  "background_command",
+  "agent_runs",
+  "codemode",
+  "change_dir",
+]);
 const CHECK_COMMAND =
   /\b(?:watch-(?:pr|run)\.mjs|pr-threads\.mjs|pr\s+(?:view|checks|create|merge)|run\s+(?:view|watch))\b/u;
 const { recordsPerKind: MAX_RECORDS_PER_KIND, targetChars: MAX_TARGET_CHARS } =
@@ -157,6 +168,97 @@ function rememberCheck(rows: CheckCandidate[], candidate: CheckCandidate): void 
     }
   }
   remember(rows, candidate);
+}
+
+function nonEmptyString(record: Record<string, unknown>, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === "string" && value.trim().length > 0 ? value.trim() : undefined;
+}
+
+function stampedTargetCwd(details: unknown): string | undefined {
+  if (!isRecord(details)) {
+    return undefined;
+  }
+  return nonEmptyString(details, "workingDirectory") ?? nonEmptyString(details, "cwd");
+}
+
+function currentCwd(pi: ExtensionAPI, ctx: ExtensionContext): string | undefined {
+  try {
+    const cwd = executionCwd(pi, ctx).trim();
+    return cwd.length > 0 && path.isAbsolute(cwd) ? path.resolve(cwd) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function resolveExplicitCwd(
+  base: () => string | undefined,
+  requested: string | undefined,
+  allowTilde: boolean,
+): string | undefined {
+  if (requested === undefined) {
+    return base();
+  }
+  const target =
+    allowTilde && (requested === "~" || /^~[/\\]/u.test(requested))
+      ? path.join(os.homedir(), requested.slice(1))
+      : requested;
+  if (path.isAbsolute(target)) {
+    return path.resolve(target);
+  }
+  const parent = base();
+  return parent === undefined ? undefined : resolveCwd(parent, target);
+}
+
+function resolveCoordinationCwd(
+  base: () => string | undefined,
+  event: {
+    readonly toolName: string;
+    readonly input: Record<string, unknown>;
+    readonly details?: unknown;
+  },
+): string | undefined {
+  const stamped = stampedTargetCwd(event.details);
+  if (stamped !== undefined) {
+    return path.isAbsolute(stamped) ? path.resolve(stamped) : undefined;
+  }
+  const requested = nonEmptyString(event.input, "cwd");
+  if (event.toolName === "delegate") {
+    return resolveExplicitCwd(base, requested, false);
+  }
+  if (event.toolName === "agent_runs" && event.input.action === "continue") {
+    return requested === undefined ? undefined : resolveExplicitCwd(base, requested, false);
+  }
+  return undefined;
+}
+
+export function resolveParentActionCwd(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  event: {
+    readonly toolName: string;
+    readonly input: Record<string, unknown>;
+    readonly details?: unknown;
+  },
+): string | undefined {
+  const base = () => currentCwd(pi, ctx);
+  if (event.toolName === "bash") {
+    return base();
+  }
+  if (event.toolName === "background_command") {
+    return resolveExplicitCwd(base, nonEmptyString(event.input, "cwd"), true);
+  }
+  return resolveCoordinationCwd(base, event);
+}
+
+function formatToolCwd(toolName: string, details: unknown, job: WatcherJob | undefined): string {
+  if (job?.cwd !== undefined) {
+    return `; watcher cwd=${evidenceExcerpt(job.cwd, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`;
+  }
+  const cwd = toolName === "read" ? undefined : stampedTargetCwd(details);
+  return cwd === undefined
+    ? ""
+    : `; cwd=${evidenceExcerpt(cwd, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`;
 }
 
 function summarizeCall({ name, arguments: args }: ToolCall): string {
@@ -302,8 +404,11 @@ class EvidenceCollector {
     const target = summarizeCall(call);
     const { inline, job } =
       message.isError || message !== entry.message ? {} : this.inlineWatcher(call, message);
-    const cwd =
-      job?.cwd === undefined ? "" : `; watcher cwd=${evidenceExcerpt(job.cwd, MAX_TARGET_CHARS)}`;
+    const cwd = formatToolCwd(
+      call.name,
+      message === entry.message ? message.details : undefined,
+      job,
+    );
     const source = `${target} (isError=${message.isError})${cwd}`;
     const order = this.order;
     if (inline !== undefined) {
