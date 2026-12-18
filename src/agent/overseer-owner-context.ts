@@ -406,7 +406,18 @@ export function captureOwnerBranchContext(
   sessionManager: Pick<ExtensionContext["sessionManager"], "getBranch">,
 ): OwnerBranchContext | undefined {
   const builder = new OwnerTimelineBuilder();
+  let delegated = false;
   for (const entry of getDeferredBranch(sessionManager)) {
+    // Pi journals section changes. A child inherits its role until a main removes it.
+    const message = entry.type === "message" ? entry.message : undefined;
+    if (message?.role === "system") {
+      const patch = message.sections?.delegation_role;
+      if (patch !== undefined) {
+        delegated = patch !== null;
+      }
+    } else if (delegated && message?.role === "user") {
+      continue;
+    }
     builder.visit(entry);
   }
   return builder.build();

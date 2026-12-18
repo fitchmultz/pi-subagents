@@ -594,6 +594,58 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
+  nodeIt("reviews owner turns on both sides of a delegation", async (t) => {
+    const manager = replaySession(t);
+    const hold = "Wait for my review.";
+    const assignment = "Check the timer.";
+    const steer = "Check the second timer too.";
+    const followUp = "Explain both results.";
+    let delegated = false;
+    const native = await createNativeSessionFixture({
+      cwd: manager.getCwd(),
+      agentDir: manager.getCwd(),
+      sessionManager: manager,
+      configure(pi) {
+        pi.on("before_agent_start", (event) => {
+          if (delegated) {
+            const { sections } = event.systemPromptOptions;
+            sections.delegation_role = "Reporting to a parent.";
+          }
+        });
+      },
+    });
+    t.after(native.dispose);
+    native.faux.setResponses([
+      fauxAssistantMessage("Waiting."),
+      async () => {
+        await native.session.steer(steer);
+        return fauxAssistantMessage("Checking.");
+      },
+      fauxAssistantMessage("Done."),
+      fauxAssistantMessage("Both match."),
+    ]);
+    await native.session.prompt(hold);
+    delegated = true;
+    await native.session.prompt(assignment);
+    const target = manager
+      .getBranch()
+      .findLast((entry) => entry.type === "message" && entry.message.role === "user");
+    assert.ok(target);
+    delegated = false;
+    await native.session.prompt(followUp);
+    manager.appendContextEdit(target.id, { content: "Revised parent guidance." });
+    manager.appendCustomMessageEntry("notice", "Unrelated notification.", true);
+    manager.appendCompaction("Rollover", target.id, 50_000);
+    const reopened = SessionManager.open(text(manager.getSessionFile()));
+    const prompt = await evidencePrompt(t, reopened, "git push origin feature");
+    assert.ok(prompt.includes(`[Owner]\n${hold}`));
+    assert.ok(prompt.includes(`[Owner]\n${followUp}`));
+    assert.ok(prompt.includes("[Context rolled over]"));
+    assert.ok(!prompt.includes(assignment));
+    assert.ok(!prompt.includes(steer));
+    assert.deepEqual(captureOwnerBranchContext(reopened)?.ownerTexts, [hold, followUp]);
+  });
+
   nodeIt(
     "keeps independent steered replies paired through journal reload and rollover",
     async (t) => {

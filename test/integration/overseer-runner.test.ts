@@ -34,7 +34,7 @@ import {
   write,
 } from "../../src/agent/storage.ts";
 import { deliver, notifications, settle } from "../../src/agent/notifications.ts";
-import { captureOwnerContext } from "../../src/agent/overseer.ts";
+import { captureOwnerBranchContext, captureOwnerContext } from "../../src/agent/overseer.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { deferCleanup, removeTempDir } from "../support/cleanup.ts";
 import { record, text } from "../support/assertions.ts";
@@ -712,6 +712,21 @@ nodeTest(
       "successor result",
     );
     assert.deepEqual(continued.changedFiles, ["successor.md"]);
+
+    // A main can fork the completed child journal, including both runs and live guidance.
+    const fork = SessionManager.forkFrom(next.sessionFile, repo, path.join(repo, ".git", "fork"));
+    assert.equal(captureOwnerBranchContext(fork), undefined);
+    const main = await createNativeSessionFixture({
+      cwd: repo,
+      agentDir: path.join(repo, ".git"),
+      sessionManager: fork,
+    });
+    t.after(main.dispose);
+    main.faux.setResponses([fauxAssistantMessage("Reviewed the timer.")]);
+    const ownerRequest = "Explain the timer change.";
+    await main.session.prompt(ownerRequest);
+    const reopened = SessionManager.open(text(fork.getSessionFile()));
+    assert.deepEqual(captureOwnerBranchContext(reopened)?.ownerTexts, [ownerRequest]);
   },
 );
 
