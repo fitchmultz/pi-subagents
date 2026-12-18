@@ -439,30 +439,36 @@ export async function prepareChildServices(
         {
           name: "delegated-input",
           hidden: true,
-          factory(pi) {
-            // Pi exposes source only at input. Its first handler runs before the
-            // first await, so each prompt carries its own source through preflight.
-            let recordedFirstRequest = false;
-            pi.on("before_provider_request", () => {
-              if (!recordedFirstRequest) {
-                recordedFirstRequest = true;
-                recordPhase("firstRequest", started);
-              }
-            });
-            const source = new AsyncLocalStorage<InputSource>();
-            pi.on("input", (event) => source.enterWith(event.source));
-            pi.on("before_agent_start", (event, ctx) =>
-              event.messageType === "user" && source.getStore() === "interactive"
-                ? beforeUserStart?.(pi, ctx)
-                : undefined,
-            );
-          },
+          factory: Object.assign(
+            (pi: ExtensionAPI) => {
+              // Pi exposes source only at input. Its first handler runs before the
+              // first await, so each prompt carries its own source through preflight.
+              let recordedFirstRequest = false;
+              pi.on("before_provider_request", () => {
+                if (!recordedFirstRequest) {
+                  recordedFirstRequest = true;
+                  recordPhase("firstRequest", started);
+                }
+              });
+              const source = new AsyncLocalStorage<InputSource>();
+              pi.on("input", (event) => source.enterWith(event.source));
+              pi.on("before_agent_start", (event, ctx) =>
+                event.messageType === "user" && source.getStore() === "interactive"
+                  ? beforeUserStart?.(pi, ctx)
+                  : undefined,
+              );
+            },
+            { supportsLiveSteering: true as const },
+          ),
         },
         ...options.resourceLoaderOptions.extensionFactories,
-        (pi) => {
-          guardedTools.api = pi;
-          bind?.(pi);
-        },
+        Object.assign(
+          (pi: ExtensionAPI) => {
+            guardedTools.api = pi;
+            bind?.(pi);
+          },
+          { supportsLiveSteering: true as const },
+        ),
       ],
     },
   });
