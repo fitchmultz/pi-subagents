@@ -695,8 +695,10 @@ a child records the unavailable review and continues with automatic checks.
 
 The Overseer reviewer checks actions against the owner's chat messages, completed
 `ask_question` answers, and active `AGENTS.md` rules. It distinguishes requirements and
-explicit holds from examples or suggestions. Assistant prompts give short replies like “yes”
-context. Peer messages, tool results, and child reports cannot lift an owner hold or waive a rule.
+explicit holds from examples or suggestions. Owner decisions take priority over assistant
+excerpts and quotes when space is tight. The reviewer keeps questions paired with short replies
+like “yes” where they fit. Peer messages, tool results, and child reports cannot lift an owner
+hold or waive a rule.
 
 - **Background review:** `delegate`, `agent_runs({ action: "continue", id, prompt })`, and
   `intercom` sends never wait for review. Both grounded blocking conflicts and non-blocking
@@ -799,7 +801,8 @@ can approve or steer that pause:
   must be reviewed again before settlement.
 - **Stop:** `agent_runs({ action: "stop", id })` releases the pause and requests termination.
 
-A routine steer without `checkpointId` queues behind an open pause and returns the active
-checkpoint details. It cannot dismiss a pause the parent hasn't seen. Delivery receipts are
-scoped to the active session branch, so switching branches with `/tree` surfaces open pauses
-there too.
+A routine steer without `checkpointId` queues while a pause is open and returns the active
+checkpoint details. It cannot release the pause. When the parent corrects that checkpoint,
+the child's next model turn sees earlier queued guidance first, then the correction, then
+any newer guidance already queued. Delivery receipts are scoped to the active session branch,
+so switching branches with `/tree` surfaces open pauses there too.
