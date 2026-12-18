@@ -227,7 +227,7 @@ async function createBoundSession(
   });
   t.after(async () => {
     await session.abort();
-    session.dispose();
+    await Promise.try(session.dispose.bind(session));
   });
   await session.bindExtensions({ mode: "print" });
   assert.ok(capturedApi !== undefined);

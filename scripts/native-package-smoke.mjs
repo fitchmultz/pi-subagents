@@ -582,7 +582,7 @@ export default function(pi) {
     if (session) {
       await session.abort();
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-      session.dispose();
+      await Promise.try(session.dispose.bind(session));
     }
   } finally {
     await processes.stop();

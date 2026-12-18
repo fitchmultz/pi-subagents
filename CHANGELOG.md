@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Delegation waits for Pi to finish closing the temporary session used to select a model.
+
 ## 0.52.157 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->

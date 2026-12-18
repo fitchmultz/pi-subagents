@@ -623,7 +623,7 @@ nodeTest(
       releaseStream.resolve(undefined);
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
       await session.abort();
-      session.dispose();
+      await Promise.try(session.dispose.bind(session));
       fs.rmSync(base, { recursive: true, force: true });
       fs.rmSync(root, { recursive: true, force: true });
     });

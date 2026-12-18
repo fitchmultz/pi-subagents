@@ -1993,7 +1993,7 @@ try {
       );
     } finally {
       await other.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-      other.dispose();
+      await Promise.try(other.dispose.bind(other));
     }
   } else if (phase === "malformed-sibling") {
     const launched = await call(
