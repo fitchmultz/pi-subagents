@@ -127,7 +127,11 @@ export function fitPriorityExcerpts(
   return [first, ...fitted].sort((a, b) => a.index - b.index);
 }
 
-function fitVerificationChecks(checks: readonly VerificationCheck[], budget: number): string[] {
+function fitVerificationChecks(
+  checks: readonly VerificationCheck[],
+  other: readonly string[],
+  budget: number,
+): string[] {
   const full = checks.map(({ text }) => text);
   const used = checks.reduce((total, { text }) => total + text.length + 2, 0);
   const watcher = checks.find(({ terminalWatcher }) => terminalWatcher);
@@ -137,7 +141,11 @@ function fitVerificationChecks(checks: readonly VerificationCheck[], budget: num
   }
   // Reserve the latest terminal receipt, or the newest direct result when
   // there's no watcher. Pool half of oversized rows' shares for fresh results.
-  const available = budget - checks.length * 2;
+  // When direct checks fit, expand only into space left after child reports and tool results.
+  // If the checks alone overflow, those rows were already beyond the newest-first cutoff.
+  const preserveRows = watcher === undefined && used <= budget;
+  const reserved = preserveRows ? other.reduce((total, row) => total + row.length + 2, 0) : 0;
+  const available = budget - checks.length * 2 - reserved;
   const share =
     checks.length === 1
       ? available
@@ -148,7 +156,7 @@ function fitVerificationChecks(checks: readonly VerificationCheck[], budget: num
   const floor = Math.max(MIN_RECENT_UPDATE_BUDGET_CHARS, Math.floor(share / 2));
   const reserve = (check: VerificationCheck) => {
     const fits = watcher === undefined || used <= budget || check.text.length <= share;
-    if (check === priority || (fits && check.expand === undefined)) {
+    if (preserveRows || check === priority || (fits && check.expand === undefined)) {
       return check.text.length;
     }
     return check.terminalWatcher ? share : Math.min(check.text.length, floor);
@@ -180,7 +188,7 @@ export function formatVerificationSection(
   }
   return formatEvidenceSection(
     heading,
-    [...fitVerificationChecks(checks, budget - heading.length), ...other],
+    [...fitVerificationChecks(checks, other, budget - heading.length), ...other],
     budget,
   );
 }

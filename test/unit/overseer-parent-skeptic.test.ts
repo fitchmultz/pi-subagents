@@ -1092,6 +1092,26 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
+  nodeIt("expands a direct check without displacing a later child report", async (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
+    const detail = "integration passed";
+    const report = "The packaging test failed after the checks completed.";
+    appendEvidenceTool(
+      manager,
+      "bash",
+      { command: "gh pr checks 7" },
+      `${"build ".repeat(400)}${detail}${" job".repeat(4000)}`,
+    );
+    manager.appendCustomMessageEntry("agent-completion", report, true, {
+      id: "child-7",
+      result: { status: "failed", endedAt: 1796035200000 },
+    });
+    const prompt = await evidencePrompt(t, manager, "gh pr merge 7");
+    assert.ok(prompt.includes(detail));
+    assert.ok(prompt.includes(report));
+  });
+
   nodeIt("does not shrink a complete direct check to expand unrelated output", async (t) => {
     const manager = replaySession(t);
     manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
