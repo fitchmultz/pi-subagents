@@ -89,13 +89,14 @@ interface IndexedExcerpt {
   readonly text: string;
 }
 
-/** Keep the first section intact if possible, sharing the rest without losing source indices. */
+/** Prioritize the first viable section, fit shorter ones next, and return them in source order. */
 export function fitPriorityExcerpts(
   sections: readonly IndexedExcerpt[],
   budget: number,
   separator: number,
+  minimum = 1,
 ): readonly IndexedExcerpt[] {
-  const first = sections[0];
+  const first = sections.find(({ text }) => Math.min(text.length, minimum) <= budget);
   if (first === undefined || budget <= 0) {
     return [];
   }
@@ -103,12 +104,19 @@ export function fitPriorityExcerpts(
     return [{ index: first.index, text: evidenceExcerpt(first.text, budget) }];
   }
   const remaining = budget - first.text.length;
-  const slots = Math.floor(remaining / (separator + 1));
-  // Fit short sections first so unused shares flow to longer ones, then restore source order.
-  const later = sections
-    .slice(1)
-    .sort((a, b) => a.text.length - b.text.length)
-    .slice(0, slots);
+  // Reserve a whole short section or a useful excerpt before paying for another label.
+  const candidates = sections
+    .filter((section) => section !== first)
+    .sort((a, b) => a.text.length - b.text.length);
+  const later = [];
+  let spare = remaining;
+  for (const section of candidates) {
+    spare -= separator + Math.min(section.text.length, minimum);
+    if (spare < 0) {
+      break;
+    }
+    later.push(section);
+  }
   let available = remaining - later.length * separator;
   const fitted = later.map(({ index, text }, position) => {
     const share = Math.floor(available / (later.length - position));

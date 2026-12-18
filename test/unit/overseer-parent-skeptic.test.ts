@@ -766,6 +766,39 @@ nodeDescribe("parent reviewer verification evidence", () => {
   );
 
   nodeIt(
+    "fits whole short questions instead of filling a tight owner budget with fragments",
+    async (t) => {
+      const manager = replaySession(t);
+      const questions = Array.from(
+        { length: 101 },
+        (_, i) => `Run check ${String(i).padStart(3, "0")}?`,
+      );
+      const reply = "\n\n[Owner]\nYes.";
+      const support = "[Assistant before owner reply]\nRun check 000?\n\n";
+      const available = 15 * support.length;
+      const hold = "Hold the merge. ".padEnd(
+        40_000 - "[Owner]\n".length - questions.length * reply.length - available,
+        "x",
+      );
+      manager.appendMessage({ role: "user", content: hold, timestamp: 1 });
+      for (const question of questions) {
+        manager.appendMessage(fauxAssistantMessage(question));
+        manager.appendMessage({ role: "user", content: "Yes.", timestamp: 2 });
+      }
+      const prompt = await evidencePrompt(t, manager, "gh pr merge 42");
+      assert.ok(prompt.includes(hold));
+      assert.equal(prompt.match(/\[Owner\]\nYes\./gu)?.length, questions.length);
+      const pairs = prompt.matchAll(
+        /\[Assistant before owner reply\]\n([^\n]*)\n\n\[Owner\]\nYes\./gu,
+      );
+      assert.deepEqual(
+        Array.from(pairs, (pair) => pair[1]),
+        questions.slice(-15),
+      );
+    },
+  );
+
+  nodeIt(
     "keeps a short answer paired when a smaller reviewer drops an oversized earlier turn",
     async (t) => {
       const manager = replaySession(t);

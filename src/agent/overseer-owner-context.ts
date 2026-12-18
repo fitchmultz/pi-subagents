@@ -2,7 +2,11 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, getDeferredEntry } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import { parseOwnerReply } from "./host.ts";
-import { evidenceExcerpt, fitPriorityExcerpts } from "./overseer-parent-prompt-budget.ts";
+import {
+  evidenceExcerpt,
+  fitPriorityExcerpts,
+  MIN_RECENT_UPDATE_BUDGET_CHARS,
+} from "./overseer-parent-prompt-budget.ts";
 
 const MAX_OWNER_CHARS = 40_000;
 const MAX_ASSISTANT_CHARS = 1_200;
@@ -175,7 +179,15 @@ function fitSupportingContext(turns: readonly OwnerTurn[], available: number) {
     }
   }
   // Preserve the newest prompt first, sharing spare space among earlier questions.
-  return { prompts: fitPriorityExcerpts(prompts, spare - overhead, overhead), quotes };
+  return {
+    prompts: fitPriorityExcerpts(
+      prompts,
+      spare - overhead,
+      overhead,
+      MIN_RECENT_UPDATE_BUDGET_CHARS,
+    ),
+    quotes,
+  };
 }
 
 function formatOwnerTurns(turns: readonly OwnerTurn[], omission: string, available: number) {
