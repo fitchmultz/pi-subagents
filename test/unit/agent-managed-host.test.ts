@@ -1,13 +1,16 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import {
+  contentText,
   createFauxCore,
   createProvider,
   fauxAssistantMessage,
+  fauxProvider,
   fauxToolCall,
   getCurrentSystemPrompt,
   getCurrentTools,
@@ -766,7 +769,11 @@ nodeTest(
   },
 );
 
-async function startSdkRuntime(t: TestContext, storage: "file-backed" | "in-memory") {
+async function startSdkRuntime(
+  t: TestContext,
+  storage: "file-backed" | "in-memory",
+  faux = fauxProvider(),
+) {
   const cwd = process.cwd();
   const agentDir = getPiAgentDir();
   const sessionManager =
@@ -781,10 +788,13 @@ async function startSdkRuntime(t: TestContext, storage: "file-backed" | "in-memo
         cwd,
         agentDir,
         settingsManager: SettingsManager.inMemory(),
-        resourceLoaderOptions: { noExtensions: true, extensionFactories: [agents] },
+        resourceLoaderOptions: {
+          noExtensions: true,
+          extensionFactories: [agents, (pi) => pi.registerProvider(faux.provider)],
+        },
       });
       return {
-        ...(await createAgentSessionFromServices({ ...options, services })),
+        ...(await createAgentSessionFromServices({ ...options, services, model: faux.getModel() })),
         services,
         diagnostics: [],
       };
@@ -800,6 +810,64 @@ async function startSdkRuntime(t: TestContext, storage: "file-backed" | "in-memo
   t.after(() => runtime.dispose());
   return runtime;
 }
+
+nodeTest(
+  "resuming a main wakes once for children finished before and after the session switch",
+  async (t) => {
+    const faux = fauxProvider();
+    const runtime = await startSdkRuntime(t, "file-backed", faux);
+    const { session } = runtime;
+    const owner = session.sessionManager.getSessionId();
+    const base = ownerDirectory(getPiAgentDir(), owner);
+    const first = writeLaunch(base, owner, "first");
+    const second = writeLaunch(base, owner, "second");
+    const away = writeLaunch(base, owner, "third");
+    const publish = (run: Launch) => {
+      fs.writeFileSync(path.join(runDirectory(base, run.id), "output.txt"), `Report: ${run.id}`);
+      writeSettledResult(base, run);
+    };
+    const received: string[][] = [];
+    faux.setResponses([
+      fauxAssistantMessage("Ready."),
+      async (_, options) => {
+        assert.ok(options?.signal !== undefined);
+        publish(first);
+        publish(second);
+        await once(options.signal, "abort");
+        return fauxAssistantMessage("Aborted.");
+      },
+      ({ messages }) => {
+        received.push(messages.flatMap((m) => contentText(m.content).match(/Report: \w+/g) ?? []));
+        return fauxAssistantMessage("Received.");
+      },
+    ]);
+    await session.prompt("Start the main.");
+    const file = session.sessionFile;
+    assert.ok(file !== undefined);
+    session.agent.steeringMode = "all";
+    const busy = session.prompt("Work while the children finish.");
+    const queued = () =>
+      session.agent
+        .peekQueuedMessages()
+        .filter((m) => m.role === "custom" && m.customType === "agent-completion");
+    await until(() => queued().length === 2, "two queued completions", 5_000);
+    await Promise.all([session.abort(), busy]);
+    assert.equal(queued().length, 2, "Escape leaves both notices queued");
+    await runtime.newSession();
+    publish(away);
+    await runtime.switchSession(file);
+    await until(() => received.length > 0, "recovered backlog wakes the main", 5_000);
+    await runtime.session.waitForIdle();
+    assert.deepEqual(received, [["Report: first", "Report: second", "Report: third"]]);
+    assert.equal(faux.state.callCount, 3, "one resumed request");
+    const receipts = runtime.session.sessionManager
+      .getEntries()
+      .filter(
+        (entry) => entry.type === "custom_message" && entry.customType === "agent-completion",
+      );
+    assert.equal(receipts.length, 3);
+  },
+);
 
 function spawnSdkChild(t: TestContext, owner: string) {
   const base = ownerDirectory(getPiAgentDir(), owner);
