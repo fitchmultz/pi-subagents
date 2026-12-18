@@ -376,8 +376,9 @@ class AgentRuntime {
       next: event.targetSessionFile,
     });
     try {
-      if (mode === "detach") {
-        detachAttachment({ ...options, runtime: this.runtime });
+      if (mode === "detach" && detachAttachment({ ...options, runtime: this.runtime })) {
+        // A session switch discards the native queue. Reload keeps it and its admissions.
+        this.settleRun?.(owner, false);
       }
     } finally {
       beginRetainedHandoff(this.runtime, handoff);

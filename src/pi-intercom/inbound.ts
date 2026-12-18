@@ -16,7 +16,7 @@ type Connection = Readonly<Pick<IntercomConnection, "syncStatus">>;
 
 interface InboundOwners {
   readonly delivery: InboundDeliveryHandle;
-  readonly journal: Readonly<Pick<InboundJournal, "owns">>;
+  readonly journal: Readonly<Pick<InboundJournal, "hasQueued" | "owns">>;
   readonly connection: Connection;
 }
 /** Validates origin and chooses admission; state/resources remain in their owners. */
@@ -35,6 +35,11 @@ export class IntercomInbound {
     const mode = this.lifecycle.deliveryMode(active);
     if (this.owners.delivery.batching || mode === "queue") {
       this.owners.delivery.queue(entry);
+      return;
+    }
+    // A reopened session can accept mail before its recovery batch starts.
+    if (this.owners.journal.hasQueued) {
+      this.owners.delivery.queue(entry, 0);
       return;
     }
     this.owners.delivery.send(entry, mode, generation);

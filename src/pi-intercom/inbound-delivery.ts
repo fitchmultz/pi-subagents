@@ -18,6 +18,7 @@ type Journal = Readonly<
   Pick<
     InboundJournal,
     | "freshRuntime"
+    | "hasQueued"
     | "markNative"
     | "owns"
     | "queued"
@@ -144,7 +145,7 @@ export class InboundDeliveryOwner {
     if (reason !== "reload" && !ctx.signal && !ctx.hasPendingMessages()) {
       this.journal.freshRuntime();
     }
-    if (this.journal.queued().length > 0) {
+    if (this.journal.hasQueued) {
       this.schedule();
     }
   }
@@ -210,7 +211,7 @@ export class InboundDeliveryOwner {
       if (
         this.lifecycle.generation === generation &&
         this.lifecycle.live() &&
-        this.journal.queued().length > 0
+        this.journal.hasQueued
       ) {
         this.schedule(0);
       }

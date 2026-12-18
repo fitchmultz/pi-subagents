@@ -1,6 +1,10 @@
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import type {
   CustomMessageEntry,
+  ExtensionAPI,
   ExtensionContext,
   ProjectedSessionEntry,
   SessionMessageEntry,
@@ -10,14 +14,16 @@ import { normalizeSessionInfo } from "../pi-intercom/types.ts";
 import { safeLabel } from "../pi-intercom/validation.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
+import { executionCwd, resolveCwd } from "./cwd.ts";
 import {
   evidenceExcerpt,
   PARENT_EVIDENCE_BUDGET,
   type VerificationCheck,
 } from "./overseer-parent-prompt-budget.ts";
 import {
-  findArchivedWatcher,
+  findWatcherLaunch,
   isWatcherReceiptCall,
+  nestedWatcherCommands,
   readWatcherVerdict,
   watcherCompletions,
   watcherJob,
@@ -26,7 +32,14 @@ import {
   type WatcherJob,
 } from "./overseer-watcher-evidence.ts";
 
-const TOOL_NAMES = new Set(["bash", "read", "background_command", "agent_runs", "codemode"]);
+const TOOL_NAMES = new Set([
+  "bash",
+  "read",
+  "background_command",
+  "agent_runs",
+  "codemode",
+  "change_dir",
+]);
 const CHECK_COMMAND =
   /\b(?:watch-(?:pr|run)\.mjs|pr-threads\.mjs|pr\s+(?:view|checks|create|merge)|run\s+(?:view|watch))\b/u;
 const { recordsPerKind: MAX_RECORDS_PER_KIND, targetChars: MAX_TARGET_CHARS } =
@@ -42,27 +55,22 @@ interface Check {
   readonly verdictKey: string | undefined;
 }
 
-interface CheckCandidate {
-  readonly render: () => Check | undefined;
-  readonly verdictKey: string | undefined;
-}
-
 interface InlineVerdict {
   readonly logFile: string;
   readonly text: string;
 }
 
-interface InlineObservation {
+interface InlineObservation extends InlineVerdict {
   readonly entry: Pick<SessionMessageEntry, "id" | "timestamp">;
-  readonly order: number;
   readonly source: string;
-  readonly text: string;
+  readonly finishedAt: string | undefined;
 }
 
 interface CompletionVerdict {
   readonly text?: string | undefined;
   readonly inline?: InlineObservation | undefined;
   readonly writtenAt?: number | undefined;
+  readonly finishedAt?: string | undefined;
 }
 
 export interface ParentEvidence {
@@ -105,7 +113,7 @@ function completionCheck(
   entry: Pick<CustomMessageEntry, "id" | "timestamp"> & { readonly order: number },
   source: string,
   logFile: string,
-  { text, writtenAt }: CompletionVerdict,
+  { text, writtenAt, finishedAt }: CompletionVerdict,
 ): Check {
   if (text === undefined) {
     return {
@@ -115,15 +123,16 @@ function completionCheck(
       text: observation(entry, source, "process finished; verdict/head unknown"),
     };
   }
-  const timestamp = writtenAt === undefined ? "time unknown" : new Date(writtenAt).toISOString();
-  const timing =
-    writtenAt === undefined ? "watcher verdict time unknown" : "watcher log last write";
+  const observedAt = writtenAt ?? observationTime(finishedAt ?? "");
+  const dated = Number.isFinite(observedAt);
+  const timestamp = dated ? new Date(observedAt).toISOString() : "time unknown";
+  const timing = writtenAt === undefined ? "watcher finished" : "watcher log last write";
   return {
     verdictKey: watcherVerdictKey(logFile, text),
-    observedAt: writtenAt ?? Number.NEGATIVE_INFINITY,
-    // No journal position for the log write itself. Prefer direct evidence at the same millisecond.
+    observedAt,
+    // No journal position for the verdict itself. Prefer direct evidence at the same millisecond.
     order: 0,
-    text: observation({ id: entry.id, timestamp }, `${source}; ${timing}`, text),
+    text: observation({ id: entry.id, timestamp }, dated ? `${source}; ${timing}` : source, text),
   };
 }
 
@@ -133,7 +142,7 @@ function watcherSource(
   cwd?: string,
 ): string {
   const launch = evidenceExcerpt(command, MAX_TARGET_CHARS).replace(/\s+/gu, " ");
-  const worktree = cwd === undefined ? "" : `; cwd=${evidenceExcerpt(cwd, MAX_TARGET_CHARS)}`;
+  const worktree = reviewDirectory(cwd);
   return `background-command-complete job=${id} status=${status} exitCode=${exitCode ?? "unknown"}; watcher launch=${launch}${worktree}`;
 }
 
@@ -149,14 +158,79 @@ function remember<T>(rows: T[], value: T): void {
   rows.push(value);
 }
 
-function rememberCheck(rows: CheckCandidate[], candidate: CheckCandidate): void {
-  if (candidate.verdictKey !== undefined) {
-    const previous = rows.findIndex((row) => row.verdictKey === candidate.verdictKey);
-    if (previous >= 0) {
-      rows.splice(previous, 1);
-    }
+function directoryField(value: unknown, key: "workingDirectory" | "cwd"): string | undefined {
+  const field = isRecord(value) ? value[key] : undefined;
+  return typeof field === "string" && field.length > 0 ? field : undefined;
+}
+
+function stampedTargetCwd(details: unknown): string | undefined {
+  return directoryField(details, "workingDirectory") ?? directoryField(details, "cwd");
+}
+
+// Background commands use Pi's shell path forms. Delegated directories are literal paths.
+function requestedDirectory(toolName: string, input: unknown): string | undefined {
+  if (toolName === "bash") {
+    return undefined;
   }
-  remember(rows, candidate);
+  const directory = directoryField(input, "cwd");
+  if (toolName !== "background_command" || directory === undefined) {
+    return directory;
+  }
+  if (directory.startsWith("file://")) {
+    return fileURLToPath(directory);
+  }
+  if (directory === "~" || directory.startsWith("~/") || directory.startsWith(`~${path.sep}`)) {
+    return path.join(os.homedir(), directory.slice(2));
+  }
+  return directory;
+}
+
+export function resolveParentActionCwd(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  event: {
+    readonly toolName: string;
+    readonly input: Record<string, unknown>;
+    readonly details?: unknown;
+  },
+): string | undefined {
+  if (event.toolName === "intercom") {
+    return undefined;
+  }
+  const stamped = stampedTargetCwd(event.details);
+  if (stamped !== undefined) {
+    return path.isAbsolute(stamped) ? path.resolve(stamped) : undefined;
+  }
+  try {
+    const target = requestedDirectory(event.toolName, event.input);
+    // An unstamped continuation without an override stays in its own directory, not the parent's.
+    if (event.toolName === "agent_runs" && target === undefined) {
+      return undefined;
+    }
+    if (target !== undefined && path.isAbsolute(target)) {
+      return path.resolve(target);
+    }
+    return resolveCwd(executionCwd(pi, ctx), target);
+  } catch {
+    // The directory owner can be unavailable. Don't attribute work to a guessed directory.
+    return undefined;
+  }
+}
+
+export function reviewDirectory(cwd: string | undefined, label = "cwd"): string {
+  if (cwd === undefined) {
+    return "";
+  }
+  // Whitespace can be part of the directory name, including its last character.
+  const name = /\s/u.test(cwd) ? JSON.stringify(cwd) : cwd;
+  return `; ${label}=${evidenceExcerpt(name, MAX_TARGET_CHARS).replaceAll("\n", " ")}`;
+}
+
+function toolDirectory(name: string, details: unknown, job: WatcherJob | undefined): string {
+  if (job?.cwd !== undefined) {
+    return reviewDirectory(job.cwd, "watcher cwd");
+  }
+  return name === "read" ? "" : reviewDirectory(stampedTargetCwd(details));
 }
 
 function summarizeCall({ name, arguments: args }: ToolCall): string {
@@ -210,9 +284,10 @@ function peerReport(entry: CustomMessageEntry): string | undefined {
 class EvidenceCollector {
   private readonly calls = new Map<string, ToolCall>();
   private readonly jobs = new Map<string, WatcherJob>();
-  private readonly inlineVerdicts = new Map<string, InlineObservation>();
-  private readonly checks: CheckCandidate[] = [];
-  private readonly completions: CheckCandidate["render"][] = [];
+  private readonly nestedStarts = new Set<string>();
+  private readonly inlineVerdicts: InlineObservation[] = [];
+  private readonly checks: (() => Check)[] = [];
+  private readonly completions: (() => Check | undefined)[] = [];
   private readonly other: Observation[] = [];
   private readonly peers: string[] = [];
   private readonly session: ParentSession;
@@ -251,16 +326,24 @@ class EvidenceCollector {
   }
 
   private renderChecks(): VerificationCheck[] {
-    // Keep completion receipts in their own window so a delayed receipt cannot
-    // evict a newer direct check. Order both windows by when the verdict was observed.
-    const checks = [...this.checks.map(({ render }) => render), ...this.completions]
-      .flatMap((render) => {
-        const row = render();
-        return row === undefined ? [] : [row];
-      })
-      .sort((a, b) =>
-        a.observedAt === b.observedAt ? b.order - a.order : b.observedAt - a.observedAt,
-      );
+    // Neither a delayed receipt nor a reread of a saved log can evict a newer direct check.
+    const checks = this.checks.map((render) => render());
+    for (const render of this.completions) {
+      const row = render();
+      if (row !== undefined) {
+        checks.push(row);
+      }
+    }
+    for (const inline of this.inlineVerdicts) {
+      const key = watcherVerdictKey(inline.logFile, inline.text);
+      if (!checks.some(({ verdictKey }) => verdictKey === key)) {
+        const job = this.jobs.get(path.basename(path.dirname(inline.logFile)));
+        checks.push(this.renderInline(inline, job));
+      }
+    }
+    checks.sort((a, b) =>
+      a.observedAt === b.observedAt ? b.order - a.order : b.observedAt - a.observedAt,
+    );
     const seen = new Set<string>();
     const rows: VerificationCheck[] = [];
     for (const { verdictKey, text, expand } of checks) {
@@ -302,43 +385,48 @@ class EvidenceCollector {
     const target = summarizeCall(call);
     const { inline, job } =
       message.isError || message !== entry.message ? {} : this.inlineWatcher(call, message);
-    const cwd =
-      job?.cwd === undefined ? "" : `; watcher cwd=${evidenceExcerpt(job.cwd, MAX_TARGET_CHARS)}`;
+    const cwd = toolDirectory(
+      call.name,
+      message === entry.message ? message.details : undefined,
+      job,
+    );
     const source = `${target} (isError=${message.isError})${cwd}`;
     const order = this.order;
     if (inline !== undefined) {
-      this.inlineVerdicts.set(inline.logFile, {
+      this.rememberInline({
+        ...inline,
         entry: { id: entry.id, timestamp: entry.timestamp },
-        order,
         source,
-        text: inline.text,
+        finishedAt: job?.finishedAt,
       });
-    }
-    if (inline !== undefined || job !== undefined || isCheckCommand(call)) {
-      const verdictKey =
-        inline === undefined ? undefined : watcherVerdictKey(inline.logFile, inline.text);
+    } else if (job !== undefined || isCheckCommand(call)) {
       const observedAt = observationTime(entry.timestamp);
-      rememberCheck(this.checks, {
-        verdictKey,
-        render: () => {
-          const body = inline?.text ?? textContent(message.content).trim();
-          const clipped = inline === undefined && body.length > PARENT_EVIDENCE_BUDGET.resultChars;
-          return {
-            observedAt,
-            order,
-            verdictKey,
-            text: observation(entry, source, clipped ? evidenceExcerpt(body) : body),
-            expand: clipped
-              ? (budget) => observation(entry, source, evidenceExcerpt(body, budget))
-              : undefined,
-          };
-        },
+      remember(this.checks, () => {
+        const body = textContent(message.content).trim();
+        const clipped = body.length > PARENT_EVIDENCE_BUDGET.resultChars;
+        return {
+          observedAt,
+          order,
+          verdictKey: undefined,
+          text: observation(entry, source, clipped ? evidenceExcerpt(body) : body),
+          expand: clipped
+            ? (budget) => observation(entry, source, evidenceExcerpt(body, budget))
+            : undefined,
+        };
       });
     } else {
       remember(this.other, () =>
         observation(entry, source, evidenceExcerpt(textContent(message.content))),
       );
     }
+  }
+
+  private rememberInline(inline: InlineObservation): void {
+    const previous = this.inlineVerdicts.findIndex(
+      (row) => row.logFile === inline.logFile && row.text === inline.text,
+    );
+    const prior = previous < 0 ? undefined : this.inlineVerdicts.splice(previous, 1)[0];
+    remember(this.inlineVerdicts, inline.finishedAt === undefined ? (prior ?? inline) : inline);
   }
 
   private inlineWatcher(
@@ -348,6 +436,12 @@ class EvidenceCollector {
     readonly job?: WatcherJob | undefined;
     readonly inline?: InlineVerdict | undefined;
   } {
+    if (call.name === "codemode") {
+      for (const command of nestedWatcherCommands(message)) {
+        this.nestedStarts.add(command);
+      }
+      return {};
+    }
     if (call.name === "read" && typeof call.arguments.path === "string") {
       const file = call.arguments.path;
       return file.endsWith("/output.log")
@@ -386,7 +480,12 @@ class EvidenceCollector {
   private visitCompletion(entry: CustomMessageEntry, completion: WatcherCompletion): void {
     const keptReceipt = this.jobs.get(completion.id);
     if (keptReceipt === undefined && !this.compacted) {
-      return;
+      if (
+        !completion.statusConfirmed ||
+        !this.nestedStarts.values().some((command) => command.startsWith(completion.commandPreview))
+      ) {
+        return;
+      }
     }
     const order = this.order;
     remember(this.completions, () => this.renderCompletion(entry, order, completion, keptReceipt));
@@ -398,19 +497,13 @@ class EvidenceCollector {
     completion: WatcherCompletion,
     keptReceipt: WatcherJob | undefined,
   ): Check | undefined {
-    const job = keptReceipt ?? this.archivedWatcher(entry.id, completion.id);
+    const job = keptReceipt ?? this.watcherLaunch(entry.id, completion);
     if (job === undefined || job.logFile !== completion.logFile) {
       return undefined;
     }
     const verdict = this.completionVerdict(completion, job.logFile);
-    const { inline } = verdict;
-    if (inline !== undefined) {
-      return {
-        verdictKey: watcherVerdictKey(job.logFile, inline.text),
-        observedAt: observationTime(inline.entry.timestamp),
-        order: inline.order,
-        text: observation(inline.entry, inline.source, inline.text),
-      };
+    if (verdict.inline !== undefined) {
+      return this.renderInline(verdict.inline, job);
     }
     const source = watcherSource(
       completion,
@@ -427,7 +520,7 @@ class EvidenceCollector {
 
   private completionVerdict(completion: WatcherCompletion, logFile: string): CompletionVerdict {
     const notice = watcherVerdict(completion.outputTail);
-    const inline = this.inlineVerdicts.get(logFile);
+    const inline = this.inlineVerdicts.findLast((row) => row.logFile === logFile);
     if (inline !== undefined) {
       if (notice === inline.text || (notice === undefined && completion.status === "succeeded")) {
         return { inline };
@@ -435,13 +528,20 @@ class EvidenceCollector {
       return { text: notice };
     }
     const disk = readWatcherVerdict(this.session, completion, logFile);
-    // Date notice text only when it agrees with the verified log. Delivery time is not verdict time.
     return notice === undefined || notice === disk?.text ? (disk ?? {}) : { text: notice };
   }
 
-  private archivedWatcher(entryId: string, jobId: string): WatcherJob | undefined {
+  private renderInline(inline: InlineObservation, job: WatcherJob | undefined): Check {
+    const { entry, logFile, source, text, finishedAt } = inline;
+    const disk = job === undefined ? undefined : readWatcherVerdict(this.session, job, logFile);
+    // Reading saved output does not run the checks again.
+    const verdict = disk?.text === text ? disk : { text, finishedAt };
+    return completionCheck({ ...entry, order: 0 }, source, logFile, verdict);
+  }
+
+  private watcherLaunch(entryId: string, completion: WatcherCompletion): WatcherJob | undefined {
     this.branch ??= getDeferredBranch(this.session);
-    return findArchivedWatcher(this.branch, entryId, jobId);
+    return findWatcherLaunch(this.branch, entryId, completion, this.session);
   }
 }
 

@@ -26,7 +26,12 @@ import {
 } from "./overseer-request.ts";
 import { recordPhase } from "./timing.ts";
 import { BranchCache, OWNER_OMISSION } from "./overseer-owner-context.ts";
-import { type ParentEvidence, prepareParentEvidence } from "./overseer-parent-evidence.ts";
+import {
+  type ParentEvidence,
+  prepareParentEvidence,
+  resolveParentActionCwd,
+  reviewDirectory,
+} from "./overseer-parent-evidence.ts";
 import {
   evidenceExcerpt,
   fitStandingRuleSections,
@@ -92,6 +97,7 @@ export interface ParentAction {
   readonly kind: "delegate" | "continue" | "intercom" | "bash";
   readonly label: string;
   readonly text: string;
+  readonly cwd?: string | undefined;
 }
 
 export interface ParentSkepticVerdict {
@@ -408,11 +414,12 @@ function buildParentUserMessage(
   input: ParentSkepticInput,
   contextWindow: number,
 ): ReviewerPrompt | undefined {
+  const cwd = reviewDirectory(input.action.cwd);
   const speaker =
     input.action.kind === "bash"
       ? ""
       : "; message written by the parent agent; unquoted first person refers to the sender";
-  const actionHeading = `## Proposed parent action (${input.action.label}${speaker})\n`;
+  const actionHeading = `## Proposed parent action (${input.action.label}${cwd}${speaker})\n`;
   const sections = standingRuleSections(input.standingRules);
   const rulesChars = standingRuleChars(sections);
   const conversation = input.context.ownerConversation;
@@ -719,7 +726,10 @@ function handleParentOutcome(
 export function attachParentSkeptic(
   pi: ExtensionAPI,
   currentState: () => OverseerState,
-  getStandingRules?: () => ParentSkepticInput["standingRules"],
+  getStandingRules?: (
+    ctx: ExtensionContext,
+    cwd: string | undefined,
+  ) => ParentSkepticInput["standingRules"],
   owner = new BranchCache<OwnerBranchContext | undefined>(),
 ): () => void {
   const recordUsage = overseerUsageRecorder(pi);
@@ -755,11 +765,11 @@ export function attachParentSkeptic(
     const reviewSignal = reviews.signal;
     const signal =
       ctx.signal === undefined ? reviewSignal : AbortSignal.any([ctx.signal, reviewSignal]);
-    const standingRules = getStandingRules?.();
     const run = async (action: ParentAction) => {
       const start = performance.now();
+      const standingRules = getStandingRules?.(ctx, action.cwd);
       const context = owner.read(ctx.sessionManager, captureOwnerBranchContext);
-      if (context === undefined && (standingRules?.length ?? 0) === 0) {
+      if (context === undefined && standingRuleSections(standingRules).length === 0) {
         return;
       }
       const { render, pending } = projection.read(ctx.sessionManager, prepare);
@@ -797,7 +807,8 @@ export function attachParentSkeptic(
     if (action === undefined || review.signal.aborted) {
       return;
     }
-    return review.run(action);
+    const cwd = resolveParentActionCwd(pi, ctx, event);
+    return review.run(cwd === undefined ? action : { ...action, cwd });
   });
 
   pi.on("tool_result", (event, ctx) => {
@@ -813,8 +824,9 @@ export function attachParentSkeptic(
     if (review === undefined) {
       return;
     }
+    const cwd = resolveParentActionCwd(pi, ctx, event);
     // Keep even the branch scan and watcher log reads off the coordination path.
-    setImmediate(action, { signal: review.signal })
+    setImmediate(cwd === undefined ? action : { ...action, cwd }, { signal: review.signal })
       .then(review.run)
       .catch((error: unknown) => {
         if (!review.signal.aborted) {

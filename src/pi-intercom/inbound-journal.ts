@@ -125,6 +125,9 @@ export class InboundJournal {
   entries(): readonly PendingInboundMessage[] {
     return [...this.active.values()].map((state) => state.entry);
   }
+  get hasQueued(): boolean {
+    return this.active.size > 0 && this.active.values().some((state) => state.kind === "queued");
+  }
   queued(): readonly PendingInboundMessage[] {
     const result: PendingInboundMessage[] = [];
     for (const state of this.active.values()) {

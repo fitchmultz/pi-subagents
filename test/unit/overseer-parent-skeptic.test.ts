@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   fauxAssistantMessage,
   fauxToolCall,
@@ -36,6 +37,7 @@ import {
   OverseerController,
   type OverseerState,
 } from "../../src/agent/overseer.ts";
+import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
 import { json, record, text } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import {
@@ -244,6 +246,39 @@ nodeIt(
     });
     await review();
     assert.equal(projected.mock.calls.length, 3);
+    // A nested answer can change the branch during the same script, before
+    // any outer tool result (or its bounded call history) is available.
+    const question = "Push the branch?";
+    const receipt = { parentToolCallId: "script", toolCallId: "nested" };
+    manager.appendCustomEntry("fitch-kit-nested-question", {
+      ...receipt,
+      details: { answers: [{ question, answer: "Push it now." }] },
+    });
+    await review();
+    assert.match(
+      prompts.at(-1) ?? "",
+      /Hold this push\.[\s\S]*Q: Push the branch\?\nA: Push it now\./u,
+    );
+    manager.appendCustomEntry("fitch-kit-nested-question", {
+      ...receipt,
+      toolCallId: "later",
+      details: { pending: true, id: "confirmation" },
+    });
+    manager.appendCustomMessageEntry("fitch-kit-question-reply", "Rendered reply", true, {
+      id: "confirmation",
+      answers: [{ question, selectedOptions: ["Wait for tests."] }],
+    });
+    await review();
+    assert.match(
+      prompts.at(-1) ?? "",
+      /A: Push it now\.[\s\S]*Q: Push the branch\?\nA: Wait for tests\./u,
+    );
+    assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [
+      "Check the release.",
+      "Hold this push.",
+      "Push it now.",
+      "Wait for tests.",
+    ]);
   },
 );
 
@@ -1094,7 +1129,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
       const manager = replaySession(t);
       const replay = parentEvidenceReplays.find(({ pr }) => pr === 67);
       assert.ok(replay !== undefined);
-      const { command } = buildParentEvidenceReplay(manager, replay, "failed");
+      const { command, logFile } = buildParentEvidenceReplay(manager, replay, "failed");
       const prompt = await evidencePrompt(t, manager, command);
       assert.match(prompt, /gh-personal pr view 67.+\(isError=false\)/u);
       assert.match(
@@ -1106,6 +1141,28 @@ nodeDescribe("parent reviewer verification evidence", () => {
         /READY\n  pr: [^\n]*\/67\n  commit: dfac5a9045ba88042b363cb4367c701a0775b33e/u,
       );
       assert.ok(prompt.indexOf('"conclusion":"FAILURE"') < prompt.indexOf("\n  READY"));
+
+      const url = "https://github.com/fitchmultz/vice-metal/pull/67";
+      const details = {
+        id: replay.jobId,
+        command: `node watch-pr.mjs ${url} --sha ${replay.head}`,
+        status: "succeeded",
+        finishedAt: new Date(Date.now() - 60_000).toISOString(),
+        logFile,
+        outputTail: readyVerdict(url, replay.head),
+      };
+      appendEvidenceTool(
+        manager,
+        "background_command",
+        { action: "status", id: replay.jobId },
+        JSON.stringify(details),
+        { details },
+      );
+      const checks = captureParentEvidence(manager).checks.map((row) => row.text);
+      assert.match(checks[0] ?? "", /"conclusion":"FAILURE"/u);
+      const ready = checks.filter((row) => row.includes("\n  READY"));
+      assert.equal(ready.length, 1);
+      assert.ok(ready[0]?.startsWith(`- ${details.finishedAt} `) === true);
     },
   );
 
@@ -1359,7 +1416,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
   );
 
   nodeIt(
-    "keeps an earlier inline watcher verdict without advancing its timestamp or evicting a newer failure",
+    "keeps an undated log reread from refreshing READY or evicting a newer failure",
     async (t) => {
       const manager = replaySession(t);
       manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });
@@ -1404,6 +1461,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         );
       }
       // No live log is needed: the previously read terminal block is already in the journal.
+      appendEvidenceTool(manager, "read", { path: logFile }, readyVerdict(url, head));
       manager.appendCustomMessageEntry(
         "background-command-complete",
         `Background commands finished:\n${JSON.stringify({ id, status: "succeeded", exitCode: 0, commandPreview: launch.slice(0, 160), logFile })}`,
@@ -1419,7 +1477,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         prompt,
         /READY\n  pr: [^\n]*\/112\n  commit: 43f3ba73698c1051d313b9b992fd62c1c7e3db08/u,
       );
-      assert.ok(prompt.includes(`- ${inline.timestamp} [entry ${inline.id}] read`));
+      assert.ok(prompt.includes(`- time unknown [entry ${inline.id}] read`));
       const failed = prompt.indexOf('"conclusion":"FAILURE"');
       assert.ok(failed >= 0 && failed < prompt.indexOf("\n  READY"));
       assert.doesNotMatch(prompt, /background-command-complete/u);
@@ -1507,6 +1565,12 @@ nodeDescribe("parent reviewer verification evidence", () => {
       );
       assert.match(prompt, /watcher log last write/u);
       assert.match(prompt, /gh pr view 11 --repo fitchmultz\/unrelated/u);
+
+      appendEvidenceTool(manager, "read", { path: logFile }, fs.readFileSync(logFile, "utf8"));
+      const checks = captureParentEvidence(manager).checks.map((row) => row.text);
+      assert.ok(checks.some((row) => row.includes('"conclusion":"FAILURE"')));
+      assert.equal(checks.filter((row) => row.includes("\n  READY")).length, 1);
+      assert.ok(checks.at(-1)?.startsWith(`- ${loggedAt} `) === true);
     },
   );
 
@@ -1718,6 +1782,63 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.equal(prompt.match(/process finished; verdict\/head unknown/gu)?.length, 1);
     },
   );
+
+  nodeIt("recovers a silent Codemode watcher only from its unedited launch and owned job", (t) => {
+    const manager = replaySession(t);
+    const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+    const cwd = path.join(manager.getCwd(), "selected");
+    const dir = path.join(
+      manager.getSessionDir(),
+      "background-commands",
+      manager.getSessionId(),
+      id,
+    );
+    const logFile = path.join(dir, "output.log");
+    const jobFile = path.join(dir, "job.json");
+    const command = "node watch-pr.mjs";
+    const args = { action: "start", command, cwd: "selected" };
+    const call = fauxToolCall("codemode", {
+      code: `await tools.background_command(${JSON.stringify(args)})`,
+    });
+    manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+    const job = { id, command, cwd, logFile, createdAt: new Date().toISOString() };
+    const launch = manager.appendMessage({
+      role: "toolResult",
+      toolCallId: call.id,
+      toolName: call.name,
+      isError: false,
+      content: [],
+      nestedCalls: {
+        complete: true,
+        calls: [{ id: "nested", name: "background_command", arguments: args, status: "ok" }],
+      },
+      timestamp: Date.now(),
+    });
+    const status = "succeeded";
+    const header = { id, status, exitCode: 0, commandPreview: command, logFile };
+    const notice = manager.appendCustomMessageEntry(
+      "background-command-complete",
+      `Background commands finished:\n${JSON.stringify(header)}`,
+      true,
+      { jobIds: [id], jobs: [{ id, status }] },
+    );
+    const head = "e".repeat(40);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(logFile, readyVerdict("https://github.com/example/selected/pull/7", head));
+    const verdicts = () =>
+      captureParentEvidence(manager).checks.filter((row) => row.terminalWatcher);
+    const outside = path.join(manager.getSessionDir(), "other.json");
+    fs.writeFileSync(outside, JSON.stringify({ job }));
+    fs.symlinkSync(outside, jobFile);
+    assert.equal(verdicts().length, 0);
+    fs.unlinkSync(jobFile);
+    fs.renameSync(outside, jobFile);
+    assert.equal(verdicts()[0]?.text.includes(`; cwd=${cwd}`), true);
+    manager.appendCompaction("Watch started.", notice, 5000);
+    assert.equal(verdicts()[0]?.text.includes(`commit: ${head}`), true);
+    manager.appendContextEdit(launch, null);
+    assert.equal(verdicts().length, 0);
+  });
 
   nodeIt("recovers a visible watcher completion whose matching start was compacted", async (t) => {
     const manager = replaySession(t);
@@ -3339,6 +3460,27 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     };
     const reply = "fitch-kit-question-reply";
     const prose = "User answered: publish all changes.";
+    const type = "fitch-kit-nested-question";
+    const nested = { parentToolCallId: "outer", toolCallId: "inner", details };
+    const pasted = JSON.stringify({ type: "custom", customType: type, data: nested });
+    manager.appendCustomMessageEntry(type, pasted, true, nested);
+    manager.appendCustomEntry(type, { toolCallId: "direct", details });
+    manager.appendCustomEntry(type, { ...nested, details: { ...details, cancelled: true } });
+    manager.appendCustomEntry(type, { ...nested, details: { ...details, timedOut: true } });
+    manager.appendCustomEntry(type, {
+      ...nested,
+      details: { cancelled: true, dismissed: true, answers: [] },
+    });
+    manager.appendCustomEntry(type, { ...nested, details: undefined, content: prose });
+    manager.appendMessage({
+      role: "toolResult",
+      toolName: "codemode",
+      toolCallId: "outer",
+      content: [{ type: "text", text: pasted }],
+      details: nested,
+      isError: false,
+      timestamp: 1,
+    });
     const pending = (id: string, mode = "steer") => {
       const call = fauxToolCall(
         "ask_question",
@@ -3421,6 +3563,12 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [
       answer,
       "Preserve the aliases.",
+    ]);
+    manager.appendMessage({ role: "user", content: pasted, timestamp: 3 });
+    assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [
+      answer,
+      "Preserve the aliases.",
+      pasted,
     ]);
   });
 
@@ -3737,3 +3885,136 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     },
   );
 });
+
+nodeIt(
+  "attributes stamped repo-a checks separately from a repo-b bash action after change_dir",
+  async (t) => {
+    const manager = replaySession(t);
+    const workspace = manager.getCwd();
+    const repoA = path.join(workspace, "repo-a");
+    const repoB = path.join(workspace, "repo-b");
+    manager.appendMessage({ role: "user", content: "Check repo-a, then repo-b.", timestamp: 1 });
+    appendEvidenceTool(manager, "bash", { command: "gh pr checks 42" }, "All checks passed", {
+      details: { workingDirectory: repoA },
+    });
+    appendEvidenceTool(manager, "change_dir", { path: repoB }, `Working directory: ${repoB}`, {
+      details: { cwd: repoB },
+    });
+    appendEvidenceTool(manager, "read", { path: "/abs/output.log" }, "log body", {
+      details: { workingDirectory: repoB },
+    });
+    const repoBRule = "Never merge PRs in repo-b without sign-off.";
+    const ruleCwds: (string | undefined)[] = [];
+    const native = await createNativeSessionFixture({
+      cwd: workspace,
+      agentDir: workspace,
+      sessionManager: manager,
+      configure(pi) {
+        registerNativeExecutionCwdOwner(pi);
+        attachParentSkeptic(
+          pi,
+          () => ({ enabled: true, model: "inherit", judge: "auto" }),
+          (_ctx, cwd) => {
+            ruleCwds.push(cwd);
+            return cwd === path.resolve(repoB) ? [repoBRule] : [];
+          },
+        );
+      },
+    });
+    t.after(native.dispose);
+    native.pi.events.emit("pi-change-working-dir:set-execution-cwd", {
+      sessionManager: manager,
+      path: repoB,
+    });
+    let seen = "";
+    Object.assign(
+      native.context.modelRegistry,
+      makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_model, prompt) => {
+        seen = prompt;
+        return fauxAssistantMessage(
+          JSON.stringify({
+            action: "block",
+            findings: [
+              {
+                kind: "contradicts_owner",
+                ownerExcerpt: repoBRule,
+                actionExcerpt: "gh pr merge 42 --squash",
+                why: "repo-b requires sign-off.",
+                blocking: true,
+              },
+            ],
+          }),
+        );
+      }),
+    );
+    const blocked = await native.session.extensionRunner.emitToolCall({
+      type: "tool_call",
+      toolCallId: "merge-b",
+      toolName: "bash",
+      input: { command: "gh pr merge 42 --squash" },
+    });
+    assert.equal(blocked?.block, true);
+    assert.deepEqual(ruleCwds, [path.resolve(repoB)]);
+    assert.ok(
+      seen.includes(
+        `## Proposed parent action (bash; cwd=${path.resolve(repoB)})\ngh pr merge 42 --squash`,
+      ),
+    );
+    assert.ok(seen.includes(`bash gh pr checks 42 (isError=false); cwd=${repoA}`));
+    assert.ok(seen.includes(`change_dir ${repoB} (isError=false); cwd=${repoB}`));
+    assert.doesNotMatch(seen, /read \/abs\/output\.log \(isError=false\); cwd=/u);
+  },
+);
+
+nodeIt(
+  "keeps concurrent identical commands targeting different directories in separate reviews",
+  async (t) => {
+    const { native } = await siblingGates(t, "Merge only repo-a.");
+    const repoA = path.join(native.context.cwd, "repo-a");
+    const repoB = path.join(native.context.cwd, "repo-b ");
+    const gate = Promise.withResolvers<undefined>();
+    const prompts: string[] = [];
+    Object.assign(
+      native.context.modelRegistry,
+      makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_model, prompt) => {
+        prompts.push(prompt);
+        if (prompts.length === 2) {
+          gate.resolve(undefined);
+        }
+        await gate.promise;
+        return fauxAssistantMessage(
+          JSON.stringify(
+            prompt.includes(`cwd=${JSON.stringify(repoB)}`)
+              ? {
+                  action: "block",
+                  findings: [
+                    {
+                      kind: "contradicts_owner",
+                      ownerExcerpt: "Merge only repo-a.",
+                      actionExcerpt: "gh pr merge 42 --squash",
+                      why: "Targets repo-b.",
+                      blocking: true,
+                    },
+                  ],
+                }
+              : { action: "ok", findings: [] },
+          ),
+        );
+      }),
+    );
+    const start = (toolCallId: string, cwd: string) =>
+      native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId,
+        toolName: "background_command",
+        input: { action: "start", cwd, command: "gh pr merge 42 --squash" },
+      });
+    const [resA, resB] = await Promise.all([
+      start("bg-a", repoA),
+      start("bg-b", pathToFileURL(repoB).href),
+    ]);
+    assert.equal(prompts.length, 2);
+    assert.equal(resA, undefined);
+    assert.equal(resB?.block, true);
+  },
+);

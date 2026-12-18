@@ -600,6 +600,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
         {
           size: 0,
           freshRuntime: () => undefined,
+          hasQueued: false,
           markNative: () => undefined,
           owns: () => false,
           queued: () => {
@@ -685,7 +686,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
               clearNativeCalls += 1;
             },
             consume: () => undefined,
-            queued: () => [],
+            hasQueued: false,
             reconcileConsumed: () => undefined,
             reset: () => undefined,
           },

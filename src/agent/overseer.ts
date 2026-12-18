@@ -428,11 +428,17 @@ const validSpec = (s: string): boolean => {
   return i > 0 && i < s.length - 1 && !/\s/u.test(s);
 };
 
+interface ReviewContext extends ExtensionContext {
+  readonly getContextFilesForDirectory?: (
+    directory: string,
+  ) => readonly { path: string; content: string }[];
+}
+
 type ParentSkepticModule = {
   readonly attachParentSkeptic: (
     pi: ExtensionAPI,
     getState: () => OverseerState,
-    getStandingRules: () => readonly string[],
+    getStandingRules: (ctx: ReviewContext, cwd: string | undefined) => readonly string[],
     owner: BranchCache<OwnerBranchContext | undefined>,
   ) => () => void;
 };
@@ -477,7 +483,12 @@ export class OverseerController {
       this.cancelParentReviews = attachParentSkeptic(
         this.pi,
         () => this.state,
-        () => this.standingRuleSections,
+        (ctx, cwd) => {
+          const files = cwd === undefined ? undefined : ctx.getContextFilesForDirectory?.(cwd);
+          return files === undefined
+            ? this.standingRuleSections
+            : normalizeStandingRuleSections(files);
+        },
         this.owner,
       );
     })();

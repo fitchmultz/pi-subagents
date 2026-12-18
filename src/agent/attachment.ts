@@ -127,7 +127,7 @@ export function detachAttachment(options: {
   readonly owner: string;
   readonly ownerPid?: number | undefined;
   readonly matches: (attachment: Attachment) => boolean;
-}): void {
+}): boolean {
   const updated = updateOwnedAttachment(options.base, options.matches, (current) => ({
     ...ownIdentity(options.ownerPid),
     generation: current.generation,
@@ -144,6 +144,7 @@ export function detachAttachment(options: {
       generation: updated.generation,
     });
   }
+  return updated !== undefined;
 }
 
 /** Retire ownership before stopping children on quit. */
