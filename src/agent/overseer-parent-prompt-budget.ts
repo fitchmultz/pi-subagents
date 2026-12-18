@@ -74,35 +74,57 @@ export function standingRuleChars(sections: readonly string[]): number {
 }
 
 export function fitStandingRuleSections(sections: readonly string[], budget: number): string {
-  const first = sections[0];
-  if (first === undefined || budget <= 0) {
-    return "";
-  }
   if (standingRuleChars(sections) <= budget) {
     return sections.join(RULE_SEPARATOR);
   }
   // Pi loads global instructions first. Never excerpt them to make room for local rules.
-  if (first.length > budget) {
-    return evidenceExcerpt(first, budget);
+  const indexed = sections.map((text, index) => ({ text, index }));
+  return fitPriorityExcerpts(indexed, budget, RULE_SEPARATOR.length)
+    .map(({ text }) => text)
+    .join(RULE_SEPARATOR);
+}
+
+interface IndexedExcerpt {
+  readonly index: number;
+  readonly text: string;
+}
+
+/** Prioritize the first viable section, fit shorter ones next, and return them in source order. */
+export function fitPriorityExcerpts(
+  sections: readonly IndexedExcerpt[],
+  budget: number,
+  separator: number,
+  minimum = 1,
+): readonly IndexedExcerpt[] {
+  const first = sections.find(({ text }) => Math.min(text.length, minimum) <= budget);
+  if (first === undefined || budget <= 0) {
+    return [];
   }
-  const remaining = budget - first.length;
-  const slots = Math.floor(remaining / (RULE_SEPARATOR.length + 1));
-  // Fit shortest files first so unused shares flow to larger files, then restore load order.
-  const later = sections
-    .slice(1)
-    .map((text, index) => ({ text, index }))
-    .sort((a, b) => a.text.length - b.text.length)
-    .slice(0, slots);
-  let available = remaining - later.length * RULE_SEPARATOR.length;
-  for (const [position, section] of later.entries()) {
-    const share = Math.floor(available / (later.length - position));
-    if (section.text.length > share) {
-      section.text = evidenceExcerpt(section.text, share);
+  if (first.text.length > budget) {
+    return [{ index: first.index, text: evidenceExcerpt(first.text, budget) }];
+  }
+  const remaining = budget - first.text.length;
+  // Reserve a whole short section or a useful excerpt before paying for another label.
+  const candidates = sections
+    .filter((section) => section !== first)
+    .sort((a, b) => a.text.length - b.text.length);
+  const later = [];
+  let spare = remaining;
+  for (const section of candidates) {
+    spare -= separator + Math.min(section.text.length, minimum);
+    if (spare < 0) {
+      break;
     }
-    available -= section.text.length;
+    later.push(section);
   }
-  later.sort((a, b) => a.index - b.index);
-  return [first, ...later.map((section) => section.text)].join(RULE_SEPARATOR);
+  let available = remaining - later.length * separator;
+  const fitted = later.map(({ index, text }, position) => {
+    const share = Math.floor(available / (later.length - position));
+    const excerpt = text.length > share ? evidenceExcerpt(text, share) : text;
+    available -= excerpt.length;
+    return { index, text: excerpt };
+  });
+  return [first, ...fitted].sort((a, b) => a.index - b.index);
 }
 
 function fitVerificationChecks(checks: readonly VerificationCheck[], budget: number): string[] {

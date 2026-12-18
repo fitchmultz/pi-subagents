@@ -2,7 +2,11 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, getDeferredEntry } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import { parseOwnerReply } from "./host.ts";
-import { evidenceExcerpt } from "./overseer-parent-prompt-budget.ts";
+import {
+  evidenceExcerpt,
+  fitPriorityExcerpts,
+  MIN_RECENT_UPDATE_BUDGET_CHARS,
+} from "./overseer-parent-prompt-budget.ts";
 
 const MAX_OWNER_CHARS = 40_000;
 const MAX_ASSISTANT_CHARS = 1_200;
@@ -40,6 +44,8 @@ export interface OwnerBranchContext {
   readonly ownerConversation: string;
   /** Drop supporting quotations before shortening any owner decisions. */
   readonly withoutQuotes?: string;
+  /** Refit paired prompts if a smaller reviewer cannot hold the full conversation. */
+  readonly fitConversation?: (budget: number) => string;
   /** Verbatim owner-authored strings (`user` chat replies and completed `ask_question` answers) eligible for grounding. */
   readonly ownerTexts: readonly string[];
   /** Visible assistant messages emitted after the latest owner turn (context only; never owner authority). */
@@ -142,9 +148,84 @@ function formatAskQuestionBlock(answers: readonly AskQuestionAnswer[]): string {
 
 interface OwnerTurn {
   readonly text: string;
+  readonly assistant: string | undefined;
   readonly quote: string | undefined;
   readonly ownerTexts: readonly string[];
   rolledOver: boolean;
+}
+
+const ASSISTANT_LABEL = "[Assistant before owner reply]\n";
+
+function turnChars(turn: OwnerTurn): number {
+  return turn.text.length + 2 + (turn.rolledOver ? ROLLOVER.length : 0);
+}
+
+function fitSupportingContext(turns: readonly OwnerTurn[], available: number) {
+  const overhead = ASSISTANT_LABEL.length + 2;
+  const prompts = [];
+  const quotes = new Map<number, string>();
+  let spare = available;
+  let newerPrompts = 0;
+  // A quoted reply gets its own source before older assistant chatter, but
+  // never at the expense of a newer question or any owner answer.
+  for (let index = turns.length - 1; index >= 0; index -= 1) {
+    const turn = turns[index];
+    if (turn?.assistant !== undefined) {
+      prompts.push({ index, text: turn.assistant });
+      newerPrompts += overhead + turn.assistant.length;
+    } else if (turn?.quote !== undefined && turn.quote.length <= spare - newerPrompts) {
+      quotes.set(index, turn.quote);
+      spare -= turn.quote.length;
+    }
+  }
+  // Preserve the newest prompt first, sharing spare space among earlier questions.
+  return {
+    prompts: fitPriorityExcerpts(
+      prompts,
+      spare - overhead,
+      overhead,
+      MIN_RECENT_UPDATE_BUDGET_CHARS,
+    ),
+    quotes,
+  };
+}
+
+function formatOwnerTurns(turns: readonly OwnerTurn[], omission: string, available: number) {
+  const lines = turns.map((turn) => turn.text + (turn.rolledOver ? ROLLOVER : ""));
+  const { prompts, quotes } = fitSupportingContext(turns, available);
+  for (const { index, text } of prompts) {
+    lines[index] = `${ASSISTANT_LABEL}${text}\n\n${lines[index] ?? ""}`;
+  }
+  const plain = omission + lines.join("\n\n");
+  if (quotes.size === 0) {
+    return { ownerConversation: plain };
+  }
+  for (const [index, quote] of quotes) {
+    lines[index] = quote + (lines[index] ?? "");
+  }
+  return { ownerConversation: omission + lines.join("\n\n"), withoutQuotes: plain };
+}
+
+function fitOwnerTurns(
+  turns: readonly OwnerTurn[],
+  length: number,
+  omitted: boolean,
+  budget: number,
+) {
+  let omission = omitted ? OWNER_OMISSION : "";
+  let used = length - 2;
+  let start = 0;
+  // On a smaller reviewer, recover space from omitted decisions before
+  // selecting prompts, so a retained "yes" can still carry its question.
+  for (const turn of turns) {
+    if (used + omission.length <= budget || start === turns.length - 1) {
+      break;
+    }
+    used -= turnChars(turn);
+    omission = OWNER_OMISSION;
+    start += 1;
+  }
+  return formatOwnerTurns(turns.slice(start), omission, budget - used - omission.length);
 }
 
 class OwnerTimelineBuilder {
@@ -181,24 +262,16 @@ class OwnerTimelineBuilder {
     if (this.turns.length === 0) {
       return undefined;
     }
-    const omission = this.omitted ? OWNER_OMISSION : "";
-    const lines = this.turns.map((turn) => turn.text + (turn.rolledOver ? ROLLOVER : ""));
-    const plain = omission + lines.join("\n\n");
-    // Quotes use only the space left after preserving the normal owner timeline.
-    let spare = MAX_OWNER_CHARS - plain.length;
-    let quoted = false;
-    for (let i = this.turns.length - 1; i >= 0; i -= 1) {
-      const quote = this.turns[i]?.quote;
-      if (quote !== undefined && quote.length <= spare) {
-        lines[i] = quote + (lines[i] ?? "");
-        spare -= quote.length;
-        quoted = true;
-      }
-    }
+    const { turns, length, omitted } = this;
     return {
-      ownerConversation: quoted ? omission + lines.join("\n\n") : plain,
-      ...(quoted ? { withoutQuotes: plain } : {}),
-      ownerTexts: this.turns.flatMap((turn) => turn.ownerTexts),
+      ...fitOwnerTurns(turns, length, omitted, MAX_OWNER_CHARS),
+      ...(turns.some((turn) => turn.assistant !== undefined || turn.quote !== undefined)
+        ? {
+            fitConversation: (budget: number) =>
+              fitOwnerTurns(turns, length, omitted, budget).ownerConversation,
+          }
+        : {}),
+      ownerTexts: turns.flatMap((turn) => turn.ownerTexts),
       recentAssistantUpdates: this.recentAssistantUpdates,
     };
   }
@@ -209,7 +282,7 @@ class OwnerTimelineBuilder {
       if (removed === undefined) {
         break;
       }
-      this.length -= removed.text.length + 2 + (removed.rolledOver ? ROLLOVER.length : 0);
+      this.length -= turnChars(removed);
       this.omitted = true;
     }
   }
@@ -264,15 +337,13 @@ class OwnerTimelineBuilder {
     assistant?: string,
     quote?: string,
   ): void {
-    const prompt =
-      assistant === undefined
-        ? ""
-        : `[Assistant before owner reply]\n${evidenceExcerpt(assistant, MAX_ASSISTANT_CHARS)}\n\n`;
     const text = evidenceExcerpt(
-      prompt + formattedTurn,
+      formattedTurn,
       MAX_OWNER_CHARS - OWNER_OMISSION.length - ROLLOVER.length,
     );
-    this.turns.push({ text, ownerTexts, rolledOver: false, quote });
+    const prompt =
+      assistant === undefined ? undefined : evidenceExcerpt(assistant, MAX_ASSISTANT_CHARS);
+    this.turns.push({ text, ownerTexts, rolledOver: false, quote, assistant: prompt });
     this.length += text.length + 2;
     this.trim();
     this.lastAssistant = undefined;

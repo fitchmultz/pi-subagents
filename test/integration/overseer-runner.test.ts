@@ -12,6 +12,7 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { fileURLToPath } from "node:url";
 import {
+  admissionSchema,
   escalationSchema,
   launchSchema,
   resultSchema,
@@ -19,7 +20,7 @@ import {
   type Launch,
   type Result,
 } from "../../src/agent/contracts.ts";
-import { resolveActiveEscalation } from "../../src/agent/overseer-pause.ts";
+import { OVERSEER_CORRECTION, resolveActiveEscalation } from "../../src/agent/overseer-pause.ts";
 import { publishAttachment } from "../../src/agent/attachment.ts";
 import { actor, alive, ensureActor, ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
@@ -631,9 +632,20 @@ nodeTest(
         .includes("Owner rule: use a 60-second check interval."),
     );
 
-    // 3. Parent steers with correction -> child updates timer.ts to 60_000 before settling.
+    // 3. Stage ordinary steers on both sides of the resolution timestamp while paused.
+    // Control only the sender's clock so neither admission depends on watcher timing.
+    const now = Date.now();
+    t.mock.timers.enable({ apis: ["Date"], now });
+    const earlier = enqueue(run.base, run.launch, {
+      action: "steer",
+      prompt: "FIX_INTERVAL_TO_30S",
+    });
+    t.mock.timers.setTime(now + 2);
+    const later = enqueue(run.base, run.launch, { action: "steer", prompt: "REPORT_INTERVAL" });
+    t.mock.timers.setTime(now + 1);
     const steer = { id: randomUUID(), prompt: "FIX_INTERVAL_TO_60S" };
-    assert.ok(resolveActiveEscalation(run.base, run.launch, "approved", steer) !== undefined);
+    assert.ok(resolveActiveEscalation(run.base, run.launch, "approved", steer, skepticEsc.id));
+    t.mock.timers.reset();
     enqueue(run.base, run.launch, { action: "steer", prompt: steer.prompt, id: steer.id });
 
     // 4. Final diff check sees the clean 60_000 fix -> parent approves without prompt -> settles cleanly!
@@ -643,6 +655,31 @@ nodeTest(
     }, "final_diff pause after steer");
     assert.equal(finalEsc.kind, "final_diff");
     const corrected = fs.readFileSync(run.skepticLog, "utf8").split("\n").at(-1) ?? "";
+    const expected = ["FIX_INTERVAL_TO_30S", "FIX_INTERVAL_TO_60S", "REPORT_INTERVAL"];
+    const markers = /FIX_INTERVAL_TO_\d+S|REPORT_INTERVAL/gu;
+    assert.deepEqual(fs.readFileSync(`${run.skepticLog}.worker`, "utf8").match(markers), expected);
+    const journal = SessionManager.open(run.launch.sessionFile)
+      .getBranch()
+      .flatMap((entry) => {
+        if (entry.type === "message" && entry.message.role === "user") {
+          return JSON.stringify(entry.message.content).match(markers) ?? [];
+        }
+        return entry.type === "custom_message" && entry.customType === OVERSEER_CORRECTION
+          ? [`correction: ${text(entry.content)}`]
+          : [];
+      });
+    assert.deepEqual(journal, [
+      "FIX_INTERVAL_TO_30S",
+      "correction: FIX_INTERVAL_TO_60S",
+      "REPORT_INTERVAL",
+    ]);
+    assert.deepEqual(corrected.match(markers), expected);
+    for (const id of [earlier, steer.id, later]) {
+      assert.equal(
+        read(path.join(run.dir, "admissions", `${id}.json`), admissionSchema)?.state,
+        "accepted",
+      );
+    }
     assert.match(corrected, /#2 skeptic steered/u);
     assert.match(
       corrected,
