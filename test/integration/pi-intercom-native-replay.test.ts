@@ -25,6 +25,7 @@ import {
 import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionContext, AgentSession } from "@earendil-works/pi-coding-agent";
+import type { TranscriptContext } from "@earendil-works/pi-ai";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import type { ReadonlyDeep as ReadonlyInput } from "type-fest";
@@ -1465,6 +1466,58 @@ nodeTest("native abort retaining custom queues does not enqueue a second copy", 
   t.diagnostic(
     "retained native queues survive reload; next prompt delivers both once, without a recovery-only turn.",
   );
+});
+
+nodeTest("native resume keeps new mail behind recovered steers", async (t) => {
+  const receiver = await makeSession(t, "resume-order");
+  const response = gate(t);
+  receiver.faux.setResponses([
+    fauxAssistantMessage("Ready"),
+    async () => {
+      await response.promise;
+      return fauxAssistantMessage("Interrupted");
+    },
+  ]);
+  await receiver.session.prompt("Save this session");
+  const running = receiver.session.prompt("Hold this request");
+  await waitFor(() => receiver.faux.state.callCount === 2, "busy provider");
+  const mail = (id: string) =>
+    receiver.send(id, {
+      text: `Plan: ${id}`,
+      attachments: [{ type: "file", name: "plan.md", content: `attachment:${id}` }],
+    });
+  await mail("original");
+  await mail("revision");
+  await waitFor(
+    async () => (await receiver.status()).includes("Pending inbound messages: 2"),
+    "both steers checkpointed",
+  );
+  const aborting = receiver.session.abort();
+  response.resolve();
+  await running;
+  await aborting;
+  assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+
+  let seen: string[] = [];
+  const capture = (context: TranscriptContext) => {
+    seen = JSON.stringify(context.messages).match(/attachment:\w+/g) ?? [];
+    return fauxAssistantMessage("Handled plans");
+  };
+  receiver.faux.setResponses([capture, capture]);
+  await receiver.runtime.switchSession(text(receiver.session.sessionManager.getSessionFile()));
+  await mail("correction");
+  const resumed = receiver.runtime.session;
+  await waitFor(() => seen.length === 3 && resumed.isIdle, "all plans in provider context");
+  assert.deepEqual(seen, ["attachment:original", "attachment:revision", "attachment:correction"]);
+  const placements = resumed.sessionManager
+    .getEntries()
+    .filter((entry) => entry.type === "custom_message" && entry.customType === "intercom_message");
+  assert.deepEqual(placements.map(inboundId), ["original", "revision", "correction"]);
+  for (const entry of placements) {
+    const receipt = record(provenance(receiver, text(inboundId(entry))).receipt);
+    assert.equal(receipt.placementEntryId, entry.id);
+  }
+  assert.deepEqual(receiver.errors, []);
 });
 
 nodeTest("native rejected input leaves the active intercom run and idle wait intact", async (t) => {
