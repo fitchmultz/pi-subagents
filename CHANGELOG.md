@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.154 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep instructions, check results and senders clear across agent handoffs (#639) ([69f052e](https://github.com/fitchmultz/pi-subagents/commit/69f052e29567d896d35bb5adec44175b9f7f596f))
+
+### What's Changed
+
+- Keep instructions, check results and senders clear across agent handoffs by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/639
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.153...v0.52.154
+
 ## 0.52.153 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->
