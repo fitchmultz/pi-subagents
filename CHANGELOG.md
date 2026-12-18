@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.157 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat: keep live steering available in mains and delegated sessions (#642) ([eccb9d9](https://github.com/fitchmultz/pi-subagents/commit/eccb9d99488846ad0abc771da5d3d6381891dcce))
+
+### What's Changed
+
+- Keep live steering available in mains and delegated sessions by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/642
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.156...v0.52.157
+
 ## 0.52.156 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->
