@@ -21,8 +21,9 @@ import {
   type VerificationCheck,
 } from "./overseer-parent-prompt-budget.ts";
 import {
-  findArchivedWatcher,
+  findWatcherLaunch,
   isWatcherReceiptCall,
+  nestedWatcherCommands,
   readWatcherVerdict,
   watcherCompletions,
   watcherJob,
@@ -283,6 +284,7 @@ function peerReport(entry: CustomMessageEntry): string | undefined {
 class EvidenceCollector {
   private readonly calls = new Map<string, ToolCall>();
   private readonly jobs = new Map<string, WatcherJob>();
+  private readonly nestedStarts = new Set<string>();
   private readonly inlineVerdicts: InlineObservation[] = [];
   private readonly checks: (() => Check)[] = [];
   private readonly completions: (() => Check | undefined)[] = [];
@@ -434,6 +436,12 @@ class EvidenceCollector {
     readonly job?: WatcherJob | undefined;
     readonly inline?: InlineVerdict | undefined;
   } {
+    if (call.name === "codemode") {
+      for (const command of nestedWatcherCommands(message)) {
+        this.nestedStarts.add(command);
+      }
+      return {};
+    }
     if (call.name === "read" && typeof call.arguments.path === "string") {
       const file = call.arguments.path;
       return file.endsWith("/output.log")
@@ -472,7 +480,12 @@ class EvidenceCollector {
   private visitCompletion(entry: CustomMessageEntry, completion: WatcherCompletion): void {
     const keptReceipt = this.jobs.get(completion.id);
     if (keptReceipt === undefined && !this.compacted) {
-      return;
+      if (
+        !completion.statusConfirmed ||
+        !this.nestedStarts.values().some((command) => command.startsWith(completion.commandPreview))
+      ) {
+        return;
+      }
     }
     const order = this.order;
     remember(this.completions, () => this.renderCompletion(entry, order, completion, keptReceipt));
@@ -484,7 +497,7 @@ class EvidenceCollector {
     completion: WatcherCompletion,
     keptReceipt: WatcherJob | undefined,
   ): Check | undefined {
-    const job = keptReceipt ?? this.archivedWatcher(entry.id, completion.id);
+    const job = keptReceipt ?? this.watcherLaunch(entry.id, completion);
     if (job === undefined || job.logFile !== completion.logFile) {
       return undefined;
     }
@@ -526,9 +539,9 @@ class EvidenceCollector {
     return completionCheck({ ...entry, order: 0 }, source, logFile, verdict);
   }
 
-  private archivedWatcher(entryId: string, jobId: string): WatcherJob | undefined {
+  private watcherLaunch(entryId: string, completion: WatcherCompletion): WatcherJob | undefined {
     this.branch ??= getDeferredBranch(this.session);
-    return findArchivedWatcher(this.branch, entryId, jobId);
+    return findWatcherLaunch(this.branch, entryId, completion, this.session);
   }
 }
 

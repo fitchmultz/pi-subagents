@@ -1783,6 +1783,63 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
+  nodeIt("recovers a silent Codemode watcher only from its unedited launch and owned job", (t) => {
+    const manager = replaySession(t);
+    const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+    const cwd = path.join(manager.getCwd(), "selected");
+    const dir = path.join(
+      manager.getSessionDir(),
+      "background-commands",
+      manager.getSessionId(),
+      id,
+    );
+    const logFile = path.join(dir, "output.log");
+    const jobFile = path.join(dir, "job.json");
+    const command = "node watch-pr.mjs";
+    const args = { action: "start", command, cwd: "selected" };
+    const call = fauxToolCall("codemode", {
+      code: `await tools.background_command(${JSON.stringify(args)})`,
+    });
+    manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+    const job = { id, command, cwd, logFile, createdAt: new Date().toISOString() };
+    const launch = manager.appendMessage({
+      role: "toolResult",
+      toolCallId: call.id,
+      toolName: call.name,
+      isError: false,
+      content: [],
+      nestedCalls: {
+        complete: true,
+        calls: [{ id: "nested", name: "background_command", arguments: args, status: "ok" }],
+      },
+      timestamp: Date.now(),
+    });
+    const status = "succeeded";
+    const header = { id, status, exitCode: 0, commandPreview: command, logFile };
+    const notice = manager.appendCustomMessageEntry(
+      "background-command-complete",
+      `Background commands finished:\n${JSON.stringify(header)}`,
+      true,
+      { jobIds: [id], jobs: [{ id, status }] },
+    );
+    const head = "e".repeat(40);
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(logFile, readyVerdict("https://github.com/example/selected/pull/7", head));
+    const verdicts = () =>
+      captureParentEvidence(manager).checks.filter((row) => row.terminalWatcher);
+    const outside = path.join(manager.getSessionDir(), "other.json");
+    fs.writeFileSync(outside, JSON.stringify({ job }));
+    fs.symlinkSync(outside, jobFile);
+    assert.equal(verdicts().length, 0);
+    fs.unlinkSync(jobFile);
+    fs.renameSync(outside, jobFile);
+    assert.equal(verdicts()[0]?.text.includes(`; cwd=${cwd}`), true);
+    manager.appendCompaction("Watch started.", notice, 5000);
+    assert.equal(verdicts()[0]?.text.includes(`commit: ${head}`), true);
+    manager.appendContextEdit(launch, null);
+    assert.equal(verdicts().length, 0);
+  });
+
   nodeIt("recovers a visible watcher completion whose matching start was compacted", async (t) => {
     const manager = replaySession(t);
     manager.appendMessage({ role: "user", content: "Merge after reviews pass.", timestamp: 1 });

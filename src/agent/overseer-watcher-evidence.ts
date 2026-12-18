@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import { readJsonProjection } from "../shared/journal-frames.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { isRecord } from "../shared/unknown.ts";
 
@@ -59,9 +60,12 @@ export interface WatcherCompletion {
   readonly exitCode: number | undefined;
   readonly commandPreview: string;
   readonly outputTail: string;
+  readonly statusConfirmed: boolean;
 }
 
-function parseJobLine(line: string): Omit<WatcherCompletion, "outputTail"> | undefined {
+function parseJobLine(
+  line: string,
+): Omit<WatcherCompletion, "outputTail" | "statusConfirmed"> | undefined {
   let record: unknown;
   try {
     record = JSON.parse(line);
@@ -100,7 +104,12 @@ export function watcherCompletions(details: unknown, content: string): WatcherCo
     if (record === undefined || !details.jobIds.includes(record.id)) {
       continue;
     }
-    completions.push({ ...record, outputTail: lines.join("\n") });
+    const statusConfirmed =
+      Array.isArray(details.jobs) &&
+      details.jobs.some(
+        (job: unknown) => isRecord(job) && job.id === record.id && job.status === record.status,
+      );
+    completions.push({ ...record, outputTail: lines.join("\n"), statusConfirmed });
   }
   return completions;
 }
@@ -112,60 +121,97 @@ export function isWatcherReceiptCall(call: ToolCall): boolean {
   );
 }
 
-function archivedReceipt(
-  message: { readonly toolName: string; readonly isError: boolean; readonly details?: unknown },
-  jobId: string,
-): WatcherJob | undefined {
-  if (
-    message.toolName === "background_command" &&
-    !message.isError &&
-    isRecord(message.details) &&
-    message.details.id === jobId
-  ) {
-    return watcherJob(message.details);
+export function* nestedWatcherCommands(message: ToolResultMessage): Generator<string> {
+  for (const { name, status, arguments: args } of message.nestedCalls?.calls ?? []) {
+    if (
+      name === "background_command" &&
+      status === "ok" &&
+      args?.action === "start" &&
+      typeof args.command === "string" &&
+      WATCHER_COMMAND.test(args.command)
+    ) {
+      yield args.command;
+    }
   }
-  return undefined;
+}
+
+interface LaunchReceipt {
+  readonly job: WatcherJob;
+  readonly createdAt?: string;
+}
+
+function launchReceipt(
+  message: ToolResultMessage,
+  timestamp: string,
+  completion: WatcherCompletion,
+  session: WatcherSession,
+): LaunchReceipt | undefined {
+  if (message.toolName === "background_command") {
+    const job = watcherJob(message.details);
+    return job?.id === completion.id ? { job } : undefined;
+  }
+  if (message.toolName !== "codemode" || !completion.statusConfirmed) {
+    return undefined;
+  }
+  const commands = nestedWatcherCommands(message)
+    .filter((command) => command.startsWith(completion.commandPreview))
+    .toArray();
+  if (commands.length === 0) {
+    return undefined;
+  }
+  const receipt = readNestedWatcher(session, completion);
+  return receipt && receipt.createdAt <= timestamp && commands.includes(receipt.job.command)
+    ? receipt
+    : undefined;
 }
 
 function matchReceiptCall(
   content: AssistantMessage["content"],
-  receipts: ReadonlyMap<string, WatcherJob>,
+  timestamp: string,
+  receipts: ReadonlyMap<string, LaunchReceipt>,
 ): WatcherJob | undefined {
   for (const call of content) {
-    if (call.type === "toolCall" && isWatcherReceiptCall(call)) {
-      const receipt = receipts.get(call.id);
-      if (receipt !== undefined) {
-        return receipt;
-      }
+    if (call.type !== "toolCall") {
+      continue;
+    }
+    const receipt = receipts.get(call.id);
+    if (
+      receipt &&
+      (receipt.createdAt === undefined
+        ? isWatcherReceiptCall(call)
+        : call.name === "codemode" && timestamp <= receipt.createdAt)
+    ) {
+      return receipt.job;
     }
   }
   return undefined;
 }
 
-/** Recover only watcher identity, never old tool output, from before a kept completion. */
-export function findArchivedWatcher(
+/** Recover only launch identity, never old tool output, from before a kept completion. */
+export function findWatcherLaunch(
   branch: readonly SessionEntry[],
   completionEntry: string,
-  jobId: string,
+  completion: WatcherCompletion,
+  session: WatcherSession,
 ): WatcherJob | undefined {
   const end = branch.findIndex(({ id }) => id === completionEntry);
   const edited = new Set(
     branch.flatMap((entry) => (entry.type === "context_edit" ? [entry.targetId] : [])),
   );
-  const receipts = new Map<string, WatcherJob>();
+  const receipts = new Map<string, LaunchReceipt>();
   for (let i = end - 1; i >= 0; i -= 1) {
     const entry = branch[i];
     if (entry?.type !== "message" || edited.has(entry.id)) {
       continue;
     }
     const { message } = entry;
-    if (message.role === "toolResult") {
-      const receipt = archivedReceipt(message, jobId);
+    if (message.role === "toolResult" && !message.isError) {
+      const receipt = launchReceipt(message, entry.timestamp, completion, session);
       if (receipt !== undefined) {
         receipts.set(message.toolCallId, receipt);
       }
     } else if (message.role === "assistant") {
-      const receipt = matchReceiptCall(message.content, receipts);
+      const receipt = matchReceiptCall(message.content, entry.timestamp, receipts);
       if (receipt !== undefined) {
         return receipt;
       }
@@ -191,35 +237,74 @@ export function watcherVerdict(output: string): string | undefined {
   return lines.join("\n");
 }
 
-/** Never open the path supplied by a journal message: derive it from active session ownership. */
-export function readWatcherVerdict(
+/** Never open paths supplied by a journal message: derive them from active session ownership. */
+function watcherFile(
   session: WatcherSession,
   { id, logFile }: Pick<WatcherCompletion, "id" | "logFile">,
-  receiptLogFile: string,
-): { readonly text: string; readonly writtenAt: number } | undefined {
+  name: "job.json" | "output.log",
+): { readonly file: string; readonly metadata: fs.Stats } | undefined {
   const sessionId = session.getSessionId();
   if (!JOB_ID.test(sessionId)) {
     return undefined;
   }
-  const parts = ["background-commands", sessionId, id, "output.log"];
+  const parts = ["background-commands", sessionId, id];
   const sessionFile = session.getSessionFile();
   const sessionDir =
     sessionFile !== undefined ? path.dirname(sessionFile) : session.getSessionDir();
-  const expected = path.resolve(sessionDir, ...parts);
-  if (logFile !== expected || receiptLogFile !== expected) {
+  if (logFile !== path.resolve(sessionDir, ...parts, "output.log")) {
+    return undefined;
+  }
+  const canonical = path.join(fs.realpathSync(sessionDir), ...parts, name);
+  if (fs.realpathSync(canonical) !== canonical) {
+    return undefined;
+  }
+  const metadata = fs.lstatSync(canonical);
+  return metadata.isFile() ? { file: canonical, metadata } : undefined;
+}
+
+// Codemode records the arguments, not the returned job ID. Pi's job record binds
+// the full command and execution directory to a job created during this call.
+function readNestedWatcher(
+  session: WatcherSession,
+  completion: WatcherCompletion,
+): Required<LaunchReceipt> | undefined {
+  try {
+    const record = watcherFile(session, completion, "job.json");
+    if (record === undefined) {
+      return undefined;
+    }
+    const { job } = readJsonProjection(record.file);
+    const launch = watcherJob(job);
+    if (
+      !launch ||
+      launch.id !== completion.id ||
+      launch.logFile !== completion.logFile ||
+      !isRecord(job) ||
+      typeof job.createdAt !== "string"
+    ) {
+      return undefined;
+    }
+    return { job: launch, createdAt: job.createdAt };
+  } catch {
+    return undefined;
+  }
+}
+
+export function readWatcherVerdict(
+  session: WatcherSession,
+  completion: Pick<WatcherCompletion, "id" | "logFile">,
+  receiptLogFile: string,
+): { readonly text: string; readonly writtenAt: number } | undefined {
+  if (receiptLogFile !== completion.logFile) {
     return undefined;
   }
   try {
-    const canonical = path.join(fs.realpathSync(sessionDir), ...parts);
-    if (fs.realpathSync(expected) !== canonical) {
+    const log = watcherFile(session, completion, "output.log");
+    if (log === undefined) {
       return undefined;
     }
-    const metadata = fs.lstatSync(canonical);
-    if (!metadata.isFile()) {
-      return undefined;
-    }
-    const text = watcherVerdict(readOutputPage(canonical, { length: VERDICT_TAIL_BYTES }).text);
-    return text === undefined ? undefined : { text, writtenAt: Math.floor(metadata.mtimeMs) };
+    const text = watcherVerdict(readOutputPage(log.file, { length: VERDICT_TAIL_BYTES }).text);
+    return text === undefined ? undefined : { text, writtenAt: Math.floor(log.metadata.mtimeMs) };
   } catch {
     // Pi can prune acknowledged logs; a successful exit alone is not a verdict.
     return undefined;
