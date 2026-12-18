@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.156 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Supersedes unpublished 0.52.155 from 7d00521665df1842fbcb1ba07576a8d9e2b18344. Includes all changes since v0.52.154; the original release records remain unchanged.
+
+- Keep Overseer reviews tied to the completed prompt for each run (#641) ([789233c](https://github.com/fitchmultz/pi-subagents/commit/789233c64cd17ecc4b83dcb65155ae895bc6dbff))
+
+### What's Changed
+
+- Keep user decisions, project checks and queued agent results with the right work by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/640
+- Keep delayed reviews tied to the instructions for the triggering run by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/641
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.154...v0.52.156
+
 ## 0.52.155 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->
