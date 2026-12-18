@@ -1,4 +1,4 @@
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, getDeferredEntry } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import { parseOwnerInputs } from "./host.ts";
@@ -237,10 +237,7 @@ class OwnerTimelineBuilder {
   private readonly pendingQuestions = new Set<string>();
   private recentAssistantUpdates: string[] = [];
 
-  visit(entry: unknown): void {
-    if (!isRecord(entry)) {
-      return;
-    }
+  visit(entry: SessionEntry): void {
     if (entry.type === "compaction") {
       const last = this.turns.at(-1);
       if (last !== undefined && !last.rolledOver) {
@@ -253,6 +250,8 @@ class OwnerTimelineBuilder {
     }
     if (entry.type === "message" && isRecord(entry.message)) {
       this.visitMessage(entry.message);
+    } else if (entry.type === "custom" && entry.customType === "fitch-kit-nested-question") {
+      this.nestedQuestion(entry.data);
     } else if (entry.type === "custom_message" && entry.customType === STEERED_QUESTION_REPLY) {
       this.questionReply(entry.details);
     }
@@ -307,6 +306,26 @@ class OwnerTimelineBuilder {
       return;
     }
     this.recordQuestion(blockingAnswers(message), this.lastAssistant);
+  }
+
+  private nestedQuestion(data: unknown): void {
+    // Kit records the nested result before the caller finishes. The caller's
+    // output and bounded call history are not evidence of an answer.
+    if (
+      !isRecord(data) ||
+      typeof data.parentToolCallId !== "string" ||
+      data.parentToolCallId === "" ||
+      typeof data.toolCallId !== "string" ||
+      data.toolCallId === ""
+    ) {
+      return;
+    }
+    const id = pendingQuestionId(data.details);
+    if (id !== undefined) {
+      this.pendingQuestions.add(id);
+      return;
+    }
+    this.recordQuestion(parseAskQuestionDetails(data.details), this.lastAssistant);
   }
 
   private questionReply(details: unknown): void {

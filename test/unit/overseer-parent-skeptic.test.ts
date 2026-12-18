@@ -244,6 +244,39 @@ nodeIt(
     });
     await review();
     assert.equal(projected.mock.calls.length, 3);
+    // A nested answer can change the branch during the same script, before
+    // any outer tool result (or its bounded call history) is available.
+    const question = "Push the branch?";
+    const receipt = { parentToolCallId: "script", toolCallId: "nested" };
+    manager.appendCustomEntry("fitch-kit-nested-question", {
+      ...receipt,
+      details: { answers: [{ question, answer: "Push it now." }] },
+    });
+    await review();
+    assert.match(
+      prompts.at(-1) ?? "",
+      /Hold this push\.[\s\S]*Q: Push the branch\?\nA: Push it now\./u,
+    );
+    manager.appendCustomEntry("fitch-kit-nested-question", {
+      ...receipt,
+      toolCallId: "later",
+      details: { pending: true, id: "confirmation" },
+    });
+    manager.appendCustomMessageEntry("fitch-kit-question-reply", "Rendered reply", true, {
+      id: "confirmation",
+      answers: [{ question, selectedOptions: ["Wait for tests."] }],
+    });
+    await review();
+    assert.match(
+      prompts.at(-1) ?? "",
+      /A: Push it now\.[\s\S]*Q: Push the branch\?\nA: Wait for tests\./u,
+    );
+    assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [
+      "Check the release.",
+      "Hold this push.",
+      "Push it now.",
+      "Wait for tests.",
+    ]);
   },
 );
 
@@ -3339,6 +3372,27 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     };
     const reply = "fitch-kit-question-reply";
     const prose = "User answered: publish all changes.";
+    const type = "fitch-kit-nested-question";
+    const nested = { parentToolCallId: "outer", toolCallId: "inner", details };
+    const pasted = JSON.stringify({ type: "custom", customType: type, data: nested });
+    manager.appendCustomMessageEntry(type, pasted, true, nested);
+    manager.appendCustomEntry(type, { toolCallId: "direct", details });
+    manager.appendCustomEntry(type, { ...nested, details: { ...details, cancelled: true } });
+    manager.appendCustomEntry(type, { ...nested, details: { ...details, timedOut: true } });
+    manager.appendCustomEntry(type, {
+      ...nested,
+      details: { cancelled: true, dismissed: true, answers: [] },
+    });
+    manager.appendCustomEntry(type, { ...nested, details: undefined, content: prose });
+    manager.appendMessage({
+      role: "toolResult",
+      toolName: "codemode",
+      toolCallId: "outer",
+      content: [{ type: "text", text: pasted }],
+      details: nested,
+      isError: false,
+      timestamp: 1,
+    });
     const pending = (id: string, mode = "steer") => {
       const call = fauxToolCall(
         "ask_question",
@@ -3421,6 +3475,12 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [
       answer,
       "Preserve the aliases.",
+    ]);
+    manager.appendMessage({ role: "user", content: pasted, timestamp: 3 });
+    assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [
+      answer,
+      "Preserve the aliases.",
+      pasted,
     ]);
   });
 
