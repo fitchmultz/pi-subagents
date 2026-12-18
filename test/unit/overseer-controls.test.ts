@@ -1013,6 +1013,66 @@ nodeTest("standing rules publish after journal admission and reset on a new sess
   assert.equal(refreshed.ownerContext, undefined);
 });
 
+nodeTest(
+  "parent reviews show and ground only the host rules for each action directory",
+  async (t) => {
+    const startup = { path: "workspace.md", content: "Run workspace checks before merging." };
+    const project = { path: "b/AGENTS.md", content: "Wait for the browser build." };
+    let scoped = true;
+    const { base, session, controller, faux } = await startController(t, true, (pi) => {
+      pi.on("before_agent_start", ({ systemPromptOptions }) => {
+        systemPromptOptions.contextFiles.push(startup);
+      });
+      pi.on("tool_call", (_event, ctx) => {
+        const files = (directory: string) =>
+          directory === path.join(ctx.cwd, "b") ? [startup, project] : [startup];
+        Object.assign(ctx, { getContextFilesForDirectory: scoped ? files : undefined });
+      });
+    });
+    const model = faux.getModel();
+    await session.prompt(`/overseer-reviewer ${model.provider}/${model.id}`);
+    await session.prompt("Prepare the release.");
+    const command = "gh pr merge 42";
+    const review = async (directory: string, expectProject: boolean) => {
+      let prompt = "";
+      faux.setResponses([
+        ({ messages }) => {
+          const content = messages.at(-1)?.content;
+          prompt = typeof content === "string" ? content : textAt(content);
+          return fauxAssistantMessage(
+            JSON.stringify({
+              action: "block",
+              findings: [startup.content, project.content].map((ownerExcerpt) => ({
+                kind: "dropped_constraint",
+                ownerExcerpt,
+                actionExcerpt: command,
+                why: "Checks are pending.",
+                blocking: true,
+              })),
+            }),
+          );
+        },
+      ]);
+      const result = await session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: `merge-${directory}-${String(scoped)}`,
+        toolName: "background_command",
+        input: { action: "start", cwd: path.join(base, directory), command },
+      });
+      assert.equal(result?.block, true);
+      for (const source of [prompt, text(result.reason)]) {
+        assert.ok(source.includes(startup.content));
+        assert.equal(source.includes(project.content), expectProject);
+      }
+      assert.equal(controller.currentStandingRules, `### workspace.md\n${startup.content}`);
+    };
+    await review("b", true);
+    await review("a", false);
+    scoped = false;
+    await review("b", false);
+  },
+);
+
 nodeTest("switching reviewer models cancels a review already running", async (t) => {
   const { session, faux } = await startController(t);
   const model = faux.getModel();
