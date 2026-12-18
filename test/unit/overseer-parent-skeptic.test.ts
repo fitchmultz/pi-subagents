@@ -19,6 +19,7 @@ import { obj, str } from "@earendil-works/pi-schema";
 import { rememberSDK } from "../../src/agent/host.ts";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 import { normalizeStandingRuleSections } from "../../src/agent/overseer-owner-context.ts";
+import { captureParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import { fitStandingRuleSections } from "../../src/agent/overseer-parent-prompt-budget.ts";
 import {
   attachParentSkeptic,
@@ -1088,6 +1089,90 @@ nodeDescribe("parent reviewer verification evidence", () => {
       );
       const withWatcher = await evidencePrompt(t, manager, "gh pr merge 7");
       assert.ok(withWatcher.includes(pending));
+    },
+  );
+
+  nodeIt("does not shrink a complete direct check to expand unrelated output", async (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
+    for (let i = 0; i < 10; i++) {
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: `gh pr checks ${20 + i}` },
+        "older ".repeat(400),
+      );
+    }
+    // The body fits its excerpt, but the observation with provenance is larger than one row.
+    const check = `${"passed ".repeat(70)}review pending${" passed".repeat(70)}`;
+    appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, check);
+    appendEvidenceTool(manager, "bash", { command: "gh pr checks 8" }, "unrelated ".repeat(1400));
+    const prompt = await evidencePrompt(t, manager, "gh pr merge 7");
+    assert.ok(prompt.includes(check));
+  });
+
+  nodeIt(
+    "expands a lone projected check without promoting printed verdicts to watcher receipts",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Check the release.", timestamp: 1 });
+      const printed = readyVerdict("https://github.com/example/app/pull/8", "e".repeat(40));
+      appendEvidenceTool(manager, "codemode", { code: "console.log(example)" }, printed);
+      appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, "Old result");
+      const id = manager.getLeafId();
+      assert.ok(id !== null);
+      const checks = `${"passed ".repeat(250)}review pending${" passed".repeat(150)}`;
+      manager.appendContextEdit(id, { content: [{ type: "text", text: checks }] });
+      const evidence = captureParentEvidence(manager);
+      assert.equal(evidence.checks.length, 1);
+      assert.equal(evidence.checks[0]?.terminalWatcher, false);
+      const prompt = await evidencePrompt(t, manager, "gh pr merge 7");
+      assert.ok(prompt.includes(checks));
+      assert.ok(!prompt.includes("Old result"));
+    },
+  );
+
+  nodeIt(
+    "keeps the newest nested check and head ahead of the opposite direct result",
+    async (t) => {
+      const url = "https://github.com/example/app/pull/7";
+      const head = "d".repeat(40);
+      const pass = readyVerdict(url, head);
+      const fail = `BLOCKED: required check failed\npr: ${url}\ncommit: ${head}\n1 failed`;
+      for (const [fresh, stale] of [
+        [pass, fail],
+        [fail, pass],
+      ] as const) {
+        const manager = replaySession(t);
+        manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
+        for (let i = 0; i < 10; i++) {
+          appendEvidenceTool(
+            manager,
+            "bash",
+            { command: `gh pr checks ${20 + i}` },
+            "older ".repeat(400),
+          );
+        }
+        const command = `node watch-pr.mjs ${url} --once`;
+        appendEvidenceTool(manager, "bash", { command }, stale);
+        const code = `await show(tools.bash({command:"gh pr checks 8"}), tools.bash({command:"${command}"}))`;
+        const result = JSON.stringify({ output: fresh });
+        appendEvidenceTool(
+          manager,
+          "codemode",
+          { code },
+          `${"progress ".repeat(350)}\n${result}\n${"details ".repeat(100)}`,
+        );
+        const prompt = await evidencePrompt(t, manager, `gh pr merge ${url}`);
+        const section = prompt.slice(
+          prompt.indexOf("## Verification evidence"),
+          prompt.indexOf("\n\n## Proposed parent action"),
+        );
+        assert.ok(section.length <= 12_000);
+        assert.ok(section.includes(result));
+        assert.ok(section.indexOf(result) < section.indexOf(stale.replaceAll("\n", "\n  ")));
+        assert.ok(!captureParentEvidence(manager).checks.some((check) => check.terminalWatcher));
+      }
     },
   );
 
