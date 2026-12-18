@@ -186,3 +186,5 @@ export default function extension(pi: ExtensionAPI): void {
   agents(pi, { compactCards });
   intercom(pi, compactCards);
 }
+
+extension.supportsLiveSteering = true as const;
