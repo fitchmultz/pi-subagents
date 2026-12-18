@@ -410,7 +410,7 @@ try {
     if (!stopBeforeWarmup) {
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     }
-    session.dispose();
+    await session.dispose();
   }
 } finally {
   fs.rmSync(tempDir, { recursive: true, force: true });
@@ -606,7 +606,7 @@ try {
   } finally {
     await session.abort();
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
-    session.dispose();
+    await session.dispose();
   }
 } finally {
   console.error = originalConsoleError;

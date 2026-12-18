@@ -345,7 +345,7 @@ nodeTest("native delegate and agent_runs tool calls explain how to recover", asy
   t.after(async () => {
     await session.abort();
     await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    session.dispose();
+    await Promise.try(session.dispose.bind(session));
   });
   await session.bindExtensions({ mode: "print" });
   await session.prompt("Try the recovery cases", { expandPromptTemplates: false });

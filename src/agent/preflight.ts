@@ -415,7 +415,7 @@ async function resolveHeadlessSelection(
   } catch (error) {
     throw withHeadlessDiagnostics(error, diagnostics);
   } finally {
-    probe.session.dispose();
+    await Promise.try(probe.session.dispose.bind(probe.session));
   }
 }
 

@@ -102,11 +102,11 @@ export async function createNativeSessionFixture(
       dispose: async () => {
         // This is direct SDK disposal, not an emulation of runtime session_shutdown.
         await session.abort();
-        session.dispose();
+        await Promise.try(session.dispose.bind(session));
       },
     };
   } catch (error) {
-    session.dispose();
+    await Promise.try(session.dispose.bind(session));
     throw error;
   }
 }

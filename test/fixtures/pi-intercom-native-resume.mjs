@@ -221,7 +221,7 @@ if (mode === "seed") {
   const result = await summary();
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   await session.abort();
-  session.dispose();
+  await Promise.try(session.dispose.bind(session));
   send({ type: "result", ...result });
   process.disconnect();
 }

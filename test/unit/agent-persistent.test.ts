@@ -372,7 +372,7 @@ nodeTest(
       fs.rmSync(hold, { force: true });
       await session.abort();
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-      session.dispose();
+      await Promise.try(session.dispose.bind(session));
     });
     await session.bindExtensions({ mode: "print" });
     const owner = sessionManager.getSessionId();
