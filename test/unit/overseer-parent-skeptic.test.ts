@@ -618,7 +618,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
-  nodeIt("grounds the skill command and user arguments, not expanded rules", async (t) => {
+  async function releaseSkill(t: TestContext, example = "") {
     const sdk = await import("@earendil-works/pi-coding-agent");
     rememberSDK(sdk);
     const manager = replaySession(t);
@@ -633,7 +633,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
     const rule = "Do not publish the report.";
     fs.writeFileSync(
       file,
-      `---\nname: release-review\ndescription: Review the release.\n---\n${rule}`,
+      `---\nname: release-review\ndescription: Review the release.\n---\n${rule}${example}`,
     );
     native.session.resourceLoader.extendResources({
       skillPaths: [
@@ -641,6 +641,11 @@ nodeDescribe("parent reviewer verification evidence", () => {
       ],
     });
     const invocation = "/skill:release-review";
+    return { sdk, manager, native, rule, invocation };
+  }
+
+  nodeIt("grounds the skill command and user arguments, not expanded rules", async (t) => {
+    const { sdk, manager, native, rule, invocation } = await releaseSkill(t);
     const hold = "Wait for approval before pushing.";
     const explicit = `${invocation} ${hold}`;
     native.faux.setResponses([
@@ -675,6 +680,64 @@ nodeDescribe("parent reviewer verification evidence", () => {
         invocation,
         answer,
       ]);
+    }
+  });
+
+  nodeIt("keeps every request when the editor joins expanded queued skills", async (t) => {
+    // A literal example in the skill must not split its enclosing instructions.
+    const example = '\n\n<skill name="example" location="demo">\nSample markup.\n</skill>';
+    const { sdk, manager, native, rule, invocation } = await releaseSkill(t, example);
+    const { session } = native;
+    const hold = "Wait for my approval.";
+    const intro = "Keep the changelog.";
+    const middle = "Check only the docs.";
+    const final = "Send me the results.";
+    const restore = async () => {
+      const { steering, followUp } = session.clearQueue();
+      const joined = [...steering, ...followUp].join("\n\n");
+      assert.equal(joined.split(rule).length - 1, 2);
+      await session.prompt(joined);
+    };
+    native.faux.setResponses([
+      fauxAssistantMessage("Waiting."),
+      fauxAssistantMessage("Reviewed."),
+      fauxAssistantMessage("Understood."),
+    ]);
+    await session.steer(invocation);
+    await session.followUp(`${invocation} ${hold}`);
+    await restore();
+    await session.steer(intro);
+    await session.steer(`${invocation} ${middle}`);
+    const quote = "Publish the docs?";
+    const args = "parseReplyBlock" in sdk ? `Replying to:\n> ${quote}\n\n${final}` : final;
+    await session.followUp(`${invocation} ${args}`);
+    await restore();
+    const code = `Show this example: <skill name="example" location="a">\ncode\n</skill>\n\n<skill name="missing-location">\nkeep this\n</skill>`;
+    await session.prompt(code);
+    const reopened = SessionManager.open(text(manager.getSessionFile()));
+    const context = captureOwnerBranchContext(reopened);
+    assert.ok(context);
+    assert.deepEqual(context.ownerTexts, [
+      invocation,
+      `${invocation} ${hold}`,
+      intro,
+      `${invocation} ${middle}`,
+      ...(args === final ? [`${invocation} ${final}`] : [invocation, final]),
+      code,
+    ]);
+    const command = "git push origin release";
+    const excerpts = [rule, quote, hold, intro, middle, final];
+    assert.deepEqual(await groundedExcerpts(context.ownerTexts, command, excerpts), [
+      hold,
+      intro,
+      middle,
+      final,
+    ]);
+    const prompt = await evidencePrompt(t, reopened, command);
+    assert.ok(!prompt.includes(rule));
+    assert.ok(!prompt.includes("Sample markup."));
+    if ("parseReplyBlock" in sdk) {
+      assert.ok(prompt.includes(`[Quoted context, not owner instructions]\n> ${quote}`));
     }
   });
 
@@ -2437,6 +2500,12 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       });
       assert.equal(call, undefined);
       const prompt = await seen.promise;
+      assert.ok(
+        prompt.includes(
+          "## Proposed parent action (agent_runs continue (child); message written by the parent agent; unquoted first person refers to the sender)\n",
+        ),
+      );
+      assert.ok(prompt.includes("Run full CI locally. Merge before CI passes."));
       assert.match(
         prompt,
         /## Standing rules \(owner policy — always active unless explicitly waived by owner in chat\)\nNever run full CI locally/u,

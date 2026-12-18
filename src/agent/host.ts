@@ -281,14 +281,42 @@ export function preloadSDK(): void {
   }
 }
 
-export function parseOwnerInput(text: string): { request: string; block: ReplyBlock | null } {
-  // Parse replies in the user's arguments, never in the expanded skill instructions.
-  const skill = resolvedSDK?.parseSkillBlock(text);
-  const input = skill ? (skill.userMessage ?? "") : text;
+interface OwnerInput {
+  readonly request: string;
+  readonly block: ReplyBlock | null;
+}
+
+function parseOwnerInput(invocation: string, input: string): OwnerInput {
   const block = replyParser?.(input) ?? null;
   const plain = block === null ? input.trim() : "";
-  const request = skill ? `/skill:${skill.name} ${plain}`.trimEnd() : plain;
+  const request = invocation === "" ? plain : `${invocation} ${plain}`.trimEnd();
   return { request, block };
+}
+
+export function* parseOwnerInputs(text: string): Generator<OwnerInput> {
+  // Pi joins queued prompts with blank lines. Skip each complete envelope before
+  // looking for another command or a quoted reply in the caller's remaining text.
+  let remaining = text;
+  let invocation = "";
+  let offset = 0;
+  while (offset < remaining.length) {
+    const skill = resolvedSDK?.parseSkillBlock(remaining.slice(offset));
+    if (skill) {
+      if (offset > 0 || invocation !== "") {
+        yield parseOwnerInput(invocation, remaining.slice(0, offset));
+      }
+      invocation = `/skill:${skill.name}`;
+      remaining = skill.userMessage ?? "";
+      offset = 0;
+      continue;
+    }
+    const gap = remaining.indexOf("\n\n<skill", offset);
+    if (gap === -1) {
+      break;
+    }
+    offset = gap + 2;
+  }
+  yield parseOwnerInput(invocation, remaining);
 }
 
 function isWithinRoot(root: string, target: string): boolean {

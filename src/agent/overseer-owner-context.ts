@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, getDeferredEntry } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
-import { parseOwnerInput } from "./host.ts";
+import { parseOwnerInputs } from "./host.ts";
 import {
   evidenceExcerpt,
   fitPriorityExcerpts,
@@ -351,24 +351,25 @@ class OwnerTimelineBuilder {
   }
 
   private visitUser(content: unknown): void {
-    const { request, block } = parseOwnerInput(extractMessageText(content));
-    if (request !== "") {
-      this.recordOwnerTurn(`[Owner]\n${request}`, [request], this.lastAssistant);
-    }
-    if (block === null) {
-      return;
-    }
-    // Each answer has its own source and evidence boundary, including unquoted introductory prose.
-    for (const part of block.parts ?? [block]) {
-      const text = part.reply.trim();
-      if (text === "") {
+    for (const { request, block } of parseOwnerInputs(extractMessageText(content))) {
+      if (request !== "") {
+        this.recordOwnerTurn(`[Owner]\n${request}`, [request], this.lastAssistant);
+      }
+      if (block === null) {
         continue;
       }
-      const quote =
-        part.quote === null
-          ? undefined
-          : `[Quoted context, not owner instructions]\n> ${evidenceExcerpt(part.quote, MAX_ASSISTANT_CHARS).replaceAll("\n", "\n> ")}\n\n`;
-      this.recordOwnerTurn(`[Owner]\n${text}`, [text], undefined, quote);
+      // Each answer has its own source and evidence boundary, including unquoted introductory prose.
+      for (const part of block.parts ?? [block]) {
+        const text = part.reply.trim();
+        if (text === "") {
+          continue;
+        }
+        const quote =
+          part.quote === null
+            ? undefined
+            : `[Quoted context, not owner instructions]\n> ${evidenceExcerpt(part.quote, MAX_ASSISTANT_CHARS).replaceAll("\n", "\n> ")}\n\n`;
+        this.recordOwnerTurn(`[Owner]\n${text}`, [text], undefined, quote);
+      }
     }
   }
 

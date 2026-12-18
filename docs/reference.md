@@ -699,6 +699,7 @@ a child records the unavailable review and continues with automatic checks.
 The Overseer reviewer checks actions against the owner's chat messages, completed
 `ask_question` answers, and active `AGENTS.md` rules. For `/skill:name`, only the command
 and the owner's arguments count as owner text, not the expanded skill instructions.
+This also applies when the editor combines multiple queued skill commands in one message.
 If you fork a child session, the parent's assignments and steers stay separate from your
 own messages, including those before delegation and after you take over.
 
