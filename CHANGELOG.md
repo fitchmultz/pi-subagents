@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## 0.52.153 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Hold actor startup until the stop-before-admission fixture queues both commands (#637) ([0ccd258](https://github.com/fitchmultz/pi-subagents/commit/0ccd258b7cd89a96c7f01a557cfe7206be65d746))
+
+### What's Changed
+
+- Verify Stop before prompt admission without racing actor startup by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/637
+- Keep owner decisions and checkpoint corrections in order in Overseer by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/638
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.152...v0.52.153
+
 ## 0.52.152 - 2026-12-17
 
 <!-- npm-release:unreleased:start -->
