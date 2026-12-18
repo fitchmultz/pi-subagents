@@ -699,11 +699,13 @@ a child records the unavailable review and continues with automatic checks.
 The Overseer reviewer checks actions against the owner's chat messages, completed
 `ask_question` answers, and active `AGENTS.md` rules. For `/skill:name`, only the command
 and the owner's arguments count as owner text, not the expanded skill instructions.
-It distinguishes requirements and explicit holds from examples or suggestions.
-Owner decisions take priority over assistant
-excerpts and quotes when space is tight. The reviewer keeps questions paired with short replies
-like “yes” where they fit. Peer messages, tool results, and child reports cannot lift an owner
-hold or waive a rule.
+If you fork a child session, the parent's assignments and steers stay separate from your
+own messages, including those before delegation and after you take over.
+
+The reviewer distinguishes requirements and explicit holds from examples or suggestions.
+Owner decisions take priority over assistant excerpts and quotes when space is tight.
+The reviewer keeps questions paired with short replies like “yes” where they fit.
+Peer messages, tool results, and child reports cannot lift an owner hold or waive a rule.
 
 - **Background review:** `delegate`, `agent_runs({ action: "continue", id, prompt })`, and
   `intercom` sends never wait for review. Both grounded blocking conflicts and non-blocking
@@ -730,8 +732,11 @@ thread remains unresolved, or another required gate is unmet.
 For checks, reviews, and unresolved threads, the reviewer uses the latest evidence for the
 exact PR or run and head commit. An older merge-queue failure doesn't prevent re-entry when
 newer direct results show all required PR checks passed on that head, unless the owner has
-placed a hold. On Fitch Pi, a watcher completion can recover a missing
-verdict from the session's watcher log, even if the matching start was compacted. The log's
+placed a hold. Without a completed watcher, the reviewer uses spare space to show more
+of the newest direct check, including results nested in `codemode` output.
+
+On Fitch Pi, a watcher completion can recover a missing verdict from the session's
+watcher log, even if the matching start was compacted. The log's
 last-write time determines freshness, not the arrival of a delayed notification. A process
 exit alone doesn't prove checks passed or identify the commit checked.
 
