@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.155 - 2026-12-18
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Keep user decisions, project checks and queued agent results with the right work (#640) ([1640301](https://github.com/fitchmultz/pi-subagents/commit/164030157e24cb716803d5fe718f0238a3283494))
+
+### What's Changed
+
+- Keep user decisions, project checks and queued agent results with the right work by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/640
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.154...v0.52.155
+
 ## 0.52.154 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->
