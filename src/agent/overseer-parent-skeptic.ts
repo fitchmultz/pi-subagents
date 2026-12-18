@@ -726,10 +726,9 @@ function handleParentOutcome(
 export function attachParentSkeptic(
   pi: ExtensionAPI,
   currentState: () => OverseerState,
-  getStandingRules?: (
+  captureRules?: (
     ctx: ExtensionContext,
-    cwd: string | undefined,
-  ) => ParentSkepticInput["standingRules"],
+  ) => (cwd: string | undefined) => ParentSkepticInput["standingRules"],
   owner = new BranchCache<OwnerBranchContext | undefined>(),
 ): () => void {
   const recordUsage = overseerUsageRecorder(pi);
@@ -765,9 +764,10 @@ export function attachParentSkeptic(
     const reviewSignal = reviews.signal;
     const signal =
       ctx.signal === undefined ? reviewSignal : AbortSignal.any([ctx.signal, reviewSignal]);
+    const getStandingRules = captureRules?.(ctx);
     const run = async (action: ParentAction) => {
       const start = performance.now();
-      const standingRules = getStandingRules?.(ctx, action.cwd);
+      const standingRules = getStandingRules?.(action.cwd);
       const context = owner.read(ctx.sessionManager, captureOwnerBranchContext);
       if (context === undefined && standingRuleSections(standingRules).length === 0) {
         return;

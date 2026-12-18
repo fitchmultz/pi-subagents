@@ -438,7 +438,7 @@ type ParentSkepticModule = {
   readonly attachParentSkeptic: (
     pi: ExtensionAPI,
     getState: () => OverseerState,
-    getStandingRules: (ctx: ReviewContext, cwd: string | undefined) => readonly string[],
+    captureRules: (ctx: ReviewContext) => (cwd: string | undefined) => readonly string[],
     owner: BranchCache<OwnerBranchContext | undefined>,
   ) => () => void;
 };
@@ -451,7 +451,8 @@ export class OverseerController {
     structuralCheckpoints: false,
   };
   private baselineGlobalEnabled: boolean | null | undefined;
-  private standingRuleSections: readonly string[] = [];
+  private promptRules: () => readonly string[] = () => [];
+  private promptFilesForDirectory: ReviewContext["getContextFilesForDirectory"];
   private contextPending = false;
   private cancelParentReviews: (() => void) | undefined;
   private skepticPromise: Promise<void> | undefined;
@@ -483,11 +484,13 @@ export class OverseerController {
       this.cancelParentReviews = attachParentSkeptic(
         this.pi,
         () => this.state,
-        (ctx, cwd) => {
-          const files = cwd === undefined ? undefined : ctx.getContextFilesForDirectory?.(cwd);
-          return files === undefined
-            ? this.standingRuleSections
-            : normalizeStandingRuleSections(files);
+        (ctx) => {
+          const readFiles = this.promptFilesForDirectory ?? ctx.getContextFilesForDirectory;
+          const startup = this.promptRules;
+          return (cwd) =>
+            cwd === undefined || readFiles === undefined
+              ? startup()
+              : normalizeStandingRuleSections(readFiles(cwd));
         },
         this.owner,
       );
@@ -500,9 +503,8 @@ export class OverseerController {
   }
 
   get currentStandingRules(): string | undefined {
-    return this.standingRuleSections.length === 0
-      ? undefined
-      : fitStandingRuleSections(this.standingRuleSections, MAX_RULE_CHARS);
+    const sections = this.promptRules();
+    return sections.length === 0 ? undefined : fitStandingRuleSections(sections, MAX_RULE_CHARS);
   }
 
   syncLiveContext(ctx: ExtensionContext, base = this.attachedBase?.()): string | undefined {
@@ -563,6 +565,7 @@ export class OverseerController {
   ): Promise<void> | undefined {
     this.cancelParentReviews?.();
     this.owner.clear();
+    this.promptFilesForDirectory = undefined;
     this.contextPending = false;
     const defaults = sessionDefaults(this.pi, ctx, event);
     this.baselineGlobalEnabled = defaults.baselineGlobalEnabled;
@@ -724,15 +727,20 @@ export class OverseerController {
       default: false,
     });
     this.pi.on("session_start", (event, ctx) => {
-      this.standingRuleSections = [];
+      this.promptRules = () => [];
       return this.sync(ctx, event);
     });
     this.pi.on("session_tree", (_e, ctx) => this.sync(ctx, "tree"));
-    this.pi.on("before_agent_start", async (event) => {
-      const { sections } = event.systemPromptOptions;
-      this.standingRuleSections = normalizeStandingRuleSections(
-        event.systemPromptOptions.contextFiles,
-      );
+    this.pi.on("before_agent_start", async ({ systemPromptOptions }, ctx: ReviewContext) => {
+      const { sections } = systemPromptOptions;
+      // This reader retains the run's prompt after settlement and still projects the live branch.
+      this.promptFilesForDirectory = ctx.getContextFilesForDirectory;
+      // Later handlers can replace contextFiles. Normalize once, after all handlers have run.
+      let rules: readonly string[] | undefined;
+      this.promptRules = () => {
+        rules ??= normalizeStandingRuleSections(systemPromptOptions.contextFiles);
+        return rules;
+      };
       this.contextPending = true;
       if (this.state.enabled) {
         sections.overseer = PROMPT_SECTION;

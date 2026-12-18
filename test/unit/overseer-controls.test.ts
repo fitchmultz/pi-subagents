@@ -1020,13 +1020,15 @@ nodeTest(
     const project = { path: "b/AGENTS.md", content: "Wait for the browser build." };
     let scoped = true;
     const { base, session, controller, faux } = await startController(t, true, (pi) => {
-      pi.on("before_agent_start", ({ systemPromptOptions }) => {
+      pi.on("before_agent_start", ({ systemPromptOptions }, ctx) => {
         systemPromptOptions.contextFiles.push(startup);
-      });
-      pi.on("tool_call", (_event, ctx) => {
         const files = (directory: string) =>
           directory === path.join(ctx.cwd, "b") ? [startup, project] : [startup];
         Object.assign(ctx, { getContextFilesForDirectory: scoped ? files : undefined });
+      });
+      pi.on("tool_call", (_event, ctx) => {
+        // After settlement, a fresh context reads the base prompt.
+        Object.assign(ctx, { getContextFilesForDirectory: scoped ? () => [startup] : undefined });
       });
     });
     const model = faux.getModel();
@@ -1069,6 +1071,7 @@ nodeTest(
     await review("b", true);
     await review("a", false);
     scoped = false;
+    await session.prompt("Continue on a host without directory instructions.");
     await review("b", false);
   },
 );
