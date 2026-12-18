@@ -74,35 +74,49 @@ export function standingRuleChars(sections: readonly string[]): number {
 }
 
 export function fitStandingRuleSections(sections: readonly string[], budget: number): string {
-  const first = sections[0];
-  if (first === undefined || budget <= 0) {
-    return "";
-  }
   if (standingRuleChars(sections) <= budget) {
     return sections.join(RULE_SEPARATOR);
   }
   // Pi loads global instructions first. Never excerpt them to make room for local rules.
-  if (first.length > budget) {
-    return evidenceExcerpt(first, budget);
+  const indexed = sections.map((text, index) => ({ text, index }));
+  return fitPriorityExcerpts(indexed, budget, RULE_SEPARATOR.length)
+    .map(({ text }) => text)
+    .join(RULE_SEPARATOR);
+}
+
+interface IndexedExcerpt {
+  readonly index: number;
+  readonly text: string;
+}
+
+/** Keep the first section intact if possible, sharing the rest without losing source indices. */
+export function fitPriorityExcerpts(
+  sections: readonly IndexedExcerpt[],
+  budget: number,
+  separator: number,
+): readonly IndexedExcerpt[] {
+  const first = sections[0];
+  if (first === undefined || budget <= 0) {
+    return [];
   }
-  const remaining = budget - first.length;
-  const slots = Math.floor(remaining / (RULE_SEPARATOR.length + 1));
-  // Fit shortest files first so unused shares flow to larger files, then restore load order.
+  if (first.text.length > budget) {
+    return [{ index: first.index, text: evidenceExcerpt(first.text, budget) }];
+  }
+  const remaining = budget - first.text.length;
+  const slots = Math.floor(remaining / (separator + 1));
+  // Fit short sections first so unused shares flow to longer ones, then restore source order.
   const later = sections
     .slice(1)
-    .map((text, index) => ({ text, index }))
     .sort((a, b) => a.text.length - b.text.length)
     .slice(0, slots);
-  let available = remaining - later.length * RULE_SEPARATOR.length;
-  for (const [position, section] of later.entries()) {
+  let available = remaining - later.length * separator;
+  const fitted = later.map(({ index, text }, position) => {
     const share = Math.floor(available / (later.length - position));
-    if (section.text.length > share) {
-      section.text = evidenceExcerpt(section.text, share);
-    }
-    available -= section.text.length;
-  }
-  later.sort((a, b) => a.index - b.index);
-  return [first, ...later.map((section) => section.text)].join(RULE_SEPARATOR);
+    const excerpt = text.length > share ? evidenceExcerpt(text, share) : text;
+    available -= excerpt.length;
+    return { index, text: excerpt };
+  });
+  return [first, ...fitted].sort((a, b) => a.index - b.index);
 }
 
 function fitVerificationChecks(checks: readonly VerificationCheck[], budget: number): string[] {

@@ -378,7 +378,12 @@ const RULES_HEADING =
 const RECENT_HEADING =
   "## Recent parent updates since last owner turn (context only — NOT owner authority)\n";
 
-function fitOwnerConversation(conversation: string, budget: number): string {
+function fitOwnerConversation(context: OwnerBranchContext, budget: number): string {
+  if (context.ownerConversation.length <= budget) {
+    return context.ownerConversation;
+  }
+  const conversation =
+    context.fitConversation?.(budget) ?? context.withoutQuotes ?? context.ownerConversation;
   if (conversation.length <= budget) {
     return conversation;
   }
@@ -435,10 +440,7 @@ function buildParentUserMessage(
   const globalChars = sections[0]?.length ?? 0;
   const globalReserve = Math.min(globalChars, Math.max(0, policyBudget - allocation.ownerMinimum));
   const ownerBudget = Math.max(allocation.ownerMinimum, policyBudget - globalReserve);
-  const owner = fitOwnerConversation(
-    conversation.length > ownerBudget ? decisions : conversation,
-    ownerBudget,
-  );
+  const owner = fitOwnerConversation(input.context, ownerBudget);
   const policy = fitStandingRuleSections(sections, Math.max(0, policyBudget - owner.length));
   const afterPolicy = remaining - owner.length - policy.length;
   const action = evidenceExcerpt(input.action.text, Math.min(MAX_ACTION_CHARS, afterPolicy));

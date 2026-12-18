@@ -685,13 +685,107 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
-  nodeIt("keeps the latest decisions and check results through large rollovers", async (t) => {
+  nodeIt(
+    "trims assistant context before owner decisions, including on smaller reviewers",
+    async (t) => {
+      const manager = replaySession(t);
+      const hold = "Do not merge the release branch.";
+      const question = "Run the docs check?";
+      const answer = "Yes.";
+      const words = [hold, answer];
+      manager.appendMessage({ role: "user", content: hold, timestamp: 1 });
+      manager.appendMessage(fauxAssistantMessage(question));
+      manager.appendMessage({ role: "user", content: answer, timestamp: 2 });
+      for (let i = 0; i < 50; i++) {
+        manager.appendMessage(
+          fauxAssistantMessage(`Question ${i}: ${"a".repeat(10_000)} option B?`),
+        );
+        const content = `Decision ${i}.`;
+        words.push(content);
+        const anchor = manager.appendMessage({
+          role: "user",
+          content,
+          timestamp: i,
+        });
+        manager.appendCompaction("rollover", anchor, 50_000);
+      }
+      const captured = captureOwnerBranchContext(manager);
+      assert.ok(captured);
+      assert.ok(captured.ownerConversation.length <= 40_000);
+      assert.deepEqual(captured.ownerTexts, words);
+      assert.ok(captured.ownerConversation.startsWith(`[Owner]\n${hold}`));
+      assert.match(
+        captured.ownerConversation,
+        /Question 49: a+\n\[…\]\na+ option B\?\n\n\[Owner\]\nDecision 49\./u,
+      );
+      assert.doesNotMatch(captured.ownerConversation, /a{1201}/u);
+      const command = "gh pr merge 42";
+      const prompt = await evidencePrompt(t, manager, command, 10_000);
+      assert.ok(prompt.length < 20_000);
+      assert.ok(prompt.includes(`[Owner]\n${hold}`));
+      assert.ok(
+        prompt.includes(`[Assistant before owner reply]\n${question}\n\n[Owner]\n${answer}`),
+      );
+      assert.deepEqual(prompt.match(/Decision \d+\./gu), words.slice(2));
+      assert.match(prompt, /Question 49: a+\n\[…\]\na+ option B\?\n\n\[Owner\]\nDecision 49\./u);
+      const checked = await validateParentFindings(
+        {
+          action: "block",
+          findings: [hold, question].map((ownerExcerpt) => ({
+            kind: "contradicts_owner",
+            ownerExcerpt,
+            actionExcerpt: command,
+            why: "Merge is on hold.",
+            blocking: true,
+          })),
+        },
+        captured.ownerTexts,
+        command,
+      );
+      assert.ok(checked.ok);
+      assert.deepEqual(
+        checked.blocking.map((finding) => finding.ownerExcerpt),
+        [hold],
+      );
+
+      const sdk = await import("@earendil-works/pi-coding-agent");
+      t.after(() => rememberSDK(sdk));
+      const quote = "Publish just the docs?";
+      const reply = "Go ahead.";
+      const draft = `Replying to:\n> ${quote}\n\n${reply}`;
+      rememberSDK({ ...sdk, parseReplyBlock: (raw) => (raw === draft ? { quote, reply } : null) });
+      manager.appendMessage({ role: "user", content: draft, timestamp: 100 });
+      const updated = captureOwnerBranchContext(manager);
+      assert.deepEqual(updated?.ownerTexts, [...words, reply]);
+      assert.ok(updated.ownerConversation.length <= 40_000);
+      assert.ok(updated.ownerConversation.endsWith(`> ${quote}\n\n[Owner]\n${reply}`));
+      const tight = await evidencePrompt(t, manager, command, 10_000);
+      assert.ok(tight.includes(`> ${quote}\n\n[Owner]\n${reply}`));
+      assert.ok(tight.includes(hold));
+    },
+  );
+
+  nodeIt(
+    "keeps a short answer paired when a smaller reviewer drops an oversized earlier turn",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Background. ".repeat(2_000), timestamp: 1 });
+      manager.appendMessage(fauxAssistantMessage("Publish the docs only?"));
+      manager.appendMessage({ role: "user", content: "Yes.", timestamp: 2 });
+      const prompt = await evidencePrompt(t, manager, "gh pr merge 42", 10_000);
+      assert.ok(
+        prompt.includes("[Assistant before owner reply]\nPublish the docs only?\n\n[Owner]\nYes."),
+      );
+      assert.ok(!prompt.includes("Background."));
+    },
+  );
+
+  nodeIt("keeps the newest decisions and checks when owner words alone overflow", async (t) => {
     const manager = replaySession(t);
     for (let i = 0; i < 50; i++) {
-      manager.appendMessage(fauxAssistantMessage(`Question ${i}: ${"a".repeat(10_000)} option B?`));
       const anchor = manager.appendMessage({
         role: "user",
-        content: `Decision ${i}.`,
+        content: `Decision ${i}. ${"x".repeat(1_000)}`,
         timestamp: i,
       });
       manager.appendCompaction("rollover", anchor, 50_000);
@@ -700,18 +794,12 @@ nodeDescribe("parent reviewer verification evidence", () => {
     assert.ok(captured);
     assert.ok(captured.ownerConversation.length <= 40_000);
     assert.match(captured.ownerConversation, /^\[Earlier pre-rollover owner turns omitted/u);
+    assert.doesNotMatch(captured.ownerConversation, /Decision 0\./u);
+    assert.deepEqual(captured.ownerTexts, captured.ownerConversation.match(/Decision \d+\. x+/gu));
     assert.match(
       captured.ownerConversation,
-      /Question 49: a+\n\[…\]\na+ option B\?\n\n\[Owner\]\nDecision 49\./u,
+      /Decision 49\. x{1000}\n\n--- \[Context rolled over\] ---$/u,
     );
-    assert.doesNotMatch(captured.ownerConversation, /a{1201}|Decision 0\./u);
-    assert.deepEqual(captured.ownerTexts, captured.ownerConversation.match(/Decision \d+\./gu));
-    assert.deepEqual(captured.ownerTexts.slice(-3), [
-      "Decision 47.",
-      "Decision 48.",
-      "Decision 49.",
-    ]);
-
     appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, "Required review FAILED");
     for (let i = 1; i <= 6; i++) {
       appendEvidenceTool(
