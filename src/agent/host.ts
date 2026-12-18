@@ -281,8 +281,42 @@ export function preloadSDK(): void {
   }
 }
 
-export function parseOwnerReply(text: string): ReplyBlock | null {
-  return replyParser?.(text) ?? null;
+interface OwnerInput {
+  readonly request: string;
+  readonly block: ReplyBlock | null;
+}
+
+function parseOwnerInput(invocation: string, input: string): OwnerInput {
+  const block = replyParser?.(input) ?? null;
+  const plain = block === null ? input.trim() : "";
+  const request = invocation === "" ? plain : `${invocation} ${plain}`.trimEnd();
+  return { request, block };
+}
+
+export function* parseOwnerInputs(text: string): Generator<OwnerInput> {
+  // Pi joins queued prompts with blank lines. Skip each complete envelope before
+  // looking for another command or a quoted reply in the caller's remaining text.
+  let remaining = text;
+  let invocation = "";
+  let offset = 0;
+  while (offset < remaining.length) {
+    const skill = resolvedSDK?.parseSkillBlock(remaining.slice(offset));
+    if (skill) {
+      if (offset > 0 || invocation !== "") {
+        yield parseOwnerInput(invocation, remaining.slice(0, offset));
+      }
+      invocation = `/skill:${skill.name}`;
+      remaining = skill.userMessage ?? "";
+      offset = 0;
+      continue;
+    }
+    const gap = remaining.indexOf("\n\n<skill", offset);
+    if (gap === -1) {
+      break;
+    }
+    offset = gap + 2;
+  }
+  yield parseOwnerInput(invocation, remaining);
 }
 
 function isWithinRoot(root: string, target: string): boolean {

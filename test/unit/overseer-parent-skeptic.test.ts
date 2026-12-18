@@ -19,6 +19,7 @@ import { obj, str } from "@earendil-works/pi-schema";
 import { rememberSDK } from "../../src/agent/host.ts";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 import { normalizeStandingRuleSections } from "../../src/agent/overseer-owner-context.ts";
+import { captureParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import { fitStandingRuleSections } from "../../src/agent/overseer-parent-prompt-budget.ts";
 import {
   attachParentSkeptic,
@@ -435,6 +436,29 @@ function replaySession(t: TestContext): SessionManager {
   return SessionManager.create(root, root);
 }
 
+async function groundedExcerpts(
+  ownerTexts: readonly string[],
+  command: string,
+  excerpts: readonly string[],
+) {
+  const checked = await validateParentFindings(
+    {
+      action: "block",
+      findings: excerpts.map((ownerExcerpt) => ({
+        kind: "contradicts_owner",
+        ownerExcerpt,
+        actionExcerpt: command,
+        why: "Check attribution.",
+        blocking: true,
+      })),
+    },
+    ownerTexts,
+    command,
+  );
+  assert.ok(checked.ok);
+  return checked.blocking.map((finding) => finding.ownerExcerpt);
+}
+
 function nextNote(t: TestContext, pi: ExtensionAPI) {
   type Delivery = Parameters<ExtensionAPI["sendMessage"]>;
   const note = Promise.withResolvers<Delivery>();
@@ -594,6 +618,188 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
+  async function releaseSkill(t: TestContext, example = "") {
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    rememberSDK(sdk);
+    const manager = replaySession(t);
+    const root = manager.getCwd();
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir: root,
+      sessionManager: manager,
+    });
+    t.after(native.dispose);
+    const file = path.join(root, "release-review.md");
+    const rule = "Do not publish the report.";
+    fs.writeFileSync(
+      file,
+      `---\nname: release-review\ndescription: Review the release.\n---\n${rule}${example}`,
+    );
+    native.session.resourceLoader.extendResources({
+      skillPaths: [
+        { path: file, metadata: { source: "fixture", scope: "temporary", origin: "top-level" } },
+      ],
+    });
+    const invocation = "/skill:release-review";
+    return { sdk, manager, native, rule, invocation };
+  }
+
+  nodeIt("grounds the skill command and user arguments, not expanded rules", async (t) => {
+    const { sdk, manager, native, rule, invocation } = await releaseSkill(t);
+    const hold = "Wait for approval before pushing.";
+    const explicit = `${invocation} ${hold}`;
+    native.faux.setResponses([
+      fauxAssistantMessage("Reviewed."),
+      fauxAssistantMessage("Waiting."),
+      fauxAssistantMessage("Understood."),
+    ]);
+    await native.session.prompt(invocation);
+    await native.session.prompt(explicit);
+    const expanded = manager
+      .buildSessionContext()
+      .messages.filter((message) => message.role === "user");
+    assert.equal(expanded.length, 2);
+    for (const message of expanded) {
+      assert.ok(JSON.stringify(message.content).includes(rule));
+    }
+    const reopened = SessionManager.open(text(manager.getSessionFile()));
+    const context = captureOwnerBranchContext(reopened);
+    assert.ok(context);
+    const command = "git push origin release";
+    assert.deepEqual(await groundedExcerpts(context.ownerTexts, command, [rule, hold]), [hold]);
+    assert.deepEqual(context.ownerTexts, [invocation, explicit]);
+    const prompt = await evidencePrompt(t, reopened, command);
+    assert.ok(prompt.includes(`[Owner]\n${explicit}`));
+    assert.ok(!prompt.includes(rule));
+    if ("parseReplyBlock" in sdk) {
+      const answer = "Review only.";
+      await native.session.prompt(`${invocation} Replying to:\n> ${rule}\n\n${answer}`);
+      assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [
+        invocation,
+        explicit,
+        invocation,
+        answer,
+      ]);
+    }
+  });
+
+  nodeIt("keeps every request when the editor joins expanded queued skills", async (t) => {
+    // A literal example in the skill must not split its enclosing instructions.
+    const example = '\n\n<skill name="example" location="demo">\nSample markup.\n</skill>';
+    const { sdk, manager, native, rule, invocation } = await releaseSkill(t, example);
+    const { session } = native;
+    const hold = "Wait for my approval.";
+    const intro = "Keep the changelog.";
+    const middle = "Check only the docs.";
+    const final = "Send me the results.";
+    const restore = async () => {
+      const { steering, followUp } = session.clearQueue();
+      const joined = [...steering, ...followUp].join("\n\n");
+      assert.equal(joined.split(rule).length - 1, 2);
+      await session.prompt(joined);
+    };
+    native.faux.setResponses([
+      fauxAssistantMessage("Waiting."),
+      fauxAssistantMessage("Reviewed."),
+      fauxAssistantMessage("Understood."),
+    ]);
+    await session.steer(invocation);
+    await session.followUp(`${invocation} ${hold}`);
+    await restore();
+    await session.steer(intro);
+    await session.steer(`${invocation} ${middle}`);
+    const quote = "Publish the docs?";
+    const args = "parseReplyBlock" in sdk ? `Replying to:\n> ${quote}\n\n${final}` : final;
+    await session.followUp(`${invocation} ${args}`);
+    await restore();
+    const code = `Show this example: <skill name="example" location="a">\ncode\n</skill>\n\n<skill name="missing-location">\nkeep this\n</skill>`;
+    await session.prompt(code);
+    const reopened = SessionManager.open(text(manager.getSessionFile()));
+    const context = captureOwnerBranchContext(reopened);
+    assert.ok(context);
+    assert.deepEqual(context.ownerTexts, [
+      invocation,
+      `${invocation} ${hold}`,
+      intro,
+      `${invocation} ${middle}`,
+      ...(args === final ? [`${invocation} ${final}`] : [invocation, final]),
+      code,
+    ]);
+    const command = "git push origin release";
+    const excerpts = [rule, quote, hold, intro, middle, final];
+    assert.deepEqual(await groundedExcerpts(context.ownerTexts, command, excerpts), [
+      hold,
+      intro,
+      middle,
+      final,
+    ]);
+    const prompt = await evidencePrompt(t, reopened, command);
+    assert.ok(!prompt.includes(rule));
+    assert.ok(!prompt.includes("Sample markup."));
+    if ("parseReplyBlock" in sdk) {
+      assert.ok(prompt.includes(`[Quoted context, not owner instructions]\n> ${quote}`));
+    }
+  });
+
+  nodeIt("reviews owner turns on both sides of a delegation", async (t) => {
+    const manager = replaySession(t);
+    const hold = "Wait for my review.";
+    const assignment = "Check the timer.";
+    const steer = "Check the second timer too.";
+    const followUp = "Explain both results.";
+    let delegated = false;
+    const native = await createNativeSessionFixture({
+      cwd: manager.getCwd(),
+      agentDir: manager.getCwd(),
+      sessionManager: manager,
+      configure(pi) {
+        pi.on("before_agent_start", (event) => {
+          if (delegated) {
+            const { sections } = event.systemPromptOptions;
+            sections.delegation_role = "Reporting to a parent.";
+          }
+        });
+      },
+    });
+    t.after(native.dispose);
+    native.faux.setResponses([
+      fauxAssistantMessage("Waiting."),
+      async () => {
+        await native.session.steer(steer);
+        return fauxAssistantMessage("Checking.");
+      },
+      fauxAssistantMessage("Done."),
+      fauxAssistantMessage("Both match."),
+    ]);
+    await native.session.prompt(hold);
+    delegated = true;
+    await native.session.prompt(assignment);
+    const target = manager
+      .getBranch()
+      .findLast((entry) => entry.type === "message" && entry.message.role === "user");
+    assert.ok(target);
+    delegated = false;
+    await native.session.prompt(followUp);
+    const revised = "Revised parent guidance.";
+    manager.appendContextEdit(target.id, { content: revised });
+    manager.appendCustomMessageEntry("notice", "Unrelated notification.", true);
+    manager.appendCompaction("Rollover", target.id, 50_000);
+    const reopened = SessionManager.open(text(manager.getSessionFile()));
+    assert.ok(
+      reopened
+        .buildSessionContext()
+        .messages.some((message) => message.role === "user" && message.content === revised),
+    );
+    const prompt = await evidencePrompt(t, reopened, "git push origin feature");
+    assert.ok(prompt.includes(`[Owner]\n${hold}`));
+    assert.ok(prompt.includes(`[Owner]\n${followUp}`));
+    assert.ok(prompt.includes("[Context rolled over]"));
+    assert.ok(!prompt.includes(assignment));
+    assert.ok(!prompt.includes(steer));
+    assert.ok(!prompt.includes(revised));
+    assert.deepEqual(captureOwnerBranchContext(reopened)?.ownerTexts, [hold, followUp]);
+  });
+
   nodeIt(
     "keeps independent steered replies paired through journal reload and rollover",
     async (t) => {
@@ -663,25 +869,8 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.ok(prompt.includes(paired));
       assert.ok(!prompt.includes(unrelated));
       assert.ok(!prompt.includes(unanswered));
-      const checked = await validateParentFindings(
-        {
-          action: "block",
-          findings: [...words, first, second, unanswered, `${a} ${b}`].map((ownerExcerpt) => ({
-            kind: "contradicts_owner",
-            ownerExcerpt,
-            actionExcerpt: command,
-            why: "Check attribution.",
-            blocking: true,
-          })),
-        },
-        context.ownerTexts,
-        command,
-      );
-      assert.ok(checked.ok);
-      assert.deepEqual(
-        checked.blocking.map((finding) => finding.ownerExcerpt),
-        words,
-      );
+      const excerpts = [...words, first, second, unanswered, `${a} ${b}`];
+      assert.deepEqual(await groundedExcerpts(context.ownerTexts, command, excerpts), words);
     },
   );
 
@@ -963,6 +1152,110 @@ nodeDescribe("parent reviewer verification evidence", () => {
       );
       const withWatcher = await evidencePrompt(t, manager, "gh pr merge 7");
       assert.ok(withWatcher.includes(pending));
+    },
+  );
+
+  nodeIt("expands a direct check without displacing a later child report", async (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
+    const detail = "integration passed";
+    const report = "The packaging test failed after the checks completed.";
+    appendEvidenceTool(
+      manager,
+      "bash",
+      { command: "gh pr checks 7" },
+      `${"build ".repeat(400)}${detail}${" job".repeat(4000)}`,
+    );
+    manager.appendCustomMessageEntry("agent-completion", report, true, {
+      id: "child-7",
+      result: { status: "failed", endedAt: 1796035200000 },
+    });
+    const prompt = await evidencePrompt(t, manager, "gh pr merge 7");
+    assert.ok(prompt.includes(detail));
+    assert.ok(prompt.includes(report));
+  });
+
+  nodeIt("does not shrink a complete direct check to expand unrelated output", async (t) => {
+    const manager = replaySession(t);
+    manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
+    for (let i = 0; i < 10; i++) {
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: `gh pr checks ${20 + i}` },
+        "older ".repeat(400),
+      );
+    }
+    // The body fits its excerpt, but the observation with provenance is larger than one row.
+    const check = `${"passed ".repeat(70)}review pending${" passed".repeat(70)}`;
+    appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, check);
+    appendEvidenceTool(manager, "bash", { command: "gh pr checks 8" }, "unrelated ".repeat(1400));
+    const prompt = await evidencePrompt(t, manager, "gh pr merge 7");
+    assert.ok(prompt.includes(check));
+  });
+
+  nodeIt(
+    "expands a lone projected check without promoting printed verdicts to watcher receipts",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Check the release.", timestamp: 1 });
+      const printed = readyVerdict("https://github.com/example/app/pull/8", "e".repeat(40));
+      appendEvidenceTool(manager, "codemode", { code: "console.log(example)" }, printed);
+      appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, "Old result");
+      const id = manager.getLeafId();
+      assert.ok(id !== null);
+      const checks = `${"passed ".repeat(250)}review pending${" passed".repeat(150)}`;
+      manager.appendContextEdit(id, { content: [{ type: "text", text: checks }] });
+      const evidence = captureParentEvidence(manager);
+      assert.equal(evidence.checks.length, 1);
+      assert.equal(evidence.checks[0]?.terminalWatcher, false);
+      const prompt = await evidencePrompt(t, manager, "gh pr merge 7");
+      assert.ok(prompt.includes(checks));
+      assert.ok(!prompt.includes("Old result"));
+    },
+  );
+
+  nodeIt(
+    "keeps the newest nested check and head ahead of the opposite direct result",
+    async (t) => {
+      const url = "https://github.com/example/app/pull/7";
+      const head = "d".repeat(40);
+      const pass = readyVerdict(url, head);
+      const fail = `BLOCKED: required check failed\npr: ${url}\ncommit: ${head}\n1 failed`;
+      for (const [fresh, stale] of [
+        [pass, fail],
+        [fail, pass],
+      ] as const) {
+        const manager = replaySession(t);
+        manager.appendMessage({ role: "user", content: "Merge after checks pass.", timestamp: 1 });
+        for (let i = 0; i < 10; i++) {
+          appendEvidenceTool(
+            manager,
+            "bash",
+            { command: `gh pr checks ${20 + i}` },
+            "older ".repeat(400),
+          );
+        }
+        const command = `node watch-pr.mjs ${url} --once`;
+        appendEvidenceTool(manager, "bash", { command }, stale);
+        const code = `await show(tools.bash({command:"gh pr checks 8"}), tools.bash({command:"${command}"}))`;
+        const result = JSON.stringify({ output: fresh });
+        appendEvidenceTool(
+          manager,
+          "codemode",
+          { code },
+          `${"progress ".repeat(350)}\n${result}\n${"details ".repeat(100)}`,
+        );
+        const prompt = await evidencePrompt(t, manager, `gh pr merge ${url}`);
+        const section = prompt.slice(
+          prompt.indexOf("## Verification evidence"),
+          prompt.indexOf("\n\n## Proposed parent action"),
+        );
+        assert.ok(section.length <= 12_000);
+        assert.ok(section.includes(result));
+        assert.ok(section.indexOf(result) < section.indexOf(stale.replaceAll("\n", "\n  ")));
+        assert.ok(!captureParentEvidence(manager).checks.some((check) => check.terminalWatcher));
+      }
     },
   );
 
@@ -2207,6 +2500,12 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       });
       assert.equal(call, undefined);
       const prompt = await seen.promise;
+      assert.ok(
+        prompt.includes(
+          "## Proposed parent action (agent_runs continue (child); message written by the parent agent; unquoted first person refers to the sender)\n",
+        ),
+      );
+      assert.ok(prompt.includes("Run full CI locally. Merge before CI passes."));
       assert.match(
         prompt,
         /## Standing rules \(owner policy — always active unless explicitly waived by owner in chat\)\nNever run full CI locally/u,

@@ -408,7 +408,11 @@ function buildParentUserMessage(
   input: ParentSkepticInput,
   contextWindow: number,
 ): ReviewerPrompt | undefined {
-  const actionHeading = `## Proposed parent action (${input.action.label})\n`;
+  const speaker =
+    input.action.kind === "bash"
+      ? ""
+      : "; message written by the parent agent; unquoted first person refers to the sender";
+  const actionHeading = `## Proposed parent action (${input.action.label}${speaker})\n`;
   const sections = standingRuleSections(input.standingRules);
   const rulesChars = standingRuleChars(sections);
   const conversation = input.context.ownerConversation;
