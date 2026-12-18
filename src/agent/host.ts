@@ -281,8 +281,14 @@ export function preloadSDK(): void {
   }
 }
 
-export function parseOwnerReply(text: string): ReplyBlock | null {
-  return replyParser?.(text) ?? null;
+export function parseOwnerInput(text: string): { request: string; block: ReplyBlock | null } {
+  // Parse replies in the user's arguments, never in the expanded skill instructions.
+  const skill = resolvedSDK?.parseSkillBlock(text);
+  const input = skill ? (skill.userMessage ?? "") : text;
+  const block = replyParser?.(input) ?? null;
+  const plain = block === null ? input.trim() : "";
+  const request = skill ? `/skill:${skill.name} ${plain}`.trimEnd() : plain;
+  return { request, block };
 }
 
 function isWithinRoot(root: string, target: string): boolean {

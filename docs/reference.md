@@ -694,8 +694,10 @@ a child records the unavailable review and continues with automatic checks.
 ### Parent review
 
 The Overseer reviewer checks actions against the owner's chat messages, completed
-`ask_question` answers, and active `AGENTS.md` rules. It distinguishes requirements and
-explicit holds from examples or suggestions. Owner decisions take priority over assistant
+`ask_question` answers, and active `AGENTS.md` rules. For `/skill:name`, only the command
+and the owner's arguments count as owner text, not the expanded skill instructions.
+It distinguishes requirements and explicit holds from examples or suggestions.
+Owner decisions take priority over assistant
 excerpts and quotes when space is tight. The reviewer keeps questions paired with short replies
 like “yes” where they fit. Peer messages, tool results, and child reports cannot lift an owner
 hold or waive a rule.

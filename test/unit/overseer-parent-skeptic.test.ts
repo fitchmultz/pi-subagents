@@ -435,6 +435,29 @@ function replaySession(t: TestContext): SessionManager {
   return SessionManager.create(root, root);
 }
 
+async function groundedExcerpts(
+  ownerTexts: readonly string[],
+  command: string,
+  excerpts: readonly string[],
+) {
+  const checked = await validateParentFindings(
+    {
+      action: "block",
+      findings: excerpts.map((ownerExcerpt) => ({
+        kind: "contradicts_owner",
+        ownerExcerpt,
+        actionExcerpt: command,
+        why: "Check attribution.",
+        blocking: true,
+      })),
+    },
+    ownerTexts,
+    command,
+  );
+  assert.ok(checked.ok);
+  return checked.blocking.map((finding) => finding.ownerExcerpt);
+}
+
 function nextNote(t: TestContext, pi: ExtensionAPI) {
   type Delivery = Parameters<ExtensionAPI["sendMessage"]>;
   const note = Promise.withResolvers<Delivery>();
@@ -594,6 +617,66 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
+  nodeIt("grounds the skill command and user arguments, not expanded rules", async (t) => {
+    const sdk = await import("@earendil-works/pi-coding-agent");
+    rememberSDK(sdk);
+    const manager = replaySession(t);
+    const root = manager.getCwd();
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir: root,
+      sessionManager: manager,
+    });
+    t.after(native.dispose);
+    const file = path.join(root, "release-review.md");
+    const rule = "Do not publish the report.";
+    fs.writeFileSync(
+      file,
+      `---\nname: release-review\ndescription: Review the release.\n---\n${rule}`,
+    );
+    native.session.resourceLoader.extendResources({
+      skillPaths: [
+        { path: file, metadata: { source: "fixture", scope: "temporary", origin: "top-level" } },
+      ],
+    });
+    const invocation = "/skill:release-review";
+    const hold = "Wait for approval before pushing.";
+    const explicit = `${invocation} ${hold}`;
+    native.faux.setResponses([
+      fauxAssistantMessage("Reviewed."),
+      fauxAssistantMessage("Waiting."),
+      fauxAssistantMessage("Understood."),
+    ]);
+    await native.session.prompt(invocation);
+    await native.session.prompt(explicit);
+    const expanded = manager
+      .buildSessionContext()
+      .messages.filter((message) => message.role === "user");
+    assert.equal(expanded.length, 2);
+    for (const message of expanded) {
+      assert.ok(JSON.stringify(message.content).includes(rule));
+    }
+    const reopened = SessionManager.open(text(manager.getSessionFile()));
+    const context = captureOwnerBranchContext(reopened);
+    assert.ok(context);
+    const command = "git push origin release";
+    assert.deepEqual(await groundedExcerpts(context.ownerTexts, command, [rule, hold]), [hold]);
+    assert.deepEqual(context.ownerTexts, [invocation, explicit]);
+    const prompt = await evidencePrompt(t, reopened, command);
+    assert.ok(prompt.includes(`[Owner]\n${explicit}`));
+    assert.ok(!prompt.includes(rule));
+    if ("parseReplyBlock" in sdk) {
+      const answer = "Review only.";
+      await native.session.prompt(`${invocation} Replying to:\n> ${rule}\n\n${answer}`);
+      assert.deepEqual(captureOwnerBranchContext(manager)?.ownerTexts, [
+        invocation,
+        explicit,
+        invocation,
+        answer,
+      ]);
+    }
+  });
+
   nodeIt("reviews owner turns on both sides of a delegation", async (t) => {
     const manager = replaySession(t);
     const hold = "Wait for my review.";
@@ -633,16 +716,23 @@ nodeDescribe("parent reviewer verification evidence", () => {
     assert.ok(target);
     delegated = false;
     await native.session.prompt(followUp);
-    manager.appendContextEdit(target.id, { content: "Revised parent guidance." });
+    const revised = "Revised parent guidance.";
+    manager.appendContextEdit(target.id, { content: revised });
     manager.appendCustomMessageEntry("notice", "Unrelated notification.", true);
     manager.appendCompaction("Rollover", target.id, 50_000);
     const reopened = SessionManager.open(text(manager.getSessionFile()));
+    assert.ok(
+      reopened
+        .buildSessionContext()
+        .messages.some((message) => message.role === "user" && message.content === revised),
+    );
     const prompt = await evidencePrompt(t, reopened, "git push origin feature");
     assert.ok(prompt.includes(`[Owner]\n${hold}`));
     assert.ok(prompt.includes(`[Owner]\n${followUp}`));
     assert.ok(prompt.includes("[Context rolled over]"));
     assert.ok(!prompt.includes(assignment));
     assert.ok(!prompt.includes(steer));
+    assert.ok(!prompt.includes(revised));
     assert.deepEqual(captureOwnerBranchContext(reopened)?.ownerTexts, [hold, followUp]);
   });
 
@@ -715,25 +805,8 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.ok(prompt.includes(paired));
       assert.ok(!prompt.includes(unrelated));
       assert.ok(!prompt.includes(unanswered));
-      const checked = await validateParentFindings(
-        {
-          action: "block",
-          findings: [...words, first, second, unanswered, `${a} ${b}`].map((ownerExcerpt) => ({
-            kind: "contradicts_owner",
-            ownerExcerpt,
-            actionExcerpt: command,
-            why: "Check attribution.",
-            blocking: true,
-          })),
-        },
-        context.ownerTexts,
-        command,
-      );
-      assert.ok(checked.ok);
-      assert.deepEqual(
-        checked.blocking.map((finding) => finding.ownerExcerpt),
-        words,
-      );
+      const excerpts = [...words, first, second, unanswered, `${a} ${b}`];
+      assert.deepEqual(await groundedExcerpts(context.ownerTexts, command, excerpts), words);
     },
   );
 

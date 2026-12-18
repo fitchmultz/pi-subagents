@@ -1,7 +1,7 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, getDeferredEntry } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
-import { parseOwnerReply } from "./host.ts";
+import { parseOwnerInput } from "./host.ts";
 import {
   evidenceExcerpt,
   fitPriorityExcerpts,
@@ -351,13 +351,11 @@ class OwnerTimelineBuilder {
   }
 
   private visitUser(content: unknown): void {
-    const raw = extractMessageText(content);
-    const block = parseOwnerReply(raw);
+    const { request, block } = parseOwnerInput(extractMessageText(content));
+    if (request !== "") {
+      this.recordOwnerTurn(`[Owner]\n${request}`, [request], this.lastAssistant);
+    }
     if (block === null) {
-      const text = raw.trim();
-      if (text !== "") {
-        this.recordOwnerTurn(`[Owner]\n${text}`, [text], this.lastAssistant);
-      }
       return;
     }
     // Each answer has its own source and evidence boundary, including unquoted introductory prose.
