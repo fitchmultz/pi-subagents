@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { hash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -185,10 +186,10 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
   });
 
   nodeIt(
-    "resolveSessionGitContext resolves repo and branch in a single git spawn (and handles worktrees, unborn HEAD, and non-git)",
+    "resolveSessionGitContext matches Git without spawning it for ordinary checkouts and non-repos",
     { skip: process.platform === "win32" },
     async (t) => {
-      const root = makeTempDir(t, "ps-git-single-");
+      const root = makeTempDir(t, "ps-git-");
       const repo = path.join(root, "repo");
       const worktree = path.join(root, "wt");
       const unborn = path.join(root, "unborn");
@@ -223,6 +224,17 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
       );
 
       const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const git = (cwd: string, ...args: string[]) =>
+        execFileSync(realGit, ["-C", cwd, ...args], { encoding: "utf8" }).trim();
+      const checkBranch = async (cwd: string) => {
+        const commonDir = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir");
+        assert.deepEqual(await resolveSessionGitContext(cwd), {
+          cwd,
+          projectId: hash("sha256", `git:${fs.realpathSync(commonDir)}`, "hex"),
+          gitRepo: "repo",
+          gitBranch: git(cwd, "rev-parse", "--abbrev-ref", "HEAD"),
+        });
+      };
       const fakeBin = path.join(root, "fake-bin");
       const gitCalls = path.join(root, "git-calls.log");
       fs.mkdirSync(fakeBin, { recursive: true });
@@ -238,25 +250,56 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
       const previousPath = process.env.PATH;
       process.env.PATH = `${fakeBin}${path.delimiter}${previousPath ?? ""}`;
       try {
-        const mainCtx = await resolveSessionGitContext(path.join(repo, "nested"));
-        assert.equal(mainCtx.gitRepo, "repo");
-        assert.equal(mainCtx.gitBranch, "main");
-        assert.equal(countCalls(), 1, "main repo uses one git spawn");
-
-        const wtCtx = await resolveSessionGitContext(worktree);
-        assert.equal(wtCtx.gitRepo, "repo");
-        assert.equal(wtCtx.gitBranch, "feat/fast");
-        assert.equal(mainCtx.projectId, wtCtx.projectId);
-        assert.equal(countCalls(), 2, "worktree uses one git spawn");
-
-        const plainCtx = await resolveSessionGitContext(plain);
-        assert.equal(plainCtx.gitRepo, undefined);
-        assert.equal(plainCtx.gitBranch, undefined);
-        assert.equal(countCalls(), 3, "non-git directory uses one git spawn");
+        await checkBranch(path.join(repo, "nested"));
+        await checkBranch(worktree);
+        const gitDir = git(worktree, "rev-parse", "--absolute-git-dir");
+        fs.writeFileSync(
+          path.join(worktree, ".git"),
+          `gitdir: ${path.relative(fs.realpathSync(worktree), gitDir)}\n`,
+        );
+        const alias = path.join(repo, "linked");
+        fs.symlinkSync(worktree, alias, "dir");
+        await checkBranch(alias);
+        const symlinkRepo = path.join(root, "symlink-repo");
+        fs.mkdirSync(symlinkRepo);
+        fs.symlinkSync(path.join(repo, ".git"), path.join(symlinkRepo, ".git"), "dir");
+        await checkBranch(symlinkRepo);
+        git(repo, "pack-refs", "--all");
+        await checkBranch(repo);
+        await checkBranch(worktree);
+        assert.deepEqual(await resolveSessionGitContext(plain), {
+          cwd: plain,
+          projectId: hash("sha256", `cwd:${plain}`, "hex"),
+        });
+        assert.equal(countCalls(), 0);
 
         const unbornCtx = await resolveSessionGitContext(unborn);
         assert.equal(unbornCtx.gitRepo, "unborn");
         assert.equal(unbornCtx.gitBranch, "main");
+
+        const bare = path.join(repo, "bare.git");
+        git(repo, "clone", "-q", "--bare", repo, bare);
+        const beforeBare = countCalls();
+        const bareCtx = await resolveSessionGitContext(path.join(bare, "objects"));
+        assert.equal(bareCtx.gitRepo, "bare");
+        assert.equal(bareCtx.gitBranch, "main");
+        assert.ok(countCalls() > beforeBare, "nested bare repository delegates to Git");
+
+        git(repo, "tag", "main");
+        const beforeLoose = countCalls();
+        await checkBranch(repo);
+        assert.ok(countCalls() > beforeLoose, "loose tag/branch collision delegates to Git");
+        git(repo, "pack-refs", "--all");
+        const beforePacked = countCalls();
+        await checkBranch(repo);
+        assert.ok(countCalls() > beforePacked, "packed tag/branch collision delegates to Git");
+
+        git(worktree, "config", "core.abbrev", "12");
+        git(worktree, "switch", "--detach", "--quiet");
+        const beforeDetached = countCalls();
+        const detached = await resolveSessionGitContext(worktree);
+        assert.equal(detached.gitBranch, git(worktree, "rev-parse", "--short", "HEAD"));
+        assert.ok(countCalls() > beforeDetached, "detached HEAD delegates to Git");
       } finally {
         if (previousPath === undefined) {
           delete process.env.PATH;

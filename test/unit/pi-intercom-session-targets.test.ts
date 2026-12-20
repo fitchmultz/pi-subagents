@@ -112,6 +112,7 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
     );
     mkdirSync(path.join(branchWorktree, "src"), { recursive: true });
     mkdirSync(path.join(detachedWorktree, "src"), { recursive: true });
+    execFileSync("git", ["-C", repo, "config", "core.abbrev", "12"]);
     const headSha = execFileSync("git", ["-C", repo, "rev-parse", "--short", "HEAD"], {
       encoding: "utf8",
     }).trim();
@@ -134,6 +135,7 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
     assert.equal(detachedContext.cwd, path.join(detachedWorktree, "src"));
     assert.equal(nonGitContext.cwd, unrelated);
     assert.equal(mainContext.projectId, branchContext.projectId);
+    assert.equal(mainContext.projectId, await resolveSessionProjectId(repo));
     assert.equal(mainContext.projectId, detachedContext.projectId);
     assert.equal(mainContext.gitRepo, "repo");
     assert.equal(mainContext.gitBranch, "main");
@@ -163,6 +165,7 @@ nodeTest("resolveSessionProjectId ignores inherited Git repository overrides", a
     process.env.GIT_WORK_TREE = first;
 
     assert.notEqual(await resolveSessionProjectId(first), await resolveSessionProjectId(second));
+    assert.equal((await resolveSessionGitContext(second)).gitRepo, "second");
   } finally {
     for (const [key, value] of previous) {
       if (value === undefined) {
