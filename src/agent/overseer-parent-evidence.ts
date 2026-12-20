@@ -740,8 +740,7 @@ class EvidenceCollector {
           evidenceExcerpt(receipt.command, MAX_TARGET_CHARS) +
           reviewDirectory(receipt.cwd, "watcher cwd");
     // Reading saved output does not run the checks again.
-    const verdict =
-      disk?.text === text ? disk : { text, finishedAt: finishedAt ?? receipt.finishedAt };
+    const verdict = disk ?? { text, finishedAt };
     return completionCheck({ ...entry, order: 0 }, origin, receipt, verdict);
   }
 

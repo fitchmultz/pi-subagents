@@ -65,6 +65,7 @@ import {
   readLiveOverseerContext,
 } from "../../src/agent/overseer.ts";
 import { enqueue, read, runDirectory, write } from "../../src/agent/storage.ts";
+import { readJson } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { killIfPresent } from "../support/cleanup.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
@@ -2683,6 +2684,53 @@ nodeIt("a later sibling's PR-base review excludes edits made before it launched"
   assert.match(evidence.diff, /\+later child's edit/u);
   assert.doesNotMatch(evidence.diff, /first\.ts|first child's edit/u);
 });
+
+nodeIt(
+  "rebuilds corrupt edit metadata and retries failed publication on the next capture",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-edits-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const launch = makeLaunch(base, repo);
+    const metadata = path.join(runDirectory(base, launch.id), "review-edits.json");
+    const trees = new ReviewWorktrees([], new AbortController().signal, { base, launch });
+    await trees.select(repo);
+    const file = "src/app.ts";
+    const edit = (content: string) => {
+      fs.writeFileSync(path.join(repo, file), content);
+      trees.markActiveTouched({
+        type: "tool_result",
+        toolName: "write",
+        toolCallId: "edit",
+        input: { path: file, content },
+        content: [],
+        details: undefined,
+        isError: false,
+      });
+    };
+    const checkPublication = async () => {
+      const { checkout, snapshot } = await trees.reviewActive(repo);
+      assert.ok(snapshot.tree !== undefined);
+      assert.deepEqual(readJson(metadata), {
+        version: 1,
+        edits: [{ top: fs.realpathSync(repo), file, tree: snapshot.tree }],
+      });
+      assert.equal(checkout.editPending, false);
+    };
+    fs.writeFileSync(metadata, "{");
+    edit("first edit\n");
+    await checkPublication();
+
+    fs.unlinkSync(metadata);
+    fs.mkdirSync(metadata);
+    edit("second edit\n");
+    const review = await trees.reviewActive(repo);
+    assert.match(review.full.diff, /\+second edit/u);
+    assert.equal(review.checkout.editPending, true);
+    fs.rmdirSync(metadata);
+    await checkPublication();
+  },
+);
 
 nodeIt(
   "shared benchmarks exclude confirmed sibling versions but review shell rewrites",

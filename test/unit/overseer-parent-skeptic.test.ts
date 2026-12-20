@@ -627,6 +627,38 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
+  nodeIt("uses the owned watcher tail and never dates a stale page by the job finish", (t) => {
+    const manager = replaySession(t);
+    const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+    const dir = path.join(
+      manager.getSessionDir(),
+      "background-commands",
+      manager.getSessionId(),
+      id,
+    );
+    const logFile = path.join(dir, "output.log");
+    const url = "https://github.com/example/app/pull/7";
+    const finishedAt = "2026-01-01T10:00:00.000Z";
+    const job = { id, logFile, command: `node watch-pr.mjs ${url}`, finishedAt };
+    const stale = `PENDING\npr: ${url}\ncommit: ${"a".repeat(40)}`;
+    const ready = readyVerdict(url, "b".repeat(40));
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify({ job }));
+    fs.writeFileSync(logFile, `${stale}\n${ready}\n`);
+    appendEvidenceTool(manager, "read", { path: logFile, limit: 3 }, stale);
+    const render = prepareParentEvidence(manager);
+    const checks = render().checks;
+    assert.equal(checks.length, 1);
+    const verified = text(checks[0]?.text);
+    assert.match(verified, /watcher log last write\n  READY/u);
+    assert.ok(verified.includes(new Date(fs.statSync(logFile).mtimeMs).toISOString()));
+    assert.doesNotMatch(verified, /PENDING/u);
+    fs.unlinkSync(logFile);
+    const page = text(render().checks[0]?.text);
+    assert.match(page, /^- time unknown .*?\n  PENDING/u);
+    assert.ok(!page.includes(finishedAt));
+  });
+
   nodeIt(
     "ranks the matching repo, PR and branch before capping concurrent checks and UI edits",
     async (t) => {

@@ -415,6 +415,15 @@ const editsSchema = obj({
   edits: arr(obj({ top: str(), file: str(), tree: str({ pattern: "^[a-f0-9]{40,64}$" }) })),
 });
 
+function readEdits(file: string) {
+  try {
+    return read(file, editsSchema)?.edits ?? [];
+  } catch {
+    // Corrupt metadata cannot establish ownership. The next edit can rebuild it.
+    return [];
+  }
+}
+
 // Do not transfer ownership by path alone: a later shell edit to the same
 // file must still be reviewed. Compare against the sibling's actual edit tree.
 function siblingTrees(base: string, ids: readonly string[], review: WorktreeReview) {
@@ -422,17 +431,7 @@ function siblingTrees(base: string, ids: readonly string[], review: WorktreeRevi
   const changed = new Set([...full.files, ...focus.files]);
   const byTree = new Map<string, string[]>();
   for (const id of ids) {
-    let saved;
-    try {
-      saved = read(editsFile(base, id), editsSchema);
-    } catch {
-      // A corrupt record cannot establish ownership of a sibling edit.
-      continue;
-    }
-    if (!saved) {
-      continue;
-    }
-    for (const { top: root, file, tree } of saved.edits) {
+    for (const { top: root, file, tree } of readEdits(editsFile(base, id))) {
       if (top === root && changed.has(file) && !checkout.ownFiles.has(file)) {
         const paths = byTree.get(tree) ?? [];
         paths.push(file);
@@ -611,21 +610,25 @@ export class ReviewWorktrees {
       top,
       snapshot: { tree },
     } = checkout;
-    if (previous?.editPending !== true || tree === undefined) {
+    if (previous?.editPending !== true || tree === undefined || this.run === undefined) {
       return;
     }
-    const files = [...previous.pendingFiles];
-    previous.pendingFiles.clear();
-    if (this.run === undefined) {
-      return;
-    }
+    const files = previous.pendingFiles;
     const file = editsFile(this.run.base, this.run.launch.id);
-    const edits =
-      read(file, editsSchema)?.edits.filter((e) => e.top !== top || !files.includes(e.file)) ?? [];
-    write(file, {
-      version: 1,
-      edits: [...edits, ...files.map((name) => ({ top, file: name, tree }))],
-    });
+    const edits = readEdits(file).filter((e) => e.top !== top || !files.has(e.file));
+    try {
+      write(file, {
+        version: 1,
+        edits: [...edits, ...Array.from(files, (name) => ({ top, file: name, tree }))],
+      });
+    } catch {
+      // A branch change can replace the checkout. Keep the edits for the next capture.
+      for (const name of files) {
+        checkout.pendingFiles.add(name);
+      }
+      return;
+    }
+    files.clear();
   }
 
   private async capture(
