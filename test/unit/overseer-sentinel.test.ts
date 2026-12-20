@@ -52,6 +52,7 @@ import {
   ReviewWorktrees,
   shouldRunSkeptic,
   shouldSkipFinalPause,
+  skepticEvidence,
 } from "../../src/agent/overseer-worktree.ts";
 import {
   activeOverseer,
@@ -2593,6 +2594,42 @@ nodeIt(
     assert.doesNotMatch(updated, /concurrent\.ts|\+other child/u);
   },
 );
+
+nodeIt("a later sibling's PR-base review excludes edits made before it launched", async (t) => {
+  const repo = initGitRepo(t);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  git("switch", "-qc", "feature");
+  git("config", "branch.feature.gh-merge-base", "HEAD");
+  const { base, launch, context, toolResult, turnEnd } = await startSentinel(t, repo);
+  write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+  fs.writeFileSync(path.join(repo, "first.ts"), "first child's edit\n");
+  await toolResult(
+    {
+      type: "tool_result",
+      toolCallId: "first",
+      toolName: "write",
+      input: { path: "first.ts", content: "first child's edit\n" },
+      content: [],
+      details: undefined,
+      isError: false,
+    },
+    context,
+  );
+  await turnEnd(makeTurnEvent("write"), context);
+
+  const later = makeLaunch(base, repo, { id: "later" });
+  write(path.join(runDirectory(base, later.id), "launch.json"), later);
+  const { signal } = new AbortController();
+  const trees = new ReviewWorktrees([], signal, { base, launch: later });
+  await trees.select(repo);
+  fs.writeFileSync(path.join(repo, "later.ts"), "later child's edit\n");
+  const review = await trees.reviewActive(repo);
+  assert.deepEqual(review.full.files, ["first.ts", "later.ts"]);
+  const evidence = await skepticEvidence(base, later, review, signal);
+  assert.deepEqual(evidence.changedFiles, ["later.ts"]);
+  assert.match(evidence.diff, /\+later child's edit/u);
+  assert.doesNotMatch(evidence.diff, /first\.ts|first child's edit/u);
+});
 
 nodeIt(
   "shared benchmarks exclude confirmed sibling versions but review shell rewrites",

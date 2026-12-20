@@ -611,7 +611,7 @@ export class ReviewWorktrees {
     }
     const files = [...previous.pendingFiles];
     previous.pendingFiles.clear();
-    if (this.run === undefined || siblings(this.run.base, this.run.launch, checkout).length === 0) {
+    if (this.run === undefined) {
       return;
     }
     const file = editsFile(this.run.base, this.run.launch.id);
