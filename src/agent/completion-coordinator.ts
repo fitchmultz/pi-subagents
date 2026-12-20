@@ -120,12 +120,12 @@ export class CompletionCoordinator {
     let failure: string | undefined;
     try {
       const result = this.watches.scan(context, base, owner);
-      const { watchPaths, outcome } = result;
+      const { watchPaths, outcome, active } = result;
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
-        showInventory = outcome.unfinished.length > 0;
+        showInventory = active.length > 0;
         if (interactive && showInventory) {
-          this.inputs = new Set([...watchPaths, ...observerInputs(base, outcome.unfinished)]);
+          this.inputs = new Set([...watchPaths, ...observerInputs(base, active)]);
         }
       } else {
         reconciled = outcome.retryRunIds.size === 0;
@@ -151,12 +151,12 @@ export class CompletionCoordinator {
   }
   private deliverNotices(
     binding: AttachmentBinding,
-    { notices, outcome }: ReturnType<CompletionWatches["scan"]>,
+    { notices, outcome, active }: ReturnType<CompletionWatches["scan"]>,
     check?: WatchdogCheck,
   ): void {
     const { base, context } = binding;
     const now = Date.now();
-    this.watchdog.sync(outcome.unfinished, now, outcome.kind === "partial");
+    this.watchdog.sync(active, now, outcome.kind === "partial");
     deliver(this.pi, context, notices);
     if (
       this.binding === binding &&
@@ -165,7 +165,7 @@ export class CompletionCoordinator {
       (check === "boundary" || context.isIdle()) &&
       !context.hasPendingMessages()
     ) {
-      this.watchdog.deliver(this.pi, base, outcome.unfinished, now);
+      this.watchdog.deliver(this.pi, base, active, now);
     }
   }
   markInspected(ids: readonly string[]): void {

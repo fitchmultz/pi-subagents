@@ -27,7 +27,7 @@ import { actor, type ActorIdentity } from "./process.ts";
 import { actorKey, localActorAlive } from "./actor-spawn.ts";
 import { isPidDead } from "../pi-intercom/harness/paths.ts";
 import { exitReceipt } from "./generation.ts";
-import { runAdmission } from "./run-state.ts";
+import { hasQueuedRun, runAdmission } from "./run-state.ts";
 import {
   accountingState,
   readCanonicalResult,
@@ -478,12 +478,15 @@ function load(base: string, id: string, owner: string): Loaded {
 function cacheableResult(loaded: Loaded): boolean {
   return accountingState(loaded.result).kind !== "pending" || loaded.journal !== undefined;
 }
+/** A remote generation was seen alive, or was observed exiting at this time. */
+export type ActorObservation = "live" | number;
 interface ScanInputs {
   readonly base: string;
   readonly owner: string;
   readonly watchPaths: Set<string>;
-  readonly observedExits: ReadonlyMap<string, number> | undefined;
-  readonly retainedExits: Map<string, number>;
+  readonly observedActors: ReadonlyMap<string, ActorObservation> | undefined;
+  readonly retainedActors: Map<string, ActorObservation>;
+  readonly active: Launch[];
 }
 interface Scan extends ScanInputs {
   readonly known: ReadonlyMap<string, Settled>;
@@ -492,29 +495,56 @@ interface Scan extends ScanInputs {
 }
 
 /** Routine scans may prove death immediately, but never wait on a process birth lookup. */
-function observedExit(scan: Scan, claim: ActorIdentity): number | undefined {
+function observedActor(scan: Scan, claim: ActorIdentity): ActorObservation | "checking" {
   const receipt = exitReceipt(claim.directory, claim);
   if (receipt) {
     return receipt.at;
   }
-  if (scan.observedExits && scan.observedExits.size > 0) {
-    const key = actorKey(claim);
-    const at = scan.observedExits.get(key);
-    if (at !== undefined) {
-      scan.retainedExits.set(key, at);
-      return at;
-    }
+  const key = actorKey(claim);
+  const prior = scan.observedActors?.get(key);
+  if (typeof prior === "number") {
+    scan.retainedActors.set(key, prior);
+    return prior;
   }
   const local = localActorAlive(claim);
   if (local !== undefined) {
-    return local ? undefined : Date.now();
+    return local ? "live" : Date.now();
   }
   if (isPidDead(claim.pid)) {
     return Date.now();
   }
+  // Without a local handle or recorded birth, a surviving PID may belong to anyone.
+  if (claim.identity === "unverified") {
+    return "checking";
+  }
   scan.remoteActors.push(claim);
-  return;
+  if (prior === "live") {
+    scan.retainedActors.set(key, prior);
+    return prior;
+  }
+  return "checking";
 }
+function watchClaim(watchPaths: Set<string>, root: string, claim: ActorIdentity | undefined): void {
+  const lock = path.join(root, "actor.lock");
+  watchPaths.add(lock);
+  if (claim || stamp(lock) !== undefined) {
+    watchPaths.add(path.join(lock, "process.json"));
+  }
+  if (claim) {
+    watchPaths.add(path.join(root, `exit-${claim.token}.json`));
+  }
+}
+
+/** The first launch owns its booting actor. A continuation may instead find
+ * an idle predecessor, so it must have queued work for this exact run. */
+function starting(scan: Scan, launch: Launch, root: string): boolean {
+  if (launch.id === launch.rootId) {
+    return true;
+  }
+  scan.watchPaths.add(path.join(root, "commands"));
+  return hasQueuedRun(scan.base, launch);
+}
+
 /** Only a generation-matched death can close an admitted run without a result.
  * A missing claim or an unadmitted command is not evidence of interruption. */
 function missingResult(
@@ -527,21 +557,21 @@ function missingResult(
     return "superseded";
   }
   const claim = actor(base, launch);
+  const root = conversation(base, launch);
   const admitted = runAdmission(base, launch) === "admitted";
   if (!admitted) {
-    watchPaths.add(path.join(conversation(base, launch), "admissions"));
-  } else if (claim) {
-    const at = observedExit(scan, claim);
-    if (at !== undefined) {
-      return { observedExit: at };
+    watchPaths.add(path.join(root, "admissions"));
+  }
+  if (claim && (admitted || starting(scan, launch, root))) {
+    const state = observedActor(scan, claim);
+    if (state === "live") {
+      scan.active.push(launch);
+    } else if (admitted && typeof state === "number") {
+      return { observedExit: state };
     }
   }
   watchPaths.add(successor);
-  if (claim) {
-    watchPaths.add(path.join(claim.directory, `exit-${claim.token}.json`));
-  } else {
-    watchPaths.add(path.join(conversation(base, launch), "actor.lock"));
-  }
+  watchClaim(watchPaths, root, claim);
   return "pending";
 }
 function cachedResult(
@@ -709,8 +739,9 @@ export interface CompletionInventory {
 }
 interface Reconciliation {
   readonly notices: readonly Completion[];
+  readonly active: readonly Launch[];
   readonly remoteActors: readonly ActorIdentity[];
-  readonly retainedExits: Map<string, number>;
+  readonly retainedActors: Map<string, ActorObservation>;
   /** A run can switch between waiting on its result and its accounting journal. */
   readonly awaitedRunIds: ReadonlySet<string>;
   readonly watchPaths: ReadonlySet<string>;
@@ -720,7 +751,7 @@ export function notifications(
   source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
   base: string,
   owner: string,
-  observedExits?: ReadonlyMap<string, number>,
+  observedActors?: ReadonlyMap<string, ActorObservation>,
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
@@ -728,9 +759,10 @@ export function notifications(
   const unfinished: Launch[] = [];
   const liveEscalations = new Set<string>();
   const liveNotes = new Set<string>();
-  const retainedExits = new Map<string, number>();
+  const active: Launch[] = [];
+  const retainedActors = new Map<string, ActorObservation>();
   const { runs, awaitedRunIds, failure, remoteActors } = completed(
-    { base, owner, watchPaths, observedExits, retainedExits },
+    { base, owner, watchPaths, observedActors, retainedActors, active },
     unfinished,
   );
   notices.push(
@@ -770,16 +802,19 @@ export function notifications(
       notices.push(notification(base, loaded.launch, loaded.result));
     }
   }
-  if (failure) {
-    return { notices, awaitedRunIds, watchPaths, remoteActors, retainedExits, outcome: failure };
-  }
-  const completedIds = new Set(runs.map((run) => run.id));
   return {
     notices,
+    active,
     awaitedRunIds,
     watchPaths,
     remoteActors,
-    retainedExits,
-    outcome: { kind: "complete", unfinished, completedIds, liveEscalations, liveNotes },
+    retainedActors,
+    outcome: failure ?? {
+      kind: "complete",
+      unfinished,
+      completedIds: new Set(runs.map((run) => run.id)),
+      liveEscalations,
+      liveNotes,
+    },
   };
 }
