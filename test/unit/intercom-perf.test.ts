@@ -544,9 +544,16 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
 
       const generation = lifecycle.start(native.context);
       assert.equal(generation, 1);
-      await connection.ensure();
+      connection.start(native.context, generation);
+      await waitFor(() => lifecycle.snapshot().connected, "eager registration");
+      const client = connection.active;
+      assert.ok(client);
+      const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
+      assert.equal(row?.gitBranch, "main");
+      assert.equal(row.gitRepo, "alpha");
+      assert.equal(row.projectId, lifecycle.gitContext?.projectId);
       const spawnsAfterConnect = gitCalls();
-      assert.equal(spawnsAfterConnect, 1, "initial registration uses one git spawn");
+      assert.equal(spawnsAfterConnect, 0, "initial registration does not spawn git");
       assert.equal(lifecycle.gitContext?.gitBranch, "main");
 
       // Non-forced settled refreshes with unchanged .git/HEAD spawn 0 git subprocesses.
@@ -910,7 +917,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       const snapshot = await readNativeGitHeadSnapshot(symlinkInA);
       assert.ok(snapshot !== null);
       assert.equal(snapshot.headPath, path.join(fs.realpathSync(repoB), ".git", "HEAD"));
-      assert.equal(snapshot.headContent?.trim(), "ref: refs/heads/branch-b");
+      assert.equal(snapshot.headContent.trim(), "ref: refs/heads/branch-b");
     },
   );
 

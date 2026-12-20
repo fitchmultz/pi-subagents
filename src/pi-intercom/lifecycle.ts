@@ -4,7 +4,12 @@ import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries
 import type { IntercomConfig } from "./config.ts";
 import { buildPresenceIdentity, WORKER_STARTED_AT, type IntercomLineage } from "./identity.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
-import { resolveSessionGitContext, type SessionGitContext } from "./session-targets.ts";
+import {
+  readNativeGitHeadSnapshot,
+  resolveGitHeadContext,
+  type NativeGitHeadSnapshot,
+  type SessionGitContext,
+} from "./session-targets.ts";
 import {
   isContextTarget,
   type ContextTarget,
@@ -355,17 +360,22 @@ export class IntercomLifecycle {
       ...(this.turnError !== undefined ? { lastTurnError: this.turnError } : {}),
     };
   }
-  async registration(): Promise<Omit<SessionInfo, "id">> {
+  async registration(): Promise<{
+    readonly registration: Omit<SessionInfo, "id">;
+    readonly headSnapshot: NativeGitHeadSnapshot | null;
+  }> {
     const live = this.live();
     if (!live || this.state.kind !== "live") {
       throw new Error("Intercom runtime not initialized");
     }
     const generation = this.state.epoch;
-    const git = await resolveSessionGitContext(this.currentCwd(live));
+    const cwd = this.currentCwd(live);
+    const headSnapshot = await readNativeGitHeadSnapshot(cwd);
+    const git = await resolveGitHeadContext(cwd, headSnapshot);
     if (this.live(live, generation)) {
       this.updateGitContext(git);
     }
-    return {
+    const registration = {
       ...this.identity(this.state.sessionId),
       incarnation: this.state.incarnation,
       guardedDelivery: 1,
@@ -381,6 +391,7 @@ export class IntercomLifecycle {
       lastSeen: Date.now(),
       status: this.status(),
       ...this.health(),
-    };
+    } satisfies Omit<SessionInfo, "id">;
+    return { registration, headSnapshot };
   }
 }
