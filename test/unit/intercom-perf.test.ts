@@ -118,14 +118,23 @@ function initGitRepo(root: string, name: string, branch = "main"): string {
   return repo;
 }
 
-function installCountingWrapper(t: TestContext, dir: string, binary: string): () => number {
+function installCountingWrapper(
+  t: TestContext,
+  dir: string,
+  binary: string,
+  failOnce?: string,
+): () => number {
   const realBin = execFileSync("which", [binary], { encoding: "utf8" }).trim();
+  const failure =
+    failOnce === undefined
+      ? ""
+      : `if rm ${JSON.stringify(failOnce)} 2>/dev/null; then exit 1; fi\n`;
   const logFile = path.join(dir, `${binary}-calls.log`);
   const fakeBin = path.join(dir, `bin-${binary}`);
   fs.mkdirSync(fakeBin, { recursive: true });
   fs.writeFileSync(
     path.join(fakeBin, binary),
-    `#!/bin/sh\nprintf '1\\n' >> ${JSON.stringify(logFile)}\nexec ${JSON.stringify(realBin)} "$@"\n`,
+    `#!/bin/sh\nprintf '1\\n' >> ${JSON.stringify(logFile)}\n${failure}exec ${JSON.stringify(realBin)} "$@"\n`,
     { mode: 0o755 },
   );
   const previousPath = process.env.PATH;
@@ -141,6 +150,51 @@ function installCountingWrapper(t: TestContext, dir: string, binary: string): ()
     fs.existsSync(logFile)
       ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).length
       : 0;
+}
+
+async function connectGitSession(t: TestContext, repo: string) {
+  let piRef: ExtensionAPI | undefined;
+  const native = await createNativeSessionFixture({
+    cwd: repo,
+    agentDir: getPiAgentDir(),
+    configure: (pi) => {
+      piRef = pi;
+    },
+  });
+  t.after(() => native.dispose());
+  assert.ok(piRef);
+
+  const config = loadConfig();
+  const lifecycle = new IntercomLifecycle(piRef, config);
+  const reporter = new BackgroundReporter(() => lifecycle.live());
+  const connection = new IntercomConnection(
+    lifecycle,
+    config,
+    {
+      receipt: () => ({ error: "receipt_not_found" }),
+      incoming: async () => undefined,
+      parkedHistory: async () => undefined,
+      wake: async () => ({ status: "failed", reason: "unused" }),
+    },
+    reporter,
+  );
+  t.after(() => connection.shutdown());
+
+  const generation = lifecycle.start(native.context);
+  assert.equal(generation, 1);
+  connection.start(native.context, generation);
+  await waitFor(() => lifecycle.snapshot().connected, "eager registration");
+  const client = connection.active;
+  assert.ok(client);
+  const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
+  assert.ok(row);
+  const refresh = async () => {
+    connection.refreshGitContext({ force: false });
+    const pending = connection["gitRefresh"];
+    assert.ok(pending);
+    await pending.promise;
+  };
+  return { lifecycle, row, refresh };
 }
 
 nodeDescribe("Track 3 Intercom performance optimizations", () => {
@@ -516,53 +570,13 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
       const gitCalls = installCountingWrapper(t, root, "git");
 
-      let piRef: ExtensionAPI | undefined;
-      const native = await createNativeSessionFixture({
-        cwd: repo,
-        agentDir: getPiAgentDir(),
-        configure: (pi) => {
-          piRef = pi;
-        },
-      });
-      t.after(() => native.dispose());
-      assert.ok(piRef);
-
-      const config = loadConfig();
-      const lifecycle = new IntercomLifecycle(piRef, config);
-      const reporter = new BackgroundReporter(() => lifecycle.live());
-      const connection = new IntercomConnection(
-        lifecycle,
-        config,
-        {
-          receipt: () => ({ error: "receipt_not_found" }),
-          incoming: async () => undefined,
-          parkedHistory: async () => undefined,
-          wake: async () => ({ status: "failed", reason: "unused" }),
-        },
-        reporter,
-      );
-      t.after(() => connection.shutdown());
-
-      const generation = lifecycle.start(native.context);
-      assert.equal(generation, 1);
-      connection.start(native.context, generation);
-      await waitFor(() => lifecycle.snapshot().connected, "eager registration");
-      const client = connection.active;
-      assert.ok(client);
-      const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
-      assert.ok(row);
+      const { lifecycle, row, refresh } = await connectGitSession(t, repo);
       assert.equal(row.gitBranch, "main");
       assert.equal(row.gitRepo, "alpha");
       assert.equal(row.projectId, lifecycle.gitContext?.projectId);
       assert.equal(gitCalls(), 1, "initial registration");
       assert.equal(lifecycle.gitContext?.gitBranch, "main");
 
-      const refresh = async () => {
-        connection.refreshGitContext({ force: false });
-        const pending = connection["gitRefresh"];
-        assert.ok(pending);
-        await pending.promise;
-      };
       await refresh();
       assert.equal(gitCalls(), 1, "unchanged HEAD");
 
@@ -573,6 +587,39 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
 
       await refresh();
       assert.equal(gitCalls(), 2, "unchanged HEAD after switch");
+    },
+  );
+
+  nodeIt(
+    "retries a failed registration or branch probe on the next unchanged HEAD refresh",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-retry-");
+      const repo = initGitRepo(root, "alpha");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const failOnce = path.join(root, "fail-next");
+      const calls = installCountingWrapper(t, root, "git", failOnce);
+      fs.writeFileSync(failOnce, "");
+      const { lifecycle, row, refresh } = await connectGitSession(t, repo);
+      assert.equal(row.gitBranch, undefined);
+      assert.equal(calls(), 1);
+      await refresh();
+      assert.equal(calls(), 2);
+      assert.equal(lifecycle.gitContext?.gitBranch, "main");
+      const projectId = lifecycle.gitContext.projectId;
+      assert.notEqual(projectId, row.projectId);
+
+      execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feature"]);
+      fs.writeFileSync(failOnce, "");
+      await refresh();
+      assert.equal(calls(), 3);
+      await refresh();
+      assert.equal(calls(), 4);
+      assert.equal(lifecycle.gitContext.gitBranch, "feature");
+      assert.equal(lifecycle.gitContext.projectId, projectId);
+      await refresh();
+      assert.equal(calls(), 4);
     },
   );
 

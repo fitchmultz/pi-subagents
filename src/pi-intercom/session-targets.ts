@@ -329,20 +329,32 @@ export async function resolveSessionGitContext(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<SessionGitContext> {
-  return await resolveGitHeadContext(cwd, await readNativeGitHeadSnapshot(cwd), signal);
+  const { context } = await resolveGitHeadContext(
+    cwd,
+    await readNativeGitHeadSnapshot(cwd),
+    signal,
+  );
+  return context;
 }
 
 export async function resolveGitHeadContext(
   cwd: string,
   head: NativeGitHeadSnapshot | null,
   signal?: AbortSignal,
-): Promise<SessionGitContext> {
+): Promise<{
+  readonly context: SessionGitContext;
+  readonly headSnapshot: NativeGitHeadSnapshot | null;
+}> {
   if (head?.headPath === null) {
-    return buildGitContext(cwd, undefined, undefined);
+    return { context: buildGitContext(cwd, undefined, undefined), headSnapshot: head };
   }
   signal?.throwIfAborted();
   const { gitDirectory, gitBranch } = await resolveGitRepoAndBranch(cwd, signal);
-  return buildGitContext(cwd, gitDirectory, gitBranch);
+  return {
+    context: buildGitContext(cwd, gitDirectory, gitBranch),
+    // A failed probe must be retried even if HEAD hasn't changed.
+    headSnapshot: gitDirectory !== undefined && gitBranch !== undefined ? head : null,
+  };
 }
 
 function normalizedNames(sessions: readonly TargetIdentity[]): Set<string> {

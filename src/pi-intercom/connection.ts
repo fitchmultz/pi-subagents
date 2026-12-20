@@ -274,10 +274,14 @@ export class IntercomConnection {
       if (controller.signal.aborted || this.unchangedGitHead(cwd, snapshot)) {
         return;
       }
-      const git = await resolveGitHeadContext(cwd, snapshot, controller.signal);
+      const { context, headSnapshot } = await resolveGitHeadContext(
+        cwd,
+        snapshot,
+        controller.signal,
+      );
       if (this.gitRefresh?.controller === controller && this.lifecycle.live(ctx, generation)) {
-        this.gitHeadCache = snapshot === null ? null : { cwd, ...snapshot };
-        this.publishGitContext(git);
+        this.gitHeadCache = headSnapshot === null ? null : { cwd, ...headSnapshot };
+        this.publishGitContext(context);
       }
     } catch {
       /* Git context refresh is best-effort and never interrupts session work. */

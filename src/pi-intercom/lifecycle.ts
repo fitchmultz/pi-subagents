@@ -370,8 +370,10 @@ export class IntercomLifecycle {
     }
     const generation = this.state.epoch;
     const cwd = this.currentCwd(live);
-    const headSnapshot = await readNativeGitHeadSnapshot(cwd);
-    const git = await resolveGitHeadContext(cwd, headSnapshot);
+    const { context: git, headSnapshot } = await resolveGitHeadContext(
+      cwd,
+      await readNativeGitHeadSnapshot(cwd),
+    );
     if (this.live(live, generation)) {
       this.updateGitContext(git);
     }
