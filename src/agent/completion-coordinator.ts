@@ -18,7 +18,7 @@ type WatchdogCheck = "expiry" | "boundary";
 /** Reconciles completion delivery and inventory for the current attachment. */
 export class CompletionCoordinator {
   private readonly watches: CompletionWatches;
-  private readonly watchdog = new ChildWatchdog(() => this.scan("expiry"));
+  private readonly watchdog: ChildWatchdog;
   private readonly schedule = new CompletionSchedule(
     () => this.scan(),
     () => this.recover(),
@@ -40,6 +40,7 @@ export class CompletionCoordinator {
   ) {
     this.pi = pi;
     this.reporter = reporter;
+    this.watchdog = new ChildWatchdog(() => this.scan("expiry"), reporter);
     this.loadObserver = loadObserver;
     this.watches = new CompletionWatches(reporter, this.wake);
   }

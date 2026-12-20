@@ -1,5 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { Launch } from "./contracts.ts";
+import { errorText } from "./host.ts";
 import {
   elapsedTime,
   pauseLabel,
@@ -24,11 +26,19 @@ function childState(base: string, launch: Launch): string {
   return waiting ? waitingLabel(waiting) : "running";
 }
 
-function describe(base: string, launch: Launch) {
+function describe(base: string, launch: Launch, reporter: BackgroundReporter) {
   const { id, name, createdAt } = launch;
   const elapsed = elapsedTime(createdAt, "running", undefined);
   const turns = runTelemetry(base, launch, undefined)?.turns;
-  const state = childState(base, launch);
+  const diagnostic = `watchdog:${id}`;
+  let state: string;
+  try {
+    state = childState(base, launch);
+    reporter.recover(diagnostic);
+  } catch (error) {
+    reporter.report(diagnostic, `Agent watchdog ${id}: ${errorText(error)}`);
+    state = "state unavailable";
+  }
   return { id, name, elapsed, turns, state };
 }
 
@@ -46,9 +56,11 @@ export class ChildWatchdog {
   private armedFor = Infinity;
   private pendingTurnFlush = false;
   private readonly scan: () => void;
+  private readonly reporter: BackgroundReporter;
 
-  constructor(scan: () => void) {
+  constructor(scan: () => void, reporter: BackgroundReporter) {
     this.scan = scan;
+    this.reporter = reporter;
   }
 
   get pending(): boolean {
@@ -110,7 +122,7 @@ export class ChildWatchdog {
   };
 
   deliver(pi: ExtensionAPI, base: string, unfinished: readonly Launch[], now: number): void {
-    const runs = unfinished.map((launch) => describe(base, launch));
+    const runs = unfinished.map((launch) => describe(base, launch, this.reporter));
     const activeCount = runs.length;
     const overdueCount = runs.filter(
       ({ id }) => (this.nextDueAt.get(id) ?? Infinity) <= now,

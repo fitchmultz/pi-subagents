@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import agents from "../../src/agent/index.ts";
 import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
@@ -168,6 +169,51 @@ nodeTest(
       "agent-completion",
       "agent-completion",
     ]);
+  },
+);
+
+nodeTest(
+  "malformed waiting state isolates the diagnostic and does not stall sibling check-ins",
+  async (t) => {
+    const { base, session, send, types, faux } = await timedMain(t, ["broken", "healthy"]);
+    for (const id of ["broken", "healthy"]) {
+      write(path.join(base, id, "admissions", `${id}.json`), { id, action: "run", at: Date.now() });
+    }
+    const file = path.join(base, "broken", "waiting.json");
+    fs.writeFileSync(file, "{");
+    const errors = t.mock.method(console, "error", () => undefined);
+    const scans = t.mock.method(CompletionWatches.prototype, "scan");
+    faux.setResponses(Array.from({ length: 3 }, () => fauxAssistantMessage("Checked.")));
+    t.mock.timers.tick(180_000);
+    await session.waitForIdle();
+    assert.deepEqual(types(), ["agent-watchdog"]);
+    const content = text(send.mock.calls[0]?.arguments[0].content);
+    assert.match(content, /broken "test broken".*state unavailable/u);
+    assert.match(content, /healthy "test healthy".*running/u);
+    assert.equal(errors.mock.callCount(), 1);
+    assert.match(
+      text(errors.mock.calls[0]?.arguments[0]),
+      /Agent watchdog broken: .*waiting\.json/u,
+    );
+    const count = scans.mock.callCount();
+    t.mock.timers.tick(179_999);
+    assert.equal(scans.mock.callCount(), count, "no full scan retries while the file is broken");
+    write(file, { since: Date.now(), work: [{ id: "build", description: "compile" }] });
+    t.mock.timers.tick(1);
+    await session.waitForIdle();
+    assert.match(
+      text(send.mock.calls[1]?.arguments[0].content),
+      /broken "test broken".*waiting on "compile"/u,
+    );
+    assert.equal(errors.mock.callCount(), 1);
+    fs.writeFileSync(file, "{");
+    t.mock.timers.tick(180_000);
+    await session.waitForIdle();
+    assert.equal(
+      errors.mock.callCount(),
+      2,
+      "repair cleared the diagnostic for a later recurrence",
+    );
   },
 );
 
