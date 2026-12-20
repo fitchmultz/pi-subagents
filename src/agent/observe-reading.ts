@@ -1,7 +1,8 @@
 import type { TUI } from "@earendil-works/pi-tui";
-import type { Watch } from "./observe-client.ts";
+import type { ObservationClient, Watch } from "./observe-client.ts";
 import { ObserverTranscript, type EntryAnchor } from "./observe-transcript.ts";
 import { ScrollView } from "./observe-layout.ts";
+import { breakpointOf } from "./observe-model.ts";
 
 type ReadPosition =
   | { readonly kind: "following" }
@@ -20,12 +21,17 @@ export class Reading {
     options: {
       tui: TUI;
       hideThinking: boolean;
+      initiallyPaused?: boolean | undefined;
+      width?: number | undefined;
       changed: (kind: "history" | "content") => void;
       loaded: () => void;
     },
   ) {
     this.watch = watch;
     this.changed = options.changed;
+    if (options.width !== undefined && options.width > 0) {
+      this.width = options.width;
+    }
     const { sessionFile: file, sessionId, cwd } = watch.launch;
     this.transcript = new ObserverTranscript({
       ...options,
@@ -44,7 +50,11 @@ export class Reading {
         this.changed("content");
       },
     });
-    this.transcript.sync();
+    if (options.initiallyPaused === true) {
+      this.transcript.pause();
+    } else {
+      this.transcript.sync();
+    }
     this.scroll = new ScrollView(this.transcript, {
       follow: "end",
       primary: false,
@@ -63,8 +73,27 @@ export class Reading {
       this.position = { kind: "frozen", pending: false, destination: undefined };
     }
   }
+  private freezeAndClear(): void {
+    this.position = { kind: "frozen", pending: this.pending, destination: undefined };
+  }
   private navigate(destination: EntryAnchor): void {
     this.position = { kind: "frozen", pending: this.pending, destination };
+  }
+  setHideThinking(hide: boolean): void {
+    const anchor = this.anchor();
+    this.transcript.setHideThinking(hide, this.following);
+    if (this.position.kind === "following") {
+      this.scroll.scrollToEnd();
+      return;
+    }
+    if (anchor === undefined) {
+      return;
+    }
+    if ("row" in anchor) {
+      this.scroll.scrollTo(anchor.row, { disableFollow: true });
+    } else {
+      this.navigate(anchor);
+    }
   }
   observeScroll(): boolean {
     if (this.following && !this.scroll.isFollowingEnd) {
@@ -72,6 +101,19 @@ export class Reading {
       return true;
     }
     return false;
+  }
+  syncClient(client: ObservationClient | undefined): boolean {
+    this.observeScroll();
+    if (!this.following) {
+      this.transcript.observe(client);
+      if (this.transcript.hasNewerActivity(client)) {
+        this.markPending();
+      }
+      return false;
+    }
+    const applied = this.transcript.sync(client);
+    this.scroll.scrollToEnd();
+    return applied;
   }
   markPending(): void {
     if (this.position.kind === "frozen") {
@@ -96,7 +138,7 @@ export class Reading {
     return this.transcript.anchor(scrollTop) ?? { row: scrollTop };
   }
   resize(width: number): boolean {
-    const changed = this.width >= 100 !== width >= 100;
+    const changed = breakpointOf(this.width) !== breakpointOf(width);
     this.width = width;
     return changed;
   }
@@ -113,16 +155,20 @@ export class Reading {
       }
       this.scroll.scrollTo(top, { disableFollow: true });
     }
-    if (this.position.kind === "frozen") {
+    if (this.position.kind === "frozen" && this.transcript.firstLoading === undefined) {
       this.position.destination = undefined;
     }
   }
+  scrollToTop(): void {
+    this.freezeAndClear();
+    this.scroll.scrollTo(0, { disableFollow: true });
+  }
   scrollBy(lines: number): void {
-    this.freeze();
+    this.freezeAndClear();
     this.scroll.scrollTo(this.scroll.scrollTop + lines, { disableFollow: true });
   }
   page(direction: -1 | 1): void {
-    this.freeze();
+    this.freezeAndClear();
     const height = Math.max(1, this.scroll.viewportHeight);
     if (this.transcript.contentPage(this.scroll.scrollTop, height, direction)) {
       return;

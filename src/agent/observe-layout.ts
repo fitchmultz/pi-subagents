@@ -29,17 +29,27 @@ const [tui, layout, dispatch, sdk] = await Promise.all([
   loadSDK(sdkRoot),
 ]);
 export const {
+  Box,
   Container,
+  decodePrintableKey,
   HStack,
+  Input,
+  Key,
   KeybindingsManager,
+  matchesKey,
+  MouseRegion,
   ProcessTerminal,
   ScrollView,
   setKeybindings,
+  Spacer,
   Text,
   TruncatedText,
+  truncateToWidth,
   TUI_KEYBINDINGS,
   TuiAltScreen,
+  visibleWidth,
   VStack,
+  wrapTextWithAnsi,
 } = tui;
 export const {
   AssistantMessageComponent,
@@ -57,7 +67,7 @@ export const {
   rawKeyHint,
   SettingsManager,
 } = sdk;
-export const { actionText, actionHints } = createTuiActions(tui);
+export const { actionText, actionHints, actionRow, packedHints } = createTuiActions(tui);
 export const { renderLayoutFrame, getLayoutBoxesAt, getScrollViewsAt } = layout;
 export const { dispatchMouseEvent } = dispatch;
 export type { LayoutFrame } from "@earendil-works/pi-tui/dist/layout.js";

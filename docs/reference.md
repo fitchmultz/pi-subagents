@@ -552,29 +552,83 @@ model settings, or the active conversation.
 
 ## Read-only human observation
 
-Interactive main sessions expose an above-editor widget and `/agents` list/watch.
-These views and `agent_runs` list/inspect show `persistent` and the elapsed wall
-time since the current run launched, including pauses and managed restarts.
-After settlement, the duration stays fixed at the run's end time.
-The widget shows up to four active runs with circle indicators, status and short ID;
-unreadable (unavailable) runs also stay listed. The default picker hides completed
-runs; failed, stopped, interrupted, and unavailable runs remain visible there.
-The header total counts all saved runs; the widget rows and overflow count include
-only active work and unreadable runs.
-`/agents <run-id>` still opens
-saved completed runs, and an already-open watch stays open through completion.
-An empty partial inventory says it is checking saved runs, not that no runs exist.
-In fullscreen mode, click a named row to watch that child; click the header or
-overflow count to open `/agents`. Picker rows and selection/Back/Close hints are
-clickable too. Regular mode retains the keyboard path because Pi leaves mouse
-input to the terminal there. Enter or Ctrl+O expands the selected tool card in `/agents`, and Ctrl+P (`app.session.togglePath`) toggles assignment/journal details. The widget
-clears once a complete error-free scan finds no active or unreadable runs, or when
-the native parent is replaced; it stays while saved runs are still being checked. It is not
-a footer-only count.
-Use Up/Down to select, Enter to watch, and Escape to return/close (the displayed
-hints follow Pi's configured selection keys). `/agents <exact-run-id>` opens that
-run directly. While history loads, one status line appears alongside any available
-messages. Children and print/RPC modes do not install the interactive observer.
+Interactive main sessions expose an above-editor widget and `/agents`, a read-only
+**Live Split Workbench**. These views and `agent_runs` list/inspect show `persistent`
+and the elapsed wall time since the current run launched, including pauses and
+managed restarts. After settlement, the duration stays fixed at the run's end time.
+
+The above-editor widget shows up to four active runs with circle indicators, status
+and name; unreadable (unavailable) runs also stay listed. The widget header total
+counts all saved runs; the widget rows and overflow count include only active work
+and unreadable runs. The widget clears once a complete error-free scan finds no
+active or unreadable runs, or when the native parent is replaced; it stays while
+saved runs are still being checked. It is not a footer-only count.
+
+`/agents` keeps the roster and live transcript inspector mounted simultaneously
+across responsive breakpoints: wide (`>= 120` columns, side-by-side split with
+two-line roster cards), medium (`72–119` columns, stacked split with a tabular
+roster), and narrow (`< 72` columns, stacked split with a compact peek roster).
+Roster rows surface status glyphs, run names (disambiguated by short ID on
+duplicates), `provider/model` (preferring live activity metadata when connected),
+`thinking` level badges (or `pers` for persistent runs), Overseer pause or live
+activity status, and age/duration/turns/cost.
+
+The workbench organizes saved runs into three filter tabs:
+
+- **Active** (default when active or unreadable runs exist): groups runs into
+  Needs attention, Running, and Waiting. Runs that settle while `/agents` stays
+  open remain pinned on Active until you switch tabs or reopen the view.
+- **Attention** (default when no active runs exist, but paused, unavailable,
+  failed, or interrupted runs do): groups runs into Paused, Unavailable, Failed,
+  and Interrupted.
+- **All** (default otherwise): lists active runs ahead of settled history
+  (including completed runs) grouped by local settlement date.
+
+An incomplete scan shows `checking…` in the top bar (and `Checking saved child runs…`
+on an empty filtered roster) rather than claiming no runs exist. `/agents <run-id>`
+(or a unique 8+ character prefix) opens that run directly in the inspector,
+including completed runs, and an already-open watch stays open through settlement.
+Settled runs display a truthful terminal strip (`Completed · end of transcript`,
+`Failed · end of transcript`, `Cancelled · end of transcript`, or
+`Interrupted · end of transcript`) instead of `Following live`. Up to 16 child
+reading positions are retained in an LRU cache across child switches.
+
+Keybindings in `/agents` (displayed hints follow Pi's configured keys):
+
+- **Filter and search:** `Shift+Tab` cycles Active → Attention → All; `1`/`2`/`3`
+  jump directly to a tab; `/` or `Ctrl+F` opens live multi-token search across names,
+  IDs, status, model, thinking, pauses, errors, cwd, and prompt previews (`Enter`
+  applies, `Esc` clears).
+- **Direct child switching:** `Up`/`Down` (`k`/`j`), `PgUp`/`PgDn`, and `Home`/`End`
+  (`g`/`G`) navigate the roster (paging moves selection and viewport together);
+  `[`/`]` cycle children from either pane and `Left`/`Right` cycle directly from
+  the inspector without modal round-trips; `a` jumps directly to the next attention
+  (paused, unavailable, failed, or interrupted) run.
+- **Pane focus, zoom, details, and transcript:** `Tab` toggles focus between the
+  roster and inspector (`Enter`/`Right` focuses the inspector from the roster;
+  `Left` collapses or expands the current roster group). `z` toggles full-pane
+  zoom on the focused pane (`zoom-roster` pauses transcript hydration and shows a
+  pinned watched-child summary bar; `zoom-inspector` expands the transcript full
+  width). `i` or `Ctrl+P` (`app.session.togglePath`) toggles an inline **Details**
+  drawer above the transcript (identity/lineage, journal path, model/telemetry,
+  Overseer checkpoints/notes, waiting/errors, and assignment preview) without
+  hiding the follow/terminal strip or hijacking `End`. `Ctrl+T`
+  (`app.thinking.toggle`) toggles thinking blocks live across active and cached
+  readings while preserving scroll anchors. `Enter` or `Ctrl+O`
+  (`app.tools.expand`) expands or collapses the selected tool card in the
+  inspector; `Up`/`Down`/`PgUp`/`PgDn`/`Home` read history and `End`/`G` returns
+  to live following. `Esc` unwinds state in order: close Details drawer → exit
+  zoom → clear active search → close `/agents`.
+
+In fullscreen mode, click a named widget row to open that child directly, or click
+the widget header or overflow count to open `/agents`. Inside `/agents`, full-width
+roster rows, group headers, filter tabs, the search trigger, inspector header
+controls (`details`, `full`/`split`), the zoomed watched-child bar, and packed
+footer hints are clickable, and mouse wheel scrolls whichever pane sits under the
+pointer. Regular mode retains the keyboard path because Pi leaves mouse input to
+the terminal there. While history loads, one status line appears alongside any
+available messages. Children and print/RPC modes do not install the interactive
+observer.
 
 If native opening migrates an older-format journal, an existing reader rejects its
 changed generation. Reopen the conversation to index the migrated journal.

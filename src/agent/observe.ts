@@ -8,12 +8,18 @@ import type * as ObserveScreenMod from "./observe-screen.ts";
 
 const STATUS_KEY = "agent-observer";
 
+interface ScreenHandle {
+  readonly close: () => void;
+  readonly refresh: () => void;
+  readonly activity: () => void;
+}
+
 export class Observer {
   private readonly ctx: ExtensionContext;
   private readonly owner: string;
   private readonly store: ObserverStore;
   /** The open overlay, or undefined while no screen reads this inventory. */
-  private screen?: { readonly close: () => void; readonly refresh: () => void } | undefined;
+  private screen?: ScreenHandle | undefined;
   private readonly loadScreen: () => Promise<typeof ObserveScreenMod>;
   private widgetCache?:
     | {
@@ -44,6 +50,7 @@ export class Observer {
       },
       onActivity: () => {
         this.widget();
+        this.screen?.activity();
       },
     });
   }
@@ -52,6 +59,7 @@ export class Observer {
     if (this.store.disposed) {
       return;
     }
+    this.store.setActivityLimit(4);
     this.store.dispose();
     this.widgetCache = undefined;
     this.screen?.close();
@@ -146,37 +154,68 @@ export class Observer {
       return;
     }
     this.screen?.close();
+    this.store.setActivityLimit(16);
     this.scan();
-    await ctx.ui.custom<boolean>(
-      (tui, theme, keys, done) => {
-        const screen = new ObserverScreen({
-          data: {
-            inventory: () => this.store.inventory(),
-            checking: () => this.store.checking(),
-            row: (id) => this.store.row(id),
-            status: () => this.store.status(),
-            error: () => this.store.error(),
-            watch: (id) => this.store.watch(id),
-          },
-          tui,
-          theme,
-          keys,
-          done: () => done(true),
-          selected: args.trim(),
-          hideThinking: SettingsManager.create(ctx.cwd, getPiAgentDir()).getHideThinkingBlock(),
-        });
-        this.screen = { close: () => done(true), refresh: () => screen.update() };
-        const dispose = screen.dispose.bind(screen);
-        screen.dispose = () => {
-          dispose();
-          this.screen = undefined;
-        };
-        return screen;
-      },
-      {
-        overlay: true,
-        overlayOptions: { width: "100%", maxHeight: "100%", anchor: "top-left", margin: 0 },
-      },
-    );
+    let ownedHandle: ScreenHandle | undefined;
+    let disposeOwned: (() => void) | undefined;
+    try {
+      await ctx.ui.custom<boolean>(
+        (tui, theme, keys, done) => {
+          const screen = new ObserverScreen({
+            data: {
+              inventory: () => this.store.inventory(),
+              allRows: () => this.store.allRows(),
+              totalCount: () => this.store.totalCount(),
+              checking: () => this.store.checking(),
+              row: (id) => this.store.row(id),
+              status: () => this.store.status(),
+              error: () => this.store.error(),
+              watch: (id) => this.store.watch(id),
+              details: (id) => this.store.details(id),
+            },
+            tui,
+            theme,
+            keys,
+            done: () => done(true),
+            selected: args.trim(),
+            hideThinking: SettingsManager.create(ctx.cwd, getPiAgentDir()).getHideThinkingBlock(),
+          });
+          const handle: ScreenHandle = {
+            close: () => done(true),
+            refresh: () => screen.update(),
+            activity: () => screen.refreshActivity(),
+          };
+          ownedHandle = handle;
+          this.screen = handle;
+          const dispose = screen.dispose.bind(screen);
+          let disposed = false;
+          const cleanup = (): void => {
+            if (!disposed) {
+              disposed = true;
+              dispose();
+            }
+            if (this.screen === handle) {
+              this.screen = undefined;
+              this.store.setActivityLimit(4);
+            }
+          };
+          disposeOwned = cleanup;
+          screen.dispose = cleanup;
+          return screen;
+        },
+        {
+          overlay: true,
+          overlayOptions: { width: "100%", maxHeight: "100%", anchor: "top-left", margin: 0 },
+        },
+      );
+    } finally {
+      disposeOwned?.();
+      if (this.screen === ownedHandle) {
+        this.screen = undefined;
+      }
+      if (this.screen === undefined) {
+        this.store.setActivityLimit(4);
+      }
+    }
   }
 }

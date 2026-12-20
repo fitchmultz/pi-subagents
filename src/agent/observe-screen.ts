@@ -1,146 +1,313 @@
-import type { Theme } from "@earendil-works/pi-coding-agent";
-import type { Container, KeybindingsManager, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
-import {
-  renderLayoutFrame,
-  dispatchLayoutMouse,
-  type LayoutFrame,
-  setKeybindings,
-  TruncatedText,
-  VStack,
-} from "./observe-layout.ts";
+import type { Container, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { errorMessage } from "../shared/unknown.ts";
 import { plainText } from "./journal-tail.ts";
-import { Reading } from "./observe-reading.ts";
-import { ObservationChannel, type ObservationClient, type Watch } from "./observe-client.ts";
+import type { LayoutMode, PaneFocus } from "./observe-chrome.ts";
+import { ObservationChannel, type Watch } from "./observe-client.ts";
+import { DetailsDrawer } from "./observe-details.ts";
+import * as keymap from "./observe-keymap.ts";
+import * as layout from "./observe-layout.ts";
+import { RosterList } from "./observe-list.ts";
 import {
-  ChildList,
-  Details,
-  activityLabel,
-  appendConversation,
-  appendHeader,
-  appendHints,
+  isActiveRow,
+  type ObserverFilter,
   type ObserverRow,
-  type ScreenAction,
-} from "./observe-chrome.ts";
+  type RunDetailsSnapshot,
+} from "./observe-model.ts";
+import { Reading } from "./observe-reading.ts";
+import {
+  composeWorkbenchScreen,
+  renderWorkbenchFrame,
+  type ObserverData,
+  type ScreenOptions,
+} from "./observe-workbench-layout.ts";
 
-export interface ObserverData {
-  inventory: () => ObserverRow[];
-  checking: () => boolean;
-  row: (id: string) => ObserverRow | undefined;
-  status: () => string;
-  error: () => string;
-  watch: (id: string) => Watch;
-}
-interface ScreenOptions {
-  data: ObserverData;
-  tui: TUI;
-  theme: Pick<Theme, "fg">;
-  keys: KeybindingsManager;
-  done: () => void;
-  selected: string;
-  hideThinking: boolean;
-}
+export type { ObserverData, ScreenOptions };
 
-/** What the layout shows, derived from the selection, focus and current failure. */
+const MAX_SAVED_READINGS = 16;
+const SCRUB_DEBOUNCE_MS = 100;
+
 type ScreenView = "empty" | "visible" | "hidden" | "failed";
+type DetailsCache = { readonly id: string; readonly snapshot: RunDetailsSnapshot | undefined };
+type ModeState = { readonly layoutMode: LayoutMode; readonly paneFocus: PaneFocus };
+type SimpleGlobalKind = Exclude<
+  keymap.GlobalIntent["kind"],
+  "set-filter" | "feed-search" | "toggle-zoom"
+>;
 
-/** Native layout, cards and scrolling; all controls affect local reading state only. */
-export class ObserverScreen extends VStack {
-  private selected: string;
-  private readonly list = new ChildList((id) => this.open(id));
+/** Native Live Split Workbench; all controls affect local reading state only. */
+export class ObserverScreen extends layout.VStack {
+  readonly capturesViewportInput = true;
+  private paneFocus: PaneFocus = "roster";
+  private focusBeforeDetails: "roster" | "inspector" = "inspector";
+  private layoutMode: LayoutMode = "split";
+  private filterTab: ObserverFilter = "active";
+  private userSelectedTab = false;
+  private drawerOpen = false;
+  private hideThinking: boolean;
+  private searchQuery = "";
+  private readonly searchInput: InstanceType<typeof layout.Input>;
+  private readonly collapsedGroups = new Set<string>();
+  private readonly seenLiveIds = new Set<string>();
+  private readonly pinnedSettledIds = new Set<string>();
+  private selected = "";
+  private lastAttentionTarget?: string | undefined;
+  private pendingRevealId?: string | undefined;
+  private readonly roster: RosterList;
+  private readonly detailsDrawer: DetailsDrawer;
+  private detailsCache?: DetailsCache | undefined;
   private reading?: Reading | undefined;
-  /** The reading whose transcript, connection and index work are running, and its view then. */
   private attached?: { readonly reading: Reading; readonly view: ScreenView } | undefined;
   private readonly connection = new ObservationChannel(() => this.schedule());
-  private get client(): ObservationClient | undefined {
-    return this.connection.current;
-  }
-  private observed = { revision: -1, status: "", signature: "" };
+  private observed = "";
   private readonly saved = new Map<string, Reading>();
-  private focus: "list" | "conversation" = "list";
-  private details?: Details | undefined;
   private failure = "";
   private selectionFailure = "";
-  private timer?: NodeJS.Timeout | undefined;
+  private openTimer?: ReturnType<typeof setTimeout> | undefined;
+  private timer?: ReturnType<typeof setTimeout> | undefined;
   private indexer?: NodeJS.Immediate | undefined;
   private lastFlush = -Infinity;
+  private lastWidth = 0;
+  private lastHeight = 0;
   private closed = false;
-  private frame?: LayoutFrame;
+  private frame?: layout.LayoutFrame | undefined;
   private readonly options: ScreenOptions;
+
   constructor(options: ScreenOptions) {
     super();
     this.options = options;
-    setKeybindings(options.keys);
-    this.selected = options.selected;
-    this.open(this.selected);
+    this.hideThinking = options.hideThinking === true;
+    layout.setKeybindings(options.keys);
+    this.searchInput = new layout.Input({
+      prompt: "/ ",
+      placeholder: "filter…",
+      placeholderStyle: (text) => options.theme.fg("dim", text),
+    });
+    this.roster = new RosterList({
+      theme: options.theme,
+      onSelect: (id) => this.openSelected(id, false),
+      onFocusInspector: (id) => this.openSelected(id, true),
+      onToggleGroup: (groupKey) => this.toggleGroup(groupKey),
+    });
+    this.detailsDrawer = new DetailsDrawer({ theme: options.theme });
+    this.initializeSelection();
     this.structure();
   }
-  private open(id: string): void {
+
+  isCapturingText(): boolean {
+    return this.paneFocus === "search";
+  }
+
+  private sourceRows(): ObserverRow[] {
+    return this.options.data.allRows ? this.options.data.allRows() : this.options.data.inventory();
+  }
+
+  private visibleRoster(now: number): keymap.VisibleRoster {
+    return keymap.buildVisibleRoster({
+      rows: this.sourceRows(),
+      tab: this.filterTab,
+      query: this.searchQuery,
+      now,
+      seenLiveIds: this.seenLiveIds,
+      pinnedSettledIds: this.pinnedSettledIds,
+      collapsedGroups: this.collapsedGroups,
+    });
+  }
+
+  private openRequested(requested: string, rows: readonly ObserverRow[]): void {
+    this.openNow(requested);
+    const targetId = this.reading?.watch.launch.id ?? requested;
+    const targetRow = this.options.data.row(targetId) ?? rows.find((row) => row.id === targetId);
+    this.filterTab = targetRow !== undefined && isActiveRow(targetRow) ? "active" : "all";
+    this.userSelectedTab = true;
+    this.paneFocus = this.reading !== undefined ? "inspector" : "roster";
+    this.pendingRevealId = this.selected;
+  }
+
+  private initializeSelection(): void {
+    const rows = this.sourceRows();
+    keymap.syncLiveSets(rows, this.seenLiveIds, this.pinnedSettledIds);
+    const requested = this.options.selected?.trim() ?? "";
+    if (requested.length > 0) {
+      this.openRequested(requested, rows);
+      return;
+    }
+    this.filterTab = keymap.chooseInitialTab(rows);
+    const first = this.visibleRoster(Date.now()).orderedIds[0];
+    if (first !== undefined) {
+      this.selected = first;
+      this.pendingRevealId = first;
+      this.openNow(first);
+    }
+  }
+
+  private clearPendingOpen(): void {
+    clearTimeout(this.openTimer);
+    this.openTimer = undefined;
+  }
+
+  private flushPendingOpen(): void {
+    if (this.openTimer === undefined) {
+      return;
+    }
+    this.clearPendingOpen();
+    if (this.selected.length > 0 && this.selected !== this.reading?.watch.launch.id) {
+      this.openNow(this.selected);
+    }
+  }
+
+  private refreshDetailsCache(): void {
+    if (!this.drawerOpen || this.reading === undefined) {
+      this.detailsCache = undefined;
+      return;
+    }
+    const id = this.reading.watch.launch.id;
+    this.detailsCache = { id, snapshot: this.options.data.details?.(id) };
+  }
+
+  private cachedDetails(): RunDetailsSnapshot | undefined {
+    const readingId = this.reading?.watch.launch.id;
+    return this.drawerOpen && readingId !== undefined && this.detailsCache?.id === readingId
+      ? this.detailsCache.snapshot
+      : undefined;
+  }
+
+  private openSelected(id: string | undefined, focusInspector: boolean): void {
+    this.searchInput.focused = false;
+    const next = keymap.nextFocusAfterOpen({
+      focusInspector,
+      layoutMode: this.layoutMode,
+      paneFocus: this.paneFocus,
+    });
+    this.layoutMode = next.layoutMode;
+    this.paneFocus = next.paneFocus;
+    if (id !== undefined) {
+      this.clearPendingOpen();
+      this.selected = id;
+      this.pendingRevealId = id;
+      this.openNow(id);
+      return;
+    }
+    if (focusInspector) {
+      this.flushPendingOpen();
+    } else {
+      this.clearPendingOpen();
+    }
+    this.reconcileVisibility();
+    this.paint();
+  }
+
+  private toggleGroup(groupKey: string): void {
+    if (!this.collapsedGroups.delete(groupKey)) {
+      this.collapsedGroups.add(groupKey);
+    }
+    this.paint();
+  }
+
+  private scheduleOpen(id: string): void {
+    this.clearPendingOpen();
     if (id.length === 0) {
+      return;
+    }
+    if (this.saved.has(id) || this.reading?.watch.launch.id === id) {
+      this.openNow(id);
+      return;
+    }
+    this.openTimer = setTimeout(() => {
+      this.openTimer = undefined;
+      if (!this.closed && this.selected === id) {
+        this.openNow(id);
+      }
+    }, SCRUB_DEBOUNCE_MS);
+    this.openTimer.unref();
+  }
+
+  private createReading(watch: Watch): Reading {
+    const reading: Reading = new Reading(watch, {
+      tui: this.options.tui,
+      hideThinking: this.hideThinking,
+      initiallyPaused: this.layoutMode === "zoom-roster",
+      width: this.lastWidth,
+      changed: () => {
+        if (this.reading === reading) {
+          this.paint();
+        }
+      },
+      loaded: () => {
+        if (this.activeReading() === reading) {
+          this.schedule();
+        }
+      },
+    });
+    return reading;
+  }
+
+  private openNow(id: string): void {
+    this.clearPendingOpen();
+    if (id.length === 0) {
+      return;
+    }
+    if (this.reading?.watch.launch.id === id && this.failure.length === 0) {
+      this.selectionFailure = "";
+      this.reconcileVisibility();
+      this.paint();
       return;
     }
     try {
       const watch = this.options.data.watch(id);
-      const reading: Reading =
-        this.saved.get(watch.launch.id) ??
-        new Reading(watch, {
-          tui: this.options.tui,
-          hideThinking: this.options.hideThinking,
-          changed: (kind) => {
-            if (this.reading === reading) {
-              if (kind === "history") {
-                this.flush(true);
-              } else {
-                this.paint();
-              }
-            }
-          },
-          loaded: () => {
-            if (this.activeReading() === reading) {
-              this.schedule();
-            }
-          },
-        });
-      this.saved.delete(watch.launch.id);
-      this.saved.set(watch.launch.id, reading);
+      const reading = this.saved.get(watch.launch.id) ?? this.createReading(watch);
+      keymap.cacheReading(this.saved, watch.launch.id, reading, MAX_SAVED_READINGS);
       this.reading = reading;
-      this.details = undefined;
       this.selected = watch.launch.id;
-      this.focus = "conversation";
       this.failure = "";
       this.selectionFailure = "";
       this.reconcileVisibility();
-      this.paint();
-      for (const key of this.saved.keys()) {
-        if (this.saved.size > 4 && key !== this.selected) {
-          this.saved.delete(key);
-        }
+      if (this.drawerOpen) {
+        this.refreshDetailsCache();
       }
     } catch (error) {
       this.selectionFailure = plainText(errorMessage(error));
-      this.paint();
     }
+    this.paint();
   }
-  private visible(): Reading | undefined {
-    return this.focus === "conversation" || (this.reading?.width ?? 0) >= 100
-      ? this.reading
-      : undefined;
-  }
+
   private view(): ScreenView {
-    if (!this.reading) {
+    if (this.reading === undefined) {
       return "empty";
     }
     if (this.failure.length > 0) {
       return "failed";
     }
-    return this.visible() ? "visible" : "hidden";
+    return this.layoutMode === "zoom-roster" ? "hidden" : "visible";
   }
-  private stopWork(): void {
+
+  private activeReading(): Reading | undefined {
+    return this.view() === "visible" ? this.reading : undefined;
+  }
+
+  private clearActiveTimers(): void {
     clearTimeout(this.timer);
     this.timer = undefined;
     clearImmediate(this.indexer);
     this.indexer = undefined;
   }
+
+  private failReading(readingId: string, error: unknown): void {
+    const message = plainText(errorMessage(error));
+    this.failure = message.length > 0 ? message : "Unable to read child transcript.";
+    this.saved.delete(readingId);
+    this.reconcileVisibility();
+  }
+
+  private resumeVisibleReading(visible: Reading): boolean {
+    try {
+      visible.transcript.resume();
+      return true;
+    } catch (error) {
+      this.failReading(visible.watch.launch.id, error);
+      return false;
+    }
+  }
+
   private reconcileVisibility(): void {
     const previous = this.attached;
     const reading = this.reading;
@@ -148,43 +315,46 @@ export class ObserverScreen extends VStack {
     const replaced = previous?.reading !== reading;
     if (previous?.view === "visible" && (replaced || view !== "visible")) {
       previous.reading.transcript.pause();
-      this.stopWork();
+      this.clearActiveTimers();
       this.connection.pause();
     }
     if (replaced) {
       this.connection.clear();
     }
-    this.attached = reading ? { reading, view } : undefined;
+    this.attached = reading !== undefined ? { reading, view } : undefined;
     const visible = this.activeReading();
-    if (visible) {
-      visible.transcript.resume();
+    if (visible !== undefined && this.resumeVisibleReading(visible)) {
       this.connect();
       this.index();
     }
   }
-  private activeReading(): Reading | undefined {
-    return this.view() === "visible" ? this.reading : undefined;
-  }
+
   private connect(): void {
     const reading = this.activeReading();
-    if (!reading) {
+    if (reading === undefined) {
+      return;
+    }
+    const { id, rootId, sessionId } = reading.watch.launch;
+    if (
+      this.options.data.row(id)?.live !== true ||
+      this.connection.isActive({ rootId, sessionId })
+    ) {
       return;
     }
     try {
-      const id = reading.watch.launch.id;
       const watch = this.options.data.watch(id);
-      if (!watch.identity || this.options.data.row(id)?.live !== true) {
-        return;
+      if (watch.identity !== undefined) {
+        this.connection.connect(watch.identity);
       }
-      this.connection.connect(watch.identity);
     } catch {
-      /* The owner refresh retries; preserve the last confirmed conversation meanwhile. */
+      /* Owner refresh retries; preserve the last confirmed conversation meanwhile. */
     }
   }
+
   private index(): void {
     const reading = this.activeReading();
     if (
-      !reading ||
+      reading === undefined ||
       reading.transcript.journal.native.indexed ||
       this.indexer !== undefined ||
       this.closed
@@ -200,14 +370,13 @@ export class ObserverScreen extends VStack {
         reading.transcript.journal.native.refresh();
         this.index();
       } catch (error) {
-        this.failure = plainText(errorMessage(error));
-        this.saved.delete(reading.watch.launch.id);
-        this.reconcileVisibility();
+        this.failReading(reading.watch.launch.id, error);
       }
       this.schedule();
     });
     this.indexer.unref();
   }
+
   private schedule(): void {
     if (this.closed || this.timer !== undefined) {
       return;
@@ -221,298 +390,459 @@ export class ObserverScreen extends VStack {
     );
     this.timer.unref();
   }
-  private snapshot(): typeof this.observed {
-    const revision = this.client?.revision ?? -1;
-    const status = this.options.data.row(this.selected)?.status ?? "";
-    const signature = JSON.stringify([
-      this.options.data.status(),
-      this.options.data
-        .inventory()
-        .map(({ id, name, status: state, paused, mode }) => [id, name, state, paused, mode]),
-      this.client
-        ? [this.client.activity, this.client.connected, this.client.model, this.client.thinking]
-        : undefined,
-      this.selected,
-      this.failure,
-      this.selectionFailure,
-      this.reading?.transcript.version,
-    ]);
-    return { revision, status, signature };
+
+  private snapshot(): string {
+    const watchedId = this.reading?.watch.launch.id ?? this.selected;
+    return keymap.buildObservedSignature({
+      statusText: this.options.data.status(),
+      checking: this.options.data.checking(),
+      storeError: this.options.data.error(),
+      rows: this.sourceRows(),
+      client: this.connection.current,
+      selected: this.selected,
+      watchedId,
+      failure: this.failure,
+      selectionFailure: this.selectionFailure,
+      transcriptVersion: this.reading?.transcript.version,
+    });
   }
+
+  private scheduleIfWaiting(): void {
+    const reading = this.activeReading();
+    if (
+      reading?.transcript.waiting === true &&
+      this.options.data.row(reading.watch.launch.id)?.live === true
+    ) {
+      this.schedule();
+    }
+  }
+
   private flush(force = false): void {
     if (this.closed) {
       return;
     }
     const before = this.observed;
     this.observed = this.snapshot();
-    const changed =
-      before.revision !== this.observed.revision || before.status !== this.observed.status;
-    const pending = this.reading?.pending;
-    const applied = this.apply(force, changed);
+    const pendingBefore = this.reading?.pending;
+    const applied = this.apply();
     this.lastFlush = performance.now();
-    if (
-      force ||
-      before.signature !== this.observed.signature ||
-      applied ||
-      pending !== this.reading?.pending
-    ) {
+    if (force || applied || before !== this.observed || pendingBefore !== this.reading?.pending) {
       this.paint();
     }
     this.index();
-    this.wait();
+    this.scheduleIfWaiting();
   }
-  private apply(force: boolean, changed: boolean): boolean {
+
+  private apply(): boolean {
+    const reading = this.activeReading();
+    if (reading === undefined) {
+      return false;
+    }
     try {
-      return this.refreshReading(force, changed);
+      const live = this.options.data.row(reading.watch.launch.id)?.live === true;
+      return reading.syncClient(live ? this.connection.current : undefined);
     } catch (error) {
-      this.failure = plainText(errorMessage(error));
-      this.saved.delete(this.reading?.watch.launch.id ?? "");
-      this.reconcileVisibility();
+      this.failReading(reading.watch.launch.id, error);
       return true;
     }
   }
-  private wait(): void {
-    const reading = this.activeReading();
-    const live = this.options.data.row(this.selected)?.live === true;
-    if (reading?.transcript.waiting === true && live) {
-      this.schedule();
-    }
+
+  refreshActivity(): void {
+    this.schedule();
   }
-  private refreshReading(force: boolean, changed: boolean): boolean {
-    const reading = this.activeReading();
-    if (!reading) {
-      return false;
-    }
-    reading.observeScroll();
-    if (!reading.following && !force) {
-      reading.transcript.observe(this.client);
-      if (changed) {
-        reading.markPending();
-      }
-      return false;
-    }
-    const client =
-      this.options.data.row(reading.watch.launch.id)?.live === true ? this.client : undefined;
-    const applied = reading.transcript.sync(client);
-    if (reading.following) {
-      reading.scroll.scrollToEnd();
-    }
-    return applied;
-  }
+
   update(): void {
+    const visible = this.visibleRoster(Date.now());
+    const autoOpen =
+      this.reading === undefined && this.selectionFailure.length === 0 && visible.rows.length > 0;
+    if (autoOpen) {
+      if (!this.userSelectedTab && visible.orderedIds.length === 0) {
+        this.filterTab = keymap.chooseInitialTab(visible.rows);
+      }
+      const next = this.visibleRoster(Date.now()).orderedIds[0];
+      if (next !== undefined) {
+        this.openSelected(next, false);
+      }
+    }
     this.reconcileVisibility();
-    this.flush();
+    if (this.drawerOpen) {
+      this.refreshDetailsCache();
+    }
+    this.flush(this.drawerOpen);
   }
-  private back(): void {
-    if (this.details) {
-      this.details = undefined;
-    } else if (this.reading) {
-      this.reading = undefined;
-      this.focus = "list";
-      this.reconcileVisibility();
-    } else {
-      this.options.done();
-      return;
+
+  private setFilterTab(next: ObserverFilter): void {
+    this.clearPendingOpen();
+    this.userSelectedTab = true;
+    if (next !== this.filterTab) {
+      this.pinnedSettledIds.clear();
+      this.filterTab = next;
+    }
+    const target = keymap.selectTabTarget(
+      this.visibleRoster(Date.now()).orderedIds,
+      this.reading?.watch.launch.id,
+      this.selected,
+    );
+    if (target !== undefined) {
+      this.selected = target;
+      this.pendingRevealId = target;
     }
     this.paint();
   }
-  private move(direction: number): void {
-    if (this.focus === "conversation") {
-      if (this.details) {
-        this.details.scrollBy(direction);
-      } else {
-        this.visible()?.scrollBy(direction);
+
+  private clearSearch(): void {
+    this.clearPendingOpen();
+    this.searchQuery = "";
+    this.searchInput.setValue("");
+    this.searchInput.focused = false;
+    if (this.paneFocus === "search") {
+      this.paneFocus = this.layoutMode === "zoom-inspector" ? "inspector" : "roster";
+    }
+    this.paint();
+  }
+
+  private feedSearchInput(data: string): void {
+    this.searchInput.handleInput(data);
+    const nextQuery = this.searchInput.getValue();
+    if (nextQuery !== this.searchQuery) {
+      this.clearPendingOpen();
+      this.searchQuery = nextQuery;
+      const { orderedIds } = this.visibleRoster(Date.now());
+      const first = orderedIds[0];
+      if (first !== undefined && !orderedIds.includes(this.selected)) {
+        this.selected = first;
+        this.pendingRevealId = first;
+        this.scheduleOpen(first);
       }
-      return;
     }
-    const rows = this.options.data.inventory();
-    const index = Math.max(
-      0,
-      rows.findIndex((row) => row.id === this.selected),
+    this.paint();
+  }
+
+  private toggleThinking(): void {
+    this.hideThinking = !this.hideThinking;
+    keymap.setHideThinkingAll(this.reading, this.saved, this.hideThinking);
+    this.paint();
+  }
+
+  private closeDetails(flushPending = false): void {
+    this.drawerOpen = false;
+    this.detailsCache = undefined;
+    if (flushPending) {
+      this.flushPendingOpen();
+    }
+    this.paneFocus = keymap.nextFocusAfterCloseDetails(
+      this.paneFocus,
+      this.focusBeforeDetails,
+      this.layoutMode,
     );
-    const next = Math.max(0, Math.min(rows.length - 1, index + direction));
-    this.selected = rows[next]?.id ?? "";
-    this.list.reveal(next);
+    this.paint();
   }
-  private page(direction: -1 | 1): void {
-    if (this.focus === "list") {
-      this.list.scrollBy(direction * this.list.viewportHeight);
-      return;
+
+  private handleEscape(): void {
+    const outcome = keymap.resolveEscapeOutcome({
+      drawerVisible: this.drawerOpen && this.view() === "visible",
+      layoutMode: this.layoutMode,
+      hasQuery: this.searchQuery.length > 0,
+    });
+    if (outcome === "close-drawer") {
+      this.closeDetails();
+    } else if (outcome === "unzoom") {
+      this.clearPendingOpen();
+      this.layoutMode = "split";
+      this.reconcileVisibility();
+      this.paint();
+    } else if (outcome === "clear-search") {
+      this.clearSearch();
+    } else {
+      this.options.done();
     }
-    if (this.details) {
-      this.details.scrollBy(direction * this.details.viewportHeight);
-      return;
-    }
-    this.reading?.page(direction);
   }
-  private end(): void {
-    if (this.details && this.focus === "conversation") {
-      this.details.scrollToEnd();
+
+  private followLive(): void {
+    this.flushPendingOpen();
+    if (this.reading === undefined) {
       return;
     }
-    if (!this.reading) {
-      return;
+    if (this.layoutMode === "zoom-roster") {
+      this.layoutMode = "split";
     }
-    this.focus = "conversation";
+    if (this.paneFocus !== "details") {
+      this.paneFocus = "inspector";
+    }
     this.reconcileVisibility();
     this.reading.follow();
     this.flush(true);
   }
-  private confirm(): void {
-    if (this.focus === "list") {
-      const rows = this.options.data.inventory();
-      this.open(rows.find((row) => row.id === this.selected)?.id ?? rows[0]?.id ?? "");
-    } else if (this.reading) {
-      this.reading.transcript.toggle();
-    }
-  }
-  private expandTool(): void {
-    if (this.focus === "conversation") {
-      this.reading?.transcript.toggle();
-    }
-  }
-  private switchFocus(): void {
-    this.focus = this.focus === "list" && this.reading ? "conversation" : "list";
-    this.reconcileVisibility();
-  }
-  private toggleDetails(): void {
-    this.details =
-      !this.details && this.reading ? new Details(this.reading.watch.launch) : undefined;
-  }
-  private actions(): ScreenAction[] {
-    return [
-      ["tui.select.cancel", this.reading ? "back" : "close", () => this.back()],
-      ["tui.select.confirm", this.focus === "list" ? "open" : "expand", () => this.confirm()],
-      ["tui.select.up", "", () => this.move(-1)],
-      ["tui.select.down", "", () => this.move(1)],
-      ["tui.select.pageUp", "read up", () => this.page(-1)],
-      ["tui.select.pageDown", "read down", () => this.page(1)],
-      ["tui.editor.cursorLineEnd", this.details ? "details end" : "live", () => this.end()],
-      ["app.session.togglePath", "details", () => this.toggleDetails()],
-      [
-        "tui.input.tab",
-        this.focus === "list" && this.reading ? "conversation" : "children",
-        () => this.switchFocus(),
-      ],
-      ["app.tools.expand", "", () => this.expandTool()],
-    ];
-  }
-  private perform(action: () => void): void {
-    action();
+
+  private selectRosterId(id: string): void {
+    this.selected = id;
+    this.pendingRevealId = id;
+    this.roster.reveal(id);
+    this.scheduleOpen(id);
     this.paint();
   }
-  private paint(): void {
-    if (this.closed) {
+
+  private jumpNextAttention(): void {
+    const now = Date.now();
+    const visible = this.visibleRoster(now);
+    const plan = keymap.planAttentionJump({
+      rows: visible.rows,
+      visibleOrderedIds: visible.orderedIds,
+      currentId: keymap.resolveAttentionCursor({
+        lastAttentionTarget: this.lastAttentionTarget,
+        selected: this.selected,
+        watchedId: this.reading?.watch.launch.id,
+        hasSelectionFailure: this.selectionFailure.length > 0,
+      }),
+      currentTab: this.filterTab,
+      now,
+    });
+    if (plan === undefined) {
       return;
     }
-    this.structure();
-    this.options.tui.requestRender();
-  }
-  handleInput(data: string): void {
-    const action = this.actions().find(([key]) => this.options.keys.matches(data, key));
-    if (action) {
-      this.perform(action[2]);
+    if (plan.clearSearch) {
+      this.searchQuery = "";
+      this.searchInput.setValue("");
     }
-  }
-  private conversation(reading: Reading): void {
-    const launch = reading.watch.launch;
-    const rawModel =
-      this.client !== undefined && this.client.model.length > 0 ? this.client.model : launch.model;
-    const model =
-      rawModel === launch.model && !rawModel.includes("/") && launch.provider.length > 0
-        ? `${launch.provider}/${rawModel}`
-        : rawModel;
-    const thinking =
-      this.client !== undefined && this.client.thinking.length > 0
-        ? this.client.thinking
-        : launch.thinking;
-    const row = this.options.data.row(launch.id);
-    appendHeader(this, {
-      launch,
-      model,
-      thinking,
-      mode: row?.mode,
-      activity: activityLabel({
-        row,
-        client: this.client,
-        connecting: this.connection.connecting,
-      }),
-      details: this.details,
-      toggle: () => this.perform(() => this.toggleDetails()),
-    });
-    appendConversation(this, {
-      list: this.list,
-      reading,
-      follow: () => this.end(),
-    });
-  }
-  private structure(): void {
-    this.clear();
-    this.addChild(new TruncatedText(this.options.theme.fg("accent", "Agents · read-only"), 0, 0), {
-      basis: 1,
-    });
-    const rows = this.options.data.inventory();
-    if (!this.reading && !rows.some((row) => row.id === this.selected)) {
-      this.selected = rows[0]?.id ?? "";
+    if (plan.switchTab !== undefined) {
+      this.pinnedSettledIds.clear();
+      this.filterTab = plan.switchTab;
+      this.userSelectedTab = true;
     }
-    this.list.update(rows, this.selected, this.options.data.checking());
-    const reading = this.visible();
-    if (reading) {
-      this.conversation(reading);
+    const groupKey = keymap.findGroupKeyForRow(this.visibleRoster(now).groups, plan.nextId);
+    if (groupKey !== undefined) {
+      this.collapsedGroups.delete(groupKey);
+    }
+    this.lastAttentionTarget = plan.nextId;
+    this.openSelected(plan.nextId, this.layoutMode === "zoom-roster");
+  }
+
+  private applyModeChange(next: ModeState, flushPending = false): void {
+    this.layoutMode = next.layoutMode;
+    this.paneFocus = next.paneFocus;
+    if (flushPending) {
+      this.flushPendingOpen();
     } else {
-      this.addChild(new TruncatedText(this.options.data.status(), 0, 0), { basis: 1 });
-      this.addChild(this.list, { basis: 0, grow: 1, minSize: 1 });
+      this.clearPendingOpen();
     }
-    const error = [this.failure, this.selectionFailure, this.options.data.error()].find(
-      (message) => message.length > 0,
-    );
-    if (error !== undefined) {
-      this.addChild(new TruncatedText(this.options.theme.fg("warning", error), 0, 0), { basis: 1 });
-    }
-    appendHints(this, {
-      actions: this.actions(),
-      keys: this.options.keys,
-      perform: (action) => this.perform(action),
-    });
-  }
-  override render(width: number): string[] {
-    const reading = this.reading;
-    const anchor = reading?.anchor();
-    const resized = reading?.resize(width);
     this.reconcileVisibility();
-    if (resized === true) {
+    this.paint();
+  }
+
+  private toggleDetails(): void {
+    if (this.drawerOpen) {
+      this.closeDetails(true);
+      return;
+    }
+    this.flushPendingOpen();
+    if (this.reading === undefined) {
+      return;
+    }
+    if (this.paneFocus === "roster" || this.paneFocus === "inspector") {
+      this.focusBeforeDetails = this.paneFocus;
+    }
+    this.drawerOpen = true;
+    this.refreshDetailsCache();
+    if (this.layoutMode === "zoom-roster") {
+      this.layoutMode = "split";
+      this.reconcileVisibility();
+    }
+    this.paneFocus = "details";
+    this.paint();
+  }
+
+  private applyGlobalIntent(intent: keymap.GlobalIntent): void {
+    const actions: Readonly<Record<SimpleGlobalKind, () => void>> = {
+      escape: () => this.handleEscape(),
+      "cycle-filter": () => this.setFilterTab(keymap.nextFilterTab(this.filterTab)),
+      "toggle-pane": () =>
+        this.applyModeChange(
+          keymap.nextPaneAfterTab(this.layoutMode, this.paneFocus, this.drawerOpen),
+          true,
+        ),
+      "open-search": () => {
+        this.clearPendingOpen();
+        this.paneFocus = "search";
+        this.searchInput.focused = true;
+        this.paint();
+      },
+      "apply-search": () => {
+        const { orderedIds } = this.visibleRoster(Date.now());
+        this.openSelected(
+          orderedIds.includes(this.selected) ? this.selected : orderedIds[0],
+          false,
+        );
+      },
+      "clear-search": () => this.clearSearch(),
+      "toggle-details": () => this.toggleDetails(),
+      "toggle-thinking": () => this.toggleThinking(),
+      "jump-attention": () => this.jumpNextAttention(),
+    };
+    if (intent.kind === "set-filter") {
+      this.setFilterTab(intent.tab);
+    } else if (intent.kind === "feed-search") {
+      this.feedSearchInput(intent.data);
+    } else if (intent.kind === "toggle-zoom") {
+      const next = keymap.nextStateAfterZoom(this.layoutMode, this.paneFocus, intent.preferred);
+      this.applyModeChange(next, next.layoutMode !== "zoom-roster");
+    } else {
+      actions[intent.kind]();
+    }
+  }
+
+  private applyRosterIntent(intent: keymap.RosterIntent): void {
+    const outcome = keymap.resolveRosterOutcome({
+      intent,
+      visible: this.visibleRoster(Date.now()),
+      selected: this.selected,
+      watchedId: this.reading?.watch.launch.id ?? this.selected,
+      roster: this.roster,
+    });
+    if (outcome === undefined) {
+      return;
+    }
+    if (outcome.kind === "select") {
+      this.selectRosterId(outcome.id);
+    } else if (outcome.kind === "focus-inspector") {
+      this.openSelected(outcome.id, true);
+    } else {
+      this.toggleGroup(outcome.groupKey);
+    }
+  }
+
+  private executeIntent(intent: keymap.ScreenIntent): void {
+    if (intent.scope === "global") {
+      this.applyGlobalIntent(intent);
+      return;
+    }
+    if (intent.scope === "roster") {
+      this.applyRosterIntent(intent);
+      return;
+    }
+    this.flushPendingOpen();
+    if (intent.scope === "details") {
+      keymap.runDetailsIntent(intent, this.detailsDrawer);
+      this.paint();
+      return;
+    }
+    const effect = keymap.runInspectorIntent(intent, this.reading, this.activeReading());
+    if (effect === "follow-live") {
+      this.followLive();
+    } else if (effect === "paint") {
+      this.paint();
+    }
+  }
+
+  handleInput(data: string): void {
+    const followFromRoster =
+      this.drawerOpen && this.reading !== undefined && !this.reading.following;
+    const intent = keymap.resolveScreenInput(
+      data,
+      this.paneFocus,
+      this.options.keys,
+      followFromRoster,
+    );
+    if (intent !== undefined) {
+      this.executeIntent(intent);
+    }
+  }
+
+  private structure(): void {
+    const now = Date.now();
+    const { data, theme, keys, tui } = this.options;
+    const width = Math.max(20, this.lastWidth > 0 ? this.lastWidth : tui.terminal.columns);
+    const height = Math.max(8, this.lastHeight > 0 ? this.lastHeight : tui.terminal.rows);
+    const visible = this.visibleRoster(now);
+    const storedRow =
+      this.reading !== undefined ? data.row(this.reading.watch.launch.id) : undefined;
+    composeWorkbenchScreen(this, {
+      width,
+      height,
+      now,
+      theme,
+      layoutMode: this.layoutMode,
+      paneFocus: this.paneFocus,
+      filterTab: this.filterTab,
+      drawerOpen: this.drawerOpen,
+      checking: data.checking(),
+      searchQuery: this.searchQuery,
+      searchInput: this.searchInput,
+      storeError: data.error(),
+      selectionFailure: this.selectionFailure,
+      failure: this.failure,
+      selected: this.selected,
+      collapsedGroups: this.collapsedGroups,
+      pinnedSettledIds: this.pinnedSettledIds,
+      rows: visible.rows,
+      totalCount: data.totalCount ? data.totalCount() : visible.rows.length,
+      groups: visible.groups,
+      orderedIds: visible.orderedIds,
+      roster: this.roster,
+      detailsDrawer: this.detailsDrawer,
+      reading: this.reading,
+      storedRow,
+      client: this.connection.current,
+      connecting: this.connection.connecting,
+      expandKey: keys.getKeys("app.tools.expand")[0] ?? "enter",
+      detailsSnapshot: this.cachedDetails(),
+      onIntent: (intent) => this.executeIntent(intent),
+      onOpenInspectorFromZoom: () => this.openSelected(undefined, true),
+    });
+    if (this.pendingRevealId !== undefined) {
+      const revealId = this.pendingRevealId;
+      this.pendingRevealId = undefined;
+      this.roster.reveal(revealId);
+    }
+  }
+
+  private paint(): void {
+    if (!this.closed) {
+      this.structure();
+      this.options.tui.requestRender();
+    }
+  }
+
+  override render(width: number): string[] {
+    const height = Math.max(1, this.options.tui.terminal.rows);
+    const anchor = this.reading?.anchor();
+    const resized =
+      this.reading?.resize(width) === true ||
+      width !== this.lastWidth ||
+      height !== this.lastHeight;
+    this.lastWidth = width;
+    this.lastHeight = height;
+    this.reconcileVisibility();
+    if (resized) {
       this.structure();
     }
-    const frame = () =>
-      renderLayoutFrame(this, width, Math.max(1, this.options.tui.terminal.rows), () =>
-        this.options.tui.requestRender(),
-      );
-    this.frame = frame();
-    const visible = this.visible();
-    const selected =
-      visible?.transcript.select(visible.scroll.scrollTop, visible.scroll.viewportHeight) === true;
-    if (visible && anchor) {
-      visible.reveal(anchor);
-    }
-    if (selected || (visible && anchor)) {
-      this.frame = frame();
-    }
+    this.frame = renderWorkbenchFrame({
+      root: this,
+      width,
+      height,
+      requestRender: () => this.options.tui.requestRender(),
+      visibleReading: this.activeReading(),
+      anchor,
+    });
     return this.frame.lines;
   }
+
   override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
-    const result = this.frame ? dispatchLayoutMouse(this, this.frame, event) : undefined;
-    const reading = this.visible();
-    if (reading?.observeScroll() === true) {
-      this.structure();
+    const result =
+      this.frame !== undefined ? layout.dispatchLayoutMouse(this, this.frame, event) : undefined;
+    if (this.activeReading()?.observeScroll() === true) {
+      this.paint();
     }
     return result;
   }
+
   dispose(): void {
     this.closed = true;
+    this.clearPendingOpen();
+    this.detailsCache = undefined;
+    keymap.pauseAllReadings(this.reading, this.saved);
     this.reading = undefined;
     this.reconcileVisibility();
-    clearTimeout(this.timer);
-    clearImmediate(this.indexer);
+    this.clearActiveTimers();
     this.saved.clear();
   }
 }

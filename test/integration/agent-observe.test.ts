@@ -19,7 +19,14 @@ import {
   type TUI,
 } from "@earendil-works/pi-tui";
 import * as sdk from "@earendil-works/pi-coding-agent";
-import { fauxProvider, fauxAssistantMessage, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import {
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxThinking,
+  InMemoryCredentialStore,
+  type AssistantMessage,
+} from "@earendil-works/pi-ai";
 import { nativeSdkRoot } from "../support/native-sdk.ts";
 import { assertDefined, record } from "../support/assertions.ts";
 import { spy, stub } from "sinon";
@@ -110,8 +117,18 @@ class CaptureTerminal extends ProcessTerminal {
     const targetRow = rows[y];
     assert.ok(targetRow !== undefined, `visible mouse target row: ${text}`);
     const x = visibleWidth(targetRow.slice(0, targetRow.indexOf(text)));
+    this.clickAt(x, y);
+  }
+  clickAt(x: number, y: number): void {
     this.send(`\x1b[<0;${x + 1};${y + 1}M`);
     this.send(`\x1b[<0;${x + 1};${y + 1}m`);
+  }
+  setSize(width: number, height?: number): void {
+    this.width = width;
+    if (height !== undefined) {
+      this.height = height;
+    }
+    this.resize?.();
   }
   text(): string {
     return stripTerminalSequences(this.output);
@@ -182,8 +199,8 @@ async function firstPageNavigation(
   terminal.clear();
   terminal.send("\x10");
   await until(
-    () => visible().includes("Assignment preview"),
-    "Details is keyboard reachable",
+    () => visible().includes("Identity & Lineage") && visible().includes("▾ details"),
+    "Details drawer is keyboard reachable",
     visible,
   );
   if (fork) {
@@ -193,17 +210,27 @@ async function firstPageNavigation(
   terminal.send("\x1b[6~");
   await until(
     () => visible().includes(".jsonl"),
-    "Details scrolls to the complete journal identity",
+    "Details drawer scrolls via keyboard to the complete journal identity",
     visible,
   );
+  for (let step = 0; step < 6 && !visible().includes("Assignment preview"); step++) {
+    terminal.send("\x1b[B");
+    await delay(20);
+  }
+  await until(
+    () => visible().includes(".jsonl") && visible().includes("Assignment preview"),
+    "Details drawer scrolls via keyboard to the complete journal identity and assignment preview",
+    visible,
+  );
+  assert.match(visible(), /\.jsonl/);
   terminal.clear();
   terminal.send("\x1b");
   await until(
     () =>
       view instanceof TuiAltScreen
-        ? !visible().includes("Assignment preview")
-        : terminal.text().includes("Following live"),
-    "Escape closes Details before the viewer",
+        ? !visible().includes("Identity & Lineage") && visible().includes("Following live")
+        : visible().includes("▸ details") && visible().includes("esc close"),
+    "Escape closes Details drawer before the workbench",
     visible,
   );
   terminal.clear();
@@ -237,33 +264,60 @@ async function resizeLiveReading(options: {
   terminal.width = 120;
   terminal.resize?.();
   await until(
-    () => visible().includes("CHILD_TEXT_LIVE"),
-    "the wide live frame is rendered",
-    visible,
-  );
-  terminal.send("\t");
-  await until(
-    () => visible().includes("tab conversation") && visible().includes("CHILD_TEXT_LIVE"),
-    "wide list focus keeps the live reading visible",
+    () => visible().includes("CHILD_TEXT_LIVE") && visible().includes("watch-child"),
+    "wide split keeps roster and live reading visible simultaneously",
     visible,
   );
   terminal.clear();
-  terminal.width = 60;
+  terminal.send("\t");
+  await until(
+    () => visible().includes("enter read"),
+    "wide Tab focuses roster while keeping live reading visible",
+    visible,
+  );
+  terminal.clear();
+  terminal.width = 94;
   terminal.resize?.();
   await until(
-    () => visible().includes("enter open") && !visible().includes("CHILD_TEXT_LIVE"),
-    "resize alone hides a live reading with list focus",
+    () =>
+      visible().includes("watch-child") &&
+      visible().includes("CHILD_TEXT_LIVE") &&
+      visible().includes("Roster"),
+    "medium width keeps roster and live reading mounted simultaneously",
+    visible,
+  );
+  terminal.clear();
+  terminal.width = 58;
+  terminal.resize?.();
+  await until(
+    () => visible().includes("watch-child") && visible().includes("CHILD_TEXT_LIVE"),
+    "narrow width keeps peek roster and live reading mounted simultaneously",
+    visible,
+  );
+  terminal.clear();
+  terminal.send("z");
+  await until(
+    () => visible().includes("Watching") && !visible().includes("CHILD_TEXT_LIVE"),
+    "z zooms roster and pauses/hides the live transcript",
+    visible,
+  );
+  terminal.clear();
+  terminal.send("z");
+  await until(
+    () => visible().includes("CHILD_TEXT_LIVE"),
+    "z returns to split and restores the live reading without changing focus",
     visible,
   );
   terminal.clear();
   terminal.width = 120;
   terminal.resize?.();
   await until(
-    () => visible().includes("CHILD_TEXT_LIVE") && visible().includes("tab conversation"),
-    "resize alone restores the live reading without changing focus",
+    () => visible().includes("CHILD_TEXT_LIVE") && visible().includes("enter read"),
+    "widening restores wide split with roster focus intact",
     visible,
   );
   terminal.send("\t");
+  await until(() => visible().includes("tab list"), "Tab returns focus to inspector", visible);
 }
 
 function publishUnavailable(options: { directory: string; launch: object }): void {
@@ -350,12 +404,10 @@ async function exerciseReading(options: {
     return transcript;
   };
   const resumePendingHistory = async () => {
-    terminal.width = 60;
-    terminal.resize?.();
+    terminal.send("z");
     screen.renderNow();
     assert.doesNotMatch(shown(), /Loading published content/);
-    terminal.width = 120;
-    terminal.resize?.();
+    terminal.send("z");
     assertLoading();
     // Repaint after the first resumed journal read, before all the other entries can mask a gap.
     const resumed = activeTranscript();
@@ -441,31 +493,19 @@ async function exerciseReading(options: {
   await keyUntil("\x1b[5~", "HISTORY_00");
   const saved = shown().match(/HISTORY_\d+/)?.[0];
   assert.ok(saved !== undefined);
-  terminal.send("\t");
-  await until(
-    () => shown().includes("enter open"),
-    "narrow Tab shows the actual child list",
-    shown,
-  );
-  terminal.click(screen, "running · reader-b");
+  terminal.click(screen, "reader-b");
   assertLoading();
   await until(
     () => shown().includes("OTHER_CHILD_ONLY") && shown().includes("SECOND_READING_FIXTURE"),
-    "switching hydrates only the selected child",
+    "switching in place at narrow width hydrates only the selected child",
     shown,
   );
   assert.doesNotMatch(shown(), /HISTORY_\d+/);
   assert.doesNotMatch(shown(), /Loading published content/);
-  terminal.send("\t");
-  await until(
-    () => shown().includes("enter open"),
-    "the second child can return to its list",
-    shown,
-  );
-  terminal.click(screen, "running · reader-a");
+  terminal.click(screen, "reader-a");
   await until(
     () => shown().includes(saved),
-    "returning restores the first child's entry anchor",
+    "returning in place restores the first child's entry anchor",
     shown,
   );
   assert.doesNotMatch(
@@ -504,18 +544,21 @@ async function exerciseReading(options: {
   );
   terminal.send("\t");
   await until(
-    () => shown().includes("enter open") && !shown().includes("Load earlier activity"),
-    "narrow list focus hides the frozen reading",
+    () => shown().includes("tab read") && shown().includes(`HISTORY_${overlap}`),
+    "narrow list focus keeps the frozen reading mounted in split view",
     shown,
   );
   terminal.width = 120;
   terminal.resize?.();
   await until(
-    () => shown().includes("Load earlier activity") && shown().includes(`HISTORY_${overlap}`),
-    "widening reveals the same frozen anchor without changing list focus",
+    () =>
+      visibleWidth(screen.getScreenLines()[0] ?? "") === 120 &&
+      shown().includes("Load earlier activity") &&
+      shown().includes(`HISTORY_${overlap}`),
+    "widening keeps the same frozen anchor without changing list focus",
     shown,
   );
-  assert.match(shown(), /tab conversation/);
+  assert.match(shown(), /enter read/);
   terminal.click(screen, "Load earlier activity");
   assertLoading();
   const previous = `HISTORY_${String(Number(overlap) - 1).padStart(2, "0")}`;
@@ -523,18 +566,17 @@ async function exerciseReading(options: {
   assert.ok(shown().includes(previous), shown());
   await until(
     () => renderHydrated() && shown().includes(previous),
-    "resize resumes mouse history hydration above a taller-than-viewport overlap card",
+    "zoom pause/resume continues mouse history hydration above a taller-than-viewport overlap card",
     shown,
     5000,
   );
   assert.doesNotMatch(shown(), /Loading published content/);
   const resizedAnchor = shown().match(/HISTORY_\d+/)?.[0];
   assertDefined(resizedAnchor);
-  terminal.width = 60;
-  terminal.resize?.();
+  terminal.send("z");
   await until(
-    () => shown().includes("enter open") && !shown().includes(resizedAnchor),
-    "shrinking with list focus hides the reading without another focus key",
+    () => shown().includes("Watching") && !shown().includes(resizedAnchor),
+    "zoom-roster hides and pauses the frozen reading",
     shown,
   );
   const hiddenReads = options.journalReads();
@@ -546,8 +588,8 @@ async function exerciseReading(options: {
   });
   options.reconcile();
   await until(
-    () => shown().includes("stopped · reader-b"),
-    "the hidden screen processes the owner's published inventory update",
+    () => shown().includes("reader-b") && shown().includes("cancelled"),
+    "the zoomed roster processes the owner's published inventory update",
     shown,
   );
   assert.equal(
@@ -555,11 +597,10 @@ async function exerciseReading(options: {
     hiddenReads,
     "owner updates do not open the hidden reading's native journal",
   );
-  terminal.width = 120;
-  terminal.resize?.();
+  terminal.send("z");
   await until(
     () => shown().includes(resizedAnchor),
-    "revealing the reading again preserves its frozen entry",
+    "unzooming reveals the reading again preserving its frozen entry",
     shown,
   );
   assert.match(shown(), /Reading earlier|New activity below/);
@@ -581,7 +622,7 @@ async function exerciseReading(options: {
   screen.renderNow();
   assert.doesNotMatch(shown(), /Load earlier activity/);
   assert.match(shown(), /Loading published content/);
-  terminal.send("\x1b[<64;60;6M");
+  terminal.send("\x1b[<64;80;6M");
   assertLoading();
   assert.match(shown(), /Load earlier activity/);
   terminal.height = 32;
@@ -630,7 +671,12 @@ async function exerciseReading(options: {
   );
   fs.rmSync(unavailable.directory, { recursive: true });
   options.reconcile();
-  terminal.click(screen, "running · reader-a");
+  const readerARow = screen
+    .getScreenLines()
+    .map(stripTerminalSequences)
+    .findIndex((line) => (line.split("│")[0] ?? "").includes("reader-a"));
+  assert.ok(readerARow >= 0, shown());
+  terminal.clickAt(4, readerARow);
   await until(
     () =>
       shown().includes("AFTER_REJECTED_SELECTION") &&
@@ -650,7 +696,6 @@ async function exerciseReading(options: {
     false,
     "reading and switching never invoke the provider",
   );
-  terminal.send("\x1b");
   terminal.send("\x1b");
   await command;
 }
@@ -677,6 +722,95 @@ async function verifyObserverExpandKey(
     "configured app.tools.expand key collapses the selected tool card in /agents",
     visible,
   );
+}
+
+async function verifyFullscreenMouseControls(options: {
+  readonly terminal: CaptureTerminal;
+  readonly view: TUI | undefined;
+  readonly root: string;
+  readonly runtime: sdk.AgentSessionRuntime;
+}): Promise<void> {
+  const { terminal, view, root, runtime } = options;
+  assert.ok(view instanceof TuiAltScreen);
+  const screen = view;
+  const screenLines = () => screen.getScreenLines().map(stripTerminalSequences);
+  const click = (text: string) => terminal.click(screen, text);
+  const before = requests(root);
+  assert.ok(screenLines().some((line) => line.includes("DELEGATE_OUTPUT_START")));
+  assert.ok(
+    !screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
+    "one long logical line stays visually collapsed",
+  );
+  click("DELEGATE_OUTPUT_START");
+  await until(
+    () => screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
+    "native card click expands the complete tool result",
+  );
+  click("DELEGATE_OUTPUT_END");
+  await until(
+    () =>
+      screenLines().some((line) => line.includes("DELEGATE_OUTPUT_START")) &&
+      !screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
+    "native card click collapses the tool result",
+  );
+  terminal.clear();
+  click("● watch-child");
+  await until(
+    () => screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
+    "native mouse click opens the child directly while the parent streams",
+    () => screenLines().join("\n"),
+  );
+  assert.equal(requests(root), before, "click-to-watch does not wake either model");
+  assert.equal(runtime.session.isStreaming, true, "click-to-watch does not abort the parent");
+  click("▸ full");
+  await until(
+    () =>
+      screenLines().some((line) => line.includes("▾ split")) &&
+      screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
+    "header zoom control expands inspector full-screen",
+    () => screenLines().join("\n"),
+  );
+  click("▾ split");
+  await until(
+    () => screenLines().some((line) => line.includes("▸ full")),
+    "header split control restores split view",
+    () => screenLines().join("\n"),
+  );
+  click("tab list");
+  await until(
+    () => screenLines().some((line) => line.includes("enter read")),
+    "clicking footer list hint switches focus to roster",
+    () => screenLines().join("\n"),
+  );
+  click("z zoom");
+  await until(
+    () =>
+      screenLines().some((line) => line.includes("Watching")) &&
+      !screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
+    "clicking footer zoom hint enters zoom-roster and hides transcript",
+    () => screenLines().join("\n"),
+  );
+  click("▸ open");
+  await until(
+    () => screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
+    "clicking watched summary bar reopens split inspector",
+    () => screenLines().join("\n"),
+  );
+  terminal.setSize(46);
+  await until(() => visibleWidth(screenLines()[0] ?? "") === 46, "narrow frame is rendered");
+  assert.ok(
+    screenLines().some((line) => line.includes("watch-child")) &&
+      screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
+    "narrow frame keeps peek roster and live inspector mounted simultaneously",
+  );
+  click("esc close");
+  await until(
+    () => !screenLines().some((line) => line.includes("Agents · read-only")),
+    "clicking esc close exits workbench in one click",
+    () => screenLines().join("\n"),
+  );
+  terminal.setSize(100);
+  assert.equal(requests(root), before, "mouse controls do not send or wake a model");
 }
 
 for (const tuiMode of ["fullscreen", "regular"] as const) {
@@ -799,7 +933,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       terminal.send("/agents");
       terminal.send("\r");
       await until(
-        () => terminal.text().includes("No child runs"),
+        () => terminal.text().includes("No saved child runs in this session."),
         "native command opens empty inventory",
         () => terminal.text(),
       );
@@ -839,77 +973,13 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       assert.ok(runId !== undefined);
       const runDir = path.join(base, runId);
       if (tuiMode === "fullscreen") {
-        assert.ok(view instanceof TuiAltScreen);
-        const screen = view;
-        const screenLines = () => screen.getScreenLines().map(stripTerminalSequences);
-        const click = (text: string) => terminal.click(screen, text);
-        const before = requests(root);
-        assert.ok(screenLines().some((line) => line.includes("DELEGATE_OUTPUT_START")));
-        assert.ok(
-          !screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
-          "one long logical line stays visually collapsed",
-        );
-        click("DELEGATE_OUTPUT_START");
-        await until(
-          () => screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
-          "native card click expands the complete tool result",
-        );
-        click("DELEGATE_OUTPUT_END");
-        await until(
-          () =>
-            screenLines().some((line) => line.includes("DELEGATE_OUTPUT_START")) &&
-            !screenLines().some((line) => line.includes("DELEGATE_OUTPUT_END")),
-          "native card click collapses the tool result",
-        );
-        terminal.clear();
-        click("● watch-child");
-        await until(
-          () => screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
-          "native mouse click opens the child directly while the parent streams",
-          () => screenLines().join("\n"),
-        );
-        assert.equal(requests(root), before, "click-to-watch does not wake either model");
-        assert.equal(runtime.session.isStreaming, true, "click-to-watch does not abort the parent");
-        click("escape back");
-        await until(
-          () => screenLines().some((line) => line.includes("enter open")),
-          "mouse Back returns to inventory",
-          () => screenLines().join("\n"),
-        );
-        click("running · watch-child");
-        await until(
-          () => screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
-          "clicking an inventory row opens it",
-        );
-        terminal.width = 46;
-        terminal.resize?.();
-        await until(() => visibleWidth(screenLines()[0] ?? "") === 46, "narrow frame is rendered");
-        click("escape back");
-        await until(
-          () => screenLines().some((line) => line.includes("enter open")),
-          "narrow Back returns to inventory",
-        );
-        click("enter open");
-        await until(
-          () => screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
-          "narrow watch hint opens the child",
-          () => screenLines().join("\n"),
-        );
-        click("escape back");
-        await until(
-          () => screenLines().some((line) => line.includes("escape close")),
-          "close hint becomes visible",
-        );
-        click("escape close");
-        terminal.width = 100;
-        terminal.resize?.();
-        assert.equal(requests(root), before, "mouse controls do not send or wake a model");
+        await verifyFullscreenMouseControls({ terminal, view, root, runtime });
       }
       terminal.clear();
       terminal.send("/agents");
       terminal.send("\r");
       await until(
-        () => terminal.text().includes("watch-child") && terminal.text().includes("enter open"),
+        () => terminal.text().includes("watch-child") && terminal.text().includes("enter read"),
         "native key path lists child while parent streams",
       );
       const calls = requests(root);
@@ -917,19 +987,27 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       terminal.height = 10;
       terminal.resize?.();
       await until(
-        () => terminal.text().includes("> running · watch-child"),
+        () => terminal.text().includes("◉ … watch-child"),
         "selected child stays visible in a ten-row terminal",
         () => terminal.text(),
       );
+      terminal.clear();
       terminal.height = 32;
       terminal.resize?.();
-      terminal.clear();
-      terminal.send("\r");
       await until(
         () =>
           terminal.text().includes("CHILD_TEXT_LIVE") && terminal.text().includes("observe_gate"),
         "published assistant text and pending native tool call appear",
         () => terminal.text(),
+      );
+      terminal.send("\r");
+      await until(
+        () =>
+          (view instanceof TuiAltScreen
+            ? view.getScreenLines().map(stripTerminalSequences).join("\n")
+            : terminal.text()
+          ).includes("tab list"),
+        "Enter focuses inspector pane",
       );
       assert.match(terminal.text(), /native-observe/);
       assert.match(terminal.text(), /Following live/);
@@ -1084,17 +1162,19 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         "canonical completion is published",
       );
       await until(
-        () =>
-          (view instanceof TuiAltScreen
-            ? view.getScreenLines().map(stripTerminalSequences).join("\n")
-            : terminal.text()
-          ).includes("completed"),
-        "completed messageable actor is not counted as active work",
-        () =>
-          view instanceof TuiAltScreen
-            ? view.getScreenLines().map(stripTerminalSequences).join("\n")
-            : terminal.text(),
+        () => visible().includes("Completed · end of transcript"),
+        "settled child renders truthful Completed terminal strip instead of Following live",
+        visible,
       );
+      terminal.clear();
+      terminal.width = 47;
+      terminal.resize?.();
+      await until(
+        () => visible().includes("Completed · end of transcript"),
+        "settled child repaints without Following live",
+        visible,
+      );
+      assert.doesNotMatch(visible(), /Following live/, "settled run never claims Following live");
       const actor = record(
         JSON.parse(fs.readFileSync(path.join(runDir, "actor.lock/process.json"), "utf8")),
       );
@@ -1110,8 +1190,27 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       terminal.width = 100;
       terminal.resize?.();
       await until(
-        () => terminal.text().includes("No child runs to show"),
-        "completed child disappears from the picker",
+        () =>
+          view instanceof TuiAltScreen
+            ? !visible().includes("Agents · read-only") && !visible().includes("Agents:")
+            : !visible().includes("Agents · read-only"),
+        "single Escape closes split workbench and zero-active strip clears",
+        visible,
+      );
+      terminal.clear();
+      terminal.send("/agents");
+      terminal.send("\r");
+      await until(
+        () => visible().includes("Active 0") && visible().includes("◉ All 1"),
+        "reopening after settlement defaults to All tab showing completed history",
+        visible,
+      );
+      terminal.clear();
+      terminal.send("1");
+      await until(
+        () => visible().includes("No active child runs"),
+        "completed child is hidden on the Active tab",
+        visible,
       );
       terminal.send("\r");
       view.renderNow();
@@ -1120,12 +1219,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         /Use a full child run ID/,
         "confirming on an empty /agents list does not show an empty-ID error",
       );
-      assert.match(
-        terminal.text(),
-        /Agents: 0 active/,
-        "the canonical completed idle actor is not active work",
-      );
-      assert.doesNotMatch(terminal.text(), /watch-child 雪 · completed/);
+      assert.doesNotMatch(visible(), /watch-child 雪 · done/);
       assert.equal(requests(root), calls + 1, "hiding completed work never wakes a model");
       terminal.send("\x1b");
       terminal.clear();
@@ -1143,7 +1237,6 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       release("parent");
       await work.prompt;
       await runtime.session.waitForIdle();
-      terminal.send("\x1b");
       terminal.send("\x1b");
       terminal.width = 120;
       terminal.height = 60;
@@ -1300,7 +1393,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         await runtime.session.waitForIdle();
       };
       await finished(adopted.id);
-      const watch = async (id: string, expected: string, opensJournal = true) => {
+      const watch = async (id: string, expected: string) => {
         const before = requests(root);
         const published = fs.readFileSync(originalFile);
         const queued = fs.readdirSync(commands);
@@ -1320,9 +1413,6 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         assert.deepEqual(fs.readdirSync(commands), queued, "watching sends no control commands");
         assert.equal(runtime.session.isStreaming, false);
         terminal.send("\x1b");
-        if (opensJournal) {
-          terminal.send("\x1b");
-        }
         await command;
       };
       await watch(adopted.id, "LEGACY_PUBLISHED_ACTIVITY");
@@ -1360,14 +1450,14 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         id: "foreign-owner",
         owner: "another-native-parent",
       });
-      await watch("foreign-owner", "Saved child metadata is unavailable", false);
+      await watch("foreign-owner", "Saved child metadata is unavailable");
       fs.rmSync(path.join(base, "foreign-owner"), { recursive: true });
       write(path.join(base, "unadopted-path/launch.json"), {
         ...adopted,
         id: "unadopted-path",
         rootId: "unadopted-path",
       });
-      await watch("unadopted-path", "Child journal path is outside", false);
+      await watch("unadopted-path", "Child journal path is outside");
       const foreign = sdk.SessionManager.create(root, path.join(root, "foreign-sessions"));
       foreign.appendMessage(fauxAssistantMessage("FOREIGN_NATIVE_ACTIVITY"));
       const foreignFile = foreign.getSessionFile();
@@ -1377,7 +1467,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         id: "changed-adopted-path",
         sessionFile: foreignFile,
       });
-      await watch("changed-adopted-path", "Child journal path is outside", false);
+      await watch("changed-adopted-path", "Child journal path is outside");
       fs.renameSync(originalFile, originalFile + ".held");
       fs.symlinkSync(originalFile + ".held", originalFile);
       await watch(continued.id, "Child journal is not a regular file");
@@ -1400,7 +1490,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
           (view instanceof TuiAltScreen
             ? view.getScreenLines().map(stripTerminalSequences).join("\n")
             : terminal.text()
-          ).includes("No child runs"),
+          ).includes("No saved child runs in this session."),
         "replacement cannot mix previous owner's children",
         () =>
           view instanceof TuiAltScreen
@@ -1626,21 +1716,48 @@ nodeTest(
     terminal.send("\r");
     await until(
       () =>
-        terminal.text().includes("Agents · read-only") && terminal.text().includes("(checking…)"),
-      "picker is rendered before the final metadata batch",
+        shown().includes("Agents · read-only") &&
+        shown().includes("checking…") &&
+        shown().includes("All 122"),
+      "workbench is rendered before the final metadata batch",
+      shown,
     );
-    assert.match(terminal.text(), /Checking saved child runs…/);
-    assert.doesNotMatch(terminal.text(), /No child runs to show/);
+    terminal.send("1");
+    await until(
+      () => shown().includes("Checking saved child runs…"),
+      "Active tab reports checking while metadata scan is incomplete",
+      shown,
+    );
+    assert.doesNotMatch(shown(), /No active child runs|No saved child runs/);
+    terminal.send("3");
     reconcile();
     await until(
-      () => terminal.text().includes("Agents: 2 active · 122 runs"),
+      () =>
+        shown().includes("Active 2") &&
+        shown().includes("All 122") &&
+        !shown().includes("checking…"),
       "initial owner metadata scan has completed",
+      shown,
     );
-    assert.doesNotMatch(terminal.text(), /completed-\d/, "completed rows stay out of the widget");
     await until(
-      () => terminal.text().includes("stopped · stopped-history · persistent · 1h 15m elapsed"),
-      "explicit inventory keeps stopped history",
+      () =>
+        shown().includes("stopped-history") &&
+        shown().includes("cancelled") &&
+        shown().includes("1h15m"),
+      "All tab keeps stopped persistent history with frozen duration",
+      shown,
     );
+    terminal.send("1");
+    await until(
+      () =>
+        shown().includes("◉ Active 2") &&
+        shown().includes("active-first") &&
+        shown().includes("active-second"),
+      "Active tab shows active runs only",
+      shown,
+    );
+    const activeRoster = shown().split("── Roster ──")[0] ?? shown();
+    assert.doesNotMatch(activeRoster, /completed-\d/, "completed rows stay out of the Active tab");
     terminal.send("\x1b");
     await loading;
     await until(
@@ -1648,10 +1765,11 @@ nodeTest(
         !shown().includes("Agents · read-only") &&
         shown().includes("● active-first · running") &&
         shown().includes("● active-second · persistent · 2h 5m elapsed · running"),
-      "strip renders the completed inventory scan after the picker closes",
+      "strip renders the completed inventory scan after the workbench closes",
       shown,
     );
     assert.doesNotMatch(shown(), /stopped-history/, "stopped history stays out of the strip");
+    assert.doesNotMatch(shown(), /completed-\d/, "completed rows stay out of the widget");
     assertDefined(ui);
     const status = "Agents: 2 active · 122 runs · /agents";
     for (const name of ["light", "dark"]) {
@@ -1739,30 +1857,46 @@ nodeTest(
     terminal.click(screen, "○ active-second");
     await until(
       () =>
-        shown().includes("active-second · paused: reviewer flag #1 · Details") &&
+        shown().includes("active-second") &&
+        shown().includes("paused: reviewer flag #1") &&
         shown().includes("p/selected · persistent · 2h 5m elapsed") &&
-        shown().includes("> paused: reviewer flag"),
-      "/agents header and sidebar surface paused overseer escalation state",
+        shown().includes("Grounded concern in README.md"),
+      "/agents header, banner, and roster surface paused overseer escalation state",
       shown,
     );
-    terminal.send("\x1b");
+    terminal.send("2");
     await until(
       () =>
-        shown().includes("paused: reviewer flag #1 · active-second") &&
-        shown().includes("interrupted · active-first") &&
-        shown().includes("stopped · stopped-history"),
-      "watch returns to the explicit inventory with saved history",
+        shown().includes("◉ Attention 2") &&
+        shown().includes("active-second") &&
+        shown().includes("paused: reviewer flag #1") &&
+        shown().includes("active-first") &&
+        shown().includes("interrupted"),
+      "Attention tab surfaces both the paused run and the interrupted predecessor",
+      shown,
+    );
+    terminal.send("3");
+    await until(
+      () =>
+        shown().includes("◉ All 122") &&
+        shown().includes("paused: reviewer flag #1") &&
+        shown().includes("stopped-history") &&
+        shown().includes("cancelled"),
+      "All tab surfaces saved history alongside the paused run",
       shown,
     );
     fs.rmSync(path.join(base, secondId, "escalation.json"), { force: true });
     reconcile();
     await until(
-      () => shown().includes("running · active-second"),
+      () =>
+        shown().includes("active-second") &&
+        shown().includes("running") &&
+        !shown().includes("paused: reviewer flag #1"),
       "clearing escalation restores normal running display",
       shown,
     );
     terminal.send("\x1b");
-    await until(() => !shown().includes("Agents · read-only"), "inventory closes", shown);
+    await until(() => !shown().includes("Agents · read-only"), "workbench closes", shown);
     write(path.join(base, secondId, "result.json"), {
       id: secondId,
       owner,
@@ -1799,12 +1933,32 @@ nodeTest(
     terminal.send("\r");
     await until(
       () =>
-        terminal.text().includes("Agents: 0 active · 122 runs") &&
-        terminal.text().includes("interrupted · active-first") &&
-        terminal.text().includes("stopped · stopped-history"),
-      "completed successor cannot make the interrupted predecessor look active in the inventory",
+        shown().includes("Active 0") &&
+        shown().includes("◉ Attention 1") &&
+        shown().includes("All 122") &&
+        shown().includes("active-first") &&
+        shown().includes("interrupted"),
+      "completed successor cannot make the interrupted predecessor look active in the workbench",
+      shown,
     );
-    assert.doesNotMatch(terminal.text(), /completed · active-second/);
+    terminal.send("3");
+    await until(
+      () => shown().includes("◉ All 122") && shown().includes("active-first"),
+      "All tab keeps the watched interrupted run selected and revealed",
+      shown,
+    );
+    terminal.send("g");
+    await until(
+      () => shown().includes("stopped-history") && shown().includes("cancelled"),
+      "All tab lists settled history after all active runs finish",
+      shown,
+    );
+    terminal.send("1");
+    await until(
+      () => shown().includes("No active child runs"),
+      "Active tab is empty after all active runs settle",
+      shown,
+    );
     terminal.send("\x1b");
     await retired;
     const unreadable = path.join(base, "foreign-owner");
@@ -2056,7 +2210,7 @@ nodeTest(
     write(path.join(base, run2Id, "launch.json"), makeLaunch(run2Id, "audit-slice-2"), true);
     notifyInventory(base, run2Id);
     await until(
-      () => shown().includes("interrupted · audit-slice-2"),
+      () => shown().includes("audit-slice-2") && shown().includes("interrupted"),
       "observer caches run-2 as interrupted before actor.lock/process.json exist",
       shown,
       3000,
@@ -2084,5 +2238,690 @@ nodeTest(
       shown,
       3000,
     );
+  },
+);
+
+interface WorkbenchRunSpec {
+  readonly id: string;
+  readonly name: string;
+  readonly createdAt: number;
+  readonly provider?: string;
+  readonly model?: string;
+  readonly thinking?: "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+  readonly live?: boolean;
+  readonly result?: {
+    readonly status: "completed" | "failed" | "stopped";
+    readonly endedAt: number;
+    readonly error?: string;
+  };
+  readonly escalation?: { readonly summary: string; readonly changedFiles: readonly string[] };
+  readonly messages: readonly (string | AssistantMessage)[];
+}
+
+interface WorkbenchFixture {
+  readonly terminal: CaptureTerminal;
+  readonly screen: TuiAltScreen;
+  readonly shown: () => string;
+  readonly lines: () => string[];
+  readonly overlayRoot: () => Component;
+}
+
+function publishWorkbenchRun(options: {
+  readonly root: string;
+  readonly base: string;
+  readonly owner: string;
+  readonly identity: ReturnType<typeof ownIdentity> & { readonly token: string };
+  readonly spec: WorkbenchRunSpec;
+}): void {
+  const { root, base, owner, identity, spec } = options;
+  const dir = path.join(base, spec.id);
+  fs.mkdirSync(dir, { recursive: true });
+  const native = sdk.SessionManager.create(root, dir);
+  native.appendMessage({ role: "user", content: `TASK_${spec.id}`, timestamp: spec.createdAt });
+  for (const item of spec.messages) {
+    native.appendMessage(typeof item === "string" ? fauxAssistantMessage(item) : item);
+  }
+  const file = native.getSessionFile();
+  assertDefined(file);
+  write(path.join(dir, "launch.json"), {
+    ...usageLaunch(file),
+    id: spec.id,
+    rootId: spec.id,
+    owner,
+    name: spec.name,
+    createdAt: spec.createdAt,
+    sessionId: native.getSessionId(),
+    provider: spec.provider ?? "openai",
+    model: spec.model ?? "gpt-5.4",
+    thinking: spec.thinking ?? "medium",
+  });
+  if (spec.live === true) {
+    write(path.join(dir, "actor.lock", "process.json"), identity);
+  }
+  if (spec.result !== undefined) {
+    write(path.join(dir, "result.json"), { id: spec.id, owner, ...spec.result });
+  }
+  if (spec.escalation !== undefined) {
+    write(path.join(dir, "escalation.json"), {
+      id: `esc-${spec.id}`,
+      runId: spec.id,
+      owner,
+      at: spec.createdAt + 1000,
+      pauseNumber: 1,
+      kind: "skeptic",
+      summary: spec.escalation.summary,
+      changedFiles: [...spec.escalation.changedFiles],
+      diffExcerpt: "+lock()",
+      diffDigest: `digest-${spec.id}`,
+      since: "launch",
+    });
+  }
+}
+
+function populateWorkbenchRuns(root: string, base: string, owner: string): void {
+  const identity = { ...ownIdentity(), token: "workbench-actor" };
+  const now = Date.now();
+  const w1Messages: (string | AssistantMessage)[] = [];
+  for (let i = 0; i < 20; i++) {
+    const tag = `ANCHOR_${String(i).padStart(2, "0")}`;
+    w1Messages.push(`${tag}\n${`${tag} history row `.repeat(8)}`);
+  }
+  w1Messages.push(
+    fauxAssistantMessage([
+      fauxThinking("SECRET_THOUGHT_01 deep reasoning block"),
+      fauxText(`VISIBLE_ANSWER_01\n${"ANSWER_BODY_01 ".repeat(12)}`),
+    ]),
+  );
+  for (let i = 21; i < 36; i++) {
+    const tag = `ANCHOR_${String(i).padStart(2, "0")}`;
+    w1Messages.push(`${tag}\n${`${tag} trailing row `.repeat(8)}`);
+  }
+  w1Messages.push("W01_TAIL");
+  publishWorkbenchRun({
+    root,
+    base,
+    owner,
+    identity,
+    spec: {
+      id: "wb-worker-01",
+      name: "worker-01",
+      createdAt: now - 10_000,
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      thinking: "high",
+      live: true,
+      messages: w1Messages,
+    },
+  });
+  publishWorkbenchRun({
+    root,
+    base,
+    owner,
+    identity,
+    spec: {
+      id: "wb-worker-02",
+      name: "worker-02",
+      createdAt: now - 11_000,
+      provider: "openai",
+      model: "gpt-5.4",
+      thinking: "xhigh",
+      live: true,
+      escalation: { summary: "Review payment lock", changedFiles: ["pay.ts"] },
+      messages: [
+        fauxAssistantMessage([
+          fauxThinking("SECRET_THOUGHT_02 paused reasoning"),
+          fauxText("W02_MARKER"),
+        ]),
+      ],
+    },
+  });
+  for (let index = 3; index <= 17; index++) {
+    const num = String(index).padStart(2, "0");
+    publishWorkbenchRun({
+      root,
+      base,
+      owner,
+      identity,
+      spec: {
+        id: `wb-worker-${num}`,
+        name: `worker-${num}`,
+        createdAt: now - (10_000 + index * 1000),
+        provider: "google",
+        model: "gemini-4",
+        thinking: "low",
+        live: true,
+        messages: [`W${num}_MARKER`],
+      },
+    });
+  }
+  publishWorkbenchRun({
+    root,
+    base,
+    owner,
+    identity,
+    spec: {
+      id: "wb-done-run",
+      name: "done-run",
+      createdAt: now - 50_000,
+      provider: "anthropic",
+      model: "claude-sonnet-4",
+      thinking: "medium",
+      result: { status: "completed", endedAt: now - 30_000 },
+      messages: ["DONE_TRANSCRIPT"],
+    },
+  });
+  publishWorkbenchRun({
+    root,
+    base,
+    owner,
+    identity,
+    spec: {
+      id: "wb-fail-run",
+      name: "fail-run",
+      createdAt: now - 45_000,
+      provider: "openai",
+      model: "gpt-5.4",
+      thinking: "high",
+      result: { status: "failed", endedAt: now - 25_000, error: "Exit code 1" },
+      messages: ["FAIL_TRANSCRIPT"],
+    },
+  });
+  publishWorkbenchRun({
+    root,
+    base,
+    owner,
+    identity,
+    spec: {
+      id: "wb-stop-run",
+      name: "stop-run",
+      createdAt: now - 40_000,
+      provider: "google",
+      model: "gemini-4",
+      thinking: "low",
+      result: { status: "stopped", endedAt: now - 20_000 },
+      messages: ["STOP_TRANSCRIPT"],
+    },
+  });
+}
+
+async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
+  const { terminal, shown, lines } = fx;
+  for (const [width, height, expectedDivider] of [
+    [150, 32, "│"],
+    [94, 32, "── Roster ──"],
+    [58, 32, "── Roster ──"],
+  ] as const) {
+    terminal.setSize(width, height);
+    await until(
+      () =>
+        visibleWidth(lines()[0] ?? "") === width &&
+        shown().includes("worker-02") &&
+        shown().includes("W02_MARKER") &&
+        shown().includes(expectedDivider),
+      `simultaneous overview + live inspector mounts at ${width}x${height}`,
+      shown,
+    );
+    assert.match(shown(), /\bhigh\b/, `worker-01 high thinking badge surfaces at width ${width}`);
+    assert.match(shown(), /\bxhigh\b/, `worker-02 xhigh thinking badge surfaces at width ${width}`);
+    assert.match(shown(), /paused: reviewer flag #1/, `pause metadata surfaces at width ${width}`);
+  }
+  terminal.setSize(150, 32);
+  await until(
+    () =>
+      shown().includes("anthropic/claude-sonnet-4") &&
+      shown().includes("openai/gpt-5.4") &&
+      shown().includes("Review payment lock"),
+    "wide split roster and banner surface provider/model, thinking, and pause metadata",
+    shown,
+  );
+  // Direct in-place cycling in inspector (←/→) and anywhere ([/]) with zero modal round-trips.
+  terminal.send("\r");
+  await until(() => shown().includes("tab list"), "Enter focuses inspector pane", shown);
+  terminal.send("\x1b[C");
+  await until(
+    () => shown().includes("W01_TAIL") && shown().includes("tab list"),
+    "→ cycles directly to worker-01 without leaving inspector",
+    shown,
+  );
+  terminal.send("\x1b[D");
+  await until(
+    () => shown().includes("W02_MARKER") && shown().includes("tab list"),
+    "← cycles back to worker-02 without leaving inspector",
+    shown,
+  );
+  terminal.send("]");
+  await until(() => shown().includes("W01_TAIL"), "] cycles forward from inspector", shown);
+  terminal.send("\t");
+  await until(() => shown().includes("enter read"), "Tab focuses roster", shown);
+  terminal.send("]");
+  await until(() => shown().includes("W03_MARKER"), "] cycles forward from roster", shown);
+  terminal.send("[");
+  await until(() => shown().includes("W01_TAIL"), "[ cycles backward from roster", shown);
+  // `a` jumps directly to paused worker-02 and then failed fail-run.
+  terminal.send("a");
+  await until(
+    () => shown().includes("W02_MARKER") && shown().includes("paused: reviewer flag #1"),
+    "a jumps directly to paused child",
+    shown,
+  );
+  terminal.send("a");
+  await until(
+    () =>
+      shown().includes("FAIL_TRANSCRIPT") &&
+      shown().includes("Failed · end of transcript") &&
+      shown().includes("◉ Attention"),
+    "second a jumps directly to failed child on Attention tab",
+    shown,
+  );
+  assert.doesNotMatch(shown(), /Following live/, "failed run never claims Following live");
+  terminal.send("a");
+  await until(() => shown().includes("W02_MARKER"), "a cycles back to paused worker-02", shown);
+}
+
+async function verifyPagingAndLru(fx: WorkbenchFixture): Promise<void> {
+  const { terminal, screen, shown, lines, overlayRoot } = fx;
+  terminal.send("1");
+  await until(() => shown().includes("◉ Active"), "return to Active tab", shown);
+  terminal.setSize(120, 18);
+  await until(() => visibleWidth(lines()[0] ?? "") === 120, "resize to 120x18 for roster paging");
+  if (shown().includes("tab list")) {
+    terminal.send("\t");
+    await until(() => shown().includes("enter read"), "focus roster before PgDn", shown);
+  }
+  const rosterScroll = () =>
+    components(overlayRoot()).find(
+      (component): component is ScrollView =>
+        component instanceof ScrollView &&
+        !components(component).some(observesNativeProgress) &&
+        component.viewportHeight > 0,
+    );
+  const beforeTop = rosterScroll()?.scrollTop ?? 0;
+  const beforeSelected = lines()
+    .slice(1)
+    .find((line) => line.includes("◉ "));
+  terminal.send("\x1b[6~");
+  await until(() => {
+    const scroll = rosterScroll();
+    const afterSelected = lines()
+      .slice(1)
+      .find((line) => line.includes("◉ "));
+    return (
+      scroll !== undefined &&
+      scroll.scrollTop > beforeTop &&
+      afterSelected !== undefined &&
+      afterSelected !== beforeSelected
+    );
+  }, "PgDn moves roster selection and viewport together");
+  const pagedTop = rosterScroll()?.scrollTop ?? 0;
+  terminal.send("\x1b[5~");
+  await until(() => {
+    const scroll = rosterScroll();
+    return scroll !== undefined && scroll.scrollTop < pagedTop;
+  }, "PgUp moves roster selection and viewport back up together");
+  // Visit 5 other children after freezing worker-01 deep in history to prove the 16-entry LRU.
+  terminal.setSize(150, 32);
+  terminal.send("g");
+  await until(() => shown().includes("W02_MARKER"), "g jumps to top of roster", shown);
+  terminal.click(screen, "worker-01");
+  await until(() => shown().includes("W01_TAIL"), "select worker-01", shown);
+  terminal.send("\r");
+  await until(() => shown().includes("tab list"), "focus worker-01 inspector", shown);
+  for (let step = 0; step < 12 && !shown().includes("ANCHOR_15"); step++) {
+    terminal.send("\x1b[5~");
+    await delay(40);
+  }
+  await until(
+    () => /ANCHOR_\d+/.test(shown()) && shown().includes("Reading earlier"),
+    "worker-01 freezes on earlier history anchor",
+    shown,
+  );
+  const frozenAnchor = shown().match(/ANCHOR_\d+/)?.[0];
+  assertDefined(frozenAnchor);
+  for (const [name, marker] of [
+    ["worker-02", "W02_MARKER"],
+    ["worker-03", "W03_MARKER"],
+    ["worker-04", "W04_MARKER"],
+    ["worker-05", "W05_MARKER"],
+    ["worker-06", "W06_MARKER"],
+  ] as const) {
+    terminal.click(screen, name);
+    await until(() => shown().includes(marker), `hydrate ${name} into reading LRU`, shown);
+  }
+  terminal.click(screen, "worker-01");
+  await until(
+    () => shown().includes(frozenAnchor) && shown().includes("Reading earlier"),
+    "16-entry LRU retains worker-01 frozen history anchor after visiting 5 other children",
+    shown,
+  );
+}
+
+async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
+  const { terminal, screen, shown } = fx;
+  // Filter tabs via Shift+Tab and clicks.
+  terminal.send("\x1b[Z");
+  await until(() => shown().includes("◉ Attention 2"), "⇧Tab switches Active → Attention", shown);
+  terminal.send("\x1b[Z");
+  await until(() => shown().includes("◉ All 20"), "⇧Tab switches Attention → All", shown);
+  terminal.click(screen, "▾ Active");
+  await until(
+    () => shown().includes("▸ Active") && shown().includes("done-run"),
+    "collapsing Active group on All exposes completed and settled runs",
+    shown,
+  );
+  terminal.click(screen, "Active 17");
+  await until(
+    () => shown().includes("◉ Active 17") && !shown().includes("done-run"),
+    "clicking Active tab hides completed runs",
+    shown,
+  );
+  terminal.click(screen, "All 20");
+  await until(
+    () => shown().includes("◉ All 20") && shown().includes("done-run"),
+    "clicking All tab restores completed runs",
+    shown,
+  );
+  terminal.click(screen, "▸ Active");
+  await until(() => shown().includes("▾ Active"), "re-expanding Active group on All", shown);
+  // Live `/` multi-token search + truthful settled terminal strips (Completed, Failed, Cancelled).
+  terminal.send("/");
+  await until(() => shown().includes("enter apply"), "/ opens inline live search", shown);
+  terminal.send("done");
+  await until(
+    () => shown().includes("done-run") && !shown().includes("worker-01"),
+    "live search narrows roster to done-run",
+    shown,
+  );
+  terminal.send("\r");
+  await until(
+    () =>
+      shown().includes("[/done]") &&
+      shown().includes("DONE_TRANSCRIPT") &&
+      shown().includes("Completed · end of transcript"),
+    "applying search opens completed run with truthful Completed strip",
+    shown,
+  );
+  assert.doesNotMatch(shown(), /Following live/, "completed run never claims Following live");
+  terminal.send("\x1b");
+  await until(() => shown().includes("[/]"), "Esc clears active search filter", shown);
+  terminal.click(screen, "▾ Active");
+  await until(() => shown().includes("stop-run"), "reveal settled stop-run on All tab", shown);
+  terminal.click(screen, "stop-run");
+  await until(
+    () => shown().includes("STOP_TRANSCRIPT") && shown().includes("Cancelled · end of transcript"),
+    "stopped run displays truthful Cancelled · end of transcript strip",
+    shown,
+  );
+  assert.doesNotMatch(shown(), /Following live/, "stopped run never claims Following live");
+  terminal.click(screen, "▸ Active");
+  await until(() => shown().includes("▾ Active"), "restore Active group on All tab", shown);
+}
+
+async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<void> {
+  const { terminal, screen, shown, lines } = fx;
+  terminal.send("1");
+  await until(() => shown().includes("◉ Active 17"), "return to Active tab", shown);
+  terminal.click(screen, "worker-02");
+  await until(
+    () => shown().includes("SECRET_THOUGHT_02") && shown().includes("W02_MARKER"),
+    "worker-02 initially renders thinking block",
+    shown,
+  );
+  terminal.click(screen, "worker-01");
+  await until(() => shown().includes("Reading earlier"), "return to frozen worker-01", shown);
+  if (shown().includes("enter read")) {
+    terminal.send("\r");
+    await until(() => shown().includes("tab list"), "focus worker-01 inspector", shown);
+  }
+  for (let step = 0; step < 12 && !shown().includes("VISIBLE_ANSWER_01"); step++) {
+    terminal.send("\x1b[6~");
+    await delay(40);
+  }
+  for (let step = 0; step < 6 && !shown().includes("SECRET_THOUGHT_01"); step++) {
+    terminal.send("\x1b[A");
+    await delay(20);
+  }
+  await until(
+    () =>
+      shown().includes("SECRET_THOUGHT_01") &&
+      shown().includes("VISIBLE_ANSWER_01") &&
+      shown().includes("Reading earlier"),
+    "worker-01 is frozen on entry with thinking block",
+    shown,
+  );
+  // Ctrl+T hides thinking across active + cached readings while preserving scroll anchors.
+  terminal.send("\x14");
+  await until(
+    () =>
+      !shown().includes("SECRET_THOUGHT_01") &&
+      shown().includes("VISIBLE_ANSWER_01") &&
+      shown().includes("Reading earlier"),
+    "Ctrl+T hides thinking live while keeping worker-01 scroll anchor",
+    shown,
+  );
+  terminal.click(screen, "worker-02");
+  await until(
+    () => shown().includes("W02_MARKER") && !shown().includes("SECRET_THOUGHT_02"),
+    "Ctrl+T also updated cached worker-02 reading",
+    shown,
+  );
+  terminal.click(screen, "worker-01");
+  await until(
+    () =>
+      shown().includes("VISIBLE_ANSWER_01") &&
+      shown().includes("Reading earlier") &&
+      !shown().includes("SECRET_THOUGHT_01"),
+    "returning to worker-01 keeps hidden thinking and frozen anchor",
+    shown,
+  );
+  terminal.send("\x14");
+  await until(
+    () => shown().includes("SECRET_THOUGHT_01") && shown().includes("VISIBLE_ANSWER_01"),
+    "second Ctrl+T restores thinking while keeping anchor",
+    shown,
+  );
+  // Details drawer (i / Ctrl+P) does not hijack End / Follow strip.
+  terminal.send("i");
+  await until(
+    () => shown().includes("Identity & Lineage") && shown().includes("Reading earlier"),
+    "i opens Details drawer while preserving follow strip",
+    shown,
+  );
+  terminal.send("\x1b[F");
+  await until(
+    () =>
+      shown().includes("Following live") &&
+      shown().includes("W01_TAIL") &&
+      shown().includes("Identity & Lineage"),
+    "End resumes live following without being hijacked by Details drawer",
+    shown,
+  );
+  terminal.send("\x10");
+  await until(() => !shown().includes("Identity & Lineage"), "Ctrl+P closes Details drawer", shown);
+  // Full-row trailing whitespace click, clickable group header, inspector header, and footer hints.
+  const worker3Row = lines().findIndex((line) => line.includes("worker-03"));
+  assert.ok(worker3Row >= 0, "worker-03 row is visible in wide roster");
+  const dividerX = (lines()[worker3Row] ?? "").indexOf("│");
+  assert.ok(dividerX > 10, "wide vertical divider locates trailing column of roster row");
+  terminal.clickAt(dividerX - 2, worker3Row);
+  await until(
+    () => shown().includes("W03_MARKER"),
+    "clicking trailing padded whitespace of roster row selects child",
+    shown,
+  );
+  terminal.click(screen, "▾ Running");
+  await until(
+    () => shown().includes("▸ Running"),
+    "clicking group header collapses Running group",
+    shown,
+  );
+  terminal.click(screen, "▸ Running");
+  await until(
+    () => shown().includes("▾ Running"),
+    "clicking collapsed group header expands Running group",
+    shown,
+  );
+  terminal.click(screen, "i details");
+  await until(
+    () => shown().includes("Identity & Lineage"),
+    "clickable footer opens details",
+    shown,
+  );
+  terminal.click(screen, "▾ details");
+  await until(
+    () => !shown().includes("Identity & Lineage"),
+    "clickable inspector header closes details",
+    shown,
+  );
+  // Clean 4-layer Esc precedence: drawer → zoom → search → close.
+  terminal.send("/");
+  terminal.send("worker-01");
+  terminal.send("\r");
+  await until(() => shown().includes("[/worker-01]"), "search applied before Esc chain", shown);
+  terminal.send("\r");
+  await until(() => shown().includes("tab list"), "focus inspector before zoom", shown);
+  terminal.send("z");
+  await until(() => shown().includes("▾ split"), "z zooms inspector", shown);
+  terminal.send("i");
+  await until(() => shown().includes("Identity & Lineage"), "i opens drawer over zoom", shown);
+  terminal.send("\x1b");
+  await until(
+    () => !shown().includes("Identity & Lineage") && shown().includes("▾ split"),
+    "Esc #1 closes Details drawer first",
+    shown,
+  );
+  terminal.send("\x1b");
+  await until(
+    () => shown().includes("▸ full") && shown().includes("[/worker-01]"),
+    "Esc #2 exits zoom second",
+    shown,
+  );
+  terminal.send("\x1b");
+  await until(
+    () => shown().includes("[/]") && shown().includes("Agents · read-only"),
+    "Esc #3 clears search query third",
+    shown,
+  );
+  terminal.send("\x1b");
+  await until(() => !shown().includes("Agents · read-only"), "Esc #4 closes workbench last", shown);
+}
+
+nodeTest(
+  "live split workbench supports responsive simultaneous panes, direct cycling, attention jump, paging, 16-entry LRU, filters, search, details/Esc precedence, live thinking toggle and mouse targets",
+  { timeout: 30000 },
+  async (t) => {
+    const sdkRoot = nativeSdkRoot(process.env.PI_SINGLE_AGENT_TEST_SDK);
+    const root = fs.mkdtempSync(path.join(process.env.HOME ?? "", "observer-workbench-"));
+    const agentDir = path.join(root, "agent");
+    fs.mkdirSync(agentDir, { recursive: true });
+    const prior = {
+      PI_PACKAGE_DIR: process.env.PI_PACKAGE_DIR,
+      PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    };
+    process.env.PI_PACKAGE_DIR = sdkRoot;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    const manager = sdk.SessionManager.create(root, path.join(root, "sessions"));
+    const owner = manager.getSessionId();
+    const base = path.join(agentDir, "sessions/agent-runs", owner);
+    populateWorkbenchRuns(root, base, owner);
+
+    const models = await sdk.ModelRuntime.create({
+      credentials: new InMemoryCredentialStore(),
+      modelsPath: null,
+      refreshOnCreate: false,
+    });
+    const faux = fauxProvider({
+      provider: "observe-workbench",
+      models: [{ id: "native-observe" }],
+    });
+    models.registerNativeProvider(faux.provider);
+    let view: TUI | undefined;
+    let observer: Observer | undefined;
+    const services = await sdk.createAgentSessionServices({
+      cwd: root,
+      agentDir,
+      modelRuntime: models,
+      settingsManager: sdk.SettingsManager.inMemory(observerSettings),
+      resourceLoaderOptions: {
+        noExtensions: true,
+        noSkills: true,
+        noContextFiles: true,
+        noThemes: true,
+        noPromptTemplates: true,
+        extensionFactories: [
+          (pi) => {
+            registerAgentsCommand(pi, () => observer);
+            pi.on("session_start", (_event, ctx) => {
+              observer = new Observer(ctx, base, () => undefined);
+              observer.scan();
+              ctx.ui.setWidget("test-workbench-screen", (tui) => {
+                view = tui;
+                return new Container();
+              });
+            });
+            pi.on("session_shutdown", () => observer?.dispose());
+          },
+        ],
+      },
+    });
+    const runtime = await sdk.createAgentSessionRuntime(
+      async ({ sessionManager }) => ({
+        ...(await sdk.createAgentSessionFromServices({
+          services,
+          sessionManager,
+          model: faux.getModel(),
+        })),
+        services,
+        diagnostics: services.diagnostics,
+      }),
+      { cwd: root, agentDir, sessionManager: manager },
+    );
+    const terminal = new CaptureTerminal();
+    const mode = new sdk.InteractiveMode(runtime, {
+      terminal,
+      tuiMode: "fullscreen",
+      initialThemeSetting: "dark",
+    });
+    const overlays = spy(TuiAltScreen.prototype, "showOverlay");
+    t.after(async () => {
+      overlays.restore();
+      try {
+        await runtime.dispose();
+      } finally {
+        await Promise.try(mode.stop.bind(mode));
+        restoreEnvironment(prior);
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+    await mode.init();
+    assert.ok(view instanceof TuiAltScreen);
+    const screen = view;
+    const lines = () => screen.getScreenLines().map(stripTerminalSequences);
+    const shown = () => lines().join("\n");
+    await until(() => shown().includes("Agents: 17 active"), "initial workbench scan ready", shown);
+    const openCommand = mode.getUserInput().then((text) => runtime.session.prompt(text));
+    terminal.send("/agents");
+    terminal.send("\r");
+    await until(
+      () => shown().includes("Agents · read-only") && shown().includes("W02_MARKER"),
+      "live split workbench opens on Active tab with paused worker-02 selected",
+      shown,
+    );
+    const fx: WorkbenchFixture = {
+      terminal,
+      screen,
+      shown,
+      lines,
+      overlayRoot: () => {
+        const call = overlays.lastCall;
+        assertDefined(call);
+        return call.args[0];
+      },
+    };
+    await verifyResponsiveAndCycling(fx);
+    await verifyPagingAndLru(fx);
+    await verifyTabsSearchAndSettled(fx);
+    await verifyDetailsEscThinkingAndMouse(fx);
+    await openCommand;
+    assert.equal(runtime.session.isStreaming, false, "workbench navigation never wakes a model");
   },
 );

@@ -29,6 +29,8 @@ const activitySchema = obj(
   {
     phase: str(),
     tools: arr(str()),
+    running: opt(int({ minimum: 0 })),
+    provider: opt(str()),
     model: opt(str()),
     thinking: opt(str()),
   },
@@ -91,6 +93,13 @@ const frameSchema = union([
   ),
 ]);
 const frameValidator = compile(frameSchema);
+export interface ActivityDetail {
+  readonly text: string;
+  readonly running: number;
+  readonly provider?: string | undefined;
+  readonly model?: string | undefined;
+  readonly thinking?: string | undefined;
+}
 export interface ViewedBlock {
   type: "text" | "thinking" | "toolCall";
   text?: string;
@@ -139,11 +148,27 @@ export class ObservationChannel {
   get connecting(): boolean {
     return this.phase.kind === "connecting";
   }
+  private activeClient(): ObservationClient | undefined {
+    if (this.phase.kind === "connecting" && !this.phase.client.closed) {
+      return this.phase.client;
+    }
+    if (this.phase.kind === "current" && this.phase.client.connected) {
+      return this.phase.client;
+    }
+    return undefined;
+  }
+  isActive(target?: { readonly rootId: string; readonly sessionId: string }): boolean {
+    const active = this.activeClient();
+    if (active === undefined) {
+      return false;
+    }
+    return target === undefined || active.matchesSession(target.rootId, target.sessionId);
+  }
   private retain(client: ObservationClient | undefined): void {
     this.phase = client === undefined ? { kind: "empty" } : { kind: "current", client };
   }
   connect(identity: ObservationIdentity): void {
-    if (this.connecting || this.current?.connected === true) {
+    if (this.isActive()) {
       return;
     }
     const client = new ObservationClient(identity, "detail", () => {
@@ -180,6 +205,7 @@ export class ObservationChannel {
 /** A selected read-only peer. Destruction closes its own socket, never native execution. */
 export class ObservationClient {
   activity = "Connecting";
+  activityDetail?: ActivityDetail | undefined;
   model = "";
   thinking = "";
   private phase: "connecting" | "awaiting-baseline" | "ready" | "closing" | "closed" = "connecting";
@@ -248,6 +274,9 @@ export class ObservationClient {
   get closed(): boolean {
     return this.phase === "closing" || this.phase === "closed";
   }
+  matchesSession(rootId: string, sessionId: string): boolean {
+    return this.identity.rootId === rootId && this.identity.sessionId === sessionId;
+  }
   private receive(value: unknown): void {
     if (this.closed) {
       return;
@@ -261,12 +290,23 @@ export class ObservationClient {
       this.delta(value);
     }
     if (value.t !== "delta") {
-      this.activity = [value.activity.phase, ...value.activity.tools].join(" · ");
-      this.model = value.activity.model ?? this.model;
-      this.thinking = value.activity.thinking ?? this.thinking;
+      this.applyActivity(value.activity);
     }
     this.revision++;
     this.changed();
+  }
+  private applyActivity(activity: Static<typeof activitySchema>): void {
+    const text = [activity.phase, ...activity.tools].join(" · ");
+    this.activity = text;
+    this.model = activity.model ?? this.model;
+    this.thinking = activity.thinking ?? this.thinking;
+    this.activityDetail = {
+      text,
+      running: activity.running ?? activity.tools.length,
+      ...(activity.provider !== undefined ? { provider: activity.provider } : {}),
+      ...(activity.model !== undefined ? { model: activity.model } : {}),
+      ...(activity.thinking !== undefined ? { thinking: activity.thinking } : {}),
+    };
   }
   private baseline(value: Extract<Static<typeof frameSchema>, { t: "snapshot" }>): void {
     const { token, rootId, sessionId } = this.identity;

@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from "node:util";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { Component, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { isRecord } from "../shared/unknown.ts";
@@ -8,6 +9,7 @@ import {
   Container,
   Text,
   ToolExecutionComponent,
+  truncateToWidth,
   createBashToolDefinition,
   createEditToolDefinition,
   createFindToolDefinition,
@@ -137,6 +139,22 @@ type CardDisplay =
       readonly pages: number;
       readonly tool: InstanceType<typeof ToolExecutionComponent> | undefined;
     };
+function firstHeaderLine(lines: readonly string[]): number {
+  const index = lines.findIndex((line) => stripVTControlCharacters(line).trim().length > 0);
+  return index >= 0 ? index : 0;
+}
+
+function prefixSelectedTool(contentLines: readonly string[], width: number): readonly string[] {
+  if (contentLines.length === 0 || width <= 0) {
+    return contentLines;
+  }
+  const index = firstHeaderLine(contentLines);
+  const target = contentLines[index] ?? "";
+  const updated =
+    width >= 3 ? truncateToWidth(`◉ ${target}`, width, "") : truncateToWidth(target, width, "");
+  return contentLines.map((line, i) => (i === index ? updated : line));
+}
+
 type CardContent = CardDisplay | { readonly kind: "unavailable"; readonly previous: CardDisplay };
 
 export class Card implements Component {
@@ -358,10 +376,12 @@ export class Card implements Component {
   }
   render(width: number): readonly string[] {
     if (this.cache?.width !== width) {
-      const lines = [...this.content.render(width), ...this.footer.render(width)];
-      if (this.selected && this.tool && lines.length > 0) {
-        lines[0] = "> Selected tool".slice(0, width);
-      }
+      const contentLines = this.content.render(width);
+      const renderedContent =
+        this.selected && this.tool && contentLines.length > 0
+          ? prefixSelectedTool(contentLines, width)
+          : contentLines;
+      const lines = [...renderedContent, ...this.footer.render(width)];
       this.cache = { width, lines };
     }
     return this.cache.lines;
@@ -376,6 +396,13 @@ export class Card implements Component {
       live.blocks.length === content.length &&
       content.every((block, index) => live.blocks[index] === block)
     );
+  }
+  setHideThinking(hide: boolean): void {
+    const display = this.display;
+    if (display.kind === "live" && display.preview.kind === "assistant") {
+      display.preview.component.setHideThinkingBlock(hide);
+      this.cache = undefined;
+    }
   }
   toggle(): void {
     const tool = this.tool;
