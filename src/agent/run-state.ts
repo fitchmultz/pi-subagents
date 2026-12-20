@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
+  commandSchema,
   escalationResolutionSchema,
   resultSchema,
   successorSchema,
@@ -99,6 +100,14 @@ export function runCommandFenced(base: string, id: string): boolean {
 export function runAdmission(base: string, launch: Launch, load = readAdmission): Admission {
   const admission = load(path.join(conversation(base, launch), "admissions", `${launch.id}.json`));
   return admission?.id === launch.id && admission.action === "run" ? "admitted" : "pending";
+}
+
+export function hasQueuedRun(base: string, launch: Launch): boolean {
+  const command = read(
+    path.join(conversation(base, launch), "commands", `${launch.id}.json`),
+    commandSchema,
+  );
+  return command?.id === launch.id && command.runId === launch.id && command.action === "run";
 }
 
 /** A failed startup can settle without ever adopting the new project. */

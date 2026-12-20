@@ -2,27 +2,22 @@ import * as path from "node:path";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import { errorMessage } from "../shared/unknown.ts";
 import { actorKey } from "./actor-spawn.ts";
-import { notifications } from "./notifications.ts";
+import { notifications, type ActorObservation } from "./notifications.ts";
 import { observeAlive, type ActorIdentity } from "./process.ts";
 import type { Launch } from "./contracts.ts";
-import { conversation, runDirectory } from "./storage.ts";
-import { DirectoryWatch, pathStamp, type WatchState } from "./wake.ts";
+import { runDirectory } from "./storage.ts";
+import { DirectoryWatch, type WatchState } from "./wake.ts";
 
 /** The observer follows active run metadata, not every entry below the owner directory. */
-export function observerInputs(base: string, unfinished: readonly Launch[]): ReadonlySet<string> {
+export function observerInputs(base: string, active: readonly Launch[]): ReadonlySet<string> {
   const files = new Set<string>();
-  for (const launch of unfinished) {
+  for (const launch of active) {
     const run = runDirectory(base, launch.id);
     files.add(path.join(run, "successor.json"));
     files.add(path.join(run, "escalation.json"));
     files.add(path.join(run, "escalation-resolution.json"));
     files.add(path.join(run, "telemetry.json"));
     files.add(path.join(run, "waiting.json"));
-    const lock = path.join(conversation(base, launch), "actor.lock");
-    files.add(lock);
-    if (pathStamp(lock) !== "") {
-      files.add(path.join(lock, "process.json"));
-    }
   }
   return files;
 }
@@ -33,7 +28,7 @@ export class CompletionWatches {
   private files: ReadonlySet<string> = new Set();
   private remoteActors: readonly ActorIdentity[] = [];
   private checking: readonly ActorIdentity[] | undefined;
-  private observedExits = new Map<string, number>();
+  private observedActors = new Map<string, ActorObservation>();
   private readonly reporter: BackgroundReporter;
   private readonly wake: () => void;
   constructor(reporter: BackgroundReporter, wake: () => void) {
@@ -46,15 +41,14 @@ export class CompletionWatches {
     base: string,
     owner: string,
   ): ReturnType<typeof notifications> {
-    const result = notifications(source, base, owner, this.observedExits);
+    const result = notifications(source, base, owner, this.observedActors);
     if (result.outcome.kind === "complete") {
       // A missing result still needs its proof on the next scan. A real result,
       // successor, or removed claim no longer does.
-      this.observedExits = result.retainedExits;
+      this.observedActors = result.retainedActors;
     }
-    const first = this.remoteActors.length === 0;
     this.remoteActors = result.remoteActors;
-    if (first) {
+    if (this.remoteActors.some((claim) => !this.observedActors.has(actorKey(claim)))) {
       this.checkRemoteActors();
     }
     return result;
@@ -75,8 +69,10 @@ export class CompletionWatches {
         }
         this.checking = undefined;
         actors.forEach((claim, index) => {
-          if (live[index] === false) {
-            this.observedExits.set(actorKey(claim), Date.now());
+          const key = actorKey(claim);
+          const alive = live[index];
+          if (alive === false || (alive === true && !this.observedActors.has(key))) {
+            this.observedActors.set(key, alive ? "live" : Date.now());
             this.wake();
           }
         });
@@ -84,7 +80,7 @@ export class CompletionWatches {
       () => {
         if (this.checking === actors) {
           this.checking = undefined;
-          this.wake();
+          // The recovery probe retries; a failed birth lookup is not a change.
         }
       },
     );
@@ -135,7 +131,7 @@ export class CompletionWatches {
   close(): void {
     this.remoteActors = [];
     this.checking = undefined;
-    this.observedExits.clear();
+    this.observedActors.clear();
     for (const [directory, watch] of this.watches) {
       watch.close();
       this.reporter.recover(`watch:${directory}`);

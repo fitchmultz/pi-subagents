@@ -1,5 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
@@ -7,30 +9,54 @@ import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import agents from "../../src/agent/index.ts";
-import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
+import { enqueue, ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { record, records, text } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 async function main(t: TestContext, ids: string[]) {
+  // A detached process has a real birth identity but no handle in the owner's actor registry.
+  const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+    detached: true,
+    stdio: ["pipe", "ignore", "ignore"],
+  });
+  const exited = once(child, "exit");
+  const reap = async () => {
+    child.stdin.end();
+    await exited;
+  };
+  t.after(reap);
+  await once(child, "spawn");
+  assert.ok(child.pid !== undefined);
+  const identity = ownIdentity(child.pid);
   const agentDir = getPiAgentDir();
   const sessionManager = SessionManager.inMemory(process.cwd());
   const owner = sessionManager.getSessionId();
   const base = ownerDirectory(agentDir, owner);
-  const launch = (id: string, age = 0) => {
-    const dir = runDirectory(base, id);
-    write(path.join(dir, "launch.json"), {
-      ...usageLaunch(path.join(dir, "child.jsonl")),
+  fs.mkdirSync(base, { recursive: true });
+  const claim = (rootId: string) => {
+    write(path.join(base, rootId, "actor.lock/process.json"), { ...identity, token: rootId });
+  };
+  const launch = (id: string, age = 0, rootId = id) => {
+    const run = {
+      ...usageLaunch(path.join(base, rootId, "child.jsonl")),
       owner,
       id,
-      rootId: id,
+      rootId,
+      ...(rootId === id ? {} : { predecessor: rootId }),
       name: `test ${id}`,
       createdAt: Date.now() - age * 1000,
-    });
-    return dir;
+    };
+    write(path.join(runDirectory(base, id), "launch.json"), run);
+    enqueue(base, run, { action: "run" });
+    claim(rootId);
+    return run;
   };
-  ids.forEach(launch);
+  ids.forEach((id, age) => {
+    launch(id, age);
+  });
   const native = await createNativeSessionFixture({
     cwd: process.cwd(),
     agentDir,
@@ -42,6 +68,7 @@ async function main(t: TestContext, ids: string[]) {
   const close = async () => {
     if (!closed) {
       closed = true;
+      await reap();
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
     }
   };
@@ -61,14 +88,33 @@ async function main(t: TestContext, ids: string[]) {
       endedAt: Date.now(),
     });
   };
-  return { session, owner, base, launch, finish, close, scan, faux, send, types };
+  return {
+    session,
+    owner,
+    base,
+    launch,
+    claim,
+    identity,
+    reap,
+    finish,
+    close,
+    scan,
+    faux,
+    send,
+    types,
+  };
 }
 
 async function timedMain(t: TestContext, ids: string[]) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timeout = t.mock.method(globalThis, "setTimeout");
+  const deadlines = () => timeout.mock.calls.filter(({ arguments: args }) => args[1] === 180_000);
   const fixture = await main(t, ids);
   await fixture.scan();
-  return fixture;
+  if (ids.length > 0) {
+    await t.waitFor(() => assert.equal(deadlines().length, 1), { interval: 5 });
+  }
+  return { ...fixture, deadlines };
 }
 
 function runsCall(id: string, args: Record<string, string | number>) {
@@ -76,6 +122,178 @@ function runsCall(id: string, args: Record<string, string | number>) {
     stopReason: "toolUse",
   });
 }
+
+for (const admitted of [false, true]) {
+  nodeTest(
+    `${admitted ? "admitted" : "unadmitted"} launch without an actor never wakes the main`,
+    async (t) => {
+      const { base, launch, scan, deadlines, types, faux } = await timedMain(t, []);
+      launch("missing");
+      fs.rmSync(path.join(base, "missing", "actor.lock"), { recursive: true });
+      if (admitted) {
+        write(path.join(base, "missing", "admissions/missing.json"), {
+          id: "missing",
+          action: "run",
+          at: Date.now(),
+        });
+      }
+      await scan();
+      t.mock.timers.tick(540_000);
+      assert.deepEqual(types(), []);
+      assert.equal(faux.state.callCount, 0);
+      assert.equal(deadlines().length, 0);
+    },
+  );
+}
+
+for (const state of ["exited", "resident"] as const) {
+  nodeTest(
+    `saved successor stays quiet when the root actor is ${state} without active work`,
+    async (t) => {
+      const { base, launch, finish, identity, reap, scan, session, deadlines, types, faux, send } =
+        await timedMain(t, []);
+      const scans = t.mock.method(CompletionWatches.prototype, "scan");
+      if (state === "exited") {
+        await reap();
+      }
+      launch("root");
+      finish("root");
+      const next = launch("next", 0, "root");
+      const dir = path.join(base, "root");
+      write(path.join(dir, "successor.json"), { id: "next" });
+      if (state === "exited") {
+        write(path.join(dir, "exit-root.json"), {
+          pid: identity.pid,
+          code: 0,
+          signal: null,
+          at: Date.now(),
+        });
+        write(path.join(dir, "stop-acknowledged.json"), { token: "root", at: Date.now() });
+      } else {
+        fs.rmSync(path.join(dir, "commands/next.json"));
+      }
+      faux.setResponses([fauxAssistantMessage("Noted.")]);
+      await scan();
+      await session.waitForIdle();
+      const result = scans.mock.calls.at(-1)?.result;
+      assert.ok(result);
+      assert.ok(result.awaitedRunIds.has("next"));
+      assert.equal(result.remoteActors.length, 0);
+      t.mock.timers.tick(540_000);
+      assert.deepEqual(types(), ["agent-completion"]);
+      assert.equal(faux.state.callCount, 1);
+      assert.equal(deadlines().length, 0);
+      if (state === "resident") {
+        enqueue(base, next, { action: "run" });
+        await scan();
+        await t.waitFor(() => assert.equal(deadlines().length, 1), { interval: 5 });
+        faux.setResponses([fauxAssistantMessage("Checked.")]);
+        t.mock.timers.tick(180_000);
+        await session.waitForIdle();
+        assert.deepEqual(types(), ["agent-completion", "agent-watchdog"]);
+        assert.match(text(send.mock.calls[1]?.arguments[0].content), /next "test next".*starting/u);
+      }
+    },
+  );
+}
+
+nodeTest(
+  "publishing a live claim arms a pending launch; remote death without a receipt disarms it",
+  async (t) => {
+    const { launch, base, claim, reap, scan, types, deadlines, faux } = await timedMain(t, []);
+    launch("boot");
+    fs.rmSync(path.join(base, "boot", "actor.lock"), { recursive: true });
+    await scan();
+    assert.equal(deadlines().length, 0);
+    claim("boot");
+    await t.waitFor(() => assert.equal(deadlines().length, 1), { interval: 5 });
+    await reap();
+    t.mock.timers.tick(540_000);
+    assert.deepEqual(types(), []);
+    assert.equal(faux.state.callCount, 0);
+  },
+);
+
+nodeTest(
+  "a reused remote PID without an exit receipt cannot arm an unadmitted run",
+  { skip: process.platform !== "darwin" && process.platform !== "linux" },
+  async (t) => {
+    const { launch, base, identity, scan, types, deadlines } = await timedMain(t, []);
+    const scans = t.mock.method(CompletionWatches.prototype, "scan");
+    launch("lost");
+    const file = path.join(base, "lost", "actor.lock/process.json");
+    const earlier =
+      process.platform === "linux"
+        ? identity.identity.replace(/\d+$/, (ticks) => String(BigInt(ticks) - 1n))
+        : identity.identity.replace(/\d{4} (\d+)$/, "2000 $1");
+    assert.notEqual(earlier, identity.identity);
+    write(file, { ...identity, identity: earlier, token: "lost" });
+    fs.utimesSync(file, 1, 1);
+    await scan();
+    await t.waitFor(
+      () => {
+        const result = scans.mock.calls.at(-1)?.result;
+        assert.ok(result);
+        assert.ok(result.awaitedRunIds.has("lost"));
+        assert.equal(result.remoteActors.length, 0);
+        assert.equal(
+          result.retainedActors.size,
+          1,
+          "the birth check proved the prior generation exited",
+        );
+      },
+      { interval: 5 },
+    );
+    t.mock.timers.tick(540_000);
+    assert.deepEqual(types(), []);
+    assert.equal(deadlines().length, 0);
+  },
+);
+
+nodeTest(
+  "only the live sibling appears in a check-in next to an exited unadmitted run",
+  async (t) => {
+    const { launch, base, identity, scan, types, session, send, faux } = await timedMain(t, [
+      "live",
+    ]);
+    launch("dead");
+    write(path.join(base, "dead", "exit-dead.json"), {
+      pid: identity.pid,
+      code: 0,
+      signal: null,
+      at: Date.now(),
+    });
+    await scan();
+    faux.setResponses([fauxAssistantMessage("Checked.")]);
+    t.mock.timers.tick(180_000);
+    await session.waitForIdle();
+    assert.deepEqual(types(), ["agent-watchdog"]);
+    const notice = send.mock.calls[0]?.arguments[0];
+    const details = record(notice?.details);
+    assert.equal(details.activeCount, 1);
+    assert.deepEqual(
+      records(details.runs).map((run) => run.id),
+      ["live"],
+    );
+    assert.doesNotMatch(text(notice?.content), /dead/u);
+  },
+);
+
+nodeTest("an admitted actor exit without a result delivers only the interruption", async (t) => {
+  const { base, reap, scan, session, types, send, faux } = await timedMain(t, ["running"]);
+  write(path.join(base, "running", "admissions/running.json"), {
+    id: "running",
+    action: "run",
+    at: Date.now(),
+  });
+  await reap();
+  faux.setResponses([fauxAssistantMessage("Noted.")]);
+  await scan();
+  await session.waitForIdle();
+  t.mock.timers.tick(540_000);
+  assert.deepEqual(types(), ["agent-completion"]);
+  assert.equal(record(send.mock.calls[0]?.arguments[0].details).status, "interrupted");
+});
 
 nodeTest(
   "idle main wakes once for the active roster, then re-arms for another three minutes",
@@ -342,7 +560,14 @@ nodeTest("overdue inspection cancels a deferred check and starts a fresh deadlin
 });
 
 nodeTest("short-prefix stop resets the resolved run deadline", async (t) => {
-  const { session, types, faux } = await timedMain(t, ["abcd1234-1111-4111-8111-111111111111"]);
+  const id = "abcd1234-1111-4111-8111-111111111111";
+  const { session, types, faux, identity, base } = await timedMain(t, [id]);
+  // A cooperative stop queues the command without killing the process before the new deadline.
+  write(path.join(base, id, "actor.lock/process.json"), {
+    ...identity,
+    identity: "unverified",
+    token: id,
+  });
   faux.setResponses([
     runsCall("stop", { action: "stop", id: "abcd1234" }),
     fauxAssistantMessage("Requested."),
@@ -363,6 +588,7 @@ nodeTest("only a main arms a single unref'd deadline; shutdown clears it", async
   const { scan, close } = await main(t, ["a", "b"]);
   await scan();
   const deadlines = () => timeout.mock.calls.filter(({ arguments: args }) => args[1] === 180_000);
+  await t.waitFor(() => assert.equal(deadlines().length, 1), { interval: 5 });
   const [armed] = deadlines();
   assert.ok(armed?.result);
   assert.equal(armed.result.hasRef(), false);

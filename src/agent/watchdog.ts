@@ -48,7 +48,7 @@ function line({ id, name, elapsed, turns, state }: ReturnType<typeof describe>):
   return [label, elapsed, count, state].filter(Boolean).join(" · ");
 }
 
-/** One deadline per unfinished child, one timer per attached native main. */
+/** One deadline per active child, one timer per attached native main. */
 export class ChildWatchdog {
   private readonly nextDueAt = new Map<string, number>();
   private readonly active = new Set<string>();
@@ -67,9 +67,9 @@ export class ChildWatchdog {
     return this.pendingTurnFlush;
   }
 
-  sync(unfinished: readonly Launch[], now: number, partial: boolean): void {
+  sync(active: readonly Launch[], now: number, partial: boolean): void {
     this.active.clear();
-    for (const { id } of unfinished) {
+    for (const { id } of active) {
       this.active.add(id);
       if (!this.nextDueAt.has(id)) {
         this.nextDueAt.set(id, now + WATCHDOG_INTERVAL_MS);
@@ -121,8 +121,8 @@ export class ChildWatchdog {
     this.scan();
   };
 
-  deliver(pi: ExtensionAPI, base: string, unfinished: readonly Launch[], now: number): void {
-    const runs = unfinished.map((launch) => describe(base, launch, this.reporter));
+  deliver(pi: ExtensionAPI, base: string, active: readonly Launch[], now: number): void {
+    const runs = active.map((launch) => describe(base, launch, this.reporter));
     const activeCount = runs.length;
     const overdueCount = runs.filter(
       ({ id }) => (this.nextDueAt.get(id) ?? Infinity) <= now,

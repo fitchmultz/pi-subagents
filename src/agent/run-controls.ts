@@ -3,13 +3,7 @@ import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { RunnerPreparation, type RunnerStandby } from "./actor-spawn.ts";
-import {
-  commandSchema,
-  type Attachment,
-  type Escalation,
-  type Launch,
-  type OverseerLaunch,
-} from "./contracts.ts";
+import type { Attachment, Escalation, Launch, OverseerLaunch } from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
 import { loadSDK, runtimeEntry } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
@@ -25,16 +19,14 @@ import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { serializeLocalOwnership } from "./ownership-lock.ts";
 import { awaitParkRestore } from "./parking.ts";
 import { ensureActor, inspectActorClaim, possiblyLive } from "./process.ts";
-import { continuationDecision, readRunState, runEscalation } from "./run-state.ts";
+import { continuationDecision, hasQueuedRun, readRunState, runEscalation } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
-  conversation,
   enqueue,
   inventoryReader,
   latest,
   launchAt,
   savedLaunch,
-  read,
   resolveRunId,
   runDirectory,
   RUN_ID_HELP,
@@ -214,11 +206,7 @@ async function retryContinuation(
 ): Promise<ToolReply> {
   const { base, shutdown, ctx } = ownerCtx;
   assertRetryOverridesUnchanged(ownerCtx, launch, input);
-  const command = read(
-    path.join(conversation(base, launch), "commands", `${launch.id}.json`),
-    commandSchema,
-  );
-  if (command?.id !== launch.id || command.runId !== launch.id || command.action !== "run") {
+  if (!hasQueuedRun(base, launch)) {
     throw new Error(
       `Run ${launch.id} is awaiting native admission but has no matching queued Run command. No retry was launched. Inspect with agent_runs inspect id=${launch.id} before delegating new work.`,
     );
