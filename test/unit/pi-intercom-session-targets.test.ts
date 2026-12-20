@@ -8,6 +8,7 @@ import path from "node:path";
 import {
   filterProjectSessions,
   formatSessionTarget,
+  readNativeGitHeadSnapshot,
   resolveSessionGitContext,
   resolveSessionProjectId,
   resolveSessionTarget,
@@ -128,6 +129,10 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
     const mainContext = await resolveSessionGitContext(path.join(repo, "src"));
     const branchContext = await resolveSessionGitContext(path.join(branchWorktree, "src"));
     const detachedContext = await resolveSessionGitContext(path.join(detachedWorktree, "src"));
+    assert.deepEqual(await readNativeGitHeadSnapshot(unrelated), {
+      headPath: null,
+      headContent: null,
+    });
     const nonGitContext = await resolveSessionGitContext(unrelated);
 
     assert.equal(mainContext.cwd, path.join(repo, "src"));

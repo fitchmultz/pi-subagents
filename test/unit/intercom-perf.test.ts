@@ -26,9 +26,7 @@ import { formatSendReceipt } from "../../src/pi-intercom/outbound-results.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
 import {
   nativePeerId,
-  parseNativeGitHead,
   readNativeGitHeadSnapshot,
-  resolveSessionGitContext,
   resolveSessionTarget,
 } from "../../src/pi-intercom/session-targets.ts";
 import { validateIntercomArguments } from "../../src/pi-intercom/tool-arguments.ts";
@@ -120,14 +118,23 @@ function initGitRepo(root: string, name: string, branch = "main"): string {
   return repo;
 }
 
-function installCountingWrapper(t: TestContext, dir: string, binary: string): () => number {
+function installCountingWrapper(
+  t: TestContext,
+  dir: string,
+  binary: string,
+  failOnce?: string,
+): () => number {
   const realBin = execFileSync("which", [binary], { encoding: "utf8" }).trim();
+  const failure =
+    failOnce === undefined
+      ? ""
+      : `if rm ${JSON.stringify(failOnce)} 2>/dev/null; then exit 1; fi\n`;
   const logFile = path.join(dir, `${binary}-calls.log`);
   const fakeBin = path.join(dir, `bin-${binary}`);
   fs.mkdirSync(fakeBin, { recursive: true });
   fs.writeFileSync(
     path.join(fakeBin, binary),
-    `#!/bin/sh\nprintf '1\\n' >> ${JSON.stringify(logFile)}\nexec ${JSON.stringify(realBin)} "$@"\n`,
+    `#!/bin/sh\nprintf '1\\n' >> ${JSON.stringify(logFile)}\n${failure}exec ${JSON.stringify(realBin)} "$@"\n`,
     { mode: 0o755 },
   );
   const previousPath = process.env.PATH;
@@ -143,6 +150,51 @@ function installCountingWrapper(t: TestContext, dir: string, binary: string): ()
     fs.existsSync(logFile)
       ? fs.readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean).length
       : 0;
+}
+
+async function connectGitSession(t: TestContext, repo: string) {
+  let piRef: ExtensionAPI | undefined;
+  const native = await createNativeSessionFixture({
+    cwd: repo,
+    agentDir: getPiAgentDir(),
+    configure: (pi) => {
+      piRef = pi;
+    },
+  });
+  t.after(() => native.dispose());
+  assert.ok(piRef);
+
+  const config = loadConfig();
+  const lifecycle = new IntercomLifecycle(piRef, config);
+  const reporter = new BackgroundReporter(() => lifecycle.live());
+  const connection = new IntercomConnection(
+    lifecycle,
+    config,
+    {
+      receipt: () => ({ error: "receipt_not_found" }),
+      incoming: async () => undefined,
+      parkedHistory: async () => undefined,
+      wake: async () => ({ status: "failed", reason: "unused" }),
+    },
+    reporter,
+  );
+  t.after(() => connection.shutdown());
+
+  const generation = lifecycle.start(native.context);
+  assert.equal(generation, 1);
+  connection.start(native.context, generation);
+  await waitFor(() => lifecycle.snapshot().connected, "eager registration");
+  const client = connection.active;
+  assert.ok(client);
+  const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
+  assert.ok(row);
+  const refresh = async () => {
+    connection.refreshGitContext({ force: false });
+    const pending = connection["gitRefresh"];
+    assert.ok(pending);
+    await pending.promise;
+  };
+  return { lifecycle, row, refresh };
 }
 
 nodeDescribe("Track 3 Intercom performance optimizations", () => {
@@ -509,79 +561,70 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
   });
 
   nodeIt(
-    "skips redundant git spawns on settled turns and detects branch changes natively from .git/HEAD",
+    "probes Git once on registration and branch switches, skipping unchanged HEAD refreshes",
     { skip: process.platform === "win32" },
     async (t) => {
       await startIsolatedBroker(t);
       const root = makeTempDir(t, "git-perf-");
       const repo = initGitRepo(root, "alpha", "main");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
       const gitCalls = installCountingWrapper(t, root, "git");
 
-      let piRef: ExtensionAPI | undefined;
-      const native = await createNativeSessionFixture({
-        cwd: repo,
-        agentDir: getPiAgentDir(),
-        configure: (pi) => {
-          piRef = pi;
-        },
-      });
-      t.after(() => native.dispose());
-      assert.ok(piRef);
-
-      const config = loadConfig();
-      const lifecycle = new IntercomLifecycle(piRef, config);
-      const reporter = new BackgroundReporter(() => lifecycle.live());
-      const connection = new IntercomConnection(
-        lifecycle,
-        config,
-        {
-          receipt: () => ({ error: "receipt_not_found" }),
-          incoming: async () => undefined,
-          parkedHistory: async () => undefined,
-          wake: async () => ({ status: "failed", reason: "unused" }),
-        },
-        reporter,
-      );
-      t.after(() => connection.shutdown());
-
-      const generation = lifecycle.start(native.context);
-      assert.equal(generation, 1);
-      connection.start(native.context, generation);
-      await waitFor(() => lifecycle.snapshot().connected, "eager registration");
-      const client = connection.active;
-      assert.ok(client);
-      const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
-      assert.ok(row);
+      const { lifecycle, row, refresh } = await connectGitSession(t, repo);
       assert.equal(row.gitBranch, "main");
       assert.equal(row.gitRepo, "alpha");
       assert.equal(row.projectId, lifecycle.gitContext?.projectId);
-      const spawnsAfterConnect = gitCalls();
-      assert.equal(spawnsAfterConnect, 0, "initial registration does not spawn git");
+      assert.equal(gitCalls(), 1, "initial registration");
       assert.equal(lifecycle.gitContext?.gitBranch, "main");
 
-      // Non-forced settled refreshes with unchanged .git/HEAD spawn 0 git subprocesses.
-      connection.refreshGitContext({ force: false });
-      connection.refreshGitContext({ force: false });
-      await delay(60);
-      assert.equal(gitCalls(), spawnsAfterConnect, "unchanged .git/HEAD spawns 0 git processes");
+      await refresh();
+      assert.equal(gitCalls(), 1, "unchanged HEAD");
 
-      // Switching branch in .git/HEAD updates gitBranch natively with 0 git subprocesses!
-      fs.writeFileSync(path.join(repo, ".git", "HEAD"), "ref: refs/heads/feat/native-head\n");
-      connection.refreshGitContext({ force: false });
-      await waitFor(
-        () => lifecycle.gitContext?.gitBranch === "feat/native-head",
-        "native .git/HEAD branch update",
-      );
-      assert.equal(
-        gitCalls(),
-        spawnsAfterConnect,
-        "symbolic branch switch via .git/HEAD spawns 0 git processes",
-      );
+      execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feat/switch"]);
+      await refresh();
+      assert.equal(lifecycle.gitContext.gitBranch, "feat/switch");
+      assert.equal(gitCalls(), 2, "branch switch");
+
+      await refresh();
+      assert.equal(gitCalls(), 2, "unchanged HEAD after switch");
     },
   );
 
   nodeIt(
-    "a linked checkout delegates to Git when only the resolved gitdir has a different owner",
+    "retries a failed registration or branch probe on the next unchanged HEAD refresh",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      await startIsolatedBroker(t);
+      const root = makeTempDir(t, "git-retry-");
+      const repo = initGitRepo(root, "alpha");
+      const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const failOnce = path.join(root, "fail-next");
+      const calls = installCountingWrapper(t, root, "git", failOnce);
+      fs.writeFileSync(failOnce, "");
+      const { lifecycle, row, refresh } = await connectGitSession(t, repo);
+      assert.equal(row.gitBranch, undefined);
+      assert.equal(calls(), 1);
+      await refresh();
+      assert.equal(calls(), 2);
+      assert.equal(lifecycle.gitContext?.gitBranch, "main");
+      const projectId = lifecycle.gitContext.projectId;
+      assert.notEqual(projectId, row.projectId);
+
+      execFileSync(realGit, ["-C", repo, "switch", "-q", "-c", "feature"]);
+      fs.writeFileSync(failOnce, "");
+      await refresh();
+      assert.equal(calls(), 3);
+      await refresh();
+      assert.equal(calls(), 4);
+      assert.equal(lifecycle.gitContext.gitBranch, "feature");
+      assert.equal(lifecycle.gitContext.projectId, projectId);
+      await refresh();
+      assert.equal(calls(), 4);
+    },
+  );
+
+  nodeIt(
+    "a linked checkout bypasses the HEAD cache when only the resolved gitdir has a different owner",
     { skip: process.platform === "win32" },
     async (t) => {
       const root = makeTempDir(t, "git-owner-");
@@ -591,9 +634,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       const gitDir = execFileSync("git", ["-C", linked, "rev-parse", "--absolute-git-dir"], {
         encoding: "utf8",
       }).trim();
-      const calls = installCountingWrapper(t, root, "git");
-      assert.equal((await resolveSessionGitContext(linked)).gitBranch, "feature");
-      assert.equal(calls(), 0);
+      assert.equal((await readNativeGitHeadSnapshot(linked))?.headPath, path.join(gitDir, "HEAD"));
       const stat = fs.promises.stat;
       // Exercise a foreign gitdir without requiring chown privileges in CI.
       const owner = t.mock.method(fs.promises, "stat", async (file: fs.PathLike) => {
@@ -605,72 +646,9 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       });
       syncBuiltinESMExports();
       try {
-        assert.equal((await resolveSessionGitContext(linked)).gitBranch, "feature");
-        assert.equal(calls(), 1);
+        assert.equal(await readNativeGitHeadSnapshot(linked), null);
       } finally {
         owner.mock.restore();
-        syncBuiltinESMExports();
-      }
-    },
-  );
-
-  nodeIt(
-    "large sorted packed refs go directly to Git without opening a Node scan",
-    { skip: process.platform === "win32" },
-    async (t) => {
-      const root = makeTempDir(t, "git-large-");
-      const repo = initGitRepo(root, "repo");
-      const sha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], {
-        encoding: "utf8",
-      }).trim();
-      const packed = path.join(fs.realpathSync(repo), ".git", "packed-refs");
-      const tags = Array.from(
-        { length: 65_536 },
-        (_, i) => `${sha} refs/tags/v${String(i).padStart(5, "0")}\n`,
-      );
-      fs.writeFileSync(packed, `# pack-refs with: peeled fully-peeled sorted \n${tags.join("")}`);
-      const calls = installCountingWrapper(t, root, "git");
-      const streams = t.mock.method(fs, "createReadStream");
-      syncBuiltinESMExports();
-      try {
-        const git = await resolveSessionGitContext(repo);
-        assert.equal(git.gitBranch, "main");
-        assert.equal(calls(), 1);
-        assert.ok(!streams.mock.calls.some((call) => call.arguments[0] === packed));
-      } finally {
-        streams.mock.restore();
-        syncBuiltinESMExports();
-      }
-    },
-  );
-
-  nodeIt(
-    "aborting a refresh stops an open packed-refs scan without probing Git",
-    { skip: process.platform === "win32" },
-    async (t) => {
-      const root = makeTempDir(t, "git-abort-");
-      const repo = initGitRepo(root, "repo");
-      execFileSync("git", ["-C", repo, "pack-refs", "--all"]);
-      const calls = installCountingWrapper(t, root, "git");
-      const controller = new AbortController();
-      const packed = path.join(fs.realpathSync(repo), ".git", "packed-refs");
-      const open = fs.createReadStream;
-      const streams = t.mock.method(fs, "createReadStream", (...args: Parameters<typeof open>) => {
-        const stream = open(...args);
-        if (args[0] === packed) {
-          stream.once("open", () => controller.abort());
-        }
-        return stream;
-      });
-      syncBuiltinESMExports();
-      try {
-        await assert.rejects(resolveSessionGitContext(repo, controller.signal), {
-          name: "AbortError",
-        });
-        assert.equal(streams.mock.calls[0]?.result?.errored?.name, "AbortError");
-        assert.equal(calls(), 0);
-      } finally {
-        streams.mock.restore();
         syncBuiltinESMExports();
       }
     },
@@ -1314,8 +1292,6 @@ rl.on("line", (line) => {
   nodeIt(
     "reftable repositories bypass native .git/HEAD caching and track branch switches via git",
     async (t) => {
-      assert.deepEqual(parseNativeGitHead("ref: refs/heads/.invalid\n"), { kind: "unknown" });
-
       const root = makeTempDir(t, "reftable-repo-");
       const repo = path.join(root, "reftable-proj");
       fs.mkdirSync(repo, { recursive: true });

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
-import { createReadStream, type Stats } from "node:fs";
+import type { Stats } from "node:fs";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { hasErrorCode } from "../shared/unknown.ts";
@@ -160,27 +160,7 @@ function parseCombinedGitLines(
   return rawDir !== "" && rawBranch !== "" ? { rawDir, rawBranch } : undefined;
 }
 
-export type NativeGitHead =
-  | { readonly kind: "branch"; readonly branch: string }
-  | { readonly kind: "detached"; readonly sha: string }
-  | { readonly kind: "unknown" };
-
 const REFTABLE_HEAD_STUB = "ref: refs/heads/.invalid";
-
-export function parseNativeGitHead(raw: string): NativeGitHead {
-  const line = raw.replace(/\r?\n$/, "");
-  if (line === REFTABLE_HEAD_STUB) {
-    return { kind: "unknown" };
-  }
-  if (line.startsWith("ref: refs/heads/")) {
-    const branch = safeBranch(line.slice("ref: refs/heads/".length));
-    return branch !== undefined ? { kind: "branch", branch } : { kind: "unknown" };
-  }
-  if (/^[0-9a-f]{40,64}$/i.test(line)) {
-    return { kind: "detached", sha: line };
-  }
-  return { kind: "unknown" };
-}
 
 async function gitEntry(file: string): Promise<Stats | undefined> {
   try {
@@ -345,140 +325,36 @@ function buildGitContext(
   };
 }
 
-// On M5 Max the scan won at 2 MiB but lost at 3 MiB to Git's sorted-ref lookup.
-const MAX_NATIVE_PACKED_REFS_BYTES = 2 * 1024 * 1024;
-
-// Scan exact ref names without retaining the whole ref database in a long-lived session.
-async function packedRefConflict(
-  common: string,
-  alternatives: readonly string[],
-  signal?: AbortSignal,
-): Promise<boolean> {
-  const file = path.join(common, "packed-refs");
-  const entry = await gitEntry(file);
-  if (entry === undefined) {
-    return false;
-  }
-  if (!entry.isFile() || entry.size > MAX_NATIVE_PACKED_REFS_BYTES) {
-    return true;
-  }
-  const needles = alternatives.map((ref) => ` ${ref}\n`);
-  const overlap = Math.max(...needles.map((needle) => needle.length)) - 1;
-  let tail = "";
-  for await (const chunk of createReadStream(file, { encoding: "utf8", signal })) {
-    if (typeof chunk !== "string") {
-      return true;
-    }
-    const text = tail + chunk;
-    if (needles.some((needle) => text.includes(needle))) {
-      return true;
-    }
-    tail = text.slice(-overlap);
-  }
-  return false;
-}
-
-// Git's ref_rev_parse_rules apply twice: resolving HEAD and shortening refs/heads/<branch>.
-// Leave collisions (including packed ones) and symbolic branch chains to Git.
-async function unambiguousBranch(
-  gitDir: string,
-  common: string,
-  branch: string,
-  signal?: AbortSignal,
-): Promise<boolean> {
-  const alternatives = [
-    "refs/HEAD",
-    "refs/tags/HEAD",
-    "refs/heads/HEAD",
-    "refs/remotes/HEAD",
-    "refs/remotes/HEAD/HEAD",
-    `refs/${branch}`,
-    `refs/tags/${branch}`,
-    `refs/remotes/${branch}`,
-    `refs/remotes/${branch}/HEAD`,
-  ];
-  if (branch.startsWith("refs/")) {
-    alternatives.push(branch);
-  }
-  const [packedConflict, loose, ...conflicts] = await Promise.all([
-    packedRefConflict(common, alternatives, signal),
-    gitFile(path.join(common, "refs", "heads", branch)),
-    gitEntry(path.join(gitDir, branch)),
-    ...alternatives.map((ref) => gitEntry(path.join(common, ref))),
-  ]);
-  return (
-    (loose === undefined || /^(?:[a-f0-9]{40}|[a-f0-9]{64})\n?$/i.test(loose)) &&
-    !conflicts.some((entry) => entry !== undefined && !entry.isDirectory()) &&
-    !packedConflict
-  );
-}
-
-function unsupportedBranch(branch: string): boolean {
-  return (
-    branch.includes("..") ||
-    branch.includes("@{") ||
-    branch.endsWith(".") ||
-    /[ ~^:?*[\\]/.test(branch) ||
-    branch.split("/").some((part) => part === "" || part.startsWith(".") || part.endsWith(".lock"))
-  );
-}
-
-async function nativeBranchDirectory(
-  headPath: string,
-  branch: string,
-  signal?: AbortSignal,
-): Promise<string | undefined> {
-  if (unsupportedBranch(branch)) {
-    return undefined;
-  }
-  try {
-    const gitDir = path.dirname(headPath);
-    const pointer = await gitFile(path.join(gitDir, "commondir"));
-    const common =
-      pointer === undefined
-        ? gitDir
-        : await realpath(path.resolve(gitDir, pointer.replace(/\r?\n$/, "")));
-    if (!safeLabel(common) || common !== common.trim()) {
-      return undefined;
-    }
-    const [objects, refs, unambiguous] = await Promise.all([
-      stat(path.join(common, "objects")),
-      stat(path.join(common, "refs")),
-      unambiguousBranch(gitDir, common, branch, signal),
-    ]);
-    return objects.isDirectory() && refs.isDirectory() && unambiguous ? common : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
 export async function resolveSessionGitContext(
   cwd: string,
   signal?: AbortSignal,
 ): Promise<SessionGitContext> {
-  return await resolveGitHeadContext(cwd, await readNativeGitHeadSnapshot(cwd), signal);
+  const { context } = await resolveGitHeadContext(
+    cwd,
+    await readNativeGitHeadSnapshot(cwd),
+    signal,
+  );
+  return context;
 }
 
 export async function resolveGitHeadContext(
   cwd: string,
   head: NativeGitHeadSnapshot | null,
   signal?: AbortSignal,
-): Promise<SessionGitContext> {
-  if (head !== null) {
-    if (head.headPath === null) {
-      return buildGitContext(cwd, undefined, undefined);
-    }
-    const parsed = parseNativeGitHead(head.headContent);
-    if (parsed.kind === "branch") {
-      const common = await nativeBranchDirectory(head.headPath, parsed.branch, signal);
-      if (common !== undefined) {
-        return buildGitContext(cwd, common, parsed.branch);
-      }
-    }
+): Promise<{
+  readonly context: SessionGitContext;
+  readonly headSnapshot: NativeGitHeadSnapshot | null;
+}> {
+  if (head?.headPath === null) {
+    return { context: buildGitContext(cwd, undefined, undefined), headSnapshot: head };
   }
   signal?.throwIfAborted();
   const { gitDirectory, gitBranch } = await resolveGitRepoAndBranch(cwd, signal);
-  return buildGitContext(cwd, gitDirectory, gitBranch);
+  return {
+    context: buildGitContext(cwd, gitDirectory, gitBranch),
+    // A failed probe must be retried even if HEAD hasn't changed.
+    headSnapshot: gitDirectory !== undefined && gitBranch !== undefined ? head : null,
+  };
 }
 
 function normalizedNames(sessions: readonly TargetIdentity[]): Set<string> {

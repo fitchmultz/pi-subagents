@@ -186,7 +186,7 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
   });
 
   nodeIt(
-    "resolveSessionGitContext matches Git without spawning it for ordinary checkouts and non-repos",
+    "resolveSessionGitContext probes Git once for ordinary checkouts and skips non-repos",
     { skip: process.platform === "win32" },
     async (t) => {
       const root = makeTempDir(t, "ps-git-");
@@ -227,6 +227,7 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
       const git = (cwd: string, ...args: string[]) =>
         execFileSync(realGit, ["-C", cwd, ...args], { encoding: "utf8" }).trim();
       const checkBranch = async (cwd: string) => {
+        const before = countCalls();
         const commonDir = git(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir");
         assert.deepEqual(await resolveSessionGitContext(cwd), {
           cwd,
@@ -234,6 +235,7 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
           gitRepo: "repo",
           gitBranch: git(cwd, "rev-parse", "--abbrev-ref", "HEAD"),
         });
+        assert.equal(countCalls(), before + 1, cwd);
       };
       const fakeBin = path.join(root, "fake-bin");
       const gitCalls = path.join(root, "git-calls.log");
@@ -267,11 +269,12 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
         git(repo, "pack-refs", "--all");
         await checkBranch(repo);
         await checkBranch(worktree);
+        const beforePlain = countCalls();
         assert.deepEqual(await resolveSessionGitContext(plain), {
           cwd: plain,
           projectId: hash("sha256", `cwd:${plain}`, "hex"),
         });
-        assert.equal(countCalls(), 0);
+        assert.equal(countCalls(), beforePlain);
 
         const unbornCtx = await resolveSessionGitContext(unborn);
         assert.equal(unbornCtx.gitRepo, "unborn");
@@ -286,13 +289,9 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
         assert.ok(countCalls() > beforeBare, "nested bare repository delegates to Git");
 
         git(repo, "tag", "main");
-        const beforeLoose = countCalls();
         await checkBranch(repo);
-        assert.ok(countCalls() > beforeLoose, "loose tag/branch collision delegates to Git");
         git(repo, "pack-refs", "--all");
-        const beforePacked = countCalls();
         await checkBranch(repo);
-        assert.ok(countCalls() > beforePacked, "packed tag/branch collision delegates to Git");
 
         git(worktree, "config", "core.abbrev", "12");
         git(worktree, "switch", "--detach", "--quiet");
