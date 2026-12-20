@@ -20,7 +20,10 @@ import { obj, str } from "@earendil-works/pi-schema";
 import { rememberSDK } from "../../src/agent/host.ts";
 import { hasProtectionBypassFlag, isHighImpactBash } from "../../src/agent/overseer-bash-gate.ts";
 import { normalizeStandingRuleSections } from "../../src/agent/overseer-owner-context.ts";
-import { captureParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
+import {
+  captureParentEvidence,
+  prepareParentEvidence,
+} from "../../src/agent/overseer-parent-evidence.ts";
 import { fitStandingRuleSections } from "../../src/agent/overseer-parent-prompt-budget.ts";
 import {
   attachParentSkeptic,
@@ -580,9 +583,31 @@ nodeDescribe("parent reviewer verification evidence", () => {
         "FAILED review",
       );
       appendEvidenceTool(manager, "read", { path: logFile }, verdict);
+      appendEvidenceTool(manager, "read", { path: `/tmp/${id}/output.log` }, verdict);
+      for (const command of [
+        "npm test",
+        "echo 'node watch-pr.mjs'",
+        "node other.mjs watch-pr.mjs",
+      ]) {
+        fs.writeFileSync(
+          path.join(dir, "job.json"),
+          JSON.stringify({ job: { id, command, cwd, logFile } }),
+        );
+        const checks = captureParentEvidence(manager).checks;
+        assert.equal(checks.length, 1, command);
+        assert.equal(checks[0]?.terminalWatcher, false);
+        assert.doesNotMatch(checks[0].text, /watcher log last write/u);
+      }
       for (const command of [
         `bash -lc 'node watch-pr.mjs ${url}'`,
         `env CI=1 sh -c "node /bin/watch-pr.mjs ${url}"`,
+        `GH_TOKEN=example node watch-pr.mjs ${url}`,
+        `cd /repo && node watch-pr.mjs ${url}`,
+        `bash -c 'cd /repo && node watch-pr.mjs ${url}'`,
+        `zsh -lc 'node watch-pr.mjs ${url}'`,
+        `env -u VAR node watch-pr.mjs ${url}`,
+        `timeout 60 node watch-pr.mjs ${url}`,
+        `node --no-warnings watch-pr.mjs ${url}`,
       ]) {
         const job = { id, command, cwd, logFile, createdAt: new Date().toISOString() };
         fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify({ job }));
@@ -590,8 +615,10 @@ nodeDescribe("parent reviewer verification evidence", () => {
           const written = new Date(Date.now() + direction * 60_000);
           fs.utimesSync(logFile, written, written);
           const checks = captureParentEvidence(manager).checks;
+          assert.equal(checks.length, 2);
           const ready = checks[direction === 1 ? 0 : 1];
-          assert.ok(ready !== undefined && ready.text.includes("READY"));
+          assert.equal(ready?.terminalWatcher, true, command);
+          assert.ok(ready.text.includes("READY"));
           assert.ok(ready.text.includes(command));
           assert.ok(ready.text.includes(cwd));
           assert.ok(ready.text.includes(new Date(fs.statSync(logFile).mtimeMs).toISOString()));
@@ -653,6 +680,32 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.doesNotMatch(prompt, /OTHER-0\b/u);
       const branch = await evidencePrompt(t, manager, "git push origin topic/stable");
       assert.match(branch, /BRANCH FAILED[\s\S]*OTHER-15/u);
+    },
+  );
+
+  nodeIt(
+    "keeps numbered watcher and thread checks across directories for an explicit repo",
+    (t) => {
+      const manager = replaySession(t);
+      for (const script of ["watch-pr.mjs", "pr-threads.mjs"]) {
+        for (const arg of ["42", "--pr 42"]) {
+          appendEvidenceTool(manager, "bash", { command: `node ${script} ${arg}` }, "TARGET", {
+            details: { workingDirectory: "/other" },
+          });
+        }
+      }
+      for (let i = 0; i < 12; i++) {
+        appendEvidenceTool(manager, "bash", { command: "gh pr checks 99 -R org/repo" }, "OTHER");
+        appendEvidenceTool(manager, "bash", { command: "gh pr checks 42 -R org/other" }, "WRONG");
+      }
+      const { checks } = prepareParentEvidence(manager)({
+        kind: "bash",
+        label: "bash",
+        cwd: "/current",
+        text: "gh pr merge --repo org/repo 42",
+      });
+      assert.equal(checks.filter((row) => row.text.includes("TARGET")).length, 4);
+      assert.ok(checks.slice(0, 4).every((row) => row.text.includes("TARGET")));
     },
   );
 
@@ -1554,12 +1607,18 @@ nodeDescribe("parent reviewer verification evidence", () => {
       const head = "a".repeat(40);
       const url = "https://github.com/example/app/pull/7";
       const other = "https://github.com/example/lib/pull/8";
-      appendEvidenceTool(
-        manager,
-        "read",
-        { path: "/jobs/lib/output.log" },
-        readyVerdict(other, head),
+      const jobId = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+      const logFile = path.join(
+        manager.getSessionDir(),
+        "background-commands",
+        manager.getSessionId(),
+        jobId,
+        "output.log",
       );
+      const job = { id: jobId, logFile, command: `node watch-pr.mjs ${other}` };
+      fs.mkdirSync(path.dirname(logFile), { recursive: true });
+      fs.writeFileSync(path.join(path.dirname(logFile), "job.json"), JSON.stringify({ job }));
+      appendEvidenceTool(manager, "read", { path: logFile }, readyVerdict(other, head));
       for (let i = 0; i < 9; i++) {
         appendEvidenceTool(
           manager,
@@ -2046,6 +2105,15 @@ nodeDescribe("parent reviewer verification evidence", () => {
     });
     const status = "succeeded";
     const header = { id, status, exitCode: 0, commandPreview: command, logFile };
+    for (let i = 0; i < 12; i++) {
+      appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, "older result");
+    }
+    const render = () =>
+      prepareParentEvidence(manager)({
+        kind: "bash",
+        label: "bash",
+        text: "gh pr merge 7 --repo example/selected",
+      }).checks;
     const notice = manager.appendCustomMessageEntry(
       "background-command-complete",
       `Background commands finished:\n${JSON.stringify(header)}`,
@@ -2063,6 +2131,9 @@ nodeDescribe("parent reviewer verification evidence", () => {
     assert.equal(verdicts().length, 0);
     fs.unlinkSync(jobFile);
     fs.renameSync(outside, jobFile);
+    const written = new Date(Date.now() + 60_000);
+    fs.utimesSync(logFile, written, written);
+    assert.equal(render()[0]?.terminalWatcher, true);
     assert.equal(verdicts()[0]?.text.includes(`; cwd=${cwd}`), true);
     manager.appendCompaction("Watch started.", notice, 5000);
     assert.equal(verdicts()[0]?.text.includes(`commit: ${head}`), true);
@@ -2084,8 +2155,8 @@ nodeDescribe("parent reviewer verification evidence", () => {
       id,
       "output.log",
     );
-    const preview = `node /skills/watch-pr/scripts/watch-pr.mjs ${url}`;
-    const command = `${preview} --sha ${head}`;
+    const preview = "node /skills/watch-pr/scripts/watch-pr.mjs";
+    const command = `${preview} ${url} --sha ${head}`;
     appendEvidenceTool(
       manager,
       "background_command",
@@ -2103,8 +2174,13 @@ nodeDescribe("parent reviewer verification evidence", () => {
     const kept = manager.getLeafId();
     assert.ok(kept !== null);
     manager.appendCompaction("Watcher started before compaction.", kept, 5000);
+    for (let i = 0; i < 12; i++) {
+      appendEvidenceTool(manager, "bash", { command: "gh pr checks 112" }, "older result");
+    }
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
     fs.writeFileSync(logFile, readyVerdict(url, head));
+    const written = new Date(Date.now() + 60_000);
+    fs.utimesSync(logFile, written, written);
     manager.appendCustomMessageEntry(
       "background-command-complete",
       `Background commands finished:\n${JSON.stringify({ id, status: "succeeded", exitCode: 0, commandPreview: preview, logFile })}`,

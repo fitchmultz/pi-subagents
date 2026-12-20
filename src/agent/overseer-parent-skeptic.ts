@@ -748,7 +748,7 @@ export function attachParentSkeptic(
       const { render, pending } = turn.projection.read(ctx.sessionManager, (manager) =>
         prepare(manager, turn.live),
       );
-      const evidence = render(action, sources?.snapshotRuns?.());
+      const evidence = render(action, await sources?.snapshotRuns?.());
       recordPhase("evidence", start);
       const outcome = await evaluateParentAction(
         {

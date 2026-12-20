@@ -159,10 +159,10 @@ function omission(file: string, hunks: string): string {
 function omissions(parts: string[]) {
   return parts.flatMap((part, index) => {
     const section = patchSection(part);
-    if (!section || !part.startsWith("diff --git ")) {
+    if (!section || !part.startsWith("diff --git ") || !/\n[+-][^\n]*\S/u.test(section.hunks)) {
       return [];
     }
-    return [{ ...section, parts, index, length: part.length }];
+    return [{ ...section, index, length: part.length }];
   });
 }
 
@@ -172,34 +172,43 @@ export function compactDiff(
   focus: string | undefined,
   budget: number,
 ): { diff: string; focus: string | undefined } | undefined {
+  if (budget <= 0) {
+    return;
+  }
   const full = diff.split(/^(?=diff --git )/gmu);
-  const incremental = focus?.split(/^(?=diff --git )/gmu) ?? [];
-  const candidates = [...omissions(incremental), ...omissions(full)];
+  const candidates = omissions(full);
+  // The full comparison already includes the incremental edits.
+  if (focus !== undefined && diff.length <= budget && candidates.length > 0) {
+    return { diff, focus: undefined };
+  }
   candidates.sort((a, b) =>
     a.deleted === b.deleted ? b.length - a.length : Number(b.deleted) - Number(a.deleted),
   );
   const banner = "## Context limit — summarized files: ";
-  const omitted = [];
-  let size = diff.length + (focus?.length ?? 0) + banner.length;
-  for (const { parts, index, length, file, hunks } of candidates) {
+  const omitted = new Set<string>();
+  let separator = "";
+  let retained = candidates.length;
+  let size = diff.length + banner.length + 1;
+  for (const { index, length, file, hunks } of candidates) {
     const note = omission(file, hunks);
-    const saved = length - note.length - file.length - 2;
-    if (saved > 0) {
-      omitted.push(file);
-      parts[index] = note;
-      size -= saved;
-      if (size <= budget) {
-        break;
-      }
+    const label = omitted.has(file) ? "" : separator + file;
+    const saved = length - note.length - label.length;
+    if (saved <= 0) {
+      continue;
+    }
+    omitted.add(file);
+    separator = ", ";
+    retained--;
+    full[index] = note;
+    size -= saved;
+    if (size <= budget && retained > 0) {
+      return {
+        diff: `${banner}${[...omitted].join(", ")}\n${full.join("")}`,
+        focus: undefined,
+      };
     }
   }
-  if (omitted.length === 0) {
-    return;
-  }
-  return {
-    diff: `${banner}${omitted.join(", ")}\n${full.join("")}`,
-    focus: focus === undefined ? undefined : incremental.join(""),
-  };
+  return undefined;
 }
 
 function literalPart(part: WordPart): string {

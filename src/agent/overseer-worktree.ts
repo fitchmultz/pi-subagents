@@ -422,7 +422,13 @@ function siblingTrees(base: string, ids: readonly string[], review: WorktreeRevi
   const changed = new Set([...full.files, ...focus.files]);
   const byTree = new Map<string, string[]>();
   for (const id of ids) {
-    const saved = read(editsFile(base, id), editsSchema);
+    let saved;
+    try {
+      saved = read(editsFile(base, id), editsSchema);
+    } catch {
+      // A corrupt record cannot establish ownership of a sibling edit.
+      continue;
+    }
     if (!saved) {
       continue;
     }
@@ -475,7 +481,6 @@ export function shouldSkipFinalPause(
   if (review.focus.unreadable || review.full.unreadable) {
     const { entry } = review.checkout;
     const inherited =
-      entry.intermediate !== undefined &&
       entry.intermediateKey !== undefined &&
       entry.intermediateKey === review.snapshot.intermediateKey;
     return inherited || review.checkout.unreadableAcknowledged(review.snapshot, true);

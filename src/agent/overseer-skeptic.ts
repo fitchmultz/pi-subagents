@@ -641,29 +641,33 @@ class ReviewMetrics {
   }
 }
 
-function budgetEvidence(input: SkepticEvaluationInput, contextWindow: number, rejected = false) {
-  const { prefix, tail } = buildSkepticUserMessage(input);
+function evidenceSize(input: SkepticEvaluationInput) {
   const incremental = input.review?.focus;
   const focus = incremental === input.diff ? undefined : incremental;
-  const size = input.diff.length + (focus?.length ?? 0);
-  const overhead =
+  return { focus, size: input.diff.length + (focus?.length ?? 0) };
+}
+
+function compactEvidence(input: SkepticEvaluationInput, budget: number) {
+  const patch = compactDiff(input.diff, evidenceSize(input).focus, budget);
+  if (patch === undefined) {
+    return;
+  }
+  return {
+    ...input,
+    diff: patch.diff,
+    ...(input.review === undefined ? {} : { review: { ...input.review, focus: patch.focus } }),
+  };
+}
+
+function budgetEvidence(input: SkepticEvaluationInput, contextWindow: number) {
+  const { prefix, tail } = buildSkepticUserMessage(input);
+  const payload =
     prefix.length +
-    tail.length -
-    size +
+    tail.length +
     SKEPTIC_SYSTEM_PROMPT.length +
     JSON.stringify(REPORT_FINDINGS_TOOL).length;
-  const budget = rejected ? Math.floor(size / 2) : Math.floor(contextWindow * 2) - overhead;
-  if (size <= budget) {
-    return input;
-  }
-  const patch = compactDiff(input.diff, focus, budget);
-  return patch === undefined
-    ? input
-    : {
-        ...input,
-        diff: patch.diff,
-        ...(input.review === undefined ? {} : { review: { ...input.review, focus: patch.focus } }),
-      };
+  const excess = payload - Math.floor(contextWindow * 4);
+  return excess <= 0 ? input : compactEvidence(input, evidenceSize(input).size - excess);
 }
 
 async function askWithRetry(
@@ -673,14 +677,23 @@ async function askWithRetry(
 ): Promise<AskOutcome> {
   const { contextWindow } = candidate.model;
   const evidence = budgetEvidence(input, contextWindow);
+  if (evidence === undefined) {
+    return {
+      kind: "oversized",
+      failure: {
+        model: modelLabel(candidate.model, candidate.thinking),
+        reason: "No complete file patch fits the reviewer context window",
+      },
+    };
+  }
   const first = await askSkeptic(candidate, evidence, metrics, input.diff);
   input.signal?.throwIfAborted();
   if ("verdict" in first || first.kind === "permanent") {
     return first;
   }
   if (first.kind === "oversized") {
-    const smaller = budgetEvidence(evidence, contextWindow, true);
-    return smaller === evidence ? first : askSkeptic(candidate, smaller, metrics, input.diff);
+    const smaller = compactEvidence(input, Math.floor(evidenceSize(evidence).size / 2));
+    return smaller === undefined ? first : askSkeptic(candidate, smaller, metrics, input.diff);
   }
   if (first.kind === "transient") {
     await waitForReviewerRetry(input.signal);

@@ -437,7 +437,7 @@ interface ReviewContext extends ExtensionContext {
 
 export interface ParentReviewSources {
   readonly owner: BranchCache<OwnerBranchContext | undefined>;
-  readonly snapshotRuns: (() => readonly ParentRun[]) | undefined;
+  readonly snapshotRuns: (() => Promise<readonly ParentRun[]>) | undefined;
 }
 
 type ParentSkepticModule = {
@@ -467,7 +467,7 @@ export class OverseerController {
   private readonly attachedBase: (() => string | undefined) | undefined;
   private readonly loadParentSkeptic: () => Promise<ParentSkepticModule>;
   private readonly ensureLiveBase: (() => Promise<string | undefined>) | undefined;
-  private readonly snapshotRuns: (() => readonly ParentRun[]) | undefined;
+  private readonly snapshotRuns: ParentReviewSources["snapshotRuns"];
 
   constructor(
     pi: ExtensionAPI,
@@ -476,7 +476,7 @@ export class OverseerController {
       import("./overseer-parent-skeptic.ts"),
     runtime?: {
       ensureLiveBase: () => Promise<string | undefined>;
-      snapshotRuns: () => readonly ParentRun[];
+      snapshotRuns: () => Promise<readonly ParentRun[]>;
     },
   ) {
     this.pi = pi;

@@ -5,6 +5,12 @@ import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-a
 import { readJsonProjection } from "../shared/journal-frames.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { isRecord } from "../shared/unknown.ts";
+import { parseSimpleCommands } from "./overseer-bash-gate.ts";
+import {
+  extractInlineScript,
+  MAX_SHELL_NESTING,
+  unwrapSimpleCommand,
+} from "./overseer-bash-wrappers.ts";
 
 type WatcherSession = Pick<
   ExtensionContext["sessionManager"],
@@ -12,8 +18,35 @@ type WatcherSession = Pick<
 >;
 
 const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
-const WATCHER_COMMAND =
-  /^\s*(?:(?:\S*\/)?env\s+(?:(?:-\S+|\w+=\S*)\s+)*)?(?:(?:\S*\/)?(?:ba)?sh\s+-l?c\s+["']?)?(?:(?:\S*\/)?node\s+)?["']?(?:[^\s"']*\/)?watch-(?:pr|run)\.mjs["']?(?:\s|$)/u;
+const WATCHER_SCRIPT = /^watch-(?:pr|run)\.mjs$/u;
+
+function watcherCommand(command: string, depth = 0): boolean {
+  const commands = parseSimpleCommands(command) ?? [];
+  const last = commands.at(-1);
+  if (!last || commands.slice(0, -1).some(([head]) => head !== "cd")) {
+    return false;
+  }
+  const [head, ...args] = unwrapSimpleCommand(last);
+  const cmd = path.posix.basename(head ?? "");
+  const script = extractInlineScript(cmd, args);
+  if (script !== undefined) {
+    return depth < MAX_SHELL_NESTING && watcherCommand(script, depth + 1);
+  }
+  return cmd === "node" ? nodeWatcher(args) : WATCHER_SCRIPT.test(cmd);
+}
+
+function nodeWatcher(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (!arg.startsWith("-")) {
+      return WATCHER_SCRIPT.test(path.posix.basename(arg));
+    }
+    if (/^(?:-[ep]|--(?:eval|print|run|check))(?:=|$)/u.test(arg)) {
+      return false;
+    }
+  }
+  return false;
+}
+
 const COMPLETED_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
 const VERDICT_HEADER =
   /^(?:READY|MERGED|BLOCKED|PASSED|FAILED|SETTLED|CANCELLED|UNKNOWN|TIMEOUT|PENDING)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+\r?\n(?:workflow: [^\r\n]*\r?\n)?commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$)/gmu;
@@ -38,7 +71,7 @@ export function watcherJob(details: unknown): WatcherJob | undefined {
     typeof details.id !== "string" ||
     !JOB_ID.test(details.id) ||
     typeof details.command !== "string" ||
-    !WATCHER_COMMAND.test(details.command) ||
+    !watcherCommand(details.command) ||
     typeof details.logFile !== "string"
   ) {
     return undefined;
@@ -131,7 +164,7 @@ export function* nestedWatcherCommands(message: ToolResultMessage): Generator<st
       status === "ok" &&
       args?.action === "start" &&
       typeof args.command === "string" &&
-      WATCHER_COMMAND.test(args.command)
+      watcherCommand(args.command)
     ) {
       yield args.command;
     }

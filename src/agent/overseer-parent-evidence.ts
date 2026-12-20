@@ -58,6 +58,7 @@ const { recordsPerKind: MAX_RECORDS_PER_KIND, targetChars: MAX_TARGET_CHARS } =
 type Observation = () => string;
 
 interface Check {
+  readonly target: ReviewTarget;
   readonly observedAt: number;
   readonly order: number;
   readonly text: string;
@@ -136,11 +137,14 @@ function watcherVerdictKey(logFile: string, text: string): string {
 function completionCheck(
   entry: Pick<CustomMessageEntry, "id" | "timestamp"> & { readonly order: number },
   source: string,
-  logFile: string,
+  job: WatcherJob,
   { text, writtenAt, finishedAt }: CompletionVerdict,
 ): Check {
+  // A terminal verdict can identify the actual PR even when the launch omitted it.
+  const target = reviewTarget(`${text ?? ""}\n${job.command}`, job.cwd);
   if (text === undefined) {
     return {
+      target,
       verdictKey: undefined,
       observedAt: observationTime(entry.timestamp),
       order: entry.order,
@@ -152,7 +156,8 @@ function completionCheck(
   const timestamp = dated ? new Date(observedAt).toISOString() : "time unknown";
   const timing = writtenAt === undefined ? "watcher finished" : "watcher log last write";
   return {
-    verdictKey: watcherVerdictKey(logFile, text),
+    target,
+    verdictKey: watcherVerdictKey(job.logFile, text),
     observedAt,
     // No journal position for the verdict itself. Prefer direct evidence at the same millisecond.
     order: 0,
@@ -284,12 +289,13 @@ interface ReviewTarget {
 
 function reviewTarget(text: string, cwd?: string): ReviewTarget {
   const url = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/iu.exec(text);
-  const repo = (
-    url?.[1] ?? /(?:--repo[=\s]+|-R\s*)["']?([\w.-]+\/[\w.-]+)/u.exec(text)?.[1]
-  )?.toLowerCase();
+  const repoFlag = /(?:--repo[=\s]+|-R\s*)["']?([\w.-]+\/[\w.-]+)["']?/u;
+  const repo = (url?.[1] ?? repoFlag.exec(text)?.[1])?.toLowerCase();
+  const command = text.replace(repoFlag, "");
   const ref =
     url?.[2] ??
-    /(?:\bpr\s+(?:merge|view|checks)\s+|\bPR\s*#)["']?([\w.][\w./-]*)/iu.exec(text)?.[1];
+    /\b(?:watch-pr|pr-threads)\.mjs["']?\s+(?:--pr[=\s]+)?["']?(\d+)\b/u.exec(command)?.[1] ??
+    /(?:\bpr\s+(?:merge|view|checks)\s+|\bPR\s*#)["']?([\w.][\w./-]*)/iu.exec(command)?.[1];
   return { repo, cwd, ...targetRef(ref, text) };
 }
 
@@ -314,14 +320,16 @@ function relevance(action: ParentAction) {
   const target = reviewTarget(action.text, action.cwd);
   return (candidate: ReviewTarget) => {
     const repo = same(target.repo, candidate.repo);
-    if (
-      conflicts(target.repo, candidate.repo) ||
-      conflicts(target.pr, candidate.pr) ||
-      (!repo && conflicts(target.cwd, candidate.cwd))
-    ) {
+    if (conflicts(target.repo, candidate.repo) || conflicts(target.pr, candidate.pr)) {
       return -1;
     }
-    if (same(target.pr, candidate.pr) || same(target.branch, candidate.branch)) {
+    if (same(target.pr, candidate.pr)) {
+      return target.repo === undefined && same(target.cwd, candidate.cwd) ? 3 : 2;
+    }
+    if (!repo && conflicts(target.cwd, candidate.cwd)) {
+      return -1;
+    }
+    if (same(target.branch, candidate.branch)) {
       return 2;
     }
     return Number(repo || same(target.cwd, candidate.cwd));
@@ -502,23 +510,27 @@ class EvidenceCollector {
     const checks: (Check & { score: number })[] = [];
     for (const sources of [this.checks, this.completions]) {
       const limit = checks.length + MAX_RECORDS_PER_KIND;
-      for (const { row, score } of prioritize(sources, rank)) {
+      for (const { row } of prioritize(sources, rank)) {
         const check = row.render();
         if (check === undefined) {
           continue;
         }
-        checks.push({ ...check, score });
+        checks.push({ ...check, score: rank(check.target) });
         if (checks.length === limit) {
           break;
         }
       }
     }
     const limit = checks.length + MAX_RECORDS_PER_KIND;
-    for (const { row: inline, score } of prioritize(this.inlineVerdicts, rank)) {
+    for (const { row: inline } of prioritize(this.inlineVerdicts, rank)) {
       const key = watcherVerdictKey(inline.logFile, inline.text);
       if (!checks.some(({ verdictKey }) => verdictKey === key)) {
         const job = this.jobs.get(path.basename(path.dirname(inline.logFile)));
-        checks.push({ ...this.renderInline(inline, job), score });
+        const check = this.renderInline(inline, job);
+        if (!check) {
+          continue;
+        }
+        checks.push({ ...check, score: rank(check.target) });
         if (checks.length === limit) {
           break;
         }
@@ -576,12 +588,14 @@ class EvidenceCollector {
       });
     } else if (job !== undefined || isCheckCommand(call)) {
       const observedAt = observationTime(entry.timestamp);
+      const checkTarget = reviewTarget(job?.command ?? target, cwd);
       this.checks.push({
-        target: reviewTarget(target, cwd),
+        target: checkTarget,
         render: () => {
           const body = textContent(message.content).trim();
           const clipped = body.length > PARENT_EVIDENCE_BUDGET.resultChars;
           return {
+            target: checkTarget,
             observedAt,
             order,
             verdictKey: undefined,
@@ -686,15 +700,11 @@ class EvidenceCollector {
     if (verdict.inline !== undefined) {
       return this.renderInline(verdict.inline, job);
     }
-    const source = watcherSource(
-      completion,
-      keptReceipt?.command ?? completion.commandPreview,
-      job.cwd,
-    );
+    const source = watcherSource(completion, job.command, job.cwd);
     return completionCheck(
       { id: entry.id, timestamp: entry.timestamp, order },
       source,
-      job.logFile,
+      job,
       verdict,
     );
   }
@@ -712,22 +722,24 @@ class EvidenceCollector {
     return notice === undefined || notice === disk?.text ? (disk ?? {}) : { text: notice };
   }
 
-  private renderInline(inline: InlineObservation, job: WatcherJob | undefined): Check {
+  private renderInline(inline: InlineObservation, job: WatcherJob | undefined): Check | undefined {
     const { entry, logFile, source, text, finishedAt } = inline;
-    const recovered = job === undefined ? readOwnedWatcher(this.session, logFile)?.job : undefined;
-    const receipt = job ?? recovered ?? { id: path.basename(path.dirname(logFile)), logFile };
+    const receipt = job ?? readOwnedWatcher(this.session, logFile)?.job;
+    if (receipt?.logFile !== logFile) {
+      return;
+    }
     const disk = readWatcherVerdict(this.session, receipt, logFile);
     const origin =
-      recovered === undefined
+      job !== undefined
         ? source
         : source +
           "; watcher launch=" +
-          evidenceExcerpt(recovered.command, MAX_TARGET_CHARS) +
-          reviewDirectory(recovered.cwd, "watcher cwd");
+          evidenceExcerpt(receipt.command, MAX_TARGET_CHARS) +
+          reviewDirectory(receipt.cwd, "watcher cwd");
     // Reading saved output does not run the checks again.
     const verdict =
-      disk?.text === text ? disk : { text, finishedAt: finishedAt ?? recovered?.finishedAt };
-    return completionCheck({ ...entry, order: 0 }, origin, logFile, verdict);
+      disk?.text === text ? disk : { text, finishedAt: finishedAt ?? receipt.finishedAt };
+    return completionCheck({ ...entry, order: 0 }, origin, receipt, verdict);
   }
 
   private watcherLaunch(entryId: string, completion: WatcherCompletion): WatcherJob | undefined {

@@ -1272,6 +1272,39 @@ nodeDescribe("overseer sentinel checkpoints", () => {
     },
   );
 
+  nodeIt(
+    "tries a larger reviewer or records unavailability instead of sending only omissions",
+    async (t) => {
+      const repo = initGitRepo(t);
+      const { base, launch, context, beforeSettle } = await startSentinel(t, repo);
+      const models = [{ ...makeModel("anthropic", "claude-haiku-5-5"), contextWindow: 8192 }];
+      const calls: string[] = [];
+      const line = "export const value = 1;\n";
+      Object.assign(
+        context.modelRegistry,
+        makeStreamRegistry(models, async (model, prompt) => {
+          calls.push(model.provider);
+          assert.ok(prompt.includes(`+${line}`));
+          return fakeAssistant('{"action":"ok","findings":[]}');
+        }),
+      );
+      const source = path.join(repo, "big.ts");
+      fs.writeFileSync(source, line.repeat(2000));
+      await beforeSettle(settleEvent, context);
+      assert.deepEqual(calls, []);
+      assert.ok(judgeUnavailable(base, launch.id));
+      models.push(makeModel("google", "gemini-3.8-flash"));
+      fs.appendFileSync(source, line);
+      await beforeSettle(settleEvent, context);
+      assert.deepEqual(calls, ["google"]);
+      assert.equal(judgeUnavailable(base, launch.id), undefined);
+      assert.deepEqual(
+        readJudgeCheckpoints(base, launch.id).map((c) => c.outcome),
+        ["unavailable", "ok"],
+      );
+    },
+  );
+
   nodeIt("immediately skips an unauthorized reviewer for this run only", async (t) => {
     const repo = initGitRepo(t);
     const preferred = makeModel("anthropic", "claude-haiku-5-5");
@@ -1845,6 +1878,26 @@ cat
       // Entering merge conflict and editing across multiple turns mid-run must not pause.
       assert.throws(() => git("merge", "incoming"));
       const resolver = await startSentinel(t, repo);
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(repo);
+      const inheritedReview = await trees.reviewActive(repo);
+      assert.equal(shouldSkipFinalPause(inheritedReview, false, true), true);
+      assert.equal(shouldSkipFinalPause(inheritedReview, true, true), false);
+      const { snapshot } = inheritedReview;
+      assert.equal(
+        shouldSkipFinalPause(
+          {
+            ...inheritedReview,
+            snapshot: { ...snapshot, intermediateKey: undefined },
+          },
+          false,
+          true,
+        ),
+        false,
+      );
+      const rejected = { ...inheritedReview, snapshot: { ...snapshot, tree: "rejected" } };
+      trees.markRejected(rejected);
+      assert.equal(shouldSkipFinalPause(rejected, false, true), false);
       await turnEnd(makeTurnEvent("bash"), native.context);
       fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 'merged';\n");
       await turnEnd(makeTurnEvent("apply_patch"), native.context);
@@ -2660,6 +2713,10 @@ nodeIt(
       input: { path: "sibling.ts", content: "sibling version\n" },
     });
     await trees.reviewTurn(repo);
+    const corrupt = makeLaunch(base, repo, { id: "corrupt" });
+    const dir = runDirectory(base, corrupt.id);
+    write(path.join(dir, "launch.json"), corrupt);
+    fs.writeFileSync(path.join(dir, "review-edits.json"), "{");
     const shell = async (command: string) => {
       execFileSync("bash", ["-c", command], { cwd: repo });
       await toolResult({ ...event, toolName: "bash", input: { command } }, context);
@@ -2830,14 +2887,13 @@ nodeIt(
     await trees.select(repo);
     const file = "src/app.ts";
     const app = path.join(repo, file);
-    const prefix = `unseen();\nfunction visible() {\n${"// bulk content\n".repeat(2000)}`;
-    fs.writeFileSync(app, `${prefix}before();\n`);
+    fs.writeFileSync(app, "before();\n");
     await trees.acknowledge(await trees.reviewActive(repo));
-    fs.writeFileSync(app, `${prefix}after();\n`);
+    fs.writeFileSync(app, "after();\n");
     const memory = new ReviewerMemory();
     const approved = { ...finding(file, "after();"), kind: "bug" as const };
     memory.remember([approved], "approved", await trees.reviewActive(repo));
-    fs.writeFileSync(path.join(repo, "other.ts"), "unrelated();\n");
+    fs.writeFileSync(path.join(repo, "other.ts"), `unseen();\n${"// bulk content\n".repeat(3000)}`);
     const { full, focus, top, snapshot } = await trees.reviewActive(repo);
     let prompt = "";
     const model = { ...makeModel("openai", "gpt-6-luna"), contextWindow: 8192 };
@@ -2845,7 +2901,10 @@ nodeIt(
       modelRegistry: makeStreamRegistry([model], async (_, text) => {
         prompt = text;
         return fakeAssistant(
-          JSON.stringify({ action: "flag", findings: [approved, finding(file, "unseen();")] }),
+          JSON.stringify({
+            action: "flag",
+            findings: [approved, finding("other.ts", "unseen();")],
+          }),
         );
       }),
       judgeSpec: "auto",
@@ -2866,11 +2925,8 @@ nodeIt(
       failed: new Set(),
       signal: undefined,
     });
-    assert.match(
-      prompt,
-      /Omitted .*src\/app.ts[\s\S]*Incremental review focus[\s\S]*\+after\(\);/u,
-    );
-    assert.doesNotMatch(prompt, /unseen/u);
+    assert.match(prompt, /Omitted .*other\.ts[\s\S]*\+after\(\);/u);
+    assert.doesNotMatch(prompt, /unseen|Incremental review focus/u);
     assert.equal(outcome.kind, "verdict");
     assert.equal(outcome.verdict.droppedUngrounded, 1);
     assert.deepEqual(outcome.verdict.blocking, []);

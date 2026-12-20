@@ -21,13 +21,13 @@ import {
 import { isChild, errorText, managedHost, preloadSDK, shutdownMode } from "./host.ts";
 import { serveParked } from "./parking.ts";
 import type { Attachment, Launch } from "./contracts.ts";
-import { actor, alive, ownIdentity } from "./process.ts";
+import { actor, observeAlive, ownIdentity } from "./process.ts";
 import { runStatus } from "./run-state.ts";
 import { readCanonicalResult } from "./usage.ts";
 import type { ParentRun } from "./overseer-parent-evidence.ts";
-import { RunnerStandby } from "./actor-spawn.ts";
+import { localActorAlive, RunnerStandby } from "./actor-spawn.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
-import { inventoryReader, ownerDirectory } from "./storage.ts";
+import { inventoryReader, ownerDirectory, type InventoryReader } from "./storage.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
@@ -40,6 +40,37 @@ import type { Observer } from "./observe.ts";
 export interface AgentUI {
   readonly Observer?: typeof Observer;
   readonly compactCards?: CompactCards;
+}
+
+function latestParentLaunches(reader: InventoryReader) {
+  const latest = new Map<string, Launch>();
+  for (const id of reader.ids) {
+    try {
+      const launch = reader.launch(id);
+      if (!launch) {
+        continue;
+      }
+      const previous = latest.get(launch.rootId);
+      if (
+        !previous ||
+        launch.predecessor === previous.id ||
+        launch.createdAt > previous.createdAt
+      ) {
+        latest.set(launch.rootId, launch);
+      }
+    } catch {
+      // Skip unreadable or foreign launches.
+    }
+  }
+  return latest.values();
+}
+
+async function unfinishedStatus(base: string, launch: Launch) {
+  const identity = actor(base, launch);
+  const live =
+    identity !== undefined &&
+    (localActorAlive(identity) ?? (await observeAlive([identity]))[0] === true);
+  return runStatus(base, launch, { kind: "saved-unadmitted" }, live);
 }
 
 // Memoize lazy imports so delayed warmup and concurrent runtime calls share one promise
@@ -114,30 +145,23 @@ class AgentRuntime {
       { ensureLiveBase: () => this.ensureOverseerBase(), snapshotRuns: () => this.parentRuns() },
     );
   }
-  private parentRuns(): ParentRun[] {
+  private async parentRuns(): Promise<readonly ParentRun[]> {
     if (this.attachment.kind === "detached") {
       return [];
     }
     const { base, owner } = this.binding;
-    const reader = inventoryReader(this.binding, base, owner);
+    let reader;
+    try {
+      reader = inventoryReader(this.binding, base, owner);
+    } catch {
+      return [];
+    }
     const runs: ParentRun[] = [];
-    for (const id of reader.ids) {
+    for (const launch of latestParentLaunches(reader)) {
       try {
-        const launch = reader.launch(id);
-        if (!launch) {
-          continue;
-        }
+        const { id, name, cwd, createdAt } = launch;
         const result = reader.result(id, () => readCanonicalResult(base, launch));
-        const identity = result === undefined ? actor(base, launch) : undefined;
-        const status =
-          result?.status ??
-          runStatus(
-            base,
-            launch,
-            { kind: "saved-unadmitted" },
-            identity !== undefined && alive(identity),
-          );
-        const { name, cwd, createdAt } = launch;
+        const status = result?.status ?? (await unfinishedStatus(base, launch));
         runs.push({ id, name, cwd, createdAt, status, endedAt: result?.endedAt });
       } catch {
         // An unreadable or foreign record cannot establish a run's status.

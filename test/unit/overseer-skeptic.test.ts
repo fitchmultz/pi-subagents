@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { PriorFinding } from "../../src/agent/contracts.ts";
+import { compactDiff } from "../../src/agent/overseer-evidence.ts";
 import { oversizedRequest, requestReviewer } from "../../src/agent/overseer-request.ts";
 import {
   evaluateLiveSkeptic,
@@ -379,6 +380,15 @@ nodeTest(
   },
 );
 
+nodeTest("drops incremental focus before omitting any full patch, never the last hunk", () => {
+  const diff = `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old();\n+${"source".repeat(500)}\n`;
+  const focus = diff.replace("old();", "intermediate();");
+  assert.deepEqual(compactDiff(diff, focus, diff.length), { diff, focus: undefined });
+  assert.equal(compactDiff(diff, focus, diff.length - 1), undefined);
+  const empty = "diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n context\n";
+  assert.equal(compactDiff(diff + empty, focus, 1024), undefined);
+});
+
 nodeTest(
   "preserves fitting patches once and reports whole-file omissions only on overflow",
   async (t) => {
@@ -393,8 +403,18 @@ nodeTest(
     const deleted = `diff --git a/old.ts b/old.ts\ndeleted file mode 100644\n--- a/old.ts\n+++ /dev/null\n@@ -1,2000 +0,0 @@\n${"-old removed implementation\n".repeat(2000)}`;
     const blob = `diff --git a/big.ts b/big.ts\n--- /dev/null\n+++ b/big.ts\n@@ -0,0 +1 @@\n+${"huge".repeat(9000)}\n`;
     const diff = deleted + blob + source;
-    for (const mode of ["fit", "small", "rejected"]) {
-      const model = { ...registryModel, contextWindow: mode === "small" ? 8192 : 200_000 };
+    assert.equal(compactDiff(diff, undefined, 0), undefined);
+    assert.equal(compactDiff(blob, undefined, 1024), undefined);
+    const compact = compactDiff(blob + source, blob, 1024);
+    assert.equal(compact?.diff.split("\n")[0], "## Context limit — summarized files: big.ts");
+    assert.ok(compact.diff.endsWith(source));
+    for (const [mode, contextWindow, reject] of [
+      ["fit", 32_000, false],
+      ["small", 8192, false],
+      ["rejected", 200_000, true],
+      ["both", 14_000, true],
+    ] as const) {
+      const model = { ...registryModel, contextWindow };
       const prompts: string[] = [];
       const outcome = await evaluateLiveSkeptic(
         base,
@@ -408,7 +428,7 @@ nodeTest(
                 const content = context.messages[0]?.content;
                 assert.ok(typeof content === "string");
                 prompts.push(content);
-                if (mode === "rejected" && prompts.length === 1) {
+                if (reject && prompts.length === 1) {
                   return fauxAssistantMessage("", {
                     stopReason: "error",
                     errorMessage: "prompt is too long",
@@ -440,10 +460,15 @@ nodeTest(
       assert.equal(outcome.kind, "verdict", mode);
       const prompt = prompts.at(-1) ?? "";
       assert.doesNotMatch(prompt, /Incremental review focus/u);
-      if (mode !== "small") {
+      if (mode === "both") {
+        assert.equal(prompts[0]?.includes(blob), true);
+        assert.ok(!prompts[0].includes(deleted));
+        assert.equal(prompt.match(/## Context limit/gmu)?.length, 1);
+        assert.doesNotMatch(prompt, /hugehuge/u);
+      } else if (mode !== "small") {
         assert.ok(prompts[0]?.includes(diff) === true, mode);
       }
-      assert.equal(outcome.checkpoint.attempts, mode === "rejected" ? 2 : 1);
+      assert.equal(outcome.checkpoint.attempts, reject ? 2 : 1);
       if (mode !== "fit") {
         assert.ok(prompt.includes(source));
         assert.match(prompt, /## Changed files\nold.ts, big.ts, app.ts/u);

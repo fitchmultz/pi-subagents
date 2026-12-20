@@ -1,6 +1,8 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
@@ -713,12 +715,19 @@ nodeTest(
     });
     const base = ownerDirectory(agentDir, owner);
     const cwd = path.join(agentDir, "target");
-    const save = (id: string, directory: string, createdAt: number, launchOwner = owner) => {
+    const save = (
+      id: string,
+      directory: string,
+      createdAt: number,
+      launchOwner = owner,
+      rootId = id,
+    ) => {
       const run = runDirectory(base, id);
       const launch = {
         ...usageLaunch(path.join(directory, "session.jsonl")),
         id,
-        rootId: id,
+        rootId,
+        ...(rootId === id ? {} : { predecessor: rootId }),
         owner: launchOwner,
         name: id,
         createdAt,
@@ -732,7 +741,13 @@ nodeTest(
         status: "completed",
       });
     };
-    save("keeper", cwd, 1);
+    save("previous", cwd, 1);
+    save("keeper", cwd, 1, owner, "previous");
+    write(path.join(runDirectory(base, "previous"), "successor.json"), { id: "keeper" });
+    save("live", path.join(agentDir, "live"), 200);
+    const live = runDirectory(base, "live");
+    fs.unlinkSync(path.join(live, "result.json"));
+    write(path.join(live, "actor.lock", "process.json"), { ...ownIdentity(), token: "live" });
     save("foreign", cwd, 100, "another-owner");
     for (let i = 0; i < 20; i++) {
       save(`other-${i}`, path.join(agentDir, `other-${i}`), i + 2);
@@ -742,7 +757,17 @@ nodeTest(
       result: { status: "failed" },
     });
     const prompts: string[] = [];
-    for (const status of ["completed", "stopped"]) {
+    const blocking = t.mock.method(childProcess, "execFileSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      blocking.mock.restore();
+      syncBuiltinESMExports();
+    });
+    for (const status of ["completed", "stopped", "unreadable"]) {
+      if (status === "unreadable") {
+        fs.renameSync(base, `${base}-saved`);
+        fs.writeFileSync(base, "not a directory");
+      }
       if (status === "stopped") {
         write(path.join(runDirectory(base, "keeper"), "result.json"), {
           owner,
@@ -766,11 +791,20 @@ nodeTest(
       const section = text(prompts.at(-1))
         .split("## Active and recent child runs (harness-verified)")[1]
         ?.split("\n\n##")[0];
+      if (status === "unreadable") {
+        fs.unlinkSync(base);
+        fs.renameSync(`${base}-saved`, base);
+        assert.equal(section, undefined);
+        assert.equal(prompts.length, 3);
+        continue;
+      }
       assert.ok(section !== undefined);
       assert.match(section.trim().split("\n")[0] ?? "", new RegExp(`keeper.*${status}`, "u"));
+      assert.match(section, /live.*running/u);
       assert.ok(section.includes(cwd));
-      assert.doesNotMatch(section, /PRIVATE TASK|foreign|Still running|other-0\b/u);
+      assert.doesNotMatch(section, /PRIVATE TASK|previous|foreign|Still running|other-0\b/u);
     }
+    assert.ok(!blocking.mock.calls.some(({ arguments: [exe] }) => path.basename(exe) === "ps"));
   },
 );
 
