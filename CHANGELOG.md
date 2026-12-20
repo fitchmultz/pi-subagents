@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.164 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(overseer): force short cache retention and add OpenAI Responses prefix caching (#649) ([c30cc0f](https://github.com/fitchmultz/pi-subagents/commit/c30cc0f0798ef77fc9899e01a3d280fe0f113996))
+
+### What's Changed
+
+- fix(overseer): force short cache retention and add OpenAI Responses prefix caching by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/649
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.163...v0.52.164
+
 ## 0.52.163 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->
