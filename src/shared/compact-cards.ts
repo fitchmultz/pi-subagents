@@ -23,7 +23,7 @@ import { REMOTE_CLI_MODEL } from "../pi-intercom/remote-metadata.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.ts";
 import { readMessageText } from "./message-text.ts";
 import { actionText } from "./tui-action.ts";
-import { isRecord, recordAt } from "./unknown.ts";
+import { isRecord, isUnknownArray, recordAt } from "./unknown.ts";
 
 export * as hostSDK from "@earendil-works/pi-coding-agent";
 
@@ -228,6 +228,27 @@ function escalationCompactSummary(
   return { title, body: theme.fg("customMessageText", reason) };
 }
 
+function watchdogCompactSummary(
+  { details }: Parameters<MessageRenderer>[0],
+  theme: Theme,
+): CompactCardSummary | undefined {
+  if (!isRecord(details) || !isUnknownArray(details.runs)) {
+    return undefined;
+  }
+  const { activeCount, overdueCount } = details;
+  if (typeof activeCount !== "number" || typeof overdueCount !== "number") {
+    return undefined;
+  }
+  const names = details.runs
+    .filter(isRecord)
+    .map((run) => normalizeLine(run.name) ?? shortRunId(run.id))
+    .filter((name): name is string => name !== undefined);
+  const title = `${theme.fg("customMessageLabel", theme.bold("Child check-in"))} ${theme.fg("dim", "·")} ${activeCount} active, ${overdueCount} due`;
+  return names.length === 0
+    ? { title }
+    : { title, body: theme.fg("customMessageText", names.join(", ")) };
+}
+
 function compactCardSummary(
   type: string,
   message: Parameters<MessageRenderer>[0],
@@ -240,6 +261,8 @@ function compactCardSummary(
       return completionCompactSummary(message, theme);
     case "agent-escalation":
       return escalationCompactSummary(message, theme);
+    case "agent-watchdog":
+      return watchdogCompactSummary(message, theme);
     default:
       return undefined;
   }

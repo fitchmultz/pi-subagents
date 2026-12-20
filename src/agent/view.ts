@@ -46,6 +46,7 @@ import {
   runState,
   runStatus,
   runWaiting,
+  waitingLabel,
   type RunStatus,
 } from "./run-state.ts";
 
@@ -566,11 +567,6 @@ interface Inventory {
   total: number;
 }
 
-function waitingMark({ work }: Waiting): string {
-  const more = work.length > 1 ? ` +${work.length - 1} more` : "";
-  return `[waiting on ${JSON.stringify(work[0]?.description ?? "")}${more}]`;
-}
-
 function compactUsage(telemetry: RunTelemetry | undefined): string {
   if (!telemetry) {
     return "";
@@ -598,7 +594,7 @@ function inventoryRow(
     run.persistent === true ? `[${persistentLabel(run.elapsed)}]` : "",
     compactUsage(run.telemetry),
     !allReadOnly && run.readOnly === true ? "[read-only]" : "",
-    run.waiting ? waitingMark(run.waiting) : "",
+    run.waiting ? `[${waitingLabel(run.waiting)}]` : "",
     run.escalation ? `[paused: ${pauseLabel(run.escalation)}]` : "",
     run.lastWakeFailure ? "[wake failed: inspect]" : "",
   ]

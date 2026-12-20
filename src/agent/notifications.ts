@@ -624,6 +624,7 @@ function retryableIO(error: unknown): boolean {
 
 interface PartialScan {
   readonly kind: "partial";
+  readonly unfinished: readonly Launch[];
   readonly error: Error;
   readonly retryRunIds: ReadonlySet<string>;
 }
@@ -664,6 +665,7 @@ function completed(
       if (!failure || retry) {
         failure = {
           kind: "partial",
+          unfinished,
           error: error instanceof Error ? error : new Error(`${id}: ${errorMessage(error)}`),
           retryRunIds,
         };

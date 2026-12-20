@@ -117,6 +117,16 @@ Completion notifications need a running main session. Ending a turn in a persist
 TUI, RPC or SDK session is not parent exit. A one-shot print invocation exits after
 its final turn and stops any remaining children; it does not wait for their results.
 
+While children are active, a native Pi main gets a check-in (`agent-watchdog`)
+after three minutes without inspecting a child. It wakes an idle main or waits
+for a turn boundary if the main is busy. A completion or checkpoint takes priority.
+Each check-in lists all active children, their elapsed time, available turn counts,
+and whether they are starting, running, waiting on background work, or paused.
+It starts a fresh three-minute interval for each child shown. Successful `agent_runs`
+actions reset only the affected child or the runs on the returned `list` page.
+The timer stops when no children remain or the main detaches. Reattaching starts
+fresh deadlines for unfinished children. No polling or separate timer is needed.
+
 Only a main may delegate. Children cannot bypass the restriction through a hidden
 tool or programmatic invocation of `delegate` or `agent_runs`.
 Main Antigravity (`agy`) sessions receive `delegate` and `agent_runs` alongside
@@ -646,7 +656,7 @@ click and configured expand-tools key (`app.tools.expand`, Ctrl+O by default) re
 the full output. Child completion, escalation, notification, and Intercom message
 cards use the same four-visual-line preview; cards with at most four visual lines
 show no expand hint. On the maintained Pi fork, closed `intercom_message`,
-`agent-completion`, and `agent-escalation` cards inside an open compact Activity
+`agent-completion`, `agent-escalation`, and `agent-watchdog` cards inside an open compact Activity
 group show a sender/agent/status heading and preview line before expanding.
 Clicking a message card toggles only that card—through the
 per-card header action on official Pi, or through native card click on the
