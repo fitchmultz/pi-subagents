@@ -35,9 +35,36 @@ type HydrationPhase =
 /** The mounted page window: following live activity, or frozen above a named entry. */
 type Window = { readonly kind: "live" } | { readonly kind: "history"; readonly before: string };
 
+function jsonField(value: unknown): string {
+  return value === undefined ? "" : JSON.stringify(value);
+}
+
+function liveSignature(client?: ObservationClient): string {
+  if (client === undefined || !client.connected) {
+    return "";
+  }
+  const msg = client.message;
+  const msgPart =
+    msg !== undefined
+      ? `${msg.key}:${msg.ended ? 1 : 0}:${msg.blocks
+          .map((block) =>
+            block.type === "toolCall"
+              ? `c:${block.id ?? ""}:${block.name ?? ""}`
+              : `${block.type}:${block.text?.length ?? 0}`,
+          )
+          .join(",")}`
+      : "";
+  const toolsPart = [...client.tools.values()]
+    .map((tool) => `${tool.id}:${jsonField(tool.partial)}:${jsonField(tool.end)}`)
+    .join(",");
+  return msgPart.length > 0 || toolsPart.length > 0 ? `${msgPart}|${toolsPart}` : "";
+}
+
 /** One mounted conversation page. Frozen cards are never mutated while the reader is above live. */
 export class ObserverTranscript extends Container {
-  readonly journal: ConversationJournal;
+  private readonly file: string;
+  private readonly sessionId: string;
+  private backingJournal?: ConversationJournal | undefined;
   readonly positions: Array<{ id: string; start: number; end: number }> = [];
   private readonly loadingRow = new TruncatedText("Loading published content…");
   private readonly cards = new Map<string, Card>();
@@ -47,6 +74,8 @@ export class ObserverTranscript extends Container {
   private start = 0;
   private stop = 0;
   private entries: NativeRecord[] = [];
+  private syncedRecords = 0;
+  private syncedLive = "";
   private selected?: string | undefined;
   height = 0;
   private mounted: Card[] = [];
@@ -70,10 +99,32 @@ export class ObserverTranscript extends Container {
     loaded: () => void;
   }) {
     super();
-    this.journal = new ConversationJournal(options.file, options.sessionId);
-    this.display = options;
+    this.file = options.file;
+    this.sessionId = options.sessionId;
+    this.display = { tui: options.tui, cwd: options.cwd, hideThinking: options.hideThinking };
     this.changed = options.changed;
     this.loaded = options.loaded;
+  }
+  get journal(): ConversationJournal {
+    this.backingJournal ??= new ConversationJournal(this.file, this.sessionId);
+    return this.backingJournal;
+  }
+  hasNewerActivity(client?: ObservationClient): boolean {
+    if (this.backingJournal === undefined) {
+      return false;
+    }
+    const native = this.backingJournal.native;
+    if (native.records.length > this.syncedRecords) {
+      return true;
+    }
+    if (client === undefined || !client.connected) {
+      return false;
+    }
+    if (typeof client.leaf === "string" && !native.byId.has(client.leaf)) {
+      return true;
+    }
+    const live = liveSignature(client);
+    return live.length > 0 && live !== this.syncedLive;
   }
   observe(client?: ObservationClient): void {
     const native = this.journal.native;
@@ -100,13 +151,34 @@ export class ObserverTranscript extends Container {
     }
     const entries = this.journal.entries(client?.leaf);
     this.entries = entries;
+    this.syncedRecords = this.journal.native.records.length;
+    this.syncedLive = liveSignature(client);
     const stop = this.boundary(entries);
     const start = Math.max(0, stop - 24);
     this.start = start;
     this.stop = stop;
-    const selected = entries.slice(start, stop);
+    this.mount(client);
+    return true;
+  }
+  private mountTail(client?: ObservationClient, preservedLive: readonly Card[] = []): void {
+    if (this.window.kind === "live") {
+      if (client !== undefined) {
+        this.live(client);
+      } else {
+        for (const card of preservedLive) {
+          this.mounted.push(card);
+          this.addChild(card);
+        }
+      }
+    }
+    if (this.window.kind === "history") {
+      this.historyRow("↓ Load later activity", 1);
+    }
+  }
+  private mount(client?: ObservationClient, preservedLive: readonly Card[] = []): void {
+    const selected = this.entries.slice(this.start, this.stop);
     this.clear();
-    if (start > 0) {
+    if (this.start > 0) {
       this.historyRow("↑ Load earlier activity", -1);
     }
     this.mounted = [];
@@ -122,14 +194,41 @@ export class ObserverTranscript extends Container {
       }
       this.addChild(card);
     }
-    if (this.window.kind === "live") {
-      this.live(client);
-    }
-    if (this.window.kind === "history") {
-      this.historyRow("↓ Load later activity", 1);
-    }
+    this.mountTail(client, preservedLive);
     this.evict();
-    return true;
+  }
+  private updateLiveThinking(hide: boolean, includeLive: boolean): Card[] {
+    const preservedLive: Card[] = [];
+    for (const card of this.mounted) {
+      if (card.id.startsWith("live:") || card.id.startsWith("tool:")) {
+        card.setHideThinking(hide);
+        if (!includeLive) {
+          preservedLive.push(card);
+        }
+      }
+    }
+    for (const id of this.cards.keys()) {
+      if (!id.startsWith("live:") && !id.startsWith("tool:")) {
+        this.cards.delete(id);
+      }
+    }
+    return preservedLive;
+  }
+  setHideThinking(hide: boolean, includeLive = true): void {
+    if (this.display.hideThinking === hide) {
+      return;
+    }
+    this.display.hideThinking = hide;
+    if (this.hydration.kind === "reading") {
+      this.hydration.job.controller.abort();
+    }
+    this.jobs.clear();
+    for (const [id, request] of this.pages) {
+      this.pages.set(id, { requested: request.requested });
+    }
+    const preservedLive = this.updateLiveThinking(hide, includeLive);
+    this.mount(includeLive ? this.client : undefined, preservedLive);
+    this.version++;
   }
   get firstLoading(): Card | undefined {
     return this.mounted.find((card) => card.loading);
@@ -146,6 +245,10 @@ export class ObserverTranscript extends Container {
       return;
     }
     this.paused = false;
+    if (this.backingJournal === undefined) {
+      this.sync(this.client);
+      return;
+    }
     // Match sync(): fill earlier history from the overlap back, without gaps.
     for (const card of this.mounted.toReversed()) {
       const entry = this.journal.native.byId.get(card.id);
@@ -167,7 +270,9 @@ export class ObserverTranscript extends Container {
       this.cards.set(id, card);
     }
     if (!card.ready) {
-      this.load(entry, card, this.pages.get(id) ?? { requested: latest ? -1 : 0 });
+      const request = this.pages.get(id) ?? { requested: latest ? -1 : 0 };
+      this.pages.set(id, request);
+      this.load(entry, card, request);
     }
     return card;
   }
@@ -229,9 +334,13 @@ export class ObserverTranscript extends Container {
         ? this.journal.call(toolCallId, card.id, controller.signal)
         : undefined,
     ]);
+    const targetPage =
+      request.requested < 0
+        ? firstPage.pages - 1
+        : Math.min(request.requested, firstPage.pages - 1);
     const page =
-      request.requested < 0 && firstPage.pages > 1
-        ? await this.journal.page(entry, firstPage.pages - 1, options)
+      targetPage !== firstPage.page
+        ? await this.journal.page(entry, targetPage, options)
         : firstPage;
     if (!this.current(job)) {
       return;
@@ -392,10 +501,16 @@ export class ObserverTranscript extends Container {
     const stop = direction < 0 ? this.start + 1 : this.stop + 23;
     const before = this.entries[stop]?.value.id;
     this.window = before === undefined ? { kind: "live" } : { kind: "history", before };
+    this.stop = this.boundary(this.entries);
+    this.start = Math.max(0, this.stop - 24);
+    this.revision = "";
+    this.mount(undefined);
+    this.version++;
     return anchor?.id;
   }
   latest(): void {
     this.window = { kind: "live" };
+    this.revision = "";
     const entry = this.entries.at(-1);
     if (!entry) {
       return;

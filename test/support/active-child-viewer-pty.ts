@@ -793,15 +793,34 @@ class Proof {
     }
 
     await this.key("C-p");
-    await this.holds("Assignment preview: OBSERVE_CHILD", "15-details");
+    await this.until(
+      () =>
+        this.screen().includes("Identity & Lineage") &&
+        this.screen().includes(".jsonl") &&
+        this.screen().includes("Following live"),
+      "15-details",
+    );
+    this.capture("15-details");
     await this.key("Escape");
-    await this.holds("LIVE_PROGRESS_J", "16-details-closed");
+    await this.until(
+      () =>
+        !this.screen().includes("Identity & Lineage") && this.screen().includes("LIVE_PROGRESS_J"),
+      "16-details-closed",
+    );
+    this.capture("16-details-closed");
 
-    await this.key("Escape");
+    // Measure idle-closed with the transcript paused/hidden in zoom-roster mode.
+    await this.key("Tab");
+    await this.key("z");
     await this.until(() => {
       const screen = this.screen();
-      return screen.includes("watch-child") && !screen.includes("CHILD_TEXT_LIVE");
-    }, "native-back-to-list");
+      return (
+        screen.includes("watch-child") &&
+        screen.includes("Watching") &&
+        !screen.includes("CHILD_TEXT_LIVE") &&
+        !screen.includes("LIVE_PROGRESS_J")
+      );
+    }, "native-zoom-roster-paused");
     const idleClosed = await this.sample("idle-closed", 4000);
     await this.key("Enter");
     await this.holds("CHILD_TEXT_LIVE", "17-reopened-live");
@@ -821,20 +840,19 @@ class Proof {
       "native-child-completion-published",
     );
     await this.holds("CHILD_FINAL_FACT", "19-child-finished");
-    await this.until(() => !this.screen().includes("> running"), "settled-child-row");
+    await this.until(() => {
+      const screen = this.screen();
+      return screen.includes("Completed · end of transcript") && !screen.includes("Following live");
+    }, "settled-child-row");
     const settled = this.screen();
     assert.ok(!settled.includes("Awaiting journal publication"));
+    assert.ok(!settled.includes("Following live"));
     this.capture("20-settled");
     await this.key("Escape");
     await this.until(() => {
       const screen = this.screen();
-      return (
-        screen.includes("Agents: ") &&
-        !screen.includes("CHILD_FINAL_FACT") &&
-        !screen.includes("Following live")
-      );
-    }, "native-back-to-list-after-settle");
-    await this.key("Escape");
+      return !screen.includes("Agents · read-only") && !screen.includes("CHILD_FINAL_FACT");
+    }, "native-workbench-closed-after-settle");
     await this.checkpoint(false);
     this.capture("21-closed-parent-still-busy");
     // Deterministic pre-completion requests: parent delegation + held follow-up, child reply + tool result.

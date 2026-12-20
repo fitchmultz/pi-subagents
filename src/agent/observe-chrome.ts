@@ -1,92 +1,148 @@
-import type { Component, KeybindingsManager } from "@earendil-works/pi-tui";
+import type { ThemeColor } from "@earendil-works/pi-coding-agent";
+import type { Component, Input } from "@earendil-works/pi-tui";
 import {
-  actionHints,
   actionText,
-  Container,
   HStack,
-  rawKeyHint,
-  ScrollView,
-  Text,
+  packedHints,
   TruncatedText,
-  type VStack,
+  truncateToWidth,
+  visibleWidth,
+  VStack,
 } from "./observe-layout.ts";
-import type { Launch } from "./contracts.ts";
-import { plainText } from "./journal-tail.ts";
-import type { RunStatus } from "./run-state.ts";
+import {
+  formatAgeOrDuration,
+  formatCost,
+  formatModelLabel,
+  formatThinkingBadge,
+  shortenCwd,
+  statusGlyph,
+  type ObserverFilter,
+  type ObserverRow,
+  type ObserverTheme,
+  type TabCounts,
+} from "./observe-model.ts";
 
-export interface ObserverRow {
-  id: string;
-  name: string;
-  status: RunStatus | "unavailable";
-  live: boolean;
-  createdAt: number;
-  mode?: string | undefined;
-  activity?: string | undefined;
-  paused?: string | undefined;
+export type { ObserverRow };
+
+export type PaneFocus = "roster" | "inspector" | "details" | "search";
+export type LayoutMode = "split" | "zoom-roster" | "zoom-inspector";
+
+export type FooterActionId =
+  | "select-down"
+  | "focus-inspector"
+  | "focus-roster"
+  | "cycle-filter"
+  | "open-search"
+  | "toggle-details"
+  | "toggle-zoom"
+  | "next-agent"
+  | "scroll-down"
+  | "scroll-details-down"
+  | "expand-tool"
+  | "follow-live"
+  | "toggle-thinking"
+  | "apply-search"
+  | "clear-search"
+  | "escape";
+
+export interface ActivityLabelOptions {
+  readonly row: ObserverRow | undefined;
+  readonly client: { readonly connected: boolean; readonly activity: string } | undefined;
+  readonly connecting: boolean;
 }
 
-export class Details extends ScrollView {
-  constructor(launch: Launch) {
-    super(
-      new Text(
-        `${launch.context === "fork" ? "Fork context: includes inherited parent activity.\n" : ""}${launch.id}\nAssignment preview: ${plainText(launch.prompt, 160)}\n${launch.sessionFile}`,
-        0,
-        0,
-      ),
-      { primary: false, scrollbar: "always" },
-    );
-  }
+export interface TopBarOptions {
+  readonly width: number;
+  readonly theme: ObserverTheme;
+  readonly tab: ObserverFilter;
+  readonly counts: TabCounts;
+  readonly checking: boolean;
+  readonly error: string;
+  readonly searching: boolean;
+  readonly searchQuery: string;
+  readonly searchInput: Input;
+  readonly onSelectTab: (tab: ObserverFilter) => void;
+  readonly onOpenSearch: () => void;
 }
 
-export class ChildList extends ScrollView {
-  private readonly list: InstanceType<typeof Container>;
-  private readonly open: (id: string) => void;
-  constructor(open: (id: string) => void) {
-    const list = new Container();
-    super(list, { primary: false, scrollbar: "always" });
-    this.list = list;
-    this.open = open;
-  }
-  update(rows: ObserverRow[], selected: string, checking: boolean): void {
-    this.list.clear();
-    if (rows.length === 0) {
-      this.list.addChild(
-        new Text(
-          checking
-            ? "Checking saved child runs…"
-            : "No child runs to show. Completed runs are hidden.",
-          0,
-          0,
-        ),
-      );
-    }
-    for (const row of rows) {
-      const state = row.paused ?? row.status;
-      this.list.addChild(
-        actionText(
-          `${row.id === selected ? ">" : " "} ${state} · ${row.name}${row.mode === undefined ? "" : ` · ${row.mode}`}`,
-          () => this.open(row.id),
-        ),
-      );
-    }
-  }
-  reveal(index: number): void {
-    this.scrollTo(Math.max(0, index - Math.floor(this.viewportHeight / 2)));
-  }
+export interface InspectorHeaderOptions {
+  readonly width: number;
+  readonly theme: ObserverTheme;
+  readonly row: ObserverRow;
+  readonly position: { readonly index: number; readonly total: number } | undefined;
+  readonly activity: string;
+  readonly provider: string | undefined;
+  readonly model: string | undefined;
+  readonly thinking: string | undefined;
+  readonly drawerOpen: boolean;
+  readonly zoomed: boolean;
+  readonly compactHeight: boolean;
+  readonly hasBanner?: boolean | undefined;
+  readonly now: number;
+  readonly onToggleDetails: () => void;
+  readonly onToggleZoom: () => void;
 }
 
-export type ScreenAction = readonly [
-  Parameters<KeybindingsManager["matches"]>[1],
-  string,
-  () => void,
-];
+export interface StatusBannerOptions {
+  readonly theme: ObserverTheme;
+  readonly row: ObserverRow;
+}
+
+export interface FollowStripOptions {
+  readonly theme: ObserverTheme;
+  readonly row: ObserverRow | undefined;
+  readonly following: boolean;
+  readonly pending: boolean;
+  readonly onFollow: () => void;
+}
+
+export interface FooterHintsOptions {
+  readonly width: number;
+  readonly theme: ObserverTheme;
+  readonly paneFocus: PaneFocus;
+  readonly layoutMode: LayoutMode;
+  readonly rowCount: number;
+  readonly live: boolean;
+  readonly following: boolean;
+  readonly drawerOpen: boolean;
+  readonly hasQuery: boolean;
+  readonly expandKey: string;
+  readonly onAction: (action: FooterActionId) => void;
+}
+
+export interface WatchedSummaryBarOptions {
+  readonly width: number;
+  readonly theme: ObserverTheme;
+  readonly row: ObserverRow;
+  readonly activity: string;
+  readonly provider: string | undefined;
+  readonly model: string | undefined;
+  readonly thinking: string | undefined;
+  readonly now: number;
+  readonly onOpenInspector: () => void;
+}
+
+export interface VerticalDividerOptions {
+  readonly theme: ObserverTheme;
+  readonly height: number;
+  readonly focused: boolean;
+}
+
+export interface HorizontalDividerOptions {
+  readonly theme: ObserverTheme;
+  readonly label: string;
+  readonly focused: boolean;
+}
+
+interface HintSpec {
+  readonly key: string;
+  readonly label: string;
+  readonly priority: number;
+  readonly action: () => void;
+}
 
 /** Header activity label: a live connection wins over the last known row status. */
-export function activityLabel(options: {
-  row: ObserverRow | undefined;
-  client: { connected: boolean; activity: string } | undefined;
-  connecting: boolean;
-}): string {
+export function activityLabel(options: ActivityLabelOptions): string {
   const { row, client } = options;
   if (row?.live !== true) {
     return row?.status ?? "checking";
@@ -94,89 +150,662 @@ export function activityLabel(options: {
   if (row.paused !== undefined) {
     return row.paused;
   }
-  if (client) {
+  if (client !== undefined) {
     return client.connected ? client.activity : "Reconnecting";
   }
   return options.connecting ? "Connecting" : (row.activity ?? row.status);
 }
 
-/** Footer key hints press the same actions as the keyboard table. */
-export function appendHints(
-  target: InstanceType<typeof VStack>,
-  options: {
-    actions: readonly ScreenAction[];
-    keys: KeybindingsManager;
-    perform: (action: () => void) => void;
+function effectiveRow(
+  row: ObserverRow,
+  overrides: {
+    readonly provider: string | undefined;
+    readonly model: string | undefined;
+    readonly thinking: string | undefined;
   },
-): void {
-  const hints = options.actions
-    .filter(([, label]) => label.length > 0)
-    .map(([key, label, action]) => ({
-      text: rawKeyHint(options.keys.getKeys(key)[0] ?? "", label),
-      action: () => options.perform(action),
-    }));
-  target.addChild(actionHints(hints), { basis: 1 });
+): ObserverRow {
+  const liveProvider =
+    overrides.provider !== undefined && overrides.provider.length > 0
+      ? overrides.provider
+      : row.liveProvider;
+  const liveModel =
+    overrides.model !== undefined && overrides.model.length > 0 ? overrides.model : row.liveModel;
+  const liveThinking =
+    overrides.thinking !== undefined && overrides.thinking.length > 0
+      ? overrides.thinking
+      : row.liveThinking;
+  return {
+    ...row,
+    liveProvider,
+    liveModel,
+    liveThinking,
+  };
 }
 
-/** Conversation body: persistent child strip beside the transcript, plus the follow footer. */
-export function appendConversation(
-  target: InstanceType<typeof VStack>,
-  options: {
-    list: ChildList;
-    reading: { scroll: Component; following: boolean; pending: boolean };
-    follow: () => void;
-  },
-): void {
-  target.addChild(
-    new HStack(
-      [
-        {
-          component: options.list,
-          basis: 27,
-          visible: (viewport) => viewport.width >= 100,
-        },
-        { component: options.reading.scroll, basis: 0, grow: 1, minSize: 1 },
-      ],
-      { gap: 1 },
-    ),
-    { basis: 0, grow: 1, minSize: 1 },
-  );
-  const { following, pending } = options.reading;
-  let follow = pending
-    ? "New activity below · End to follow live"
-    : "Reading earlier · End to follow live";
-  if (following) {
-    follow = "Following live";
+function activityColor(row: ObserverRow): ThemeColor {
+  if (row.paused !== undefined) {
+    return "warning";
   }
-  target.addChild(actionText(follow, options.follow), { basis: 1 });
+  if (row.status === "failed" || row.status === "unavailable") {
+    return "error";
+  }
+  if (row.status === "completed") {
+    return "success";
+  }
+  return row.live ? "muted" : "dim";
 }
 
-export function appendHeader(
-  target: InstanceType<typeof VStack>,
-  options: {
-    launch: Launch;
-    model: string;
-    thinking: string;
-    mode: string | undefined;
-    activity: string;
-    details?: Details | undefined;
-    toggle: () => void;
+function formatReasoningSegment(row: ObserverRow, theme: ObserverTheme, now: number): string {
+  if (row.persistent === true) {
+    const elapsed = formatAgeOrDuration(row, now);
+    const label = row.mode ?? (elapsed.length > 0 ? `persistent · ${elapsed}` : "persistent");
+    return theme.fg("accent", label);
+  }
+  const badge = formatThinkingBadge(row);
+  return badge !== undefined ? theme.fg(badge.color, badge.text) : "";
+}
+
+function formatTelemetrySegment(row: ObserverRow, theme: ObserverTheme): string {
+  const parts: string[] = [];
+  if (row.turns !== undefined && row.turns > 0) {
+    parts.push(`${row.turns}t`);
+  }
+  const cost = formatCost(row.costUsd);
+  if (cost.length > 0) {
+    parts.push(cost);
+  }
+  return parts.length > 0 ? theme.fg("muted", parts.join(" · ")) : "";
+}
+
+function buildMetadataLine(
+  row: ObserverRow,
+  theme: ObserverTheme,
+  now: number,
+  overrides: {
+    readonly provider: string | undefined;
+    readonly model: string | undefined;
+    readonly thinking: string | undefined;
   },
-): void {
-  const { launch } = options;
-  target.addChild(
-    actionText(
-      `${plainText(launch.name ?? "Child", 32)} · ${options.activity} · Details`,
-      options.toggle,
-    ),
-    { basis: 1 },
-  );
-  const reasoning =
-    launch.persistent === true ? (options.mode ?? "persistent") : `Thinking ${options.thinking}`;
-  target.addChild(new TruncatedText(`${options.model} · ${reasoning}`, 0, 0), {
-    basis: 1,
+): string {
+  const resolved = effectiveRow(row, overrides);
+  const parts: string[] = [];
+  const model = formatModelLabel(resolved, { compact: false, forceProvider: true });
+  if (model.length > 0) {
+    parts.push(theme.fg("muted", model));
+  }
+  const reasoning = formatReasoningSegment(resolved, theme, now);
+  if (reasoning.length > 0) {
+    parts.push(reasoning);
+  }
+  if (resolved.readOnly === true) {
+    parts.push(theme.fg("dim", "read-only"));
+  }
+  if (resolved.context === "fork") {
+    parts.push(theme.fg("dim", "fork"));
+  }
+  const telemetry = formatTelemetrySegment(resolved, theme);
+  if (telemetry.length > 0) {
+    parts.push(telemetry);
+  }
+  const cwd = shortenCwd(resolved.cwd);
+  if (cwd.length > 0) {
+    parts.push(theme.fg("dim", cwd));
+  }
+  return parts.join(theme.fg("dim", " · "));
+}
+
+function buildTabComponents(
+  options: TopBarOptions,
+): readonly { readonly component: Component; readonly width: number }[] {
+  const compact = options.width < 72;
+  const specs: readonly { readonly id: ObserverFilter; readonly label: string }[] = [
+    { id: "active", label: `Active ${options.counts.active}` },
+    {
+      id: "attention",
+      label: `${compact ? "Attn" : "Attention"} ${options.counts.attention}`,
+    },
+    { id: "all", label: `All ${options.counts.all}` },
+  ];
+  return specs.map((spec) => {
+    const active = options.tab === spec.id;
+    const display = active
+      ? options.theme.bold(options.theme.fg("accent", `◉ ${spec.label}`))
+      : options.theme.fg("muted", spec.label);
+    return {
+      component: actionText(display, () => options.onSelectTab(spec.id)),
+      width: visibleWidth(display),
+    };
   });
-  if (options.details) {
-    target.addChild(options.details, { maxSize: 5 });
+}
+
+function buildTopBarSuffix(options: TopBarOptions, available: number): string {
+  if (available <= 0) {
+    return "";
   }
+  const parts: string[] = [];
+  if (options.checking) {
+    parts.push(options.theme.fg("dim", "checking…"));
+  }
+  if (options.error.length > 0) {
+    parts.push(options.theme.fg("warning", "! error"));
+  }
+  if (parts.length === 0) {
+    return "";
+  }
+  const joined = parts.join(options.theme.fg("dim", " · "));
+  return visibleWidth(joined) <= available ? joined : "";
+}
+
+function buildSearchTrigger(options: TopBarOptions): {
+  readonly component: Component;
+  readonly width: number;
+} {
+  const query = options.searchQuery.trim();
+  const label =
+    query.length > 0
+      ? options.theme.fg(
+          "accent",
+          `[/${truncateToWidth(query, Math.min(16, Math.max(4, Math.floor(options.width * 0.2))), "")}]`,
+        )
+      : options.theme.fg("muted", "[/]");
+  return {
+    component: actionText(label, options.onOpenSearch),
+    width: visibleWidth(label),
+  };
+}
+
+/** Single-row workbench top bar with clickable filter tabs and inline search. */
+export function buildTopBar(options: TopBarOptions): Component {
+  const { theme, width } = options;
+  if (options.searching) {
+    const row = new HStack([], { gap: 1 });
+    const titleText =
+      width >= 108
+        ? `${theme.bold(theme.fg("accent", "Agents"))}${theme.fg("dim", " · read-only")}`
+        : theme.bold(theme.fg("accent", "Agents"));
+    row.addChild(new TruncatedText(titleText, 0, 0), {
+      basis: visibleWidth(titleText),
+      shrink: 0,
+    });
+    if (width >= 72) {
+      for (const tab of buildTabComponents(options)) {
+        row.addChild(tab.component, { basis: tab.width, shrink: 0 });
+      }
+    }
+    row.addChild(options.searchInput, { basis: 0, grow: 1, minSize: 1 });
+    return row;
+  }
+
+  const titleText =
+    width >= 72
+      ? `${theme.bold(theme.fg("accent", "Agents"))}${theme.fg("dim", " · read-only")}`
+      : theme.bold(theme.fg("accent", "Agents"));
+  const titleWidth = visibleWidth(titleText);
+  const tabs = buildTabComponents(options);
+  const trigger = buildSearchTrigger(options);
+  const fixedWidth = titleWidth + tabs.reduce((sum, tab) => sum + tab.width, 0) + trigger.width + 5;
+  const suffix = buildTopBarSuffix(options, width - fixedWidth);
+
+  const row = new HStack([], { gap: 1 });
+  row.addChild(new TruncatedText(titleText, 0, 0), {
+    basis: titleWidth,
+    shrink: 1,
+    minSize: Math.min(6, titleWidth),
+  });
+  for (const tab of tabs) {
+    row.addChild(tab.component, { basis: tab.width, shrink: 0 });
+  }
+  row.addChild(new TruncatedText(suffix, 0, 0), { basis: 0, grow: 1, minSize: 0 });
+  row.addChild(trigger.component, { basis: trigger.width, shrink: 0 });
+  return row;
+}
+
+/** Sticky 2-row (or 1-row when compactHeight) Inspector header with fixed right-aligned controls. */
+export function buildInspectorHeader(options: InspectorHeaderOptions): Component {
+  const { theme, row, position } = options;
+  const glyph = statusGlyph(row);
+  const posText =
+    position !== undefined
+      ? theme.fg("dim", `[${position.index + 1}/${position.total}]`)
+      : theme.fg("dim", "[filtered]");
+  const shortId = theme.fg("dim", row.id.slice(0, 8));
+  const activity = theme.fg(activityColor(row), options.activity);
+  const baseLeft = `${posText} ${theme.fg(glyph.color, glyph.glyph)} ${theme.bold(row.name)} ${shortId}`;
+  const leftText =
+    options.width < 72 && options.hasBanner === true
+      ? baseLeft
+      : `${baseLeft}${theme.fg("dim", " · ")}${activity}`;
+
+  const detailsLabel = theme.fg(
+    options.drawerOpen ? "accent" : "muted",
+    options.drawerOpen ? "▾ details" : "▸ details",
+  );
+  const zoomLabel = theme.fg(
+    options.zoomed ? "accent" : "muted",
+    options.zoomed ? "▾ split" : "▸ full",
+  );
+
+  const row1 = new HStack([], { gap: 1 });
+  row1.addChild(new TruncatedText(leftText, 0, 0), {
+    basis: 0,
+    grow: 1,
+    shrink: 1,
+    minSize: 0,
+  });
+  row1.addChild(actionText(detailsLabel, options.onToggleDetails), {
+    basis: visibleWidth(detailsLabel),
+    shrink: 0,
+  });
+  row1.addChild(actionText(zoomLabel, options.onToggleZoom), {
+    basis: visibleWidth(zoomLabel),
+    shrink: 0,
+  });
+
+  if (options.compactHeight) {
+    return row1;
+  }
+
+  const metaLine = buildMetadataLine(row, theme, options.now, {
+    provider: options.provider,
+    model: options.model,
+    thinking: options.thinking,
+  });
+  const header = new VStack();
+  header.addChild(row1, { basis: 1 });
+  header.addChild(new TruncatedText(metaLine, 0, 0), { basis: 1 });
+  return header;
+}
+
+function buildPausedBanner(theme: ObserverTheme, row: ObserverRow): Component | undefined {
+  if (row.paused === undefined) {
+    return undefined;
+  }
+  const parts = [theme.bold(theme.fg("warning", row.paused))];
+  if (row.pauseSummary !== undefined && row.pauseSummary.length > 0) {
+    parts.push(theme.fg("warning", row.pauseSummary));
+  }
+  const pauseFiles = row.pauseFiles;
+  if (pauseFiles !== undefined && pauseFiles > 0) {
+    parts.push(theme.fg("dim", `${pauseFiles} ${pauseFiles === 1 ? "file" : "files"}`));
+  }
+  return new TruncatedText(parts.join(theme.fg("dim", " · ")), 0, 0);
+}
+
+function buildErrorBanner(theme: ObserverTheme, row: ObserverRow): Component | undefined {
+  if (row.error !== undefined && row.error.length > 0) {
+    return new TruncatedText(theme.fg("error", `${row.status}: ${row.error}`), 0, 0);
+  }
+  if (row.status === "unavailable") {
+    return new TruncatedText(theme.fg("error", "unavailable: metadata unavailable"), 0, 0);
+  }
+  return undefined;
+}
+
+function buildWaitingBanner(theme: ObserverTheme, row: ObserverRow): Component | undefined {
+  const waitingCount = row.waitingCount;
+  if (waitingCount === undefined || waitingCount <= 0) {
+    return undefined;
+  }
+  const summary =
+    row.waitingSummary !== undefined && row.waitingSummary.length > 0
+      ? `: ${row.waitingSummary}`
+      : "";
+  return new TruncatedText(theme.fg("muted", `Waiting (${waitingCount})${summary}`), 0, 0);
+}
+
+/** Conditional 1-row Attention/Error/Waiting banner; undefined when normal. */
+export function buildStatusBanner(options: StatusBannerOptions): Component | undefined {
+  const { theme, row } = options;
+  return (
+    buildPausedBanner(theme, row) ?? buildErrorBanner(theme, row) ?? buildWaitingBanner(theme, row)
+  );
+}
+
+function settledWord(status: ObserverRow["status"]): string {
+  switch (status) {
+    case "completed":
+      return "Completed";
+    case "failed":
+      return "Failed";
+    case "stopped":
+      return "Cancelled";
+    case "interrupted":
+      return "Interrupted";
+    case "unavailable":
+      return "Unavailable";
+    case "running":
+      return "Running";
+  }
+}
+
+/** Truthful 1-row Follow / Terminal strip that never claims Following live on settled runs. */
+export function buildFollowStrip(options: FollowStripOptions): Component {
+  const { theme, row, following, pending, onFollow } = options;
+  if (row?.live === true) {
+    if (following) {
+      return new TruncatedText(theme.fg("dim", "… Following live"), 0, 0);
+    }
+    const text = pending
+      ? theme.fg("accent", "New activity below · End to follow live")
+      : theme.fg("muted", "Reading earlier · End to follow live");
+    return actionText(text, onFollow);
+  }
+  if (!following) {
+    return actionText(theme.fg("muted", "Reading earlier · End for latest"), onFollow);
+  }
+  if (row === undefined) {
+    return new TruncatedText(theme.fg("dim", "End of transcript"), 0, 0);
+  }
+  const glyph = statusGlyph(row);
+  return new TruncatedText(
+    `${theme.fg(glyph.color, `${glyph.glyph} ${settledWord(row.status)}`)}${theme.fg("dim", " · end of transcript")}`,
+    0,
+    0,
+  );
+}
+
+function escapeHintLabel(options: FooterHintsOptions): string {
+  if (options.drawerOpen && options.layoutMode !== "zoom-roster") {
+    return options.width < 72 ? "back" : "hide details";
+  }
+  if (options.layoutMode !== "split") {
+    return "split";
+  }
+  if (options.hasQuery) {
+    return "clear";
+  }
+  return "close";
+}
+
+function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
+  const zoomed = options.layoutMode !== "split";
+  const esc = escapeHintLabel(options);
+  if (options.width < 72) {
+    return [
+      { key: "tab", label: "read", priority: 1, action: () => options.onAction("focus-inspector") },
+      { key: "⇧tab", label: "filter", priority: 1, action: () => options.onAction("cycle-filter") },
+      {
+        key: "z",
+        label: zoomed ? "split" : "zoom",
+        priority: 2,
+        action: () => options.onAction("toggle-zoom"),
+      },
+      { key: "i", label: "info", priority: 2, action: () => options.onAction("toggle-details") },
+      { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
+      { key: "/", label: "find", priority: 3, action: () => options.onAction("open-search") },
+      { key: "↑↓", label: "sel", priority: 4, action: () => options.onAction("select-down") },
+    ];
+  }
+  return [
+    { key: "↑↓", label: "select", priority: 3, action: () => options.onAction("select-down") },
+    {
+      key: "enter",
+      label: "read",
+      priority: 1,
+      action: () => options.onAction("focus-inspector"),
+    },
+    {
+      key: "⇧tab",
+      label: "filter",
+      priority: 1,
+      action: () => options.onAction("cycle-filter"),
+    },
+    { key: "/", label: "search", priority: 2, action: () => options.onAction("open-search") },
+    { key: "i", label: "details", priority: 1, action: () => options.onAction("toggle-details") },
+    {
+      key: "z",
+      label: zoomed ? "split" : "zoom",
+      priority: 1,
+      action: () => options.onAction("toggle-zoom"),
+    },
+    { key: "esc", label: esc, priority: 1, action: () => options.onAction("escape") },
+  ];
+}
+
+function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] {
+  const zoomed = options.layoutMode !== "split";
+  const esc = escapeHintLabel(options);
+  const specs: HintSpec[] = [
+    { key: "tab", label: "list", priority: 1, action: () => options.onAction("focus-roster") },
+    { key: "⇧tab", label: "filter", priority: 1, action: () => options.onAction("cycle-filter") },
+    {
+      key: "z",
+      label: zoomed ? "split" : "full",
+      priority: 2,
+      action: () => options.onAction("toggle-zoom"),
+    },
+    { key: "i", label: "info", priority: 2, action: () => options.onAction("toggle-details") },
+    { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
+  ];
+  if (!options.following) {
+    specs.push({
+      key: "end",
+      label: "live",
+      priority: 1,
+      action: () => options.onAction("follow-live"),
+    });
+  }
+  if (options.rowCount >= 2) {
+    specs.push({
+      key: "←→",
+      label: "agent",
+      priority: 3,
+      action: () => options.onAction("next-agent"),
+    });
+  }
+  return specs;
+}
+
+function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
+  const esc = escapeHintLabel(options);
+  const expand = options.expandKey.length > 0 ? options.expandKey : "enter";
+  const specs: HintSpec[] = [];
+  if (options.rowCount >= 2) {
+    specs.push({
+      key: "←→",
+      label: "agent",
+      priority: 2,
+      action: () => options.onAction("next-agent"),
+    });
+  }
+  specs.push(
+    { key: "↑↓", label: "scroll", priority: 4, action: () => options.onAction("scroll-down") },
+    { key: expand, label: "expand", priority: 2, action: () => options.onAction("expand-tool") },
+  );
+  if (!options.following) {
+    specs.push({
+      key: "end",
+      label: "live",
+      priority: 1,
+      action: () => options.onAction("follow-live"),
+    });
+  }
+  if (options.live) {
+    specs.push({
+      key: "ctrl+t",
+      label: "thinking",
+      priority: 3,
+      action: () => options.onAction("toggle-thinking"),
+    });
+  }
+  specs.push(
+    { key: "i", label: "details", priority: 1, action: () => options.onAction("toggle-details") },
+    { key: "tab", label: "list", priority: 1, action: () => options.onAction("focus-roster") },
+    { key: "esc", label: esc, priority: 1, action: () => options.onAction("escape") },
+  );
+  return specs;
+}
+
+function detailsHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
+  return [
+    {
+      key: "↑↓/pgdn",
+      label: "scroll",
+      priority: 2,
+      action: () => options.onAction("scroll-details-down"),
+    },
+    { key: "end", label: "live", priority: 1, action: () => options.onAction("follow-live") },
+    { key: "tab", label: "pane", priority: 1, action: () => options.onAction("focus-inspector") },
+    { key: "esc", label: "close", priority: 0, action: () => options.onAction("escape") },
+  ];
+}
+
+function searchHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
+  return [
+    { key: "↑↓", label: "match", priority: 1, action: () => options.onAction("select-down") },
+    { key: "enter", label: "apply", priority: 1, action: () => options.onAction("apply-search") },
+    { key: "esc", label: "clear", priority: 1, action: () => options.onAction("clear-search") },
+  ];
+}
+
+function selectHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
+  if (options.paneFocus === "search") {
+    return searchHintSpecs(options);
+  }
+  if (options.paneFocus === "details") {
+    return detailsHintSpecs(options);
+  }
+  if (options.paneFocus === "roster") {
+    return rosterHintSpecs(options);
+  }
+  return options.width < 72 ? inspectorNarrowHints(options) : inspectorWideHints(options);
+}
+
+function totalSpecsWidth(specs: readonly HintSpec[], sepWidth: number): number {
+  let width = 0;
+  for (let index = 0; index < specs.length; index++) {
+    const spec = specs[index];
+    if (spec === undefined) {
+      continue;
+    }
+    if (index > 0) {
+      width += sepWidth;
+    }
+    width += visibleWidth(`${spec.key} ${spec.label}`);
+  }
+  return width;
+}
+
+function pruneHintsToWidth(
+  specs: readonly HintSpec[],
+  budget: number,
+  sepWidth: number,
+): readonly HintSpec[] {
+  const active = [...specs];
+  while (active.length > 1 && totalSpecsWidth(active, sepWidth) > budget) {
+    let dropIndex = active.length - 1;
+    let worstPriority = -1;
+    for (let index = active.length - 1; index >= 0; index--) {
+      const candidate = active[index];
+      if (candidate !== undefined && candidate.priority > worstPriority) {
+        worstPriority = candidate.priority;
+        dropIndex = index;
+      }
+    }
+    active.splice(dropIndex, 1);
+  }
+  return active;
+}
+
+/** Context-sensitive footer hints packed without mid-word clipping and with exact click hitboxes. */
+export function buildFooterHints(options: FooterHintsOptions): Component {
+  const { width, theme } = options;
+  const specs = selectHintSpecs(options);
+  const narrow = width < 72;
+  const separator = narrow ? "  " : " · ";
+  const separatorDisplay = narrow ? "  " : theme.fg("dim", " · ");
+  const fitted = pruneHintsToWidth(specs, width, visibleWidth(separator));
+  return packedHints(
+    fitted.map((spec) => ({
+      text: `${spec.key} ${spec.label}`,
+      display: `${theme.fg("dim", spec.key)}${theme.fg("muted", ` ${spec.label}`)}`,
+      action: spec.action,
+    })),
+    { width, separator, separatorDisplay },
+  );
+}
+
+/** Compact 2-row pinned watched-child footer shown while browsing a zoomed roster. */
+export function buildWatchedSummaryBar(options: WatchedSummaryBarOptions): Component {
+  const { theme, row, onOpenInspector } = options;
+  const glyph = statusGlyph(row);
+  const leftText = `${theme.fg("dim", "Watching")} ${theme.fg(glyph.color, glyph.glyph)} ${theme.bold(row.name)}${theme.fg("dim", " · ")}${theme.fg(activityColor(row), options.activity)}`;
+  const openLabel = theme.fg("accent", "▸ open");
+
+  const row1 = new HStack([], { gap: 1 });
+  row1.addChild(actionText(leftText, onOpenInspector), {
+    basis: 0,
+    grow: 1,
+    shrink: 1,
+    minSize: 0,
+  });
+  row1.addChild(actionText(openLabel, onOpenInspector), {
+    basis: visibleWidth(openLabel),
+    shrink: 0,
+  });
+
+  const metaLine = buildMetadataLine(row, theme, options.now, {
+    provider: options.provider,
+    model: options.model,
+    thinking: options.thinking,
+  });
+  const bar = new VStack();
+  bar.addChild(row1, { basis: 1 });
+  bar.addChild(actionText(metaLine, onOpenInspector), { basis: 1 });
+  return bar;
+}
+
+class VerticalDivider implements Component {
+  private readonly line: string;
+  private readonly height: number;
+  constructor(line: string, height: number) {
+    this.line = line;
+    this.height = Math.max(1, height);
+  }
+  invalidate(): void {
+    // Derived from constructor props.
+  }
+  render(_width: number): readonly string[] {
+    return Array.from({ length: this.height }, () => this.line);
+  }
+}
+
+class HorizontalDivider implements Component {
+  private readonly theme: ObserverTheme;
+  private readonly label: string;
+  private readonly focused: boolean;
+  constructor(theme: ObserverTheme, label: string, focused: boolean) {
+    this.theme = theme;
+    this.label = label;
+    this.focused = focused;
+  }
+  invalidate(): void {
+    // Pure width-dependent rule.
+  }
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, width);
+    const borderColor: ThemeColor = this.focused ? "borderAccent" : "borderMuted";
+    if (this.label.length === 0 || safeWidth < this.label.length + 6) {
+      return [this.theme.fg(borderColor, "─".repeat(safeWidth))];
+    }
+    const prefix = "── ";
+    const suffix = " ";
+    const labelText = truncateToWidth(this.label, Math.max(1, safeWidth - 6), "");
+    const used = visibleWidth(prefix) + visibleWidth(labelText) + visibleWidth(suffix);
+    const tail = "─".repeat(Math.max(0, safeWidth - used));
+    return [
+      `${this.theme.fg(borderColor, prefix)}${this.theme.fg(this.focused ? "accent" : "dim", labelText)}${this.theme.fg(borderColor, `${suffix}${tail}`)}`,
+    ];
+  }
+}
+
+/** 1-column hairline vertical divider between wide split panes. */
+export function buildVerticalDivider(options: VerticalDividerOptions): Component {
+  const color: ThemeColor = options.focused ? "borderAccent" : "borderMuted";
+  return new VerticalDivider(options.theme.fg(color, "│"), options.height);
+}
+
+/** 1-row hairline horizontal divider with optional focus label. */
+export function buildHorizontalDivider(options: HorizontalDividerOptions): Component {
+  return new HorizontalDivider(options.theme, options.label, options.focused);
 }

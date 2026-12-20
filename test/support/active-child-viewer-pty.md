@@ -23,4 +23,4 @@ Flags:
 
 ## Scenario and artifacts
 
-The driver delegates `watch-child 雪`, opens `/agents`, checks live streaming, 4 s open vs closed idle CPU (`<= +0.6 s`) and terminal output (`<= 8 KiB`), suspended-follow scroll anchoring, top-of-history paging without blank frames, `46x18` resize, `Ctrl+P` details toggle, child settlement without `Awaiting journal publication`, and request-count audit (`report.json`, `identity.json`, `terminal.raw`, `sessions.jsonl`, `requests.jsonl`).
+The driver delegates `watch-child 雪`, opens `/agents` (Live Split Workbench), checks live streaming, 4 s live-split vs paused `zoom-roster` (`z`) idle CPU (`<= +0.6 s`) and terminal output (`<= 8 KiB`), suspended-follow scroll anchoring, top-of-history paging without blank frames, `46x18` narrow-split resize, `Ctrl+P` inline details drawer without hijacking the follow strip, truthful `Completed · end of transcript` settlement without `Awaiting journal publication` or `Following live`, single-`Escape` close back to the editor, and request-count audit (`report.json`, `identity.json`, `terminal.raw`, `sessions.jsonl`, `requests.jsonl`).

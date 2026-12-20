@@ -16,6 +16,8 @@ export function observerInputs(base: string, unfinished: readonly Launch[]): Rea
     files.add(path.join(run, "successor.json"));
     files.add(path.join(run, "escalation.json"));
     files.add(path.join(run, "escalation-resolution.json"));
+    files.add(path.join(run, "telemetry.json"));
+    files.add(path.join(run, "waiting.json"));
     const lock = path.join(conversation(base, launch), "actor.lock");
     files.add(lock);
     if (pathStamp(lock) !== "") {

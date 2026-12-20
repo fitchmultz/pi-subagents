@@ -317,10 +317,15 @@
       "files": [
         "src/agent/observe-card.ts",
         "src/agent/observe-chrome.ts",
+        "src/agent/observe-details.ts",
+        "src/agent/observe-keymap.ts",
         "src/agent/observe-layout.ts",
+        "src/agent/observe-list.ts",
+        "src/agent/observe-model.ts",
         "src/agent/observe-reading.ts",
         "src/agent/observe-screen.ts",
-        "src/agent/observe-transcript.ts"
+        "src/agent/observe-transcript.ts",
+        "src/agent/observe-workbench-layout.ts"
       ],
       "rules": {
         "no-restricted-imports": [

@@ -1,7 +1,7 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { TruncatedText, type Container } from "@earendil-works/pi-tui";
 import { actionText } from "../shared/tui-action.ts";
-import type { ObserverRow } from "./observe-chrome.ts";
+import type { ObserverRow } from "./observe-model.ts";
 
 export interface WidgetSnapshot {
   readonly status: string;

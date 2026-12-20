@@ -284,26 +284,30 @@ export class LiveState {
     this.unavailable++;
     return `{"unavailable":"${result.unavailable}"}`;
   };
-  /** Sampled from public native state, so compact peers never need token-rate events. */
-  activity(busy: boolean): string {
+  private activityPhase(busy: boolean, runningCount: number): string {
     const { session } = this;
-    const running = [...this.tools.values()].filter((tool) => tool.kind === "running");
     const streaming = session.state.streamingMessage;
     const content = streaming?.role === "assistant" ? streaming.content : undefined;
     const last = content?.at(-1)?.type;
     const phases: Array<[boolean, string]> = [
-      [running.length > 0, "tool"],
+      [runningCount > 0, "tool"],
       [content !== undefined, last === undefined ? "responding" : WRITING[last]],
       [session.isCompacting, "compacting"],
       [session.isRetrying, "retrying"],
       [busy || session.isStreaming, "working"],
     ];
-    const phase = phases.find(([active]) => active)?.[1] ?? "idle";
+    return phases.find(([active]) => active)?.[1] ?? "idle";
+  }
+  /** Sampled from public native state, so compact peers never need token-rate events. */
+  activity(busy: boolean): string {
+    const running = [...this.tools.values()].filter((tool) => tool.kind === "running");
+    const model = this.session.model;
     return JSON.stringify({
-      phase,
+      phase: this.activityPhase(busy, running.length),
       tools: running.slice(0, 3).map((tool) => tool.name.slice(0, 64)),
       running: running.length,
-      model: this.session.model?.id,
+      provider: model?.provider,
+      model: model?.id,
       thinking: this.session.thinkingLevel,
     });
   }

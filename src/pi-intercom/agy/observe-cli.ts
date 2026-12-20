@@ -1,9 +1,11 @@
 import * as fs from "node:fs";
 import { homedir } from "node:os";
 import * as path from "node:path";
-import type { ThemeColor } from "@earendil-works/pi-coding-agent";
+import type { ThemeBg, ThemeColor } from "@earendil-works/pi-coding-agent";
+import type { Component } from "@earendil-works/pi-tui";
 import { CompletionSchedule } from "../../agent/completion-schedule.ts";
 import { successorSchema, type Launch } from "../../agent/contracts.ts";
+import type { ObserverTheme } from "../../agent/observe-model.ts";
 import { ObserverStore } from "../../agent/observe-store.ts";
 import { inspectActorClaim } from "../../agent/process.ts";
 import { launchAt, ownerDirectory, read, runDirectory } from "../../agent/storage.ts";
@@ -241,21 +243,50 @@ function selectInitialRun(store: ObserverStore, explicitRunId: string | undefine
   return live.length === 1 ? (live[0]?.id ?? "") : "";
 }
 
-function createStandaloneTheme(heading: (text: string) => string): {
-  readonly fg: (color: ThemeColor, text: string) => string;
-} {
+const STANDALONE_FG_ANSI: Readonly<Partial<Record<ThemeColor, readonly [string, string]>>> = {
+  error: ["\x1b[31m", "\x1b[39m"],
+  success: ["\x1b[32m", "\x1b[39m"],
+  warning: ["\x1b[33m", "\x1b[39m"],
+  muted: ["\x1b[90m", "\x1b[39m"],
+  dim: ["\x1b[2;90m", "\x1b[22;39m"],
+  border: ["\x1b[90m", "\x1b[39m"],
+  borderMuted: ["\x1b[90m", "\x1b[39m"],
+  borderAccent: ["\x1b[36m", "\x1b[39m"],
+  thinkingOff: ["\x1b[90m", "\x1b[39m"],
+  thinkingMinimal: ["\x1b[37m", "\x1b[39m"],
+  thinkingLow: ["\x1b[34m", "\x1b[39m"],
+  thinkingMedium: ["\x1b[36m", "\x1b[39m"],
+  thinkingHigh: ["\x1b[35m", "\x1b[39m"],
+  thinkingXhigh: ["\x1b[33m", "\x1b[39m"],
+  thinkingMax: ["\x1b[31m", "\x1b[39m"],
+};
+
+const STANDALONE_BG_ANSI: Readonly<Partial<Record<ThemeBg, readonly [string, string]>>> = {
+  selectedBg: ["\x1b[48;5;238m", "\x1b[49m"],
+  searchMatchBg: ["\x1b[48;5;238m", "\x1b[49m"],
+};
+
+function createStandaloneTheme(heading: (text: string) => string): ObserverTheme {
   return {
     fg(color: ThemeColor, text: string): string {
       if (color === "accent") {
         return heading(text);
       }
-      if (color === "warning") {
-        return `\x1b[33m${text}\x1b[39m`;
-      }
-      if (color === "dim" || color === "muted") {
-        return `\x1b[90m${text}\x1b[39m`;
-      }
-      return text;
+      const ansi = STANDALONE_FG_ANSI[color];
+      return ansi !== undefined ? `${ansi[0]}${text}${ansi[1]}` : text;
+    },
+    bg(color: ThemeBg, text: string): string {
+      const ansi = STANDALONE_BG_ANSI[color];
+      return ansi !== undefined ? `${ansi[0]}${text}${ansi[1]}` : text;
+    },
+    bold(text: string): string {
+      return `\x1b[1m${text}\x1b[22m`;
+    },
+    italic(text: string): string {
+      return `\x1b[3m${text}\x1b[23m`;
+    },
+    inverse(text: string): string {
+      return `\x1b[7m${text}\x1b[27m`;
     },
   };
 }
@@ -294,12 +325,14 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
     },
     onActivity: () => screen?.update(),
   });
+  store.setActivityLimit(16);
   await store.scanNow();
 
   const keys = new layout.KeybindingsManager({
     ...layout.TUI_KEYBINDINGS,
     "app.session.togglePath": { defaultKeys: "ctrl+p" },
     "app.tools.expand": { defaultKeys: "ctrl+o" },
+    "app.thinking.toggle": { defaultKeys: "ctrl+t" },
   });
   const terminal = new layout.ProcessTerminal();
   const tui = new layout.TuiAltScreen(terminal, false, undefined, { mouse: true });
@@ -349,14 +382,17 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
       resolve();
     };
 
-    screen = new ObserverScreen({
+    const mountedScreen = new ObserverScreen({
       data: {
         inventory: () => store.inventory(),
+        allRows: () => store.allRows(),
+        totalCount: () => store.totalCount(),
         checking: () => store.checking(),
         row: (id) => store.row(id),
         status: () => store.status(),
         error: () => store.error(),
         watch: (id) => store.watch(id),
+        details: (id) => store.details(id),
       },
       tui,
       theme,
@@ -365,10 +401,19 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
       selected: selectInitialRun(store, runId),
       hideThinking: settings.getHideThinkingBlock(),
     });
-    tui.setLayoutRoot(screen);
-    tui.setFocus(screen);
+    screen = mountedScreen;
+    const host: Component = {
+      capturesViewportInput: true,
+      render: (width) => mountedScreen.render(width),
+      handleInput: (data) => mountedScreen.handleInput(data),
+      handleMouse: (event) => mountedScreen.handleMouse(event),
+      invalidate: () => mountedScreen.invalidate(),
+    };
+    tui.addChild(host);
+    tui.setFocus(host);
     tui.addInputListener((data) => {
-      if (data === "\x03" || data === "q") {
+      const capturing = screen?.isCapturingText() === true;
+      if (data === "\x03" || (data === "q" && !capturing)) {
         close();
         return { consume: true };
       }
@@ -384,8 +429,9 @@ function usageText(): string {
   return [
     "Usage: observe-cli [--owner <peer-id> | --conversation <id> | --pane <%id>] [--wait-on-empty] [run-id]",
     "",
-    "Read-only live viewer for Pi subagents dispatched by Antigravity (agy), Claude Code, or Codex sessions.",
-    "Keys: arrows select, Enter open/expand, Tab switch pane, Ctrl+P details, Esc back/close, q/Ctrl+C quit.",
+    "Read-only live split workbench for Pi subagents dispatched by Antigravity (agy), Claude Code, or Codex sessions.",
+    "Keys: ↑↓/jk select or scroll, ←→ or [] switch agent, Tab switch pane, Shift+Tab/1-3 filter, / or Ctrl+F search,",
+    "      i/Ctrl+P details, z zoom/split, a next attention, Ctrl+T thinking, Enter/Ctrl+O expand, End live, Esc back/close, q/Ctrl+C quit.",
   ].join("\n");
 }
 
