@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.159 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Improve Overseer parent evidence, child diff scoping, pause calibration, and telemetry (#644) ([13937e2](https://github.com/fitchmultz/pi-subagents/commit/13937e2dae87f33b473c8b330ad2560b842101f5))
+
+### What's Changed
+
+- Improve Overseer parent evidence, child diff scoping, pause calibration, and telemetry by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/644
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.158...v0.52.159
+
 ## 0.52.158 - 2026-12-18
 
 <!-- npm-release:unreleased:start -->
