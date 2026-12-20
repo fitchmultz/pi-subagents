@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.162 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+
 - Native Pi mains now get a three-minute check-in on active children without a separate timer or polling.
+
+<!-- npm-release:unreleased:end -->
+
+- feat(agent): add native 3-minute active-child watchdog check-in (PSA-275) (#647) ([54fc8c6](https://github.com/fitchmultz/pi-subagents/commit/54fc8c6b5db123570013e96ab3f0138d02c751fa))
+
+### What's Changed
+
+- feat(agent): add native 3-minute active-child watchdog check-in (PSA-275) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/647
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.161...v0.52.162
 
 ## 0.52.161 - 2026-12-20
 
