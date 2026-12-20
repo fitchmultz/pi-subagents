@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.163 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Start subagents faster and skip unnecessary work during streamed turns (#648) ([cad391c](https://github.com/fitchmultz/pi-subagents/commit/cad391c021a9a263f9fcf9ec6634cd1cbc0dee40))
+
+### What's Changed
+
+- Start subagents faster and skip unnecessary work during streamed turns by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/648
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.162...v0.52.163
+
 ## 0.52.162 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->
