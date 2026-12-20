@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.165 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Register Intercom sessions faster without launching Git in ordinary checkouts (#650) ([1d4f260](https://github.com/fitchmultz/pi-subagents/commit/1d4f2609ba8e0cd1ceae8cfe63633ac119206460))
+
+### What's Changed
+
+- Register Intercom sessions faster without launching Git in ordinary checkouts by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/650
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.164...v0.52.165
+
 ## 0.52.164 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->
