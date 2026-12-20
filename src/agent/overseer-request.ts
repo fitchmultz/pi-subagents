@@ -1,3 +1,4 @@
+import { hash } from "node:crypto";
 import { addAbortListener } from "node:events";
 import type {
   Api,
@@ -62,6 +63,7 @@ export class InFlightReviews<T> {
 export interface SkepticModelRegistry {
   readonly getAvailable: () => readonly Model<Api>[];
   readonly find: (provider: string, modelId: string) => Model<Api> | undefined;
+  readonly isUsingOAuth?: (model: Model<Api>) => boolean;
   readonly streamSimple: (
     model: Model<Api>,
     context: Context,
@@ -196,19 +198,82 @@ function takeBreakpoint(messages: readonly unknown[]) {
   return;
 }
 
+// A changing tail misses Responses' implicit end-of-message breakpoint.
+function cacheResponsesPrefix(payload: unknown): unknown {
+  if (!isRecord(payload) || !isUnknownArray(payload.input)) {
+    return;
+  }
+  const index = payload.input.findIndex((item) => isRecord(item) && item.role === "user");
+  const user = payload.input[index];
+  if (!isRecord(user) || !isUnknownArray(user.content) || user.content.length !== 2) {
+    return;
+  }
+  const [prefix, tail] = user.content;
+  if (!isRecord(prefix) || prefix.type !== "input_text") {
+    return;
+  }
+  const breakpoint = { mode: "explicit" };
+  return {
+    ...payload,
+    prompt_cache_options: breakpoint,
+    input: payload.input.with(index, {
+      ...user,
+      content: [{ ...prefix, prompt_cache_breakpoint: breakpoint }, tail],
+    }),
+  };
+}
+
+type ReviewerInput = {
+  readonly modelRegistry: SkepticModelRegistry;
+  readonly signal: AbortSignal | undefined;
+} & ({ readonly sessionId: string } | { readonly runId: string });
+
+function reviewerCacheKey(owner: ReviewerInput): string {
+  return "runId" in owner
+    ? `overseer:child:${hash("sha256", owner.runId, "base64url")}`
+    : `overseer:parent:${hash("sha256", owner.sessionId, "base64url")}`;
+}
+
+function isResponsesModel(
+  model: Model<Api>,
+): model is Model<"openai-responses" | "azure-openai-responses"> {
+  return model.api === "openai-responses" || model.api === "azure-openai-responses";
+}
+
+function reviewerCacheOptions(
+  model: Model<Api>,
+  input: ReviewerInput,
+): Pick<ModelsSimpleStreamOptions, "sessionId" | "onPayload"> {
+  // Other APIs can use sessionId for stateful threads rather than cache routing.
+  if (!isResponsesModel(model)) {
+    return model.api === "anthropic-messages" ? { onPayload: cacheReviewerPrefix } : {};
+  }
+  const sessionId = reviewerCacheKey(input);
+  // Sign in with ChatGPT rejects prompt_cache_options even on capable models.
+  if (
+    model.compat?.supportsExplicitPromptCacheMode !== true ||
+    (model.provider === "openai" && input.modelRegistry.isUsingOAuth?.(model) === true)
+  ) {
+    return { sessionId };
+  }
+  return { sessionId, onPayload: cacheResponsesPrefix };
+}
+
 export async function requestReviewer(
   candidate: SkepticCandidate,
-  input: { readonly modelRegistry: SkepticModelRegistry; readonly signal: AbortSignal | undefined },
+  input: ReviewerInput,
   { systemPrompt, tool, prompt }: { systemPrompt: string; tool: Tool; prompt: ReviewerPrompt },
 ): Promise<AssistantMessage> {
   const { prefix, tail } = prompt;
   const suffix = tail === "" ? "" : "\n\n" + tail;
-  const split = candidate.model.api === "anthropic-messages" && suffix !== "";
+  const { model } = candidate;
+  const { onPayload, ...cache } = reviewerCacheOptions(model, input);
+  const split = onPayload !== undefined && suffix !== "";
   const start = performance.now();
   try {
     return await input.modelRegistry
       .streamSimple(
-        candidate.model,
+        model,
         {
           systemPrompt,
           tools: [tool],
@@ -227,8 +292,10 @@ export async function requestReviewer(
         },
         {
           maxRetries: REVIEWER_REQUEST_MAX_RETRIES,
-          ...(split ? { onPayload: cacheReviewerPrefix } : {}),
-          ...(candidate.thinking !== undefined && candidate.model.reasoning
+          cacheRetention: "short",
+          ...cache,
+          ...(split ? { onPayload } : {}),
+          ...(candidate.thinking !== undefined && model.reasoning
             ? { reasoning: candidate.thinking }
             : {}),
           ...(input.signal === undefined ? {} : { signal: input.signal }),

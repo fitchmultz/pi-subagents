@@ -25,6 +25,7 @@ nodeTest("reviewer caches the prefix with or without trailing effort messages", 
   await requestReviewer(
     { model, thinking: "medium" },
     {
+      sessionId: "parent",
       signal: undefined,
       modelRegistry: {
         getAvailable: () => [model],
@@ -259,7 +260,7 @@ nodeTest(
       ]);
       const outcome = await evaluateLiveSkeptic(
         base,
-        { overseer: { enabled: true, judge } },
+        { id: "child", overseer: { enabled: true, judge } },
         {
           modelRegistry: native.context.modelRegistry,
           judgeSpec: judge,
@@ -321,7 +322,7 @@ nodeTest(
     const review = (diff: string) =>
       evaluateLiveSkeptic(
         base,
-        { overseer: { enabled: true, judge: "auto" } },
+        { id: "child", overseer: { enabled: true, judge: "auto" } },
         {
           modelRegistry: {
             getAvailable: () => models,
@@ -418,7 +419,7 @@ nodeTest(
       const prompts: string[] = [];
       const outcome = await evaluateLiveSkeptic(
         base,
-        { overseer: { enabled: true, judge } },
+        { id: "child", overseer: { enabled: true, judge } },
         {
           modelRegistry: {
             getAvailable: () => [model],
@@ -496,7 +497,7 @@ nodeTest("thrown permanent provider errors blacklist immediately without retryin
   const failed = new Set<string>();
   const outcome = await evaluateLiveSkeptic(
     base,
-    { overseer: { enabled: true, judge } },
+    { id: "child", overseer: { enabled: true, judge } },
     {
       modelRegistry: {
         getAvailable: () => [model],
