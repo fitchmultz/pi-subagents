@@ -32,6 +32,7 @@ import {
   normalizeStandingRuleSections,
 } from "./overseer-owner-context.ts";
 import { fitStandingRuleSections } from "./overseer-parent-prompt-budget.ts";
+import type { ParentRun } from "./overseer-parent-evidence.ts";
 import { ownerDirectory, read, write } from "./storage.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 
@@ -434,12 +435,17 @@ interface ReviewContext extends ExtensionContext {
   ) => readonly { path: string; content: string }[];
 }
 
+export interface ParentReviewSources {
+  readonly owner: BranchCache<OwnerBranchContext | undefined>;
+  readonly snapshotRuns: (() => Promise<readonly ParentRun[]>) | undefined;
+}
+
 type ParentSkepticModule = {
   readonly attachParentSkeptic: (
     pi: ExtensionAPI,
     getState: () => OverseerState,
     captureRules: (ctx: ReviewContext) => (cwd: string | undefined) => readonly string[],
-    owner: BranchCache<OwnerBranchContext | undefined>,
+    sources: ParentReviewSources,
   ) => () => void;
 };
 
@@ -461,18 +467,23 @@ export class OverseerController {
   private readonly attachedBase: (() => string | undefined) | undefined;
   private readonly loadParentSkeptic: () => Promise<ParentSkepticModule>;
   private readonly ensureLiveBase: (() => Promise<string | undefined>) | undefined;
+  private readonly snapshotRuns: ParentReviewSources["snapshotRuns"];
 
   constructor(
     pi: ExtensionAPI,
     attachedBase?: () => string | undefined,
     loadParentSkeptic: () => Promise<ParentSkepticModule> = () =>
       import("./overseer-parent-skeptic.ts"),
-    ensureLiveBase?: () => Promise<string | undefined>,
+    runtime?: {
+      ensureLiveBase: () => Promise<string | undefined>;
+      snapshotRuns: () => Promise<readonly ParentRun[]>;
+    },
   ) {
     this.pi = pi;
     this.attachedBase = attachedBase;
     this.loadParentSkeptic = loadParentSkeptic;
-    this.ensureLiveBase = ensureLiveBase;
+    this.ensureLiveBase = runtime?.ensureLiveBase;
+    this.snapshotRuns = runtime?.snapshotRuns;
   }
 
   private ensureParentSkeptic(): Promise<void> {
@@ -492,7 +503,7 @@ export class OverseerController {
               ? startup()
               : normalizeStandingRuleSections(readFiles(cwd));
         },
-        this.owner,
+        { owner: this.owner, snapshotRuns: this.snapshotRuns },
       );
     })();
     return this.skepticPromise;
@@ -787,7 +798,7 @@ export class OverseerController {
             "off",
             "status",
             "reset",
-            "cloudflare-ai-gateway/claude-haiku-5-5:low",
+            "cloudflare-ai-gateway/claude-haiku-5-5:medium",
             "cloudflare-ai-gateway/gpt-6-luna:medium",
             "google/gemini-3.8-flash:medium",
             "google/gemini-4-hydrogen:medium",

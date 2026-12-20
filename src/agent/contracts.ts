@@ -98,6 +98,7 @@ export interface PriorFinding extends Omit<SkepticFinding, "blocking"> {
   readonly checkpoint: number;
   readonly status: "observed" | "noted" | "approved" | "steered";
   readonly tree: string | undefined;
+  readonly hunkDigest?: string | undefined;
 }
 
 export const finalNotesSchema = obj({
@@ -220,6 +221,9 @@ export type JudgeFailure = Static<typeof judgeFailureSchema>;
 const judgeCheckpointFields = {
   at: num(),
   judge: str({ minLength: 1 }),
+  durationMs: opt(num({ minimum: 0 })),
+  thinking: opt(str({ minLength: 1 })),
+  attempts: opt(int({ minimum: 0 })),
   failed: opt(arr(judgeFailureSchema, { minItems: 1 })),
 };
 

@@ -1,10 +1,16 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readJsonProjection } from "../shared/journal-frames.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { isRecord } from "../shared/unknown.ts";
+import { parseSimpleCommands } from "./overseer-bash-gate.ts";
+import {
+  extractInlineScript,
+  MAX_SHELL_NESTING,
+  unwrapSimpleCommand,
+} from "./overseer-bash-wrappers.ts";
 
 type WatcherSession = Pick<
   ExtensionContext["sessionManager"],
@@ -12,8 +18,35 @@ type WatcherSession = Pick<
 >;
 
 const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
-const WATCHER_COMMAND =
-  /^(?:\s*(?:\S*\/)?node\s+)?["']?(?:[^\s"']*\/)?watch-(?:pr|run)\.mjs["']?(?:\s|$)/u;
+const WATCHER_SCRIPT = /^watch-(?:pr|run)\.mjs$/u;
+
+function watcherCommand(command: string, depth = 0): boolean {
+  const commands = parseSimpleCommands(command) ?? [];
+  const last = commands.at(-1);
+  if (!last || commands.slice(0, -1).some(([head]) => head !== "cd")) {
+    return false;
+  }
+  const [head, ...args] = unwrapSimpleCommand(last);
+  const cmd = path.posix.basename(head ?? "");
+  const script = extractInlineScript(cmd, args);
+  if (script !== undefined) {
+    return depth < MAX_SHELL_NESTING && watcherCommand(script, depth + 1);
+  }
+  return cmd === "node" ? nodeWatcher(args) : WATCHER_SCRIPT.test(cmd);
+}
+
+function nodeWatcher(args: readonly string[]): boolean {
+  for (const arg of args) {
+    if (!arg.startsWith("-")) {
+      return WATCHER_SCRIPT.test(path.posix.basename(arg));
+    }
+    if (/^(?:-[ep]|--(?:eval|print|run|check))(?:=|$)/u.test(arg)) {
+      return false;
+    }
+  }
+  return false;
+}
+
 const COMPLETED_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
 const VERDICT_HEADER =
   /^(?:READY|MERGED|BLOCKED|PASSED|FAILED|SETTLED|CANCELLED|UNKNOWN|TIMEOUT|PENDING)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+\r?\n(?:workflow: [^\r\n]*\r?\n)?commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$)/gmu;
@@ -38,7 +71,7 @@ export function watcherJob(details: unknown): WatcherJob | undefined {
     typeof details.id !== "string" ||
     !JOB_ID.test(details.id) ||
     typeof details.command !== "string" ||
-    !WATCHER_COMMAND.test(details.command) ||
+    !watcherCommand(details.command) ||
     typeof details.logFile !== "string"
   ) {
     return undefined;
@@ -114,7 +147,10 @@ export function watcherCompletions(details: unknown, content: string): WatcherCo
   return completions;
 }
 
-export function isWatcherReceiptCall(call: ToolCall): boolean {
+export function isWatcherReceiptCall(call: {
+  name: string;
+  arguments: Record<string, unknown>;
+}): boolean {
   return (
     call.name === "background_command" &&
     (call.arguments.action === "start" || call.arguments.action === "status")
@@ -128,7 +164,7 @@ export function* nestedWatcherCommands(message: ToolResultMessage): Generator<st
       status === "ok" &&
       args?.action === "start" &&
       typeof args.command === "string" &&
-      WATCHER_COMMAND.test(args.command)
+      watcherCommand(args.command)
     ) {
       yield args.command;
     }
@@ -140,6 +176,11 @@ interface LaunchReceipt {
   readonly createdAt?: string;
 }
 
+function directReceipt(details: unknown, id: string): LaunchReceipt | undefined {
+  const job = watcherJob(details);
+  return job?.id === id ? { job } : undefined;
+}
+
 function launchReceipt(
   message: ToolResultMessage,
   timestamp: string,
@@ -147,8 +188,7 @@ function launchReceipt(
   session: WatcherSession,
 ): LaunchReceipt | undefined {
   if (message.toolName === "background_command") {
-    const job = watcherJob(message.details);
-    return job?.id === completion.id ? { job } : undefined;
+    return directReceipt(message.details, completion.id);
   }
   if (message.toolName !== "codemode" || !completion.statusConfirmed) {
     return undefined;
@@ -159,8 +199,10 @@ function launchReceipt(
   if (commands.length === 0) {
     return undefined;
   }
-  const receipt = readNestedWatcher(session, completion);
-  return receipt && receipt.createdAt <= timestamp && commands.includes(receipt.job.command)
+  const receipt = readOwnedWatcher(session, completion.logFile, completion.id);
+  return receipt?.createdAt !== undefined &&
+    receipt.createdAt <= timestamp &&
+    commands.includes(receipt.job.command)
     ? receipt
     : undefined;
 }
@@ -244,7 +286,7 @@ function watcherFile(
   name: "job.json" | "output.log",
 ): { readonly file: string; readonly metadata: fs.Stats } | undefined {
   const sessionId = session.getSessionId();
-  if (!JOB_ID.test(sessionId)) {
+  if (!JOB_ID.test(sessionId) || !JOB_ID.test(id)) {
     return undefined;
   }
   const parts = ["background-commands", sessionId, id];
@@ -264,27 +306,25 @@ function watcherFile(
 
 // Codemode records the arguments, not the returned job ID. Pi's job record binds
 // the full command and execution directory to a job created during this call.
-function readNestedWatcher(
+export function readOwnedWatcher(
   session: WatcherSession,
-  completion: WatcherCompletion,
-): Required<LaunchReceipt> | undefined {
+  logFile: string,
+  id = path.basename(path.dirname(logFile)),
+): LaunchReceipt | undefined {
   try {
-    const record = watcherFile(session, completion, "job.json");
+    const record = watcherFile(session, { id, logFile }, "job.json");
     if (record === undefined) {
       return undefined;
     }
     const { job } = readJsonProjection(record.file);
     const launch = watcherJob(job);
-    if (
-      !launch ||
-      launch.id !== completion.id ||
-      launch.logFile !== completion.logFile ||
-      !isRecord(job) ||
-      typeof job.createdAt !== "string"
-    ) {
+    if (!launch || launch.id !== id || launch.logFile !== logFile || !isRecord(job)) {
       return undefined;
     }
-    return { job: launch, createdAt: job.createdAt };
+    return {
+      job: launch,
+      ...(typeof job.createdAt === "string" ? { createdAt: job.createdAt } : {}),
+    };
   } catch {
     return undefined;
   }

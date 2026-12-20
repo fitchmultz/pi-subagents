@@ -247,39 +247,40 @@ async function spliceSplitString(
   return [...split, ...args.slice(tailIndex)];
 }
 
-async function unwrapSingleWrapper(
-  spec: WrapperSpec,
-  args: readonly string[],
-  depth: number,
-  splitEnvString: SplitEnvString,
-): Promise<{ readonly tokens: readonly string[]; readonly depth: number }> {
-  let current = args;
+function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
   let index = 0;
-  let splitDepth = depth;
-  while (index < current.length) {
-    const step = classifyWrapperOption(current[index] ?? "", spec);
+  while (index < args.length) {
+    const step = classifyWrapperOption(args[index] ?? "", spec);
     if (step.kind === "stop") {
       break;
     }
     if (step.kind === "non_exec") {
-      return { tokens: [], depth: splitDepth };
+      return { tokens: [] };
     }
     if (step.kind === "end_options") {
-      index = skipPostOptionAssignments(current, index + 1, spec.allowAssignments === true);
+      index = skipPostOptionAssignments(args, index + 1, spec.allowAssignments === true);
       break;
     }
     if (step.kind === "advance") {
       index += step.count;
       continue;
     }
-    if (splitDepth >= MAX_SHELL_NESTING) {
-      return { tokens: [], depth: splitDepth };
-    }
-    current = await spliceSplitString(splitEnvString, current, index, step);
-    index = 0;
-    splitDepth += 1;
+    return { index, step };
   }
-  return { tokens: current.slice(index + (spec.positionalBeforeCommand ?? 0)), depth: splitDepth };
+  return { tokens: args.slice(index + (spec.positionalBeforeCommand ?? 0)) };
+}
+
+/** Literal command arguments only. env -S needs a separate shell parse. */
+export function unwrapSimpleCommand(tokens: readonly string[]): readonly string[] {
+  let current = tokens;
+  while (current.length > 0) {
+    const spec = COMMAND_WRAPPERS.get(path.posix.basename(current[0] ?? ""));
+    if (spec === undefined) {
+      break;
+    }
+    current = wrapperOperands(spec, current.slice(1)).tokens ?? [];
+  }
+  return current;
 }
 
 export async function unwrapCommandTokens(
@@ -301,14 +302,17 @@ export async function unwrapCommandTokens(
     if (spec === undefined) {
       return current;
     }
-    const unwrapped = await unwrapSingleWrapper(
-      spec,
-      current.slice(1),
-      currentDepth,
-      splitEnvString,
-    );
-    current = unwrapped.tokens;
-    currentDepth = unwrapped.depth;
+    let args = current.slice(1);
+    let operands = wrapperOperands(spec, args);
+    while (operands.step !== undefined) {
+      if (currentDepth >= MAX_SHELL_NESTING) {
+        return [];
+      }
+      args = [...(await spliceSplitString(splitEnvString, args, operands.index, operands.step))];
+      operands = wrapperOperands(spec, args);
+      currentDepth++;
+    }
+    current = operands.tokens;
   }
   return current;
 }

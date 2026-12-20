@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { PriorFinding } from "../../src/agent/contracts.ts";
+import { compactDiff } from "../../src/agent/overseer-evidence.ts";
 import { oversizedRequest, requestReviewer } from "../../src/agent/overseer-request.ts";
 import {
   evaluateLiveSkeptic,
@@ -375,6 +376,111 @@ nodeTest(
     for (const phase of phases) {
       assert.ok(phase !== null && typeof phase === "object" && "inferenceMs" in phase);
       assert.ok(Object.values(phase).every(Number.isFinite));
+    }
+  },
+);
+
+nodeTest("drops incremental focus before omitting any full patch, never the last hunk", () => {
+  const diff = `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old();\n+${"source".repeat(500)}\n`;
+  const focus = diff.replace("old();", "intermediate();");
+  assert.deepEqual(compactDiff(diff, focus, diff.length), { diff, focus: undefined });
+  assert.equal(compactDiff(diff, focus, diff.length - 1), undefined);
+  const empty = "diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n context\n";
+  assert.equal(compactDiff(diff + empty, focus, 1024), undefined);
+});
+
+nodeTest(
+  "preserves fitting patches once and reports whole-file omissions only on overflow",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overflow-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const registryModel = native.faux.getModel();
+    const judge = `${registryModel.provider}/${registryModel.id}`;
+    const source =
+      "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-before();\n+after();\n";
+    const deleted = `diff --git a/old.ts b/old.ts\ndeleted file mode 100644\n--- a/old.ts\n+++ /dev/null\n@@ -1,2000 +0,0 @@\n${"-old removed implementation\n".repeat(2000)}`;
+    const blob = `diff --git a/big.ts b/big.ts\n--- /dev/null\n+++ b/big.ts\n@@ -0,0 +1 @@\n+${"huge".repeat(9000)}\n`;
+    const diff = deleted + blob + source;
+    assert.equal(compactDiff(diff, undefined, 0), undefined);
+    assert.equal(compactDiff(blob, undefined, 1024), undefined);
+    const compact = compactDiff(blob + source, blob, 1024);
+    assert.equal(compact?.diff.split("\n")[0], "## Context limit — summarized files: big.ts");
+    assert.ok(compact.diff.endsWith(source));
+    for (const [mode, contextWindow, reject] of [
+      ["fit", 32_000, false],
+      ["small", 8192, false],
+      ["rejected", 200_000, true],
+      ["both", 14_000, true],
+    ] as const) {
+      const model = { ...registryModel, contextWindow };
+      const prompts: string[] = [];
+      const outcome = await evaluateLiveSkeptic(
+        base,
+        { overseer: { enabled: true, judge } },
+        {
+          modelRegistry: {
+            getAvailable: () => [model],
+            find: () => model,
+            streamSimple: (_, context) => ({
+              result: async () => {
+                const content = context.messages[0]?.content;
+                assert.ok(typeof content === "string");
+                prompts.push(content);
+                if (reject && prompts.length === 1) {
+                  return fauxAssistantMessage("", {
+                    stopReason: "error",
+                    errorMessage: "prompt is too long",
+                  });
+                }
+                return fauxAssistantMessage('{"action":"ok","findings":[]}');
+              },
+            }),
+          },
+          judgeSpec: judge,
+          ownerContext: undefined,
+          taskPrompt: "Review",
+          guidance: [],
+          changedFiles: ["old.ts", "big.ts", "app.ts"],
+          diff,
+          review: {
+            description: "repo",
+            history: [],
+            priorFindings: [],
+            tree: "tree",
+            final: true,
+            focus: diff,
+            sharedScope: undefined,
+          },
+          failed: new Set(),
+          signal: undefined,
+        },
+      );
+      assert.equal(outcome.kind, "verdict", mode);
+      const prompt = prompts.at(-1) ?? "";
+      assert.doesNotMatch(prompt, /Incremental review focus/u);
+      if (mode === "both") {
+        assert.equal(prompts[0]?.includes(blob), true);
+        assert.ok(!prompts[0].includes(deleted));
+        assert.equal(prompt.match(/## Context limit/gmu)?.length, 1);
+        assert.doesNotMatch(prompt, /hugehuge/u);
+      } else if (mode !== "small") {
+        assert.ok(prompts[0]?.includes(diff) === true, mode);
+      }
+      assert.equal(outcome.checkpoint.attempts, reject ? 2 : 1);
+      if (mode !== "fit") {
+        assert.ok(prompt.includes(source));
+        assert.match(prompt, /## Changed files\nold.ts, big.ts, app.ts/u);
+        assert.match(prompt, /Omitted 2000 lines in old\.ts due to context limit/u);
+        assert.match(prompt, /\+0\/-2000/u);
+        assert.doesNotMatch(prompt, /old removed implementation/u);
+        if (mode === "small") {
+          assert.match(prompt, /Omitted 1 lines in big\.ts due to context limit/u);
+          assert.doesNotMatch(prompt, /hugehuge/u);
+          assert.ok(prompt.length < 16_384);
+        }
+      }
     }
   },
 );

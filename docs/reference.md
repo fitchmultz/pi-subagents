@@ -683,16 +683,13 @@ failure (such as a dropped stream, invalid JSON, or a schema mismatch), Overseer
 the same model once. If that fails, `auto` falls back for that review only. Only permanent
 authentication, permission, or model errors demote a reviewer for the child run or parent session.
 
-Completed reviews count toward model usage in the session that requested them. The request
-passes the full diff (never silently sliced client-side; provider context-limit errors fall
-back across `auto` candidates or record `judge-unavailable.json`) and exposes a `report_findings` tool validated with
-`@earendil-works/pi-schema` (falling back to structured JSON text if the model answers in text).
-`validateGroundedFindings` requires each finding to name a changed `file` and quote at least
-6 characters of changed text in `excerpt` verbatim from one or more consecutive `+` or `-` lines
-in that file's hunk (additions and deletions count; diff markers, surrounding whitespace, and
-context lines do not), stating the concrete failure or violated constraint in `why`. Ungrounded
-findings are dropped. If no model succeeds, the parent gets a warning and the action can proceed;
-a child records the unavailable review and continues with automatic checks.
+Completed reviews count toward model usage in the requesting session. Overseer validates
+`report_parent_findings`, `report_findings`, or structured JSON text with
+`@earendil-works/pi-schema`. The parent journal records scalar metrics in
+`overseer-parent-review` entries. Child runs record `durationMs`, `thinking` (when attempted),
+and `attempts` alongside outcomes in `judge-checkpoints.json`. These metrics don't include
+the prompt or diff. If no model succeeds, the parent gets a warning and the action can
+proceed; a child records `judge-unavailable.json` and continues with automatic checks.
 
 ### Parent review
 
@@ -714,11 +711,17 @@ even if the script never prints it. A reply sent later belongs to its original q
 The reviewer sees the proposed working directory and the directories Pi recorded for earlier
 checks. On Fitch Pi it also sees the instructions already delivered for that directory. A
 check in one repository does not establish that the same PR number passed in another.
+The reviewer can see tool results from the current turn before they reach the journal,
+including nested `codemode` results. Live `agent_runs` statuses come from harness-verified
+run records, with the latest continuation per child taking precedence over child reports.
+Sibling actions in the same batch provide context only; they can't ground a finding.
 
 - **Background review:** `delegate`, `agent_runs({ action: "continue", id, prompt })`, and
   `intercom` sends never wait for review. Both grounded blocking conflicts and non-blocking
   heads-ups are always delivered as steering messages (waking an idle parent or steering a busy
   parent at its next tool boundary), without pausing the child on non-blocking heads-ups.
+  A single message can contain both blockers and notes. Identical findings from a broadcast
+  are delivered only once per turn.
 - **Blocking review:** the following high-impact commands run by `bash` or `background_command`
   `action="start"` wait for a verdict before execution. A grounded blocking finding stops the call
   and quotes the reason. Minor notes don't stop it.
@@ -729,24 +732,31 @@ check in one repository does not establish that the same PR number passed in ano
 
 Promptless checkpoint approval, `background_command` `status` and `cancel`, and ordinary local
 commands (reads, searches, tests, local commits) skip the gate. A contradiction or dropped
-constraint must quote both the binding instruction and the offending action. An unauthorized
-protection bypass (such as `gh pr merge --admin`, `gh stack merge --admin`, `git commit --no-verify`,
+constraint must quote both the binding instruction and the offending action (at least six
+characters each). A short hold such as “Wait” counts only if it is the entire trimmed owner
+message or answer.
+
+An unauthorized protection bypass (such as `gh pr merge --admin`, `gh stack merge --admin`, `git commit --no-verify`,
 `git commit -n`, or `git push --no-verify`) must quote a real bypass flag in the action; it doesn't
 require a separate owner quote. Owner chat or standing rules can authorize a bypass for a
 specific repository. If admin merges require green gates, the reviewer blocks `--admin` and
 names the unmet condition when a required check or review is pending or failed, a required
 thread remains unresolved, or another required gate is unmet.
 
+Checks matching the proposed repository, PR, branch, or working directory get space first.
 For checks, reviews, and unresolved threads, the reviewer uses the latest evidence for the
-exact PR or run and head commit. An older merge-queue failure doesn't prevent re-entry when
-newer direct results show all required PR checks passed on that head, unless the owner has
-placed a hold. Without a completed watcher, the reviewer uses spare space to show more
-of the newest direct check, including results nested in `codemode` output.
+exact PR or run and head commit. With GitHub `mergeStateStatus: CLEAN` or a watcher label of
+`optional (ignored)`, non-required checks don't block unless the owner requires them.
+An older merge-queue failure doesn't prevent re-entry when newer direct results show all
+required PR checks passed on that head, unless the owner has placed a hold. Without a
+completed watcher, the reviewer uses spare space to show more of the newest direct check,
+including results nested in `codemode` output.
 
-On Fitch Pi, a watcher completion can recover a missing verdict from the session's
-watcher log, even if the matching start was compacted. The log's
-last-write time determines freshness, not the arrival of a delayed notification. A process
-exit alone doesn't prove checks passed or identify the commit checked.
+On Fitch Pi, a completion or `output.log` read can recover a verdict even after the watcher
+start was compacted. Overseer verifies the launch receipt or the session's own background
+job record, including `watch-pr.mjs` and `watch-run.mjs` wrapped in a shell, `env`, or
+`timeout`. The log's last write determines freshness, not a reread or delayed notification.
+A process exit alone doesn't prove checks passed or identify the commit checked.
 
 ### Child review
 
@@ -756,17 +766,26 @@ and diff reviews. Shell commands are not OS-sandboxed. After completion, use `re
 on `agent_runs continue` to let the same child edit.
 
 The main review happens **before settlement**. The reviewer checks the full intended change
-against the assignment, owner instructions, standing rules, and parent guidance. It looks for
-fixes that miss the root cause, unnecessary code or speculative safeguards, weakened tests,
-dropped behavior, bugs, and leftover artifacts. Mid-run review focuses on new hunks and runs
-only after **12 mutating turns or 400 changed diff lines** since the previous review. When
-children overlap in a worktree, each review covers only files that child edited. The reviewer
-remembers findings noted, approved, or steered during the run so it can skip repeat reports
-and verify requested fixes.
+against the assignment, owner instructions, and parent guidance. It uses the reviewed
+worktree's standing rules when Pi supplies them, falling back to the parent's rules.
+It looks for fixes that miss the root cause, unnecessary code or speculative safeguards,
+weakened tests, dropped behavior, bugs, and leftover artifacts. Mid-run review focuses on new hunks and runs
+only after **12 mutating turns or 400 changed diff lines** since the previous review.
+`leftover_artifact` findings wait until settlement. An approval still applies after unrelated
+edits when the file's `hunkDigest` matches the original, uncompacted comparison.
 
-Each finding must name a changed file and quote at least six characters verbatim from that
-file's diff hunks. Ungrounded findings are discarded. Only blocking findings pause the child
-mid-run, with the file, excerpt, and reason. Overseer combines duplicate non-blocking
+Git patches use eight lines of context (`-U8`) for up to 500 changed lines and three (`-U3`)
+above that. Known generated files and assets, such as lockfiles, source maps, minified bundles,
+and 3D models, get a stat-only summary. Normal source patches aren't silently sliced.
+Only a provider size rejection or a rendered request exceeding four characters per context
+token triggers compaction. Overseer drops the incremental view first, then replaces whole
+file patches with explicit omission notices. If no whole patch with a changed hunk fits, `auto` tries
+the next reviewer; exhausting the candidates records `judge-unavailable.json`.
+
+Each finding must name a changed file, explain the failure, and quote at least six characters
+verbatim from consecutive `+` or `-` lines in a visible hunk. Markers, surrounding whitespace,
+and context lines don't count. Ungrounded findings are discarded. Only blocking findings
+pause the child mid-run, with the file, excerpt, and reason. Overseer combines duplicate non-blocking
 observations and delivers them once in the child's completion notice, without a separate
 wake-up. `agent_runs inspect` shows review outcomes
 (`ok`, `flagged`, `notes`, or `unavailable`) and failed model attempts.
@@ -788,8 +807,14 @@ found nothing or is off. An unchanged approved tree doesn't prompt a second paus
 
 Overseer follows `change_dir`, even within a tool batch. Each Git worktree has its own entry
 snapshot and last approval. Clean snapshots use the `HEAD` tree; dirty snapshots include
-untracked files through a private Git index. When an otherwise unchanged checkout follows its
-remote upstream, Overseer moves the entry baseline only if both Git reflogs confirm the
+untracked files through a private Git index, excluding `.pi-apply-edits-*.tmp` files and
+`.pi-apply-edits-*.tmpdir` staging trees. In a shared worktree, Overseer tracks confirmed
+edits and changes observed during shell turns. A sibling's `review-edits.json` excludes a
+file only while its contents match the recorded Git tree and the child hasn't edited it
+directly. A later shell rewrite stays in review.
+
+When an otherwise unchanged checkout follows its remote upstream, Overseer moves the
+entry baseline only if both Git reflogs confirm the
 fast-forward and no explicit comparison base applies. A topic without local commits can also
 rebase directly onto a verified fetched tip. Overseer then compares against the new commit,
 so edits restored by Git's autostash remain in review, even in files changed upstream.
@@ -805,7 +830,10 @@ missing evidence, or signs of an uncaptured commit still trigger the unreadable-
 Pause notices name the worktree and show changes since entry, a new comparison base, or the
 last approval there. For the full intended change, Overseer uses the merge base of `HEAD` and
 `branch.<currentBranch>.gh-merge-base`, falling back to worktree entry if the base is unknown.
-During a merge or rebase it reports intermediate state without treating it as finished work.
+During a merge, rebase, or cherry-pick, Overseer reports intermediate state rather than
+judging an unfinished diff. If the operation was already open at entry and its operation key
+is unchanged at settlement, Overseer skips the `final_diff` pause. A different operation or
+an unchanged rejected tree doesn't get that exemption.
 
 ### Answering a checkpoint pause
 

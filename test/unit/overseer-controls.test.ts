@@ -1,6 +1,8 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import * as fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
@@ -22,6 +24,7 @@ import {
   type Launch,
 } from "../../src/agent/contracts.ts";
 import { rememberSDK } from "../../src/agent/host.ts";
+import agents from "../../src/agent/index.ts";
 import { deliver, notifications, settle } from "../../src/agent/notifications.ts";
 import {
   captureOwnerBranchContext,
@@ -592,6 +595,13 @@ nodeTest(
   async (t) => {
     const { session } = await startController(t);
     const complete = session.extensionRunner.getCommand("overseer")?.getArgumentCompletions;
+    for (const name of ["overseer-reviewer", "overseer-judge"]) {
+      const suggest = session.extensionRunner.getCommand(name)?.getArgumentCompletions;
+      assert.equal(
+        (await suggest?.("cloudflare-ai-gateway/claude"))?.[0]?.value,
+        "cloudflare-ai-gateway/claude-haiku-5-5:medium",
+      );
+    }
     assert.ok(complete);
     const globalValues = ["global", "global on", "global off", "global status", "global reset"];
     assert.deepEqual(
@@ -614,6 +624,187 @@ nodeTest(
       (await complete("on"))?.map((item) => item.value),
       ["on"],
     );
+  },
+);
+
+nodeTest("a nested Codemode merge sees the preceding check only in the active turn", async (t) => {
+  const { session, faux, manager } = await startController(t, true, async (pi) => {
+    await createCodemodeExtension({ mode: "on", models: false })(pi);
+    pi.registerTool({
+      name: "bash",
+      label: "Shell",
+      description: "Check or merge a pull request",
+      parameters: obj({ command: str() }),
+      execute: async (_id, { command }) => ({
+        content: [
+          { type: "text", text: text(command).includes("view") ? "REVIEW-PASSED-42" : "ok" },
+        ],
+        details: undefined,
+      }),
+    });
+  });
+  const model = faux.getModel();
+  await session.prompt(`/overseer-reviewer ${model.provider}/${model.id}`);
+  session.setActiveToolsByName(["codemode", "bash"]);
+  const prompts: string[] = [];
+  const merge = "gh pr merge 42";
+  faux.setResponses([
+    fauxAssistantMessage(
+      [
+        fauxToolCall("codemode", {
+          code: `await tools.bash({command: "gh pr view 42"}); await tools.bash({command: "${merge}"});`,
+        }),
+      ],
+      { stopReason: "toolUse" },
+    ),
+    ({ messages }) => {
+      prompts.push(text(messages.at(-1)?.content));
+      return fauxAssistantMessage('{"action":"ok","findings":[]}');
+    },
+    fauxAssistantMessage("Finished."),
+    ({ messages }) => {
+      prompts.push(text(messages.at(-1)?.content));
+      return fauxAssistantMessage('{"action":"ok","findings":[]}');
+    },
+  ]);
+  await session.prompt("Merge only after review passes.");
+  await session.extensionRunner.emitToolCall({
+    type: "tool_call",
+    toolName: "bash",
+    toolCallId: "later",
+    input: { command: merge },
+  });
+  assert.equal(prompts.length, 2);
+  assert.match(text(prompts[0]), /gh pr view 42.*\n  REVIEW-PASSED-42/u);
+  assert.doesNotMatch(text(prompts[1]), /REVIEW-PASSED-42/u);
+  const reopened = SessionManager.open(text(manager.getSessionFile()));
+  const outcomes = reopened
+    .getBranch()
+    .flatMap((entry) =>
+      entry.type === "custom" && entry.customType === "overseer-parent-review"
+        ? [record(entry.data).outcome]
+        : [],
+    );
+  assert.deepEqual(outcomes, ["ok", "ok"]);
+});
+
+nodeTest(
+  "cleanup reviews use current owner run records, even behind many unrelated runs",
+  async (t) => {
+    const { agentDir } = isolatedProfile(t);
+    const manager = SessionManager.create(agentDir, agentDir);
+    const owner = manager.getSessionId();
+    const native = await createNativeSessionFixture({
+      cwd: agentDir,
+      agentDir,
+      sessionManager: manager,
+      settings: { subagents: { overseer: { enabled: true } } },
+      configure: agents,
+    });
+    t.after(async () => {
+      await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      await native.dispose();
+    });
+    const { session, faux } = native;
+    const model = faux.getModel();
+    await session.prompt(`/overseer-reviewer ${model.provider}/${model.id}`);
+    manager.appendMessage({
+      role: "user",
+      content: "Clean up only when the child is done.",
+      timestamp: 1,
+    });
+    const base = ownerDirectory(agentDir, owner);
+    const cwd = path.join(agentDir, "target");
+    const save = (
+      id: string,
+      directory: string,
+      createdAt: number,
+      launchOwner = owner,
+      rootId = id,
+    ) => {
+      const run = runDirectory(base, id);
+      const launch = {
+        ...usageLaunch(path.join(directory, "session.jsonl")),
+        id,
+        rootId,
+        ...(rootId === id ? {} : { predecessor: rootId }),
+        owner: launchOwner,
+        name: id,
+        createdAt,
+        prompt: "PRIVATE TASK",
+      };
+      write(path.join(run, "launch.json"), launch);
+      write(path.join(run, "result.json"), {
+        owner: launchOwner,
+        id,
+        endedAt: createdAt + 1,
+        status: "completed",
+      });
+    };
+    save("previous", cwd, 1);
+    save("keeper", cwd, 1, owner, "previous");
+    write(path.join(runDirectory(base, "previous"), "successor.json"), { id: "keeper" });
+    save("live", path.join(agentDir, "live"), 200);
+    const live = runDirectory(base, "live");
+    fs.unlinkSync(path.join(live, "result.json"));
+    write(path.join(live, "actor.lock", "process.json"), { ...ownIdentity(), token: "live" });
+    save("foreign", cwd, 100, "another-owner");
+    for (let i = 0; i < 20; i++) {
+      save(`other-${i}`, path.join(agentDir, `other-${i}`), i + 2);
+    }
+    manager.appendCustomMessageEntry("agent-completion", "Still running, never clean up.", true, {
+      id: "keeper",
+      result: { status: "failed" },
+    });
+    const prompts: string[] = [];
+    const blocking = t.mock.method(childProcess, "execFileSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      blocking.mock.restore();
+      syncBuiltinESMExports();
+    });
+    for (const status of ["completed", "stopped", "unreadable"]) {
+      if (status === "unreadable") {
+        fs.renameSync(base, `${base}-saved`);
+        fs.writeFileSync(base, "not a directory");
+      }
+      if (status === "stopped") {
+        write(path.join(runDirectory(base, "keeper"), "result.json"), {
+          owner,
+          id: "keeper",
+          endedAt: 123,
+          status,
+        });
+      }
+      faux.setResponses([
+        ({ messages }) => {
+          prompts.push(text(messages.at(-1)?.content));
+          return fauxAssistantMessage('{"action":"ok","findings":[]}');
+        },
+      ]);
+      await session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolName: "background_command",
+        toolCallId: status,
+        input: { action: "start", cwd, command: "git branch -D feature" },
+      });
+      const section = text(prompts.at(-1))
+        .split("## Active and recent child runs (harness-verified)")[1]
+        ?.split("\n\n##")[0];
+      if (status === "unreadable") {
+        fs.unlinkSync(base);
+        fs.renameSync(`${base}-saved`, base);
+        assert.equal(section, undefined);
+        assert.equal(prompts.length, 3);
+        continue;
+      }
+      assert.ok(section !== undefined);
+      assert.match(section.trim().split("\n")[0] ?? "", new RegExp(`keeper.*${status}`, "u"));
+      assert.match(section, /live.*running/u);
+      assert.ok(section.includes(cwd));
+      assert.doesNotMatch(section, /PRIVATE TASK|previous|foreign|Still running|other-0\b/u);
+    }
+    assert.ok(!blocking.mock.calls.some(({ arguments: [exe] }) => path.basename(exe) === "ps"));
   },
 );
 

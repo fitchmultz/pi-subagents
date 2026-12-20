@@ -13,11 +13,13 @@ import {
   unchangedHistory,
   type ReadGit,
 } from "./overseer-commits.ts";
+import { patchMetadata } from "./overseer-evidence.ts";
 import { missing } from "./storage.ts";
 
 const execFileAsync = promisify(execFile);
 const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024;
 const OUTPUT_LIMIT = Symbol("Git output limit exceeded");
+
 const TREE_DIFF = [
   "-c",
   "core.quotePath=false",
@@ -28,8 +30,10 @@ const TREE_DIFF = [
   "--dst-prefix=b/",
 ];
 
-export const treeDiffCommand = (from: string, to: string): string =>
-  `git ${TREE_DIFF.join(" ")} ${from} ${to}`;
+const diffContext = (lineCount: number): string => (lineCount <= 500 ? "-U8" : "-U3");
+
+export const treeDiffCommand = (from: string, to: string, lineCount: number): string =>
+  `git ${TREE_DIFF.join(" ")} ${diffContext(lineCount)} ${from} ${to}`;
 
 export interface TreeSnapshot {
   readonly isGit: boolean;
@@ -241,7 +245,13 @@ async function writeWorkingTree(
         throw error;
       }
     }
-    const pathspec = [".", ...excluded.map((prefix) => `:(exclude,top,literal)${prefix}`)];
+    const pathspec = [
+      ".",
+      ...excluded.map((prefix) => `:(exclude,top,literal)${prefix}`),
+      ":(exclude,glob)**/.pi-apply-edits-*.tmp",
+      ":(exclude,glob)**/.pi-apply-edits-*.tmpdir",
+      ":(exclude,glob)**/.pi-apply-edits-*.tmpdir/**",
+    ];
     return (await git(topLevel, ["add", "-A", "--", ...pathspec], signal, env)) === undefined
       ? undefined
       : trimmed(await git(topLevel, ["write-tree"], signal, env));
@@ -727,13 +737,6 @@ export async function rewrittenHead(
   );
 }
 
-function countDiffLines(stat: string): number {
-  return stat.split("\n").reduce((sum, row) => {
-    const [added = "-", removed = "-"] = row.split("\t", 2);
-    return sum + (added === "-" ? 0 : Number(added)) + (removed === "-" ? 0 : Number(removed));
-  }, 0);
-}
-
 function isUnreadableDelta(from: TreeSnapshot, to: TreeSnapshot): boolean {
   return (
     !from.isGit ||
@@ -774,12 +777,12 @@ async function runTreeDiff(
   },
 ): Promise<TreeDelta> {
   const { cwd, top, directory, command, fromTree, toTree, excerptLimit, signal, paths } = input;
-  const comparison = [fromTree, toTree];
+  const comparison = [fromTree, toTree, "--"];
   if (paths !== undefined) {
     if (paths.length === 0) {
       return EMPTY_DELTA;
     }
-    comparison.push("--", ...paths.map((file) => `:(literal)${file}`));
+    comparison.push(...paths.map((file) => `:(literal)${file}`));
   }
   const list = git(directory, [...command, "--name-only", "-z", ...comparison], signal);
   if (excerptLimit === 0) {
@@ -788,43 +791,40 @@ async function runTreeDiff(
       ? UNREADABLE_DELTA
       : { ...EMPTY_DELTA, files: repoRelativeFiles(cwd, top, names) };
   }
-  const readPatch = () => runGit(directory, [...command, ...comparison], signal);
-  const [names, stat, patch] = await Promise.all([
+  const [names, stat] = await Promise.all([
     list,
     git(directory, [...command, "--numstat", ...comparison], signal),
-    input.deferPatch === true ? undefined : readPatch(),
   ]);
   if (names === undefined || stat === undefined) {
     return UNREADABLE_DELTA;
   }
-  const metadata = {
-    files: repoRelativeFiles(cwd, top, names),
-    stat: stat.trimEnd(),
-    lineCount: countDiffLines(stat),
-  };
-  const complete = (value: Awaited<ReturnType<typeof readPatch>>): TreeDelta => {
+  const { lineCount, exclusions, summary } = patchMetadata(stat, names);
+  const metadata = { files: repoRelativeFiles(cwd, top, names), stat: stat.trimEnd(), lineCount };
+  const diffCommand = treeDiffCommand(fromTree, toTree, lineCount);
+  const materialize = async (): Promise<TreeDelta> => {
+    const args = [...command, diffContext(lineCount), ...comparison, ...exclusions];
+    const value = await runGit(directory, args, signal);
     if (value === undefined) {
       return UNREADABLE_DELTA;
     }
     if (value === OUTPUT_LIMIT) {
       return {
         ...metadata,
-        diffCommand: treeDiffCommand(fromTree, toTree),
+        diffCommand,
         diff: "(git patch truncated: exceeds the 64 MiB output limit)",
         unreadable: true,
         truncated: true,
       };
     }
+    const diff = summary + value;
     return {
       ...metadata,
-      diffCommand: value.length > excerptLimit ? treeDiffCommand(fromTree, toTree) : undefined,
-      diff: value,
+      diffCommand: diff.length > excerptLimit ? diffCommand : undefined,
+      diff,
       unreadable: false,
     };
   };
-  return input.deferPatch === true
-    ? { ...EMPTY_DELTA, ...metadata, materialize: async () => complete(await readPatch()) }
-    : complete(patch);
+  return input.deferPatch === true ? { ...EMPTY_DELTA, ...metadata, materialize } : materialize();
 }
 
 export async function diffSnapshots(

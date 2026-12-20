@@ -661,7 +661,7 @@ function finalizeSimpleSegment(tokens: readonly SimpleToken[]): readonly string[
     start += 1;
   }
   const cmdTokens = tokens.slice(start).map((token) => token.value);
-  return isSafeCommandHead(cmdTokens[0]) ? cmdTokens : undefined;
+  return cmdTokens.length > 0 ? cmdTokens : undefined;
 }
 
 function consumeSimpleSeparator(
@@ -741,12 +741,10 @@ function readSimpleSegment(
 }
 
 /**
- * Sound conservative pre-filter for strictly valid, single-line simple commands and pipelines
- * (`&&`, `||`, `|`, `;`) with no expansions, subshells, escapes, heredocs, wrappers, or shell
- * invocations. Returns parsed command token lists only when guaranteed parseable and safe to
- * check directly without loading the 37 MB `sh-syntax` Go WASM runtime.
+ * Literal single-line commands and pipelines (`&&`, `||`, `|`, `;`) without
+ * expansions, subshells, escapes or heredocs. Callers must check command heads.
  */
-function parseSimpleSafeCommands(command: string): readonly (readonly string[])[] | undefined {
+export function parseSimpleCommands(command: string): readonly (readonly string[])[] | undefined {
   const segments: (readonly string[])[] = [];
   let i = skipHorizontalSpace(command, 0);
   let expectNext = false;
@@ -763,13 +761,13 @@ function parseSimpleSafeCommands(command: string): readonly (readonly string[])[
 }
 
 function canFastPathSafe(command: string, matcher: CommandMatcher): boolean {
-  const commands = parseSimpleSafeCommands(command);
+  const commands = parseSimpleCommands(command);
   if (commands === undefined) {
     return false;
   }
   for (const cmdTokens of commands) {
     const rawCmd = cmdTokens[0];
-    if (rawCmd === undefined || matcher(path.posix.basename(rawCmd), cmdTokens)) {
+    if (!isSafeCommandHead(rawCmd) || matcher(path.posix.basename(rawCmd), cmdTokens)) {
       return false;
     }
   }
