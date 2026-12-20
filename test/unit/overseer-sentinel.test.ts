@@ -2686,14 +2686,21 @@ nodeIt("a later sibling's PR-base review excludes edits made before it launched"
 });
 
 nodeIt(
-  "rebuilds corrupt edit metadata and retries failed publication on the next capture",
+  "rebuilds corrupt edit metadata and retries the original edit tree after an external rewrite",
   async (t) => {
     const repo = initGitRepo(t);
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-edits-"));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
     const launch = makeLaunch(base, repo);
+    write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+    const sibling = makeLaunch(base, repo, { id: "sibling" });
+    const { signal } = new AbortController();
+    const observer = new ReviewWorktrees([], signal, { base, launch: sibling });
+    await observer.select(repo);
+    const evidence = async () =>
+      skepticEvidence(base, sibling, await observer.reviewActive(repo), signal);
     const metadata = path.join(runDirectory(base, launch.id), "review-edits.json");
-    const trees = new ReviewWorktrees([], new AbortController().signal, { base, launch });
+    const trees = new ReviewWorktrees([], signal, { base, launch });
     await trees.select(repo);
     const file = "src/app.ts";
     const edit = (content: string) => {
@@ -2708,27 +2715,36 @@ nodeIt(
         isError: false,
       });
     };
-    const checkPublication = async () => {
-      const { checkout, snapshot } = await trees.reviewActive(repo);
-      assert.ok(snapshot.tree !== undefined);
+    const checkPublication = (tree: string | undefined) => {
+      assert.ok(tree !== undefined);
       assert.deepEqual(readJson(metadata), {
         version: 1,
-        edits: [{ top: fs.realpathSync(repo), file, tree: snapshot.tree }],
+        edits: [{ top: fs.realpathSync(repo), file, tree }],
       });
-      assert.equal(checkout.editPending, false);
     };
     fs.writeFileSync(metadata, "{");
     edit("first edit\n");
-    await checkPublication();
+    const first = await trees.reviewActive(repo);
+    checkPublication(first.snapshot.tree);
+    assert.equal(first.checkout.editPending, false);
+    assert.deepEqual((await evidence()).changedFiles, []);
 
     fs.unlinkSync(metadata);
     fs.mkdirSync(metadata);
     edit("second edit\n");
+    await trees.reviewActive(repo);
+    edit("latest confirmed edit\n");
     const review = await trees.reviewActive(repo);
-    assert.match(review.full.diff, /\+second edit/u);
-    assert.equal(review.checkout.editPending, true);
+    assert.match(review.full.diff, /\+latest confirmed edit/u);
     fs.rmdirSync(metadata);
-    await checkPublication();
+    fs.writeFileSync(path.join(repo, file), "external rewrite\n");
+    const retry = await trees.reviewActive(repo);
+    assert.notEqual(retry.snapshot.tree, review.snapshot.tree);
+    checkPublication(review.snapshot.tree);
+    assert.equal(retry.checkout.editPending, false);
+    const external = await evidence();
+    assert.deepEqual(external.changedFiles, [file]);
+    assert.match(external.diff, /\+external rewrite/u);
   },
 );
 

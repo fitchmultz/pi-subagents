@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
-import { arr, lit, obj, str } from "@earendil-works/pi-schema";
+import { arr, lit, obj, str, type Static } from "@earendil-works/pi-schema";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { launchSchema, type Launch, type Escalation } from "./contracts.ts";
 import { recordPhase } from "./timing.ts";
@@ -414,6 +414,8 @@ const editsSchema = obj({
   version: lit(1),
   edits: arr(obj({ top: str(), file: str(), tree: str({ pattern: "^[a-f0-9]{40,64}$" }) })),
 });
+type ReviewEdit = Readonly<Static<typeof editsSchema>["edits"][number]>;
+const editKey = ({ top, file }: ReviewEdit) => `${top}\0${file}`;
 
 function readEdits(file: string) {
   try {
@@ -587,6 +589,7 @@ export async function skepticEvidence(
 /** Entry, acknowledged focus and reviewer verdicts belong to one worktree and comparison base. */
 export class ReviewWorktrees {
   private readonly checkouts = new Map<string, Checkout>();
+  private readonly unpublishedEdits = new Map<string, ReviewEdit>();
   private readonly departed = new Set<string>();
   private revision = 0;
   private backgroundWriter = false;
@@ -610,25 +613,25 @@ export class ReviewWorktrees {
       top,
       snapshot: { tree },
     } = checkout;
-    if (previous?.editPending !== true || tree === undefined || this.run === undefined) {
-      return;
-    }
-    const files = previous.pendingFiles;
-    const file = editsFile(this.run.base, this.run.launch.id);
-    const edits = readEdits(file).filter((e) => e.top !== top || !files.has(e.file));
-    try {
-      write(file, {
-        version: 1,
-        edits: [...edits, ...Array.from(files, (name) => ({ top, file: name, tree }))],
-      });
-    } catch {
-      // A branch change can replace the checkout. Keep the edits for the next capture.
-      for (const name of files) {
-        checkout.pendingFiles.add(name);
+    const rows = this.unpublishedEdits;
+    if (previous?.editPending === true && tree !== undefined) {
+      for (const file of previous.pendingFiles) {
+        const edit = { top, file, tree };
+        rows.set(editKey(edit), edit);
       }
+      previous.pendingFiles.clear();
+    }
+    if (rows.size === 0 || this.run === undefined) {
       return;
     }
-    files.clear();
+    const file = editsFile(this.run.base, this.run.launch.id);
+    const edits = readEdits(file).filter((edit) => !rows.has(editKey(edit)));
+    try {
+      write(file, { version: 1, edits: [...edits, ...rows.values()] });
+      rows.clear();
+    } catch {
+      // Retry the captured tree, never a later snapshot that may include a sibling's rewrite.
+    }
   }
 
   private async capture(
