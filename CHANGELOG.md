@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.161 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix: polish /agents selected row bg, tool card chrome, scrollbar, and split labels (#646) ([6b2540f](https://github.com/fitchmultz/pi-subagents/commit/6b2540f9b1fde290933753ecf4b0177d9b39d302))
+
+### What's Changed
+
+- fix: polish /agents selected row bg, tool card chrome, scrollbar, and split labels by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/646
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.160...v0.52.161
+
 ## 0.52.160 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->
