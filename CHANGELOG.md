@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.167 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(agent): stop watchdog check-ins for dead or interrupted unfinished runs (#652) ([32b9c6a](https://github.com/fitchmultz/pi-subagents/commit/32b9c6a6ad1bda1da8a9eb92b9860d944b2d2c3a))
+
+### What's Changed
+
+- fix(agent): stop watchdog check-ins for dead or interrupted unfinished runs by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/652
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.166...v0.52.167
+
 ## 0.52.166 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->
