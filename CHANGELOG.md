@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.160 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat: redesign /agents viewer as persistent live split workbench (#645) ([669f4b5](https://github.com/fitchmultz/pi-subagents/commit/669f4b54756f89072e12b9156f549b05f717b637))
+
+### What's Changed
+
+- feat: redesign /agents viewer as persistent live split workbench by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/645
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.159...v0.52.160
+
 ## 0.52.159 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->
