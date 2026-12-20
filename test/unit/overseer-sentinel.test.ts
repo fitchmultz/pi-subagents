@@ -39,6 +39,7 @@ import {
   evaluateLiveSkeptic,
   modelLabel,
   resolveCandidates,
+  ReviewerMemory,
   validateGroundedFindings,
   type SkepticModelRegistry,
 } from "../../src/agent/overseer-skeptic.ts";
@@ -2782,6 +2783,62 @@ nodeIt("uses reviewed checkout rules when the host supplies scoped instructions"
   assert.equal(prompt.split("Always check CI").length, 2);
   assert.doesNotMatch(prompt, /Other repo only/u);
 });
+
+nodeIt(
+  "overflow grounds only visible changes but checks approvals against the intact file",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const { base, launch } = await startSentinel(t, repo);
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(repo);
+    const file = "src/app.ts";
+    const app = path.join(repo, file);
+    const prefix = `unseen();\nfunction visible() {\n${"// bulk content\n".repeat(2000)}`;
+    fs.writeFileSync(app, `${prefix}before();\n`);
+    await trees.acknowledge(await trees.reviewActive(repo));
+    fs.writeFileSync(app, `${prefix}after();\n`);
+    const memory = new ReviewerMemory();
+    const approved = { ...finding(file, "after();"), kind: "bug" as const };
+    memory.remember([approved], "approved", await trees.reviewActive(repo));
+    fs.writeFileSync(path.join(repo, "other.ts"), "unrelated();\n");
+    const { full, focus, top, snapshot } = await trees.reviewActive(repo);
+    let prompt = "";
+    const model = { ...makeModel("openai", "gpt-6-luna"), contextWindow: 8192 };
+    const outcome = await evaluateLiveSkeptic(base, launch, {
+      modelRegistry: makeStreamRegistry([model], async (_, text) => {
+        prompt = text;
+        return fakeAssistant(
+          JSON.stringify({ action: "flag", findings: [approved, finding(file, "unseen();")] }),
+        );
+      }),
+      judgeSpec: "auto",
+      ownerContext: undefined,
+      taskPrompt: launch.prompt,
+      guidance: [],
+      changedFiles: full.files,
+      diff: full.diff,
+      review: {
+        description: top,
+        history: [],
+        priorFindings: memory.forWorktree(top),
+        tree: snapshot.tree,
+        final: true,
+        focus: focus.diff,
+        sharedScope: undefined,
+      },
+      failed: new Set(),
+      signal: undefined,
+    });
+    assert.match(
+      prompt,
+      /Omitted .*src\/app.ts[\s\S]*Incremental review focus[\s\S]*\+after\(\);/u,
+    );
+    assert.doesNotMatch(prompt, /unseen/u);
+    assert.equal(outcome.kind, "verdict");
+    assert.equal(outcome.verdict.droppedUngrounded, 1);
+    assert.deepEqual(outcome.verdict.blocking, []);
+  },
+);
 
 nodeIt(
   "defers leftover artifacts until settlement and rechecks changed approved files",

@@ -514,6 +514,7 @@ async function askSkeptic(
   candidate: SkepticCandidate,
   input: SkepticEvaluationInput,
   metrics: ReviewMetrics,
+  fullDiff: string,
 ): Promise<AskOutcome> {
   const label = modelLabel(candidate.model, candidate.thinking);
   metrics.attempt(candidate);
@@ -544,7 +545,7 @@ async function askSkeptic(
     model: message.responseModel ?? message.model,
     usage: message.usage,
   });
-  return readSkepticVerdict(message, input, label);
+  return readSkepticVerdict(message, input, label, fullDiff);
 }
 
 function sameFinding(a: PriorFinding, b: SkepticFinding): boolean {
@@ -561,7 +562,8 @@ function sameFinding(a: PriorFinding, b: SkepticFinding): boolean {
 
 function alreadyReviewed(
   finding: SkepticFinding,
-  { review, diff }: SkepticEvaluationInput,
+  review: SkepticEvaluationInput["review"],
+  fullDiff: string,
 ): boolean {
   if (review === undefined) {
     return false;
@@ -581,7 +583,8 @@ function alreadyReviewed(
   return (
     decision?.status === "approved" &&
     ((decision.tree !== undefined && decision.tree === review.tree) ||
-      (decision.hunkDigest !== undefined && decision.hunkDigest === hunkDigest(diff, finding.file)))
+      (decision.hunkDigest !== undefined &&
+        decision.hunkDigest === hunkDigest(fullDiff, finding.file)))
   );
 }
 
@@ -589,11 +592,13 @@ function readSkepticVerdict(
   message: AssistantMessage,
   input: SkepticEvaluationInput,
   label: string,
+  fullDiff: string,
 ): AskOutcome {
   const extracted = extractSkepticPayload(message);
   if (!extracted.ok) {
     return { failure: { model: label, reason: extracted.reason }, kind: "validation" };
   }
+  // Ground only what this candidate saw. Approval identity uses the intact comparison.
   const focus = input.review?.focus;
   const evidence = focus === undefined ? input.diff : `${input.diff}\n${focus}`;
   const checked = validateGroundedFindings(extracted.payload, input.changedFiles, evidence);
@@ -605,13 +610,13 @@ function readSkepticVerdict(
       checked.notes.push({ ...finding, blocking: false });
       return false;
     }
-    return !alreadyReviewed(finding, input);
+    return !alreadyReviewed(finding, input.review, fullDiff);
   });
   return {
     verdict: {
       model: label,
       blocking: blockers,
-      notes: checked.notes.filter((f) => !alreadyReviewed(f, input)),
+      notes: checked.notes.filter((f) => !alreadyReviewed(f, input.review, fullDiff)),
       droppedUngrounded: checked.droppedUngrounded,
     },
   };
@@ -668,20 +673,20 @@ async function askWithRetry(
 ): Promise<AskOutcome> {
   const { contextWindow } = candidate.model;
   const evidence = budgetEvidence(input, contextWindow);
-  const first = await askSkeptic(candidate, evidence, metrics);
+  const first = await askSkeptic(candidate, evidence, metrics, input.diff);
   input.signal?.throwIfAborted();
   if ("verdict" in first || first.kind === "permanent") {
     return first;
   }
   if (first.kind === "oversized") {
     const smaller = budgetEvidence(evidence, contextWindow, true);
-    return smaller === evidence ? first : askSkeptic(candidate, smaller, metrics);
+    return smaller === evidence ? first : askSkeptic(candidate, smaller, metrics, input.diff);
   }
   if (first.kind === "transient") {
     await waitForReviewerRetry(input.signal);
   }
   input.signal?.throwIfAborted();
-  return askSkeptic(candidate, evidence, metrics);
+  return askSkeptic(candidate, evidence, metrics, input.diff);
 }
 
 function verdictOutcome(verdict: SkepticVerdict): "ok" | "flagged" | "notes" {
