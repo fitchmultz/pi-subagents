@@ -613,6 +613,9 @@ export function formatModelForBudget(row: ObserverRow, opts: FormatModelBudgetOp
   if (full.length <= opts.maxWidth) {
     return full;
   }
+  if (!opts.forceProvider) {
+    return model;
+  }
   const providerBudget = opts.maxWidth - model.length - 1;
   if (providerBudget < 1) {
     return model;

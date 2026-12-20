@@ -144,14 +144,22 @@ function firstHeaderLine(lines: readonly string[]): number {
   return index >= 0 ? index : 0;
 }
 
+const LEADING_SGR_RE = /^(?:\u001b\[[0-9;]*m)+/u;
+
 function prefixSelectedTool(contentLines: readonly string[], width: number): readonly string[] {
   if (contentLines.length === 0 || width <= 0) {
     return contentLines;
   }
   const index = firstHeaderLine(contentLines);
   const target = contentLines[index] ?? "";
-  const updated =
-    width >= 3 ? truncateToWidth(`◉ ${target}`, width, "") : truncateToWidth(target, width, "");
+  let updated: string;
+  if (width >= 3) {
+    const leadingSgr = LEADING_SGR_RE.exec(target)?.[0] ?? "";
+    const rest = target.slice(leadingSgr.length);
+    updated = `${leadingSgr}◉ ${truncateToWidth(rest, width - 2, "")}`;
+  } else {
+    updated = truncateToWidth(target, width, "");
+  }
   return contentLines.map((line, i) => (i === index ? updated : line));
 }
 
@@ -257,9 +265,6 @@ export class Card implements Component {
     });
     tool.setExpanded(this.expanded);
     this.content.addChild(tool);
-    this.footer.addChild(
-      new Text("Arguments are a bounded preview. Exact call in Details journal.", 0, 0),
-    );
     return tool;
   }
   private configureTool(
