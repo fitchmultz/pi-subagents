@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.166 - 2026-12-20
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Let Git resolve Intercom branches and keep unchanged HEAD refreshes cheap (#651) ([8187e01](https://github.com/fitchmultz/pi-subagents/commit/8187e010cfd7efa1ae114682909bb5b8640cb393))
+
+### What's Changed
+
+- Let Git resolve Intercom branches and keep unchanged HEAD refreshes cheap by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/651
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.165...v0.52.166
+
 ## 0.52.165 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->
