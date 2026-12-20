@@ -52,6 +52,25 @@ export interface OwnerBranchContext {
   readonly recentAssistantUpdates: readonly string[];
 }
 
+export function fitOwnerConversation(context: OwnerBranchContext, budget: number): string {
+  if (context.ownerConversation.length <= budget) {
+    return context.ownerConversation;
+  }
+  const conversation =
+    context.fitConversation?.(budget) ?? context.withoutQuotes ?? context.ownerConversation;
+  if (conversation.length <= budget) {
+    return conversation;
+  }
+  if (budget <= OWNER_OMISSION.length) {
+    return conversation.slice(conversation.length - budget);
+  }
+  const tail = conversation.slice(OWNER_OMISSION.length - budget);
+  const boundary = tail.search(
+    /\n\n(?=\[(?:Assistant before owner reply|Owner(?: answered ask_question)?)\]\n)/u,
+  );
+  return OWNER_OMISSION + (boundary < 0 ? tail : tail.slice(boundary + 2));
+}
+
 function extractMessageText(content: unknown): string {
   if (typeof content === "string") {
     return content;

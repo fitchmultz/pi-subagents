@@ -1,3 +1,5 @@
+import { isAttachment } from "../pi-intercom/types.ts";
+
 export const RECENT_UPDATES_MAX_ITEMS = 12;
 export const RECENT_UPDATES_MAX_CHARS = 12_000;
 export const MIN_RECENT_UPDATE_BUDGET_CHARS = 64;
@@ -14,7 +16,176 @@ export const PARENT_EVIDENCE_BUDGET = {
   // Leave most of the row for the result, and up to two rows' worth for peer context.
   targetChars: Math.floor(ROW_CHARS / 2),
   peerChars: ROW_CHARS * 2,
+  runChars: ROW_CHARS * 2,
+  siblingChars: ROW_CHARS * 2,
 } as const;
+
+export interface ParentAction {
+  readonly kind: "delegate" | "continue" | "intercom" | "bash";
+  readonly label: string;
+  readonly text: string;
+  readonly cwd?: string | undefined;
+  readonly siblings?: readonly string[];
+}
+
+export function readActionString(record: Record<string, unknown>, key: string): string | undefined {
+  const value = record[key];
+  return typeof value === "string" && value.trim().length > 0 ? value : undefined;
+}
+
+const ACTION_META_KEYS = [
+  "id",
+  "to",
+  "name",
+  "cwd",
+  "readOnly",
+  "context",
+  "model",
+  "thinking",
+  "persistent",
+] as const;
+
+function formatActionInput(input: Record<string, unknown>, prompt: string): string {
+  const meta: Record<string, unknown> = {};
+  for (const key of ACTION_META_KEYS) {
+    if (input[key] !== undefined) {
+      meta[key] = input[key];
+    }
+  }
+  return Object.keys(meta).length === 0
+    ? prompt
+    : `Arguments: ${JSON.stringify(meta)}\nPrompt:\n${prompt}`;
+}
+
+function attachmentText(value: unknown): string {
+  if (!Array.isArray(value)) {
+    return "";
+  }
+  return value
+    .filter(isAttachment)
+    .map(
+      ({ type, name, content }) =>
+        `\n\nAttachment (${type}): ${name}\n${evidenceExcerpt(content, 4_000)}`,
+    )
+    .join("");
+}
+
+function promptAction(
+  kind: "delegate" | "continue" | "intercom",
+  baseLabel: string,
+  suffix: string | undefined,
+  input: Record<string, unknown>,
+): ParentAction | undefined {
+  const prompt = readActionString(input, kind === "intercom" ? "message" : "prompt");
+  if (prompt === undefined) {
+    return undefined;
+  }
+  const label = suffix === undefined ? baseLabel : `${baseLabel} (${evidenceExcerpt(suffix, 256)})`;
+  const attachments = kind === "intercom" ? attachmentText(input.attachments) : "";
+  return { kind, label, text: formatActionInput(input, prompt) + attachments };
+}
+
+export function coordinationAction(
+  toolName: string,
+  input: Record<string, unknown>,
+): ParentAction | undefined {
+  if (toolName === "delegate") {
+    return promptAction("delegate", "delegate", readActionString(input, "name"), input);
+  }
+  if (toolName === "agent_runs" && input.action === "continue") {
+    return promptAction("continue", "agent_runs continue", readActionString(input, "id"), input);
+  }
+  if (toolName === "intercom" && input.action === "send") {
+    return promptAction("intercom", "intercom send", readActionString(input, "to"), input);
+  }
+  return undefined;
+}
+
+const TRUNCATED_PREFIX = "...[truncated]\n";
+
+export function formatRecentAssistantUpdates(
+  updates: readonly string[],
+  budget: number,
+): string | undefined {
+  if (updates.length === 0) {
+    return undefined;
+  }
+  if (budget < MIN_RECENT_UPDATE_BUDGET_CHARS) {
+    return undefined;
+  }
+  const kept: string[] = [];
+  let usedChars = 0;
+  for (const entry of updates.slice(-RECENT_UPDATES_MAX_ITEMS).reverse()) {
+    const separator = kept.length > 0 ? 2 : 0;
+    if (usedChars + separator + entry.length <= budget) {
+      kept.push(entry);
+      usedChars += separator + entry.length;
+      continue;
+    }
+    if (kept.length === 0) {
+      const keepChars = Math.max(1, budget - TRUNCATED_PREFIX.length);
+      return `${TRUNCATED_PREFIX}${entry.slice(-keepChars)}`;
+    }
+    break;
+  }
+  kept.reverse();
+  const omitted = updates.length - kept.length;
+  const notice = `[${omitted} earlier parent update(s) omitted; showing the most recent since the last owner turn or rollover.]`;
+  if (usedChars + notice.length + 2 <= budget && omitted > 0) {
+    kept.unshift(notice);
+  }
+  return kept.join("\n\n");
+}
+
+export function standingRuleSections(
+  rules: string | readonly string[] | undefined,
+): readonly string[] {
+  if (typeof rules === "string") {
+    return rules.length > 0 ? [rules] : [];
+  }
+  return rules ?? [];
+}
+
+export function actionInBatch(
+  proposed: ParentAction,
+  toolCallId: string,
+  batch: ReadonlyMap<string, string>,
+): ParentAction {
+  const siblings = batch
+    .entries()
+    .filter(([id]) => id !== toolCallId)
+    .take(RECENT_UPDATES_MAX_ITEMS)
+    .map(([, row]) => row)
+    .toArray();
+  return siblings.length === 0 ? proposed : { ...proposed, siblings };
+}
+
+export function formatBatchContext(
+  action: ParentAction,
+  runs: readonly string[] | undefined,
+  budget: number,
+): string {
+  // Keep at least half the verification allocation for checks on small reviewers.
+  const available = Math.floor(budget / 2);
+  const runSection = formatEvidenceSection(
+    "## Active and recent child runs (harness-verified)",
+    runs ?? [],
+    Math.min(PARENT_EVIDENCE_BUDGET.runChars, available),
+  );
+  const heading = "## Sibling actions in this batch (context only)";
+  const siblings = action.siblings ?? [];
+  const siblingBudget = Math.min(
+    PARENT_EVIDENCE_BUDGET.siblingChars,
+    available - runSection.length,
+  );
+  const share = Math.floor((siblingBudget - heading.length) / Math.max(1, siblings.length)) - 2;
+  const siblingSection = formatEvidenceSection(
+    heading,
+    siblings.map((row) => evidenceExcerpt(row, Math.max(MIN_RECENT_UPDATE_BUDGET_CHARS, share))),
+    siblingBudget,
+  );
+  return [runSection, siblingSection].filter((text) => text !== "").join("\n\n");
+}
 
 export interface VerificationCheck {
   readonly text: string;

@@ -8,22 +8,26 @@ import type {
   ExtensionContext,
   ProjectedSessionEntry,
   SessionMessageEntry,
+  ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
 import { inboundBodyText } from "../pi-intercom/inbound-record.ts";
 import { normalizeSessionInfo } from "../pi-intercom/types.ts";
 import { safeLabel } from "../pi-intercom/validation.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord } from "../shared/unknown.ts";
+import type { Launch } from "./contracts.ts";
 import { executionCwd, resolveCwd } from "./cwd.ts";
 import {
   evidenceExcerpt,
   PARENT_EVIDENCE_BUDGET,
+  type ParentAction,
   type VerificationCheck,
 } from "./overseer-parent-prompt-budget.ts";
 import {
   findWatcherLaunch,
   isWatcherReceiptCall,
   nestedWatcherCommands,
+  readOwnedWatcher,
   readWatcherVerdict,
   watcherCompletions,
   watcherJob,
@@ -32,13 +36,19 @@ import {
   type WatcherJob,
 } from "./overseer-watcher-evidence.ts";
 
-const TOOL_NAMES = new Set([
+export const TOOL_NAMES: ReadonlySet<string> = new Set([
   "bash",
   "read",
   "background_command",
   "agent_runs",
   "codemode",
   "change_dir",
+  "macuse_act",
+  "macuse_observe",
+  "agent_browser",
+  "write_files",
+  "replace_text",
+  "apply_patch",
 ]);
 const CHECK_COMMAND =
   /\b(?:watch-(?:pr|run)\.mjs|pr-threads\.mjs|pr\s+(?:view|checks|create|merge)|run\s+(?:view|watch))\b/u;
@@ -61,6 +71,7 @@ interface InlineVerdict {
 }
 
 interface InlineObservation extends InlineVerdict {
+  readonly target: ReviewTarget;
   readonly entry: Pick<SessionMessageEntry, "id" | "timestamp">;
   readonly source: string;
   readonly finishedAt: string | undefined;
@@ -77,6 +88,18 @@ export interface ParentEvidence {
   readonly checks: readonly VerificationCheck[];
   readonly otherVerification: readonly string[];
   readonly peers: readonly string[];
+  readonly runs?: readonly string[];
+}
+
+export interface ParentRun extends Pick<Launch, "id" | "cwd" | "createdAt"> {
+  readonly name: Launch["name"];
+  readonly status: string;
+  readonly endedAt: number | undefined;
+}
+
+export interface LiveObservation {
+  readonly event: ToolResultEvent;
+  readonly timestamp: number;
 }
 
 type ParentSession = Pick<
@@ -85,6 +108,7 @@ type ParentSession = Pick<
 >;
 type ProjectedMessage = ProjectedSessionEntry["messages"][number];
 type ToolResult = Extract<ProjectedMessage, { role: "toolResult" }>;
+type ObservedCall = { readonly name: string; readonly arguments: Record<string, unknown> };
 
 function textContent(content: CustomMessageEntry["content"]): string {
   return typeof content === "string"
@@ -226,22 +250,110 @@ export function reviewDirectory(cwd: string | undefined, label = "cwd"): string 
   return `; ${label}=${evidenceExcerpt(name, MAX_TARGET_CHARS).replaceAll("\n", " ")}`;
 }
 
-function toolDirectory(name: string, details: unknown, job: WatcherJob | undefined): string {
+function toolDirectory(name: string, details: unknown, job: WatcherJob | undefined) {
   if (job?.cwd !== undefined) {
-    return reviewDirectory(job.cwd, "watcher cwd");
+    return { cwd: job.cwd, label: reviewDirectory(job.cwd, "watcher cwd") };
   }
-  return name === "read" ? "" : reviewDirectory(stampedTargetCwd(details));
+  const cwd = name === "read" ? undefined : stampedTargetCwd(details);
+  return { cwd, label: reviewDirectory(cwd) };
 }
 
-function summarizeCall({ name, arguments: args }: ToolCall): string {
+function summarizeCall({ name, arguments: args }: ObservedCall): string {
   const parts = [args.action, args.cwd, args.id, args.path, args.command, args.code];
   const target = parts.filter((part): part is string => typeof part === "string").join(" ");
   return `${name} ${evidenceExcerpt(target, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`.trimEnd();
 }
 
-function isCheckCommand({ arguments: args }: ToolCall): boolean {
+function isCheckCommand({ name, arguments: args }: ObservedCall): boolean {
   const command = args.command ?? args.code;
-  return typeof command === "string" && CHECK_COMMAND.test(command);
+  return (
+    ["bash", "background_command", "codemode"].includes(name) &&
+    typeof command === "string" &&
+    CHECK_COMMAND.test(command)
+  );
+}
+
+// Relevance affects space allocation only. A matching number alone never proves
+// that a check ran in the right repository or on the right head.
+interface ReviewTarget {
+  readonly repo: string | undefined;
+  readonly pr?: string;
+  readonly branch?: string | undefined;
+  readonly cwd: string | undefined;
+}
+
+function reviewTarget(text: string, cwd?: string): ReviewTarget {
+  const url = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/iu.exec(text);
+  const repo = (
+    url?.[1] ?? /(?:--repo[=\s]+|-R\s*)["']?([\w.-]+\/[\w.-]+)/u.exec(text)?.[1]
+  )?.toLowerCase();
+  const ref =
+    url?.[2] ??
+    /(?:\bpr\s+(?:merge|view|checks)\s+|\bPR\s*#)["']?([\w.][\w./-]*)/iu.exec(text)?.[1];
+  return { repo, cwd, ...targetRef(ref, text) };
+}
+
+function targetRef(ref: string | undefined, text: string) {
+  if (ref !== undefined && /^\d+$/u.test(ref)) {
+    return { pr: ref };
+  }
+  const branch =
+    ref ?? /(?:\bgit\s+(?:push\s+\S+|branch\s+-[dDf]+)|--head)\s+["']?([\w./-]+)/u.exec(text)?.[1];
+  return { branch };
+}
+
+function conflicts(a: string | undefined, b: string | undefined): boolean {
+  return a !== undefined && b !== undefined && a !== b;
+}
+
+function same(a: string | undefined, b: string | undefined): boolean {
+  return a !== undefined && a === b;
+}
+
+function relevance(action: ParentAction) {
+  const target = reviewTarget(action.text, action.cwd);
+  return (candidate: ReviewTarget) => {
+    const repo = same(target.repo, candidate.repo);
+    if (
+      conflicts(target.repo, candidate.repo) ||
+      conflicts(target.pr, candidate.pr) ||
+      (!repo && conflicts(target.cwd, candidate.cwd))
+    ) {
+      return -1;
+    }
+    if (same(target.pr, candidate.pr) || same(target.branch, candidate.branch)) {
+      return 2;
+    }
+    return Number(repo || same(target.cwd, candidate.cwd));
+  };
+}
+
+function renderRuns(action: ParentAction, runs: readonly ParentRun[]): string[] {
+  const { branch, repo } = reviewTarget(action.text);
+  const rank = ({ cwd, id, name }: ParentRun) => {
+    if (cwd === action.cwd || action.text.includes(cwd) || action.text.includes(id)) {
+      return 2;
+    }
+    return Number(
+      [branch, repo?.split("/")[1]].some(
+        (value) => value !== undefined && (cwd.split(path.sep).includes(value) || name === value),
+      ),
+    );
+  };
+  return runs
+    .toSorted((a, b) => {
+      const priority = rank(b) - rank(a);
+      if (priority !== 0) {
+        return priority;
+      }
+      const activity = Number(b.status === "running") - Number(a.status === "running");
+      return activity !== 0 ? activity : (b.endedAt ?? b.createdAt) - (a.endedAt ?? a.createdAt);
+    })
+    .slice(0, MAX_RECORDS_PER_KIND)
+    .map(
+      ({ id, name, status, cwd, endedAt }) =>
+        "- " + JSON.stringify({ id, name, status, cwd, endedAt }),
+    );
 }
 
 function childReport(entry: CustomMessageEntry): string | undefined {
@@ -281,13 +393,29 @@ function peerReport(entry: CustomMessageEntry): string | undefined {
   );
 }
 
+interface CheckSource {
+  readonly target: ReviewTarget;
+  readonly render: () => Check | undefined;
+}
+
+function prioritize<T extends { readonly target: ReviewTarget }>(
+  rows: readonly T[],
+  rank: (target: ReviewTarget) => number,
+) {
+  return rows
+    .toReversed()
+    .map((row) => ({ row, score: rank(row.target) }))
+    .sort((a, b) => b.score - a.score)
+    .slice(0, MAX_RECORDS_PER_KIND);
+}
+
 class EvidenceCollector {
   private readonly calls = new Map<string, ToolCall>();
   private readonly jobs = new Map<string, WatcherJob>();
   private readonly nestedStarts = new Set<string>();
   private readonly inlineVerdicts: InlineObservation[] = [];
-  private readonly checks: (() => Check)[] = [];
-  private readonly completions: (() => Check | undefined)[] = [];
+  private readonly checks: CheckSource[] = [];
+  private readonly completions: CheckSource[] = [];
   private readonly other: Observation[] = [];
   private readonly peers: string[] = [];
   private readonly session: ParentSession;
@@ -299,12 +427,13 @@ class EvidenceCollector {
     this.session = session;
   }
 
-  collect(): void {
+  collect(live: ReadonlyMap<string, LiveObservation> | undefined): void {
+    const pending = new Map(live);
     for (const { sourceEntry, messages } of this.session.buildSessionProjection().entries) {
       this.order += 1;
       const [message] = messages;
       if (sourceEntry.type === "message" && message !== undefined) {
-        this.visitMessage(sourceEntry, message);
+        this.visitMessage(sourceEntry, message, pending);
       } else if (
         sourceEntry.type === "custom_message" &&
         message?.role === "custom" &&
@@ -315,35 +444,44 @@ class EvidenceCollector {
         this.compacted = true;
       }
     }
+    for (const result of pending.values()) {
+      this.recordLive(result);
+    }
   }
 
-  render(): ParentEvidence {
+  private recordLive({ event, timestamp }: LiveObservation): void {
+    const { toolName, toolCallId, input } = event;
+    this.order += 1;
+    this.recordToolResult(
+      { id: toolCallId, timestamp: new Date(timestamp).toISOString() },
+      { name: toolName, arguments: input },
+      event,
+      true,
+    );
+  }
+
+  render(action?: ParentAction, runs?: readonly ParentRun[]): ParentEvidence {
     return {
-      checks: this.renderChecks(),
+      checks: this.renderChecks(action),
+      ...(action && runs !== undefined && runs.length > 0
+        ? { runs: renderRuns(action, runs) }
+        : {}),
       otherVerification: this.other.toReversed().map((render) => render()),
       peers: this.peers.toReversed(),
     };
   }
 
-  private renderChecks(): VerificationCheck[] {
-    // Neither a delayed receipt nor a reread of a saved log can evict a newer direct check.
-    const checks = this.checks.map((render) => render());
-    for (const render of this.completions) {
-      const row = render();
-      if (row !== undefined) {
-        checks.push(row);
+  private renderChecks(action: ParentAction | undefined): VerificationCheck[] {
+    const rank = action === undefined ? () => 0 : relevance(action);
+    const checks = this.loadChecks(rank);
+    checks.sort((a, b) => {
+      const score = b.score - a.score;
+      if (score !== 0) {
+        return score;
       }
-    }
-    for (const inline of this.inlineVerdicts) {
-      const key = watcherVerdictKey(inline.logFile, inline.text);
-      if (!checks.some(({ verdictKey }) => verdictKey === key)) {
-        const job = this.jobs.get(path.basename(path.dirname(inline.logFile)));
-        checks.push(this.renderInline(inline, job));
-      }
-    }
-    checks.sort((a, b) =>
-      a.observedAt === b.observedAt ? b.order - a.order : b.observedAt - a.observedAt,
-    );
+      // Delayed receipts and rereads retain their original time within each target.
+      return a.observedAt === b.observedAt ? b.order - a.order : b.observedAt - a.observedAt;
+    });
     const seen = new Set<string>();
     const rows: VerificationCheck[] = [];
     for (const { verdictKey, text, expand } of checks) {
@@ -354,11 +492,38 @@ class EvidenceCollector {
         seen.add(verdictKey);
       }
       rows.push({ text, expand, terminalWatcher: verdictKey !== undefined });
+      if (action !== undefined && rows.length === MAX_RECORDS_PER_KIND) {
+        break;
+      }
     }
     return rows;
   }
 
-  private visitMessage(entry: SessionMessageEntry, message: ProjectedMessage): void {
+  private loadChecks(rank: (target: ReviewTarget) => number) {
+    const checks: (Check & { score: number })[] = [];
+    for (const sources of [this.checks, this.completions]) {
+      for (const { row, score } of prioritize(sources, rank)) {
+        const check = row.render();
+        if (check !== undefined) {
+          checks.push({ ...check, score });
+        }
+      }
+    }
+    for (const { row: inline, score } of prioritize(this.inlineVerdicts, rank)) {
+      const key = watcherVerdictKey(inline.logFile, inline.text);
+      if (!checks.some(({ verdictKey }) => verdictKey === key)) {
+        const job = this.jobs.get(path.basename(path.dirname(inline.logFile)));
+        checks.push({ ...this.renderInline(inline, job), score });
+      }
+    }
+    return checks;
+  }
+
+  private visitMessage(
+    entry: SessionMessageEntry,
+    message: ProjectedMessage,
+    pending: Map<string, LiveObservation>,
+  ): void {
     if (message.role === "assistant") {
       for (const block of message.content) {
         if (block.type === "toolCall" && TOOL_NAMES.has(block.name)) {
@@ -368,6 +533,7 @@ class EvidenceCollector {
       return;
     }
     if (message.role === "toolResult") {
+      pending.delete(message.toolCallId);
       this.visitToolResult(entry, message);
     }
   }
@@ -378,41 +544,45 @@ class EvidenceCollector {
       return;
     }
     this.calls.delete(message.toolCallId);
-    this.recordToolResult(entry, call, message);
+    this.recordToolResult(entry, call, message, message === entry.message);
   }
 
-  private recordToolResult(entry: SessionMessageEntry, call: ToolCall, message: ToolResult): void {
+  private recordToolResult(
+    entry: Pick<SessionMessageEntry, "id" | "timestamp">,
+    call: ObservedCall,
+    message: ToolResult | ToolResultEvent,
+    original: boolean,
+  ): void {
     const target = summarizeCall(call);
-    const { inline, job } =
-      message.isError || message !== entry.message ? {} : this.inlineWatcher(call, message);
-    const cwd = toolDirectory(
-      call.name,
-      message === entry.message ? message.details : undefined,
-      job,
-    );
-    const source = `${target} (isError=${message.isError})${cwd}`;
+    const { inline, job } = message.isError || !original ? {} : this.inlineWatcher(call, message);
+    const { cwd, label } = toolDirectory(call.name, original ? message.details : undefined, job);
+    const source = `${target} (isError=${message.isError})${label}`;
     const order = this.order;
     if (inline !== undefined) {
       this.rememberInline({
         ...inline,
+        target: reviewTarget(inline.text, cwd),
         entry: { id: entry.id, timestamp: entry.timestamp },
         source,
         finishedAt: job?.finishedAt,
       });
     } else if (job !== undefined || isCheckCommand(call)) {
       const observedAt = observationTime(entry.timestamp);
-      remember(this.checks, () => {
-        const body = textContent(message.content).trim();
-        const clipped = body.length > PARENT_EVIDENCE_BUDGET.resultChars;
-        return {
-          observedAt,
-          order,
-          verdictKey: undefined,
-          text: observation(entry, source, clipped ? evidenceExcerpt(body) : body),
-          expand: clipped
-            ? (budget) => observation(entry, source, evidenceExcerpt(body, budget))
-            : undefined,
-        };
+      this.checks.push({
+        target: reviewTarget(target, cwd),
+        render: () => {
+          const body = textContent(message.content).trim();
+          const clipped = body.length > PARENT_EVIDENCE_BUDGET.resultChars;
+          return {
+            observedAt,
+            order,
+            verdictKey: undefined,
+            text: observation(entry, source, clipped ? evidenceExcerpt(body) : body),
+            expand: clipped
+              ? (budget) => observation(entry, source, evidenceExcerpt(body, budget))
+              : undefined,
+          };
+        },
       });
     } else {
       remember(this.other, () =>
@@ -426,17 +596,17 @@ class EvidenceCollector {
       (row) => row.logFile === inline.logFile && row.text === inline.text,
     );
     const prior = previous < 0 ? undefined : this.inlineVerdicts.splice(previous, 1)[0];
-    remember(this.inlineVerdicts, inline.finishedAt === undefined ? (prior ?? inline) : inline);
+    this.inlineVerdicts.push(inline.finishedAt === undefined ? (prior ?? inline) : inline);
   }
 
   private inlineWatcher(
-    call: ToolCall,
-    message: ToolResult,
+    call: ObservedCall,
+    message: ToolResult | ToolResultEvent,
   ): {
     readonly job?: WatcherJob | undefined;
     readonly inline?: InlineVerdict | undefined;
   } {
-    if (call.name === "codemode") {
+    if (call.name === "codemode" && "role" in message) {
       for (const command of nestedWatcherCommands(message)) {
         this.nestedStarts.add(command);
       }
@@ -488,7 +658,10 @@ class EvidenceCollector {
       }
     }
     const order = this.order;
-    remember(this.completions, () => this.renderCompletion(entry, order, completion, keptReceipt));
+    this.completions.push({
+      target: reviewTarget(keptReceipt?.command ?? completion.commandPreview, keptReceipt?.cwd),
+      render: () => this.renderCompletion(entry, order, completion, keptReceipt),
+    });
   }
 
   private renderCompletion(
@@ -533,10 +706,20 @@ class EvidenceCollector {
 
   private renderInline(inline: InlineObservation, job: WatcherJob | undefined): Check {
     const { entry, logFile, source, text, finishedAt } = inline;
-    const disk = job === undefined ? undefined : readWatcherVerdict(this.session, job, logFile);
+    const recovered = job === undefined ? readOwnedWatcher(this.session, logFile)?.job : undefined;
+    const receipt = job ?? recovered ?? { id: path.basename(path.dirname(logFile)), logFile };
+    const disk = readWatcherVerdict(this.session, receipt, logFile);
+    const origin =
+      recovered === undefined
+        ? source
+        : source +
+          "; watcher launch=" +
+          evidenceExcerpt(recovered.command, MAX_TARGET_CHARS) +
+          reviewDirectory(recovered.cwd, "watcher cwd");
     // Reading saved output does not run the checks again.
-    const verdict = disk?.text === text ? disk : { text, finishedAt };
-    return completionCheck({ ...entry, order: 0 }, source, logFile, verdict);
+    const verdict =
+      disk?.text === text ? disk : { text, finishedAt: finishedAt ?? recovered?.finishedAt };
+    return completionCheck({ ...entry, order: 0 }, origin, logFile, verdict);
   }
 
   private watcherLaunch(entryId: string, completion: WatcherCompletion): WatcherJob | undefined {
@@ -551,8 +734,11 @@ export function captureParentEvidence(session: ParentSession): ParentEvidence {
 }
 
 // Keep watcher log reads live even when siblings share the same projection.
-export function prepareParentEvidence(session: ParentSession): () => ParentEvidence {
+export function prepareParentEvidence(
+  session: ParentSession,
+  live?: ReadonlyMap<string, LiveObservation>,
+): (action?: ParentAction, runs?: readonly ParentRun[]) => ParentEvidence {
   const collector = new EvidenceCollector(session);
-  collector.collect();
-  return () => collector.render();
+  collector.collect(live);
+  return (action?: ParentAction, runs?: readonly ParentRun[]) => collector.render(action, runs);
 }

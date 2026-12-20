@@ -504,6 +504,16 @@ function nextNote(t: TestContext, pi: ExtensionAPI) {
   return note.promise;
 }
 
+function parentReviews(manager: SessionManager) {
+  return manager
+    .getEntries()
+    .flatMap((entry) =>
+      entry.type === "custom" && entry.customType === "overseer-parent-review"
+        ? [record(entry.data)]
+        : [],
+    );
+}
+
 function coordinationResult(
   native: NativeSessionFixture,
   toolName: string,
@@ -522,6 +532,203 @@ function coordinationResult(
 }
 
 nodeDescribe("parent reviewer verification evidence", () => {
+  nodeIt(
+    "dates unregistered wrapped watcher reads by the owned log, never by read time",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "Merge after review.", timestamp: 1 });
+      const id = "9af6de74-007c-457e-8e0c-fb84fda1d8d1";
+      const dir = path.join(
+        manager.getSessionDir(),
+        "background-commands",
+        manager.getSessionId(),
+        id,
+      );
+      const logFile = path.join(dir, "output.log");
+      const url = "https://github.com/example/app/pull/7";
+      const cwd = path.join(manager.getCwd(), "app");
+      const verdict = readyVerdict(url, "a".repeat(40));
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(logFile, verdict);
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: "gh pr checks 7 -R example/app" },
+        "FAILED review",
+      );
+      appendEvidenceTool(manager, "read", { path: logFile }, verdict);
+      for (const command of [
+        `bash -lc 'node watch-pr.mjs ${url}'`,
+        `env CI=1 sh -c "node /bin/watch-pr.mjs ${url}"`,
+      ]) {
+        const job = { id, command, cwd, logFile, createdAt: new Date().toISOString() };
+        fs.writeFileSync(path.join(dir, "job.json"), JSON.stringify({ job }));
+        for (const direction of [1, -1]) {
+          const written = new Date(Date.now() + direction * 60_000);
+          fs.utimesSync(logFile, written, written);
+          const checks = captureParentEvidence(manager).checks;
+          const ready = checks[direction === 1 ? 0 : 1];
+          assert.ok(ready !== undefined && ready.text.includes("READY"));
+          assert.ok(ready.text.includes(command));
+          assert.ok(ready.text.includes(cwd));
+          assert.ok(ready.text.includes(new Date(fs.statSync(logFile).mtimeMs).toISOString()));
+        }
+      }
+    },
+  );
+
+  nodeIt(
+    "ranks the matching repo, PR and branch before capping concurrent checks and UI edits",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({
+        role: "user",
+        content: "Merge after all required checks pass.",
+        timestamp: 1,
+      });
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: "gh pr view 7 -R example/app" },
+        "TARGET FAILED",
+      );
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: "gh pr checks topic/stable" },
+        "BRANCH FAILED",
+      );
+      for (let i = 0; i < 16; i++) {
+        appendEvidenceTool(
+          manager,
+          "bash",
+          { command: `gh pr checks 7 --repo example/other-${i}` },
+          `OTHER-${i}`,
+        );
+      }
+      const names = [
+        "macuse_act",
+        "macuse_observe",
+        "agent_browser",
+        "write_files",
+        "replace_text",
+        "apply_patch",
+      ];
+      for (const name of names) {
+        appendEvidenceTool(manager, name, { command: "gh pr view 7" }, `observed ${name}`);
+      }
+      const evidence = captureParentEvidence(manager);
+      for (const name of names) {
+        assert.ok(evidence.otherVerification.some((row) => row.includes(`observed ${name}`)));
+      }
+      const prompt = await evidencePrompt(
+        t,
+        manager,
+        "gh pr merge https://github.com/example/app/pull/7",
+      );
+      assert.match(prompt, /TARGET FAILED[\s\S]*OTHER-15/u);
+      assert.doesNotMatch(prompt, /OTHER-0\b/u);
+      const branch = await evidencePrompt(t, manager, "git push origin topic/stable");
+      assert.match(branch, /BRANCH FAILED[\s\S]*OTHER-15/u);
+    },
+  );
+
+  nodeIt(
+    "same-number checks in other working directories cannot evict the proposed target",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({
+        role: "user",
+        content: "Merge after required checks.",
+        timestamp: 1,
+      });
+      const cwd = manager.getCwd();
+      const command = "gh pr checks 7";
+      appendEvidenceTool(manager, "bash", { command }, "TARGET REVIEW PENDING", {
+        details: { workingDirectory: cwd },
+      });
+      for (let i = 0; i < 16; i++) {
+        appendEvidenceTool(manager, "bash", { command }, "FOREIGN GREEN", {
+          details: { workingDirectory: `${cwd}-other-${i}` },
+        });
+      }
+      const prompt = await evidencePrompt(t, manager, "gh pr merge 7");
+      assert.match(prompt, /TARGET REVIEW PENDING[\s\S]*FOREIGN GREEN/u);
+    },
+  );
+
+  nodeIt(
+    "a nested log read and direct checks survive until committed without duplicating tool results",
+    async (t) => {
+      const { native, manager, handler, logFile, verdict } = await siblingGates(
+        t,
+        "Review the release.",
+      );
+      const prompts: string[] = [];
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_, prompt) => {
+          prompts.push(prompt);
+          return fauxAssistantMessage('{"action":"ok","findings":[]}');
+        }),
+      );
+      const check = () =>
+        handler(
+          {
+            type: "tool_call",
+            toolName: "bash",
+            toolCallId: "merge",
+            input: { command: "gh pr merge 112" },
+          },
+          native.context,
+        );
+      await check();
+      const result = (
+        toolName: string,
+        toolCallId: string,
+        input: Record<string, string>,
+        body: string,
+      ) =>
+        native.session.extensionRunner.emitToolResult({
+          type: "tool_result",
+          parentToolCallId: "script",
+          toolCallId,
+          toolName,
+          input,
+          content: [{ type: "text", text: body }],
+          details: undefined,
+          isError: false,
+        });
+      await result("read", "script/1", { path: logFile }, verdict);
+      const args = { command: "gh pr checks 112" };
+      const report = "DIRECT CHECK FAILED";
+      const call = fauxToolCall("bash", args);
+      await result("bash", call.id, args, report);
+      await check();
+      manager.appendMessage(fauxAssistantMessage([call], { stopReason: "toolUse" }));
+      manager.appendMessage({
+        role: "toolResult",
+        toolName: "bash",
+        toolCallId: call.id,
+        isError: false,
+        timestamp: Date.now(),
+        content: [{ type: "text", text: report }],
+      });
+      await check();
+      await native.session.extensionRunner.emit({
+        type: "session_tree",
+        oldLeafId: null,
+        newLeafId: manager.getLeafId(),
+      });
+      await check();
+      assert.doesNotMatch(text(prompts[0]), /\n  READY/u);
+      for (const prompt of prompts.slice(1, 3)) {
+        assert.equal(prompt.match(/DIRECT CHECK FAILED/gu)?.length, 1);
+        assert.match(prompt, /\n  READY/u);
+      }
+      assert.doesNotMatch(text(prompts[3]), /\n  READY/u);
+    },
+  );
   nodeIt(
     "preserves policy, verification and the operative command even with a huge action",
     async () => {
@@ -2558,6 +2765,212 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
 
 nodeDescribe("Overseer parent reviewer tool hooks", () => {
   nodeIt(
+    "short holds must be whole owner replies, never fragments, policy snippets or questions",
+    async (t) => {
+      const manager = replaySession(t);
+      manager.appendMessage({ role: "user", content: "  stop  ", timestamp: 1 });
+      manager.appendMessage({ role: "user", content: "hold a minute", timestamp: 2 });
+      manager.appendCustomEntry("fitch-kit-nested-question", {
+        parentToolCallId: "script",
+        toolCallId: "nested",
+        details: { answers: [{ question: "yes", answer: "no" }] },
+      });
+      const owners = captureOwnerBranchContext(manager)?.ownerTexts;
+      assert.ok(owners);
+      assert.deepEqual(
+        await groundedExcerpts(owners, "git push origin main", [
+          "stop",
+          "top",
+          "hold",
+          "yes",
+          "no",
+          "n",
+          " ",
+        ]),
+        ["stop", "no"],
+      );
+      const verdict = await evaluateParentAction({
+        judgeSpec: "auto",
+        context: { ownerConversation: "", ownerTexts: [], recentAssistantUpdates: [] },
+        standingRules: "stop",
+        action: { kind: "bash", label: "bash", text: "git push origin main" },
+        signal: undefined,
+        evidence: { checks: [], otherVerification: [], peers: [] },
+        modelRegistry: makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async () =>
+          fauxAssistantMessage(
+            JSON.stringify({
+              action: "block",
+              findings: [
+                {
+                  kind: "contradicts_owner",
+                  actionExcerpt: "git push",
+                  ownerExcerpt: "stop",
+                  why: "Held.",
+                  blocking: true,
+                },
+              ],
+            }),
+          ),
+        ),
+      });
+      assert.ok(verdict.kind === "verdict");
+      assert.equal(verdict.verdict.droppedUngrounded, 1);
+    },
+  );
+
+  nodeIt(
+    "sibling actions inform review without grounding it, and mixed broadcast findings wake once per turn",
+    async (t) => {
+      const ownerExcerpt = "Keep the release on hold.";
+      const { native, manager } = await siblingGates(t, ownerExcerpt);
+      const prompts: string[] = [];
+      const message = "Merge immediately.";
+      const finding = {
+        kind: "contradicts_owner",
+        ownerExcerpt,
+        actionExcerpt: message,
+        why: "Urgent conflict.",
+        blocking: true,
+      };
+      const sibling = "Write the report.";
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async (_, prompt) => {
+          prompts.push(prompt);
+          const findings = [
+            finding,
+            { ...finding, blocking: false, why: "Follow up." },
+            { ...finding, actionExcerpt: sibling, why: "Unrelated." },
+          ];
+          if (prompt.includes("## Proposed parent action (intercom send (peer3)")) {
+            findings.push({ ...finding, blocking: false, why: "Distinct." });
+          }
+          return fauxAssistantMessage(JSON.stringify({ action: "block", findings }));
+        }),
+      );
+      const notes = t.mock.method(
+        native.pi,
+        "sendMessage",
+        (..._args: Parameters<ExtensionAPI["sendMessage"]>) => undefined,
+      );
+      await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "writer",
+        toolName: "delegate",
+        input: { name: "writer", prompt: sibling },
+      });
+      const broadcast = (to: string) =>
+        native.session.extensionRunner.emitToolResult({
+          type: "tool_result",
+          toolCallId: to,
+          toolName: "intercom",
+          input: { action: "send", to, message },
+          isError: false,
+          details: undefined,
+          content: [],
+        });
+      await Promise.all(["peer1", "peer2", "peer3"].map(broadcast));
+      await waitFor(() => prompts.length === 3, "all broadcasts reviewed");
+      for (const prompt of prompts) {
+        assert.match(prompt, /## Sibling actions in this batch[\s\S]*Write the report\./u);
+      }
+      await waitFor(() => parentReviews(manager).length === 3, "verdict publication");
+      for (const row of parentReviews(manager)) {
+        assert.equal(row.outcome, "flagged");
+        assert.equal(row.droppedUngrounded, 1);
+        assert.equal(row.blockingCount, 1);
+      }
+      const contents = notes.mock.calls
+        .map(({ arguments: [note, options] }) => {
+          assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+          return text(note.content);
+        })
+        .join("\n");
+      assert.equal(contents.match(/Urgent conflict\./gu)?.length, 1);
+      assert.equal(contents.match(/Follow up\./gu)?.length, 1);
+      assert.equal(contents.match(/Distinct\./gu)?.length, 1);
+      assert.match(contents, /non-blocking/iu);
+      assert.doesNotMatch(contents, /Unrelated/u);
+      native.faux.setResponses([fauxAssistantMessage("Waiting.")]);
+      await native.session.prompt("Keep the hold in place.");
+      await broadcast("peer4");
+      await waitFor(() => parentReviews(manager).length === 4, "fresh verdict");
+      assert.doesNotMatch(text(prompts.at(-1)), /## Sibling actions/u);
+      assert.match(text(notes.mock.calls.at(-1)?.arguments[0].content), /Urgent conflict/u);
+    },
+  );
+
+  nodeIt(
+    "records retry and unavailable outcomes as scalars only and distinguishes optional checks and report writes",
+    async (t) => {
+      const hold = "Hold all release work.";
+      const { native, manager, handler } = await siblingGates(t, hold);
+      const model = makeModel("anthropic", "claude-haiku-5-5");
+      let system = "";
+      let attempts = 0;
+      const registry: SkepticModelRegistry = {
+        getAvailable: () => [model],
+        find: () => model,
+        streamSimple: (_, context) => {
+          system = context.systemPrompt ?? "";
+          attempts++;
+          return {
+            result: async () =>
+              fauxAssistantMessage(
+                attempts === 2
+                  ? JSON.stringify({
+                      action: "block",
+                      findings: [
+                        {
+                          kind: "contradicts_owner",
+                          ownerExcerpt: hold,
+                          actionExcerpt: "git push",
+                          why: "Release stopped.",
+                          blocking: true,
+                        },
+                      ],
+                    })
+                  : "malformed private reply",
+              ),
+          };
+        },
+      };
+      Object.assign(native.context.modelRegistry, registry);
+      const check = () =>
+        handler(
+          {
+            type: "tool_call",
+            toolName: "bash",
+            toolCallId: "push",
+            input: { command: "git push origin private-target" },
+          },
+          native.context,
+        );
+      assert.equal(record(await check()).block, true);
+      assert.equal(await check(), undefined);
+      const reviews = parentReviews(manager);
+      assert.equal(reviews.length, 2);
+      for (const [index, row] of reviews.entries()) {
+        assert.ok(typeof row.durationMs === "number" && row.durationMs >= 0);
+        assert.deepEqual(row, {
+          version: 1,
+          actionKind: "bash",
+          model: "anthropic/claude-haiku-5-5",
+          thinking: "medium",
+          outcome: index === 0 ? "blocked" : "unavailable",
+          durationMs: row.durationMs,
+          attempts: 2,
+          blockingCount: index === 0 ? 1 : 0,
+          noteCount: 0,
+          droppedUngrounded: 0,
+        });
+      }
+      assert.match(system, /mergeStateStatus.{0,10}CLEAN/u);
+      assert.match(system, /optional \(ignored\)/u);
+      assert.match(system, /readOnly: false.*report/u);
+    },
+  );
+  nodeIt(
     "reviews only successful coordination and grounds instructions inside Intercom attachments",
     async (t) => {
       const manager = replaySession(t);
@@ -3245,7 +3658,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
             },
           ]);
         }
-        if (prompt.includes("Merge PR #1 immediately")) {
+        if (prompt.includes("## Proposed parent action (delegate (pr1)")) {
           return fakeAssistant([
             {
               type: "toolCall",
@@ -3474,6 +3887,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
       await native.session.waitForIdle();
       assert.equal(native.faux.state.callCount, 2, "the reviewer and the awakened parent both ran");
+      assert.equal(parentReviews(manager)[0]?.outcome, "notes");
       assert.match(text(message.content), /Overseer reviewer .+intercom send \(dev\)/u);
       assert.ok(
         manager

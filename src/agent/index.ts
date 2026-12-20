@@ -21,10 +21,13 @@ import {
 import { isChild, errorText, managedHost, preloadSDK, shutdownMode } from "./host.ts";
 import { serveParked } from "./parking.ts";
 import type { Attachment, Launch } from "./contracts.ts";
-import { ownIdentity } from "./process.ts";
+import { actor, alive, ownIdentity } from "./process.ts";
+import { runStatus } from "./run-state.ts";
+import { readCanonicalResult } from "./usage.ts";
+import type { ParentRun } from "./overseer-parent-evidence.ts";
 import { RunnerStandby } from "./actor-spawn.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
-import { ownerDirectory } from "./storage.ts";
+import { inventoryReader, ownerDirectory } from "./storage.ts";
 import { registerSubagentBackgroundWork } from "./background-work.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
@@ -108,8 +111,39 @@ class AgentRuntime {
       pi,
       () => this.attachedBasePath(),
       () => agentModules.overseerParentSkeptic(),
-      () => this.ensureOverseerBase(),
+      { ensureLiveBase: () => this.ensureOverseerBase(), snapshotRuns: () => this.parentRuns() },
     );
+  }
+  private parentRuns(): ParentRun[] {
+    if (this.attachment.kind === "detached") {
+      return [];
+    }
+    const { base, owner } = this.binding;
+    const reader = inventoryReader(this.binding, base, owner);
+    const runs: ParentRun[] = [];
+    for (const id of reader.ids) {
+      try {
+        const launch = reader.launch(id);
+        if (!launch) {
+          continue;
+        }
+        const result = reader.result(id, () => readCanonicalResult(base, launch));
+        const identity = result === undefined ? actor(base, launch) : undefined;
+        const status =
+          result?.status ??
+          runStatus(
+            base,
+            launch,
+            { kind: "saved-unadmitted" },
+            identity !== undefined && alive(identity),
+          );
+        const { name, cwd, createdAt } = launch;
+        runs.push({ id, name, cwd, createdAt, status, endedAt: result?.endedAt });
+      } catch {
+        // An unreadable or foreign record cannot establish a run's status.
+      }
+    }
+    return runs;
   }
   private attachedBasePath(): string | undefined {
     return this.attachment.kind === "attached" ? this.base : undefined;
