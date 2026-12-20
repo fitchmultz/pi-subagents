@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -27,6 +28,7 @@ import {
   nativePeerId,
   parseNativeGitHead,
   readNativeGitHeadSnapshot,
+  resolveSessionGitContext,
   resolveSessionTarget,
 } from "../../src/pi-intercom/session-targets.ts";
 import { validateIntercomArguments } from "../../src/pi-intercom/tool-arguments.ts";
@@ -549,7 +551,8 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       const client = connection.active;
       assert.ok(client);
       const row = (await client.listSessions()).find((session) => session.id === client.sessionId);
-      assert.equal(row?.gitBranch, "main");
+      assert.ok(row);
+      assert.equal(row.gitBranch, "main");
       assert.equal(row.gitRepo, "alpha");
       assert.equal(row.projectId, lifecycle.gitContext?.projectId);
       const spawnsAfterConnect = gitCalls();
@@ -574,6 +577,102 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
         spawnsAfterConnect,
         "symbolic branch switch via .git/HEAD spawns 0 git processes",
       );
+    },
+  );
+
+  nodeIt(
+    "a linked checkout delegates to Git when only the resolved gitdir has a different owner",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "git-owner-");
+      const repo = initGitRepo(root, "repo");
+      const linked = path.join(root, "linked");
+      execFileSync("git", ["-C", repo, "worktree", "add", "-q", "-b", "feature", linked]);
+      const gitDir = execFileSync("git", ["-C", linked, "rev-parse", "--absolute-git-dir"], {
+        encoding: "utf8",
+      }).trim();
+      const calls = installCountingWrapper(t, root, "git");
+      assert.equal((await resolveSessionGitContext(linked)).gitBranch, "feature");
+      assert.equal(calls(), 0);
+      const stat = fs.promises.stat;
+      // Exercise a foreign gitdir without requiring chown privileges in CI.
+      const owner = t.mock.method(fs.promises, "stat", async (file: fs.PathLike) => {
+        const entry = await stat(file);
+        if (file === gitDir) {
+          entry.uid += 1;
+        }
+        return entry;
+      });
+      syncBuiltinESMExports();
+      try {
+        assert.equal((await resolveSessionGitContext(linked)).gitBranch, "feature");
+        assert.equal(calls(), 1);
+      } finally {
+        owner.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
+  nodeIt(
+    "large sorted packed refs go directly to Git without opening a Node scan",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "git-large-");
+      const repo = initGitRepo(root, "repo");
+      const sha = execFileSync("git", ["-C", repo, "rev-parse", "HEAD"], {
+        encoding: "utf8",
+      }).trim();
+      const packed = path.join(fs.realpathSync(repo), ".git", "packed-refs");
+      const tags = Array.from(
+        { length: 65_536 },
+        (_, i) => `${sha} refs/tags/v${String(i).padStart(5, "0")}\n`,
+      );
+      fs.writeFileSync(packed, `# pack-refs with: peeled fully-peeled sorted \n${tags.join("")}`);
+      const calls = installCountingWrapper(t, root, "git");
+      const streams = t.mock.method(fs, "createReadStream");
+      syncBuiltinESMExports();
+      try {
+        const git = await resolveSessionGitContext(repo);
+        assert.equal(git.gitBranch, "main");
+        assert.equal(calls(), 1);
+        assert.ok(!streams.mock.calls.some((call) => call.arguments[0] === packed));
+      } finally {
+        streams.mock.restore();
+        syncBuiltinESMExports();
+      }
+    },
+  );
+
+  nodeIt(
+    "aborting a refresh stops an open packed-refs scan without probing Git",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const root = makeTempDir(t, "git-abort-");
+      const repo = initGitRepo(root, "repo");
+      execFileSync("git", ["-C", repo, "pack-refs", "--all"]);
+      const calls = installCountingWrapper(t, root, "git");
+      const controller = new AbortController();
+      const packed = path.join(fs.realpathSync(repo), ".git", "packed-refs");
+      const open = fs.createReadStream;
+      const streams = t.mock.method(fs, "createReadStream", (...args: Parameters<typeof open>) => {
+        const stream = open(...args);
+        if (args[0] === packed) {
+          stream.once("open", () => controller.abort());
+        }
+        return stream;
+      });
+      syncBuiltinESMExports();
+      try {
+        await assert.rejects(resolveSessionGitContext(repo, controller.signal), {
+          name: "AbortError",
+        });
+        assert.equal(streams.mock.calls[0]?.result?.errored?.name, "AbortError");
+        assert.equal(calls(), 0);
+      } finally {
+        streams.mock.restore();
+        syncBuiltinESMExports();
+      }
     },
   );
 

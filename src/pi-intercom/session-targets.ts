@@ -204,23 +204,31 @@ async function gitFile(file: string): Promise<string | undefined> {
   return await readFile(file, "utf8");
 }
 
-async function resolveDotGit(dir: string, dotGit: string, entry: Stats): Promise<string> {
-  const uid = process.getuid?.();
-  if (uid !== undefined && (entry.uid !== uid || (await stat(dir)).uid !== uid)) {
-    // Only Git can apply the user's safe.directory policy for another owner's checkout.
-    throw new Error("Different checkout owner");
-  }
-  const target = await realpath(dotGit);
-  const targetEntry = entry.isSymbolicLink() ? await stat(target) : entry;
-  if (targetEntry.isDirectory()) {
-    return target;
-  }
+async function resolveGitFilePointer(dir: string, target: string): Promise<string> {
   const pointer = await gitFile(target);
   const gitDir = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(pointer ?? "")?.[1];
   if (gitDir === undefined) {
     throw new Error("Unsupported .git pointer");
   }
   return await realpath(path.resolve(dir, gitDir));
+}
+
+async function resolveDotGit(dir: string, dotGit: string, entry: Stats): Promise<string> {
+  const uid = process.getuid?.();
+  if (uid !== undefined && (entry.uid !== uid || (await stat(dir)).uid !== uid)) {
+    // Only Git can apply the user's safe.directory policy for another owner's checkout.
+    throw new Error("Different checkout owner");
+  }
+  let gitDir = await realpath(dotGit);
+  let metadata = entry.isSymbolicLink() ? await stat(gitDir) : entry;
+  if (!metadata.isDirectory()) {
+    gitDir = await resolveGitFilePointer(dir, gitDir);
+    metadata = await stat(gitDir);
+  }
+  if (uid !== undefined && metadata.uid !== uid) {
+    throw new Error("Different gitdir owner");
+  }
+  return gitDir;
 }
 
 async function findNativeGitDirectory(cwd: string): Promise<string | undefined> {
@@ -337,23 +345,27 @@ function buildGitContext(
   };
 }
 
+// On M5 Max the scan won at 2 MiB but lost at 3 MiB to Git's sorted-ref lookup.
+const MAX_NATIVE_PACKED_REFS_BYTES = 2 * 1024 * 1024;
+
 // Scan exact ref names without retaining the whole ref database in a long-lived session.
 async function packedRefConflict(
   common: string,
   alternatives: readonly string[],
+  signal?: AbortSignal,
 ): Promise<boolean> {
   const file = path.join(common, "packed-refs");
   const entry = await gitEntry(file);
   if (entry === undefined) {
     return false;
   }
-  if (!entry.isFile()) {
+  if (!entry.isFile() || entry.size > MAX_NATIVE_PACKED_REFS_BYTES) {
     return true;
   }
   const needles = alternatives.map((ref) => ` ${ref}\n`);
   const overlap = Math.max(...needles.map((needle) => needle.length)) - 1;
   let tail = "";
-  for await (const chunk of createReadStream(file, { encoding: "utf8" })) {
+  for await (const chunk of createReadStream(file, { encoding: "utf8", signal })) {
     if (typeof chunk !== "string") {
       return true;
     }
@@ -368,7 +380,12 @@ async function packedRefConflict(
 
 // Git's ref_rev_parse_rules apply twice: resolving HEAD and shortening refs/heads/<branch>.
 // Leave collisions (including packed ones) and symbolic branch chains to Git.
-async function unambiguousBranch(gitDir: string, common: string, branch: string): Promise<boolean> {
+async function unambiguousBranch(
+  gitDir: string,
+  common: string,
+  branch: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
   const alternatives = [
     "refs/HEAD",
     "refs/tags/HEAD",
@@ -384,7 +401,7 @@ async function unambiguousBranch(gitDir: string, common: string, branch: string)
     alternatives.push(branch);
   }
   const [packedConflict, loose, ...conflicts] = await Promise.all([
-    packedRefConflict(common, alternatives),
+    packedRefConflict(common, alternatives, signal),
     gitFile(path.join(common, "refs", "heads", branch)),
     gitEntry(path.join(gitDir, branch)),
     ...alternatives.map((ref) => gitEntry(path.join(common, ref))),
@@ -409,6 +426,7 @@ function unsupportedBranch(branch: string): boolean {
 async function nativeBranchDirectory(
   headPath: string,
   branch: string,
+  signal?: AbortSignal,
 ): Promise<string | undefined> {
   if (unsupportedBranch(branch)) {
     return undefined;
@@ -426,7 +444,7 @@ async function nativeBranchDirectory(
     const [objects, refs, unambiguous] = await Promise.all([
       stat(path.join(common, "objects")),
       stat(path.join(common, "refs")),
-      unambiguousBranch(gitDir, common, branch),
+      unambiguousBranch(gitDir, common, branch, signal),
     ]);
     return objects.isDirectory() && refs.isDirectory() && unambiguous ? common : undefined;
   } catch {
@@ -452,12 +470,13 @@ export async function resolveGitHeadContext(
     }
     const parsed = parseNativeGitHead(head.headContent);
     if (parsed.kind === "branch") {
-      const common = await nativeBranchDirectory(head.headPath, parsed.branch);
+      const common = await nativeBranchDirectory(head.headPath, parsed.branch, signal);
       if (common !== undefined) {
         return buildGitContext(cwd, common, parsed.branch);
       }
     }
   }
+  signal?.throwIfAborted();
   const { gitDirectory, gitBranch } = await resolveGitRepoAndBranch(cwd, signal);
   return buildGitContext(cwd, gitDirectory, gitBranch);
 }
