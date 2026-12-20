@@ -323,10 +323,14 @@ function relevance(action: ParentAction) {
     if (conflicts(target.repo, candidate.repo) || conflicts(target.pr, candidate.pr)) {
       return -1;
     }
-    if (same(target.pr, candidate.pr)) {
-      return target.repo === undefined && same(target.cwd, candidate.cwd) ? 3 : 2;
+    const differentCheckout = !repo && conflicts(target.cwd, candidate.cwd);
+    if (differentCheckout && target.repo === undefined) {
+      return -1;
     }
-    if (!repo && conflicts(target.cwd, candidate.cwd)) {
+    if (same(target.pr, candidate.pr)) {
+      return 2;
+    }
+    if (differentCheckout) {
       return -1;
     }
     if (same(target.branch, candidate.branch)) {

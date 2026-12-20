@@ -710,6 +710,30 @@ nodeDescribe("parent reviewer verification evidence", () => {
   );
 
   nodeIt(
+    "a PR number cannot override a different checkout unless the merge names the repo",
+    (t) => {
+      const manager = replaySession(t);
+      appendEvidenceTool(manager, "bash", { command: "gh pr checks 42" }, "NUMBERED GREEN", {
+        details: { workingDirectory: "/repo-b" },
+      });
+      appendEvidenceTool(
+        manager,
+        "bash",
+        { command: "gh pr checks -R org/repo" },
+        "LOCAL PENDING",
+        {
+          details: { workingDirectory: "/repo-a" },
+        },
+      );
+      const render = prepareParentEvidence(manager);
+      const first = (cwd: string, command: string) =>
+        render({ kind: "bash", label: "bash", cwd, text: command }).checks[0]?.text ?? "";
+      assert.match(first("/repo-a", "gh pr merge 42"), /LOCAL PENDING/u);
+      assert.match(first("/other", "gh pr merge --repo org/repo 42"), /NUMBERED GREEN/u);
+    },
+  );
+
+  nodeIt(
     "same-number checks in other working directories cannot evict the proposed target",
     async (t) => {
       const manager = replaySession(t);
