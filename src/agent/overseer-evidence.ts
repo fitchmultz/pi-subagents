@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { WordPart } from "sh-syntax";
+import { unwrapCommandTokens } from "./overseer-bash-wrappers.ts";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import type { TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import {
@@ -13,9 +16,226 @@ import {
   type SkepticFinding,
   type ToolErrorTurn,
 } from "./contracts.ts";
-import { treeDiffCommand } from "./overseer-diff.ts";
-import type { WorktreeReview } from "./overseer-worktree.ts";
 import { read, runDirectory, write } from "./storage.ts";
+
+// Git C-quotes paths with control characters, quotes or backslashes even with
+// core.quotePath=false. Legacy patches may also encode UTF-8 as octal bytes.
+function patchPath(header: string): string {
+  const raw = header.replace(/\t?\r?$/u, "");
+  if (!raw.startsWith('"')) {
+    return raw;
+  }
+  const escapes: Record<string, string> = {
+    a: "\u0007",
+    b: "\b",
+    t: "\t",
+    n: "\n",
+    v: "\v",
+    f: "\f",
+    r: "\r",
+  };
+  return raw.slice(1, -1).replace(/(?:\\[0-7]{3})+|\\./gu, (escape) => {
+    if (escape.length === 2) {
+      const char = escape.slice(1);
+      return escapes[char] ?? char;
+    }
+    return Buffer.from(
+      escape
+        .slice(1)
+        .split("\\")
+        .map((octal) => Number.parseInt(octal, 8)),
+    ).toString();
+  });
+}
+
+const diffLines = (count: string | undefined): number =>
+  count === undefined || count === "-" ? 0 : Number(count);
+
+const STAT_ONLY =
+  /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|bun\.lockb?|poetry\.lock|uv\.lock)$|\.(?:stl|obj|ply|glb|gltf|min\.js|min\.css|map)$/u;
+
+// A literal pathspec also matches descendants when a file became a directory.
+function changedDirectories(names: string): Set<string> {
+  const directories = new Set<string>();
+  for (const file of names.split("\0")) {
+    let dir = path.posix.dirname(file);
+    while (dir !== "." && !directories.has(dir)) {
+      directories.add(dir);
+      dir = path.posix.dirname(dir);
+    }
+  }
+  return directories;
+}
+
+export function patchMetadata(
+  stat: string,
+  names: string,
+): {
+  lineCount: number;
+  exclusions: string[];
+  summary: string;
+} {
+  let lineCount = 0;
+  const exclusions = [];
+  const rows = [];
+  let directories;
+  for (const row of stat.split("\n")) {
+    const [added, removed, raw = ""] = row.split("\t");
+    lineCount += diffLines(added) + diffLines(removed);
+    const file = patchPath(raw);
+    // Rename notation is not a path. Never infer an exclusion from a destination suffix.
+    if (STAT_ONLY.test(file) && !file.includes(" => ")) {
+      directories ??= changedDirectories(names);
+      if (directories.has(file)) {
+        continue;
+      }
+      exclusions.push(`:(exclude,literal)${file}`);
+      rows.push(
+        `${raw} ${added === "-" ? "binary" : `+${diffLines(added)}/-${diffLines(removed)}`}`,
+      );
+    }
+  }
+  const summary =
+    rows.length === 0
+      ? ""
+      : `## Summarized generated/asset files (stat only)\n${rows.join("\n")}\n\n`;
+  return { lineCount, exclusions, summary };
+}
+
+function patchSection(part: string) {
+  const hunk = part.indexOf("\n@@ ");
+  if (hunk === -1) {
+    return;
+  }
+  const header = part.slice(0, hunk);
+  const paths = /\n--- ([^\n]+)\n\+\+\+ ([^\n]+)$/u.exec(header);
+  if (paths?.[1] === undefined || paths[2] === undefined) {
+    return;
+  }
+  const target = patchPath(paths[2]);
+  const deleted = target === "/dev/null";
+  const file = (deleted ? patchPath(paths[1]) : target).slice(2);
+  return { file, deleted, hunks: part.slice(hunk), header };
+}
+
+export function diffByFile(diff: string): Map<string, string[]> {
+  const sections = new Map<string, string[]>();
+  for (const part of diff.split(/^diff --git /gmu)) {
+    const section = patchSection(part);
+    if (section) {
+      const hunks = sections.get(section.file) ?? [];
+      hunks.push(section.hunks);
+      sections.set(section.file, hunks);
+    }
+  }
+  return sections;
+}
+
+export function hunkDigest(diff: string, file: string): string | undefined {
+  for (const part of diff.split(/^diff --git /gmu)) {
+    const section = patchSection(part);
+    if (section?.file === file) {
+      // Git's blob pair stays stable when unrelated churn changes -U8 to -U3.
+      const blobs = /^index ([\da-f]+\.\.[\da-f]+)/mu.exec(section.header)?.[1];
+      return blobs ?? createHash("sha256").update(section.hunks).digest("hex");
+    }
+  }
+  return undefined;
+}
+
+function omission(file: string, hunks: string): string {
+  let added = 0;
+  let removed = 0;
+  for (const marker of hunks.matchAll(/\n([+-])/gu)) {
+    if (marker[1] === "+") {
+      added++;
+    } else {
+      removed++;
+    }
+  }
+  return `[Omitted ${added + removed} lines in ${file} due to context limit — inspect file directly] +${added}/-${removed}\n`;
+}
+
+function omissions(parts: string[]) {
+  return parts.flatMap((part, index) => {
+    const section = patchSection(part);
+    if (!section || !part.startsWith("diff --git ")) {
+      return [];
+    }
+    return [{ ...section, parts, index, length: part.length }];
+  });
+}
+
+/** Keep file patches indivisible. Spend the budget on source before pure deletions. */
+export function compactDiff(
+  diff: string,
+  focus: string | undefined,
+  budget: number,
+): { diff: string; focus: string | undefined } | undefined {
+  const full = diff.split(/^(?=diff --git )/gmu);
+  const incremental = focus?.split(/^(?=diff --git )/gmu) ?? [];
+  const candidates = [...omissions(incremental), ...omissions(full)];
+  candidates.sort((a, b) =>
+    a.deleted === b.deleted ? b.length - a.length : Number(b.deleted) - Number(a.deleted),
+  );
+  const banner = "## Context limit — summarized files: ";
+  const omitted = [];
+  let size = diff.length + (focus?.length ?? 0) + banner.length;
+  for (const { parts, index, length, file, hunks } of candidates) {
+    const note = omission(file, hunks);
+    const saved = length - note.length - file.length - 2;
+    if (saved > 0) {
+      omitted.push(file);
+      parts[index] = note;
+      size -= saved;
+      if (size <= budget) {
+        break;
+      }
+    }
+  }
+  if (omitted.length === 0) {
+    return;
+  }
+  return {
+    diff: `${banner}${omitted.join(", ")}\n${full.join("")}`,
+    focus: focus === undefined ? undefined : incremental.join(""),
+  };
+}
+
+function literalPart(part: WordPart): string {
+  if (part.type === "Lit" || part.type === "SglQuoted") {
+    return part.value;
+  }
+  return part.type === "DblQuoted" ? part.parts.map(literalPart).join("") : "\0";
+}
+
+export async function localCiSuite(command: string): Promise<string | undefined> {
+  const { parse, walk } = await import("sh-syntax");
+  const ast = await parse(command).catch(() => undefined);
+  if (ast === undefined) {
+    return undefined;
+  }
+  const calls: string[][] = [];
+  walk(ast, (node) => {
+    if (node.type === "CallExpr") {
+      calls.push(node.args.map((word) => word.parts.map(literalPart).join("")));
+    }
+    return node.type !== "FuncDecl";
+  });
+  for (const call of calls) {
+    const [exe, first, second] = await unwrapCommandTokens(call, 0, async (raw) =>
+      raw.trim().split(/\s+/u),
+    );
+    const cmd = path.posix.basename(exe ?? "");
+    if (first === "ci" && ["pnpm", "yarn", "make"].includes(cmd)) {
+      return `${cmd} ci`;
+    }
+    if (first === "run" && second === "ci" && ["npm", "pnpm", "yarn"].includes(cmd)) {
+      return `${cmd} run ci`;
+    }
+  }
+  return undefined;
+}
 
 const CONSECUTIVE_ERROR_TURN_LIMIT = 3;
 
@@ -90,23 +310,6 @@ export function checkpointKindLabel(escalation: Pick<Escalation, "kind">): strin
     case "tool_errors":
       return "tool errors";
   }
-}
-
-export function findingEvidence(
-  findings: readonly SkepticFinding[] | undefined,
-  review: WorktreeReview,
-): Pick<Escalation, "findings" | "intendedDiffCommand"> {
-  if (findings === undefined || findings.length === 0) {
-    return {};
-  }
-  const from = review.checkout.intended.tree;
-  const to = review.snapshot.tree;
-  return {
-    findings: [...findings],
-    ...(from !== undefined && to !== undefined && review.full.diff !== review.focus.diff
-      ? { intendedDiffCommand: treeDiffCommand(from, to) }
-      : {}),
-  };
 }
 
 export function formatFindingsLines(findings: readonly SkepticFinding[]): string[] {

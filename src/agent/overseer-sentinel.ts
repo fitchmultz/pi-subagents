@@ -8,7 +8,6 @@ import type {
   ExtensionContext,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import type { WordPart } from "sh-syntax";
 import {
   finalNotesSchema,
   overseerNotesSchema,
@@ -21,7 +20,6 @@ import {
   type SkepticFinding,
 } from "./contracts.ts";
 import { executionCwd } from "./cwd.ts";
-import { unwrapCommandTokens } from "./overseer-bash-wrappers.ts";
 import {
   ESCALATION_EXCERPT_CHARS,
   ReviewWorktrees,
@@ -38,12 +36,15 @@ import {
 } from "./overseer-worktree.ts";
 import {
   clearJudgeUnavailable,
-  findingEvidence,
+  localCiSuite,
   recordJudgeCheckpoint,
   recordJudgeUnavailable,
   ToolErrorWindow,
   turnToolCalls,
 } from "./overseer-evidence.ts";
+import { treeDiffCommand } from "./overseer-diff.ts";
+import { MAX_RULE_CHARS, normalizeStandingRuleSections } from "./overseer-owner-context.ts";
+import { fitStandingRuleSections } from "./overseer-parent-prompt-budget.ts";
 import { recordPhase } from "./timing.ts";
 import { checkpointGuidance, type CheckpointCorrection } from "./overseer-guidance.ts";
 import { EscalationPause, type EscalationAnswer, type SteerCommand } from "./overseer-pause.ts";
@@ -64,41 +65,6 @@ const PROHIBITED_CI = new RegExp(
   "iu",
 );
 const TERMINAL_GIT_TIMEOUT_MS = 2_000;
-
-function literalPart(part: WordPart): string {
-  if (part.type === "Lit" || part.type === "SglQuoted") {
-    return part.value;
-  }
-  return part.type === "DblQuoted" ? part.parts.map(literalPart).join("") : "\0";
-}
-
-async function localCiSuite(command: string): Promise<string | undefined> {
-  const { parse, walk } = await import("sh-syntax");
-  const ast = await parse(command).catch(() => undefined);
-  if (ast === undefined) {
-    return undefined;
-  }
-  const calls: string[][] = [];
-  walk(ast, (node) => {
-    if (node.type === "CallExpr") {
-      calls.push(node.args.map((word) => word.parts.map(literalPart).join("")));
-    }
-    return node.type !== "FuncDecl";
-  });
-  for (const call of calls) {
-    const [exe, first, second] = await unwrapCommandTokens(call, 0, async (raw) =>
-      raw.trim().split(/\s+/u),
-    );
-    const cmd = path.posix.basename(exe ?? "");
-    if (first === "ci" && ["pnpm", "yarn", "make"].includes(cmd)) {
-      return `${cmd} ci`;
-    }
-    if (first === "run" && second === "ci" && ["npm", "pnpm", "yarn"].includes(cmd)) {
-      return `${cmd} run ci`;
-    }
-  }
-  return undefined;
-}
 
 function turnMutated(event: TurnEndEvent, nestedMutation: boolean): boolean {
   if (nestedMutation) {
@@ -135,6 +101,17 @@ interface PausePayload {
   readonly model?: string | undefined;
   readonly findings?: readonly SkepticFinding[] | undefined;
   readonly toolErrorTurns?: Escalation["toolErrorTurns"] | undefined;
+}
+
+function reviewedRules(
+  ctx: ExtensionContext & {
+    getContextFilesForDirectory?: (top: string) => readonly { path: string; content: string }[];
+  },
+  top: string,
+  fallback: string | undefined,
+): string | undefined {
+  const sections = normalizeStandingRuleSections(ctx.getContextFilesForDirectory?.(top));
+  return sections.length > 0 ? fitStandingRuleSections(sections, MAX_RULE_CHARS) : fallback;
 }
 
 type SkepticSession = { readonly ctx: ExtensionContext; readonly pi: ExtensionAPI };
@@ -225,6 +202,23 @@ function structuralTurnPayload(
   return {
     kind: "shape_check",
     summary: `Early shape check: first substantive edits (${delta.files.length} file${plural}, ${delta.lineCount} diff lines).`,
+  };
+}
+
+function findingEvidence(
+  findings: readonly SkepticFinding[] | undefined,
+  review: WorktreeReview,
+): Pick<Escalation, "findings" | "intendedDiffCommand"> {
+  if (findings === undefined || findings.length === 0) {
+    return {};
+  }
+  const from = review.checkout.intended.tree;
+  const to = review.snapshot.tree;
+  return {
+    findings: [...findings],
+    ...(from !== undefined && to !== undefined && review.full.diff !== review.focus.diff
+      ? { intendedDiffCommand: treeDiffCommand(from, to, review.full.lineCount) }
+      : {}),
   };
 }
 
@@ -338,7 +332,10 @@ export class OverseerSentinel {
 
     this.state = {
       runId: launch.id,
-      worktrees: new ReviewWorktrees(excludePaths, this.options.signal),
+      worktrees: new ReviewWorktrees(excludePaths, this.options.signal, {
+        base: this.options.base,
+        launch,
+      }),
       history: [],
       priorFindings: new ReviewerMemory(),
       finalNotes: new Map(),
@@ -491,7 +488,7 @@ export class OverseerSentinel {
       recordUsage: overseerUsageRecorder(pi),
       judgeSpec: live.judge,
       ownerContext,
-      standingRules,
+      standingRules: reviewedRules(ctx, review.top, standingRules),
       taskPrompt: launch.prompt,
       guidance,
       changedFiles,
