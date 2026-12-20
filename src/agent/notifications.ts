@@ -513,6 +513,10 @@ function observedActor(scan: Scan, claim: ActorIdentity): ActorObservation | "ch
   if (isPidDead(claim.pid)) {
     return Date.now();
   }
+  // Without a local handle or recorded birth, a surviving PID may belong to anyone.
+  if (claim.identity === "unverified") {
+    return "checking";
+  }
   scan.remoteActors.push(claim);
   if (prior === "live") {
     scan.retainedActors.set(key, prior);

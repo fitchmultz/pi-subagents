@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { actorKey } from "../../src/agent/actor-spawn.ts";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import agents from "../../src/agent/index.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
@@ -94,6 +95,7 @@ async function main(t: TestContext, ids: string[]) {
     base,
     launch,
     claim,
+    child,
     identity,
     reap,
     finish,
@@ -211,6 +213,40 @@ nodeTest(
     t.mock.timers.tick(540_000);
     assert.deepEqual(types(), []);
     assert.equal(faux.state.callCount, 0);
+  },
+);
+
+nodeTest(
+  "an unverified remote PID proves neither work nor interruption after restart",
+  async (t) => {
+    const { launch, base, identity, scan, types, deadlines, reap, session, send, faux } =
+      await timedMain(t, []);
+    const scans = t.mock.method(CompletionWatches.prototype, "scan");
+    const id = "uncertain";
+    launch(id);
+    write(path.join(base, id, "actor.lock/process.json"), {
+      ...identity,
+      identity: "unverified",
+      token: id,
+    });
+    write(path.join(base, id, "admissions", `${id}.json`), { id, action: "run", at: Date.now() });
+    await scan();
+    const result = scans.mock.calls.at(-1)?.result;
+    assert.ok(result);
+    assert.ok(result.awaitedRunIds.has(id));
+    assert.equal(result.remoteActors.length, 0, "no birth identity to check or poll");
+    assert.equal(result.retainedActors.size, 0);
+    t.mock.timers.tick(540_000);
+    assert.deepEqual(types(), []);
+    assert.equal(deadlines().length, 0);
+
+    // An actual exit is still conclusive for an admitted run.
+    await reap();
+    faux.setResponses([fauxAssistantMessage("Noted.")]);
+    await scan();
+    await session.waitForIdle();
+    assert.deepEqual(types(), ["agent-completion"]);
+    assert.equal(record(send.mock.calls[0]?.arguments[0].details).status, "interrupted");
   },
 );
 
@@ -561,7 +597,14 @@ nodeTest("overdue inspection cancels a deferred check and starts a fresh deadlin
 
 nodeTest("short-prefix stop resets the resolved run deadline", async (t) => {
   const id = "abcd1234-1111-4111-8111-111111111111";
-  const { session, types, faux, identity, base } = await timedMain(t, [id]);
+  const { session, types, faux, identity, base, child } = await timedMain(t, [id]);
+  const host: Record<symbol, unknown> = globalThis;
+  const key = actorKey({ directory: path.join(base, id), token: id, pid: identity.pid });
+  t.mock.property(
+    host,
+    Symbol.for("@fitchmultz/pi-subagents/local-actors"),
+    new Map([[key, child]]),
+  );
   // A cooperative stop queues the command without killing the process before the new deadline.
   write(path.join(base, id, "actor.lock/process.json"), {
     ...identity,
