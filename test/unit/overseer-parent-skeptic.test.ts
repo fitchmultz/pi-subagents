@@ -532,6 +532,29 @@ function coordinationResult(
 }
 
 nodeDescribe("parent reviewer verification evidence", () => {
+  nodeIt("unmatched completion logs do not consume the watcher evidence budget", async (t) => {
+    const { manager, logFile, verdict } = await siblingGates(t, "Wait for checks.");
+    fs.writeFileSync(logFile, verdict);
+    const id = path.basename(path.dirname(logFile));
+    for (let i = 0; i < 12; i++) {
+      const notice = {
+        id,
+        status: "succeeded",
+        commandPreview: "node watch-pr.mjs",
+        logFile: `${logFile}.${i}`,
+      };
+      manager.appendCustomMessageEntry(
+        "background-command-complete",
+        `Background commands finished:\n${JSON.stringify(notice)}`,
+        true,
+        { jobIds: [id] },
+      );
+    }
+    const checks = captureParentEvidence(manager).checks.filter((check) => check.terminalWatcher);
+    assert.equal(checks.length, 1);
+    assert.match(text(checks[0]?.text), /\n  READY/u);
+  });
+
   nodeIt(
     "dates unregistered wrapped watcher reads by the owned log, never by read time",
     async (t) => {
@@ -1593,7 +1616,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         { isError: true },
       );
       // Leave room for a partial check result after the system prompt and owner policy.
-      const prompt = await evidencePrompt(t, manager, "gh pr merge 7 --squash", 3_230);
+      const prompt = await evidencePrompt(t, manager, "gh pr merge 7 --squash", 3_750);
       assert.match(prompt, /NEWEST REVIEW FAILED.*\n\[…\]\n.*failure details/su);
       assert.doesNotMatch(prompt, /OLDER GREEN CHECK/u);
     },
@@ -2968,6 +2991,9 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       assert.match(system, /mergeStateStatus.{0,10}CLEAN/u);
       assert.match(system, /optional \(ignored\)/u);
       assert.match(system, /readOnly: false.*report/u);
+      assert.match(system, /Do not flag routine delegation or implementation choices/u);
+      assert.match(system, /Parent orchestration is NOT `dropped_constraint`/u);
+      assert.match(system, /AUTHORITY: Verification evidence \(including child reports\)/u);
     },
   );
   nodeIt(

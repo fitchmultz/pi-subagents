@@ -405,8 +405,7 @@ function prioritize<T extends { readonly target: ReviewTarget }>(
   return rows
     .toReversed()
     .map((row) => ({ row, score: rank(row.target) }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, MAX_RECORDS_PER_KIND);
+    .sort((a, b) => b.score - a.score);
 }
 
 class EvidenceCollector {
@@ -502,18 +501,27 @@ class EvidenceCollector {
   private loadChecks(rank: (target: ReviewTarget) => number) {
     const checks: (Check & { score: number })[] = [];
     for (const sources of [this.checks, this.completions]) {
+      const limit = checks.length + MAX_RECORDS_PER_KIND;
       for (const { row, score } of prioritize(sources, rank)) {
         const check = row.render();
-        if (check !== undefined) {
-          checks.push({ ...check, score });
+        if (check === undefined) {
+          continue;
+        }
+        checks.push({ ...check, score });
+        if (checks.length === limit) {
+          break;
         }
       }
     }
+    const limit = checks.length + MAX_RECORDS_PER_KIND;
     for (const { row: inline, score } of prioritize(this.inlineVerdicts, rank)) {
       const key = watcherVerdictKey(inline.logFile, inline.text);
       if (!checks.some(({ verdictKey }) => verdictKey === key)) {
         const job = this.jobs.get(path.basename(path.dirname(inline.logFile)));
         checks.push({ ...this.renderInline(inline, job), score });
+        if (checks.length === limit) {
+          break;
+        }
       }
     }
     return checks;
