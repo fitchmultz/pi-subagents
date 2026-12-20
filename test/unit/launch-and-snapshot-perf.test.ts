@@ -105,6 +105,29 @@ nodeTest("a waiting delegate keeps the host alive until SDK readiness", () => {
   assert.match(probe.trim(), /^\d+$/u);
 });
 
+nodeTest("standby subscribes only to tool calls and skips idle assistant content", async (t) => {
+  const native = await createNativeSessionFixture({
+    cwd: text(process.env.HOME),
+    agentDir: getPiAgentDir(),
+    configure(pi) {
+      const on = t.mock.method(pi, "on");
+      agents(pi);
+      const subscriptions: readonly unknown[][] = on.mock.calls.map((call) => call.arguments);
+      assert.deepEqual(
+        subscriptions.filter(([type]) => type === "message_update").map((args) => args[2]),
+        [{ assistantMessageEventTypes: ["toolcall_start", "toolcall_delta", "toolcall_end"] }],
+      );
+    },
+  });
+  t.after(native.dispose);
+  const message = fauxAssistantMessage("No delegation.");
+  const content = message.content;
+  const scan = t.mock.fn(() => content);
+  Object.defineProperty(message, "content", { get: scan });
+  await native.session.extensionRunner.emitMessageEnd({ type: "message_end", message });
+  assert.equal(scan.mock.callCount(), 0);
+});
+
 nodeTest(
   "streaming joins one SDK worker per delegate; cancellation and shutdown retire only unassigned workers",
   async (t) => {
@@ -210,6 +233,13 @@ export default function fixture(pi) {
       assert.equal(workers.length, 3);
       assert.equal(ready.size, 0);
       assert.equal(fs.existsSync(marker), false);
+      await native.session.extensionRunner.emitMessageEnd({
+        type: "message_end",
+        message: fauxAssistantMessage(
+          names.map((name, i) => fauxToolCall(name, {}, { id: String(i) })),
+          { stopReason: "toolUse" },
+        ),
+      });
       const receipts = await Promise.all(
         names.map((_, index) =>
           delegate.execute(String(index), { prompt: "Start", readOnly: true }),

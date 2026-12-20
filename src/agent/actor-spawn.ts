@@ -115,6 +115,10 @@ function runtimeIdentity(sdk: string): string {
 export class RunnerStandby {
   private readonly slots = new Map<number, Standby>();
 
+  get active(): boolean {
+    return this.slots.size > 0;
+  }
+
   update(index: number, id: string | undefined, signal: AbortSignal | undefined): void {
     const old = this.slots.get(index);
     if (old?.id === id) {

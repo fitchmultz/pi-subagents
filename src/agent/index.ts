@@ -18,7 +18,7 @@ import {
   type AttachmentBinding,
   type AttachmentState,
 } from "./attachment.ts";
-import { isChild, errorText, managedHost, preloadSDK, shutdownMode } from "./host.ts";
+import { isChild, errorText, managedHost, shutdownMode, turnEvents } from "./host.ts";
 import { serveParked } from "./parking.ts";
 import type { Attachment, Launch } from "./contracts.ts";
 import { actor, observeAlive, ownIdentity } from "./process.ts";
@@ -337,7 +337,6 @@ class AgentRuntime {
     }
     this.warmup = setImmediate(() => {
       this.warmup = undefined;
-      preloadSDK();
       // Pin the package's modules after attachment yields; first use can load them sooner.
       warmAgentModules(mode, this.reporter);
     }).unref();
@@ -600,25 +599,29 @@ class AgentRuntime {
           this.standby.close();
         }
       });
-      this.pi.on("message_update", ({ assistantMessageEvent: event }, ctx) => {
-        if (
-          event.type === "toolcall_start" ||
-          event.type === "toolcall_delta" ||
-          event.type === "toolcall_end"
-        ) {
-          const block =
+      turnEvents(this.pi).on(
+        "message_update",
+        ({ assistantMessageEvent: event }, ctx) => {
+          if (
+            event.type === "toolcall_start" ||
+            event.type === "toolcall_delta" ||
             event.type === "toolcall_end"
-              ? event.toolCall
-              : event.partial.content[event.contentIndex];
-          this.standby.update(
-            event.contentIndex,
-            block?.type === "toolCall" && block.name === "delegate" ? block.id : undefined,
-            ctx.signal,
-          );
-        }
-      });
+          ) {
+            const block =
+              event.type === "toolcall_end"
+                ? event.toolCall
+                : event.partial.content[event.contentIndex];
+            this.standby.update(
+              event.contentIndex,
+              block?.type === "toolCall" && block.name === "delegate" ? block.id : undefined,
+              ctx.signal,
+            );
+          }
+        },
+        { assistantMessageEventTypes: ["toolcall_start", "toolcall_delta", "toolcall_end"] },
+      );
       this.pi.on("message_end", ({ message }) => {
-        if (message.role === "assistant") {
+        if (message.role === "assistant" && this.standby.active) {
           if (message.stopReason === "aborted" || message.stopReason === "error") {
             this.standby.close();
           } else {

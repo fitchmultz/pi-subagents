@@ -15,7 +15,7 @@ import type {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "./contracts.ts";
-import { loadHostAI, type WorkerSDK, type WorkingState } from "./host.ts";
+import { loadHostAI, turnEvents, type WorkerSDK, type WorkingState } from "./host.ts";
 import { assertPersistentModel } from "./persistent.ts";
 import { shellCommand } from "./shell-command.ts";
 import { changeWorkingDirExtension, localCwdOwner } from "./cwd.ts";
@@ -486,13 +486,17 @@ export async function prepareChildServices(
             await guardedTools.reconcile?.(ctx);
           },
         });
-        pi.on("context_with_system", (event) => {
-          const messages = guardedTools.project?.(event.messages);
-          if (messages !== undefined) {
-            return { messages };
-          }
-          return;
-        });
+        turnEvents(pi).on(
+          "context_with_system",
+          (event) => {
+            const messages = guardedTools.project?.(event.messages);
+            if (messages !== undefined) {
+              return { messages };
+            }
+            return;
+          },
+          { readOnly: true },
+        );
         hooks.sentinel?.attach(pi);
         pi.on("session_start", (_event, ctx) => {
           hooks.started(pi, ctx);

@@ -887,6 +887,43 @@ nodeTest(
 );
 
 nodeTest(
+  "Overseer flushes from the journal after context edits and before provider dispatch",
+  async (t) => {
+    for (const enabled of [false, true]) {
+      const stages: string[] = [];
+      let subscriptions: () => readonly unknown[][] = () => [];
+      const { session, base, faux } = await startController(t, enabled, (pi) => {
+        pi.on("context", () => {
+          stages.push("context");
+          return { messages: [] };
+        });
+        const on = t.mock.method(pi, "on");
+        subscriptions = () => on.mock.calls.map((call) => call.arguments);
+      });
+      assert.deepEqual(
+        subscriptions()
+          .filter(([type]) => type === "context" || type === "context_with_system")
+          .map(([type, , options]) => [type, options]),
+        [["context_with_system", { readOnly: true }]],
+      );
+      const file = path.join(base, "overseer-context.json");
+      let snapshot: string | undefined;
+      faux.setResponses([
+        () => {
+          stages.push("provider");
+          snapshot = read(file, overseerLiveContextSchema)?.ownerContext;
+          return fauxAssistantMessage("Done.");
+        },
+      ]);
+      await session.prompt("Keep the branch.");
+      assert.deepEqual(stages, ["context", "provider"]);
+      assert.equal(snapshot?.includes("Keep the branch.") ?? false, enabled);
+      assert.equal(fs.existsSync(file), enabled);
+    }
+  },
+);
+
+nodeTest(
   "live context includes the incoming owner request and completed ask_question answer before the next request",
   async (t) => {
     const { base, session, faux } = await startController(t, true, (pi) => {
