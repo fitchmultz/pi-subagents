@@ -295,9 +295,9 @@ export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   pendingSDK = undefined;
   bindSDK(sdk);
 }
-export function preloadSDK(): Promise<void> | undefined {
+export function preloadSDK(load: () => Promise<HostSDK>): Promise<void> | undefined {
   if (resolvedSDK === undefined && pendingSDK === undefined) {
-    rememberSDK(import("@earendil-works/pi-coding-agent"));
+    rememberSDK(load());
   }
   return pendingSDK;
 }

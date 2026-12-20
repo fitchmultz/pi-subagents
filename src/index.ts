@@ -179,9 +179,13 @@ export default function extension(pi: ExtensionAPI): void {
     return;
   }
   const { compactCards, ensureLoaded } = createCompactCardsBridge();
-  // Only the TUI renders saved cards on resume. All mains need the host's branch parsers
-  // before Overseer captures the first owner request.
-  pi.on("session_start", (_event, ctx) => (ctx.mode === "tui" ? ensureLoaded() : preloadSDK()));
+  // Keep the bare SDK import in Pi's extension loader: a production-only install can
+  // load host.ts through native Node, where Pi's virtual peer modules aren't visible.
+  pi.on("session_start", (_event, ctx) =>
+    ctx.mode === "tui"
+      ? ensureLoaded()
+      : preloadSDK(() => import("@earendil-works/pi-coding-agent")),
+  );
   agents(pi, { compactCards });
   intercom(pi, compactCards);
 }
