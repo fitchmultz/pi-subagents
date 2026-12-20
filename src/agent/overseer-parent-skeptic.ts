@@ -116,6 +116,7 @@ export type ParentSkepticOutcome =
   | { readonly kind: "verdict"; readonly verdict: ParentSkepticVerdict };
 
 export interface ParentSkepticInput {
+  readonly sessionId: string;
   readonly modelRegistry: SkepticModelRegistry;
   readonly recordUsage?: (record: UsageRecord) => void;
   readonly judgeSpec: string;
@@ -732,9 +733,7 @@ export function attachParentSkeptic(
     if (!state.enabled || state.judge === "off") {
       return;
     }
-    const reviewSignal = reviews.signal;
-    const signal =
-      ctx.signal === undefined ? reviewSignal : AbortSignal.any([ctx.signal, reviewSignal]);
+    const signal = ctx.signal ? AbortSignal.any([ctx.signal, reviews.signal]) : reviews.signal;
     const getStandingRules = captureRules?.(ctx);
     const turn = batch;
     const run = async (proposed: ParentAction) => {
@@ -752,6 +751,7 @@ export function attachParentSkeptic(
       recordPhase("evidence", start);
       const outcome = await evaluateParentAction(
         {
+          sessionId: ctx.sessionManager.getSessionId(),
           modelRegistry: ctx.modelRegistry,
           recordUsage,
           judgeSpec: state.judge,

@@ -54,6 +54,7 @@ const REPORT_FINDINGS_TOOL: Tool = {
 export type { SkepticCandidate, SkepticModelRegistry };
 
 export interface SkepticEvaluationInput {
+  readonly runId: string;
   readonly modelRegistry: SkepticModelRegistry;
   readonly recordUsage?: (record: UsageRecord) => void;
   readonly judgeSpec: string | undefined;
@@ -809,8 +810,8 @@ function skepticPollIntervalMs(watchBase: DirectoryWatch): number {
 
 export async function evaluateLiveSkeptic(
   base: string,
-  launch: Pick<Launch, "overseer">,
-  input: SkepticEvaluationInput,
+  launch: Pick<Launch, "id" | "overseer">,
+  input: Omit<SkepticEvaluationInput, "runId">,
 ): Promise<LiveSkepticOutcome> {
   const spec = input.judgeSpec ?? "auto";
   const runSignal = input.signal;
@@ -836,7 +837,7 @@ export async function evaluateLiveSkeptic(
     runSignal === undefined ? liveAbort.signal : AbortSignal.any([runSignal, liveAbort.signal]);
   const metrics = new ReviewMetrics();
   try {
-    const evaluated = await runSkepticCheckpoint({ ...input, signal }, metrics);
+    const evaluated = await runSkepticCheckpoint({ ...input, runId: launch.id, signal }, metrics);
     signal.throwIfAborted();
     return isJudgeDisabled(base, launch) ? { kind: "disabled" } : evaluated;
   } catch (error) {

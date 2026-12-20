@@ -13,8 +13,10 @@ import {
   type AssistantMessage,
   type FauxResponseFactory,
   type Model,
+  type ModelsSimpleStreamOptions,
 } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/api/anthropic-messages";
+import { streamSimple as streamResponses } from "@earendil-works/pi-ai/api/openai-responses";
 import { SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
 import { rememberSDK } from "../../src/agent/host.ts";
@@ -41,7 +43,7 @@ import {
   type OverseerState,
 } from "../../src/agent/overseer.ts";
 import registerNativeExecutionCwdOwner from "../fixtures/native-execution-cwd-owner.ts";
-import { json, record, text } from "../support/assertions.ts";
+import { json, record, records, text } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import {
   createNativeSessionFixture,
@@ -117,8 +119,10 @@ function reviewPush(
   modelRegistry: SkepticModelRegistry,
   failed: Set<string>,
   signal?: AbortSignal,
+  sessionId = "parent",
 ) {
   return evaluateParentAction({
+    sessionId,
     modelRegistry,
     judgeSpec: "auto",
     failed,
@@ -362,9 +366,120 @@ nodeIt(
   },
 );
 
+async function reviewChange(base: string, modelRegistry: SkepticModelRegistry, id: string) {
+  const outcome = await evaluateLiveSkeptic(
+    base,
+    { id, overseer: { enabled: true, judge: "auto" } },
+    {
+      modelRegistry,
+      judgeSpec: "auto",
+      ownerContext: "Owner",
+      standingRules: "Policy",
+      taskPrompt: "Task",
+      guidance: ["New guidance"],
+      changedFiles: ["file"],
+      diff: "+change",
+      failed: new Set(),
+      signal: undefined,
+    },
+  );
+  assert.equal(outcome.kind, "verdict");
+}
+
+function responsesReviewer(auth: "api-key" | "oauth") {
+  const model = {
+    ...makeModel("openai", "gpt-6-luna"),
+    api: "openai-responses",
+    baseUrl: "https://api.openai.com/v1",
+    compat: { supportsExplicitPromptCacheMode: true },
+  } satisfies Model<"openai-responses">;
+  const requests: { options: ModelsSimpleStreamOptions; payload: Record<string, unknown> }[] = [];
+  const registry: SkepticModelRegistry = {
+    getAvailable: () => [model],
+    find: () => model,
+    isUsingOAuth: () => auth === "oauth",
+    streamSimple: (_, context, options = {}) => {
+      return streamResponses(model, normalizeContext(context), {
+        ...options,
+        apiKey: auth === "oauth" ? "test-oauth" : "sk-test",
+        fetch: async (_url, init) => {
+          requests.push({ options, payload: json(text(init?.body)) });
+          const item = {
+            type: "message",
+            id: "msg_1",
+            content: [{ type: "output_text", text: '{"action":"ok","findings":[]}' }],
+          };
+          const events = [
+            { type: "response.output_item.done", output_index: 0, item },
+            { type: "response.completed", response: { status: "completed", output: [item] } },
+          ];
+          return new Response(
+            events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        },
+      });
+    },
+  };
+  return { registry, requests };
+}
+
+nodeIt(
+  "ChatGPT sign-in keeps short reviewer affinity without explicit cache options",
+  async (t) => {
+    t.mock.property(process, "env", { ...process.env, PI_CACHE_RETENTION: "long" });
+    const { registry, requests } = responsesReviewer("oauth");
+    assert.equal((await reviewPush(registry, new Set())).kind, "verdict");
+    assert.equal(requests.length, 1);
+    const [request] = requests;
+    assert.ok(request);
+    const { options, payload } = request;
+    assert.equal(options.cacheRetention, "short");
+    assert.match(text(options.sessionId), /^overseer:parent:/u);
+    assert.equal(options.onPayload, undefined);
+    assert.equal(payload.prompt_cache_key, options.sessionId);
+    assert.equal(payload.prompt_cache_options, undefined);
+  },
+);
+
+nodeIt(
+  "Responses reviewer affinity follows the parent session or child run, not the host TTL",
+  async (t) => {
+    t.mock.property(process, "env", { ...process.env, PI_CACHE_RETENTION: "long" });
+    const base = replaySession(t).getCwd();
+    const { registry, requests } = responsesReviewer("api-key");
+    const common = "private-session-".repeat(8);
+    for (const id of [common + "a", common + "a", common + "b"]) {
+      assert.equal((await reviewPush(registry, new Set(), undefined, id)).kind, "verdict");
+      await reviewChange(base, registry, id);
+    }
+    assert.equal(requests.length, 6);
+    const keys = requests.map(({ payload }) => text(payload.prompt_cache_key));
+    for (const [i, { options, payload }] of requests.entries()) {
+      assert.equal(options.cacheRetention, "short");
+      assert.deepEqual(payload.prompt_cache_options, { mode: "explicit" });
+      const user = records(payload.input).find((item) => item.role === "user");
+      const [prefix, tail] = records(user?.content);
+      assert.deepEqual(prefix?.prompt_cache_breakpoint, { mode: "explicit" });
+      assert.equal(tail?.prompt_cache_breakpoint, undefined);
+      assert.match(
+        text(tail?.text),
+        i % 2 === 0 ? /^\n\n## Proposed parent action/u : /^\n\n## Later parent guidance/u,
+      );
+      const key = text(keys[i]);
+      assert.match(key, i % 2 === 0 ? /^overseer:parent:/u : /^overseer:child:/u);
+      assert.ok(key.length <= 64);
+      assert.doesNotMatch(key, /private-session/u);
+    }
+    assert.deepEqual(keys.slice(0, 2), keys.slice(2, 4));
+    assert.equal(new Set(keys).size, 4);
+  },
+);
+
 nodeIt(
   "Anthropic moves the wire cache marker to the stable prefix without changing either reviewer prompt",
   async (t) => {
+    t.mock.property(process, "env", { ...process.env, PI_CACHE_RETENTION: "long" });
     const base = replaySession(t).getCwd();
     const model = {
       ...makeModel("anthropic", "claude-haiku-5-5"),
@@ -384,10 +499,11 @@ nodeIt(
             prompts.push(content);
             return { result: async () => fauxAssistantMessage('{"action":"ok","findings":[]}') };
           }
+          assert.equal(options?.cacheRetention, "short");
+          assert.equal(options.sessionId, undefined);
           return streamSimple(model, normalizeContext(context), {
             ...options,
             apiKey: "test-key",
-            cacheRetention: "short",
             fetch: async (_url, init) => {
               const body = init?.body;
               assert.ok(typeof body === "string");
@@ -424,27 +540,7 @@ nodeIt(
       };
 
       assert.equal((await reviewPush(registry, new Set())).kind, "verdict");
-      assert.equal(
-        (
-          await evaluateLiveSkeptic(
-            base,
-            { overseer: { enabled: true, judge: "auto" } },
-            {
-              modelRegistry: registry,
-              judgeSpec: "auto",
-              ownerContext: "Owner",
-              standingRules: "Policy",
-              taskPrompt: "Task",
-              guidance: ["New guidance"],
-              changedFiles: ["file"],
-              diff: "+change",
-              failed: new Set(),
-              signal: undefined,
-            },
-          )
-        ).kind,
-        "verdict",
-      );
+      await reviewChange(base, registry, "child");
     }
     assert.equal(prompts.length, 2);
     assert.deepEqual(
@@ -889,6 +985,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
       const prompts: string[] = [];
       const review = (contextWindow: number) =>
         evaluateParentAction({
+          sessionId: "parent",
           modelRegistry: makeRegistry(
             [{ ...makeModel("anthropic", "claude-haiku-5-5"), contextWindow }],
             async (_model, prompt) => {
@@ -965,6 +1062,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.ok(captured);
       const command = "git push origin release";
       const outcome = await evaluateParentAction({
+        sessionId: manager.getSessionId(),
         modelRegistry: makeRegistry([makeModel("openai", "gpt-6-luna")], async () =>
           fauxAssistantMessage(
             JSON.stringify({
@@ -2967,6 +3065,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         ["stop", "no"],
       );
       const verdict = await evaluateParentAction({
+        sessionId: "parent",
         judgeSpec: "auto",
         context: { ownerConversation: "", ownerTexts: [], recentAssistantUpdates: [] },
         standingRules: "stop",
@@ -3753,6 +3852,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     const models = [haiku, gatewayLuna, luna];
     const attempts: string[] = [];
     const outcome = await evaluateParentAction({
+      sessionId: "parent",
       modelRegistry: {
         getAvailable: () => models,
         find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
