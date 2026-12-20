@@ -1092,15 +1092,23 @@ nodeTest(
     assert.ok(plain.includes("parity-mesh-"), `expected truncated name in "${plain}"`);
     assert.ok(plain.includes("…"), `expected ellipsis in "${plain}"`);
     assert.ok(plain.includes("1m"), `expected right-side age metric in "${plain}"`);
-    assert.ok(selectedLine.startsWith(bgOpen), "selected row opens with selectedBg");
-    assert.ok(selectedLine.endsWith(bgClose), "selected row closes with selectedBg reset");
-    const resetResetPattern = /\u001b\[(?:0?|49)m(?!\u001b\[48;5;238m)/u;
-    const inner = selectedLine.slice(bgOpen.length, -bgClose.length);
-    assert.ok(inner.includes("\u001b[0m"), "truncated segment emits SGR reset inside row");
+    assert.ok(selectedLine.includes("\u001b[0m"), "truncated segment emits SGR reset inside row");
+    let bgActive = false;
+    let visibleOutsideBg = 0;
+    const tokenRe = /\u001b\[[0-9;]*m|[^\u001b]+/gu;
+    for (const [token] of selectedLine.matchAll(tokenRe)) {
+      if (token === bgOpen) {
+        bgActive = true;
+      } else if (token === bgClose || token === "\u001b[0m" || token === "\u001b[m") {
+        bgActive = false;
+      } else if (!token.startsWith("\u001b[") && !bgActive) {
+        visibleOutsideBg += token.length;
+      }
+    }
     assert.equal(
-      resetResetPattern.test(inner),
-      false,
-      `every SGR bg/full reset inside selected row must immediately restore selectedBg: ${JSON.stringify(selectedLine)}`,
+      visibleOutsideBg,
+      0,
+      `every visible cell in a selected row must be covered by selectedBg: ${JSON.stringify(selectedLine)}`,
     );
     assert.ok(
       !selectedLine.includes("\u001b[38;2;0;128;255m\u001b[48;5;238m"),
@@ -1109,6 +1117,55 @@ nodeTest(
     assert.ok(
       !selectedLine.includes("\u001b[38;5;49m\u001b[48;5;238m"),
       "256-color fg containing 49 does not falsely trigger selectedBg re-emit",
+    );
+  },
+);
+
+nodeTest(
+  "RosterList two-line layout drops non-colliding provider under tight model budget and preserves colliding providers",
+  () => {
+    const paused = row("p1", "running", {
+      name: "parity-mesh-batch",
+      provider: "google",
+      model: "gemini-4-neon",
+      thinking: "xhigh",
+      paused: "reviewer flag #1",
+    });
+    const { roster, baseState } = makeRoster([paused], "p1");
+    roster.update({ ...baseState, breakpoint: "wide", zoomed: false, bodyHeight: 20 });
+    const singlePlain = roster.render(48).map(tui.stripTerminalSequences).join("\n");
+    assert.ok(
+      singlePlain.includes("gemini-4-neon"),
+      `non-colliding two-line row keeps model ID: ${singlePlain}`,
+    );
+    assert.equal(
+      singlePlain.includes("go…/gemini-4-neon"),
+      false,
+      `non-colliding two-line row avoids abbreviated provider: ${singlePlain}`,
+    );
+
+    const peer = row("p2", "running", {
+      name: "peer-neon",
+      provider: "cloudflare-ai-gateway",
+      model: "gemini-4-neon",
+      thinking: "high",
+    });
+    const colliding = makeRoster([paused, peer], "p1");
+    colliding.roster.update({
+      ...colliding.baseState,
+      groups: [
+        { key: "attention", label: "Needs attention", rows: [paused] },
+        { key: "running", label: "Running", rows: [peer] },
+      ],
+      breakpoint: "wide",
+      zoomed: false,
+      bodyHeight: 20,
+    });
+    const collidingPlain = colliding.roster.render(48).map(tui.stripTerminalSequences).join("\n");
+    assert.ok(
+      collidingPlain.includes("go…/gemini-4-neon") ||
+        collidingPlain.includes("google/gemini-4-neon"),
+      `colliding two-line row retains provider disambiguation: ${collidingPlain}`,
     );
   },
 );

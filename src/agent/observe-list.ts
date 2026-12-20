@@ -111,44 +111,7 @@ function collectPeerProviders(rows: readonly ObserverRow[]): ReadonlySet<string>
   return providers;
 }
 
-const SELECTED_BG_SENTINEL = "__pi_selected_bg__";
-const SGR_SEQ_RE = /\u001b\[([0-9;]*)m/gu;
-const EXTENDED_COLOR_CODES = new Set(["38", "48", "58"]);
-const RESET_BG_CODES = new Set(["", "0", "49"]);
-
-function colorParamSkip(mode: string | undefined): number {
-  if (mode === "5") {
-    return 2;
-  }
-  return mode === "2" ? 4 : 0;
-}
-
-function isBackgroundCode(code: string): boolean {
-  const num = Number(code);
-  return (num >= 40 && num <= 47) || (num >= 100 && num <= 107);
-}
-
-function sgrResetsBackground(params: string): boolean {
-  if (params.length === 0) {
-    return true;
-  }
-  const parts = params.split(";");
-  let resets = false;
-  for (let i = 0; i < parts.length; i += 1) {
-    const code = parts[i] ?? "";
-    if (EXTENDED_COLOR_CODES.has(code)) {
-      if (code === "48") {
-        resets = false;
-      }
-      i += colorParamSkip(parts[i + 1]);
-    } else if (RESET_BG_CODES.has(code)) {
-      resets = true;
-    } else if (isBackgroundCode(code)) {
-      resets = false;
-    }
-  }
-  return resets;
-}
+const BG_RESET_SPLIT_RE = /(\u001b\[(?:0|49)?m)/u;
 
 function styleSelectedLine(
   theme: ObserverTheme,
@@ -160,20 +123,12 @@ function styleSelectedLine(
   if (!selected) {
     return fitted;
   }
-  const wrapped = theme.bg("selectedBg", SELECTED_BG_SENTINEL);
-  const sentinelIndex = wrapped.indexOf(SELECTED_BG_SENTINEL);
-  if (sentinelIndex === -1) {
-    return theme.bg("selectedBg", fitted);
-  }
-  const bgOpen = wrapped.slice(0, sentinelIndex);
-  const bgClose = wrapped.slice(sentinelIndex + SELECTED_BG_SENTINEL.length);
-  if (bgOpen.length === 0) {
-    return `${fitted}${bgClose}`;
-  }
-  const restored = fitted.replace(SGR_SEQ_RE, (seq, params: string) =>
-    sgrResetsBackground(params) ? `${seq}${bgOpen}` : seq,
-  );
-  return `${bgOpen}${restored}${bgClose}`;
+  return fitted
+    .split(BG_RESET_SPLIT_RE)
+    .map((part, index) =>
+      index % 2 === 0 && part.length > 0 ? theme.bg("selectedBg", part) : part,
+    )
+    .join("");
 }
 
 function makeSegment(text: string): Segment {
@@ -407,7 +362,7 @@ function renderTwoLine(ctx: RowRenderContext): readonly string[] {
   pushUrgentStatus(packer, ctx, modelReserve + badgeReserve);
   pushModelForBudget(packer, ctx, {
     compact: false,
-    forceProvider: true,
+    forceProvider: ctx.conflictModel,
     reserveAfter: badgeReserve,
   });
   if (badge !== undefined) {
