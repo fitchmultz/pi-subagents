@@ -2,10 +2,11 @@ import { execFile } from "node:child_process";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
+import { arr, lit, obj, str } from "@earendil-works/pi-schema";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { launchSchema, type Launch, type Escalation } from "./contracts.ts";
 import { recordPhase } from "./timing.ts";
-import { list, read, runDirectory } from "./storage.ts";
+import { list, read, runDirectory, write } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
 import { trackedAdvances } from "./overseer-commits.ts";
 import {
@@ -23,6 +24,11 @@ import {
 const EDIT_TOOLS = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
 const SKEPTIC_TURN_INTERVAL = 12;
 const SKEPTIC_DIFF_DELTA = 400;
+
+// Only standalone inspections. Redirections, substitutions and arbitrary scripts
+// (including benchmark and test runners) can write files.
+const INSPECTION =
+  /^(?:pwd|(?:node|git|npm|pnpm|yarn) --version|git status(?: (?:--short|-s|--branch|-b))*|git diff(?: (?:--stat|--cached|--check|--name-only))*)$/u;
 
 export function mutates(name: string, input: Record<string, unknown> | undefined): boolean {
   return (
@@ -175,9 +181,13 @@ async function switchedHistory(
 
 class Checkout {
   readonly ownFiles = new Set<string>();
+  readonly pendingFiles = new Set<string>();
   readonly shellFiles = new Set<string>();
+  inspected = false;
   bashTurnMutated = false;
-  editPending = false;
+  get editPending(): boolean {
+    return this.pendingFiles.size > 0;
+  }
   unattributed = false;
   snapshot: TreeSnapshot;
   lastReadable: TreeSnapshot;
@@ -230,6 +240,7 @@ class Checkout {
     const replacement = new Checkout(cwd, next, entry, resetBase);
     replacement.touched = this.touched;
     replacement.unattributed = this.unattributed;
+    replacement.inspected = this.inspected;
     for (const file of this.ownFiles) {
       replacement.ownFiles.add(file);
     }
@@ -240,6 +251,18 @@ class Checkout {
       replacement.rejectedTree = this.rejectedTree;
     }
     return replacement;
+  }
+
+  markShell(event: ToolResultEvent): void {
+    if (typeof event.input.command === "string" && INSPECTION.test(event.input.command.trim())) {
+      this.inspected = true;
+      return;
+    }
+    this.bashTurnMutated = true;
+    // A background process can write after this turn's snapshot.
+    if (event.toolName === "background_command") {
+      this.unattributed = true;
+    }
   }
 
   private async attributeShellEdits(
@@ -314,7 +337,6 @@ class Checkout {
     if (!next.isGit || next.unreadable) {
       return this;
     }
-    this.editPending = false;
     return this.updateComparison(cwd, next, signal);
   }
 
@@ -364,8 +386,8 @@ export interface WorktreeReview extends Selection {
   readonly focus: TreeDelta;
 }
 
-function sharedWorktree(base: string, launch: Launch, { top, checkout }: WorktreeReview): boolean {
-  return list(base).some((id) => {
+function siblings(base: string, launch: Launch, checkout: Checkout): string[] {
+  return list(base).filter((id) => {
     if (id === launch.id) {
       return false;
     }
@@ -373,7 +395,7 @@ function sharedWorktree(base: string, launch: Launch, { top, checkout }: Worktre
     if (
       sibling === undefined ||
       sibling.rootId === launch.rootId ||
-      relativeToTop(top, safeRealpath(sibling.cwd)) === undefined
+      relativeToTop(checkout.top, safeRealpath(sibling.cwd)) === undefined
     ) {
       return false;
     }
@@ -384,6 +406,59 @@ function sharedWorktree(base: string, launch: Launch, { top, checkout }: Worktre
     const result = readCanonicalResult(base, sibling);
     return result === undefined || result.endedAt > launch.createdAt;
   });
+}
+
+const editsFile = (base: string, id: string) =>
+  path.join(runDirectory(base, id), "review-edits.json");
+const editsSchema = obj({
+  version: lit(1),
+  edits: arr(obj({ top: str(), file: str(), tree: str({ pattern: "^[a-f0-9]{40,64}$" }) })),
+});
+
+// Do not transfer ownership by path alone: a later shell edit to the same
+// file must still be reviewed. Compare against the sibling's actual edit tree.
+function siblingTrees(base: string, ids: readonly string[], review: WorktreeReview) {
+  const { top, checkout, full, focus } = review;
+  const changed = new Set([...full.files, ...focus.files]);
+  const byTree = new Map<string, string[]>();
+  for (const id of ids) {
+    const saved = read(editsFile(base, id), editsSchema);
+    if (!saved) {
+      continue;
+    }
+    for (const { top: root, file, tree } of saved.edits) {
+      if (top === root && changed.has(file) && !checkout.ownFiles.has(file)) {
+        const paths = byTree.get(tree) ?? [];
+        paths.push(file);
+        byTree.set(tree, paths);
+      }
+    }
+  }
+  return byTree;
+}
+
+async function siblingEdits(
+  base: string,
+  ids: readonly string[],
+  review: WorktreeReview,
+  signal: AbortSignal,
+) {
+  const { top, snapshot } = review;
+  const matches = new Set<string>();
+  for (const [tree, paths] of siblingTrees(base, ids, review)) {
+    const delta = await diffSnapshots(top, { ...snapshot, tree }, snapshot, {
+      signal,
+      paths,
+      excerptLimit: 0,
+    });
+    if (!delta.unreadable) {
+      const changed = new Set(delta.files);
+      for (const file of paths.filter((f) => !changed.has(f))) {
+        matches.add(file);
+      }
+    }
+  }
+  return matches;
 }
 
 export function shouldSkipFinalPause(
@@ -398,7 +473,12 @@ export function shouldSkipFinalPause(
     return true;
   }
   if (review.focus.unreadable || review.full.unreadable) {
-    return review.checkout.unreadableAcknowledged(review.snapshot, true);
+    const { entry } = review.checkout;
+    const inherited =
+      entry.intermediate !== undefined &&
+      entry.intermediateKey !== undefined &&
+      entry.intermediateKey === review.snapshot.intermediateKey;
+    return inherited || review.checkout.unreadableAcknowledged(review.snapshot, true);
   }
   return !structuralCheckpoints;
 }
@@ -450,6 +530,21 @@ export type SharedScope =
   | "unscoped"
   | { readonly confirmed: readonly string[]; readonly inferred: readonly string[] };
 
+function reviewScope(review: WorktreeReview, foreign: ReadonlySet<string>) {
+  const { checkout, full, focus } = review;
+  const confirmed = [...checkout.ownFiles];
+  const inferred = [...checkout.shellFiles].filter((file) => !foreign.has(file));
+  if (
+    checkout.unattributed ||
+    (!checkout.inspected && confirmed.length + checkout.shellFiles.size === 0)
+  ) {
+    // Without a reliable shell baseline keep every change except verified sibling versions.
+    const files = new Set([...full.files, ...focus.files]);
+    return { paths: [...files].filter((file) => !foreign.has(file)), scope: "unscoped" as const };
+  }
+  return { paths: [...confirmed, ...inferred], scope: { confirmed, inferred } };
+}
+
 export async function skepticEvidence(
   base: string,
   launch: Launch,
@@ -464,16 +559,16 @@ export async function skepticEvidence(
   const { checkout } = review;
   let { full, focus } = review;
   let sharedScope: SharedScope | undefined;
-  if (sharedWorktree(base, launch, review)) {
+  const ids = siblings(base, launch, checkout);
+  if (ids.length > 0) {
     sharedScope = "unscoped";
-    const confirmed = [...checkout.ownFiles];
-    const inferred = [...checkout.shellFiles];
-    const paths = [...confirmed, ...inferred];
-    if (!checkout.unattributed && paths.length > 0) {
+    const foreign = await siblingEdits(base, ids, review, signal);
+    const { paths, scope } = reviewScope(review, foreign);
+    if (scope !== "unscoped" || foreign.size > 0) {
       const scoped = await reviewDeltas(checkout, signal, paths);
       if (!scoped.full.unreadable && !scoped.focus.unreadable) {
         ({ full, focus } = scoped);
-        sharedScope = { confirmed, inferred };
+        sharedScope = scope;
       }
     }
   }
@@ -495,9 +590,37 @@ export class ReviewWorktrees {
   private active: { readonly cwd: string; readonly key: string } | undefined;
   private readonly excludePaths: readonly string[];
   private readonly signal: AbortSignal;
-  constructor(excludePaths: readonly string[], signal: AbortSignal) {
+  private readonly run: { base: string; launch: Launch } | undefined;
+  constructor(
+    excludePaths: readonly string[],
+    signal: AbortSignal,
+    run?: { base: string; launch: Launch },
+  ) {
     this.excludePaths = excludePaths;
     this.signal = signal;
+    this.run = run;
+  }
+
+  private publishEdits(previous: Checkout | undefined, checkout: Checkout): void {
+    const {
+      top,
+      snapshot: { tree },
+    } = checkout;
+    if (previous?.editPending !== true || tree === undefined) {
+      return;
+    }
+    const files = [...previous.pendingFiles];
+    previous.pendingFiles.clear();
+    if (this.run === undefined || siblings(this.run.base, this.run.launch, checkout).length === 0) {
+      return;
+    }
+    const file = editsFile(this.run.base, this.run.launch.id);
+    const edits =
+      read(file, editsSchema)?.edits.filter((e) => e.top !== top || !files.includes(e.file)) ?? [];
+    write(file, {
+      version: 1,
+      edits: [...edits, ...files.map((name) => ({ top, file: name, tree }))],
+    });
   }
 
   private async capture(
@@ -513,6 +636,7 @@ export class ReviewWorktrees {
       previous === undefined
         ? new Checkout(cwd, snapshot)
         : await previous.update(cwd, snapshot, signal);
+    this.publishEdits(previous, checkout);
     this.checkouts.set(key, checkout);
     return { key, checkout };
   }
@@ -545,7 +669,7 @@ export class ReviewWorktrees {
     }
     checkout.touched = true;
     if (!EDIT_TOOLS.has(event.toolName)) {
-      checkout.bashTurnMutated = true;
+      checkout.markShell(event);
       return;
     }
     if (event.isError || event.input.preview === true) {
@@ -556,7 +680,7 @@ export class ReviewWorktrees {
       const target = path.join(safeRealpath(path.dirname(absolute)), path.basename(absolute));
       const relative = relativeToTop(checkout.top, target);
       if (relative !== undefined) {
-        checkout.editPending = true;
+        checkout.pendingFiles.add(relative);
         checkout.shellFiles.delete(relative);
         checkout.ownFiles.add(relative);
       }

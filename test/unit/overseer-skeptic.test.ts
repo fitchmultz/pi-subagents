@@ -379,6 +379,87 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "preserves fitting patches once and reports whole-file omissions only on overflow",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overflow-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const registryModel = native.faux.getModel();
+    const judge = `${registryModel.provider}/${registryModel.id}`;
+    const source =
+      "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-before();\n+after();\n";
+    const deleted = `diff --git a/old.ts b/old.ts\ndeleted file mode 100644\n--- a/old.ts\n+++ /dev/null\n@@ -1,2000 +0,0 @@\n${"-old removed implementation\n".repeat(2000)}`;
+    const blob = `diff --git a/big.ts b/big.ts\n--- /dev/null\n+++ b/big.ts\n@@ -0,0 +1 @@\n+${"huge".repeat(9000)}\n`;
+    const diff = deleted + blob + source;
+    for (const mode of ["fit", "small", "rejected"]) {
+      const model = { ...registryModel, contextWindow: mode === "small" ? 8192 : 200_000 };
+      const prompts: string[] = [];
+      const outcome = await evaluateLiveSkeptic(
+        base,
+        { overseer: { enabled: true, judge } },
+        {
+          modelRegistry: {
+            getAvailable: () => [model],
+            find: () => model,
+            streamSimple: (_, context) => ({
+              result: async () => {
+                const content = context.messages[0]?.content;
+                assert.ok(typeof content === "string");
+                prompts.push(content);
+                if (mode === "rejected" && prompts.length === 1) {
+                  return fauxAssistantMessage("", {
+                    stopReason: "error",
+                    errorMessage: "prompt is too long",
+                  });
+                }
+                return fauxAssistantMessage('{"action":"ok","findings":[]}');
+              },
+            }),
+          },
+          judgeSpec: judge,
+          ownerContext: undefined,
+          taskPrompt: "Review",
+          guidance: [],
+          changedFiles: ["old.ts", "big.ts", "app.ts"],
+          diff,
+          review: {
+            description: "repo",
+            history: [],
+            priorFindings: [],
+            tree: "tree",
+            final: true,
+            focus: diff,
+            sharedScope: undefined,
+          },
+          failed: new Set(),
+          signal: undefined,
+        },
+      );
+      assert.equal(outcome.kind, "verdict", mode);
+      const prompt = prompts.at(-1) ?? "";
+      assert.doesNotMatch(prompt, /Incremental review focus/u);
+      if (mode !== "small") {
+        assert.ok(prompts[0]?.includes(diff) === true, mode);
+      }
+      assert.equal(outcome.checkpoint.attempts, mode === "rejected" ? 2 : 1);
+      if (mode !== "fit") {
+        assert.ok(prompt.includes(source));
+        assert.match(prompt, /## Changed files\nold.ts, big.ts, app.ts/u);
+        assert.match(prompt, /Omitted 2000 lines in old\.ts due to context limit/u);
+        assert.match(prompt, /\+0\/-2000/u);
+        assert.doesNotMatch(prompt, /old removed implementation/u);
+        if (mode === "small") {
+          assert.match(prompt, /Omitted 1 lines in big\.ts due to context limit/u);
+          assert.doesNotMatch(prompt, /hugehuge/u);
+          assert.ok(prompt.length < 16_384);
+        }
+      }
+    }
+  },
+);
+
 nodeTest("thrown permanent provider errors blacklist immediately without retrying", async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skeptic-throw-"));
   t.after(() => fs.rmSync(base, { recursive: true, force: true }));
