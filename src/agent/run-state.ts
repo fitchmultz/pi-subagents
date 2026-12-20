@@ -167,6 +167,11 @@ export function runWaiting(base: string, launch: Launch, status: RunStatus): Wai
     : undefined;
 }
 
+export function waitingLabel({ work }: Waiting): string {
+  const more = work.length > 1 ? ` +${work.length - 1} more` : "";
+  return `waiting on ${JSON.stringify(work[0]?.description ?? "")}${more}`;
+}
+
 export function pauseLabel(escalation: Escalation): string {
   const steers = escalation.steers ?? 0;
   const steered = steers === 0 ? "" : `, ${steers} steer${steers === 1 ? "" : "s"}`;

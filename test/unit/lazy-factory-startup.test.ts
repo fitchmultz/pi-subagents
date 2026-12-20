@@ -60,6 +60,7 @@ nodeDescribe("lazy extension factory startup", () => {
       const messageTypes = [
         "agent-completion",
         "agent-escalation",
+        "agent-watchdog",
         "overseer-note",
         "subagent-notify",
         "intercom_message",

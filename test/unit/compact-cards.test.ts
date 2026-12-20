@@ -96,6 +96,7 @@ async function setupRenderer(): Promise<{
           "intercom_message",
           "agent-completion",
           "agent-escalation",
+          "agent-watchdog",
           "overseer-note",
         ]);
       },
@@ -335,6 +336,33 @@ nodeDescribe("registerCompactMessages", () => {
       },
     };
   }
+
+  nodeIt("summarizes a child check-in without losing the roster on expansion", async () => {
+    const { renderers, theme } = await setupRenderer();
+    const render = renderers.get("agent-watchdog");
+    assert.ok(render);
+    const message = {
+      ...makeMessage("Active child check-in (2 active, 1 due)\nabc12345 running", "agent-watchdog"),
+      details: {
+        activeCount: 2,
+        overdueCount: 1,
+        runs: [{ id: "abc12345", name: "review" }, { id: "def67890" }],
+      },
+    };
+    const card = render(message, compactOptions, theme);
+    assert.ok(card);
+    assert.deepEqual(nonBlank(card, 80), ["Child check-in · 2 active, 1 due", "review, def67890"]);
+    const unnamed = render(
+      { ...message, details: { activeCount: 2, overdueCount: 1, runs: [{}, {}] } },
+      compactOptions,
+      theme,
+    );
+    assert.ok(unnamed);
+    assert.deepEqual(nonBlank(unnamed, 80), ["Child check-in · 2 active, 1 due"]);
+    const expanded = render(message, { ...compactOptions, expanded: true }, theme);
+    assert.ok(expanded);
+    assert.match(nonBlank(expanded, 80).join(" "), /abc12345 running/u);
+  });
 
   nodeIt("renders two-row compact summaries for intercom, completion, and escalation", async () => {
     const { renderers, theme } = await setupRenderer();

@@ -7,15 +7,18 @@ import { deliver } from "./notifications.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
+import { ChildWatchdog } from "./watchdog.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import { invalidateInventoryMembership } from "./storage.ts";
 import type { Observer } from "./observe.ts";
 
 export type ObserverFactory = (binding: AttachmentBinding, changed: () => void) => Observer;
+type WatchdogCheck = "expiry" | "boundary";
 
 /** Reconciles completion delivery and inventory for the current attachment. */
 export class CompletionCoordinator {
   private readonly watches: CompletionWatches;
+  private readonly watchdog: ChildWatchdog;
   private readonly schedule = new CompletionSchedule(
     () => this.scan(),
     () => this.recover(),
@@ -37,6 +40,7 @@ export class CompletionCoordinator {
   ) {
     this.pi = pi;
     this.reporter = reporter;
+    this.watchdog = new ChildWatchdog(() => this.scan("expiry"), reporter);
     this.loadObserver = loadObserver;
     this.watches = new CompletionWatches(reporter, this.wake);
   }
@@ -94,7 +98,7 @@ export class CompletionCoordinator {
       this.observer.scan();
     }
   };
-  readonly scan = (): void => {
+  readonly scan = (check?: WatchdogCheck): void => {
     this.schedule.cancelPoll();
     if (this.binding === undefined) {
       return;
@@ -102,19 +106,21 @@ export class CompletionCoordinator {
     const { base } = this.binding;
     const inputs = () => [base, ...this.inputs];
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
-    const reconciled = this.reconcile(this.binding);
+    const reconciled = this.reconcile(this.binding, check);
     this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));
     this.schedule.afterScan(reconciled, this.watches.update(base, this.inputs));
     this.observer?.scan();
     this.refreshProbe();
   };
-  private reconcile({ base, context, owner }: AttachmentBinding): boolean {
+  private reconcile(binding: AttachmentBinding, check?: WatchdogCheck): boolean {
+    const { base, context, owner } = binding;
     const interactive = context.mode === "tui";
     let reconciled = true;
     let showInventory = true;
     let failure: string | undefined;
     try {
-      const { notices, watchPaths, outcome } = this.watches.scan(context, base, owner);
+      const result = this.watches.scan(context, base, owner);
+      const { watchPaths, outcome } = result;
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = outcome.unfinished.length > 0;
@@ -125,7 +131,7 @@ export class CompletionCoordinator {
         reconciled = outcome.retryRunIds.size === 0;
         failure = errorText(outcome.error);
       }
-      deliver(this.pi, context, notices);
+      this.deliverNotices(binding, result, check);
     } catch (error) {
       reconciled = false;
       failure = errorText(error);
@@ -143,14 +149,42 @@ export class CompletionCoordinator {
     }
     return reconciled;
   }
+  private deliverNotices(
+    binding: AttachmentBinding,
+    { notices, outcome }: ReturnType<CompletionWatches["scan"]>,
+    check?: WatchdogCheck,
+  ): void {
+    const { base, context } = binding;
+    const now = Date.now();
+    this.watchdog.sync(outcome.unfinished, now, outcome.kind === "partial");
+    deliver(this.pi, context, notices);
+    if (
+      this.binding === binding &&
+      this.watchdog.pending &&
+      notices.length === 0 &&
+      (check === "boundary" || context.isIdle()) &&
+      !context.hasPendingMessages()
+    ) {
+      this.watchdog.deliver(this.pi, base, outcome.unfinished, now);
+    }
+  }
+  markInspected(ids: readonly string[]): void {
+    this.watchdog.markInspected(ids, Date.now());
+  }
+  flushWatchdog(): void {
+    if (this.watchdog.pending && this.binding && !this.binding.context.hasPendingMessages()) {
+      this.scan("boundary");
+    }
+  }
   readonly settled = (): void => {
     if (this.binding === undefined || !fs.existsSync(this.binding.base)) {
       return;
     }
-    this.scan();
+    this.scan("boundary");
   };
   close(): void {
     this.binding = undefined;
+    this.watchdog.close();
     this.schedule.cancel();
     this.observed.clear();
     this.watches.close();

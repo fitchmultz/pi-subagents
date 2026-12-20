@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Native Pi mains now get a three-minute check-in on active children without a separate timer or polling.
+
 ## 0.52.161 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->

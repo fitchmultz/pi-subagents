@@ -65,6 +65,11 @@ escalations and Overseer notes steer a busy parent at the next tool boundary or
 wake an idle one. Do independent work or end the turn; don't poll. Verify actual
 outputs and checks before accepting results.
 
+Native Pi mains get an automatic three-minute `agent-watchdog` check-in for
+active children. Inspect suspicious runs with `agent_runs` and steer or stop
+drift. No separate timer is needed. A check-in resets the clock for all children
+shown; `agent_runs` resets it only for the affected run or listed page.
+
 Keep the main session running for completion delivery. A one-shot print
 invocation exits after its final turn and stops any remaining children.
 

@@ -758,6 +758,7 @@ try {
     for (const type of [
       "agent-completion",
       "agent-escalation",
+      "agent-watchdog",
       "overseer-note",
       "subagent-notify",
       "intercom_message",

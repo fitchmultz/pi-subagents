@@ -31,6 +31,7 @@ import { inventoryReader, ownerDirectory, type InventoryReader } from "./storage
 import { registerSubagentBackgroundWork } from "./background-work.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
+import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { OverseerController, resolveAgentDir } from "./overseer.ts";
 import { registerAgentsCommand } from "./observe-command.ts";
 import { subscribeInventory } from "./inventory-events.ts";
@@ -40,6 +41,18 @@ import type { Observer } from "./observe.ts";
 export interface AgentUI {
   readonly Observer?: typeof Observer;
   readonly compactCards?: CompactCards;
+}
+
+function inspectedRunIds(input: RunsInput, details: unknown): string[] {
+  if (!isRecord(details)) {
+    return [];
+  }
+  // Receipts resolve short IDs and can name both a successor and the original run.
+  if (input.action === "continue" || input.action === "stop") {
+    return [details.id, details.predecessor].filter((id): id is string => typeof id === "string");
+  }
+  const rows = isUnknownArray(details.runs) ? details.runs : [details];
+  return rows.flatMap((row) => (isRecord(row) && typeof row.id === "string" ? [row.id] : []));
 }
 
 function latestParentLaunches(reader: InventoryReader) {
@@ -564,7 +577,8 @@ class AgentRuntime {
     if (input.action === "continue") {
       this.overseer.syncLiveContext(context);
     }
-    return executeOwnerRuns(
+    const completion = this.completion;
+    const reply = await executeOwnerRuns(
       {
         base: this.base,
         owner: this.owner,
@@ -574,18 +588,21 @@ class AgentRuntime {
         executionCwd: () => executionCwd(this.pi, context),
         activeOverseer: () => this.activeOverseerLaunch() ?? null,
         standingRules: () => this.overseer.currentStandingRules,
-        scanCompletions: () => this.completion?.scan(),
+        scanCompletions: () => completion?.scan(),
         report: (message) => this.reporter.report(undefined, message),
       },
       input,
       signal,
     );
+    completion?.markInspected(inspectedRunIds(input, reply.details));
+    return reply;
   }
   register(): void {
     if (!this.child) {
       this.compactCards?.registerCompactMessages(this.pi, [
         "agent-completion",
         "agent-escalation",
+        "agent-watchdog",
         "overseer-note",
         "subagent-notify",
       ]);
@@ -632,7 +649,10 @@ class AgentRuntime {
           }
         }
       });
-      this.pi.on("agent_end", () => this.standby.close());
+      this.pi.on("agent_end", () => {
+        this.standby.close();
+        this.completion?.flushWatchdog();
+      });
       registerAgentsCommand(this.pi, async () => {
         if (this.attachment.kind === "deferred" && !this.stopping) {
           await this.awaitAttachment().catch(() => {
@@ -664,14 +684,12 @@ class AgentRuntime {
     this.pi.on("session_start", (event, context) => this.start(context, event));
     this.pi.on("turn_end", (event, context) => {
       this.standby.close();
-      if (
-        this.attachment.kind === "attached" &&
-        this.settleRun?.(
-          this.owner,
-          context.hasPendingMessages() || event.context.pendingMessages.length > 0,
-        ) === true
-      ) {
+      const pending = context.hasPendingMessages() || event.context.pendingMessages.length > 0;
+      if (this.attachment.kind === "attached" && this.settleRun?.(this.owner, pending) === true) {
         this.completion?.wake();
+      }
+      if (!pending) {
+        this.completion?.flushWatchdog();
       }
     });
     this.pi.on("agent_settled", () => this.completion?.settled());
