@@ -1,83 +1,41 @@
-import type { Container, KeybindingsManager, TUI, TuiMouseEvent } from "@earendil-works/pi-tui";
+import type { Container, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { errorMessage } from "../shared/unknown.ts";
 import { plainText } from "./journal-tail.ts";
 import type { LayoutMode, PaneFocus } from "./observe-chrome.ts";
-import { ObservationChannel, type ObservationClient, type Watch } from "./observe-client.ts";
+import { ObservationChannel, type Watch } from "./observe-client.ts";
 import { DetailsDrawer } from "./observe-details.ts";
-import {
-  buildObservedSignature,
-  buildVisibleRoster,
-  cacheReading,
-  chooseInitialTab,
-  findGroupKeyForRow,
-  nextFilterTab,
-  nextFocusAfterCloseDetails,
-  nextFocusAfterOpen,
-  nextPaneAfterTab,
-  nextStateAfterZoom,
-  pauseAllReadings,
-  planAttentionJump,
-  resolveAttentionCursor,
-  resolveEscapeOutcome,
-  resolveRosterOutcome,
-  resolveScreenInput,
-  runDetailsIntent,
-  runInspectorIntent,
-  selectTabTarget,
-  setHideThinkingAll,
-  syncLiveSets,
-  type GlobalIntent,
-  type RosterIntent,
-  type ScreenIntent,
-  type VisibleRoster,
-} from "./observe-keymap.ts";
-import {
-  dispatchLayoutMouse,
-  Input,
-  setKeybindings,
-  VStack,
-  type LayoutFrame,
-} from "./observe-layout.ts";
+import * as keymap from "./observe-keymap.ts";
+import * as layout from "./observe-layout.ts";
 import { RosterList } from "./observe-list.ts";
 import {
   isActiveRow,
   type ObserverFilter,
   type ObserverRow,
-  type ObserverTheme,
   type RunDetailsSnapshot,
 } from "./observe-model.ts";
 import { Reading } from "./observe-reading.ts";
-import { composeWorkbenchScreen, renderWorkbenchFrame } from "./observe-workbench-layout.ts";
+import {
+  composeWorkbenchScreen,
+  renderWorkbenchFrame,
+  type ObserverData,
+  type ScreenOptions,
+} from "./observe-workbench-layout.ts";
+
+export type { ObserverData, ScreenOptions };
 
 const MAX_SAVED_READINGS = 16;
 const SCRUB_DEBOUNCE_MS = 100;
 
-export interface ObserverData {
-  readonly inventory: () => ObserverRow[];
-  readonly allRows?: (() => ObserverRow[]) | undefined;
-  readonly totalCount?: (() => number) | undefined;
-  readonly checking: () => boolean;
-  readonly row: (id: string) => ObserverRow | undefined;
-  readonly status: () => string;
-  readonly error: () => string;
-  readonly watch: (id: string) => Watch;
-  readonly details?: ((id: string) => RunDetailsSnapshot | undefined) | undefined;
-}
-
-export interface ScreenOptions {
-  readonly data: ObserverData;
-  readonly tui: TUI;
-  readonly theme: ObserverTheme;
-  readonly keys: KeybindingsManager;
-  readonly done: () => void;
-  readonly selected?: string | undefined;
-  readonly hideThinking?: boolean | undefined;
-}
-
 type ScreenView = "empty" | "visible" | "hidden" | "failed";
+type DetailsCache = { readonly id: string; readonly snapshot: RunDetailsSnapshot | undefined };
+type ModeState = { readonly layoutMode: LayoutMode; readonly paneFocus: PaneFocus };
+type SimpleGlobalKind = Exclude<
+  keymap.GlobalIntent["kind"],
+  "set-filter" | "feed-search" | "toggle-zoom"
+>;
 
 /** Native Live Split Workbench; all controls affect local reading state only. */
-export class ObserverScreen extends VStack {
+export class ObserverScreen extends layout.VStack {
   readonly capturesViewportInput = true;
   private paneFocus: PaneFocus = "roster";
   private focusBeforeDetails: "roster" | "inspector" = "inspector";
@@ -87,7 +45,7 @@ export class ObserverScreen extends VStack {
   private drawerOpen = false;
   private hideThinking: boolean;
   private searchQuery = "";
-  private readonly searchInput: InstanceType<typeof Input>;
+  private readonly searchInput: InstanceType<typeof layout.Input>;
   private readonly collapsedGroups = new Set<string>();
   private readonly seenLiveIds = new Set<string>();
   private readonly pinnedSettledIds = new Set<string>();
@@ -96,6 +54,7 @@ export class ObserverScreen extends VStack {
   private pendingRevealId?: string | undefined;
   private readonly roster: RosterList;
   private readonly detailsDrawer: DetailsDrawer;
+  private detailsCache?: DetailsCache | undefined;
   private reading?: Reading | undefined;
   private attached?: { readonly reading: Reading; readonly view: ScreenView } | undefined;
   private readonly connection = new ObservationChannel(() => this.schedule());
@@ -110,15 +69,15 @@ export class ObserverScreen extends VStack {
   private lastWidth = 0;
   private lastHeight = 0;
   private closed = false;
-  private frame?: LayoutFrame | undefined;
+  private frame?: layout.LayoutFrame | undefined;
   private readonly options: ScreenOptions;
 
   constructor(options: ScreenOptions) {
     super();
     this.options = options;
     this.hideThinking = options.hideThinking === true;
-    setKeybindings(options.keys);
-    this.searchInput = new Input({
+    layout.setKeybindings(options.keys);
+    this.searchInput = new layout.Input({
       prompt: "/ ",
       placeholder: "filter…",
       placeholderStyle: (text) => options.theme.fg("dim", text),
@@ -134,10 +93,6 @@ export class ObserverScreen extends VStack {
     this.structure();
   }
 
-  private get client(): ObservationClient | undefined {
-    return this.connection.current;
-  }
-
   isCapturingText(): boolean {
     return this.paneFocus === "search";
   }
@@ -146,8 +101,8 @@ export class ObserverScreen extends VStack {
     return this.options.data.allRows ? this.options.data.allRows() : this.options.data.inventory();
   }
 
-  private visibleRoster(now: number): VisibleRoster {
-    return buildVisibleRoster({
+  private visibleRoster(now: number): keymap.VisibleRoster {
+    return keymap.buildVisibleRoster({
       rows: this.sourceRows(),
       tab: this.filterTab,
       query: this.searchQuery,
@@ -170,13 +125,13 @@ export class ObserverScreen extends VStack {
 
   private initializeSelection(): void {
     const rows = this.sourceRows();
-    syncLiveSets(rows, this.seenLiveIds, this.pinnedSettledIds);
+    keymap.syncLiveSets(rows, this.seenLiveIds, this.pinnedSettledIds);
     const requested = this.options.selected?.trim() ?? "";
     if (requested.length > 0) {
       this.openRequested(requested, rows);
       return;
     }
-    this.filterTab = chooseInitialTab(rows);
+    this.filterTab = keymap.chooseInitialTab(rows);
     const first = this.visibleRoster(Date.now()).orderedIds[0];
     if (first !== undefined) {
       this.selected = first;
@@ -185,15 +140,40 @@ export class ObserverScreen extends VStack {
     }
   }
 
-  private cancelOpenTimer(): void {
+  private clearPendingOpen(): void {
     clearTimeout(this.openTimer);
     this.openTimer = undefined;
   }
 
+  private flushPendingOpen(): void {
+    if (this.openTimer === undefined) {
+      return;
+    }
+    this.clearPendingOpen();
+    if (this.selected.length > 0 && this.selected !== this.reading?.watch.launch.id) {
+      this.openNow(this.selected);
+    }
+  }
+
+  private refreshDetailsCache(): void {
+    if (!this.drawerOpen || this.reading === undefined) {
+      this.detailsCache = undefined;
+      return;
+    }
+    const id = this.reading.watch.launch.id;
+    this.detailsCache = { id, snapshot: this.options.data.details?.(id) };
+  }
+
+  private cachedDetails(): RunDetailsSnapshot | undefined {
+    const readingId = this.reading?.watch.launch.id;
+    return this.drawerOpen && readingId !== undefined && this.detailsCache?.id === readingId
+      ? this.detailsCache.snapshot
+      : undefined;
+  }
+
   private openSelected(id: string | undefined, focusInspector: boolean): void {
-    this.cancelOpenTimer();
     this.searchInput.focused = false;
-    const next = nextFocusAfterOpen({
+    const next = keymap.nextFocusAfterOpen({
       focusInspector,
       layoutMode: this.layoutMode,
       paneFocus: this.paneFocus,
@@ -201,10 +181,16 @@ export class ObserverScreen extends VStack {
     this.layoutMode = next.layoutMode;
     this.paneFocus = next.paneFocus;
     if (id !== undefined) {
+      this.clearPendingOpen();
       this.selected = id;
       this.pendingRevealId = id;
       this.openNow(id);
       return;
+    }
+    if (focusInspector) {
+      this.flushPendingOpen();
+    } else {
+      this.clearPendingOpen();
     }
     this.reconcileVisibility();
     this.paint();
@@ -218,7 +204,7 @@ export class ObserverScreen extends VStack {
   }
 
   private scheduleOpen(id: string): void {
-    this.cancelOpenTimer();
+    this.clearPendingOpen();
     if (id.length === 0) {
       return;
     }
@@ -240,6 +226,7 @@ export class ObserverScreen extends VStack {
       tui: this.options.tui,
       hideThinking: this.hideThinking,
       initiallyPaused: this.layoutMode === "zoom-roster",
+      width: this.lastWidth,
       changed: () => {
         if (this.reading === reading) {
           this.paint();
@@ -251,14 +238,11 @@ export class ObserverScreen extends VStack {
         }
       },
     });
-    if (this.lastWidth > 0) {
-      reading.width = this.lastWidth;
-    }
     return reading;
   }
 
   private openNow(id: string): void {
-    this.cancelOpenTimer();
+    this.clearPendingOpen();
     if (id.length === 0) {
       return;
     }
@@ -271,12 +255,15 @@ export class ObserverScreen extends VStack {
     try {
       const watch = this.options.data.watch(id);
       const reading = this.saved.get(watch.launch.id) ?? this.createReading(watch);
-      cacheReading(this.saved, watch.launch.id, reading, MAX_SAVED_READINGS);
+      keymap.cacheReading(this.saved, watch.launch.id, reading, MAX_SAVED_READINGS);
       this.reading = reading;
       this.selected = watch.launch.id;
       this.failure = "";
       this.selectionFailure = "";
       this.reconcileVisibility();
+      if (this.drawerOpen) {
+        this.refreshDetailsCache();
+      }
     } catch (error) {
       this.selectionFailure = plainText(errorMessage(error));
     }
@@ -347,10 +334,16 @@ export class ObserverScreen extends VStack {
     if (reading === undefined) {
       return;
     }
+    const { id, rootId, sessionId } = reading.watch.launch;
+    if (
+      this.options.data.row(id)?.live !== true ||
+      this.connection.isActive({ rootId, sessionId })
+    ) {
+      return;
+    }
     try {
-      const id = reading.watch.launch.id;
       const watch = this.options.data.watch(id);
-      if (watch.identity !== undefined && this.options.data.row(id)?.live === true) {
+      if (watch.identity !== undefined) {
         this.connection.connect(watch.identity);
       }
     } catch {
@@ -400,12 +393,12 @@ export class ObserverScreen extends VStack {
 
   private snapshot(): string {
     const watchedId = this.reading?.watch.launch.id ?? this.selected;
-    return buildObservedSignature({
+    return keymap.buildObservedSignature({
       statusText: this.options.data.status(),
       checking: this.options.data.checking(),
       storeError: this.options.data.error(),
       rows: this.sourceRows(),
-      client: this.client,
+      client: this.connection.current,
       selected: this.selected,
       watchedId,
       failure: this.failure,
@@ -441,32 +434,21 @@ export class ObserverScreen extends VStack {
   }
 
   private apply(): boolean {
-    try {
-      return this.refreshReading();
-    } catch (error) {
-      this.failReading(this.reading?.watch.launch.id ?? "", error);
-      return true;
-    }
-  }
-
-  private refreshReading(): boolean {
     const reading = this.activeReading();
     if (reading === undefined) {
       return false;
     }
-    reading.observeScroll();
-    const client =
-      this.options.data.row(reading.watch.launch.id)?.live === true ? this.client : undefined;
-    if (!reading.following) {
-      reading.transcript.observe(client);
-      if (reading.transcript.hasNewerActivity(client)) {
-        reading.markPending();
-      }
-      return false;
+    try {
+      const live = this.options.data.row(reading.watch.launch.id)?.live === true;
+      return reading.syncClient(live ? this.connection.current : undefined);
+    } catch (error) {
+      this.failReading(reading.watch.launch.id, error);
+      return true;
     }
-    const applied = reading.transcript.sync(client);
-    reading.scroll.scrollToEnd();
-    return applied;
+  }
+
+  refreshActivity(): void {
+    this.schedule();
   }
 
   update(): void {
@@ -475,7 +457,7 @@ export class ObserverScreen extends VStack {
       this.reading === undefined && this.selectionFailure.length === 0 && visible.rows.length > 0;
     if (autoOpen) {
       if (!this.userSelectedTab && visible.orderedIds.length === 0) {
-        this.filterTab = chooseInitialTab(visible.rows);
+        this.filterTab = keymap.chooseInitialTab(visible.rows);
       }
       const next = this.visibleRoster(Date.now()).orderedIds[0];
       if (next !== undefined) {
@@ -483,17 +465,20 @@ export class ObserverScreen extends VStack {
       }
     }
     this.reconcileVisibility();
-    this.flush();
+    if (this.drawerOpen) {
+      this.refreshDetailsCache();
+    }
+    this.flush(this.drawerOpen);
   }
 
   private setFilterTab(next: ObserverFilter): void {
-    this.cancelOpenTimer();
+    this.clearPendingOpen();
     this.userSelectedTab = true;
     if (next !== this.filterTab) {
       this.pinnedSettledIds.clear();
       this.filterTab = next;
     }
-    const target = selectTabTarget(
+    const target = keymap.selectTabTarget(
       this.visibleRoster(Date.now()).orderedIds,
       this.reading?.watch.launch.id,
       this.selected,
@@ -506,7 +491,7 @@ export class ObserverScreen extends VStack {
   }
 
   private clearSearch(): void {
-    this.cancelOpenTimer();
+    this.clearPendingOpen();
     this.searchQuery = "";
     this.searchInput.setValue("");
     this.searchInput.focused = false;
@@ -520,7 +505,7 @@ export class ObserverScreen extends VStack {
     this.searchInput.handleInput(data);
     const nextQuery = this.searchInput.getValue();
     if (nextQuery !== this.searchQuery) {
-      this.cancelOpenTimer();
+      this.clearPendingOpen();
       this.searchQuery = nextQuery;
       const { orderedIds } = this.visibleRoster(Date.now());
       const first = orderedIds[0];
@@ -535,13 +520,17 @@ export class ObserverScreen extends VStack {
 
   private toggleThinking(): void {
     this.hideThinking = !this.hideThinking;
-    setHideThinkingAll(this.reading, this.saved, this.hideThinking);
+    keymap.setHideThinkingAll(this.reading, this.saved, this.hideThinking);
     this.paint();
   }
 
-  private closeDetails(): void {
+  private closeDetails(flushPending = false): void {
     this.drawerOpen = false;
-    this.paneFocus = nextFocusAfterCloseDetails(
+    this.detailsCache = undefined;
+    if (flushPending) {
+      this.flushPendingOpen();
+    }
+    this.paneFocus = keymap.nextFocusAfterCloseDetails(
       this.paneFocus,
       this.focusBeforeDetails,
       this.layoutMode,
@@ -550,7 +539,7 @@ export class ObserverScreen extends VStack {
   }
 
   private handleEscape(): void {
-    const outcome = resolveEscapeOutcome({
+    const outcome = keymap.resolveEscapeOutcome({
       drawerVisible: this.drawerOpen && this.view() === "visible",
       layoutMode: this.layoutMode,
       hasQuery: this.searchQuery.length > 0,
@@ -558,7 +547,7 @@ export class ObserverScreen extends VStack {
     if (outcome === "close-drawer") {
       this.closeDetails();
     } else if (outcome === "unzoom") {
-      this.cancelOpenTimer();
+      this.clearPendingOpen();
       this.layoutMode = "split";
       this.reconcileVisibility();
       this.paint();
@@ -570,6 +559,7 @@ export class ObserverScreen extends VStack {
   }
 
   private followLive(): void {
+    this.flushPendingOpen();
     if (this.reading === undefined) {
       return;
     }
@@ -584,10 +574,7 @@ export class ObserverScreen extends VStack {
     this.flush(true);
   }
 
-  private selectRosterId(id: string | undefined): void {
-    if (id === undefined) {
-      return;
-    }
+  private selectRosterId(id: string): void {
     this.selected = id;
     this.pendingRevealId = id;
     this.roster.reveal(id);
@@ -598,10 +585,10 @@ export class ObserverScreen extends VStack {
   private jumpNextAttention(): void {
     const now = Date.now();
     const visible = this.visibleRoster(now);
-    const plan = planAttentionJump({
+    const plan = keymap.planAttentionJump({
       rows: visible.rows,
       visibleOrderedIds: visible.orderedIds,
-      currentId: resolveAttentionCursor({
+      currentId: keymap.resolveAttentionCursor({
         lastAttentionTarget: this.lastAttentionTarget,
         selected: this.selected,
         watchedId: this.reading?.watch.launch.id,
@@ -622,7 +609,7 @@ export class ObserverScreen extends VStack {
       this.filterTab = plan.switchTab;
       this.userSelectedTab = true;
     }
-    const groupKey = findGroupKeyForRow(this.visibleRoster(now).groups, plan.nextId);
+    const groupKey = keymap.findGroupKeyForRow(this.visibleRoster(now).groups, plan.nextId);
     if (groupKey !== undefined) {
       this.collapsedGroups.delete(groupKey);
     }
@@ -630,29 +617,32 @@ export class ObserverScreen extends VStack {
     this.openSelected(plan.nextId, this.layoutMode === "zoom-roster");
   }
 
-  private applyModeChange(next: {
-    readonly layoutMode: LayoutMode;
-    readonly paneFocus: PaneFocus;
-  }): void {
-    this.cancelOpenTimer();
+  private applyModeChange(next: ModeState, flushPending = false): void {
     this.layoutMode = next.layoutMode;
     this.paneFocus = next.paneFocus;
+    if (flushPending) {
+      this.flushPendingOpen();
+    } else {
+      this.clearPendingOpen();
+    }
     this.reconcileVisibility();
     this.paint();
   }
 
   private toggleDetails(): void {
-    if (this.reading === undefined) {
+    if (this.drawerOpen) {
+      this.closeDetails(true);
       return;
     }
-    if (this.drawerOpen) {
-      this.closeDetails();
+    this.flushPendingOpen();
+    if (this.reading === undefined) {
       return;
     }
     if (this.paneFocus === "roster" || this.paneFocus === "inspector") {
       this.focusBeforeDetails = this.paneFocus;
     }
     this.drawerOpen = true;
+    this.refreshDetailsCache();
     if (this.layoutMode === "zoom-roster") {
       this.layoutMode = "split";
       this.reconcileVisibility();
@@ -661,19 +651,17 @@ export class ObserverScreen extends VStack {
     this.paint();
   }
 
-  private applyGlobalIntent(intent: GlobalIntent): void {
-    const actions: Readonly<
-      Record<
-        Exclude<GlobalIntent["kind"], "set-filter" | "feed-search" | "toggle-zoom">,
-        () => void
-      >
-    > = {
+  private applyGlobalIntent(intent: keymap.GlobalIntent): void {
+    const actions: Readonly<Record<SimpleGlobalKind, () => void>> = {
       escape: () => this.handleEscape(),
-      "cycle-filter": () => this.setFilterTab(nextFilterTab(this.filterTab)),
+      "cycle-filter": () => this.setFilterTab(keymap.nextFilterTab(this.filterTab)),
       "toggle-pane": () =>
-        this.applyModeChange(nextPaneAfterTab(this.layoutMode, this.paneFocus, this.drawerOpen)),
+        this.applyModeChange(
+          keymap.nextPaneAfterTab(this.layoutMode, this.paneFocus, this.drawerOpen),
+          true,
+        ),
       "open-search": () => {
-        this.cancelOpenTimer();
+        this.clearPendingOpen();
         this.paneFocus = "search";
         this.searchInput.focused = true;
         this.paint();
@@ -695,14 +683,15 @@ export class ObserverScreen extends VStack {
     } else if (intent.kind === "feed-search") {
       this.feedSearchInput(intent.data);
     } else if (intent.kind === "toggle-zoom") {
-      this.applyModeChange(nextStateAfterZoom(this.layoutMode, this.paneFocus, intent.preferred));
+      const next = keymap.nextStateAfterZoom(this.layoutMode, this.paneFocus, intent.preferred);
+      this.applyModeChange(next, next.layoutMode !== "zoom-roster");
     } else {
       actions[intent.kind]();
     }
   }
 
-  private applyRosterIntent(intent: RosterIntent): void {
-    const outcome = resolveRosterOutcome({
+  private applyRosterIntent(intent: keymap.RosterIntent): void {
+    const outcome = keymap.resolveRosterOutcome({
       intent,
       visible: this.visibleRoster(Date.now()),
       selected: this.selected,
@@ -721,7 +710,7 @@ export class ObserverScreen extends VStack {
     }
   }
 
-  private executeIntent(intent: ScreenIntent): void {
+  private executeIntent(intent: keymap.ScreenIntent): void {
     if (intent.scope === "global") {
       this.applyGlobalIntent(intent);
       return;
@@ -730,12 +719,13 @@ export class ObserverScreen extends VStack {
       this.applyRosterIntent(intent);
       return;
     }
+    this.flushPendingOpen();
     if (intent.scope === "details") {
-      runDetailsIntent(intent, this.detailsDrawer);
+      keymap.runDetailsIntent(intent, this.detailsDrawer);
       this.paint();
       return;
     }
-    const effect = runInspectorIntent(intent, this.reading, this.activeReading());
+    const effect = keymap.runInspectorIntent(intent, this.reading, this.activeReading());
     if (effect === "follow-live") {
       this.followLive();
     } else if (effect === "paint") {
@@ -746,7 +736,12 @@ export class ObserverScreen extends VStack {
   handleInput(data: string): void {
     const followFromRoster =
       this.drawerOpen && this.reading !== undefined && !this.reading.following;
-    const intent = resolveScreenInput(data, this.paneFocus, this.options.keys, followFromRoster);
+    const intent = keymap.resolveScreenInput(
+      data,
+      this.paneFocus,
+      this.options.keys,
+      followFromRoster,
+    );
     if (intent !== undefined) {
       this.executeIntent(intent);
     }
@@ -786,10 +781,10 @@ export class ObserverScreen extends VStack {
       detailsDrawer: this.detailsDrawer,
       reading: this.reading,
       storedRow,
-      client: this.client,
+      client: this.connection.current,
       connecting: this.connection.connecting,
       expandKey: keys.getKeys("app.tools.expand")[0] ?? "enter",
-      detailsSnapshot: (id) => data.details?.(id),
+      detailsSnapshot: this.cachedDetails(),
       onIntent: (intent) => this.executeIntent(intent),
       onOpenInspectorFromZoom: () => this.openSelected(undefined, true),
     });
@@ -833,7 +828,7 @@ export class ObserverScreen extends VStack {
 
   override handleMouse(event: TuiMouseEvent): ReturnType<Container["handleMouse"]> {
     const result =
-      this.frame !== undefined ? dispatchLayoutMouse(this, this.frame, event) : undefined;
+      this.frame !== undefined ? layout.dispatchLayoutMouse(this, this.frame, event) : undefined;
     if (this.activeReading()?.observeScroll() === true) {
       this.paint();
     }
@@ -842,8 +837,9 @@ export class ObserverScreen extends VStack {
 
   dispose(): void {
     this.closed = true;
-    this.cancelOpenTimer();
-    pauseAllReadings(this.reading, this.saved);
+    this.clearPendingOpen();
+    this.detailsCache = undefined;
+    keymap.pauseAllReadings(this.reading, this.saved);
     this.reading = undefined;
     this.reconcileVisibility();
     this.clearActiveTimers();

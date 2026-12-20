@@ -1,4 +1,4 @@
-import type { Component, Input } from "@earendil-works/pi-tui";
+import type { Component, Input, KeybindingsManager, TUI } from "@earendil-works/pi-tui";
 import { plainText } from "./journal-tail.ts";
 import {
   activityLabel,
@@ -36,6 +36,28 @@ import {
 } from "./observe-model.ts";
 import type { Reading } from "./observe-reading.ts";
 
+export interface ObserverData {
+  readonly inventory: () => ObserverRow[];
+  readonly allRows?: (() => ObserverRow[]) | undefined;
+  readonly totalCount?: (() => number) | undefined;
+  readonly checking: () => boolean;
+  readonly row: (id: string) => ObserverRow | undefined;
+  readonly status: () => string;
+  readonly error: () => string;
+  readonly watch: (id: string) => Watch;
+  readonly details?: ((id: string) => RunDetailsSnapshot | undefined) | undefined;
+}
+
+export interface ScreenOptions {
+  readonly data: ObserverData;
+  readonly tui: TUI;
+  readonly theme: ObserverTheme;
+  readonly keys: KeybindingsManager;
+  readonly done: () => void;
+  readonly selected?: string | undefined;
+  readonly hideThinking?: boolean | undefined;
+}
+
 export interface LiveClientMetadata {
   readonly provider: string | undefined;
   readonly model: string | undefined;
@@ -71,7 +93,7 @@ export interface WorkbenchScreenLayout {
   readonly client: ObservationClient | undefined;
   readonly connecting: boolean;
   readonly expandKey: string;
-  readonly detailsSnapshot: (id: string) => RunDetailsSnapshot | undefined;
+  readonly detailsSnapshot: RunDetailsSnapshot | undefined;
   readonly onIntent: (intent: ScreenIntent) => void;
   readonly onOpenInspectorFromZoom: () => void;
 }
@@ -201,13 +223,12 @@ function resolveRosterBodyHeight(options: WorkbenchScreenLayout, bodyHeight: num
 function appendDetailsDrawer(
   pane: InstanceType<typeof VStack>,
   options: WorkbenchScreenLayout,
-  displayId: string,
   paneHeight: number,
 ): void {
   if (!options.drawerOpen) {
     return;
   }
-  options.detailsDrawer.update(options.detailsSnapshot(displayId), options.now);
+  options.detailsDrawer.update(options.detailsSnapshot, options.now);
   const drawerHeight = Math.min(10, Math.max(4, Math.floor(paneHeight * 0.4)));
   pane.addChild(options.detailsDrawer, { basis: drawerHeight, maxSize: drawerHeight });
   const focused = options.paneFocus === "details";
@@ -270,7 +291,7 @@ function buildInspectorPane(
   if (banner !== undefined) {
     pane.addChild(banner, { basis: 1 });
   }
-  appendDetailsDrawer(pane, options, display.id, paneHeight);
+  appendDetailsDrawer(pane, options, paneHeight);
   pane.addChild(
     options.failure.length > 0
       ? new Text(options.theme.fg("error", options.failure), 0, 0)

@@ -148,11 +148,27 @@ export class ObservationChannel {
   get connecting(): boolean {
     return this.phase.kind === "connecting";
   }
+  private activeClient(): ObservationClient | undefined {
+    if (this.phase.kind === "connecting" && !this.phase.client.closed) {
+      return this.phase.client;
+    }
+    if (this.phase.kind === "current" && this.phase.client.connected) {
+      return this.phase.client;
+    }
+    return undefined;
+  }
+  isActive(target?: { readonly rootId: string; readonly sessionId: string }): boolean {
+    const active = this.activeClient();
+    if (active === undefined) {
+      return false;
+    }
+    return target === undefined || active.matchesSession(target.rootId, target.sessionId);
+  }
   private retain(client: ObservationClient | undefined): void {
     this.phase = client === undefined ? { kind: "empty" } : { kind: "current", client };
   }
   connect(identity: ObservationIdentity): void {
-    if (this.connecting || this.current?.connected === true) {
+    if (this.isActive()) {
       return;
     }
     const client = new ObservationClient(identity, "detail", () => {
@@ -257,6 +273,9 @@ export class ObservationClient {
   }
   get closed(): boolean {
     return this.phase === "closing" || this.phase === "closed";
+  }
+  matchesSession(rootId: string, sessionId: string): boolean {
+    return this.identity.rootId === rootId && this.identity.sessionId === sessionId;
   }
   private receive(value: unknown): void {
     if (this.closed) {

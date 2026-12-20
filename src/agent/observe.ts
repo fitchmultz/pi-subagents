@@ -8,12 +8,18 @@ import type * as ObserveScreenMod from "./observe-screen.ts";
 
 const STATUS_KEY = "agent-observer";
 
+interface ScreenHandle {
+  readonly close: () => void;
+  readonly refresh: () => void;
+  readonly activity: () => void;
+}
+
 export class Observer {
   private readonly ctx: ExtensionContext;
   private readonly owner: string;
   private readonly store: ObserverStore;
   /** The open overlay, or undefined while no screen reads this inventory. */
-  private screen?: { readonly close: () => void; readonly refresh: () => void } | undefined;
+  private screen?: ScreenHandle | undefined;
   private readonly loadScreen: () => Promise<typeof ObserveScreenMod>;
   private widgetCache?:
     | {
@@ -44,7 +50,7 @@ export class Observer {
       },
       onActivity: () => {
         this.widget();
-        this.screen?.refresh();
+        this.screen?.activity();
       },
     });
   }
@@ -150,7 +156,7 @@ export class Observer {
     this.screen?.close();
     this.store.setActivityLimit(16);
     this.scan();
-    let ownedHandle: { readonly close: () => void; readonly refresh: () => void } | undefined;
+    let ownedHandle: ScreenHandle | undefined;
     let disposeOwned: (() => void) | undefined;
     try {
       await ctx.ui.custom<boolean>(
@@ -174,7 +180,11 @@ export class Observer {
             selected: args.trim(),
             hideThinking: SettingsManager.create(ctx.cwd, getPiAgentDir()).getHideThinkingBlock(),
           });
-          const handle = { close: () => done(true), refresh: () => screen.update() };
+          const handle: ScreenHandle = {
+            close: () => done(true),
+            refresh: () => screen.update(),
+            activity: () => screen.refreshActivity(),
+          };
           ownedHandle = handle;
           this.screen = handle;
           const dispose = screen.dispose.bind(screen);

@@ -596,7 +596,7 @@ reading positions are retained in an LRU cache across child switches.
 Keybindings in `/agents` (displayed hints follow Pi's configured keys):
 
 - **Filter and search:** `Shift+Tab` cycles Active → Attention → All; `1`/`2`/`3`
-  jump directly to a tab; `/` or `Ctrl+F` opens live fuzzy search across names,
+  jump directly to a tab; `/` or `Ctrl+F` opens live multi-token search across names,
   IDs, status, model, thinking, pauses, errors, cwd, and prompt previews (`Enter`
   applies, `Esc` clears).
 - **Direct child switching:** `Up`/`Down` (`k`/`j`), `PgUp`/`PgDn`, and `Home`/`End`

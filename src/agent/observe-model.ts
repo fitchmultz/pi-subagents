@@ -87,9 +87,6 @@ export interface FilterAndGroupOptions {
   readonly pinnedSettledIds: ReadonlySet<string>;
   readonly query: string;
   readonly now: number;
-  readonly fuzzyMatch?:
-    | ((items: readonly ObserverRow[], query: string) => readonly ObserverRow[])
-    | undefined;
 }
 
 export interface TabCounts {
@@ -248,7 +245,6 @@ function classifyActiveRow(
 function groupActiveTab(
   rows: readonly ObserverRow[],
   pinnedSettledIds: ReadonlySet<string>,
-  preserveOrder: boolean,
 ): readonly ObserverGroup[] {
   const buckets: Readonly<Record<ActiveBucket, ObserverRow[]>> = {
     attention: [],
@@ -262,12 +258,10 @@ function groupActiveTab(
       buckets[bucket].push(row);
     }
   }
-  if (!preserveOrder) {
-    buckets.attention.sort(compareActiveAttention);
-    buckets.running.sort(compareNewest);
-    buckets["pinned-running"].sort(compareSettledNewest);
-    buckets.waiting.sort(compareNewest);
-  }
+  buckets.attention.sort(compareActiveAttention);
+  buckets.running.sort(compareNewest);
+  buckets["pinned-running"].sort(compareSettledNewest);
+  buckets.waiting.sort(compareNewest);
   const combinedRunning = [...buckets.running, ...buckets["pinned-running"]];
   const groups: ObserverGroup[] = [];
   if (buckets.attention.length > 0) {
@@ -287,10 +281,7 @@ function groupActiveTab(
   return groups;
 }
 
-function groupAttentionTab(
-  rows: readonly ObserverRow[],
-  preserveOrder: boolean,
-): readonly ObserverGroup[] {
+function groupAttentionTab(rows: readonly ObserverRow[]): readonly ObserverGroup[] {
   const buckets: {
     readonly paused: ObserverRow[];
     readonly unavailable: ObserverRow[];
@@ -333,7 +324,7 @@ function groupAttentionTab(
       key: spec.key,
       label: spec.label,
       attention: true,
-      rows: preserveOrder ? spec.rows : spec.rows.toSorted(spec.sort),
+      rows: spec.rows.toSorted(spec.sort),
     }));
 }
 
@@ -392,11 +383,7 @@ function dateBucketOrder(key: string): number {
   return key === "earlier" ? 3 : 2;
 }
 
-function groupAllTab(
-  rows: readonly ObserverRow[],
-  now: number,
-  preserveOrder: boolean,
-): readonly ObserverGroup[] {
+function groupAllTab(rows: readonly ObserverRow[], now: number): readonly ObserverGroup[] {
   const active: ObserverRow[] = [];
   const byDate = new Map<string, { readonly label: string; readonly rows: ObserverRow[] }>();
   const todayKey = localDateKey(now);
@@ -422,7 +409,7 @@ function groupAllTab(
       key: "active",
       label: "Active",
       ...(active.some(isAttentionRow) ? { attention: true } : {}),
-      rows: preserveOrder ? active : active.toSorted(compareAllActive),
+      rows: active.toSorted(compareAllActive),
     });
   }
 
@@ -435,7 +422,7 @@ function groupAllTab(
     groups.push({
       key,
       label: bucket.label,
-      rows: preserveOrder ? bucket.rows : bucket.rows.toSorted(compareSettledNewest),
+      rows: bucket.rows.toSorted(compareSettledNewest),
     });
   }
   return groups;
@@ -459,22 +446,14 @@ function selectTabCandidates(
 export function filterAndGroupRows(options: FilterAndGroupOptions): readonly ObserverGroup[] {
   const candidates = selectTabCandidates(options.rows, options.tab, options.pinnedSettledIds);
   const query = options.query.trim();
-  const hasQuery = query.length > 0;
-  let matched = candidates;
-  if (hasQuery) {
-    matched =
-      options.fuzzyMatch !== undefined
-        ? options.fuzzyMatch(candidates, query)
-        : defaultQueryMatch(candidates, query);
-  }
-  const preserveOrder = hasQuery && options.fuzzyMatch !== undefined;
+  const matched = query.length > 0 ? defaultQueryMatch(candidates, query) : candidates;
   switch (options.tab) {
     case "active":
-      return groupActiveTab(matched, options.pinnedSettledIds, preserveOrder);
+      return groupActiveTab(matched, options.pinnedSettledIds);
     case "attention":
-      return groupAttentionTab(matched, preserveOrder);
+      return groupAttentionTab(matched);
     case "all":
-      return groupAllTab(matched, options.now, preserveOrder);
+      return groupAllTab(matched, options.now);
   }
 }
 

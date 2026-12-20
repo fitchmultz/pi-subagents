@@ -323,7 +323,7 @@ async function openObserverScreen(owner: string, runId: string | undefined): Pro
       screen?.update();
       refreshProbe?.();
     },
-    onActivity: () => screen?.update(),
+    onActivity: () => screen?.refreshActivity(),
   });
   store.setActivityLimit(16);
   await store.scanNow();

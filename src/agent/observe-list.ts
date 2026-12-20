@@ -1,7 +1,13 @@
-import { stripVTControlCharacters } from "node:util";
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import { plainText } from "./journal-tail.ts";
-import { actionRow, Container, ScrollView, Text, visibleWidth } from "./observe-layout.ts";
+import {
+  actionRow,
+  Container,
+  ScrollView,
+  Text,
+  truncateToWidth,
+  visibleWidth,
+} from "./observe-layout.ts";
 import {
   conflictingModels,
   duplicateNames,
@@ -105,52 +111,13 @@ function collectPeerProviders(rows: readonly ObserverRow[]): ReadonlySet<string>
   return providers;
 }
 
-const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
-function truncatePlain(text: string, maxWidth: number): string {
-  if (maxWidth <= 0) {
-    return "";
-  }
-  if (visibleWidth(text) <= maxWidth) {
-    return text;
-  }
-  if (maxWidth === 1) {
-    return "…";
-  }
-  const target = maxWidth - 1;
-  let result = "";
-  let width = 0;
-  for (const { segment } of GRAPHEME_SEGMENTER.segment(text)) {
-    const segWidth = visibleWidth(segment);
-    if (width + segWidth > target) {
-      break;
-    }
-    result += segment;
-    width += segWidth;
-  }
-  return `${result}…`;
-}
-
-function fitStyledLine(text: string, width: number, pad: boolean): string {
-  if (width <= 0) {
-    return "";
-  }
-  const actual = visibleWidth(text);
-  const fitted = actual > width ? truncatePlain(stripVTControlCharacters(text), width) : text;
-  if (!pad) {
-    return fitted;
-  }
-  const padding = Math.max(0, width - visibleWidth(fitted));
-  return padding > 0 ? `${fitted}${" ".repeat(padding)}` : fitted;
-}
-
 function styleSelectedLine(
   theme: ObserverTheme,
   text: string,
   width: number,
   selected: boolean,
 ): string {
-  const fitted = fitStyledLine(text, width, selected);
+  const fitted = truncateToWidth(text, width, "…", selected);
   return selected ? theme.bg("selectedBg", fitted) : fitted;
 }
 
@@ -206,7 +173,7 @@ function identitySegment(ctx: RowRenderContext, maxWidth: number): Segment {
   const suffixWidth = suffix.length > 0 ? visibleWidth(suffix) : 0;
   const keepSuffix = suffixWidth > 0 && maxWidth >= suffixWidth + 4;
   const nameBudget = keepSuffix ? maxWidth - suffixWidth : maxWidth;
-  const shownName = truncatePlain(row.name, nameBudget);
+  const shownName = truncateToWidth(row.name, nameBudget, "…");
   const styledName = emphasize ? theme.bold(shownName) : shownName;
   const text = keepSuffix ? `${styledName}${theme.fg("dim", suffix)}` : styledName;
   return makeSegment(text);
@@ -239,14 +206,14 @@ function secondaryStatusText(row: ObserverRow, includeFallback: boolean): string
 
 function joinWithGap(left: string, right: Segment, width: number): string {
   if (right.width === 0) {
-    return fitStyledLine(left, width, false);
+    return truncateToWidth(left, width, "…");
   }
   const leftWidth = visibleWidth(left);
   const gap = width - leftWidth - right.width;
   if (gap >= 1) {
     return `${left}${" ".repeat(gap)}${right.text}`;
   }
-  return `${fitStyledLine(left, Math.max(0, width - right.width - 1), false)} ${right.text}`;
+  return `${truncateToWidth(left, Math.max(0, width - right.width - 1), "…")} ${right.text}`;
 }
 
 function formatFlags(row: ObserverRow): string {
@@ -302,7 +269,7 @@ class SegmentPacker {
     if (available < minRoom) {
       return;
     }
-    const seg = makeSegment(style(truncatePlain(text, available)));
+    const seg = makeSegment(style(truncateToWidth(text, available, "…")));
     this.parts.push(seg.text);
     this.used += this.parts.length === 1 ? seg.width : this.sepWidth + seg.width;
   }
@@ -546,7 +513,7 @@ class GroupHeaderComponent {
     const indicator = this.collapsed ? "▸" : "▾";
     const text = `${indicator} ${this.group.label} (${this.group.rows.length})`;
     const color: ThemeColor = this.group.attention === true ? "warning" : "muted";
-    return [this.theme.bold(this.theme.fg(color, truncatePlain(text, width)))];
+    return [this.theme.bold(this.theme.fg(color, truncateToWidth(text, width, "…")))];
   }
   invalidate(): void {
     // Purely derived from constructor props.

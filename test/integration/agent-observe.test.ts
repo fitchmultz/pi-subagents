@@ -2622,13 +2622,13 @@ async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
   );
   terminal.click(screen, "▸ Active");
   await until(() => shown().includes("▾ Active"), "re-expanding Active group on All", shown);
-  // Live `/` fuzzy search + truthful settled terminal strips (Completed, Failed, Cancelled).
+  // Live `/` multi-token search + truthful settled terminal strips (Completed, Failed, Cancelled).
   terminal.send("/");
-  await until(() => shown().includes("enter apply"), "/ opens inline fuzzy search", shown);
+  await until(() => shown().includes("enter apply"), "/ opens inline live search", shown);
   terminal.send("done");
   await until(
     () => shown().includes("done-run") && !shown().includes("worker-01"),
-    "live fuzzy search narrows roster to done-run",
+    "live search narrows roster to done-run",
     shown,
   );
   terminal.send("\r");

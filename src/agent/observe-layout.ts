@@ -32,7 +32,6 @@ export const {
   Box,
   Container,
   decodePrintableKey,
-  fuzzyFilter,
   HStack,
   Input,
   Key,

@@ -5,9 +5,11 @@ import * as net from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import * as tui from "@earendil-works/pi-tui";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { DetailsDrawer } from "../../src/agent/observe-details.ts";
+import { initTheme } from "../../src/agent/observe-layout.ts";
 import { RosterList } from "../../src/agent/observe-list.ts";
 import {
   breakpointOf,
@@ -23,7 +25,6 @@ import {
   formatModelForBudget,
   formatModelLabel,
   formatThinkingBadge,
-  rowSearchText,
   shortenCwd,
   statusGlyph,
   tabCounts,
@@ -33,6 +34,7 @@ import {
   type ObserverTheme,
   type RunDetailsSnapshot,
 } from "../../src/agent/observe-model.ts";
+import { ObserverScreen, type ObserverData } from "../../src/agent/observe-screen.ts";
 import { ObserverStore } from "../../src/agent/observe-store.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
@@ -57,7 +59,7 @@ function row(
 function groups(
   rows: readonly ObserverRow[],
   tab: ObserverFilter,
-  options: Partial<Pick<FilterAndGroupOptions, "query" | "fuzzyMatch" | "pinnedSettledIds">> = {},
+  options: Partial<Pick<FilterAndGroupOptions, "query" | "pinnedSettledIds">> = {},
 ) {
   return filterAndGroupRows({
     rows,
@@ -304,22 +306,6 @@ nodeTest(
     );
   },
 );
-
-nodeTest("Pi fuzzy matches keep relevance order within the selected tab", () => {
-  const rows = [
-    row("new", "running", { name: "Revisit contracts", createdAt: 20 }),
-    row("old", "running", { name: "Rvct", createdAt: 10 }),
-    row("other"),
-    row("settled", "completed", { name: "Rvct" }),
-  ];
-  assert.deepEqual(
-    groups(rows, "active", {
-      query: "rvct",
-      fuzzyMatch: (items, query) => tui.fuzzyFilter([...items], query, rowSearchText),
-    }),
-    [["Running", "old", "new"]],
-  );
-});
 
 nodeTest("duplicate names and cross-provider model collisions are independent", () => {
   const local = row("one", "running", { name: "Audit", provider: "local", model: "local/alpha" });
@@ -978,3 +964,390 @@ nodeTest("packed hints skip oversized actions and hit only the displayed termina
   mouse(target, "click", 0, 10, 0, "right");
   assert.deepEqual(actions, []);
 });
+
+nodeTest("RosterList truncation preserves ANSI foreground colors and pads selected rows", () => {
+  const ansiTheme: ObserverTheme = {
+    fg: (color, text) => {
+      if (color === "warning") {
+        return `\x1b[33m${text}\x1b[39m`;
+      }
+      return color === "accent" ? `\x1b[36m${text}\x1b[39m` : `\x1b[90m${text}\x1b[39m`;
+    },
+    bg: (_color, text) => `\x1b[48;5;238m${text}\x1b[49m`,
+    bold: (text) => `\x1b[1m${text}\x1b[22m`,
+    italic: (text) => `\x1b[3m${text}\x1b[23m`,
+    inverse: (text) => `\x1b[7m${text}\x1b[27m`,
+  };
+  const roster = new RosterList({
+    theme: ansiTheme,
+    onSelect: () => undefined,
+    onFocusInspector: () => undefined,
+    onToggleGroup: () => undefined,
+  });
+  const rows = [
+    row("sel", "running", { name: "very-long-selected-worker-name" }),
+    row("unsel", "running", { name: "very-long-unselected-worker-name" }),
+  ];
+  roster.update({
+    groups: [{ key: "running", label: "Running", rows }],
+    selected: "sel",
+    collapsedGroups: new Set(),
+    focused: true,
+    checking: false,
+    loadedCount: rows.length,
+    totalCount: rows.length,
+    now,
+    breakpoint: "narrow",
+    zoomed: false,
+    bodyHeight: 10,
+    emptyMessage: "Empty",
+  });
+  const lines = roster.render(12);
+  assert.equal(lines.length, 2, "single non-attention group in narrow peek mode omits header");
+  const selectedLine = lines[0] ?? "";
+  const unselectedLine = lines[1] ?? "";
+  assert.equal(tui.visibleWidth(selectedLine), 12);
+  assert.equal(tui.visibleWidth(unselectedLine), 12);
+  assert.ok(tui.stripTerminalSequences(selectedLine).includes("…"));
+  assert.ok(tui.stripTerminalSequences(unselectedLine).includes("…"));
+  assert.ok(selectedLine.includes("\x1b[48;5;238m"), "selected truncated row keeps selectedBg");
+  assert.ok(selectedLine.includes("\x1b[36m"), "selected truncated row keeps accent ANSI color");
+  assert.ok(selectedLine.includes("\x1b[33m"), "selected truncated row keeps status ANSI color");
+  assert.ok(selectedLine.includes("\x1b[1m"), "selected truncated row keeps bold ANSI style");
+  assert.ok(
+    unselectedLine.includes("\x1b[33m"),
+    "unselected truncated row keeps status ANSI color",
+  );
+  assert.ok(unselectedLine.includes("\x1b[1m"), "unselected truncated row keeps bold ANSI style");
+});
+
+class VirtualTerminal extends tui.ProcessTerminal {
+  readonly width: number;
+  readonly height: number;
+  constructor(width = 120, height = 24) {
+    super();
+    this.width = width;
+    this.height = height;
+  }
+  override get columns(): number {
+    return this.width;
+  }
+  override get rows(): number {
+    return this.height;
+  }
+  override start(): void {
+    // Headless test terminal.
+  }
+  override stop(): void {
+    // Headless test terminal.
+  }
+  override write(): void {
+    // Headless test terminal.
+  }
+}
+
+function writeSessionJournal(dir: string, id: string, text: string): void {
+  const file = path.join(dir, "session.jsonl");
+  const records = [
+    JSON.stringify({ type: "session", id: `session-${id}`, version: 3 }),
+    JSON.stringify({
+      type: "message",
+      id: `m-${id}`,
+      parentId: null,
+      message: { role: "assistant", content: [{ type: "text", text }], timestamp: now },
+    }),
+  ];
+  fs.writeFileSync(file, `${records.join("\n")}\n`);
+}
+
+function saveSettledRun(base: string, id: string, createdAt: number, text: string): string {
+  const dir = saveRun(base, id, createdAt);
+  writeSessionJournal(dir, id, text);
+  write(path.join(dir, "result.json"), {
+    id,
+    owner: "parent",
+    status: "completed",
+    endedAt: createdAt + 1000,
+    telemetry: { turns: 2, compactions: 1, costUsd: 0.12 },
+  });
+  return dir;
+}
+
+async function waitUntil(check: () => boolean, label: string, timeoutMs = 4000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) {
+      return;
+    }
+    await delay(15);
+  }
+  assert.fail(`Timed out waiting for: ${label}`);
+}
+
+function mountScreen(
+  t: TestContext,
+  store: ObserverStore,
+  options: { readonly selected?: string | undefined; readonly width?: number | undefined } = {},
+) {
+  initTheme("dark", false);
+  const watchCalls: string[] = [];
+  const detailsCalls: string[] = [];
+  const width = options.width ?? 120;
+  const terminal = new VirtualTerminal(width, 24);
+  const hostTui = new tui.TuiAltScreen(terminal, false);
+  hostTui.requestRender = () => undefined;
+  const keys = new tui.KeybindingsManager({
+    ...tui.TUI_KEYBINDINGS,
+    "app.session.togglePath": { defaultKeys: "ctrl+p" },
+    "app.tools.expand": { defaultKeys: "ctrl+o" },
+    "app.thinking.toggle": { defaultKeys: "ctrl+t" },
+  });
+  const data: ObserverData = {
+    inventory: () => store.inventory(),
+    allRows: () => store.allRows(),
+    totalCount: () => store.totalCount(),
+    checking: () => store.checking(),
+    row: (id) => store.row(id),
+    status: () => store.status(),
+    error: () => store.error(),
+    watch: (id) => {
+      watchCalls.push(id);
+      return store.watch(id);
+    },
+    details: (id) => {
+      detailsCalls.push(id);
+      return store.details(id);
+    },
+  };
+  const screen = new ObserverScreen({
+    data,
+    tui: hostTui,
+    theme: plainTheme,
+    keys,
+    done: () => undefined,
+    selected: options.selected,
+  });
+  t.after(() => screen.dispose());
+  const renderText = () => screen.render(width).map(tui.stripTerminalSequences).join("\n");
+  return {
+    screen,
+    watchCalls,
+    detailsCalls,
+    renderText,
+  };
+}
+
+nodeTest(
+  "ObserverScreen caches Details drawer snapshots across scrolls and repaints, refreshing only on open, switch, and update",
+  { timeout: 5000 },
+  async (t) => {
+    const { base, store } = fixture(t);
+    saveSettledRun(base, "run-a", 200, "TRANSCRIPT_ALPHA");
+    saveSettledRun(base, "run-b", 100, "TRANSCRIPT_BETA");
+    await store.scanNow();
+
+    const mounted = mountScreen(t, store);
+    await waitUntil(() => mounted.renderText().includes("TRANSCRIPT_ALPHA"), "initial run-a loads");
+    assert.deepEqual(mounted.detailsCalls, []);
+
+    mounted.screen.handleInput("i");
+    assert.ok(mounted.renderText().includes("Identity & Lineage"));
+    assert.deepEqual(mounted.detailsCalls, ["run-a"]);
+
+    for (const key of ["j", "j", "\x1b[6~", "\x1b[5~", "g"]) {
+      mounted.screen.handleInput(key);
+      mounted.renderText();
+    }
+    mounted.screen.refreshActivity();
+    mounted.renderText();
+    assert.deepEqual(
+      mounted.detailsCalls,
+      ["run-a"],
+      "scrolling Details drawer or activity repaints never re-invokes data.details()",
+    );
+
+    mounted.screen.handleInput("\t");
+    mounted.screen.handleInput("\t");
+    mounted.screen.handleInput("\x1b[B");
+    mounted.screen.handleInput("\r");
+    await waitUntil(() => mounted.renderText().includes("TRANSCRIPT_BETA"), "switched to run-b");
+    assert.deepEqual(mounted.detailsCalls, ["run-a", "run-b"]);
+
+    mounted.screen.update();
+    assert.deepEqual(mounted.detailsCalls, ["run-a", "run-b", "run-b"]);
+
+    mounted.screen.handleInput("i");
+    mounted.screen.update();
+    mounted.renderText();
+    assert.deepEqual(
+      mounted.detailsCalls,
+      ["run-a", "run-b", "run-b"],
+      "closing Details clears cache and stops reloading on update()",
+    );
+
+    mounted.screen.handleInput("i");
+    assert.deepEqual(mounted.detailsCalls, ["run-a", "run-b", "run-b", "run-b"]);
+  },
+);
+
+nodeTest(
+  "ObserverScreen flushes pending debounced child switches on immediate Tab and Details, but cancels on tab switch or search",
+  { timeout: 5000 },
+  async (t) => {
+    const { base, store } = fixture(t);
+    saveSettledRun(base, "run-1", 400, "MARKER_ONE");
+    saveSettledRun(base, "run-2", 300, "MARKER_TWO");
+    saveSettledRun(base, "run-3", 200, "MARKER_THREE");
+    saveSettledRun(base, "run-4", 100, "MARKER_FOUR");
+    await store.scanNow();
+
+    const mounted = mountScreen(t, store);
+    await waitUntil(() => mounted.renderText().includes("MARKER_ONE"), "run-1 rendered");
+    mounted.watchCalls.length = 0;
+
+    // Down to uncached run-2 -> immediate Tab (<100ms) commits run-2 and focuses its inspector.
+    mounted.screen.handleInput("\x1b[B");
+    assert.deepEqual(mounted.watchCalls, [], "uncached Down waits for scrub debounce");
+    mounted.screen.handleInput("\t");
+    assert.deepEqual(mounted.watchCalls, ["run-2"], "immediate Tab commits pending child switch");
+    await waitUntil(
+      () =>
+        mounted.renderText().includes("MARKER_TWO") && mounted.renderText().includes("tab list"),
+      "inspector focuses newly selected run-2 transcript",
+    );
+
+    // Return to roster, Down to uncached run-3 -> immediate i opens run-3 and loads its details.
+    mounted.screen.handleInput("\t");
+    mounted.watchCalls.length = 0;
+    mounted.detailsCalls.length = 0;
+    mounted.screen.handleInput("\x1b[B");
+    assert.deepEqual(mounted.watchCalls, []);
+    mounted.screen.handleInput("i");
+    assert.deepEqual(mounted.watchCalls, ["run-3"]);
+    assert.deepEqual(mounted.detailsCalls, ["run-3"]);
+    await waitUntil(
+      () =>
+        mounted.renderText().includes("MARKER_THREE") &&
+        mounted.renderText().includes("Identity & Lineage"),
+      "immediate i commits pending run-3 and opens its Details drawer",
+    );
+
+    // Close details, return to roster, Down to uncached run-4 -> Shift+Tab cancels pending open.
+    mounted.screen.handleInput("\x1b");
+    mounted.screen.handleInput("\t");
+    mounted.watchCalls.length = 0;
+    mounted.screen.handleInput("\x1b[B");
+    mounted.screen.handleInput("\x1b[Z");
+    await delay(140);
+    assert.deepEqual(mounted.watchCalls, [], "tab switch cancels pending open without opening");
+
+    // Back to All tab on cached run-3, Down to uncached run-4 -> / cancels pending open.
+    mounted.screen.handleInput("3");
+    mounted.screen.handleInput("\x1b[B");
+    mounted.screen.handleInput("/");
+    await delay(140);
+    assert.deepEqual(mounted.watchCalls, [], "opening search cancels pending open without opening");
+  },
+);
+
+nodeTest(
+  "ObserverScreen.refreshActivity coalesces repaints and connect skips watch() for settled or active live runs, reconnecting after disconnect",
+  { timeout: 5000 },
+  async (t) => {
+    const { base, store } = fixture(t);
+    const previous = process.env.PI_INTERCOM_RUNTIME_DIR;
+    process.env.PI_INTERCOM_RUNTIME_DIR = path.join(base, "ic");
+    t.after(() => {
+      if (previous === undefined) {
+        delete process.env.PI_INTERCOM_RUNTIME_DIR;
+      } else {
+        process.env.PI_INTERCOM_RUNTIME_DIR = previous;
+      }
+    });
+
+    saveSettledRun(base, "settled-run", 100, "SETTLED_BODY");
+    const liveDir = saveActor(base, "live-run", 200);
+    writeSessionJournal(liveDir, "live-run", "LIVE_BODY");
+
+    const socketPath = preparePrivateSocketPath(agentObservationSocketPath("live-run"));
+    const sockets: net.Socket[] = [];
+    const server = net.createServer((socket) => {
+      socket.resume();
+      sockets.push(socket);
+    });
+    t.after(() => {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      server.close();
+    });
+    server.listen(socketPath);
+    await once(server, "listening");
+    fs.chmodSync(socketPath, 0o600);
+
+    await store.scanNow();
+
+    // Settled run: connect() never calls watch() on render, update, or refreshActivity.
+    const settled = mountScreen(t, store, { selected: "settled-run" });
+    await waitUntil(
+      () => settled.renderText().includes("SETTLED_BODY"),
+      "settled transcript loads",
+    );
+    settled.watchCalls.length = 0;
+    settled.renderText();
+    settled.screen.update();
+    settled.screen.refreshActivity();
+    settled.renderText();
+    assert.deepEqual(settled.watchCalls, [], "settled run never triggers watch() in connect()");
+
+    // Live run: skips watch() while connecting and while connected; reconnects after disconnect.
+    const live = mountScreen(t, store, { selected: "live-run" });
+    await waitUntil(() => sockets.length === 1, "live detail client connects");
+    const firstSocket = sockets[0];
+    assert.ok(firstSocket !== undefined);
+
+    // Still connecting (awaiting baseline snapshot): connect() must not re-call watch().
+    live.watchCalls.length = 0;
+    live.renderText();
+    live.screen.update();
+    assert.deepEqual(live.watchCalls, [], "connecting live run skips duplicate watch() calls");
+
+    writeMessage(firstSocket, {
+      t: "snapshot",
+      v: 1,
+      generation: "live-run",
+      rootId: "live-run",
+      sessionId: "session-live-run",
+      seq: 0,
+      leafId: null,
+      activity: { phase: "Working", tools: ["read"] },
+    });
+    await waitUntil(() => live.renderText().includes("Working · read"), "live baseline applied");
+
+    live.watchCalls.length = 0;
+    live.detailsCalls.length = 0;
+    live.screen.refreshActivity();
+    live.screen.refreshActivity();
+    live.screen.refreshActivity();
+    assert.deepEqual(live.watchCalls, [], "refreshActivity does not invoke watch()");
+    assert.deepEqual(live.detailsCalls, [], "refreshActivity does not invoke details()");
+    live.renderText();
+    live.screen.update();
+    assert.deepEqual(live.watchCalls, [], "connected live run skips duplicate watch() calls");
+
+    // Disconnect the actor socket: next update()/render() calls watch() once and reconnects.
+    live.watchCalls.length = 0;
+    const disconnected = once(firstSocket, "close");
+    firstSocket.destroy();
+    await disconnected;
+    await waitUntil(() => {
+      live.screen.update();
+      return sockets.length === 2;
+    }, "live detail client reconnects after disconnect");
+    assert.deepEqual(live.watchCalls, ["live-run"]);
+    live.watchCalls.length = 0;
+    live.renderText();
+    live.screen.update();
+    assert.deepEqual(live.watchCalls, [], "reconnecting live client skips duplicate watch() calls");
+  },
+);

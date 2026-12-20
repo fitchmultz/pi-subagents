@@ -1,5 +1,5 @@
 import type { TUI } from "@earendil-works/pi-tui";
-import type { Watch } from "./observe-client.ts";
+import type { ObservationClient, Watch } from "./observe-client.ts";
 import { ObserverTranscript, type EntryAnchor } from "./observe-transcript.ts";
 import { ScrollView } from "./observe-layout.ts";
 import { breakpointOf } from "./observe-model.ts";
@@ -22,12 +22,16 @@ export class Reading {
       tui: TUI;
       hideThinking: boolean;
       initiallyPaused?: boolean | undefined;
+      width?: number | undefined;
       changed: (kind: "history" | "content") => void;
       loaded: () => void;
     },
   ) {
     this.watch = watch;
     this.changed = options.changed;
+    if (options.width !== undefined && options.width > 0) {
+      this.width = options.width;
+    }
     const { sessionFile: file, sessionId, cwd } = watch.launch;
     this.transcript = new ObserverTranscript({
       ...options,
@@ -97,6 +101,19 @@ export class Reading {
       return true;
     }
     return false;
+  }
+  syncClient(client: ObservationClient | undefined): boolean {
+    this.observeScroll();
+    if (!this.following) {
+      this.transcript.observe(client);
+      if (this.transcript.hasNewerActivity(client)) {
+        this.markPending();
+      }
+      return false;
+    }
+    const applied = this.transcript.sync(client);
+    this.scroll.scrollToEnd();
+    return applied;
   }
   markPending(): void {
     if (this.position.kind === "frozen") {
