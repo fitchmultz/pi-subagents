@@ -101,10 +101,7 @@ export interface WorkbenchScreenLayout {
 const EMPTY_PINNED: ReadonlySet<string> = new Set();
 
 function splitDividerLabel(paneFocus: PaneFocus): string {
-  if (paneFocus === "details") {
-    return "Details";
-  }
-  return paneFocus === "inspector" ? "Inspector" : "Roster";
+  return paneFocus === "details" ? "Details" : "Inspector";
 }
 
 function nonEmpty(value: string | undefined): string | undefined {
@@ -353,7 +350,7 @@ function appendSplitBody(
     buildHorizontalDivider({
       theme: options.theme,
       label: splitDividerLabel(options.paneFocus),
-      focused: true,
+      focused: options.paneFocus === "inspector" || options.paneFocus === "details",
     }),
     { basis: 1, shrink: 0 },
   );

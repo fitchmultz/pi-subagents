@@ -111,6 +111,8 @@ function collectPeerProviders(rows: readonly ObserverRow[]): ReadonlySet<string>
   return providers;
 }
 
+const BG_RESET_SPLIT_RE = /(\u001b\[(?:0|49)?m)/u;
+
 function styleSelectedLine(
   theme: ObserverTheme,
   text: string,
@@ -118,7 +120,15 @@ function styleSelectedLine(
   selected: boolean,
 ): string {
   const fitted = truncateToWidth(text, width, "…", selected);
-  return selected ? theme.bg("selectedBg", fitted) : fitted;
+  if (!selected) {
+    return fitted;
+  }
+  return fitted
+    .split(BG_RESET_SPLIT_RE)
+    .map((part, index) =>
+      index % 2 === 0 && part.length > 0 ? theme.bg("selectedBg", part) : part,
+    )
+    .join("");
 }
 
 function makeSegment(text: string): Segment {
@@ -352,7 +362,7 @@ function renderTwoLine(ctx: RowRenderContext): readonly string[] {
   pushUrgentStatus(packer, ctx, modelReserve + badgeReserve);
   pushModelForBudget(packer, ctx, {
     compact: false,
-    forceProvider: true,
+    forceProvider: ctx.conflictModel,
     reserveAfter: badgeReserve,
   });
   if (badge !== undefined) {
@@ -555,7 +565,7 @@ export class RosterList extends ScrollView {
       follow: "none",
       primary: false,
       overscroll: "contain",
-      scrollbar: "always",
+      scrollbar: "auto",
       scrollbarTrackStyle: (text) => options.theme.fg("scrollbarTrack", text),
       scrollbarThumbStyle: (text) => options.theme.fg("scrollbarThumb", text),
     });

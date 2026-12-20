@@ -189,10 +189,15 @@ export default function fixture(pi) {
           pi.sendMessage({customType: "tail", content: "Kept after compaction", display: false});
           // This entry has no model messages, so keeping only it resets the hosted window.
           if (file === "reset") pi.appendEntry("reset", {});
+          const publishDone = (text) => {
+            const tmp = file + "-done.tmp";
+            fs.writeFileSync(tmp, text);
+            fs.renameSync(tmp, file + "-done");
+          };
           ctx.compact({
             customInstructions: file,
-            onComplete: () => fs.writeFileSync(file + "-done", "ok"),
-            onError: error => fs.writeFileSync(file + "-done", error.message),
+            onComplete: () => publishDone("ok"),
+            onError: error => publishDone(error.message || "error"),
           });
         }
         if (file === "switch" && fs.existsSync(file)) {

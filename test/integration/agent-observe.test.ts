@@ -282,7 +282,7 @@ async function resizeLiveReading(options: {
     () =>
       visible().includes("watch-child") &&
       visible().includes("CHILD_TEXT_LIVE") &&
-      visible().includes("Roster"),
+      visible().includes("Inspector"),
     "medium width keeps roster and live reading mounted simultaneously",
     visible,
   );
@@ -1756,7 +1756,7 @@ nodeTest(
       "Active tab shows active runs only",
       shown,
     );
-    const activeRoster = shown().split("── Roster ──")[0] ?? shown();
+    const activeRoster = shown().split("── Inspector ──")[0] ?? shown();
     assert.doesNotMatch(activeRoster, /completed-\d/, "completed rows stay out of the Active tab");
     terminal.send("\x1b");
     await loading;
@@ -2448,8 +2448,8 @@ async function verifyResponsiveAndCycling(fx: WorkbenchFixture): Promise<void> {
   const { terminal, shown, lines } = fx;
   for (const [width, height, expectedDivider] of [
     [150, 32, "│"],
-    [94, 32, "── Roster ──"],
-    [58, 32, "── Roster ──"],
+    [94, 32, "── Inspector ──"],
+    [58, 32, "── Inspector ──"],
   ] as const) {
     terminal.setSize(width, height);
     await until(

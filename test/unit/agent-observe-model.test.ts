@@ -8,6 +8,7 @@ import { test as nodeTest, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import * as tui from "@earendil-works/pi-tui";
 import type { Launch } from "../../src/agent/contracts.ts";
+import { Card } from "../../src/agent/observe-card.ts";
 import { DetailsDrawer } from "../../src/agent/observe-details.ts";
 import { initTheme } from "../../src/agent/observe-layout.ts";
 import { RosterList } from "../../src/agent/observe-list.ts";
@@ -263,6 +264,22 @@ nodeTest(
       provider: "chatgpt-rotate",
       model: "gpt-6.3-astra",
     });
+    const neon = row("neon", "running", {
+      provider: "google",
+      model: "gemini-4-neon",
+    });
+    assert.equal(
+      formatModelForBudget(neon, { maxWidth: 20, compact: false, forceProvider: false }),
+      "google/gemini-4-neon",
+    );
+    assert.equal(
+      formatModelForBudget(neon, { maxWidth: 17, compact: false, forceProvider: false }),
+      "gemini-4-neon",
+    );
+    assert.equal(
+      formatModelForBudget(gateway, { maxWidth: 18, compact: false, forceProvider: true }),
+      "clo…/gpt-6.3-astra",
+    );
     assert.equal(
       formatModelForBudget(gateway, { maxWidth: 18, compact: true, forceProvider: false }),
       "gpt-6.3-astra",
@@ -1020,6 +1037,186 @@ nodeTest("RosterList truncation preserves ANSI foreground colors and pads select
   );
   assert.ok(unselectedLine.includes("\x1b[1m"), "unselected truncated row keeps bold ANSI style");
 });
+
+nodeTest(
+  "RosterList re-applies selectedBg after truncation resets so the rest of the selected row stays highlighted",
+  () => {
+    const bgOpen = "\u001b[48;5;238m";
+    const bgClose = "\u001b[49m";
+    const ansiTheme: ObserverTheme = {
+      fg: (color, text) => {
+        if (color === "accent") {
+          return `\u001b[38;2;0;128;255m${text}\u001b[39m`;
+        }
+        if (color === "warning") {
+          return `\u001b[38;5;49m${text}\u001b[39m`;
+        }
+        return `\u001b[90m${text}\u001b[39m`;
+      },
+      bg: (_color, text) => `${bgOpen}${text}${bgClose}`,
+      bold: (text) => `\u001b[1m${text}\u001b[22m`,
+      italic: (text) => `\u001b[3m${text}\u001b[23m`,
+      inverse: (text) => `\u001b[7m${text}\u001b[27m`,
+    };
+    const roster = new RosterList({
+      theme: ansiTheme,
+      onSelect: () => undefined,
+      onFocusInspector: () => undefined,
+      onToggleGroup: () => undefined,
+    });
+    const rows = [
+      row("sel", "running", {
+        name: "parity-mesh-batch-worker-very-long-name",
+        turns: 4,
+        costUsd: 0.12,
+      }),
+    ];
+    roster.update({
+      groups: [{ key: "running", label: "Running", rows }],
+      selected: "sel",
+      collapsedGroups: new Set(),
+      focused: true,
+      checking: false,
+      loadedCount: rows.length,
+      totalCount: rows.length,
+      now,
+      breakpoint: "wide",
+      zoomed: false,
+      bodyHeight: 24,
+      emptyMessage: "Empty",
+    });
+    const lines = roster.render(34);
+    const selectedLine = lines[1] ?? "";
+    const plain = tui.stripTerminalSequences(selectedLine);
+    assert.equal(tui.visibleWidth(selectedLine), 34);
+    assert.ok(plain.includes("parity-mesh-"), `expected truncated name in "${plain}"`);
+    assert.ok(plain.includes("…"), `expected ellipsis in "${plain}"`);
+    assert.ok(plain.includes("1m"), `expected right-side age metric in "${plain}"`);
+    assert.ok(selectedLine.includes("\u001b[0m"), "truncated segment emits SGR reset inside row");
+    let bgActive = false;
+    let visibleOutsideBg = 0;
+    const tokenRe = /\u001b\[[0-9;]*m|[^\u001b]+/gu;
+    for (const [token] of selectedLine.matchAll(tokenRe)) {
+      if (token === bgOpen) {
+        bgActive = true;
+      } else if (token === bgClose || token === "\u001b[0m" || token === "\u001b[m") {
+        bgActive = false;
+      } else if (!token.startsWith("\u001b[") && !bgActive) {
+        visibleOutsideBg += token.length;
+      }
+    }
+    assert.equal(
+      visibleOutsideBg,
+      0,
+      `every visible cell in a selected row must be covered by selectedBg: ${JSON.stringify(selectedLine)}`,
+    );
+    assert.ok(
+      !selectedLine.includes("\u001b[38;2;0;128;255m\u001b[48;5;238m"),
+      "truecolor fg containing 0 does not falsely trigger selectedBg re-emit",
+    );
+    assert.ok(
+      !selectedLine.includes("\u001b[38;5;49m\u001b[48;5;238m"),
+      "256-color fg containing 49 does not falsely trigger selectedBg re-emit",
+    );
+  },
+);
+
+nodeTest(
+  "RosterList two-line layout drops non-colliding provider under tight model budget and preserves colliding providers",
+  () => {
+    const paused = row("p1", "running", {
+      name: "parity-mesh-batch",
+      provider: "google",
+      model: "gemini-4-neon",
+      thinking: "xhigh",
+      paused: "reviewer flag #1",
+    });
+    const { roster, baseState } = makeRoster([paused], "p1");
+    roster.update({ ...baseState, breakpoint: "wide", zoomed: false, bodyHeight: 20 });
+    const singlePlain = roster.render(48).map(tui.stripTerminalSequences).join("\n");
+    assert.ok(
+      singlePlain.includes("gemini-4-neon"),
+      `non-colliding two-line row keeps model ID: ${singlePlain}`,
+    );
+    assert.equal(
+      singlePlain.includes("go…/gemini-4-neon"),
+      false,
+      `non-colliding two-line row avoids abbreviated provider: ${singlePlain}`,
+    );
+
+    const peer = row("p2", "running", {
+      name: "peer-neon",
+      provider: "cloudflare-ai-gateway",
+      model: "gemini-4-neon",
+      thinking: "high",
+    });
+    const colliding = makeRoster([paused, peer], "p1");
+    colliding.roster.update({
+      ...colliding.baseState,
+      groups: [
+        { key: "attention", label: "Needs attention", rows: [paused] },
+        { key: "running", label: "Running", rows: [peer] },
+      ],
+      breakpoint: "wide",
+      zoomed: false,
+      bodyHeight: 20,
+    });
+    const collidingPlain = colliding.roster.render(48).map(tui.stripTerminalSequences).join("\n");
+    assert.ok(
+      collidingPlain.includes("go…/gemini-4-neon") ||
+        collidingPlain.includes("google/gemini-4-neon"),
+      `colliding two-line row retains provider disambiguation: ${collidingPlain}`,
+    );
+  },
+);
+
+nodeTest(
+  "Card places the selected tool glyph after leading background SGR codes and omits the bounded-preview footer",
+  () => {
+    initTheme("dark", false);
+    const terminal = new VirtualTerminal(80, 24);
+    const hostTui = new tui.TuiAltScreen(terminal, false);
+    hostTui.requestRender = () => undefined;
+    const card = new Card("tool-card-1");
+    card.selected = true;
+    card.publish(
+      {
+        page: 0,
+        pages: 1,
+        message: {
+          role: "toolResult",
+          toolName: "read",
+          toolCallId: "call-1",
+          content: [{ type: "text", text: "line one\nline two" }],
+          isError: false,
+        },
+      },
+      { path: "src/agent/observe-card.ts" },
+      { tui: hostTui, cwd: process.cwd(), hideThinking: false },
+    );
+    const width = 44;
+    const lines = card.render(width);
+    const plainLines = lines.map(tui.stripTerminalSequences);
+    assert.equal(
+      plainLines.some((line) => line.includes("Arguments are a bounded preview")),
+      false,
+      "tool card omits repeated bounded-preview footer",
+    );
+    const headerIndex = plainLines.findIndex((line) => line.includes("◉ "));
+    assert.ok(headerIndex >= 0, "selected tool card renders ◉ header prefix");
+    const headerLine = lines[headerIndex] ?? "";
+    assert.ok(
+      tui.visibleWidth(headerLine) <= width,
+      `header visibleWidth (${tui.visibleWidth(headerLine)}) must not exceed ${width}`,
+    );
+    const bgMatch = /^\u001b\[48;[0-9;]+m/u.exec(headerLine);
+    assert.ok(bgMatch !== null, `expected leading background SGR in ${JSON.stringify(headerLine)}`);
+    assert.ok(
+      headerLine.indexOf("◉ ") >= bgMatch[0].length,
+      `◉ must appear after leading background SGR: ${JSON.stringify(headerLine)}`,
+    );
+  },
+);
 
 class VirtualTerminal extends tui.ProcessTerminal {
   readonly width: number;

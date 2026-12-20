@@ -314,6 +314,24 @@ function buildSearchTrigger(options: TopBarOptions): {
   };
 }
 
+function appendTopBarTabs(
+  row: InstanceType<typeof HStack>,
+  tabs: readonly { readonly component: Component; readonly width: number }[],
+  theme: ObserverTheme,
+  withSeparators: boolean,
+): void {
+  for (let index = 0; index < tabs.length; index += 1) {
+    const tab = tabs[index];
+    if (tab === undefined) {
+      continue;
+    }
+    if (withSeparators && index > 0) {
+      row.addChild(new TruncatedText(theme.fg("dim", "·"), 0, 0), { basis: 1, shrink: 0 });
+    }
+    row.addChild(tab.component, { basis: tab.width, shrink: 0 });
+  }
+}
+
 /** Single-row workbench top bar with clickable filter tabs and inline search. */
 export function buildTopBar(options: TopBarOptions): Component {
   const { theme, width } = options;
@@ -328,22 +346,26 @@ export function buildTopBar(options: TopBarOptions): Component {
       shrink: 0,
     });
     if (width >= 72) {
-      for (const tab of buildTabComponents(options)) {
-        row.addChild(tab.component, { basis: tab.width, shrink: 0 });
-      }
+      appendTopBarTabs(row, buildTabComponents(options), theme, true);
     }
     row.addChild(options.searchInput, { basis: 0, grow: 1, minSize: 1 });
     return row;
   }
 
-  const titleText =
-    width >= 72
-      ? `${theme.bold(theme.fg("accent", "Agents"))}${theme.fg("dim", " · read-only")}`
-      : theme.bold(theme.fg("accent", "Agents"));
+  const showTabSeparators = width >= 72;
+  const titleText = showTabSeparators
+    ? `${theme.bold(theme.fg("accent", "Agents"))}${theme.fg("dim", " · read-only")}`
+    : theme.bold(theme.fg("accent", "Agents"));
   const titleWidth = visibleWidth(titleText);
   const tabs = buildTabComponents(options);
   const trigger = buildSearchTrigger(options);
-  const fixedWidth = titleWidth + tabs.reduce((sum, tab) => sum + tab.width, 0) + trigger.width + 5;
+  const separatorCount = showTabSeparators ? Math.max(0, tabs.length - 1) : 0;
+  const fixedWidth =
+    titleWidth +
+    tabs.reduce((sum, tab) => sum + tab.width, 0) +
+    trigger.width +
+    5 +
+    separatorCount * 2;
   const suffix = buildTopBarSuffix(options, width - fixedWidth);
 
   const row = new HStack([], { gap: 1 });
@@ -352,9 +374,7 @@ export function buildTopBar(options: TopBarOptions): Component {
     shrink: 1,
     minSize: Math.min(6, titleWidth),
   });
-  for (const tab of tabs) {
-    row.addChild(tab.component, { basis: tab.width, shrink: 0 });
-  }
+  appendTopBarTabs(row, tabs, theme, showTabSeparators);
   row.addChild(new TruncatedText(suffix, 0, 0), { basis: 0, grow: 1, minSize: 0 });
   row.addChild(trigger.component, { basis: trigger.width, shrink: 0 });
   return row;
