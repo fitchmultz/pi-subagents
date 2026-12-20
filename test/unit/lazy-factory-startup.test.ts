@@ -246,7 +246,7 @@ nodeDescribe("lazy extension factory startup", () => {
           handler(
             { type: "session_start", reason: "resume" },
             {
-              mode: "print",
+              mode: "tui",
               hasUI: false,
               cwd,
               isIdle: () => true,
@@ -309,13 +309,16 @@ const deferred = [
   "agent/run-controls.ts",
   "agent/overseer-parent-skeptic.ts",
   "agent/shutdown.ts",
+  "pi-intercom/broker/client.ts",
+  "pi-intercom/broker/spawn.ts",
   "pi-intercom/outbound.ts",
   "pi-intercom/inspection.ts",
   "pi-intercom/devices.ts",
   "pi-intercom/tools.ts",
 ];
 const observer = ["agent/observe.ts", "agent/observe-screen.ts"];
-const expected = ["agent/cwd.ts", ...deferred, ...(mode === "tui" ? observer : [])];
+const renderers = ["shared/compact-cards.ts", ...observer];
+const expected = ["agent/cwd.ts", ...deferred, ...(mode === "tui" ? renderers : [])];
 const evaluated = new Set();
 const warmed = Promise.withResolvers();
 const missing = (modules) => modules.filter((file) => !evaluated.has(file));
@@ -332,7 +335,7 @@ const modulePath = (file) => path.join(source, file);
 try {
   fs.cpSync(path.join(process.cwd(), "src"), source, { recursive: true });
   fs.symlinkSync(path.join(process.cwd(), "node_modules"), path.join(tempDir, "node_modules"));
-  for (const file of new Set([...expected, ...observer])) {
+  for (const file of new Set([...expected, ...renderers])) {
     fs.appendFileSync(modulePath(file), "\\nglobalThis.moduleEvaluated(" + JSON.stringify(file) + ");\\n");
   }
   const { default: ext } = await import(pathToFileURL(modulePath("index.ts")).href);
@@ -371,8 +374,8 @@ try {
   assert.deepEqual(loaded.errors, []);
 
   assert.deepEqual(
-    missing([...deferred, ...observer]),
-    [...deferred, ...observer],
+    missing([...deferred, ...renderers]),
+    [...deferred, ...renderers],
     "execution modules must stay deferred at factory time",
   );
 
@@ -380,12 +383,12 @@ try {
   const { session } = await createAgentSessionFromServices({ services, sessionManager, model });
   try {
     await session.bindExtensions({ mode });
-    const deferredAgent = ["agent/overseer-parent-skeptic.ts", ...observer];
-    assert.deepEqual(missing(deferredAgent), deferredAgent, "execution modules warmed during startup");
+    const delayed = ["agent/overseer-parent-skeptic.ts", "pi-intercom/tools.ts", ...observer];
+    assert.deepEqual(missing(delayed), delayed, "execution modules warmed during startup");
     if (stopBeforeWarmup) {
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
       await nextTurn();
-      assert.deepEqual(missing(deferredAgent), deferredAgent, "warmup ran after shutdown");
+      assert.deepEqual(missing(delayed), delayed, "warmup ran after shutdown");
     } else {
       const timeout = new AbortController();
       try {
@@ -395,7 +398,7 @@ try {
       }
       assert.deepEqual(missing(expected), [], "delayed warmup did not evaluate all execution modules");
       if (mode === "rpc") {
-        assert.deepEqual(missing(observer), observer, "RPC must not load the observer");
+        assert.deepEqual(missing(renderers), renderers, "RPC must not load TUI modules");
       }
       // Atomically replace the package files with modules that fail if evaluated.
       // Nothing in the test imports these modules until after replacement.

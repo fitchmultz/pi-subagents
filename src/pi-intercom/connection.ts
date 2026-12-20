@@ -1,8 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { IntercomClient } from "./broker/client.ts";
+import type { IntercomClient } from "./broker/client.ts";
 import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "./transport.ts";
-import { connectOrSpawnBroker } from "./broker/spawn.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
 import type { Message, SessionInfo, ReceiptQuery, ReceiptResult } from "./types.ts";
@@ -62,7 +61,12 @@ type AttemptState =
       readonly task: Promise<IntercomTransport>;
     };
 
+function importBroker() {
+  return Promise.all([import("./broker/client.ts"), import("./broker/spawn.ts")]);
+}
+
 export class IntercomConnection {
+  private broker: ReturnType<typeof importBroker> | undefined;
   private client: IntercomClient | null = null;
   private readonly presence = new PresenceDeduper();
   private parked: IntercomClient | null = null;
@@ -96,6 +100,11 @@ export class IntercomConnection {
   }
   get active(): IntercomTransport | null {
     return this.client;
+  }
+  // First use and session warmup must share the same modules, even after a package update.
+  loadBroker(): ReturnType<typeof importBroker> {
+    this.broker ??= importBroker();
+    return this.broker;
   }
   async park(): Promise<boolean> {
     const client = this.client;
@@ -500,8 +509,8 @@ export class IntercomConnection {
         ),
       );
   }
-  private createClient(): IntercomClient {
-    const next = new IntercomClient({
+  private createClient(Client: typeof IntercomClient): IntercomClient {
+    const next = new Client({
       sendTimeoutMs: this.config.sendTimeoutMs,
       listTimeoutMs: this.config.listTimeoutMs,
     });
@@ -584,28 +593,18 @@ export class IntercomConnection {
       );
     });
   }
-  private async connectOrSpawn(
-    registration: Omit<SessionInfo, "id">,
-    peerId: string,
-  ): Promise<IntercomClient> {
-    return await connectOrSpawnBroker(this.config.brokerCommand, this.config.brokerArgs, {
-      create: () => this.createClient(),
-      connect: (client) => client.connect(registration, peerId),
-      discard: (client) => this.discardClient(client),
-      isCurrent: (client) => this.client === client,
-      warning: (message) => this.reportOlderBroker(message),
-    });
-  }
   private async connect(
     ctx: ExtensionContext,
     generation: number,
     sessionId: string,
   ): Promise<IntercomTransport> {
     const cwd = this.lifecycle.currentCwd(ctx);
-    const [registration, headSnapshot] = await Promise.all([
-      this.lifecycle.registration(),
-      readNativeGitHeadSnapshot(cwd),
-    ]);
+    const [registration, headSnapshot, [{ IntercomClient }, { connectOrSpawnBroker }]] =
+      await Promise.all([
+        this.lifecycle.registration(),
+        readNativeGitHeadSnapshot(cwd),
+        this.loadBroker(),
+      ]);
     if (!this.lifecycle.live(ctx, generation)) {
       throw new Error("Intercom runtime no longer active");
     }
@@ -616,7 +615,14 @@ export class IntercomConnection {
         headContent: headSnapshot.headContent,
       };
     }
-    const next = await this.connectOrSpawn(registration, nativePeerId(sessionId));
+    const peerId = nativePeerId(sessionId);
+    const next = await connectOrSpawnBroker(this.config.brokerCommand, this.config.brokerArgs, {
+      create: () => this.createClient(IntercomClient),
+      connect: (client) => client.connect(registration, peerId),
+      discard: (client) => this.discardClient(client),
+      isCurrent: (client) => this.client === client,
+      warning: (message) => this.reportOlderBroker(message),
+    });
     try {
       if (!this.lifecycle.live(ctx, generation)) {
         await this.discardClient(next);

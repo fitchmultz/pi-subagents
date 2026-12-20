@@ -151,14 +151,23 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     );
     return toolsPromise;
   };
+  let warmup: NodeJS.Immediate | undefined;
   pi.on("session_start", () => {
-    // Pin the current package's tool modules without connecting to Intercom.
-    void loadTools().catch((error: unknown) => {
-      reporter.report(
-        "intercom-tool-warmup",
-        `Intercom tool warmup: ${error instanceof Error ? error.message : String(error)}. Try /reload in interactive Pi, or restart Pi to retry.`,
-      );
-    });
+    // Children can also use Intercom. Pin the tool and broker modules after startup
+    // yields, without opening a connection or delaying an earlier tool call.
+    warmup ??= setImmediate(() => {
+      warmup = undefined;
+      void Promise.all([loadTools(), connection.loadBroker()]).catch((error: unknown) => {
+        reporter.report(
+          "intercom-tool-warmup",
+          `Intercom tool warmup: ${error instanceof Error ? error.message : String(error)}. Try /reload in interactive Pi, or restart Pi to retry.`,
+        );
+      });
+    }).unref();
+  });
+  pi.on("session_shutdown", () => {
+    clearImmediate(warmup);
+    warmup = undefined;
   });
   new IntercomSessionEvents(pi, {
     lifecycle,

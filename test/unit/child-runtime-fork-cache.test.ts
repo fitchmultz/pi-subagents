@@ -10,7 +10,7 @@ import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
 import { backgroundCommands } from "../../src/agent/background-work.ts";
-import { childRuntime } from "../../src/agent/child-runtime.ts";
+import { childRuntime, prepareChildServices } from "../../src/agent/child-runtime.ts";
 import { changeWorkingDirExtension } from "../../src/agent/cwd.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
@@ -19,6 +19,7 @@ import { runDirectory } from "../../src/agent/storage.ts";
 import { isParkRequest, PARK } from "../../src/shared/parking.ts";
 import { assertValid } from "../../src/shared/schema.ts";
 import { isRecord } from "../../src/shared/unknown.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
 
 const GEMINI_PRESERVING_PROVIDERS = [
   { api: "google-generative-ai", provider: "fork-cache-google-generative-ai" },
@@ -880,6 +881,55 @@ async function runChildScenario(t: TestContext, options: ScenarioOptions) {
 }
 
 nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
+  nodeIt("registers the child's request projection as read-only", async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ps-child-hooks-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const launch = { ...usageLaunch(path.join(root, "session.jsonl")), entry: runtimeEntry() };
+    withChildEnv(t, launch.owner);
+    const sdk = await loadSDK(packageRoot());
+    let subscriptions: () => readonly unknown[][] = () => [];
+    const prepared = await prepareChildServices(
+      {
+        ...sdk,
+        createAgentSessionServices(options) {
+          const loader = options.resourceLoaderOptions;
+          const factories = loader?.extensionFactories ?? [];
+          const bind = factories.at(-1);
+          assert.ok(typeof bind === "function");
+          return sdk.createAgentSessionServices({
+            ...options,
+            resourceLoaderOptions: {
+              ...loader,
+              extensionFactories: [
+                ...factories.slice(0, -1),
+                (pi) => {
+                  const on = t.mock.method(pi, "on");
+                  subscriptions = () => on.mock.calls.map((call) => call.arguments);
+                  return bind(pi);
+                },
+              ],
+            },
+          });
+        },
+      },
+      launch,
+      undefined,
+    );
+    prepared.bind(launch, {
+      directory: root,
+      token: "test",
+      saved: undefined,
+      started: () => assert.fail("unexpected session start"),
+      tool: () => assert.fail("unexpected tool execution"),
+    });
+    assert.deepEqual(
+      subscriptions()
+        .filter(([type]) => type === "context_with_system")
+        .map((args) => args[2]),
+      [{ readOnly: true }],
+    );
+  });
+
   nodeIt(
     "honors a disabled tool-search builtin even when defaultTools names its tool",
     async (t) => {

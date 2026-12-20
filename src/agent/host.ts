@@ -27,6 +27,26 @@ export { errorMessage as errorText } from "../shared/unknown.ts";
 const PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const execFileAsync = promisify(execFile);
 
+// Both handlers work without hints. Official Pi accepts and ignores the extra argument.
+export function turnEvents(pi: SDK.ExtensionAPI): {
+  readonly on: {
+    (
+      event: "message_update",
+      handler: SDK.ExtensionHandler<SDK.MessageUpdateEvent>,
+      options: {
+        assistantMessageEventTypes: SDK.MessageUpdateEvent["assistantMessageEvent"]["type"][];
+      },
+    ): void;
+    (
+      event: "context_with_system",
+      handler: SDK.ExtensionHandler<SDK.ContextWithSystemEvent, SDK.ContextEventResult>,
+      options: { readOnly: true },
+    ): void;
+  };
+} {
+  return pi;
+}
+
 /** Native fork lifetime owner; structural detection keeps official Pi supported. */
 export interface ManagedHost {
   readonly owner: { readonly pid: number };
@@ -275,10 +295,11 @@ export function rememberSDK(sdk: HostSDK | Promise<HostSDK>): void {
   pendingSDK = undefined;
   bindSDK(sdk);
 }
-export function preloadSDK(): void {
+export function preloadSDK(load: () => Promise<HostSDK>): Promise<void> | undefined {
   if (resolvedSDK === undefined && pendingSDK === undefined) {
-    rememberSDK(import("@earendil-works/pi-coding-agent"));
+    rememberSDK(load());
   }
+  return pendingSDK;
 }
 
 interface OwnerInput {

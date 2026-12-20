@@ -22,6 +22,7 @@ import {
   type OverseerLiveContext,
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
+import { turnEvents } from "./host.ts";
 import {
   BranchCache,
   STEERED_QUESTION_REPLY,
@@ -775,7 +776,10 @@ export class OverseerController {
         this.contextPending = true;
       }
     });
-    this.pi.on("context", (_event, ctx) => this.flushContext(ctx));
+    // Read the admitted journal, not the request transcript, after conversation transforms.
+    turnEvents(this.pi).on("context_with_system", (_event, ctx) => this.flushContext(ctx), {
+      readOnly: true,
+    });
     this.pi.on("turn_end", (_event, ctx) => this.flushContext(ctx));
     this.pi.registerCommand("overseer", {
       description: "Set or inspect Overseer for this session or globally for new sessions",
