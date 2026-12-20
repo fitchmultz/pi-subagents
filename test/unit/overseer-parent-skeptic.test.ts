@@ -733,6 +733,28 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
+  nodeIt("a matching repository or checkout outranks a newer PR number alone", (t) => {
+    const manager = replaySession(t);
+    for (const [command, cwd, result] of [
+      ["gh pr checks 42 -R org/repo", "/elsewhere", "REPO MATCH"],
+      ["gh pr checks 42", "/current", "CWD MATCH"],
+      ["gh pr checks 42", "/other", "NUMBER ONLY"],
+    ] as const) {
+      appendEvidenceTool(manager, "bash", { command }, result, {
+        details: { workingDirectory: cwd },
+      });
+    }
+    const { checks } = prepareParentEvidence(manager)({
+      kind: "bash",
+      label: "bash",
+      cwd: "/current",
+      text: "gh pr merge --repo org/repo 42",
+    });
+    assert.match(checks[0]?.text ?? "", /CWD MATCH/u);
+    assert.match(checks[1]?.text ?? "", /REPO MATCH/u);
+    assert.match(checks[2]?.text ?? "", /NUMBER ONLY/u);
+  });
+
   nodeIt(
     "same-number checks in other working directories cannot evict the proposed target",
     async (t) => {

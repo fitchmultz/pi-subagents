@@ -323,20 +323,19 @@ function relevance(action: ParentAction) {
     if (conflicts(target.repo, candidate.repo) || conflicts(target.pr, candidate.pr)) {
       return -1;
     }
+    const pr = same(target.pr, candidate.pr);
     const differentCheckout = !repo && conflicts(target.cwd, candidate.cwd);
-    if (differentCheckout && target.repo === undefined) {
+    if (differentCheckout && (target.repo === undefined || !pr)) {
       return -1;
     }
-    if (same(target.pr, candidate.pr)) {
-      return 2;
-    }
-    if (differentCheckout) {
-      return -1;
+    const scoped = repo || same(target.cwd, candidate.cwd);
+    if (pr) {
+      return 2 + Number(scoped);
     }
     if (same(target.branch, candidate.branch)) {
       return 2;
     }
-    return Number(repo || same(target.cwd, candidate.cwd));
+    return Number(scoped);
   };
 }
 
