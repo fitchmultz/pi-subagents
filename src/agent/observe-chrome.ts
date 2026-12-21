@@ -537,12 +537,23 @@ function escapeHintLabel(options: FooterHintsOptions): string {
   return "close";
 }
 
+function escapeHintSpec(options: FooterHintsOptions): HintSpec {
+  if (options.paneFocus === "search") {
+    return {
+      key: "esc",
+      label: "clear",
+      priority: 0,
+      action: () => options.onAction("clear-search"),
+    };
+  }
+  const label = options.paneFocus === "details" ? "close" : escapeHintLabel(options);
+  return { key: "esc", label, priority: 0, action: () => options.onAction("escape") };
+}
+
 function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
   const zoomed = options.layoutMode !== "split";
-  const esc = escapeHintLabel(options);
   if (options.width < 72) {
     return [
-      { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
       { key: "tab", label: "read", priority: 1, action: () => options.onAction("focus-inspector") },
       { key: "⇧tab", label: "filter", priority: 1, action: () => options.onAction("cycle-filter") },
       {
@@ -557,7 +568,6 @@ function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
     ];
   }
   return [
-    { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
     { key: "↑↓", label: "select", priority: 3, action: () => options.onAction("select-down") },
     {
       key: "enter",
@@ -584,9 +594,7 @@ function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
 
 function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] {
   const zoomed = options.layoutMode !== "split";
-  const esc = escapeHintLabel(options);
   const specs: HintSpec[] = [
-    { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
     { key: "tab", label: "list", priority: 1, action: () => options.onAction("focus-roster") },
     { key: "⇧tab", label: "filter", priority: 1, action: () => options.onAction("cycle-filter") },
     {
@@ -617,11 +625,8 @@ function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] 
 }
 
 function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
-  const esc = escapeHintLabel(options);
   const expand = options.expandKey.length > 0 ? options.expandKey : "enter";
-  const specs: HintSpec[] = [
-    { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
-  ];
+  const specs: HintSpec[] = [];
   if (options.rowCount >= 2) {
     specs.push({
       key: "←→",
@@ -659,7 +664,6 @@ function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
 
 function detailsHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
   return [
-    { key: "esc", label: "close", priority: 0, action: () => options.onAction("escape") },
     {
       key: "↑↓/pgdn",
       label: "scroll",
@@ -673,7 +677,6 @@ function detailsHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
 
 function searchHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
   return [
-    { key: "esc", label: "clear", priority: 0, action: () => options.onAction("clear-search") },
     { key: "↑↓", label: "match", priority: 1, action: () => options.onAction("select-down") },
     { key: "enter", label: "apply", priority: 1, action: () => options.onAction("apply-search") },
   ];
@@ -731,7 +734,7 @@ function pruneHintsToWidth(
 /** Context-sensitive footer hints packed without mid-word clipping and with exact click hitboxes. */
 export function buildFooterHints(options: FooterHintsOptions): Component {
   const { width, theme } = options;
-  const specs = selectHintSpecs(options);
+  const specs: readonly HintSpec[] = [escapeHintSpec(options), ...selectHintSpecs(options)];
   const narrow = width < 72;
   const separator = narrow ? "  " : " · ";
   const separatorDisplay = narrow ? "  " : theme.fg("dim", " · ");
