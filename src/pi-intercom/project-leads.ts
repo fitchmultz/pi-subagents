@@ -1,5 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { parseOwnerInputs } from "../agent/host.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import type { IntercomConnection } from "./connection.ts";
@@ -188,8 +188,8 @@ export function registerProjectLeads(
     return;
   }
 
-  function restore(ctx: ExtensionContext): void {
-    const entry = getDeferredBranch(ctx.sessionManager).findLast(
+  function restore(branch: readonly SessionEntry[]): void {
+    const entry = branch.findLast(
       (item) =>
         item.type === "compaction" || (item.type === "custom_message" && item.customType === TYPE),
     );
@@ -198,21 +198,21 @@ export function registerProjectLeads(
         ? entry.content
         : undefined;
   }
+  // Startup and tree navigation already read the branch to restore turn status.
+  lifecycle.registerLeadRestore(restore);
   pi.on("session_start", (_event, ctx) => {
     children = false;
     running = Boolean(ctx.signal);
     request = undefined;
     project = undefined;
-    restore(ctx);
   });
-  pi.on("session_tree", (_event, ctx) => {
-    restore(ctx);
+  pi.on("session_tree", () => {
     request = undefined;
     if (children) {
       publish();
     }
   });
-  pi.on("session_compact", (_event, ctx) => restore(ctx));
+  pi.on("session_compact", (_event, ctx) => restore(getDeferredBranch(ctx.sessionManager)));
   pi.events.on("pi-subagents:children-active", (active) => {
     children = active === true;
     if (!running) {
