@@ -112,6 +112,11 @@ export async function preflight(
   signal?.throwIfAborted();
   const { cwd, agentDir, sdk, entry, trusted } = target;
   const env = childEnvironment(target);
+  if (choice.kind === "headless") {
+    // Both upstream Pi (a48e3bd958) and Fitch Pi suppress initial-model catalog
+    // network discovery only when PI_OFFLINE is set in the isolated worker env.
+    env.PI_OFFLINE = "1";
+  }
   const candidate =
     choice.kind === "headless" ? undefined : await RunnerPreparation.validate(signal, cwd, env);
   const worker =

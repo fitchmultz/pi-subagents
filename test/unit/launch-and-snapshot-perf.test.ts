@@ -5,6 +5,7 @@ import * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
+import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxToolCall, fauxProvider } from "@earendil-works/pi-ai";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
@@ -480,5 +481,77 @@ export default function old() {}`,
         assert.match(diagnostic, /Error: fatal runner diagnostic\n\s+at /);
       },
     );
+  },
+);
+
+nodeTest(
+  "headless preflight never triggers network catalog discovery during initial model selection",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "preflight-offline-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const cwd = path.join(root, "cwd");
+    const agentDir = path.join(root, "agent");
+    const base = path.join(root, "runs");
+    const extDir = path.join(agentDir, "extensions");
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.mkdirSync(base, { recursive: true });
+    const refreshLog = path.join(root, "refresh-log.jsonl");
+    const sdk = packageRoot();
+    const loadNativeAiPath = fileURLToPath(new URL("../support/native-host.ts", import.meta.url));
+    fs.writeFileSync(
+      path.join(extDir, "dynamic-provider.js"),
+      [
+        'import { appendFileSync } from "node:fs";',
+        `import { loadNativeAI } from ${JSON.stringify(loadNativeAiPath)};`,
+        "export default async function dynamicProbe(pi) {",
+        `  const { fauxProvider } = await loadNativeAI(${JSON.stringify(sdk)});`,
+        '  const staticFallback = fauxProvider({ provider: "fallback-static", models: [{ id: "static-model", reasoning: true }] });',
+        "  pi.registerProvider(staticFallback.provider);",
+        '  const template = fauxProvider({ provider: "dynamic-probe", models: [{ id: "recommended", reasoning: true }] });',
+        "  let models = [];",
+        "  pi.registerProvider({",
+        "    ...template.provider,",
+        "    getModels: () => models,",
+        "    getAllModels: () => models,",
+        '    getDefaultModelId: () => "recommended",',
+        "    refreshModels: async (context) => {",
+        `      appendFileSync(${JSON.stringify(refreshLog)}, JSON.stringify({ allowNetwork: context.allowNetwork }) + "\\n");`,
+        "      if (context.allowNetwork) {",
+        "        models = template.provider.getModels();",
+        "      }",
+        "    },",
+        "  });",
+        "}",
+      ].join("\n"),
+    );
+    const previousOffline = process.env.PI_OFFLINE;
+    delete process.env.PI_OFFLINE;
+    t.after(() => {
+      if (previousOffline === undefined) {
+        delete process.env.PI_OFFLINE;
+      } else {
+        process.env.PI_OFFLINE = previousOffline;
+      }
+    });
+    const selection = await preflight(
+      { cwd, agentDir, sdk, entry: runtimeEntry(), owner: "offline-probe", trusted: true },
+      { kind: "headless", input: {}, base },
+      undefined,
+    );
+    const calls = fs
+      .readFileSync(refreshLog, "utf8")
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((line) => json(line) as { allowNetwork?: unknown });
+    assert.ok(calls.length > 0, "expected local cache refresh calls");
+    assert.deepEqual(
+      calls.filter((call) => call.allowNetwork === true),
+      [],
+      `expected zero network refresh calls, got ${JSON.stringify(calls)}`,
+    );
+    assert.equal(selection.model.provider, "fallback-static");
+    assert.equal(selection.model.id, "static-model");
   },
 );
