@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.171 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- feat(agent): support model override on settled continue (#656) ([f73fddd](https://github.com/fitchmultz/pi-subagents/commit/f73fddd934914baa65ac8b00bc5339675d5b9402))
+
+### What's Changed
+
+- feat(agent): support model override on settled continue by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/656
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.170...v0.52.171
+
 ## 0.52.170 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->
