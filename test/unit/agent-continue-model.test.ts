@@ -42,7 +42,7 @@ export default function models(pi) {
   pi.on("session_start", (_, ctx) => {
     const watcher = fs.watch(".", (_, file) => {
       if (file === "drift-model" && fs.existsSync(file)) {
-        const target = fs.readFileSync(file, "utf8").trim() || "gemini-4-other";
+        const target = JSON.parse(fs.readFileSync(file, "utf8"));
         fs.unlinkSync(file);
         void pi.setModel(ctx.modelRegistry.find("google", target));
       }
@@ -502,7 +502,8 @@ nodeTest(
     const driftTarget = `${latestLaunch.provider}/${latestLaunch.model}`;
     const driftedModel =
       latestLaunch.model === "gemini-4-other" ? "gemini-4-neon" : "gemini-4-other";
-    fs.writeFileSync(path.join(cwd, "drift-model"), driftedModel);
+    // Publish by rename so the resident can't consume an empty file on creation.
+    write(path.join(cwd, "drift-model"), driftedModel);
     await until(
       () => inspectActorClaim(base, latestLaunch).process?.model?.id === driftedModel,
       "resident drifts to another model between turns",
