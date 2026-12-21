@@ -15,7 +15,7 @@ import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadHostAI, selectWorkerSDK, type WorkerSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
 import { UsageIndex } from "./usage.ts";
-import { initializeCwd, sameDirectory, selectCwd } from "./cwd.ts";
+import { initializeCwd, selectCwd } from "./cwd.ts";
 import { childRuntime, type PreparedChild } from "./child-runtime.ts";
 import {
   applyPersistentMode,
@@ -29,7 +29,7 @@ import { ActorObservation, type ObservationStats } from "./observation.ts";
 import { BackgroundWait, endSession, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import { parkedToken, recordWakeFailure, workingPath } from "./generation.ts";
-import { runCommandFenced } from "./run-state.ts";
+import { matchesActorLaunch, runCommandFenced } from "./run-state.ts";
 import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
 import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
@@ -439,7 +439,7 @@ class Actor {
     if (!launch) {
       return;
     }
-    if (command.action === "run" && !sameDirectory(launch.cwd, this.initial.cwd)) {
+    if (command.action === "run" && !matchesActorLaunch(launch, this.initial)) {
       this.stop();
       return;
     }

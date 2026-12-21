@@ -64,6 +64,12 @@ export const runsSchema = Type.Object(
         description: childToolHelp.cwd,
       }),
     ),
+    model: Type.Optional(
+      Type.String({
+        minLength: 1,
+        description: childToolHelp.resumeModel,
+      }),
+    ),
     readOnly: Type.Optional(
       Type.Boolean({
         description: childToolHelp.editing,
@@ -99,7 +105,7 @@ export type RunsInput = Static<typeof runsSchema>;
  */
 export const runsOutputSchema = Type.String();
 
-function prepareDelegateArguments(args: unknown): unknown {
+function stripNullModelFields(args: unknown): unknown {
   if (!isRecord(args) || (args.model !== "null" && args.thinking !== "null")) {
     return args;
   }
@@ -110,15 +116,6 @@ function prepareDelegateArguments(args: unknown): unknown {
   if (prepared.thinking === "null") {
     delete prepared.thinking;
   }
-  return prepared;
-}
-
-function prepareRunsArguments(args: unknown): unknown {
-  if (!isRecord(args) || args.thinking !== "null") {
-    return args;
-  }
-  const prepared = { ...args };
-  delete prepared.thinking;
   return prepared;
 }
 
@@ -138,7 +135,7 @@ export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistrat
     label: "Delegate",
     description: childToolHelp.delegate,
     parameters: delegateSchema,
-    prepareArguments: prepareDelegateArguments,
+    prepareArguments: stripNullModelFields,
     constrainedSampling: { type: "json_schema", strict: "prefer" },
     exposure: child ? "hidden" : "direct",
     ...renderer,
@@ -150,7 +147,7 @@ export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistrat
     label: "Agent runs",
     description: childToolHelp.runs,
     parameters: runsSchema,
-    prepareArguments: prepareRunsArguments,
+    prepareArguments: stripNullModelFields,
     outputSchema: runsOutputSchema,
     exposure: child ? "hidden" : "direct",
     ...renderer,

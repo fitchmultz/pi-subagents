@@ -110,14 +110,54 @@ export function hasQueuedRun(base: string, launch: Launch): boolean {
   return command?.id === launch.id && command.runId === launch.id && command.action === "run";
 }
 
+function predecessorLaunch(base: string, launch: Launch): Launch | undefined {
+  // Only non-root successors have a native predecessor whose ownership we must verify.
+  return launch.id !== launch.rootId && launch.predecessor !== undefined
+    ? savedLaunch(base, launch.predecessor, launch.owner)
+    : undefined;
+}
+
+function parkedModelChanged(
+  parked: NonNullable<ReturnType<typeof parkedAuthority>>,
+  launch: Launch,
+  previous: Launch | undefined,
+): boolean {
+  if (parked.provider !== undefined && parked.model !== undefined) {
+    return parked.provider !== launch.provider || parked.model !== launch.model;
+  }
+  return (
+    previous !== undefined &&
+    (previous.provider !== launch.provider || previous.model !== launch.model)
+  );
+}
+
 /** A failed startup can settle without ever adopting the new project. */
 export function pendingCwdMove(base: string, launch: Launch): boolean {
-  // Only non-root successors have a native predecessor whose ownership we must verify.
-  if (launch.id !== launch.rootId && launch.predecessor !== undefined) {
-    savedLaunch(base, launch.predecessor, launch.owner);
-  }
+  predecessorLaunch(base, launch);
   const parked = parkedAuthority(conversation(base, launch));
   return parked !== undefined && !sameDirectory(parked.cwd, launch.cwd);
+}
+
+/** True when a queued continuation matches the resident actor's cwd and model snapshot. */
+export function matchesActorLaunch(
+  launch: Pick<Launch, "cwd" | "provider" | "model">,
+  initial: Pick<Launch, "cwd" | "provider" | "model">,
+): boolean {
+  return (
+    sameDirectory(launch.cwd, initial.cwd) &&
+    launch.provider === initial.provider &&
+    launch.model === initial.model
+  );
+}
+
+/** True when an explicit directory or model override invalidates any parked working state. */
+export function pendingActorReset(base: string, launch: Launch): boolean {
+  const previous = predecessorLaunch(base, launch);
+  const parked = parkedAuthority(conversation(base, launch));
+  return (
+    parked !== undefined &&
+    (!sameDirectory(parked.cwd, launch.cwd) || parkedModelChanged(parked, launch, previous))
+  );
 }
 
 export function runState(result: Result | undefined, admission: Admission): RunState {

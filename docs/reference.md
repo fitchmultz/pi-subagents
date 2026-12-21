@@ -139,8 +139,8 @@ queue path as inbound Intercom messages.
 Saved runs belong to the main session that launched them (`sessionId` on Pi or
 `agy-<conversationId>` on Antigravity), not its cwd,
 project, display name, or a different session forked from its history.
-Live guidance keeps the child's active `readOnly`, `thinking`, `persistent`, and
-`cwd`. A settled continuation inherits these choices unless you override them.
+Live guidance keeps the child's active `model`, `readOnly`, `thinking`, `persistent`, and
+`cwd`. A settled continuation inherits these choices unless you override them (switching `model` resets `persistent` to `false` unless you set it).
 
 | Action     | Purpose                                                                                                                      |
 | ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
@@ -174,12 +174,22 @@ creates an immutable successor in the same conversation. Original handles can
 find the latest successor for controls, while inspection preserves predecessor
 results. A retained ambiguous launch claim prevents accidental duplicate launch;
 missing session state is an error, not permission to start a different chat.
-When resuming a settled run, `agent_runs({ action: "continue", id, prompt, cwd, readOnly, thinking })`
+When resuming a settled run, `agent_runs({ action: "continue", id, prompt, cwd, model, readOnly, thinking })`
 can override `cwd` (for example moving a warm recon child into a new worktree or
-resuming after its original worktree was deleted), `readOnly` (`false` to promote
+resuming after its original worktree was deleted), `model` (an exact
+`provider/model` ID, or `provider/model:thinking` when the host exports Pi's
+native suffix resolver), `readOnly` (`false` to promote
 a `readOnly: true` recon child into implementation, `true` to lock down editing),
 and `thinking` (for example raising `"low"` to `"high"`, with a non-blocking
 warning when the change may invalidate the prompt cache).
+Switching to a different `model` replaces the resident actor (skipping any parked
+working state so the saved journal reopens on the new model), warns that prompt
+cache reuse may be lost, resolves an omitted `thinking` level through
+`modelThinkingLevels` before falling back to the previous run's level, and resets
+`persistent` to `false` unless you pass `persistent: true` (rejected on models
+without persistent-mode support). Hosted reasoning deadlines are checked against
+the target model. Passing the same `model` preserves existing `thinking` and
+`persistent` inheritance and keeps unrequested-drift checks active.
 Use `persistent: true` to switch a supported child to persistent mode.
 To switch back, pass `persistent: false`. This restores the saved `thinking` level unless
 you also pass `thinking` to choose a new one. A public OpenAI server deadline can require
@@ -190,7 +200,7 @@ If a resident worker predates persistent mode, stop it before switching modes.
 Omit `cwd` to keep the child's `change_dir` selection. Passing `cwd` explicitly
 selects that directory even when it matches the original launch directory.
 A move to another project directory replaces the resident actor before the new prompt runs.
-`cwd`, `readOnly`, `thinking`, and `persistent` overrides are valid only with `action: "continue"` on settled runs.
+`cwd`, `model`, `readOnly`, `thinking`, and `persistent` overrides are valid only with `action: "continue"` on settled runs.
 Omit `cwd` when steering or approving a live run, even if it matches the launch path.
 If a handoff saved a run but failed before admission, retry `continue` with the
 exact same prompt after its actor and owned shells have exited. Omit `cwd` to

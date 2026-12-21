@@ -109,6 +109,12 @@ export const EXTERNAL_AGENT_RUNS_INPUT_SCHEMA = obj({
       description: childToolHelp.cwd,
     }),
   ),
+  model: opt(
+    str({
+      minLength: 1,
+      description: childToolHelp.resumeModel,
+    }),
+  ),
   readOnly: opt(
     bool({
       description: childToolHelp.editing,

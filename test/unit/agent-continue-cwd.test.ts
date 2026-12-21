@@ -271,6 +271,15 @@ nodeTest(
           executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
             action,
             ...(action === "list" ? {} : { id: settledId }),
+            model: "google/gemini-4-neon",
+          }),
+        /model is only supported with action: "continue"/,
+      );
+      await assert.rejects(
+        () =>
+          executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+            action,
+            ...(action === "list" ? {} : { id: settledId }),
             readOnly: false,
           }),
         /readOnly is only supported with action: "continue"/,
@@ -285,6 +294,26 @@ nodeTest(
         /thinking is only supported with action: "continue"/,
       );
     }
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: liveId,
+          prompt: "Steer with changed model",
+          model: "google/gemini-4-neon",
+        }),
+      /Cannot change model while steering a live or paused child run/,
+    );
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: liveId,
+          prompt: "Steer with model suffix",
+          model: "anthropic/claude-sonnet-4-5:high",
+        }),
+      /Cannot change model while steering a live or paused child run/,
+    );
     await assert.rejects(
       () =>
         executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
@@ -311,20 +340,32 @@ nodeTest(
         id: liveId,
         prompt: "Do not enqueue",
         cwd: ".",
+        model: "google/gemini-4-neon",
         readOnly: true,
         thinking: "high",
         persistent: true,
       }),
-      /Cannot change cwd, readOnly, thinking, persistent while steering.*Omit these fields/,
+      /Cannot change cwd, model, readOnly, thinking, persistent while steering.*Omit these fields/,
     );
     const sameOverridesSteer = await executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
       action: "continue",
       id: liveId,
       prompt: "Steer with matching readOnly and thinking",
+      model: "anthropic/claude-sonnet-4-5",
       readOnly: false,
       thinking: "low",
     });
     assert.notEqual(sameOverridesSteer.isError, true);
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: unadmittedId,
+          prompt: `Task ${unadmittedId}`,
+          model: "google/gemini-4-neon",
+        }),
+      /model cannot be changed while retrying an unadmitted run/,
+    );
     await assert.rejects(
       () =>
         executeOwnerRuns(ownerCtx(base, owner, parentCwd), {

@@ -28,7 +28,7 @@ import {
   wakeActor,
   type ActorIdentity,
 } from "./process.ts";
-import { pendingCwdMove } from "./run-state.ts";
+import { pendingActorReset } from "./run-state.ts";
 import {
   generation,
   inspectPark,
@@ -270,7 +270,7 @@ export class Parking {
   open(): SessionManager {
     const { sdk, launch } = this;
     const { openWorkingSession: restore } = sdk;
-    const changed = pendingCwdMove(this.base, launch);
+    const changed = pendingActorReset(this.base, launch);
     const parked = changed
       ? undefined
       : parkedState(this.dir, launch, restore && sdk.readWorkingSession);
@@ -429,6 +429,8 @@ export class Parking {
       write(this.file, {
         token: this.token,
         cwd: this.launch.cwd,
+        provider: this.launch.provider,
+        model: this.launch.model,
         state,
         digest: digest(state),
         sessionId: this.launch.sessionId,

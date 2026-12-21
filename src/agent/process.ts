@@ -48,7 +48,7 @@ import {
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 import { sameDirectory } from "./cwd.ts";
-import { pendingCwdMove, runCommandFenced } from "./run-state.ts";
+import { pendingActorReset, runCommandFenced } from "./run-state.ts";
 
 /** Darwin's in-memory publication bound; Android records carry their own native clock. */
 interface Published {
@@ -273,10 +273,9 @@ function shouldReplaceActor(
   launch: Launch,
   replaceLiveActor: boolean,
 ): boolean {
-  if (existing.cwd !== undefined) {
-    return !sameDirectory(existing.cwd, launch.cwd);
-  }
-  return replaceLiveActor;
+  return (
+    replaceLiveActor || (existing.cwd !== undefined && !sameDirectory(existing.cwd, launch.cwd))
+  );
 }
 
 export async function ensureActor(
@@ -320,8 +319,8 @@ async function ensureActorOnce(
     if (requireParked) {
       const target = latest(base, launch);
       parkFailure(base, target);
-      if (!parkedFile(dir) || pendingCwdMove(base, target)) {
-        throw new Error("No parked working state for this directory; the child was not woken.");
+      if (!parkedFile(dir) || pendingActorReset(base, target)) {
+        throw new Error("No parked working state for this configuration; the child was not woken.");
       }
       return await ensureClaimedActor(base, target, false);
     }

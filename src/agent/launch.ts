@@ -17,7 +17,7 @@ import {
 import { nativeModelThinking, preflight, selectedModel, type ModelContext } from "./preflight.ts";
 import { RunnerPreparation } from "./actor-spawn.ts";
 import { generation, parkedFile } from "./generation.ts";
-import { pendingCwdMove } from "./run-state.ts";
+import { pendingActorReset } from "./run-state.ts";
 import { actor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { resolveDelegatedCwd, sameDirectory } from "./cwd.ts";
 import { captureOwnerContext } from "./overseer.ts";
@@ -523,6 +523,40 @@ async function validateResident(base: string, launch: Launch): Promise<boolean> 
   return false;
 }
 
+export interface ContinuationResolution {
+  readonly provider: string;
+  readonly model: string;
+  readonly thinking: ThinkingLevel;
+  readonly persistent: boolean;
+  readonly modelChanged: boolean;
+}
+
+function continuationChoice(
+  base: string,
+  launch: Launch,
+  requested: {
+    readonly model: string;
+    readonly thinking?: ThinkingLevel | undefined;
+    readonly persistent?: boolean | undefined;
+  },
+) {
+  const dir = conversation(base, launch);
+  const restore = parkedFile(dir) && !pendingActorReset(base, launch);
+  return {
+    kind: "continue" as const,
+    provider: launch.provider,
+    model: launch.model,
+    thinking: launch.thinking,
+    persistent: launch.persistent === true,
+    sessionFile: launch.sessionFile,
+    sessionId: launch.sessionId,
+    requestedModel: requested.model,
+    ...(requested.thinking === undefined ? {} : { requestedThinking: requested.thinking }),
+    ...(requested.persistent === undefined ? {} : { requestedPersistent: requested.persistent }),
+    ...(restore ? { parkedDir: dir } : {}),
+  };
+}
+
 export async function assertContinuationMode(
   base: string,
   launch: Launch,
@@ -533,7 +567,7 @@ export async function assertContinuationMode(
     return;
   }
   const dir = conversation(base, launch);
-  const restore = parkedFile(dir) && !pendingCwdMove(base, launch);
+  const restore = parkedFile(dir) && !pendingActorReset(base, launch);
   if (
     !restore &&
     launch.persistent !== true &&
@@ -555,4 +589,52 @@ export async function assertContinuationMode(
     },
     signal,
   );
+}
+
+export async function resolveContinuationTarget(
+  base: string,
+  launch: Launch,
+  requested: {
+    readonly model?: string | undefined;
+    readonly thinking?: ThinkingLevel | undefined;
+    readonly persistent?: boolean | undefined;
+  },
+  signal?: AbortSignal,
+): Promise<ContinuationResolution> {
+  signal?.throwIfAborted();
+  const { model: requestedModel } = requested;
+  if (requestedModel === undefined) {
+    const persistent = requested.persistent ?? launch.persistent ?? false;
+    await assertContinuationMode(base, { ...launch, persistent }, signal);
+    return {
+      provider: launch.provider,
+      model: launch.model,
+      thinking: requested.thinking ?? launch.thinking,
+      persistent,
+      modelChanged: false,
+    };
+  }
+  const selection = await preflight(
+    launch,
+    continuationChoice(base, launch, { ...requested, model: requestedModel }),
+    signal,
+  );
+  const modelChanged =
+    selection.model.provider !== launch.provider || selection.model.id !== launch.model;
+  const persistent = selection.persistent ?? (modelChanged ? false : launch.persistent === true);
+  if (!modelChanged) {
+    await validateResident(base, {
+      ...launch,
+      provider: selection.model.provider,
+      model: selection.model.id,
+      persistent,
+    });
+  }
+  return {
+    provider: selection.model.provider,
+    model: selection.model.id,
+    thinking: selection.thinking,
+    persistent,
+    modelChanged,
+  };
 }
