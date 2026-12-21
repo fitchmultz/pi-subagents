@@ -2190,10 +2190,16 @@ nodeTest(
     assert.doesNotMatch(filtered, /sibling/);
     assert.match(await listText(child, { to: "absent" }), /matching "absent" \(0 of 3\):\*\*$/);
     // The main's own four children are counted; another group's child is not reachable at all.
-    for (const view of [
-      await listText(main),
-      (await executeIntercom(main, { action: "status" })).content[0]?.text ?? "",
-    ]) {
+    const status = (await executeIntercom(main, { action: "status" })).content[0]?.text ?? "";
+    const version = text(record(readJson(path.join(repo, "package.json"))).version);
+    const revision = existsSync(path.join(repo, ".git"))
+      ? ` @ ${execFileSync("git", ["rev-parse", "HEAD"], { cwd: repo, encoding: "utf8" }).slice(0, 8)}`
+      : "";
+    assert.ok(
+      status.includes(`Broker: ${version}${revision}\nBroker root: ${path.resolve(repo)}\n`),
+      status,
+    );
+    for (const view of [await listText(main), status]) {
       assert.match(view, /\*\*Other main sessions \(\d+\):\*\*\n• /);
       assert.match(view, /\n• other-main \(/);
       assert.match(view, /\n\n\*\*Child sessions in your group \(4: [^)]+\):\*\* /);

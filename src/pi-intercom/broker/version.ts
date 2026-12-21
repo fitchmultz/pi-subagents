@@ -1,4 +1,6 @@
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import semverCompare from "semver/functions/compare.js";
 import semverValid from "semver/functions/valid.js";
 import { isRecord } from "../../shared/unknown.ts";
@@ -9,6 +11,101 @@ export function isBrokerVersion(value: unknown): value is string {
 
 export function compareVersions(left: string, right: string): number {
   return semverCompare(left, right);
+}
+
+export interface BrokerBuild {
+  readonly version: string;
+  readonly commit?: string | undefined;
+  readonly root?: string | undefined;
+}
+
+export function shouldUpgrade(
+  live: BrokerBuild,
+  candidate: BrokerBuild,
+  explicit: boolean,
+): boolean {
+  const order = compareVersions(candidate.version, live.version);
+  return (
+    order > 0 ||
+    (explicit && order === 0 && candidate.commit !== undefined && candidate.commit !== live.commit)
+  );
+}
+
+const gitCommit = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
+
+export function isBrokerCommit(value: unknown): value is string {
+  return typeof value === "string" && gitCommit.test(value);
+}
+
+export function parseBrokerBuild(metadata: unknown): BrokerBuild | undefined {
+  if (!isRecord(metadata)) {
+    return undefined;
+  }
+  const { version, commit, root } = metadata;
+  if (
+    !isBrokerVersion(version) ||
+    (commit !== undefined && !isBrokerCommit(commit)) ||
+    (root !== undefined && typeof root !== "string")
+  ) {
+    return undefined;
+  }
+  return { version, commit, root };
+}
+
+function readMarker(root: string): string | undefined {
+  const path = join(root, ".git-commit");
+  if (!existsSync(path)) {
+    return undefined;
+  }
+  const commit = readFileSync(path, "utf8").trim().toLowerCase();
+  return gitCommit.test(commit) ? commit : undefined;
+}
+
+// Staged bridges put the pin beside node_modules (formerly beside package/).
+// Don't attribute an npm consumer's own .git-commit to a dependency.
+function bridgeCommit(root: string): string | undefined {
+  const release = basename(root) === "package" ? dirname(root) : resolve(root, "../../..");
+  if (
+    !basename(release).startsWith(`git-${brokerPackageVersion()}-`) ||
+    (basename(root) !== "package" &&
+      root !== join(release, "node_modules", "@fitchmultz", "pi-subagents"))
+  ) {
+    return undefined;
+  }
+  return readMarker(release);
+}
+
+function packageCommit(root: string): string | undefined {
+  const gitDir = join(root, ".git");
+  try {
+    const marker = readMarker(root) ?? bridgeCommit(root);
+    if (marker !== undefined) {
+      return marker;
+    }
+    // Let Git handle linked worktrees and packed refs, never a containing project.
+    if (existsSync(gitDir)) {
+      const commit = execFileSync("git", [`--git-dir=${gitDir}`, "rev-parse", "--verify", "HEAD"], {
+        cwd: root,
+        encoding: "utf8",
+        stdio: "pipe",
+      }).trim();
+      return gitCommit.test(commit) ? commit : undefined;
+    }
+  } catch {
+    // A source archive or installation without Git still has a package version.
+  }
+  return undefined;
+}
+
+let cachedBuild: BrokerBuild | undefined;
+
+/** Only the daemon and explicit upgrade launcher need Git, never warm client registration. */
+export function brokerPackageBuild(): BrokerBuild {
+  if (cachedBuild === undefined) {
+    const root = resolve(import.meta.dirname, "../../..");
+    cachedBuild = { version: brokerPackageVersion(), commit: packageCommit(root), root };
+  }
+  return cachedBuild;
 }
 
 let cachedVersion: string | undefined;

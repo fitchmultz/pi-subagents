@@ -5,7 +5,15 @@ import type { SessionInfo } from "./types.ts";
 export type IntercomTransport = Readonly<
   Pick<
     IntercomClient,
-    "send" | "last" | "isConnected" | "sessionId" | "listSessions" | "updatePresence"
+    | "send"
+    | "last"
+    | "isConnected"
+    | "sessionId"
+    | "listSessions"
+    | "updatePresence"
+    | "brokerVersion"
+    | "brokerCommit"
+    | "brokerRoot"
   >
 >;
 

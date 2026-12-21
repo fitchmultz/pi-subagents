@@ -706,7 +706,15 @@ device/inode, leaving a replacement claim untouched. Shutdown likewise removes
 only the socket inode it bound and the PID inode it published; a successor's
 endpoint files remain intact.
 
-Broker PID records must end with a valid `version <semver>`. All starters
+Broker PID records end with a valid `version <semver>` and keep their original
+layout for older clients. Explicit upgrades query the running broker over its
+socket for its package root and, when known, its full Git commit.
+`intercom({ action: "status" })` shows the connected broker's version, short
+commit and package root from registration, independent of the installed client.
+The daemon reads `.git-commit` in staged releases or its own checkout's Git
+HEAD once at startup. An npm install may have no commit.
+
+All starters
 (Pi sessions, `agy` peers, durable bridge presence, and `--upgrade`) read
 `brokerCommand` and `brokerArgs` from `<PI_CODING_AGENT_DIR>/intercom/config.json`.
 When the configured `brokerCommand` resolves to the running Node binary
@@ -716,6 +724,12 @@ an older broker in place, preserving `brokerArgs`. When a custom
 and emits a one-time warning instead of overriding the configured launcher;
 run `node dist/pi-intercom/broker/broker.js --upgrade` to upgrade explicitly
 under the configured `brokerCommand` and `brokerArgs`.
+Only explicit `--upgrade` can also replace a same-version broker when the
+candidate has a known commit and the incumbent reports a different or unknown
+commit. Automatic startup compares versions only, so older sessions cannot undo
+a same-version rollout. Neither path downgrades a newer version. Incumbents
+predating commit-aware handoff enforce their original strictly-newer rule;
+use a newer package version for the first in-place upgrade.
 
 In-place upgrades bind a candidate socket (`c<pid>`) and stage a PID
 record (`broker.pid.<pid>.tmp`) under `broker.spawn.lock`, ask the incumbent to

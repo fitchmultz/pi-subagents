@@ -127,7 +127,7 @@ Because the successor binds `c<pid>`, receives parked children and queued messag
 and atomically renames onto `broker.sock` before `{ type: "reconnect" }` is sent,
 `bridge-session.ts` cuts over in 0 ms without dropping active `/v1/inbox` waits or
 exposing an `ENOENT` window where older sessions could respawn an older broker.
-Current, newer, unhealthy, and uncertain owners are never replaced.
+Automatic startup never replaces an equal-version, newer, unhealthy, or uncertain owner.
 
 Termux denies hard links for both sockets and PID files. The incumbent uses
 Termux coreutils `mv --exchange --no-copy` to swap each endpoint atomically,
@@ -136,7 +136,11 @@ the first live exchange; an older Android broker can also exit normally when idl
 
 Run `node dist/pi-intercom/broker/broker.js --upgrade` to upgrade a running
 broker with the configured `brokerCommand` and `brokerArgs`. Its JSON receipt
-reports `upgraded`, `up-to-date`, or `not-running`. Neither this command nor
+reports `upgraded`, `up-to-date`, or `not-running`. For a running broker it
+includes the live `version`, `root` and `commit` when available, separately
+from the bridge pin. Only an explicit upgrade can replace a same-version
+broker with a different known Git build (see [broker upgrades](intercom.md)).
+Neither this command nor
 volatile messaging starts a missing broker.
 
 ## Protocol and maintained client

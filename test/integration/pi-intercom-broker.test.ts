@@ -9,6 +9,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -27,7 +28,11 @@ import {
 import { prepareBrokerSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { isSpawnClaimActive } from "../../src/pi-intercom/broker/spawn-claim.ts";
 import { waitFor } from "../support/native-readiness.ts";
-import { isBrokerRunning, spawnBrokerIfNeeded } from "../../src/pi-intercom/broker/spawn.ts";
+import {
+  ensureBrokerReady,
+  isBrokerRunning,
+  spawnBrokerIfNeeded,
+} from "../../src/pi-intercom/broker/spawn.ts";
 import { array, assertDefined, json, numberValue, record, text } from "../support/assertions.ts";
 import { deferCleanup, killIfPresent, removeTempDir } from "../support/cleanup.ts";
 import type { LastMessageQuery, Message, SessionInfo } from "../../src/pi-intercom/types.ts";
@@ -36,9 +41,26 @@ import { nativePeerId } from "../../src/pi-intercom/session-targets.ts";
 const entry = "src/pi-intercom/broker/broker.ts";
 const runNode = promisify(execFile);
 
-function release(t: TestContext, version: string): string {
-  const root = mkdtempSync(path.join(text(process.env.HOME), "broker-release-"));
-  deferCleanup(t, () => removeTempDir(root));
+async function checkoutBuild() {
+  const root = process.cwd();
+  const version = text(json(readFileSync("package.json", "utf8")).version);
+  if (!existsSync(".git")) {
+    return { root, version };
+  }
+  const commit = (await runNode("git", ["rev-parse", "HEAD"])).stdout.trim();
+  return { root, version, commit };
+}
+
+function release(t: TestContext, version: string, commit?: string): string {
+  const dir = mkdtempSync(path.join(text(process.env.HOME), "broker-release-"));
+  deferCleanup(t, () => removeTempDir(dir));
+  let root = dir;
+  if (commit !== undefined) {
+    const staged = path.join(dir, `git-${version}-${commit}-20261220`);
+    root = path.join(staged, "package");
+    mkdirSync(root, { recursive: true });
+    writeFileSync(path.join(staged, ".git-commit"), `${commit}\n`);
+  }
   cpSync("src", path.join(root, "src"), { recursive: true });
   symlinkSync(path.resolve("node_modules"), path.join(root, "node_modules"));
   writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module", version }));
@@ -250,7 +272,7 @@ nodeTest("upgrade waits for a cold starter after the incumbent shuts down on idl
   assert.deepEqual(json((await upgrade).stdout), {
     status: "upgraded",
     previousVersion: "0.52.80",
-    version: json(readFileSync("package.json", "utf8")).version,
+    ...(await checkoutBuild()),
     pid,
   });
   assert.equal(readFileSync(attempts, "utf8"), `${old.pid}\n`);
@@ -303,7 +325,7 @@ nodeTest(
     assert.deepEqual(json((await upgrade).stdout), {
       status: "upgraded",
       previousVersion: "0.52.80",
-      version: json(readFileSync("package.json", "utf8")).version,
+      ...(await checkoutBuild()),
       pid: winner.child.pid,
     });
   },
@@ -581,6 +603,117 @@ for (const failure of [
       await candidate.exited;
     }
   });
+}
+
+for (const [cause, expected] of [
+  ["timeout", /broker status timed out/i],
+  ["close", /closed before reporting.*build/i],
+] as const) {
+  nodeTest(`a broker status ${cause} does not launch a same-commit replacement`, async (t) => {
+    isolatedAgent(t);
+    const version = text(json(readFileSync("package.json", "utf8")).version);
+    const script = release(t, version, "a".repeat(40));
+    const marker = path.join(text(process.env.PI_CODING_AGENT_DIR), "replacement-attempt");
+    const config = path.join(text(process.env.PI_CODING_AGENT_DIR), "intercom");
+    mkdirSync(config);
+    writeFileSync(
+      path.join(config, "config.json"),
+      JSON.stringify({
+        brokerArgs: preloadFlags(
+          `import {writeFileSync} from 'node:fs'; writeFileSync(${JSON.stringify(marker)}, 'started')`,
+        ),
+      }),
+    );
+    const old = await startBroker(
+      t,
+      script,
+      preloadFlags(`import {Socket} from 'node:net';
+      const emit = Socket.prototype.emit;
+      Socket.prototype.emit = function(event, frame, ...args) {
+        if (event === 'data' && Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"broker_status"}') {
+          ${cause === "close" ? "this.destroy();" : ""}
+          return true;
+        }
+        return emit.call(this, event, frame, ...args);
+      };`),
+    );
+    await assert.rejects(runNode(process.execPath, [script, "--upgrade"]), expected);
+    assert.equal(existsSync(marker), false);
+    assert.equal(Number.parseInt(readFileSync(pidPath(), "utf8"), 10), old.pid);
+  });
+}
+
+for (const upgrade of [false, true]) {
+  nodeTest(
+    `the incumbent refuses a same-version ${upgrade ? "same-commit upgrade" : "different commit without explicit intent"}`,
+    async (t) => {
+      isolatedAgent(t);
+      const version = text(json(readFileSync("package.json", "utf8")).version);
+      await startBroker(t, release(t, version, "a".repeat(40)));
+      const socket = net.connect(prepareBrokerSocketPath());
+      deferCleanup(t, () => {
+        socket.destroy();
+      });
+      await once(socket, "connect");
+      let bytes = 0;
+      socket.on("data", (frame: Buffer) => {
+        bytes += frame.length;
+      });
+      const closed = once(socket, "close");
+      writeMessage(socket, {
+        type: "prepare_upgrade",
+        version,
+        commit: (upgrade ? "a" : "b").repeat(40),
+        upgrade,
+        pid: process.pid,
+        socketPath: path.join(path.dirname(pidPath()), `c${process.pid}`),
+        pidTempPath: `${pidPath()}.${process.pid}.tmp`,
+      });
+      await closed;
+      assert.equal(bytes, 0, "incumbent must not send a prepared snapshot");
+    },
+  );
+}
+
+for (const previous of ["a".repeat(40), undefined]) {
+  nodeTest(
+    `explicit same-version upgrade preserves mail from a ${previous === undefined ? "commitless" : "different Git"} build`,
+    async (t) => {
+      isolatedAgent(t);
+      const version = text(json(readFileSync("package.json", "utf8")).version);
+      const incumbent = release(t, version);
+      const marker = path.resolve(path.dirname(incumbent), "../../../.git-commit");
+      if (previous !== undefined) {
+        writeFileSync(marker, `${previous}\n`);
+      }
+      const old = await startBroker(t, incumbent);
+      const exited = once(old, "exit");
+      const peers = await parkedPair(t);
+      const mail = await peers.queue();
+      const commit = "b".repeat(40);
+      // An install on disk can change while the incumbent is still serving its original build.
+      writeFileSync(marker, `${commit}\n`);
+      const candidate = release(t, version, commit);
+      const root = realpathSync(path.resolve(path.dirname(candidate), "../../.."));
+      const upgrade = async (script: string) =>
+        json((await runNode(process.execPath, [script, "--upgrade"])).stdout);
+      const receipt = await upgrade(candidate);
+      const pid = numberValue(receipt.pid);
+      assert.notEqual(pid, old.pid);
+      stopReplacement(t, pid);
+      assert.deepEqual(await exited, [0, null]);
+      const build = { previousVersion: version, version, commit, root, pid };
+      assert.deepEqual(receipt, { status: "upgraded", ...build });
+      await peers.resume(mail);
+
+      // Neither an old session nor a commitless npm launcher should undo the rollout.
+      assert.equal(await ensureBrokerReady(process.execPath, []), false);
+      const current = { status: "up-to-date", ...build };
+      assert.deepEqual(await upgrade(candidate), current);
+      assert.deepEqual(await upgrade(release(t, version)), current);
+      assert.deepEqual(await upgrade(release(t, "0.52.80", "c".repeat(40))), current);
+    },
+  );
 }
 
 nodeTest("a socket registering on the frozen listener is redirected at commit", async (t) => {

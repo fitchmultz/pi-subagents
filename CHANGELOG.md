@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Intercom reports the running broker's package root and Git revision. Explicit `--upgrade` can switch commits at the same package version without older sessions switching it back.
+
 ## 0.52.167 - 2026-12-20
 
 <!-- npm-release:unreleased:start -->

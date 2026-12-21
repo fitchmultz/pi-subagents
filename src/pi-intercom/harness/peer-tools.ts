@@ -20,6 +20,7 @@ import { failureDetails, type SendProgress } from "../tool-results.ts";
 import type { IntercomTransport } from "../transport.ts";
 import type { LastMessageResult, SendResult, SessionInfo } from "../types.ts";
 import {
+  formatBrokerStatus,
   formatDeviceListings,
   formatSessionListSections,
   sessionsForScope,
@@ -119,6 +120,7 @@ async function executeStatus(
       [
         "**Intercom Status:**",
         "Connected: Yes",
+        formatBrokerStatus(active),
         `Session ID: ${id}`,
         peer.wakeStatusNote(),
         `Queued inbound messages: ${peer.queuedInboundCount()}`,
