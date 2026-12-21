@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.169 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+
 - Overseer excludes incorporated upstream changes from child reviews after merges and rebases, while keeping local commits and pending edits visible.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep incorporated upstream changes out of Overseer child reviews (#654) ([4e5a558](https://github.com/fitchmultz/pi-subagents/commit/4e5a55845b2155c849e07b2d61eee42ba7d27424))
+
+### What's Changed
+
+- Keep incorporated upstream changes out of Overseer child reviews by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/654
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.168...v0.52.169
 
 ## 0.52.168 - 2026-12-21
 
