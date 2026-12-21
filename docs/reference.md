@@ -879,10 +879,11 @@ directly. A later shell rewrite stays in review.
 
 When a topic merges or rebases onto newer upstream work, Overseer compares its current
 tree with the upstream history actually incorporated into `HEAD` (the Git merge base).
-It uses a distinct tracking branch, the remote branch the topic was cut from, or the
-remote default. A reset or rebase onto another remote branch's exact tip can identify a
-stacked change. Pushing the topic itself doesn't make it the comparison base. Fetching
-without integrating changes doesn't move the comparison either.
+It recognizes a remote branch named in the merge history or an exact remote tip used
+for a reset or rebase. Otherwise it uses a distinct tracking branch, the topic's
+remote source, or the remote default. Without a remote `HEAD`, it checks for `main`
+then `master` on that remote. Pushing the topic itself doesn't make it the comparison
+base. Fetching without integrating changes doesn't move the comparison either.
 
 Overseer carries entry edits and approved changes onto the new base with `git merge-tree`,
 without changing the checkout. If that comparison conflicts or Git can't construct it,

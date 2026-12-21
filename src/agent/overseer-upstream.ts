@@ -1,12 +1,19 @@
 import type { ReadGit } from "./overseer-commits.ts";
 import type { TreeSnapshot } from "./overseer-diff.ts";
 
-function primaryRemote(tracking: string, defaults: ReadonlyMap<string, string>, branch: string) {
+function primaryRemote(
+  tracking: string,
+  defaults: ReadonlyMap<string, string>,
+  remotes: ReadonlyMap<string, string>,
+  branch: string,
+) {
   const primary =
     tracking.match(/^refs\/remotes\/[^/]+\//u)?.[0] ??
     (defaults.size === 1 ? [...defaults.keys()][0] : undefined) ??
     "refs/remotes/origin/";
-  return { own: primary + branch, fallback: defaults.get(primary) ?? `${primary}main` };
+  const fallback =
+    defaults.get(primary) ?? [`${primary}main`, `${primary}master`].find((ref) => remotes.has(ref));
+  return { own: primary + branch, fallback };
 }
 
 function remoteRefs(refs: string, branch: string) {
@@ -26,16 +33,26 @@ function remoteRefs(refs: string, branch: string) {
       }
     }
   }
-  return { remotes, tracking, ...primaryRemote(tracking, defaults, branch) };
+  return { remotes, tracking, ...primaryRemote(tracking, defaults, remotes, branch) };
 }
 
-// A restack can reset to the exact tip of a sibling PR before replaying
-// local work. Never infer a base from arbitrary branches containing HEAD.
+function mergedRef(row: string, remotes: ReadonlyMap<string, string>, own: string) {
+  const name = row.match(/^\w+ merge (?:refs\/remotes\/)?([^ :]+):/u)?.[1];
+  const ref = `refs/remotes/${name ?? ""}`;
+  return ref !== own && remotes.has(ref) ? ref : undefined;
+}
+
+// Prefer a named remote merge or a restack onto an exact remote tip. Never
+// infer a base from arbitrary branches containing HEAD.
 function restackedOn(
   log: readonly string[],
   { remotes, tracking, own }: ReturnType<typeof remoteRefs>,
 ): string | undefined {
   for (const row of log) {
+    const merged = mergedRef(row, remotes, own);
+    if (merged !== undefined) {
+      return merged;
+    }
     const onto =
       row.match(/^(\w+) reset: moving to /u)?.[1] ??
       row.match(/ rebase \(finish\): .* onto (\w+)$/u)?.[1];
@@ -77,7 +94,7 @@ async function comparisonRef(git: ReadGit, branch: string, entry: string) {
   const boundary = log.findIndex((row) => row.startsWith(`${entry} `));
   const recent = boundary < 0 ? [] : log.slice(0, boundary);
   const ref = restackedOn(recent, refs) ?? topicSource(refs, log);
-  if (!refs.remotes.has(ref) && !ref.startsWith("refs/heads/")) {
+  if (ref === undefined) {
     return;
   }
   const tip = ref === refs.own ? await fetchedTip(git, ref) : ref;

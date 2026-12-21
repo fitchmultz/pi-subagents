@@ -3341,6 +3341,46 @@ async function finalReview(trees: ReviewWorktrees, cwd: string, top: string) {
 }
 
 nodeDescribe("Overseer worktree attribution", () => {
+  for (const [operation, target] of [
+    ["merge", "origin/master"],
+    ["rebase", "origin/master"],
+    ["merge", "refs/remotes/origin/release"],
+  ] as const) {
+    nodeIt(`identifies ${operation} onto ${target} without origin/HEAD`, async (t) => {
+      const upstream = initGitRepo(t);
+      const branch = target === "origin/master" ? "master" : "release";
+      execFileSync("git", ["branch", "-M", branch], { cwd: upstream });
+      const repo = `${upstream}-clone`;
+      t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+      execFileSync("git", ["clone", "-q", "--origin", "origin", upstream, repo]);
+      const { linked, git } = linkedWorktree(t, repo);
+      git("config", "user.name", "Test");
+      git("config", "user.email", "test@example.com");
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(linked);
+      fs.writeFileSync(path.join(linked, "src/app.ts"), "local commit\n");
+      git("-C", linked, "commit", "-qam", "Local work");
+      const advance = () => {
+        fs.appendFileSync(path.join(upstream, "outside.txt"), "upstream change\n");
+        git("-C", upstream, "add", ".");
+        git("-C", upstream, "commit", "-qm", "Concurrent change");
+        git("fetch", "-q", "origin");
+      };
+      advance();
+      git("-C", linked, operation, "-q", target);
+      // The rebase destination need not still be the remote tip at review time.
+      advance();
+      git("remote", "set-head", "origin", "--delete");
+      fs.writeFileSync(path.join(linked, "pending.txt"), "pending work\n");
+      const review = await trees.reviewActive(linked);
+      assert.deepEqual(review.full.files, ["pending.txt", "src/app.ts"]);
+      assert.match(review.full.diff, /\+local commit/u);
+      assert.match(review.full.diff, /\+pending work/u);
+      assert.doesNotMatch(review.full.diff, /outside\.txt/u);
+      assert.equal(review.focus.diff, review.full.diff);
+    });
+  }
+
   for (const update of ["merge", "rebase"]) {
     nodeIt(`excludes incorporated upstream work after a topic ${update}`, async (t) => {
       const { repo, linked, git, upstream, advance, source } = trackingWorktrees(
