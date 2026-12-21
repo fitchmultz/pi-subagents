@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.168 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+
 - Intercom reports the running broker's package root and Git revision. Explicit `--upgrade` can switch commits at the same package version without older sessions switching it back.
+
+<!-- npm-release:unreleased:end -->
+
+- feat(intercom): expose running broker commit/root and allow same-version commit upgrades (#653) ([9683f40](https://github.com/fitchmultz/pi-subagents/commit/9683f405b776d2692fa021374423bdb786e9d687))
+
+### What's Changed
+
+- feat(intercom): expose running broker commit/root and allow same-version commit upgrades by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/653
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.167...v0.52.168
 
 ## 0.52.167 - 2026-12-20
 
