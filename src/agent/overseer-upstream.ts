@@ -75,7 +75,7 @@ function topicSource(refs: ReturnType<typeof remoteRefs>, history: readonly stri
   return remotes.has(source) && source !== own ? source : fallback;
 }
 
-async function comparisonRef(git: ReadGit, branch: string, entry: string) {
+async function comparisonRefs(git: ReadGit, branch: string, entry: string) {
   const local = `refs/heads/${branch}`;
   const [raw, history] = await Promise.all([
     git([
@@ -93,17 +93,28 @@ async function comparisonRef(git: ReadGit, branch: string, entry: string) {
   const log = history?.trimEnd().split("\n") ?? [];
   const boundary = log.findIndex((row) => row.startsWith(`${entry} `));
   const recent = boundary < 0 ? [] : log.slice(0, boundary);
-  const ref = restackedOn(recent, refs) ?? topicSource(refs, log);
-  if (ref === undefined) {
-    return;
-  }
-  const tip = ref === refs.own ? await fetchedTip(git, ref) : ref;
-  return tip === undefined ? undefined : { ref, recent, tip };
+  const candidates = new Set(
+    [restackedOn(recent, refs), topicSource(refs, log)].filter((ref) => ref !== undefined),
+  );
+  return { refs, recent, candidates };
 }
 
-// A direct checkout can fetch, merge and push between snapshots. Use the
-// fetched tip rather than the push that subsequently moved the same ref.
-async function fetchedTip(git: ReadGit, ref: string) {
+// A fetch, merge and push can all happen between snapshots. A differently
+// named tracking branch can be the push destination too.
+async function comparisonTip(git: ReadGit, ref: string, refs: ReturnType<typeof remoteRefs>) {
+  const remote = refs.remotes.get(ref);
+  if (remote === undefined) {
+    return ref;
+  }
+  if (ref !== refs.own) {
+    if (ref !== refs.tracking) {
+      return remote;
+    }
+    const action = await git(["reflog", "show", "-1", "--format=%gs", ref]);
+    if (action?.trim() !== "update by push") {
+      return remote;
+    }
+  }
   const tip = await git([
     "reflog",
     "show",
@@ -127,17 +138,48 @@ function publishedLocally(recent: readonly string[], commit: string): boolean {
   );
 }
 
+async function mergeBase(
+  git: ReadGit,
+  ref: string,
+  refs: ReturnType<typeof remoteRefs>,
+  head: string,
+) {
+  const tip = await comparisonTip(git, ref, refs);
+  return tip === undefined ? undefined : (await git(["merge-base", "--", tip, head]))?.trim();
+}
+
+// Prefer the newest named incorporation. A newer merge may have used an
+// object ID or FETCH_HEAD, so also check whether the normal source has
+// subsumed that dependency in the history actually reachable from HEAD.
+async function incorporatedBase(git: ReadGit, branch: string, entry: string, head: string) {
+  const sources = await comparisonRefs(git, branch, entry);
+  if (sources === undefined) {
+    return;
+  }
+  let base: TreeSnapshot["base"];
+  for (const ref of sources.candidates) {
+    const commit = await mergeBase(git, ref, sources.refs, head);
+    if (commit === undefined || commit === entry || publishedLocally(sources.recent, commit)) {
+      continue;
+    }
+    if (
+      base === undefined ||
+      (commit !== base.commit &&
+        (await git(["merge-base", "--is-ancestor", base.commit, commit])) !== undefined)
+    ) {
+      base = { ref, commit };
+    }
+  }
+  return base;
+}
+
 /** Only adopt upstream history actually incorporated since worktree entry. */
 async function incorporatedUpstream(git: ReadGit, branch: string, entry: string, head: string) {
-  const source = await comparisonRef(git, branch, entry);
-  if (source === undefined) {
+  const base = await incorporatedBase(git, branch, entry, head);
+  if (base === undefined) {
     return;
   }
-  const { ref, tip, recent } = source;
-  const commit = (await git(["merge-base", "--", tip, head]))?.trim();
-  if (commit === undefined || commit === entry || publishedLocally(recent, commit)) {
-    return;
-  }
+  const { ref, commit } = base;
   const fork = (await git(["merge-base", entry, commit]))?.trim();
   return fork !== undefined && fork !== commit ? { ref, commit, fork } : undefined;
 }
