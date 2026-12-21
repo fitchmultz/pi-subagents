@@ -42,6 +42,13 @@ function mergedRef(row: string, remotes: ReadonlyMap<string, string>, own: strin
   return ref !== own && remotes.has(ref) ? ref : undefined;
 }
 
+function restackTarget(row: string) {
+  return (
+    row.match(/^(\w+) reset: moving to /u)?.[1] ??
+    row.match(/ rebase \(finish\): .* onto (\w+)$/u)?.[1]
+  );
+}
+
 // Prefer a named remote merge or a restack onto an exact remote tip. Never
 // infer a base from arbitrary branches containing HEAD.
 function restackedOn(
@@ -53,9 +60,7 @@ function restackedOn(
     if (merged !== undefined) {
       return merged;
     }
-    const onto =
-      row.match(/^(\w+) reset: moving to /u)?.[1] ??
-      row.match(/ rebase \(finish\): .* onto (\w+)$/u)?.[1];
+    const onto = restackTarget(row);
     if (onto !== undefined) {
       return [...remotes].find(
         ([ref, tip]) => tip === onto && ref !== tracking && ref !== own,
@@ -99,19 +104,26 @@ async function comparisonRefs(git: ReadGit, branch: string, entry: string) {
   return { refs, recent, candidates };
 }
 
-// A fetch, merge and push can all happen between snapshots. A differently
-// named tracking branch can be the push destination too.
-async function comparisonTip(git: ReadGit, ref: string, refs: ReturnType<typeof remoteRefs>) {
+// A push can move any remote ref, even without setting the upstream. A
+// sibling's push is also in this shared reflog: a reset/rebase onto its tip
+// proves the commit already existed when this branch first reached it.
+async function comparisonTip(
+  git: ReadGit,
+  ref: string,
+  refs: ReturnType<typeof remoteRefs>,
+  recent: readonly string[],
+) {
   const remote = refs.remotes.get(ref);
   if (remote === undefined) {
     return ref;
   }
   if (ref !== refs.own) {
-    if (ref !== refs.tracking) {
-      return remote;
-    }
     const action = await git(["reflog", "show", "-1", "--format=%gs", ref]);
-    if (action?.trim() !== "update by push") {
+    const first = recent.findLast((row) => row.startsWith(`${remote} `));
+    if (
+      action?.trim() !== "update by push" ||
+      (first !== undefined && restackTarget(first) === remote)
+    ) {
       return remote;
     }
   }
@@ -138,13 +150,7 @@ function publishedLocally(recent: readonly string[], commit: string): boolean {
   );
 }
 
-async function mergeBase(
-  git: ReadGit,
-  ref: string,
-  refs: ReturnType<typeof remoteRefs>,
-  head: string,
-) {
-  const tip = await comparisonTip(git, ref, refs);
+async function mergeBase(git: ReadGit, tip: string | undefined, head: string) {
   return tip === undefined ? undefined : (await git(["merge-base", "--", tip, head]))?.trim();
 }
 
@@ -158,7 +164,8 @@ async function incorporatedBase(git: ReadGit, branch: string, entry: string, hea
   }
   let base: TreeSnapshot["base"];
   for (const ref of sources.candidates) {
-    const commit = await mergeBase(git, ref, sources.refs, head);
+    const tip = await comparisonTip(git, ref, sources.refs, sources.recent);
+    const commit = await mergeBase(git, tip, head);
     if (commit === undefined || commit === entry || publishedLocally(sources.recent, commit)) {
       continue;
     }
