@@ -205,6 +205,10 @@ export interface SuccessorOptions {
   readonly cwd?: string | undefined;
   /** Overrides inherited project trust on the successor when `cwd` changes. */
   readonly trusted?: boolean | undefined;
+  /** Overrides inherited model provider on the successor. */
+  readonly provider?: string | undefined;
+  /** Overrides inherited model ID on the successor. */
+  readonly model?: string | undefined;
   /** Overrides inherited read-only flag on the successor (`false` clears it). */
   readonly readOnly?: boolean | undefined;
   /** Overrides inherited thinking level on the successor. */
@@ -250,6 +254,8 @@ function buildSuccessorLaunch(input: {
     cwd: opts.cwd ?? launch.cwd,
     explicitCwd: opts.cwd !== undefined,
     trusted: opts.trusted ?? launch.trusted,
+    provider: opts.provider ?? launch.provider,
+    model: opts.model ?? launch.model,
     thinking: opts.thinking ?? launch.thinking,
     ...(opts.persistent !== undefined ? { persistent: opts.persistent } : {}),
     createdAt: Date.now(),

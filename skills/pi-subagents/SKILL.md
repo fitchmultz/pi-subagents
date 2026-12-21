@@ -87,15 +87,19 @@ invocation exits after its final turn and stops any remaining children.
   and `inspect` show what it waits on, and `stop` cancels that work.
 - `continue` steers a live/paused child or resumes a completed child conversation
   as an immutable successor. On a settled run, `continue` can also override
-  `readOnly` (`false` to promote a recon child into implementation, `true` to
-  lock down editing), `thinking` (for example `"low"` to `"high"`), and `cwd`
-  (for example moving into a new worktree or replacing a deleted directory);
-  live steering and unadmitted retries keep the active run's `readOnly`,
-  `thinking`, `persistent`, and `cwd`. Settled continuations inherit persistent
-  mode; pass `persistent: false` to return to fixed thinking, optionally with a
-  new `thinking` level. A hosted reasoning deadline prevents switching to fixed
-  thinking in that context; start a fresh child instead. If the deadline expires,
-  continue in persistent mode to renew it.
+  `model` (exact `provider/model` or native `provider/model:thinking`; switching
+  models replaces the actor, skips stale parked state, uses `modelThinkingLevels`
+  before falling back to the previous level when `thinking` is omitted, and
+  resets `persistent` to `false` unless set), `readOnly` (`false` to promote a
+  recon child into implementation, `true` to lock down editing), `thinking` (for
+  example `"low"` to `"high"`), and `cwd` (for example moving into a new worktree
+  or replacing a deleted directory); live steering and unadmitted retries keep
+  the active run's `model`, `readOnly`, `thinking`, `persistent`, and `cwd`.
+  Settled continuations on the same model inherit persistent mode; pass
+  `persistent: false` to return to fixed thinking, optionally with a new
+  `thinking` level. A hosted reasoning deadline prevents switching that model
+  to fixed thinking in that context; start a fresh child instead. If the
+  deadline expires, continue in persistent mode to renew it.
 - `stop` requests termination (and releases any active checkpoint pause). Inspect
   actual process evidence; request acceptance does not prove actor or command exit.
 

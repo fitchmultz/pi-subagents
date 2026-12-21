@@ -11,6 +11,7 @@ import {
   assertContinuationMode,
   continuationLaunch,
   continuationThinkingDiagnostics,
+  resolveContinuationTarget,
   resolveTargetTrust,
 } from "./launch.ts";
 import { assertReasoningChoice } from "./persistent.ts";
@@ -166,20 +167,21 @@ function resolveContinuationCwd(
 }
 
 function overrideConflicts(launch: Launch, input: RunsInput, cwd: boolean): string[] {
-  const conflicts: string[] = cwd ? ["cwd"] : [];
-  if (input.readOnly !== undefined && input.readOnly !== (launch.readOnly === true)) {
-    conflicts.push("readOnly");
-  }
-  if (
-    input.thinking !== undefined &&
-    (launch.persistent === true || input.thinking !== launch.thinking)
-  ) {
-    conflicts.push("thinking");
-  }
-  if (input.persistent !== undefined && input.persistent !== (launch.persistent === true)) {
-    conflicts.push("persistent");
-  }
-  return conflicts;
+  const checks: readonly [string, boolean][] = [
+    ["cwd", cwd],
+    ["model", input.model !== undefined && input.model !== `${launch.provider}/${launch.model}`],
+    ["readOnly", input.readOnly !== undefined && input.readOnly !== (launch.readOnly === true)],
+    [
+      "thinking",
+      input.thinking !== undefined &&
+        (launch.persistent === true || input.thinking !== launch.thinking),
+    ],
+    [
+      "persistent",
+      input.persistent !== undefined && input.persistent !== (launch.persistent === true),
+    ],
+  ];
+  return checks.filter(([, conflict]) => conflict).map(([name]) => name);
 }
 
 function assertRetryOverridesUnchanged(
@@ -371,18 +373,51 @@ async function continuationTarget(
   const trusted = cwdChanged
     ? resolveTargetTrust(await loadSDK(launch.sdk), targetCwd, launch.agentDir, ctx)
     : undefined;
-  await assertContinuationMode(
+  const resolved = await resolveContinuationTarget(
     base,
     {
       ...launch,
       entry: runtimeEntry(),
       cwd: targetCwd ?? launch.cwd,
       trusted: trusted ?? launch.trusted,
-      persistent: input.persistent ?? launch.persistent ?? false,
+    },
+    {
+      model: input.model,
+      thinking: input.thinking,
+      persistent: input.persistent,
     },
     signal,
   );
-  return { targetCwd, trusted, cwdChanged };
+  return { targetCwd, trusted, cwdChanged, resolved };
+}
+
+function continuationDiagnostics(
+  launch: Launch,
+  resolved: Awaited<ReturnType<typeof resolveContinuationTarget>>,
+  ctx: ExtensionContext | undefined,
+): string[] {
+  if (resolved.modelChanged) {
+    return [
+      `Switching model (${launch.provider}/${launch.model} -> ${resolved.provider}/${resolved.model}) on continuation may invalidate prompt cache.`,
+    ];
+  }
+  return continuationThinkingDiagnostics({
+    provider: resolved.provider,
+    modelId: resolved.model,
+    previousThinking: launch.thinking,
+    nextThinking: resolved.persistent ? undefined : resolved.thinking,
+    ctx,
+  });
+}
+
+function persistentOverride(
+  launch: Launch,
+  input: RunsInput,
+  resolvedPersistent: boolean,
+): boolean | undefined {
+  return resolvedPersistent !== (launch.persistent === true) || input.persistent !== undefined
+    ? resolvedPersistent
+    : undefined;
 }
 
 async function continueSettled(
@@ -411,7 +446,7 @@ async function continueSettled(
     }
     preparation.discard();
   }
-  const { targetCwd, trusted, cwdChanged } = target;
+  const { targetCwd, trusted, cwdChanged, resolved } = target;
   const overseer = ownerCtx.activeOverseer(launch);
   const source = continuationLaunch(
     launch,
@@ -423,23 +458,21 @@ async function continueSettled(
     overseer,
     cwd: targetCwd,
     trusted,
+    provider: resolved.provider,
+    model: resolved.model,
     readOnly: input.readOnly,
-    thinking: input.thinking,
-    persistent: input.persistent,
+    thinking: resolved.thinking,
+    persistent: persistentOverride(launch, input, resolved.persistent),
   });
   if (!next) {
     return existingSuccessor(ownerCtx, latest(base, launch), input);
   }
   enqueue(base, next, { action: "run" });
   preparation.bind(next);
-  await ensureActor(base, next, shutdown, { replaceLiveActor: cwdChanged });
-  const diagnostics = continuationThinkingDiagnostics({
-    provider: launch.provider,
-    modelId: launch.model,
-    previousThinking: launch.thinking,
-    nextThinking: input.thinking,
-    ctx,
+  await ensureActor(base, next, shutdown, {
+    replaceLiveActor: cwdChanged || resolved.modelChanged,
   });
+  const diagnostics = continuationDiagnostics(launch, resolved, ctx);
   return renderReceipt(base, next, ctx, {
     receipt: "continuation",
     ...(diagnostics.length > 0 ? { diagnostics } : {}),
@@ -463,7 +496,7 @@ async function continueRun(
     rejectGuidanceOverrides(launch, input);
     return continueLiveGuidance(ownerCtx, launch, input);
   }
-  assertReasoningChoice(input, launch.persistent);
+  assertReasoningChoice(input, input.model === undefined ? launch.persistent : false);
   rejectClosedCheckpoint(launch.id, input.checkpointId);
   if (input.prompt === undefined) {
     throw new Error(CONTINUE_PROMPT_REQUIRED);
@@ -506,6 +539,9 @@ export function assertContinueOnlyOverrides(input: RunsInput): void {
   }
   if (input.cwd !== undefined) {
     throw new Error('cwd is only supported with action: "continue".');
+  }
+  if (input.model !== undefined) {
+    throw new Error('model is only supported with action: "continue".');
   }
   if (input.readOnly !== undefined) {
     throw new Error('readOnly is only supported with action: "continue".');

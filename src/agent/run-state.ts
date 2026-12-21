@@ -120,6 +120,43 @@ export function pendingCwdMove(base: string, launch: Launch): boolean {
   return parked !== undefined && !sameDirectory(parked.cwd, launch.cwd);
 }
 
+/** A failed startup can settle without adopting an explicitly requested model change. */
+export function pendingModelChange(base: string, launch: Launch): boolean {
+  const previous =
+    launch.id !== launch.rootId && launch.predecessor !== undefined
+      ? savedLaunch(base, launch.predecessor, launch.owner)
+      : undefined;
+  const parked = parkedAuthority(conversation(base, launch));
+  if (parked === undefined) {
+    return false;
+  }
+  if (parked.provider !== undefined && parked.model !== undefined) {
+    return parked.provider !== launch.provider || parked.model !== launch.model;
+  }
+  return (
+    previous !== undefined &&
+    (previous.provider !== launch.provider || previous.model !== launch.model)
+  );
+}
+
+/** True when a queued continuation matches the resident actor's cwd and model snapshot. */
+export function matchesActorLaunch(
+  launch: Pick<Launch, "cwd" | "provider" | "model">,
+  initial: Pick<Launch, "cwd" | "provider" | "model">,
+): boolean {
+  return (
+    sameDirectory(launch.cwd, initial.cwd) &&
+    launch.provider === initial.provider &&
+    launch.model === initial.model
+  );
+}
+
+/** True when an explicit directory or model override invalidates any parked working state. */
+export function pendingActorReset(base: string, launch: Launch): boolean {
+  const cwdMoved = pendingCwdMove(base, launch);
+  return cwdMoved || pendingModelChange(base, launch);
+}
+
 export function runState(result: Result | undefined, admission: Admission): RunState {
   return result === undefined
     ? { kind: admission === "admitted" ? "admitted" : "saved-unadmitted" }

@@ -90,6 +90,9 @@ const requestSchema = obj({
       sessionFile: str(),
       sessionId: str(),
       parkedDir: opt(str()),
+      requestedModel: opt(str()),
+      requestedThinking: opt(thinkingSchema),
+      requestedPersistent: opt(bool()),
     }),
   ]),
 });
@@ -97,6 +100,7 @@ type Request = Static<typeof requestSchema>;
 const selectionSchema = obj({
   model: reasoningModelSchema,
   thinking: thinkingSchema,
+  persistent: opt(bool()),
   diagnostics: opt(arr(str())),
   overseer: opt(overseerLaunchSchema),
 });
@@ -424,32 +428,100 @@ async function resolveHeadlessSelection(
   }
 }
 
+function continuationFallbackThinking(
+  settings: HeadlessServices["settingsManager"],
+  choice: Extract<Request["choice"], { kind: "continue" }>,
+  model: { readonly provider: string; readonly id: string },
+  options: { readonly modelChanged: boolean; readonly suffix: ThinkingLevel | undefined },
+): ThinkingLevel {
+  if (
+    !options.modelChanged ||
+    choice.requestedThinking !== undefined ||
+    options.suffix !== undefined
+  ) {
+    return choice.thinking;
+  }
+  return settings.getModelThinkingLevel(model.provider, model.id) ?? choice.thinking;
+}
+
+function resolveRequestedContinuation(input: {
+  readonly sdk: WorkerSDK;
+  readonly services: HeadlessServices;
+  readonly choice: Extract<Request["choice"], { kind: "continue" }>;
+  readonly requestedModel: string;
+  readonly saved: WorkingState | undefined;
+}) {
+  const { sdk, services, choice, requestedModel, saved } = input;
+  const modelRegistry = new sdk.ModelRegistry(services.modelRuntime);
+  const resolved = resolveExplicitModel(
+    requestedModel,
+    modelRegistry,
+    sdk,
+    choice.requestedPersistent === true,
+  );
+  const { model, suffix } = resolved;
+  const modelChanged = model.provider !== choice.provider || model.id !== choice.model;
+  if (saved && !modelChanged) {
+    assertLaunchModel(choice, saved.model);
+  }
+  const inheritedPersistent = modelChanged ? false : choice.persistent;
+  assertReasoningChoice(
+    { persistent: choice.requestedPersistent, thinking: choice.requestedThinking ?? suffix },
+    inheritedPersistent,
+  );
+  const fallback = continuationFallbackThinking(services.settingsManager, choice, model, {
+    modelChanged,
+    suffix,
+  });
+  return {
+    model,
+    thinking: selectedThinking(choice.requestedThinking, fallback, suffix),
+    persistent: choice.requestedPersistent ?? inheritedPersistent,
+  };
+}
+
+async function assertContinuationReasoning(
+  host: { readonly sdk: WorkerSDK; readonly ai: object },
+  choice: Extract<Request["choice"], { kind: "continue" }>,
+  target: { readonly model: NonNullable<ModelContext["model"]>; readonly persistent: boolean },
+  saved: WorkingState | undefined,
+): Promise<void> {
+  if (target.persistent) {
+    assertPersistentModel(host.sdk, host.ai, target.model);
+    return;
+  }
+  // Opening a SessionManager here could migrate the journal. Keep the probe read-only.
+  const entries =
+    saved?.entries ??
+    host.sdk.parseSessionEntries(await fs.promises.readFile(choice.sessionFile, "utf8"));
+  const { messages } = host.sdk.buildSessionContext(
+    entries.filter((entry) => entry.type !== "session"),
+    saved?.leafId,
+  );
+  assertFixedMode(hasHostedDeadline(host.ai, target.model, messages));
+}
+
 async function resolveContinuation(
-  { sdk, ai }: { sdk: WorkerSDK; ai: object },
+  host: { readonly sdk: WorkerSDK; readonly ai: object },
   services: HeadlessServices,
   choice: Extract<Request["choice"], { kind: "continue" }>,
   saved: WorkingState | undefined,
 ): Promise<Selection> {
-  const model = services.modelRuntime.getModel(choice.provider, choice.model);
+  const { requestedModel } = choice;
+  const resolved =
+    requestedModel === undefined
+      ? undefined
+      : resolveRequestedContinuation({ sdk: host.sdk, services, choice, requestedModel, saved });
+  const model = resolved?.model ?? services.modelRuntime.getModel(choice.provider, choice.model);
   if (!model) {
     throw new Error(
       `Saved model ${choice.provider}/${choice.model} is unavailable; no fallback was used.`,
     );
   }
-  if (choice.persistent) {
-    assertPersistentModel(sdk, ai, model);
-  } else {
-    // Opening a SessionManager here could migrate the journal. Keep the probe read-only.
-    const entries =
-      saved?.entries ??
-      sdk.parseSessionEntries(await fs.promises.readFile(choice.sessionFile, "utf8"));
-    const { messages } = sdk.buildSessionContext(
-      entries.filter((entry) => entry.type !== "session"),
-      saved?.leafId,
-    );
-    assertFixedMode(hasHostedDeadline(ai, model, messages));
-  }
-  return { model: reasoningSnapshot(model), thinking: choice.thinking };
+  const thinking = resolved?.thinking ?? choice.thinking;
+  const persistent = resolved?.persistent ?? choice.persistent;
+  await assertContinuationReasoning(host, choice, { model, persistent }, saved);
+  return { model: reasoningSnapshot(model), thinking, persistent };
 }
 
 async function resolveChoice(
@@ -495,6 +567,15 @@ async function resolveChoice(
   return { model: reasoningSnapshot(chosen.model), thinking: chosen.thinking };
 }
 
+function assertParkedContinuation(
+  choice: Request["choice"],
+  saved: WorkingState | undefined,
+): void {
+  if (choice.kind === "continue" && saved && choice.requestedModel === undefined) {
+    assertLaunchModel(choice, saved.model);
+  }
+}
+
 async function inspectTarget(input: unknown, candidate: boolean) {
   assertValid(requestSchema, input);
   const worker = selectWorkerSDK(input.sdk);
@@ -506,9 +587,7 @@ async function inspectTarget(input: unknown, candidate: boolean) {
       ? (await import("./parking.ts")).parkedState(choice.parkedDir, choice, sdk.readWorkingSession)
       : undefined;
   const saved = parked?.saved;
-  if (choice.kind === "continue" && saved) {
-    assertLaunchModel(choice, saved.model);
-  }
+  assertParkedContinuation(choice, saved);
   const { childServiceOptions, prepareChildServices } = await import("./child-runtime.ts");
   const prepared = candidate ? await prepareChildServices(sdk, request, saved) : undefined;
   const services =

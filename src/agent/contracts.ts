@@ -476,6 +476,8 @@ export const parkedSchema = obj(
   {
     token: str(),
     cwd: str({ minLength: 1 }),
+    provider: opt(str({ minLength: 1 })),
+    model: opt(str({ minLength: 1 })),
     state: str(),
     digest: str(),
     sessionId: str(),
