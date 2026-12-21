@@ -9,6 +9,7 @@ import { recordPhase } from "./timing.ts";
 import { list, read, runDirectory, write } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
 import { trackedAdvances } from "./overseer-commits.ts";
+import { carryChanges, upstreamBaseline } from "./overseer-upstream.ts";
 import {
   captureSnapshot,
   cleanSnapshot,
@@ -121,7 +122,10 @@ export function reportedDelta(
   final: boolean | undefined,
 ): { delta: TreeDelta; since: Escalation["since"] } {
   if (final === true && review.full.unreadable) {
-    return { delta: review.full, since: review.snapshot.base === undefined ? "entry" : "base" };
+    return {
+      delta: review.full,
+      since: review.checkout.comparisonBase === undefined ? "entry" : "base",
+    };
   }
   return {
     delta: review.focus,
@@ -206,9 +210,9 @@ class Checkout {
       }
     | undefined;
   readonly entry: TreeSnapshot;
-  readonly start: TreeSnapshot;
+  start: TreeSnapshot;
   intended: TreeSnapshot;
-  readonly since: "entry" | "base";
+  since: "entry" | "base";
   readonly top: string;
   constructor(cwd: string, snapshot: TreeSnapshot, entry = snapshot, resetBase = false) {
     this.snapshot = snapshot;
@@ -225,6 +229,10 @@ class Checkout {
     // A successful edit is positive evidence of a write. A shell call alone may
     // just be the cleanup that removed an already captured clean checkout.
     return this.editPending ? undefined : this.snapshot;
+  }
+
+  get comparisonBase(): TreeSnapshot["base"] {
+    return this.snapshot.base ?? (this.start === this.entry ? undefined : this.start.base);
   }
 
   private comparison(snapshot: TreeSnapshot): TreeSnapshot {
@@ -265,10 +273,10 @@ class Checkout {
     }
   }
 
-  private async attributeShellEdits(
+  async attributeShellEdits(
     next: TreeSnapshot,
     signal: AbortSignal,
-    from = this.snapshot,
+    from: TreeSnapshot,
   ): Promise<void> {
     this.bashTurnMutated = false;
     const delta = await diffSnapshots(this.top, from, next, { excerptLimit: 0, signal });
@@ -317,6 +325,31 @@ class Checkout {
     );
   }
 
+  private async refreshUpstream(next: TreeSnapshot, signal: AbortSignal): Promise<void> {
+    const { branch, head, commonGitDir } = next;
+    const { entry, lastReadable, start, seen } = this;
+    if (
+      next.base !== undefined ||
+      branch === undefined ||
+      commonGitDir === undefined ||
+      head === undefined ||
+      head === lastReadable.head ||
+      entry.head === undefined
+    ) {
+      return;
+    }
+    const git = historyReader(commonGitDir, signal);
+    const baseline = await upstreamBaseline(git, this, { branch, initial: entry.head, head });
+    if (baseline === start) {
+      return;
+    }
+    this.start = baseline;
+    this.intended = baseline;
+    this.since = baseline === entry ? "entry" : "base";
+    this.seen = this.acknowledged ? await carryChanges(git, start, seen, baseline) : baseline;
+    this.skeptic = undefined;
+  }
+
   async update(cwd: string, next: TreeSnapshot, signal: AbortSignal): Promise<Checkout> {
     // Refresh only the committed baseline. Autostash can leave local edits in
     // the sampled tree, including edits to files also changed upstream.
@@ -330,14 +363,23 @@ class Checkout {
       }
       return checkout;
     }
-    if (this.bashTurnMutated) {
-      await this.attributeShellEdits(next, signal);
-    }
+    const { snapshot, start } = this;
     this.snapshot = next;
-    if (!next.isGit || next.unreadable) {
-      return this;
+    const updated =
+      !next.isGit || next.unreadable ? this : await this.updateComparison(cwd, next, signal);
+    if (this.bashTurnMutated) {
+      const from =
+        start !== this.start && next.commonGitDir !== undefined
+          ? await carryChanges(
+              historyReader(next.commonGitDir, signal),
+              start,
+              snapshot,
+              this.start,
+            )
+          : snapshot;
+      await updated.attributeShellEdits(next, signal, from);
     }
-    return this.updateComparison(cwd, next, signal);
+    return updated;
   }
 
   private async updateComparison(
@@ -356,6 +398,8 @@ class Checkout {
     // A branch cut or amend leaves the child's work and its review history intact.
     if (changed) {
       this.intended = this.comparison(next);
+    } else {
+      await this.refreshUpstream(next, signal);
     }
     this.lastReadable = next;
     this.acknowledgedUnreadable = undefined;
@@ -708,10 +752,11 @@ export class ReviewWorktrees {
   private async review(checkout: Checkout, deferPatch = false): Promise<WorktreeReview> {
     const { snapshot, top } = checkout;
     const { full, focus } = await reviewDeltas(checkout, this.signal, undefined, deferPatch);
+    const comparison = checkout.comparisonBase;
     const base =
-      snapshot.base === undefined
+      comparison === undefined
         ? "since entry; PR base unknown"
-        : `${snapshot.base.ref} (${snapshot.base.commit})`;
+        : `${comparison.ref} (${comparison.commit})`;
     return { snapshot, checkout, top, base, full, focus };
   }
 

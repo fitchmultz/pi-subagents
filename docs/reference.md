@@ -877,13 +877,20 @@ edits and changes observed during shell turns. A sibling's `review-edits.json` e
 file only while its contents match the recorded Git tree and the child hasn't edited it
 directly. A later shell rewrite stays in review.
 
-When an otherwise unchanged checkout follows its remote upstream, Overseer moves the
-entry baseline only if both Git reflogs confirm the
-fast-forward and no explicit comparison base applies. A topic without local commits can also
-rebase directly onto a verified fetched tip. Overseer then compares against the new commit,
-so edits restored by Git's autostash remain in review, even in files changed upstream.
-Explicit bases and prior checkpoint decisions take precedence. Local commits, including
-pushed ones, remain in review. Switching Git branches resets the comparison
+When a topic merges or rebases onto newer upstream work, Overseer compares its current
+tree with the upstream history actually incorporated into `HEAD` (the Git merge base).
+It recognizes a remote branch named in the merge history or an exact remote tip used
+for a reset or rebase. Otherwise it uses a distinct tracking branch, the topic's
+remote source, or the remote default. Without a remote `HEAD`, it checks for `main`
+then `master` on that remote. Pushing the topic itself doesn't make it the comparison
+base. Fetching without integrating changes doesn't move the comparison either.
+
+Overseer carries entry edits and approved changes onto the new base with `git merge-tree`,
+without changing the checkout. If that comparison conflicts or Git can't construct it,
+Overseer reviews the full remaining patch. Local commits, untracked files and edits in
+files also changed upstream stay visible. An unchanged checkout can still follow a
+reflog-verified upstream fast-forward or a direct rebase onto a fetched tip.
+Switching Git branches resets the comparison
 base without losing approvals for unchanged work across commit amends or new branch cuts.
 Before settlement, Overseer takes fresh snapshots of **every tracked worktree**, including
 ones the child has left. If a child removes a clean linked worktree, Overseer can still
@@ -892,8 +899,8 @@ fast-forward in another checkout doesn't count as a lost local commit. A dirty s
 missing evidence, or signs of an uncaptured commit still trigger the unreadable-diff check.
 
 Pause notices name the worktree and show changes since entry, a new comparison base, or the
-last approval there. For the full intended change, Overseer uses the merge base of `HEAD` and
-`branch.<currentBranch>.gh-merge-base`, falling back to worktree entry if the base is unknown.
+last approval there. An explicit `branch.<currentBranch>.gh-merge-base` takes precedence
+over inferred upstream history. Without a known base, Overseer compares against worktree entry.
 During a merge, rebase, or cherry-pick, Overseer reports intermediate state rather than
 judging an unfinished diff. If the operation was already open at entry and its operation key
 is unchanged at settlement, Overseer skips the `final_diff` pause. A different operation or
