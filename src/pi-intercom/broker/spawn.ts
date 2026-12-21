@@ -1,6 +1,13 @@
 import { spawn } from "node:child_process";
 import { observeChildProcessStatus } from "../../shared/post-exit-stdio-guard.ts";
-import { brokerPackageVersion, compareVersions, isBrokerVersion } from "./version.ts";
+import {
+  brokerPackageBuild,
+  brokerPackageVersion,
+  isBrokerVersion,
+  parseBrokerBuild,
+  shouldUpgrade,
+  type BrokerBuild,
+} from "./version.ts";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -13,9 +20,10 @@ import {
   prepareBrokerSocketPath,
 } from "./paths.ts";
 import { observeBrokerOwner } from "./pid.ts";
+import { createMessageReader, writeMessage } from "./framing.ts";
 import { isSpawnClaimActive } from "./spawn-claim.ts";
 import { resolveRuntimeModulePath } from "../../shared/runtime-module-path.ts";
-import { errorMessage, hasErrorCode } from "../../shared/unknown.ts";
+import { errorMessage, hasErrorCode, isRecord } from "../../shared/unknown.ts";
 
 function brokerRuntimePath(): string {
   return resolveRuntimeModulePath(import.meta.url, "./broker");
@@ -33,19 +41,66 @@ function runningOwner() {
   return observeBrokerOwner(brokerPidPath());
 }
 type Owner = Awaited<ReturnType<typeof runningOwner>>;
-type LiveOwner = Extract<Owner, { kind: "live" }>;
-function brokerNeedsUpgrade(version: string): boolean {
-  return compareVersions(brokerPackageVersion(), version) > 0;
+type LiveOwner = Extract<Owner, { kind: "live" }> & BrokerBuild;
+function brokerNeedsUpgrade(live: BrokerBuild, explicit = false): boolean {
+  const candidate = explicit ? brokerPackageBuild() : { version: brokerPackageVersion() };
+  return shouldUpgrade(live, candidate, explicit);
+}
+
+/** Keep broker.pid readable by older Linux clients. Probe only for explicit upgrades,
+ * and never attribute a different socket owner's build to the PID we observed. */
+async function upgradeTarget(owner: LiveOwner, explicit = false): Promise<LiveOwner> {
+  if (!explicit || brokerNeedsUpgrade(owner)) {
+    return owner;
+  }
+  const path = getBrokerSocketPath();
+  if (!isOwnedBrokerSocket(path)) {
+    throw new Error("Broker socket changed before the status check.");
+  }
+  const socket = net.connect(path);
+  try {
+    return await new Promise<LiveOwner>((resolve, reject) => {
+      socket.setTimeout(1000, () =>
+        reject(new Error("Broker status timed out. Retry the upgrade.")),
+      );
+      socket.once("connect", () => writeMessage(socket, { type: "broker_status" }));
+      socket.once("error", reject);
+      // Legacy brokers log the unknown request locally and close without a reply.
+      socket.once("close", () =>
+        reject(
+          new Error(
+            "Broker closed before reporting its build. Older brokers require a newer package version for the first in-place upgrade.",
+          ),
+        ),
+      );
+      socket.on(
+        "data",
+        createMessageReader((msg) => {
+          const build =
+            isRecord(msg) && msg.type === "broker_status" && msg.pid === owner.pid
+              ? parseBrokerBuild(msg)
+              : undefined;
+          if (build?.version !== owner.version) {
+            reject(new Error("Broker status does not match the observed owner."));
+            return;
+          }
+          resolve({ ...owner, ...build });
+        }, reject),
+      );
+    });
+  } finally {
+    socket.destroy();
+  }
 }
 
 /** Recheck the socket and the native birth while the replacement owns the spawn claim. */
-export async function takeoverOwner(pid: number): Promise<LiveOwner> {
+export async function takeoverOwner(pid: number, explicit: boolean): Promise<LiveOwner> {
   const owner = await runningOwner();
   if (
     owner.kind !== "live" ||
     owner.pid !== pid ||
     !owner.hasNativeIdentity ||
-    !brokerNeedsUpgrade(owner.version) ||
+    !brokerNeedsUpgrade(await upgradeTarget(owner, explicit), explicit) ||
     !(await isBrokerRunning())
   ) {
     throw new Error("Broker ownership or version changed; refusing takeover.");
@@ -55,12 +110,11 @@ export async function takeoverOwner(pid: number): Promise<LiveOwner> {
 
 type UpgradeReceipt =
   | { status: "not-running"; version: string }
-  | {
+  | (BrokerBuild & {
       status: "upgraded" | "up-to-date";
       previousVersion: string;
-      version: string;
       pid: number;
-    };
+    });
 
 async function hasExited(owner: LiveOwner): Promise<boolean> {
   try {
@@ -89,7 +143,7 @@ export async function waitForOwnerExit(owner: LiveOwner, timeoutMs: number): Pro
   return true;
 }
 
-type Launch = ReturnType<typeof getBrokerLaunchSpec>;
+type Launch = ReturnType<typeof getBrokerLaunchSpec> & { readonly upgrade?: boolean };
 
 type ReplaceOutcome = "progressed" | { readonly failed: string };
 
@@ -108,6 +162,7 @@ async function readClaimOrderedOwner(): Promise<ClaimOrderedOwner> {
 async function replacementExitOutcome(
   replacement: ReturnType<typeof spawn>,
   owner: LiveOwner,
+  launch: Launch,
 ): Promise<ReplaceOutcome | undefined> {
   if (replacement.exitCode === null && replacement.signalCode === null) {
     return undefined;
@@ -120,7 +175,7 @@ async function replacementExitOutcome(
     claiming ||
     after.kind !== "live" ||
     after.pid !== owner.pid ||
-    !brokerNeedsUpgrade(after.version)
+    !brokerNeedsUpgrade(after, launch.upgrade)
   ) {
     return "progressed";
   }
@@ -138,7 +193,12 @@ async function replaceOwner(
 ): Promise<ReplaceOutcome> {
   const replacement = spawn(
     launch.command,
-    [...launch.args, "--replace-pid", String(owner.pid)],
+    [
+      ...launch.args,
+      ...(launch.upgrade === true ? ["--upgrade"] : []),
+      "--replace-pid",
+      String(owner.pid),
+    ],
     getBrokerSpawnOptions(),
   );
   replacement.unref();
@@ -155,7 +215,7 @@ async function replaceOwner(
     if (next.kind === "live" && next.pid !== owner.pid) {
       return "progressed";
     }
-    const exited = await replacementExitOutcome(replacement, owner);
+    const exited = await replacementExitOutcome(replacement, owner, launch);
     if (exited !== undefined) {
       return exited;
     }
@@ -168,6 +228,8 @@ function receipt(initial: LiveOwner, owner: LiveOwner): UpgradeReceipt {
     status: owner.pid === initial.pid ? "up-to-date" : "upgraded",
     previousVersion: initial.version,
     version: owner.version,
+    commit: owner.commit,
+    root: owner.root,
     pid: owner.pid,
   };
 }
@@ -205,16 +267,17 @@ async function upgradeHealthyBroker(
   const read = firstRead ?? (await readClaimOrderedOwner());
   // An older incumbent can still be upgraded while another launcher contends for its claim.
   const initial =
-    read.owner.kind === "live" && brokerNeedsUpgrade(read.owner.version)
+    read.owner.kind === "live" && brokerNeedsUpgrade(read.owner)
       ? read.owner
       : await waitForSettledOwner(deadline, read);
   if (initial.kind !== "live") {
     return;
   }
-  if (!brokerNeedsUpgrade(initial.version)) {
-    return receipt(initial, initial);
+  const target = await upgradeTarget(initial, launch.upgrade);
+  if (!brokerNeedsUpgrade(target, launch.upgrade)) {
+    return receipt(target, target);
   }
-  return await upgradeFrom(initial, launch, deadline);
+  return await upgradeFrom(target, launch, deadline);
 }
 
 async function nextUpgradeOwner(
@@ -277,7 +340,7 @@ async function upgradeFrom(
   let owner = initial;
   let failures = 0;
   for (;;) {
-    if (!brokerNeedsUpgrade(owner.version)) {
+    if (!brokerNeedsUpgrade(owner, launch.upgrade)) {
       if (await isUpgradeComplete(initial, owner)) {
         return receipt(initial, owner);
       }
@@ -291,7 +354,7 @@ async function upgradeFrom(
     if (next === "not-running") {
       return notRunningReceipt();
     }
-    owner = next;
+    owner = await upgradeTarget(next, launch.upgrade);
   }
 }
 
@@ -301,9 +364,10 @@ export async function upgradeRunningBroker(): Promise<UpgradeReceipt> {
     return notRunningReceipt();
   }
   const config = loadConfig();
-  const result = await upgradeHealthyBroker(
-    getBrokerLaunchSpec(brokerRuntimePath(), config.brokerCommand, config.brokerArgs),
-  );
+  const result = await upgradeHealthyBroker({
+    ...getBrokerLaunchSpec(brokerRuntimePath(), config.brokerCommand, config.brokerArgs),
+    upgrade: true,
+  });
   if (result === undefined) {
     throw new Error("Live broker ownership is uncertain; refusing takeover.");
   }
@@ -347,7 +411,7 @@ function toError(error: unknown): Error {
 }
 
 function skippedUpgradeWarning(launch: Launch, owner: Owner): string | undefined {
-  if (owner.kind !== "live" || !brokerNeedsUpgrade(owner.version)) {
+  if (owner.kind !== "live" || !brokerNeedsUpgrade(owner)) {
     return undefined;
   }
   return `Intercom broker PID ${owner.pid} is running v${owner.version} (installed v${brokerPackageVersion()}), and automatic in-place upgrade is disabled for custom brokerCommand "${launch.command}". Run "node dist/pi-intercom/broker/broker.js --upgrade" to upgrade it in place.`;
@@ -479,7 +543,10 @@ async function tryUpgradeAfterConnect<T extends ConnectableBrokerClient>(
   brokerArgs: readonly string[],
   handlers: ConnectFirstHandlers<T>,
 ): Promise<T | undefined> {
-  if (!isBrokerVersion(client.brokerVersion) || !brokerNeedsUpgrade(client.brokerVersion)) {
+  if (
+    !isBrokerVersion(client.brokerVersion) ||
+    !brokerNeedsUpgrade({ version: client.brokerVersion })
+  ) {
     handlers.warning?.();
     return client;
   }

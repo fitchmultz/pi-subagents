@@ -340,6 +340,8 @@ export type BrokerMessage =
   | {
       readonly type: "registered";
       readonly brokerVersion: string;
+      readonly brokerCommit?: string | undefined;
+      readonly brokerRoot?: string | undefined;
       readonly sessionId: string;
       readonly lastMessages?: true;
       readonly receiptReads?: 1;

@@ -3,6 +3,7 @@ import type { IntercomTransport } from "./transport.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
 import type { IntercomSessionScope, ToolResultLike } from "./runtime-types.ts";
 import {
+  formatBrokerStatus,
   formatDeviceListings,
   formatSessionListSections,
   sessionsForScope,
@@ -75,7 +76,7 @@ export class IntercomInspection {
           ? `\n\nPending inbound messages: ${pending.length}\n${lines.join("\n\n")}`
           : "\n\nPending inbound messages: 0";
       return toolText(
-        `**Intercom Status:**\nConnected: Yes\nSession ID: ${id}\nConnected sessions in scope: ${sessionsForScope(all, id, scope).length}\n\n${formatSessionListSections(all, id, { scope })}${text}`,
+        `**Intercom Status:**\nConnected: Yes\n${formatBrokerStatus(active)}\nSession ID: ${id}\nConnected sessions in scope: ${sessionsForScope(all, id, scope).length}\n\n${formatSessionListSections(all, id, { scope })}${text}`,
       );
     } catch (error) {
       return toolError(`Failed to get status: ${errorMessage(error)}`);

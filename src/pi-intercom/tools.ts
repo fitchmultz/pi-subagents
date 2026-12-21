@@ -26,6 +26,9 @@ function withReaderStatus(peer: SessionInfo): SessionInfo {
 function listingView(active: IntercomTransport): IntercomTransport {
   return {
     sessionId: active.sessionId,
+    brokerVersion: active.brokerVersion,
+    brokerCommit: active.brokerCommit,
+    brokerRoot: active.brokerRoot,
     send: active.send.bind(active),
     last: active.last.bind(active),
     isConnected: active.isConnected.bind(active),

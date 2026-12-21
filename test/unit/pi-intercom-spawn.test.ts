@@ -37,7 +37,17 @@ const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "
 const pidDir = process.env.PI_INTERCOM_RUNTIME_DIR;
 assert.ok(pidDir !== undefined && pidDir !== "");
 
-nodeTest("broker PID records keep the PID first and append the installed version", () => {
+function assertLegacyLinuxLayout(record: string): void {
+  // Older Linux clients reject every extra line after the native identity and version.
+  const [, savedClock = "", ...remaining] = record
+    .slice(record.indexOf("\n") + 1)
+    .trim()
+    .split("\n");
+  assert.deepEqual(remaining, []);
+  assert.ok(savedClock === "" || savedClock.startsWith("version "));
+}
+
+nodeTest("broker PID records preserve the legacy Linux identity and version layout", () => {
   const manifest: unknown = JSON.parse(
     readFileSync(path.join(projectRoot, "package.json"), "utf8"),
   );
@@ -45,6 +55,10 @@ nodeTest("broker PID records keep the PID first and append the installed version
   const record = brokerPidRecord();
   assert.equal(record.split("\n")[0], String(process.pid));
   assert.equal(record.trimEnd().split("\n").at(-1), `version ${String(manifest.version)}`);
+  if (process.platform === "linux" || process.platform === "darwin") {
+    assertLegacyLinuxLayout(record);
+  }
+  assert.doesNotMatch(record, /^build /m);
   assert.equal(isBrokerPidReused(process.pid, record), false);
 });
 
@@ -324,6 +338,7 @@ nodeTest(
       const record = payload[0];
       assert.ok(typeof record === "string" && child.pid !== undefined);
       assert.match(record, new RegExp(`^${child.pid}\\n[A-Z][a-z]{2} `));
+      assertLegacyLinuxLayout(record);
       const pidPath = path.join(pidDir, "broker.pid");
       writeFileSync(pidPath, record);
       await assert.rejects(stopUnhealthyBrokerBeforeSpawn(), /refusing to spawn a second broker/);
@@ -384,7 +399,7 @@ nodeTest(
   },
 );
 
-nodeTest("upgrade requires a valid owner version and reports a newer running owner", async () => {
+nodeTest("upgrade requires a valid owner version matching the broker status", async () => {
   const currentVersion = brokerPackageVersion();
   const [major = "0"] = currentVersion.split(".");
   const newerVersion = `${String(Number(major) + 1)}.0.0`;
@@ -403,12 +418,7 @@ nodeTest("upgrade requires a valid owner version and reports a newer running own
       await assert.rejects(upgradeRunningBroker(), /ownership is uncertain; refusing takeover/);
     }
     writeFileSync(file, record.replace(/^version .*$/m, `version ${newerVersion}`));
-    assert.deepEqual(await upgradeRunningBroker(), {
-      status: "up-to-date",
-      version: newerVersion,
-      previousVersion: newerVersion,
-      pid: child.pid,
-    });
+    await assert.rejects(upgradeRunningBroker(), /status does not match the observed owner/);
   } finally {
     child.kill("SIGTERM");
     await exited;

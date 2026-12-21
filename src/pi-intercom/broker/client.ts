@@ -12,6 +12,7 @@ import {
 import { LastMessageRequests, lastRequest } from "./client-last.ts";
 import { WakeMessages } from "./client-wake.ts";
 import { isNativeReadResult } from "./last.ts";
+import { isBrokerCommit, isBrokerVersion } from "./version.ts";
 import {
   errorMessage,
   isRecord,
@@ -54,6 +55,8 @@ type ClientPhase =
 /** Everything one accepted registration negotiated; absent until `registered` arrives. */
 interface Registration {
   readonly brokerVersion: string | null;
+  readonly brokerCommit: string | undefined;
+  readonly brokerRoot: string | undefined;
   readonly sessionId: string;
   readonly guardedDelivery: boolean;
   readonly lastMessages: boolean;
@@ -167,6 +170,14 @@ export class IntercomClient extends EventEmitter {
 
   get brokerVersion(): string | null {
     return this.registration?.brokerVersion ?? null;
+  }
+
+  get brokerCommit(): string | undefined {
+    return this.registration?.brokerCommit;
+  }
+
+  get brokerRoot(): string | undefined {
+    return this.registration?.brokerRoot;
   }
 
   get sessionId(): string | null {
@@ -350,7 +361,9 @@ export class IntercomClient extends EventEmitter {
       throw new Error("Received duplicate registered message");
     }
     this.registration = {
-      brokerVersion: typeof msg.brokerVersion === "string" ? msg.brokerVersion : null,
+      brokerVersion: isBrokerVersion(msg.brokerVersion) ? msg.brokerVersion : null,
+      brokerCommit: isBrokerCommit(msg.brokerCommit) ? msg.brokerCommit : undefined,
+      brokerRoot: typeof msg.brokerRoot === "string" ? msg.brokerRoot : undefined,
       sessionId: msg.sessionId,
       guardedDelivery: msg.guardedDelivery === 1,
       lastMessages: msg.lastMessages === true,

@@ -5,7 +5,7 @@ import { createMessageReader, writeMessage } from "./framing.ts";
 import type { BrokerPublication, candidatePaths } from "./pid.ts";
 import type { ParkablePeer } from "./parked.ts";
 import { waitForOwnerExit, type takeoverOwner } from "./spawn.ts";
-import { brokerPackageVersion } from "./version.ts";
+import { brokerPackageBuild } from "./version.ts";
 
 /** Keep each frame within its original admission bound, including full-sized deliveries. */
 export function sendParked(socket: net.Socket, peers: Iterable<ParkablePeer>): void {
@@ -90,7 +90,7 @@ function importer(peers: Map<string, ParkablePeer>) {
 
 export async function prepareHandoff(
   peers: Map<string, ParkablePeer>,
-  candidate: ReturnType<typeof candidatePaths>,
+  candidate: ReturnType<typeof candidatePaths> & { readonly upgrade: boolean },
   publication: BrokerPublication,
   previous: Awaited<ReturnType<typeof takeoverOwner>>,
 ): Promise<void> {
@@ -106,7 +106,7 @@ export async function prepareHandoff(
       socket.once("connect", () =>
         writeMessage(socket, {
           type: "prepare_upgrade",
-          version: brokerPackageVersion(),
+          ...brokerPackageBuild(),
           pid: process.pid,
           ...candidate,
         }),

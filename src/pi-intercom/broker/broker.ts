@@ -2,7 +2,7 @@ import net from "node:net";
 import { chmodSync, rmSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { once } from "node:events";
-import { brokerPackageVersion, compareVersions, isBrokerVersion } from "./version.ts";
+import { brokerPackageBuild, parseBrokerBuild, shouldUpgrade } from "./version.ts";
 import { prepareHandoff, sendParked } from "./handoff.ts";
 import { join } from "node:path";
 import {
@@ -145,6 +145,7 @@ interface UpgradeControl {
 }
 
 class IntercomBroker {
+  private readonly build = brokerPackageBuild();
   private readonly sessions = new Map<string, ParkablePeer>();
   private readonly lowerSessionIds = new Map<string, Set<string>>();
   private readonly sockets = new Set<net.Socket>();
@@ -198,8 +199,9 @@ class IntercomBroker {
     this.lowerSessionIds.clear();
   }
 
-  async start(replacePid?: number): Promise<void> {
-    const previous = replacePid === undefined ? undefined : await takeoverOwner(replacePid);
+  async start(replacePid: number | undefined, upgrade: boolean): Promise<void> {
+    const previous =
+      replacePid === undefined ? undefined : await takeoverOwner(replacePid, upgrade);
     const candidate = candidatePaths(PID_PATH, process.pid);
     const path = candidate.socketPath;
     rmSync(path, { force: true });
@@ -211,7 +213,7 @@ class IntercomBroker {
       chmodSync(path, 0o600);
       this.publication = new BrokerPublication(PID_PATH, this.socketPath, path);
       if (previous !== undefined) {
-        await prepareHandoff(this.sessions, candidate, this.publication, previous);
+        await prepareHandoff(this.sessions, { ...candidate, upgrade }, this.publication, previous);
         for (const id of this.sessions.keys()) {
           this.indexSessionId(id);
         }
@@ -251,16 +253,17 @@ class IntercomBroker {
   }
 
   private prepareUpgrade(socket: net.Socket, msg: UnknownRecord): void {
-    const { version } = msg;
-    if (
-      this.control ||
-      !isBrokerVersion(version) ||
-      compareVersions(version, brokerPackageVersion()) <= 0
-    ) {
+    const build = parseBrokerBuild(msg);
+    if (this.control || !build || !shouldUpgrade(this.build, build, msg.upgrade === true)) {
       socket.end();
       return;
     }
-    this.control = { socket, pid: upgradeCandidatePid(msg), version, phase: "prepared" };
+    this.control = {
+      socket,
+      pid: upgradeCandidatePid(msg),
+      version: build.version,
+      phase: "prepared",
+    };
     for (const peer of this.sockets) {
       if (peer !== socket) {
         peer.pause();
@@ -358,6 +361,11 @@ class IntercomBroker {
       this.advanceUpgrade(this.control, msg.type);
       return;
     }
+    if (msg.type === "broker_status") {
+      writeMessage(socket, { type: "broker_status", pid: process.pid, ...this.build });
+      socket.end();
+      return;
+    }
     if (msg.type !== "register") {
       throw new Error(`Received ${String(msg.type)} before register`);
     }
@@ -405,7 +413,9 @@ class IntercomBroker {
     writeMessage(socket, {
       type: "registered",
       sessionId: id,
-      brokerVersion: brokerPackageVersion(),
+      brokerVersion: this.build.version,
+      brokerCommit: this.build.commit,
+      brokerRoot: this.build.root,
       lastMessages: true,
       parking: msg.parking === true,
       ...this.parking.capabilities(msg),
@@ -750,7 +760,7 @@ class IntercomBroker {
 
 // Only the process that can publish endpoints owns the startup claim. Delayed
 // candidates must acquire it too, even if the starter has timed out or exited.
-async function startDaemon(pid: string | undefined): Promise<void> {
+async function startDaemon(pid: string | undefined, upgrade: boolean): Promise<void> {
   prepareBrokerSocketPath();
   const release = acquireSpawnClaim(join(getBrokerRuntimeDir(), "broker.spawn.lock"));
   if (release === undefined) {
@@ -765,7 +775,7 @@ async function startDaemon(pid: string | undefined): Promise<void> {
     if (pid === undefined) {
       await assertBrokerCanStart();
     }
-    await new IntercomBroker().start(pid === undefined ? undefined : Number(pid));
+    await new IntercomBroker().start(pid === undefined ? undefined : Number(pid), upgrade);
   } finally {
     release();
   }
@@ -781,10 +791,10 @@ const { values } = parseArgs({
 });
 if (values.help === true) {
   console.log(
-    "Usage: node broker.js [--upgrade]\nUpgrade an older running broker in place; print a JSON receipt without starting an idle broker.",
+    "Usage: node broker.js [--upgrade]\nUpgrade an older or same-version different-commit broker in place; print a JSON receipt without starting an idle broker.",
   );
-} else if (values.upgrade === true) {
+} else if (values.upgrade === true && values["replace-pid"] === undefined) {
   console.log(JSON.stringify(await upgradeRunningBroker()));
 } else {
-  await startDaemon(values["replace-pid"]);
+  await startDaemon(values["replace-pid"], values.upgrade === true);
 }

@@ -178,13 +178,19 @@ nodeTest(
     t.after(() => {
       process.kill(pid, "SIGTERM");
     });
-    assert.deepEqual(receipt, { status: "upgraded", previousVersion: "0.52.80", version, pid });
+    const build = {
+      version,
+      pid,
+      root: repo,
+      ...(main.brokerCommit === undefined ? {} : { commit: main.brokerCommit }),
+    };
+    assert.deepEqual(receipt, { status: "upgraded", previousVersion: "0.52.80", ...build });
     const pidPath = join(text(env.PI_INTERCOM_RUNTIME_DIR), "broker.pid");
     assert.equal(Number.parseInt(readFileSync(pidPath, "utf8"), 10), pid);
     for (const endpoint of [pidPath, getBrokerSocketPath()]) {
       assert.equal(statSync(endpoint).mode & 0o777, 0o600);
     }
-    const current = { status: "up-to-date", previousVersion: version, version, pid };
+    const current = { status: "up-to-date", previousVersion: version, ...build };
     assert.deepEqual(await run(entry, "--upgrade"), current);
     assert.deepEqual(await run(join(staged, entry), "--upgrade"), current);
     assert.equal(main.sessionId, "main-upgrade");

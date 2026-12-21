@@ -27,7 +27,13 @@ export { errorMessage as errorText } from "../shared/unknown.ts";
 const PACKAGE_NAME = "@earendil-works/pi-coding-agent";
 const execFileAsync = promisify(execFile);
 
-// Both handlers work without hints. Official Pi accepts and ignores the extra argument.
+// Fitch Pi shares the transcript with read-only listeners. Official Pi supplies a copy.
+type DeepReadonly<T> = { readonly [K in keyof T]: DeepReadonly<T[K]> };
+type BorrowedContext = DeepReadonly<SDK.ContextWithSystemEvent>;
+export type BorrowedMessages = BorrowedContext["messages"];
+
+// Official Pi ignores the subscription hints and types the handler result as mutable.
+// Forward the typed arguments without claiming that the two hosts' overloads are identical.
 export function turnEvents(pi: SDK.ExtensionAPI): {
   readonly on: {
     (
@@ -39,12 +45,16 @@ export function turnEvents(pi: SDK.ExtensionAPI): {
     ): void;
     (
       event: "context_with_system",
-      handler: SDK.ExtensionHandler<SDK.ContextWithSystemEvent, SDK.ContextEventResult>,
+      handler: SDK.ExtensionHandler<BorrowedContext, DeepReadonly<SDK.ContextEventResult>>,
       options: { readOnly: true },
     ): void;
   };
 } {
-  return pi;
+  return {
+    on(...args) {
+      Reflect.apply(pi.on.bind(pi), undefined, args);
+    },
+  };
 }
 
 /** Native fork lifetime owner; structural detection keeps official Pi supported. */
