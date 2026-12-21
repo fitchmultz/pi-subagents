@@ -475,6 +475,7 @@ function resolveRequestedContinuation(input: {
   });
   return {
     model,
+    saved: modelChanged ? undefined : saved,
     thinking: selectedThinking(choice.requestedThinking, fallback, suffix),
     persistent: choice.requestedPersistent ?? inheritedPersistent,
   };
@@ -520,7 +521,8 @@ async function resolveContinuation(
   }
   const thinking = resolved?.thinking ?? choice.thinking;
   const persistent = resolved?.persistent ?? choice.persistent;
-  await assertContinuationReasoning(host, choice, { model, persistent }, saved);
+  const deadlineSaved = resolved === undefined ? saved : resolved.saved;
+  await assertContinuationReasoning(host, choice, { model, persistent }, deadlineSaved);
   return { model: reasoningSnapshot(model), thinking, persistent };
 }
 
