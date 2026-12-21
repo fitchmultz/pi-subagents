@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.170 - 2026-12-21
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- fix(preflight): suppress initial-model network discovery in headless workers (#655) ([5c9d1ae](https://github.com/fitchmultz/pi-subagents/commit/5c9d1aef8380062b31262100f7945a53ca9aef1b))
+
+### What's Changed
+
+- fix(preflight): suppress initial-model network discovery in headless workers by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/655
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.169...v0.52.170
+
 ## 0.52.169 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->
