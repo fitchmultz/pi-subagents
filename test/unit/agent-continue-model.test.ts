@@ -2,9 +2,10 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { createHash } from "node:crypto";
-import * as fs from "node:fs";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import {
   AgentSession,
   createAgentSessionFromServices,
@@ -12,12 +13,12 @@ import {
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
-import type { Launch } from "../../src/agent/contracts.ts";
+import { processSchema, readySchema, type Launch } from "../../src/agent/contracts.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
 import { resolveContinuationTarget } from "../../src/agent/launch.ts";
 import { Parking } from "../../src/agent/parking.ts";
 import { actor, inspectActorClaim } from "../../src/agent/process.ts";
-import { launchAt, list, ownerDirectory, write } from "../../src/agent/storage.ts";
+import { launchAt, list, ownerDirectory, read, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { json, record, text, textAt } from "../support/assertions.ts";
 import { until } from "../support/single-agent-runtime.ts";
@@ -89,143 +90,25 @@ export default function models(pi) {
 }
 
 nodeTest(
-  "Parking skips stale parked state on explicit model change but keeps unrequested drift check",
-  async () => {
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "park-model-"));
-    const base = path.join(root, "runs");
-    const cwd = path.join(root, "cwd");
-    fs.mkdirSync(cwd, { recursive: true });
-    const runId = "run-root";
-    const dir = path.join(base, runId);
-    fs.mkdirSync(dir, { recursive: true });
-    const sessionFile = path.join(dir, "child.jsonl");
-    fs.writeFileSync(
-      sessionFile,
-      `${JSON.stringify({ type: "session", version: 3, id: "sess-model", timestamp: "2026-01-01T00:00:00.000Z", cwd })}\n`,
-    );
-    const makeLaunch = (
-      id: string,
-      provider: string,
-      model: string,
-      predecessor?: string,
-    ): Launch => ({
-      version: 1,
-      id,
-      rootId: runId,
-      ...(predecessor !== undefined ? { predecessor } : {}),
-      owner: "owner-1",
-      cwd,
-      agentDir: root,
-      sdk: packageRoot(),
-      entry: path.join(root, "entry.js"),
-      sessionFile,
-      sessionId: "sess-model",
-      prompt: "Task",
-      context: "fresh",
-      provider,
-      model,
-      thinking: "low",
-      trusted: true,
-      createdAt: 1000,
-    });
-    const initial = makeLaunch(runId, "google", "gemini-4-carbon");
-    write(path.join(dir, "launch.json"), initial);
-    const switched = makeLaunch("run-switched", "google", "gemini-4-neon", runId);
-    write(path.join(base, switched.id, "launch.json"), switched);
-    const sameModel = makeLaunch("run-same", "google", "gemini-4-carbon", runId);
-    write(path.join(base, sameModel.id, "launch.json"), sameModel);
-
-    const stateFile = path.join(fs.realpathSync(dir), "working-tok.json");
-    const stateBytes = Buffer.from(
-      JSON.stringify({
-        header: { type: "session", version: 3, id: "sess-model", cwd },
-        sessionFile,
-        leafId: null,
-        entries: [],
-      }),
-    );
-    fs.writeFileSync(stateFile, stateBytes);
-    const digest = createHash("sha256").update(stateBytes).digest("hex");
-    write(path.join(dir, "parked.json"), {
-      token: "tok",
-      cwd,
-      provider: "google",
-      model: "gemini-4-carbon",
-      state: stateFile,
-      digest,
-      sessionId: "sess-model",
-      leafId: null,
-    });
-
-    const sdk = await loadSDK(packageRoot());
-    let openedParked = 0;
-    const fakeSdk = {
-      ...sdk,
-      readWorkingSession: () => ({
-        header: {
-          type: "session" as const,
-          version: 3,
-          id: "sess-model",
-          timestamp: "2026-01-01T00:00:00.000Z",
-          cwd,
-        },
-        sessionFile,
-        leafId: null,
-        entries: [],
-      }),
-      openWorkingSession: () => {
-        openedParked++;
-        return SessionManager.inMemory(cwd);
-      },
-    };
-
-    // Same launch model keeps parked state so assertLaunchModel can catch silent drift.
-    new Parking(base, sameModel, "tok-same", fakeSdk).open();
-    assert.equal(openedParked, 1);
-
-    // Explicit model change skips stale parked state and opens the journal cleanly.
-    const switchedParking = new Parking(base, switched, "tok-switched", fakeSdk);
-    switchedParking.open();
-    assert.equal(openedParked, 1);
-    assert.equal(fs.existsSync(path.join(dir, "parked.json")), true);
-    switchedParking.adopt();
-    assert.equal(fs.existsSync(path.join(dir, "parked.json")), false);
-    assert.equal(fs.existsSync(stateFile), false);
-
-    // Legacy parked.json without provider/model falls back to comparing predecessor launch.
-    fs.writeFileSync(stateFile, stateBytes);
-    write(path.join(dir, "parked.json"), {
-      token: "tok",
-      cwd,
-      state: stateFile,
-      digest,
-      sessionId: "sess-model",
-      leafId: null,
-    });
-    new Parking(base, switched, "tok-legacy", fakeSdk).open();
-    assert.equal(openedParked, 1);
-  },
-);
-
-nodeTest(
-  "parked model switch validates fixed-mode deadlines against the journal tip rather than stale parked entries",
+  "Parking skips stale parked state on explicit model change, preserves drift checks, and validates deadlines against the journal tip",
   async (t) => {
-    const sdk = await loadSDK(packageRoot());
-    const writeWorking = sdk.writeWorkingSession;
-    if (typeof writeWorking !== "function" || typeof sdk.readWorkingSession !== "function") {
-      t.skip("requires host working-session parking support");
-      return;
-    }
-    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "park-deadline-"));
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "park-model-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const agentDir = path.join(root, "agent");
     const cwd = path.join(root, "cwd");
     const base = path.join(root, "runs");
-    const runId = "run-parked-deadline";
+    const runId = "run-root";
     const dir = path.join(base, runId);
     fs.mkdirSync(cwd, { recursive: true });
     fs.mkdirSync(dir, { recursive: true });
     installMultiModelProvider(agentDir);
+
+    const sdk = await loadSDK(packageRoot());
+    const writeWorking = sdk.writeWorkingSession;
+    const canPark =
+      typeof writeWorking === "function" &&
+      typeof sdk.readWorkingSession === "function" &&
+      typeof sdk.openWorkingSession === "function";
 
     const services = await createAgentSessionServices({ cwd, agentDir });
     const carbonModel = services.modelRuntime.getModel("google", "gemini-4-carbon");
@@ -241,7 +124,7 @@ nodeTest(
     const sessionFile = manager.getSessionFile();
     assert.ok(sessionFile !== undefined);
     // Put a hosted deadline for Astra at the physical journal tip, then branch back
-    // before parking so the parked cut's leafId excludes the deadline while the journal tip keeps it.
+    // before parking so the parked cut excludes the deadline while the journal tip keeps it.
     const rootEntryId = manager.appendMessage({
       role: "user",
       content: "Before branch",
@@ -254,72 +137,121 @@ nodeTest(
       model: astraModel.id,
       persistentDeadline: { deadline: "2030-01-01T00:00:00Z", reason: "activated" as const },
     };
-    manager.appendMessage(hostedReply);
-    manager.branch(rootEntryId);
-    type Hold = {
-      readonly state: Parameters<typeof writeWorking>[1];
-      readonly release: () => Promise<void>;
-    };
-    const isParkable = (
-      value: unknown,
-    ): value is { acquireWorkingSession: (options: object) => Promise<Hold> } =>
-      typeof value === "object" &&
-      value !== null &&
-      "acquireWorkingSession" in value &&
-      typeof Reflect.get(value, "acquireWorkingSession") === "function";
+    const tipEntryId = manager.appendMessage(hostedReply);
+    const stateFile = path.join(fs.realpathSync(dir), "working-stale.json");
     try {
-      assert.ok(isParkable(session));
-      const hold = await session.acquireWorkingSession({
-        boundary: "settled",
-        entries: "journal",
-      });
-      try {
-        assert.equal(hold.state.leafId, rootEntryId);
-        const stateFile = path.join(fs.realpathSync(dir), "working-stale.json");
-        writeWorking(stateFile, hold.state);
-        const digest = createHash("sha256").update(fs.readFileSync(stateFile)).digest("hex");
-        write(path.join(dir, "parked.json"), {
-          token: "stale",
-          cwd,
-          provider: "google",
-          model: "gemini-4-carbon",
-          state: stateFile,
-          digest,
-          sessionId: manager.getSessionId(),
-          leafId: hold.state.leafId,
+      if (canPark) {
+        manager.branch(rootEntryId);
+        type Hold = {
+          readonly state: Parameters<typeof writeWorking>[1];
+          readonly release: () => Promise<void>;
+        };
+        const isParkable = (
+          value: unknown,
+        ): value is { acquireWorkingSession: (options: object) => Promise<Hold> } =>
+          typeof value === "object" &&
+          value !== null &&
+          "acquireWorkingSession" in value &&
+          typeof Reflect.get(value, "acquireWorkingSession") === "function";
+        assert.ok(isParkable(session));
+        const hold = await session.acquireWorkingSession({
+          boundary: "settled",
+          entries: "journal",
         });
-      } finally {
-        await hold.release();
+        try {
+          assert.equal(hold.state.leafId, rootEntryId);
+          writeWorking(stateFile, hold.state);
+        } finally {
+          await hold.release();
+        }
+      } else {
+        fs.writeFileSync(stateFile, "{}\n");
       }
     } finally {
       await Promise.try(session.dispose.bind(session));
     }
 
-    const launch: Launch = {
+    const sessionId = manager.getSessionId();
+    const makeLaunch = (
+      id: string,
+      provider: string,
+      model: string,
+      predecessor?: string,
+    ): Launch => ({
       version: 1,
-      id: runId,
+      id,
       rootId: runId,
+      ...(predecessor !== undefined ? { predecessor } : {}),
       owner: "owner-1",
       cwd,
       agentDir,
       sdk: packageRoot(),
       entry: runtimeEntry(),
       sessionFile,
-      sessionId: manager.getSessionId(),
+      sessionId,
       prompt: "Task",
       context: "fresh",
-      provider: "google",
-      model: "gemini-4-carbon",
+      provider,
+      model,
       thinking: "low",
       trusted: true,
       createdAt: 1000,
-    };
-    write(path.join(dir, "launch.json"), launch);
+    });
+    const initial = makeLaunch(runId, "google", "gemini-4-carbon");
+    const switched = makeLaunch("run-switched", "google", "gemini-4-neon", runId);
+    const sameModel = makeLaunch("run-same", "google", "gemini-4-carbon", runId);
+    write(path.join(dir, "launch.json"), initial);
+    write(path.join(base, switched.id, "launch.json"), switched);
+    write(path.join(base, sameModel.id, "launch.json"), sameModel);
 
-    await assert.rejects(
-      resolveContinuationTarget(base, launch, { model: astra }),
-      /persistent: true.*context: "fresh"/,
-    );
+    const stateBytes = fs.readFileSync(stateFile);
+    const digest = createHash("sha256").update(stateBytes).digest("hex");
+    const writeParked = (includeModel: boolean) => {
+      fs.writeFileSync(stateFile, stateBytes);
+      write(path.join(dir, "parked.json"), {
+        token: "stale",
+        cwd,
+        ...(includeModel ? { provider: "google", model: "gemini-4-carbon" } : {}),
+        state: stateFile,
+        digest,
+        sessionId,
+        leafId: rootEntryId,
+      });
+    };
+
+    writeParked(true);
+    if (canPark) {
+      await assert.rejects(
+        resolveContinuationTarget(base, initial, { model: astra }),
+        /persistent: true.*context: "fresh"/,
+      );
+      // Same launch model keeps parked state so assertLaunchModel can catch silent drift.
+      const sameParking = new Parking(base, sameModel, "tok-same", sdk);
+      assert.equal(sameParking.open().getLeafId(), rootEntryId);
+      assert.ok(sameParking.saved !== undefined);
+      assert.equal(sameParking.preservesParkedCut, true);
+    } else {
+      assert.throws(
+        () => new Parking(base, sameModel, "tok-same", sdk).open(),
+        /Parked working state needs the Pi fork that saved it/,
+      );
+    }
+
+    // Explicit model change skips stale parked state and opens the journal tip cleanly.
+    const switchedParking = new Parking(base, switched, "tok-switched", sdk);
+    assert.equal(switchedParking.open().getLeafId(), tipEntryId);
+    assert.equal(switchedParking.saved, undefined);
+    assert.equal(switchedParking.preservesParkedCut, false);
+    assert.equal(fs.existsSync(path.join(dir, "parked.json")), true);
+    switchedParking.adopt();
+    assert.equal(fs.existsSync(path.join(dir, "parked.json")), false);
+    assert.equal(fs.existsSync(stateFile), false);
+
+    // Legacy parked.json without provider/model falls back to comparing predecessor launch.
+    writeParked(false);
+    const legacySwitched = new Parking(base, switched, "tok-legacy", sdk);
+    assert.equal(legacySwitched.open().getLeafId(), tipEntryId);
+    assert.equal(legacySwitched.saved, undefined);
   },
 );
 
@@ -408,7 +340,12 @@ nodeTest(
     assert.equal(actor(base, rootLaunch)?.token, firstActor.token);
 
     // 4. Different model with configured modelThinkingLevels uses xhigh, replaces actor, and warns on cache miss.
-    const neonReceipt = json(await run(sameId, { model: neon }));
+    // Hold launcher process.json publication until the new child publishes ready.json to guard against late clobbering.
+    const { value: neonReceipt, heldToken } = await holdProcessPublicationUntilReady(
+      t,
+      path.join(base, rootId),
+      async () => json(await run(sameId, { model: neon })),
+    );
     const neonId = text(neonReceipt.id);
     const neonLaunch = launchAt(base, neonId, owner);
     assert.equal(neonLaunch.provider, "google");
@@ -426,6 +363,7 @@ nodeTest(
     const secondActor = actor(base, neonLaunch);
     assert.ok(secondActor);
     assert.notEqual(secondActor.token, firstActor.token);
+    assert.equal(secondActor.token, heldToken);
     assert.equal(inspectActorClaim(base, neonLaunch).process?.model?.id, "gemini-4-neon");
 
     // 5. Different model without modelThinkingLevels falls back to previous run's thinking ("xhigh").
@@ -510,3 +448,53 @@ nodeTest(
     await assert.rejects(run(latestId, { model: driftTarget }), /model snapshot changed/);
   },
 );
+
+async function holdProcessPublicationUntilReady<T>(
+  t: TestContext,
+  conversationDir: string,
+  action: () => Promise<T>,
+): Promise<{ value: T; heldToken: string }> {
+  const claimPath = path.join(conversationDir, "actor.lock", "claim.json");
+  const processFile = path.join(conversationDir, "actor.lock", "process.json");
+  const readyPath = path.join(conversationDir, "ready.json");
+  const pause = new Int32Array(new SharedArrayBuffer(4));
+  let heldToken: string | undefined;
+  const wait = (destination: fs.PathLike) => {
+    if (String(destination) !== processFile || heldToken !== undefined) {
+      return;
+    }
+    const deadline = Date.now() + 15_000;
+    for (;;) {
+      const claim = read(claimPath, processSchema);
+      const ready = read(readyPath, readySchema);
+      if (claim !== undefined && ready?.token === claim.token) {
+        heldToken = claim.token;
+        return;
+      }
+      assert.ok(Date.now() < deadline, `timed out waiting for ready.json in ${conversationDir}`);
+      Atomics.wait(pause, 0, 0, 10);
+    }
+  };
+  const origLink = fs.linkSync;
+  const origRename = fs.renameSync;
+  t.mock.method(fs, "linkSync", (existing: fs.PathLike, target: fs.PathLike) => {
+    wait(target);
+    origLink(existing, target);
+  });
+  t.mock.method(fs, "renameSync", (source: fs.PathLike, target: fs.PathLike) => {
+    wait(target);
+    origRename(source, target);
+  });
+  syncBuiltinESMExports();
+  try {
+    const value = await action();
+    assert.ok(
+      heldToken !== undefined,
+      "launcher reached process.json publication after ready.json",
+    );
+    return { value, heldToken };
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+}
