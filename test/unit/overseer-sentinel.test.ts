@@ -3520,6 +3520,29 @@ nodeDescribe("Overseer worktree attribution", () => {
     assert.equal(review.checkout.comparisonBase?.commit, tip);
   });
 
+  nodeIt("a named merge excludes the dependency pushed by a sibling checkout", async (t) => {
+    const { linked, git, repo } = trackingWorktrees(t);
+    const topic = (...args: string[]) => git("-C", linked, ...args);
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(linked);
+    fs.writeFileSync(path.join(linked, "src/app.ts"), "child work\n");
+    topic("commit", "-qam", "Topic work");
+    git("switch", "-qc", "dependency");
+    fs.writeFileSync(path.join(repo, "dependency.txt"), "sibling work\n");
+    git("add", ".");
+    git("commit", "-qm", "Dependency work");
+    git("push", "-q", "source", "dependency");
+    const dependency = git("rev-parse", "HEAD").trim();
+    topic("merge", "--no-edit", "-q", "source/dependency");
+    fs.writeFileSync(path.join(linked, "pending.txt"), "pending work\n");
+    const review = await trees.reviewActive(linked);
+    assert.deepEqual(review.full.files, ["pending.txt", "src/app.ts"]);
+    assert.equal(review.focus.diff, review.full.diff);
+    assert.match(review.full.diff, /\+child work/u);
+    assert.match(review.full.diff, /\+pending work/u);
+    assert.equal(review.checkout.comparisonBase?.commit, dependency);
+  });
+
   nodeIt(
     "reviews just the local hunks after an untracked topic rebases with autostash",
     async (t) => {

@@ -36,23 +36,33 @@ function remoteRefs(refs: string, branch: string) {
   return { remotes, tracking, ...primaryRemote(tracking, defaults, remotes, branch) };
 }
 
-function mergedRef(row: string, remotes: ReadonlyMap<string, string>, own: string) {
-  const name = row.match(/^\w+ merge (?:refs\/remotes\/)?([^ :]+):/u)?.[1];
+interface BranchUpdate {
+  readonly commit: string;
+  readonly action: string;
+  readonly parents: readonly string[];
+}
+
+function branchUpdate(row: string): BranchUpdate {
+  const [commit = "", action = "", parents = ""] = row.split("\0");
+  return { commit, action, parents: parents.split(" ") };
+}
+
+function mergedRef({ action }: BranchUpdate, remotes: ReadonlyMap<string, string>, own: string) {
+  const name = action.match(/^merge (?:refs\/remotes\/)?([^ :]+):/u)?.[1];
   const ref = `refs/remotes/${name ?? ""}`;
   return ref !== own && remotes.has(ref) ? ref : undefined;
 }
 
-function restackTarget(row: string) {
-  return (
-    row.match(/^(\w+) reset: moving to /u)?.[1] ??
-    row.match(/ rebase \(finish\): .* onto (\w+)$/u)?.[1]
-  );
+function restackTarget({ commit, action }: BranchUpdate) {
+  return action.startsWith("reset: moving to ")
+    ? commit
+    : action.match(/^rebase \(finish\): .* onto (\w+)$/u)?.[1];
 }
 
 // Prefer a named remote merge or a restack onto an exact remote tip. Never
 // infer a base from arbitrary branches containing HEAD.
 function restackedOn(
-  log: readonly string[],
+  log: readonly BranchUpdate[],
   { remotes, tracking, own }: ReturnType<typeof remoteRefs>,
 ): string | undefined {
   for (const row of log) {
@@ -70,12 +80,12 @@ function restackedOn(
   return undefined;
 }
 
-function topicSource(refs: ReturnType<typeof remoteRefs>, history: readonly string[]) {
+function topicSource(refs: ReturnType<typeof remoteRefs>, history: readonly BranchUpdate[]) {
   const { tracking, own, remotes, fallback } = refs;
   if (tracking !== "" && tracking !== own) {
     return tracking;
   }
-  const created = history.at(-1)?.match(/ branch: Created from (.+)$/u)?.[1];
+  const created = history.at(-1)?.action.match(/^branch: Created from (.+)$/u)?.[1];
   const source = `refs/remotes/${created ?? ""}`;
   return remotes.has(source) && source !== own ? source : fallback;
 }
@@ -89,14 +99,14 @@ async function comparisonRefs(git: ReadGit, branch: string, entry: string) {
       local,
       "refs/remotes",
     ]),
-    git(["reflog", "show", "--format=%H %gs", local]),
+    git(["reflog", "show", "--format=%H%x00%gs%x00%P", local]),
   ]);
   if (raw === undefined) {
     return;
   }
   const refs = remoteRefs(raw, branch);
-  const log = history?.trimEnd().split("\n") ?? [];
-  const boundary = log.findIndex((row) => row.startsWith(`${entry} `));
+  const log = history?.trimEnd().split("\n").map(branchUpdate) ?? [];
+  const boundary = log.findIndex((row) => row.commit === entry);
   const recent = boundary < 0 ? [] : log.slice(0, boundary);
   const candidates = new Set(
     [restackedOn(recent, refs), topicSource(refs, log)].filter((ref) => ref !== undefined),
@@ -104,14 +114,26 @@ async function comparisonRefs(git: ReadGit, branch: string, entry: string) {
   return { refs, recent, candidates };
 }
 
-// A push can move any remote ref, even without setting the upstream. A
-// sibling's push is also in this shared reflog: a reset/rebase onto its tip
-// proves the commit already existed when this branch first reached it.
+// Remote reflogs are shared across worktrees. A named merge records the
+// actual incoming commit even if a sibling pushed it or we later pushed the
+// merge itself. A fast-forward moves directly to the incoming commit.
+function incorporatedTip(
+  ref: string,
+  refs: ReturnType<typeof remoteRefs>,
+  recent: readonly BranchUpdate[],
+) {
+  const merge = recent.find((row) => mergedRef(row, refs.remotes, refs.own) === ref);
+  if (merge?.action.endsWith(": Fast-forward") === true) {
+    return merge.commit;
+  }
+  return merge?.parents.length === 2 ? merge.parents[1] : undefined;
+}
+
 async function comparisonTip(
   git: ReadGit,
   ref: string,
   refs: ReturnType<typeof remoteRefs>,
-  recent: readonly string[],
+  recent: readonly BranchUpdate[],
 ) {
   const remote = refs.remotes.get(ref);
   if (remote === undefined) {
@@ -119,12 +141,16 @@ async function comparisonTip(
   }
   if (ref !== refs.own) {
     const action = await git(["reflog", "show", "-1", "--format=%gs", ref]);
-    const first = recent.findLast((row) => row.startsWith(`${remote} `));
+    const first = recent.findLast((row) => row.commit === remote);
     if (
       action?.trim() !== "update by push" ||
       (first !== undefined && restackTarget(first) === remote)
     ) {
       return remote;
+    }
+    const incorporated = incorporatedTip(ref, refs, recent);
+    if (incorporated !== undefined) {
+      return incorporated;
     }
   }
   const tip = await git([
@@ -141,12 +167,12 @@ async function comparisonTip(
 
 // Tracking a push destination (even under a different branch name) must
 // never make the child's own commits disappear.
-function publishedLocally(recent: readonly string[], commit: string): boolean {
+function publishedLocally(recent: readonly BranchUpdate[], commit: string): boolean {
   return recent.some(
     (row) =>
-      row.startsWith(`${commit} `) &&
-      (/^\w+ (?:commit|cherry-pick|revert)\b/u.test(row) ||
-        (row.includes(" rebase (finish): ") && !row.endsWith(` onto ${commit}`))),
+      row.commit === commit &&
+      (/^(?:commit|cherry-pick|revert)\b/u.test(row.action) ||
+        (row.action.startsWith("rebase (finish): ") && !row.action.endsWith(` onto ${commit}`))),
   );
 }
 
