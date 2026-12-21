@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Overseer excludes incorporated upstream changes from child reviews after merges and rebases, while keeping local commits and pending edits visible.
+
 ## 0.52.168 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->

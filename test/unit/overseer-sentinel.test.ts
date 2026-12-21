@@ -3341,6 +3341,118 @@ async function finalReview(trees: ReviewWorktrees, cwd: string, top: string) {
 }
 
 nodeDescribe("Overseer worktree attribution", () => {
+  for (const update of ["merge", "rebase"]) {
+    nodeIt(`excludes incorporated upstream work after a topic ${update}`, async (t) => {
+      const { repo, linked, git, upstream, advance, source } = trackingWorktrees(
+        t,
+        "first\nsecond\nthird\nfourth\nlast\n",
+      );
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(repo);
+      await trees.enter(linked);
+      const topic = (...args: string[]) => git("-C", linked, ...args);
+      fs.writeFileSync(path.join(linked, "feature.txt"), "child commit\n");
+      topic("add", ".");
+      topic("commit", "-qm", "Implement feature");
+      const before = await trees.reviewActive(linked);
+      assert.deepEqual(before.full.files, ["feature.txt"]);
+      assert.match(before.full.diff, /\+child commit/u);
+      await trees.acknowledge(before);
+
+      fs.writeFileSync(
+        path.join(upstream, "src/app.ts"),
+        "upstream\nsecond\nthird\nfourth\nlast\n",
+      );
+      advance();
+      topic(update, "-q", source);
+      topic("push", "-qu", "source", "topic");
+      trees.markActiveTouched({
+        type: "tool_result",
+        toolName: "bash",
+        toolCallId: update,
+        input: { command: `git ${update} ${source}` },
+        content: [],
+        details: undefined,
+        isError: false,
+      });
+      const after = await trees.reviewActive(linked);
+      assert.deepEqual(after.full.files, ["feature.txt"]);
+      assert.match(after.full.diff, /\+child commit/u);
+      assert.deepEqual(after.focus.files, []);
+      assert.equal(after.focus.diff, "");
+      assert.deepEqual([...after.checkout.shellFiles], []);
+
+      fs.writeFileSync(path.join(linked, "unrelated.txt"), "child scope creep\n");
+      topic("add", "unrelated.txt");
+      topic("commit", "-qm", "Unrelated edit");
+      fs.writeFileSync(path.join(linked, "src/app.ts"), "upstream\nsecond\nthird\nfourth\nlocal\n");
+      fs.writeFileSync(path.join(linked, "new.txt"), "untracked\n");
+      const review = await finalReview(trees, linked, linked);
+      assert.deepEqual(review.full.files, [
+        "feature.txt",
+        "new.txt",
+        "src/app.ts",
+        "unrelated.txt",
+      ]);
+      assert.deepEqual(review.focus.files, ["new.txt", "src/app.ts", "unrelated.txt"]);
+      for (const { diff } of [review.full, review.focus]) {
+        assert.match(diff, /\+child scope creep/u);
+        assert.match(diff, /\+local/u);
+        assert.match(diff, /\+untracked/u);
+        assert.doesNotMatch(diff, /\+upstream|sibling\.txt/u);
+      }
+      assert.deepEqual(await trees.changedFiles(linked), review.full.files);
+    });
+  }
+
+  nodeIt("keeps committed and pending work without a remote or upstream", async (t) => {
+    const repo = initGitRepo(t);
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-outside-"));
+    t.after(() => fs.rmSync(outside, { recursive: true, force: true }));
+    await trees.select(outside);
+    const nonGit = await trees.reviewActive(outside);
+    assert.deepEqual(nonGit.full.files, []);
+    assert.equal(nonGit.full.diff, "");
+    await trees.select(repo);
+    fs.writeFileSync(path.join(repo, "src/app.ts"), "local commit\n");
+    execFileSync("git", ["commit", "-qam", "Local work"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "pending.txt"), "pending work\n");
+    const review = await trees.reviewActive(repo);
+    assert.deepEqual(review.full.files, ["pending.txt", "src/app.ts"]);
+    assert.match(review.full.diff, /\+local commit/u);
+    assert.match(review.full.diff, /\+pending work/u);
+    assert.equal(review.focus.diff, review.full.diff);
+  });
+
+  nodeIt("recognizes a topic restacked on a different remote branch before pushing", async (t) => {
+    const { linked, git, upstream, advance } = trackingWorktrees(t);
+    const trees = new ReviewWorktrees([], new AbortController().signal);
+    await trees.select(linked);
+    advance();
+    git("-C", upstream, "switch", "-qc", "dependency");
+    fs.writeFileSync(path.join(upstream, "dependency.txt"), "other branch\n");
+    git("-C", upstream, "add", ".");
+    git("-C", upstream, "commit", "-qm", "Change dependency");
+    git("fetch", "-q", "source");
+    const dependency = git("rev-parse", "source/dependency").trim();
+    git("-C", linked, "reset", "-q", "--hard", dependency);
+    fs.writeFileSync(path.join(linked, "src/app.ts"), "local commit\n");
+    git("-C", linked, "commit", "-qam", "Topic work");
+    git("-C", linked, "push", "-qu", "source", "topic");
+    const review = await trees.reviewActive(linked);
+    assert.deepEqual(review.full.files, ["src/app.ts"]);
+    assert.match(review.full.diff, /\+local commit/u);
+    assert.equal(review.focus.diff, review.full.diff);
+    git("update-ref", "-d", "refs/remotes/source/dependency");
+    fs.writeFileSync(path.join(linked, "extra.txt"), "child scope creep\n");
+    git("-C", linked, "add", ".");
+    git("-C", linked, "commit", "-qm", "More topic work");
+    const later = await trees.reviewActive(linked);
+    assert.deepEqual(later.full.files, ["extra.txt", "src/app.ts"]);
+    assert.match(later.full.diff, /\+child scope creep/u);
+  });
+
   nodeIt(
     "reviews just the local hunks after an untracked topic rebases with autostash",
     async (t) => {
@@ -3424,7 +3536,7 @@ nodeDescribe("Overseer worktree attribution", () => {
       const review = await trees.reviewActive(linked);
       assert.match(review.full.diff, /\+pending change/u);
       if (checkpoint === "approval") {
-        assert.deepEqual(review.focus.files, ["sibling.txt"]);
+        assert.deepEqual(review.focus.files, []);
         assert.equal(review.checkout.acknowledged, true);
       } else if (checkpoint === "rejection") {
         assert.equal(review.checkout.rejectedTree, before.snapshot.tree);
@@ -3571,6 +3683,28 @@ nodeDescribe("Overseer worktree attribution", () => {
     assert.equal(git("rev-parse", "HEAD"), git("rev-parse", "@{upstream}"));
     assert.deepEqual((await trees.reviewActive(repo)).full.files, ["src/app.ts"]);
   });
+
+  nodeIt(
+    "reviews a direct checkout's own commit after fetching, merging and pushing",
+    async (t) => {
+      const { repo, git, upstream, source } = trackingWorktrees(t);
+      const trees = new ReviewWorktrees([], new AbortController().signal);
+      await trees.select(repo);
+      fs.writeFileSync(path.join(repo, "src/app.ts"), "child commit\n");
+      git("commit", "-qam", "Local change");
+      fs.writeFileSync(path.join(upstream, "outside.txt"), "upstream change\n");
+      git("-C", upstream, "add", ".");
+      git("-C", upstream, "commit", "-qm", "Concurrent change");
+      git("-C", upstream, "switch", "--detach", "-q");
+      git("fetch", "-q", "source");
+      git("merge", "--no-edit", "-q", source);
+      git("push", "-q", "source", "HEAD");
+      const review = await trees.reviewActive(repo);
+      assert.deepEqual(review.full.files, ["src/app.ts"]);
+      assert.match(review.full.diff, /\+child commit/u);
+      assert.equal(review.focus.diff, review.full.diff);
+    },
+  );
 
   nodeIt("keeps paths relative after removing a worktree under a symlinked parent", async (t) => {
     const { repo, linked, git } = linkedWorktree(t);
