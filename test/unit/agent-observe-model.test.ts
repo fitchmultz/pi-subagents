@@ -9,6 +9,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import * as tui from "@earendil-works/pi-tui";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { Card } from "../../src/agent/observe-card.ts";
+import {
+  buildFooterHints,
+  type FooterActionId,
+  type FooterHintsOptions,
+} from "../../src/agent/observe-chrome.ts";
 import { DetailsDrawer } from "../../src/agent/observe-details.ts";
 import { initTheme } from "../../src/agent/observe-layout.ts";
 import { RosterList } from "../../src/agent/observe-list.ts";
@@ -1546,5 +1551,123 @@ nodeTest(
     live.renderText();
     live.screen.update();
     assert.deepEqual(live.watchCalls, [], "reconnecting live client skips duplicate watch() calls");
+  },
+);
+
+nodeTest(
+  "buildFooterHints places esc first across every mode, retains it under narrow truncation, and keeps click hitboxes aligned",
+  () => {
+    const actions: FooterActionId[] = [];
+    const renderHints = (overrides: Partial<FooterHintsOptions> & { width: number }) => {
+      const component = buildFooterHints({
+        theme: plainTheme,
+        paneFocus: "inspector",
+        layoutMode: "split",
+        rowCount: 3,
+        live: true,
+        following: true,
+        drawerOpen: false,
+        hasQuery: false,
+        expandKey: "ctrl+o",
+        onAction: (action) => actions.push(action),
+        ...overrides,
+      });
+      const line = tui.stripTerminalSequences(component.render(overrides.width)[0] ?? "");
+      return { component, line };
+    };
+
+    const modes: readonly (readonly [
+      string,
+      Partial<FooterHintsOptions> & { width: number },
+      string,
+    ])[] = [
+      ["inspector 120", { paneFocus: "inspector", width: 120 }, "esc close · ←→ agent"],
+      ["inspector 60", { paneFocus: "inspector", width: 60 }, "esc close  tab list"],
+      ["inspector 46", { paneFocus: "inspector", width: 46 }, "esc close  tab list"],
+      [
+        "inspector 120 drawer",
+        { paneFocus: "inspector", width: 120, drawerOpen: true },
+        "esc hide details · ←→ agent",
+      ],
+      [
+        "inspector 60 zoomed",
+        { paneFocus: "inspector", width: 60, layoutMode: "zoom-inspector" },
+        "esc split  tab list",
+      ],
+      ["roster 120", { paneFocus: "roster", width: 120 }, "esc close · ↑↓ select"],
+      ["roster 60", { paneFocus: "roster", width: 60 }, "esc close  tab read"],
+      ["roster 46", { paneFocus: "roster", width: 46 }, "esc close  tab read"],
+      [
+        "details 120",
+        { paneFocus: "details", width: 120, drawerOpen: true },
+        "esc close · ↑↓/pgdn",
+      ],
+      ["details 60", { paneFocus: "details", width: 60, drawerOpen: true }, "esc close  ↑↓/pgdn"],
+      ["search 120", { paneFocus: "search", width: 120, hasQuery: true }, "esc clear · ↑↓ match"],
+      ["search 60", { paneFocus: "search", width: 60, hasQuery: true }, "esc clear  ↑↓ match"],
+    ];
+    for (const [label, opts, prefix] of modes) {
+      const { line } = renderHints(opts);
+      assert.ok(line.startsWith(prefix), `${label}: expected "${prefix}" at col 0, got "${line}"`);
+    }
+
+    // Extreme narrow truncation drops every other hint before dropping esc across all modes.
+    for (const paneFocus of ["inspector", "roster", "details", "search"] as const) {
+      const expected = paneFocus === "search" ? "esc clear" : "esc close";
+      const { line } = renderHints({ paneFocus, width: 12 });
+      assert.equal(line.trimEnd(), expected, `${paneFocus} at width 12 must retain "${expected}"`);
+    }
+    assert.equal(
+      renderHints({ paneFocus: "roster", width: 12, drawerOpen: true }).line.trimEnd(),
+      "esc back",
+    );
+    assert.equal(
+      renderHints({ paneFocus: "roster", width: 20, drawerOpen: true }).line.trimEnd(),
+      "esc back  tab read",
+    );
+    assert.equal(
+      renderHints({
+        paneFocus: "inspector",
+        width: 72,
+        drawerOpen: true,
+        following: false,
+      }).line.startsWith("esc hide details · "),
+      true,
+    );
+
+    const click = (component: tui.Component, x: number, width: number) => {
+      actions.length = 0;
+      mouse(component, "press", x, width);
+      mouse(component, "release", x, width);
+      mouse(component, "click", x, width);
+      return [...actions];
+    };
+
+    // Wide inspector: "esc close · ←→ agent · ..."
+    const wide = renderHints({ paneFocus: "inspector", width: 120 });
+    assert.deepEqual(click(wide.component, 0, 120), ["escape"]);
+    assert.deepEqual(click(wide.component, 8, 120), ["escape"]);
+    assert.deepEqual(click(wide.component, 9, 120), []);
+    assert.deepEqual(click(wide.component, 10, 120), []);
+    assert.deepEqual(click(wide.component, 11, 120), []);
+    assert.deepEqual(click(wide.component, 12, 120), ["next-agent"]);
+    const tabListX = wide.line.indexOf("tab list");
+    assert.ok(tabListX > 12);
+    assert.deepEqual(click(wide.component, tabListX, 120), ["focus-roster"]);
+
+    // Narrow inspector: "esc close  tab list  ..."
+    const narrow = renderHints({ paneFocus: "inspector", width: 60 });
+    assert.deepEqual(click(narrow.component, 0, 60), ["escape"]);
+    assert.deepEqual(click(narrow.component, 8, 60), ["escape"]);
+    assert.deepEqual(click(narrow.component, 9, 60), []);
+    assert.deepEqual(click(narrow.component, 10, 60), []);
+    assert.deepEqual(click(narrow.component, 11, 60), ["focus-roster"]);
+
+    // Search mode: "esc clear · ↑↓ match · enter apply"
+    const search = renderHints({ paneFocus: "search", width: 120, hasQuery: true });
+    assert.deepEqual(click(search.component, 0, 120), ["clear-search"]);
+    const applyX = search.line.indexOf("enter apply");
+    assert.ok(applyX > 12);
+    assert.deepEqual(click(search.component, applyX, 120), ["apply-search"]);
   },
 );

@@ -537,9 +537,21 @@ function escapeHintLabel(options: FooterHintsOptions): string {
   return "close";
 }
 
+function escapeHintSpec(options: FooterHintsOptions): HintSpec {
+  if (options.paneFocus === "search") {
+    return {
+      key: "esc",
+      label: "clear",
+      priority: 0,
+      action: () => options.onAction("clear-search"),
+    };
+  }
+  const label = options.paneFocus === "details" ? "close" : escapeHintLabel(options);
+  return { key: "esc", label, priority: 0, action: () => options.onAction("escape") };
+}
+
 function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
   const zoomed = options.layoutMode !== "split";
-  const esc = escapeHintLabel(options);
   if (options.width < 72) {
     return [
       { key: "tab", label: "read", priority: 1, action: () => options.onAction("focus-inspector") },
@@ -551,7 +563,6 @@ function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
         action: () => options.onAction("toggle-zoom"),
       },
       { key: "i", label: "info", priority: 2, action: () => options.onAction("toggle-details") },
-      { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
       { key: "/", label: "find", priority: 3, action: () => options.onAction("open-search") },
       { key: "↑↓", label: "sel", priority: 4, action: () => options.onAction("select-down") },
     ];
@@ -578,13 +589,11 @@ function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
       priority: 1,
       action: () => options.onAction("toggle-zoom"),
     },
-    { key: "esc", label: esc, priority: 1, action: () => options.onAction("escape") },
   ];
 }
 
 function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] {
   const zoomed = options.layoutMode !== "split";
-  const esc = escapeHintLabel(options);
   const specs: HintSpec[] = [
     { key: "tab", label: "list", priority: 1, action: () => options.onAction("focus-roster") },
     { key: "⇧tab", label: "filter", priority: 1, action: () => options.onAction("cycle-filter") },
@@ -595,7 +604,6 @@ function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] 
       action: () => options.onAction("toggle-zoom"),
     },
     { key: "i", label: "info", priority: 2, action: () => options.onAction("toggle-details") },
-    { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
   ];
   if (!options.following) {
     specs.push({
@@ -617,7 +625,6 @@ function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] 
 }
 
 function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
-  const esc = escapeHintLabel(options);
   const expand = options.expandKey.length > 0 ? options.expandKey : "enter";
   const specs: HintSpec[] = [];
   if (options.rowCount >= 2) {
@@ -651,7 +658,6 @@ function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
   specs.push(
     { key: "i", label: "details", priority: 1, action: () => options.onAction("toggle-details") },
     { key: "tab", label: "list", priority: 1, action: () => options.onAction("focus-roster") },
-    { key: "esc", label: esc, priority: 1, action: () => options.onAction("escape") },
   );
   return specs;
 }
@@ -666,7 +672,6 @@ function detailsHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
     },
     { key: "end", label: "live", priority: 1, action: () => options.onAction("follow-live") },
     { key: "tab", label: "pane", priority: 1, action: () => options.onAction("focus-inspector") },
-    { key: "esc", label: "close", priority: 0, action: () => options.onAction("escape") },
   ];
 }
 
@@ -674,7 +679,6 @@ function searchHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
   return [
     { key: "↑↓", label: "match", priority: 1, action: () => options.onAction("select-down") },
     { key: "enter", label: "apply", priority: 1, action: () => options.onAction("apply-search") },
-    { key: "esc", label: "clear", priority: 1, action: () => options.onAction("clear-search") },
   ];
 }
 
@@ -730,7 +734,7 @@ function pruneHintsToWidth(
 /** Context-sensitive footer hints packed without mid-word clipping and with exact click hitboxes. */
 export function buildFooterHints(options: FooterHintsOptions): Component {
   const { width, theme } = options;
-  const specs = selectHintSpecs(options);
+  const specs: readonly HintSpec[] = [escapeHintSpec(options), ...selectHintSpecs(options)];
   const narrow = width < 72;
   const separator = narrow ? "  " : " · ";
   const separatorDisplay = narrow ? "  " : theme.fg("dim", " · ");
