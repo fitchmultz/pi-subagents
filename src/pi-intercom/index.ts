@@ -8,6 +8,7 @@ import { IntercomConnection } from "./connection.ts";
 import { IntercomInbound } from "./inbound.ts";
 import type { IntercomTools } from "./tools.ts";
 import { IntercomSessionEvents } from "./session-events.ts";
+import { registerProjectLeads } from "./project-leads.ts";
 import { registerIntercomTools } from "./tool-registration.ts";
 import { isParkRequest, PARK, PARKED_HISTORY, WAKE, type WakeResult } from "../shared/parking.ts";
 import type { NativeHistory } from "./last-message.ts";
@@ -105,6 +106,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     lifecycle,
     config,
     {
+      gitMoved: () => publishWaitingLead?.(),
       receipt: (query) => journal.receipt(query),
       incoming: (ctx, from, message) => inbound.receive(ctx, from, message),
       parkedHistory: (peer) => parkedHistory(pi, peer.id),
@@ -175,6 +177,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     delivery,
     journal,
   }).register();
+  const publishWaitingLead = child ? undefined : registerProjectLeads(pi, lifecycle, connection);
   registerIntercomTools(
     pi,
     {

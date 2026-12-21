@@ -149,6 +149,24 @@ async function until(
     await delay(20);
   }
 }
+async function waitForCompletionTurn(session: sdk.AgentSession, id: string): Promise<void> {
+  await until(
+    () =>
+      session.sessionManager
+        .getEntries()
+        .some(
+          (entry) =>
+            entry.type === "custom_message" &&
+            entry.customType === "agent-completion" &&
+            typeof entry.details === "object" &&
+            entry.details !== null &&
+            "id" in entry.details &&
+            entry.details.id === id,
+        ),
+    `asynchronous child ${id} completion reaches the parent`,
+  );
+  await session.waitForIdle();
+}
 function requests(root: string): number {
   return fs.readFileSync(path.join(root, "requests.jsonl"), "utf8").trim().split("\n").length;
 }
@@ -1378,25 +1396,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       const runs = runtime.session.agent.state.tools.find((tool) => tool.name === "agent_runs");
       assert.ok(runs !== undefined);
       // The parent's completion notice turn must settle before observation counts requests.
-      const finished = async (id: string) => {
-        await until(
-          () =>
-            manager
-              .getEntries()
-              .some(
-                (entry) =>
-                  entry.type === "custom_message" &&
-                  entry.customType === "agent-completion" &&
-                  typeof entry.details === "object" &&
-                  entry.details !== null &&
-                  "id" in entry.details &&
-                  entry.details.id === id,
-              ),
-          `asynchronous child ${id} completion reaches the parent`,
-        );
-        await runtime.session.waitForIdle();
-      };
-      await finished(adopted.id);
+      await waitForCompletionTurn(runtime.session, adopted.id);
       const watch = async (id: string, expected: string) => {
         const before = requests(root);
         const published = fs.readFileSync(originalFile);
@@ -1431,7 +1431,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       );
       assert.ok(typeof continued.id === "string");
       assert.notEqual(continued.id, adopted.id);
-      await finished(continued.id);
+      await waitForCompletionTurn(runtime.session, continued.id);
       assert.equal(continued.rootId, adopted.id);
       assert.equal(continued.sessionFile, originalFile);
       assert.equal(continued.sessionId, external.getSessionId());
@@ -2201,6 +2201,8 @@ nodeTest(
     // 2. When run-2's launch.json is scanned before actor.lock/process.json exists, and run-3's
     // launch.json arrives at the same time while no periodic interval is running, notifying run-2
     // prioritizes re-scanning run-2 so it flips from interrupted to running immediately.
+    // During run-1's completion turn Pi dispatches /agents directly, bypassing getUserInput().
+    await waitForCompletionTurn(runtime.session, run1Id);
     const opening = mode.getUserInput().then((text) => runtime.session.prompt(text));
     terminal.send("/agents");
     terminal.send("\r");

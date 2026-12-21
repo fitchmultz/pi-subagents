@@ -5,8 +5,12 @@ import { createMessageReader, writeMessage } from "./framing.ts";
 
 export const BROKER_REGISTRATION_TIMEOUT_MS = 10000;
 export const BROKER_DISCONNECT_TIMEOUT_MS = 2000;
+export const BROKER_CONNECT_TIMEOUT_MS = 500;
 
-function connectSocket(socketPath: string, timeoutMs = 500): Promise<net.Socket> {
+function connectSocket(
+  socketPath: string,
+  timeoutMs = BROKER_CONNECT_TIMEOUT_MS,
+): Promise<net.Socket> {
   return new Promise((resolve, reject) => {
     const socket = net.connect(socketPath);
     const finish = (error?: Readonly<Error>) => {

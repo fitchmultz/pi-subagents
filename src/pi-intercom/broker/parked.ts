@@ -40,6 +40,8 @@ function wakeAttempt(parked: Parked | undefined): WakeAttempt | undefined {
     : undefined;
 }
 export interface ParkablePeer {
+  /** Private to active local project queries, never ordinary presence or mail. */
+  leadPaths?: readonly string[] | "pending" | undefined;
   readonly lastMessages: boolean;
   readonly receiptReads: boolean;
   readonly socket: net.Socket | undefined;

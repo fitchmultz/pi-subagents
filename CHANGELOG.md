@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Active Pi mains in the same local Git repository see one another and relevant tracked paths before coordinating over Intercom.
+- Overseer follows changes to the effective standing rules between model requests in the same run.
+
 ## 0.52.171 - 2026-12-21
 
 <!-- npm-release:unreleased:start -->

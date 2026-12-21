@@ -473,6 +473,9 @@ warn when a newer assistant turn failed after or
 without a completed response. See [local messaging](intercom.md)
 for topology, target resolution, native replay, and delivery distinctions.
 
+Native mains see [active project leads](intercom.md#active-project-leads)
+automatically. Coordination still uses ordinary Intercom messages.
+
 `send` uses local visibility rules for `name@this-device`, without SSH.
 Device discovery includes bridge mailboxes. For an automated forward, use the
 [verified `returnAddress` field](intercom.md#forward-a-notice-with-a-return-address)
@@ -738,6 +741,8 @@ Editing children capture a lightweight worktree baseline at launch, even with Ov
 Turn it on mid-run to review work already underway. Shared state in `<run-base>/overseer.json`
 keeps running children and successors up to date with the active session branch's settings,
 owner conversation, and standing rules, including after `/tree` or context rollover.
+When Pi refreshes the effective instructions between model requests, Overseer
+uses the refreshed rules for subsequent reviews in the same run.
 
 `/overseer off` cancels checks and releases open pauses. `/overseer-reviewer off` cancels model
 reviews and releases pauses caused by reviewer findings. Automatic checks and any opted-in

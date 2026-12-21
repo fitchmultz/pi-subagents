@@ -1,4 +1,4 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { randomUUID } from "node:crypto";
 import { getDeferredBranch, getDeferredEntries } from "../shared/session-entries.ts";
 import type { IntercomConfig } from "./config.ts";
@@ -73,6 +73,7 @@ export class IntercomLifecycle {
   private transportPeer?: TransportState | undefined;
   private applicationGuard: string | undefined;
   private turnError: string | undefined;
+  private restoreLeads: ((branch: readonly SessionEntry[]) => void) | undefined;
   private workingOnText: string | undefined;
   private workingOnAt: number | undefined;
   private workingOnEntryCount: number | undefined;
@@ -248,8 +249,13 @@ export class IntercomLifecycle {
     this.transport(null);
     return this.state.epoch;
   }
+  registerLeadRestore(restore: (branch: readonly SessionEntry[]) => void): void {
+    this.restoreLeads = restore;
+  }
   syncTurnError(ctx: Pick<ExtensionContext, "sessionManager">): void {
-    const latest = getDeferredBranch(ctx.sessionManager).findLast(
+    const branch = getDeferredBranch(ctx.sessionManager);
+    this.restoreLeads?.(branch);
+    const latest = branch.findLast(
       (entry) => entry.type === "message" && entry.message.role === "assistant",
     );
     this.turnError =

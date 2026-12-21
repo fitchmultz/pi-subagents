@@ -498,10 +498,10 @@ export class OverseerController {
         () => this.state,
         (ctx) => {
           const readFiles = this.promptFilesForDirectory ?? ctx.getContextFilesForDirectory;
-          const startup = this.promptRules;
+          const startup = this.promptRules();
           return (cwd) =>
             cwd === undefined || readFiles === undefined
-              ? startup()
+              ? startup
               : normalizeStandingRuleSections(readFiles(cwd));
         },
         { owner: this.owner, snapshotRuns: this.snapshotRuns },
@@ -534,6 +534,9 @@ export class OverseerController {
   }
 
   private flushContext(ctx: ExtensionContext): void {
+    if (this.state.enabled) {
+      this.promptRules();
+    }
     if (this.contextPending) {
       this.syncLiveContext(ctx);
       this.contextPending = false;
@@ -747,10 +750,23 @@ export class OverseerController {
       const { sections } = systemPromptOptions;
       // This reader retains the run's prompt after settlement and still projects the live branch.
       this.promptFilesForDirectory = ctx.getContextFilesForDirectory;
-      // Later handlers can replace contextFiles. Normalize once, after all handlers have run.
+      // Later handlers can replace the files, and the host can refresh them in
+      // place between requests. Keep a value snapshot, not the array identity.
+      let files: readonly { path: string; content: string }[] = [];
       let rules: readonly string[] | undefined;
       this.promptRules = () => {
-        rules ??= normalizeStandingRuleSections(systemPromptOptions.contextFiles);
+        const current = systemPromptOptions.contextFiles;
+        if (
+          rules === undefined ||
+          current.length !== files.length ||
+          current.some(
+            (file, i) => files[i]?.path !== file.path || files[i].content !== file.content,
+          )
+        ) {
+          files = current.map((file) => ({ path: file.path, content: file.content }));
+          rules = normalizeStandingRuleSections(files);
+          this.contextPending = true;
+        }
         return rules;
       };
       this.contextPending = true;

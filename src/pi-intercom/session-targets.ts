@@ -57,6 +57,49 @@ interface GitOutput {
 }
 
 const GIT_OUTPUT_BYTES = 4096;
+export const GIT_QUERY_TIMEOUT_MS = 500;
+
+/** Exact index matches only. A directory mention must never publish its contents. */
+export async function trackedRequestPaths(
+  cwd: string,
+  candidates: readonly string[],
+): Promise<string[]> {
+  const root = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
+  if (root === undefined) {
+    return [];
+  }
+  const files = new Set<string>();
+  const current = await canonicalPath(cwd);
+  for (const candidate of candidates) {
+    const relative = path
+      .relative(root, path.resolve(current, candidate))
+      .split(path.sep)
+      .join("/");
+    if (
+      safeLabel(relative) &&
+      relative !== ".." &&
+      !relative.startsWith("../") &&
+      !path.isAbsolute(relative)
+    ) {
+      files.add(relative);
+    }
+  }
+  if (files.size === 0) {
+    return [];
+  }
+  const result = await runGitLines(root, [
+    "-c",
+    "core.quotePath=false",
+    "--literal-pathspecs",
+    "ls-files",
+    "--",
+    ...files,
+  ]);
+  if (!result.ok) {
+    return [];
+  }
+  return result.lines.filter((file) => files.has(file));
+}
 
 function runGitLines(
   cwd: string,
@@ -72,7 +115,7 @@ function runGitLines(
         encoding: "utf8",
         env: sanitizedGitEnv(),
         maxBuffer: GIT_OUTPUT_BYTES,
-        timeout: 500,
+        timeout: GIT_QUERY_TIMEOUT_MS,
         ...(signal ? { signal } : {}),
       },
       (error, stdout) => {
