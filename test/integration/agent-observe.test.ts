@@ -1128,15 +1128,20 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       const updates = spy(sdk.AssistantMessageComponent.prototype, "updateContent");
       t.after(() => updates.restore());
       release("child");
+      // Live tokens can arrive before the tool's journal page finishes loading.
+      // Keep the answer short until the tool result has actually been painted.
       await until(
         () =>
           fs.existsSync(path.join(root, "gate-stream-start")) &&
+          visible().includes("CHILD_TOOL_ERROR_FACT") &&
           visible().includes("CHILD_STREAM_START"),
-        "native assistant tokens render before message publication",
+        "the same watch shows the tool result and the start of the live answer",
         visible,
       );
+      const beforeAnswer = fs.readFileSync(journalFile, "utf8");
+      assert.match(beforeAnswer, /CHILD_TOOL_ERROR_FACT/);
       assert.doesNotMatch(
-        fs.readFileSync(journalFile, "utf8"),
+        beforeAnswer,
         /CHILD_STREAM_START/,
         "visible assistant text is genuinely live",
       );
@@ -1169,10 +1174,9 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
       );
       release("stream-middle");
       await until(
-        () =>
-          terminal.text().includes("CHILD_TOOL_ERROR_FACT") &&
-          terminal.text().includes("CHILD_FINAL_FACT"),
-        "native journal appends update the same watch",
+        () => visible().includes("CHILD_FINAL_FACT"),
+        "the same watch follows the answer to its final line",
+        visible,
       );
       assert.equal(
         requests(root),
@@ -1183,6 +1187,7 @@ for (const tuiMode of ["fullscreen", "regular"] as const) {
         () => fs.existsSync(path.join(runDir, "result.json")),
         "canonical completion is published",
       );
+      assert.match(fs.readFileSync(journalFile, "utf8"), /CHILD_FINAL_FACT/);
       await until(
         () => visible().includes("Completed · end of transcript"),
         "settled child renders truthful Completed terminal strip instead of Following live",
