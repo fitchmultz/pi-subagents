@@ -5,7 +5,6 @@ import type * as PiAI from "@earendil-works/pi-ai";
 import type { Api, Model, Tool } from "@earendil-works/pi-ai";
 import type {
   CreateAgentSessionRuntimeFactory,
-  ContextWithSystemEvent,
   Extension,
   ExtensionAPI,
   ExtensionContext,
@@ -15,7 +14,13 @@ import type {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import type { Launch } from "./contracts.ts";
-import { loadHostAI, turnEvents, type WorkerSDK, type WorkingState } from "./host.ts";
+import {
+  loadHostAI,
+  turnEvents,
+  type BorrowedMessages,
+  type WorkerSDK,
+  type WorkingState,
+} from "./host.ts";
 import { assertPersistentModel } from "./persistent.ts";
 import { shellCommand } from "./shell-command.ts";
 import { changeWorkingDirExtension, localCwdOwner } from "./cwd.ts";
@@ -109,10 +114,10 @@ function parentToolDeclarations(
 
 /** GenerateContent serializes the final tool list, including its order, as a request prefix. */
 function orderedGenerateContentDeclarations(
-  messages: ContextWithSystemEvent["messages"],
+  messages: BorrowedMessages,
   parent: readonly Tool[],
   { getCurrentTools }: HostTools,
-): ContextWithSystemEvent["messages"] | undefined {
+): BorrowedMessages | undefined {
   const updates = messages.filter((message) => message.role === "system");
   const current = getCurrentTools(updates);
   const byName = new Map(current.map((tool) => [tool.name, tool]));
@@ -398,9 +403,7 @@ export function childServiceOptions(
 interface GuardedTools {
   api?: ExtensionAPI;
   reconcile?: GuardOptions["reconcileTools"];
-  project?: (
-    messages: ContextWithSystemEvent["messages"],
-  ) => ContextWithSystemEvent["messages"] | undefined;
+  project?: (messages: BorrowedMessages) => BorrowedMessages | undefined;
 }
 
 export interface PreparedChild {
