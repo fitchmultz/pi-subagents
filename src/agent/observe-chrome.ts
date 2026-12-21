@@ -542,6 +542,7 @@ function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
   const esc = escapeHintLabel(options);
   if (options.width < 72) {
     return [
+      { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
       { key: "tab", label: "read", priority: 1, action: () => options.onAction("focus-inspector") },
       { key: "⇧tab", label: "filter", priority: 1, action: () => options.onAction("cycle-filter") },
       {
@@ -551,12 +552,12 @@ function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
         action: () => options.onAction("toggle-zoom"),
       },
       { key: "i", label: "info", priority: 2, action: () => options.onAction("toggle-details") },
-      { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
       { key: "/", label: "find", priority: 3, action: () => options.onAction("open-search") },
       { key: "↑↓", label: "sel", priority: 4, action: () => options.onAction("select-down") },
     ];
   }
   return [
+    { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
     { key: "↑↓", label: "select", priority: 3, action: () => options.onAction("select-down") },
     {
       key: "enter",
@@ -578,7 +579,6 @@ function rosterHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
       priority: 1,
       action: () => options.onAction("toggle-zoom"),
     },
-    { key: "esc", label: esc, priority: 1, action: () => options.onAction("escape") },
   ];
 }
 
@@ -586,6 +586,7 @@ function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] 
   const zoomed = options.layoutMode !== "split";
   const esc = escapeHintLabel(options);
   const specs: HintSpec[] = [
+    { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
     { key: "tab", label: "list", priority: 1, action: () => options.onAction("focus-roster") },
     { key: "⇧tab", label: "filter", priority: 1, action: () => options.onAction("cycle-filter") },
     {
@@ -595,7 +596,6 @@ function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] 
       action: () => options.onAction("toggle-zoom"),
     },
     { key: "i", label: "info", priority: 2, action: () => options.onAction("toggle-details") },
-    { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
   ];
   if (!options.following) {
     specs.push({
@@ -619,7 +619,9 @@ function inspectorNarrowHints(options: FooterHintsOptions): readonly HintSpec[] 
 function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
   const esc = escapeHintLabel(options);
   const expand = options.expandKey.length > 0 ? options.expandKey : "enter";
-  const specs: HintSpec[] = [];
+  const specs: HintSpec[] = [
+    { key: "esc", label: esc, priority: 0, action: () => options.onAction("escape") },
+  ];
   if (options.rowCount >= 2) {
     specs.push({
       key: "←→",
@@ -651,13 +653,13 @@ function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
   specs.push(
     { key: "i", label: "details", priority: 1, action: () => options.onAction("toggle-details") },
     { key: "tab", label: "list", priority: 1, action: () => options.onAction("focus-roster") },
-    { key: "esc", label: esc, priority: 1, action: () => options.onAction("escape") },
   );
   return specs;
 }
 
 function detailsHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
   return [
+    { key: "esc", label: "close", priority: 0, action: () => options.onAction("escape") },
     {
       key: "↑↓/pgdn",
       label: "scroll",
@@ -666,15 +668,14 @@ function detailsHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
     },
     { key: "end", label: "live", priority: 1, action: () => options.onAction("follow-live") },
     { key: "tab", label: "pane", priority: 1, action: () => options.onAction("focus-inspector") },
-    { key: "esc", label: "close", priority: 0, action: () => options.onAction("escape") },
   ];
 }
 
 function searchHintSpecs(options: FooterHintsOptions): readonly HintSpec[] {
   return [
+    { key: "esc", label: "clear", priority: 0, action: () => options.onAction("clear-search") },
     { key: "↑↓", label: "match", priority: 1, action: () => options.onAction("select-down") },
     { key: "enter", label: "apply", priority: 1, action: () => options.onAction("apply-search") },
-    { key: "esc", label: "clear", priority: 1, action: () => options.onAction("clear-search") },
   ];
 }
 

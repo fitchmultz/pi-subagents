@@ -803,6 +803,10 @@ async function verifyFullscreenMouseControls(options: {
       screenLines().some((line) => line.includes("CHILD_TEXT_LIVE")),
     "narrow frame keeps peek roster and live inspector mounted simultaneously",
   );
+  assert.ok(
+    (screenLines().at(-1) ?? "").startsWith("esc close"),
+    `expected esc close on the far left of the narrow footer:\n${screenLines().at(-1) ?? ""}`,
+  );
   click("esc close");
   await until(
     () => !screenLines().some((line) => line.includes("Agents · read-only")),
