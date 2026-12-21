@@ -4673,14 +4673,14 @@ try {
       names.forEach((name, index) => {
         assert.deepEqual(fs.readFileSync(path.join(runDir(id), name)), frozen[index]);
       });
-      const rename = fs.renameSync;
+      const link = fs.linkSync;
       let faults = 0;
-      fs.renameSync = (source, destination) => {
+      fs.linkSync = (source, destination) => {
         if (String(destination).endsWith("/actor.lock/process.json") && faults === 0) {
           faults++;
           throw Object.assign(new Error("CONTROLLED_POST_SPAWN_PUBLICATION_EIO"), { code: "EIO" });
         }
-        rename(source, destination);
+        link(source, destination);
       };
       syncBuiltinESMExports();
       try {
@@ -4696,7 +4696,7 @@ try {
         );
         assert.equal(faults, 1, "the actual main process failed after spawning, not before launch");
       } finally {
-        fs.renameSync = rename;
+        fs.linkSync = link;
         syncBuiltinESMExports();
       }
       await until(

@@ -10,6 +10,7 @@ import {
   trySignalChildTree,
 } from "../shared/post-exit-stdio-guard.ts";
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
+import { hasErrorCode } from "../shared/unknown.ts";
 import { attachmentSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { assertSpawnCwd } from "./cwd.ts";
 import { commandIdentity, conversation, read, write } from "./storage.ts";
@@ -508,10 +509,18 @@ export async function spawnActor(
   }
   child.unref();
   const clock = readProcessClock();
-  write(path.join(dir, "actor.lock", "process.json"), {
+  const record = {
     pid,
     identity: readChildProcessIdentity(pid) ?? "unverified",
     token,
     ...(clock !== undefined ? { clock } : {}),
-  });
+  };
+  try {
+    write(path.join(dir, "actor.lock", "process.json"), record, true);
+  } catch (error) {
+    // The child may publish its richer identity (with model/cwd) before this launcher writes.
+    if (!hasErrorCode(error, "EEXIST")) {
+      throw error;
+    }
+  }
 }
