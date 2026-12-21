@@ -1,6 +1,7 @@
 import { readFile } from "node:fs/promises";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { IntercomClient } from "./broker/client.ts";
+import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
 import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "./transport.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
@@ -96,6 +97,28 @@ export class IntercomConnection {
   }
   get active(): IntercomTransport | null {
     return this.client;
+  }
+  get projectClient():
+    | Pick<
+        IntercomClient,
+        "projectLeads" | "updatePresence" | "once" | "off" | "waitForProjectChange"
+      >
+    | undefined {
+    return this.client?.supportsProjectLeads === true ? this.client : undefined;
+  }
+  /** Join eager startup only; awareness must not override a reconnect backoff. */
+  prepareProject(): Promise<IntercomTransport | undefined> | undefined {
+    if (this.acquisition.kind !== "connecting" && this.acquisition.kind !== "deferred") {
+      return;
+    }
+    try {
+      return isOwnedBrokerSocket(getBrokerSocketPath())
+        ? this.ensure().catch(() => undefined)
+        : undefined;
+    } catch {
+      // Intercom's own startup handles unsupported platforms and invalid namespaces.
+      return;
+    }
   }
   // First use and session warmup must share the same modules, even after a package update.
   loadBroker(): ReturnType<typeof importBroker> {
@@ -306,6 +329,11 @@ export class IntercomConnection {
       return Promise.resolve();
     }
     const cwd = this.lifecycle.currentCwd(ctx);
+    // A scheduled cwd event and the next request can observe the same move.
+    // Replacing the in-flight lookup would release its waiter with the old cwd.
+    if (this.gitRefresh?.cwd === cwd && this.lifecycle.gitContext?.cwd !== cwd) {
+      return this.gitRefresh.promise;
+    }
     this.gitRefresh?.controller.abort();
     const controller = new AbortController();
     const promise = this.runGitRefresh(ctx, cwd, controller, force || this.gitRefresh !== null);

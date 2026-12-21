@@ -1198,6 +1198,48 @@ nodeTest("live context tracks mid-turn owner steering", async (t) => {
   assert.match(snapshot ?? "", /Also keep the aliases\./u);
 });
 
+nodeTest(
+  "Overseer follows the effective rules between model requests without new owner input",
+  async (t) => {
+    const global = { path: "global/AGENTS.md", content: "Check the previous release." };
+    const local = { path: "project/AGENTS.md", content: "Use the local script." };
+    const { base, session, controller, faux } = await startController(t, true, (pi) => {
+      pi.on("before_agent_start", ({ systemPromptOptions }) => {
+        systemPromptOptions.contextFiles.push(global, local);
+        pi.on("turn_end", () => {
+          systemPromptOptions.contextFiles.splice(0, 1, {
+            ...global,
+            content: "Check the current release.",
+          });
+        });
+      });
+    });
+    const snapshots: (string | undefined)[] = [];
+    const capture = () =>
+      snapshots.push(
+        read(path.join(base, "overseer-context.json"), overseerLiveContextSchema)?.standingRules,
+      );
+    faux.setResponses([
+      () => {
+        capture();
+        return fauxAssistantMessage([fauxToolCall("read", { path: "AGENTS.md" })], {
+          stopReason: "toolUse",
+        });
+      },
+      () => {
+        capture();
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    await session.prompt("Review the release.");
+    assert.match(snapshots[0] ?? "", /previous release/);
+    assert.match(snapshots[1] ?? "", /current release/);
+    assert.doesNotMatch(snapshots[1] ?? "", /previous release/);
+    assert.match(snapshots[1] ?? "", /Use the local script/);
+    assert.equal(controller.currentStandingRules, snapshots[1]);
+  },
+);
+
 nodeTest("standing rules publish after journal admission and reset on a new session", async (t) => {
   const content = "Use the project's release script.";
   let includeRules = true;

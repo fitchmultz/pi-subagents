@@ -29,6 +29,7 @@ export class CompletionCoordinator {
   private observer?: Observer | undefined;
   private observerLoading?: Promise<Observer | undefined> | undefined;
   private unsubscribeInventory?: (() => void) | undefined;
+  private childrenActive = false;
   private readonly pi: ExtensionAPI;
   private readonly reporter: BackgroundReporter;
   private readonly loadObserver: () => Promise<ObserverFactory>;
@@ -124,6 +125,10 @@ export class CompletionCoordinator {
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
         showInventory = active.length > 0;
+        if (this.childrenActive !== showInventory) {
+          this.childrenActive = showInventory;
+          this.pi.events.emit("pi-subagents:children-active", this.childrenActive);
+        }
         if (interactive && showInventory) {
           this.inputs = new Set([...watchPaths, ...observerInputs(base, active)]);
         }

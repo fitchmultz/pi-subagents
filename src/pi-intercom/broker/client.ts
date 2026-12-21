@@ -1,9 +1,10 @@
-import { EventEmitter } from "node:events";
+import { EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { writeMessage } from "./framing.ts";
 import { SendError, sendPacket } from "./client-send.ts";
 import {
+  BROKER_CONNECT_TIMEOUT_MS,
   BROKER_REGISTRATION_TIMEOUT_MS,
   BrokerConnection,
   connectBrokerSocket,
@@ -54,6 +55,7 @@ type ClientPhase =
   | { readonly kind: "connecting" | "closing"; readonly task: Promise<void> };
 /** Everything one accepted registration negotiated; absent until `registered` arrives. */
 interface Registration {
+  readonly projectLeads: boolean;
   readonly brokerVersion: string | null;
   readonly brokerCommit: string | undefined;
   readonly brokerRoot: string | undefined;
@@ -320,6 +322,10 @@ export class IntercomClient extends EventEmitter {
       case "sessions":
         this.receiveSessions(msg);
         break;
+      case "project_changed":
+        this.projectChanged = true;
+        this.emit("project_changed");
+        break;
       case "last_request":
         this.receiveLastRequest(msg);
         break;
@@ -361,6 +367,7 @@ export class IntercomClient extends EventEmitter {
       throw new Error("Received duplicate registered message");
     }
     this.registration = {
+      projectLeads: msg.projectLeads === 1,
       brokerVersion: isBrokerVersion(msg.brokerVersion) ? msg.brokerVersion : null,
       brokerCommit: isBrokerCommit(msg.brokerCommit) ? msg.brokerCommit : undefined,
       brokerRoot: typeof msg.brokerRoot === "string" ? msg.brokerRoot : undefined,
@@ -474,6 +481,30 @@ export class IntercomClient extends EventEmitter {
     return this.requestSessions(resolveTarget);
   }
 
+  private projectChanged = true;
+
+  get supportsProjectLeads(): boolean {
+    return this.registration?.projectLeads === true;
+  }
+
+  async waitForProjectChange(signal: AbortSignal): Promise<void> {
+    if (!this.projectChanged) {
+      await once(this, "project_changed", { signal }).catch(() => undefined);
+    }
+  }
+
+  async projectLeads(force: boolean): Promise<SessionInfo[] | undefined> {
+    if (!this.supportsProjectLeads || !(force || this.projectChanged)) {
+      return;
+    }
+    this.projectChanged = false;
+    try {
+      return await this.requestSessions(undefined, true);
+    } catch {
+      return;
+    }
+  }
+
   async last(to: string, query: LastMessageQuery = {}): Promise<LastMessageResult> {
     return await this.lastRequests.last(this.requireActiveSocket(), to, query, {
       lastMessages: this.registration?.lastMessages === true,
@@ -497,7 +528,7 @@ export class IntercomClient extends EventEmitter {
     writeMessage(this.requireActiveSocket(), { type: "last_response", requestId, result });
   }
 
-  private requestSessions(resolveTarget?: string): Promise<SessionInfo[]> {
+  private requestSessions(resolveTarget?: string, projectLeads?: true): Promise<SessionInfo[]> {
     let socket: net.Socket;
     try {
       socket = this.requireActiveSocket();
@@ -514,11 +545,19 @@ export class IntercomClient extends EventEmitter {
           reject,
           sessions: [],
         },
-        this.listTimeoutMs,
+        projectLeads === true
+          ? Math.min(BROKER_CONNECT_TIMEOUT_MS, this.listTimeoutMs)
+          : this.listTimeoutMs,
         () => Object.assign(new Error("List sessions timeout"), { code: "list_timeout" }),
       );
       try {
-        writeMessage(socket, { type: "list", requestId, stream: true, resolveTarget });
+        writeMessage(socket, {
+          type: "list",
+          requestId,
+          stream: true,
+          resolveTarget,
+          projectLeads,
+        });
       } catch (error) {
         this.pendingLists.take(requestId)?.reject(toError(error));
       }
@@ -569,6 +608,7 @@ export class IntercomClient extends EventEmitter {
   }
 
   updatePresence(updates: {
+    readonly leadPaths?: readonly string[] | "pending" | null;
     readonly lastReader?: boolean;
     readonly applicationGuard?: string | null | undefined;
     readonly name?: string | undefined;
