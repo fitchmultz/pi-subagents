@@ -69,7 +69,7 @@ export function registerProjectLeads(
   pi: ExtensionAPI,
   lifecycle: IntercomLifecycle,
   connection: IntercomConnection,
-): void {
+): () => void {
   let running = false;
   let children = false;
   let request: RequestPaths | undefined;
@@ -282,4 +282,10 @@ export function registerProjectLeads(
       publish();
     }
   });
+  // A waiting main can move via /cwd without another prompt or turn boundary.
+  return () => {
+    if (children && !running) {
+      publish();
+    }
+  };
 }

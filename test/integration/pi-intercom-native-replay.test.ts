@@ -673,6 +673,26 @@ nodeTest(
     assert.doesNotMatch(existsSync(gitTrace) ? readFileSync(gitTrace, "utf8") : "", /ls-files/);
     await mover.dispose();
     await waiting.session.prompt(`/cwd ${destination}`);
+    api.events.emit("pi-change-working-dir:execution-cwd-changed", {
+      sessionManager: context.sessionManager,
+      cwd: destination,
+    });
+    await waitFor(
+      async () =>
+        (await fixtureClient.listSessions()).some(
+          (row) => row.name === "waiting-lead" && row.cwd === destination && row.status === "idle",
+        ),
+      "waiting lead moved without another prompt",
+    );
+    const neighbor = await makeSession(t, "destination-lead", { cwd: destination });
+    const atDestination: string[] = [];
+    const captureNeighbor = ({ messages }: TranscriptContext) => {
+      atDestination.push(JSON.stringify(messages));
+      return fauxAssistantMessage("Seen.");
+    };
+    neighbor.faux.setResponses([captureNeighbor, captureNeighbor]);
+    await neighbor.session.prompt("Start here.");
+    assert.equal(waiting.faux.state.callCount, 2);
     const release = gate(t);
     waiting.faux.setResponses([
       async () => {
@@ -682,20 +702,90 @@ nodeTest(
     ]);
     await waiting.send("moved-wake");
     await waitFor(() => waiting.faux.state.callCount === 3, "custom wake after moving");
-    const neighbor = await makeSession(t, "destination-lead", { cwd: destination });
-    let atDestination = "";
-    neighbor.faux.setResponses([
-      ({ messages }) => {
-        atDestination = JSON.stringify(messages);
-        return fauxAssistantMessage("Seen.");
-      },
-    ]);
-    await neighbor.session.prompt("Start here.");
+    await neighbor.session.prompt("Continue here.");
     release.resolve();
     await waiting.session.waitForIdle();
-    assert.match(atDestination, /waiting-lead/);
-    assert.doesNotMatch(atDestination, /waiting\.ts/);
+    assert.equal(atDestination.length, 2);
+    for (const request of atDestination) {
+      assert.match(request, /waiting-lead/);
+      assert.doesNotMatch(request, /waiting\.ts/);
+    }
     assert.deepEqual([...waiting.errors, ...mover.errors], []);
+  },
+);
+
+nodeTest(
+  "native project leads retry a failed snapshot only on the next continuing turn",
+  async (t) => {
+    const cwd = path.join(root, "retry-leads");
+    execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+    const lead = await makeSession(t, "retrying-lead", { cwd });
+    const peer = await makeSession(t, "arriving-lead", { cwd });
+    const finish = gate(t);
+    peer.faux.setResponses([
+      async () => {
+        await finish.promise;
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    const check = () =>
+      fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+        stopReason: "toolUse",
+      });
+    const requests: string[] = [];
+    let queries = 0;
+    let arriving: Promise<void> | undefined;
+    lead.faux.setResponses([
+      async ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        arriving = peer.session.prompt("Begin.");
+        await waitFor(() => peer.faux.state.callCount === 1, "new lead active");
+        await executeIntercom(peer, { action: "list" });
+        const original: unknown = Reflect.get(net.Socket.prototype, "write");
+        assert.ok(typeof original === "function");
+        t.mock.method(
+          net.Socket.prototype,
+          "write",
+          function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+            const chunk = args[0];
+            if (
+              Buffer.isBuffer(chunk) &&
+              chunk.subarray(4).toString().includes('"projectLeads":true')
+            ) {
+              queries++;
+              if (queries === 1) {
+                throw new Error("Transient project list failure");
+              }
+            }
+            const result: unknown = Reflect.apply(original, this, args);
+            return result === true;
+          },
+        );
+        return check();
+      },
+      ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        return check();
+      },
+      ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        return check();
+      },
+      ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    await lead.session.prompt("Begin.");
+    finish.resolve();
+    await arriving;
+    assert.equal(queries, 2);
+    assert.equal(requests.length, 4);
+    assert.doesNotMatch(requests[0] ?? "", /agree on ownership/);
+    assert.doesNotMatch(requests[1] ?? "", /agree on ownership/);
+    assert.match(requests[2] ?? "", /agree on ownership/);
+    assert.equal(requests[3]?.match(/agree on ownership/g)?.length, 1);
+    assert.deepEqual([...lead.errors, ...peer.errors], []);
   },
 );
 

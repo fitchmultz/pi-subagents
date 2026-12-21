@@ -501,6 +501,8 @@ export class IntercomClient extends EventEmitter {
     try {
       return await this.requestSessions(undefined, true);
     } catch {
+      // Keep the change for the next natural boundary, without polling here.
+      this.projectChanged = true;
       return;
     }
   }

@@ -37,6 +37,7 @@ type Lifecycle = Pick<
   Pick<Readonly<IntercomLifecycle>, "setWorkingOn" | "snapshot" | "transport" | "updateGitContext">;
 
 interface ConnectionHooks {
+  readonly gitMoved?: () => void;
   readonly receipt: (query: ReceiptQuery) => ReceiptResult;
   readonly incoming: (ctx: ExtensionContext, from: SessionInfo, message: Message) => Promise<void>;
   /** A main answers for and wakes its exited parked children. */
@@ -261,6 +262,7 @@ export class IntercomConnection {
     });
   }
   private publishGitContext(git: SessionGitContext): void {
+    const previous = this.lifecycle.gitContext;
     if (!this.lifecycle.updateGitContext(git)) {
       return;
     }
@@ -270,6 +272,9 @@ export class IntercomConnection {
       gitRepo: git.gitRepo ?? null,
       gitBranch: git.gitBranch ?? null,
     });
+    if (previous?.cwd !== git.cwd || previous.projectId !== git.projectId) {
+      this.hooks.gitMoved?.();
+    }
   }
   private async readGitHead(cwd: string, force: boolean): Promise<NativeGitHeadSnapshot | null> {
     const cached = this.gitHeadCache;

@@ -106,6 +106,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     lifecycle,
     config,
     {
+      gitMoved: () => publishWaitingLead?.(),
       receipt: (query) => journal.receipt(query),
       incoming: (ctx, from, message) => inbound.receive(ctx, from, message),
       parkedHistory: (peer) => parkedHistory(pi, peer.id),
@@ -176,9 +177,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     delivery,
     journal,
   }).register();
-  if (!child) {
-    registerProjectLeads(pi, lifecycle, connection);
-  }
+  const publishWaitingLead = child ? undefined : registerProjectLeads(pi, lifecycle, connection);
   registerIntercomTools(
     pi,
     {
