@@ -2,8 +2,25 @@
 
 ## [Unreleased]
 
+## 0.52.172 - 2026-12-22
+
+<!-- npm-release:unreleased:start -->
+
 - Active Pi mains in the same local Git repository see one another and relevant tracked paths before coordinating over Intercom.
 - Overseer follows changes to the effective standing rules between model requests in the same run.
+
+<!-- npm-release:unreleased:end -->
+
+- fix(observe): place esc close hint on far left of footer (#657) ([a48d507](https://github.com/fitchmultz/pi-subagents/commit/a48d507c4db947fd06a7353a9517a25d7008d8d5))
+
+### What's Changed
+
+- fix(observe): place esc close hint on far left of footer by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/657
+- Show active project leads before dividing work and keep reviews current by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/659
+- Preserve a ready child’s model when the launcher publishes late by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/658
+- Qualify subagents and detached schema validation against Pi 1.11.0 by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/660
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.171...v0.52.172
 
 ## 0.52.171 - 2026-12-21
 
