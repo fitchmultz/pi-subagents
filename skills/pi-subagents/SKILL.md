@@ -158,8 +158,9 @@ approved, and steered findings to avoid repeats and check requested fixes.
 Mid-run review starts only after 12 mutating turns or 400 changed diff lines. Only blocking
 findings pause the child; the completion notice lists each distinct observation once. Check quoted
 hunks for incomplete fixes, unnecessary code or safeguards, weakened tests, lost behavior, bugs,
-and leftover artifacts. Three consecutive tool-error turns or an unreadable final diff pause the
-child. Unrequested full local CI sends an immediate non-blocking heads-up. Read-only children
+and leftover artifacts. User experience bugs can pause a child mid-run.
+Three consecutive tool-error turns or an unreadable final diff pause the child.
+Unrequested full local CI sends an immediate non-blocking heads-up. Read-only children
 skip diff checks but still catch error loops.
 
 Use the active pause notice's `checkpointId`, even after switching branches with `/tree`:
