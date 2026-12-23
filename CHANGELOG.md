@@ -2,9 +2,23 @@
 
 ## [Unreleased]
 
+## 0.52.175 - 2026-12-23
+
+<!-- npm-release:unreleased:start -->
+
 - Send Intercom messages in parallel, even to different sessions on the same remote device. Each send keeps the sender’s identity and gets its own result.
 - Reply using the exact address in each incoming Intercom message. One-way notices say when no reply is possible.
 - Intercom guidance now lives in the `intercom` tool on Pi and MCP. The separate `/skill:pi-intercom` command is retired.
+
+<!-- npm-release:unreleased:end -->
+
+- Allow concurrent Intercom sends and give each message an exact reply address (PSA-287) (#662) ([00dd233](https://github.com/fitchmultz/pi-subagents/commit/00dd2337b91ce9d16804b6ab178e383fa0ab36f8))
+
+### What's Changed
+
+- Allow concurrent Intercom sends and give each message an exact reply address (PSA-287) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/662
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.174...v0.52.175
 
 ## 0.52.174 - 2026-12-23
 
