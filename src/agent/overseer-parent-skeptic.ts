@@ -242,9 +242,6 @@ export async function validateParentFindings(
   if (!parsed.ok) {
     return { ok: false, reason: "response JSON did not match the Overseer reviewer schema" };
   }
-  if (parsed.value.findings.length === 0) {
-    return { ok: true, blocking: [], notes: [], droppedUngrounded: 0 };
-  }
   const blocking: ParentSkepticFinding[] = [];
   const notes: ParentSkepticFinding[] = [];
   let droppedUngrounded = 0;
