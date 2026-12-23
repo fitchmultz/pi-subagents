@@ -2,7 +2,7 @@
 export const intercomToolHelp =
   "Message Pi, agy, claude and codex peers. `list`: mains + child counts; filter with `to`, `children` or `device`. " +
   "`send`: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements. " +
-  "Sends can run in parallel, even to one device. Only mains reach other groups or devices. For replies, copy the exact address shown into `to`. " +
+  "Sends can run in parallel, even to one device. Only mains reach other groups or devices. To reply, use the exact address or complete tool call in the message. " +
   "Acceptance ≠ delivery or completion. Check uncertain delivery before retrying. " +
   "`last`: read a local peer's last reply without waking it (skip `no last reader`). " +
   "`claim`: set/clear `workingOn`. `status`: connection and queue.";
