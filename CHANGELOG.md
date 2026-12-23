@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Live child turn counts and costs now update before tools run and when turns end, even if filesystem notifications are missed.
+
 ## 0.52.173 - 2026-12-23
 
 <!-- npm-release:unreleased:start -->

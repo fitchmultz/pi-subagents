@@ -34,12 +34,15 @@ import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
 import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
 
-function observeNativeTurn(session: AgentSession, onSettled: () => void) {
+function observeNativeTurn(session: AgentSession, onSettled: () => void, refreshUsage: () => void) {
   let settled: PromiseWithResolvers<undefined> | undefined;
   let settlements = 0;
   const close = session.subscribe((event) => {
     if (event.type === "agent_start") {
       settled ??= Promise.withResolvers<undefined>();
+    } else if (event.type === "tool_execution_start" || event.type === "turn_end") {
+      // Both hosts persist after message_end. Refresh before a long tool or a background wait.
+      refreshUsage();
     } else if (event.type === "agent_settled") {
       onSettled();
       settlements++;
@@ -340,12 +343,13 @@ class Actor {
     // Keep pre-prompt compaction billable, but advance past any independent wake
     // that settles before the delegated prompt starts.
     let boundary = journalBoundary();
-    const nativeTurn = observeNativeTurn(session, () => {
+    let telemetry: ReturnType<UsageIndex["watch"]> | undefined;
+    const onSettled = () => {
       if (work.baseline === undefined && work.finalizing !== true) {
         boundary = journalBoundary();
       }
-    });
-    let stopTelemetry: (() => void) | undefined;
+    };
+    const nativeTurn = observeNativeTurn(session, onSettled, () => telemetry?.refresh());
     try {
       try {
         const refusal = this.runRefusal(launch);
@@ -360,7 +364,7 @@ class Actor {
             if (launch.explicitCwd === true && work.entered !== true) {
               throw new Error("Pi did not confirm the delegated checkout before starting.");
             }
-            stopTelemetry = this.accounting.watch(this.base, launch, work.baseline);
+            telemetry = this.accounting.watch(this.base, launch, work.baseline);
             if (launch.persistent === true) {
               renewExhaustedDeadline(session);
             }
@@ -375,12 +379,9 @@ class Actor {
         });
         if (!this.stopping && reporting(session)) {
           // No await since the prompt: guidance for the now idle session always finds the wait.
-          const wait = new BackgroundWait(
-            session,
-            path.join(runDirectory(this.base, launch.id), "waiting.json"),
-          );
-          work.wait = wait;
-          await wait.settled();
+          const file = path.join(runDirectory(this.base, launch.id), "waiting.json");
+          work.wait = new BackgroundWait(session, file);
+          await work.wait.settled();
         }
       } catch (failure) {
         work.error ??= errorText(failure);
@@ -395,13 +396,13 @@ class Actor {
         stopping: this.stopping,
         error: work.error,
       });
-      stopTelemetry?.();
-      stopTelemetry = undefined;
+      telemetry?.close();
+      telemetry = undefined;
       const changedFiles = await this.sentinel.changedFiles(context.pi, context.ctx);
       this.publishRunResult(settled, changedFiles);
     } finally {
       nativeTurn.close();
-      stopTelemetry?.();
+      telemetry?.close();
       this.work = { kind: "idle" };
       actor.observation.working(false);
     }
