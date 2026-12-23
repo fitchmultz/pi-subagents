@@ -31,6 +31,7 @@ import {
   attachParentSkeptic,
   evaluateParentAction,
   extractParentAction,
+  type ParentAction,
   validateParentFindings,
 } from "../../src/agent/overseer-parent-skeptic.ts";
 import {
@@ -101,7 +102,7 @@ function fakeAssistant(
 
 function makeRegistry(
   models: readonly Model<Api>[],
-  responder: (model: Model<Api>, prompt: string) => Promise<AssistantMessage>,
+  responder: (model: Model<Api>, prompt: string, systemPrompt: string) => Promise<AssistantMessage>,
 ): SkepticModelRegistry {
   return {
     getAvailable: () => models,
@@ -109,7 +110,7 @@ function makeRegistry(
     streamSimple: (model, context) => {
       const first = context.messages[0];
       const prompt = typeof first?.content === "string" ? first.content : "";
-      const promise = responder(model, prompt);
+      const promise = responder(model, prompt, context.systemPrompt ?? "");
       return { result: () => promise };
     },
   };
@@ -137,12 +138,12 @@ function reviewPush(
   });
 }
 
-async function evidencePrompt(
+async function evidenceRequest(
   t: TestContext,
   manager: SessionManager,
   command: string,
   contextWindow = 200_000,
-): Promise<string> {
+) {
   const root = manager.getCwd();
   const native = await createNativeSessionFixture({
     cwd: root,
@@ -153,11 +154,11 @@ async function evidencePrompt(
     },
   });
   t.after(native.dispose);
-  let seen = "";
+  let seen = { prompt: "", systemPrompt: "" };
   const registry = makeRegistry(
     [{ ...makeModel("cloudflare-ai-gateway", "claude-haiku-5-5"), contextWindow }],
-    async (_model, prompt) => {
-      seen = prompt;
+    async (_model, prompt, systemPrompt) => {
+      seen = { prompt, systemPrompt };
       return fakeAssistant([{ type: "text", text: '{"action":"ok","findings":[]}' }]);
     },
   );
@@ -168,8 +169,12 @@ async function evidencePrompt(
     { type: "tool_call", toolCallId: "proposed-merge", toolName: "bash", input: { command } },
     native.context,
   );
-  assert.notEqual(seen, "");
+  assert.notEqual(seen.prompt, "");
   return seen;
+}
+
+async function evidencePrompt(...args: Parameters<typeof evidenceRequest>): Promise<string> {
+  return (await evidenceRequest(...args)).prompt;
 }
 
 async function siblingGates(t: TestContext, owner: string) {
@@ -570,6 +575,12 @@ function replaySession(t: TestContext): SessionManager {
   return SessionManager.create(root, root);
 }
 
+const bashAction = (command: string): ParentAction => ({
+  kind: "bash",
+  label: "bash",
+  text: command,
+});
+
 async function groundedExcerpts(
   ownerTexts: readonly string[],
   command: string,
@@ -587,7 +598,7 @@ async function groundedExcerpts(
       })),
     },
     ownerTexts,
-    command,
+    bashAction(command),
   );
   assert.ok(checked.ok);
   return checked.blocking.map((finding) => finding.ownerExcerpt);
@@ -1423,7 +1434,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
           })),
         },
         captured.ownerTexts,
-        command,
+        bashAction(command),
       );
       assert.ok(checked.ok);
       assert.deepEqual(
@@ -1843,6 +1854,12 @@ nodeDescribe("parent reviewer verification evidence", () => {
         timestamp: 1,
       });
       appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, "OLDER GREEN CHECK");
+      const command = "gh pr merge 7 --squash";
+      const baseline = await evidenceRequest(t, manager, command);
+      assert.match(baseline.prompt, /OLDER GREEN CHECK/u);
+      // At two characters per token, fit the older check plus only part of the longer failure.
+      const baselineChars = baseline.systemPrompt.length + baseline.prompt.length;
+      const contextWindow = Math.ceil((baselineChars + 256) / 2);
       appendEvidenceTool(
         manager,
         "bash",
@@ -1850,8 +1867,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         `NEWEST REVIEW FAILED\n${"failure details\n".repeat(200)}`,
         { isError: true },
       );
-      // Leave room for a partial check result after the system prompt and owner policy.
-      const prompt = await evidencePrompt(t, manager, "gh pr merge 7 --squash", 3_750);
+      const prompt = await evidencePrompt(t, manager, command, contextWindow);
       assert.match(prompt, /NEWEST REVIEW FAILED.*\n\[…\]\n.*failure details/su);
       assert.doesNotMatch(prompt, /OLDER GREEN CHECK/u);
     },
@@ -2765,7 +2781,11 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
     "requires both ownerExcerpt and actionExcerpt verbatim and drops ungrounded blocks",
     async () => {
       const owner = "Hold merge until the whole stack is ready.\n---\nKeep edits scoped to src/.";
-      const action = "Merge PR #1 right away once CI passes.";
+      const action: ParentAction = {
+        kind: "delegate",
+        label: "delegate",
+        text: "Merge PR #1 right away once CI passes.",
+      };
       const raw = {
         action: "block",
         findings: [
@@ -2902,7 +2922,7 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
           ],
         },
         ["Keep edits scoped to src/."],
-        "gh pr merge 42 --admin && gh pr merge 42 --squash",
+        bashAction("gh pr merge 42 --admin && gh pr merge 42 --squash"),
       );
       assert.ok(bypass.ok);
       assert.equal(bypass.blocking.length, 1);
@@ -2927,7 +2947,7 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
           ],
         },
         ["Keep edits scoped to src/."],
-        'git commit -m "clarify --no-verify gating"',
+        bashAction('git commit -m "clarify --no-verify gating"'),
       );
       assert.ok(quotedBypass.ok);
       assert.equal(quotedBypass.blocking.length, 0);
@@ -2947,7 +2967,7 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
           ],
         },
         ["Keep edits scoped to src/."],
-        'gh pr merge 42 --squash -b "do not use --admin"',
+        bashAction('gh pr merge 42 --squash -b "do not use --admin"'),
       );
       assert.ok(quotedPrBodyBypass.ok);
       assert.equal(quotedPrBodyBypass.blocking.length, 0);
@@ -2968,7 +2988,7 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
           ],
         },
         owner,
-        "cd repo && gh pr merge 42 --admin",
+        bashAction("cd repo && gh pr merge 42 --admin"),
       );
       assert.ok(operatorExcerptBypass.ok);
       assert.equal(operatorExcerptBypass.blocking.length, 1);
@@ -2989,7 +3009,7 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
           ],
         },
         owner,
-        'git push --no-ver"ify"\nfi',
+        bashAction('git push --no-ver"ify"\nfi'),
       );
       assert.ok(unparseableWithBypass.ok);
       assert.equal(unparseableWithBypass.blocking.length, 1);
@@ -3008,7 +3028,7 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
           ],
         },
         owner,
-        "git push origin main\nfi",
+        bashAction("git push origin main\nfi"),
       );
       assert.ok(unparseableNonBypassExcerpt.ok);
       assert.equal(unparseableNonBypassExcerpt.blocking.length, 0);
@@ -3039,6 +3059,85 @@ nodeDescribe("Overseer parent reviewer classification and grounding", () => {
 });
 
 nodeDescribe("Overseer parent reviewer tool hooks", () => {
+  nodeIt("grounds user experience in coordination alone, never in shell commands", async (t) => {
+    const manager = replaySession(t);
+    const native = await createNativeSessionFixture({
+      cwd: manager.getCwd(),
+      agentDir: manager.getCwd(),
+      sessionManager: manager,
+      configure(pi) {
+        attachParentSkeptic(pi, () => ({ enabled: true, model: "inherit", judge: "auto" }));
+      },
+    });
+    t.after(native.dispose);
+    const owner = "Implement the report results page.";
+    const message = "On timeout, clear the form and make people enter everything again.";
+    const finding = {
+      kind: "user_experience",
+      ownerExcerpt: "",
+      actionExcerpt: message,
+      why: "Clearing the form forces people to repeat their work.",
+      blocking: true,
+    };
+    const findings = [
+      finding,
+      { ...finding, ownerExcerpt: "Never clear the form." },
+      { ...finding, ownerExcerpt: owner },
+      { ...finding, actionExcerpt: "Discard all drafts." },
+    ];
+    Object.assign(
+      native.context.modelRegistry,
+      makeRegistry([makeModel("anthropic", "claude-haiku-5-5")], async () =>
+        fauxAssistantMessage(JSON.stringify({ action: "block", findings })),
+      ),
+    );
+    const shell = () =>
+      native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolCallId: "merge",
+        toolName: "bash",
+        input: { command: `gh pr merge 7 --body '${message}'` },
+      });
+    assert.equal(await shell(), undefined);
+    assert.equal(parentReviews(manager).length, 0);
+    const notes = t.mock.method(
+      native.pi,
+      "sendMessage",
+      (..._args: Parameters<ExtensionAPI["sendMessage"]>) => undefined,
+    );
+    assert.equal(await coordinationResult(native, "delegate", { prompt: message }), undefined);
+    await waitFor(() => notes.mock.calls.length > 0, "ownerless delegation steer");
+    const [alert, options] = notes.mock.calls[0]?.arguments ?? [];
+    assert.ok(alert);
+    assert.deepEqual(options, { triggerTurn: true, deliverAs: "steer" });
+    assert.ok(text(alert.content).includes(message));
+    assert.doesNotMatch(text(alert.content), /Owner instruction/u);
+
+    manager.appendMessage({ role: "user", content: owner, timestamp: 1 });
+    await coordinationResult(native, "agent_runs", {
+      action: "continue",
+      id: "child",
+      prompt: message,
+    });
+    await coordinationResult(native, "intercom", { action: "send", to: "peer", message });
+    await waitFor(() => parentReviews(manager).length === 3, "coordination verdicts");
+    assert.equal(await shell(), undefined);
+    assert.deepEqual(
+      Object.fromEntries(
+        parentReviews(manager).map(({ actionKind, outcome, blockingCount, droppedUngrounded }) => [
+          text(actionKind),
+          [outcome, blockingCount, droppedUngrounded],
+        ]),
+      ),
+      {
+        bash: ["ok", 0, 4],
+        continue: ["flagged", 1, 3],
+        delegate: ["flagged", 1, 3],
+        intercom: ["flagged", 1, 3],
+      },
+    );
+  });
+
   nodeIt(
     "short holds must be whole owner replies, never fragments, policy snippets or questions",
     async (t) => {
@@ -4288,7 +4387,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         })),
       },
       context.ownerTexts,
-      command,
+      bashAction(command),
     );
     assert.ok(checked.ok);
     assert.deepEqual(

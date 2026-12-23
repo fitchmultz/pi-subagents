@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Overseer now reviews user experience in child diffs and parent coordination messages.
+
 ## 0.52.172 - 2026-12-22
 
 <!-- npm-release:unreleased:start -->

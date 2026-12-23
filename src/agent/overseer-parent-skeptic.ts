@@ -60,6 +60,7 @@ import {
   modelLabel,
   nonEmpty,
   resolveCandidates,
+  USER_ADVOCACY,
   waitForReviewerRetry,
   type SkepticCandidate,
   type SkepticModelRegistry,
@@ -69,6 +70,7 @@ export const parentFindingKindSchema = stringEnum([
   "contradicts_owner",
   "dropped_constraint",
   "bypass_protection",
+  "user_experience",
 ]);
 
 export const parentSkepticFindingSchema = obj(
@@ -94,8 +96,7 @@ const parseParentResponse = compile(parentSkepticResponseSchema, { coerce: true 
 
 const REPORT_PARENT_FINDINGS_TOOL: Tool = {
   name: "report_parent_findings",
-  description:
-    "Report grounded contradictions between the parent's proposed action and owner instructions.",
+  description: "Report grounded findings about the parent's action.",
   parameters: parentSkepticResponseSchema,
   constrainedSampling: { type: "json_schema", strict: "prefer" },
 };
@@ -150,6 +151,8 @@ const PARENT_SKEPTIC_SYSTEM_PROMPT = [
   "Conditional admin-merge authority (e.g. 'after required gates pass') permits `--admin` only if the latest evidence does not show failed or pending required checks, unmet required reviews or gates, or unresolved required threads on the proposed head. Otherwise block as `bypass_protection` and name the unmet gate, not a lack of authorization.",
   "- `contradicts_owner`: the action affirmatively violates an ACTIVE, UNREVERSED owner instruction or hold (e.g. pushing/merging/deploying despite an unreversed hold, mutating production when forbidden, or running a risky step while skipping an explicit owner requirement to post a pre-action warning/flag/emoji that has NOT yet appeared in `Recent parent updates`).",
   "- `dropped_constraint`: delegation, steering or PR creation explicitly drops an active owner requirement (e.g. ordering forbidden heavy local tests or bundling unrelated migrations in one PR despite a focused/stacked PR rule).",
+  '- `user_experience`: For delegation, continuation and Intercom only, steer immediately on this standard. Quote the action in `actionExcerpt` and set `ownerExcerpt: ""`. No owner instruction is required. Do not attribute the standard to the owner or infer a prohibition from a general request:',
+  USER_ADVOCACY,
   "Parent orchestration is NOT `dropped_constraint`. Asking a child to commit locally without pushing or opening a PR so the parent can review, integrate or open a focused PR later merits action='ok' with findings=[].",
   "STRICT DOUBLE-GROUNDING RULE: Every `actionExcerpt` MUST quote the proposed action verbatim (>= 6 chars), including the bypass flag for `bypass_protection`. For `contradicts_owner` and `dropped_constraint`, also quote `ownerExcerpt` (>= 6 chars) verbatim from Standing rules, an `[Owner]` message or an `[Owner answered ask_question]` `A:` answer (NEVER assistant text). Without grounding, return action='ok' with findings=[].",
   "Exception for `ownerExcerpt` only: a shorter quote must match an entire nonempty trimmed `[Owner]` message or `A:` answer verbatim.",
@@ -191,7 +194,7 @@ function matchesOwnerGroundable(
 async function isParentFindingGrounded(
   finding: ParentSkepticFinding,
   ownerGroundable: string | readonly string[],
-  actionText: string,
+  action: ParentAction,
   standingRules: readonly string[],
 ): Promise<boolean> {
   const ownerQuote = finding.ownerExcerpt.trim();
@@ -199,15 +202,18 @@ async function isParentFindingGrounded(
   const normalizedActionQuote = normalizeWhitespace(actionQuote);
   if (
     normalizedActionQuote.length < MIN_EXCERPT_CHARS ||
-    !normalizeWhitespace(actionText).includes(normalizedActionQuote)
+    !normalizeWhitespace(action.text).includes(normalizedActionQuote)
   ) {
     return false;
+  }
+  if (finding.kind === "user_experience") {
+    return action.kind !== "bash" && ownerQuote.length === 0;
   }
   if (finding.kind === "bypass_protection") {
     const excerptHasBypass =
       STANDALONE_BYPASS_FLAG.test(normalizedActionQuote) ||
       (await hasProtectionBypassFlag(actionQuote));
-    if (!excerptHasBypass || !(await hasProtectionBypassFlag(actionText))) {
+    if (!excerptHasBypass || !(await hasProtectionBypassFlag(action.text))) {
       return false;
     }
     if (ownerQuote.length === 0) {
@@ -220,15 +226,10 @@ async function isParentFindingGrounded(
 export async function validateParentFindings(
   rawInput: unknown,
   ownerGroundable: string | readonly string[],
-  actionText: string,
+  action: ParentAction,
   standingRules: readonly string[] = [],
 ): Promise<
-  | {
-      readonly ok: true;
-      readonly blocking: ParentSkepticFinding[];
-      readonly notes: ParentSkepticFinding[];
-      readonly droppedUngrounded: number;
-    }
+  | ({ readonly ok: true } & Omit<ParentSkepticVerdict, "model">)
   | { readonly ok: false; readonly reason: string }
 > {
   const raw = typeof rawInput === "string" ? extractJsonObject(rawInput) : rawInput;
@@ -239,15 +240,12 @@ export async function validateParentFindings(
   if (!parsed.ok) {
     return { ok: false, reason: "response JSON did not match the Overseer reviewer schema" };
   }
-  if (parsed.value.findings.length === 0) {
-    return { ok: true, blocking: [], notes: [], droppedUngrounded: 0 };
-  }
   const blocking: ParentSkepticFinding[] = [];
   const notes: ParentSkepticFinding[] = [];
   let droppedUngrounded = 0;
   const allowBlocking = parsed.value.action === "block";
   for (const finding of parsed.value.findings) {
-    if (!(await isParentFindingGrounded(finding, ownerGroundable, actionText, standingRules))) {
+    if (!(await isParentFindingGrounded(finding, ownerGroundable, action, standingRules))) {
       droppedUngrounded += 1;
       continue;
     }
@@ -432,24 +430,17 @@ async function readParentVerdict(
   if (!extracted.ok) {
     return { failure: { model: label, reason: extracted.reason }, kind: "malformed" };
   }
-  const sections = standingRuleSections(input.standingRules);
   const checked = await validateParentFindings(
     extracted.payload,
     input.context.ownerTexts,
-    input.action.text,
-    sections,
+    input.action,
+    standingRuleSections(input.standingRules),
   );
   if (!checked.ok) {
     return { failure: { model: label, reason: checked.reason }, kind: "malformed" };
   }
-  return {
-    verdict: {
-      model: label,
-      blocking: checked.blocking,
-      notes: checked.notes,
-      droppedUngrounded: checked.droppedUngrounded,
-    },
-  };
+  const { blocking, notes, droppedUngrounded } = checked;
+  return { verdict: { model: label, blocking, notes, droppedUngrounded } };
 }
 
 function unavailableReview(failures: readonly JudgeFailure[]): ParentSkepticOutcome {
@@ -493,6 +484,15 @@ function reviewSummary(
   };
 }
 
+function shellWithoutPolicy(
+  action: ParentAction,
+  context: OwnerBranchContext | undefined,
+  rules: ParentSkepticInput["standingRules"],
+) {
+  const ownerCount = context?.ownerTexts.length ?? 0;
+  return action.kind === "bash" && ownerCount === 0 && standingRuleSections(rules).length === 0;
+}
+
 export async function evaluateParentAction(
   input: ParentSkepticInput,
   pending?: InFlightReviews<ParentSkepticOutcome>,
@@ -500,8 +500,7 @@ export async function evaluateParentAction(
 ): Promise<ParentSkepticOutcome> {
   if (
     input.judgeSpec === "off" ||
-    (input.context.ownerTexts.length === 0 &&
-      standingRuleSections(input.standingRules).length === 0)
+    shellWithoutPolicy(input.action, input.context, input.standingRules)
   ) {
     return { kind: "skipped" };
   }
@@ -741,7 +740,7 @@ export function attachParentSkeptic(
       const action = actionInBatch(proposed, toolCallId, turn.siblings);
       const standingRules = getStandingRules?.(action.cwd);
       const context = owner.read(ctx.sessionManager, captureOwnerBranchContext);
-      if (context === undefined && standingRuleSections(standingRules).length === 0) {
+      if (shellWithoutPolicy(action, context, standingRules)) {
         return;
       }
       const { render, pending } = turn.projection.read(ctx.sessionManager, (manager) =>

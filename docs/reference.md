@@ -784,6 +784,10 @@ Owner decisions take priority over assistant excerpts and quotes when space is t
 The reviewer keeps questions paired with short replies like “yes” where they fit.
 Peer messages, tool results, and child reports cannot lift an owner hold or waive a rule.
 
+For delegation, continuation and Intercom, `user_experience` findings quote the
+reviewed action, not an owner instruction. These reviews run even without owner
+messages or standing rules. They steer the parent and never block shell commands.
+
 When Fitch Kit records a question asked inside Codemode, the reviewer uses the actual answer
 even if the script never prints it. A reply sent later belongs to its original question.
 
@@ -852,6 +856,9 @@ weakened tests, dropped behavior, bugs, and leftover artifacts. Mid-run review f
 only after **12 mutating turns or 400 changed diff lines** since the previous review.
 `leftover_artifact` findings wait until settlement. An approval still applies after unrelated
 edits when the file's `hunkDigest` matches the original, uncompacted comparison.
+
+The reviewer reports objectively poor user experience as a blocking bug at the first
+review where the diff shows it, including mid-run.
 
 Git patches use eight lines of context (`-U8`) for up to 500 changed lines and three (`-U3`)
 above that. Known generated files and assets, such as lockfiles, source maps, minified bundles,
