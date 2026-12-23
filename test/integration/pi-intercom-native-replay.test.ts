@@ -2377,7 +2377,7 @@ nodeTest(
 );
 
 nodeTest(
-  "native inbound header shows sender name and exact peer ID without reply hints",
+  "native inbound header gives the sender name, working directory and exact local reply address",
   async (t) => {
     const receiver = await makeSession(t, "sender-header");
     receiver.faux.setResponses([fauxAssistantMessage("Handled plain send")]);
@@ -2391,12 +2391,61 @@ nodeTest(
     const senderCwd = path.join(root, "sender-header");
     assert.equal(
       plainContent,
-      `**📨 From sender-sender-header** (id: \`${senderId}\`, Native session cwd: ${senderCwd})\n\nCheck schema migration.`,
+      `**📨 From sender-sender-header** (Native session cwd: ${senderCwd}) · Reply via intercom send to \`${senderId}\`\n\nCheck schema migration.`,
     );
     assert.doesNotMatch(plainContent, /action: "reply"|To reply, use/);
     assert.deepEqual(receiver.errors, []);
   },
 );
+
+for (const timing of ["before lookup", "during confirmation"]) {
+  nodeTest(
+    `native replies never fall back to a local name if the sender leaves ${timing}`,
+    async (t) => {
+      const confirmSend = timing === "during confirmation";
+      const receiver = await makeSession(
+        t,
+        `local-replies-${confirmSend ? "confirm" : "lookup"}`,
+        confirmSend ? { config: { confirmSend }, hasUI: true, confirm: replaceSender } : {},
+      );
+      receiver.faux.setResponses([fauxAssistantMessage("Read the message")]);
+      await receiver.send("local-request");
+      await waitFor(() => receiver.settled() === 1, "original local message");
+
+      const { sender } = receiver;
+      const id = text(sender.sessionId);
+      const redirected: unknown[] = [];
+      sender.on("message", (_from, message: unknown) => redirected.push(message));
+      async function replaceSender() {
+        await sender.disconnect();
+        await sender.connect({ name: id, cwd: root, model: "fixture" }, "replacement");
+        await waitFor(
+          async () => !(await sender.listSessions()).some((peer) => peer.id === id),
+          "original sender left",
+        );
+        return true;
+      }
+      if (!confirmSend) {
+        await replaceSender();
+      }
+      const result = await executeIntercom(receiver, {
+        action: "send",
+        to: id,
+        message: "Original sender only",
+      });
+      assert.equal(sender.sessionId, "replacement");
+      await sender.listSessions();
+      assert.deepEqual(redirected, []);
+      assert.equal(result.isError, true);
+      assert.equal(at(result, "details", "accepted"), false);
+      assert.match(
+        text(result.content[0]?.text),
+        confirmSend ? /Session not found/ : /was not sent: connected session not found\./,
+      );
+      assert.deepEqual(receiver.errors, []);
+    },
+  );
+}
 
 nodeTest("native peer metadata never elevates ordinary context to human authority", async (t) => {
   const receiver = await makeSession(t, "ordinary-origin");

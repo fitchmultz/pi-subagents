@@ -1,9 +1,8 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getDeferredBranch } from "../shared/session-entries.ts";
-import { readInboundEntry } from "./inbound-record.ts";
+import type { InboundJournal } from "./inbound-journal.ts";
 import type { SendResult } from "./broker/client.ts";
 import type { IntercomTransport } from "./transport.ts";
-import { resolveSendTarget } from "./outbound-target.ts";
+import { resolveSendTarget, type SendTarget, targetsSelf } from "./outbound-target.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
@@ -17,7 +16,7 @@ import {
   sendCancelled,
   sendFailure,
 } from "./outbound-results.ts";
-import type { DeviceTarget, RemoteDevices } from "./devices.ts";
+import type { RemoteDevices } from "./devices.ts";
 import { sendOptions, toolError, toolText } from "./tool-arguments.ts";
 
 type Lifecycle = Readonly<
@@ -28,7 +27,7 @@ type Devices = Readonly<Pick<RemoteDevices, "address" | "destination" | "send">>
 
 interface Dispatch {
   readonly to: string;
-  readonly target: string | DeviceTarget;
+  readonly target: SendTarget;
   readonly ctx: ExtensionContext;
   readonly signal: AbortSignal | undefined;
 }
@@ -38,22 +37,7 @@ interface OutboundOwners {
   readonly lifecycle: Lifecycle;
   readonly connection: Connection;
   readonly devices: Devices;
-}
-
-/** Harness IDs, displayed prefixes and ordinary names overlap. Only a
- * received return address proves this is a reply. Keep that fact on reload. */
-function destination(ctx: ExtensionContext, target: Dispatch["target"]): Dispatch["target"] {
-  if (typeof target === "string") {
-    return target;
-  }
-  const address = `${target.name}@${target.device}`.toLowerCase();
-  const reply = getDeferredBranch(ctx.sessionManager).findLast(
-    (entry) =>
-      entry.type === "custom_message" &&
-      entry.customType === "intercom_message" &&
-      readInboundEntry(entry)?.from.originPeer?.toLowerCase() === address,
-  );
-  return reply ? { ...target, exact: true } : target;
+  readonly journal: Pick<InboundJournal, "isReply">;
 }
 
 export class IntercomOutbound {
@@ -117,15 +101,16 @@ export class IntercomOutbound {
     let target: Dispatch["target"] | null;
     try {
       call.signal?.throwIfAborted();
-      target = await resolveSendTarget(active, this.owners.devices, to);
+      target = await resolveSendTarget(active, this.owners.devices, to, (address) =>
+        this.owners.journal.isReply(call.ctx, address),
+      );
       call.signal?.throwIfAborted();
       if (target === null) {
         return missingLocalTarget(to);
       }
-      if (target === active.sessionId) {
+      if (targetsSelf(target, active.sessionId)) {
         return toolError("Cannot message the current session");
       }
-      target = destination(call.ctx, target);
       if (!(await this.confirm(params, call.ctx, call.signal))) {
         return sendCancelled();
       }
@@ -152,12 +137,11 @@ export class IntercomOutbound {
     let progress: SendProgress = { kind: "not-sent" };
     try {
       const options = sendOptions(params);
-      const local = typeof target === "string";
       if (signal?.aborted === true) {
         return sendCancelled();
       }
       progress = { kind: "unconfirmed" };
-      const result = await (local
+      const result = await (target.kind === "local"
         ? active.send(target, options)
         : this.owners.devices.send(active, target, {
             options,

@@ -4,7 +4,9 @@ import { describe as nodeDescribe, it as nodeIt } from "node:test";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { compile } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
+import { sendPacket } from "../../src/pi-intercom/broker/client-send.ts";
 import { isLastMessageResult } from "../../src/pi-intercom/broker/last.ts";
+import { parseBrokerTarget } from "../../src/pi-intercom/broker/targets.ts";
 import { getSanitizedAssistantError } from "../../src/pi-intercom/message-format.ts";
 import { sendFailure } from "../../src/pi-intercom/outbound-results.ts";
 import { EXTERNAL_TOOL_DEFINITIONS } from "../../src/pi-intercom/harness/mcp-server.ts";
@@ -23,6 +25,15 @@ import { record, text, textAt } from "../support/assertions.ts";
 const message = { id: "m1", timestamp: 1, content: { text: "hello" } };
 
 nodeDescribe("pi-intercom wire validation", () => {
+  nodeIt("keeps resolved IDs out of older brokers' name lookup", () => {
+    const send = { to: "original-peer", messageId: "m1", options: { text: "hello" } };
+    const { message: _exact, ...exact } = sendPacket({ ...send, exact: true });
+    assert.deepEqual(exact, { type: "send", toId: "original-peer" });
+    const { message: _ordinary, ...ordinary } = sendPacket(send);
+    assert.deepEqual(ordinary, { type: "send", to: "original-peer" });
+    assert.equal(parseBrokerTarget({ to: "another-peer", toId: "original-peer" }), undefined);
+  });
+
   nodeIt("accepts the current session registration shape", () => {
     assert.equal(
       isSessionRegistration({

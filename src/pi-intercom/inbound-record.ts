@@ -1,5 +1,6 @@
 import { readMessageText } from "../shared/message-text.ts";
-import { isMessage, isSessionRegistration, type Message } from "./types.ts";
+import { REMOTE_CLI_MODEL } from "./remote-metadata.ts";
+import { isMessage, isSessionRegistration, type Message, type SessionInfo } from "./types.ts";
 import type {
   InboundCheckpoint,
   InboundMessageEntry,
@@ -41,6 +42,11 @@ function isJournalMessage(value: unknown, sender: string): value is Message {
     ? isLocalJournalMessage(value)
     : isMessage(value);
 }
+
+export function replyAddress(from: SessionInfo): string | undefined {
+  return from.model === REMOTE_CLI_MODEL ? from.originPeer : from.id;
+}
+
 function isInboundEntry(value: unknown): value is InboundMessageEntry {
   if (!isRecord(value) || !isRecord(value.from) || typeof value.from.id !== "string") {
     return false;

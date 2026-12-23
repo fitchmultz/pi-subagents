@@ -24,6 +24,8 @@ export interface SessionInfo {
   readonly cwd: string;
   readonly model: string;
   readonly durableMailbox?: true | undefined;
+  /** Stable sender for remote-cli deliveries only; the connection keeps its own ID. */
+  readonly relaySenderId?: string | undefined;
   readonly nativeSender?: true | undefined;
   /** Exact native sender on the originating device, independent of the local SSH relay. */
   readonly originPeer?: string | undefined;
@@ -243,6 +245,15 @@ export function normalizeSessionInfo(value: unknown): SessionInfo | null {
   }
   const id = value.id;
   return isSessionRegistration(value) ? { ...value, id } : null;
+}
+
+/** Keep relay connection metadata out of delivered messages and their receipts. */
+export function messageSender(session: SessionInfo): SessionInfo {
+  if (session.relaySenderId === undefined) {
+    return session;
+  }
+  const { relaySenderId, ...from } = session;
+  return { ...from, id: relaySenderId };
 }
 
 export interface SendResult {

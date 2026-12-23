@@ -202,7 +202,7 @@ and doubles the delay on failure, up to 15 seconds. Expiry or allowlist removal
 stops retries. Each private SQLite mailbox uses the proven FULL-sync owner.
 Mailbox commits schedule fallback after a short durable postcommit ACK grace
 (target two seconds), independent of consumer polling. Pure `FYI` / `ACK` /
-`NOTE` / `RECEIPT` / `NOWAKE` prefixes without a question or request suppress
+`DUP-ACK` / `NOTE` / `RECEIPT` / `NOWAKE` prefixes without a question or request suppress
 wakes; actionable messages wake dormant peers subject to the 20/hour cap.
 ACK retires notification intent; webhook HTTP acceptance alone does not.
 

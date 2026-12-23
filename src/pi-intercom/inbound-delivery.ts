@@ -9,8 +9,7 @@ import type {
 import { runCooperatively } from "../shared/cooperative.ts";
 import { textSpan } from "../shared/message-text.ts";
 import { asError } from "./validation.ts";
-import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
-import { formatForwardedNoticeHeader, formatMessageBody } from "./message-format.ts";
+import { formatInboundHeader, formatMessageBody } from "./message-format.ts";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 
 type Lifecycle = Pick<Readonly<IntercomLifecycle>, "generation" | "deliveryMode" | "live">;
@@ -35,26 +34,6 @@ type Journal = Readonly<
 interface DeliveryHooks {
   readonly syncStatus: () => void;
   readonly reporter: BackgroundReporter;
-}
-
-function senderHeader({ from, message }: InboundMessageEntry): string {
-  const forwarded = formatForwardedNoticeHeader(from, message);
-  if (forwarded !== undefined) {
-    return forwarded;
-  }
-  const hasName = from.name !== undefined && from.name !== "";
-  const sender = hasName ? from.name : from.id;
-  if (from.model === REMOTE_CLI_MODEL && from.nativeSender === true) {
-    const route =
-      from.originPeer !== undefined ? ` · Reply via intercom send to \`${from.originPeer}\`` : "";
-    return `**📨 From ${sender}** (Native session cwd: ${from.cwd})${route}`;
-  }
-  const location =
-    from.model === REMOTE_BRIDGE_MODEL
-      ? "Intercom bridge mailbox"
-      : `Native session cwd: ${from.cwd}`;
-  const identity = hasName ? `id: \`${from.id}\`, ` : "";
-  return `**📨 From ${sender}** (${identity}${location})`;
 }
 
 type TaskSlot =
@@ -331,7 +310,7 @@ export class InboundDeliveryOwner {
     const publication = hint
       ? `\n\nTo publish a correlated reply, use ${hint.tool} with commandId ${hint.commandId}.`
       : "";
-    const header = `${senderHeader(entry)}${publication}\n\n`;
+    const header = `${formatInboundHeader(entry.from, entry.message, "pi")}${publication}\n\n`;
     const { content, ...message } = entry.message;
     return {
       customType: "intercom_message",

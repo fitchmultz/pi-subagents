@@ -440,10 +440,10 @@ try {
     "src/index.ts",
     "src/agent/index.ts",
     "skills/pi-subagents/SKILL.md",
-    "skills/pi-intercom/SKILL.md",
   ]) {
     assert.ok(paths.has(path), `npm pack is missing ${path}`);
   }
+  assert.ok(!paths.has("skills/pi-intercom/SKILL.md"), "retired Intercom skill must not ship");
   assert.deepEqual(
     [...paths].filter((path) => path.startsWith("scripts/")).sort(),
     [

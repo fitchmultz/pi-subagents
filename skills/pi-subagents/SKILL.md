@@ -187,7 +187,5 @@ proof; a child-reported pass is evidence to inspect, not automatic sign-off.
 Normal child completion returns through the run, not a redundant intercom
 message. Use direct `send` for guidance, corrections, or blockers that affect live
 work.
-The [`pi-intercom` skill](../pi-intercom/SKILL.md) (bundled in this same
-`pi-subagents` package) covers peer-to-peer messaging across local,
-cross-device, Antigravity, Claude Code, and Codex sessions.
-See [tools and lifecycle](../../docs/reference.md) for the owning contracts.
+See [Intercom](../../docs/intercom.md) for cross-device setup, external agents
+and troubleshooting, and [tools and lifecycle](../../docs/reference.md) for run behavior.

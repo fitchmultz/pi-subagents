@@ -13,7 +13,7 @@ import {
   type Validator,
 } from "@earendil-works/pi-schema";
 import { THINKING_LEVELS } from "../../agent/contracts.ts";
-import { childToolHelp } from "../../agent/tool-help.ts";
+import { childToolHelp, intercomToolHelp } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { stringEnum } from "../../shared/schema.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
@@ -38,6 +38,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   children: opt(bool({ description: "list: print child rows" })),
   device: opt(str({ description: "list: remote alias or all" })),
   to: opt(str({ description: "send/last: target; list: filter" })),
+  exact: opt(lit(true, { description: "send: match only the supplied peer ID" })),
   message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),
   attachments: opt(
     arr(
@@ -137,8 +138,7 @@ const agentRunsValidator = compile(EXTERNAL_AGENT_RUNS_INPUT_SCHEMA);
 export const EXTERNAL_TOOL_DEFINITIONS = [
   {
     name: "intercom",
-    description:
-      "Message local, @device, agy, claude, and codex peers. list: mains + child count (to/children/device). send: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements; acceptance ≠ delivery/completion. last: read local peer's last reply without waking (skip no last reader). claim: set/clear 1-line workingOn note. status: connection & queue.",
+    description: intercomToolHelp,
     inputSchema: EXTERNAL_INTERCOM_INPUT_SCHEMA,
   },
   {
@@ -239,6 +239,9 @@ export function parseExternalToolCall(
         intercomValidator,
         stripNullOptionals(params.arguments, INTERCOM_REQUIRED_KEYS),
       );
+      if (checked.ok && checked.value.exact && checked.value.action !== "send") {
+        return { ok: false, kind: "invalid", message: "'exact' is only valid for action='send'." };
+      }
       return checked.ok
         ? { ok: true, tool: "intercom", value: checked.value }
         : { ok: false, kind: "invalid", message: checked.message };

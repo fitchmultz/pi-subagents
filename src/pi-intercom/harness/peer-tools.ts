@@ -7,7 +7,7 @@ import {
   missingLocalTarget,
   sendFailure,
 } from "../outbound-results.ts";
-import { resolveSendTarget } from "../outbound-target.ts";
+import { resolveSendTarget, type SendTarget, targetsSelf } from "../outbound-target.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import {
   remoteLastError,
@@ -218,11 +218,11 @@ function sendError(
 async function dispatchExternalSend(
   peer: ExternalToolPeer,
   active: IntercomTransport,
-  target: string | Exclude<Awaited<ReturnType<typeof resolveSendTarget>>, string | null>,
+  target: SendTarget,
   call: { readonly params: IntercomToolParams; readonly signal: AbortSignal | undefined },
 ): Promise<SendResult> {
   const options = sendOptions(call.params);
-  return typeof target === "string"
+  return target.kind === "local"
     ? await active.send(target, options)
     : await peer.devices.send(active, target, {
         options,
@@ -243,12 +243,12 @@ async function executeSend(
   }
   let progress: SendProgress = { kind: "not-sent" };
   try {
-    const target = await resolveSendTarget(active, peer.devices, to);
+    const target = await resolveSendTarget(active, peer.devices, to, () => params.exact === true);
     signal?.throwIfAborted();
     if (target === null) {
       return missingLocalTarget(to);
     }
-    if (target === active.sessionId) {
+    if (targetsSelf(target, active.sessionId)) {
       return toolError("Cannot message the current session");
     }
     progress = { kind: "unconfirmed" };

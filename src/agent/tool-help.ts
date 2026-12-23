@@ -1,4 +1,12 @@
-// Shared by the native and Antigravity schemas without loading either host's runtime.
+// Shared by Pi and the MCP adapters without loading either host's runtime.
+export const intercomToolHelp =
+  "Message Pi, agy, claude and codex peers. `list`: mains + child counts; filter with `to`, `children` or `device`. " +
+  "`send`: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements. " +
+  "Sends can run in parallel, even to one device. Only mains reach other groups or devices. To reply, use the exact address or complete tool call in the message. " +
+  "Acceptance ≠ delivery or completion. Check uncertain delivery before retrying. " +
+  "`last`: read a local peer's last reply without waking it (skip `no last reader`). " +
+  "`claim`: set/clear `workingOn`. `status`: connection and queue.";
+
 export const childToolHelp = {
   assignment: "Full assignment: goal, constraints, non-goals, stop boundary.",
   persistent: "GPT-6.3 Astra only; excludes thinking. Never inherited.",

@@ -3,6 +3,7 @@ import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { writeMessage } from "./framing.ts";
 import { SendError, sendPacket } from "./client-send.ts";
+import type { BrokerTarget } from "./targets.ts";
 import {
   BROKER_CONNECT_TIMEOUT_MS,
   BROKER_REGISTRATION_TIMEOUT_MS,
@@ -21,6 +22,7 @@ import {
   type UnknownRecord,
 } from "../../shared/unknown.ts";
 import {
+  messageSender,
   normalizeMessage,
   normalizeSessionInfo,
   type SessionInfo,
@@ -395,7 +397,8 @@ export class IntercomClient extends EventEmitter {
     if (!from || !message) {
       throw new Error("Invalid message event");
     }
-    this.emit("message", from, message);
+    // A running older broker passes the relay registration through unchanged.
+    this.emit("message", messageSender(from), message);
   }
 
   private receiveDelivery(msg: UnknownRecord): void {
@@ -574,7 +577,7 @@ export class IntercomClient extends EventEmitter {
     return socket;
   }
 
-  async send(to: string, options: SendOptions): Promise<SendResult> {
+  async send(target: string | BrokerTarget, options: SendOptions): Promise<SendResult> {
     const messageId = options.messageId ?? (options.guard ? "" : randomUUID());
     let socket: net.Socket;
     try {
@@ -589,8 +592,9 @@ export class IntercomClient extends EventEmitter {
         new Error("Message ID already has a pending send"),
       );
     }
-    const packet = sendPacket({ to, messageId, options });
-    return await new Promise((resolve, reject) => {
+    const address = typeof target === "string" ? { to: target } : target;
+    const packet = sendPacket({ ...address, messageId, options });
+    const result = await new Promise<SendResult>((resolve, reject) => {
       this.pendingSends.set(
         messageId,
         {
@@ -607,6 +611,13 @@ export class IntercomClient extends EventEmitter {
         this.pendingSends.take(messageId)?.reject(toError(error));
       }
     });
+    if ("toId" in packet && !result.accepted && result.reason === "Invalid message format") {
+      return {
+        ...result,
+        reason: "Exact-ID format rejected. Upgrade the local Intercom broker before retrying.",
+      };
+    }
+    return result;
   }
 
   updatePresence(updates: {

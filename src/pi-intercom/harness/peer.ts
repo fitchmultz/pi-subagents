@@ -12,7 +12,6 @@ import type { IntercomConfig } from "../config.ts";
 import { RemoteDevices } from "../devices.ts";
 import { readLastMessage } from "../last-message.ts";
 import { normalizeLine, previewText } from "../message-format.ts";
-import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
 import { resolveSessionGitContext, type SessionGitContext } from "../session-targets.ts";
 import { PresenceDeduper, type IntercomTransport, type PresencePatch } from "../transport.ts";
@@ -524,14 +523,6 @@ export class ExternalPeer {
     }
   }
 
-  private resolveReplyTargetLabel(from: SessionInfo): string {
-    const name = nonEmpty(from.name);
-    if (from.model === REMOTE_CLI_MODEL && from.nativeSender === true && name !== undefined) {
-      return name;
-    }
-    return from.id;
-  }
-
   private async handleIncomingMessage(from: SessionInfo, message: Message): Promise<void> {
     if (this.closed) {
       return;
@@ -542,8 +533,7 @@ export class ExternalPeer {
     this.pendingInbound += 1;
     try {
       this.markActivity();
-      const replyTarget = this.resolveReplyTargetLabel(from);
-      const formatted = formatExternalInboundMessage(from, message, { replyTarget });
+      const formatted = formatExternalInboundMessage(from, message);
       const title = formatExternalInboundTitle(from);
       const delivery = await this.adapter.deliverWake(this.sessionId, title, formatted, {
         isIdle: this.isIdle,

@@ -37,6 +37,7 @@ import {
 } from "../../src/pi-intercom/agy/paths.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { intercomConfigPath } from "../../src/pi-intercom/config.ts";
 import { intercomSchema } from "../../src/pi-intercom/tool-schemas.ts";
 import type { Message, SessionInfo } from "../../src/pi-intercom/types.ts";
 import { json, record, text } from "../support/assertions.ts";
@@ -185,6 +186,79 @@ function mcpText(response: Readonly<Record<string, unknown>>): string {
   return text(record(content[0]).text);
 }
 
+function replyArguments(message: string) {
+  const args = /intercom\((\{.+\})\)/u.exec(message)?.[1];
+  assert.ok(args !== undefined, message);
+  return json(args);
+}
+
+async function checkReplyRoute(
+  mcp: McpHarness,
+  conversationId: string,
+  sender: IntercomClient,
+  delivered: string,
+  expectedAddress: string,
+) {
+  const reply = replyArguments(delivered);
+  const send = (args: Readonly<Record<string, unknown>>) =>
+    mcp.call("tools/call", {
+      name: "intercom",
+      arguments: args,
+      _meta: {
+        "antigravity.google/conversation_id": conversationId,
+        "antigravity.google/root_conversation_id": conversationId,
+      },
+    });
+  const id = text(sender.sessionId);
+  const replies: Message[] = [];
+  sender.on("message", (_from: SessionInfo, message: Message) => {
+    replies.push(message);
+  });
+  sender.updatePresence({ name: "renamed-coordinator" });
+  await waitFor(async () =>
+    (await sender.listSessions()).find(
+      (peer) => peer.id === id && peer.name === "renamed-coordinator",
+    ),
+  );
+  const sent = await send({ ...reply, message: "Token rotation looks good." });
+  assert.ok(mcpText(sent).includes(`Message sent to ${expectedAddress}`), mcpText(sent));
+  const received = await waitFor(() => replies[0]);
+  assert.equal(received.content.text, "Token rotation looks good.");
+
+  // The conversation retains the printed call even after agy retires its idle peer.
+  const cwd = text(process.env.HOME);
+  const peerId = agyPeerId(conversationId);
+  await runHook({ hookEventName: "Stop", conversationId, terminationReason: "NO_TOOL_CALL" });
+  await runHook({ hookEventName: "SessionStart", conversationId: "conv-other", cwd });
+  await waitFor(async () =>
+    (await sender.listSessions()).some((peer) => peer.id === peerId) ? undefined : true,
+  );
+  await runHook({ hookEventName: "SessionStart", conversationId, cwd });
+  await waitFor(async () => (await sender.listSessions()).find((peer) => peer.id === peerId));
+
+  // Once the sender leaves, even a session named exactly like its ID must not get the reply.
+  await sender.disconnect();
+  await sender.connect({ name: id, cwd, model: "fixture" }, "replacement");
+  await waitFor(async () =>
+    (await sender.listSessions()).some((peer) => peer.id === id) ? undefined : true,
+  );
+  const missing = await send({ ...reply, message: "Original sender only." });
+  await sender.listSessions();
+  assert.equal(replies.length, 1);
+  assert.deepEqual(reply, { action: "send", to: expectedAddress, exact: true, message: "..." });
+  assert.equal(record(missing.result).isError, true, mcpText(missing));
+  assert.match(
+    mcpText(missing),
+    expectedAddress.includes("@")
+      ? /original peer .* no longer connected/
+      : /was not sent: connected session not found\./,
+  );
+
+  const ordinary = await send({ action: "send", to: expectedAddress, message: "By name." });
+  assert.ok(mcpText(ordinary).includes(`Message sent to ${expectedAddress}`), mcpText(ordinary));
+  assert.equal((await waitFor(() => replies[1])).content.text, "By name.");
+}
+
 function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void {
   const tools = record(toolsList.result).tools;
   assert.ok(Array.isArray(tools) && tools.length === 3);
@@ -199,7 +273,7 @@ function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void 
   const intercomProps = record(intercomWire.properties);
   assert.deepEqual(
     Object.keys(intercomProps).sort(),
-    Object.keys(intercomSchema.properties).sort(),
+    [...Object.keys(intercomSchema.properties), "exact"].sort(),
   );
   assert.deepEqual(intercomWire.required, intercomSchema.required);
   assert.equal(intercomWire.additionalProperties, false);
@@ -300,11 +374,22 @@ nodeTest("agy commands run through a symlinked package but stay inert on import"
   assert.equal(run(["--input-type=module", "--eval", imports], payload), "imported");
 });
 
-nodeTest("agy offers a return route after a native cross-device sender exits", async (t) => {
+nodeTest("agy replies to the exact native sender after a cross-device relay exits", async (t) => {
   const cwd = isolatedAgent(t);
-  await startMcpServer(t);
+  mkdirSync(path.dirname(intercomConfigPath()), { recursive: true });
+  writeFileSync(intercomConfigPath(), JSON.stringify({ device: "laptop", otherDevices: ["desk"] }));
+  // Loop SSH back to the real command on this fixture's private broker.
+  writeFileSync(
+    path.join(cwd, "ssh"),
+    `#!/bin/sh\necho\nexec '${process.execPath}' src/pi-intercom/remote-cli.ts\n`,
+    { mode: 0o755 },
+  );
+  const mcp = await startMcpServer(t, { PATH: `${cwd}${path.delimiter}${text(process.env.PATH)}` });
   const conversationId = "conv-cross-device";
   await runHook({ hookEventName: "SessionStart", conversationId, cwd });
+  const sender = new IntercomClient();
+  deferCleanup(t, () => sender.disconnect());
+  await sender.connect({ name: "pi-coordinator", cwd, model: "fixture" }, "pi-coord-11112222");
 
   const child = execFileAsync(process.execPath, ["src/pi-intercom/remote-cli.ts"]);
   child.child.stdin?.end(
@@ -332,7 +417,11 @@ nodeTest("agy offers a return route after a native cross-device sender exits", a
     return response.decision === "continue" ? text(response.reason) : undefined;
   });
   assert.match(delivered, /Native cross-device send/u);
-  assert.match(delivered, /"action":"send","to":"pi-coordinator@desk"/u);
+  assert.ok(
+    delivered.includes(`**Intercom message from pi-coordinator@desk** (cwd: ${cwd})`),
+    delivered,
+  );
+  await checkReplyRoute(mcp, conversationId, sender, delivered, "pi-coord-11112222@desk");
 });
 
 nodeTest(
@@ -466,7 +555,7 @@ nodeTest(
         forwarded.includes(`**📨 Forwarded by pr-review@desk** · ${hint}\n\n${notice}`),
         forwarded,
       );
-      assert.doesNotMatch(forwarded, /To reply, call|forward-command/);
+      assert.doesNotMatch(forwarded, /To reply, call|intercom\(|forward-command/);
     }
 
     // Now finish the turn cleanly so agy becomes idle.
@@ -496,8 +585,12 @@ nodeTest(
       return text(sys.systemMessage);
     });
     assert.match(drainedOnResume, /Queued while idle without wake credentials/);
-    assert.match(drainedOnResume, /pi-coord-11112222/);
-    assert.match(drainedOnResume, /"action":"send"/);
+    assert.deepEqual(replyArguments(drainedOnResume), {
+      action: "send",
+      to: "pi-coord-11112222",
+      exact: true,
+      message: "...",
+    });
     assert.doesNotMatch(drainedOnResume, /"action":"reply"/);
 
     await runHook({
@@ -531,10 +624,6 @@ nodeTest(
       { mode: 0o600 },
     );
 
-    const replies: Message[] = [];
-    piPeer.on("message", (_from: SessionInfo, message: Message) => {
-      replies.push(message);
-    });
     const wakeSend = await piPeer.send(peerId, {
       text: "Check token rotation?",
     });
@@ -549,24 +638,8 @@ nodeTest(
     assert.equal(argv[1], "send-message");
     assert.equal(argv[3], convId);
     assert.match(text(argv[4]), /Check token rotation\?/);
-    assert.match(text(argv[4]), /pi-coord-11112222/);
-    assert.match(text(argv[4]), /"action":"send"/);
     assert.doesNotMatch(text(argv[4]), /"action":"reply"/);
-
-    // Agy responds via MCP intercom(send) using the sender target.
-    const sendBackResp = await mcp.call("tools/call", {
-      name: "intercom",
-      arguments: { action: "send", to: "pi-coordinator", message: "Token rotation looks good." },
-      _meta: {
-        "antigravity.google/conversation_id": convId,
-        "antigravity.google/root_conversation_id": convId,
-      },
-    });
-    assert.match(mcpText(sendBackResp), /Message sent to pi-coordinator/);
-    const receivedReply = await waitFor(() =>
-      replies.find((msg) => msg.content.text === "Token rotation looks good."),
-    );
-    assert.equal(receivedReply.content.text, "Token rotation looks good.");
+    await checkReplyRoute(mcp, convId, piPeer, text(argv[4]), "pi-coord-11112222");
 
     // Removed actions are rejected by MCP input validation.
     for (const removed of [

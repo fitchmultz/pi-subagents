@@ -23,13 +23,14 @@ import {
 } from "./spawn.ts";
 import { acquireSpawnClaim } from "./spawn-claim.ts";
 import { LastMessageRelay } from "./last.ts";
-import { canSeeSession, findSessions } from "./targets.ts";
+import { canSeeSession, findSessions, parseBrokerTarget } from "./targets.ts";
 import { projectChanged, projectLeads, updateProjectLead } from "./project-leads.ts";
 import { ParkedSessions, reachable, type ParkablePeer } from "./parked.ts";
 import { acceptBrokerConnection, registeredSessionInfo } from "./server-connection.ts";
 import { safeLabel } from "../validation.ts";
 import { guardedDeliveryError } from "./guard.ts";
 import {
+  messageSender,
   normalizeMessage,
   normalizeSessionInfo,
   type SessionInfo,
@@ -562,7 +563,8 @@ class IntercomBroker {
   private send(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
     this.flushExpiredOrphans();
     const message = normalizeMessage(msg.message);
-    if (!safeLabel(msg.to) || !message) {
+    const address = parseBrokerTarget(msg);
+    if (!address || !message) {
       writeMessage(socket, {
         type: "delivery_failed",
         messageId: isRecord(msg.message) && safeLabel(msg.message.id) ? msg.message.id : "unknown",
@@ -570,10 +572,10 @@ class IntercomBroker {
       });
       return;
     }
-    const targets = findSessions(this.sessions, msg.to, currentId);
+    const targets = findSessions(this.sessions, address.to, currentId, address.exact);
     const target = targets[0];
     if (targets.length === 1 && target !== undefined) {
-      const guardError = guardedDeliveryError(this.sessions, msg.to, message);
+      const guardError = guardedDeliveryError(this.sessions, address.to, message);
       if (guardError !== null) {
         writeMessage(socket, {
           type: "delivery_failed",
@@ -601,7 +603,7 @@ class IntercomBroker {
       messageId: message.id,
       reason:
         targets.length > 1
-          ? `Multiple sessions named "${msg.to}" are connected. Use the session ID instead.`
+          ? `Multiple sessions named "${address.to}" are connected. Use the session ID instead.`
           : "Session not found",
     });
   }
@@ -698,9 +700,11 @@ class IntercomBroker {
 
   private deliverMessage(toId: string, from: SessionInfo, message: Message): string | null {
     const target = this.sessions.get(toId);
+    // Size the frame we actually send. Parked mail retains the connection for handoff and wakes.
+    const sender = target?.parked === undefined ? messageSender(from) : from;
     const refused =
       guardedDeliveryError(this.sessions, toId, message) ??
-      this.validateDeliveryPayload(from, message);
+      this.validateDeliveryPayload(sender, message);
     if (refused !== null) {
       return refused;
     }
@@ -715,7 +719,7 @@ class IntercomBroker {
     }
     this.touchActivity(toId, true);
     try {
-      writeMessage(target.socket, { type: "message", from, message });
+      writeMessage(target.socket, { type: "message", from: sender, message });
       return null;
     } catch (error) {
       return error instanceof Error ? error.message : errorMessage(error);
