@@ -10,7 +10,6 @@ import type { NativeReadQuery } from "../broker/last.ts";
 import { connectOrSpawnBroker } from "../broker/spawn.ts";
 import type { IntercomConfig } from "../config.ts";
 import { RemoteDevices } from "../devices.ts";
-import { replyAddress } from "../inbound-record.ts";
 import { readLastMessage } from "../last-message.ts";
 import { normalizeLine, previewText } from "../message-format.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
@@ -528,7 +527,7 @@ export class ExternalPeer {
     if (this.closed) {
       return;
     }
-    if (!this.inboundQueue.remember(message.id, replyAddress(from))) {
+    if (!this.inboundQueue.remember(message.id)) {
       return;
     }
     this.pendingInbound += 1;
@@ -802,7 +801,6 @@ export class ExternalPeer {
       devices: this.devices,
       wakeStatusNote: () => this.adapter.wakeStatusNote(this.sessionId),
       queuedInboundCount: () => this.inboundQueue.length,
-      isReply: (address) => this.inboundQueue.isReply(address),
       setWorkingOn: (value) => {
         this.workingOn = value;
         this.workingOnUpdatedAt = value === undefined ? undefined : Date.now();

@@ -42,11 +42,8 @@ export function formatInboundHeader(
     from.model === REMOTE_BRIDGE_MODEL
       ? "Intercom bridge mailbox"
       : `Native session cwd: ${from.cwd}`;
-  if (target === undefined && from.model !== REMOTE_CLI_MODEL) {
-    return `**📨 From ${from.name ?? from.id}** (${location})`;
-  }
   if (recipient === "mcp" && target !== undefined) {
-    const command = `intercom(${JSON.stringify({ action: "send", to: target, message: "..." })})`;
+    const command = `intercom(${JSON.stringify({ action: "send", to: target, exact: true, message: "..." })})`;
     return `**Intercom message from ${sender}** (cwd: ${from.cwd})\n\nTo respond (if needed), call the intercom MCP tool: ${command} (do not send acknowledgements: a send wakes an idle peer).`;
   }
   return `**📨 From ${sender}** (${location}) · ${replyRoute(target)}`;

@@ -1,16 +1,21 @@
 import type { SessionInfo } from "../types.ts";
 import { nativePeerId } from "../session-targets.ts";
-import { isRecord, safeLabel } from "../validation.ts";
+import { safeLabel } from "../validation.ts";
+import type { UnknownRecord } from "../../shared/unknown.ts";
 
 export interface BrokerTarget {
   readonly to: string;
   readonly exact?: true;
 }
 
-export function isBrokerTarget(value: unknown): value is BrokerTarget {
-  return (
-    isRecord(value) && safeLabel(value.to) && (value.exact === undefined || value.exact === true)
-  );
+export function parseBrokerTarget({ to, toId, exact }: UnknownRecord): BrokerTarget | undefined {
+  if (to === undefined && safeLabel(toId)) {
+    return { to: toId, exact: true };
+  }
+  if (toId === undefined && exact === undefined && safeLabel(to)) {
+    return { to };
+  }
+  return;
 }
 
 export function canSeeSession(from: SessionInfo, target: SessionInfo): boolean {

@@ -38,6 +38,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
   children: opt(bool({ description: "list: print child rows" })),
   device: opt(str({ description: "list: remote alias or all" })),
   to: opt(str({ description: "send/last: target; list: filter" })),
+  exact: opt(lit(true, { description: "send: match only the supplied peer ID" })),
   message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),
   attachments: opt(
     arr(
@@ -238,6 +239,9 @@ export function parseExternalToolCall(
         intercomValidator,
         stripNullOptionals(params.arguments, INTERCOM_REQUIRED_KEYS),
       );
+      if (checked.ok && checked.value.exact && checked.value.action !== "send") {
+        return { ok: false, kind: "invalid", message: "'exact' is only valid for action='send'." };
+      }
       return checked.ok
         ? { ok: true, tool: "intercom", value: checked.value }
         : { ok: false, kind: "invalid", message: checked.message };

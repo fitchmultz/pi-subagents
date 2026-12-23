@@ -13,7 +13,7 @@ export async function resolveSendTarget(
   active: IntercomTransport,
   devices: Readonly<Pick<RemoteDevices, "address">>,
   to: string,
-  isReply: (address: string) => boolean = () => false,
+  isReply: (address: string) => boolean,
 ): Promise<SendTarget | null> {
   const device = devices.address(to);
   if (device?.kind === "remote") {

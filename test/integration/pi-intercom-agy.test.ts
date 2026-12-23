@@ -200,11 +200,10 @@ async function checkReplyRoute(
   expectedAddress: string,
 ) {
   const reply = replyArguments(delivered);
-  assert.deepEqual(reply, { action: "send", to: expectedAddress, message: "..." });
-  const respond = (message: string) =>
+  const send = (args: Readonly<Record<string, unknown>>) =>
     mcp.call("tools/call", {
       name: "intercom",
-      arguments: { ...reply, message },
+      arguments: args,
       _meta: {
         "antigravity.google/conversation_id": conversationId,
         "antigravity.google/root_conversation_id": conversationId,
@@ -221,20 +220,32 @@ async function checkReplyRoute(
       (peer) => peer.id === id && peer.name === "renamed-coordinator",
     ),
   );
-  const sent = await respond("Token rotation looks good.");
+  const sent = await send({ ...reply, message: "Token rotation looks good." });
   assert.ok(mcpText(sent).includes(`Message sent to ${expectedAddress}`), mcpText(sent));
   const received = await waitFor(() => replies[0]);
   assert.equal(received.content.text, "Token rotation looks good.");
 
+  // The conversation retains the printed call even after agy retires its idle peer.
+  const cwd = text(process.env.HOME);
+  const peerId = agyPeerId(conversationId);
+  await runHook({ hookEventName: "Stop", conversationId, terminationReason: "NO_TOOL_CALL" });
+  await runHook({ hookEventName: "SessionStart", conversationId: "conv-other", cwd });
+  await waitFor(async () =>
+    (await sender.listSessions()).some((peer) => peer.id === peerId) ? undefined : true,
+  );
+  await runHook({ hookEventName: "SessionStart", conversationId, cwd });
+  await waitFor(async () => (await sender.listSessions()).find((peer) => peer.id === peerId));
+
   // Once the sender leaves, even a session named exactly like its ID must not get the reply.
   await sender.disconnect();
-  await sender.connect({ name: id, cwd: text(process.env.HOME), model: "fixture" }, "replacement");
+  await sender.connect({ name: id, cwd, model: "fixture" }, "replacement");
   await waitFor(async () =>
     (await sender.listSessions()).some((peer) => peer.id === id) ? undefined : true,
   );
-  const missing = await respond("Original sender only.");
+  const missing = await send({ ...reply, message: "Original sender only." });
   await sender.listSessions();
   assert.equal(replies.length, 1);
+  assert.deepEqual(reply, { action: "send", to: expectedAddress, exact: true, message: "..." });
   assert.equal(record(missing.result).isError, true, mcpText(missing));
   assert.match(
     mcpText(missing),
@@ -242,6 +253,10 @@ async function checkReplyRoute(
       ? /original peer .* no longer connected/
       : /was not sent: connected session not found\./,
   );
+
+  const ordinary = await send({ action: "send", to: expectedAddress, message: "By name." });
+  assert.ok(mcpText(ordinary).includes(`Message sent to ${expectedAddress}`), mcpText(ordinary));
+  assert.equal((await waitFor(() => replies[1])).content.text, "By name.");
 }
 
 function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void {
@@ -258,7 +273,7 @@ function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void 
   const intercomProps = record(intercomWire.properties);
   assert.deepEqual(
     Object.keys(intercomProps).sort(),
-    Object.keys(intercomSchema.properties).sort(),
+    [...Object.keys(intercomSchema.properties), "exact"].sort(),
   );
   assert.deepEqual(intercomWire.required, intercomSchema.required);
   assert.equal(intercomWire.additionalProperties, false);
@@ -573,6 +588,7 @@ nodeTest(
     assert.deepEqual(replyArguments(drainedOnResume), {
       action: "send",
       to: "pi-coord-11112222",
+      exact: true,
       message: "...",
     });
     assert.doesNotMatch(drainedOnResume, /"action":"reply"/);

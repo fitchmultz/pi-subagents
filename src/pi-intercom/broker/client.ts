@@ -594,7 +594,7 @@ export class IntercomClient extends EventEmitter {
     }
     const address = typeof target === "string" ? { to: target } : target;
     const packet = sendPacket({ ...address, messageId, options });
-    return await new Promise((resolve, reject) => {
+    const result = await new Promise<SendResult>((resolve, reject) => {
       this.pendingSends.set(
         messageId,
         {
@@ -611,6 +611,13 @@ export class IntercomClient extends EventEmitter {
         this.pendingSends.take(messageId)?.reject(toError(error));
       }
     });
+    if ("toId" in packet && !result.accepted && result.reason === "Invalid message format") {
+      return {
+        ...result,
+        reason: "Exact-ID format rejected. Upgrade the local Intercom broker before retrying.",
+      };
+    }
+    return result;
   }
 
   updatePresence(updates: {

@@ -32,7 +32,6 @@ export interface ExternalToolPeer {
   readonly devices: RemoteDevices;
   readonly wakeStatusNote: () => string;
   readonly queuedInboundCount: () => number;
-  readonly isReply?: (address: string) => boolean;
   readonly setWorkingOn: (value: string | undefined) => void;
   readonly markActivity: () => void;
   readonly syncPresence: () => void;
@@ -244,7 +243,7 @@ async function executeSend(
   }
   let progress: SendProgress = { kind: "not-sent" };
   try {
-    const target = await resolveSendTarget(active, peer.devices, to, peer.isReply);
+    const target = await resolveSendTarget(active, peer.devices, to, () => params.exact === true);
     signal?.throwIfAborted();
     if (target === null) {
       return missingLocalTarget(to);

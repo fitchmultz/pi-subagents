@@ -171,6 +171,12 @@ function mcpText(response: Readonly<Record<string, unknown>>): string {
   return text(record(content[0]).text);
 }
 
+function assertExactReply(message: string, to: string): void {
+  const args = /intercom\((\{.+\})\)/u.exec(message)?.[1];
+  assert.ok(args !== undefined, message);
+  assert.deepEqual(json(args), { action: "send", to, exact: true, message: "..." });
+}
+
 async function runHookScript(
   entry: string,
   payload: Readonly<Record<string, unknown>>,
@@ -583,6 +589,24 @@ for (const [harness, recovery] of [
   );
 }
 
+nodeTest("registered peers with historical journal IDs get exact MCP replies", async (t) => {
+  const cwd = isolatedAgent(t);
+  const config = loadConfig(() => undefined);
+  const { peer } = createManagedClaudePeer(config, "reply-ids", { cwd });
+  deferCleanup(t, () => peer.close());
+  await peer.ensureConnected();
+  const sender = new IntercomClient();
+  deferCleanup(t, () => sender.disconnect());
+  for (const id of ["subagent-control", "subagent-result"]) {
+    await sender.connect({ name: "reviewer", cwd, model: "fixture" }, id);
+    assert.equal((await sender.send(peer.peerId, { text: "Review this." })).delivered, true);
+    const batch = await waitFor(() => peer.queue.take());
+    assertExactReply(batch.text, id);
+    batch.commit();
+    await sender.disconnect();
+  }
+});
+
 nodeTest("Claude pins cannot splice replies across a recreated peer", async (t) => {
   const cwd = isolatedAgent(t);
   const config = loadConfig(() => undefined);
@@ -930,7 +954,7 @@ nodeTest(
       claudeContext.includes(`**Intercom message from pi-coordinator** (cwd: ${workspace})`),
       claudeContext,
     );
-    assert.match(claudeContext, /intercom\(\{"action":"send","to":"pi-coord-4way-0001",/u);
+    assertExactReply(claudeContext, "pi-coord-4way-0001");
 
     // Mark Codex busy so Claude -> Codex steers at PostToolUse instead of codex queue.
     await runHookScript(
@@ -954,7 +978,7 @@ nodeTest(
     });
     const codexContext = text(record(codexPostResp.hookSpecificOutput).additionalContext);
     assert.match(codexContext, /Steer while busy/);
-    assert.ok(codexContext.includes(`intercom({"action":"send","to":"${claudeId}",`), codexContext);
+    assertExactReply(codexContext, claudeId);
 
     // 8. Idle wake: Codex (idle) wakes via `codex queue`, Claude (idle) wakes via `hook-cli wait` (exit 2).
     await runHookScript(
@@ -984,6 +1008,7 @@ nodeTest(
     assert.equal(queuedArgv[2], codexThreadId);
     assert.equal(queuedArgv[3], "--message");
     assert.match(text(queuedArgv[4]), /Wake idle Codex via queue/);
+    assertExactReply(text(queuedArgv[4]), "pi-coord-4way-0001");
     assert.equal(queuedCall.codexHome, codexHome);
 
     // An empty newer Stop invalidates only the unpinned fast path.
@@ -1041,7 +1066,7 @@ nodeTest(
     assert.equal(waiterCode, 2);
     assert.match(waiterStderr, /Wake idle Claude now/);
     assert.match(waiterStderr, /Codex Builder/);
-    assert.ok(waiterStderr.includes(`intercom({"action":"send","to":"${codexId}",`), waiterStderr);
+    assertExactReply(waiterStderr, codexId);
 
     // 9. Bidirectional send back to Pi from Codex & Claude.
     const piInbox: Message[] = [];

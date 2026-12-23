@@ -15,10 +15,13 @@ export class SendError extends Error {
   }
 }
 
-interface SendPacket extends BrokerTarget {
+type SendPacket = {
   readonly type: "send";
   readonly message: Message;
-}
+} & (
+  | { readonly to: string; readonly toId?: never }
+  | { readonly toId: string; readonly to?: never }
+);
 
 export function sendPacket(
   input: BrokerTarget & {
@@ -46,8 +49,8 @@ export function sendPacket(
     }
     const packet: SendPacket = {
       type: "send",
-      to,
-      ...(input.exact ? { exact: true } : {}),
+      // Older brokers reject a missing `to` instead of treating a departed ID as a name.
+      ...(input.exact ? { toId: to } : { to }),
       message,
     };
     const invalid = validateIntercomMessageSize(packet);

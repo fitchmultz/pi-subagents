@@ -445,8 +445,9 @@ device in parallel. Each call has its own receipt or error.
 
 To reply, copy the address after `Reply via intercom send to` into `to`: the
 exact local peer ID or `peerId@device` for a remote sender. External agents
-get a ready-to-use `send` call with that target. Do not substitute the display
-name. A [forwarded notice](#forward-a-notice-with-a-return-address) may give a
+get a ready-to-use MCP `send` call. Keep `exact: true` in that call so a
+departed sender's ID cannot match someone else's name when the conversation
+resumes. A [forwarded notice](#forward-a-notice-with-a-return-address) may give a
 mailbox instead. If it says `no Intercom reply address`, do not reply.
 
 Every Intercom `send` uses **steer** delivery: it wakes a dormant or idle
@@ -745,6 +746,9 @@ socket for its package root and, when known, its full Git commit.
 commit and package root from registration, independent of the installed client.
 The daemon reads `.git-commit` in staged releases or its own checkout's Git
 HEAD once at startup. An npm install may have no commit.
+
+An exact-ID send never falls back to a display name. If an older local
+broker rejects the exact-ID format, upgrade it before sending again.
 
 All starters
 (Pi sessions, `agy` peers, durable bridge presence, and `--upgrade`) read
