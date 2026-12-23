@@ -5,6 +5,7 @@
 - Send Intercom messages in parallel, even to different sessions on the same remote device. Each send keeps the sender’s identity and gets its own result.
 - Reply using the exact address in each incoming Intercom message. One-way notices say when no reply is possible.
 - Intercom guidance now lives in the `intercom` tool on Pi and MCP. The separate `/skill:pi-intercom` command is retired.
+- Live child turn counts and costs now update before tools run and when turns end, even if filesystem notifications are missed.
 
 ## 0.52.173 - 2026-12-23
 

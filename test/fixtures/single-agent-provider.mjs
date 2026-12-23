@@ -384,17 +384,24 @@ export default async function fixture(
       fs.appendFileSync(path.join(root, "requests.jsonl"), body + "\n");
     }
   };
-  const heldResponse = (
-    /** @type {string | undefined} */ prompt,
-    /** @type {import("@earendil-works/pi-ai").TranscriptContext} */ context,
-  ) =>
-    /^HOLD:([a-z]+)/.exec(prompt ?? "")?.[1] ??
-    (prompt === "USAGE_LITERAL" &&
-    context.messages.some(
-      (message) => message.role === "toolResult" && message.toolCallId === "usage-step-0",
-    )
-      ? "usage"
-      : undefined);
+  const holdUntilReleased = async (
+    /** @type {string} */ name,
+    /** @type {AbortSignal | undefined} */ signal,
+  ) => {
+    while (!fs.existsSync(path.join(root, `release-${name}`))) {
+      if (signal?.aborted === true) {
+        return false;
+      }
+      await delay(15);
+    }
+    return true;
+  };
+  pi.on("tool_call", async (event, ctx) => {
+    if (event.toolCallId === "usage-step-0") {
+      fs.writeFileSync(path.join(root, "usage-tool-started"), "");
+      await holdUntilReleased("usage", ctx.signal);
+    }
+  });
   const respond = async (
     /** @type {import("@earendil-works/pi-ai").TranscriptContext} */ context,
     /** @type {import("@earendil-works/pi-ai").SimpleStreamOptions | undefined} */ options,
@@ -423,18 +430,12 @@ export default async function fixture(
       },
       options?.signal,
     );
-    const hold = heldResponse(prompt, context);
+    const hold = /^HOLD:([a-z]+)/.exec(prompt ?? "")?.[1];
     if (prompt === "DELAYED_LF_LITERAL") {
       withholdTerminalLf(root);
     }
-    if (hold !== undefined) {
-      while (!fs.existsSync(path.join(root, `release-${hold}`))) {
-        if (options?.signal?.aborted === true) {
-          return fauxAssistantMessage("PARTIAL_BEFORE_ABORT", { stopReason: "aborted" });
-        }
-        // The test releases only after observing a real provider request.
-        await delay(15);
-      }
+    if (hold !== undefined && !(await holdUntilReleased(hold, options?.signal))) {
+      return fauxAssistantMessage("PARTIAL_BEFORE_ABORT", { stopReason: "aborted" });
     }
     return prompt === "EXPOSURE_PROBE" ? exposureAnswer(context) : answer(context, prompt);
   };

@@ -150,8 +150,8 @@ nodeTest(
     const launch = { ...usageLaunch(file), sessionId: manager.getSessionId() };
     const index = new UsageIndex();
     const baseline = new Set([inherited]);
-    const stop = index.watch(dir, launch, baseline);
-    t.after(stop);
+    const live = index.watch(dir, launch, baseline);
+    t.after(live.close);
     const compaction = manager.appendCompaction(
       "native summary",
       inherited,
@@ -183,12 +183,14 @@ nodeTest(
       () => runTelemetry(dir, launch, undefined)?.turns === 1,
       "the incremental live assistant turn snapshot",
     );
+    // A native boundary can refresh the same prefix already observed by the watcher.
+    live.refresh();
     assert.deepEqual(runTelemetry(dir, launch, undefined), {
       turns: 1,
       compactions: 1,
       costUsd: 20,
     });
-    stop();
+    live.close();
     const terminal = manager.appendMessage({
       role: "assistant",
       content: [],
