@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.174 - 2026-12-23
+
+<!-- npm-release:unreleased:start -->
+
 - Live child turn counts and costs now update before tools run and when turns end, even if filesystem notifications are missed.
+
+<!-- npm-release:unreleased:end -->
+
+- Refresh live child telemetry at native tool and turn boundaries (PSA-288) (#663) ([3fa5d5f](https://github.com/fitchmultz/pi-subagents/commit/3fa5d5f5fd5c82b63f9866031991d7896b430b90))
+
+### What's Changed
+
+- Keep child progress current during long tools and background waits (PSA-288) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/663
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.173...v0.52.174
 
 ## 0.52.173 - 2026-12-23
 
