@@ -380,7 +380,11 @@ export class UsageIndex {
   }
 
   /** Publish a small live snapshot from the same incremental index used at settlement. */
-  watch(base: string, launch: Launch, baseline: ReadonlySet<string>): () => void {
+  watch(
+    base: string,
+    launch: Launch,
+    baseline: ReadonlySet<string>,
+  ): { refresh: () => void; close: () => void } {
     const file = telemetryFile(base, launch);
     let live: LiveAggregate = { count: 0, turns: 0, compactions: 0, costUsd: 0 };
     let last: RunTelemetry | undefined;
@@ -424,7 +428,7 @@ export class UsageIndex {
     } catch {
       // Settlement still reads the journal if filesystem watch is unavailable.
     }
-    return () => watcher.close();
+    return { refresh, close: () => watcher.close() };
   }
 }
 function telemetryFile(base: string, launch: Launch): string {

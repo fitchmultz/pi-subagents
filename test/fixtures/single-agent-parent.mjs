@@ -142,6 +142,9 @@ if (phase === "bash-seed") {
 if (phase === "usage") {
   process.env.SINGLE_AGENT_JOURNAL_IO = "1";
 }
+if (phase === "usage" || phase === "background-job") {
+  process.env.SINGLE_AGENT_DROP_HINTS = "1";
+}
 if (phase.startsWith("park")) {
   process.env.SINGLE_AGENT_PARK_CLOCK = phase;
 }
@@ -1730,7 +1733,19 @@ async function backgroundWork() {
   const [item] = first.work;
   assert.ok(item !== undefined);
   assert.equal(requestFor(prompt).tools?.includes("background_command"), true);
-  const inspectedLines = replyText(await run.inspect()).split("\n");
+  const inspected = await run.inspect();
+  if (phase === "background-job") {
+    const details = runDetails(inspected);
+    assert.ok(details.sessionFile !== undefined);
+    const entries = sdk.SessionManager.open(details.sessionFile).getEntries();
+    assert.equal(entries.filter(isAssistantEntry).length, 2, "tool call and interim reply");
+    assert.equal(
+      details.telemetry?.turns,
+      2,
+      "the waiting child published both turns without hints",
+    );
+  }
+  const inspectedLines = replyText(inspected).split("\n");
   const waitingStart = inspectedLines.findIndex((line) => line.startsWith("Waiting since "));
   assert.ok(
     waitingStart >= 4,
@@ -5479,16 +5494,16 @@ try {
     const childFile = runDetails(receipt).sessionFile;
     assert.ok(childFile !== undefined, "the launch points to the native child journal");
     await until(
-      () =>
-        fs.existsSync(childFile) &&
-        sdk.SessionManager.open(childFile).getEntries().some(isAssistantEntry),
-      "the held child has published its first assistant turn",
+      () => fs.existsSync(path.join(root, "usage-tool-started")),
+      "the first tool is held",
+    );
+    const entries = sdk.SessionManager.open(childFile).getEntries();
+    assert.equal(entries.filter(isAssistantEntry).length, 1);
+    assert.equal(entries.filter(isToolResultEntry).length, 0);
+    assert.ok(
+      publishedRecords("lost-hint-watches.jsonl").includes(requestFor("USAGE_LITERAL").pid),
     );
     const liveTelemetry = { turns: 1, compactions: 0, costUsd: 0.25 };
-    await until(() => {
-      const file = path.join(runDir(liveId), "telemetry.json");
-      return fs.existsSync(file) && readValidated(TelemetrySchema, file).turns === 1;
-    }, "the held actor has published its first usage snapshot");
     const liveList = await call("agent_runs", { action: "list" }, "usage-live-list");
     const liveInspect = await call(
       "agent_runs",
@@ -5703,6 +5718,8 @@ try {
     const coldReads = journalReads().filter(
       (read) => read.file === usageDetails(first).sessionFile,
     );
+    const previousSnapshot = path.join(runDir(runDetails(next).id), "telemetry.json");
+    const previousWrite = fs.statSync(previousSnapshot, { bigint: true }).mtimeNs;
     const warm = await settled(
       await call(
         "agent_runs",
@@ -5711,6 +5728,11 @@ try {
       ),
     );
     const actor = requestFor("USAGE_CONTINUATION_LITERAL").pid;
+    assert.equal(
+      fs.statSync(previousSnapshot, { bigint: true }).mtimeNs,
+      previousWrite,
+      "a resident successor must not update its predecessor's telemetry",
+    );
     assert.equal(
       requestFor("USAGE_WARM_LITERAL").pid,
       actor,
