@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.173 - 2026-12-23
+
+<!-- npm-release:unreleased:start -->
+
 - Overseer now reviews user experience in child diffs and parent coordination messages.
+
+<!-- npm-release:unreleased:end -->
+
+- Have Overseer advocate for the person using the product (PSA-286) (#661) ([6317be2](https://github.com/fitchmultz/pi-subagents/commit/6317be2ffd47324e5dffed68448e3697365a4337))
+
+### What's Changed
+
+- Have Overseer advocate for the person using the product (PSA-286) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/661
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.172...v0.52.173
 
 ## 0.52.172 - 2026-12-22
 
