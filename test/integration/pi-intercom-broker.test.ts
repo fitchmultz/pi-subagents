@@ -957,6 +957,96 @@ async function startBroker(
   return broker;
 }
 
+nodeTest("overlapping remote sends keep one sender and deliver independently", async (t) => {
+  isolatedAgent(t);
+  await startBroker(t);
+  const receiver = async (id: string) => {
+    const client = new IntercomClient();
+    deferCleanup(t, () => client.disconnect());
+    const inbox: { from: SessionInfo; message: Message }[] = [];
+    client.on("message", (from: SessionInfo, message: Message) => inbox.push({ from, message }));
+    await client.connect({ cwd: "/receiver", model: "fixture" }, id);
+    return { client, inbox };
+  };
+  const a = await receiver("peer-alpha");
+  const b = await receiver("peer-bravo");
+
+  const broker = prepareBrokerSocketPath();
+  const runtime = mkdtempSync(path.join(path.dirname(broker), "proxy-"));
+  const proxy = net.createServer();
+  deferCleanup(t, () => proxy[Symbol.asyncDispose]());
+  proxy.listen(path.join(runtime, path.basename(broker)));
+  await once(proxy, "listening");
+  const send = (to: string, messageId: string, body: string) => {
+    const task = runNode(process.execPath, ["src/pi-intercom/remote-cli.ts"], {
+      env: { ...process.env, PI_INTERCOM_RUNTIME_DIR: runtime },
+    });
+    task.child.stdin?.end(
+      JSON.stringify({
+        version: 1,
+        command: "send",
+        origin: "desk",
+        device: "laptop",
+        from: { id: "pi-coord-11112222", name: "coordinator", cwd: "/source" },
+        nativeSender: true,
+        to,
+        message: { messageId, text: body },
+      }),
+    );
+    return task;
+  };
+
+  // Withhold only the first registration ACK. Its broker ID is already occupied;
+  // the other commands must finish before this one can even look up its target.
+  const first = send("peer-alpha", "held", "first for alpha");
+  const connection: unknown[] = await Promise.race([
+    once(proxy, "connection"),
+    first.then(({ stdout }) => assert.fail(stdout)),
+  ]);
+  const [socket] = connection;
+  assert.ok(socket instanceof net.Socket);
+  const upstream = socket.pipe(net.connect(broker));
+  await once(upstream, "readable");
+  proxy.on("connection", (peer) => peer.pipe(net.connect(broker)).pipe(peer));
+  const later = await Promise.allSettled([
+    send("peer-alpha", "same", "another for alpha"),
+    send("peer-bravo", "other", "only for bravo"),
+    send("peer-missing", "missing", "nobody should get this"),
+  ]);
+  upstream.pipe(socket);
+  const delivered = (id: string) => ({ id, accepted: true, delivered: true });
+  assert.deepEqual(json((await first).stdout).receipt, delivered("held"));
+  const receipts = later.map((reply) => {
+    if (reply.status === "rejected") {
+      assert.fail(text(record(reply.reason).stdout));
+    }
+    return json(reply.value.stdout).receipt;
+  });
+  assert.deepEqual(receipts, [
+    delivered("same"),
+    delivered("other"),
+    { id: "missing", accepted: false, delivered: false, reason: "Session not found" },
+  ]);
+
+  await Promise.all([a.client.listSessions(), b.client.listSessions()]);
+  const received = (inbox: typeof a.inbox) =>
+    inbox.map(({ from, message }) => {
+      assert.partialDeepStrictEqual(from, {
+        id: "remote-ecdca58625b4647f621505b7818f8db3",
+        originPeer: "pi-coord-11112222@desk",
+        nativeSender: true,
+        name: "coordinator@desk",
+        cwd: "/source",
+      });
+      return [message.id, message.content.text];
+    });
+  assert.deepEqual(received(a.inbox), [
+    ["same", "another for alpha"],
+    ["held", "first for alpha"],
+  ]);
+  assert.deepEqual(received(b.inbox), [["other", "only for bravo"]]);
+});
+
 for (const outcome of ["complete", "broker-error", "identity", "disconnect", "timeout"] as const) {
   nodeTest(`session list responses stay private through ${outcome}`, async (t) => {
     isolatedAgent(t);

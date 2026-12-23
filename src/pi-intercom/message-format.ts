@@ -1,4 +1,5 @@
-import { REMOTE_CLI_MODEL } from "./remote-metadata.ts";
+import { replyAddress } from "./inbound-record.ts";
+import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import type { Attachment, Message, SessionInfo } from "./types.ts";
 import { isRecord, MAX_TURN_ERROR_LENGTH } from "./validation.ts";
 
@@ -16,19 +17,39 @@ export function formatMessageBody({ content }: Message): string {
   return content.text + formatAttachments(content.attachments ?? []);
 }
 
-export function formatForwardedNoticeHeader(
+function replyRoute(target: string | undefined): string {
+  return target === undefined
+    ? "no Intercom reply address"
+    : `Reply via intercom send to \`${target}\``;
+}
+
+function senderLabel(from: SessionInfo, target: string | undefined): string {
+  return from.name !== undefined && from.name !== "" && from.name !== target ? from.name : "a peer";
+}
+
+export function formatInboundHeader(
   from: SessionInfo,
   message: Message,
-): string | undefined {
-  if (from.model !== REMOTE_CLI_MODEL || from.nativeSender === true) {
-    return;
+  recipient: "pi" | "mcp",
+): string {
+  if (from.model === REMOTE_CLI_MODEL && from.nativeSender !== true) {
+    const sender = from.name ?? from.id.slice(0, 8);
+    return `**📨 Forwarded by ${sender}** · ${replyRoute(message.returnAddress)}`;
   }
-  const sender = from.name ?? from.id.slice(0, 8);
-  const route =
-    message.returnAddress === undefined
-      ? "no Intercom reply address"
-      : `Reply via intercom send to \`${message.returnAddress}\``;
-  return `**📨 Forwarded by ${sender}** · ${route}`;
+  const target = replyAddress(from);
+  const sender = senderLabel(from, target);
+  const location =
+    from.model === REMOTE_BRIDGE_MODEL
+      ? "Intercom bridge mailbox"
+      : `Native session cwd: ${from.cwd}`;
+  if (target === undefined && from.model !== REMOTE_CLI_MODEL) {
+    return `**📨 From ${from.name ?? from.id}** (${location})`;
+  }
+  if (recipient === "mcp" && target !== undefined) {
+    const command = `intercom(${JSON.stringify({ action: "send", to: target, message: "..." })})`;
+    return `**Intercom message from ${sender}** (cwd: ${from.cwd})\n\nTo respond (if needed), call the intercom MCP tool: ${command} (do not send acknowledgements: a send wakes an idle peer).`;
+  }
+  return `**📨 From ${sender}** (${location}) · ${replyRoute(target)}`;
 }
 
 export function inboundIdFromCustomMessage(message: unknown): string | undefined {

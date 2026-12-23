@@ -21,6 +21,15 @@ function validNativeSender(value: Readonly<Record<string, unknown>>): boolean {
   );
 }
 
+function validRelaySenderId(value: Readonly<Record<string, unknown>>): boolean {
+  return (
+    value.relaySenderId === undefined ||
+    (value.model === REMOTE_CLI_MODEL &&
+      typeof value.relaySenderId === "string" &&
+      /^remote-[a-f0-9]{32}$/.test(value.relaySenderId))
+  );
+}
+
 export function validRemoteSessionMetadata(value: Readonly<Record<string, unknown>>): boolean {
-  return validDurableMailbox(value) && validNativeSender(value);
+  return validDurableMailbox(value) && validNativeSender(value) && validRelaySenderId(value);
 }

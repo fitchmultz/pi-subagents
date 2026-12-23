@@ -1,5 +1,6 @@
 import { readMessageText } from "../shared/message-text.ts";
-import { isMessage, isSessionRegistration, type Message } from "./types.ts";
+import { REMOTE_CLI_MODEL } from "./remote-metadata.ts";
+import { isMessage, isSessionRegistration, type Message, type SessionInfo } from "./types.ts";
 import type {
   InboundCheckpoint,
   InboundMessageEntry,
@@ -36,11 +37,21 @@ function isLocalJournalMessage(value: unknown): value is Message {
     ["returnAddress", "human", "guard", "replyHint"].every((key) => value[key] === undefined)
   );
 }
-function isJournalMessage(value: unknown, sender: string): value is Message {
-  return sender === "subagent-result" || sender === "subagent-control"
-    ? isLocalJournalMessage(value)
-    : isMessage(value);
+function isLocalJournalSender(sender: string): boolean {
+  return sender === "subagent-result" || sender === "subagent-control";
 }
+function isJournalMessage(value: unknown, sender: string): value is Message {
+  return isLocalJournalSender(sender) ? isLocalJournalMessage(value) : isMessage(value);
+}
+
+/** Forwards can name a mailbox, but neither their relay nor a local journal entry is a peer. */
+export function replyAddress(from: SessionInfo): string | undefined {
+  if (from.model === REMOTE_CLI_MODEL) {
+    return from.originPeer;
+  }
+  return isLocalJournalSender(from.id) ? undefined : from.id;
+}
+
 function isInboundEntry(value: unknown): value is InboundMessageEntry {
   if (!isRecord(value) || !isRecord(value.from) || typeof value.from.id !== "string") {
     return false;

@@ -924,10 +924,13 @@ nodeTest(
       });
       return resp.hookSpecificOutput !== undefined ? resp : undefined;
     });
-    assert.match(
-      text(record(claudeBatchResp.hookSpecificOutput).additionalContext),
-      /Check refresh rotation/,
+    const claudeContext = text(record(claudeBatchResp.hookSpecificOutput).additionalContext);
+    assert.match(claudeContext, /Check refresh rotation/);
+    assert.ok(
+      claudeContext.includes(`**Intercom message from pi-coordinator** (cwd: ${workspace})`),
+      claudeContext,
     );
+    assert.match(claudeContext, /intercom\(\{"action":"send","to":"pi-coord-4way-0001",/u);
 
     // Mark Codex busy so Claude -> Codex steers at PostToolUse instead of codex queue.
     await runHookScript(
@@ -949,10 +952,9 @@ nodeTest(
       );
       return resp.hookSpecificOutput !== undefined ? resp : undefined;
     });
-    assert.match(
-      text(record(codexPostResp.hookSpecificOutput).additionalContext),
-      /Steer while busy/,
-    );
+    const codexContext = text(record(codexPostResp.hookSpecificOutput).additionalContext);
+    assert.match(codexContext, /Steer while busy/);
+    assert.ok(codexContext.includes(`intercom({"action":"send","to":"${claudeId}",`), codexContext);
 
     // 8. Idle wake: Codex (idle) wakes via `codex queue`, Claude (idle) wakes via `hook-cli wait` (exit 2).
     await runHookScript(
@@ -1039,6 +1041,7 @@ nodeTest(
     assert.equal(waiterCode, 2);
     assert.match(waiterStderr, /Wake idle Claude now/);
     assert.match(waiterStderr, /Codex Builder/);
+    assert.ok(waiterStderr.includes(`intercom({"action":"send","to":"${codexId}",`), waiterStderr);
 
     // 9. Bidirectional send back to Pi from Codex & Claude.
     const piInbox: Message[] = [];

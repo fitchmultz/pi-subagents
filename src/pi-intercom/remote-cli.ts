@@ -1,4 +1,4 @@
-import { hash, randomUUID } from "node:crypto";
+import { hash } from "node:crypto";
 import { text } from "node:stream/consumers";
 import { IntercomClient } from "./broker/client.ts";
 import { getBrokerSocketPath, isOwnedBrokerSocket } from "./broker/paths.ts";
@@ -55,11 +55,8 @@ export type RemoteReply =
       readonly receipt?: SendResult;
     };
 
-const REMOTE_ID_PREFIX = "remote-";
-
 async function joinBroker(
-  session: Pick<SessionInfo, "name" | "cwd" | "model" | "nativeSender" | "originPeer">,
-  id: string,
+  session: Pick<SessionInfo, "name" | "cwd" | "relaySenderId" | "nativeSender" | "originPeer">,
 ): Promise<IntercomClient | undefined> {
   if (!isOwnedBrokerSocket(getBrokerSocketPath())) {
     return undefined;
@@ -69,12 +66,8 @@ async function joinBroker(
     // The pending request rejects with the same failure.
   });
   try {
-    await client.connect(session, id);
-    if (client.sessionId !== id) {
-      throw new Error(
-        "This remote sender already has a command connected; wait for it to finish before sending another command.",
-      );
-    }
+    // Each command gets its own broker-assigned connection ID, even for the same sender.
+    await client.connect({ ...session, model: REMOTE_CLI_MODEL });
   } catch (error) {
     await client.disconnect();
     // A socket file without a listener is left by a broker that has exited.
@@ -112,10 +105,10 @@ function print(reply: RemoteReply): void {
 }
 
 async function list(request: RemoteRequest): Promise<RemoteReply> {
-  const client = await joinBroker(
-    { name: `intercom-list@${request.origin}`, cwd: process.cwd(), model: REMOTE_CLI_MODEL },
-    `${REMOTE_ID_PREFIX}${randomUUID()}`,
-  );
+  const client = await joinBroker({
+    name: `intercom-list@${request.origin}`,
+    cwd: process.cwd(),
+  });
   if (client === undefined) {
     return { version: 1, now: Date.now(), sessions: [] };
   }
@@ -218,22 +211,18 @@ async function recipient(client: IntercomClient, request: RemoteMessage): Promis
   return to;
 }
 
-// Stable sender identity keeps concurrent commands from the same remote sender serialized.
 async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> {
   const request = parseMessage(base, input);
   const { origin, device, from, to } = request;
   const identity = hash("sha256", `${origin}\0${from.id}`, "hex").slice(0, 32);
-  const client = await joinBroker(
-    {
-      name: `${from.name}@${origin}`,
-      cwd: from.cwd,
-      model: REMOTE_CLI_MODEL,
-      ...(request.nativeSender === true
-        ? { nativeSender: request.nativeSender, originPeer: `${from.id}@${origin}` }
-        : {}),
-    },
-    `${REMOTE_ID_PREFIX}${identity}`,
-  );
+  const client = await joinBroker({
+    name: `${from.name}@${origin}`,
+    cwd: from.cwd,
+    relaySenderId: `remote-${identity}`,
+    ...(request.nativeSender === true
+      ? { nativeSender: request.nativeSender, originPeer: `${from.id}@${origin}` }
+      : {}),
+  });
   if (client === undefined) {
     return { version: 1, error: `Not sent to ${device}: no Pi session is connected there` };
   }

@@ -13,7 +13,7 @@ import {
   type Validator,
 } from "@earendil-works/pi-schema";
 import { THINKING_LEVELS } from "../../agent/contracts.ts";
-import { childToolHelp } from "../../agent/tool-help.ts";
+import { childToolHelp, intercomToolHelp } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { stringEnum } from "../../shared/schema.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
@@ -137,8 +137,7 @@ const agentRunsValidator = compile(EXTERNAL_AGENT_RUNS_INPUT_SCHEMA);
 export const EXTERNAL_TOOL_DEFINITIONS = [
   {
     name: "intercom",
-    description:
-      "Message local, @device, agy, claude, and codex peers. list: mains + child count (to/children/device). send: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements; acceptance ≠ delivery/completion. last: read local peer's last reply without waking (skip no last reader). claim: set/clear 1-line workingOn note. status: connection & queue.",
+    description: intercomToolHelp,
     inputSchema: EXTERNAL_INTERCOM_INPUT_SCHEMA,
   },
   {

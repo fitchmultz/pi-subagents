@@ -1,5 +1,17 @@
 import type { SessionInfo } from "../types.ts";
 import { nativePeerId } from "../session-targets.ts";
+import { isRecord, safeLabel } from "../validation.ts";
+
+export interface BrokerTarget {
+  readonly to: string;
+  readonly exact?: true;
+}
+
+export function isBrokerTarget(value: unknown): value is BrokerTarget {
+  return (
+    isRecord(value) && safeLabel(value.to) && (value.exact === undefined || value.exact === true)
+  );
+}
 
 export function canSeeSession(from: SessionInfo, target: SessionInfo): boolean {
   return (
@@ -27,6 +39,7 @@ export function findSessions<T extends { readonly info: SessionInfo }>(
   sessions: ReadonlyMap<string, T>,
   nameOrId: string,
   fromId: string,
+  exact = false,
 ): T[] {
   const from = sessions.get(fromId);
   if (!from) {
@@ -36,9 +49,8 @@ export function findSessions<T extends { readonly info: SessionInfo }>(
   if (byId && canSeeSession(from.info, byId.info)) {
     return [byId];
   }
-  if (from.info.nativeSender) {
-    // The relay already resolved names and prefixes. Never reinterpret the resolved
-    // ID as another peer's display name if the recipient leaves before dispatch.
+  if (exact || from.info.nativeSender) {
+    // A resolved ID must not become another peer's name if the recipient leaves.
     return [];
   }
   const lowerName = nameOrId.toLowerCase();

@@ -117,7 +117,9 @@ without automatic project awareness.
 
 ### Identity and targeting
 
-Use a target returned by `list`. Native peer IDs are `pi-` plus the first 32
+For a new message, use a target returned by `list`. For a reply, copy the
+[exact address in the incoming message](#sending-messages).
+Native peer IDs are `pi-` plus the first 32
 hexadecimal SHA-256 characters of the native session ID. Reconnecting normally
 reuses that identity. A simultaneous live collision gets a different ID; it never
 merges with or evicts the first connection.
@@ -192,9 +194,9 @@ intercom({ action: "list", device: "laptop", to: "review" });
 intercom({ action: "send", to: "api-fix@laptop", message: "The schema change is merged." });
 ```
 
-A main session can list the main sessions on the owner's other devices and send a
-message to one of them. For a list, `device` is
-one configured device name, or `all` for every configured device. The answer has
+A main session can list other devices' mains and send to several of them in
+parallel. For a list, `device` is one configured device name, or `all` for
+every configured device. The answer has
 one block per device and no session of this device:
 
 ```text
@@ -258,10 +260,8 @@ fails if that ID has left, even if another session has that name or ID prefix.
 The schema change is merged.
 ```
 
-- **Send.** The answer is the receipt of the other device's broker: accepted,
-  delivered or queued (for a parked child), as for a local send. Attachments
-  work as for a local target, and delivery always steers a busy recipient or
-  wakes an idle one.
+- **Send.** The other device's broker returns a receipt. Attachments work as
+  for a local target, and delivery steers a busy recipient or wakes an idle one.
 - **What stays on the device.** Human origin, application guards and reply
   hints never cross a device.
 
@@ -393,15 +393,16 @@ with an empty list and a message with "no Pi session is connected there". No
 listener, service or port is added on any device.
 
 - For a list, the main is named `intercom-list@<origin>`.
-- For a message, the main is named `<sender name>@<origin>`, with the sender's
-  working directory. Native Intercom sends include `nativeSender: true` at the
-  top level of the request. The command keeps that flag on the registered
-  `remote-cli` peer to distinguish native sends from forwards. Its ID is `remote-` and a
-  hash of the origin and the sender's ID, so sequential commands of one sender
-  are the same peer to the recipient. An overlapping command from that sender
-  fails before sending a message; wait for the connected command to finish.
-  Device lists leave these command peers out and include authenticated bridge
-  mailboxes.
+- Each send opens its own broker connection with a unique ID. The recipient
+  sees `<sender name>@<origin>` and the sender's working directory. The
+  delivered `from.id` stays the same across simultaneous sends: `remote-`
+  followed by a hash of the origin and the sender's ID.
+- Native sends set `nativeSender: true` on the request. The recipient replies
+  to `from.originPeer` (`<sender ID>@<origin>`), not the connection ID or
+  `from.id`. Forwards use the [return address](#forward-a-notice-with-a-return-address)
+  instead, if supplied.
+- Device lists omit these temporary connections and include authenticated
+  bridge mailboxes.
 
 For each listed main, these fields leave its device, inside the SSH connection:
 ID, name, cwd, model, project ID, `gitRepo`, `gitBranch`, `workingOn`, status,
@@ -425,9 +426,9 @@ on the receiving device. For example, put this object in `message`:
 Use an unqualified name starting with a letter or digit and containing only
 letters, digits, `.`, `_`, or `-`. The command rejects the send if the name does
 not resolve to a connected [durable bridge mailbox](intercom-bridge.md).
-Pi and Antigravity recipients see `Reply via intercom send to …` and can send a
-new message to that mailbox. The receiving device's command, Pi extension, and
-bridge must support return addresses.
+Recipients see `Reply via intercom send to …` and can send a new message to that
+mailbox. The receiving device's command, Pi extension, and bridge must support
+return addresses.
 
 Without that field, an unmarked send reads `Forwarded by … · no Intercom reply
 address`. Older native senders do not set `nativeSender`; update both ends to
@@ -439,12 +440,18 @@ keep native sender labeling during cross-device sends.
 intercom({ action: "send", to: "reviewer", message: "Check refresh-token rotation." });
 ```
 
+Use one `send` per message. You can send to different peers on the same remote
+device in parallel. Each call has its own receipt or error.
+
+To reply, copy the address after `Reply via intercom send to` into `to`: the
+exact local peer ID or `peerId@device` for a remote sender. External agents
+get a ready-to-use `send` call with that target. Do not substitute the display
+name. A [forwarded notice](#forward-a-notice-with-a-return-address) may give a
+mailbox instead. If it says `no Intercom reply address`, do not reply.
+
 Every Intercom `send` uses **steer** delivery: it wakes a dormant or idle
 recipient or reaches busy work at the next tool boundary. Print-mode recipients
-use the same rule. Inbound native messages display both the sender's name and
-exact peer ID (or `peerId@device` for cross-device sends) in the header so a peer
-that needs to respond can call `intercom({ action: "send", to: "...", message: "..." })`
-directly.
+use the same rule.
 There are no passive, queued, or replace delivery modes anywhere on Intercom;
 broker and bridge handlers ignore unknown legacy JSON fields if an older remote
 peer sends them and deliver every message as immediate steering.
@@ -458,15 +465,19 @@ your turn (or continue independent work); the peer sends its answer back with
 
 `send` is non-blocking. Its response means broker acceptance, not
 recipient journal persistence, model consumption, reply, or task completion. A
-lost transport response can be uncertain; do not blindly replay side effects.
+lost transport response can leave delivery uncertain. Check with the recipient
+before retrying. If a target disappears, use `list` again.
 
 When a local transport send loses its acknowledgement, the tool error retains the
 original `messageId` and reports `deliveryUnknown:true`. It omits `accepted` and
 `delivered` because neither outcome is confirmed. Local validation failures before
 dispatch report `deliveryUnknown:false`, `accepted:false`, and `delivered:false`.
 Neither path retries the message automatically. Cancelling while choosing the
-target or confirming a send leaves it unsent. Use plain text without ANSI escapes;
-give each attachment a nonempty name and omit `language` when unknown.
+target or confirming a send leaves it unsent.
+
+Keep messages self-contained. Leave out secrets and unrelated private context.
+Use plain text without ANSI escapes; give each attachment a nonempty name and
+omit `language` when unknown.
 
 Messages accepted for a parked child remain queued until it returns. If its
 owner reports a failed wake, inspect the child's run for its last recorded wake

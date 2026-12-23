@@ -23,21 +23,21 @@ Open `/agents` to watch the review. You’ll get the result in your main session
 
 - **Continue a task.** Ask Pi to send checkout-review a follow-up. It can steer an active child, continue a saved conversation, or stop a run. Only main sessions can delegate.
 - **Watch without interrupting.** Open `/agents` for a live split workbench with filter tabs (`Active`, `Attention`, `All` via `Shift+Tab` or `1`/`2`/`3`), `/` live search, `[` / `]` or `←` / `→` in-place child switching, `a` to jump to attention runs, `z` to zoom, `Ctrl+T` to toggle thinking, and `i` / `Ctrl+P` for an inline Details drawer. Click a running child in fullscreen mode or use `/agents <run-id>` to revisit a saved run; `Enter` or `Ctrl+O` expands a card.
-- **Send a message.** Ask Pi to list connected sessions and send one a question. Sending wakes an idle peer. Asking for its last reply does not.
+- **Send a message.** Ask Pi to list connected sessions and send questions to several at once, even on the same remote device. Intercom shows the exact address for replies. Sending wakes an idle peer. Reading a local peer’s last reply does not.
 - **Add review checkpoints.** Use `/overseer on` for the current branch or `/overseer global on` for new sessions only. Overseer reviews child diffs, high-impact shell commands, and delegation calls against your instructions and standing rules. When Pi identifies quoted replies, Overseer keeps each answer with its quotation. Only your own words count as instructions. All child completions, escalations, and Overseer notes (blocking and non-blocking) are delivered as steering messages; non-blocking heads-ups steer the parent without pausing the child. Blocking findings can pause a child or stop a command. Reviews use additional model calls. See [Overseer mode](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md#overseer-mode).
 
 ## Compatibility and limits
 
 Apple Silicon macOS, Linux, and Android/Termux are supported. Windows support is best-effort; please report issues or send a PR. Intercom requires Unix user IDs and Unix sockets, so it won’t run on native Windows. Other devices need [remote messaging setup](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom.md#main-sessions-on-other-devices).
 
-Children use Pi’s tools and your machine’s permissions. Read-only mode disables file-editing tools but doesn’t sandbox shell commands. Don’t install the separate `pi-intercom` package alongside this one: both register the same tool and skill.
+Children use Pi’s tools and your machine’s permissions. Read-only mode disables file-editing tools but doesn’t sandbox shell commands. Don’t install the separate `pi-intercom` package alongside this one: both register the `intercom` tool.
 
 ## More docs
 
 - [Delegation, controls, and saved runs](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md)
 - [Intercom, external agents, and the Node client](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom.md) · [Remote bridge](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom-bridge.md)
 - [Development](https://github.com/fitchmultz/pi-subagents/blob/main/docs/development.md) · [Upgrades](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md#installation-and-upgrade)
-- **For AI agents:** see [AGENTS.md](https://github.com/fitchmultz/pi-subagents/blob/main/AGENTS.md) for the architecture map, invariants, and verification commands. Installed skills: [pi-subagents](https://github.com/fitchmultz/pi-subagents/blob/main/skills/pi-subagents/SKILL.md) and [pi-intercom](https://github.com/fitchmultz/pi-subagents/blob/main/skills/pi-intercom/SKILL.md).
+- **For AI agents:** see [AGENTS.md](https://github.com/fitchmultz/pi-subagents/blob/main/AGENTS.md) for the architecture map, invariants, and verification commands. The [pi-subagents skill](https://github.com/fitchmultz/pi-subagents/blob/main/skills/pi-subagents/SKILL.md) covers delegation. Messaging guidance is built into the `intercom` tool.
 
 ## License
 

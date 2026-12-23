@@ -2,6 +2,7 @@ import { errorMessage } from "../../shared/unknown.ts";
 import { safeLabel } from "../validation.ts";
 import { contentProblem, isMessage, type Message, type SendOptions } from "../types.ts";
 import { validateIntercomMessageSize } from "./framing.ts";
+import type { BrokerTarget } from "./targets.ts";
 
 export class SendError extends Error {
   readonly outcome: {
@@ -14,17 +15,17 @@ export class SendError extends Error {
   }
 }
 
-interface SendPacket {
+interface SendPacket extends BrokerTarget {
   readonly type: "send";
-  readonly to: string;
   readonly message: Message;
 }
 
-export function sendPacket(input: {
-  readonly to: string;
-  readonly messageId: string;
-  readonly options: SendOptions;
-}): SendPacket {
+export function sendPacket(
+  input: BrokerTarget & {
+    readonly messageId: string;
+    readonly options: SendOptions;
+  },
+): SendPacket {
   const { to, messageId, options } = input;
   try {
     const content = { text: options.text, attachments: options.attachments };
@@ -46,6 +47,7 @@ export function sendPacket(input: {
     const packet: SendPacket = {
       type: "send",
       to,
+      ...(input.exact ? { exact: true } : {}),
       message,
     };
     const invalid = validateIntercomMessageSize(packet);

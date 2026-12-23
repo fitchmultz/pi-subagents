@@ -476,6 +476,9 @@ for topology, target resolution, native replay, and delivery distinctions.
 Native mains see [active project leads](intercom.md#active-project-leads)
 automatically. Coordination still uses ordinary Intercom messages.
 
+Use one [`send`](intercom.md#sending-messages) per message. Sends can run in
+parallel, even to different peers on the same remote device. Reply to the
+exact address in the incoming message, not the display name.
 `send` uses local visibility rules for `name@this-device`, without SSH.
 Device discovery includes bridge mailboxes. For an automated forward, use the
 [verified `returnAddress` field](intercom.md#forward-a-notice-with-a-return-address)

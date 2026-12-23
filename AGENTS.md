@@ -2,7 +2,7 @@
 
 ## Overview
 
-The npm package `@fitchmultz/pi-subagents` loads `dist/index.js` and two skills. Official Pi and Fitch Pi ≥1.9.0 own session execution and journals; this extension owns child coordination, observation, and Intercom.
+The npm package `@fitchmultz/pi-subagents` loads `dist/index.js` and the `pi-subagents` skill. Official Pi and Fitch Pi ≥1.9.0 own session execution and journals; this extension owns child coordination, observation, and Intercom.
 
 - Actively test Apple Silicon macOS and Linux, and qualify native Android/Termux separately. Windows (`win32`) support is best-effort, without Windows CI or VM testing. If you encounter a Windows issue, please file an issue or open a PR.
 
@@ -16,7 +16,7 @@ The npm package `@fitchmultz/pi-subagents` loads `dist/index.js` and two skills.
 ## Documentation map
 
 - Human: [README.md](README.md) for installation and first use. `docs/reference.md` covers lifecycle and Overseer; `docs/intercom.md` and `docs/intercom-bridge.md` cover messaging and migration.
-- Agent (runtime): `skills/pi-subagents/SKILL.md` and `skills/pi-intercom/SKILL.md`.
+- Agent (runtime): `skills/pi-subagents/SKILL.md` for delegation and `src/agent/tool-help.ts` for shared Pi and MCP tool descriptions.
 - Agent (contributor/explorer): `docs/development.md` and `docs/quality-exceptions.md` for qualification and policy.
 
 ## Invariants and gotchas

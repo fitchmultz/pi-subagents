@@ -19,7 +19,7 @@ export interface PendingInboundBatch {
 
 export class InboundQueue {
   private readonly items: QueuedInbound[] = [];
-  private readonly seenIds = new Set<string>();
+  private readonly seen = new Map<string, string | undefined>();
   private outstanding = 0;
 
   get hasPending(): boolean {
@@ -30,29 +30,34 @@ export class InboundQueue {
     return this.items.length;
   }
 
-  remember(messageId: string): boolean {
-    if (this.seenIds.has(messageId)) {
+  isReply(address: string): boolean {
+    const normalized = address.toLowerCase();
+    return this.seen.values().some((target) => target === normalized);
+  }
+
+  remember(messageId: string, replyAddress?: string): boolean {
+    if (this.seen.has(messageId)) {
       return false;
     }
-    this.seenIds.add(messageId);
-    if (this.seenIds.size > MAX_SEEN_IDS) {
-      const oldest = this.seenIds.values().next().value;
+    this.seen.set(messageId, replyAddress?.toLowerCase());
+    if (this.seen.size > MAX_SEEN_IDS) {
+      const oldest = this.seen.keys().next().value;
       if (oldest !== undefined) {
-        this.seenIds.delete(oldest);
+        this.seen.delete(oldest);
       }
     }
     return true;
   }
 
   forget(messageId: string): void {
-    this.seenIds.delete(messageId);
+    this.seen.delete(messageId);
   }
 
   enqueue(id: string, text: string, callbacks?: InboundQueueCallbacks): void {
     if (this.items.length >= MAX_QUEUED_INBOUND) {
       const evicted = this.items.shift();
       if (evicted !== undefined) {
-        this.seenIds.delete(evicted.id);
+        this.seen.delete(evicted.id);
         evicted.onEvict?.();
       }
     }
@@ -93,7 +98,7 @@ export class InboundQueue {
         while (this.items.length > MAX_QUEUED_INBOUND) {
           const evicted = this.items.shift();
           if (evicted !== undefined) {
-            this.seenIds.delete(evicted.id);
+            this.seen.delete(evicted.id);
             evicted.onEvict?.();
           }
         }
@@ -104,7 +109,7 @@ export class InboundQueue {
   clear(): void {
     const remaining = this.items.splice(0, this.items.length);
     for (const item of remaining) {
-      this.seenIds.delete(item.id);
+      this.seen.delete(item.id);
       item.onEvict?.();
     }
   }

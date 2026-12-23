@@ -119,11 +119,8 @@ async function verifyBundledResources(
     { ...options, input: `${JSON.stringify({ id: "commands", type: "get_commands" })}\n` },
   );
   const commands = registeredCommands(commandResponse(output));
-  for (const name of ["skill:pi-intercom", "skill:pi-subagents"]) {
-    if (!commands.includes(name)) {
-      throw new Error(`bundled Pi resources did not register ${name}:\n${output}`);
-    }
-  }
+  assert.ok(commands.includes("skill:pi-subagents"), `missing skill:pi-subagents:\n${output}`);
+  assert.ok(!commands.includes("skill:pi-intercom"), "retired skill:pi-intercom is still exposed");
   /** @type {unknown} */ const tools = JSON.parse(readFileSync(marker, "utf8"));
   assert.ok(isUnknownArray(tools));
   for (const name of ["delegate", "agent_runs", "intercom"]) {

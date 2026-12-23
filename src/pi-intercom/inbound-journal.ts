@@ -8,7 +8,13 @@ import {
   type InboundMessageEntry,
   type PendingInboundMessage,
 } from "./runtime-types.ts";
-import { checkpointMessageId, isInboundCheckpoint, publicationMetadata } from "./inbound-record.ts";
+import {
+  checkpointMessageId,
+  isInboundCheckpoint,
+  publicationMetadata,
+  readInboundEntry,
+  replyAddress,
+} from "./inbound-record.ts";
 import {
   isReceiptQuery,
   type NativeReceipt,
@@ -32,7 +38,7 @@ type ActiveMessageState =
 
 export class InboundJournal {
   private readonly active = new Map<string, ActiveMessageState>();
-  private readonly retired = new Set<string>();
+  private readonly retired = new Map<string, string | undefined>();
   private reconciledLeaf: string | null = null;
   private readonly pi: ExtensionAPI;
   private readonly lifecycle: Lifecycle;
@@ -152,9 +158,23 @@ export class InboundJournal {
       this.pi.appendEntry(INBOUND_CHECKPOINT_TYPE, { sessionId, ...update });
     }
   }
-  consume(id: string): void {
+  consume(id: string, entry: InboundMessageEntry | undefined = this.get(id)): void {
     this.active.delete(id);
-    this.retired.add(id);
+    this.retired.set(id, entry ? replyAddress(entry.from)?.toLowerCase() : this.retired.get(id));
+  }
+  /** Only an address received on this branch proves that a name or prefix is a reply. */
+  isReply(ctx: ExtensionContext, address: string): boolean {
+    const normalized = address.toLowerCase();
+    if (!this.retired.values().some((target) => target === normalized)) {
+      return false;
+    }
+    return getDeferredBranch(ctx.sessionManager).some((item) => {
+      if (item.type !== "custom_message" || item.customType !== "intercom_message") {
+        return false;
+      }
+      const entry = readInboundEntry(item);
+      return entry !== undefined && replyAddress(entry.from)?.toLowerCase() === normalized;
+    });
   }
   clearNative(): void {
     for (const [id, state] of this.active) {
@@ -254,7 +274,7 @@ export class InboundJournal {
     if (item.type === "custom_message") {
       const id = inboundIdFromCustomMessage(item);
       if (id !== undefined) {
-        this.consume(id);
+        this.consume(id, readInboundEntry(item));
       }
     } else if (item.type === "custom" && item.customType === INBOUND_CHECKPOINT_TYPE) {
       this.restoreCheckpoint(item.data);

@@ -1,11 +1,7 @@
 import * as fs from "node:fs";
 import { basename } from "node:path";
 import type { Completion } from "../../agent/notifications.ts";
-import {
-  formatMessageBody,
-  formatForwardedNoticeHeader,
-  normalizeLine,
-} from "../message-format.ts";
+import { formatInboundHeader, formatMessageBody, normalizeLine } from "../message-format.ts";
 import type { LastMessageResult, Message, SessionInfo } from "../types.ts";
 import { isRecord } from "../validation.ts";
 import type { HarnessKind } from "./types.ts";
@@ -32,22 +28,8 @@ export function defaultExternalPeerName(harness: HarnessKind, cwd: string): stri
   return `${harness}-${base}`.slice(0, MAX_EXTERNAL_PEER_NAME_LENGTH);
 }
 
-export function formatExternalInboundMessage(
-  from: SessionInfo,
-  message: Message,
-  options: { readonly replyTarget?: string | undefined } = {},
-): string {
-  const body = formatMessageBody(message);
-  const forwarded = formatForwardedNoticeHeader(from, message);
-  if (forwarded !== undefined) {
-    return `${forwarded}\n\n${body}`;
-  }
-  const sender = from.name !== undefined && from.name !== "" ? from.name : from.id;
-  const target = options.replyTarget ?? from.id;
-  const command = `intercom(${JSON.stringify({ action: "send", to: target, message: "..." })})`;
-  const replyLine = `\n\nTo respond (if needed), call the intercom MCP tool: ${command} (do not send acknowledgements: a send wakes an idle peer).`;
-  const header = `**Intercom message from ${sender}** (peer: ${from.id}, cwd: ${from.cwd})${replyLine}`;
-  return `${header}\n\n${body}`;
+export function formatExternalInboundMessage(from: SessionInfo, message: Message): string {
+  return `${formatInboundHeader(from, message, "mcp")}\n\n${formatMessageBody(message)}`;
 }
 
 export function formatExternalInboundTitle(from: SessionInfo): string {
