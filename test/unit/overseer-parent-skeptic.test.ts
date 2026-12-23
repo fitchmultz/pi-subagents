@@ -101,7 +101,7 @@ function fakeAssistant(
 
 function makeRegistry(
   models: readonly Model<Api>[],
-  responder: (model: Model<Api>, prompt: string) => Promise<AssistantMessage>,
+  responder: (model: Model<Api>, prompt: string, systemPrompt: string) => Promise<AssistantMessage>,
 ): SkepticModelRegistry {
   return {
     getAvailable: () => models,
@@ -109,7 +109,7 @@ function makeRegistry(
     streamSimple: (model, context) => {
       const first = context.messages[0];
       const prompt = typeof first?.content === "string" ? first.content : "";
-      const promise = responder(model, prompt);
+      const promise = responder(model, prompt, context.systemPrompt ?? "");
       return { result: () => promise };
     },
   };
@@ -137,12 +137,12 @@ function reviewPush(
   });
 }
 
-async function evidencePrompt(
+async function evidenceRequest(
   t: TestContext,
   manager: SessionManager,
   command: string,
   contextWindow = 200_000,
-): Promise<string> {
+) {
   const root = manager.getCwd();
   const native = await createNativeSessionFixture({
     cwd: root,
@@ -153,11 +153,11 @@ async function evidencePrompt(
     },
   });
   t.after(native.dispose);
-  let seen = "";
+  let seen = { prompt: "", systemPrompt: "" };
   const registry = makeRegistry(
     [{ ...makeModel("cloudflare-ai-gateway", "claude-haiku-5-5"), contextWindow }],
-    async (_model, prompt) => {
-      seen = prompt;
+    async (_model, prompt, systemPrompt) => {
+      seen = { prompt, systemPrompt };
       return fakeAssistant([{ type: "text", text: '{"action":"ok","findings":[]}' }]);
     },
   );
@@ -168,8 +168,12 @@ async function evidencePrompt(
     { type: "tool_call", toolCallId: "proposed-merge", toolName: "bash", input: { command } },
     native.context,
   );
-  assert.notEqual(seen, "");
+  assert.notEqual(seen.prompt, "");
   return seen;
+}
+
+async function evidencePrompt(...args: Parameters<typeof evidenceRequest>): Promise<string> {
+  return (await evidenceRequest(...args)).prompt;
 }
 
 async function siblingGates(t: TestContext, owner: string) {
@@ -1843,6 +1847,12 @@ nodeDescribe("parent reviewer verification evidence", () => {
         timestamp: 1,
       });
       appendEvidenceTool(manager, "bash", { command: "gh pr checks 7" }, "OLDER GREEN CHECK");
+      const command = "gh pr merge 7 --squash";
+      const baseline = await evidenceRequest(t, manager, command);
+      assert.match(baseline.prompt, /OLDER GREEN CHECK/u);
+      // At two characters per token, fit the older check plus only part of the longer failure.
+      const baselineChars = baseline.systemPrompt.length + baseline.prompt.length;
+      const contextWindow = Math.ceil((baselineChars + 256) / 2);
       appendEvidenceTool(
         manager,
         "bash",
@@ -1850,8 +1860,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
         `NEWEST REVIEW FAILED\n${"failure details\n".repeat(200)}`,
         { isError: true },
       );
-      // Leave room for a partial check result after the system prompt and owner policy.
-      const prompt = await evidencePrompt(t, manager, "gh pr merge 7 --squash", 3_750);
+      const prompt = await evidencePrompt(t, manager, command, contextWindow);
       assert.match(prompt, /NEWEST REVIEW FAILED.*\n\[…\]\n.*failure details/su);
       assert.doesNotMatch(prompt, /OLDER GREEN CHECK/u);
     },
