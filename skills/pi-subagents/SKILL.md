@@ -143,6 +143,7 @@ Only permanent auth or model errors demote an `auto` reviewer for the child run 
 Delegate parallel work normally. `delegate`, `agent_runs continue` with a `prompt`, and
 `intercom send` don't wait for review. A blocking conflict with owner chat, completed
 `ask_question` answers, or binding `AGENTS.md` rules immediately steers the parent.
+User experience findings can also steer the parent based on the coordination message alone.
 Examples aren't rules. Both blocking conflicts and non-blocking parent-action heads-ups are
 always delivered as steering messages (waking an idle parent or steering a busy parent at its
 next tool boundary); non-blocking heads-ups do not pause the child.
