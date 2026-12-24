@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.180 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- chore: adopt stable tsrs and refresh dependency and CI pins (#668) ([874d8e6](https://github.com/fitchmultz/pi-subagents/commit/874d8e60c87705870d3f287a2e9dfd07b6825ad2))
+
+### What's Changed
+
+- chore: adopt stable tsrs and refresh dependency and CI pins by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/668
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.179...v0.52.180
+
 ## 0.52.179 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->
