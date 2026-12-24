@@ -2,9 +2,23 @@
 
 ## [Unreleased]
 
+## 0.52.177 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
 - Show children their active siblings, task labels and claims so they can coordinate directly. (PSA-290)
 - Show active Pi mains working on the same hosted repository or explicitly related work across projects and configured devices, without waiting for remote lookups or waking idle sessions. (PSA-290)
 - Keep child reports available individually as they finish. Pi mains can list outstanding reports with `agent_runs` and mark them handled. Posthorse can carry their references across rollovers. (PSA-290)
+
+<!-- npm-release:unreleased:end -->
+
+- Show related work and keep child reports actionable across rollovers (PSA-290) (#665) ([a092080](https://github.com/fitchmultz/pi-subagents/commit/a0920800320e885207282e69a5ad82e617dbf020))
+
+### What's Changed
+
+- Show related work and keep child reports actionable across rollovers (PSA-290) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/665
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.176...v0.52.177
 
 ## 0.52.176 - 2026-12-24
 
