@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.178 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
 - Show already-active siblings on a child's first request even when Intercom is still registering the child. (PSA-290)
+
+<!-- npm-release:unreleased:end -->
+
+- Join in-flight Intercom registration before looking up siblings (#666) ([4c9a4ba](https://github.com/fitchmultz/pi-subagents/commit/4c9a4ba255f50de9bc8a4da90ee5bda005f2bc83))
+
+### What's Changed
+
+- Show active siblings on the first request during registration (PSA-290) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/666
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.177...v0.52.178
 
 ## 0.52.177 - 2026-12-24
 
