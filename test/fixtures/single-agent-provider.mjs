@@ -231,7 +231,8 @@ export default async function fixture(
   if (packageDir === undefined) {
     throw new Error("PI_PACKAGE_DIR is required");
   }
-  const { fauxProvider, fauxAssistantMessage, getCurrentTools } = await loadNativeAI(packageDir);
+  const { contentText, fauxProvider, fauxAssistantMessage, getCurrentTools } =
+    await loadNativeAI(packageDir);
   const root = process.env.SINGLE_AGENT_TEST_ROOT;
   if (root === undefined) {
     throw new Error("SINGLE_AGENT_TEST_ROOT is required");
@@ -402,17 +403,30 @@ export default async function fixture(
       await holdUntilReleased("usage", ctx.signal);
     }
   });
+  // Pi projects custom messages as user messages. Identify sibling cues before
+  // projection, but read the prompt (including real job wakes) from the request.
+  /** @type {Map<number, string>} */
+  const siblingCues = new Map();
+  pi.on("context", ({ messages }) => {
+    siblingCues.clear();
+    for (const message of messages) {
+      if (message.role === "custom" && message.customType === "intercom-siblings") {
+        siblingCues.set(message.timestamp, contentText(message.content, ""));
+      }
+    }
+  });
   const respond = async (
     /** @type {import("@earendil-works/pi-ai").TranscriptContext} */ context,
     /** @type {import("@earendil-works/pi-ai").SimpleStreamOptions | undefined} */ options,
     /** @type {import("@earendil-works/pi-ai").FauxProviderState} */ _state,
     /** @type {import("@earendil-works/pi-ai").Model<string>} */ model,
   ) => {
-    const user = context.messages.findLast((message) => message.role === "user");
-    const prompt =
-      typeof user?.content === "string"
-        ? user.content
-        : user?.content.map((block) => (block.type === "text" ? block.text : "")).join("");
+    const user = context.messages.findLast(
+      (message) =>
+        message.role === "user" &&
+        siblingCues.get(message.timestamp) !== contentText(message.content, ""),
+    );
+    const prompt = user?.role === "user" ? contentText(user.content, "") : undefined;
     await publishRequest(
       {
         pid: process.pid,
