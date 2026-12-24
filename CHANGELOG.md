@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Retire `/skill:pi-subagents`. `agent_runs` now explains which IDs to use and what to check before continuing an interrupted run in Pi and MCP. (PSA-289)
+
 ## 0.52.175 - 2026-12-23
 
 <!-- npm-release:unreleased:start -->

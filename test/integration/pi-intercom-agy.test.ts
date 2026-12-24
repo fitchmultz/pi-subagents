@@ -301,10 +301,11 @@ function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void 
 
   const runsTool = record(byName.get("agent_runs"));
   const runsWire = record(runsTool.inputSchema);
-  assert.deepEqual(
-    Object.keys(record(runsWire.properties)).sort(),
-    Object.keys(runsSchema.properties).sort(),
-  );
+  const runsProps = record(runsWire.properties);
+  assert.deepEqual(Object.keys(runsProps).sort(), Object.keys(runsSchema.properties).sort());
+  const runIdHint = "Run UUID or unique 8+ hex prefix from list; never the display name.";
+  assert.equal(record(runsSchema.properties.id).description, runIdHint);
+  assert.equal(record(runsProps.id).description, runIdHint);
   assert.deepEqual(runsWire.required, runsSchema.required);
   assert.equal(runsWire.additionalProperties, false);
 }

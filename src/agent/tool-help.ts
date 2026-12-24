@@ -11,6 +11,7 @@ export const childToolHelp = {
   assignment: "Full assignment: goal, constraints, non-goals, stop boundary.",
   persistent: "GPT-6.3 Astra only; excludes thinking. Never inherited.",
   readOnly: "Disable editing tools; notes list/read/search only. Shell can still write.",
+  runId: "Run UUID or unique 8+ hex prefix from list; never the display name.",
   prompt: "Continue: omit only to approve a checkpoint.",
   checkpointId: "Active pause ID. Without it, guidance queues behind the pause.",
   cwd: "Resume directory.",

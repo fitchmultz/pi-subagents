@@ -45,7 +45,7 @@ export type DelegateInput = Static<typeof delegateSchema>;
 export const runsSchema = Type.Object(
   {
     action: StringEnum(["list", "inspect", "continue", "stop"] as const),
-    id: Type.Optional(Type.String()),
+    id: Type.Optional(Type.String({ description: childToolHelp.runId })),
     prompt: Type.Optional(
       Type.String({
         minLength: 1,
