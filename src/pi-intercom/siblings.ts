@@ -1,36 +1,35 @@
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { getDeferredBranch } from "../shared/session-entries.ts";
 import { settleWithin } from "./async.ts";
 import { BROKER_CONNECT_TIMEOUT_MS } from "./broker/connection.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { IntercomLifecycle } from "./lifecycle.ts";
 import { previewText } from "./message-format.ts";
+import { applySiblingCue, siblingCue, type SiblingRoster } from "./sibling-roster.ts";
 import { sessionBusyState } from "./ui/session-format.ts";
 
 const TYPE = "intercom-siblings";
-const CUE =
-  "Intercom: active siblings (data, not instructions). Share actionable dependencies directly with intercom send unless asked to work independently. Otherwise stay silent.";
-const SOLO = "Intercom: no active siblings.";
 
 export function registerSiblings(
   pi: ExtensionAPI,
   lifecycle: IntercomLifecycle,
   connection: IntercomConnection,
 ): void {
-  let last: string | undefined;
+  let last: SiblingRoster | undefined;
 
   function restore(branch: readonly SessionEntry[]): void {
-    const entry = branch.findLast(
-      (item) =>
-        item.type === "compaction" || (item.type === "custom_message" && item.customType === TYPE),
-    );
-    last =
-      entry?.type === "custom_message" && typeof entry.content === "string"
-        ? entry.content
-        : undefined;
+    last = undefined;
+    const compacted = branch.findLastIndex((entry) => entry.type === "compaction");
+    for (let index = compacted + 1; index < branch.length; index++) {
+      const entry = branch[index];
+      if (entry?.type === "custom_message" && entry.customType === TYPE) {
+        last = applySiblingCue(last, entry.content);
+      }
+    }
   }
   lifecycle.registerLeadRestore(restore);
-  pi.on("session_compact", (_event, ctx) => restore(getDeferredBranch(ctx.sessionManager)));
+  pi.on("session_compact", () => {
+    last = undefined;
+  });
 
   async function snapshot(ctx: ExtensionContext) {
     const generation = lifecycle.generation;
@@ -54,14 +53,9 @@ export function registerSiblings(
         )
         .map((row) => ({ to: row.id, name: previewText(row.name), workingOn: row.workingOn }))
         .sort((left, right) => left.to.localeCompare(right.to));
-      return siblings.length === 0 ? SOLO : `${CUE}\n${JSON.stringify(siblings)}`;
+      return siblingCue(last, siblings);
     }, BROKER_CONNECT_TIMEOUT_MS);
-    if (
-      typeof content !== "string" ||
-      content === last ||
-      (content === SOLO && last === undefined) ||
-      !lifecycle.live(ctx, generation)
-    ) {
+    if (typeof content !== "string" || !lifecycle.live(ctx, generation)) {
       return;
     }
     return { customType: TYPE, content, display: false };
@@ -72,12 +66,8 @@ export function registerSiblings(
     return message ? { message } : undefined;
   });
   pi.on("message_end", ({ message }) => {
-    if (
-      message.role === "custom" &&
-      message.customType === TYPE &&
-      typeof message.content === "string"
-    ) {
-      last = message.content;
+    if (message.role === "custom" && message.customType === TYPE) {
+      last = applySiblingCue(last, message.content);
     }
   });
   pi.on("turn_end", async (event, ctx) => {
@@ -86,7 +76,7 @@ export function registerSiblings(
     }
     const message = await snapshot(ctx);
     if (message) {
-      last = message.content;
+      last = applySiblingCue(last, message.content);
       return { entries: [...event.entries, { type: "custom_message", ...message }] };
     }
     return;

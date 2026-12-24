@@ -11,7 +11,9 @@ export const intercomSchema = Type.Object(
       }),
     ),
     children: Type.Optional(Type.Boolean({ description: "list: print child rows" })),
-    device: Type.Optional(Type.String({ description: "list: remote alias or all" })),
+    device: Type.Optional(
+      Type.String({ description: "list: remote alias or all; omit scope and children" }),
+    ),
     to: Type.Optional(
       Type.String({ minLength: 1, description: "send/last: target; list: filter" }),
     ),
