@@ -123,9 +123,10 @@ claim alone doesn't. Children, adapters and mailboxes aren't lead candidates.
   matching hosted Git `origin` repositories over SSH and HTTPS, a shared
   ticket like `Fix MOB-421`, a GitHub issue or PR like `owner/repo#52` or its URL,
   or an explicit reference like `depends on owner/repo`. The signals come
-  from the current request, branch and claim. Ticket IDs need work context,
-  such as a task link or a leading ID on a claim or branch. Matching folder
-  names or ordinary file paths don't count.
+  from the current request, branch and claim. A leading ID on a branch or
+  claim needs an explicit ticket reference from the other main, such as a
+  task link or `Fix MOB-421`. Two leading hints alone don't count, nor do
+  matching folder names or ordinary file paths.
 
 The local broker shares one background SSH lookup per configured device
 across active mains. Each lookup reads only that device's own active leads:

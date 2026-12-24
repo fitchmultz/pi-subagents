@@ -978,7 +978,7 @@ nodeTest(
     const branch = await make("branch-lead", "https://github.com/demo/web", "feat/ABC-34-work");
     const dependency = await make("dependency-lead", "ssh://git@github.com/demo/service.git");
     const pr = await make("pr-lead", "https://github.com/demo/cli");
-    const other = await make("unrelated-lead", "https://github.com/other/core");
+    const other = await make("unrelated-lead", "https://github.com/other/core", "feat/UTF-8-files");
     const here = await make("here-lead", "https://user:private-token@github.com/Demo/Core.git");
     const peers = [clone, issue, dependency, pr, branch, other];
     const finish = gate(t);
@@ -991,6 +991,7 @@ nodeTest(
       ]);
     }
     await executeIntercom(issue, { action: "claim", message: "MOB-421 mobile release" });
+    await executeIntercom(here, { action: "claim", message: "UTF-8 normalization" });
     const runs = peers.map((peer) =>
       peer.session.prompt(
         `Private-brief: update README.md. Keep UTF-8 and ISO-8601. ${peer === pr ? "Review https://github.com/demo/lib/pull/52" : "See https://github.com/demo/handbook/blob/main/docs.md"}`,

@@ -5,6 +5,8 @@ import { isRecord, isUnknownArray, optionalProjectId } from "./validation.ts";
 export interface LeadSignals {
   readonly repo?: string | undefined;
   readonly refs: readonly string[];
+  /** Leading branch or claim tokens need an explicit reference from the other main. */
+  readonly hints?: readonly string[] | undefined;
   readonly dependencies: readonly string[];
 }
 
@@ -36,11 +38,11 @@ export function originKey(origin: string): string | undefined {
 
 /** A technical term can have the same spelling as a ticket. Require work context. */
 function ticketContext(before: string, after: string, presence: boolean): boolean {
-  if (presence && /(?:^|\n)(?:[\w.-]+\/)*$/u.test(before)) {
-    return true;
-  }
   if (/\b(?:issues?|tasks?|ticket|story|work item)(?:\/|:?\s+)[`[]?$/iu.test(before)) {
     return true;
+  }
+  if (presence && /(?:^|\n)\s*$/u.test(before)) {
+    return after.startsWith(":");
   }
   return (
     (/\b(?:fix|implement|continue|review|resolve|ship|work on)\s+`?$/iu.test(before) ||
@@ -49,16 +51,24 @@ function ticketContext(before: string, after: string, presence: boolean): boolea
   );
 }
 
-export function workReferences(text: string, presence = false): LeadSignals {
+function ticketReferences(text: string, presence: boolean) {
   const refs = new Set<string>();
-  const dependencies = new Set<string>();
+  const hints = new Set<string>();
   for (const match of text.matchAll(/\b[A-Z][A-Z0-9]+-[1-9]\d*\b/gu)) {
     const before = text.slice(0, match.index);
     const after = text.slice(match.index + match[0].length);
     if (ticketContext(before, after, presence)) {
       refs.add(key(match[0]));
+    } else if (presence && /(?:^|\n)(?:[\w.-]+\/)*$/u.test(before)) {
+      hints.add(key(match[0]));
     }
   }
+  return { refs, hints };
+}
+
+export function workReferences(text: string, presence = false): LeadSignals {
+  const { refs, hints } = ticketReferences(text, presence);
+  const dependencies = new Set<string>();
   // Do not infer dependencies from bare path-shaped tokens such as src/client.
   for (const match of text.matchAll(
     /(?:\bgithub\.com\/|\b(?:depends on|dependency:|repo(?:sitory)?:?)\s+`?|(?<![\w./-])(?=[\w.-]+\/[\w.-]+#\d+))([\w.-]+\/[\w.-]+)(?:(?:#|\/(?:issues|pull)\/)(\d+))?/giu,
@@ -73,7 +83,11 @@ export function workReferences(text: string, presence = false): LeadSignals {
       refs.add(key(`${repo}#${match[2]}`));
     }
   }
-  return { refs: [...refs], dependencies: [...dependencies] };
+  return {
+    refs: [...refs],
+    hints: hints.size > 0 ? [...hints] : undefined,
+    dependencies: [...dependencies],
+  };
 }
 
 function fingerprints(value: unknown): boolean {
@@ -87,6 +101,7 @@ export function isLeadSignals(value: unknown): value is LeadSignals {
     isRecord(value) &&
     optionalProjectId(value.repo) &&
     fingerprints(value.refs) &&
+    (value.hints === undefined || fingerprints(value.hints)) &&
     fingerprints(value.dependencies)
   );
 }
@@ -101,5 +116,8 @@ export function overlap(a: LeadSignals, b: LeadSignals): string | undefined {
   ) {
     return "repository reference";
   }
-  return a.refs.some((ref) => b.refs.includes(ref)) ? "shared work reference" : undefined;
+  const shared =
+    a.refs.some((ref) => b.refs.includes(ref) || b.hints?.includes(ref) === true) ||
+    b.refs.some((ref) => a.hints?.includes(ref) === true);
+  return shared ? "shared work reference" : undefined;
 }

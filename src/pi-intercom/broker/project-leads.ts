@@ -33,9 +33,12 @@ function signals(info: SessionInfo, request?: LeadSignals): LeadSignals | undefi
   const extra = workReferences(`${info.gitBranch ?? ""}\n${info.workingOn ?? ""}`, true);
   const refs = [...request.refs, ...extra.refs];
   const dependencies = [...request.dependencies, ...extra.dependencies];
-  return request.repo === undefined && refs.length === 0 && dependencies.length === 0
+  return request.repo === undefined &&
+    refs.length === 0 &&
+    dependencies.length === 0 &&
+    !extra.hints
     ? undefined
-    : { repo: request.repo, refs, dependencies };
+    : { repo: request.repo, refs, dependencies, hints: extra.hints };
 }
 
 function match(a: ParkablePeer, b: ParkablePeer): string | undefined {
