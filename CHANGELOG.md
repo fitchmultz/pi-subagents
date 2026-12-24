@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## 0.52.182 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
+- When an important user flow changes and the outcome is still unverified, Overseer prompts the main agent to have a fresh child try it end to end.
+
+<!-- npm-release:unreleased:end -->
+
+- Give important user flows an independent check when the outcome is unproven (#670) ([9b1a335](https://github.com/fitchmultz/pi-subagents/commit/9b1a335c3836693148340be997ff2da3c57a627f))
+
+### What's Changed
+
+- Give important user flows an independent check when the outcome is unproven by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/670
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.181...v0.52.182
+
 ## 0.52.181 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->
