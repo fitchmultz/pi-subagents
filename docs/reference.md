@@ -855,10 +855,11 @@ required PR checks passed on that head, unless the owner has placed a hold. With
 completed watcher, the reviewer uses spare space to show more of the newest direct check,
 including results nested in `codemode` output.
 
-On Fitch Pi, a completion or `output.log` read can recover a verdict even after the watcher
-start was compacted. Overseer verifies the launch receipt or the session's own background
-job record, including `watch-pr.mjs` and `watch-run.mjs` wrapped in a shell, `env`, or
-`timeout`. The log's last write determines freshness, not a reread or delayed notification.
+Overseer recognizes the `watch-pr` and `watch-run` commands as well as their `.mjs`
+scripts, including calls wrapped in a shell, `env`, or `timeout`. On Fitch Pi, a completion
+or `output.log` read can recover a verdict even after the watcher start was compacted.
+Overseer verifies the launch receipt or the session's own background job record.
+The log's last write determines freshness, not a reread or delayed notification.
 A process exit alone doesn't prove checks passed or identify the commit checked.
 
 ### Child review

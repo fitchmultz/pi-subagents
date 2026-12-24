@@ -695,6 +695,13 @@ nodeDescribe("parent reviewer verification evidence", () => {
         "npm test",
         "echo 'node watch-pr.mjs'",
         "node other.mjs watch-pr.mjs",
+        "echo watch-pr 7",
+        "node watch-pr 7",
+        "node other.mjs watch-run",
+        "watch-pr/ 7",
+        "watch-run.bak",
+        "watch-pr 7 --sha $(git rev-parse HEAD)",
+        "node watch-pr.mjs 7 --sha $(git rev-parse HEAD)",
       ]) {
         fs.writeFileSync(
           path.join(dir, "job.json"),
@@ -706,6 +713,8 @@ nodeDescribe("parent reviewer verification evidence", () => {
         assert.doesNotMatch(checks[0].text, /watcher log last write/u);
       }
       for (const command of [
+        `watch-pr ${url} --sha HEAD`,
+        `cd /repo && env CI=1 bash -lc 'watch-pr ${url} --sha HEAD'`,
         `bash -lc 'node watch-pr.mjs ${url}'`,
         `env CI=1 sh -c "node /bin/watch-pr.mjs ${url}"`,
         `GH_TOKEN=example node watch-pr.mjs ${url}`,
@@ -722,7 +731,7 @@ nodeDescribe("parent reviewer verification evidence", () => {
           const written = new Date(Date.now() + direction * 60_000);
           fs.utimesSync(logFile, written, written);
           const checks = captureParentEvidence(manager).checks;
-          assert.equal(checks.length, 2);
+          assert.equal(checks.length, 2, command);
           const ready = checks[direction === 1 ? 0 : 1];
           assert.equal(ready?.terminalWatcher, true, command);
           assert.ok(ready.text.includes("READY"));
@@ -826,9 +835,9 @@ nodeDescribe("parent reviewer verification evidence", () => {
     "keeps numbered watcher and thread checks across directories for an explicit repo",
     (t) => {
       const manager = replaySession(t);
-      for (const script of ["watch-pr.mjs", "pr-threads.mjs"]) {
+      for (const script of ["watch-pr", "node watch-pr.mjs", "node pr-threads.mjs"]) {
         for (const arg of ["42", "--pr 42"]) {
-          appendEvidenceTool(manager, "bash", { command: `node ${script} ${arg}` }, "TARGET", {
+          appendEvidenceTool(manager, "bash", { command: `${script} ${arg}` }, "TARGET", {
             details: { workingDirectory: "/other" },
           });
         }
@@ -843,8 +852,8 @@ nodeDescribe("parent reviewer verification evidence", () => {
         cwd: "/current",
         text: "gh pr merge --repo org/repo 42",
       });
-      assert.equal(checks.filter((row) => row.text.includes("TARGET")).length, 4);
-      assert.ok(checks.slice(0, 4).every((row) => row.text.includes("TARGET")));
+      assert.equal(checks.filter((row) => row.text.includes("TARGET")).length, 6);
+      assert.ok(checks.slice(0, 6).every((row) => row.text.includes("TARGET")));
     },
   );
 
@@ -1742,6 +1751,40 @@ nodeDescribe("parent reviewer verification evidence", () => {
     },
   );
 
+  nodeIt("keeps nonliteral script checks without treating launcher mentions as checks", (t) => {
+    const manager = replaySession(t);
+    const command = "node watch-pr.mjs 7 --sha $(git rev-parse HEAD)";
+    appendEvidenceTool(manager, "bash", { command }, "Direct result");
+    appendEvidenceTool(
+      manager,
+      "codemode",
+      { code: `await show(tools.bash({command:"${command}"}))` },
+      "Nested result",
+    );
+    for (const mention of ["echo watch-pr 7", "node watch-pr 7", "watch-pr/ 7", "watch-run.bak"]) {
+      appendEvidenceTool(manager, "bash", { command: mention }, "Not a check");
+    }
+    const args = { command: "watch-pr 7 --once" };
+    appendEvidenceTool(
+      manager,
+      "codemode",
+      { code: `await show(tools.bash(${JSON.stringify(args)}))` },
+      "Failed review",
+      {
+        nestedCalls: {
+          complete: true,
+          calls: [{ id: "check", name: "bash", arguments: args, status: "error" }],
+        },
+      },
+    );
+    const { checks } = captureParentEvidence(manager);
+    assert.equal(checks.length, 3);
+    assert.match(text(checks[0]?.text), /Failed review/u);
+    assert.match(text(checks[1]?.text), /Nested result/u);
+    assert.match(text(checks[2]?.text), /Direct result/u);
+    assert.ok(checks.every((check) => !check.terminalWatcher));
+  });
+
   nodeIt(
     "keeps the newest nested check and head ahead of the opposite direct result",
     async (t) => {
@@ -2263,6 +2306,60 @@ nodeDescribe("parent reviewer verification evidence", () => {
       assert.equal(prompt.match(/process finished; verdict\/head unknown/gu)?.length, 1);
     },
   );
+
+  nodeIt("keeps delayed watcher statuses behind newer direct results for the same head", (t) => {
+    const id = "1efe12f4-b844-4f0c-8358-62d7eac5dc02";
+    const head = "b".repeat(40);
+    const pr = "https://github.com/example/app/pull/7";
+    const run = "https://github.com/example/app/actions/runs/123";
+    for (const [command, status, stale, fresh] of [
+      [
+        `watch-pr ${pr} --sha HEAD`,
+        "succeeded",
+        readyVerdict(pr, head),
+        `BLOCKED: required review failed\npr: ${pr}\ncommit: ${head}`,
+      ],
+      [
+        `watch-run ${run}`,
+        "failed",
+        `FAILED\nrun: ${run}\nworkflow: CI (completed/failure)\ncommit: ${head}`,
+        `PASSED\nrun: ${run}\nworkflow: CI (completed/success)\ncommit: ${head}`,
+      ],
+    ] as const) {
+      const manager = replaySession(t);
+      const details = {
+        id,
+        command,
+        logFile: path.join(
+          manager.getSessionDir(),
+          "background-commands",
+          manager.getSessionId(),
+          id,
+          "output.log",
+        ),
+        status,
+        finishedAt: new Date(Date.now() - 60_000).toISOString(),
+        outputTail: stale,
+      };
+      appendEvidenceTool(manager, "bash", { command: `${command} --once` }, fresh, {
+        isError: status === "succeeded",
+      });
+      appendEvidenceTool(
+        manager,
+        "background_command",
+        { action: "status", id },
+        JSON.stringify(details),
+        { details },
+      );
+      const { checks } = captureParentEvidence(manager);
+      assert.equal(checks.length, 2);
+      assert.equal(checks[0]?.terminalWatcher, false);
+      assert.ok(checks[0].text.includes(fresh.replaceAll("\n", "\n  ")));
+      assert.equal(checks[1]?.terminalWatcher, true);
+      assert.ok(checks[1].text.includes(stale.replaceAll("\n", "\n  ")));
+      assert.ok(checks[1].text.includes(details.finishedAt));
+    }
+  });
 
   nodeIt("recovers a silent Codemode watcher only from its unedited launch and owned job", (t) => {
     const manager = replaySession(t);

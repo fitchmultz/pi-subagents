@@ -29,6 +29,7 @@ import {
   nestedWatcherCommands,
   readOwnedWatcher,
   readWatcherVerdict,
+  watcherCommand,
   watcherCompletions,
   watcherJob,
   watcherVerdict,
@@ -269,13 +270,28 @@ function summarizeCall({ name, arguments: args }: ObservedCall): string {
   return `${name} ${evidenceExcerpt(target, MAX_TARGET_CHARS).replace(/\s+/gu, " ")}`.trimEnd();
 }
 
-function isCheckCommand({ name, arguments: args }: ObservedCall): boolean {
+function isLauncherCheck(command: unknown): boolean {
+  return typeof command === "string" && command.includes("watch-") && watcherCommand(command);
+}
+
+function isCheckCommand(
+  { name, arguments: args }: ObservedCall,
+  message: ToolResult | ToolResultEvent,
+): boolean {
   const command = args.command ?? args.code;
-  return (
-    ["bash", "background_command", "codemode"].includes(name) &&
-    typeof command === "string" &&
-    CHECK_COMMAND.test(command)
-  );
+  if (!["bash", "background_command", "codemode"].includes(name) || typeof command !== "string") {
+    return false;
+  }
+  // Direct results can include composite checks. Only a verified job can yield a terminal verdict.
+  if (CHECK_COMMAND.test(command)) {
+    return true;
+  }
+  return name === "codemode"
+    ? "role" in message &&
+        message.nestedCalls?.calls.some(
+          (call) => call.name === "bash" && isLauncherCheck(call.arguments?.command),
+        ) === true
+    : isLauncherCheck(command);
 }
 
 // Relevance affects space allocation only. A matching number alone never proves
@@ -291,12 +307,16 @@ function reviewTarget(text: string, cwd?: string): ReviewTarget {
   const url = /github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)\b/iu.exec(text);
   const repoFlag = /(?:--repo[=\s]+|-R\s*)["']?([\w.-]+\/[\w.-]+)["']?/u;
   const repo = (url?.[1] ?? repoFlag.exec(text)?.[1])?.toLowerCase();
-  const command = text.replace(repoFlag, "");
-  const ref =
-    url?.[2] ??
-    /\b(?:watch-pr|pr-threads)\.mjs["']?\s+(?:--pr[=\s]+)?["']?(\d+)\b/u.exec(command)?.[1] ??
-    /(?:\bpr\s+(?:merge|view|checks)\s+|\bPR\s*#)["']?([\w.][\w./-]*)/iu.exec(command)?.[1];
+  const ref = url?.[2] ?? commandRef(text.replace(repoFlag, ""));
   return { repo, cwd, ...targetRef(ref, text) };
+}
+
+function commandRef(command: string): string | undefined {
+  return (
+    /\b(?:watch-pr|pr-threads)\.mjs["']?\s+(?:--pr[=\s]+)?["']?(\d+)\b/u.exec(command)?.[1] ??
+    /(?:\bpr\s+(?:merge|view|checks)\s+|\bPR\s*#)["']?([\w.][\w./-]*)/iu.exec(command)?.[1] ??
+    /\bwatch-pr["']?\s+(?:--pr[=\s]+)?["']?(\d+)\b/u.exec(command)?.[1]
+  );
 }
 
 function targetRef(ref: string | undefined, text: string) {
@@ -589,7 +609,7 @@ class EvidenceCollector {
         source,
         finishedAt: job?.finishedAt,
       });
-    } else if (job !== undefined || isCheckCommand(call)) {
+    } else if (job !== undefined || isCheckCommand(call, message)) {
       const observedAt = observationTime(entry.timestamp);
       const checkTarget = reviewTarget(job?.command ?? target, cwd);
       this.checks.push({

@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Overseer now uses results from `watch-pr` and `watch-run` just as it does for their `.mjs` scripts, so a completed check need not be repeated.
+
 ## 0.52.180 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->
