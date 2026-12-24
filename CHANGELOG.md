@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.181 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
 - Overseer now uses results from `watch-pr` and `watch-run` just as it does for their `.mjs` scripts, so a completed check need not be repeated.
+
+<!-- npm-release:unreleased:end -->
+
+- Let Overseer recognize completed checks from watch-pr and watch-run (#669) ([839b4f1](https://github.com/fitchmultz/pi-subagents/commit/839b4f182d189e43b955702c2d8fc78f5b5650c3))
+
+### What's Changed
+
+- Let Overseer recognize completed checks from watch-pr and watch-run by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/669
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.180...v0.52.181
 
 ## 0.52.180 - 2026-12-24
 
