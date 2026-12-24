@@ -1006,7 +1006,7 @@ nodeTest(
       },
     ]);
     await here.session.prompt(
-      "Fix MOB-421; depends on demo/service and demo/lib#52. See https://linear.app/demo/issue/ABC-34 and https://github.com/demo/handbook/blob/main/docs.md. Read UTF-8 files with ISO-8601 dates.",
+      "Fix MOB-421 in the mobile client; depends on demo/service and demo/lib#52. See https://linear.app/demo/issue/ABC-34 and https://github.com/demo/handbook/blob/main/docs.md. Read UTF-8 files with ISO-8601 dates.",
     );
     finish.resolve();
     await Promise.all(runs);
@@ -1018,6 +1018,55 @@ nodeTest(
       JSON.stringify(await fixtureClient.listSessions()),
       /private-token|leadSignals/,
     );
+  },
+);
+
+nodeTest(
+  "native project leads keep large pasted inventories out of oversized frames",
+  async (t) => {
+    const cwd = path.join(root, "inventory-lead");
+    execFileSync("git", ["init", "-q", "-b", "feat/INV-32-work", cwd]);
+    execFileSync("git", [
+      "-C",
+      cwd,
+      "remote",
+      "add",
+      "origin",
+      "git@github.com:demo/inventory.git",
+    ]);
+    const lead = await makeSession(t, "inventory-lead", { cwd });
+    const reader = new IntercomClient();
+    await reader.connect({ name: "device-reader", cwd: root, model: "remote-cli" });
+    t.after(() => reader.disconnect());
+    const snapshots: (SessionInfo[] | undefined)[] = [];
+    const capture = async () => {
+      await executeIntercom(lead, { action: "list" });
+      snapshots.push(await reader.projectLeads(true));
+      return fauxAssistantMessage("Processed.");
+    };
+    lead.faux.setResponses([capture, capture, capture]);
+    const inventory = Array.from({ length: 16_000 }, (_, i) => `a/b#${i + 1}`);
+    await lead.session.prompt("Fix MOB-421; start with the inventory.");
+    await executeIntercom(lead, { action: "claim", message: "MOB-421 mobile release" });
+    // Exercise both the old single-row export cliff and a larger inventory.
+    await lead.session.prompt(inventory.slice(0, 15_648).join("\n"));
+    await lead.session.prompt(inventory.join("\n"));
+    assert.deepEqual(lead.errors, []);
+    assert.equal(lead.faux.state.callCount, 3);
+    const ticket = hash("sha256", "MOB-421", "hex");
+    assert.deepEqual(at(snapshots[0], "0", "leadSignals", "refs"), [ticket]);
+    const first = hash("sha256", `${hash("sha256", "github.com/a/b", "hex")}#1`, "hex");
+    for (const sessions of snapshots.slice(1)) {
+      const signals = record(at(sessions, "0", "leadSignals"));
+      assert.equal(signals.repo, hash("sha256", "github.com/demo/inventory", "hex"));
+      assert.deepEqual(signals.hints, [hash("sha256", "INV-32", "hex"), ticket]);
+      assert.equal(array(signals.refs)[0], first);
+      const frame = { type: "sessions", requestId: randomUUID(), more: true, sessions };
+      const bytes = Buffer.byteLength(JSON.stringify(frame));
+      assert.ok(bytes <= MAX_FRAME_SIZE_BYTES);
+      assert.ok(bytes + JSON.stringify(first).length + 1 > MAX_FRAME_SIZE_BYTES);
+    }
+    assert.deepEqual(snapshots[1], snapshots[2]);
   },
 );
 

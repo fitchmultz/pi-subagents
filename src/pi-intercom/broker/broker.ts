@@ -547,7 +547,7 @@ class IntercomBroker {
       }
       const rows =
         msg.projectLeads === true
-          ? projectLeads(this.sessions, session, this.deviceLeads)
+          ? projectLeads(this.sessions, session, this.deviceLeads, STREAM_SESSION_FRAME_OVERHEAD)
           : this.listedRows(session, msg.resolveTarget);
       for (const frame of sessionListFrames(requestId, rows, msg.stream === true)) {
         writeMessage(socket, frame);

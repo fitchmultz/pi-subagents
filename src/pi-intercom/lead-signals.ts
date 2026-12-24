@@ -1,4 +1,5 @@
 import { hash } from "node:crypto";
+import { MAX_FRAME_SIZE_BYTES } from "./broker/framing.ts";
 import { isRecord, isUnknownArray, optionalProjectId } from "./validation.ts";
 
 /** Equality keys only. Never publish origin URLs, request text or candidate paths. */
@@ -11,6 +12,35 @@ export interface LeadSignals {
 }
 
 export const LEAD_REFRESH_MS = 30_000;
+
+// SHA-256 hex, two JSON quotes and an array separator. The first item has no comma.
+const ITEM_BYTES = 64 + 2 + 1;
+
+/** Trim only overflowing inventories, retaining repository identity and compact clues. */
+export function fitLeadSignals(signals: LeadSignals, frameBytes: number): LeadSignals | undefined {
+  let excess = frameBytes - MAX_FRAME_SIZE_BYTES;
+  if (excess <= 0) {
+    return signals;
+  }
+  const bounded = { ...signals };
+  const fields = ["refs", "dependencies", "hints"] as const;
+  const largestFirst = fields.toSorted(
+    (a, b) => (signals[b]?.length ?? 0) - (signals[a]?.length ?? 0),
+  );
+  for (const field of largestFirst) {
+    const items = signals[field];
+    if (!items || items.length === 0) {
+      continue;
+    }
+    const drop = Math.min(items.length, Math.ceil(excess / ITEM_BYTES));
+    bounded[field] = items.slice(0, items.length - drop);
+    excess -= drop * ITEM_BYTES - (drop === items.length ? 1 : 0);
+    if (excess <= 0) {
+      return bounded;
+    }
+  }
+  return;
+}
 
 function key(value: string): string {
   return hash("sha256", value, "hex");
@@ -44,11 +74,9 @@ function ticketContext(before: string, after: string, presence: boolean): boolea
   if (presence && /(?:^|\n)\s*$/u.test(before)) {
     return after.startsWith(":");
   }
-  return (
-    (/\b(?:fix|implement|continue|review|resolve|ship|work on)\s+`?$/iu.test(before) ||
-      /^\s*\[?$/u.test(before)) &&
-    /^(?:$|[\].,:;!?`])/u.test(after)
-  );
+  const verb = /\b(?:fix|implement|continue|review|resolve|ship|work on)\s+`?$/iu.test(before);
+  const delimited = /^(?:$|[\].,:;!?`])/u.test(after);
+  return verb ? delimited || /^\s/u.test(after) : delimited && /^\s*\[?$/u.test(before);
 }
 
 function ticketReferences(text: string, presence: boolean) {
@@ -106,6 +134,19 @@ export function isLeadSignals(value: unknown): value is LeadSignals {
   );
 }
 
+function sharedReference(a: LeadSignals, b: LeadSignals): boolean {
+  if (a.refs.length === 0 && b.refs.length === 0) {
+    return false;
+  }
+  const left = new Set(a.refs);
+  const right = new Set(b.refs);
+  return (
+    !left.isDisjointFrom(right) ||
+    a.hints?.some((hint) => right.has(hint)) === true ||
+    b.hints?.some((hint) => left.has(hint)) === true
+  );
+}
+
 export function overlap(a: LeadSignals, b: LeadSignals): string | undefined {
   if (a.repo !== undefined && a.repo === b.repo) {
     return "same repository";
@@ -116,8 +157,5 @@ export function overlap(a: LeadSignals, b: LeadSignals): string | undefined {
   ) {
     return "repository reference";
   }
-  const shared =
-    a.refs.some((ref) => b.refs.includes(ref) || b.hints?.includes(ref) === true) ||
-    b.refs.some((ref) => a.hints?.includes(ref) === true);
-  return shared ? "shared work reference" : undefined;
+  return sharedReference(a, b) ? "shared work reference" : undefined;
 }

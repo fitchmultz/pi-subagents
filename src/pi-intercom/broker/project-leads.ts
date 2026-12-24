@@ -1,8 +1,14 @@
 import type { SessionInfo } from "../types.ts";
 import { isAddressName, isUnknownArray, safeLabel } from "../validation.ts";
-import { isLeadSignals, overlap, workReferences, type LeadSignals } from "../lead-signals.ts";
+import {
+  fitLeadSignals,
+  isLeadSignals,
+  overlap,
+  workReferences,
+  type LeadSignals,
+} from "../lead-signals.ts";
 import { REMOTE_CLI_MODEL } from "../remote-metadata.ts";
-import { writeMessage } from "./framing.ts";
+import { intercomMessageSizeBytes, writeMessage } from "./framing.ts";
 import { reachable, type ActiveLead, type ParkablePeer } from "./parked.ts";
 import type { UnknownRecord } from "../../shared/unknown.ts";
 import type { DeviceLeads } from "./device-leads.ts";
@@ -31,8 +37,9 @@ function signals(info: SessionInfo, request?: LeadSignals): LeadSignals | undefi
     return;
   }
   const extra = workReferences(`${info.gitBranch ?? ""}\n${info.workingOn ?? ""}`, true);
-  const refs = [...request.refs, ...extra.refs];
-  const dependencies = [...request.dependencies, ...extra.dependencies];
+  // Keep branch and claim references ahead of any inventory cropped for export.
+  const refs = [...extra.refs, ...request.refs];
+  const dependencies = [...extra.dependencies, ...request.dependencies];
   return request.repo === undefined &&
     refs.length === 0 &&
     dependencies.length === 0 &&
@@ -77,13 +84,17 @@ export function projectChanged(peers: Peers, from: ParkablePeer, next?: Parkable
 }
 
 /** The SSH reader gets only local activity, never paths, claims, or remote discoveries. */
-function exportLeads(peers: Peers): SessionInfo[] {
+function exportLeads(peers: Peers, overhead: number): SessionInfo[] {
   const rows: SessionInfo[] = [];
   for (const peer of peers.values()) {
     if (peer.lead?.signals && reachable(peer)) {
       const { id, name } = peer.info;
       const row = { id, name, cwd: ".", model: "pi", leadSignals: peer.lead.signals };
-      rows.push(row);
+      const fitted = fitLeadSignals(row.leadSignals, overhead + intercomMessageSizeBytes(row));
+      if (fitted) {
+        row.leadSignals = fitted;
+        rows.push(row);
+      }
     }
   }
   return rows;
@@ -93,9 +104,10 @@ export function projectLeads(
   peers: Peers,
   from: ParkablePeer,
   devices: DeviceLeads,
+  overhead: number,
 ): SessionInfo[] {
   if (isRemoteReader(from.info)) {
-    return exportLeads(peers);
+    return exportLeads(peers, overhead);
   }
   if (!from.lead) {
     return [];

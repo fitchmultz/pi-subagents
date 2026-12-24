@@ -1,8 +1,8 @@
 import { EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
-import type { LeadSignals } from "../lead-signals.ts";
-import { writeMessage } from "./framing.ts";
+import { fitLeadSignals, type LeadSignals } from "../lead-signals.ts";
+import { intercomMessageSizeBytes, writeMessage } from "./framing.ts";
 import { SendError, sendPacket } from "./client-send.ts";
 import type { BrokerTarget } from "./targets.ts";
 import {
@@ -655,6 +655,22 @@ export class IntercomClient extends EventEmitter {
       return;
     }
 
-    writeMessage(socket, { type: "presence", ...updates });
+    writeMessage(socket, presenceFrame(updates));
   }
+}
+
+// Pasted inventories can expand into many fingerprints. Check each publication,
+// including the one that replaces pending paths with verified Git paths.
+function presenceFrame(updates: Parameters<IntercomClient["updatePresence"]>[0]) {
+  const frame = { type: "presence", ...updates };
+  if (frame.leadSignals) {
+    const fitted = fitLeadSignals(frame.leadSignals, intercomMessageSizeBytes(frame));
+    if (fitted) {
+      frame.leadSignals = fitted;
+    } else {
+      delete frame.leadSignals;
+      delete frame.leadDevices;
+    }
+  }
+  return frame;
 }
