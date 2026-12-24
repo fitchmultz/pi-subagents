@@ -12,7 +12,7 @@ export const delegateSchema = Type.Object(
       minLength: 1,
       description: childToolHelp.assignment,
     }),
-    name: Type.Optional(Type.String({ minLength: 1 })),
+    name: Type.Optional(Type.String({ minLength: 1, description: childToolHelp.name })),
     cwd: Type.Optional(Type.String({ minLength: 1 })),
     model: Type.Optional(
       Type.String({

@@ -2699,6 +2699,105 @@ nodeTest(
   },
 );
 
+nodeTest("native siblings share active assignments only on natural requests", async (t) => {
+  const rootSessionId = randomUUID();
+  const lineage = { rootSessionId, parentSessionId: rootSessionId };
+  const first = await makeSession(t, "review-parser", { lineage });
+  const idle = await makeSession(t, "idle-sibling", { lineage });
+  const other = await makeSession(t, "separate-main");
+  other.sender.updatePresence({ status: "thinking", workingOn: "unrelated assignment" });
+  const proceed = gate(t);
+  const finish = gate(t);
+  const requests: string[] = [];
+  const conversation = ({ messages }: TranscriptContext) =>
+    JSON.stringify(messages.filter((message) => message.role !== "system"));
+  const check = () =>
+    fauxAssistantMessage(
+      [fauxToolCall("intercom", { action: "claim", message: "parser changes" })],
+      {
+        stopReason: "toolUse",
+      },
+    );
+  first.faux.setResponses([
+    async (context) => {
+      requests.push(conversation(context));
+      await proceed.promise;
+      return check();
+    },
+    (context) => {
+      requests.push(conversation(context));
+      return check();
+    },
+    async (context) => {
+      requests.push(conversation(context));
+      await finish.promise;
+      return check();
+    },
+    (context) => {
+      requests.push(conversation(context));
+      return fauxAssistantMessage("Done.");
+    },
+  ]);
+  const running = first.session.prompt("Private parser brief.");
+  await waitFor(() => requests.length === 1, "first child started alone");
+  const second = await makeSession(t, "test-parser", { lineage, waitForRegistration: false });
+  const release = gate(t);
+  let joining = "";
+  second.faux.setResponses([
+    async (context) => {
+      joining = conversation(context);
+      await release.promise;
+      return fauxAssistantMessage("Finished.");
+    },
+  ]);
+  const arrived = second.session.prompt("Private test brief.");
+  await waitFor(() => joining !== "", "second child started");
+  await executeIntercom(second, { action: "claim", message: "wire format tests" });
+  await waitFor(
+    async () =>
+      (await first.sender.listSessions()).some(
+        (row) => row.name === "test-parser" && row.workingOn === "wire format tests",
+      ),
+    "second child published its claim",
+  );
+  const peers = await first.sender.listSessions();
+  const tester = observedSession(peers, (peer) => peer.name === "test-parser");
+  const reviewer = observedSession(peers, (peer) => peer.name === "review-parser");
+  const list = (await executeIntercom(first, { action: "list" })).content[0]?.text ?? "";
+  proceed.resolve();
+  await waitFor(() => requests.length === 3, "unchanged roster across tool turns");
+  release.resolve();
+  await arrived;
+  await waitFor(
+    async () =>
+      (await first.sender.listSessions()).some(
+        (row) => row.id === tester.id && row.status === "idle",
+      ),
+    "second child settled with its claim still set",
+  );
+  finish.resolve();
+  await running;
+  assert.match(list, /• test-parser .*working_on:wire format tests/);
+  assert.doesNotMatch(list, /idle-sibling|separate-main/);
+  assert.doesNotMatch(requests[0] ?? "", /siblings/i);
+  assert.ok(joining.includes(reviewer.id));
+  assert.match(joining, /review-parser/);
+  assert.doesNotMatch(
+    joining,
+    /Private parser brief|test-parser|idle-sibling|unrelated assignment/,
+  );
+  assert.ok((requests[1] ?? "").includes(tester.id));
+  assert.match(requests[1] ?? "", /test-parser/);
+  assert.match(requests[1] ?? "", /wire format tests/);
+  assert.doesNotMatch(requests[1] ?? "", /Private test brief|idle-sibling|unrelated assignment/);
+  assert.equal(requests[2]?.match(/wire format tests/g)?.length, 1);
+  assert.match(requests[3] ?? "", /no active siblings/i);
+  assert.equal(first.faux.state.callCount, 4);
+  assert.equal(second.faux.state.callCount, 1);
+  assert.equal(idle.faux.state.callCount, 0);
+  assert.deepEqual([...first.errors, ...second.errors, ...idle.errors], []);
+});
+
 nodeTest(
   "native explicit lineage scopes discovery, send and last across unrelated directories",
   async (t) => {

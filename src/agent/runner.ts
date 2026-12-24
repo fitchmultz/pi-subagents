@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { ValidatedTarget } from "./preflight.ts";
 import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredEntries } from "../shared/session-entries.ts";
+import { resolveIntercomPresenceName } from "../pi-intercom/identity.ts";
 import {
   commandSchema,
   STOP_ESCALATION_TIMEOUT_MS,
@@ -717,21 +718,22 @@ class Actor {
     }
     assertLaunchModel(this.initial, session.model);
     initializeCwd(context.pi, context.ctx, this.initial.cwd, this.dir);
-    if (this.initial.name !== undefined && !parked.saved) {
-      session.sessionManager.appendSessionInfo(this.initial.name);
+    const { id, name, rootId } = this.initial;
+    if (!parked.saved && (name !== undefined || id === rootId)) {
+      // An unnamed fork inherits its main's name. Use the random run prefix, not
+      // the timestamp prefix shared by concurrently created native session IDs.
+      session.setSessionName(resolveIntercomPresenceName(name, rootId));
     }
     // Optional live view, bound before readiness; its faults never change native execution.
-    const observation = await ActorObservation.open(session, {
-      token: this.token,
-      rootId: this.initial.rootId,
-      sessionId: session.sessionManager.getSessionId(),
-    });
+    const sessionId = session.sessionManager.getSessionId();
+    const { token } = this;
+    const observation = await ActorObservation.open(session, { token, rootId, sessionId });
     this.phase = { kind: "live", actor: { session, context, observation } };
     await this.publishIdentity(session, context.pi);
     write(path.join(this.dir, "ready.json"), {
       pid: process.pid,
-      token: this.token,
-      sessionId: session.sessionManager.getSessionId(),
+      token,
+      sessionId,
       at: Date.now(),
     });
     parked.adopt();

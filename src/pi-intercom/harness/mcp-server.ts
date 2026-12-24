@@ -62,7 +62,7 @@ export const EXTERNAL_DELEGATE_INPUT_SCHEMA = obj({
     minLength: 1,
     description: childToolHelp.assignment,
   }),
-  name: opt(str({ minLength: 1 })),
+  name: opt(str({ minLength: 1, description: childToolHelp.name })),
   cwd: opt(str({ minLength: 1 })),
   model: opt(
     str({

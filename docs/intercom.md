@@ -40,9 +40,9 @@ With `device`, `list` prints the main sessions of the owner's
    for its current worker process, and `last_turn_error:<error>` when its latest
    assistant turn on the active branch failed. Sessions of one repository and its
    worktrees sit together: the block is sorted by project, then by name.
-2. **Child sessions of the caller's group.** One line in total: how many there
-   are, counted by state, and the call that prints their rows.
-   `list` with `children: true` prints one line per child instead.
+2. **Child sessions of the caller's group.** A count by state. Children also
+   see rows for their active siblings. Use `list` with `children: true` to
+   include idle children, or `to` to find a particular peer.
 
 A local row marked `no last reader` accepts messages but cannot answer `last`.
 Presence field `lastReader` is true or false when known; older peers may omit
@@ -65,11 +65,11 @@ case. It filters both blocks, says how many sessions each block holds in total,
 and prints every matching child row. The delivery guidance is printed once after
 the blocks.
 
-| Caller                | First block      | Second block                   |
-| --------------------- | ---------------- | ------------------------------ |
-| Main with children    | Every other main | Its own children, as a count   |
-| Main without children | Every other main | Absent                         |
-| Child                 | Its main         | The other children, as a count |
+| Caller                | First block      | Second block                  |
+| --------------------- | ---------------- | ----------------------------- |
+| Main with children    | Every other main | Its own children, as a count  |
+| Main without children | Every other main | Absent                        |
+| Child                 | Its main         | Count and active sibling rows |
 
 A bridge identity is a main: it is a row in the first block of every main. It
 reads the mains through the bridge's own `list` route, not through this tool.
@@ -93,6 +93,21 @@ set, the session is a main. Any other combination (one missing, empty, padded
 with whitespace, or different values) stops the package from loading, so that
 session gets neither delegation nor Intercom. Values are never trimmed into a
 different identity.
+
+### Active siblings
+
+Give each child a short `delegate.name` describing its assignment, such as
+`review-parser`. Siblings see that session name, an Intercom target and any
+`workingOn` claim, even across different directories. Unnamed children get a
+label from the original run ID. Intercom never extracts text from the assignment
+prompt to make a label.
+
+Pi adds a private message to the child's next prompt or continuing turn when
+the active siblings or their labels or claims change. A sibling starting at
+the same time may first appear after a tool call. Idle and parked siblings
+drop out but remain addressable. The update neither wakes anyone nor starts
+another turn. Share actionable dependencies directly via `intercom` unless
+asked to work independently.
 
 ### Active project leads
 
