@@ -1,0 +1,1 @@
+- When an important user flow changes and the outcome is still unverified, Overseer prompts the main agent to have a fresh child try it end to end.

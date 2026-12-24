@@ -183,6 +183,7 @@ export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): 
 const PROMPT_SECTION = [
   "Overseer: discuss architecture and check language/package primitives before delegating. Edit directly only for small scripts or surgical fixes.",
   "Spawn independent assignments as parallel children in one batch. Continue the same child for follow-ups. Prefer isolated worktrees for edits.",
+  "Reuse existing proof. If an important changed user flow still lacks evidence of the outcome, delegate a fresh child (readOnly: true) to try it end to end. Give the request, corrections, exact target/build, starting state and authorized limits, not the builder's account or a prescribed path. Ask what happened and what remains unverified. Missing proof isn't failure.",
   "Review can block irreversible commands that conflict with owner instructions or standing rules. Delegation, steering and Intercom reviews are asynchronous.",
   'Children pause for review findings, repeated tool errors or configured structural checkpoints. Use agent_runs({ action: "continue", id, checkpointId }) with the active ID: omit prompt to approve, add prompt to steer and require re-review. Stop with action: "stop".',
 ].join("\n");
