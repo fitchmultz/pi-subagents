@@ -2580,54 +2580,65 @@ nodeTest("native peer metadata never elevates ordinary context to human authorit
   assert.deepEqual(receiver.errors, []);
 });
 
+function holdRegistration(t: TestContext, name: string) {
+  const original: unknown = Reflect.get(net.Socket.prototype, "write");
+  assert.equal(typeof original, "function");
+  if (typeof original !== "function") {
+    throw new Error("Socket write unavailable");
+  }
+  let held:
+    | { readonly socket: net.Socket; readonly args: Parameters<net.Socket["write"]> }
+    | undefined;
+  let captured = false,
+    flushed = false;
+  t.mock.method(
+    net.Socket.prototype,
+    "write",
+    function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
+      const chunk = args[0];
+      if (
+        !captured &&
+        Buffer.isBuffer(chunk) &&
+        chunk.subarray(4).toString().includes(`"name":"${name}"`) &&
+        chunk.subarray(4).toString().includes('"type":"register"')
+      ) {
+        held = { socket: this, args };
+        captured = true;
+        return true;
+      }
+      const result: unknown = Reflect.apply(original, this, args);
+      return result === true;
+    },
+  );
+  const flushHeld = () => {
+    if (held && !flushed) {
+      flushed = true;
+      Reflect.apply(original, held.socket, held.args);
+    }
+  };
+  t.after(flushHeld);
+  return {
+    flushHeld,
+    waitForHeld: async () => {
+      await waitFor(
+        () => held !== undefined,
+        "real socket registration awaiting broker acknowledgement",
+      );
+      assertDefined(held);
+      return held;
+    },
+  };
+}
+
 for (const boundary of ["reload", "dispose"] as const) {
   nodeTest(
     `native ${boundary} joins admitted socket registration before invalidation and preserves other broker clients`,
     async (t) => {
       const receiver = await makeSession(t, `shutdown-connect-${boundary}`);
       const enteredShutdown = gate(t);
-      const original: unknown = Reflect.get(net.Socket.prototype, "write");
-      assert.equal(typeof original, "function");
-      if (typeof original !== "function") {
-        throw new Error("Socket write unavailable");
-      }
-      let held:
-        | { readonly socket: net.Socket; readonly args: Parameters<net.Socket["write"]> }
-        | undefined;
-      let captured = false,
-        flushed = false;
-      t.mock.method(
-        net.Socket.prototype,
-        "write",
-        function (this: net.Socket, ...args: Parameters<net.Socket["write"]>) {
-          const chunk = args[0];
-          if (
-            !captured &&
-            Buffer.isBuffer(chunk) &&
-            chunk.subarray(4).toString().includes(`"name":"shutdown-connect-${boundary}"`) &&
-            chunk.subarray(4).toString().includes('"type":"register"')
-          ) {
-            held = { socket: this, args };
-            captured = true;
-            return true;
-          }
-          const result: unknown = Reflect.apply(original, this, args);
-          return result === true;
-        },
-      );
-      const flushHeld = () => {
-        if (held && !flushed) {
-          flushed = true;
-          Reflect.apply(original, held.socket, held.args);
-        }
-      };
-      t.after(flushHeld);
+      const { waitForHeld, flushHeld } = holdRegistration(t, `shutdown-connect-${boundary}`);
       await receiver.session.reload();
-      await waitFor(
-        () => held !== undefined,
-        "real socket registration awaiting broker acknowledgement",
-      );
-      assertDefined(held);
+      const held = await waitForHeld();
       const outgoing = receiver.session.extensionRunner;
       const emit = outgoing.emit.bind(outgoing);
       t.mock.method(outgoing, "emit", (...args: Parameters<typeof emit>) => {
@@ -2654,7 +2665,7 @@ for (const boundary of ["reload", "dispose"] as const) {
       );
       let invalidatedAfterJoin = false;
       receiver.runtime.setBeforeSessionInvalidate(() => {
-        assert.equal(held?.socket.destroyed, true);
+        assert.equal(held.socket.destroyed, true);
         assert.doesNotThrow(() => receiver.context().sessionManager.getSessionId());
         invalidatedAfterJoin = true;
       });
@@ -2790,7 +2801,25 @@ nodeTest("native siblings share active assignments only on natural requests", as
   ]);
   const running = first.session.prompt("Private parser brief.");
   await waitFor(() => requests.length === 1, "first child started alone");
-  const second = await makeSession(t, "test-parser", { lineage, waitForRegistration: false });
+  await waitFor(
+    async () =>
+      (await first.sender.listSessions()).some(
+        (row) => row.name === "review-parser" && row.status === "thinking",
+      ),
+    "reviewer is already busy in the broker",
+  );
+  const { waitForHeld, flushHeld } = holdRegistration(t, "test-parser");
+  const second = await makeSession(t, "test-parser", {
+    lineage,
+    waitForRegistration: false,
+    fixtureFirst: true,
+    configure(pi) {
+      pi.on("before_agent_start", () => {
+        setImmediate(flushHeld);
+      });
+    },
+  });
+  await waitForHeld();
   const release = gate(t);
   let joining = "";
   second.faux.setResponses([
@@ -2830,8 +2859,8 @@ nodeTest("native siblings share active assignments only on natural requests", as
   assert.match(list, /• test-parser .*working_on:wire format tests/);
   assert.doesNotMatch(list, /idle-sibling|separate-main/);
   assert.doesNotMatch(requests[0] ?? "", /siblings/i);
-  assert.ok(joining.includes(reviewer.id));
   assert.match(joining, /review-parser/);
+  assert.ok(joining.includes(reviewer.id));
   assert.doesNotMatch(
     joining,
     /Private parser brief|test-parser|idle-sibling|unrelated assignment/,

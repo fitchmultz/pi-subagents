@@ -35,7 +35,8 @@ export function registerSiblings(
   async function snapshot(ctx: ExtensionContext) {
     const generation = lifecycle.generation;
     const content = await settleWithin(async () => {
-      const client = connection.active ?? (await connection.prepareProject());
+      // The active socket can still be waiting for the broker to accept registration.
+      const client = (await connection.prepareProject()) ?? connection.active;
       if (!client) {
         return;
       }

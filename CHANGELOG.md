@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Show already-active siblings on a child's first request even when Intercom is still registering the child. (PSA-290)
+
 ## 0.52.177 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->
