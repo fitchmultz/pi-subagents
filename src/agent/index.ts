@@ -584,6 +584,7 @@ class AgentRuntime {
         shutdown: this.shutdown.signal,
         inventoryScope: this.binding,
         ctx: this.ctx,
+        pi: this.pi,
         executionCwd: () => executionCwd(this.pi, context),
         activeOverseer: () => this.activeOverseerLaunch() ?? null,
         standingRules: () => this.overseer.currentStandingRules,
@@ -593,7 +594,9 @@ class AgentRuntime {
       input,
       signal,
     );
-    completion?.markInspected(inspectedRunIds(input, reply.details));
+    if (input.action !== "unhandled" && input.action !== "handled") {
+      completion?.markInspected(inspectedRunIds(input, reply.details));
+    }
     return reply;
   }
   register(): void {

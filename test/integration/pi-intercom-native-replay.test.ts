@@ -1,7 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
@@ -959,6 +959,114 @@ nodeTest(
     for (const peer of [first, next, child, idle, other]) {
       assert.deepEqual(peer.errors, []);
     }
+  },
+);
+
+nodeTest(
+  "native project leads match clones and explicit work, not folder names or paths",
+  async (t) => {
+    const make = async (name: string, url: string, branch = "main") => {
+      const cwd = path.join(root, name, "shared");
+      execFileSync("git", ["init", "-q", "-b", branch, cwd]);
+      execFileSync("git", ["-C", cwd, "remote", "add", "origin", url]);
+      writeFileSync(path.join(cwd, "README.md"), "");
+      execFileSync("git", ["-C", cwd, "add", "README.md"]);
+      return makeSession(t, name, { cwd });
+    };
+    const clone = await make("clone-lead", "git@github.com:demo/core.git");
+    const issue = await make("issue-lead", "https://github.com/demo/mobile.git");
+    const branch = await make("branch-lead", "https://github.com/demo/web", "feat/ABC-34-work");
+    const dependency = await make("dependency-lead", "ssh://git@github.com/demo/service.git");
+    const pr = await make("pr-lead", "https://github.com/demo/cli");
+    const other = await make("unrelated-lead", "https://github.com/other/core", "feat/UTF-8-files");
+    const here = await make("here-lead", "https://user:private-token@github.com/Demo/Core.git");
+    const peers = [clone, issue, dependency, pr, branch, other];
+    const finish = gate(t);
+    for (const peer of peers) {
+      peer.faux.setResponses([
+        async () => {
+          await finish.promise;
+          return fauxAssistantMessage("Done.");
+        },
+      ]);
+    }
+    await executeIntercom(issue, { action: "claim", message: "MOB-421 mobile release" });
+    await executeIntercom(here, { action: "claim", message: "UTF-8 normalization" });
+    const runs = peers.map((peer) =>
+      peer.session.prompt(
+        `Private-brief: update README.md. Keep UTF-8 and ISO-8601. ${peer === pr ? "Review https://github.com/demo/lib/pull/52" : "See https://github.com/demo/handbook/blob/main/docs.md"}`,
+      ),
+    );
+    await waitFor(() => peers.every((peer) => peer.faux.state.callCount === 1), "active projects");
+    let seen = "";
+    here.faux.setResponses([
+      ({ messages }) => {
+        seen = JSON.stringify(messages);
+        return fauxAssistantMessage("Seen.");
+      },
+    ]);
+    await here.session.prompt(
+      "Fix MOB-421 in the mobile client; depends on demo/service and demo/lib#52. See https://linear.app/demo/issue/ABC-34 and https://github.com/demo/handbook/blob/main/docs.md. Read UTF-8 files with ISO-8601 dates.",
+    );
+    finish.resolve();
+    await Promise.all(runs);
+    for (const name of ["clone-lead", "issue-lead", "branch-lead", "dependency-lead", "pr-lead"]) {
+      assert.ok(seen.includes(name), name);
+    }
+    assert.doesNotMatch(seen, /unrelated-lead|README\.md|Private-brief|private-token/);
+    assert.doesNotMatch(
+      JSON.stringify(await fixtureClient.listSessions()),
+      /private-token|leadSignals/,
+    );
+  },
+);
+
+nodeTest(
+  "native project leads keep large pasted inventories out of oversized frames",
+  async (t) => {
+    const cwd = path.join(root, "inventory-lead");
+    execFileSync("git", ["init", "-q", "-b", "feat/INV-32-work", cwd]);
+    execFileSync("git", [
+      "-C",
+      cwd,
+      "remote",
+      "add",
+      "origin",
+      "git@github.com:demo/inventory.git",
+    ]);
+    const lead = await makeSession(t, "inventory-lead", { cwd });
+    const reader = new IntercomClient();
+    await reader.connect({ name: "device-reader", cwd: root, model: "remote-cli" });
+    t.after(() => reader.disconnect());
+    const snapshots: (SessionInfo[] | undefined)[] = [];
+    const capture = async () => {
+      await executeIntercom(lead, { action: "list" });
+      snapshots.push(await reader.projectLeads(true));
+      return fauxAssistantMessage("Processed.");
+    };
+    lead.faux.setResponses([capture, capture, capture]);
+    const inventory = Array.from({ length: 16_000 }, (_, i) => `a/b#${i + 1}`);
+    await lead.session.prompt("Fix MOB-421; start with the inventory.");
+    await executeIntercom(lead, { action: "claim", message: "MOB-421 mobile release" });
+    // Exercise both the old single-row export cliff and a larger inventory.
+    await lead.session.prompt(inventory.slice(0, 15_648).join("\n"));
+    await lead.session.prompt(inventory.join("\n"));
+    assert.deepEqual(lead.errors, []);
+    assert.equal(lead.faux.state.callCount, 3);
+    const ticket = hash("sha256", "MOB-421", "hex");
+    assert.deepEqual(at(snapshots[0], "0", "leadSignals", "refs"), [ticket]);
+    const first = hash("sha256", `${hash("sha256", "github.com/a/b", "hex")}#1`, "hex");
+    for (const sessions of snapshots.slice(1)) {
+      const signals = record(at(sessions, "0", "leadSignals"));
+      assert.equal(signals.repo, hash("sha256", "github.com/demo/inventory", "hex"));
+      assert.deepEqual(signals.hints, [hash("sha256", "INV-32", "hex"), ticket]);
+      assert.equal(array(signals.refs)[0], first);
+      const frame = { type: "sessions", requestId: randomUUID(), more: true, sessions };
+      const bytes = Buffer.byteLength(JSON.stringify(frame));
+      assert.ok(bytes <= MAX_FRAME_SIZE_BYTES);
+      assert.ok(bytes + JSON.stringify(first).length + 1 > MAX_FRAME_SIZE_BYTES);
+    }
+    assert.deepEqual(snapshots[1], snapshots[2]);
   },
 );
 
@@ -2641,6 +2749,105 @@ nodeTest(
   },
 );
 
+nodeTest("native siblings share active assignments only on natural requests", async (t) => {
+  const rootSessionId = randomUUID();
+  const lineage = { rootSessionId, parentSessionId: rootSessionId };
+  const first = await makeSession(t, "review-parser", { lineage });
+  const idle = await makeSession(t, "idle-sibling", { lineage });
+  const other = await makeSession(t, "separate-main");
+  other.sender.updatePresence({ status: "thinking", workingOn: "unrelated assignment" });
+  const proceed = gate(t);
+  const finish = gate(t);
+  const requests: string[] = [];
+  const conversation = ({ messages }: TranscriptContext) =>
+    JSON.stringify(messages.filter((message) => message.role !== "system"));
+  const check = () =>
+    fauxAssistantMessage(
+      [fauxToolCall("intercom", { action: "claim", message: "parser changes" })],
+      {
+        stopReason: "toolUse",
+      },
+    );
+  first.faux.setResponses([
+    async (context) => {
+      requests.push(conversation(context));
+      await proceed.promise;
+      return check();
+    },
+    (context) => {
+      requests.push(conversation(context));
+      return check();
+    },
+    async (context) => {
+      requests.push(conversation(context));
+      await finish.promise;
+      return check();
+    },
+    (context) => {
+      requests.push(conversation(context));
+      return fauxAssistantMessage("Done.");
+    },
+  ]);
+  const running = first.session.prompt("Private parser brief.");
+  await waitFor(() => requests.length === 1, "first child started alone");
+  const second = await makeSession(t, "test-parser", { lineage, waitForRegistration: false });
+  const release = gate(t);
+  let joining = "";
+  second.faux.setResponses([
+    async (context) => {
+      joining = conversation(context);
+      await release.promise;
+      return fauxAssistantMessage("Finished.");
+    },
+  ]);
+  const arrived = second.session.prompt("Private test brief.");
+  await waitFor(() => joining !== "", "second child started");
+  await executeIntercom(second, { action: "claim", message: "wire format tests" });
+  await waitFor(
+    async () =>
+      (await first.sender.listSessions()).some(
+        (row) => row.name === "test-parser" && row.workingOn === "wire format tests",
+      ),
+    "second child published its claim",
+  );
+  const peers = await first.sender.listSessions();
+  const tester = observedSession(peers, (peer) => peer.name === "test-parser");
+  const reviewer = observedSession(peers, (peer) => peer.name === "review-parser");
+  const list = (await executeIntercom(first, { action: "list" })).content[0]?.text ?? "";
+  proceed.resolve();
+  await waitFor(() => requests.length === 3, "unchanged roster across tool turns");
+  release.resolve();
+  await arrived;
+  await waitFor(
+    async () =>
+      (await first.sender.listSessions()).some(
+        (row) => row.id === tester.id && row.status === "idle",
+      ),
+    "second child settled with its claim still set",
+  );
+  finish.resolve();
+  await running;
+  assert.match(list, /• test-parser .*working_on:wire format tests/);
+  assert.doesNotMatch(list, /idle-sibling|separate-main/);
+  assert.doesNotMatch(requests[0] ?? "", /siblings/i);
+  assert.ok(joining.includes(reviewer.id));
+  assert.match(joining, /review-parser/);
+  assert.doesNotMatch(
+    joining,
+    /Private parser brief|test-parser|idle-sibling|unrelated assignment/,
+  );
+  assert.ok((requests[1] ?? "").includes(tester.id));
+  assert.match(requests[1] ?? "", /test-parser/);
+  assert.match(requests[1] ?? "", /wire format tests/);
+  assert.doesNotMatch(requests[1] ?? "", /Private test brief|idle-sibling|unrelated assignment/);
+  assert.equal(requests[2]?.match(/wire format tests/g)?.length, 1);
+  assert.match(requests[3] ?? "", /no active siblings/i);
+  assert.equal(first.faux.state.callCount, 4);
+  assert.equal(second.faux.state.callCount, 1);
+  assert.equal(idle.faux.state.callCount, 0);
+  assert.deepEqual([...first.errors, ...second.errors, ...idle.errors], []);
+});
+
 nodeTest(
   "native explicit lineage scopes discovery, send and last across unrelated directories",
   async (t) => {
@@ -3431,6 +3638,7 @@ device="\${@: -2:1}"
 command="\${@: -1}"
 export HOME='${fixture}/home'
 case "$device" in
+  stalled) read -r unused; exit 255 ;;
   down) echo "ssh: connect to host down port 22: Operation timed out" >&2; exit 255 ;;
   old) export HOME='${fixture}/old-home' ;;
   quiet) export PI_INTERCOM_RUNTIME_DIR='${quietRuntime}' ;;
@@ -3797,6 +4005,114 @@ async function farDevice(
     });
   }
 }
+
+nodeTest(
+  "native project leads share device discovery without waiting for a stalled host",
+  async (t) => {
+    const devices = standInDevices(t);
+    let api: ExtensionAPI | undefined;
+    const far = await farDevice(t, devices, "waiting-remote", {
+      configure(pi) {
+        api = pi;
+      },
+    });
+    assertDefined(api);
+    api.events.emit("pi-subagents:children-active", true);
+    far.faux.setResponses([fauxAssistantMessage("Waiting for my child.")]);
+    await far.session.prompt("Private request: fix task MOB-421. Edit README.md.");
+    await executeIntercom(far, { action: "list" });
+    const config = { device: "home", otherDevices: ["stalled", "far"] };
+    const configPath = path.join(agentDir, "intercom/config.json");
+    writeFileSync(configPath, JSON.stringify(config));
+    const original = text(process.env.PI_INTERCOM_RUNTIME_DIR);
+    const local = path.join(original, "local");
+    let log = "";
+    const home = launchBroker(local, (chunk) => {
+      log += text(chunk);
+    });
+    const shutdown = async () => {
+      process.env.PI_INTERCOM_RUNTIME_DIR = original;
+      if (home.exitCode === null) {
+        const exited = once(home, "exit");
+        home.kill("SIGTERM");
+        await exited;
+      }
+    };
+    const sessions = async () => {
+      try {
+        await waitFor(() => log.includes("Intercom broker started"), "configured local broker");
+        process.env.PI_INTERCOM_RUNTIME_DIR = local;
+        const here = await makeSession(t, "device-lead", { config });
+        const other = await makeSession(t, "different-device-lead", { config });
+        return { here, other };
+      } finally {
+        t.after(shutdown);
+      }
+    };
+    const { here, other } = await sessions();
+    const requests: string[] = [];
+    here.faux.setResponses([
+      async ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        await waitFor(() => devices.requests("far").length > 0, "automatic discovery started");
+        // Observe an actual published roster before allowing the next tool turn.
+        const witness = new IntercomClient();
+        await witness.connect({
+          name: "witness",
+          cwd: root,
+          model: "fixture",
+          incarnation: randomUUID(),
+        });
+        try {
+          witness.updatePresence({
+            leadPaths: [],
+            leadDevices: ["far"],
+            leadSignals: { refs: [hash("sha256", "MOB-421", "hex")], dependencies: [] },
+          });
+          await waitFor(
+            async () =>
+              (await witness.projectLeads(true))?.some((row) => row.name === "waiting-remote") ===
+              true,
+            "one device published while the other is stalled",
+          );
+        } finally {
+          await witness.disconnect();
+        }
+        return fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+          stopReason: "toolUse",
+        });
+      },
+      ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        return fauxAssistantMessage("Seen.");
+      },
+    ]);
+    await here.session.prompt("Continue MOB-421.");
+    let unrelated = "";
+    other.faux.setResponses([
+      ({ messages }) => {
+        unrelated = JSON.stringify(messages);
+        return fauxAssistantMessage("Unrelated.");
+      },
+    ]);
+    await other.session.prompt("Continue MOB-422.");
+    assert.equal(requests.length, 2);
+    assert.match(requests[1] ?? "", /waiting-remote/);
+    assert.match(requests[1] ?? "", /@far/);
+    assert.doesNotMatch(unrelated, /waiting-remote/);
+    assert.equal(far.faux.state.callCount, 1);
+    assert.deepEqual(
+      devices
+        .calls()
+        .map((line) => (line.includes(" stalled ") ? "stalled" : "far"))
+        .sort(),
+      ["far", "stalled"],
+    );
+    const reply = readFileSync(path.join(devices.fixture, "reply-far.json"), "utf8");
+    assert.match(reply, /waiting-remote/);
+    assert.doesNotMatch(reply, /Private request|README\.md|MOB-421|leadPaths/);
+  },
+);
 
 /** The failure of an intercom call that must fail. */
 async function failureOf(call: Promise<unknown>): Promise<{

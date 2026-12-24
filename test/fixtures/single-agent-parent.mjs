@@ -685,7 +685,7 @@ const childRegistered = async (/** @type {string} */ id) => {
   );
   const probe = new IntercomClient();
   try {
-    await registeredSession(
+    return await registeredSession(
       probe,
       readValidated(LaunchSchema, path.join(runDir(id), "launch.json")).sessionId,
       {
@@ -6665,6 +6665,7 @@ try {
       );
     }
   } else if (phase === "continuation") {
+    manager.appendSessionInfo("Calibration main");
     manager.appendMessage({
       role: "user",
       content: "A literal inherited calibration result",
@@ -6721,6 +6722,9 @@ try {
       LaunchSchema,
       path.join(runDir(runDetails(first).id), "launch.json"),
     );
+    const fork = await childRegistered(runDetails(first).id);
+    assert.equal(fork.name, `subagent-chat-${runDetails(first).id.slice(0, 8)}`);
+    assert.equal(manager.getSessionName(), "Calibration main");
     const second = await call(
       "agent_runs",
       { action: "continue", id: runDetails(first).id, prompt: "HOLD:second" },

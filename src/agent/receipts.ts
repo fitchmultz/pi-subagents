@@ -32,18 +32,24 @@ interface ReceiptIndex {
 const indexes = new Map<string, ReceiptIndex>();
 type Prefix = Pick<ReceiptIndex, "end" | "entries" | "completions">;
 
+export function ownedCompletion(
+  details: unknown,
+  owner: string,
+): details is UnknownRecord & { id: string } {
+  return (
+    isRecord(details) &&
+    details.owner === owner &&
+    details.completed === true &&
+    typeof details.id === "string"
+  );
+}
+
 function recordCompletionReceipt(journal: Prefix, owner: string, entry: UnknownRecord): void {
   if (entry.type !== "custom_message" || entry.customType !== "agent-completion") {
     return;
   }
   const { details } = entry;
-  if (
-    isRecord(details) &&
-    details.owner === owner &&
-    details.completed === true &&
-    typeof details.id === "string" &&
-    !journal.completions.has(details.id)
-  ) {
+  if (ownedCompletion(details, owner) && !journal.completions.has(details.id)) {
     journal.completions.set(details.id, typeof entry.id === "string" ? entry.id : undefined);
   }
 }

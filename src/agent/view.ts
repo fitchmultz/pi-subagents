@@ -28,6 +28,7 @@ import {
 } from "./storage.ts";
 import { published } from "./notifications.ts";
 import { completionReceipts } from "./receipts.ts";
+import type { BranchReports } from "./reports.ts";
 import { exitReceipt, stoppingGeneration } from "./generation.ts";
 import { checkpointEvidenceLines, inspectJudgeCheckpoints } from "./overseer-evidence.ts";
 import {
@@ -127,7 +128,7 @@ type Receipt =
       readonly note: string;
     };
 
-function toolResult(value: unknown, text: string): ToolReply {
+export function toolResult(value: unknown, text: string): ToolReply {
   return { content: [{ type: "text" as const, text }], details: value };
 }
 
@@ -560,6 +561,8 @@ async function inventoryOrder(
   return [...running, ...history];
 }
 
+const PAGE_ROWS = 50;
+
 interface Inventory {
   runs: InventoryRow[];
   offset: number;
@@ -635,6 +638,22 @@ function inventoryText({ runs, offset, nextOffset, total }: Inventory): string {
     .join("\n");
 }
 
+export function renderUnhandled(reports: BranchReports, offset: number): ToolReply {
+  const outstanding = [...reports.values()].filter((report) => report !== undefined);
+  const total = outstanding.length;
+  const runs = outstanding.slice(offset, offset + PAGE_ROWS);
+  const nextOffset = offset + runs.length < total ? offset + runs.length : undefined;
+  const details = { runs, offset, nextOffset, total };
+  const lines = [`Unhandled child reports: ${total}`];
+  for (const { id, name, status } of runs) {
+    lines.push(`${id} ${status}${name === undefined ? "" : ` ${JSON.stringify(name)}`}`);
+  }
+  if (nextOffset !== undefined) {
+    lines.push(`Next: agent_runs unhandled offset=${nextOffset}`);
+  }
+  return { ...toolResult(details, lines.join("\n")), structuredContent: JSON.stringify(details) };
+}
+
 export async function renderInventory(
   base: string,
   launches: readonly InventoryEntry[],
@@ -649,7 +668,7 @@ export async function renderInventory(
   );
   const observe = processObserver(base, loaded, input.reader?.scope ?? {});
   const ordered = await inventoryOrder(base, launches, observe);
-  const runs = await summaries(base, ordered.slice(offset, offset + 50), ctx, {
+  const runs = await summaries(base, ordered.slice(offset, offset + PAGE_ROWS), ctx, {
     observe,
     reader: input.reader,
   });

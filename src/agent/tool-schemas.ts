@@ -2,7 +2,7 @@ import { Type, type Static } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { THINKING_LEVELS } from "./contracts.ts";
-import { childToolHelp } from "./tool-help.ts";
+import { childToolHelp, nativeRunsToolHelp } from "./tool-help.ts";
 import { isRecord } from "../shared/unknown.ts";
 
 // Main-session tool parameters only; the detached runner must not load pi-ai values.
@@ -12,7 +12,7 @@ export const delegateSchema = Type.Object(
       minLength: 1,
       description: childToolHelp.assignment,
     }),
-    name: Type.Optional(Type.String({ minLength: 1 })),
+    name: Type.Optional(Type.String({ minLength: 1, description: childToolHelp.name })),
     cwd: Type.Optional(Type.String({ minLength: 1 })),
     model: Type.Optional(
       Type.String({
@@ -44,8 +44,14 @@ export type DelegateInput = Static<typeof delegateSchema>;
 
 export const runsSchema = Type.Object(
   {
-    action: StringEnum(["list", "inspect", "continue", "stop"] as const),
+    action: StringEnum(["list", "inspect", "continue", "stop", "unhandled", "handled"] as const),
     id: Type.Optional(Type.String({ description: childToolHelp.runId })),
+    ids: Type.Optional(
+      Type.Array(Type.String({ minLength: 1 }), {
+        minItems: 1,
+        description: "Handled: run IDs instead of id.",
+      }),
+    ),
     prompt: Type.Optional(
       Type.String({
         minLength: 1,
@@ -84,7 +90,7 @@ export const runsSchema = Type.Object(
     offset: Type.Optional(
       Type.Integer({
         minimum: 0,
-        description: "List rows or inspect bytes (default 0).",
+        description: "List/unhandled rows or inspect bytes (default 0).",
       }),
     ),
     length: Type.Optional(
@@ -101,7 +107,7 @@ export type RunsInput = Static<typeof runsSchema>;
 
 /**
  * A codemode script receives `structuredContent` from a tool that declares an output schema.
- * Only `list` sets it, to its JSON inventory; the other actions resolve to their model text.
+ * `list` and `unhandled` return JSON inventories; the other actions resolve to their model text.
  */
 export const runsOutputSchema = Type.String();
 
@@ -145,7 +151,7 @@ export function registerAgentTools(pi: ExtensionAPI, options: AgentToolRegistrat
   const runsTool: ToolDefinition = {
     name: "agent_runs",
     label: "Agent runs",
-    description: childToolHelp.runs,
+    description: nativeRunsToolHelp,
     parameters: runsSchema,
     prepareArguments: stripNullModelFields,
     outputSchema: runsOutputSchema,

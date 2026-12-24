@@ -16,7 +16,10 @@ import {
   truncateToWidth,
   type Component,
 } from "@earendil-works/pi-tui";
-import type { RunStatus } from "../agent/run-state.ts";
+import {
+  completionDisposition,
+  type CompletionDisposition,
+} from "../agent/completion-disposition.ts";
 import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
 import { normalizeLine } from "../pi-intercom/message-format.ts";
 import { REMOTE_CLI_MODEL } from "../pi-intercom/remote-metadata.ts";
@@ -144,22 +147,11 @@ function intercomCompactSummary(
   };
 }
 
-type CompletionDisposition = Exclude<RunStatus, "running">;
-
 function completionStatusColor(status: CompletionDisposition): "success" | "error" | "warning" {
   if (status === "completed") {
     return "success";
   }
   return status === "failed" ? "error" : "warning";
-}
-
-function completionDisposition(value: unknown): CompletionDisposition | undefined {
-  return value === "completed" ||
-    value === "failed" ||
-    value === "stopped" ||
-    value === "interrupted"
-    ? value
-    : undefined;
 }
 
 function completionBody(

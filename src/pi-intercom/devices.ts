@@ -251,6 +251,17 @@ type Access =
   | { readonly refusal: string };
 type DeviceConfig = Pick<IntercomConfig, "device" | "otherDevices">;
 
+/** Read local leads on one remote broker. Never forward a device's own discoveries. */
+export async function listDeviceLeads(
+  device: string,
+  origin: string,
+  signal: AbortSignal,
+): Promise<readonly SessionInfo[]> {
+  const exit = await run(device, { version: 1, command: "leads", origin }, signal);
+  const result = listing(device, exit);
+  return "sessions" in result ? result.sessions : [];
+}
+
 function access(config: DeviceConfig, child: boolean): Access {
   if (child) {
     return { refusal: "Only a main session reaches other devices. Ask your main to do it." };

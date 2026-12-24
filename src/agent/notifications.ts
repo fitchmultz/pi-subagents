@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { completionReceipts, escalationReceipts, noteReceipts } from "./receipts.ts";
+import { REPORT_VERSION } from "./reports.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { textSpan } from "../shared/message-text.ts";
 import { journalStamp } from "../shared/native-journal.ts";
@@ -183,6 +184,20 @@ function finalNotesHint(
     .join("");
 }
 
+function reportName(launch: Launch): string {
+  return launch.name === undefined ? "" : ` Name: ${JSON.stringify(launch.name)}.`;
+}
+
+function reportDetails({ owner, id, name }: Launch) {
+  return {
+    owner,
+    id,
+    ...(name === undefined ? {} : { name }),
+    completed: true,
+    reportVersion: REPORT_VERSION,
+  };
+}
+
 function interruption(launch: Launch): Completion {
   const { owner, id } = launch;
   return {
@@ -191,15 +206,9 @@ function interruption(launch: Launch): Completion {
     message: {
       customType: "agent-completion",
       display: true,
-      content: `Child run ${id}: interrupted. The child exited after admission without saving a result. Work may be partial; nothing was replayed. Check agent_runs inspect id=${id} before continuing.`,
+      content: `Child run ${id}: interrupted.${reportName(launch)} The child exited after admission without saving a result. Work may be partial; nothing was replayed. Check agent_runs inspect id=${id} before continuing.`,
       // completed identifies a terminal notice in the native receipt index, not a saved Result.
-      details: {
-        owner,
-        id,
-        ...(launch.name === undefined ? {} : { name: launch.name }),
-        completed: true,
-        status: "interrupted",
-      },
+      details: { ...reportDetails(launch), status: "interrupted" },
     },
   };
 }
@@ -215,7 +224,7 @@ function notification(base: string, launch: Launch, result: Result): Completion 
   const live = activeOverseer(base, launch);
   const hint = judgeUnavailableHint(base, launch, live);
   const review = finalNotesHint(base, launch, live);
-  const header = `Agent run ${launch.id}: ${result.status}.${telemetry} ${result.error ?? ""}\n`;
+  const header = `Agent run ${launch.id}: ${result.status}.${reportName(launch)}${telemetry} ${result.error ?? ""}\n`;
   return {
     owner: launch.owner,
     id: launch.id,
@@ -224,10 +233,7 @@ function notification(base: string, launch: Launch, result: Result): Completion 
       display: true,
       content: `${header}${page?.text ?? ""}${more}${hint}${review}`,
       details: {
-        owner: launch.owner,
-        id: launch.id,
-        ...(launch.name === undefined ? {} : { name: launch.name }),
-        completed: true,
+        ...reportDetails(launch),
         result: withoutContributions(result),
         outputFile: file,
         // File cursors are bytes; the output span indexes the displayed JS string.

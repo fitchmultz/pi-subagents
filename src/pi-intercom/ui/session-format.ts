@@ -385,6 +385,16 @@ function childBlock(children: readonly SessionInfo[], view: BlockView): Block {
     return renderExpandedChildren(heading, children, view);
   }
   const call = `intercom({ action: "list", ${view.scope === "project" ? 'scope: "project", ' : ""}children: true })`;
+  if (view.callerIsChild) {
+    const active = children.filter((peer) => sessionBusyState(peer) === "busy");
+    return {
+      lines: [
+        `${heading} active siblings only. List all with \`${call}\` or filter with \`to\`.`,
+        ...view.render(byProjectGroupThenName(active)),
+      ],
+      peers: children,
+    };
+  }
   return {
     lines: [
       `${heading} rows not printed; each is a valid target by name or ID. Print them with \`${call}\`, or only the matching ones with \`to\`.`,

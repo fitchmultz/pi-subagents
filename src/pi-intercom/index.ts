@@ -9,6 +9,7 @@ import { IntercomInbound } from "./inbound.ts";
 import type { IntercomTools } from "./tools.ts";
 import { IntercomSessionEvents } from "./session-events.ts";
 import { registerProjectLeads } from "./project-leads.ts";
+import { registerSiblings } from "./siblings.ts";
 import { registerIntercomTools } from "./tool-registration.ts";
 import { isParkRequest, PARK, PARKED_HISTORY, WAKE, type WakeResult } from "../shared/parking.ts";
 import type { NativeHistory } from "./last-message.ts";
@@ -178,7 +179,12 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     delivery,
     journal,
   }).register();
-  const publishWaitingLead = child ? undefined : registerProjectLeads(pi, lifecycle, connection);
+  let publishWaitingLead: (() => void) | undefined;
+  if (child) {
+    registerSiblings(pi, lifecycle, connection);
+  } else {
+    publishWaitingLead = registerProjectLeads(pi, lifecycle, connection, config);
+  }
   registerIntercomTools(
     pi,
     {

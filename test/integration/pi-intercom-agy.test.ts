@@ -302,7 +302,14 @@ function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void 
   const runsTool = record(byName.get("agent_runs"));
   const runsWire = record(runsTool.inputSchema);
   const runsProps = record(runsWire.properties);
-  assert.deepEqual(Object.keys(runsProps).sort(), Object.keys(runsSchema.properties).sort());
+  // Only native Pi mains have a journal for child report decisions.
+  assert.deepEqual(
+    Object.keys(runsProps).sort(),
+    Object.keys(runsSchema.properties)
+      .filter((key) => key !== "ids")
+      .sort(),
+  );
+  assert.deepEqual(record(runsProps.action).enum, ["list", "inspect", "continue", "stop"]);
   const runIdHint = "Run UUID or unique 8+ hex prefix from list; never the display name.";
   assert.equal(record(runsSchema.properties.id).description, runIdHint);
   assert.equal(record(runsProps.id).description, runIdHint);

@@ -142,14 +142,16 @@ project, display name, or a different session forked from its history.
 Live guidance keeps the child's active `model`, `readOnly`, `thinking`, `persistent`, and
 `cwd`. A settled continuation inherits these choices unless you override them (switching `model` resets `persistent` to `false` unless you set it).
 
-| Action     | Purpose                                                                                                                      |
-| ---------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| `list`     | Page through the current native owner's saved-run metadata, without output previews.                                         |
-| `inspect`  | Read one run's result and process/publication facts without waiting or interrupting.                                         |
-| `continue` | Steer a live child, answer an Overseer pause with `checkpointId`, or resume a settled child conversation as a new successor. |
-| `stop`     | Request termination (and release any active checkpoint pause); inspect the actual process outcome afterward.                 |
+| Action      | Purpose                                                                                                                      |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `list`      | Page through the current native owner's saved-run metadata, without output previews.                                         |
+| `inspect`   | Read one run's result and process/publication facts without waiting or interrupting.                                         |
+| `continue`  | Steer a live child, answer an Overseer pause with `checkpointId`, or resume a settled child conversation as a new successor. |
+| `stop`      | Request termination (and release any active checkpoint pause); inspect the actual process outcome afterward.                 |
+| `unhandled` | Pi only: page through outstanding child reports on this branch, without their bodies.                                        |
+| `handled`   | Pi only: record that the main has acted on one or more reports.                                                              |
 
-All actions except `list` require `id`. Use IDs returned by the tools rather than
+`inspect`, `continue`, and `stop` require `id`. Use IDs returned by the tools rather than
 infer them from display names. `list` returns at most 50 runs per page: running
 runs first, then newest first. The model reads one line per run (ID, status, end
 time, model, name) and the `offset` of the next page. A run with a recorded wake
@@ -162,6 +164,21 @@ string. An unreadable run appears as `unavailable` without hiding healthy siblin
 `inspect` reports the run's status, cwd, lineage, native session, guidance and
 output file. Retrieving a failed child succeeds and reports `failed`; scripts
 can inspect several siblings together. Stop receipts omit output.
+
+On Pi, each child still reports immediately. After acting on reports, the main can
+record several at once with `agent_runs({ action: "handled", ids: [...] })` or use
+`id` for one. Full run IDs and unique prefixes of at least eight hex digits work.
+Repeating a decision is harmless. Starting a new successor handles its predecessor's
+report; listing, inspecting, steering, and approving a checkpoint do not.
+Decisions never block work or replay a result.
+
+`agent_runs({ action: "unhandled" })` returns up to 50 IDs, names and statuses in
+publication order. Use `offset` like `list`, and `inspect` for the output.
+Only new reports on this main's active branch count. Notices from older versions
+don't populate the list.
+The journal retains decisions through restart, reload, automatic Posthorse rollovers
+and `/rollover`. A fresh context (`/new-context`) or native compaction starts a
+new set. A fork does not inherit another main's reports.
 
 For `inspect`, `offset` counts UTF-8 bytes from zero. `length` requests 4–262144
 bytes (default 32768). The whole reply fits 50 KiB and 2,000 lines, so pages can

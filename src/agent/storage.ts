@@ -138,19 +138,19 @@ export function hasSavedLaunch(base: string, id: string): boolean {
   );
 }
 
-export function matchingRunIds(base: string, id: string): string[] {
+export function resolveRunPrefix(id: string, candidates: () => string[]): string | undefined {
   if (!isHexRunPrefix(id)) {
-    return [];
+    return;
   }
   const prefix = id.toLowerCase();
-  return list(base).filter((candidate) => candidate.toLowerCase().startsWith(prefix));
-}
-
-export function ambiguousRunPrefixError(id: string, matches: readonly string[]): Error {
-  const sorted = [...new Set(matches)].toSorted();
-  return new Error(
-    `Ambiguous run ID prefix ${JSON.stringify(id)}; matches ${sorted.length} runs: ${sorted.join(", ")}. Pass a longer prefix or the full run UUID.`,
-  );
+  const matches = candidates().filter((candidate) => candidate.toLowerCase().startsWith(prefix));
+  if (matches.length > 1) {
+    const sorted = matches.toSorted();
+    throw new Error(
+      `Ambiguous run ID prefix ${JSON.stringify(id)}; matches ${sorted.length} runs: ${sorted.join(", ")}. Pass a longer prefix or the full run UUID.`,
+    );
+  }
+  return matches[0];
 }
 
 export function resolveRunId(base: string, id: string): string {
@@ -162,13 +162,9 @@ export function resolveRunId(base: string, id: string): string {
   if (hasSavedLaunch(base, id)) {
     return id;
   }
-  const matches = matchingRunIds(base, id);
-  const [match] = matches;
-  if (matches.length === 1 && match !== undefined) {
+  const match = resolveRunPrefix(id, () => list(base));
+  if (match !== undefined) {
     return match;
-  }
-  if (matches.length > 1) {
-    throw ambiguousRunPrefixError(id, matches);
   }
   throw new Error(`Missing saved launch for ${JSON.stringify(id)}. ${RUN_ID_HELP}`);
 }

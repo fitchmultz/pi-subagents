@@ -1,6 +1,6 @@
 // Shared by Pi and the MCP adapters without loading either host's runtime.
 export const intercomToolHelp =
-  "Message Pi, agy, claude and codex peers. `list`: mains + child counts; filter with `to`, `children` or `device`. " +
+  "Message Pi, agy, claude and codex peers. `list`: mains, child counts and active siblings; filter with `to`, `children` or `device`. " +
   "`send`: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements. " +
   "Sends can run in parallel, even to one device. Only mains reach other groups or devices. To reply, use the exact address or complete tool call in the message. " +
   "Acceptance ≠ delivery or completion. Check uncertain delivery before retrying. " +
@@ -9,6 +9,7 @@ export const intercomToolHelp =
 
 export const childToolHelp = {
   assignment: "Full assignment: goal, constraints, non-goals, stop boundary.",
+  name: "Short task label shared with siblings, e.g. review-parser.",
   persistent: "GPT-6.3 Astra only; excludes thinking. Never inherited.",
   readOnly: "Disable editing tools; notes list/read/search only. Shell can still write.",
   runId: "Run UUID or unique 8+ hex prefix from list; never the display name.",
@@ -23,3 +24,5 @@ export const childToolHelp = {
     "Start a Pi child from a main. Spawn independent assignments as parallel children in one batch; continue the same child via agent_runs to reuse its context. Receipt only; completion is notified automatically. Work or end the turn; don’t poll.",
   runs: "List or inspect without interrupting. Continue steers live children or resumes settled ones (only then change cwd, model, readOnly, thinking or persistent). Stop requests termination.",
 } as const;
+
+export const nativeRunsToolHelp = `${childToolHelp.runs} Unhandled lists outstanding reports. After acting, use handled with id or ids. Resuming handles the prior report.`;
