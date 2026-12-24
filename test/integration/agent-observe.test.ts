@@ -2153,6 +2153,7 @@ nodeTest(
 
     // 1. In-process launch notification shows run-1 immediately even though fs.watch emits nothing.
     const run1Id = "silent-run-1";
+    const run1Row = "● audit-slice-1 · running";
     write(path.join(base, run1Id, "launch.json"), makeLaunch(run1Id, "audit-slice-1"), true);
     write(path.join(base, run1Id, "actor.lock", "process.json"), {
       ...ownIdentity(spawnDummy()),
@@ -2160,7 +2161,7 @@ nodeTest(
     });
     notifyInventory(base, run1Id);
     await until(
-      () => shown().includes("Agents: 1 active") && shown().includes("● audit-slice-1 · running"),
+      () => shown().includes("Agents: 1 active") && shown().includes(run1Row),
       "in-process wake shows run-1 immediately despite silent fs.watch",
       shown,
       3000,
@@ -2196,8 +2197,9 @@ nodeTest(
       endedAt: 1,
     });
     notifyInventory(base, run1Id);
+    // The completion notice keeps the name in the transcript after the active row disappears.
     await until(
-      () => !shown().includes("Agents:") && !shown().includes("audit-slice-1"),
+      () => !shown().includes("Agents:") && !shown().includes(run1Row),
       "completing run-1 clears the active strip and stops periodic refresh",
       shown,
       3000,
