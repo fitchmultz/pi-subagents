@@ -113,6 +113,9 @@ async function list(request: RemoteRequest): Promise<RemoteReply> {
     return { version: 1, now: Date.now(), sessions: [] };
   }
   try {
+    if (request.command === "leads") {
+      return { version: 1, now: Date.now(), sessions: (await client.projectLeads(true)) ?? [] };
+    }
     const sessions = await client.listSessions();
     return {
       version: 1,
@@ -250,6 +253,7 @@ const commands: ReadonlyMap<
   (request: RemoteRequest, input: Input) => Promise<RemoteReply>
 > = new Map([
   ["list", list],
+  ["leads", list],
   ["send", deliver],
   ["send-exact", deliver],
 ]);

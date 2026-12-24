@@ -1,6 +1,7 @@
 import { EventEmitter, once } from "node:events";
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
+import type { LeadSignals } from "../lead-signals.ts";
 import { writeMessage } from "./framing.ts";
 import { SendError, sendPacket } from "./client-send.ts";
 import type { BrokerTarget } from "./targets.ts";
@@ -622,6 +623,8 @@ export class IntercomClient extends EventEmitter {
 
   updatePresence(updates: {
     readonly leadPaths?: readonly string[] | "pending" | null;
+    readonly leadSignals?: LeadSignals;
+    readonly leadDevices?: readonly string[];
     readonly lastReader?: boolean;
     readonly applicationGuard?: string | null | undefined;
     readonly name?: string | undefined;

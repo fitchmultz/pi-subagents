@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Show active Pi mains working on the same hosted repository or explicitly related work across projects and configured devices, without waiting for remote lookups or waking idle sessions. (PSA-290)
+
 ## 0.52.176 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->

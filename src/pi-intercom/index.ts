@@ -178,7 +178,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     delivery,
     journal,
   }).register();
-  const publishWaitingLead = child ? undefined : registerProjectLeads(pi, lifecycle, connection);
+  const publishWaitingLead = child
+    ? undefined
+    : registerProjectLeads(pi, lifecycle, connection, config);
   registerIntercomTools(
     pi,
     {

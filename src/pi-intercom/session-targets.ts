@@ -5,6 +5,7 @@ import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { safeLabel } from "./validation.ts";
+import { originKey } from "./lead-signals.ts";
 
 export interface TargetIdentity {
   readonly id: string;
@@ -58,6 +59,11 @@ interface GitOutput {
 
 const GIT_OUTPUT_BYTES = 4096;
 export const GIT_QUERY_TIMEOUT_MS = 500;
+
+export async function portableRepository(cwd: string): Promise<string | undefined> {
+  const origin = await runGit(cwd, ["remote", "get-url", "origin"]);
+  return origin !== undefined ? originKey(origin) : undefined;
+}
 
 /** Exact index matches only. A directory mention must never publish its contents. */
 export async function trackedRequestPaths(

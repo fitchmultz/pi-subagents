@@ -1,7 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { hash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import {
   existsSync,
@@ -959,6 +959,64 @@ nodeTest(
     for (const peer of [first, next, child, idle, other]) {
       assert.deepEqual(peer.errors, []);
     }
+  },
+);
+
+nodeTest(
+  "native project leads match clones and explicit work, not folder names or paths",
+  async (t) => {
+    const make = async (name: string, url: string, branch = "main") => {
+      const cwd = path.join(root, name, "shared");
+      execFileSync("git", ["init", "-q", "-b", branch, cwd]);
+      execFileSync("git", ["-C", cwd, "remote", "add", "origin", url]);
+      writeFileSync(path.join(cwd, "README.md"), "");
+      execFileSync("git", ["-C", cwd, "add", "README.md"]);
+      return makeSession(t, name, { cwd });
+    };
+    const clone = await make("clone-lead", "git@github.com:demo/core.git");
+    const issue = await make("issue-lead", "https://github.com/demo/mobile.git");
+    const branch = await make("branch-lead", "https://github.com/demo/web", "feat/ABC-34-work");
+    const dependency = await make("dependency-lead", "ssh://git@github.com/demo/service.git");
+    const pr = await make("pr-lead", "https://github.com/demo/cli");
+    const other = await make("unrelated-lead", "https://github.com/other/core");
+    const here = await make("here-lead", "https://user:private-token@github.com/Demo/Core.git");
+    const peers = [clone, issue, dependency, pr, branch, other];
+    const finish = gate(t);
+    for (const peer of peers) {
+      peer.faux.setResponses([
+        async () => {
+          await finish.promise;
+          return fauxAssistantMessage("Done.");
+        },
+      ]);
+    }
+    await executeIntercom(issue, { action: "claim", message: "MOB-421 mobile release" });
+    const runs = peers.map((peer) =>
+      peer.session.prompt(
+        `Private-brief: update README.md. Keep UTF-8 and ISO-8601. ${peer === pr ? "Review https://github.com/demo/lib/pull/52" : "See https://github.com/demo/handbook/blob/main/docs.md"}`,
+      ),
+    );
+    await waitFor(() => peers.every((peer) => peer.faux.state.callCount === 1), "active projects");
+    let seen = "";
+    here.faux.setResponses([
+      ({ messages }) => {
+        seen = JSON.stringify(messages);
+        return fauxAssistantMessage("Seen.");
+      },
+    ]);
+    await here.session.prompt(
+      "Fix MOB-421; depends on demo/service and demo/lib#52. See https://linear.app/demo/issue/ABC-34 and https://github.com/demo/handbook/blob/main/docs.md. Read UTF-8 files with ISO-8601 dates.",
+    );
+    finish.resolve();
+    await Promise.all(runs);
+    for (const name of ["clone-lead", "issue-lead", "branch-lead", "dependency-lead", "pr-lead"]) {
+      assert.ok(seen.includes(name), name);
+    }
+    assert.doesNotMatch(seen, /unrelated-lead|README\.md|Private-brief|private-token/);
+    assert.doesNotMatch(
+      JSON.stringify(await fixtureClient.listSessions()),
+      /private-token|leadSignals/,
+    );
   },
 );
 
@@ -3431,6 +3489,7 @@ device="\${@: -2:1}"
 command="\${@: -1}"
 export HOME='${fixture}/home'
 case "$device" in
+  stalled) read -r unused; exit 255 ;;
   down) echo "ssh: connect to host down port 22: Operation timed out" >&2; exit 255 ;;
   old) export HOME='${fixture}/old-home' ;;
   quiet) export PI_INTERCOM_RUNTIME_DIR='${quietRuntime}' ;;
@@ -3797,6 +3856,114 @@ async function farDevice(
     });
   }
 }
+
+nodeTest(
+  "native project leads share device discovery without waiting for a stalled host",
+  async (t) => {
+    const devices = standInDevices(t);
+    let api: ExtensionAPI | undefined;
+    const far = await farDevice(t, devices, "waiting-remote", {
+      configure(pi) {
+        api = pi;
+      },
+    });
+    assertDefined(api);
+    api.events.emit("pi-subagents:children-active", true);
+    far.faux.setResponses([fauxAssistantMessage("Waiting for my child.")]);
+    await far.session.prompt("Private request: fix task MOB-421. Edit README.md.");
+    await executeIntercom(far, { action: "list" });
+    const config = { device: "home", otherDevices: ["stalled", "far"] };
+    const configPath = path.join(agentDir, "intercom/config.json");
+    writeFileSync(configPath, JSON.stringify(config));
+    const original = text(process.env.PI_INTERCOM_RUNTIME_DIR);
+    const local = path.join(original, "local");
+    let log = "";
+    const home = launchBroker(local, (chunk) => {
+      log += text(chunk);
+    });
+    const shutdown = async () => {
+      process.env.PI_INTERCOM_RUNTIME_DIR = original;
+      if (home.exitCode === null) {
+        const exited = once(home, "exit");
+        home.kill("SIGTERM");
+        await exited;
+      }
+    };
+    const sessions = async () => {
+      try {
+        await waitFor(() => log.includes("Intercom broker started"), "configured local broker");
+        process.env.PI_INTERCOM_RUNTIME_DIR = local;
+        const here = await makeSession(t, "device-lead", { config });
+        const other = await makeSession(t, "different-device-lead", { config });
+        return { here, other };
+      } finally {
+        t.after(shutdown);
+      }
+    };
+    const { here, other } = await sessions();
+    const requests: string[] = [];
+    here.faux.setResponses([
+      async ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        await waitFor(() => devices.requests("far").length > 0, "automatic discovery started");
+        // Observe an actual published roster before allowing the next tool turn.
+        const witness = new IntercomClient();
+        await witness.connect({
+          name: "witness",
+          cwd: root,
+          model: "fixture",
+          incarnation: randomUUID(),
+        });
+        try {
+          witness.updatePresence({
+            leadPaths: [],
+            leadDevices: ["far"],
+            leadSignals: { refs: [hash("sha256", "MOB-421", "hex")], dependencies: [] },
+          });
+          await waitFor(
+            async () =>
+              (await witness.projectLeads(true))?.some((row) => row.name === "waiting-remote") ===
+              true,
+            "one device published while the other is stalled",
+          );
+        } finally {
+          await witness.disconnect();
+        }
+        return fauxAssistantMessage([fauxToolCall("intercom", { action: "status" })], {
+          stopReason: "toolUse",
+        });
+      },
+      ({ messages }) => {
+        requests.push(JSON.stringify(messages));
+        return fauxAssistantMessage("Seen.");
+      },
+    ]);
+    await here.session.prompt("Continue MOB-421.");
+    let unrelated = "";
+    other.faux.setResponses([
+      ({ messages }) => {
+        unrelated = JSON.stringify(messages);
+        return fauxAssistantMessage("Unrelated.");
+      },
+    ]);
+    await other.session.prompt("Continue MOB-422.");
+    assert.equal(requests.length, 2);
+    assert.match(requests[1] ?? "", /waiting-remote/);
+    assert.match(requests[1] ?? "", /@far/);
+    assert.doesNotMatch(unrelated, /waiting-remote/);
+    assert.equal(far.faux.state.callCount, 1);
+    assert.deepEqual(
+      devices
+        .calls()
+        .map((line) => (line.includes(" stalled ") ? "stalled" : "far"))
+        .sort(),
+      ["far", "stalled"],
+    );
+    const reply = readFileSync(path.join(devices.fixture, "reply-far.json"), "utf8");
+    assert.match(reply, /waiting-remote/);
+    assert.doesNotMatch(reply, /Private request|README\.md|MOB-421|leadPaths/);
+  },
+);
 
 /** The failure of an intercom call that must fail. */
 async function failureOf(call: Promise<unknown>): Promise<{

@@ -1,4 +1,5 @@
 import type net from "node:net";
+import type { LeadSignals } from "../lead-signals.ts";
 import { randomUUID } from "node:crypto";
 import type { Message, SessionInfo } from "../types.ts";
 import { nativePeerId } from "../session-targets.ts";
@@ -39,9 +40,16 @@ function wakeAttempt(parked: Parked | undefined): WakeAttempt | undefined {
     ? parked.wake.attempt
     : undefined;
 }
+export interface ActiveLead {
+  readonly paths: readonly string[] | "pending";
+  readonly request?: LeadSignals | undefined;
+  readonly signals?: LeadSignals | undefined;
+  readonly devices: readonly string[];
+}
+
 export interface ParkablePeer {
-  /** Private to active local project queries, never ordinary presence or mail. */
-  leadPaths?: readonly string[] | "pending" | undefined;
+  /** Private to active lead queries, never ordinary presence or mail. */
+  lead?: ActiveLead | undefined;
   readonly lastMessages: boolean;
   readonly receiptReads: boolean;
   readonly socket: net.Socket | undefined;

@@ -25,6 +25,7 @@ import { acquireSpawnClaim } from "./spawn-claim.ts";
 import { LastMessageRelay } from "./last.ts";
 import { canSeeSession, findSessions, parseBrokerTarget } from "./targets.ts";
 import { projectChanged, projectLeads, updateProjectLead } from "./project-leads.ts";
+import { DeviceLeads } from "./device-leads.ts";
 import { ParkedSessions, reachable, type ParkablePeer } from "./parked.ts";
 import { acceptBrokerConnection, registeredSessionInfo } from "./server-connection.ts";
 import { safeLabel } from "../validation.ts";
@@ -149,6 +150,7 @@ interface UpgradeControl {
 class IntercomBroker {
   private readonly build = brokerPackageBuild();
   private readonly sessions = new Map<string, ParkablePeer>();
+  private readonly deviceLeads = new DeviceLeads(this.sessions);
   private readonly lowerSessionIds = new Map<string, Set<string>>();
   private readonly sockets = new Set<net.Socket>();
   private control: UpgradeControl | undefined;
@@ -482,8 +484,8 @@ class IntercomBroker {
     this.lastMessages.disconnected(sessionId);
     if (!this.parking.closed(sessionId)) {
       this.deleteSession(sessionId);
-      if (session.leadPaths !== undefined) {
-        projectChanged(this.sessions, session.info);
+      if (session.lead !== undefined) {
+        projectChanged(this.sessions, session);
       }
       this.broadcast({ type: "session_left", sessionId }, session.info);
       this.parking.mainDisconnected(session.info, socket);
@@ -545,7 +547,7 @@ class IntercomBroker {
       }
       const rows =
         msg.projectLeads === true
-          ? projectLeads(this.sessions, session)
+          ? projectLeads(this.sessions, session, this.deviceLeads)
           : this.listedRows(session, msg.resolveTarget);
       for (const frame of sessionListFrames(requestId, rows, msg.stream === true)) {
         writeMessage(socket, frame);
@@ -661,7 +663,7 @@ class IntercomBroker {
       throw new Error("Invalid presence update");
     }
     assertSessionInfoFitsFrame(nextInfo);
-    session.leadPaths = updateProjectLead(this.sessions, session, nextInfo, msg.leadPaths);
+    session.lead = updateProjectLead(this.sessions, session, nextInfo, msg);
     session.info = nextInfo;
   }
 
@@ -739,6 +741,7 @@ class IntercomBroker {
       return;
     }
     this.stopping = true;
+    this.deviceLeads.stop();
     this.clearOrphanTimer();
     console.log("Broker shutting down");
     const flushed: Promise<void>[] = [];
