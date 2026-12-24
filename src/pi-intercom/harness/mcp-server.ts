@@ -36,7 +36,7 @@ export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
     }),
   ),
   children: opt(bool({ description: "list: print child rows" })),
-  device: opt(str({ description: "list: remote alias or all" })),
+  device: opt(str({ description: "list: remote alias or all; omit scope and children" })),
   to: opt(str({ description: "send/last: target; list: filter" })),
   exact: opt(lit(true, { description: "send: match only the supplied peer ID" })),
   message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),

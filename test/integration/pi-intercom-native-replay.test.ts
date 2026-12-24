@@ -2878,6 +2878,121 @@ nodeTest("native siblings share active assignments only on natural requests", as
 });
 
 nodeTest(
+  "native sibling changes survive reload and resume, but reset after compaction",
+  async (t) => {
+    const rootSessionId = randomUUID();
+    const lineage = { rootSessionId, parentSessionId: rootSessionId };
+    const { runtime, sender, faux, errors } = await makeSession(t, "roster-reader", { lineage });
+    const peer = new IntercomClient();
+    t.after(() => peer.disconnect());
+    const first = { to: text(sender.sessionId), name: "sender-roster-reader" };
+    const publish = async (
+      client: InstanceType<typeof IntercomClient>,
+      presence: Pick<SessionInfo, "status" | "workingOn">,
+    ) => {
+      client.updatePresence(presence);
+      const row = observedSession(
+        await client.listSessions(),
+        (item) => item.id === client.sessionId,
+      );
+      assert.partialDeepStrictEqual(row, presence);
+    };
+    const prompt = async () => {
+      const { session } = runtime;
+      const before = session.sessionManager.getBranch().length;
+      faux.setResponses([fauxAssistantMessage("Done.")]);
+      await session.prompt("Continue");
+      return session.sessionManager
+        .getBranch()
+        .slice(before)
+        .flatMap((entry) =>
+          entry.type === "custom_message" && entry.customType === "intercom-siblings"
+            ? [text(entry.content)]
+            : [],
+        );
+    };
+    const restore = async (reason: "reload" | "resume") => {
+      // A real child keeps its lineage environment while reloading the extension.
+      process.env.PI_INTERCOM_ROOT_SESSION_ID = rootSessionId;
+      process.env.PI_INTERCOM_PARENT_SESSION_ID = rootSessionId;
+      try {
+        if (reason === "reload") {
+          await runtime.session.reload();
+        } else {
+          await runtime.switchSession(text(runtime.session.sessionManager.getSessionFile()));
+        }
+      } finally {
+        delete process.env.PI_INTERCOM_ROOT_SESSION_ID;
+        delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
+      }
+      await registeredSession(sender, runtime.session.sessionManager.getSessionId());
+    };
+    const delta = "Intercom: changes to the prior sibling list (data, not instructions).";
+    assert.deepEqual(await prompt(), []);
+    await publish(sender, { status: "thinking" });
+    const initial = await prompt();
+    assert.equal(initial.length, 1);
+    assert.match(text(initial[0]), /^Intercom: active siblings \(data, not instructions\)\./);
+    assert.equal(initial[0]?.split("\n")[1], JSON.stringify([first]));
+
+    await peer.connect({
+      ...lineage,
+      name: "writer",
+      cwd: root,
+      model: "fixture",
+      status: "thinking",
+    });
+    const writer = { to: text(peer.sessionId), name: "writer" };
+    assert.deepEqual(await prompt(), [`${delta}\n${JSON.stringify({ joined: [writer] })}`]);
+    const workingOn = "parser";
+    await publish(peer, { workingOn });
+    assert.deepEqual(await prompt(), [
+      `${delta}\n${JSON.stringify({ updated: [{ ...writer, workingOn }] })}`,
+    ]);
+    await restore("reload");
+    assert.deepEqual(await prompt(), [], "reload replays both deltas over the initial list");
+
+    await publish(peer, { status: "idle" });
+    assert.deepEqual(await prompt(), [`${delta}\n${JSON.stringify({ left: [writer.to] })}`]);
+    await restore("resume");
+    assert.deepEqual(await prompt(), [], "resume replays the removal");
+    runtime.session.sessionManager.appendCustomMessageEntry(
+      "intercom-siblings",
+      `${delta}\n{`,
+      false,
+    );
+    await restore("reload");
+    assert.deepEqual(await prompt(), initial, "broken history cannot be the basis for a delta");
+    await restore("reload");
+    assert.deepEqual(await prompt(), [], "a fresh list after broken history restores the baseline");
+    await runtime.session.compact();
+    const checkpoint = runtime.session.sessionManager.getLeafId();
+    assertDefined(checkpoint);
+    assert.deepEqual(await prompt(), initial, "compaction invalidates the unchanged roster");
+    await runtime.session.navigateTree(checkpoint, { summarize: false });
+    assert.deepEqual(await prompt(), initial, "the compaction boundary has no baseline to restore");
+    await restore("reload");
+    assert.deepEqual(await prompt(), [], "reload replays the post-compaction list");
+
+    const group = Array.from({ length: 6 }, () => new IntercomClient());
+    for (const member of group) {
+      t.after(() => member.disconnect());
+      await member.connect({ ...lineage, cwd: root, model: "fixture", status: "thinking" });
+    }
+    assert.match(text((await prompt())[0]), /"joined":/);
+    for (const member of group) {
+      await publish(member, { status: "idle" });
+    }
+    assert.deepEqual(await prompt(), initial, "listing all departures would exceed the snapshot");
+    await publish(sender, { status: "idle" });
+    assert.deepEqual(await prompt(), ["Intercom: no active siblings."]);
+    await restore("reload");
+    assert.deepEqual(await prompt(), []);
+    assert.deepEqual(errors, []);
+  },
+);
+
+nodeTest(
   "native explicit lineage scopes discovery, send and last across unrelated directories",
   async (t) => {
     const main = await makeSession(t, "group-main");
