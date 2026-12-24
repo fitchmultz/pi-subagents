@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.179 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Emit sibling roster deltas and clarify Intercom device help text (#667) ([46e65c1](https://github.com/fitchmultz/pi-subagents/commit/46e65c17bf86cea835feb47a6db6b98f2c01cc63))
+
+### What's Changed
+
+- Emit sibling roster deltas and clarify Intercom device help text (PIF-434) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/667
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.178...v0.52.179
+
 ## 0.52.178 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->
