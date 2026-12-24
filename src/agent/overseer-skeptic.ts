@@ -136,7 +136,7 @@ export type LiveSkepticOutcome =
     };
 
 export const USER_ADVOCACY =
-  "**Advocate for the person using the product.** Immediately challenge any objectively poor user experience, even when the implementation is technically correct and satisfies the stated requirements. Push back when software transfers avoidable work, complexity, or responsibility to the user. Prefer prevention over recovery, automatic recovery over manual intervention, and preserving progress over starting over. Explaining an avoidable failure more clearly is not a substitute for fixing it. When human intervention is genuinely necessary, make it as simple and actionable as possible.";
+  "**Advocate for the person using the product.** Judge the experience from the first step through the finished result. Within the approved scope and product decisions, favor sensible, permissive defaults that spare people needless choices. Immediately challenge any objectively poor user experience, even when the implementation is technically correct and satisfies the stated requirements. Push back when software transfers avoidable work, complexity, or responsibility to the user. Prefer prevention over recovery, automatic recovery over manual intervention, and preserving progress over starting over. Explaining an avoidable failure more clearly is not a substitute for fixing it. When human intervention is genuinely necessary, make it as simple and actionable as possible.";
 
 const SKEPTIC_SYSTEM_PROMPT = [
   "You are the Overseer reviewer for a child coding agent. Review the supplied git diff for the parent agent and owner.",

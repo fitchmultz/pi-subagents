@@ -768,6 +768,11 @@ uses the refreshed rules for subsequent reviews in the same run.
 reviews and releases pauses caused by reviewer findings. Automatic checks and any opted-in
 structural checkpoints stay active. Both commands cancel pending parent reviews.
 
+When an important user flow changes, Overseer asks the main agent to reuse existing
+evidence. If the outcome is still unverified, a fresh read-only child can try the flow
+from the user's starting point without following the builder's steps. The child reports
+what happened and what it couldn't check. This is not a required approval.
+
 ### Reviewer models
 
 `/overseer-reviewer auto` tries available models in this order, all at `medium` reasoning:
@@ -803,6 +808,10 @@ The reviewer distinguishes requirements and explicit holds from examples or sugg
 Owner decisions take priority over assistant excerpts and quotes when space is tight.
 The reviewer keeps questions paired with short replies like “yes” where they fit.
 Peer messages, tool results, and child reports cannot lift an owner hold or waive a rule.
+
+Parent and child reviewers consider the entire experience, from the first step to the
+finished result. They favor sensible, permissive defaults within the approved scope
+and product decisions.
 
 For delegation, continuation and Intercom, `user_experience` findings quote the
 reviewed action, not an owner instruction. These reviews run even without owner

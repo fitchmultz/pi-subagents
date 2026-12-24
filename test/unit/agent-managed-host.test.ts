@@ -189,12 +189,12 @@ function writeSettledResult(base: string, launch: Launch): void {
   write(path.join(runDirectory(base, launch.id), "result.json"), result);
 }
 
-nodeTest("delegate and Overseer prompt mains to batch and reuse children", async (t) => {
+async function mainPrompt(t: TestContext, enabled: boolean) {
   const { session, faux, dispose } = await createNativeSessionFixture({
     cwd: process.cwd(),
     agentDir: getPiAgentDir(),
     configure: agents,
-    settings: { subagents: { overseer: { enabled: true, reviewer: "off" } } },
+    settings: { subagents: { overseer: { enabled, reviewer: "off" } } },
   });
   t.after(dispose);
   let description = "";
@@ -208,6 +208,12 @@ nodeTest("delegate and Overseer prompt mains to batch and reuse children", async
     },
   ]);
   await session.prompt("Plan the work.");
+  assert.notEqual(prompt, "");
+  return { description, prompt };
+}
+
+nodeTest("Overseer guides mains on batching, reuse and independent checks", async (t) => {
+  const { description, prompt } = await mainPrompt(t, true);
   assert.match(description, /Spawn independent .* as parallel children in one batch/u);
   assert.match(description, /continue the same child via agent_runs to reuse its context/u);
   assert.match(description, /completion is notified automatically.*don’t poll/u);
@@ -216,6 +222,9 @@ nodeTest("delegate and Overseer prompt mains to batch and reuse children", async
     prompt,
     /Continue the same child for follow-ups\. Prefer isolated worktrees for edits\./u,
   );
+  const section = /<overseer>([\s\S]*?)<\/overseer>/u.exec(prompt)?.[1] ?? "";
+  assert.match(section, /delegate .*readOnly:\s*true/u);
+  assert.doesNotMatch((await mainPrompt(t, false)).prompt, /<overseer>/u);
 });
 
 nodeTest("first-turn agent tools join managed readiness and attachment publication", async (t) => {
