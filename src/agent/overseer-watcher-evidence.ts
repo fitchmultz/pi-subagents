@@ -20,19 +20,22 @@ type WatcherSession = Pick<
 const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
 const WATCHER_SCRIPT = /^watch-(?:pr|run)\.mjs$/u;
 
-function watcherCommand(command: string, depth = 0): boolean {
+export function watcherCommand(command: string, depth = 0): boolean {
   const commands = parseSimpleCommands(command) ?? [];
   const last = commands.at(-1);
   if (!last || commands.slice(0, -1).some(([head]) => head !== "cd")) {
     return false;
   }
-  const [head, ...args] = unwrapSimpleCommand(last);
-  const cmd = path.posix.basename(head ?? "");
+  const [head = "", ...args] = unwrapSimpleCommand(last);
+  const cmd = path.posix.basename(head);
   const script = extractInlineScript(cmd, args);
   if (script !== undefined) {
     return depth < MAX_SHELL_NESTING && watcherCommand(script, depth + 1);
   }
-  return cmd === "node" ? nodeWatcher(args) : WATCHER_SCRIPT.test(cmd);
+  // Only the PATH launchers omit .mjs. Node still needs the script filename.
+  return cmd === "node"
+    ? nodeWatcher(args)
+    : /^watch-(?:pr|run)$/u.test(head) || WATCHER_SCRIPT.test(cmd);
 }
 
 function nodeWatcher(args: readonly string[]): boolean {

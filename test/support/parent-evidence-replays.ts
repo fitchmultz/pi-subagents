@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { AssistantMessage, ToolCall } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { SessionManager } from "@earendil-works/pi-coding-agent";
 
 interface Replay {
@@ -116,7 +116,7 @@ export function appendEvidenceTool(
   name: string,
   args: ToolCall["arguments"],
   text: string,
-  options: { readonly isError?: boolean; readonly details?: Record<string, string | number> } = {},
+  options: Pick<Partial<ToolResultMessage>, "isError" | "details" | "nestedCalls"> = {},
 ): void {
   const id = `call-${manager.getLeafId() ?? "root"}`;
   appendReplayAssistant(manager, [{ type: "toolCall", id, name, arguments: args }]);
@@ -125,7 +125,7 @@ export function appendEvidenceTool(
     toolCallId: id,
     toolName: name,
     content: [{ type: "text", text }],
-    ...(options.details === undefined ? {} : { details: options.details }),
+    ...options,
     isError: options.isError ?? false,
     timestamp: Date.now(),
   });
