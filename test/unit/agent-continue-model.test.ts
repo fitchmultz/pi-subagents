@@ -318,9 +318,32 @@ nodeTest(
     await output(rootId);
     const firstActor = actor(base, rootLaunch);
     assert.ok(firstActor);
+    const decisions = () =>
+      sessionManager
+        .getBranch()
+        .flatMap((entry) =>
+          entry.type === "custom" && entry.customType === "agent-results-handled"
+            ? [entry.data]
+            : [],
+        );
+    await until(
+      () =>
+        sessionManager
+          .getBranch()
+          .some(
+            (entry) =>
+              entry.type === "custom_message" &&
+              entry.customType === "agent-completion" &&
+              record(entry.details).id === rootId,
+          ),
+      "first report published",
+    );
+    await assert.rejects(run(rootId, { model: "unknown/no-such-model" }), /is unavailable/u);
+    assert.deepEqual(decisions(), []);
 
     // 2. Passing model: "null" and thinking: "null" strips both and stays on the same actor/model.
     const nullReceipt = json(await run(rootId, { model: "null", thinking: "null" }));
+    assert.deepEqual(decisions(), [{ owner, ids: [rootId] }]);
     const nullId = text(nullReceipt.id);
     const nullLaunch = launchAt(base, nullId, owner);
     assert.equal(nullLaunch.provider, "google");

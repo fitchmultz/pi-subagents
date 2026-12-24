@@ -24,3 +24,5 @@ export const childToolHelp = {
     "Start a Pi child from a main. Spawn independent assignments as parallel children in one batch; continue the same child via agent_runs to reuse its context. Receipt only; completion is notified automatically. Work or end the turn; don’t poll.",
   runs: "List or inspect without interrupting. Continue steers live children or resumes settled ones (only then change cwd, model, readOnly, thinking or persistent). Stop requests termination.",
 } as const;
+
+export const nativeRunsToolHelp = `${childToolHelp.runs} Unhandled lists outstanding reports. After acting, use handled with id or ids. Resuming handles the prior report.`;

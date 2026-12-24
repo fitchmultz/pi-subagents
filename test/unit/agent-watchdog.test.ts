@@ -329,6 +329,8 @@ nodeTest("an admitted actor exit without a result delivers only the interruption
   t.mock.timers.tick(540_000);
   assert.deepEqual(types(), ["agent-completion"]);
   assert.equal(record(send.mock.calls[0]?.arguments[0].details).status, "interrupted");
+  assert.equal(record(send.mock.calls[0]?.arguments[0].details).reportVersion, 1);
+  assert.match(text(send.mock.calls[0]?.arguments[0].content), /test running/u);
 });
 
 nodeTest(
@@ -402,13 +404,28 @@ nodeTest(
 nodeTest(
   "sibling launches and completions preserve the first deadline; last result disarms it",
   async (t) => {
-    const { scan, session, launch, finish, types, faux } = await timedMain(t, ["first", "short"]);
+    const { scan, session, launch, finish, types, faux, send } = await timedMain(t, [
+      "first",
+      "short",
+    ]);
     faux.setResponses(Array.from({ length: 4 }, () => fauxAssistantMessage("Noted.")));
     t.mock.timers.tick(90_000);
     launch("later");
     finish("short");
     await scan();
     await session.waitForIdle();
+    assert.match(
+      text(send.mock.calls[0]?.arguments[0].content),
+      /Agent run short: completed\..*test short/u,
+    );
+    const tool = session.agent.state.tools.find((item) => item.name === "agent_runs");
+    assert.ok(tool);
+    await tool.execute("read", { action: "inspect", id: "short" });
+    const page = await tool.execute("reports", { action: "unhandled" });
+    assert.deepEqual(record(page.details).runs, [
+      { id: "short", name: "test short", status: "completed" },
+    ]);
+    await tool.execute("reviewed", { action: "handled", id: "short" });
     t.mock.timers.tick(90_000);
     await session.waitForIdle();
     assert.deepEqual(types(), ["agent-completion", "agent-watchdog"]);

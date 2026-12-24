@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { errorMessage } from "../shared/unknown.ts";
 import { RunnerPreparation, type RunnerStandby } from "./actor-spawn.ts";
 import type { Attachment, Escalation, Launch, OverseerLaunch } from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
@@ -20,6 +21,7 @@ import { resolveActiveEscalation } from "./overseer-pause.ts";
 import { serializeLocalOwnership } from "./ownership-lock.ts";
 import { awaitParkRestore } from "./parking.ts";
 import { ensureActor, inspectActorClaim, possiblyLive } from "./process.ts";
+import { branchReports, markHandled, resolveReportIds } from "./reports.ts";
 import { continuationDecision, hasQueuedRun, readRunState, runEscalation } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
@@ -41,7 +43,14 @@ import {
   sameDirectory,
 } from "./cwd.ts";
 import type { RunsInput } from "./tool-schemas.ts";
-import { renderInspection, renderInventory, renderReceipt, type ToolReply } from "./view.ts";
+import {
+  renderInspection,
+  renderInventory,
+  renderReceipt,
+  renderUnhandled,
+  toolResult,
+  type ToolReply,
+} from "./view.ts";
 
 const CONTINUE_PROMPT_REQUIRED =
   'continue requires the entire new prompt. Pass prompt or use action: "inspect" to check whether the run is paused at a checkpoint.';
@@ -136,6 +145,7 @@ export async function releaseRetainedAttachments(
 }
 
 export interface OwnerRunContext {
+  readonly pi?: ExtensionAPI;
   readonly inventoryScope?: object;
   readonly base: string;
   readonly owner: string;
@@ -420,6 +430,18 @@ function persistentOverride(
     : undefined;
 }
 
+function handlePredecessor({ pi, ctx, report }: OwnerRunContext, launch: Launch): void {
+  if (!pi || !ctx || ctx.sessionManager.getSessionId() !== launch.owner) {
+    return;
+  }
+  try {
+    markHandled(pi, launch.owner, branchReports(ctx.sessionManager), [launch.id]);
+  } catch (error) {
+    // The successor already exists. A journal error must not invite a second continuation.
+    report(`Continued ${launch.id}, but could not mark its report handled: ${errorMessage(error)}`);
+  }
+}
+
 async function continueSettled(
   ownerCtx: OwnerRunContext,
   launch: Launch,
@@ -472,6 +494,7 @@ async function continueSettled(
   await ensureActor(base, next, shutdown, {
     replaceLiveActor: cwdChanged || resolved.modelChanged,
   });
+  handlePredecessor(ownerCtx, launch);
   const diagnostics = continuationDiagnostics(launch, resolved, ctx);
   return renderReceipt(base, next, ctx, {
     receipt: "continuation",
@@ -531,6 +554,9 @@ function stopOwnerRun(ownerCtx: OwnerRunContext, launch: Launch): ToolReply {
 }
 
 export function assertContinueOnlyOverrides(input: RunsInput): void {
+  if (input.ids !== undefined && input.action !== "handled") {
+    throw new Error('ids is only supported with action: "handled".');
+  }
   if (input.action === "continue") {
     return;
   }
@@ -554,6 +580,19 @@ export function assertContinueOnlyOverrides(input: RunsInput): void {
   }
 }
 
+function reportAction({ pi, ctx, owner }: OwnerRunContext, input: RunsInput): ToolReply {
+  if (!pi || !ctx || ctx.sessionManager.getSessionId() !== owner) {
+    throw new Error("Child report decisions require the owning Pi main.");
+  }
+  const reports = branchReports(ctx.sessionManager);
+  if (input.action === "unhandled") {
+    return renderUnhandled(reports, input.offset ?? 0);
+  }
+  const ids = resolveReportIds(reports, input);
+  markHandled(pi, owner, reports, ids);
+  return toolResult({ ids }, `Handled ${ids.length} child report${ids.length === 1 ? "" : "s"}.`);
+}
+
 export async function executeOwnerRuns(
   ownerCtx: OwnerRunContext,
   input: RunsInput,
@@ -563,6 +602,9 @@ export async function executeOwnerRuns(
   const signal = preparationSignal(ownerCtx.shutdown, toolSignal);
   signal.throwIfAborted();
   assertContinueOnlyOverrides(input);
+  if (input.action === "unhandled" || input.action === "handled") {
+    return reportAction(ownerCtx, input);
+  }
   if (input.action === "list") {
     const reader = inventoryReader(ownerCtx.inventoryScope ?? ownerCtx.shutdown, base, owner);
     const all = reader.ids
