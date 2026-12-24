@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.176 - 2026-12-24
+
+<!-- npm-release:unreleased:start -->
+
 - Retire `/skill:pi-subagents`. `agent_runs` now explains which IDs to use and what to check before continuing an interrupted run in Pi and MCP. (PSA-289)
+
+<!-- npm-release:unreleased:end -->
+
+- Fold run-ID and interrupted-run hints into tool descriptions and retire pi-subagents skill (PSA-289) (#664) ([15e3f21](https://github.com/fitchmultz/pi-subagents/commit/15e3f210c6c3c75931489e2bfff6aa6db6cd8972))
+
+### What's Changed
+
+- Fold run-ID and interrupted-run hints into tool descriptions and retire pi-subagents skill (PSA-289) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/664
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.175...v0.52.176
 
 ## 0.52.175 - 2026-12-23
 
