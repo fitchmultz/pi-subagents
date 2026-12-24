@@ -118,8 +118,12 @@ async function verifyBundledResources(
     ["--mode", "rpc", "--no-session", "--offline", "--approve", "-e", observer],
     { ...options, input: `${JSON.stringify({ id: "commands", type: "get_commands" })}\n` },
   );
-  const commands = registeredCommands(commandResponse(output));
-  assert.ok(commands.includes("skill:pi-subagents"), `missing skill:pi-subagents:\n${output}`);
+  const commands = registeredCommands(commandResponse(output), output);
+  assert.ok(commands.includes("agents"), `missing agents command:\n${output}`);
+  assert.ok(
+    !commands.includes("skill:pi-subagents"),
+    "retired skill:pi-subagents is still exposed",
+  );
   assert.ok(!commands.includes("skill:pi-intercom"), "retired skill:pi-intercom is still exposed");
   /** @type {unknown} */ const tools = JSON.parse(readFileSync(marker, "utf8"));
   assert.ok(isUnknownArray(tools));
@@ -161,14 +165,14 @@ function commandResponse(output) {
   return response;
 }
 
-function registeredCommands(/** @type {Record<string, unknown> | undefined} */ response) {
-  if (
-    response?.success !== true ||
-    !isRecord(response.data) ||
-    !isUnknownArray(response.data.commands)
-  ) {
-    return [];
-  }
+function registeredCommands(
+  /** @type {Record<string, unknown> | undefined} */ response,
+  /** @type {string} */ output,
+) {
+  assert.ok(
+    response?.success === true && isRecord(response.data) && isUnknownArray(response.data.commands),
+    `invalid get_commands response:\n${output}`,
+  );
   return response.data.commands.map((command) => {
     assert.ok(isRecord(command));
     return command.name;

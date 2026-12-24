@@ -253,10 +253,14 @@ nodeTest("compact receipts and follow-up inspection pages preserve structured ev
   assert.equal(details.note, "Full launch details.");
   fs.writeFileSync(path.join(dir, "output.txt"), "firstsecond");
   const first = renderInspection(base, launch, undefined, { length: 5 });
+  assert.match(
+    textAt(first.content),
+    /Interrupted: the child exited before saving a result\. Check actual work and the native journal before continuing; nothing is replayed automatically\./,
+  );
   assert.match(textAt(first.content), /Native journal: .*child\.jsonl/);
   assert.doesNotMatch(textAt(first.content), /Guidance states/);
   const more = renderInspection(base, launch, undefined, { offset: 5 });
-  assert.doesNotMatch(textAt(more.content), /Native journal|Output file|Owner |Cwd:/);
+  assert.doesNotMatch(textAt(more.content), /Interrupted:|Native journal|Output file|Owner |Cwd:/);
   assert.match(textAt(more.content), /second$/);
   assert.equal(record(more.details).sessionFile, launch.sessionFile);
   enqueue(base, launch, { action: "steer", prompt: "private" });

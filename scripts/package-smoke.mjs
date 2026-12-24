@@ -73,7 +73,7 @@ function verifyManifest(/** @type {unknown} */ manifest) {
   assert.deepEqual(manifest.publishConfig, { access: "public" });
   assert.equal(manifest.bin, undefined, "no legacy installer");
   assert.deepEqual(manifest.pi.extensions, ["./dist/index.js"]);
-  assert.deepEqual(manifest.pi.skills, ["./skills"]);
+  assert.equal(manifest.pi.skills, undefined);
   assert.equal(manifest.pi.agents, undefined);
   assert.equal(manifest.pi.prompts, undefined);
 }
@@ -439,11 +439,10 @@ try {
     "dist/pi-intercom/harness/daemon.js",
     "src/index.ts",
     "src/agent/index.ts",
-    "skills/pi-subagents/SKILL.md",
+    "docs/reference.md",
   ]) {
     assert.ok(paths.has(path), `npm pack is missing ${path}`);
   }
-  assert.ok(!paths.has("skills/pi-intercom/SKILL.md"), "retired Intercom skill must not ship");
   assert.deepEqual(
     [...paths].filter((path) => path.startsWith("scripts/")).sort(),
     [
@@ -458,8 +457,8 @@ try {
   for (const path of paths) {
     assert.doesNotMatch(
       path,
-      /^(?:agents|prompts|generated)\//,
-      "no profiles, prompt templates or old generated validators",
+      /^(?:agents|skills|prompts|generated)\//,
+      "no profiles, skills, prompt templates or old generated validators",
     );
     assert.notEqual(path, "dist/extension/index.js", "retired orchestration entry must not ship");
     assert.notEqual(path, "install.mjs", "no legacy installer");
@@ -469,7 +468,7 @@ try {
     await verifyRuntime(packageRoot);
   }
   console.log(
-    `[package-smoke] ${pack.name}@${pack.version}: ${pack.files.length} files; one entry, zero profiles/prompts; runtime-only npm and standalone CLI passed; npm native actor passed`,
+    `[package-smoke] ${pack.name}@${pack.version}: ${pack.files.length} files; one entry, zero profiles/skills/prompts; runtime-only npm and standalone CLI passed; npm native actor passed`,
   );
 } catch (error) {
   console.error(

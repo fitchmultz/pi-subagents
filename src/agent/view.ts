@@ -733,6 +733,9 @@ function inspectionHeader(
     .join("\n");
   return [
     `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummaryText(details.process.state)}.`,
+    details.status === "interrupted" &&
+      !continuation &&
+      "Interrupted: the child exited before saving a result. Check actual work and the native journal before continuing; nothing is replayed automatically.",
     ...escalationLines(details.escalation),
     continuation ? "" : identityText(details),
     ...sectionLines,
@@ -746,8 +749,9 @@ function inspectionHeader(
     guidance.length > 0 &&
       "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
     details.result?.error ?? "",
-    continuation ? "" : `Native journal: ${details.sessionFile}`,
-    continuation ? "" : `Output file: ${details.outputFile}`,
+    ...(continuation
+      ? []
+      : [`Native journal: ${details.sessionFile}`, `Output file: ${details.outputFile}`]),
   ]
     .filter(Boolean)
     .join("\n");

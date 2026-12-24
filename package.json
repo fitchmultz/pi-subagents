@@ -33,7 +33,6 @@
     "scripts/intercom-remote.mjs",
     "scripts/prepare.mjs",
     "scripts/typescript.mjs",
-    "skills/**/*",
     "docs/reference.md",
     "docs/development.md",
     "docs/intercom.md",
@@ -142,9 +141,6 @@
   "pi": {
     "extensions": [
       "./dist/index.js"
-    ],
-    "skills": [
-      "./skills"
     ]
   }
 }

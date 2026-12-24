@@ -293,7 +293,7 @@ if (["launcher", "runner", "child", "broker"].includes(role)) {
           id,
           success: true,
           data: {
-            commands: [{ name: "skill:pi-subagents" }],
+            commands: [{ name: "agents" }],
           },
         });
       } else {

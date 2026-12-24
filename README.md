@@ -37,7 +37,7 @@ Children use Pi’s tools and your machine’s permissions. Read-only mode disab
 - [Delegation, controls, and saved runs](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md)
 - [Intercom, external agents, and the Node client](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom.md) · [Remote bridge](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom-bridge.md)
 - [Development](https://github.com/fitchmultz/pi-subagents/blob/main/docs/development.md) · [Upgrades](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md#installation-and-upgrade)
-- **For AI agents:** see [AGENTS.md](https://github.com/fitchmultz/pi-subagents/blob/main/AGENTS.md) for the architecture map, invariants, and verification commands. The [pi-subagents skill](https://github.com/fitchmultz/pi-subagents/blob/main/skills/pi-subagents/SKILL.md) covers delegation. Messaging guidance is built into the `intercom` tool.
+- **For AI agents:** the [built-in tool descriptions](https://github.com/fitchmultz/pi-subagents/blob/main/src/agent/tool-help.ts) explain delegation and messaging in Pi and MCP. See [AGENTS.md](https://github.com/fitchmultz/pi-subagents/blob/main/AGENTS.md) for the architecture map, invariants, and verification commands.
 
 ## License
 

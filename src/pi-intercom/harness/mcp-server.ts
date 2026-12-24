@@ -91,7 +91,7 @@ export const EXTERNAL_DELEGATE_INPUT_SCHEMA = obj({
 
 export const EXTERNAL_AGENT_RUNS_INPUT_SCHEMA = obj({
   action: stringEnum(["list", "inspect", "continue", "stop"] as const),
-  id: opt(str()),
+  id: opt(str({ description: childToolHelp.runId })),
   prompt: opt(
     str({
       minLength: 1,
