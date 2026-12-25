@@ -22,6 +22,7 @@ import {
   parseObserveCliArgs,
   resolveAgyObserverTarget,
 } from "../../src/pi-intercom/agy/observe-cli.ts";
+import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
 import { applyClaudeHookEvent, parseClaudeHookInput } from "../../src/pi-intercom/claude/hooks.ts";
 import { extractClaudeToolContext } from "../../src/pi-intercom/claude/mcp-server.ts";
 import { readClaudeTranscriptTitle } from "../../src/pi-intercom/claude/transcript.ts";
@@ -88,6 +89,75 @@ nodeTest("close during owner directory creation leaves no live attachment", asyn
   assert.equal(record(readJson(attachment)).attached, true);
   await replacement.close();
   assert.equal(record(readJson(attachment)).attached, false);
+});
+
+const invisibleReplies = [
+  "\u200b",
+  "\u200c",
+  "\u2063",
+  "\u200c\u200c\n",
+  "\u200b \u200b",
+  " \u200d",
+  " \ufe0f",
+  "\u0301",
+  "\u1734",
+  "\x1b[31m\x1b[0m",
+];
+const visibleReplies = [
+  "Done",
+  "!",
+  "好",
+  "👩‍💻",
+  "🇯🇵",
+  "\u093e",
+  "\u065f",
+  "\u200ba\u200b",
+  "\x1b[32mOK\x1b[0m",
+];
+
+nodeTest("invisible Stop replies leave the previous cached answer intact", async (t) => {
+  const { peer } = createManagedClaudePeer(
+    loadConfig(() => undefined),
+    "reply-cache",
+    {
+      cwd: text(process.env.HOME),
+    },
+  );
+  t.after(() => peer.close());
+  const reader = await peer.ensureConnected();
+  for (const [index, reply] of visibleReplies.entries()) {
+    const entryId = `answer-${index}`;
+    peer.recordCompletedReply(reply, entryId);
+    for (const invisible of invisibleReplies) {
+      peer.recordCompletedReply(invisible);
+    }
+    const result = await reader.last(peer.peerId);
+    assert.ok(!("error" in result));
+    assert.equal(result.text, reply);
+    assert.equal(result.entryId, entryId);
+  }
+});
+
+nodeTest("agy skips invisible planner responses and pages the original visible text", () => {
+  const cwd = text(process.env.HOME);
+  const transcript = path.join(cwd, "transcript.jsonl");
+  const session = { id: "agy-replies", model: "agy", cwd };
+  for (const reply of visibleReplies) {
+    const lines = [reply, ...invisibleReplies].map((content, index) =>
+      JSON.stringify({
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        step_index: index,
+        content,
+      }),
+    );
+    writeFileSync(transcript, lines.join("\n") + "\n");
+    const result = readAgyLastMessage(transcript, session, {});
+    assert.ok(!("error" in result));
+    assert.equal(result.text, reply);
+    assert.equal(result.entryId, "step-0");
+  }
 });
 
 nodeTest("past EOF returns an empty final external page with the true total", () => {

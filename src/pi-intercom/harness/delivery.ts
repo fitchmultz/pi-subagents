@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import { basename } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import type { Completion } from "../../agent/notifications.ts";
 import { formatInboundHeader, formatMessageBody, normalizeLine } from "../message-format.ts";
 import type { LastMessageResult, Message, SessionInfo } from "../types.ts";
@@ -8,6 +9,24 @@ import type { HarnessKind } from "./types.ts";
 
 const TAIL_CHUNK_BYTES = 64 * 1024;
 export const MAX_EXTERNAL_PEER_NAME_LENGTH = 64;
+
+// Standalone harnesses run without pi-tui. Match its positive-width clusters:
+// a printing base or a cluster made entirely of terminal spacing marks.
+const printingBase =
+  /[^\p{Default_Ignorable_Code_Point}\p{Control}\p{Format}\p{Mark}\p{Surrogate}]/v;
+const spacingMarks =
+  /^(?:[\p{Spacing_Mark}--[\u1734\u302e\u302f]]|[\u065f\u0f7f\u102b\u102c\u1031\u1033-\u1035\u1038\u103a-\u103e])+$/v;
+const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+export function hasVisibleText(text: string): boolean {
+  for (const { segment } of graphemes.segment(stripVTControlCharacters(text))) {
+    const trimmed = segment.trim();
+    if (printingBase.test(trimmed) || spacingMarks.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 export function defaultExternalModelLabel(
   harness: HarnessKind,

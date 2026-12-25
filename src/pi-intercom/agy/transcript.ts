@@ -1,5 +1,10 @@
 import { dirname, join } from "node:path";
-import { emptyExternalLastResult, scanLinesFromTail, sliceLastPage } from "../harness/delivery.ts";
+import {
+  emptyExternalLastResult,
+  hasVisibleText,
+  scanLinesFromTail,
+  sliceLastPage,
+} from "../harness/delivery.ts";
 import { previewText } from "../message-format.ts";
 import {
   isLastMessageQuery,
@@ -77,7 +82,7 @@ function isCompletedResponse(step: TranscriptStep): boolean {
     step.source === "MODEL" &&
     step.type === "PLANNER_RESPONSE" &&
     step.status === "DONE" &&
-    step.content.trim() !== ""
+    hasVisibleText(step.content)
   );
 }
 
