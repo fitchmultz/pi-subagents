@@ -22,6 +22,7 @@ import {
   type OverseerLiveContext,
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
+import { shadowSettings, type ShadowSettings } from "./overseer-shadow.ts";
 import { turnEvents } from "./host.ts";
 import {
   BranchCache,
@@ -138,7 +139,7 @@ export function writeLiveOverseer(
       : { baselineGlobalEnabled: state.baselineGlobalEnabled }),
     judge: state.judge,
     reviewer: state.judge,
-    ...shadowSettings(state),
+    ...shadowSettings(state, validSpec),
     structuralCheckpoints: state.structuralCheckpoints === true,
     updatedAt: Date.now(),
   });
@@ -176,7 +177,7 @@ export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): 
   return {
     enabled: source?.enabled === true,
     judge: source?.reviewer ?? source?.judge ?? DEFAULT_OVERSEER_JUDGE,
-    ...shadowSettings(source),
+    ...shadowSettings(source, validSpec),
     structuralCheckpoints:
       (live?.structuralCheckpoints ?? launch.overseer?.structuralCheckpoints) === true,
   };
@@ -189,17 +190,6 @@ const PROMPT_SECTION = [
   "Review can block irreversible commands that conflict with owner instructions or standing rules. Delegation, steering and Intercom reviews are asynchronous.",
   'Children pause for review findings, repeated tool errors or configured structural checkpoints. Use agent_runs({ action: "continue", id, checkpointId }) with the active ID: omit prompt to approve, add prompt to steer and require re-review. Stop with action: "stop".',
 ].join("\n");
-
-type ShadowSettings = Pick<OverseerLaunch, "shadowJudge" | "shadowReceiptPath">;
-
-function shadowSettings(source?: ShadowSettings | UnknownRecord): ShadowSettings {
-  const shadowJudge = strOr(source?.shadowJudge, "off");
-  if (shadowJudge !== "auto" && !validSpec(shadowJudge)) {
-    return {};
-  }
-  const shadowReceiptPath = strOr(source?.shadowReceiptPath, "");
-  return shadowReceiptPath === "" ? { shadowJudge } : { shadowJudge, shadowReceiptPath };
-}
 
 export interface OverseerState extends ShadowSettings {
   readonly enabled: boolean;
@@ -268,7 +258,7 @@ export function overseerFromSettings(
     enabled: flagEnabled || (globalEnabled ?? cfg.enabled === true),
     model: normModel(cfg.model ?? cfg.worker, DEFAULT_OVERSEER_MODEL),
     judge: strOr(cfg.reviewer ?? cfg.judge, DEFAULT_OVERSEER_JUDGE),
-    ...shadowSettings(cfg),
+    ...shadowSettings(cfg, validSpec),
     structuralCheckpoints: cfg.structuralCheckpoints === true,
   };
 }
@@ -282,7 +272,7 @@ export function prepareOverseerFromState(state: OverseerState): PreparedOverseer
     overseer: {
       enabled: true,
       judge: state.judge,
-      ...shadowSettings(state),
+      ...shadowSettings(state, validSpec),
       ...(state.structuralCheckpoints === true ? { structuralCheckpoints: true } : {}),
     },
   };
@@ -383,7 +373,7 @@ function branchState(
           enabled: d.enabled,
           model: normModel(d.model ?? d.worker, cur.model),
           judge: strOr(d.reviewer ?? d.judge, cur.judge),
-          ...shadowSettings(baseline),
+          ...shadowSettings(baseline, validSpec),
           structuralCheckpoints: cur.structuralCheckpoints,
         };
       }
@@ -541,7 +531,7 @@ export class OverseerController {
   }
 
   private refreshShadow(base = this.attachedBase?.()): OverseerState {
-    const next = shadowSettings(overseerConfig(hostSettings(this.pi)));
+    const next = shadowSettings(overseerConfig(hostSettings(this.pi)), validSpec);
     const { shadowJudge, shadowReceiptPath, ...branch } = this.state;
     const changed =
       shadowJudge !== next.shadowJudge || shadowReceiptPath !== next.shadowReceiptPath;

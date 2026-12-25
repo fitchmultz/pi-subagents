@@ -1464,26 +1464,42 @@ nodeTest(
     await session.prompt("Continue.");
     assert.equal(live()?.shadowReceiptPath, moved);
     assert.equal(controller.current.judge, judge);
-    if (process.platform !== "win32" && process.getuid?.() !== 0) {
-      fs.chmodSync(base, 0o500);
-      try {
-        settings("off");
-        assert.equal(
-          controller.prepareDelegation({ prompt: "Opt out while unwritable" }).overseer
-            ?.shadowJudge,
-          undefined,
-        );
-        assert.equal(live()?.shadowJudge, alternate);
-      } finally {
-        fs.chmodSync(base, 0o700);
-      }
+  },
+);
+
+nodeTest(
+  "retries failed live shadow publication on the next refresh",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async (t) => {
+    const fixture = ownerSession();
+    t.after(() => fs.rmSync(fixture.base, { recursive: true, force: true }));
+    const { session, controller, base } = await startController(t, true, undefined, {
+      ...fixture,
+      shadowJudge: alternate,
+    });
+    const live = () => read(path.join(base, "overseer.json"), overseerLiveStateSchema);
+    assert.equal(live()?.shadowJudge, alternate);
+    fs.chmodSync(base, 0o500);
+    try {
+      const next = {
+        ...session.settingsManager.getSettings(),
+        subagents: { overseer: { shadowJudge: "off" } },
+      };
+      session.settingsManager.applyOverrides(next);
       assert.equal(
-        controller.prepareDelegation({ prompt: "Retry after recovery" }).overseer?.shadowJudge,
+        controller.prepareDelegation({ prompt: "Opt out while unwritable" }).overseer?.shadowJudge,
         undefined,
       );
-      assert.equal(live()?.shadowJudge, undefined);
-      assert.equal(live()?.shadowReceiptPath, undefined);
+      assert.equal(live()?.shadowJudge, alternate);
+    } finally {
+      fs.chmodSync(base, 0o700);
     }
+    assert.equal(
+      controller.prepareDelegation({ prompt: "Retry after recovery" }).overseer?.shadowJudge,
+      undefined,
+    );
+    assert.equal(live()?.shadowJudge, undefined);
+    assert.equal(live()?.shadowReceiptPath, undefined);
   },
 );
 

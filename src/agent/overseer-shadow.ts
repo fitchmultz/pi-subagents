@@ -17,8 +17,23 @@ export type ReviewOutcome =
   | { readonly kind: "verdict"; readonly verdict: GroundedVerdict }
   | { readonly kind: "skipped" | "disabled" | "aborted" | "unavailable" };
 
+export type ShadowSettings = Pick<OverseerLaunch, "shadowJudge" | "shadowReceiptPath">;
+
+export function shadowSettings(
+  source: ShadowSettings | Readonly<Record<string, unknown>> | undefined,
+  isValidSpec: (value: string) => boolean,
+): ShadowSettings {
+  const shadowJudge = typeof source?.shadowJudge === "string" ? source.shadowJudge.trim() : "off";
+  if (shadowJudge !== "auto" && !isValidSpec(shadowJudge)) {
+    return {};
+  }
+  const shadowReceiptPath =
+    typeof source?.shadowReceiptPath === "string" ? source.shadowReceiptPath.trim() : "";
+  return shadowReceiptPath === "" ? { shadowJudge } : { shadowJudge, shadowReceiptPath };
+}
+
 type Kind = "parent-shell" | "parent-coordination" | "child-mid" | "child-final";
-type Settings = Pick<OverseerLaunch, "shadowJudge" | "shadowReceiptPath">;
+type Settings = ShadowSettings;
 
 interface Verdict {
   judgeSpec: string;
