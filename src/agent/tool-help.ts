@@ -10,13 +10,15 @@ export const intercomToolHelp =
 export const childToolHelp = {
   assignment: "Full assignment: goal, constraints, non-goals, stop boundary.",
   name: "Short task label shared with siblings, e.g. review-parser.",
-  persistent: "GPT-6.3 Astra only; excludes thinking. Never inherited.",
+  persistent:
+    "Requires a persistent-capable Fitch Pi model, e.g. openai-codex/gpt-6.3-astra. Omit thinking. Off for new children by default.",
   readOnly: "Disable editing tools; notes list/read/search only. Shell can still write.",
   runId: "Run UUID or unique 8+ hex prefix from list; never the display name.",
   prompt: "Continue: omit only to approve a checkpoint.",
   checkpointId: "Active pause ID. Without it, guidance queues behind the pause.",
   cwd: "Resume directory.",
-  resumeModel: "Exact provider/model (optional :thinking). Resets persistent unless set.",
+  resumeModel:
+    "Exact provider/model (optional :thinking on hosts supporting suffixes). Changing models resets persistent unless set.",
   editing: "False restores editing tools; true restricts them, not shell writes.",
   thinking: "Changing effort can reduce cache reuse.",
   resumePersistent: "Inherited on same model; false restores fixed thinking.",
