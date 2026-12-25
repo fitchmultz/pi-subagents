@@ -1436,7 +1436,8 @@ nodeTest(
       });
       assert.equal(live()?.shadowJudge, judge);
       const signal = await started.promise;
-      assert.equal(signal?.aborted, false);
+      assert.ok(signal !== undefined);
+      assert.equal(signal.aborted, false);
       settings("off");
       assert.equal(
         controller.prepareDelegation({ prompt: "Review" }).overseer?.shadowJudge,
@@ -1463,6 +1464,26 @@ nodeTest(
     await session.prompt("Continue.");
     assert.equal(live()?.shadowReceiptPath, moved);
     assert.equal(controller.current.judge, judge);
+    if (process.platform !== "win32" && process.getuid?.() !== 0) {
+      fs.chmodSync(base, 0o500);
+      try {
+        settings("off");
+        assert.equal(
+          controller.prepareDelegation({ prompt: "Opt out while unwritable" }).overseer
+            ?.shadowJudge,
+          undefined,
+        );
+        assert.equal(live()?.shadowJudge, alternate);
+      } finally {
+        fs.chmodSync(base, 0o700);
+      }
+      assert.equal(
+        controller.prepareDelegation({ prompt: "Retry after recovery" }).overseer?.shadowJudge,
+        undefined,
+      );
+      assert.equal(live()?.shadowJudge, undefined);
+      assert.equal(live()?.shadowReceiptPath, undefined);
+    }
   },
 );
 

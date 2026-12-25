@@ -481,6 +481,7 @@ export class OverseerController {
   private promptRules: () => readonly string[] = () => [];
   private promptFilesForDirectory: ReviewContext["getContextFilesForDirectory"];
   private contextPending = false;
+  private shadowPublishDirty = false;
   private cancelParentReviews: ReturnType<ParentSkepticModule["attachParentSkeptic"]> | undefined;
   private skepticPromise: Promise<void> | undefined;
   private readonly owner = new BranchCache<OwnerBranchContext | undefined>();
@@ -542,18 +543,22 @@ export class OverseerController {
   private refreshShadow(base = this.attachedBase?.()): OverseerState {
     const next = shadowSettings(overseerConfig(hostSettings(this.pi)));
     const { shadowJudge, shadowReceiptPath, ...branch } = this.state;
-    if (shadowJudge !== next.shadowJudge || shadowReceiptPath !== next.shadowReceiptPath) {
+    const changed =
+      shadowJudge !== next.shadowJudge || shadowReceiptPath !== next.shadowReceiptPath;
+    if (changed) {
       this.cancelParentReviews?.("shadow");
       this.state = { ...branch, ...next };
-      if (base !== undefined) {
-        try {
-          writeLiveOverseer(base, {
-            ...this.state,
-            baselineGlobalEnabled: this.baselineGlobalEnabled,
-          });
-        } catch {
-          // An unavailable experiment destination must not interrupt production review.
-        }
+      this.shadowPublishDirty = true;
+    }
+    if (this.shadowPublishDirty && base !== undefined) {
+      try {
+        writeLiveOverseer(base, {
+          ...this.state,
+          baselineGlobalEnabled: this.baselineGlobalEnabled,
+        });
+        this.shadowPublishDirty = false;
+      } catch {
+        // Retry child publication on the next refresh without interrupting production review.
       }
     }
     return this.state;
@@ -595,6 +600,7 @@ export class OverseerController {
     }
     this.syncLiveContext(ctx, base);
     writeLiveOverseer(base, { ...this.state, baselineGlobalEnabled: this.baselineGlobalEnabled });
+    this.shadowPublishDirty = false;
   }
 
   private shouldPublishOnSync(base: string): boolean {
@@ -625,6 +631,7 @@ export class OverseerController {
     this.owner.clear();
     this.promptFilesForDirectory = undefined;
     this.contextPending = false;
+    this.shadowPublishDirty = false;
     const defaults = sessionDefaults(this.pi, ctx, event);
     this.baselineGlobalEnabled = defaults.baselineGlobalEnabled;
     this.state = branchState(ctx.sessionManager, defaults.state);
