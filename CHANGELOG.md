@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Overseer child reviews now attach bounded, non-groundable snapshot evidence (`fileStats`, pre/post-hunk enclosing context, and overlapping sibling task hints) outside prompt-cache prefixes and shed it before compacting patches.
+- Calibrated Overseer causal verification and severity rules, promoted `gpt-6.2-sol:low` and `gpt-6.1-terra:low` ahead of `claude-haiku-5-5:medium` and `google/gemini-helium:medium` in `auto` reviewer resolution, separated blocking and note counts in shadow receipts, and added the dev-only `evals/overseer/` replay harness with first-class `--fork` support.
+
 ## 0.52.187 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->

@@ -43,6 +43,7 @@ import {
   turnToolCalls,
 } from "./overseer-evidence.ts";
 import { treeDiffCommand } from "./overseer-diff.ts";
+import { childReviewContext } from "./overseer-child-evidence.ts";
 import { ChildReviews, reviewedRules } from "./overseer-child-review.ts";
 import { recordPhase } from "./timing.ts";
 import { checkpointGuidance, type CheckpointCorrection } from "./overseer-guidance.ts";
@@ -457,10 +458,11 @@ export class OverseerSentinel {
     // A reviewer call or a parent pause can leave ample time for other writers.
     current.worktrees.invalidateFinal();
     const started = performance.now();
-    const { changedFiles, diff, focus, sharedScope } = await skepticEvidence(
-      this.options.base,
-      launch,
-      review,
+    const evidence = await skepticEvidence(this.options.base, launch, review, this.options.signal);
+    const { changedFiles, diff, focus, sharedScope } = evidence;
+    const supplementalContext = await childReviewContext(
+      review.snapshot,
+      evidence,
       this.options.signal,
     );
     const guidance = checkpointGuidance(ctx.sessionManager, launch, {
@@ -479,6 +481,7 @@ export class OverseerSentinel {
       guidance,
       changedFiles,
       diff,
+      supplementalContext,
       review: {
         description: `${review.top}; branch: ${review.snapshot.branch ?? "detached"}; base: ${review.base}; current tree: ${review.snapshot.tree ?? "unavailable"}`,
         final,

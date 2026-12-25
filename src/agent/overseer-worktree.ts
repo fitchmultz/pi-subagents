@@ -9,6 +9,7 @@ import { recordPhase } from "./timing.ts";
 import { list, read, runDirectory, write } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
 import { trackedAdvances } from "./overseer-commits.ts";
+import { describeSiblings, type ChildEvidence } from "./overseer-child-evidence.ts";
 import { carryChanges, upstreamBaseline } from "./overseer-upstream.ts";
 import {
   captureSnapshot,
@@ -430,10 +431,10 @@ export interface WorktreeReview extends Selection {
   readonly focus: TreeDelta;
 }
 
-function siblings(base: string, launch: Launch, checkout: Checkout): string[] {
-  return list(base).filter((id) => {
+function siblings(base: string, launch: Launch, checkout: Checkout) {
+  const runs = list(base).flatMap((id) => {
     if (id === launch.id) {
-      return false;
+      return [];
     }
     const sibling = read(path.join(runDirectory(base, id), "launch.json"), launchSchema);
     if (
@@ -441,15 +442,21 @@ function siblings(base: string, launch: Launch, checkout: Checkout): string[] {
       sibling.rootId === launch.rootId ||
       relativeToTop(checkout.top, safeRealpath(sibling.cwd)) === undefined
     ) {
-      return false;
-    }
-    // A PR-base diff can include earlier siblings' changes from before entry.
-    if (checkout.entry.tree !== checkout.intended.tree) {
-      return true;
+      return [];
     }
     const result = readCanonicalResult(base, sibling);
-    return result === undefined || result.endedAt > launch.createdAt;
+    // A PR-base diff can include earlier siblings' changes from before entry.
+    if (
+      checkout.entry.tree === checkout.intended.tree &&
+      result &&
+      result.endedAt <= launch.createdAt
+    ) {
+      return [];
+    }
+    const { name, prompt, createdAt } = sibling;
+    return [{ id, name, prompt, createdAt, endedAt: result?.endedAt }];
   });
+  return { ids: runs.map(({ id }) => id), siblingAssignments: describeSiblings(runs) };
 }
 
 const editsFile = (base: string, id: string) =>
@@ -600,16 +607,11 @@ export async function skepticEvidence(
   launch: Launch,
   review: WorktreeReview,
   signal: AbortSignal,
-): Promise<{
-  changedFiles: string[];
-  diff: string;
-  focus: string | undefined;
-  sharedScope: SharedScope | undefined;
-}> {
+): Promise<ChildEvidence & { changedFiles: string[]; sharedScope: SharedScope | undefined }> {
   const { checkout } = review;
   let { full, focus } = review;
   let sharedScope: SharedScope | undefined;
-  const ids = siblings(base, launch, checkout);
+  const { ids, siblingAssignments } = siblings(base, launch, checkout);
   if (ids.length > 0) {
     sharedScope = "unscoped";
     const foreign = await siblingEdits(base, ids, review, signal);
@@ -627,6 +629,7 @@ export async function skepticEvidence(
     diff: full.diff,
     focus: focus.diff === full.diff ? undefined : focus.diff,
     sharedScope,
+    siblingAssignments,
   };
 }
 
