@@ -31,6 +31,7 @@ import {
   formatExternalAgentNotice,
   formatExternalInboundMessage,
   formatExternalInboundTitle,
+  hasVisibleText,
   MAX_EXTERNAL_PEER_NAME_LENGTH,
   sliceLastPage,
 } from "./delivery.ts";
@@ -745,7 +746,7 @@ export class ExternalPeer {
   recordCompletedReply(text: string | undefined, entryId?: string): void {
     const hadError = this.cachedError !== undefined;
     this.cachedError = undefined;
-    if (text !== undefined && text.trim() !== "") {
+    if (text !== undefined && hasVisibleText(text)) {
       this.cachedReply = {
         entryId: entryId ?? `stop-${randomUUID()}`,
         text,

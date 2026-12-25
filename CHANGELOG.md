@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Intercom `last` keeps the previous visible reply when a Stop hook or an agy transcript contains only invisible characters or terminal formatting.
+
 ## 0.52.186 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->

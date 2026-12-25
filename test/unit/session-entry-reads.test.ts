@@ -109,6 +109,21 @@ nodeTest("Intercom replays one durable body per checkpoint and visible message",
   );
 });
 
+nodeTest("native Intercom last pages invisible assistant text at its original offsets", () => {
+  const manager = SessionManager.inMemory();
+  const session = { id: "peer", cwd: process.cwd(), model: "faux" };
+  manager.appendMessage(fauxAssistantMessage("earlier answer"));
+  const entryId = manager.appendMessage(fauxAssistantMessage("\u200c\u200c\n"));
+  assert.deepEqual(readLastMessage(manager, session, { offset: 1, limit: 1 }), {
+    session,
+    entryId,
+    text: "\u200c",
+    offset: 1,
+    totalLength: 3,
+    nextOffset: 2,
+  });
+});
+
 nodeTest("Intercom last reads only the active suffix and defers screenshot data", (t) => {
   const manager = SessionManager.inMemory();
   const session = { id: "peer", cwd: process.cwd(), model: "faux" };
