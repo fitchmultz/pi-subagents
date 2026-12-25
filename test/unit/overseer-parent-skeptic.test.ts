@@ -3399,13 +3399,15 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     async (t) => {
       const hold = "Hold all release work.";
       const { native, manager, handler } = await siblingGates(t, hold);
-      const model = makeModel("anthropic", "claude-haiku-5-5");
+      const model = makeModel("cloudflare-ai-gateway", "gpt-6.2-sol");
       let system = "";
       let attempts = 0;
+      const reasoning: unknown[] = [];
       const registry: SkepticModelRegistry = {
         getAvailable: () => [model],
         find: () => model,
-        streamSimple: (_, context) => {
+        streamSimple: (_, context, options) => {
+          reasoning.push(options?.reasoning);
           system = context.systemPrompt ?? "";
           attempts++;
           return {
@@ -3442,6 +3444,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         );
       assert.equal(record(await check()).block, true);
       assert.equal(await check(), undefined);
+      assert.deepEqual(reasoning, ["low", "low", "low", "low"]);
       const reviews = parentReviews(manager);
       assert.equal(reviews.length, 2);
       for (const [index, row] of reviews.entries()) {
@@ -3449,8 +3452,8 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         assert.deepEqual(row, {
           version: 1,
           actionKind: "bash",
-          model: "anthropic/claude-haiku-5-5",
-          thinking: "medium",
+          model: "cloudflare-ai-gateway/gpt-6.2-sol",
+          thinking: "low",
           outcome: index === 0 ? "blocked" : "unavailable",
           durationMs: row.durationMs,
           attempts: 2,
@@ -3465,6 +3468,11 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       assert.match(system, /Do not flag routine delegation or implementation choices/u);
       assert.match(system, /Parent orchestration is NOT `dropped_constraint`/u);
       assert.match(system, /AUTHORITY: Verification evidence \(including child reports\)/u);
+      assert.match(system, /In `why`.*concrete trigger.*resulting harm.*contrary evidence/u);
+      assert.match(
+        system,
+        /`block`.*immediately correct.*worth waking the parent.*`blocking: false`/u,
+      );
     },
   );
   nodeIt(
@@ -3855,7 +3863,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
           native.context,
         );
       await check();
-      shadowJudge = "test/experiment";
+      shadowJudge = "test/experiment:high";
       assert.equal(await check(), undefined);
       await waitFor(() => calls.includes("experiment"), "detached shadow request");
       assert.deepEqual(calls, ["main", "main", "experiment"]);
@@ -3896,6 +3904,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       for (const side of [record(row.production), record(row.shadow)]) {
         assert.deepEqual(Object.keys(side).sort(), [
           "attempts",
+          "blockingCount",
           "costUsd",
           "droppedCount",
           "durationMs",
@@ -3904,14 +3913,20 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
           "inputTokens",
           "judgeSpec",
           "model",
+          "noteCount",
           "outcome",
           "outputTokens",
+          "thinking",
         ]);
         assert.equal(side.inputTokens, 100);
         assert.equal(side.outputTokens, 20);
         assert.equal(side.attempts, 1);
       }
       assert.equal(record(row.shadow).groundedCount, 1);
+      assert.equal(record(row.shadow).blockingCount, 1);
+      assert.equal(record(row.shadow).noteCount, 0);
+      assert.equal(record(row.shadow).thinking, "high");
+      assert.equal(record(row.production).thinking, "off");
       assert.equal(record(row.production).outcome, "ok");
       await coordinationResult(native, "delegate", { prompt: "Private assignment." });
       await waitFor(() => lines().length === 2, "failed shadow receipt");
@@ -4225,8 +4240,8 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
   nodeIt(
     "tries each Responses route once for an oversized input field and keeps both eligible",
     async () => {
-      const gateway = makeModel("cloudflare-ai-gateway", "gpt-6-luna");
-      const direct = makeModel("openai", "gpt-6-luna");
+      const gateway = makeModel("cloudflare-ai-gateway", "gpt-6.1-terra");
+      const direct = makeModel("openai", "gpt-6.1-terra");
       const fallback = makeModel("google", "gemini-3.8-flash");
       const attempts: string[] = [];
       const failed = new Set<string>();

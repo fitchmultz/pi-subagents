@@ -1,5 +1,10 @@
 import { dirname, join } from "node:path";
-import { emptyExternalLastResult, scanLinesFromTail, sliceLastPage } from "../harness/delivery.ts";
+import {
+  emptyExternalLastResult,
+  hasVisibleText,
+  scanLinesFromTail,
+  sliceLastPage,
+} from "../harness/delivery.ts";
 import { previewText } from "../message-format.ts";
 import {
   isLastMessageQuery,
@@ -72,15 +77,6 @@ function entryIdFor(stepIndex: number): string {
   return `step-${stepIndex}`;
 }
 
-function isCompletedResponse(step: TranscriptStep): boolean {
-  return (
-    step.source === "MODEL" &&
-    step.type === "PLANNER_RESPONSE" &&
-    step.status === "DONE" &&
-    step.content.trim() !== ""
-  );
-}
-
 function isPlannerStep(step: TranscriptStep): boolean {
   return step.source === "MODEL" && step.type === "PLANNER_RESPONSE";
 }
@@ -96,20 +92,22 @@ function scanTranscriptTail(
   let latestPlanner: TranscriptStep | undefined;
   scanLinesFromTail(transcriptPath, (line) => {
     const step = parseStep(line);
-    if (!step) {
+    if (!step || !isPlannerStep(step)) {
       return false;
     }
-    if (latestPlanner === undefined && isPlannerStep(step)) {
-      latestPlanner = step;
-    }
+    latestPlanner ??= step;
     if (
-      isCompletedResponse(step) &&
-      (requestedEntryId === undefined || entryIdFor(step.stepIndex) === requestedEntryId)
+      step.status !== "DONE" ||
+      (requestedEntryId !== undefined && entryIdFor(step.stepIndex) !== requestedEntryId)
     ) {
-      response = step;
-      return true;
+      return false;
     }
-    return false;
+    const content = resolveResponseText(transcriptPath, step);
+    if (!hasVisibleText(content)) {
+      return false;
+    }
+    response = { ...step, content };
+    return true;
   });
   return { response, latestPlanner };
 }
@@ -179,7 +177,7 @@ export function readAgyLastMessage(
   return sliceLastPage({
     session,
     entryId: entryIdFor(response.stepIndex),
-    fullText: resolveResponseText(transcriptPath, response),
+    fullText: response.content,
     offset,
     limit,
     latestTurnError,

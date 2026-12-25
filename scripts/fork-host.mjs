@@ -1,0 +1,136 @@
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { delimiter, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { isRecord } from "../src/shared/unknown.ts";
+
+function parseBuildInfo(/** @type {string} */ stdout) {
+  try {
+    /** @type {unknown} */
+    const info = JSON.parse(stdout);
+    if (
+      isRecord(info) &&
+      isRecord(info.package) &&
+      info.package.name === "@earendil-works/pi-coding-agent" &&
+      typeof info.package.path === "string" &&
+      "fork" in info
+    ) {
+      const commit =
+        isRecord(info.fork) && typeof info.fork.commit === "string" && info.fork.commit !== ""
+          ? info.fork.commit
+          : null;
+      return { root: info.package.path, commit };
+    }
+  } catch {
+    // Official Pi or non-Pi binaries do not emit Fitch Pi's JSON --build-info payload.
+  }
+  return null;
+}
+
+function probeBuildInfo(
+  /** @type {string} */ command,
+  /** @type {string[]} */ args,
+  /** @type {NodeJS.ProcessEnv} */ baseEnv,
+) {
+  const probeRoot = mkdtempSync(
+    join(
+      process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp",
+      "pi-fork-probe-",
+    ),
+  );
+  try {
+    const result = spawnSync(command, args, {
+      encoding: "utf8",
+      env: {
+        ...baseEnv,
+        PI_CODING_AGENT_DIR: join(probeRoot, "agent"),
+        PI_INTERCOM_RUNTIME_DIR: join(probeRoot, "ic"),
+        PI_OFFLINE: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    return result.status === 0 ? parseBuildInfo(result.stdout) : null;
+  } finally {
+    rmSync(probeRoot, { recursive: true, force: true });
+  }
+}
+
+function installedFork() {
+  // npm prepends the project's official Pi binary. Discover Pi on the rest of PATH.
+  const localBin = fileURLToPath(new URL("../node_modules/.bin", import.meta.url));
+  const path = process.env.PATH?.split(delimiter)
+    .filter((directory) => resolve(directory) !== localBin)
+    .join(delimiter);
+  const parsed = probeBuildInfo("pi", ["--build-info"], { ...process.env, PATH: path });
+  return parsed !== null && parsed.commit !== null ? parsed : null;
+}
+
+function builtFork(/** @type {string} */ dir) {
+  const workspacePackage = join(dir, "packages/coding-agent");
+  const root = realpathSync(
+    existsSync(join(workspacePackage, "package.json")) ? workspacePackage : dir,
+  );
+  const index = join(root, "dist/index.js");
+  /** @type {unknown} */
+  const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
+  if (
+    !isRecord(manifest) ||
+    manifest.name !== "@earendil-works/pi-coding-agent" ||
+    typeof manifest.version !== "string" ||
+    !isRecord(manifest.bin) ||
+    typeof manifest.bin.pi !== "string" ||
+    !existsSync(index)
+  ) {
+    throw new Error(`Not a built pi-coding-agent package: ${root}`);
+  }
+  const cli = realpathSync(join(root, manifest.bin.pi));
+  // Official Pi rejects --build-info; Fitch Pi releases and built checkouts emit JSON build info.
+  const buildInfo = probeBuildInfo(process.execPath, [cli, "--build-info"], sanitizedEnv());
+  if (buildInfo === null) {
+    throw new Error(`Selected package is not a Fitch Pi build (--build-info failed): ${root}`);
+  }
+  return { root, index, cli, version: manifest.version, commit: buildInfo.commit };
+}
+
+function resolveForkTarget(/** @type {string | undefined} */ forkDir) {
+  if (forkDir === "") {
+    throw new Error("--fork-dir must be a non-empty path.");
+  }
+  if (forkDir !== undefined) {
+    return { dir: forkDir, installedCommit: null };
+  }
+  const installed = installedFork();
+  if (installed === null) {
+    throw new Error("No Fitch Pi package found through `pi --build-info`.");
+  }
+  return { dir: installed.root, installedCommit: installed.commit };
+}
+
+export function resolveFork(/** @type {string | undefined} */ forkDir) {
+  const { dir, installedCommit } = resolveForkTarget(forkDir ?? process.env.PI_FORK_DIR);
+  const target = builtFork(dir);
+  return { ...target, commit: target.commit ?? installedCommit };
+}
+
+export function sanitizedEnv() {
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (
+      key.startsWith("PI_SUBAGENT_") ||
+      key.startsWith("PI_INTERCOM_") ||
+      key.endsWith("_API_KEY") ||
+      key === "ANTHROPIC_AUTH_TOKEN" ||
+      key === "HF_TOKEN"
+    ) {
+      delete env[key];
+    }
+  }
+  delete env.PI_PROVIDER;
+  delete env.PI_MODEL;
+  delete env.PI_REASONING_LEVEL;
+  delete env.PI_SESSION_ID;
+  delete env.PI_SESSION_FILE;
+  delete env.PI_RESTART_SOCKET;
+  return env;
+}

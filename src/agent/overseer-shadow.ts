@@ -4,7 +4,7 @@ import { addAbortListener } from "node:events";
 import { constants, promises as fs } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
-import type { AssistantMessage } from "@earendil-works/pi-ai";
+import type { AssistantMessage, ThinkingLevel } from "@earendil-works/pi-ai";
 import type { OverseerLaunch } from "./contracts.ts";
 
 export interface GroundedVerdict {
@@ -37,12 +37,16 @@ export function shadowSettings(
 }
 
 type Kind = "parent-shell" | "parent-coordination" | "child-mid" | "child-final";
+type ResolvedThinking = ThinkingLevel | "off";
 
 interface Verdict {
   judgeSpec: string;
   model: string | null;
+  thinking: ResolvedThinking | null;
   outcome: string;
   groundedCount: number;
+  blockingCount: number;
+  noteCount: number;
   droppedCount: number;
   attempts: number;
   durationMs: number;
@@ -56,6 +60,7 @@ export class ReviewMeasurement {
   readonly shadow: boolean;
   private readonly start = performance.now();
   private model: string | null = null;
+  private thinking: ResolvedThinking | null = null;
   private attempts = 0;
   private inputTokens: number | null = null;
   private outputTokens: number | null = null;
@@ -65,8 +70,9 @@ export class ReviewMeasurement {
     this.shadow = shadow;
   }
 
-  attempt(model: string): void {
+  attempt(model: string, thinking: ResolvedThinking): void {
     this.model = model;
+    this.thinking = thinking;
     this.attempts++;
   }
 
@@ -77,21 +83,28 @@ export class ReviewMeasurement {
   }
 
   result(judgeSpec: string, result: ReviewOutcome): Verdict {
-    const verdict = result.kind === "verdict" ? result.verdict : undefined;
-    const groundedCount = verdict ? verdict.blocking.length + verdict.notes.length : 0;
+    const verdict =
+      result.kind === "verdict"
+        ? result.verdict
+        : { blocking: [], notes: [], droppedUngrounded: 0 };
+    const blockingCount = verdict.blocking.length;
+    const noteCount = verdict.notes.length;
     let outcome: string = result.kind;
-    if (verdict) {
-      outcome = verdict.blocking.length > 0 ? "flagged" : "ok";
+    if (result.kind === "verdict") {
+      outcome = blockingCount > 0 ? "flagged" : "ok";
     }
-    if (outcome === "ok" && groundedCount > 0) {
+    if (outcome === "ok" && noteCount > 0) {
       outcome = "notes";
     }
     return {
       judgeSpec,
       model: this.model,
+      thinking: this.thinking,
       outcome,
-      groundedCount,
-      droppedCount: verdict?.droppedUngrounded ?? 0,
+      groundedCount: blockingCount + noteCount,
+      blockingCount,
+      noteCount,
+      droppedCount: verdict.droppedUngrounded,
       attempts: this.attempts,
       durationMs: Math.round(performance.now() - this.start),
       inputTokens: this.inputTokens,

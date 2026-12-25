@@ -78,6 +78,10 @@ export interface SkepticCandidate {
   readonly thinking: ThinkingLevel | undefined;
 }
 
+function resolvedThinking({ model, thinking }: SkepticCandidate) {
+  return model.reasoning ? (thinking ?? "off") : "off";
+}
+
 export class ReviewMetrics {
   readonly start = performance.now();
   attempts = 0;
@@ -85,7 +89,7 @@ export class ReviewMetrics {
 
   attempt(candidate: SkepticCandidate): void {
     this.attempts++;
-    this.thinking = candidate.model.reasoning ? (candidate.thinking ?? "off") : "off";
+    this.thinking = resolvedThinking(candidate);
   }
 
   checkpoint(): { attempts: number; durationMs: number; thinking?: string } {
@@ -373,7 +377,7 @@ export async function requestReviewer(
   const { onPayload, ...cache } = reviewerCacheOptions(model, input, prompt.sharedPrefixLength);
   const split = onPayload !== undefined && suffix !== "";
   const start = performance.now();
-  input.measurement?.attempt(`${model.provider}/${model.id}`);
+  input.measurement?.attempt(`${model.provider}/${model.id}`, resolvedThinking(candidate));
   try {
     const message = await input.modelRegistry
       .streamSimple(

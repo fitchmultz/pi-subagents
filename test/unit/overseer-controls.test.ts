@@ -600,9 +600,25 @@ nodeTest(
     const complete = session.extensionRunner.getCommand("overseer")?.getArgumentCompletions;
     for (const name of ["overseer-reviewer", "overseer-judge"]) {
       const suggest = session.extensionRunner.getCommand(name)?.getArgumentCompletions;
-      assert.equal(
-        (await suggest?.("cloudflare-ai-gateway/claude"))?.[0]?.value,
-        "cloudflare-ai-gateway/claude-haiku-5-5:medium",
+      assert.deepEqual(
+        (await suggest?.(""))?.map(({ value }) => value),
+        [
+          "auto",
+          "off",
+          "status",
+          "reset",
+          "cloudflare-ai-gateway/gpt-6.2-sol:low",
+          "openai/gpt-6.2-sol:low",
+          "cloudflare-ai-gateway/gpt-6.1-terra:low",
+          "openai/gpt-6.1-terra:low",
+          "cloudflare-ai-gateway/gpt-6.1-terra:medium",
+          "cloudflare-ai-gateway/claude-haiku-5-5:medium",
+          "anthropic/claude-haiku-5-5:medium",
+          "google/gemini-helium:medium",
+          "google/gemini-4-hydrogen:medium",
+          "google/gemini-3.8-flash:medium",
+          "cloudflare-ai-gateway/gpt-6-luna:medium",
+        ],
       );
     }
     assert.ok(complete);

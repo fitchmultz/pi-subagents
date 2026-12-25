@@ -58,7 +58,7 @@ delegate({ model: "openai-codex/gpt-6.3-astra", persistent: true, prompt: "..." 
 Omit `thinking` and any `:thinking` suffix. The selected model must advertise
 persistent mode; unsupported hosts and models reject the request before launch.
 `persistent` defaults to false, even when forking a persistent parent. Overseer
-defaults never enable it, and the Overseer reviewer keeps its fixed thinking level.
+defaults never enable it, and the Overseer reviewer uses its own thinking level.
 If the fork would copy a hosted reasoning deadline for the same model,
 pass `persistent: true` or use `context: "fresh"`.
 
@@ -814,14 +814,16 @@ differences in decisions, not which judge was right.
 
 ### Reviewer models
 
-`/overseer-reviewer auto` tries available models in this order, all at `medium` reasoning:
+`/overseer-reviewer auto` tries available models in this order for both parent and child reviews:
 
-1. `cloudflare-ai-gateway/claude-haiku-5-5:medium` → `anthropic/claude-haiku-5-5:medium`
-2. `cloudflare-ai-gateway/gpt-6-luna:medium` → `openai/gpt-6-luna:medium`
-3. `google/gemini-3.8-flash:medium`
-4. `google/gemini-4-hydrogen:medium`
+1. `cloudflare-ai-gateway/gpt-6.2-sol:low` → `openai/gpt-6.2-sol:low`
+2. `cloudflare-ai-gateway/gpt-6.1-terra:low` → `openai/gpt-6.1-terra:low`
+3. `cloudflare-ai-gateway/claude-haiku-5-5:medium` → `anthropic/claude-haiku-5-5:medium`
+4. `google/gemini-helium:medium` → `google/gemini-4-hydrogen:medium` → `google/gemini-3.8-flash:medium`
+5. `cloudflare-ai-gateway/gpt-6-luna:medium` → `openai/gpt-6-luna:medium`
 
-An explicit `provider/model[:thinking]` selection uses only that model. After a transient
+An explicit `provider/model[:thinking]` selection uses only that model and keeps its thinking level
+literal (omitting `:thinking` sends no explicit reasoning override). After a transient
 failure (such as a dropped stream, invalid JSON, or a schema mismatch), Overseer retries
 the same model once. If that fails, `auto` falls back for that review only. Only permanent
 authentication, permission, or model errors demote a reviewer for the child run or parent session.
