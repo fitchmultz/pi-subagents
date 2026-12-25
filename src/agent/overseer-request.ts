@@ -78,6 +78,7 @@ export interface SkepticCandidate {
 
 export interface ReviewerPrompt {
   readonly prefix: string;
+  readonly sharedPrefixLength?: number;
   readonly tail: string;
 }
 
@@ -151,7 +152,7 @@ export async function oversizedRequest(failure: string | AssistantMessage): Prom
 
 // Pi marks the last content block. A trailing effort message can carry the
 // marker itself or have empty content and leave it on the user tail.
-function cacheReviewerPrefix(payload: unknown): unknown {
+function cacheReviewerPrefix(payload: unknown, sharedLength: number | undefined): unknown {
   if (!isRecord(payload) || !isUnknownArray(payload.messages)) {
     return;
   }
@@ -173,8 +174,34 @@ function cacheReviewerPrefix(payload: unknown): unknown {
   if (!isTextBlock(prefix) || !isTextBlock(tail)) {
     return;
   }
-  messages[0] = { ...user, content: [{ ...prefix, cache_control }, tail] };
+  const blocks = cachedPrefixBlocks(payload, { ...prefix, cache_control }, sharedLength);
+  messages[0] = { ...user, content: [...blocks, tail] };
   return { ...payload, messages };
+}
+
+// Claude allows four breakpoints. OAuth can already use all four (tool, identity, system, user).
+// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+function cachedPrefixBlocks(
+  payload: Record<string, unknown>,
+  prefix: Record<string, unknown>,
+  sharedLength: number | undefined,
+) {
+  if (sharedLength === undefined || sharedLength === 0 || typeof prefix.text !== "string") {
+    return [prefix];
+  }
+  const count = (blocks: unknown) =>
+    isUnknownArray(blocks)
+      ? blocks.filter((block) => isRecord(block) && block.cache_control !== undefined).length
+      : 0;
+  const used =
+    count(payload.system) + count(payload.tools) + Number(payload.cache_control !== undefined) + 1;
+  if (used >= 4) {
+    return [prefix];
+  }
+  return [
+    { type: "text", text: prefix.text.slice(0, sharedLength), cache_control: prefix.cache_control },
+    { ...prefix, text: prefix.text.slice(sharedLength) },
+  ];
 }
 
 function isTextBlock(block: unknown): block is Record<string, unknown> {
@@ -243,10 +270,13 @@ function isResponsesModel(
 function reviewerCacheOptions(
   model: Model<Api>,
   input: ReviewerInput,
+  sharedPrefixLength: number | undefined,
 ): Pick<ModelsSimpleStreamOptions, "sessionId" | "onPayload"> {
   // Other APIs can use sessionId for stateful threads rather than cache routing.
   if (!isResponsesModel(model)) {
-    return model.api === "anthropic-messages" ? { onPayload: cacheReviewerPrefix } : {};
+    return model.api === "anthropic-messages"
+      ? { onPayload: (payload) => cacheReviewerPrefix(payload, sharedPrefixLength) }
+      : {};
   }
   const sessionId = reviewerCacheKey(input);
   // Sign in with ChatGPT rejects prompt_cache_options even on capable models.
@@ -267,7 +297,7 @@ export async function requestReviewer(
   const { prefix, tail } = prompt;
   const suffix = tail === "" ? "" : "\n\n" + tail;
   const { model } = candidate;
-  const { onPayload, ...cache } = reviewerCacheOptions(model, input);
+  const { onPayload, ...cache } = reviewerCacheOptions(model, input, prompt.sharedPrefixLength);
   const split = onPayload !== undefined && suffix !== "";
   const start = performance.now();
   try {

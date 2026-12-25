@@ -482,7 +482,7 @@ nodeIt(
 );
 
 nodeIt(
-  "Anthropic moves the wire cache marker to the stable prefix without changing either reviewer prompt",
+  "PSA-292: Anthropic caches shared child policy and task separately when a breakpoint is free",
   async (t) => {
     t.mock.property(process, "env", { ...process.env, PI_CACHE_RETENTION: "long" });
     const base = replaySession(t).getCwd();
@@ -493,7 +493,9 @@ nodeIt(
     } satisfies Model<"anthropic-messages">;
     const prompts: string[] = [];
     const payloads: unknown[] = [];
-    for (const selected of [makeModel("anthropic", model.id), model]) {
+    const markerCounts: number[] = [];
+    for (const auth of ["plain", "api-key", "oauth"]) {
+      const selected = auth === "plain" ? makeModel("anthropic", model.id) : model;
       const registry: SkepticModelRegistry = {
         getAvailable: () => [selected],
         find: () => selected,
@@ -508,11 +510,18 @@ nodeIt(
           assert.equal(options.sessionId, undefined);
           return streamSimple(model, normalizeContext(context), {
             ...options,
-            apiKey: "test-key",
+            apiKey: auth === "oauth" ? "sk-ant-oat-test" : "test-key",
             fetch: async (_url, init) => {
               const body = init?.body;
               assert.ok(typeof body === "string");
-              payloads.push(json(body).messages);
+              const payload = json(body);
+              const blocks = [
+                ...records(payload.tools),
+                ...records(payload.system),
+                ...records(payload.messages).flatMap((message) => records(message.content)),
+              ];
+              markerCounts.push(blocks.filter((block) => block.cache_control !== undefined).length);
+              payloads.push(payload.messages);
               const events = [
                 { type: "message_start", message: { model: model.id, usage: { input_tokens: 1 } } },
                 {
@@ -548,24 +557,37 @@ nodeIt(
       await reviewChange(base, registry, "child");
     }
     assert.equal(prompts.length, 2);
-    assert.deepEqual(
-      payloads,
-      prompts.map((prompt, index) => {
-        const split = prompt.indexOf(
-          index === 0 ? "\n\n## Proposed parent action" : "\n\n## Later parent guidance",
-        );
-        assert.ok(split > 0);
-        return [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: prompt.slice(0, split), cache_control: { type: "ephemeral" } },
-              { type: "text", text: prompt.slice(split) },
-            ],
-          },
-        ];
-      }),
-    );
+    const [parent, child] = prompts;
+    assert.ok(parent !== undefined && child !== undefined);
+    const action = parent.indexOf("\n\n## Proposed parent action");
+    const task = child.indexOf("\n\n## Child task");
+    const evidence = child.indexOf("\n\n## Later parent guidance");
+    assert.ok(action > 0 && task > 0 && evidence > task);
+    const cached = (part: string) => ({
+      type: "text",
+      text: part,
+      cache_control: { type: "ephemeral" },
+    });
+    const parentMessage = [
+      {
+        role: "user",
+        content: [cached(parent.slice(0, action)), { type: "text", text: parent.slice(action) }],
+      },
+    ];
+    const tail = { type: "text", text: child.slice(evidence) };
+    // Parent then child with API key, then OAuth (one extra marker for the host identity).
+    assert.deepEqual(markerCounts, [3, 4, 4, 4]);
+    assert.deepEqual(payloads, [
+      parentMessage,
+      [
+        {
+          role: "user",
+          content: [cached(child.slice(0, task)), cached(child.slice(task, evidence)), tail],
+        },
+      ],
+      parentMessage,
+      [{ role: "user", content: [cached(child.slice(0, evidence)), tail] }],
+    ]);
   },
 );
 
