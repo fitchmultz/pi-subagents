@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.184 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Reuse shared Anthropic review instructions across child tasks (#672) ([9270342](https://github.com/fitchmultz/pi-subagents/commit/9270342cf64c05102d48221a37c1f52c6bc3b4ce))
+
+### What's Changed
+
+- Reuse shared Anthropic review instructions across child tasks by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/672
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.183...v0.52.184
+
 ## 0.52.183 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->
