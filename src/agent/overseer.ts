@@ -22,7 +22,7 @@ import {
   type OverseerLiveContext,
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
-import { shadowSettings, type ShadowSettings } from "./overseer-shadow.ts";
+import { shadowSettings, validSpec, type ShadowSettings } from "./overseer-shadow.ts";
 import { turnEvents } from "./host.ts";
 import {
   BranchCache,
@@ -139,7 +139,7 @@ export function writeLiveOverseer(
       : { baselineGlobalEnabled: state.baselineGlobalEnabled }),
     judge: state.judge,
     reviewer: state.judge,
-    ...shadowSettings(state, validSpec),
+    ...shadowSettings(state),
     structuralCheckpoints: state.structuralCheckpoints === true,
     updatedAt: Date.now(),
   });
@@ -177,7 +177,7 @@ export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): 
   return {
     enabled: source?.enabled === true,
     judge: source?.reviewer ?? source?.judge ?? DEFAULT_OVERSEER_JUDGE,
-    ...shadowSettings(source, validSpec),
+    ...shadowSettings(source),
     structuralCheckpoints:
       (live?.structuralCheckpoints ?? launch.overseer?.structuralCheckpoints) === true,
   };
@@ -258,7 +258,7 @@ export function overseerFromSettings(
     enabled: flagEnabled || (globalEnabled ?? cfg.enabled === true),
     model: normModel(cfg.model ?? cfg.worker, DEFAULT_OVERSEER_MODEL),
     judge: strOr(cfg.reviewer ?? cfg.judge, DEFAULT_OVERSEER_JUDGE),
-    ...shadowSettings(cfg, validSpec),
+    ...shadowSettings(cfg),
     structuralCheckpoints: cfg.structuralCheckpoints === true,
   };
 }
@@ -272,7 +272,7 @@ export function prepareOverseerFromState(state: OverseerState): PreparedOverseer
     overseer: {
       enabled: true,
       judge: state.judge,
-      ...shadowSettings(state, validSpec),
+      ...shadowSettings(state),
       ...(state.structuralCheckpoints === true ? { structuralCheckpoints: true } : {}),
     },
   };
@@ -373,7 +373,7 @@ function branchState(
           enabled: d.enabled,
           model: normModel(d.model ?? d.worker, cur.model),
           judge: strOr(d.reviewer ?? d.judge, cur.judge),
-          ...shadowSettings(baseline, validSpec),
+          ...shadowSettings(baseline),
           structuralCheckpoints: cur.structuralCheckpoints,
         };
       }
@@ -434,11 +434,6 @@ function toggleCompletions(prefix: string) {
     });
   return items.length > 0 ? items : null;
 }
-
-const validSpec = (s: string): boolean => {
-  const i = s.indexOf("/");
-  return i > 0 && i < s.length - 1 && !/\s/u.test(s);
-};
 
 interface ReviewContext extends ExtensionContext {
   readonly getContextFilesForDirectory?: (
@@ -531,7 +526,7 @@ export class OverseerController {
   }
 
   private refreshShadow(base = this.attachedBase?.()): OverseerState {
-    const next = shadowSettings(overseerConfig(hostSettings(this.pi)), validSpec);
+    const next = shadowSettings(overseerConfig(hostSettings(this.pi)));
     const { shadowJudge, shadowReceiptPath, ...branch } = this.state;
     const changed =
       shadowJudge !== next.shadowJudge || shadowReceiptPath !== next.shadowReceiptPath;

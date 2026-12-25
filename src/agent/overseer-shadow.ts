@@ -17,14 +17,18 @@ export type ReviewOutcome =
   | { readonly kind: "verdict"; readonly verdict: GroundedVerdict }
   | { readonly kind: "skipped" | "disabled" | "aborted" | "unavailable" };
 
+export const validSpec = (s: string): boolean => {
+  const i = s.indexOf("/");
+  return i > 0 && i < s.length - 1 && !/\s/u.test(s);
+};
+
 export type ShadowSettings = Pick<OverseerLaunch, "shadowJudge" | "shadowReceiptPath">;
 
 export function shadowSettings(
-  source: ShadowSettings | Readonly<Record<string, unknown>> | undefined,
-  isValidSpec: (value: string) => boolean,
+  source?: ShadowSettings | Readonly<Record<string, unknown>>,
 ): ShadowSettings {
   const shadowJudge = typeof source?.shadowJudge === "string" ? source.shadowJudge.trim() : "off";
-  if (shadowJudge !== "auto" && !isValidSpec(shadowJudge)) {
+  if (shadowJudge !== "auto" && !validSpec(shadowJudge)) {
     return {};
   }
   const shadowReceiptPath =
@@ -33,7 +37,6 @@ export function shadowSettings(
 }
 
 type Kind = "parent-shell" | "parent-coordination" | "child-mid" | "child-final";
-type Settings = ShadowSettings;
 
 interface Verdict {
   judgeSpec: string;
@@ -134,7 +137,7 @@ export class ShadowJudge {
     this.file = resolve(agentDir, receiptPath ?? "overseer-shadow/comparisons.jsonl");
   }
 
-  matches(settings: Settings, agentDir = this.agentDir): boolean {
+  matches(settings: ShadowSettings, agentDir = this.agentDir): boolean {
     return (
       agentDir === this.agentDir &&
       !this.controller.signal.aborted &&
@@ -145,7 +148,7 @@ export class ShadowJudge {
 
   static select(
     current: ShadowJudge | undefined,
-    settings: Settings,
+    settings: ShadowSettings,
     agentDir: string,
   ): ShadowJudge | undefined {
     const { shadowJudge, shadowReceiptPath } = settings;
