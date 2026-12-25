@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.189 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- Qualify subagents and detached schema validation against Pi 1.12.0 (PIF-447) (#675) ([61f8d11](https://github.com/fitchmultz/pi-subagents/commit/61f8d1115d088a1c5ce50dc744f0ae9cf4079f2e))
+
+### What's Changed
+
+- Qualify subagents and detached schema validation against Pi 1.12.0 (PIF-447) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/675
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.188...v0.52.189
+
 ## 0.52.188 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->
