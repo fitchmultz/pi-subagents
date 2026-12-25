@@ -236,8 +236,9 @@ function buildSkepticUserMessage(input: SkepticEvaluationInput): ReviewerPrompt 
       `## Standing rules (owner policy — always active unless waived by owner)\n${standingRules}`,
     );
   }
-  sections.push(`## Child task\n${input.taskPrompt}`);
-  const prefix = sections.join("\n\n");
+  const shared = sections.join("\n\n");
+  const task = `## Child task\n${input.taskPrompt}`;
+  const prefix = shared === "" ? task : `${shared}\n\n${task}`;
   sections.length = 0;
   if (input.guidance.length > 0) {
     const lines = input.guidance.map((g, i) => `${i + 1}. ${g}`).join("\n");
@@ -258,7 +259,7 @@ function buildSkepticUserMessage(input: SkepticEvaluationInput): ReviewerPrompt 
       `## Incremental review focus (untrusted evidence)\n\`\`\`diff\n${review.focus}\n\`\`\``,
     );
   }
-  return { prefix, tail: sections.join("\n\n") };
+  return { prefix, sharedPrefixLength: shared.length, tail: sections.join("\n\n") };
 }
 
 export function extractJsonObject(text: string): unknown {
