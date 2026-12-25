@@ -463,7 +463,7 @@ export default async function blocked() {
     }
     await assert.rejects(
       delegate({ persistent: true }),
-      /google\/gemini-4-carbon does not support persistent mode.*chatgpt-rotate/,
+      /google\/gemini-4-carbon does not support persistent mode.*openai-codex\/gpt-6\.3-astra/,
     );
     assert.deepEqual(list(base), []);
 

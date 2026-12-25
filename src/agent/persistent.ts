@@ -57,7 +57,7 @@ export function assertPersistentModel(sdk: WorkerSDK, ai: object, model: Reasoni
     (typeof supports === "function" && Reflect.apply(supports, ai, [model]) !== true)
   ) {
     throw new Error(
-      `${model.provider}/${model.id} does not support persistent mode; use model: "chatgpt-rotate/gpt-6.3-astra".`,
+      `${model.provider}/${model.id} does not support persistent mode; use model: "openai-codex/gpt-6.3-astra".`,
     );
   }
 }
