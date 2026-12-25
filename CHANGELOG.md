@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## 0.52.186 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+
+- `delegate` can fork through a specific session entry with `forkEntryId`. Pass a separate worktree as `cwd` to try an alternative without editing the main checkout.
+- Opt in to `subagents.overseer.shadowJudge` to compare a second judge on live reviews without blocking actions or changing review decisions. Comparisons stay local and contain only metadata.
+
+<!-- npm-release:unreleased:end -->
+
+- Support historical fork entries and optional shadow Overseer judges (#674) ([61857c6](https://github.com/fitchmultz/pi-subagents/commit/61857c62be9de580941ed252bfe5216a77ca62a1))
+
+### What's Changed
+
+- Support historical fork entries and optional shadow Overseer judges by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/674
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.185...v0.52.186
+
 ## 0.52.185 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->
