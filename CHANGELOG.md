@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.183 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs: refresh model examples to public gpt-6.3-astra routes (#671) ([25b827b](https://github.com/fitchmultz/pi-subagents/commit/25b827b2fa75198fdd5b36b2b61dd0afa5718fc9))
+
+### What's Changed
+
+- docs: refresh model examples to public gpt-6.3-astra routes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/671
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.182...v0.52.183
+
 ## 0.52.182 - 2026-12-24
 
 <!-- npm-release:unreleased:start -->
