@@ -52,7 +52,7 @@ On Fitch Pi with persistent mode support, any parent model can launch an
 autonomous GPT-6.3 Astra child with a budget managed by the host:
 
 ```js
-delegate({ model: "chatgpt-rotate/gpt-6.3-astra", persistent: true, prompt: "..." });
+delegate({ model: "openai-codex/gpt-6.3-astra", persistent: true, prompt: "..." });
 ```
 
 Omit `thinking` and any `:thinking` suffix. The selected model must advertise
