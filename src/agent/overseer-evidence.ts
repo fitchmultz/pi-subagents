@@ -118,11 +118,14 @@ function patchSection(part: string) {
   return { file, deleted, hunks: part.slice(hunk), header };
 }
 
-export function diffByFile(diff: string): Map<string, string[]> {
+export function diffByFile(
+  diff: string,
+  options?: { readonly skipDeleted?: boolean },
+): Map<string, string[]> {
   const sections = new Map<string, string[]>();
   for (const part of diff.split(/^diff --git /gmu)) {
     const section = patchSection(part);
-    if (section) {
+    if (section && !(options?.skipDeleted === true && section.deleted)) {
       const hunks = sections.get(section.file) ?? [];
       hunks.push(section.hunks);
       sections.set(section.file, hunks);

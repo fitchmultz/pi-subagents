@@ -112,8 +112,8 @@ async function snapshotRows(
   { diff, focus }: ChildEvidence,
   signal: AbortSignal,
 ) {
-  const incremental = diffByFile(focus ?? "");
-  const full = diffByFile(diff);
+  const incremental = diffByFile(focus ?? "", { skipDeleted: true });
+  const full = diffByFile(diff, { skipDeleted: true });
   const files = new Set([...incremental.keys(), ...full.keys()]);
   const fileStats: string[] = [];
   const enclosingContext: string[] = [];
@@ -122,14 +122,11 @@ async function snapshotRows(
     if (fileStats.length === 24 || probes === MAX_PROBES) {
       break;
     }
-    const hunks = [...(incremental.get(path) ?? []), ...(full.get(path) ?? [])];
-    if (hunks.length > 0 && hunks.every((patch) => /^\+\+\+ \/dev\/null$/mu.test(patch))) {
-      continue;
-    }
     probes++;
     const blob = await textBlob(common, `${tree}:${path}`, signal);
     if (blob) {
       fileStats.push(JSON.stringify({ path, bytes: blob.bytes, lines: blob.lines.length }));
+      const hunks = [...(incremental.get(path) ?? []), ...(full.get(path) ?? [])];
       enclosingContext.push(...surroundingWindows(path, blob.lines, hunks));
     }
   }

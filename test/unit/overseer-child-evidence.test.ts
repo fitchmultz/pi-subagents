@@ -153,11 +153,15 @@ nodeTest(
       }
     };
     source(1);
-    put("a-deleted.ts", "gone\n");
+    for (let i = 0; i < 65; i++) {
+      put(`a-deleted-${String(i).padStart(2, "0")}.ts`, "gone\n");
+    }
     put(".gitattributes", "b-binary.dat diff\n");
     commit();
     const before = await snapshot();
-    fs.unlinkSync(path.join(repo, "a-deleted.ts"));
+    for (let i = 0; i < 65; i++) {
+      fs.unlinkSync(path.join(repo, `a-deleted-${String(i).padStart(2, "0")}.ts`));
+    }
     put("b-binary.dat", "a\0b");
     source(2);
     const after = await snapshot();
