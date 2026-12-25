@@ -292,9 +292,12 @@ function assertMcpToolsList(toolsList: Readonly<Record<string, unknown>>): void 
 
   const delegateTool = record(byName.get("delegate"));
   const delegateWire = record(delegateTool.inputSchema);
+  // Only native Pi mains have a session journal to fork from a historical entry ID.
   assert.deepEqual(
     Object.keys(record(delegateWire.properties)).sort(),
-    Object.keys(delegateSchema.properties).sort(),
+    Object.keys(delegateSchema.properties)
+      .filter((key) => key !== "forkEntryId")
+      .sort(),
   );
   assert.deepEqual(delegateWire.required, delegateSchema.required);
   assert.equal(delegateWire.additionalProperties, false);
