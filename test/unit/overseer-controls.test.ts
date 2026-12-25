@@ -43,6 +43,7 @@ import { executeOwnerRuns, type OwnerRunContext } from "../../src/agent/run-cont
 import { ownerDirectory, read, runDirectory, write } from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { json, readJson, record, records, text, textAt } from "../support/assertions.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 const reviewer = "openai/gpt-6-luna:medium";
@@ -1394,6 +1395,74 @@ nodeTest(
     scoped = false;
     await session.prompt("Continue on a host without directory instructions.");
     await review("b", false);
+  },
+);
+
+nodeTest(
+  "live shadow settings refresh without replacing the session or production judge",
+  async (t) => {
+    const { session, faux, controller, base, manager } = await startController(t);
+    const model = faux.getModel();
+    const judge = `${model.provider}/${model.id}`;
+    await session.prompt(`/overseer-judge ${judge}`);
+    manager.appendMessage({ role: "user", content: "Hold the release.", timestamp: 1 });
+    const file = path.join(base, "experiment", "pairs.jsonl");
+    const settings = (shadowJudge: string, shadowReceiptPath = file) => {
+      const next = {
+        ...session.settingsManager.getSettings(),
+        subagents: { overseer: { shadowJudge, shadowReceiptPath } },
+      };
+      session.settingsManager.applyOverrides(next);
+    };
+    const live = () => read(path.join(base, "overseer.json"), overseerLiveStateSchema);
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    const release = Promise.withResolvers<undefined>();
+    const ok = () => fauxAssistantMessage('{"action":"ok","findings":[]}');
+    faux.setResponses([
+      ok,
+      async (_context, options) => {
+        started.resolve(options?.signal);
+        await release.promise;
+        return ok();
+      },
+    ]);
+    settings(judge);
+    try {
+      await session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolName: "bash",
+        toolCallId: "live-review",
+        input: { command: "git push origin feature" },
+      });
+      assert.equal(live()?.shadowJudge, judge);
+      const signal = await started.promise;
+      assert.equal(signal?.aborted, false);
+      settings("off");
+      assert.equal(
+        controller.prepareDelegation({ prompt: "Review" }).overseer?.shadowJudge,
+        undefined,
+      );
+      assert.equal(signal.aborted, true);
+      assert.equal(live()?.shadowJudge, undefined);
+      assert.equal(live()?.shadowReceiptPath, undefined);
+      assert.equal(live()?.judge, judge);
+      await waitFor(
+        () => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("\n"),
+        "cancelled comparison",
+      );
+      assert.equal(record(record(readJson(file)).shadow).outcome, "aborted");
+    } finally {
+      release.resolve(undefined);
+    }
+    settings(alternate);
+    controller.syncLiveContext(session.extensionRunner.createContext());
+    assert.equal(live()?.shadowJudge, alternate);
+    const moved = path.join(base, "another.jsonl");
+    settings(alternate, moved);
+    faux.setResponses([ok]);
+    await session.prompt("Continue.");
+    assert.equal(live()?.shadowReceiptPath, moved);
+    assert.equal(controller.current.judge, judge);
   },
 );
 

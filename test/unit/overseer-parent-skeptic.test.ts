@@ -4006,6 +4006,61 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     },
   );
 
+  nodeIt(
+    "a public comparison file stays untouched without affecting production",
+    { skip: process.platform === "win32" },
+    async (t) => {
+      const manager = replaySession(t);
+      const cwd = manager.getCwd();
+      const file = path.join(cwd, "public.jsonl");
+      fs.writeFileSync(file, "original\n");
+      fs.chmodSync(file, 0o644);
+      manager.appendMessage({ role: "user", content: "Push the branch.", timestamp: 1 });
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: cwd,
+        sessionManager: manager,
+        configure(pi) {
+          attachParentSkeptic(pi, () => ({
+            enabled: true,
+            model: "inherit",
+            judge: "test/main",
+            shadowJudge: "test/experiment",
+            shadowReceiptPath: file,
+          }));
+        },
+      });
+      t.after(native.dispose);
+      const calls: string[] = [];
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry(
+          [makeModel("test", "main"), makeModel("test", "experiment")],
+          async (model) => {
+            calls.push(model.id);
+            return fakeAssistant([{ type: "text", text: '{"action":"ok","findings":[]}' }]);
+          },
+        ),
+      );
+      const opens = t.mock.method(fs.promises, "open");
+      const result = await native.session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolName: "bash",
+        toolCallId: "private-check",
+        input: { command: "git push origin feature" },
+      });
+      assert.notEqual(result?.block, true);
+      await waitFor(async () => {
+        const opened = opens.mock.calls.find((call) => call.arguments[0] === file);
+        return (await opened?.result)?.fd === -1 || fs.readFileSync(file, "utf8") !== "original\n";
+      }, "comparison writer closed the file");
+      assert.deepEqual(calls, ["main", "experiment"]);
+      assert.equal(parentReviews(manager)[0]?.outcome, "ok");
+      assert.equal(fs.readFileSync(file, "utf8"), "original\n");
+      assert.equal(fs.statSync(file).mode & 0o777, 0o644);
+    },
+  );
+
   nodeIt("demotes unavailable models until the reviewer setting changes", async (t) => {
     const manager = replaySession(t);
     manager.appendMessage({ role: "user", content: "Publish the feature branch.", timestamp: 1 });

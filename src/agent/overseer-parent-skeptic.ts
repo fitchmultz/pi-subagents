@@ -670,12 +670,12 @@ function handleParentOutcome(
 
 export function attachParentSkeptic(
   pi: ExtensionAPI,
-  currentState: () => OverseerState,
+  currentState: (refresh?: "review") => OverseerState,
   captureRules?: (
     ctx: ExtensionContext,
   ) => (cwd: string | undefined) => ParentSkepticInput["standingRules"],
   sources?: ParentReviewSources,
-): () => void {
+): (scope?: "shadow") => void {
   const owner = sources?.owner ?? new BranchCache<OwnerBranchContext | undefined>();
   const recordUsage = overseerUsageRecorder(pi);
   const prepare = (
@@ -697,9 +697,12 @@ export function attachParentSkeptic(
   const failed = new Set<string>();
   let judge = currentState().judge;
 
-  const cancelPending = () => {
+  const cancelShadow = () => {
     shadow?.cancel();
     shadow = undefined;
+  };
+  const cancelPending = () => {
+    cancelShadow();
     owner.clear();
     batch = newBatch();
     reviews.abort();
@@ -714,7 +717,7 @@ export function attachParentSkeptic(
   });
 
   const beginReview = (ctx: ExtensionContext, toolCallId: string) => {
-    const state = currentState();
+    const state = currentState("review");
     if (state.judge !== judge) {
       cancelPending();
       judge = state.judge;
@@ -831,5 +834,5 @@ export function attachParentSkeptic(
         }
       });
   });
-  return cancelPending;
+  return (scope) => (scope === "shadow" ? cancelShadow() : cancelPending());
 }

@@ -1,7 +1,7 @@
 // Compare two grounded verdicts without giving the shadow any session mutation capabilities.
 import { randomUUID } from "node:crypto";
 import { addAbortListener } from "node:events";
-import { appendFile, mkdir } from "node:fs/promises";
+import { constants, promises as fs } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { setImmediate } from "node:timers/promises";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
@@ -203,7 +203,22 @@ export class ShadowJudge {
       shadow,
       comparison: comparison(production, shadow),
     };
-    await mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-    await appendFile(this.file, `${JSON.stringify(receipt)}\n`, { mode: 0o600 });
+    const line = `${JSON.stringify(receipt)}\n`;
+    await fs.mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
+    if (process.platform === "win32") {
+      await fs.appendFile(this.file, line, { mode: 0o600 });
+      return;
+    }
+    // Creation mode doesn't protect an existing destination. Check the same descriptor we append to.
+    const { O_WRONLY, O_CREAT, O_APPEND, O_NOFOLLOW, O_NONBLOCK } = constants;
+    await using handle = await fs.open(
+      this.file,
+      O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK,
+      0o600,
+    );
+    const stat = await handle.stat();
+    if (stat.isFile() && (stat.mode & 0o077) === 0) {
+      await handle.appendFile(line);
+    }
   }
 }

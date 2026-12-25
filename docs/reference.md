@@ -789,7 +789,11 @@ Set `subagents.overseer.shadowJudge` in Pi settings to `auto` or
 `provider/model[:thinking]` to compare a second judge on live reviews. Unset
 or `off` (the default) makes no extra requests. This is a settings-only
 experiment, independent of branch commands. It runs only when Overseer and
-the production judge are on.
+the production judge are on. Overseer rechecks Pi's effective shadow settings
+before parent reviews and model requests, at turn end, and when preparing a
+delegation or refreshing child context. Changes cancel the previous shadow and
+update active children. If you edit `settings.json` directly, use `/reload` to
+make the file changes effective in Pi.
 
 The shadow receives the same review evidence, including potentially private
 instructions, commands and diffs, through the selected provider. These additional
@@ -805,7 +809,9 @@ ID, timestamp, review kind, each judge's model, verdict, grounded and dropped
 counts, attempts, duration, reported token usage and cost, error category, and
 agreement. Any grounded finding, including a non-blocking note, counts as a
 flag. Missing verdicts count as incomplete. No raw evidence or errors are
-stored. Agreement measures differences in decisions, not which judge was right.
+stored. On POSIX, a symlink, non-regular file or file with group or other
+permissions is skipped without affecting the review. Agreement measures
+differences in decisions, not which judge was right.
 
 ### Reviewer models
 
