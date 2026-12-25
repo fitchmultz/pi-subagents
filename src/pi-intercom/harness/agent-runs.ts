@@ -454,9 +454,9 @@ export class ExternalAgentOwner {
   async delegate(input: DelegateInput, signal: AbortSignal | undefined): Promise<ToolResultLike> {
     try {
       assertReasoningChoice(input);
-      if (input.context === "fork") {
+      if (input.context === "fork" || input.forkEntryId !== undefined) {
         return toolError(
-          `${this.label} sessions do not have a native Pi session journal to fork. Pass context: "fresh" (or omit context) when calling delegate from ${this.label}.`,
+          `${this.label} sessions do not have a native Pi session journal to fork. Pass context: "fresh" (or omit context and forkEntryId) when calling delegate from ${this.label}.`,
         );
       }
       await this.ensureAttached();

@@ -82,6 +82,12 @@ export const EXTERNAL_DELEGATE_INPUT_SCHEMA = obj({
         'External sessions have no native Pi journal to fork; pass "fresh" or omit context.',
     }),
   ),
+  forkEntryId: opt(
+    str({
+      minLength: 1,
+      description: "Native Pi sessions only; external sessions have no Pi journal to fork.",
+    }),
+  ),
   readOnly: opt(
     bool({
       description: childToolHelp.readOnly,
