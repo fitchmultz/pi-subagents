@@ -2,7 +2,21 @@
 
 ## [Unreleased]
 
+## 0.52.187 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+
 - Intercom `last` keeps the previous visible reply when a Stop hook or an agy transcript contains only invisible characters or terminal formatting.
+
+<!-- npm-release:unreleased:end -->
+
+- Keep visible Intercom replies when external assistants return invisible text (#676) ([fd99d6f](https://github.com/fitchmultz/pi-subagents/commit/fd99d6f590de83fb0e62c9457033d391462ae583))
+
+### What's Changed
+
+- Keep visible Intercom replies when external assistants return invisible text by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/676
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.186...v0.52.187
 
 ## 0.52.186 - 2026-12-25
 

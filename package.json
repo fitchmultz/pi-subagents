@@ -1,6 +1,6 @@
 {
   "name": "@fitchmultz/pi-subagents",
-  "version": "0.52.186",
+  "version": "0.52.187",
   "description": "Unified Pi extension for subagent delegation and peer-to-peer Intercom messaging",
   "keywords": [
     "agents",
