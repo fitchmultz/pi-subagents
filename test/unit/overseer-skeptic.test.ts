@@ -521,5 +521,5 @@ nodeTest("thrown permanent provider errors blacklist immediately without retryin
   );
   assert.equal(outcome.kind, "unavailable");
   assert.equal(calls, 1);
-  assert.deepEqual([...failed], [`${judge}:medium`]);
+  assert.deepEqual([...failed], [judge]);
 });

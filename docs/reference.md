@@ -822,8 +822,8 @@ differences in decisions, not which judge was right.
 4. `google/gemini-helium:medium` → `google/gemini-4-hydrogen:medium` → `google/gemini-3.8-flash:medium`
 5. `cloudflare-ai-gateway/gpt-6-luna:medium` → `openai/gpt-6-luna:medium`
 
-An explicit `provider/model[:thinking]` selection uses only that model. Omitting `:thinking`
-defaults to `medium`, even for models that use `low` in `auto` mode. After a transient
+An explicit `provider/model[:thinking]` selection uses only that model and keeps its thinking level
+literal (omitting `:thinking` sends no explicit reasoning override). After a transient
 failure (such as a dropped stream, invalid JSON, or a schema mismatch), Overseer retries
 the same model once. If that fails, `auto` falls back for that review only. Only permanent
 authentication, permission, or model errors demote a reviewer for the child run or parent session.

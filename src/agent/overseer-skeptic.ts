@@ -418,7 +418,7 @@ export function resolveCandidates(
 ): SkepticCandidate[] {
   const available = registry.getAvailable();
   if (spec !== "auto") {
-    const { defaultModel: full = spec, defaultThinking = "medium" } = splitModelSpec(spec);
+    const { defaultModel: full = spec, defaultThinking } = splitModelSpec(spec);
     const slash = full.indexOf("/");
     const [provider, id] = slash > 0 ? [full.slice(0, slash), full.slice(slash + 1)] : ["", full];
     const matched =

@@ -845,14 +845,14 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
     },
   );
 
-  nodeIt("explicit reviewers use only the named route and default to medium, even for Sol", () => {
+  nodeIt("explicit reviewers use only the named route and keep thinking literal", () => {
     const sol = makeModel("openai", "gpt-6.2-sol");
     const registry = makeStreamRegistry(
       [makeModel("cloudflare-ai-gateway", sol.id), sol],
       async () => fakeAssistant('{"action":"ok","findings":[]}'),
     );
     for (const [suffix, thinking] of [
-      ["", "medium"],
+      ["", undefined],
       [":high", "high"],
       [":off", undefined],
     ] as const) {
@@ -1236,7 +1236,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         t,
         repo,
         {
-          overseer: { enabled: true, judge: "test/main", shadowJudge: "test/experiment" },
+          overseer: { enabled: true, judge: "test/main", shadowJudge: "test/experiment:low" },
         },
       );
       const file = path.join(launch.agentDir, "overseer-shadow", "comparisons.jsonl");
@@ -1298,7 +1298,8 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       assert.equal(record(row.shadow).groundedCount, 2);
       assert.equal(record(row.shadow).blockingCount, 1);
       assert.equal(record(row.shadow).noteCount, 1);
-      assert.equal(record(row.shadow).thinking, "medium");
+      assert.equal(record(row.production).thinking, "off");
+      assert.equal(record(row.shadow).thinking, "low");
       assert.equal(record(row.shadow).droppedCount, 1);
       await review("second private change");
       await waitFor(() => lines().length === 2, "shadow failure");

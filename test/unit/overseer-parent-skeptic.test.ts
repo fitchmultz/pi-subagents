@@ -3926,7 +3926,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
       assert.equal(record(row.shadow).blockingCount, 1);
       assert.equal(record(row.shadow).noteCount, 0);
       assert.equal(record(row.shadow).thinking, "high");
-      assert.equal(record(row.production).thinking, "medium");
+      assert.equal(record(row.production).thinking, "off");
       assert.equal(record(row.production).outcome, "ok");
       await coordinationResult(native, "delegate", { prompt: "Private assignment." });
       await waitFor(() => lines().length === 2, "failed shadow receipt");
