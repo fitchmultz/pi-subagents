@@ -296,7 +296,11 @@ async function launchBranch(
   sdk: Awaited<ReturnType<typeof loadSDK>>,
   model: ReasoningModel,
 ) {
-  const inherited = input.context === "fork" ? context.sessionManager.getBranch() : [];
+  const inherited =
+    input.context === "fork" ? context.sessionManager.getBranch(input.forkEntryId) : [];
+  if (input.forkEntryId !== undefined && inherited.at(-1)?.id !== input.forkEntryId) {
+    throw new Error(`Unknown forkEntryId "${input.forkEntryId}" in this session.`);
+  }
   if (input.persistent === true) {
     assertPersistentModel(sdk, await loadHostAI(sdkRoot), model);
   } else if (inherited.length > 0) {
@@ -311,9 +315,16 @@ async function launchBranch(
   return inherited;
 }
 
+function validateDelegateInput(input: DelegateInput): void {
+  if (input.forkEntryId !== undefined && input.context !== "fork") {
+    throw new Error('forkEntryId requires context: "fork".');
+  }
+  assertReasoningChoice(input);
+}
+
 export async function prepareLaunch(options: PrepareLaunchOptions): Promise<Launch> {
   const { input, context, base, owner, agentDir, thinking } = options;
-  assertReasoningChoice(input);
+  validateDelegateInput(input);
   const sdkRoot = packageRoot();
   const sdk = await loadSDK(sdkRoot);
   const cwd = resolveDelegatedCwd(options.executionCwd, input.cwd);
@@ -389,7 +400,7 @@ export async function prepareHeadlessLaunch(options: {
 }): Promise<Launch> {
   const { input, base, owner, agentDir, globalOverseerEnabled } = options;
   options.signal?.throwIfAborted();
-  assertReasoningChoice(input);
+  validateDelegateInput(input);
   if (input.context === "fork") {
     throw new Error(
       'Antigravity sessions do not have a native Pi session journal to fork. Pass context: "fresh" (or omit context) when calling delegate from Antigravity.',

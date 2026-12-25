@@ -32,6 +32,9 @@ export const delegateSchema = Type.Object(
         description: "Default fresh. Fork only for same-model work needing parent history.",
       }),
     ),
+    forkEntryId: Type.Optional(
+      Type.String({ minLength: 1, description: childToolHelp.forkEntryId }),
+    ),
     readOnly: Type.Optional(
       Type.Boolean({
         description: childToolHelp.readOnly,

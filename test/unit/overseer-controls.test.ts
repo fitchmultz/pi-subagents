@@ -43,6 +43,7 @@ import { executeOwnerRuns, type OwnerRunContext } from "../../src/agent/run-cont
 import { ownerDirectory, read, runDirectory, write } from "../../src/agent/storage.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { json, readJson, record, records, text, textAt } from "../support/assertions.ts";
+import { waitFor } from "../support/native-readiness.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 const reviewer = "openai/gpt-6-luna:medium";
@@ -163,6 +164,7 @@ async function startController(
     manager: SessionManager;
     event?: SessionStartEvent & { restoredFromWorkingSession?: true };
     reviewer?: string | undefined;
+    shadowJudge?: string;
   },
 ) {
   const { base, manager } = fixture ?? ownerSession();
@@ -179,6 +181,7 @@ async function startController(
       subagents: {
         overseer: {
           enabled,
+          shadowJudge: fixture?.shadowJudge,
           ...(configuredReviewer === undefined ? {} : { reviewer: configuredReviewer }),
         },
       },
@@ -838,6 +841,55 @@ nodeTest(
 );
 
 nodeTest(
+  "shadow judge stays settings-only across tree changes, new sessions and resume",
+  async (t) => {
+    const fixture = ownerSession();
+    t.after(() => fs.rmSync(fixture.base, { recursive: true, force: true }));
+    const { controller, manager, session, base } = await startController(t, true, undefined, {
+      ...fixture,
+      shadowJudge: alternate,
+    });
+    assert.equal(session.extensionRunner.getCommand("overseer-shadow"), undefined);
+    const check = () => {
+      assert.equal(controller.current.shadowJudge, alternate);
+      assert.equal(
+        controller.prepareDelegation({ prompt: "Compare" }).overseer?.shadowJudge,
+        alternate,
+      );
+      assert.equal(
+        read(path.join(base, "overseer.json"), overseerLiveStateSchema)?.shadowJudge,
+        alternate,
+      );
+    };
+    check();
+    await session.prompt("Start.");
+    const file = manager.getSessionFile();
+    const root = manager.getLeafId();
+    assert.ok(file !== undefined && root !== null);
+    await session.prompt("/overseer-judge off");
+    check();
+    await session.navigateTree(root);
+    check();
+    manager.newSession();
+    await session.extensionRunner.emit({
+      type: "session_start",
+      reason: "new",
+      previousSessionFile: file,
+    });
+    check();
+    manager.setSessionFile(file);
+    await session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+    check();
+    for (const shadowJudge of [undefined, "off", "bad spec"]) {
+      assert.equal(
+        overseerFromSettings({ subagents: { overseer: { shadowJudge } } }).shadowJudge,
+        undefined,
+      );
+    }
+  },
+);
+
+nodeTest(
   "/overseer-reviewer and /overseer-judge follow the active tree, configured /new defaults and resumed journal",
   async (t) => {
     const { base, manager, controller, session } = await startController(t);
@@ -1343,6 +1395,111 @@ nodeTest(
     scoped = false;
     await session.prompt("Continue on a host without directory instructions.");
     await review("b", false);
+  },
+);
+
+nodeTest(
+  "live shadow settings refresh without replacing the session or production judge",
+  async (t) => {
+    const { session, faux, controller, base, manager } = await startController(t);
+    const model = faux.getModel();
+    const judge = `${model.provider}/${model.id}`;
+    await session.prompt(`/overseer-judge ${judge}`);
+    manager.appendMessage({ role: "user", content: "Hold the release.", timestamp: 1 });
+    const file = path.join(base, "experiment", "pairs.jsonl");
+    const settings = (shadowJudge: string, shadowReceiptPath = file) => {
+      const next = {
+        ...session.settingsManager.getSettings(),
+        subagents: { overseer: { shadowJudge, shadowReceiptPath } },
+      };
+      session.settingsManager.applyOverrides(next);
+    };
+    const live = () => read(path.join(base, "overseer.json"), overseerLiveStateSchema);
+    const started = Promise.withResolvers<AbortSignal | undefined>();
+    const release = Promise.withResolvers<undefined>();
+    const ok = () => fauxAssistantMessage('{"action":"ok","findings":[]}');
+    faux.setResponses([
+      ok,
+      async (_context, options) => {
+        started.resolve(options?.signal);
+        await release.promise;
+        return ok();
+      },
+    ]);
+    settings(judge);
+    try {
+      await session.extensionRunner.emitToolCall({
+        type: "tool_call",
+        toolName: "bash",
+        toolCallId: "live-review",
+        input: { command: "git push origin feature" },
+      });
+      assert.equal(live()?.shadowJudge, judge);
+      const signal = await started.promise;
+      assert.ok(signal !== undefined);
+      assert.equal(signal.aborted, false);
+      settings("off");
+      assert.equal(
+        controller.prepareDelegation({ prompt: "Review" }).overseer?.shadowJudge,
+        undefined,
+      );
+      assert.equal(signal.aborted, true);
+      assert.equal(live()?.shadowJudge, undefined);
+      assert.equal(live()?.shadowReceiptPath, undefined);
+      assert.equal(live()?.judge, judge);
+      await waitFor(
+        () => fs.existsSync(file) && fs.readFileSync(file, "utf8").endsWith("\n"),
+        "cancelled comparison",
+      );
+      assert.equal(record(record(readJson(file)).shadow).outcome, "aborted");
+    } finally {
+      release.resolve(undefined);
+    }
+    settings(alternate);
+    controller.syncLiveContext(session.extensionRunner.createContext());
+    assert.equal(live()?.shadowJudge, alternate);
+    const moved = path.join(base, "another.jsonl");
+    settings(alternate, moved);
+    faux.setResponses([ok]);
+    await session.prompt("Continue.");
+    assert.equal(live()?.shadowReceiptPath, moved);
+    assert.equal(controller.current.judge, judge);
+  },
+);
+
+nodeTest(
+  "retries failed live shadow publication on the next refresh",
+  { skip: process.platform === "win32" || process.getuid?.() === 0 },
+  async (t) => {
+    const fixture = ownerSession();
+    t.after(() => fs.rmSync(fixture.base, { recursive: true, force: true }));
+    const { session, controller, base } = await startController(t, true, undefined, {
+      ...fixture,
+      shadowJudge: alternate,
+    });
+    const live = () => read(path.join(base, "overseer.json"), overseerLiveStateSchema);
+    assert.equal(live()?.shadowJudge, alternate);
+    fs.chmodSync(base, 0o500);
+    try {
+      const next = {
+        ...session.settingsManager.getSettings(),
+        subagents: { overseer: { shadowJudge: "off" } },
+      };
+      session.settingsManager.applyOverrides(next);
+      assert.equal(
+        controller.prepareDelegation({ prompt: "Opt out while unwritable" }).overseer?.shadowJudge,
+        undefined,
+      );
+      assert.equal(live()?.shadowJudge, alternate);
+    } finally {
+      fs.chmodSync(base, 0o700);
+    }
+    assert.equal(
+      controller.prepareDelegation({ prompt: "Retry after recovery" }).overseer?.shadowJudge,
+      undefined,
+    );
+    assert.equal(live()?.shadowJudge, undefined);
+    assert.equal(live()?.shadowReceiptPath, undefined);
   },
 );
 

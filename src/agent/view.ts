@@ -79,6 +79,7 @@ interface RunSummary {
   persistent?: true;
   elapsed?: string | undefined;
   context: string;
+  forkEntryId?: string;
   admission: string;
   status: RunStatus;
   completed: boolean;
@@ -346,6 +347,9 @@ function runFacts(
         }
       : { thinking: launch.thinking }),
     context: launch.context,
+    ...(typeof launch.forkParentEntryId === "string"
+      ? { forkEntryId: launch.forkParentEntryId }
+      : {}),
     admission,
     status,
     completed: result !== undefined,

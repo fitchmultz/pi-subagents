@@ -1,0 +1,2 @@
+- `delegate` can fork through a specific session entry with `forkEntryId`. Pass a separate worktree as `cwd` to try an alternative without editing the main checkout.
+- Opt in to `subagents.overseer.shadowJudge` to compare a second judge on live reviews without blocking actions or changing review decisions. Comparisons stay local and contain only metadata.

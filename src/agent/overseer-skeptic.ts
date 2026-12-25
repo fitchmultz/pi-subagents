@@ -3,6 +3,7 @@ import type { Api, AssistantMessage, Model, ThinkingLevel, Tool } from "@earendi
 import type { UsageRecord } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj } from "@earendil-works/pi-schema";
 import {
+  ReviewMetrics,
   oversizedRequest,
   requestReviewer,
   type ReviewerPrompt,
@@ -23,6 +24,7 @@ import { errorText } from "./host.ts";
 import type { SharedScope, WorktreeReview } from "./overseer-worktree.ts";
 import { activeOverseer, OVERSEER_STATE_FILE, splitModelSpec } from "./overseer.ts";
 import { DirectoryWatch } from "./wake.ts";
+import type { ReviewMeasurement, ShadowJudge } from "./overseer-shadow.ts";
 
 // Provider fallbacks for the automatic Overseer reviewer, in preference order.
 const PREFERRED_AUTO_SKEPTICS: readonly (readonly [string, string, ThinkingLevel | undefined])[] = [
@@ -56,7 +58,8 @@ export type { SkepticCandidate, SkepticModelRegistry };
 export interface SkepticEvaluationInput {
   readonly runId: string;
   readonly modelRegistry: SkepticModelRegistry;
-  readonly recordUsage?: (record: UsageRecord) => void;
+  readonly recordUsage?: ((record: UsageRecord) => void) | undefined;
+  readonly measurement?: ReviewMeasurement | undefined;
   readonly judgeSpec: string | undefined;
   readonly ownerContext: string | undefined;
   readonly standingRules?: string | undefined;
@@ -629,25 +632,6 @@ function readSkepticVerdict(
   };
 }
 
-class ReviewMetrics {
-  readonly start = performance.now();
-  attempts = 0;
-  thinking: string | undefined;
-
-  attempt(candidate: SkepticCandidate) {
-    this.attempts++;
-    this.thinking = candidate.model.reasoning ? (candidate.thinking ?? "off") : "off";
-  }
-
-  checkpoint() {
-    return {
-      attempts: this.attempts,
-      durationMs: Math.round(performance.now() - this.start),
-      ...(this.thinking === undefined ? {} : { thinking: this.thinking }),
-    };
-  }
-}
-
 function evidenceSize(input: SkepticEvaluationInput) {
   const incremental = input.review?.focus;
   const focus = incremental === input.diff ? undefined : incremental;
@@ -775,9 +759,18 @@ function reviewerUnavailable(failures: JudgeFailure[]): SkepticUnavailableError 
   return new SkepticUnavailableError(reason, [], reason);
 }
 
-export function isJudgeDisabled(base: string, launch: Pick<Launch, "overseer">): boolean {
+export function isJudgeDisabled(
+  base: string,
+  launch: Pick<Launch, "overseer">,
+  shadow?: ShadowJudge,
+): boolean {
   const live = activeOverseer(base, launch);
-  return !live.enabled || live.judge === "off";
+  const disabled = !live.enabled || live.judge === "off";
+  if (shadow && (disabled || !shadow.matches(live))) {
+    shadow.cancel();
+    return true;
+  }
+  return disabled;
 }
 
 function unavailableOutcome(
@@ -818,12 +811,13 @@ export async function evaluateLiveSkeptic(
   base: string,
   launch: Pick<Launch, "id" | "overseer">,
   input: Omit<SkepticEvaluationInput, "runId">,
+  shadow?: ShadowJudge,
 ): Promise<LiveSkepticOutcome> {
   const spec = input.judgeSpec ?? "auto";
   const runSignal = input.signal;
   const liveAbort = new AbortController();
   const abortIfDisabled = (): void => {
-    if (isJudgeDisabled(base, launch)) {
+    if (isJudgeDisabled(base, launch, shadow)) {
       liveAbort.abort();
     }
   };
@@ -833,7 +827,7 @@ export async function evaluateLiveSkeptic(
     abortIfDisabled,
   );
   const pollMs = skepticPollIntervalMs(watchBase);
-  if (isJudgeDisabled(base, launch)) {
+  if (isJudgeDisabled(base, launch, shadow)) {
     watchBase.close();
     return { kind: "disabled" };
   }
@@ -845,9 +839,9 @@ export async function evaluateLiveSkeptic(
   try {
     const evaluated = await runSkepticCheckpoint({ ...input, runId: launch.id, signal }, metrics);
     signal.throwIfAborted();
-    return isJudgeDisabled(base, launch) ? { kind: "disabled" } : evaluated;
+    return isJudgeDisabled(base, launch, shadow) ? { kind: "disabled" } : evaluated;
   } catch (error) {
-    if (liveAbort.signal.aborted || isJudgeDisabled(base, launch)) {
+    if (liveAbort.signal.aborted || isJudgeDisabled(base, launch, shadow)) {
       return { kind: "disabled" };
     }
     if (runSignal?.aborted === true) {

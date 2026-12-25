@@ -22,9 +22,15 @@ export const STOP_ESCALATION_TIMEOUT_MS = STOP_ABORT_TIMEOUT_MS + BROKER_DISCONN
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const thinkingSchema = oneOf(THINKING_LEVELS);
 
+const shadowSettings = {
+  shadowJudge: opt(str({ minLength: 1 })),
+  shadowReceiptPath: opt(str({ minLength: 1 })),
+};
+
 export const overseerLaunchSchema = obj(
   {
     enabled: lit(true),
+    ...shadowSettings,
     judge: opt(str({ minLength: 1 })),
     reviewer: opt(str({ minLength: 1 })),
     structuralCheckpoints: opt(bool()),
@@ -49,6 +55,7 @@ export const overseerLiveStateSchema = obj(
     version: lit(1),
     enabled: bool(),
     baselineGlobalEnabled: opt(nullable(bool())),
+    ...shadowSettings,
     judge: str({ minLength: 1 }),
     reviewer: opt(str({ minLength: 1 })),
     structuralCheckpoints: opt(bool()),

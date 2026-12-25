@@ -637,6 +637,68 @@ nodeTest(
 );
 
 nodeTest(
+  "delegate forks through a named entry on another branch without moving the main",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-entry-"));
+    const base = path.join(root, "runs");
+    const current = path.join(root, "current");
+    fs.mkdirSync(base);
+    fs.mkdirSync(current);
+    const manager = SessionManager.create(root, path.join(root, "sessions"));
+    const native = await createNativeSessionFixture({
+      cwd: root,
+      agentDir: root,
+      sessionManager: manager,
+    });
+    t.after(async () => {
+      await native.dispose();
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const first = manager.appendMessage({
+      role: "user",
+      content: "Choose an approach",
+      timestamp: 1,
+    });
+    const decision = manager.appendCustomEntry("decision", { choice: "A" });
+    manager.appendCustomEntry("later", { private: true });
+    manager.branch(first);
+    const tip = manager.appendCustomEntry("decision", { choice: "B" });
+    const launch = (forkEntryId: string, context?: "fresh" | "fork") =>
+      prepareLaunch({
+        input: {
+          prompt: "Compare",
+          cwd: root,
+          forkEntryId,
+          ...(context !== undefined ? { context } : {}),
+        },
+        context: native.context,
+        owner: manager.getSessionId(),
+        base,
+        agentDir: root,
+        executionCwd: current,
+        thinking: "off",
+      });
+    await assert.rejects(launch(decision), /forkEntryId requires context: "fork"/u);
+    await assert.rejects(launch(decision, "fresh"), /forkEntryId requires context: "fork"/u);
+    await assert.rejects(launch("unknown", "fork"), /Unknown forkEntryId/u);
+    assert.deepEqual(fs.readdirSync(base), []);
+    const child = await launch(decision, "fork");
+    const journal = SessionManager.open(child.sessionFile);
+    assert.equal(child.forkParentEntryId, decision);
+    assert.equal(child.explicitCwd, true);
+    assert.equal(child.cwd, root);
+    assert.equal(journal.getCwd(), root);
+    assert.equal(journal.getHeader()?.parentSession, manager.getSessionFile());
+    assert.equal(Reflect.get(journal.getHeader() ?? {}, "cacheSessionId"), manager.getSessionId());
+    assert.deepEqual(
+      journal.getEntries().map((entry) => entry.id),
+      manager.getBranch(decision).map((entry) => entry.id),
+    );
+    assert.equal(manager.getLeafId(), tip);
+  },
+);
+
+nodeTest(
   "fork and continuation cache diagnostics account for the active authentication route",
   async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-fork-diag-"));

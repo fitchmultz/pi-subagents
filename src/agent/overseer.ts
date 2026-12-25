@@ -22,6 +22,7 @@ import {
   type OverseerLiveContext,
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
+import { shadowSettings, validSpec, type ShadowSettings } from "./overseer-shadow.ts";
 import { turnEvents } from "./host.ts";
 import {
   BranchCache,
@@ -115,7 +116,7 @@ export function overseerUsageRecorder(
 }
 
 /** Live parent overseer state, shared with running children via `<base>/overseer.json`. */
-export interface ActiveOverseer {
+export interface ActiveOverseer extends ShadowSettings {
   readonly enabled: boolean;
   readonly judge: string;
   readonly structuralCheckpoints: boolean;
@@ -123,7 +124,7 @@ export interface ActiveOverseer {
 
 export function writeLiveOverseer(
   base: string,
-  state: Pick<OverseerState, "enabled" | "judge" | "structuralCheckpoints"> & {
+  state: Omit<OverseerState, "model"> & {
     readonly baselineGlobalEnabled?: boolean | null | undefined;
   },
 ): void {
@@ -138,6 +139,7 @@ export function writeLiveOverseer(
       : { baselineGlobalEnabled: state.baselineGlobalEnabled }),
     judge: state.judge,
     reviewer: state.judge,
+    ...shadowSettings(state),
     structuralCheckpoints: state.structuralCheckpoints === true,
     updatedAt: Date.now(),
   });
@@ -175,6 +177,7 @@ export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): 
   return {
     enabled: source?.enabled === true,
     judge: source?.reviewer ?? source?.judge ?? DEFAULT_OVERSEER_JUDGE,
+    ...shadowSettings(source),
     structuralCheckpoints:
       (live?.structuralCheckpoints ?? launch.overseer?.structuralCheckpoints) === true,
   };
@@ -188,7 +191,7 @@ const PROMPT_SECTION = [
   'Children pause for review findings, repeated tool errors or configured structural checkpoints. Use agent_runs({ action: "continue", id, checkpointId }) with the active ID: omit prompt to approve, add prompt to steer and require re-review. Stop with action: "stop".',
 ].join("\n");
 
-export interface OverseerState {
+export interface OverseerState extends ShadowSettings {
   readonly enabled: boolean;
   readonly model: string;
   readonly judge: string;
@@ -242,16 +245,20 @@ function hostSettings(pi: Pick<ExtensionAPI, "getSettings">): UnknownRecord | un
   }
 }
 
+const overseerConfig = (settings: UnknownRecord | undefined) =>
+  recordAt(recordAt(settings, "subagents"), "overseer");
+
 export function overseerFromSettings(
   settings: UnknownRecord | undefined,
   flagEnabled = false,
   globalEnabled?: boolean,
 ): OverseerState {
-  const cfg: UnknownRecord = recordAt(recordAt(settings, "subagents"), "overseer") ?? {};
+  const cfg: UnknownRecord = overseerConfig(settings) ?? {};
   return {
     enabled: flagEnabled || (globalEnabled ?? cfg.enabled === true),
     model: normModel(cfg.model ?? cfg.worker, DEFAULT_OVERSEER_MODEL),
     judge: strOr(cfg.reviewer ?? cfg.judge, DEFAULT_OVERSEER_JUDGE),
+    ...shadowSettings(cfg),
     structuralCheckpoints: cfg.structuralCheckpoints === true,
   };
 }
@@ -265,6 +272,7 @@ export function prepareOverseerFromState(state: OverseerState): PreparedOverseer
     overseer: {
       enabled: true,
       judge: state.judge,
+      ...shadowSettings(state),
       ...(state.structuralCheckpoints === true ? { structuralCheckpoints: true } : {}),
     },
   };
@@ -365,6 +373,7 @@ function branchState(
           enabled: d.enabled,
           model: normModel(d.model ?? d.worker, cur.model),
           judge: strOr(d.reviewer ?? d.judge, cur.judge),
+          ...shadowSettings(baseline),
           structuralCheckpoints: cur.structuralCheckpoints,
         };
       }
@@ -426,11 +435,6 @@ function toggleCompletions(prefix: string) {
   return items.length > 0 ? items : null;
 }
 
-const validSpec = (s: string): boolean => {
-  const i = s.indexOf("/");
-  return i > 0 && i < s.length - 1 && !/\s/u.test(s);
-};
-
 interface ReviewContext extends ExtensionContext {
   readonly getContextFilesForDirectory?: (
     directory: string,
@@ -445,10 +449,10 @@ export interface ParentReviewSources {
 type ParentSkepticModule = {
   readonly attachParentSkeptic: (
     pi: ExtensionAPI,
-    getState: () => OverseerState,
+    getState: (refresh?: "review") => OverseerState,
     captureRules: (ctx: ReviewContext) => (cwd: string | undefined) => readonly string[],
     sources: ParentReviewSources,
-  ) => () => void;
+  ) => (scope?: "shadow") => void;
 };
 
 export class OverseerController {
@@ -462,7 +466,8 @@ export class OverseerController {
   private promptRules: () => readonly string[] = () => [];
   private promptFilesForDirectory: ReviewContext["getContextFilesForDirectory"];
   private contextPending = false;
-  private cancelParentReviews: (() => void) | undefined;
+  private shadowPublishDirty = false;
+  private cancelParentReviews: ReturnType<ParentSkepticModule["attachParentSkeptic"]> | undefined;
   private skepticPromise: Promise<void> | undefined;
   private readonly owner = new BranchCache<OwnerBranchContext | undefined>();
   private readonly pi: ExtensionAPI;
@@ -496,7 +501,7 @@ export class OverseerController {
       const { attachParentSkeptic } = await this.loadParentSkeptic();
       this.cancelParentReviews = attachParentSkeptic(
         this.pi,
-        () => this.state,
+        (refresh) => (refresh === "review" ? this.refreshShadow() : this.state),
         (ctx) => {
           const readFiles = this.promptFilesForDirectory ?? ctx.getContextFilesForDirectory;
           const startup = this.promptRules();
@@ -520,7 +525,32 @@ export class OverseerController {
     return sections.length === 0 ? undefined : fitStandingRuleSections(sections, MAX_RULE_CHARS);
   }
 
+  private refreshShadow(base = this.attachedBase?.()): OverseerState {
+    const next = shadowSettings(overseerConfig(hostSettings(this.pi)));
+    const { shadowJudge, shadowReceiptPath, ...branch } = this.state;
+    const changed =
+      shadowJudge !== next.shadowJudge || shadowReceiptPath !== next.shadowReceiptPath;
+    if (changed) {
+      this.cancelParentReviews?.("shadow");
+      this.state = { ...branch, ...next };
+      this.shadowPublishDirty = true;
+    }
+    if (this.shadowPublishDirty && base !== undefined) {
+      try {
+        writeLiveOverseer(base, {
+          ...this.state,
+          baselineGlobalEnabled: this.baselineGlobalEnabled,
+        });
+        this.shadowPublishDirty = false;
+      } catch {
+        // Retry child publication on the next refresh without interrupting production review.
+      }
+    }
+    return this.state;
+  }
+
   syncLiveContext(ctx: ExtensionContext, base = this.attachedBase?.()): string | undefined {
+    this.refreshShadow(base);
     if (!this.state.enabled) {
       return;
     }
@@ -541,6 +571,8 @@ export class OverseerController {
     if (this.contextPending) {
       this.syncLiveContext(ctx);
       this.contextPending = false;
+    } else if (this.state.enabled) {
+      this.refreshShadow();
     }
   }
 
@@ -553,6 +585,7 @@ export class OverseerController {
     }
     this.syncLiveContext(ctx, base);
     writeLiveOverseer(base, { ...this.state, baselineGlobalEnabled: this.baselineGlobalEnabled });
+    this.shadowPublishDirty = false;
   }
 
   private shouldPublishOnSync(base: string): boolean {
@@ -583,6 +616,7 @@ export class OverseerController {
     this.owner.clear();
     this.promptFilesForDirectory = undefined;
     this.contextPending = false;
+    this.shadowPublishDirty = false;
     const defaults = sessionDefaults(this.pi, ctx, event);
     this.baselineGlobalEnabled = defaults.baselineGlobalEnabled;
     this.state = branchState(ctx.sessionManager, defaults.state);
@@ -733,7 +767,7 @@ export class OverseerController {
   }
 
   prepareDelegation(_input: DelegateInput): PreparedOverseerDelegation {
-    return prepareOverseerFromState(this.state);
+    return prepareOverseerFromState(this.refreshShadow());
   }
 
   register(): void {

@@ -75,6 +75,16 @@ Antigravity (`agy`) MCP sessions have no native Pi `.jsonl` journal to fork, so
 they accept `context: "fresh"` (or an omitted/`null` `context`) and reject
 `context: "fork"` explicitly; see [Antigravity (`agy`) peer adapter](intercom.md#antigravity-agy-peer-adapter).
 
+To try an alternative from an earlier decision, pass `context: "fork"` and
+`forkEntryId: "<entry ID>"`. Pi copies the path from the root **through that
+entry**, even on another branch, without moving the main session. Omit the ID to
+copy the active branch. An unknown ID or an ID without `context: "fork"` fails
+before launch. The receipt reports the copied tip as `forkEntryId`.
+
+This forks the conversation, not the files. Create a separate Git worktree at
+the desired revision and pass its path as `cwd` for isolated edits. A fork
+cannot reconstruct earlier uncommitted changes or historical note contents.
+
 A child can investigate and fix an issue in one assignment. For related follow-ups,
 continue the same child to reuse its conversation. If a report-only child needs
 to edit, wait for completion and use
@@ -771,6 +781,36 @@ When an important user flow changes, Overseer asks the main agent to reuse exist
 evidence. If the outcome is still unverified, a fresh read-only child can try the flow
 from the user's starting point without following the builder's steps. The child reports
 what happened and what it couldn't check. This is not a required approval.
+
+### Optional shadow judge
+
+Set `subagents.overseer.shadowJudge` in Pi settings to `auto` or
+`provider/model[:thinking]` to compare a second judge on live reviews. Unset
+or `off` (the default) makes no extra requests. This is a settings-only
+experiment, independent of branch commands. It runs only when Overseer and
+the production judge are on. Overseer rechecks Pi's effective shadow settings
+before parent reviews and model requests, at turn end, and when preparing a
+delegation or refreshing child context. Changes cancel the previous shadow and
+update active children. If you edit `settings.json` directly, use `/reload` to
+make the file changes effective in Pi.
+
+The shadow receives the same review evidence, including potentially private
+instructions, commands and diffs, through the selected provider. These additional
+requests can incur charges and share provider quotas. They run in the background
+and never block actions, steer, pause, or contribute to session usage totals.
+Changing sessions or disabling review cancels pending comparisons.
+
+Each pair appends a private metadata-only JSON line to
+`<agentDir>/overseer-shadow/comparisons.jsonl`. Set
+`subagents.overseer.shadowReceiptPath` to override the destination (relative
+paths resolve under the Pi agent directory). The record contains a random pair
+ID, timestamp, review kind, each judge's model, verdict, grounded and dropped
+counts, attempts, duration, reported token usage and cost, error category, and
+agreement. Any grounded finding, including a non-blocking note, counts as a
+flag. Missing verdicts count as incomplete. No raw evidence or errors are
+stored. On POSIX, a symlink, non-regular file or file with group or other
+permissions is skipped without affecting the review. Agreement measures
+differences in decisions, not which judge was right.
 
 ### Reviewer models
 

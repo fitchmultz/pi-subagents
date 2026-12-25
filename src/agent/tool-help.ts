@@ -10,6 +10,8 @@ export const intercomToolHelp =
 export const childToolHelp = {
   assignment: "Full assignment: goal, constraints, non-goals, stop boundary.",
   name: "Short task label shared with siblings, e.g. review-parser.",
+  forkEntryId:
+    'Only with context: "fork". Copy through this session entry ID (default: current tip). Files stay as-is; use cwd for a separate worktree.',
   persistent:
     "Requires a persistent-capable Fitch Pi model, e.g. openai-codex/gpt-6.3-astra. Omit thinking. Off for new children by default.",
   readOnly: "Disable editing tools; notes list/read/search only. Shell can still write.",

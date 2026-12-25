@@ -13,6 +13,7 @@ import { errorText } from "./host.ts";
 import {
   captureOwnerBranchContext,
   overseerUsageRecorder,
+  resolveAgentDir,
   type OwnerBranchContext,
   type ParentReviewSources,
   type OverseerState,
@@ -20,11 +21,13 @@ import {
 import { hasProtectionBypassFlag, isHighImpactBash } from "./overseer-bash-gate.ts";
 import {
   InFlightReviews,
+  reviewSummary,
   oversizedRequest,
   requestReviewer,
   type ReviewerPrompt,
 } from "./overseer-request.ts";
 import { recordPhase } from "./timing.ts";
+import { ShadowJudge, type ReviewMeasurement } from "./overseer-shadow.ts";
 import { BranchCache, fitOwnerConversation } from "./overseer-owner-context.ts";
 import {
   type LiveObservation,
@@ -119,7 +122,8 @@ export type ParentSkepticOutcome =
 export interface ParentSkepticInput {
   readonly sessionId: string;
   readonly modelRegistry: SkepticModelRegistry;
-  readonly recordUsage?: (record: UsageRecord) => void;
+  readonly recordUsage?: ((record: UsageRecord) => void) | undefined;
+  readonly measurement?: ReviewMeasurement | undefined;
   readonly judgeSpec: string;
   readonly failed?: Set<string>;
   readonly standingRules?: string | readonly string[] | undefined;
@@ -451,39 +455,6 @@ function unavailableReview(failures: readonly JudgeFailure[]): ParentSkepticOutc
   return { kind: "unavailable", error };
 }
 
-function reviewOutcome(action: ParentAction["kind"], verdict: ParentSkepticVerdict | undefined) {
-  if (!verdict) {
-    return "unavailable";
-  }
-  if (verdict.blocking.length > 0) {
-    return action === "bash" ? "blocked" : "flagged";
-  }
-  return verdict.notes.length > 0 ? "notes" : "ok";
-}
-
-function reviewSummary(
-  actionKind: ParentAction["kind"],
-  outcome: ParentSkepticOutcome,
-  start: number,
-  attempts: readonly SkepticCandidate[],
-) {
-  const candidate = attempts.at(-1);
-  const verdict = outcome.kind === "verdict" ? outcome.verdict : undefined;
-  const findings = verdict ?? { blocking: [], notes: [], droppedUngrounded: 0 };
-  return {
-    version: 1,
-    actionKind,
-    model: candidate === undefined ? null : modelLabel(candidate.model),
-    thinking: candidate?.thinking ?? null,
-    outcome: reviewOutcome(actionKind, verdict),
-    durationMs: Math.round(performance.now() - start),
-    attempts: attempts.length,
-    blockingCount: findings.blocking.length,
-    noteCount: findings.notes.length,
-    droppedUngrounded: findings.droppedUngrounded,
-  };
-}
-
 function shellWithoutPolicy(
   action: ParentAction,
   context: OwnerBranchContext | undefined,
@@ -497,6 +468,7 @@ export async function evaluateParentAction(
   input: ParentSkepticInput,
   pending?: InFlightReviews<ParentSkepticOutcome>,
   recordReview?: (summary: ReturnType<typeof reviewSummary>) => void,
+  shadow?: ShadowJudge,
 ): Promise<ParentSkepticOutcome> {
   if (
     input.judgeSpec === "off" ||
@@ -517,17 +489,32 @@ export async function evaluateParentAction(
     recordReview?.(reviewSummary(input.action.kind, outcome, start, metrics));
     return outcome;
   };
-  let candidates: SkepticCandidate[];
+  let candidates: SkepticCandidate[] = [];
+  let resolutionFailure: ParentSkepticOutcome | undefined;
   try {
     candidates = resolveCandidates(input.modelRegistry, input.judgeSpec, input.failed);
   } catch (error) {
-    return done(unavailable(error), input.signal);
+    if (!shadow) {
+      return done(unavailable(error), input.signal);
+    }
+    resolutionFailure = unavailable(error);
   }
   // Record once per shared review, even if its first caller has since cancelled.
   const run = async (signal: AbortSignal | undefined) => {
-    const outcome = await reviewCandidates({ ...input, signal }, candidates, metrics).catch(
-      unavailable,
-    );
+    const review = (measurement?: ReviewMeasurement) =>
+      resolutionFailure
+        ? Promise.resolve(resolutionFailure)
+        : reviewCandidates({ ...input, signal, measurement }, candidates, metrics).catch(
+            unavailable,
+          );
+    const outcome = await (shadow
+      ? shadow.compare(
+          input.action.kind === "bash" ? "parent-shell" : "parent-coordination",
+          input.judgeSpec,
+          review,
+          (options) => evaluateParentAction({ ...input, ...options }),
+        )
+      : review(input.measurement));
     return done(outcome, signal);
   };
   try {
@@ -683,12 +670,12 @@ function handleParentOutcome(
 
 export function attachParentSkeptic(
   pi: ExtensionAPI,
-  currentState: () => OverseerState,
+  currentState: (refresh?: "review") => OverseerState,
   captureRules?: (
     ctx: ExtensionContext,
   ) => (cwd: string | undefined) => ParentSkepticInput["standingRules"],
   sources?: ParentReviewSources,
-): () => void {
+): (scope?: "shadow") => void {
   const owner = sources?.owner ?? new BranchCache<OwnerBranchContext | undefined>();
   const recordUsage = overseerUsageRecorder(pi);
   const prepare = (
@@ -706,10 +693,16 @@ export function attachParentSkeptic(
   });
   let batch = newBatch();
   let reviews = new AbortController();
+  let shadow: ShadowJudge | undefined;
   const failed = new Set<string>();
   let judge = currentState().judge;
 
+  const cancelShadow = () => {
+    shadow?.cancel();
+    shadow = undefined;
+  };
   const cancelPending = () => {
+    cancelShadow();
     owner.clear();
     batch = newBatch();
     reviews.abort();
@@ -724,7 +717,7 @@ export function attachParentSkeptic(
   });
 
   const beginReview = (ctx: ExtensionContext, toolCallId: string) => {
-    const state = currentState();
+    const state = currentState("review");
     if (state.judge !== judge) {
       cancelPending();
       judge = state.judge;
@@ -733,6 +726,10 @@ export function attachParentSkeptic(
       return;
     }
     const signal = ctx.signal ? AbortSignal.any([ctx.signal, reviews.signal]) : reviews.signal;
+    if (shadow || state.shadowJudge !== undefined) {
+      shadow = ShadowJudge.select(shadow, state, resolveAgentDir(ctx));
+    }
+    const experiment = shadow;
     const getStandingRules = captureRules?.(ctx);
     const turn = batch;
     const run = async (proposed: ParentAction) => {
@@ -771,6 +768,7 @@ export function attachParentSkeptic(
             }
           }
         },
+        experiment,
       );
       return signal.aborted
         ? undefined
@@ -836,5 +834,5 @@ export function attachParentSkeptic(
         }
       });
   });
-  return cancelPending;
+  return (scope) => (scope === "shadow" ? cancelShadow() : cancelPending());
 }
