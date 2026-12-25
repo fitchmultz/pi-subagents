@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## 0.52.185 - 2026-12-25
+
+<!-- npm-release:unreleased:start -->
+<!-- npm-release:unreleased:end -->
+
+- docs: align reference and tool help with runtime behavior (#673) ([405739d](https://github.com/fitchmultz/pi-subagents/commit/405739dc99b94d6a053a7e1990ffe281cdf847ae))
+
+### What's Changed
+
+- docs: align reference and tool help with model inheritance, persistent, and SSH intercom behavior by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/673
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.184...v0.52.185
+
 ## 0.52.184 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->

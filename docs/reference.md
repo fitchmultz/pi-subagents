@@ -22,7 +22,7 @@ delegate({
 
 `prompt` is required. It is the assignment, not a fragment interpolated into a
 canned profile. `name` is an optional display name, not a unique identity or role.
-Omitted cwd/model inherit the invoking session's effective selection. A supplied
+Omitted cwd inherits the invoking session's effective directory. Omitted model uses the configured Overseer child model when applicable, otherwise the parent's model. A supplied
 model must be available; there is no hidden alternate-model retry catalog.
 
 `thinking` accepts `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`.
@@ -738,8 +738,7 @@ or moving saved state; they are not disposable staging files. Existing regular
 records remain readable and are never replaced by a competing exclusive writer.
 
 No package update implicitly grants deployment, publication, a global model/auth
-change, or permission to restart a live bridge. Remote messaging requires the
-separate authenticated bridge setup and coordinated companion migration.
+change, or permission to restart a live bridge. Cross-device Pi messaging uses SSH. The optional authenticated HTTPS bridge and companion migration are for remote Grok messaging.
 [Rejected bridge wakes](intercom-bridge.md#rejected-wake-requests) remain available as unread mail. A successful bridge policy reload re-arms held receivers and parked notifications.
 
 ## Overseer mode
