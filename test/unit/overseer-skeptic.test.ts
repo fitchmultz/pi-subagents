@@ -305,7 +305,7 @@ nodeTest(
     t.after(native.dispose);
     const models = [
       { ...native.faux.getModel(), provider: "anthropic", id: "claude-haiku-5-5" },
-      { ...native.faux.getModel(), provider: "openai", id: "gpt-6-luna" },
+      { ...native.faux.getModel(), provider: "openai", id: "gpt-6.1-terra" },
       { ...native.faux.getModel(), provider: "google", id: "gemini-3.8-flash" },
     ];
     const calls: string[] = [];
@@ -337,7 +337,7 @@ nodeTest(
                       "400 invalid_request_error: input is too long for requested model",
                   });
                 }
-                if (model.provider === "openai") {
+                if (model.provider === "openai" && diff === "large") {
                   return {
                     ...fauxAssistantMessage("", {
                       stopReason: "error",
@@ -370,7 +370,7 @@ nodeTest(
     assert.equal((await review("large")).kind, "verdict");
     const elapsed = performance.now() - start;
     assert.equal((await review("small")).kind, "verdict");
-    assert.deepEqual(calls, ["anthropic", "openai", "google", "anthropic"]);
+    assert.deepEqual(calls, ["openai", "anthropic", "google", "openai"]);
     assert.ok(elapsed < 500);
     assert.equal(failed.size, 0);
     assert.equal(phases.length, 4);
@@ -521,5 +521,5 @@ nodeTest("thrown permanent provider errors blacklist immediately without retryin
   );
   assert.equal(outcome.kind, "unavailable");
   assert.equal(calls, 1);
-  assert.equal(failed.has(judge), true);
+  assert.deepEqual([...failed], [`${judge}:medium`]);
 });

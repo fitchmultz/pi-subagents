@@ -37,7 +37,6 @@ import {
 } from "../../src/agent/overseer-pause.ts";
 import {
   evaluateLiveSkeptic,
-  modelLabel,
   resolveCandidates,
   ReviewerMemory,
   validateGroundedFindings,
@@ -757,11 +756,12 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
       /`excerpt`.*at least 6 characters.*consecutive `\+` or `-` lines in that file/u,
     );
     assert.match(systemPrompt, /deletions.*excluding diff markers.*context lines/iu);
-    assert.match(systemPrompt, /concrete failure or violated constraint in `why`/u);
+    assert.match(systemPrompt, /In `why`.*concrete trigger.*resulting harm.*contrary evidence/u);
     assert.match(
       systemPrompt,
-      /Mid-run.*blocking: true.*Save non-blocking observations for settlement/u,
+      /`blocking: true` even on one reachable path.*Mid-run.*independent of unfinished work/u,
     );
+    assert.match(systemPrompt, /At settlement.*`blocking: false`.*safely ship unchanged/u);
     assert.deepEqual(asked, [
       "cloudflare-ai-gateway/claude-haiku-5-5",
       "cloudflare-ai-gateway/claude-haiku-5-5",
@@ -792,43 +792,75 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
   });
 
   nodeIt(
-    "orders google/gemini-4-hydrogen:medium after gemini-3.8-flash and falls back to it when earlier candidates are unavailable",
+    "auto uses the preferred route and thinking level as earlier reviewers become unavailable",
     async (t) => {
       const repo = initGitRepo(t);
       const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-overseer-g4-"));
       t.after(() => fs.rmSync(base, { recursive: true, force: true }));
       const launch = makeLaunch(base, repo);
 
-      const flash38 = makeModel("google", "gemini-3.8-flash", true);
-      const hydrogen = makeModel("google", "gemini-4-hydrogen", true);
-
-      const bothRegistry = makeStreamRegistry([hydrogen, flash38], async () =>
-        fakeAssistant(JSON.stringify({ action: "ok", findings: [] })),
-      );
-      const ordered = resolveCandidates(bothRegistry, "auto", new Set());
-      assert.deepEqual(
-        ordered.map((c) => modelLabel(c.model, c.thinking)),
-        ["google/gemini-3.8-flash:medium", "google/gemini-4-hydrogen:medium"],
-      );
-
-      const fallbackRegistry = makeStreamRegistry([hydrogen], async () =>
-        fakeAssistant(JSON.stringify({ action: "ok", findings: [] })),
-      );
-      const outcome = await evaluateLiveSkeptic(base, launch, {
-        modelRegistry: fallbackRegistry,
-        judgeSpec: "auto",
-        ownerContext: undefined,
-        taskPrompt: launch.prompt,
-        guidance: [],
-        changedFiles: ["src/recovery.ts"],
-        diff: sampleDiff,
-        failed: new Set(),
-        signal: undefined,
-      });
-      assert.equal(outcome.kind, "verdict");
-      assert.equal(outcome.verdict.model, "google/gemini-4-hydrogen:medium");
+      const expected = [
+        ["cloudflare-ai-gateway", "gpt-6.2-sol", "low"],
+        ["openai", "gpt-6.2-sol", "low"],
+        ["cloudflare-ai-gateway", "gpt-6.1-terra", "low"],
+        ["openai", "gpt-6.1-terra", "low"],
+        ["cloudflare-ai-gateway", "claude-haiku-5-5", "medium"],
+        ["anthropic", "claude-haiku-5-5", "medium"],
+        ["google", "gemini-helium", "medium"],
+        ["google", "gemini-4-hydrogen", "medium"],
+        ["google", "gemini-3.8-flash", "medium"],
+        ["cloudflare-ai-gateway", "gpt-6-luna", "medium"],
+        ["openai", "gpt-6-luna", "medium"],
+      ] as const;
+      const models = expected.map(([provider, id]) => makeModel(provider, id)).reverse();
+      const calls: unknown[] = [];
+      const modelRegistry: SkepticModelRegistry = {
+        getAvailable: () => models,
+        find: () => undefined,
+        streamSimple: (model, _, options) => ({
+          result: async () => {
+            calls.push([model.provider, model.id, options?.reasoning]);
+            return fakeAssistant('{"action":"ok","findings":[]}');
+          },
+        }),
+      };
+      for (const [provider, id, thinking] of expected) {
+        const outcome = await evaluateLiveSkeptic(base, launch, {
+          modelRegistry,
+          judgeSpec: "auto",
+          ownerContext: undefined,
+          taskPrompt: launch.prompt,
+          guidance: [],
+          changedFiles: ["src/recovery.ts"],
+          diff: sampleDiff,
+          failed: new Set(),
+          signal: undefined,
+        });
+        assert.equal(outcome.kind, "verdict");
+        assert.equal(outcome.verdict.model, `${provider}/${id}:${thinking}`);
+        assert.equal(outcome.checkpoint.thinking, thinking);
+        models.pop();
+      }
+      assert.deepEqual(calls, expected);
     },
   );
+
+  nodeIt("explicit reviewers use only the named route and default to medium, even for Sol", () => {
+    const sol = makeModel("openai", "gpt-6.2-sol");
+    const registry = makeStreamRegistry(
+      [makeModel("cloudflare-ai-gateway", sol.id), sol],
+      async () => fakeAssistant('{"action":"ok","findings":[]}'),
+    );
+    for (const [suffix, thinking] of [
+      ["", "medium"],
+      [":high", "high"],
+      [":off", undefined],
+    ] as const) {
+      assert.deepEqual(resolveCandidates(registry, `openai/gpt-6.2-sol${suffix}`), [
+        { model: sol, thinking },
+      ]);
+    }
+  });
 
   nodeIt(
     "aborts an in-flight skeptic request when overseer judge is toggled off live",
@@ -970,8 +1002,9 @@ nodeDescribe("overseer controller & owner context", () => {
       const completionItems = await judgeCmd?.getArgumentCompletions?.("google/");
       const googleCompletions = completionItems?.map((c) => c.value);
       assert.deepEqual(googleCompletions, [
-        "google/gemini-3.8-flash:medium",
+        "google/gemini-helium:medium",
         "google/gemini-4-hydrogen:medium",
+        "google/gemini-3.8-flash:medium",
       ]);
 
       const ownerContext = captureOwnerContext({
@@ -1067,12 +1100,14 @@ async function waitForEscalation(escFile: string): Promise<Escalation> {
 }
 
 function assertScorecardContext(prompt: string): void {
-  const [full = "", focus = ""] = prompt.split("## Incremental review focus");
+  const [patches = "", supplement = ""] = prompt.split("## Supplemental snapshot context");
+  const [full = "", focus = ""] = patches.split("## Incremental review focus");
   assert.match(full, /#1 shape_check approved/u);
   assert.match(full, /\+export const a = 10;/u);
   assert.match(full, /\+assert.equal\(a, 10\);/u);
   assert.match(full, /\+The app returns ten/u);
   assert.doesNotMatch(focus, /app\.ts|app\.test\.ts/u);
+  assert.ok(supplement.includes('{"path":"src/app.ts","bytes":21,"lines":1}'));
 }
 
 const emptyBoundaryContext = {
@@ -1250,6 +1285,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
             action: "flag",
             findings: [
               finding("private.txt", "private change"),
+              finding("private.txt", "private change", false),
               finding("private.txt", "unrelated text"),
             ],
           }),
@@ -1259,7 +1295,10 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       const row = json(lines()[0] ?? "");
       assert.equal(row.kind, "child-final");
       assert.equal(row.comparison, "shadow-only-flag");
-      assert.equal(record(row.shadow).groundedCount, 1);
+      assert.equal(record(row.shadow).groundedCount, 2);
+      assert.equal(record(row.shadow).blockingCount, 1);
+      assert.equal(record(row.shadow).noteCount, 1);
+      assert.equal(record(row.shadow).thinking, "medium");
       assert.equal(record(row.shadow).droppedCount, 1);
       await review("second private change");
       await waitFor(() => lines().length === 2, "shadow failure");
