@@ -102,6 +102,10 @@ const invisibleReplies = [
   "\u0301",
   "\u1734",
   "\x1b[31m\x1b[0m",
+  "\x1b[1 q",
+  "\x1b]8;;https://example.com\x07\x1b]8;;\x07",
+  "\x1b_pi:c\x07",
+  "\x1bPqABC\x1b\\",
 ];
 const visibleReplies = [
   "Done",
@@ -142,14 +146,22 @@ nodeTest("agy skips invisible planner responses and pages the original visible t
   const cwd = text(process.env.HOME);
   const transcript = path.join(cwd, "transcript.jsonl");
   const session = { id: "agy-replies", model: "agy", cwd };
+  const planner = { source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE" };
+  const truncated = { ...planner, step_index: invisibleReplies.length + 1 };
+  const padding = "\u200b".repeat(2048);
+  writeFileSync(
+    path.join(cwd, "transcript_full.jsonl"),
+    JSON.stringify({ ...truncated, content: padding.repeat(3) }) + "\n",
+  );
   for (const reply of visibleReplies) {
     const lines = [reply, ...invisibleReplies].map((content, index) =>
+      JSON.stringify({ ...planner, step_index: index, content }),
+    );
+    lines.push(
       JSON.stringify({
-        source: "MODEL",
-        type: "PLANNER_RESPONSE",
-        status: "DONE",
-        step_index: index,
-        content,
+        ...truncated,
+        content: `${padding}...truncated...${padding}`,
+        truncated_fields: ["content"],
       }),
     );
     writeFileSync(transcript, lines.join("\n") + "\n");
@@ -158,6 +170,10 @@ nodeTest("agy skips invisible planner responses and pages the original visible t
     assert.equal(result.text, reply);
     assert.equal(result.entryId, "step-0");
   }
+  const pinned = readAgyLastMessage(transcript, session, {
+    entryId: `step-${truncated.step_index}`,
+  });
+  assert.ok("error" in pinned);
 });
 
 nodeTest("past EOF returns an empty final external page with the true total", () => {

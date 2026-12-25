@@ -1,6 +1,5 @@
 import * as fs from "node:fs";
 import { basename } from "node:path";
-import { stripVTControlCharacters } from "node:util";
 import type { Completion } from "../../agent/notifications.ts";
 import { formatInboundHeader, formatMessageBody, normalizeLine } from "../message-format.ts";
 import type { LastMessageResult, Message, SessionInfo } from "../types.ts";
@@ -10,8 +9,11 @@ import type { HarnessKind } from "./types.ts";
 const TAIL_CHUNK_BYTES = 64 * 1024;
 export const MAX_EXTERNAL_PEER_NAME_LENGTH = 64;
 
-// Standalone harnesses run without pi-tui. Match its positive-width clusters:
-// a printing base or a cluster made entirely of terminal spacing marks.
+// Standalone harnesses run without pi-tui. Match its CSI, OSC, APC and DCS
+// sequences, including cursor markers that Node's stripVTControlCharacters leaves behind.
+const terminalSequences =
+  /\x1b(?:\[[0-?]*[ -/]*[@-~]|[\]_][^\x07\x1b]*(?:\x07|\x1b\\)|P[^\x1b]*\x1b\\)/gu;
+// A cluster occupies cells if it has a printing base or only terminal spacing marks.
 const printingBase =
   /[^\p{Default_Ignorable_Code_Point}\p{Control}\p{Format}\p{Mark}\p{Surrogate}]/v;
 const spacingMarks =
@@ -19,7 +21,7 @@ const spacingMarks =
 const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 
 export function hasVisibleText(text: string): boolean {
-  for (const { segment } of graphemes.segment(stripVTControlCharacters(text))) {
+  for (const { segment } of graphemes.segment(text.replaceAll(terminalSequences, ""))) {
     const trimmed = segment.trim();
     if (printingBase.test(trimmed) || spacingMarks.test(trimmed)) {
       return true;
