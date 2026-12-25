@@ -65,7 +65,7 @@ import {
   readLiveOverseerContext,
 } from "../../src/agent/overseer.ts";
 import { enqueue, read, runDirectory, write } from "../../src/agent/storage.ts";
-import { readJson } from "../support/assertions.ts";
+import { json, readJson, record } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { killIfPresent } from "../support/cleanup.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
@@ -1192,6 +1192,104 @@ async function startSentinel(
 }
 
 nodeDescribe("overseer sentinel checkpoints", () => {
+  nodeIt(
+    "detached child shadows cannot pause, change review history or publish checkpoints",
+    { timeout: 10_000 },
+    async (t) => {
+      const repo = initGitRepo(t);
+      const { base, launch, context, beforeSettle, escFile, sentinel } = await startSentinel(
+        t,
+        repo,
+        {
+          overseer: { enabled: true, judge: "test/main", shadowJudge: "test/experiment" },
+        },
+      );
+      const file = path.join(launch.agentDir, "overseer-shadow", "comparisons.jsonl");
+      const lines = () =>
+        fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+      const pending = Promise.withResolvers<AssistantMessage>();
+      const production: string[] = [];
+      const signals: AbortSignal[] = [];
+      const ok = fakeAssistant('{"action":"ok","findings":[]}');
+      Object.assign(
+        context.modelRegistry,
+        makeStreamRegistry(
+          [makeModel("test", "main"), makeModel("test", "experiment")],
+          async (model, prompt, signal) => {
+            if (model.id === "main") {
+              production.push(prompt);
+              return ok;
+            }
+            assert.ok(signal);
+            signals.push(signal);
+            if (signals.length === 1) {
+              return pending.promise;
+            }
+            if (signals.length === 2) {
+              throw new TypeError("private /tmp/error");
+            }
+            await new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+            return fakeAssistant("", "aborted");
+          },
+        ),
+      );
+      const review = async (line: string) => {
+        fs.writeFileSync(path.join(repo, "private.txt"), `${line}\n`);
+        await beforeSettle(settleEvent, context);
+        assert.equal(sentinel.isPaused(), false);
+        assert.equal(fs.existsSync(escFile), false);
+      };
+      await review("private change");
+      await waitFor(() => signals.length === 1, "detached child shadow");
+      assert.equal(fs.existsSync(file), false);
+      pending.resolve(
+        fakeAssistant(
+          JSON.stringify({
+            action: "flag",
+            findings: [
+              finding("private.txt", "private change"),
+              finding("private.txt", "unrelated text"),
+            ],
+          }),
+        ),
+      );
+      await waitFor(() => lines().length === 1, "child comparison");
+      const row = json(lines()[0] ?? "");
+      assert.equal(row.kind, "child-final");
+      assert.equal(row.comparison, "shadow-only-flag");
+      assert.equal(record(row.shadow).groundedCount, 1);
+      assert.equal(record(row.shadow).droppedCount, 1);
+      await review("second private change");
+      await waitFor(() => lines().length === 2, "shadow failure");
+      assert.equal(json(lines()[1] ?? "").comparison, "incomplete");
+      assert.doesNotMatch(production[1] ?? "", /Review this change\./u);
+      await review("third private change");
+      await waitFor(() => signals.length === 3, "pending child shadow");
+      writeLiveOverseer(base, { enabled: true, judge: "test/main" });
+      await waitFor(
+        () => signals[2]?.aborted === true && lines().length === 3,
+        "shadow disabled live",
+      );
+      await review("fourth private change");
+      assert.deepEqual(
+        readJudgeCheckpoints(base, launch.id).map((entry) => entry.outcome),
+        ["ok", "ok", "ok", "ok"],
+      );
+      assert.deepEqual(readOverseerNotes(base, launch.id), []);
+      assert.equal(
+        context.sessionManager.getEntries().filter((entry) => entry.type === "usage").length,
+        4,
+      );
+      assert.doesNotMatch(
+        lines().join(""),
+        /private|\/tmp|edit\.txt|diff --git|Review this change/iu,
+      );
+      assert.equal(signals.length, 3);
+    },
+  );
+
   nodeIt(
     "reports the pruned full base even when the approved tree still yields a readable focus",
     async (t) => {

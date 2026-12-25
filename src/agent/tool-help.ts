@@ -10,6 +10,8 @@ export const intercomToolHelp =
 export const childToolHelp = {
   assignment: "Full assignment: goal, constraints, non-goals, stop boundary.",
   name: "Short task label shared with siblings, e.g. review-parser.",
+  forkEntryId:
+    'Only with context: "fork". Copy through this session entry ID (default: current tip). Files stay as-is; use cwd for a separate worktree.',
   persistent: "GPT-6.3 Astra only; excludes thinking. Never inherited.",
   readOnly: "Disable editing tools; notes list/read/search only. Shell can still write.",
   runId: "Run UUID or unique 8+ hex prefix from list; never the display name.",

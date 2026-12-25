@@ -43,17 +43,11 @@ import {
   turnToolCalls,
 } from "./overseer-evidence.ts";
 import { treeDiffCommand } from "./overseer-diff.ts";
-import { MAX_RULE_CHARS, normalizeStandingRuleSections } from "./overseer-owner-context.ts";
-import { fitStandingRuleSections } from "./overseer-parent-prompt-budget.ts";
+import { ChildReviews, reviewedRules } from "./overseer-child-review.ts";
 import { recordPhase } from "./timing.ts";
 import { checkpointGuidance, type CheckpointCorrection } from "./overseer-guidance.ts";
 import { EscalationPause, type EscalationAnswer, type SteerCommand } from "./overseer-pause.ts";
-import {
-  evaluateLiveSkeptic,
-  isJudgeDisabled,
-  ReviewerMemory,
-  type LiveSkepticOutcome,
-} from "./overseer-skeptic.ts";
+import { isJudgeDisabled, ReviewerMemory, type LiveSkepticOutcome } from "./overseer-skeptic.ts";
 import { activeOverseer, overseerUsageRecorder, readLiveOverseerContext } from "./overseer.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { read, runDirectory, write } from "./storage.ts";
@@ -101,17 +95,6 @@ interface PausePayload {
   readonly model?: string | undefined;
   readonly findings?: readonly SkepticFinding[] | undefined;
   readonly toolErrorTurns?: Escalation["toolErrorTurns"] | undefined;
-}
-
-function reviewedRules(
-  ctx: ExtensionContext & {
-    getContextFilesForDirectory?: (top: string) => readonly { path: string; content: string }[];
-  },
-  top: string,
-  fallback: string | undefined,
-): string | undefined {
-  const sections = normalizeStandingRuleSections(ctx.getContextFilesForDirectory?.(top));
-  return sections.length > 0 ? fitStandingRuleSections(sections, MAX_RULE_CHARS) : fallback;
 }
 
 type SkepticSession = { readonly ctx: ExtensionContext; readonly pi: ExtensionAPI };
@@ -271,6 +254,7 @@ function buildEscalation(
 export class OverseerSentinel {
   private state: RunSentinelState | undefined;
   private pause: EscalationPause | undefined;
+  private readonly reviews = new ChildReviews();
   private readonly options: SentinelOptions;
 
   constructor(options: SentinelOptions) {
@@ -328,6 +312,7 @@ export class OverseerSentinel {
     if (this.state?.runId === launch.id) {
       return this.state;
     }
+    this.reviews.cancel();
     const excludePaths = harnessExcludePaths(this.options.base, launch);
 
     this.state = {
@@ -464,6 +449,7 @@ export class OverseerSentinel {
     const live = activeOverseer(this.options.base, launch);
     const current = this.ensureState(launch);
     if (!live.enabled || live.judge === "off") {
+      this.reviews.cancel();
       clearJudgeUnavailable(this.options.base, launch.id);
       clearFinalNotes(this.options.base, current);
       return { kind: "disabled" };
@@ -483,7 +469,7 @@ export class OverseerSentinel {
     });
     const { ownerContext, standingRules } = readLiveOverseerContext(this.options.base) ?? launch;
     recordPhase("evidence", started);
-    const outcome = await evaluateLiveSkeptic(this.options.base, launch, {
+    const outcome = await this.reviews.evaluate(this.options, live, launch, {
       modelRegistry: ctx.modelRegistry,
       recordUsage: overseerUsageRecorder(pi),
       judgeSpec: live.judge,
@@ -808,6 +794,7 @@ export class OverseerSentinel {
   }
 
   attach(pi: ExtensionAPI): void {
+    pi.on("session_shutdown", () => this.reviews.cancel());
     pi.on("tool_result", async (event, ctx) => {
       this.state?.worktrees.invalidateFinal(event);
       if (this.options.activeRunBaseline() === undefined) {

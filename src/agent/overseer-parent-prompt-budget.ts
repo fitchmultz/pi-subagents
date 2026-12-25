@@ -40,6 +40,7 @@ const ACTION_META_KEYS = [
   "cwd",
   "readOnly",
   "context",
+  "forkEntryId",
   "model",
   "thinking",
   "persistent",

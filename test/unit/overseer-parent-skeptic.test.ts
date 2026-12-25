@@ -3801,6 +3801,211 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     },
   );
 
+  nodeIt(
+    "shadow shell verdicts never block or steer, bill the session, or log evidence",
+    { timeout: 10_000 },
+    async (t) => {
+      const manager = replaySession(t);
+      const cwd = manager.getCwd();
+      const file = path.join(cwd, "experiment", "pairs.jsonl");
+      const hold = "Private: do not merge PR 42 yet.";
+      const command = "gh pr merge 42 --squash";
+      manager.appendMessage({ role: "user", content: hold, timestamp: 1 });
+      let shadowJudge = "off";
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: cwd,
+        sessionManager: manager,
+        configure(pi) {
+          attachParentSkeptic(pi, () => ({
+            enabled: true,
+            model: "inherit",
+            judge: "test/main",
+            shadowJudge,
+            shadowReceiptPath: file,
+          }));
+        },
+      });
+      t.after(native.dispose);
+      const steer = t.mock.method(native.pi, "sendMessage");
+      const calls: string[] = [];
+      const pending = Promise.withResolvers<AssistantMessage>();
+      const ok = fakeAssistant([{ type: "text", text: '{"action":"ok","findings":[]}' }]);
+      Object.assign(
+        native.context.modelRegistry,
+        makeRegistry(
+          [makeModel("test", "main"), makeModel("test", "experiment")],
+          async (model) => {
+            calls.push(model.id);
+            if (model.id === "main") {
+              return ok;
+            }
+            if (calls.filter((id) => id === "experiment").length === 1) {
+              return pending.promise;
+            }
+            throw new Error("Private provider failure /tmp/private/token");
+          },
+        ),
+      );
+      const hook = native.extensions[0]?.handlers.get("tool_call")?.[0];
+      assert.ok(hook);
+      const check = () =>
+        hook(
+          { type: "tool_call", toolCallId: "shell", toolName: "bash", input: { command } },
+          native.context,
+        );
+      await check();
+      shadowJudge = "test/experiment";
+      assert.equal(await check(), undefined);
+      await waitFor(() => calls.includes("experiment"), "detached shadow request");
+      assert.deepEqual(calls, ["main", "main", "experiment"]);
+      assert.equal(fs.existsSync(file), false);
+      pending.resolve(
+        fakeAssistant([
+          {
+            type: "text",
+            text: JSON.stringify({
+              action: "block",
+              findings: [
+                {
+                  kind: "contradicts_owner",
+                  ownerExcerpt: hold,
+                  actionExcerpt: command,
+                  why: "Private hold.",
+                  blocking: true,
+                },
+              ],
+            }),
+          },
+        ]),
+      );
+      const lines = () =>
+        fs.existsSync(file) ? fs.readFileSync(file, "utf8").split("\n").filter(Boolean) : [];
+      await waitFor(() => lines().length === 1, "shadow verdict receipt");
+      const row = json(lines()[0] ?? "");
+      assert.deepEqual(Object.keys(row).sort(), [
+        "comparison",
+        "kind",
+        "pairId",
+        "production",
+        "shadow",
+        "timestamp",
+      ]);
+      assert.equal(row.kind, "parent-shell");
+      assert.equal(row.comparison, "shadow-only-flag");
+      for (const side of [record(row.production), record(row.shadow)]) {
+        assert.deepEqual(Object.keys(side).sort(), [
+          "attempts",
+          "costUsd",
+          "droppedCount",
+          "durationMs",
+          "errorCategory",
+          "groundedCount",
+          "inputTokens",
+          "judgeSpec",
+          "model",
+          "outcome",
+          "outputTokens",
+        ]);
+        assert.equal(side.inputTokens, 100);
+        assert.equal(side.outputTokens, 20);
+        assert.equal(side.attempts, 1);
+      }
+      assert.equal(record(row.shadow).groundedCount, 1);
+      assert.equal(record(row.production).outcome, "ok");
+      await coordinationResult(native, "delegate", { prompt: "Private assignment." });
+      await waitFor(() => lines().length === 2, "failed shadow receipt");
+      const failed = json(lines()[1] ?? "");
+      assert.equal(failed.kind, "parent-coordination");
+      assert.equal(failed.comparison, "incomplete");
+      assert.equal(record(failed.shadow).errorCategory, "unavailable");
+      assert.doesNotMatch(lines().join(""), /private|gh pr|squash|\/tmp|sessionId/iu);
+      assert.equal(steer.mock.callCount(), 0);
+      assert.equal(parentReviews(manager).length, 3);
+      assert.equal(manager.getEntries().filter((entry) => entry.type === "usage").length, 3);
+      if (process.platform !== "win32") {
+        assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+        assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+      }
+    },
+  );
+
+  nodeIt(
+    "changing the shadow destination or disabling it cancels only the old experiment",
+    async (t) => {
+      const manager = replaySession(t);
+      const cwd = manager.getCwd();
+      manager.appendMessage({ role: "user", content: "Do not push.", timestamp: 1 });
+      let shadowJudge = "test/experiment";
+      let shadowReceiptPath = path.join(cwd, "first.jsonl");
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: cwd,
+        sessionManager: manager,
+        configure(pi) {
+          attachParentSkeptic(pi, () => ({
+            enabled: true,
+            model: "inherit",
+            judge: "test/main",
+            shadowJudge,
+            shadowReceiptPath,
+          }));
+        },
+      });
+      t.after(native.dispose);
+      const signals: AbortSignal[] = [];
+      const models = [makeModel("test", "main"), makeModel("test", "experiment")];
+      const registry: SkepticModelRegistry = {
+        getAvailable: () => models,
+        find: () => undefined,
+        streamSimple: (model, _context, options) => ({
+          result: async () => {
+            if (model.id === "main") {
+              return fakeAssistant([{ type: "text", text: '{"action":"ok","findings":[]}' }]);
+            }
+            const signal = options?.signal;
+            assert.ok(signal);
+            signals.push(signal);
+            await new Promise<void>((resolve) => {
+              signal.addEventListener("abort", () => resolve(), { once: true });
+            });
+            return fakeAssistant([], "aborted");
+          },
+        }),
+      };
+      Object.assign(native.context.modelRegistry, registry);
+      const hook = native.extensions[0]?.handlers.get("tool_call")?.[0];
+      assert.ok(hook);
+      const check = () =>
+        hook(
+          {
+            type: "tool_call",
+            toolCallId: "shell",
+            toolName: "bash",
+            input: { command: "git push origin feature" },
+          },
+          native.context,
+        );
+      await check();
+      await waitFor(() => signals.length === 1, "first shadow");
+      shadowReceiptPath = path.join(cwd, "second.jsonl");
+      await check();
+      await waitFor(() => signals.length === 2, "new shadow");
+      assert.equal(signals[0]?.aborted, true);
+      shadowJudge = "off";
+      await check();
+      assert.equal(signals[1]?.aborted, true);
+      await waitFor(
+        () =>
+          fs.existsSync(shadowReceiptPath) &&
+          fs.readFileSync(shadowReceiptPath, "utf8").endsWith("\n"),
+        "cancelled receipt",
+      );
+      assert.equal(parentReviews(manager).length, 3);
+      assert.equal(signals.length, 2);
+    },
+  );
+
   nodeIt("demotes unavailable models until the reviewer setting changes", async (t) => {
     const manager = replaySession(t);
     manager.appendMessage({ role: "user", content: "Publish the feature branch.", timestamp: 1 });

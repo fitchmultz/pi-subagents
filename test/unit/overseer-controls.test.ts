@@ -163,6 +163,7 @@ async function startController(
     manager: SessionManager;
     event?: SessionStartEvent & { restoredFromWorkingSession?: true };
     reviewer?: string | undefined;
+    shadowJudge?: string;
   },
 ) {
   const { base, manager } = fixture ?? ownerSession();
@@ -179,6 +180,7 @@ async function startController(
       subagents: {
         overseer: {
           enabled,
+          shadowJudge: fixture?.shadowJudge,
           ...(configuredReviewer === undefined ? {} : { reviewer: configuredReviewer }),
         },
       },
@@ -834,6 +836,55 @@ nodeTest(
     assert.equal(record(saved.data).enabled, false);
     await runner.emit({ type: "session_start", reason: "reload" });
     assert.equal(controller.current.enabled, false);
+  },
+);
+
+nodeTest(
+  "shadow judge stays settings-only across tree changes, new sessions and resume",
+  async (t) => {
+    const fixture = ownerSession();
+    t.after(() => fs.rmSync(fixture.base, { recursive: true, force: true }));
+    const { controller, manager, session, base } = await startController(t, true, undefined, {
+      ...fixture,
+      shadowJudge: alternate,
+    });
+    assert.equal(session.extensionRunner.getCommand("overseer-shadow"), undefined);
+    const check = () => {
+      assert.equal(controller.current.shadowJudge, alternate);
+      assert.equal(
+        controller.prepareDelegation({ prompt: "Compare" }).overseer?.shadowJudge,
+        alternate,
+      );
+      assert.equal(
+        read(path.join(base, "overseer.json"), overseerLiveStateSchema)?.shadowJudge,
+        alternate,
+      );
+    };
+    check();
+    await session.prompt("Start.");
+    const file = manager.getSessionFile();
+    const root = manager.getLeafId();
+    assert.ok(file !== undefined && root !== null);
+    await session.prompt("/overseer-judge off");
+    check();
+    await session.navigateTree(root);
+    check();
+    manager.newSession();
+    await session.extensionRunner.emit({
+      type: "session_start",
+      reason: "new",
+      previousSessionFile: file,
+    });
+    check();
+    manager.setSessionFile(file);
+    await session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+    check();
+    for (const shadowJudge of [undefined, "off", "bad spec"]) {
+      assert.equal(
+        overseerFromSettings({ subagents: { overseer: { shadowJudge } } }).shadowJudge,
+        undefined,
+      );
+    }
   },
 );
 

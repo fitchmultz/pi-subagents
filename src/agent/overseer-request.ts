@@ -13,6 +13,8 @@ import type {
 } from "@earendil-works/pi-ai";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
 import { loadHostAI, packageRoot } from "./host.ts";
+import type { ParentAction } from "./overseer-parent-prompt-budget.ts";
+import type { ReviewMeasurement, ReviewOutcome, GroundedVerdict } from "./overseer-shadow.ts";
 import { recordPhase } from "./timing.ts";
 
 const REVIEWER_REQUEST_MAX_RETRIES = 2;
@@ -74,6 +76,69 @@ export interface SkepticModelRegistry {
 export interface SkepticCandidate {
   readonly model: Model<Api>;
   readonly thinking: ThinkingLevel | undefined;
+}
+
+export class ReviewMetrics {
+  readonly start = performance.now();
+  attempts = 0;
+  thinking: string | undefined;
+
+  attempt(candidate: SkepticCandidate): void {
+    this.attempts++;
+    this.thinking = candidate.model.reasoning ? (candidate.thinking ?? "off") : "off";
+  }
+
+  checkpoint(): { attempts: number; durationMs: number; thinking?: string } {
+    return {
+      attempts: this.attempts,
+      durationMs: Math.round(performance.now() - this.start),
+      ...(this.thinking === undefined ? {} : { thinking: this.thinking }),
+    };
+  }
+}
+
+function reviewOutcome(action: ParentAction["kind"], verdict: GroundedVerdict | undefined) {
+  if (!verdict) {
+    return "unavailable";
+  }
+  if (verdict.blocking.length > 0) {
+    return action === "bash" ? "blocked" : "flagged";
+  }
+  return verdict.notes.length > 0 ? "notes" : "ok";
+}
+
+export function reviewSummary(
+  actionKind: ParentAction["kind"],
+  outcome: ReviewOutcome,
+  start: number,
+  attempts: readonly SkepticCandidate[],
+): {
+  version: number;
+  actionKind: ParentAction["kind"];
+  model: string | null;
+  thinking: ThinkingLevel | null;
+  outcome: string;
+  durationMs: number;
+  attempts: number;
+  blockingCount: number;
+  noteCount: number;
+  droppedUngrounded: number;
+} {
+  const candidate = attempts.at(-1);
+  const verdict = outcome.kind === "verdict" ? outcome.verdict : undefined;
+  const findings = verdict ?? { blocking: [], notes: [], droppedUngrounded: 0 };
+  return {
+    version: 1,
+    actionKind,
+    model: candidate === undefined ? null : `${candidate.model.provider}/${candidate.model.id}`,
+    thinking: candidate?.thinking ?? null,
+    outcome: reviewOutcome(actionKind, verdict),
+    durationMs: Math.round(performance.now() - start),
+    attempts: attempts.length,
+    blockingCount: findings.blocking.length,
+    noteCount: findings.notes.length,
+    droppedUngrounded: findings.droppedUngrounded,
+  };
 }
 
 export interface ReviewerPrompt {
@@ -253,6 +318,7 @@ function cacheResponsesPrefix(payload: unknown): unknown {
 type ReviewerInput = {
   readonly modelRegistry: SkepticModelRegistry;
   readonly signal: AbortSignal | undefined;
+  readonly measurement?: ReviewMeasurement | undefined;
 } & ({ readonly sessionId: string } | { readonly runId: string });
 
 function reviewerCacheKey(owner: ReviewerInput): string {
@@ -278,7 +344,8 @@ function reviewerCacheOptions(
       ? { onPayload: (payload) => cacheReviewerPrefix(payload, sharedPrefixLength) }
       : {};
   }
-  const sessionId = reviewerCacheKey(input);
+  const key = reviewerCacheKey(input);
+  const sessionId = input.measurement?.shadow === true ? `shadow:${key}` : key;
   // Sign in with ChatGPT rejects prompt_cache_options even on capable models.
   if (
     model.compat?.supportsExplicitPromptCacheMode !== true ||
@@ -287,6 +354,12 @@ function reviewerCacheOptions(
     return { sessionId };
   }
   return { sessionId, onPayload: cacheResponsesPrefix };
+}
+
+function recordInference(measurement: ReviewMeasurement | undefined, start: number): void {
+  if (measurement?.shadow !== true) {
+    recordPhase("inference", start);
+  }
 }
 
 export async function requestReviewer(
@@ -300,8 +373,9 @@ export async function requestReviewer(
   const { onPayload, ...cache } = reviewerCacheOptions(model, input, prompt.sharedPrefixLength);
   const split = onPayload !== undefined && suffix !== "";
   const start = performance.now();
+  input.measurement?.attempt(`${model.provider}/${model.id}`);
   try {
-    return await input.modelRegistry
+    const message = await input.modelRegistry
       .streamSimple(
         model,
         {
@@ -332,7 +406,9 @@ export async function requestReviewer(
         },
       )
       .result();
+    input.measurement?.record(message);
+    return message;
   } finally {
-    recordPhase("inference", start);
+    recordInference(input.measurement, start);
   }
 }

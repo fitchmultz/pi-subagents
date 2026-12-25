@@ -115,7 +115,7 @@ export function overseerUsageRecorder(
 }
 
 /** Live parent overseer state, shared with running children via `<base>/overseer.json`. */
-export interface ActiveOverseer {
+export interface ActiveOverseer extends ShadowSettings {
   readonly enabled: boolean;
   readonly judge: string;
   readonly structuralCheckpoints: boolean;
@@ -123,7 +123,7 @@ export interface ActiveOverseer {
 
 export function writeLiveOverseer(
   base: string,
-  state: Pick<OverseerState, "enabled" | "judge" | "structuralCheckpoints"> & {
+  state: Omit<OverseerState, "model"> & {
     readonly baselineGlobalEnabled?: boolean | null | undefined;
   },
 ): void {
@@ -138,6 +138,7 @@ export function writeLiveOverseer(
       : { baselineGlobalEnabled: state.baselineGlobalEnabled }),
     judge: state.judge,
     reviewer: state.judge,
+    ...shadowSettings(state),
     structuralCheckpoints: state.structuralCheckpoints === true,
     updatedAt: Date.now(),
   });
@@ -175,6 +176,7 @@ export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): 
   return {
     enabled: source?.enabled === true,
     judge: source?.reviewer ?? source?.judge ?? DEFAULT_OVERSEER_JUDGE,
+    ...shadowSettings(source),
     structuralCheckpoints:
       (live?.structuralCheckpoints ?? launch.overseer?.structuralCheckpoints) === true,
   };
@@ -188,7 +190,21 @@ const PROMPT_SECTION = [
   'Children pause for review findings, repeated tool errors or configured structural checkpoints. Use agent_runs({ action: "continue", id, checkpointId }) with the active ID: omit prompt to approve, add prompt to steer and require re-review. Stop with action: "stop".',
 ].join("\n");
 
-export interface OverseerState {
+type ShadowSettings = Pick<OverseerLaunch, "shadowJudge" | "shadowReceiptPath">;
+
+function shadowSettings(source?: ShadowSettings): ShadowSettings {
+  if (source?.shadowJudge === undefined || source.shadowJudge === "off") {
+    return {};
+  }
+  return {
+    shadowJudge: source.shadowJudge,
+    ...(source.shadowReceiptPath !== undefined && source.shadowReceiptPath !== ""
+      ? { shadowReceiptPath: source.shadowReceiptPath }
+      : {}),
+  };
+}
+
+export interface OverseerState extends ShadowSettings {
   readonly enabled: boolean;
   readonly model: string;
   readonly judge: string;
@@ -248,10 +264,14 @@ export function overseerFromSettings(
   globalEnabled?: boolean,
 ): OverseerState {
   const cfg: UnknownRecord = recordAt(recordAt(settings, "subagents"), "overseer") ?? {};
+  const shadowJudge = strOr(cfg.shadowJudge, "off");
   return {
     enabled: flagEnabled || (globalEnabled ?? cfg.enabled === true),
     model: normModel(cfg.model ?? cfg.worker, DEFAULT_OVERSEER_MODEL),
     judge: strOr(cfg.reviewer ?? cfg.judge, DEFAULT_OVERSEER_JUDGE),
+    ...(shadowJudge === "auto" || validSpec(shadowJudge)
+      ? shadowSettings({ shadowJudge, shadowReceiptPath: strOr(cfg.shadowReceiptPath, "") })
+      : {}),
     structuralCheckpoints: cfg.structuralCheckpoints === true,
   };
 }
@@ -265,6 +285,7 @@ export function prepareOverseerFromState(state: OverseerState): PreparedOverseer
     overseer: {
       enabled: true,
       judge: state.judge,
+      ...shadowSettings(state),
       ...(state.structuralCheckpoints === true ? { structuralCheckpoints: true } : {}),
     },
   };
@@ -365,6 +386,7 @@ function branchState(
           enabled: d.enabled,
           model: normModel(d.model ?? d.worker, cur.model),
           judge: strOr(d.reviewer ?? d.judge, cur.judge),
+          ...shadowSettings(baseline),
           structuralCheckpoints: cur.structuralCheckpoints,
         };
       }
