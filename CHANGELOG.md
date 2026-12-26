@@ -8,7 +8,6 @@
 - Wait for a child's background work before Overseer's final review, including when work ends without another model turn.
 - Deliver whole child reports up to 96 KiB, pacing bursts by the active model's compaction settings and remaining context. Oversized reports keep the opening and conclusion, rendered separately in expanded cards. `agent_runs inspect` now supports an exclusive byte `endOffset`, shorter continuation headers and a 51,200-byte `length` cap.
 - Render collapsed completion cards from a short preview and mark truncated reports in compact view.
-- Set `subagents.refreshPackagesOnWake` to `true` in user settings to let parked Fitch Pi children use current user packages instead of reinstalling removed ones. By default they keep their saved package list.
 
 ## 0.52.189 - 2026-12-25
 
