@@ -2964,6 +2964,8 @@ nodeIt(
     await settle();
     assert.equal(prompts.length, 1);
     assert.deepEqual(await changedFiles(repo), [blocker.file]);
+    execFileSync("git", ["restore", "--", blocker.file], { cwd: repo });
+    assert.equal(await changedFiles(repo), undefined, "the approved work has since been reverted");
   },
 );
 

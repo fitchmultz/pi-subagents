@@ -833,8 +833,9 @@ export class ReviewWorktrees {
         : await this.select(cwd, signal);
     const files = new Set<string>();
     for await (const checkout of this.refreshOthers(active, signal)) {
-      const { start, top } = checkout;
-      const { snapshot, paths } = await reviewScope(this.run, checkout, signal);
+      // The receipt reports the live net change, not the tree shown at a rejection.
+      const { snapshot, start, top } = checkout;
+      const { paths } = await reviewScope(this.run, checkout, signal);
       const delta = await diffSnapshots(top, start, snapshot, { excerptLimit: 0, signal, paths });
       for (const file of delta.files) {
         files.add(file);
