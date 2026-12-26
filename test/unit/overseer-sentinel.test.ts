@@ -2788,18 +2788,19 @@ async function sharedCheckout(t: TestContext, writer: "sibling" | "parent" = "si
   let index = 0;
   const run = async (
     input: { command: string } | { path: string; content: string },
-    during?: () => Promise<void>,
+    during?: () => Promise<void> | Promise<() => Promise<void>>,
   ) => {
     const toolName = "command" in input ? "bash" : "write";
     const toolCallId = `call-${++index}`;
     const call = { toolName, toolCallId, input };
     await runner.emitToolCall({ type: "tool_call", ...call });
-    await during?.();
+    const after = await during?.();
     if ("command" in input) {
       execFileSync("bash", ["-c", input.command], { cwd: repo });
     } else {
       fs.writeFileSync(path.resolve(repo, input.path), input.content);
     }
+    await after?.();
     await runner.emitToolResult({
       type: "tool_result",
       ...call,
@@ -2927,6 +2928,83 @@ nodeIt(
   },
 );
 
+async function parentCheckout(t: TestContext) {
+  const child = await sharedCheckout(t, "parent");
+  const { repo, base } = child;
+  const parent = await createNativeSessionFixture({
+    cwd: repo,
+    agentDir: base,
+    settings: { subagents: { overseer: { enabled: true } } },
+    configure: (pi) => new OverseerController(pi, () => base).register(),
+  });
+  t.after(parent.dispose);
+  const runner = parent.session.extensionRunner;
+  const beginParent = async (command: string, exit = 0) => {
+    const call = { toolName: "bash", toolCallId: "parent-shell", input: { command } };
+    await runner.emitToolCall({ type: "tool_call", ...call });
+    return async () => {
+      const result = childProcess.spawnSync("bash", ["-c", command], { cwd: repo });
+      assert.equal(result.status, exit);
+      await runner.emitToolResult({
+        ...toolReceipt("bash", call.input),
+        ...call,
+        isError: result.status !== 0,
+      });
+    };
+  };
+  return { ...child, parentRunner: runner, beginParent };
+}
+
+nodeIt("shared checkout scopes an opaque parent generator between child calls", async (t) => {
+  const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
+  const prompts = captureReviewPrompts(context);
+  await run({ command: "git status --short" });
+  const generate = await beginParent(
+    `node -e 'require("node:fs").writeFileSync("output.txt", "generated\\n".repeat(500))'`,
+  );
+  await generate();
+  assert.equal(fs.readFileSync(path.join(repo, "output.txt"), "utf8"), "generated\n".repeat(500));
+  await run({ command: "printf 'child edit\\n' > child.txt" });
+  assert.equal(prompts.length, 0);
+  await settle();
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0] ?? "", /\+child edit/u);
+  assert.doesNotMatch(prompts[0] ?? "", /output\.txt/u);
+  assert.deepEqual(await changedFiles(repo), ["child.txt"]);
+});
+
+nodeIt("shared checkout keeps a verified child redirect after a parent append", async (t) => {
+  const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
+  const prompts = captureReviewPrompts(context);
+  await run({ command: "printf 'child edit\\n' > src/app.ts" });
+  const append = await beginParent("printf '// parent comment\\n' >> src/app.ts");
+  await append();
+  await settle();
+  assert.match(prompts[0] ?? "", /\+child edit/u);
+  assert.deepEqual(await changedFiles(repo), ["src/app.ts"]);
+});
+
+for (const [command, exit] of [
+  ["test -f src/app.ts || echo skipped > src/app.ts", 0],
+  ["false && echo skipped > src/app.ts", 1],
+  ["exit 0 && echo skipped > src/app.ts", 0],
+  ["touch src/app.ts", 0],
+] as const) {
+  nodeIt(`shared checkout keeps opaque child edits across parent ${command}`, async (t) => {
+    const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    // Both tool calls are open during the child write. The parent returns first.
+    await run(
+      { command: `node -e 'require("node:fs").writeFileSync("src/app.ts", "child edit\\n")'` },
+      () => beginParent(command, exit),
+    );
+    assert.equal(fs.readFileSync(path.join(repo, "src/app.ts"), "utf8"), "child edit\n");
+    await settle();
+    assert.match(prompts[0] ?? "", /\+child edit/u);
+    assert.deepEqual(await changedFiles(repo), ["src/app.ts"]);
+  });
+}
+
 nodeIt(
   "a sibling appending to an inferred path cannot erase a shared rejection or repeat its judge",
   { timeout: 10_000 },
@@ -2972,19 +3050,11 @@ nodeIt(
 nodeIt(
   "shared checkout separates parent writes during codegen from later child rewrites",
   async (t) => {
-    const { repo, base, context, run, settle } = await sharedCheckout(t, "parent");
-    const parent = await createNativeSessionFixture({
-      cwd: repo,
-      agentDir: base,
-      settings: { subagents: { overseer: { enabled: true } } },
-      configure: (pi) => new OverseerController(pi, () => base).register(),
-    });
-    t.after(parent.dispose);
+    const { repo, base, context, run, settle, parentRunner: runner } = await parentCheckout(t);
     const prompts = captureReviewPrompts(context);
     const generator = path.join(base, "generate.sh");
     fs.writeFileSync(generator, "printf 'generated data\\n' > output.txt\n");
     await run({ command: `bash "${generator}"` }, async () => {
-      const runner = parent.session.extensionRunner;
       const input = { path: "parent.txt", content: "parent output\n".repeat(500) };
       const call = { toolName: "write", toolCallId: "parent-write", input };
       await runner.emitToolCall({ type: "tool_call", ...call });

@@ -10,6 +10,7 @@ import {
   mutates,
   mutationPaths,
   mutationStart,
+  observedMutation,
   sharesWorktree,
   siblingEdits,
   startedJob,
@@ -659,7 +660,7 @@ export class ReviewWorktrees {
       return false;
     }
     const start = call ?? { cwd: active.cwd, snapshot: checkout.snapshot, started: 0 };
-    return this.finishMutation({ event, checkout, start });
+    return this.finishMutation({ event, checkout, start: observedMutation(start, event) });
   }
 
   private async finishMutation({
