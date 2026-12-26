@@ -8,6 +8,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { boundedJson } from "../shared/bounded-json.ts";
+import { classifyActivityPhase } from "./activity.ts";
 
 const VALUE_BUDGET = { bytes: 64 * 1024, nodes: 4096, depth: 32 };
 /** Longer native identifiers are left to the journal rather than keyed live. */
@@ -19,7 +20,6 @@ type MessageEvent = Extract<
   { type: "message_start" | "message_update" | "message_end" }
 >;
 export type ToolEvent = ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolExecutionEndEvent;
-const WRITING = { text: "writing", thinking: "thinking", toolCall: "calling" } as const;
 
 /** A live in-flight assistant message: a transient native reference, never a receipt. */
 export interface LiveMessage {
@@ -284,26 +284,18 @@ export class LiveState {
     this.unavailable++;
     return `{"unavailable":"${result.unavailable}"}`;
   };
-  private activityPhase(busy: boolean, runningCount: number): string {
-    const { session } = this;
-    const streaming = session.state.streamingMessage;
-    const content = streaming?.role === "assistant" ? streaming.content : undefined;
-    const last = content?.at(-1)?.type;
-    const phases: Array<[boolean, string]> = [
-      [runningCount > 0, "tool"],
-      [content !== undefined, last === undefined ? "responding" : WRITING[last]],
-      [session.isCompacting, "compacting"],
-      [session.isRetrying, "retrying"],
-      [busy || session.isStreaming, "working"],
-    ];
-    return phases.find(([active]) => active)?.[1] ?? "idle";
-  }
   /** Sampled from public native state, so compact peers never need token-rate events. */
   activity(busy: boolean): string {
     const running = [...this.tools.values()].filter((tool) => tool.kind === "running");
     const model = this.session.model;
     return JSON.stringify({
-      phase: this.activityPhase(busy, running.length),
+      phase: classifyActivityPhase({
+        runningTools: running.length,
+        streaming: this.session.state.streamingMessage,
+        compacting: this.session.isCompacting,
+        retrying: this.session.isRetrying,
+        busy: busy || this.session.isStreaming,
+      }),
       tools: running.slice(0, 3).map((tool) => tool.name.slice(0, 64)),
       running: running.length,
       provider: model?.provider,

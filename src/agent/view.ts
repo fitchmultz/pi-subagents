@@ -839,8 +839,8 @@ export function renderInspection(
     activity: readRunActivity(base, launch, view.status),
     ...(judge.checkpoints !== undefined ? { judgeCheckpoints: judge.checkpoints } : {}),
   };
-  const continuation = (input.offset ?? 0) > 0;
   const hasOutput = fs.existsSync(details.outputFile);
+  const continuation = hasOutput && (input.offset ?? 0) > 0;
   const header = boundedHeader(
     continuation ? continuationHeader(details) : inspectionHeader(details, judge.lines, hasOutput),
   );

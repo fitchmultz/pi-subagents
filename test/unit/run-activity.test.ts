@@ -10,6 +10,7 @@ import { obj } from "@earendil-works/pi-schema";
 import {
   activityLabel,
   activitySummary,
+  classifyActivityPhase,
   formatActivityAge,
   readRunActivity,
   trackRunActivity,
@@ -39,6 +40,57 @@ nodeTest("activity ages keep seconds below one hour and show the current phase f
   assert.equal(activitySummary(activity, 75_000), "waiting for model 1m 12s");
   assert.equal(activityLabel({ ...activity, phase: "calling" }, 75_000), "calling tool 1m 12s");
   assert.equal(activityLabel({ ...activity, phase: "tool" }, 75_000), "tool 1m 12s");
+  const streaming = fauxAssistantMessage([fauxThinking("plan")]);
+  assert.equal(
+    classifyActivityPhase({
+      runningTools: 1,
+      streaming,
+      compacting: true,
+      retrying: true,
+      busy: true,
+    }),
+    "tool",
+  );
+  assert.equal(
+    classifyActivityPhase({
+      runningTools: 0,
+      streaming,
+      compacting: true,
+      retrying: true,
+      busy: true,
+    }),
+    "thinking",
+  );
+  assert.equal(
+    classifyActivityPhase({
+      runningTools: 0,
+      streaming: undefined,
+      compacting: true,
+      retrying: true,
+      busy: true,
+    }),
+    "compacting",
+  );
+  assert.equal(
+    classifyActivityPhase({
+      runningTools: 0,
+      streaming: undefined,
+      compacting: false,
+      retrying: true,
+      busy: true,
+    }),
+    "retrying",
+  );
+  assert.equal(
+    classifyActivityPhase({
+      runningTools: 0,
+      streaming: undefined,
+      compacting: false,
+      retrying: false,
+      busy: false,
+    }),
+    "idle",
+  );
   assert.equal(
     activitySummary(
       {
@@ -188,6 +240,9 @@ nodeTest(
     assert.equal(record(running.details).outputFile, output);
     assert.match(textAt(running.content), /Activity: thinking \d+s\./u);
     assert.doesNotMatch(textAt(running.content), /Output file:/u);
+    const offsetRunning = textAt(renderInspection(base, launch, undefined, { offset: 10 }).content);
+    assert.match(offsetRunning, /Activity: thinking \d+s\./u);
+    assert.doesNotMatch(offsetRunning, /Output file:|output\.txt/u);
     fs.writeFileSync(output, "ready");
     assert.ok(inspect().includes(`Output file: ${output}`));
     fs.rmSync(output);

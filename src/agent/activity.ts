@@ -70,7 +70,33 @@ export function activitySummary(activity: RunActivity, now = Date.now()): string
   return parts.join("; ");
 }
 
-const blockPhases = { thinking: "thinking", text: "writing", toolCall: "calling" } as const;
+const blockPhases = { text: "writing", thinking: "thinking", toolCall: "calling" } as const;
+
+export interface ActivityPhaseInput {
+  readonly runningTools: number;
+  readonly streaming: AgentSession["state"]["streamingMessage"];
+  readonly compacting: boolean;
+  readonly retrying: boolean;
+  readonly busy: boolean;
+}
+
+export function classifyActivityPhase(input: ActivityPhaseInput): RunActivity["phase"] | "idle" {
+  if (input.runningTools > 0) {
+    return "tool";
+  }
+  const content = input.streaming?.role === "assistant" ? input.streaming.content : undefined;
+  if (content !== undefined) {
+    const last = content.at(-1)?.type;
+    return last === undefined ? "responding" : blockPhases[last];
+  }
+  if (input.compacting) {
+    return "compacting";
+  }
+  if (input.retrying) {
+    return "retrying";
+  }
+  return input.busy ? "working" : "idle";
+}
 
 export function trackRunActivity(
   base: string,
@@ -79,9 +105,26 @@ export function trackRunActivity(
 ): { close: () => void } {
   const file = activityFile(base, launch);
   const runningTools = new Map<string, string>();
+  let streaming = session.state.streamingMessage;
+  let compacting = session.isCompacting;
+  let retrying = session.isRetrying;
   const activity: RunActivity = { phase: "working", since: Date.now(), tools: [], recentTools: [] };
-  const publish = (phase?: RunActivity["phase"]): void => {
-    if (phase !== undefined) {
+  const nextPhase = (): RunActivity["phase"] => {
+    const phase = classifyActivityPhase({
+      runningTools: runningTools.size,
+      streaming,
+      compacting,
+      retrying,
+      busy: true,
+    });
+    return phase === "idle" ? "working" : phase;
+  };
+  const sync = (force = false): void => {
+    const phase = nextPhase();
+    if (!force && phase === activity.phase) {
+      return;
+    }
+    if (phase !== activity.phase) {
       activity.phase = phase;
       activity.since = Date.now();
     }
@@ -93,8 +136,7 @@ export function trackRunActivity(
       // Activity is best effort and must never interrupt the child.
     }
   };
-  const canRespond = () => runningTools.size === 0 && !session.isCompacting && !session.isRetrying;
-  const toolEvent = (
+  const onTool = (
     event: Extract<AgentSessionEvent, { type: "tool_execution_start" | "tool_execution_end" }>,
   ): void => {
     if (event.parentToolCallId !== undefined) {
@@ -103,56 +145,50 @@ export function trackRunActivity(
     const name = event.toolName.slice(0, 64);
     if (event.type === "tool_execution_start") {
       runningTools.set(event.toolCallId, name);
-      publish(activity.phase === "tool" ? undefined : "tool");
-      return;
-    }
-    runningTools.delete(event.toolCallId);
-    activity.recentTools.push({ name, ok: !event.isError, at: Date.now() });
-    activity.recentTools = activity.recentTools.slice(-3);
-    if (runningTools.size > 0) {
-      publish();
-    } else if (session.isCompacting) {
-      publish("compacting");
     } else {
-      publish(session.isRetrying ? "retrying" : "working");
+      runningTools.delete(event.toolCallId);
+      activity.recentTools.push({ name, ok: !event.isError, at: Date.now() });
+      activity.recentTools = activity.recentTools.slice(-3);
     }
+    sync(true);
   };
-  const messageEvent = (
-    event: Extract<AgentSessionEvent, { type: "message_start" | "message_update" }>,
+  const onMessage = (
+    event: Extract<AgentSessionEvent, { type: "message_start" | "message_update" | "message_end" }>,
   ): void => {
     if (event.message.role !== "assistant") {
       return;
     }
-    const block = event.message.content.at(-1)?.type;
-    const phase = block === undefined ? "responding" : blockPhases[block];
-    if (phase !== activity.phase && canRespond()) {
-      publish(phase);
+    streaming = event.type === "message_end" ? undefined : event.message;
+    sync();
+  };
+  const onLifecycle = (type: AgentSessionEvent["type"]): void => {
+    if (type === "compaction_start" || type === "compaction_end") {
+      compacting = type === "compaction_start";
+      sync();
+    } else if (type === "auto_retry_start" || type === "auto_retry_end") {
+      retrying = type === "auto_retry_start";
+      sync();
     }
   };
-  const lifecycle = (type: AgentSessionEvent["type"]): void => {
-    if (type === "compaction_start") {
-      publish("compacting");
-    } else if (type === "auto_retry_start") {
-      publish("retrying");
-    } else if (type === "compaction_end" && runningTools.size === 0 && !session.isRetrying) {
-      publish("working");
-    } else if (type === "auto_retry_end" && runningTools.size === 0 && !session.isCompacting) {
-      publish("working");
-    }
-  };
-  publish();
-  const unsubscribe = session.subscribe((event) => {
-    if (event.type === "message_start" || event.type === "message_update") {
-      messageEvent(event);
+  const onEvent = (event: AgentSessionEvent): void => {
+    if (
+      event.type === "message_start" ||
+      event.type === "message_update" ||
+      event.type === "message_end"
+    ) {
+      onMessage(event);
     } else if (event.type === "tool_execution_start" || event.type === "tool_execution_end") {
-      toolEvent(event);
+      onTool(event);
     } else if (event.type === "turn_end") {
+      streaming = undefined;
       activity.lastTurnAt = Date.now();
-      publish(canRespond() ? "working" : undefined);
+      sync(true);
     } else {
-      lifecycle(event.type);
+      onLifecycle(event.type);
     }
-  });
+  };
+  sync(true);
+  const unsubscribe = session.subscribe(onEvent);
   return {
     close() {
       unsubscribe();
