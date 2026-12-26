@@ -182,6 +182,7 @@ export function startedJob(event: ToolResultEvent): string | undefined {
 
 const editsFile = (base: string, id?: string) =>
   path.join(id === undefined ? base : runDirectory(base, id), "review-edits.json");
+const treeId = str({ pattern: "^[a-f0-9]{40,64}$" });
 const editsSchema = obj({
   version: lit(1),
   tops: opt(arr(str())),
@@ -190,7 +191,8 @@ const editsSchema = obj({
     obj({
       top: str(),
       file: str(),
-      tree: str({ pattern: "^[a-f0-9]{40,64}$" }),
+      tree: treeId,
+      before: opt(treeId),
       started: opt(num()),
       observed: opt(num()),
     }),
@@ -228,6 +230,7 @@ export function sharesWorktree(
 }
 
 interface ShellWindow {
+  readonly before: string | undefined;
   readonly lastStarted: number;
   readonly firstObserved: number;
   readonly confirmed: boolean;
@@ -258,7 +261,8 @@ export class EditPublisher {
     { observed, start, signal }: Pick<Observation, "observed" | "start" | "signal">,
   ): Promise<void> {
     const { tree, topLevel: top } = snapshot;
-    if (top === undefined || tree === undefined) {
+    const before = start.snapshot.tree;
+    if (top === undefined || tree === undefined || before === undefined) {
       return;
     }
     for (const file of files) {
@@ -267,7 +271,7 @@ export class EditPublisher {
           continue;
         }
       }
-      const row = { top, file, tree, started: start.started, observed };
+      const row = { top, file, tree, before, started: start.started, observed };
       this.rows.set(editKey(row), row);
     }
   }
@@ -321,26 +325,32 @@ type Selection = {
   };
 };
 
+interface PeerDelta {
+  readonly before: string | undefined;
+  readonly peerBefore: string | undefined;
+  readonly tree: string;
+  readonly paths: string[];
+}
+
 function siblingTrees(base: string, ids: readonly string[], { top, checkout }: Selection) {
-  const byTree = new Map<string, string[]>();
+  const groups = new Map<string, PeerDelta>();
   const candidate = (file: string) =>
     !checkout.ownFiles.has(file) && (checkout.unattributed || checkout.shellFiles.has(file));
   for (const id of [undefined, ...ids]) {
     for (const edit of readEdits(base, id)?.edits ?? []) {
       const { file, tree } = edit;
-      if (
-        edit.top !== top ||
-        !candidate(file) ||
-        !independentEdit(edit, checkout.shellWindows.get(file))
-      ) {
+      const own = checkout.shellWindows.get(file);
+      if (edit.top !== top || !candidate(file) || !independentEdit(edit, own)) {
         continue;
       }
-      const paths = byTree.get(tree) ?? [];
-      paths.push(file);
-      byTree.set(tree, paths);
+      const before = own === undefined ? edit.before : own.before;
+      const key = [before, edit.before, tree].join(":");
+      const group = groups.get(key) ?? { before, peerBefore: edit.before, tree, paths: [] };
+      group.paths.push(file);
+      groups.set(key, group);
     }
   }
-  return byTree;
+  return groups.values();
 }
 
 export async function siblingEdits(
@@ -351,14 +361,19 @@ export async function siblingEdits(
 ): Promise<Set<string>> {
   const { top, snapshot } = review;
   const matches = new Set<string>();
-  for (const [tree, paths] of siblingTrees(base, ids, review)) {
-    const delta = await diffSnapshots(top, { ...snapshot, tree }, snapshot, {
-      signal,
-      paths,
-      excerptLimit: 0,
-    });
-    if (!delta.unreadable) {
-      const changed = new Set(delta.files);
+  for (const { before, peerBefore, tree, paths } of siblingTrees(base, ids, review)) {
+    // A peer may have appended to an in-flight child edit. Both endpoints
+    // must match for this path, even when unrelated files changed in between.
+    const options = { signal, paths, excerptLimit: 0 };
+    const initial = await diffSnapshots(
+      top,
+      { ...snapshot, tree: before },
+      { ...snapshot, tree: peerBefore },
+      options,
+    );
+    const final = await diffSnapshots(top, { ...snapshot, tree }, snapshot, options);
+    if (!initial.unreadable && !final.unreadable) {
+      const changed = new Set([...initial.files, ...final.files]);
       for (const file of paths.filter((f) => !changed.has(f))) {
         matches.add(file);
       }
@@ -432,7 +447,7 @@ export class CheckoutWrites {
     return true;
   }
 
-  private observeShell(file: string, started: number, observed: number, confirmed: boolean) {
+  private observeShell(file: string, start: MutationStart, observed: number, confirmed: boolean) {
     const previous = this.shellWindows.get(file);
     if (this.ownFiles.has(file) || previous?.confirmed === true) {
       return;
@@ -440,7 +455,8 @@ export class CheckoutWrites {
     this.shellFiles.add(file);
     // A peer must overlap every still-unexplained observation of this path.
     this.shellWindows.set(file, {
-      lastStarted: Math.max(previous?.lastStarted ?? started, started),
+      before: previous?.before ?? start.snapshot.tree,
+      lastStarted: Math.max(previous?.lastStarted ?? start.started, start.started),
       firstObserved: Math.min(previous?.firstObserved ?? observed, observed),
       confirmed,
     });
@@ -453,7 +469,7 @@ export class CheckoutWrites {
   ): Promise<boolean> {
     const { writes, confirmed } = await shellWrites(start, snapshot, files, signal);
     for (const file of writes) {
-      this.observeShell(file, start.started, observed, confirmed.has(file));
+      this.observeShell(file, start, observed, confirmed.has(file));
     }
     const selection = { checkout: this, snapshot, top: snapshot.topLevel ?? start.cwd };
     const foreign =

@@ -2980,6 +2980,25 @@ nodeIt("shared checkout scopes a child during an opaque parent generator", async
 const opaqueWrite = `node -e 'require("node:fs").writeFileSync("src/app.ts", "child edit\\n")'`;
 const opaqueRead = `node -e 'require("node:fs").readFileSync("src/app.ts")'`;
 
+nodeIt(
+  "shared checkout compares each file's starting contents before excluding a parent append",
+  async (t) => {
+    const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    // Parent samples the child's new contents before the child tool returns.
+    await run({ command: opaqueWrite }, async () => async () => {
+      const finish = await beginParent(
+        "printf '// parent comment\\n' >> src/app.ts && echo parent > other.ts",
+      );
+      await finish();
+    });
+    await settle();
+    assert.match(prompts[0] ?? "", /\+child edit/u);
+    assert.doesNotMatch(prompts[0] ?? "", /other\.ts/u);
+    assert.deepEqual(await changedFiles(repo), ["src/app.ts"]);
+  },
+);
+
 for (const [writer, command, reread] of [
   ["a verified redirect", "printf 'child edit\\n' > src/app.ts", false],
   ["an opaque write", opaqueWrite, false],
