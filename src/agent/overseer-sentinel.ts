@@ -814,10 +814,29 @@ export class OverseerSentinel {
 
   attach(pi: ExtensionAPI): void {
     pi.on("session_shutdown", () => this.reviews.cancel());
+    pi.on("tool_call", async (event, ctx) => {
+      if (this.options.activeRunBaseline() === undefined || !mutates(event.toolName, event.input)) {
+        return;
+      }
+      const launch = this.options.activeLaunch();
+      if (launch.readOnly !== true) {
+        await this.untilStopped(() =>
+          this.ensureState(launch).worktrees.beginMutation(event, executionCwd(pi, ctx)),
+        );
+      }
+    });
     pi.on("tool_result", async (event, ctx) => {
       this.state?.worktrees.invalidateFinal(event);
       if (this.options.activeRunBaseline() === undefined) {
         return;
+      }
+      const launch = this.options.activeLaunch();
+      if (launch.readOnly !== true && mutates(event.toolName, event.input)) {
+        const current = this.ensureState(launch);
+        // Nested calls have their own IDs, even when the outer result truncates them.
+        if ((await this.untilStopped(() => current.worktrees.markActiveTouched(event))) === true) {
+          current.nestedMutation = true;
+        }
       }
       if (
         event.toolName === "bash" ||
@@ -829,14 +848,6 @@ export class OverseerSentinel {
       // Capture the destination before a same-script edit, not at turn_end.
       if (event.toolName === "change_dir" && !event.isError) {
         await this.enter(pi, ctx);
-      }
-      if (mutates(event.toolName, event.input)) {
-        const current = this.ensureState(this.options.activeLaunch());
-        current.worktrees.markActiveTouched(event);
-        // The outer result's bounded nestedCalls can omit calls or large arguments.
-        if (event.parentToolCallId !== undefined) {
-          current.nestedMutation = true;
-        }
       }
     });
     pi.on("turn_end", (event, ctx) =>
