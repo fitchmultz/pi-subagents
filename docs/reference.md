@@ -273,7 +273,7 @@ identity stays listed with no departure. `last` reads do not wake it; the main
 answers `last` from the saved history, and
 without its main the read reports that history unavailable. Receipt reads also do
 not wake it and report `publication_unavailable`. A
-sent message or continuation restores the exact saved state into a new
+sent message or continuation restores the saved state into a new
 process, which then receives retained messages in order. If the final save
 fails, the child records `park-failed.json` and nothing restarts implicitly;
 retained messages stay queued and continuing reports the failure. A failed wake
@@ -365,6 +365,23 @@ Official Pi has neither API. Its children have no `background_command`, and a
 run ends at the child's first idle: a child that ends its turn with a codemode
 background script pending completes with the text it wrote before the result.
 
+### Packages on wake
+
+By default a parked child restores its saved `packages`, even if Pi has since
+removed or replaced a package. This can reinstall a removed package or load
+two extensions that register the same tool.
+
+Set `subagents.refreshPackagesOnWake` to `true` in the **user** `settings.json`
+to use the current user `packages` and their filters instead. Fitch Pi reads
+this option at wake, so it also applies to children already parked. Removing
+the `packages` key clears the user package list on wake. Project settings
+cannot enable the option.
+
+Saved project packages, explicit overrides, tool exposure, flags, trust and
+other settings stay as saved. The change applies only in memory when preparing
+and resuming a parked child. It does not change fresh launches, resident
+children or manual working-session restores. Official Pi keeps children resident.
+
 ### Tools a child declares
 
 `subagents.toolExposure` in Pi's `settings.json` is a `toolExposure` map for
@@ -436,7 +453,7 @@ skipped, and an entry whose value is not an exposure sets none.
 - A fork launched before Pi subagents recorded the fork point keeps guarded tools
   hidden when it wakes. It cannot restore the parent's exact tool list or order
   for cache reuse from the current child or parent journal.
-- A parked child wakes with the settings it was saved with, the map included.
+- A parked child keeps its saved exposure map even when [packages refresh on wake](#packages-on-wake).
 - If a child reloads its settings, Pi drops the map for that child and declares
   the tools the map deferred. No tool becomes unreachable.
 

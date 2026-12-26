@@ -10,11 +10,16 @@ import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
 import { backgroundCommands } from "../../src/agent/background-work.ts";
-import { childRuntime, prepareChildServices } from "../../src/agent/child-runtime.ts";
+import {
+  childRuntime,
+  childServiceOptions,
+  prepareChildServices,
+  type PreparedChild,
+} from "../../src/agent/child-runtime.ts";
 import { changeWorkingDirExtension } from "../../src/agent/cwd.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { loadSDK, packageRoot, runtimeEntry } from "../../src/agent/host.ts";
-import { Parking } from "../../src/agent/parking.ts";
+import { parkedState, Parking } from "../../src/agent/parking.ts";
 import { runDirectory } from "../../src/agent/storage.ts";
 import { isParkRequest, PARK } from "../../src/shared/parking.ts";
 import { assertValid } from "../../src/shared/schema.ts";
@@ -555,24 +560,35 @@ async function runParentTurn(
 type FixtureSDK = Awaited<ReturnType<typeof loadSDK>>;
 const CHILD_FIXTURE_ID = "child-run-1";
 
-async function openChildFixture(sdk: FixtureSDK, launch: Launch, base: string, waking = false) {
+async function openChildFixture(
+  sdk: FixtureSDK,
+  launch: Launch,
+  base: string,
+  waking = false,
+  prepared?: PreparedChild,
+) {
   const token = waking ? "test-wake" : "test-token";
   const parking = new Parking(base, launch, token, sdk);
   const manager = parking.open();
   assert.equal(parking.saved !== undefined, waking, "expected the native parked snapshot on wake");
   const bound: { api?: ExtensionAPI } = {};
   const runtime = await sdk.createAgentSessionRuntime(
-    childRuntime(sdk, launch, {
-      directory: runDirectory(base, launch.rootId),
-      token,
-      saved: parking.saved,
-      started: (pi) => {
-        bound.api = pi;
+    childRuntime(
+      sdk,
+      launch,
+      {
+        directory: runDirectory(base, launch.rootId),
+        token,
+        saved: parking.saved,
+        started: (pi) => {
+          bound.api = pi;
+        },
+        tool: () => {
+          // Tool execution events are not under test here.
+        },
       },
-      tool: () => {
-        // Tool execution events are not under test here.
-      },
-    }),
+      prepared,
+    ),
     { cwd: launch.cwd, agentDir: launch.agentDir, sessionManager: manager },
   );
   await runtime.session.bindExtensions({ mode: "print" });
@@ -881,6 +897,94 @@ async function runChildScenario(t: TestContext, options: ScenarioOptions) {
 }
 
 nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
+  nodeIt(
+    "refreshes only user packages on an opted-in wake, including prepared continuations",
+    async (t) => {
+      const sdkRoot = packageRoot();
+      const sdk = await loadSDK(sdkRoot);
+      if (!sdk.readWorkingSession) {
+        t.skip("This Pi host keeps children resident");
+        return;
+      }
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "pi-wake-")));
+      t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+      const cwd = path.join(root, "project");
+      const agentDir = path.join(root, "agent");
+      const runDir = runDirectory(root, CHILD_FIXTURE_ID);
+      const retired = path.join(agentDir, "git/github.com/example/retired");
+      const bundle = path.join(root, "bundle");
+      const trace = path.join(root, "git.trace");
+      // Let Pi try to acquire a missing source, but never allow a network transport.
+      t.mock.property(process, "env", {
+        ...process.env,
+        PI_OFFLINE: "0",
+        GIT_ALLOW_PROTOCOL: "file",
+        GIT_TRACE: trace,
+      });
+      for (const dir of [path.join(cwd, ".pi"), runDir, retired, path.join(bundle, "extensions")]) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      const scenario = {
+        context: "fresh",
+        provider: "fork-cache-google-generative-ai",
+        model: "gemini-4-neon",
+        prompt: "FRESH_TURN",
+      } as const;
+      writeFixtureSettings(root, agentDir, sdkRoot, scenario);
+      const settings = path.join(agentDir, "settings.json");
+      const original = sdk.SettingsManager.create(cwd, agentDir).getGlobalSettings();
+      const old = ["git:github.com/example/retired", { source: bundle, extensions: [] }];
+      fs.writeFileSync(settings, JSON.stringify({ ...original, packages: old }));
+      const project = path.join(cwd, ".pi/settings.json");
+      fs.writeFileSync(project, JSON.stringify({ subagents: { refreshPackagesOnWake: true } }));
+      const launch = prepareChildFixture(
+        sdk,
+        { cwd, runDir, agentDir, sdkRoot },
+        scenario,
+        undefined,
+      );
+      withChildEnv(t, launch.owner);
+      const initial = await openChildFixture(sdk, launch, root);
+      assert.deepEqual(initial.runtime.services.settingsManager.getPackages(), old);
+      await initial.runtime.session.prompt(launch.prompt);
+      await initial.runtime.session.waitForIdle();
+      await parkChildFixture(t, initial);
+      const snapshot = () => parkedState(runDir, launch, sdk.readWorkingSession)?.saved;
+      fs.writeFileSync(settings, JSON.stringify({ packages: [bundle] }));
+      const unchanged = await sdk.createAgentSessionServices(
+        childServiceOptions(sdk, launch, snapshot()),
+      );
+      assert.deepEqual(
+        unchanged.settingsManager.getPackages(),
+        old,
+        "project opt-in has no effect",
+      );
+      fs.rmSync(retired, { recursive: true });
+      fs.writeFileSync(
+        path.join(bundle, "extensions/wake.js"),
+        'export default pi => pi.registerCommand("wake-probe", { handler() {} });',
+      );
+      fs.writeFileSync(
+        settings,
+        JSON.stringify({ packages: [bundle], subagents: { refreshPackagesOnWake: true } }),
+      );
+      const prepared = await prepareChildServices(sdk, launch, snapshot());
+      assert.deepEqual(prepared.services.settingsManager.getPackages(), [bundle]);
+      const woke = await openChildFixture(sdk, launch, root, true, prepared);
+      t.after(() => woke.runtime.dispose());
+      const { resourceLoader, settingsManager } = woke.runtime.services;
+      assert.ok(
+        resourceLoader.getExtensions().extensions.some((ext) => ext.commands.has("wake-probe")),
+      );
+      assert.deepEqual(settingsManager.getGlobalSettings().packages, [bundle]);
+      assert.equal(readToolExposureSetting(settingsManager, "exposure_probe"), "deferred");
+      assert.doesNotMatch(
+        fs.existsSync(trace) ? fs.readFileSync(trace, "utf8") : "",
+        /clone .*example\/retired/,
+      );
+    },
+  );
+
   nodeIt("registers the child's request projection as read-only", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ps-child-hooks-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
