@@ -1234,53 +1234,75 @@ async function startSentinel(
 }
 
 nodeDescribe("overseer sentinel checkpoints", () => {
-  nodeIt(
-    "a deferred checkpoint resumes once with the full correction batch in order",
-    async (t) => {
-      const cwd = initGitRepo(t);
-      const native = await createNativeSessionFixture({ cwd, agentDir: path.join(cwd, ".git") });
-      t.after(native.dispose);
-      const { session, faux } = native;
-      if (!reporting(session)) {
-        t.skip("requires background work reporting");
-        return;
-      }
-      const wait = new BackgroundWait(session, path.join(cwd, "waiting.json"));
-      const requests: string[] = [];
-      faux.setResponses([
-        (context) => {
-          requests.push(JSON.stringify(context.messages));
-          return fauxAssistantMessage("Corrected.");
-        },
-      ]);
-      const send = t.mock.method(session, "sendCustomMessage");
-      let pending = true;
-      await wait.settled(() => {
-        if (!pending) {
+  for (const guided of [false, true]) {
+    nodeIt(
+      `a deferred checkpoint admits the full correction batch ${guided ? "before queued guidance" : "in one turn"}`,
+      async (t) => {
+        const cwd = initGitRepo(t);
+        const native = await createNativeSessionFixture({ cwd, agentDir: path.join(cwd, ".git") });
+        t.after(native.dispose);
+        const { session, faux } = native;
+        if (!reporting(session)) {
+          t.skip("requires background work reporting");
           return;
         }
-        pending = false;
-        queueCheckpointCorrections(
-          session,
-          ["First correction", "Second correction"].map((prompt, index) => ({
-            action: "steer",
-            id: `fix-${index}`,
-            prompt,
-            runId: "run-1",
-            createdAt: index,
-          })),
-          wait,
+        const wait = new BackgroundWait(session, path.join(cwd, "waiting.json"));
+        const requests: string[] = [];
+        faux.setResponses(
+          Array.from({ length: 2 }, () => (context) => {
+            requests.push(JSON.stringify(context.messages));
+            return fauxAssistantMessage("Corrected.");
+          }),
         );
-        return Promise.resolve();
-      });
-      assert.deepEqual(
-        send.mock.calls.map(({ arguments: args }) => args[1]?.triggerTurn),
-        [false, true],
-      );
-      assert.equal(requests.length, 1);
-      assert.match(requests[0] ?? "", /First correction.*Second correction/u);
-    },
-  );
+        const delivered: string[] = [];
+        session.subscribe((event) => {
+          if (
+            event.type === "message_start" &&
+            (event.message.role === "user" || event.message.role === "custom")
+          ) {
+            delivered.push(JSON.stringify(event.message.content));
+          }
+        });
+        const send = t.mock.method(session, "sendCustomMessage");
+        let pending = true;
+        await wait.settled(() => {
+          if (!pending) {
+            return;
+          }
+          pending = false;
+          assert.ok(wait.checkpoint);
+          if (guided) {
+            wait.guide("Ordinary guidance");
+          }
+          queueCheckpointCorrections(
+            session,
+            ["First correction", "Second correction"].map((prompt, index) => ({
+              action: "steer",
+              id: `fix-${index}`,
+              prompt,
+              runId: "run-1",
+              createdAt: index,
+            })),
+            wait.checkpoint,
+          );
+          return Promise.resolve();
+        });
+        assert.deepEqual(
+          send.mock.calls.map(({ arguments: args }) => args[1]?.triggerTurn),
+          [false, true],
+        );
+        assert.match(requests[0] ?? "", /First correction.*Second correction/u);
+        assert.equal(delivered.length, guided ? 3 : 2);
+        assert.match(delivered[0] ?? "", /First correction/u);
+        assert.match(delivered[1] ?? "", /Second correction/u);
+        if (guided) {
+          assert.match(delivered[2] ?? "", /Ordinary guidance/u);
+        } else {
+          assert.equal(requests.length, 1);
+        }
+      },
+    );
+  }
 
   nodeIt(
     "detached child shadows cannot pause, change review history or publish checkpoints",

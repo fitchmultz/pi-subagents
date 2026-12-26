@@ -134,7 +134,7 @@ class Actor {
         this.admitGuidance(this.activeLaunch(), command.createdAt);
       },
       queueCorrections: (commands) =>
-        queueCorrections(this.requireActor().session, commands, this.work.wait),
+        queueCorrections(this.requireActor().session, commands, this.work.wait?.checkpoint),
     });
   }
   private activeLaunch(): Launch {
