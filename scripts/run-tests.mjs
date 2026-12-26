@@ -1,16 +1,24 @@
 #!/usr/bin/env node
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
+import {
+  attachChildProcessLifecycle,
+  isChildTreeAlive,
+} from "../src/shared/post-exit-stdio-guard.ts";
 import { resolveFork, sanitizedEnv } from "./fork-host.mjs";
 
 const DEFAULT_TIMEOUT_MS = { unit: 300_000, integration: 1_200_000 };
+// Node's setTimeout clamps larger delays to 1 ms.
+const MAX_TIMEOUT_MS = 2_147_483_647;
 
 function usage() {
   console.log(
-    `Usage: node scripts/run-tests.mjs [unit|integration|all] [options] [test files...]\n\nRuns the local TypeScript test suites through Node's test runner.\n\nModes:\n  unit         Run test/unit/*.test.ts by default\n  integration  Run test/integration/*.test.ts by default\n  all          Run unit, then integration (no explicit files)\n\nOptions:\n  --shard <i/n>      Run integration shard i of n (1-based)\n  --timeout-ms <ms>  Per-suite watchdog timeout in milliseconds\n  --fork             Run unit tests against Fitch Pi instead of the project dependencies\n  --fork-dir <path>  Select a built Fitch Pi checkout or package directory (implies --fork)\n  -h, --help         Show this help\n\nEnvironment:\n  PI_FORK_DIR         Fork directory when --fork-dir is omitted (default: pi --build-info)\n  PI_TEST_TIMEOUT_MS  Per-suite timeout when --timeout-ms is omitted (default: unit 300000, integration 1200000)\n\nExit codes:\n  0  selected suite(s) passed\n  1  tests failed, timed out, or could not start\n  2  invalid arguments`,
+    `Usage: node scripts/run-tests.mjs [unit|integration|all] [options] [test files...]\n\nRuns the local TypeScript test suites through Node's test runner.\n\nModes:\n  unit         Run test/unit/*.test.ts by default\n  integration  Run test/integration/*.test.ts by default\n  all          Run unit, then integration (no explicit files)\n\nOptions:\n  --shard <i/n>      Run integration shard i of n (1-based)\n  --timeout-ms <ms>  Per-suite watchdog in milliseconds, 1 to ${MAX_TIMEOUT_MS}\n  --fork             Run unit tests against Fitch Pi instead of the project dependencies\n  --fork-dir <path>  Select a built Fitch Pi checkout or package directory (implies --fork)\n  -h, --help         Show this help\n\nEnvironment:\n  PI_FORK_DIR         Fork directory when --fork-dir is omitted (default: pi --build-info)\n  PI_TEST_TIMEOUT_MS  Per-suite timeout when --timeout-ms is omitted (default: unit 300000, integration 1200000)\n\nExit codes:\n  0  selected suite(s) passed\n  1  tests failed, timed out, or could not start\n  2  invalid arguments`,
   );
 }
 
@@ -20,10 +28,8 @@ function parsePositiveInteger(/** @type {string} */ value, /** @type {string} */
     process.exit(2);
   }
   const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    console.error(
-      `${source} must be a positive safe integer number of milliseconds, got: ${value}`,
-    );
+  if (parsed <= 0 || parsed > MAX_TIMEOUT_MS) {
+    console.error(`${source} must be between 1 and ${MAX_TIMEOUT_MS} milliseconds, got: ${value}`);
     process.exit(2);
   }
   return parsed;
@@ -131,34 +137,50 @@ function integrationFiles(/** @type {string[]} */ files, /** @type {string | und
 }
 
 /**
- * @param {string} label
- * @param {string[]} files
- * @param {{ timeoutMs: number, hostEnv: NodeJS.ProcessEnv, integration?: boolean }} options
+ * @param {string[]} args
+ * @param {NodeJS.ProcessEnv} hostEnv
+ * @param {number} timeoutMs
  */
-function runNodeTest(label, files, { timeoutMs, hostEnv, integration = false }) {
-  const args = [
-    integration ? join(import.meta.dirname, "run-integration.mjs") : "--test",
-    ...files,
-  ];
-  const startedAt = Date.now();
+async function runSuite(args, hostEnv, timeoutMs) {
+  const env = { ...sanitizedEnv(), ...hostEnv };
+  delete env.PI_CODING_AGENT_DIR;
+  /** @type {NodeJS.Signals | undefined} */
+  let interrupted;
+  /** @type {ReturnType<typeof attachChildProcessLifecycle>} */
+  let lifecycle;
+  const interrupt = (/** @type {NodeJS.Signals} */ signal) => {
+    interrupted ??= signal;
+    lifecycle.terminate();
+  };
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", interrupt);
   const tempRoot = mkdtempSync(
     join(process.platform === "android" ? tmpdir() : "/tmp", "pi-subagents-"),
   );
-  const env = { ...sanitizedEnv(), ...hostEnv };
   env.PI_SUBAGENTS_TEST_SUITE_HOME = tempRoot;
   env.PI_INTERCOM_RUNTIME_DIR = join(tempRoot, "ic");
   env.HOME = tempRoot;
-  delete env.PI_CODING_AGENT_DIR;
-  let result;
+  let timeout;
   try {
-    result = spawnSync(process.execPath, args, {
+    const child = spawn(process.execPath, args, {
       stdio: "inherit",
       env,
-      timeout: timeoutMs,
-      killSignal: "SIGTERM",
+      detached: process.platform !== "win32",
     });
+    lifecycle = attachChildProcessLifecycle(child);
+    timeout = setTimeout(lifecycle.terminate, timeoutMs);
+    await once(child, "close");
+    if (lifecycle.stopping) {
+      // The exit handler already sent SIGKILL to the group. Give the OS one cleanup
+      // window to reap workers, but a zombie under a non-reaping PID 1 may persist.
+      const reaping = AbortSignal.timeout(3000);
+      while (!reaping.aborted && isChildTreeAlive(child)) {
+        await delay(50);
+      }
+    }
+    return { status: child.exitCode, signal: child.signalCode, timedOut: lifecycle.stopping };
   } finally {
-    // Children of a killed runner can still be writing here; cleanup must not hide the timeout report.
+    clearTimeout(timeout);
     try {
       rmSync(tempRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
     } catch (error) {
@@ -166,18 +188,39 @@ function runNodeTest(label, files, { timeoutMs, hostEnv, integration = false }) 
         `Could not remove ${tempRoot}: ${error instanceof Error ? error.message : JSON.stringify(error)}`,
       );
     }
+    process.off("SIGINT", interrupt);
+    process.off("SIGTERM", interrupt);
+    if (interrupted !== undefined) {
+      process.kill(process.pid, interrupted);
+    }
+  }
+}
+
+/**
+ * @param {string} label
+ * @param {string[]} files
+ * @param {{ timeoutMs: number, hostEnv: NodeJS.ProcessEnv, integration?: boolean }} options
+ */
+async function runNodeTest(label, files, { timeoutMs, hostEnv, integration = false }) {
+  const args = [
+    integration ? join(import.meta.dirname, "run-integration.mjs") : "--test",
+    ...files,
+  ];
+  const startedAt = Date.now();
+  let result;
+  try {
+    result = await runSuite(args, hostEnv, timeoutMs);
+  } catch (error) {
+    console.error(
+      `Failed to start ${label}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+    return 1;
   }
   const elapsedMs = Date.now() - startedAt;
-  if (result.error) {
-    if (/** @type {NodeJS.ErrnoException} */ (result.error).code === "ETIMEDOUT") {
-      console.error(`${label} timed out after ${timeoutMs}ms (elapsed ${elapsedMs}ms).`);
-      console.error(`Command: ${process.execPath} ${args.join(" ")}`);
-      console.error(
-        "Set PI_TEST_TIMEOUT_MS or pass --timeout-ms <ms> to adjust the local watchdog.",
-      );
-      return 1;
-    }
-    console.error(`Failed to start ${label}: ${result.error.message}`);
+  if (result.timedOut) {
+    console.error(`${label} timed out after ${timeoutMs}ms (elapsed ${elapsedMs}ms).`);
+    console.error(`Command: ${process.execPath} ${args.join(" ")}`);
+    console.error("Set PI_TEST_TIMEOUT_MS or pass --timeout-ms <ms> to adjust the local watchdog.");
     return 1;
   }
   if (result.signal !== null) {
@@ -234,15 +277,15 @@ const integration = () =>
 let status;
 switch (mode) {
   case "unit":
-    status = unit();
+    status = await unit();
     break;
   case "integration":
-    status = integration();
+    status = await integration();
     break;
   case "all":
-    status = unit();
+    status = await unit();
     if (status === 0) {
-      status = integration();
+      status = await integration();
     }
     break;
 }
