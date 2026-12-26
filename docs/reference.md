@@ -137,6 +137,11 @@ actions reset only the affected child or the runs on the returned `list` page.
 The timer stops when no children remain or the main detaches. Reattaching starts
 fresh deadlines for unfinished children. No polling or separate timer is needed.
 
+For running children, check-ins and `agent_runs inspect` show the current activity
+and its duration when available, such as `thinking 1m 12s` or `tool: bash 45s`.
+Inspection also shows the last turn's age and up to three recent tool outcomes.
+The `Output file:` line appears once the file exists or the run has a result.
+
 Only a main may delegate. Children cannot bypass the restriction through a hidden
 tool or programmatic invocation of `delegate` or `agent_runs`.
 Main Antigravity (`agy`) sessions receive `delegate` and `agent_runs` alongside

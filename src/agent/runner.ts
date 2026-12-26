@@ -15,6 +15,7 @@ import { ownIdentity, shells, signalProcess } from "./process.ts";
 import { ParentCheck } from "./parent-check.ts";
 import { errorText, loadHostAI, selectWorkerSDK, type WorkerSDK } from "./host.ts";
 import { Parking, type ParkOutcome, type Runtime } from "./parking.ts";
+import { trackRunActivity } from "./activity.ts";
 import { UsageIndex } from "./usage.ts";
 import { initializeCwd, selectCwd } from "./cwd.ts";
 import { childRuntime, type PreparedChild } from "./child-runtime.ts";
@@ -242,16 +243,18 @@ class Actor {
       this.errors.push(errorText(failure));
     }
   }
-  /** The refusal that must end an admitted run before its prompt, or undefined to start it. */
-  private runRefusal(launch: Launch): string | undefined {
+  private preparePrompt(session: AgentSession, launch: Launch): void {
     if (launch.provider !== this.initial.provider || launch.model !== this.initial.model) {
-      return "Continuation model snapshot changed unexpectedly.";
+      throw new Error("Continuation model snapshot changed unexpectedly.");
     }
     // Stop was admitted while this run was only scheduled; no prompt follows a stop.
     if (this.stopping) {
-      return "Stopped before the run started; no prompt was submitted.";
+      throw new Error("Stopped before the run started; no prompt was submitted.");
     }
-    return undefined;
+    applyPersistentMode(session, launch.persistent === true);
+    if (launch.persistent !== true && session.thinkingLevel !== launch.thinking) {
+      session.setThinkingLevel(launch.thinking);
+    }
   }
   /** Pi has reserved our prompt but has not rendered directory context yet. */
   private async beforeUserStart(pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
@@ -327,12 +330,6 @@ class Actor {
       }
     }
   }
-  private applyLaunchReasoning(session: AgentSession, launch: Launch): void {
-    applyPersistentMode(session, launch.persistent === true);
-    if (launch.persistent !== true && session.thinkingLevel !== launch.thinking) {
-      session.setThinkingLevel(launch.thinking);
-    }
-  }
   private async executeRun(launch: Launch, actor: LiveActor): Promise<void> {
     const { session, context } = actor;
     const work = this.work;
@@ -345,6 +342,7 @@ class Actor {
     // that settles before the delegated prompt starts.
     let boundary = journalBoundary();
     let telemetry: ReturnType<UsageIndex["watch"]> | undefined;
+    const tracking = new DisposableStack();
     const onSettled = () => {
       if (work.baseline === undefined && work.finalizing !== true) {
         boundary = journalBoundary();
@@ -353,11 +351,7 @@ class Actor {
     const nativeTurn = observeNativeTurn(session, onSettled, () => telemetry?.refresh());
     try {
       try {
-        const refusal = this.runRefusal(launch);
-        if (refusal !== undefined) {
-          throw new Error(refusal);
-        }
-        this.applyLaunchReasoning(session, launch);
+        this.preparePrompt(session, launch);
         await this.submitPrompt(actor, launch, nativeTurn, () => {
           work.baseline = boundary;
           try {
@@ -366,6 +360,8 @@ class Actor {
               throw new Error("Pi did not confirm the delegated checkout before starting.");
             }
             telemetry = this.accounting.watch(this.base, launch, work.baseline);
+            tracking.defer(telemetry.close);
+            tracking.defer(trackRunActivity(this.base, launch, session).close);
             if (launch.persistent === true) {
               renewExhaustedDeadline(session);
             }
@@ -397,13 +393,13 @@ class Actor {
         stopping: this.stopping,
         error: work.error,
       });
-      telemetry?.close();
+      tracking.dispose();
       telemetry = undefined;
       const changedFiles = await this.sentinel.changedFiles(context.pi, context.ctx);
       this.publishRunResult(settled, changedFiles);
     } finally {
       nativeTurn.close();
-      telemetry?.close();
+      tracking.dispose();
       this.work = { kind: "idle" };
       actor.observation.working(false);
     }

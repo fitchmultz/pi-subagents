@@ -11,10 +11,17 @@ import { actorKey } from "../../src/agent/actor-spawn.ts";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import agents from "../../src/agent/index.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
-import { enqueue, ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
+import {
+  enqueue,
+  ownerDirectory,
+  runDirectory,
+  savedLaunch,
+  write,
+} from "../../src/agent/storage.ts";
+import { renderInspection } from "../../src/agent/view.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { record, records, text } from "../support/assertions.ts";
+import { record, records, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
 async function main(t: TestContext, ids: string[]) {
@@ -364,6 +371,19 @@ nodeTest(
       since: "launch",
     });
     faux.setResponses([fauxAssistantMessage("Checked."), fauxAssistantMessage("Checked again.")]);
+    for (const id of ["new", "wait", "review"]) {
+      write(path.join(base, id, "activity.json"), {
+        phase: "writing",
+        since: Date.now(),
+        tools: [],
+        recentTools: [],
+      });
+    }
+    for (const id of ["wait", "review"]) {
+      const inspection = renderInspection(base, savedLaunch(base, id, owner));
+      assert.equal(record(record(inspection.details).activity).phase, "writing");
+      assert.doesNotMatch(textAt(inspection.content), /Activity:/u);
+    }
     t.mock.timers.tick(179_999);
     assert.deepEqual(types(), []);
     t.mock.timers.tick(1);
@@ -394,9 +414,20 @@ nodeTest(
     );
     await session.waitForIdle();
     assert.equal(faux.state.callCount, 1);
-    t.mock.timers.tick(180_000);
+    t.mock.timers.tick(108_000);
+    write(path.join(base, "code", "activity.json"), {
+      phase: "thinking",
+      since: Date.now(),
+      tools: [],
+      recentTools: [],
+    });
+    t.mock.timers.tick(72_000);
     await session.waitForIdle();
     assert.deepEqual(types(), ["agent-watchdog", "agent-watchdog"]);
+    assert.match(
+      text(send.mock.calls[1]?.arguments[0].content),
+      /code "test code".*thinking 1m 12s/u,
+    );
     assert.equal(faux.state.callCount, 2);
   },
 );

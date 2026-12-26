@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- Show live child activity in `agent_runs inspect` and three-minute check-ins. Inspection hides the output path until the file exists or the run has a result.
 - Clean up stale observation sockets when Intercom starts, even if the killed child is never resumed.
 - Keep the last visible Intercom reply when a native assistant finishes with empty or invisible text. Pinned replies still page the original entry.
 - Wait for a child's background work before Overseer's final review, including when work ends without another model turn.

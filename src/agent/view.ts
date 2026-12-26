@@ -3,6 +3,7 @@ import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { previewText } from "../pi-intercom/message-format.ts";
 import { readOutputPage } from "../shared/output-page.ts";
+import { activitySummary, readRunActivity } from "./activity.ts";
 import { actor, alive, observeAlive, type ActorIdentity } from "./process.ts";
 import { localActorAlive } from "./actor-spawn.ts";
 import {
@@ -12,6 +13,7 @@ import {
   type JudgeCheckpoint,
   type Launch,
   type Result,
+  type RunActivity,
   type RunTelemetry,
   type Waiting,
 } from "./contracts.ts";
@@ -100,6 +102,7 @@ interface RunSummary {
 
 interface RunView extends Omit<RunSummary, "result"> {
   result?: Result | undefined;
+  activity?: RunActivity | undefined;
   judgeCheckpoints?: JudgeCheckpoint[] | undefined;
   output: ReturnType<typeof readOutputPage> | undefined;
 }
@@ -156,7 +159,12 @@ function receiptResult(result: Result | undefined) {
   };
 }
 
-type ProcessState = "running" | "idle (warm-resident)" | "stopping" | "exited";
+const processSummary = {
+  running: "process live",
+  "idle (warm-resident)": "idle (warm-resident)",
+  stopping: "process stopping",
+  exited: "process not observed live",
+};
 
 function conversationSettled(
   base: string,
@@ -183,7 +191,7 @@ function processState(options: {
   readonly live: boolean;
   readonly stopping: boolean;
   readonly loaded?: ReadonlyMap<string, Launch> | undefined;
-}): ProcessState {
+}): keyof typeof processSummary {
   if (!options.live) {
     return "exited";
   }
@@ -236,9 +244,6 @@ function boundedHeader(header: string): string {
 }
 
 function outputView(file: string, input: InspectRange, header: string) {
-  if (!fs.existsSync(file)) {
-    return;
-  }
   // Reserve a separator and the final range line (run IDs are at most 128 ASCII bytes).
   const budget = INSPECT_MAX_BYTES - Buffer.byteLength(header) - 512;
   const length = Math.min(input.length ?? 32768, budget);
@@ -739,31 +744,23 @@ function escalationLines(escalation: Escalation | undefined): string[] {
       ];
 }
 
-function processSummaryText(state: ProcessState): string {
-  switch (state) {
-    case "running":
-      return "process live";
-    case "idle (warm-resident)":
-      return "idle (warm-resident)";
-    case "stopping":
-      return "process stopping";
-    case "exited":
-      return "process not observed live";
-  }
+function activityText({ activity, waiting, escalation }: RunView): string {
+  return activity && !waiting && !escalation ? `Activity: ${activitySummary(activity)}.` : "";
 }
 
-function inspectionHeader(details: RunView, sectionLines: readonly string[]): string {
+function inspectionHeader(details: RunView, lines: readonly string[], hasOutput: boolean): string {
   const guidance = details.guidance
     .map((command) => `  ${command.id}: ${command.state} at ${utc(command.at)}`)
     .join("\n");
   return [
-    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummaryText(details.process.state)}.`,
+    `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummary[details.process.state]}.`,
     details.status === "interrupted" &&
       "Interrupted: the child exited before saving a result. Check actual work and the native journal before continuing; nothing is replayed automatically.",
     ...escalationLines(details.escalation),
     identityText(details),
     details.telemetry === undefined ? "" : `Usage: ${telemetryText(details.telemetry)}.`,
-    ...sectionLines,
+    activityText(details),
+    ...lines,
     ...waitingLines(details.waiting),
     receiptText(details),
     exitText(details),
@@ -775,7 +772,7 @@ function inspectionHeader(details: RunView, sectionLines: readonly string[]): st
       "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
     details.result?.error ?? "",
     `Native journal: ${details.sessionFile}`,
-    `Output file: ${details.outputFile}`,
+    (details.result !== undefined || hasOutput) && `Output file: ${details.outputFile}`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -839,13 +836,15 @@ export function renderInspection(
     ...view,
     output: undefined,
     telemetry: runTelemetry(base, launch, view.result),
+    activity: readRunActivity(base, launch, view.status),
     ...(judge.checkpoints !== undefined ? { judgeCheckpoints: judge.checkpoints } : {}),
   };
-  const continuation = (input.offset ?? 0) > 0;
+  const hasOutput = fs.existsSync(details.outputFile);
+  const continuation = hasOutput && (input.offset ?? 0) > 0;
   const header = boundedHeader(
-    continuation ? continuationHeader(details) : inspectionHeader(details, judge.lines),
+    continuation ? continuationHeader(details) : inspectionHeader(details, judge.lines, hasOutput),
   );
-  details.output = outputView(details.outputFile, input, header);
+  details.output = hasOutput ? outputView(details.outputFile, input, header) : undefined;
   const text =
     (continuation ? continuationHeader(details) : header) +
     outputText(details.id, details.output, input.endOffset);
