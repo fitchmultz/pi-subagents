@@ -7,7 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Launch, Waiting } from "./contracts.ts";
 import type { WorkerSDK } from "./host.ts";
-import type { DeferredCheckpoint } from "./overseer-pause.ts";
+import { steerTogether, type DeferredCheckpoint } from "./overseer-pause.ts";
 import { actor, observeAlive } from "./process.ts";
 import { completionReceipts } from "./receipts.ts";
 import type * as RunState from "./run-state.ts";
@@ -157,7 +157,7 @@ export class BackgroundWait {
    */
   guide(prompt: string): void {
     if (this.checkpoint) {
-      this.checkpoint.guidance.push(prompt);
+      this.checkpoint.push({ role: "user", content: prompt, timestamp: Date.now() });
       return;
     }
     this.track(
@@ -172,24 +172,18 @@ export class BackgroundWait {
     this.record([]);
     this.pause.raise();
   }
-  /** Only the last correction starts a turn. Earlier guidance must not race its admission. */
-  private async resume({ corrections, guidance }: DeferredCheckpoint): Promise<void> {
-    const last = corrections.pop();
-    for (const message of corrections) {
-      if (this.phase !== "waiting") {
-        return;
-      }
-      await this.session.sendCustomMessage(message, { triggerTurn: false });
-    }
+  private resume([first, ...rest]: DeferredCheckpoint): void {
     this.checkpoint = undefined;
-    if (this.phase !== "waiting") {
+    if (this.phase !== "waiting" || !first) {
       return;
     }
-    if (last) {
-      this.track(this.session.sendCustomMessage(last, { triggerTurn: true }));
-    }
-    for (const prompt of guidance) {
-      this.guide(prompt);
+    // Pi journals the initiating message first, then drains steering before the first request.
+    // Stage the entire tail synchronously so one turn receives the batch in admission order.
+    steerTogether(this.session, rest);
+    if (first.role === "user") {
+      this.guide(first.content);
+    } else {
+      this.track(this.session.sendCustomMessage(first, { triggerTurn: true }));
     }
   }
   /** Stop ends the wait; the stopping owner cancels the work and aborts the session. */
@@ -206,13 +200,13 @@ export class BackgroundWait {
           await this.pause.sleep(POLL_MS);
         }
         this.record([]);
-        this.checkpoint = { corrections: [], guidance: [] };
+        this.checkpoint = [];
         const review = this.phase === "waiting" ? reviewDeferred() : undefined;
         if (!review) {
           return;
         }
         await review;
-        await this.resume(this.checkpoint);
+        this.resume(this.checkpoint);
         // A parent correction can start a turn that owns more background work.
       }
     } finally {

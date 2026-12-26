@@ -1236,7 +1236,7 @@ async function startSentinel(
 nodeDescribe("overseer sentinel checkpoints", () => {
   for (const guided of [false, true]) {
     nodeIt(
-      `a deferred checkpoint admits the full correction batch ${guided ? "before queued guidance" : "in one turn"}`,
+      `a deferred checkpoint admits the full correction batch ${guided ? "between earlier and later guidance" : "in one turn"}`,
       async (t) => {
         const cwd = initGitRepo(t);
         const native = await createNativeSessionFixture({ cwd, agentDir: path.join(cwd, ".git") });
@@ -1263,7 +1263,6 @@ nodeDescribe("overseer sentinel checkpoints", () => {
             delivered.push(JSON.stringify(event.message.content));
           }
         });
-        const send = t.mock.method(session, "sendCustomMessage");
         let pending = true;
         await wait.settled(() => {
           if (!pending) {
@@ -1272,7 +1271,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
           pending = false;
           assert.ok(wait.checkpoint);
           if (guided) {
-            wait.guide("Ordinary guidance");
+            wait.guide("Earlier guidance");
           }
           queueCheckpointCorrections(
             session,
@@ -1285,21 +1284,18 @@ nodeDescribe("overseer sentinel checkpoints", () => {
             })),
             wait.checkpoint,
           );
+          if (guided) {
+            wait.guide("Later guidance");
+          }
           return Promise.resolve();
         });
-        assert.deepEqual(
-          send.mock.calls.map(({ arguments: args }) => args[1]?.triggerTurn),
-          [false, true],
-        );
-        assert.match(requests[0] ?? "", /First correction.*Second correction/u);
-        assert.equal(delivered.length, guided ? 3 : 2);
-        assert.match(delivered[0] ?? "", /First correction/u);
-        assert.match(delivered[1] ?? "", /Second correction/u);
-        if (guided) {
-          assert.match(delivered[2] ?? "", /Ordinary guidance/u);
-        } else {
-          assert.equal(requests.length, 1);
-        }
+        const expected = guided
+          ? ["Earlier guidance", "First correction", "Second correction", "Later guidance"]
+          : ["First correction", "Second correction"];
+        const markers = /(?:Earlier|Later) guidance|(?:First|Second) correction/gu;
+        assert.deepEqual(delivered.join("\n").match(markers), expected);
+        assert.equal(requests.length, 1);
+        assert.deepEqual(requests[0]?.match(markers), expected);
       },
     );
   }

@@ -270,7 +270,12 @@ export default function fixture(pi: ExtensionAPI): void {
       if (text.includes("PROMOTE_SKEPTIC_WRITE")) {
         return timerEdit(text.includes("START_JOB"));
       }
-      if (text.includes("FIX_INTERVAL_TO_60S")) {
+      const lastReply = context.messages.findLastIndex((message) => message.role === "assistant");
+      const inputs = context.messages.slice(lastReply + 1);
+      if (
+        inputs.some((message) => JSON.stringify(message.content).includes("FIX_INTERVAL_TO_60S"))
+      ) {
+        writeFileAtomic.sync(`${skepticLog}.worker`, JSON.stringify(context.messages));
         return fauxAssistantMessage([
           fauxToolCall("write", {
             path: "src/timer.ts",

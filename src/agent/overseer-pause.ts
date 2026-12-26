@@ -113,17 +113,16 @@ export function formatCheckpointCorrection(prompt: string): string {
   return `Parent agent checkpoint correction:\n${prompt}`;
 }
 
-export interface DeferredCheckpoint {
-  readonly corrections: Parameters<AgentSession["sendCustomMessage"]>[0][];
-  readonly guidance: string[];
-}
+export type DeferredCheckpoint = (
+  | Extract<AgentSession["messages"][number], { role: "custom" }>
+  | { role: "user"; content: string; timestamp: number }
+)[];
 
 export function queueCorrections(
   session: AgentSession,
   commands: readonly SteerCommand[],
   checkpoint?: DeferredCheckpoint,
 ): void {
-  const { agent } = session;
   const messages = commands.map(({ id, prompt }) => ({
     role: "custom" as const,
     customType: OVERSEER_CORRECTION,
@@ -133,9 +132,14 @@ export function queueCorrections(
     timestamp: Date.now(),
   }));
   if (checkpoint && session.isIdle) {
-    checkpoint.corrections.push(...messages);
+    checkpoint.push(...messages);
     return;
   }
+  steerTogether(session, messages);
+}
+
+export function steerTogether(session: AgentSession, messages: DeferredCheckpoint): void {
+  const { agent } = session;
   const last = messages.at(-1);
   const mode = agent.steeringMode;
   if (mode !== "all" && last !== undefined) {
