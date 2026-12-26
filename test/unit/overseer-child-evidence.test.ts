@@ -286,14 +286,37 @@ nodeTest(
 
 nodeTest("two edited callers retain distinct contracts from the same local header", async (t) => {
   const { repo, put, commit, snapshot, options } = repository(t);
+  const headers =
+    ["stdio", "math", "stdbool", "stdint", "string", "time", "stddef", "limits"]
+      .map((name) => `#include <${name}.h>\n`)
+      .join("") + '#include "api.h"\n';
   const source = (args: string) => {
-    put("app.c", `#include "api.h"\nvoid run(void) { upload(${args}); }\n`);
-    put("sync.c", `#include "api.h"\nvoid sync(void) { download(${args}); }\n`);
+    put(
+      "app.c",
+      `${headers}void run(void *data, size_t length) { upload(${args}); openQueue(${args}); startTask(${args}); }\n`,
+    );
+    put(
+      "sync.c",
+      `${headers}void sync(void *data, size_t length) { download(${args}, 0, 1, 2, 0, 0, 500); }\n`,
+    );
   };
   source("data, length");
   put(
     "api.h",
-    "void upload(void *data, size_t length);\nvoid unrelated(void);\nvoid download(void *data, size_t length);\n",
+    `void upload(void *data, size_t length);
+void unrelated(void);
+void openQueue(void *data, size_t length);
+void startTask(void *data, size_t length);
+void download(
+    void *data,
+    size_t length,
+    int priority,
+    int maxRetries,
+    int backoff,
+    int flags,
+    int mode,
+    int deadlineMilliseconds);
+`,
   );
   commit();
   const before = await snapshot();
@@ -306,8 +329,11 @@ nodeTest("two edited callers retain distinct contracts from the same local heade
     t.signal,
   );
   assert.match(context ?? "", /"api\.h"[\s\S]*void upload\(void \*data, size_t length\);/u);
-  assert.match(context ?? "", /void download\(void \*data, size_t length\);/u);
+  assert.match(context ?? "", /void openQueue\(void \*data, size_t length\);/u);
+  assert.match(context ?? "", /void startTask\(void \*data, size_t length\);/u);
+  assert.match(context ?? "", /void download\([\s\S]*int deadlineMilliseconds\);/u);
   assert.doesNotMatch(context ?? "", /unrelated/u);
+  assert.match(context ?? "", /enclosingContext:/u);
 });
 
 nodeTest(
