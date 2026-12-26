@@ -772,6 +772,7 @@ records remain readable and are never replaced by a competing exclusive writer.
 
 No package update implicitly grants deployment, publication, a global model/auth
 change, or permission to restart a live bridge. Cross-device Pi messaging uses SSH. The optional authenticated HTTPS bridge and companion migration are for remote Grok messaging.
+Use the [Intercom activation CLI](intercom-bridge.md#check-or-activate-an-installed-build) to check the live broker and bridge without restarting them or to explicitly activate an installed build.
 [Rejected bridge wakes](intercom-bridge.md#rejected-wake-requests) remain available as unread mail. A successful bridge policy reload re-arms held receivers and parked notifications.
 
 ## Overseer mode

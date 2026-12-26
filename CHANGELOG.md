@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Check the live Intercom broker and macOS bridge against the installed Git build with `node dist/pi-intercom/activate.js --check --json`. Omit `--check` to activate the build. (PIF-450)
+
 ## 0.52.192 - 2026-12-26
 
 <!-- npm-release:unreleased:start -->

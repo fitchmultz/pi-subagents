@@ -4,7 +4,7 @@ import {
   brokerPackageBuild,
   brokerPackageVersion,
   isBrokerVersion,
-  parseBrokerBuild,
+  parseBrokerStatus,
   shouldUpgrade,
   type BrokerBuild,
 } from "./version.ts";
@@ -47,22 +47,16 @@ function brokerNeedsUpgrade(live: BrokerBuild, explicit = false): boolean {
   return shouldUpgrade(live, candidate, explicit);
 }
 
-/** Keep broker.pid readable by older Linux clients. Probe only for explicit upgrades,
- * and never attribute a different socket owner's build to the PID we observed. */
-async function upgradeTarget(owner: LiveOwner, explicit = false): Promise<LiveOwner> {
-  if (!explicit || brokerNeedsUpgrade(owner)) {
-    return owner;
-  }
+/** Query the live socket without creating a runtime directory or acquiring a spawn claim. */
+export async function readBrokerStatus(timeout = 1000): Promise<BrokerBuild & { pid: number }> {
   const path = getBrokerSocketPath();
   if (!isOwnedBrokerSocket(path)) {
     throw new Error("Broker socket changed before the status check.");
   }
   const socket = net.connect(path);
   try {
-    return await new Promise<LiveOwner>((resolve, reject) => {
-      socket.setTimeout(1000, () =>
-        reject(new Error("Broker status timed out. Retry the upgrade.")),
-      );
+    return await new Promise<BrokerBuild & { pid: number }>((resolve, reject) => {
+      socket.setTimeout(timeout, () => reject(new Error("Broker status timed out.")));
       socket.once("connect", () => writeMessage(socket, { type: "broker_status" }));
       socket.once("error", reject);
       // Legacy brokers log the unknown request locally and close without a reply.
@@ -77,20 +71,30 @@ async function upgradeTarget(owner: LiveOwner, explicit = false): Promise<LiveOw
         "data",
         createMessageReader((msg) => {
           const build =
-            isRecord(msg) && msg.type === "broker_status" && msg.pid === owner.pid
-              ? parseBrokerBuild(msg)
-              : undefined;
-          if (build?.version !== owner.version) {
-            reject(new Error("Broker status does not match the observed owner."));
+            isRecord(msg) && msg.type === "broker_status" ? parseBrokerStatus(msg) : undefined;
+          if (!build) {
+            reject(new Error("Invalid Intercom broker status."));
             return;
           }
-          resolve({ ...owner, ...build });
+          resolve(build);
         }, reject),
       );
     });
   } finally {
     socket.destroy();
   }
+}
+
+/** Never attribute a different socket owner's build to the PID we observed. */
+async function upgradeTarget(owner: LiveOwner, explicit = false): Promise<LiveOwner> {
+  if (!explicit || brokerNeedsUpgrade(owner)) {
+    return owner;
+  }
+  const build = await readBrokerStatus();
+  if (build.pid !== owner.pid || build.version !== owner.version) {
+    throw new Error("Broker status does not match the observed owner.");
+  }
+  return { ...owner, ...build };
 }
 
 /** Recheck the socket and the native birth while the replacement owns the spawn claim. */
