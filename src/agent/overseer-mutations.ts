@@ -691,7 +691,16 @@ export class ParentEdits {
       ctx.signal ?? new AbortController().signal,
     );
     if (snapshot.tree !== undefined) {
-      this.calls.set(event.toolCallId, mutationStart(cwd, snapshot, event));
+      const start = mutationStart(cwd, snapshot, event);
+      this.calls.set(event.toolCallId, start);
+      // A child can reach a checkpoint before this call returns. Announce
+      // sharing now; only the result can establish a specific file version.
+      if (snapshot.topLevel !== undefined) {
+        this.publisher.publish(this.base, undefined, {
+          top: snapshot.topLevel,
+          observed: start.started,
+        });
+      }
     }
   }
 

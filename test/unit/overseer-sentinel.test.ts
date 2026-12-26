@@ -2959,17 +2959,17 @@ async function parentCheckout(t: TestContext) {
   return { ...child, parentRunner: runner, beginParent };
 }
 
-nodeIt("shared checkout scopes an opaque parent generator between child calls", async (t) => {
+nodeIt("shared checkout scopes a child during an opaque parent generator", async (t) => {
   const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
   const prompts = captureReviewPrompts(context);
   await run({ command: "git status --short" });
   const generate = await beginParent(
     `node -e 'require("node:fs").writeFileSync("output.txt", "generated\\n".repeat(500))'`,
   );
-  await generate();
   assert.equal(fs.readFileSync(path.join(repo, "output.txt"), "utf8"), "generated\n".repeat(500));
   await run({ command: "printf 'child edit\\n' > child.txt" });
   assert.equal(prompts.length, 0);
+  await generate();
   await settle();
   assert.equal(prompts.length, 1);
   assert.match(prompts[0] ?? "", /\+child edit/u);
