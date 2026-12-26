@@ -157,10 +157,11 @@ nodeTest("the declaration gate checks handwritten declarations with skipLibCheck
   assert.match(String(run.stderr), /contract\.d\.ts\(1,\d+\): error TS2304/);
 });
 
-nodeTest("a real failed assertion reaches the repository test command", (t) => {
+nodeTest("the unit command starts long files first and reports failed assertions", (t) => {
   const root = project(t);
   for (const file of [
     "scripts/run-tests.mjs",
+    "scripts/run-suite.mjs",
     "scripts/fork-host.mjs",
     "src/shared/post-exit-stdio-guard.ts",
     "src/shared/linux-process.ts",
@@ -172,9 +173,13 @@ nodeTest("a real failed assertion reaches the repository test command", (t) => {
   const source =
     'import assert from "node:assert/strict";\nimport { test as nodeTest } from "node:test";\nnodeTest("assertion control", () => { assert.equal(1, 1); });\n';
   writeFileSync(file, source);
+  writeFileSync(
+    join(root, "test/unit/overseer-sentinel.test.ts"),
+    'import { test } from "node:test";\ntest(`long file on worker ${process.env.NODE_TEST_WORKER_ID}`, () => {});\n',
+  );
   let run = npm(root, "test:unit");
   assert.equal(run.status, 0, String(run.stdout) + String(run.stderr));
-  assert.match(String(run.stdout), /assertion control/);
+  assert.match(String(run.stdout), /long file on worker 1\b[\s\S]*assertion control/);
   assert.doesNotMatch(String(run.stderr), /skipping running files/);
   writeFileSync(file, source.replace("assert.equal(1, 1)", "assert.equal(1, 2)"));
   run = npm(root, "test:unit");

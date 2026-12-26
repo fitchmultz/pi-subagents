@@ -98,6 +98,7 @@ function testFiles(/** @type {string} */ dir, /** @type {string[]} */ files) {
 
 // Approximate relative costs. Discovery, not this list, determines suite membership.
 const priorities = new Map([
+  ["overseer-sentinel", 190],
   ["single-agent-runtime-journals", 45],
   ["single-agent-control", 40],
   ["single-agent-runtime-death", 35],
@@ -113,9 +114,10 @@ const priorities = new Map([
   ["pi-intercom-runtime", 10],
 ]);
 const weight = (/** @type {string} */ file) => priorities.get(basename(file, ".test.ts")) ?? 3;
+const longestFirst = (/** @type {string} */ a, /** @type {string} */ b) => weight(b) - weight(a);
 
 function integrationFiles(/** @type {string[]} */ files, /** @type {string | undefined} */ shard) {
-  const ordered = testFiles("test/integration", files).sort((a, b) => weight(b) - weight(a));
+  const ordered = testFiles("test/integration", files).sort(longestFirst);
   if (shard === undefined) {
     return ordered;
   }
@@ -198,14 +200,10 @@ async function runSuite(args, hostEnv, timeoutMs) {
 
 /**
  * @param {string} label
- * @param {string[]} files
- * @param {{ timeoutMs: number, hostEnv: NodeJS.ProcessEnv, integration?: boolean }} options
+ * @param {string[]} args
+ * @param {{ timeoutMs: number, hostEnv: NodeJS.ProcessEnv }} options
  */
-async function runNodeTest(label, files, { timeoutMs, hostEnv, integration = false }) {
-  const args = [
-    integration ? join(import.meta.dirname, "run-integration.mjs") : "--test",
-    ...files,
-  ];
+async function runNodeTest(label, args, { timeoutMs, hostEnv }) {
   const startedAt = Date.now();
   let result;
   try {
@@ -262,17 +260,23 @@ const timeout = values["timeout-ms"];
 const timeoutMs =
   timeout === undefined ? initialTimeout() : parsePositiveInteger(timeout, "--timeout-ms");
 const hostEnv = useFork ? forkTestEnv(values["fork-dir"]) : {};
+const runner = join(import.meta.dirname, "run-suite.mjs");
+// Explicit unit selections keep Node's CLI glob expansion and missing-file diagnostics.
+const unitRunner = files.length > 0 ? ["--test"] : [runner, "unit"];
 const unit = () =>
-  runNodeTest("unit tests", testFiles("test/unit", files), {
+  runNodeTest("unit tests", [...unitRunner, ...testFiles("test/unit", files).sort(longestFirst)], {
     timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.unit,
     hostEnv,
   });
 const integration = () =>
-  runNodeTest("integration tests", integrationFiles(files, values.shard), {
-    timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.integration,
-    hostEnv,
-    integration: true,
-  });
+  runNodeTest(
+    "integration tests",
+    [runner, "integration", ...integrationFiles(files, values.shard)],
+    {
+      timeoutMs: timeoutMs ?? DEFAULT_TIMEOUT_MS.integration,
+      hostEnv,
+    },
+  );
 
 let status;
 switch (mode) {
