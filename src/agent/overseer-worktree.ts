@@ -2,19 +2,18 @@ import { execFile } from "node:child_process";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import type { ToolCallEvent, ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
-import { isRecord } from "../shared/unknown.ts";
 import {
+  CheckoutWrites,
+  completedJob,
   EditPublisher,
   hasParentEdits,
   mutates,
   mutationPaths,
   mutationStart,
-  onlyLiteralOutputs,
   sharesWorktree,
-  shellTargets,
   siblingEdits,
+  startedJob,
   type MutationStart,
-  type ShellWindow,
 } from "./overseer-mutations.ts";
 import { launchSchema, type Launch, type Escalation } from "./contracts.ts";
 import { recordPhase } from "./timing.ts";
@@ -154,19 +153,11 @@ async function switchedHistory(
   );
 }
 
-class Checkout {
-  readonly ownFiles = new Set<string>();
-  readonly shellFiles = new Set<string>();
-  readonly shellWindows = new Map<string, ShellWindow>();
-  background: MutationStart | undefined;
-  inspected = false;
-  editPending = false;
-  unattributed = false;
+class Checkout extends CheckoutWrites {
   snapshot: TreeSnapshot;
   lastReadable: TreeSnapshot;
   seen: TreeSnapshot;
   acknowledged = false;
-  touched = false;
   rejectedTree: string | undefined = undefined;
   acknowledgedUnreadable: { readonly key: string; readonly final: boolean } | undefined;
   turnsSinceAttempt = 0;
@@ -184,6 +175,7 @@ class Checkout {
   since: "entry" | "base";
   readonly top: string;
   constructor(cwd: string, snapshot: TreeSnapshot, entry = snapshot, resetBase = false) {
+    super();
     this.snapshot = snapshot;
     this.lastReadable = snapshot;
     this.top = snapshot.topLevel ?? cwd;
@@ -215,19 +207,7 @@ class Checkout {
     resetBase: boolean,
   ): Checkout {
     const replacement = new Checkout(cwd, next, entry, resetBase);
-    replacement.touched = this.touched;
-    replacement.unattributed = this.unattributed;
-    replacement.inspected = this.inspected;
-    replacement.background = this.background;
-    for (const [file, window] of this.shellWindows) {
-      replacement.shellWindows.set(file, window);
-    }
-    for (const file of this.ownFiles) {
-      replacement.ownFiles.add(file);
-    }
-    for (const file of this.shellFiles) {
-      replacement.shellFiles.add(file);
-    }
+    replacement.inheritWrites(this);
     if (next.tree === this.rejectedTree) {
       replacement.rejectedTree = this.rejectedTree;
     }
@@ -475,10 +455,7 @@ function reviewScope(review: WorktreeReview, foreign: ReadonlySet<string>) {
   const { checkout, full, focus } = review;
   const confirmed = [...checkout.ownFiles];
   const inferred = [...checkout.shellFiles].filter((file) => !foreign.has(file));
-  if (
-    checkout.unattributed ||
-    (!checkout.inspected && confirmed.length + checkout.shellFiles.size === 0)
-  ) {
+  if (checkout.unattributed) {
     // Without a reliable shell baseline keep every change except verified sibling versions.
     const files = new Set([...full.files, ...focus.files]);
     return { paths: [...files].filter((file) => !foreign.has(file)), scope: "unscoped" as const };
@@ -556,16 +533,10 @@ export class ReviewWorktrees {
     if (snapshot.tree !== undefined) {
       checkout.editPending = false;
     }
-    if (checkout.background !== undefined && checkout.background.snapshot.tree !== snapshot.tree) {
-      await this.attributeEdits(checkout, checkout.background, snapshot, {
-        signal,
-        observed: Date.now(),
-      });
-      checkout.background = { ...checkout.background, snapshot };
-    }
+    await this.refreshJobs(checkout, snapshot, signal);
     if (this.run) {
-      if (snapshot.topLevel !== undefined && previous === undefined) {
-        this.publisher.entered(this.run.launch, snapshot.topLevel);
+      if (previous === undefined) {
+        this.publisher.entered(this.run.launch, checkout.top);
       }
       this.publisher.publish(this.run.base, this.run.launch.id);
     }
@@ -590,10 +561,31 @@ export class ReviewWorktrees {
     return selected.checkout;
   }
 
-  async beginMutation(event: ToolCallEvent, cwd: string): Promise<void> {
-    if (!mutates(event.toolName, event.input)) {
-      return;
+  private async refreshJobs(
+    checkout: Checkout,
+    snapshot: TreeSnapshot,
+    signal: AbortSignal,
+  ): Promise<void> {
+    for (const [id, start] of checkout.jobs) {
+      if (start.snapshot.tree !== snapshot.tree) {
+        await this.attributeEdits(checkout, start, snapshot, { signal, observed: Date.now() });
+        checkout.jobs.set(id, { ...start, snapshot });
+      }
     }
+  }
+
+  async completed(ids: readonly string[]): Promise<void> {
+    for (const [key, checkout] of this.checkouts) {
+      if (ids.some((id) => checkout.jobs.has(id))) {
+        const current = await this.capture(checkout.top, key);
+        for (const id of ids) {
+          current.checkout.jobs.delete(id);
+        }
+      }
+    }
+  }
+
+  async beginMutation(event: ToolCallEvent, cwd: string): Promise<void> {
     await this.enter(cwd);
     const active = this.active;
     const previous = active === undefined ? undefined : this.checkouts.get(active.key);
@@ -607,6 +599,11 @@ export class ReviewWorktrees {
   }
 
   async markActiveTouched(event: ToolResultEvent): Promise<boolean> {
+    const completed = completedJob(event);
+    if (completed !== undefined) {
+      await this.completed([completed]);
+      return false;
+    }
     const active = this.active;
     const call = this.calls.get(event.toolCallId);
     this.calls.delete(event.toolCallId);
@@ -617,8 +614,19 @@ export class ReviewWorktrees {
     if (!checkout) {
       return false;
     }
-    checkout.inspected = true;
     const start = call ?? { cwd: active.cwd, snapshot: checkout.snapshot, started: 0 };
+    return this.finishMutation({ event, checkout, start });
+  }
+
+  private async finishMutation({
+    event,
+    checkout,
+    start,
+  }: {
+    event: ToolResultEvent;
+    checkout: Checkout;
+    start: MutationStart;
+  }): Promise<boolean> {
     const paths = mutationPaths(event, start);
     if (paths?.length === 0) {
       return false;
@@ -630,13 +638,9 @@ export class ReviewWorktrees {
       this.signal,
       paths === undefined ? start.snapshot : undefined,
     );
-    if (
-      event.toolName === "background_command" &&
-      !event.isError &&
-      !(isRecord(event.details) && typeof event.details.finishedAt === "string")
-    ) {
-      checkout.touched = true;
-      checkout.background ??= { ...start, snapshot };
+    const id = startedJob(event);
+    if (id !== undefined) {
+      checkout.addJob(id, { ...start, snapshot });
     }
     const changed = await this.attributeEdits(checkout, start, snapshot, {
       observed,
@@ -663,73 +667,20 @@ export class ReviewWorktrees {
       excerptLimit: 0,
       ...(paths === undefined ? {} : { paths }),
     });
-    if (delta.unreadable) {
-      checkout.unattributed = true;
-      checkout.touched = true;
-      return true;
-    }
-    if (delta.files.length === 0) {
-      return false;
-    }
-    if (paths !== undefined) {
-      for (const file of delta.files) {
-        checkout.shellFiles.delete(file);
-        checkout.shellWindows.delete(file);
-        checkout.ownFiles.add(file);
-      }
-      checkout.editPending = true;
-      checkout.touched = true;
-      this.publisher.record(snapshot, delta.files, { observed });
-      return true;
-    }
-    const targets = await shellTargets(start, snapshot, signal);
-    return this.attributeShellEdits(
-      { checkout, snapshot, top: checkout.top },
-      onlyLiteralOutputs(start.command)
-        ? delta.files.filter((file) => targets.has(file))
-        : delta.files,
-      { started: start.started, observed, targets },
-      signal,
-    );
-  }
-
-  private async attributeShellEdits(
-    selection: Selection,
-    files: readonly string[],
-    window: ShellWindow & { targets: ReadonlySet<string> },
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    const { checkout, snapshot } = selection;
-    for (const file of files) {
-      if (!checkout.ownFiles.has(file)) {
-        checkout.shellFiles.add(file);
-        checkout.shellWindows.set(file, {
-          started: window.started,
-          observed: window.observed,
-          targeted: window.targets.has(file),
-        });
-      }
-    }
-    let edits = files;
-    if (this.run) {
+    let peers;
+    if (this.run && paths === undefined && delta.files.length > 0) {
       const { base, launch } = this.run;
       const { ids } = siblings(base, launch, checkout);
-      const foreign = await siblingEdits(base, ids, selection, signal);
-      edits = files.filter((file) => !foreign.has(file));
-      for (const file of files) {
-        if (foreign.has(file)) {
-          checkout.shellFiles.delete(file);
-          checkout.shellWindows.delete(file);
-        }
-      }
+      peers = { base, ids };
     }
-    this.publisher.record(
-      snapshot,
-      edits.filter((file) => window.targets.has(file)),
-      { observed: window.observed },
-    );
-    checkout.touched ||= edits.length > 0;
-    return edits.length > 0;
+    return checkout.attribute(delta, snapshot, {
+      observed,
+      paths,
+      signal,
+      peers,
+      start,
+      publisher: this.publisher,
+    });
   }
 
   /** A directory change may be reported by both tool_result and the outer result. */

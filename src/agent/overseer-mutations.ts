@@ -14,6 +14,7 @@ import {
   captureSnapshot,
   diffSnapshots,
   safeRealpath,
+  type TreeDelta,
   type TreeSnapshot,
 } from "./overseer-diff.ts";
 import { list, read, runDirectory, write } from "./storage.ts";
@@ -23,7 +24,7 @@ const EDIT_TOOLS = new Set(["edit", "write", "replace_text", "write_files", "app
 const READ_COMMANDS = new Set(["pwd", "cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgrep"]);
 
 function inspection([head = "", ...args]: readonly string[]): boolean {
-  const name = path.posix.basename(head);
+  const name = head;
   if (READ_COMMANDS.has(name)) {
     return true;
   }
@@ -94,7 +95,7 @@ function editedPaths({ input, details, toolName, isError }: ToolResultEvent): st
   );
 }
 
-export function relativeToTop(top: string, target: string): string | undefined {
+function relativeToTop(top: string, target: string): string | undefined {
   const rel = path.relative(top, target);
   return rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)
     ? undefined
@@ -135,6 +136,30 @@ export function mutationPaths(event: ToolResultEvent, start: MutationStart): str
   });
 }
 
+export function completedJob(event: ToolResultEvent): string | undefined {
+  const details = event.details;
+  return event.toolName === "background_command" &&
+    isRecord(details) &&
+    typeof details.id === "string" &&
+    typeof details.finishedAt === "string"
+    ? details.id
+    : undefined;
+}
+
+export function startedJob(event: ToolResultEvent): string | undefined {
+  if (
+    event.toolName !== "background_command" ||
+    event.input.action !== "start" ||
+    event.isError ||
+    completedJob(event) !== undefined
+  ) {
+    return;
+  }
+  return isRecord(event.details) && typeof event.details.id === "string"
+    ? event.details.id
+    : event.toolCallId;
+}
+
 const editsFile = (base: string, id?: string) =>
   path.join(id === undefined ? base : runDirectory(base, id), "review-edits.json");
 const editsSchema = obj({
@@ -146,7 +171,6 @@ const editsSchema = obj({
       file: str(),
       tree: str({ pattern: "^[a-f0-9]{40,64}$" }),
       observed: opt(num()),
-      started: opt(num()),
     }),
   ),
 });
@@ -179,7 +203,7 @@ export function sharesWorktree(
   );
 }
 
-export interface ShellWindow {
+interface ShellWindow {
   readonly started: number;
   readonly observed: number;
   readonly targeted?: boolean;
@@ -197,11 +221,7 @@ export class EditPublisher {
     }
   }
 
-  record(
-    snapshot: TreeSnapshot,
-    files: readonly string[],
-    when: { observed: number; started?: number },
-  ): void {
+  record(snapshot: TreeSnapshot, files: readonly string[], when: { observed: number }): void {
     const { tree, topLevel: top } = snapshot;
     if (top === undefined || tree === undefined) {
       return;
@@ -242,7 +262,7 @@ function independentEdit(edit: ReviewEdit, own: ShellWindow | undefined): boolea
   if (edit.observed === undefined || edit.observed < own.started) {
     return false;
   }
-  return edit.started === undefined && (own.targeted !== true || edit.observed > own.observed);
+  return own.targeted !== true || edit.observed > own.observed;
 }
 
 type Selection = {
@@ -300,6 +320,112 @@ export async function siblingEdits(
     }
   }
   return matches;
+}
+
+interface Observation {
+  readonly start: MutationStart;
+  readonly observed: number;
+  readonly paths?: readonly string[] | undefined;
+  readonly signal: AbortSignal;
+  readonly publisher: EditPublisher;
+  readonly peers: { base: string; ids: string[] } | undefined;
+}
+
+export class CheckoutWrites {
+  readonly ownFiles = new Set<string>();
+  readonly shellFiles = new Set<string>();
+  readonly shellWindows = new Map<string, ShellWindow>();
+  readonly jobs = new Map<string, MutationStart>();
+  editPending = false;
+  unattributed = false;
+  touched = false;
+
+  addJob(id: string, start: MutationStart): void {
+    this.touched = true;
+    this.jobs.set(id, start);
+  }
+
+  inheritWrites(previous: CheckoutWrites): void {
+    this.touched = previous.touched;
+    this.unattributed = previous.unattributed;
+    for (const [id, job] of previous.jobs) {
+      this.jobs.set(id, job);
+    }
+    for (const [file, window] of previous.shellWindows) {
+      this.shellFiles.add(file);
+      this.shellWindows.set(file, window);
+    }
+    for (const file of previous.ownFiles) {
+      this.ownFiles.add(file);
+    }
+  }
+
+  async attribute(
+    delta: TreeDelta,
+    snapshot: TreeSnapshot,
+    options: Observation,
+  ): Promise<boolean> {
+    if (delta.unreadable) {
+      this.unattributed = true;
+      this.touched = true;
+      return true;
+    }
+    if (delta.files.length === 0) {
+      return false;
+    }
+    if (options.paths === undefined) {
+      return this.attributeShellEdits(delta.files, snapshot, options);
+    }
+    for (const file of delta.files) {
+      this.shellFiles.delete(file);
+      this.shellWindows.delete(file);
+      this.ownFiles.add(file);
+    }
+    this.editPending = true;
+    this.touched = true;
+    options.publisher.record(snapshot, delta.files, { observed: options.observed });
+    return true;
+  }
+
+  private async attributeShellEdits(
+    files: readonly string[],
+    snapshot: TreeSnapshot,
+    { start, observed, signal, peers, publisher }: Observation,
+  ): Promise<boolean> {
+    const targets = await shellTargets(start, snapshot, signal);
+    const writes = onlyLiteralOutputs(start.command)
+      ? files.filter((file) => targets.has(file))
+      : files;
+    for (const file of writes) {
+      if (!this.ownFiles.has(file)) {
+        this.shellFiles.add(file);
+        this.shellWindows.set(file, {
+          started: start.started,
+          observed,
+          targeted: targets.has(file),
+        });
+      }
+    }
+    const selection = { checkout: this, snapshot, top: snapshot.topLevel ?? start.cwd };
+    const foreign =
+      peers === undefined
+        ? new Set<string>()
+        : await siblingEdits(peers.base, peers.ids, selection, signal);
+    for (const file of writes) {
+      if (foreign.has(file)) {
+        this.shellFiles.delete(file);
+        this.shellWindows.delete(file);
+      }
+    }
+    const edits = writes.filter((file) => !foreign.has(file));
+    publisher.record(
+      snapshot,
+      edits.filter((file) => targets.has(file)),
+      { observed },
+    );
+    this.touched ||= edits.length > 0;
+    return edits.length > 0;
+  }
 }
 
 // A changed path and a literal output operand are stronger evidence than the
@@ -367,7 +493,7 @@ function writerOperands(name: string | undefined, args: string[]): string[] {
   }
 }
 
-export async function shellTargets(
+async function shellTargets(
   start: MutationStart,
   after: TreeSnapshot,
   signal: AbortSignal,
@@ -392,8 +518,8 @@ export async function shellTargets(
   return targets;
 }
 
-export function onlyLiteralOutputs(command?: string): boolean {
-  if (!command || !command.includes(">") || /[*?]/u.test(command)) {
+function onlyLiteralOutputs(command?: string): boolean {
+  if (command === undefined || !command.includes(">") || /[*?]/u.test(command)) {
     return false;
   }
   const commands = parseSimpleCommands(command);
@@ -453,9 +579,6 @@ export class ParentEdits {
   }
 
   async begin(event: ToolCallEvent, pi: ExtensionAPI, ctx: ExtensionContext): Promise<void> {
-    if (!mutates(event.toolName, event.input)) {
-      return;
-    }
     const { resolveParentActionCwd } = await import("./overseer-parent-evidence.ts");
     const cwd = resolveParentActionCwd(pi, ctx, event);
     if (cwd === undefined || !sharedCheckout(this.base, cwd)) {
@@ -495,9 +618,6 @@ export class ParentEdits {
         delta.files.filter((file) => targets.has(file)),
         { observed },
       );
-      if (targets.size === 0) {
-        this.publisher.record(after, delta.files, { started: start.started, observed });
-      }
       this.publisher.publish(this.base);
     }
   }
@@ -505,26 +625,23 @@ export class ParentEdits {
   async result(event: ToolResultEvent, ctx: ExtensionContext): Promise<void> {
     const start = this.calls.get(event.toolCallId);
     this.calls.delete(event.toolCallId);
-    if (
-      event.toolName === "background_command" &&
-      isRecord(event.details) &&
-      typeof event.details.id === "string"
-    ) {
-      if (start && !event.isError && event.details.finishedAt === undefined) {
-        this.jobs.set(event.details.id, start);
-      } else if (typeof event.details.finishedAt === "string") {
-        await this.completed([event.details.id], ctx);
-      }
+    const completed = completedJob(event);
+    if (completed !== undefined) {
+      await this.completed([completed], ctx);
     }
     if (start) {
+      const id = startedJob(event);
+      if (id !== undefined) {
+        this.jobs.set(id, start);
+      }
       await this.finish(start, ctx, mutationPaths(event, start));
     }
   }
 
-  async completed(ids: readonly unknown[], ctx: ExtensionContext): Promise<void> {
+  async completed(ids: readonly string[], ctx: ExtensionContext): Promise<void> {
     for (const id of ids) {
-      const start = typeof id === "string" ? this.jobs.get(id) : undefined;
-      if (typeof id === "string" && start !== undefined) {
+      const start = this.jobs.get(id);
+      if (start !== undefined) {
         this.jobs.delete(id);
         await this.finish(start, ctx);
       }

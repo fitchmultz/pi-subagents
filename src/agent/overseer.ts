@@ -35,7 +35,7 @@ import {
 } from "./overseer-owner-context.ts";
 import { fitStandingRuleSections } from "./overseer-parent-prompt-budget.ts";
 import type { ParentRun } from "./overseer-parent-evidence.ts";
-import type { ParentEdits } from "./overseer-mutations.ts";
+import { registerParentEdits } from "./overseer-edit-hooks.ts";
 import { ownerDirectory, read, write } from "./storage.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 
@@ -772,14 +772,13 @@ export class OverseerController {
   }
 
   register(): void {
-    let edits: ParentEdits | undefined;
+    registerParentEdits(this.pi, () => (this.state.enabled ? this.attachedBase?.() : undefined));
     this.pi.registerFlag("overseer", {
       description: "Start with overseer mode enabled",
       type: "boolean",
       default: false,
     });
     this.pi.on("session_start", (event, ctx) => {
-      edits = undefined;
       this.promptRules = () => [];
       return this.sync(ctx, event);
     });
@@ -817,39 +816,18 @@ export class OverseerController {
     });
     // Pi emits turn_start, message_end and tool_result before the corresponding
     // journal append. Refresh from the admitted branch before the next request or at turn end.
-    this.pi.on("message_end", ({ message }, ctx) => {
-      if (
-        message.role === "custom" &&
-        message.customType === "background-command-complete" &&
-        isRecord(message.details) &&
-        Array.isArray(message.details.jobIds)
-      ) {
-        return edits?.completed(message.details.jobIds, ctx);
-      }
+    this.pi.on("message_end", ({ message }) => {
       if (
         message.role === "user" ||
         (message.role === "custom" && message.customType === STEERED_QUESTION_REPLY)
       ) {
         this.contextPending = true;
       }
-      return;
     });
-    this.pi.on("tool_call", async (event, ctx) => {
-      const base = this.state.enabled ? this.attachedBase?.() : undefined;
-      if (base === undefined) {
-        return;
-      }
-      if (edits?.base !== base) {
-        const { ParentEdits } = await import("./overseer-mutations.ts");
-        edits = new ParentEdits(base);
-      }
-      await edits.begin(event, this.pi, ctx);
-    });
-    this.pi.on("tool_result", (event, ctx) => {
+    this.pi.on("tool_result", (event) => {
       if (event.toolName === "ask_question" && !event.isError) {
         this.contextPending = true;
       }
-      return edits?.result(event, ctx);
     });
     // Read the admitted journal, not the request transcript, after conversation transforms.
     turnEvents(this.pi).on("context_with_system", (_event, ctx) => this.flushContext(ctx), {
