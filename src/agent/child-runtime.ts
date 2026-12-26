@@ -364,6 +364,25 @@ interface ChildHooks {
   readonly sentinel?: OverseerSentinel | undefined;
 }
 
+/** Pi restores both the individual layers and the effective settings from the in-memory copy. */
+function setUserPackages(
+  saved: WorkingState,
+  packages: WorkingState["settings"]["packages"],
+): void {
+  const { global, project, overrides } = saved.settingsLayers;
+  const layers = [global];
+  if (project.packages === undefined && overrides?.packages === undefined) {
+    layers.push(saved.settings);
+  }
+  for (const layer of layers) {
+    if (packages === undefined) {
+      delete layer.packages;
+    } else {
+      layer.packages = packages;
+    }
+  }
+}
+
 /** Both admission and the actual worker load the target project's providers this way. */
 export function childServiceOptions(
   sdk: WorkerSDK,
@@ -373,6 +392,15 @@ export function childServiceOptions(
   resourceLoaderOptions: { extensionFactories: InlineExtension[] };
 } {
   const { cwd, agentDir } = launch;
+  const settingsManager = sdk.SettingsManager.create(cwd, agentDir, {
+    projectTrusted: launch.trusted,
+  });
+  if (saved) {
+    const current = settingsManager.getGlobalSettings();
+    if (recordAt(current, "subagents")?.refreshPackagesOnWake === true) {
+      setUserPackages(saved, current.packages);
+    }
+  }
   const jobs = backgroundCommands(sdk);
   const cwdExtension = changeWorkingDirExtension(sdk);
   const extensionFactories: InlineExtension[] = [
@@ -395,7 +423,7 @@ export function childServiceOptions(
     ...(saved ? { workingSession: saved } : {}),
     cwd,
     agentDir,
-    settingsManager: sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: launch.trusted }),
+    settingsManager,
     resourceLoaderOptions: { additionalExtensionPaths: [launch.entry], extensionFactories },
   };
 }
@@ -419,6 +447,7 @@ export async function prepareChildServices(
 ): Promise<PreparedChild> {
   const started = performance.now();
   const options = childServiceOptions(sdk, target, saved);
+  const user = saved?.settingsLayers.global;
   let beforeUserStart: ChildHooks["beforeUserStart"];
   let bind: ((pi: ExtensionAPI) => void) | undefined;
   const guardedTools: GuardedTools = {};
@@ -479,6 +508,10 @@ export async function prepareChildServices(
   return {
     services,
     bind(launch, hooks): GuardedTools {
+      // A prepared continuation calls Parking.open on a separate, verified copy.
+      if (hooks.saved && user && hooks.saved.settingsLayers.global !== user) {
+        setUserPackages(hooks.saved, user.packages);
+      }
       beforeUserStart = hooks.beforeUserStart;
       bind = (pi) => {
         guard(pi, {

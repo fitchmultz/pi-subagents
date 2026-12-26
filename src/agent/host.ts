@@ -94,6 +94,8 @@ export function shutdownMode(event: { readonly reason: string }): ShutdownMode {
   return "release";
 }
 
+type Settings = ReturnType<SDK.SettingsManager["getGlobalSettings"]>;
+
 /** Fork-only exact native working state; official Pi lacks it, so its children stay resident. */
 interface LocalWorkingState {
   readonly header: { readonly id: string };
@@ -101,6 +103,8 @@ interface LocalWorkingState {
   readonly sessionFile?: string;
   readonly leafId: string | null;
   readonly entries: readonly SDK.SessionEntry[];
+  readonly settings: Settings;
+  readonly settingsLayers: { global: Settings; project: Settings; overrides?: Settings };
 }
 type NativeWorkingState = typeof SDK extends { readWorkingSession: (file: string) => infer S }
   ? S
