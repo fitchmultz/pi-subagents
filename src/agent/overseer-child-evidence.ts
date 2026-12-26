@@ -214,9 +214,10 @@ async function* contractWindows(
     if (!blob) {
       continue;
     }
-    for (const index of contractLines(blob.lines, new Set(symbols))) {
-      yield `${JSON.stringify(path)} line ${index + 1}:\n${contractExcerpt(blob.lines, index)}`;
-    }
+    yield contractLines(blob.lines, new Set(symbols)).map(
+      (index) =>
+        `${JSON.stringify(path)} line ${index + 1}:\n${contractExcerpt(blob.lines, index)}`,
+    );
   }
 }
 
@@ -270,10 +271,11 @@ export async function childReviewContext(
     const section = sections.get(label);
     const addition = section === undefined ? `\n${label}:\n${row}` : `\n${row}`;
     if (addition.length > remaining) {
-      return;
+      return false;
     }
     remaining -= addition.length;
     sections.set(label, (section ?? "") + addition);
+    return true;
   };
   for (const row of fileStats) {
     add("fileStats", row);
@@ -282,12 +284,24 @@ export async function childReviewContext(
     add("siblingAssignments (scope hints, not proof of authorship)", row);
   }
   // Alternate windows so a large header can't crowd out the child's enclosing code.
-  for await (const contract of contracts) {
-    const window = enclosingContext.shift();
-    if (window !== undefined) {
-      add("enclosingContext", window);
+  const addContracts = (rows: Iterable<string>) => {
+    let overflow = false;
+    for (const contract of rows) {
+      const window = enclosingContext.shift();
+      if (window !== undefined) {
+        add("enclosingContext", window);
+      }
+      if (!add("referencedContracts", contract)) {
+        overflow = true;
+      }
     }
-    add("referencedContracts", contract);
+    return !overflow;
+  };
+  // Smaller declarations in this blob may still fit. Don't fetch another one.
+  for await (const rows of contracts) {
+    if (!addContracts(rows)) {
+      break;
+    }
   }
   for (const window of enclosingContext) {
     add("enclosingContext", window);
