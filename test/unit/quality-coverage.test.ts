@@ -159,8 +159,13 @@ nodeTest("the declaration gate checks handwritten declarations with skipLibCheck
 
 nodeTest("a real failed assertion reaches the repository test command", (t) => {
   const root = project(t);
-  for (const script of ["run-tests.mjs", "fork-host.mjs"]) {
-    writeFileSync(join(root, "scripts", script), readFileSync(join(repository, "scripts", script)));
+  for (const file of [
+    "scripts/run-tests.mjs",
+    "scripts/fork-host.mjs",
+    "src/shared/post-exit-stdio-guard.ts",
+    "src/shared/linux-process.ts",
+  ]) {
+    writeFileSync(join(root, file), readFileSync(join(repository, file)));
   }
   mkdirSync(join(root, "test/unit"), { recursive: true });
   const file = join(root, "test/unit/fixture.test.ts");
