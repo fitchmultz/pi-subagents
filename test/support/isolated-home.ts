@@ -1,4 +1,4 @@
-import { mkdtempSync } from "node:fs";
+import { mkdtempDisposableSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -16,7 +16,11 @@ if (suiteRoot === undefined) {
     }
   }
 }
-const root = mkdtempSync(join(suiteRoot ?? tmpdir(), "pi-subagents-"));
+const home = mkdtempDisposableSync(join(suiteRoot ?? tmpdir(), "pi-subagents-"));
+if (suiteRoot === undefined) {
+  process.once("exit", () => home.remove());
+}
+const root = home.path;
 process.env.PI_SUBAGENTS_TEST_SUITE_HOME = root;
 process.env.HOME = root;
 process.env.PI_INTERCOM_RUNTIME_DIR =

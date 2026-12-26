@@ -847,7 +847,8 @@ peers (`agy-<conversationId>`) and receive `intercom`, `delegate`, and
   `agentapi send-message` to wake idle `agy` sessions and steer active ones at
   the next tool boundary. Heads-ups do not pause the child. The wake file is
   owned by the shell session, not the MCP server, so MCP restarts leave live
-  wake credentials intact. Without wake
+  wake credentials intact. At startup, the MCP server removes orphaned wake
+  files from previous system boots. Without wake
   credentials, messages and child notifications queue for hook delivery on the
   session's next turn boundary, with durable receipts under the owner directory
   preventing duplicate delivery across scans and MCP reconnects.

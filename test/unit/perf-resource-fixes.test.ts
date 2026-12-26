@@ -571,6 +571,45 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
     },
   );
 
+  nodeIt("prunes pre-boot wake files only without a live owner", (t) => {
+    fs.mkdirSync(agyWakeDir(), { recursive: true, mode: 0o700 });
+    const expired = agyWakeFilePath("prior-boot");
+    const current = agyWakeFilePath("current-boot");
+    const indexed = agyWakeFilePath("indexed-live");
+    const liveIndex = agyConversationIndexPath("indexed-live");
+    const byPid = agyWakeFilePath("pid-live");
+    const link = agyWakeFilePath("linked-wake");
+    const unrelated = path.join(agyWakeDir(), ".env");
+    t.after(() => {
+      for (const file of [expired, current, indexed, liveIndex, byPid, link, unrelated]) {
+        fs.rmSync(file, { force: true });
+      }
+    });
+    for (const file of [expired, current, indexed, unrelated]) {
+      fs.writeFileSync(file, "no PID\n", { mode: 0o600 });
+    }
+    fs.mkdirSync(agyStateDir(), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(liveIndex, JSON.stringify({ lsPid: process.pid, mcpPid: process.pid }), {
+      mode: 0o600,
+    });
+    fs.writeFileSync(byPid, `ANTIGRAVITY_LS_PID=${process.pid}\n`, { mode: 0o600 });
+    fs.symlinkSync(unrelated, link);
+    fs.utimesSync(current, 1, 1);
+    pruneStaleAgyFiles();
+    assert.equal(fs.existsSync(current), true, "current inode with preserved old mtime");
+
+    // Move boot past the real filesystem timestamps, then refresh just one wake file.
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() + (os.uptime() + 60) * 1000 });
+    fs.utimesSync(current, new Date(), new Date());
+    pruneStaleAgyFiles();
+    assert.equal(fs.existsSync(expired), false);
+    assert.equal(fs.existsSync(current), true);
+    assert.equal(fs.existsSync(byPid), true, "a live PID takes precedence over inferred age");
+    assert.equal(fs.existsSync(indexed), true, "a live language server takes precedence");
+    assert.equal(fs.lstatSync(link).isSymbolicLink(), true);
+    assert.equal(fs.existsSync(unrelated), true);
+  });
+
   nodeIt("AgyBridgeHub retires non-active peers when they become idle on Stop", async (t) => {
     const lsPid = 900000 + (process.pid % 10000);
     const hub = new AgyBridgeHub(lsPid);

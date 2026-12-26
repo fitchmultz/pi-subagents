@@ -1,5 +1,5 @@
 import * as fs from "node:fs";
-import { homedir } from "node:os";
+import { homedir, uptime } from "node:os";
 import { join } from "node:path";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { agyControlSocketPath, preparePrivateSocketPath } from "../broker/paths.ts";
@@ -251,10 +251,12 @@ function parseConvIndexPids(
   return { lsPid: parsed.lsPid, mcpPid: parsed.mcpPid };
 }
 
+type WakeOwner = "live" | { deadIndexMtimeMs: number };
+
 function maybePruneConversationIndex(
   dir: string,
   name: string,
-): readonly [string, number] | undefined {
+): readonly [string, WakeOwner] | undefined {
   if (!name.startsWith("conv-") || !name.endsWith(".json")) {
     return undefined;
   }
@@ -270,62 +272,92 @@ function maybePruneConversationIndex(
       return undefined;
     }
     const deadLs = isPidDead(pids.lsPid);
-    if (!deadLs && !isPidDead(pids.mcpPid)) {
-      return undefined;
+    if (deadLs || isPidDead(pids.mcpPid)) {
+      fs.rmSync(filePath, { force: true });
     }
-    fs.rmSync(filePath, { force: true });
-    return deadLs ? [conversationId, stat.mtimeMs] : undefined;
+    return [conversationId, deadLs ? { deadIndexMtimeMs: stat.mtimeMs } : "live"];
   } catch {
     return undefined;
   }
 }
 
-function pruneStaleConversationIndices(): Map<string, number> {
-  const deadLsMtimes = new Map<string, number>();
+function pruneStaleConversationIndices(): Map<string, WakeOwner> {
+  const owners = new Map<string, WakeOwner>();
   const dir = agyStateDir();
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
   } catch {
-    return deadLsMtimes;
+    return owners;
   }
   for (const entry of entries) {
-    const pruned = maybePruneConversationIndex(dir, entry.name);
-    if (pruned !== undefined) {
-      deadLsMtimes.set(pruned[0], pruned[1]);
+    const owner = maybePruneConversationIndex(dir, entry.name);
+    if (owner !== undefined) {
+      owners.set(...owner);
     }
   }
-  return deadLsMtimes;
+  return owners;
+}
+
+function bootLowerBoundMs(): number | undefined {
+  try {
+    const now = Date.now();
+    const seconds = uptime();
+    // Some platforms report only whole seconds. Leave the uncertain boot second alone.
+    return seconds > 0 ? now - (seconds + 1) * 1000 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isStaleWakeFile(
+  filePath: string,
+  owner: WakeOwner | undefined,
+  bootMs: number | undefined,
+): boolean {
+  const stat = fs.lstatSync(filePath);
+  const pid = parseWakeFilePid(fs.readFileSync(filePath, "utf8"));
+  if (pid !== undefined && isPidDead(pid)) {
+    return true;
+  }
+  if (owner === "live") {
+    return false;
+  }
+  if (owner !== undefined && stat.mtimeMs <= owner.deadIndexMtimeMs + 1000) {
+    return true;
+  }
+  // A copied file can preserve an old mtime. Only infer expiry without a live PID.
+  return pid === undefined && bootMs !== undefined && Math.max(stat.mtimeMs, stat.ctimeMs) < bootMs;
 }
 
 function maybePruneWakeEnvFile(
   dir: string,
   name: string,
-  deadLsMtimes: ReadonlyMap<string, number>,
+  owners: ReadonlyMap<string, WakeOwner>,
+  bootMs: number | undefined,
 ): void {
   if (!name.endsWith(".env")) {
     return;
   }
   const conversationId = name.slice(0, -".env".length);
   const filePath = join(dir, name);
-  if (!isValidConversationId(conversationId) || !isOwnedRegularFile(filePath)) {
+  if (!isValidConversationId(conversationId)) {
+    return;
+  }
+  const owned = captureEndpointIdentity(filePath);
+  if (!owned || !isOwnedRegularFile(filePath)) {
     return;
   }
   try {
-    const stat = fs.lstatSync(filePath);
-    const pid = parseWakeFilePid(fs.readFileSync(filePath, "utf8"));
-    const deadConvMtime = deadLsMtimes.get(conversationId);
-    const deadByPid = pid !== undefined && isPidDead(pid);
-    const deadByConv = deadConvMtime !== undefined && stat.mtimeMs <= deadConvMtime + 1000;
-    if (deadByPid || deadByConv) {
-      fs.rmSync(filePath, { force: true });
+    if (isStaleWakeFile(filePath, owners.get(conversationId), bootMs)) {
+      removeOwnedEndpoint(owned);
     }
   } catch {
     // Ignore racing or unreadable wake files during best-effort pruning.
   }
 }
 
-function pruneStaleWakeEnvFiles(deadLsMtimes: ReadonlyMap<string, number>): void {
+function pruneStaleWakeEnvFiles(owners: ReadonlyMap<string, WakeOwner>): void {
   const dir = agyWakeDir();
   let entries: fs.Dirent[];
   try {
@@ -333,13 +365,13 @@ function pruneStaleWakeEnvFiles(deadLsMtimes: ReadonlyMap<string, number>): void
   } catch {
     return;
   }
+  const bootMs = bootLowerBoundMs();
   for (const entry of entries) {
-    maybePruneWakeEnvFile(dir, entry.name, deadLsMtimes);
+    maybePruneWakeEnvFile(dir, entry.name, owners, bootMs);
   }
 }
 
-/** Prunes stale dead-PID `agy/conv-*.json` and `agy-wake/*.env` files from prior crashed runs. */
+/** Prunes dead-PID conversation and wake files, plus wake files from previous boots. */
 export function pruneStaleAgyFiles(): void {
-  const deadLsMtimes = pruneStaleConversationIndices();
-  pruneStaleWakeEnvFiles(deadLsMtimes);
+  pruneStaleWakeEnvFiles(pruneStaleConversationIndices());
 }

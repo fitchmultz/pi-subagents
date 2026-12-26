@@ -74,6 +74,8 @@ function startSmoke(
         HOME: join(root, "home"),
         TMPDIR: join(root, "tmp"),
         PATH: `${bin}:${dirname(process.execPath)}:/usr/bin:/bin`,
+        // Keep even --keep-temp runs inside the disposable controller tree.
+        PI_REAL_SMOKE_TEST_ROOT: root,
         PI_REAL_SMOKE_AUTH_AGENT_DIR: auth,
         PI_REAL_SMOKE_MODEL: "fixture/smoke",
         PI_OFFLINE: "1",
@@ -230,9 +232,11 @@ nodeTest(
               // startSmoke supplies only dummy auth, fixed prompts, and the credential-free CLI double.
               `fixture must reach detached launch, not merely fail startup (controller exit ${String(completion.code)}).\nController output:\n${output}`,
             );
-            smokeRoot = text(
+            const installedRoot = text(
               record(parseJson(readFileSync(join(root, "install.json"), "utf8"))).root,
             );
+            assert.equal(dirname(installedRoot), root, "the test must own the kept smoke tree");
+            smokeRoot = installedRoot;
             const copiedAuth = join(smokeRoot, "pi-agent", "auth.json");
             const copiedModels = join(smokeRoot, "pi-agent", "models.json");
             const ready = record(parseJson(readFileSync(join(root, "parent-ready"), "utf8")));
