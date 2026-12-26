@@ -46,24 +46,20 @@ async function freeze(flags: Flags, dir: string) {
     throw new Error("Extraction requires --spec and --journal");
   }
   const destination = privateDir(dir, flags["allow-repo-dir"]);
+  const item = await extract(json(flags.spec), {
+    journal: flags.journal,
+    cutoff: cutoff(flags, ""),
+    ownerCutoff: cutoff(flags, "owner-"),
+    ownerJournal: flags["owner-journal"],
+    watcherJobs: flags["watcher-job"] ?? [],
+    watcherLogs: flags["watcher-log"] ?? [],
+    repo: flags.repo,
+    from: flags.from,
+    to: flags.to,
+    focusFrom: flags["focus-from"],
+    escalation: flags.escalation,
+  });
   using tmp = scratch();
-  const item = await extract(
-    json(flags.spec),
-    {
-      journal: flags.journal,
-      cutoff: cutoff(flags, ""),
-      ownerCutoff: cutoff(flags, "owner-"),
-      ownerJournal: flags["owner-journal"],
-      watcherJobs: flags["watcher-job"] ?? [],
-      watcherLogs: flags["watcher-log"] ?? [],
-      repo: flags.repo,
-      from: flags.from,
-      to: flags.to,
-      focusFrom: flags["focus-from"],
-      escalation: flags.escalation,
-    },
-    tmp.path,
-  );
   await prepare(item, tmp.path);
   saveCase(destination, item);
   console.log("Frozen one verified case.");

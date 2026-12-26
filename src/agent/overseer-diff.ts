@@ -13,27 +13,18 @@ import {
   unchangedHistory,
   type ReadGit,
 } from "./overseer-commits.ts";
-import { patchMetadata } from "./overseer-evidence.ts";
+import {
+  TREE_DIFF,
+  diffContext,
+  literalPaths,
+  patchMetadata,
+  treeDiffCommand,
+} from "./overseer-evidence.ts";
 import { missing } from "./storage.ts";
 
 const execFileAsync = promisify(execFile);
 const GIT_OUTPUT_LIMIT = 64 * 1024 * 1024;
 const OUTPUT_LIMIT = Symbol("Git output limit exceeded");
-
-const TREE_DIFF = [
-  "-c",
-  "core.quotePath=false",
-  "diff",
-  "--no-ext-diff",
-  "--no-color",
-  "--src-prefix=a/",
-  "--dst-prefix=b/",
-];
-
-const diffContext = (lineCount: number): string => (lineCount <= 500 ? "-U8" : "-U3");
-
-export const treeDiffCommand = (from: string, to: string, lineCount: number): string =>
-  `git ${TREE_DIFF.join(" ")} ${diffContext(lineCount)} ${from} ${to}`;
 
 export interface TreeSnapshot {
   readonly isGit: boolean;
@@ -54,6 +45,7 @@ export interface TreeSnapshot {
 
 export type TreeDelta = {
   readonly files: readonly string[];
+  readonly digest?: string;
   readonly diff: string;
   readonly materialize?: () => Promise<TreeDelta>;
   readonly stat: string;
@@ -712,11 +704,10 @@ export async function captureSnapshot(
   };
 }
 
-function repoRelativeFiles(cwd: string, topLevel: string, rawNames: string): string[] {
+function repoRelativeFiles(cwd: string, topLevel: string, names: readonly string[]): string[] {
   const base = safeRealpath(cwd);
   const top = safeRealpath(topLevel);
-  return rawNames
-    .split("\0")
+  return names
     .filter(Boolean)
     .map((repoRel) => toPosix(path.relative(base, path.join(top, repoRel))))
     .toSorted();
@@ -753,7 +744,7 @@ interface DiffOptions {
   readonly excerptLimit: number;
   readonly deferPatch?: boolean;
   readonly signal: AbortSignal;
-  readonly paths?: readonly string[];
+  readonly paths?: readonly string[] | undefined;
 }
 
 async function diffLocation(top: string, snapshot: TreeSnapshot, signal: AbortSignal) {
@@ -777,31 +768,39 @@ async function runTreeDiff(
   },
 ): Promise<TreeDelta> {
   const { cwd, top, directory, command, fromTree, toTree, excerptLimit, signal, paths } = input;
-  const comparison = [fromTree, toTree, "--"];
-  if (paths !== undefined) {
-    if (paths.length === 0) {
-      return EMPTY_DELTA;
-    }
-    comparison.push(...paths.map((file) => `:(literal)${file}`));
+  if (paths?.length === 0) {
+    return EMPTY_DELTA;
   }
-  const list = git(directory, [...command, "--name-only", "-z", ...comparison], signal);
+  const comparison = [fromTree, toTree, "--", ...literalPaths(paths)];
   if (excerptLimit === 0) {
-    const names = await list;
+    const names = await git(
+      directory,
+      [...command, "--name-only", "--no-renames", "-z", ...comparison],
+      signal,
+    );
     return names === undefined
       ? UNREADABLE_DELTA
-      : { ...EMPTY_DELTA, files: repoRelativeFiles(cwd, top, names) };
+      : { ...EMPTY_DELTA, files: repoRelativeFiles(cwd, top, names.split("\0")) };
   }
-  const [names, stat] = await Promise.all([
-    list,
+  const [raw, stat] = await Promise.all([
+    git(directory, [...command, "--raw", "--no-abbrev", "-z", ...comparison], signal),
     git(directory, [...command, "--numstat", ...comparison], signal),
   ]);
-  if (names === undefined || stat === undefined) {
+  if (raw === undefined || stat === undefined) {
     return UNREADABLE_DELTA;
   }
-  const { lineCount, exclusions, summary } = patchMetadata(stat, names);
-  const metadata = { files: repoRelativeFiles(cwd, top, names), stat: stat.trimEnd(), lineCount };
-  const diffCommand = treeDiffCommand(fromTree, toTree, lineCount);
+  if (raw === "") {
+    return EMPTY_DELTA;
+  }
+  const { names, digest, lineCount, exclusions, summary } = patchMetadata(stat, raw);
+  const metadata = {
+    files: repoRelativeFiles(cwd, top, names),
+    digest,
+    stat: stat.trimEnd(),
+    lineCount,
+  };
   const materialize = async (): Promise<TreeDelta> => {
+    const diffCommand = treeDiffCommand(fromTree, toTree, lineCount, paths);
     const args = [...command, diffContext(lineCount), ...comparison, ...exclusions];
     const value = await runGit(directory, args, signal);
     if (value === undefined) {

@@ -35,6 +35,7 @@ import {
 } from "./overseer-owner-context.ts";
 import { fitStandingRuleSections } from "./overseer-parent-prompt-budget.ts";
 import type { ParentRun } from "./overseer-parent-evidence.ts";
+import { registerParentEdits } from "./overseer-edit-hooks.ts";
 import { ownerDirectory, read, write } from "./storage.ts";
 import type { DelegateInput } from "./tool-schemas.ts";
 
@@ -771,6 +772,7 @@ export class OverseerController {
   }
 
   register(): void {
+    registerParentEdits(this.pi, () => (this.state.enabled ? this.attachedBase?.() : undefined));
     this.pi.registerFlag("overseer", {
       description: "Start with overseer mode enabled",
       type: "boolean",

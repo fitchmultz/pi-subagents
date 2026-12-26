@@ -18,6 +18,53 @@ import {
 } from "./contracts.ts";
 import { read, runDirectory, write } from "./storage.ts";
 
+export const TREE_DIFF = [
+  "-c",
+  "core.quotePath=false",
+  "diff",
+  "--no-ext-diff",
+  "--no-color",
+  "--src-prefix=a/",
+  "--dst-prefix=b/",
+];
+
+export const diffContext = (lineCount: number): string => (lineCount <= 500 ? "-U8" : "-U3");
+
+export const literalPaths = (paths: readonly string[] = []): string[] =>
+  paths.map((file) => `:(top,literal)${file}`);
+
+export function treeDiffCommand(
+  from: string,
+  to: string,
+  lineCount: number,
+  paths?: readonly string[],
+): string {
+  const command = `git ${TREE_DIFF.join(" ")} ${diffContext(lineCount)} ${from} ${to}`;
+  if (paths === undefined) {
+    return command;
+  }
+  const specs = literalPaths(paths).map((spec) => `'${spec.replaceAll("'", "'\\''")}'`);
+  return `${command} -- ${specs.join(" ")}`;
+}
+
+// With -z each raw header and each path is its own field. A rename changes
+// both paths, whereas a copy leaves its source untouched.
+function rawDiffFiles(raw: string): string[] {
+  const fields = raw.split("\0");
+  const files: string[] = [];
+  for (let i = 0; i < fields.length - 1; i += 2) {
+    const status = fields[i]?.split(" ").at(-1);
+    if (status?.startsWith("R") === true) {
+      files.push(fields[i + 1] ?? "");
+      i++;
+    } else if (status?.startsWith("C") === true) {
+      i++;
+    }
+    files.push(fields[i + 1] ?? "");
+  }
+  return files;
+}
+
 // Git C-quotes paths with control characters, quotes or backslashes even with
 // core.quotePath=false. Legacy patches may also encode UTF-8 as octal bytes.
 function patchPath(header: string): string {
@@ -55,9 +102,9 @@ const STAT_ONLY =
   /(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|Cargo\.lock|bun\.lockb?|poetry\.lock|uv\.lock)$|\.(?:stl|obj|ply|glb|gltf|min\.js|min\.css|map)$/u;
 
 // A literal pathspec also matches descendants when a file became a directory.
-function changedDirectories(names: string): Set<string> {
+function changedDirectories(names: readonly string[]): Set<string> {
   const directories = new Set<string>();
-  for (const file of names.split("\0")) {
+  for (const file of names) {
     let dir = path.posix.dirname(file);
     while (dir !== "." && !directories.has(dir)) {
       directories.add(dir);
@@ -69,12 +116,17 @@ function changedDirectories(names: string): Set<string> {
 
 export function patchMetadata(
   stat: string,
-  names: string,
+  rawDiff: string,
 ): {
+  names: string[];
+  digest: string;
   lineCount: number;
   exclusions: string[];
   summary: string;
 } {
+  const names = rawDiffFiles(rawDiff);
+  // Full object IDs and modes distinguish equal-sized edits without reading patches.
+  const digest = createHash("sha256").update(rawDiff).digest("hex");
   let lineCount = 0;
   const exclusions = [];
   const rows = [];
@@ -99,7 +151,7 @@ export function patchMetadata(
     rows.length === 0
       ? ""
       : `## Summarized generated/asset files (stat only)\n${rows.join("\n")}\n\n`;
-  return { lineCount, exclusions, summary };
+  return { names, digest, lineCount, exclusions, summary };
 }
 
 function patchSection(part: string) {

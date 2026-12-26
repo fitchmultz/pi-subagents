@@ -597,10 +597,9 @@ directory, a stop or a deferred run starts a scan. A one-second recovery check
 rechecks the directory for changes even when a control pipe handles parent death.
 Without a watch, actors poll every 100 ms as before.
 
-All subagent completion notices, Overseer checkpoint escalations, and Overseer
-notes (both blocking and non-blocking) are always delivered as steering messages
-so a busy parent receives them at its next tool boundary instead of waiting in a
-follow-up queue. Each batch wakes an idle main once. When more reports are
+Child completion notices, Overseer checkpoint escalations, and immediate heads-ups
+arrive as steering messages. A busy parent receives them at its next tool boundary.
+Each batch wakes an idle main once. When more reports are
 queued, the last notice in the batch says how many will follow automatically.
 New-runtime backlogs are sorted by completion time, then launch time and ID—not
 directory order. A later scan cannot reorder messages already admitted to Pi.
@@ -936,17 +935,23 @@ contract is required. `readOnly: true` disables file-editing tools and skips wor
 and diff reviews. Shell commands are not OS-sandboxed. After completion, use `readOnly: false`
 on `agent_runs continue` to let the same child edit.
 
-The main review happens **before settlement**. The reviewer checks the full intended change
+The main review happens **before settlement**. The reviewer checks the child's full intended change
 against the assignment, owner instructions, and parent guidance. It uses the reviewed
 worktree's standing rules when Pi supplies them, falling back to the parent's rules.
 It looks for fixes that miss the root cause, unnecessary code or speculative safeguards,
-weakened tests, dropped behavior, bugs, and leftover artifacts. Mid-run review focuses on new hunks and runs
-only after **12 mutating turns or 400 changed diff lines** since the previous review.
+weakened tests, dropped behavior, bugs, and leftover artifacts.
+
+Mid-run review focuses on new hunks after **12 mutating turns or 400 changed diff lines**
+since the previous review. Only changes to the child's diff count. Read-only commands,
+steering alone, and edits to unrelated files don't advance the review.
 `leftover_artifact` findings wait until settlement. An approval still applies after unrelated
 edits when the file's `hunkDigest` matches the original, uncompacted comparison.
 
-The reviewer reports objectively poor user experience as a blocking bug at the first
-review where the diff shows it, including mid-run.
+At either stage, the child pauses at the first review that shows a material bug, data loss
+or corruption, objectively poor user experience, work in the wrong direction, a violation
+of owner instructions, or an attempt to game a test. One affected path is enough.
+Minor polish and optional hardening are non-blocking notes mid-run. The final review
+checks the finished work against the full assignment, including unresolved findings.
 
 Git patches use eight lines of context (`-U8`) for up to 500 changed lines and three (`-U3`)
 above that. Known generated files and assets, such as lockfiles, source maps, minified bundles,
@@ -959,9 +964,9 @@ the next reviewer; exhausting the candidates records `judge-unavailable.json`.
 Each finding must name a changed file, explain the failure, and quote at least six characters
 verbatim from consecutive `+` or `-` lines in a visible hunk. Markers, surrounding whitespace,
 and context lines don't count. Ungrounded findings are discarded. Only blocking findings
-pause the child mid-run, with the file, excerpt, and reason. Overseer combines duplicate non-blocking
-observations and delivers them once in the child's completion notice, without a separate
-wake-up. `agent_runs inspect` shows review outcomes
+pause the child mid-run, with the file, excerpt, and reason. Overseer rechecks notes against
+the finished work, combines duplicates, and delivers remaining notes once in the child's
+completion notice without a separate wake-up. `agent_runs inspect` shows review outcomes
 (`ok`, `flagged`, `notes`, or `unavailable`) and failed model attempts.
 
 These automatic checks also run with the reviewer off:
@@ -982,10 +987,15 @@ found nothing or is off. An unchanged approved tree doesn't prompt a second paus
 Overseer follows `change_dir`, even within a tool batch. Each Git worktree has its own entry
 snapshot and last approval. Clean snapshots use the `HEAD` tree; dirty snapshots include
 untracked files through a private Git index, excluding `.pi-apply-edits-*.tmp` files and
-`.pi-apply-edits-*.tmpdir` staging trees. In a shared worktree, Overseer tracks confirmed
-edits and changes observed during shell turns. A sibling's `review-edits.json` excludes a
-file only while its contents match the recorded Git tree and the child hasn't edited it
-directly. A later shell rewrite stays in review.
+`.pi-apply-edits-*.tmpdir` staging trees.
+
+In a shared worktree, Overseer limits reviews, pause notices, and review history to files
+attributed to the child. It compares files before and after individual shell calls and
+checks for matching edits by the parent or siblings, including those recorded in a
+sibling's `review-edits.json`. When overlapping scripts make it impossible to tell who
+wrote a file, Overseer keeps the possible child edit in review. Short excerpts from
+directly referenced files help the reviewer check cross-file contracts. They don't
+trigger review, and findings must cite changes in the child's own diff.
 
 When a topic merges or rebases onto newer upstream work, Overseer compares its current
 tree with the upstream history actually incorporated into `HEAD` (the Git merge base).
@@ -1014,7 +1024,7 @@ over inferred upstream history. Without a known base, Overseer compares against 
 During a merge, rebase, or cherry-pick, Overseer reports intermediate state rather than
 judging an unfinished diff. If the operation was already open at entry and its operation key
 is unchanged at settlement, Overseer skips the `final_diff` pause. A different operation or
-an unchanged rejected tree doesn't get that exemption.
+an unchanged rejected diff doesn't get that exemption.
 
 ### Answering a checkpoint pause
 
@@ -1024,8 +1034,11 @@ can approve or steer that pause:
 - **Approve:** `agent_runs({ action: "continue", id, checkpointId })`. Omit `prompt` to accept
   the flagged state, advance the approval watermark, and resume without a new instruction.
 - **Steer:** `agent_runs({ action: "continue", id, checkpointId, prompt })`. Explain the
-  correction in `prompt`. The child resumes, but the flagged tree remains **rejected** and
-  must be reviewed again before settlement.
+  correction in `prompt`. The child resumes, but the flagged diff remains **rejected**.
+  If the child hasn't revised the rejected work by settlement, Overseer pauses with
+  the original evidence instead of calling the reviewer again. A sibling editing the
+  same file doesn't count as a revision by this child. Approving that pause doesn't
+  skip a pending pre-ship review.
 - **Stop:** `agent_runs({ action: "stop", id })` releases the pause and requests termination.
 
 A routine steer without `checkpointId` queues while a pause is open and returns the active

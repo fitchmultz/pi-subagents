@@ -23,13 +23,13 @@ import {
 } from "./host.ts";
 import { assertPersistentModel } from "./persistent.ts";
 import { shellCommand } from "./shell-command.ts";
+import { EDIT_TOOLS, rememberShellCommand } from "./mutation-input.ts";
 import { changeWorkingDirExtension, localCwdOwner } from "./cwd.ts";
 import type { ToolEvent } from "./observation-state.ts";
 import { backgroundCommands } from "./background-work.ts";
 import type { OverseerSentinel } from "./overseer-sentinel.ts";
 import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 
-const EDIT_TOOLS = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
 const CHILD_GUARDED_TOOLS = new Set(["delegate", "agent_runs", "ask_question"]);
 const ASK_QUESTION_BLOCKED =
   "Delegated subagents run headless without a user dialog UI and cannot call ask_question; report any open decision back to the parent session.";
@@ -259,6 +259,7 @@ function rewriteLocalBash(
   const owner = pi.getAllTools().find((tool) => tool.name === "bash")?.sourceInfo;
   if (owner && (owner.source === "builtin" || localCwdOwner(owner))) {
     const input = event.input;
+    rememberShellCommand(input, event.input.command);
     input.command = shellCommand(event.input.command, directory, token);
   }
 }
