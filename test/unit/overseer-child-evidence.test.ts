@@ -318,7 +318,7 @@ nodeTest(
     const caller = (arg: string) =>
       put(
         "src/app.ts",
-        `import { charge } from "../billing";\nimport { audit } from "./audit.ts";\nconst data = readFile("./config.json");\nfunction submit() {\n${"\n".repeat(30)}  charge(${arg});\n}\n`,
+        `import { charge as pay } from "../billing";\nimport { audit } from "./audit.ts";\nconst data = readFile("./config.json");\nfunction submit() {\n${"\n".repeat(30)}  pay(${arg});\n}\n`,
       );
     caller("50");
     put("billing.ts", "export function charge(value: number) {}\n");
@@ -328,11 +328,11 @@ nodeTest(
     const contract = "export function charge(value: { cents: number }) {}";
     put(
       "billing.ts",
-      `// distant comment about charge\n${"\n".repeat(40)}${contract}\nexport function unrelated() {}\n`,
+      `// distant comment about charge\nexport function unrelatedCaller() { charge({ cents: 10 }); }\n${"\n".repeat(40)}${contract}\nexport function unrelated() {}\n`,
     );
-    put("src/config.json", '{"charge":"unrelated data"}\n');
-    put("src/audit.ts", 'export function audit() { charge("unrelated"); }\n');
-    put("unrelated.ts", "export function charge(unrelated: string) {}\n");
+    put("src/config.json", '{"pay":"unrelated data"}\n');
+    put("src/audit.ts", 'export function audit() { pay("unrelated"); }\n');
+    put("unrelated.ts", "export function pay(unrelated: string) {}\n");
     const after = await snapshot();
     const { diff, files } = await diffSnapshots(repo, before, after, {
       ...diffOptions,
@@ -351,7 +351,7 @@ nodeTest(
     assert.doesNotMatch(context, /unrelated|later|distant comment|config\.json|audit\.ts/u);
     assert.ok(context.length <= 8_000);
     // Even patch-shaped text in the supplement can't supply changed lines.
-    const supplementalContext = `${context}\n${diff.replace("charge(100);", "onlySupplemental();")}`;
+    const supplementalContext = `${context}\n${diff.replace("pay(100);", "onlySupplemental();")}`;
     const base = temp(t);
     const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
     t.after(native.dispose);
@@ -381,7 +381,7 @@ nodeTest(
                 messages: [{ role: "user", content: [cached(owner), cached(task), block(tail)] }],
               });
               const findings = [
-                { file: "src/app.ts", excerpt: "charge(100);" },
+                { file: "src/app.ts", excerpt: "pay(100);" },
                 { file: "src/app.ts", excerpt: "onlySupplemental();" },
                 { file: "src/app.ts", excerpt: contract },
                 { file: "billing.ts", excerpt: contract },
@@ -410,7 +410,7 @@ nodeTest(
     assert.equal(outcome.verdict.droppedUngrounded, 3);
     assert.deepEqual(
       outcome.verdict.blocking.map((finding) => finding.excerpt),
-      ["charge(100);"],
+      ["pay(100);"],
     );
   },
 );

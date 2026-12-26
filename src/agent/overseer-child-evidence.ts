@@ -125,6 +125,19 @@ function addSymbols(targets: References["targets"], path: string, symbols: Set<s
   }
 }
 
+function importedSymbols(bindings: string, changed: Set<string>) {
+  const symbols = new Set<string>();
+  for (const binding of bindings.split(",")) {
+    const names = binding.match(IDENTIFIER) ?? [];
+    const exported = names[0] === "type" ? names[1] : names[0];
+    const local = names.at(-1);
+    if (exported !== undefined && local !== undefined && changed.has(local)) {
+      symbols.add(exported);
+    }
+  }
+  return symbols;
+}
+
 function collectReferences(
   file: string,
   lines: string[],
@@ -135,8 +148,6 @@ function collectReferences(
     .flatMap((patch) => patch.slice(0, MAX_BLOB_BYTES).match(/^[+-].+/gmu) ?? [])
     .join("\n");
   const changed = new Set(edits.match(IDENTIFIER));
-  changed.delete("as");
-  changed.delete("type");
   const calls = new Set(edits.match(/\b\w+(?=\()/gu));
   for (const [, bindings, ref] of lines.join("\n").matchAll(LOCAL_LINK)) {
     if (ref === undefined || posix.isAbsolute(ref)) {
@@ -146,23 +157,34 @@ function collectReferences(
       posix.dirname(file),
       posix.extname(ref) === "" ? ref + posix.extname(file) : ref,
     );
-    const symbols =
-      bindings === undefined ? calls : new Set(bindings.match(IDENTIFIER)).intersection(changed);
+    const symbols = bindings === undefined ? calls : importedSymbols(bindings, changed);
     if (!path.startsWith("../") && !files.has(path) && symbols.size > 0) {
       addSymbols(targets, path, symbols);
     }
   }
 }
 
-function contractLine(line: string, symbols: Set<string>) {
-  if (/^\s*(?:\/\/|\/\*|\*|import\b)/u.test(line)) {
-    return false;
+function contractLines(lines: string[], symbols: Set<string>) {
+  const declarations = new Set<number>();
+  const fallback = new Map<string, number>();
+  for (const [index, line] of lines.entries()) {
+    if (/^\s*(?:\/\/|\/\*|\*|import\b)/u.test(line)) {
+      continue;
+    }
+    const declared = /^\s*export\s+(?:(?:async|default|declare)\s+)*\w+\s+([\w$]+)/u.exec(
+      line,
+    )?.[1];
+    if (declared !== undefined && symbols.delete(declared)) {
+      declarations.add(index);
+      fallback.delete(declared);
+    }
+    for (const name of line.match(IDENTIFIER) ?? []) {
+      if (symbols.has(name) && !fallback.has(name)) {
+        fallback.set(name, index);
+      }
+    }
   }
-  const matched = (line.match(IDENTIFIER) ?? []).filter((name) => symbols.has(name));
-  for (const name of matched) {
-    symbols.delete(name);
-  }
-  return matched.length > 0;
+  return new Set([...declarations, ...fallback.values()]);
 }
 
 async function contractWindows(
@@ -177,13 +199,7 @@ async function contractWindows(
     if (!blob) {
       continue;
     }
-    for (const [index, line] of blob.lines.entries()) {
-      if (symbols.size === 0) {
-        break;
-      }
-      if (!contractLine(line, symbols)) {
-        continue;
-      }
+    for (const index of contractLines(blob.lines, symbols)) {
       const [excerpt = ""] = blob.lines
         .slice(index, index + 8)
         .join("\n")
