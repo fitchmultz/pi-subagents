@@ -992,10 +992,10 @@ untracked files through a private Git index, excluding `.pi-apply-edits-*.tmp` f
 In a shared worktree, Overseer limits reviews, pause notices, and review history to files
 attributed to the child. It compares files before and after individual shell calls and
 checks for matching edits by the parent or siblings, including those recorded in a
-sibling's `review-edits.json`. Overlapping commands and detached jobs can make
-attribution uncertain. Short excerpts from directly referenced files help
-the reviewer check cross-file contracts. They don't trigger review, and findings must
-cite changes in the child's own diff.
+sibling's `review-edits.json`. When overlapping scripts make it impossible to tell who
+wrote a file, Overseer keeps the possible child edit in review. Short excerpts from
+directly referenced files help the reviewer check cross-file contracts. They don't
+trigger review, and findings must cite changes in the child's own diff.
 
 When a topic merges or rebases onto newer upstream work, Overseer compares its current
 tree with the upstream history actually incorporated into `HEAD` (the Git merge base).
@@ -1035,8 +1035,10 @@ can approve or steer that pause:
   the flagged state, advance the approval watermark, and resume without a new instruction.
 - **Steer:** `agent_runs({ action: "continue", id, checkpointId, prompt })`. Explain the
   correction in `prompt`. The child resumes, but the flagged diff remains **rejected**.
-  If it hasn't changed by settlement, Overseer pauses again without another model call.
-  Approving that pause doesn't skip a pending pre-ship review.
+  If the child hasn't revised the rejected work by settlement, Overseer pauses with
+  the original evidence instead of calling the reviewer again. A sibling editing the
+  same file doesn't count as a revision by this child. Approving that pause doesn't
+  skip a pending pre-ship review.
 - **Stop:** `agent_runs({ action: "stop", id })` releases the pause and requests termination.
 
 A routine steer without `checkpointId` queues while a pause is open and returns the active
