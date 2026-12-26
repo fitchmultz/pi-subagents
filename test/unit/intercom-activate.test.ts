@@ -26,6 +26,14 @@ function writable(dir: string): void {
   }
 }
 
+function readPlist(path: string) {
+  const data: unknown = JSON.parse(
+    execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", path], { encoding: "utf8" }),
+  );
+  assert.ok(isRecord(data));
+  return data;
+}
+
 function fixture(t: TestContext) {
   const home = fs.mkdtempSync("/tmp/ic-activate-");
   t.after(() => {
@@ -33,14 +41,19 @@ function fixture(t: TestContext) {
     fs.rmSync(home, { recursive: true });
   });
   const bin = join(home, "bin");
-  const root = join(home, "install");
+  const root = join(home, "consumer", packagePath);
   const runtime = join(home, "runtime");
   const calls = join(home, "calls");
   const plist = join(home, "Library/LaunchAgents/com.fitchmultz.pi-intercom-bridge.plist");
   const releases = join(home, ".pi/intercom-bridge-releases");
   const old = join(releases, "git-old");
   const oldPackage = join(old, packagePath);
-  const manifest = JSON.stringify({ type: "module", name: "@fitchmultz/pi-subagents", version });
+  const manifest = JSON.stringify({
+    type: "module",
+    name: "@fitchmultz/pi-subagents",
+    version,
+    dependencies: { semver: "^7" },
+  });
   fs.mkdirSync(bin);
   fs.cpSync(join(repo, "dist"), join(root, "dist"), { recursive: true });
   fs.cpSync(join(repo, "node_modules/semver"), join(root, "node_modules/semver"), {
@@ -66,19 +79,14 @@ function fixture(t: TestContext) {
       { mode: 0o700 },
     );
   }
-  function agent() {
+  function agent(options = ["--config", join(home, "config & keys.json")]) {
     fs.symlinkSync("/usr/bin/plutil", join(bin, "plutil"));
     fs.mkdirSync(dirname(plist), { recursive: true });
     fs.mkdirSync(dirname(join(oldPackage, bridge)), { recursive: true });
     fs.writeFileSync(join(oldPackage, "package.json"), manifest);
     fs.writeFileSync(join(oldPackage, bridge), "");
     fs.writeFileSync(join(old, ".git-commit"), previous);
-    const args = [
-      process.execPath,
-      join(oldPackage, bridge),
-      "--config",
-      join(home, "config & keys.json"),
-    ];
+    const args = [process.execPath, join(oldPackage, bridge), ...options];
     const data = {
       Label: "com.fitchmultz.pi-intercom-bridge",
       ProgramArguments: args,
@@ -273,12 +281,7 @@ nodeTest(
     assert.equal(fs.statSync(script).mode & 0o777, 0o400);
     assert.equal(fs.readFileSync(join(pin.release_dir, ".git-commit"), "utf8"), `${commit}\n`);
     assert.equal(fs.statSync(f.plist).mode & 0o777, 0o640);
-    const updated: unknown = JSON.parse(
-      execFileSync("/usr/bin/plutil", ["-convert", "json", "-o", "-", f.plist], {
-        encoding: "utf8",
-      }),
-    );
-    assert.ok(isRecord(updated));
+    const updated = readPlist(f.plist);
     assert.deepEqual(updated.ProgramArguments, [args[0], script, ...args.slice(2)]);
     assert.equal(updated.WorkingDirectory, pkg);
     assert.equal(updated.KeepAlive, true);
@@ -297,6 +300,89 @@ nodeTest(
     assert.equal(same.bridge.loaded_commit, commit);
     assert.equal(fs.statSync(f.plist).mtimeMs, stamp);
     assert.doesNotMatch(f.calls(), /bootout|bootstrap/);
+  },
+);
+
+nodeTest(
+  "an npm consumer's hoisted dependencies are copied into the isolated bridge release",
+  mac,
+  async (t) => {
+    const f = fixture(t);
+    f.agent();
+    const modules = join(f.home, "consumer/node_modules");
+    fs.renameSync(join(f.root, "node_modules/semver"), join(modules, "semver"));
+    fs.rmdirSync(join(f.root, "node_modules"));
+    // Exercise transitive resolution without copying the consumer's unrelated packages.
+    const manifest = join(modules, "semver/package.json");
+    const data: unknown = JSON.parse(fs.readFileSync(manifest, "utf8"));
+    assert.ok(isRecord(data));
+    fs.writeFileSync(manifest, JSON.stringify({ ...data, dependencies: { ws: "^8" } }));
+    fs.cpSync(join(repo, "node_modules/ws"), join(modules, "ws"), { recursive: true });
+    fs.mkdirSync(join(modules, "unrelated"));
+    const { bridge: pin } = await f.run(0, "--json");
+    assert.ok(typeof pin.release_dir === "string");
+    const staged = join(pin.release_dir, "node_modules");
+    assert.ok(fs.statSync(join(staged, "semver/functions/compare.js")).isFile());
+    assert.ok(fs.statSync(join(staged, "ws/package.json")).isFile());
+    assert.equal(fs.existsSync(join(staged, "unrelated")), false);
+    assert.equal((await f.run(0, "--check", "--json")).bridge.status, "ok");
+  },
+);
+
+nodeTest(
+  "moving the LaunchAgent preserves both forms of relative config and audit paths",
+  mac,
+  async (t) => {
+    for (const inlineConfig of [true, false]) {
+      const f = fixture(t);
+      const config = "../config & keys.json";
+      const audit = "logs/audit.jsonl";
+      f.agent(
+        inlineConfig
+          ? [`--config=${config}`, "--audit", audit]
+          : ["--config", config, `--audit=${audit}`],
+      );
+      const { bridge: pin } = await f.run(0, "--json");
+      assert.ok(typeof pin.release_dir === "string");
+      const updated = readPlist(f.plist);
+      const args = [process.execPath, join(pin.release_dir, packagePath, bridge)];
+      const configPath = join(f.oldPackage, config);
+      const auditPath = join(f.oldPackage, audit);
+      assert.deepEqual(
+        updated.ProgramArguments,
+        inlineConfig
+          ? [...args, `--config=${configPath}`, "--audit", auditPath]
+          : [...args, "--config", configPath, `--audit=${auditPath}`],
+      );
+      assert.equal(updated.WorkingDirectory, join(pin.release_dir, packagePath));
+    }
+  },
+);
+
+nodeTest(
+  "check detects a missing bridge import without repairing it, then activation repairs the same pin",
+  mac,
+  async (t) => {
+    const f = fixture(t);
+    f.agent();
+    const first = (await f.run(0, "--json")).bridge.release_dir;
+    assert.ok(typeof first === "string");
+    const imported = join(first, packagePath, "dist/pi-intercom/bridge-admission.js");
+    fs.chmodSync(dirname(imported), 0o700);
+    fs.unlinkSync(imported);
+    fs.chmodSync(dirname(imported), 0o500);
+    f.reset();
+    const drift = await f.run(1, "--check", "--json", "--strict");
+    assert.equal(drift.bridge.status, "failed");
+    assert.equal(drift.bridge.commit, commit);
+    assert.equal(drift.bridge.loaded_commit, commit);
+    assert.equal(fs.existsSync(imported), false);
+    assert.match(f.calls(), /^launchctl print [^\n]+\n$/);
+    const repaired = await f.run(0, "--json");
+    assert.equal(repaired.bridge.status, "updated");
+    assert.equal(repaired.bridge.release_dir, first);
+    assert.equal(fs.statSync(imported).mode & 0o777, 0o400);
+    assert.equal((await f.run(0, "--check", "--json")).bridge.status, "ok");
   },
 );
 

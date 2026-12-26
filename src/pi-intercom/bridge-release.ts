@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
 import { isRecord } from "../shared/unknown.ts";
@@ -78,7 +79,7 @@ function makeReadOnly(root: string): void {
 
 type Pin = { version: string; commit: string };
 
-function verifyRelease(root: string, pin: Pin, node: string): void {
+export function verifyRelease(root: string, pin: Pin, node: string): BridgeRelease {
   if (!fs.lstatSync(root).isDirectory()) {
     throw new Error(`Not a bridge release directory: ${root}`);
   }
@@ -102,6 +103,45 @@ function verifyRelease(root: string, pin: Pin, node: string): void {
     throw new Error(`Unexpected Intercom bridge build in ${root}.`);
   }
   execFileSync(node, [script, "--help"], { cwd, stdio: "pipe", timeout: 15_000 });
+  return release;
+}
+
+const copyOptions = { recursive: true, verbatimSymlinks: true };
+
+function* dependencies(pkg: string) {
+  const manifest = join(pkg, "package.json");
+  const data: unknown = JSON.parse(fs.readFileSync(manifest, "utf8"));
+  if (!isRecord(data) || !isRecord(data.dependencies)) {
+    return;
+  }
+  const from = createRequire(manifest);
+  for (const name of Object.keys(data.dependencies)) {
+    // Respect Node's lookup order even when exports hides the package.json subpath.
+    const modules = from.resolve
+      .paths(name)
+      ?.find((dir) => fs.existsSync(join(dir, name, "package.json")));
+    if (modules === undefined) {
+      throw new Error(`Cannot locate dependency ${name} from ${manifest}.`);
+    }
+    yield { name, path: join(modules, name) };
+  }
+}
+
+function copyHoistedDependencies(source: string, root: string): void {
+  // Each copied tree already contains its nested versions. Only fill in ancestors
+  // outside those trees, never the consuming project's entire node_modules.
+  const packages = new Set([source]);
+  for (const pkg of packages) {
+    for (const { name, path } of dependencies(pkg)) {
+      if (packages.has(path)) {
+        continue;
+      }
+      if (![...packages].some((parent) => path.startsWith(join(parent, "node_modules") + sep))) {
+        fs.cpSync(path, join(root, "node_modules", name), copyOptions);
+      }
+      packages.add(path);
+    }
+  }
 }
 
 function copyPackage(root: string, commit: string): void {
@@ -111,9 +151,10 @@ function copyPackage(root: string, commit: string): void {
   for (const name of ["package.json", "dist", "node_modules"]) {
     const path = join(source, name);
     if (name !== "node_modules" || fs.lstatSync(path, { throwIfNoEntry: false })) {
-      fs.cpSync(path, join(dest, name), { recursive: true, verbatimSymlinks: true });
+      fs.cpSync(path, join(dest, name), copyOptions);
     }
   }
+  copyHoistedDependencies(source, root);
   fs.writeFileSync(join(root, ".git-commit"), `${commit}\n`);
 }
 

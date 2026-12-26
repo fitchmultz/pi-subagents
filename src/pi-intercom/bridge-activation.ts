@@ -10,6 +10,7 @@ import {
   bridgeScript,
   pruneBridgeReleases,
   stageBridge,
+  verifyRelease,
   type BridgeRelease,
 } from "./bridge-release.ts";
 import type { BrokerBuild } from "./broker/version.ts";
@@ -183,10 +184,29 @@ function nodeForAgent(agent: Agent): string {
   return process.execPath;
 }
 
+function replacementArgs(agent: Agent, script: string): string[] {
+  const index = agent.args.indexOf(agent.release.script);
+  const { cwd } = agent;
+  return agent.args.map((arg, i) => {
+    if (i === index) {
+      return script;
+    }
+    if (i < index || cwd === undefined) {
+      return arg;
+    }
+    // The bridge resolves these paths against its launch directory, not its script.
+    const previous = agent.args[i - 1];
+    if (previous === "--config" || previous === "--audit") {
+      return resolve(cwd, arg);
+    }
+    const prefix = /^--(?:config|audit)=/.exec(arg)?.[0];
+    return prefix === undefined ? arg : prefix + resolve(cwd, arg.slice(prefix.length));
+  });
+}
+
 async function replaceAgent(agent: Agent, release: BridgeRelease): Promise<Job> {
   const cwd = resolve(dirname(release.script), "../..");
-  const args = [...agent.args];
-  args[args.indexOf(agent.release.script)] = release.script;
+  const args = replacementArgs(agent, release.script);
   const updated = plutil(
     ["-replace", "ProgramArguments", "-json", JSON.stringify(args)],
     agent.original,
@@ -223,19 +243,26 @@ function jobFields(job: Job | undefined) {
   };
 }
 
-function pinned(release: BridgeRelease, target: BrokerBuild): boolean {
-  return (
-    release.version === target.version &&
-    release.commit === target.commit &&
-    fs.statSync(release.script, { throwIfNoEntry: false })?.isFile() === true
-  );
+function pinned(agent: Agent, target: BrokerBuild): boolean {
+  const { release } = agent;
+  const { version, commit } = target;
+  if (commit === undefined || release.version !== version || release.commit !== commit) {
+    return false;
+  }
+  try {
+    const verified = verifyRelease(release.release_dir, { version, commit }, nodeForAgent(agent));
+    return verified.script === release.script;
+  } catch {
+    // A surviving process can hide a broken install until its next restart.
+    return false;
+  }
 }
 
 function checkBridge(agent: Agent, target: BrokerBuild, strict: boolean): BridgeReceipt {
   const { version, commit, release_dir } = agent.release;
   const job = inspectJob(strict);
   const receipt = { version, commit, release_dir, ...jobFields(job) };
-  if (pinned(agent.release, target) && matches(job, agent.release, agent.cwd)) {
+  if (pinned(agent, target) && matches(job, agent.release, agent.cwd)) {
     return { ...receipt, status: "ok", detail: "Intercom bridge is running the installed build." };
   }
   return {
@@ -274,7 +301,7 @@ async function updateBridge(
   };
   try {
     let job;
-    if (pinned(current, target)) {
+    if (pinned(agent, target)) {
       receipt.release_dir = current.release_dir;
       job = inspectJob(strict);
       if (matches(job, current, agent.cwd)) {
