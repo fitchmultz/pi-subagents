@@ -13,7 +13,11 @@ import {
   type AssistantMessage,
   type Model,
 } from "@earendil-works/pi-ai";
-import type { TurnEndEvent, UsageRecord } from "@earendil-works/pi-coding-agent";
+import {
+  createEditTool,
+  type TurnEndEvent,
+  type UsageRecord,
+} from "@earendil-works/pi-coding-agent";
 import { BackgroundWait, reporting } from "../../src/agent/background-work.ts";
 import {
   escalationResolutionSchema,
@@ -3063,6 +3067,40 @@ nodeIt(
     assert.equal(await changedFiles(repo), undefined);
   },
 );
+
+for (const overwrite of [false, true]) {
+  nodeIt(
+    `shared checkout verifies the native parent patch before excluding a child ${overwrite ? "rewrite" : "read"}`,
+    async (t) => {
+      const { repo, context, run, settle, changedFiles, parentRunner } = await parentCheckout(t);
+      const prompts = captureReviewPrompts(context);
+      const file = "src/app.ts";
+      const command = overwrite
+        ? `node -e 'require("node:fs").writeFileSync("src/app.ts", "child edit\\n")'`
+        : `node -e 'require("node:fs").readFileSync("src/app.ts")'`;
+      await run({ command }, async () => {
+        const input = {
+          path: file,
+          edits: [{ oldText: "export const a = 1;\n", newText: "parent" }],
+        };
+        const call = { toolName: "edit" as const, toolCallId: "parent-edit", input };
+        await parentRunner.emitToolCall({ type: "tool_call", ...call });
+        const result = await createEditTool(repo).execute(call.toolCallId, input);
+        return async () => {
+          await parentRunner.emitToolResult({
+            type: "tool_result",
+            ...call,
+            ...result,
+            isError: false,
+          });
+        };
+      });
+      await settle();
+      assert.equal(prompts.length, overwrite ? 1 : 0);
+      assert.deepEqual(await changedFiles(repo), overwrite ? [file] : undefined);
+    },
+  );
+}
 
 nodeIt(
   "a partial parent write excludes only the files that still match its submitted contents",

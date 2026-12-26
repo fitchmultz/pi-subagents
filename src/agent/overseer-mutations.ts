@@ -15,11 +15,11 @@ import { parseSimpleCommands } from "./overseer-bash-gate.ts";
 import {
   captureSnapshot,
   diffSnapshots,
-  historyReader,
   safeRealpath,
   type TreeDelta,
   type TreeSnapshot,
 } from "./overseer-diff.ts";
+import { editorOutputs, matchesOutput, type Output } from "./overseer-output.ts";
 import { list, read, runDirectory, write } from "./storage.ts";
 
 const READ_COMMANDS = new Set(["pwd", "cat", "ls", "head", "tail", "wc", "grep", "egrep", "fgrep"]);
@@ -108,7 +108,7 @@ export interface MutationStart {
   readonly snapshot: TreeSnapshot;
   readonly started: number;
   readonly command?: string;
-  readonly contents?: ReadonlyMap<string, string>;
+  readonly contents?: ReadonlyMap<string, Output>;
 }
 
 export function mutationStart(
@@ -129,7 +129,7 @@ export function mutationStart(
  * syntactic targets as proof against a peer. Job admission isn't completion. */
 export function observedMutation(start: MutationStart, event: ToolResultEvent): MutationStart {
   if (EDIT_TOOLS.has(event.toolName)) {
-    return { ...start, contents: submittedFiles(start, event) };
+    return { ...start, contents: editorOutputs(event, (file) => editPath(start, file)) };
   }
   if (
     !event.isError &&
@@ -145,22 +145,6 @@ function editPath(start: MutationStart, file: string) {
   const absolute = path.resolve(start.cwd, file);
   const target = path.join(safeRealpath(path.dirname(absolute)), path.basename(absolute));
   return relativeToTop(start.snapshot.topLevel ?? start.cwd, target);
-}
-
-// Partial editors identify the files to review, not the bytes to exclude from a peer.
-function submittedFiles(start: MutationStart, { toolName, input }: ToolResultEvent) {
-  const files = toolName === "write_files" ? input.files : undefined;
-  const inputs = toolName === "write" ? [input] : files;
-  const contents = new Map<string, string>();
-  for (const entry of isUnknownArray(inputs) ? inputs : []) {
-    if (isRecord(entry) && typeof entry.path === "string" && typeof entry.content === "string") {
-      const file = editPath(start, entry.path);
-      if (file !== undefined) {
-        contents.set(file, entry.content);
-      }
-    }
-  }
-  return contents;
 }
 
 export function mutationPaths(event: ToolResultEvent, start: MutationStart): string[] | undefined {
@@ -277,8 +261,7 @@ export class EditPublisher {
     }
     for (const file of files) {
       if (start.contents !== undefined) {
-        const output = { file, text: start.contents.get(file), append: false };
-        if (!(await matchesOutput(output, start.snapshot, snapshot, signal))) {
+        if (!(await matchesOutput(start.contents.get(file), start.snapshot, snapshot, signal))) {
           continue;
         }
       }
@@ -536,12 +519,6 @@ function literalPrintf(args: string[]): string | undefined {
   return;
 }
 
-interface Output {
-  readonly file: string;
-  readonly append: boolean;
-  readonly text: string | undefined;
-}
-
 async function simpleProgram(command: string | undefined) {
   if (command === undefined) {
     return;
@@ -569,11 +546,15 @@ async function simpleProgram(command: string | undefined) {
     const words = cmd.args.map(operand);
     const outputs = redirs
       .filter((r) => output.has(r.op))
-      .map((r) => ({
-        file: r.word && operand(r.word),
-        append: r.op === RedirOperator.AppOut || r.op === RedirOperator.AppAll,
-        text: redirs.length === 1 && r.n === null ? literalOutput(words) : undefined,
-      }));
+      .map(
+        (r) =>
+          ({
+            file: r.word && operand(r.word),
+            kind:
+              r.op === RedirOperator.AppOut || r.op === RedirOperator.AppAll ? "append" : "write",
+            text: redirs.length === 1 && r.n === null ? literalOutput(words) : undefined,
+          }) as const,
+      );
     return { words, outputs };
   });
 }
@@ -603,36 +584,6 @@ async function outputTargets(command: string | undefined) {
       /^(?:cherry-pick|merge|rebase|pull|reset|switch|checkout|revert|am)$/u.test(subcommand ?? "");
   }
   return { redirects, git };
-}
-
-// A tool's snapshot might already contain another writer's overwrite.
-// Only publish a version the submitted content accounts for.
-async function matchesOutput(
-  { file, text, append }: Output,
-  before: TreeSnapshot,
-  { commonGitDir, tree }: TreeSnapshot,
-  signal: AbortSignal,
-) {
-  if (text === undefined || commonGitDir === undefined || tree === undefined) {
-    return false;
-  }
-  const readBlob = historyReader(commonGitDir, signal);
-  let expected = text;
-  if (append) {
-    if (text === "" || before.tree === undefined) {
-      return false;
-    }
-    const prefix = await readBlob(["cat-file", "blob", `${before.tree}:${file}`]);
-    if (prefix === undefined) {
-      return false;
-    }
-    expected = prefix + text;
-  }
-  // The text reader substitutes U+FFFD for undecodable bytes.
-  return (
-    !expected.includes("\uFFFD") &&
-    (await readBlob(["cat-file", "blob", `${tree}:${file}`])) === expected
-  );
 }
 
 async function shellWrites(
