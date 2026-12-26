@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- Scope Overseer reviews to each child's changes in shared worktrees. After a steer, unchanged rejected work still blocks completion without another reviewer call.
+- Treat minor polish and optional hardening as notes during mid-run reviews. Overseer still pauses for material bugs, broken user flows, work that goes against the assignment or owner instructions, and attempts to game tests.
 - Show live child activity in `agent_runs inspect` and three-minute check-ins. Inspection hides the output path until the file exists or the run has a result.
 - Clean up stale observation sockets when Intercom starts, even if the killed child is never resumed.
 - Keep the last visible Intercom reply when a native assistant finishes with empty or invisible text. Pinned replies still page the original entry.
