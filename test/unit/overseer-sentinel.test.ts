@@ -2942,9 +2942,9 @@ async function parentCheckout(t: TestContext) {
   const beginParent = async (command: string, exit = 0) => {
     const call = { toolName: "bash", toolCallId: "parent-shell", input: { command } };
     await runner.emitToolCall({ type: "tool_call", ...call });
+    const result = childProcess.spawnSync("bash", ["-c", command], { cwd: repo });
+    assert.equal(result.status, exit);
     return async () => {
-      const result = childProcess.spawnSync("bash", ["-c", command], { cwd: repo });
-      assert.equal(result.status, exit);
       await runner.emitToolResult({
         ...toolReceipt("bash", call.input),
         ...call,
@@ -2989,11 +2989,13 @@ for (const [command, exit] of [
   ["false && echo skipped > src/app.ts", 1],
   ["exit 0 && echo skipped > src/app.ts", 0],
   ["touch src/app.ts", 0],
+  ["printf '' >> src/app.ts", 0],
+  ["printf parent > src/app.ts", 0],
 ] as const) {
   nodeIt(`shared checkout keeps opaque child edits across parent ${command}`, async (t) => {
     const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
     const prompts = captureReviewPrompts(context);
-    // Both tool calls are open during the child write. The parent returns first.
+    // Parent runs first, then the child writes before the parent reports its result.
     await run(
       { command: `node -e 'require("node:fs").writeFileSync("src/app.ts", "child edit\\n")'` },
       () => beginParent(command, exit),
@@ -3044,6 +3046,56 @@ nodeIt(
     assert.deepEqual(await changedFiles(repo), [blocker.file]);
     execFileSync("git", ["restore", "--", blocker.file], { cwd: repo });
     assert.equal(await changedFiles(repo), undefined, "the approved work has since been reverted");
+  },
+);
+
+nodeIt(
+  "shared checkout excludes a matching parent redirect during an opaque child call",
+  async (t) => {
+    const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    await run({ command: `node -e 'require("node:fs").readFileSync("src/app.ts")'` }, () =>
+      beginParent("printf '%s\\n' 'parent edit' > src/app.ts"),
+    );
+    assert.equal(fs.readFileSync(path.join(repo, "src/app.ts"), "utf8"), "parent edit\n");
+    await settle();
+    assert.equal(prompts.length, 0);
+    assert.equal(await changedFiles(repo), undefined);
+  },
+);
+
+nodeIt(
+  "a partial parent write excludes only the files that still match its submitted contents",
+  async (t) => {
+    const { repo, context, run, settle, changedFiles, parentRunner } = await parentCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    const files = [
+      { path: "src/app.ts", content: "parent version\n", mode: "replace" },
+      { path: "other.ts", content: "other parent edit\n", mode: "create" },
+      { path: "missing.ts", content: "never written\n", mode: "replace" },
+    ];
+    await run(
+      { command: `node -e 'require("node:fs").appendFileSync("src/app.ts", "child edit\\n")'` },
+      async () => {
+        const call = { toolName: "write_files", toolCallId: "multi", input: { files } };
+        await parentRunner.emitToolCall({ type: "tool_call", ...call });
+        for (const file of files.slice(0, 2)) {
+          fs.writeFileSync(path.join(repo, file.path), file.content);
+        }
+        return async () => {
+          await parentRunner.emitToolResult({
+            ...toolReceipt("write_files", call.input),
+            ...call,
+            details: { modifiedFiles: ["src/app.ts", "other.ts"] },
+            isError: true,
+          });
+        };
+      },
+    );
+    await settle();
+    assert.match(prompts[0] ?? "", /\+child edit/u);
+    assert.doesNotMatch(prompts[0] ?? "", /other parent edit/u);
+    assert.deepEqual(await changedFiles(repo), ["src/app.ts"]);
   },
 );
 

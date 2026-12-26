@@ -15,6 +15,7 @@ import { parseSimpleCommands } from "./overseer-bash-gate.ts";
 import {
   captureSnapshot,
   diffSnapshots,
+  historyReader,
   safeRealpath,
   type TreeDelta,
   type TreeSnapshot,
@@ -107,6 +108,7 @@ export interface MutationStart {
   readonly snapshot: TreeSnapshot;
   readonly started: number;
   readonly command?: string;
+  readonly contents?: ReadonlyMap<string, string>;
 }
 
 export function mutationStart(
@@ -126,6 +128,9 @@ export function mutationStart(
 /** A failed command may have written files. Keep its delta, but don't use
  * syntactic targets as proof against a peer. Job admission isn't completion. */
 export function observedMutation(start: MutationStart, event: ToolResultEvent): MutationStart {
+  if (EDIT_TOOLS.has(event.toolName)) {
+    return { ...start, contents: submittedFiles(start, event) };
+  }
   if (
     !event.isError &&
     (event.toolName === "bash" || (isRecord(event.details) && event.details.status === "succeeded"))
@@ -136,17 +141,35 @@ export function observedMutation(start: MutationStart, event: ToolResultEvent): 
   return { cwd, snapshot, started };
 }
 
+function editPath(start: MutationStart, file: string) {
+  const absolute = path.resolve(start.cwd, file);
+  const target = path.join(safeRealpath(path.dirname(absolute)), path.basename(absolute));
+  return relativeToTop(start.snapshot.topLevel ?? start.cwd, target);
+}
+
+// Partial editors identify the files to review, not the bytes to exclude from a peer.
+function submittedFiles(start: MutationStart, { toolName, input }: ToolResultEvent) {
+  const files = toolName === "write_files" ? input.files : undefined;
+  const inputs = toolName === "write" ? [input] : files;
+  const contents = new Map<string, string>();
+  for (const entry of isUnknownArray(inputs) ? inputs : []) {
+    if (isRecord(entry) && typeof entry.path === "string" && typeof entry.content === "string") {
+      const file = editPath(start, entry.path);
+      if (file !== undefined) {
+        contents.set(file, entry.content);
+      }
+    }
+  }
+  return contents;
+}
+
 export function mutationPaths(event: ToolResultEvent, start: MutationStart): string[] | undefined {
   if (!EDIT_TOOLS.has(event.toolName)) {
     return;
   }
-  const top = start.snapshot.topLevel ?? start.cwd;
-  return editedPaths(event).flatMap((file) => {
-    const absolute = path.resolve(start.cwd, file);
-    const target = path.join(safeRealpath(path.dirname(absolute)), path.basename(absolute));
-    const relative = relativeToTop(top, target);
-    return relative === undefined ? [] : [relative];
-  });
+  return editedPaths(event)
+    .map((file) => editPath(start, file))
+    .filter((file) => file !== undefined);
 }
 
 export function completedJob(event: ToolResultEvent): string | undefined {
@@ -243,13 +266,23 @@ export class EditPublisher {
     }
   }
 
-  record(snapshot: TreeSnapshot, files: readonly string[], when: { observed: number }): void {
+  async record(
+    snapshot: TreeSnapshot,
+    files: readonly string[],
+    { observed, start, signal }: Pick<Observation, "observed" | "start" | "signal">,
+  ): Promise<void> {
     const { tree, topLevel: top } = snapshot;
     if (top === undefined || tree === undefined) {
       return;
     }
     for (const file of files) {
-      const row = { top, file, tree, ...when };
+      if (start.contents !== undefined) {
+        const output = { file, text: start.contents.get(file), append: false };
+        if (!(await matchesOutput(output, start.snapshot, snapshot, signal))) {
+          continue;
+        }
+      }
+      const row = { top, file, tree, observed };
       this.rows.set(editKey(row), row);
     }
   }
@@ -403,7 +436,7 @@ export class CheckoutWrites {
     }
     this.editPending = true;
     this.touched = true;
-    options.publisher.record(snapshot, delta.files, { observed: options.observed });
+    await options.publisher.record(snapshot, delta.files, options);
     return true;
   }
 
@@ -412,13 +445,13 @@ export class CheckoutWrites {
     snapshot: TreeSnapshot,
     { start, observed, signal, peers, publisher }: Observation,
   ): Promise<boolean> {
-    const { writes, confirmed } = await shellWrites(start, snapshot, files, signal);
+    const { writes, targets, confirmed } = await shellWrites(start, snapshot, files, signal);
     for (const file of writes) {
       if (!this.ownFiles.has(file) && this.shellWindows.get(file)?.targeted !== true) {
         this.shellFiles.add(file);
         this.shellWindows.set(file, {
           started: start.started,
-          targeted: confirmed.has(file),
+          targeted: targets.has(file),
         });
       }
     }
@@ -434,7 +467,7 @@ export class CheckoutWrites {
       }
     }
     const edits = writes.filter((file) => !foreign.has(file));
-    publisher.record(snapshot, [...confirmed], { observed });
+    await publisher.record(snapshot, [...confirmed], { observed, start, signal });
     this.touched ||= edits.length > 0;
     return edits.length > 0;
   }
@@ -479,7 +512,40 @@ const SHELL_CONTROL = new Set([
   "command",
 ]);
 
-async function simpleProgram(command: string) {
+// Only describe literal stdout. Never evaluate a shell command to predict it.
+function literalOutput([head, ...args]: (string | undefined)[]): string | undefined {
+  if (!args.every((arg) => arg !== undefined)) {
+    return;
+  }
+  if (head === "echo") {
+    return args[0]?.startsWith("-") === true || args.some((arg) => arg.includes("\\"))
+      ? undefined
+      : `${args.join(" ")}\n`;
+  }
+  return head === "printf" ? literalPrintf(args) : undefined;
+}
+
+function literalPrintf(args: string[]): string | undefined {
+  const [format = "", value] = args;
+  if (args.length === 1 && !/%|\\(?!n)/u.test(format)) {
+    return format.replaceAll("\\n", "\n");
+  }
+  if (args.length === 2 && value !== undefined && (format === "%s" || format === "%s\\n")) {
+    return format === "%s" ? value : `${value}\n`;
+  }
+  return;
+}
+
+interface Output {
+  readonly file: string;
+  readonly append: boolean;
+  readonly text: string | undefined;
+}
+
+async function simpleProgram(command: string | undefined) {
+  if (command === undefined) {
+    return;
+  }
   const { parse, BinCmdOperator, createSourceIndex, RedirOperator } = await import("sh-syntax");
   const ast = await parse(command).catch(() => undefined);
   const calls: SimpleCall[] = [];
@@ -499,18 +565,25 @@ async function simpleProgram(command: string) {
     RedirOperator.RdrAll,
     RedirOperator.AppAll,
   ]);
-  return calls.map(({ cmd, redirs }) => ({
-    words: cmd.args.slice(0, 2).map(operand),
-    outputs: redirs.filter((r) => output.has(r.op)).map((r) => r.word && operand(r.word)),
-  }));
+  return calls.map(({ cmd, redirs }) => {
+    const words = cmd.args.map(operand);
+    const outputs = redirs
+      .filter((r) => output.has(r.op))
+      .map((r) => ({
+        file: r.word && operand(r.word),
+        append: r.op === RedirOperator.AppOut || r.op === RedirOperator.AppAll,
+        text: redirs.length === 1 && r.n === null ? literalOutput(words) : undefined,
+      }));
+    return { words, outputs };
+  });
 }
 
-async function outputTargets(command: string) {
+async function outputTargets(command: string | undefined) {
   const program = await simpleProgram(command);
   if (program === undefined) {
     return;
   }
-  const paths: string[] = [];
+  const redirects: Output[] = [];
   let git = false;
   for (const {
     words: [head, subcommand],
@@ -519,17 +592,47 @@ async function outputTargets(command: string) {
     if (head === undefined || SHELL_CONTROL.has(head)) {
       return;
     }
-    if (!outputs.every((file) => typeof file === "string")) {
-      return;
+    for (const { file, ...output } of outputs) {
+      if (typeof file !== "string") {
+        return;
+      }
+      redirects.push({ file, ...output });
     }
-    // Utility operands alone don't prove a content change. An overlapping
-    // opaque command still contributes its observed delta to its own review.
-    paths.push(...outputs);
     git ||=
       head === "git" &&
       /^(?:cherry-pick|merge|rebase|pull|reset|switch|checkout|revert|am)$/u.test(subcommand ?? "");
   }
-  return { paths, git };
+  return { redirects, git };
+}
+
+// A tool's snapshot might already contain another writer's overwrite.
+// Only publish a version the submitted content accounts for.
+async function matchesOutput(
+  { file, text, append }: Output,
+  before: TreeSnapshot,
+  { commonGitDir, tree }: TreeSnapshot,
+  signal: AbortSignal,
+) {
+  if (text === undefined || commonGitDir === undefined || tree === undefined) {
+    return false;
+  }
+  const readBlob = historyReader(commonGitDir, signal);
+  let expected = text;
+  if (append) {
+    if (text === "" || before.tree === undefined) {
+      return false;
+    }
+    const prefix = await readBlob(["cat-file", "blob", `${before.tree}:${file}`]);
+    if (prefix === undefined) {
+      return false;
+    }
+    expected = prefix + text;
+  }
+  // The text reader substitutes U+FFFD for undecodable bytes.
+  return (
+    !expected.includes("\uFFFD") &&
+    (await readBlob(["cat-file", "blob", `${tree}:${file}`])) === expected
+  );
 }
 
 async function shellWrites(
@@ -539,25 +642,30 @@ async function shellWrites(
   signal: AbortSignal,
 ) {
   const top = after.topLevel;
-  const outputs = start.command === undefined ? undefined : await outputTargets(start.command);
-  if (top === undefined || outputs === undefined) {
-    return { writes: files, confirmed: new Set<string>() };
-  }
-  const { paths, git } = outputs;
+  const outputs = await outputTargets(start.command);
   const targets = new Set<string>();
-  for (const file of paths) {
-    const relative = relativeToTop(top, safeRealpath(path.resolve(start.cwd, file)));
-    if (relative !== undefined) {
-      targets.add(relative);
+  const confirmed = new Set<string>();
+  if (top === undefined || outputs === undefined) {
+    return { writes: files, targets, confirmed };
+  }
+  for (const redirect of outputs.redirects) {
+    const file = relativeToTop(top, safeRealpath(path.resolve(start.cwd, redirect.file)));
+    if (file === undefined || !files.includes(file)) {
+      continue;
+    }
+    targets.add(file);
+    if (await matchesOutput({ ...redirect, file }, start.snapshot, after, signal)) {
+      confirmed.add(file);
     }
   }
-  if (git) {
-    for (const file of await committedTargets(start.snapshot, after, signal)) {
+  if (outputs.git) {
+    const committed = await committedTargets(start.snapshot, after, signal);
+    for (const file of committed.filter((f) => files.includes(f))) {
       targets.add(file);
+      confirmed.add(file);
     }
   }
-  const confirmed = new Set(files.filter((file) => targets.has(file)));
-  return { writes: onlyLiteralOutputs(start.command) ? [...confirmed] : files, confirmed };
+  return { writes: onlyLiteralOutputs(start.command) ? [...targets] : files, targets, confirmed };
 }
 
 function onlyLiteralOutputs(command?: string): boolean {
@@ -664,7 +772,7 @@ export class ParentEdits {
     }
     // An opaque generator establishes sharing, not ownership of every path
     // observed while the command ran. Only verified versions can hide a peer edit.
-    this.publisher.record(after, [...confirmed], { observed });
+    await this.publisher.record(after, [...confirmed], { observed, start, signal });
     this.publisher.publish(this.base, undefined, { top: after.topLevel, observed });
   }
 
