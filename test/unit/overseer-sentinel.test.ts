@@ -2977,16 +2977,30 @@ nodeIt("shared checkout scopes a child during an opaque parent generator", async
   assert.deepEqual(await changedFiles(repo), ["child.txt"]);
 });
 
-nodeIt("shared checkout keeps a verified child redirect after a parent append", async (t) => {
-  const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
-  const prompts = captureReviewPrompts(context);
-  await run({ command: "printf 'child edit\\n' > src/app.ts" });
-  const append = await beginParent("printf '// parent comment\\n' >> src/app.ts");
-  await append();
-  await settle();
-  assert.match(prompts[0] ?? "", /\+child edit/u);
-  assert.deepEqual(await changedFiles(repo), ["src/app.ts"]);
-});
+const opaqueWrite = `node -e 'require("node:fs").writeFileSync("src/app.ts", "child edit\\n")'`;
+const opaqueRead = `node -e 'require("node:fs").readFileSync("src/app.ts")'`;
+
+for (const [writer, command, reread] of [
+  ["a verified redirect", "printf 'child edit\\n' > src/app.ts", false],
+  ["an opaque write", opaqueWrite, false],
+  ["an opaque write followed by a read", opaqueWrite, true],
+] as const) {
+  nodeIt(`shared checkout keeps ${writer} after a later parent append`, async (t) => {
+    const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    await run({ command });
+    const append = () => beginParent("printf '// parent comment\\n' >> src/app.ts");
+    if (reread) {
+      await run({ command: opaqueRead }, append);
+    } else {
+      const finish = await append();
+      await finish();
+    }
+    await settle();
+    assert.match(prompts[0] ?? "", /\+child edit/u);
+    assert.deepEqual(await changedFiles(repo), ["src/app.ts"]);
+  });
+}
 
 for (const [command, exit] of [
   ["test -f src/app.ts || echo skipped > src/app.ts", 0],
@@ -3000,10 +3014,7 @@ for (const [command, exit] of [
     const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
     const prompts = captureReviewPrompts(context);
     // Parent runs first, then the child writes before the parent reports its result.
-    await run(
-      { command: `node -e 'require("node:fs").writeFileSync("src/app.ts", "child edit\\n")'` },
-      () => beginParent(command, exit),
-    );
+    await run({ command: opaqueWrite }, () => beginParent(command, exit));
     assert.equal(fs.readFileSync(path.join(repo, "src/app.ts"), "utf8"), "child edit\n");
     await settle();
     assert.match(prompts[0] ?? "", /\+child edit/u);
@@ -3053,20 +3064,23 @@ nodeIt(
   },
 );
 
-nodeIt(
-  "shared checkout excludes a matching parent redirect during an opaque child call",
-  async (t) => {
-    const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
-    const prompts = captureReviewPrompts(context);
-    await run({ command: `node -e 'require("node:fs").readFileSync("src/app.ts")'` }, () =>
-      beginParent("printf '%s\\n' 'parent edit' > src/app.ts"),
-    );
-    assert.equal(fs.readFileSync(path.join(repo, "src/app.ts"), "utf8"), "parent edit\n");
-    await settle();
-    assert.equal(prompts.length, 0);
-    assert.equal(await changedFiles(repo), undefined);
-  },
-);
+for (const [action, command] of [
+  ["read", opaqueRead],
+  ["empty append", "printf '' >> src/app.ts"],
+] as const) {
+  nodeIt(
+    `shared checkout excludes a matching parent redirect during a child ${action}`,
+    async (t) => {
+      const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
+      const prompts = captureReviewPrompts(context);
+      await run({ command }, () => beginParent("printf '%s\\n' 'parent edit' > src/app.ts"));
+      assert.equal(fs.readFileSync(path.join(repo, "src/app.ts"), "utf8"), "parent edit\n");
+      await settle();
+      assert.equal(prompts.length, 0);
+      assert.equal(await changedFiles(repo), undefined);
+    },
+  );
+}
 
 for (const overwrite of [false, true]) {
   nodeIt(
@@ -3075,9 +3089,7 @@ for (const overwrite of [false, true]) {
       const { repo, context, run, settle, changedFiles, parentRunner } = await parentCheckout(t);
       const prompts = captureReviewPrompts(context);
       const file = "src/app.ts";
-      const command = overwrite
-        ? `node -e 'require("node:fs").writeFileSync("src/app.ts", "child edit\\n")'`
-        : `node -e 'require("node:fs").readFileSync("src/app.ts")'`;
+      const command = overwrite ? opaqueWrite : opaqueRead;
       await run({ command }, async () => {
         const input = {
           path: file,

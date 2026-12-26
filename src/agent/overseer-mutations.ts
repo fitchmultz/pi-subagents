@@ -191,6 +191,7 @@ const editsSchema = obj({
       top: str(),
       file: str(),
       tree: str({ pattern: "^[a-f0-9]{40,64}$" }),
+      started: opt(num()),
       observed: opt(num()),
     }),
   ),
@@ -227,8 +228,9 @@ export function sharesWorktree(
 }
 
 interface ShellWindow {
-  readonly started: number;
-  readonly targeted: boolean;
+  readonly lastStarted: number;
+  readonly firstObserved: number;
+  readonly confirmed: boolean;
 }
 
 function updatedActivity(previous: ReturnType<typeof readEdits>, next?: Activity) {
@@ -265,7 +267,7 @@ export class EditPublisher {
           continue;
         }
       }
-      const row = { top, file, tree, observed };
+      const row = { top, file, tree, started: start.started, observed };
       this.rows.set(editKey(row), row);
     }
   }
@@ -297,8 +299,15 @@ function independentEdit(edit: ReviewEdit, own: ShellWindow | undefined): boolea
   if (own === undefined) {
     return true;
   }
-  // A later append doesn't erase a child's verified write to the same path.
-  return !own.targeted && edit.observed !== undefined && edit.observed >= own.started;
+  // A peer's version can explain only concurrent observations. An edit
+  // started after the child's write may be an append to that same file.
+  return (
+    !own.confirmed &&
+    edit.started !== undefined &&
+    edit.observed !== undefined &&
+    edit.started < own.firstObserved &&
+    edit.observed > own.lastStarted
+  );
 }
 
 type Selection = {
@@ -423,20 +432,28 @@ export class CheckoutWrites {
     return true;
   }
 
+  private observeShell(file: string, started: number, observed: number, confirmed: boolean) {
+    const previous = this.shellWindows.get(file);
+    if (this.ownFiles.has(file) || previous?.confirmed === true) {
+      return;
+    }
+    this.shellFiles.add(file);
+    // A peer must overlap every still-unexplained observation of this path.
+    this.shellWindows.set(file, {
+      lastStarted: Math.max(previous?.lastStarted ?? started, started),
+      firstObserved: Math.min(previous?.firstObserved ?? observed, observed),
+      confirmed,
+    });
+  }
+
   private async attributeShellEdits(
     files: readonly string[],
     snapshot: TreeSnapshot,
     { start, observed, signal, peers, publisher }: Observation,
   ): Promise<boolean> {
-    const { writes, targets, confirmed } = await shellWrites(start, snapshot, files, signal);
+    const { writes, confirmed } = await shellWrites(start, snapshot, files, signal);
     for (const file of writes) {
-      if (!this.ownFiles.has(file) && this.shellWindows.get(file)?.targeted !== true) {
-        this.shellFiles.add(file);
-        this.shellWindows.set(file, {
-          started: start.started,
-          targeted: targets.has(file),
-        });
-      }
+      this.observeShell(file, start.started, observed, confirmed.has(file));
     }
     const selection = { checkout: this, snapshot, top: snapshot.topLevel ?? start.cwd };
     const foreign =
@@ -597,7 +614,7 @@ async function shellWrites(
   const targets = new Set<string>();
   const confirmed = new Set<string>();
   if (top === undefined || outputs === undefined) {
-    return { writes: files, targets, confirmed };
+    return { writes: files, confirmed };
   }
   for (const redirect of outputs.redirects) {
     const file = relativeToTop(top, safeRealpath(path.resolve(start.cwd, redirect.file)));
@@ -616,7 +633,7 @@ async function shellWrites(
       confirmed.add(file);
     }
   }
-  return { writes: onlyLiteralOutputs(start.command) ? [...targets] : files, targets, confirmed };
+  return { writes: onlyLiteralOutputs(start.command) ? [...targets] : files, confirmed };
 }
 
 function onlyLiteralOutputs(command?: string): boolean {
