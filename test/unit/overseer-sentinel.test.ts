@@ -1129,7 +1129,7 @@ const emptyBoundaryContext = {
   canContinue: false,
 };
 
-function makeTurnEvent(toolName: string): TurnEndEvent {
+function makeTurnEvent(toolName: string, toolCallId = "t1"): TurnEndEvent {
   return {
     type: "turn_end",
     turnIndex: 0,
@@ -1139,7 +1139,7 @@ function makeTurnEvent(toolName: string): TurnEndEvent {
     toolResults: [
       {
         role: "toolResult",
-        toolCallId: "t1",
+        toolCallId,
         toolName,
         content: [{ type: "text", text: "ok" }],
         isError: false,
@@ -1228,6 +1228,7 @@ async function startSentinel(
     launch,
     context: native.context,
     sentinel,
+    runner: native.session.extensionRunner,
     toolResult,
     changedFiles: (directory: string) =>
       sentinel.changedFiles(native.pi, { ...native.context, cwd: directory }),
@@ -2733,6 +2734,186 @@ function captureReviewPrompts(
   );
   return prompts;
 }
+
+async function sharedCheckout(t: TestContext, writer: "sibling" | "parent" = "sibling") {
+  const repo = initGitRepo(t);
+  const child = await startSentinel(t, repo, { queueCorrections: () => undefined });
+  const { base, launch, context, runner, turnEnd, beforeSettle } = child;
+  write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+  if (writer === "sibling") {
+    const sibling = makeLaunch(base, repo, { id: "sibling" });
+    write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+  }
+  let index = 0;
+  const run = async (
+    input: { command: string } | { path: string; content: string },
+    during?: () => Promise<void>,
+  ) => {
+    const toolName = "command" in input ? "bash" : "write";
+    const toolCallId = `call-${++index}`;
+    const call = { toolName, toolCallId, input };
+    await runner.emitToolCall({ type: "tool_call", ...call });
+    await during?.();
+    if ("command" in input) {
+      execFileSync("bash", ["-c", input.command], { cwd: repo });
+    } else {
+      fs.writeFileSync(path.resolve(repo, input.path), input.content);
+    }
+    await runner.emitToolResult({
+      type: "tool_result",
+      ...call,
+      content: [],
+      details: undefined,
+      isError: false,
+    });
+    const turn = makeTurnEvent(toolName, toolCallId);
+    turn.turnIndex = index - 1;
+    turn.message = {
+      ...fakeAssistant("", "toolUse"),
+      content: [{ type: "toolCall", id: toolCallId, name: toolName, arguments: input }],
+    };
+    await turnEnd(turn, context);
+  };
+  return { ...child, repo, run, settle: () => beforeSettle(settleEvent, context) };
+}
+
+nodeIt("shared checkout counts only child lines toward the 400-line checkpoint", async (t) => {
+  const { repo, context, run, settle } = await sharedCheckout(t);
+  const prompts = captureReviewPrompts(context);
+  const foreign = path.join(repo, "sibling.txt");
+  fs.writeFileSync(foreign, "foreign work\n".repeat(500));
+  await run({ path: "own.txt", content: "one line\n" });
+  assert.equal(prompts.length, 0);
+  await run({ path: "own.txt", content: "child work\n".repeat(400) });
+  assert.equal(prompts.length, 1);
+  assert.match(prompts[0] ?? "", /\+child work/u);
+  await settle();
+  assert.equal(prompts.length, 2, "mid-run review does not replace final review");
+  fs.appendFileSync(foreign, "unrelated follow-up\n".repeat(500));
+  await run({ command: "git status --short" });
+  await settle();
+  assert.equal(prompts.length, 2, "already-reviewed child work has not changed");
+  assert.doesNotMatch(prompts.join("\n"), /sibling\.txt|foreign work/u);
+});
+
+nodeIt(
+  "shared checkout counts 12 child mutations, not inspections between other writes",
+  async (t) => {
+    const { repo, context, run } = await sharedCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    const edit = (n: number) => run({ path: "src/app.ts", content: `export const a = ${n};\n` });
+    await edit(2);
+    for (let i = 0; i < 11; i++) {
+      fs.appendFileSync(path.join(repo, "other.txt"), "external edit\n");
+      await run({ command: "git diff -- src/app.ts" });
+    }
+    assert.equal(prompts.length, 0);
+    for (let n = 3; n <= 12; n++) {
+      await edit(n);
+    }
+    assert.equal(prompts.length, 0);
+    await edit(13);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0] ?? "", /\+export const a = 13;/u);
+    assert.doesNotMatch(prompts[0] ?? "", /other\.txt|external edit/u);
+  },
+);
+
+nodeIt(
+  "shared checkout keeps a steer unresolved through unrelated churn and reviews the shell fix",
+  { timeout: 10_000 },
+  async (t) => {
+    const { repo, base, launch, context, run, settle, escFile } = await sharedCheckout(t);
+    const blocker = finding("src/app.ts", "export const a = undefined;");
+    const prompts = captureReviewPrompts(context, (prompt) =>
+      prompt.includes(`+${blocker.excerpt}`) ? [blocker] : [],
+    );
+    const reject = async (id: string) => {
+      const pending = settle();
+      const pause = await waitForEscalation(escFile);
+      resolveActiveEscalation(
+        base,
+        launch,
+        "steered",
+        { id, prompt: "Return a number." },
+        pause.id,
+      );
+      assert.deepEqual(await pending, { continue: true });
+      return pause;
+    };
+    const foreign = path.join(repo, "foreign.txt");
+    fs.writeFileSync(foreign, "unrelated change\n");
+    // Make the patch long enough to publish a command to inspect the complete diff.
+    await run({
+      path: blocker.file,
+      content: `${blocker.excerpt}\n${"// implementation\n".repeat(200)}`,
+    });
+    const first = await reject("fix");
+    assert.equal(first.kind, "skeptic");
+
+    fs.appendFileSync(foreign, "more outside work\n");
+    await run({ command: "git diff -- src/app.ts" });
+    await run({ path: path.join(base, "scratch.txt"), content: "notes\n" });
+    fs.appendFileSync(foreign, "before settlement\n");
+    const again = await reject("still-broken");
+    assert.equal(prompts.length, 1);
+    assert.equal(again.kind, "final_diff");
+    assert.equal(again.diffDigest, first.diffDigest);
+    assert.equal(again.diffExcerpt, first.diffExcerpt);
+    assert.deepEqual(first.changedFiles, [blocker.file]);
+    assert.equal(first.stat, "201\t1\tsrc/app.ts");
+    assert.ok(first.diffCommand !== undefined);
+    const patch = execFileSync("sh", ["-c", first.diffCommand], { cwd: repo, encoding: "utf8" });
+    assert.match(first.diffExcerpt, /\+export const a = undefined;/u);
+    assert.ok(patch.startsWith(first.diffExcerpt));
+    assert.doesNotMatch(patch, /foreign\.txt|unrelated change/u);
+
+    await run({ command: "printf 'export const a = 42;\\n' > src/app.ts" });
+    assert.equal(await settle(), undefined);
+    assert.equal(prompts.length, 2);
+    assert.match(prompts[1] ?? "", /#1 skeptic steered.*src\/app\.ts/u);
+    assert.match(prompts[1] ?? "", /\+export const a = 42;/u);
+    assert.doesNotMatch(prompts.join("\n"), /foreign\.txt|unrelated change|more outside work/u);
+  },
+);
+
+nodeIt(
+  "shared checkout separates parent writes during codegen from later child rewrites",
+  async (t) => {
+    const { repo, base, context, run, settle } = await sharedCheckout(t, "parent");
+    const parent = await createNativeSessionFixture({
+      cwd: repo,
+      agentDir: base,
+      settings: { subagents: { overseer: { enabled: true } } },
+      configure: (pi) => new OverseerController(pi, () => base).register(),
+    });
+    t.after(parent.dispose);
+    const prompts = captureReviewPrompts(context);
+    const generator = path.join(base, "generate.sh");
+    fs.writeFileSync(generator, "printf 'generated data\\n' > output.txt\n");
+    await run({ command: `bash "${generator}"` }, async () => {
+      const runner = parent.session.extensionRunner;
+      const input = { path: "parent.txt", content: "parent output\n".repeat(500) };
+      const call = { toolName: "write", toolCallId: "parent-write", input };
+      await runner.emitToolCall({ type: "tool_call", ...call });
+      fs.writeFileSync(path.join(repo, input.path), input.content);
+      await runner.emitToolResult({
+        type: "tool_result",
+        ...call,
+        content: [],
+        details: undefined,
+        isError: false,
+      });
+    });
+    assert.equal(prompts.length, 0, "parent lines must not trigger a child review");
+    await settle();
+    assert.match(prompts[0] ?? "", /\+generated data/u);
+    assert.doesNotMatch(prompts[0] ?? "", /parent\.txt|parent output/u);
+    await run({ command: "printf 'child rewrite\\n' > parent.txt" });
+    await settle();
+    assert.match(prompts[1] ?? "", /\+child rewrite/u);
+  },
+);
 
 nodeIt(
   "shared checkout reviews scope both patches to successful edits and skip sibling-only changes",
