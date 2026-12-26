@@ -2,12 +2,30 @@
 
 ## [Unreleased]
 
+## 0.52.190 - 2026-12-26
+
+<!-- npm-release:unreleased:start -->
+
 - Show live child activity in `agent_runs inspect` and three-minute check-ins. Inspection hides the output path until the file exists or the run has a result.
 - Clean up stale observation sockets when Intercom starts, even if the killed child is never resumed.
 - Keep the last visible Intercom reply when a native assistant finishes with empty or invisible text. Pinned replies still page the original entry.
 - Wait for a child's background work before Overseer's final review, including when work ends without another model turn.
 - Deliver whole child reports up to 96 KiB, pacing bursts by the active model's compaction settings and remaining context. Oversized reports keep the opening and conclusion, rendered separately in expanded cards. `agent_runs inspect` now supports an exclusive byte `endOffset`, shorter continuation headers and a 51,200-byte `length` cap.
 - Render collapsed completion cards from a short preview and mark truncated reports in compact view.
+
+<!-- npm-release:unreleased:end -->
+
+- Deliver whole subagent reports with paced waves, head/tail excerpts, and endOffset inspection (#678) ([30128c4](https://github.com/fitchmultz/pi-subagents/commit/30128c40021b23cc9ab9e78ade3e0aabe39d8804))
+
+### What's Changed
+
+- Deliver whole subagent reports with paced waves, head/tail excerpts, and endOffset inspection by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/678
+- Ground completion wave budgets in Pi compaction settings and remove fence scanner by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/679
+- Keep visible Intercom replies and defer final Overseer review until background work ends by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/680
+- Clean up stale child observation sockets when Intercom starts by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/681
+- Show live child activity in inspect and check-in reminders by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/682
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.189...v0.52.190
 
 ## 0.52.189 - 2026-12-25
 
