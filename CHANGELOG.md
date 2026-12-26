@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+- Deliver whole child reports up to 96 KiB as context allows, automatically pacing bursts across turns. Oversized reports keep the opening and conclusion. `agent_runs inspect` now supports an exclusive byte `endOffset`, shorter continuation headers and a 51,200-byte `length` cap.
+- Render collapsed completion cards from a short preview and mark truncated reports in compact view.
+
 ## 0.52.189 - 2026-12-25
 
 <!-- npm-release:unreleased:start -->

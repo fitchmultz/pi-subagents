@@ -2,6 +2,7 @@ import * as path from "node:path";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import { errorMessage } from "../shared/unknown.ts";
 import { actorKey } from "./actor-spawn.ts";
+import type { WaveBudget } from "./completion-budget.ts";
 import { notifications, type ActorObservation } from "./notifications.ts";
 import { observeAlive, type ActorIdentity } from "./process.ts";
 import type { Launch } from "./contracts.ts";
@@ -40,8 +41,12 @@ export class CompletionWatches {
     source: Parameters<typeof notifications>[0],
     base: string,
     owner: string,
+    budget?: WaveBudget,
   ): ReturnType<typeof notifications> {
-    const result = notifications(source, base, owner, this.observedActors);
+    const result = notifications(source, base, owner, {
+      observedActors: this.observedActors,
+      waveBudget: budget,
+    });
     if (result.outcome.kind === "complete") {
       // A missing result still needs its proof on the next scan. A real result,
       // successor, or removed claim no longer does.

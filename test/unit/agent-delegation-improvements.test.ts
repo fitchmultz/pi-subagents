@@ -91,7 +91,7 @@ nodeTest(
     const output = "😀雪".repeat(39_000) + "\nshort".repeat(2_600);
     writeResult(base, launch, "completed");
     fs.writeFileSync(file, output);
-    for (const length of [undefined, 262144]) {
+    for (const length of [undefined, 51200]) {
       let offset = 0;
       const parts: string[] = [];
       while (offset < Buffer.byteLength(output)) {
@@ -571,6 +571,10 @@ nodeTest(
     };
     const reply = await executeOwnerRuns(ownerCtx, { action: "inspect", id: "deadbeef" });
     assert.match(reply.content[0]?.text ?? "", new RegExp(`Agent run ${idC}:`));
+    await assert.rejects(
+      executeOwnerRuns(ownerCtx, { action: "inspect", id: "deadbeef", offset: 8, endOffset: 8 }),
+      /endOffset must be greater than offset/u,
+    );
 
     await assert.rejects(
       executeOwnerRuns(ownerCtx, { action: "inspect", id: "a1b2c3d4" }),
@@ -727,12 +731,9 @@ nodeTest("completion journals store the output once and retain the next byte cur
   const page = recordAt(entry.details, "page");
   assert.equal(page?.offset, 0);
   assert.equal(page.size, Buffer.byteLength(output));
-  assert.equal(page.nextOffset, 32767);
-  assert.ok(
-    entry.content.includes(
-      `${output.slice(0, 10929)}\n[More output: agent_runs inspect id=paged offset=32767;`,
-    ),
-  );
+  assert.equal(page.nextOffset, Buffer.byteLength(output));
+  assert.equal(page.truncated, false);
+  assert.ok(entry.content.endsWith(output));
   assert.equal(notifications({ sessionManager }, base, launch.owner).notices.length, 0);
 });
 

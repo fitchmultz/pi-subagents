@@ -7,6 +7,7 @@ import { deliver } from "./notifications.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
+import { computeWaveBudget } from "./completion-budget.ts";
 import { ChildWatchdog } from "./watchdog.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import { invalidateInventoryMembership } from "./storage.ts";
@@ -30,6 +31,8 @@ export class CompletionCoordinator {
   private observerLoading?: Promise<Observer | undefined> | undefined;
   private unsubscribeInventory?: (() => void) | undefined;
   private childrenActive = false;
+  private unconsumedBytes = 0;
+  private deferred = false;
   private readonly pi: ExtensionAPI;
   private readonly reporter: BackgroundReporter;
   private readonly loadObserver: () => Promise<ObserverFactory>;
@@ -120,7 +123,15 @@ export class CompletionCoordinator {
     let showInventory = true;
     let failure: string | undefined;
     try {
-      const result = this.watches.scan(context, base, owner);
+      const { unconsumedBytes } = this;
+      const result = this.watches.scan(context, base, owner, {
+        unconsumedBytes,
+        // Pi projects the entire branch to estimate usage. Most scans have no reports.
+        get availableBytes() {
+          return computeWaveBudget(context.getContextUsage(), unconsumedBytes);
+        },
+      });
+      this.deferred = result.deferredCount > 0;
       const { watchPaths, outcome, active } = result;
       this.inputs = watchPaths;
       if (outcome.kind === "complete") {
@@ -162,7 +173,9 @@ export class CompletionCoordinator {
     const { base, context } = binding;
     const now = Date.now();
     this.watchdog.sync(active, now, outcome.kind === "partial");
-    deliver(this.pi, context, notices);
+    deliver(this.pi, context, notices, (bytes) => {
+      this.unconsumedBytes += bytes;
+    });
     if (
       this.binding === binding &&
       this.watchdog.pending &&
@@ -181,7 +194,14 @@ export class CompletionCoordinator {
       this.scan("boundary");
     }
   }
+  consumed(): void {
+    this.unconsumedBytes = 0;
+    if (this.deferred) {
+      this.wake();
+    }
+  }
   readonly settled = (): void => {
+    this.unconsumedBytes = 0;
     if (this.binding === undefined || !fs.existsSync(this.binding.base)) {
       return;
     }
@@ -189,6 +209,8 @@ export class CompletionCoordinator {
   };
   close(): void {
     this.binding = undefined;
+    this.unconsumedBytes = 0;
+    this.deferred = false;
     this.watchdog.close();
     this.schedule.cancel();
     this.observed.clear();

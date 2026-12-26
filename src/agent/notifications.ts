@@ -2,9 +2,8 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { completionReceipts, escalationReceipts, noteReceipts } from "./receipts.ts";
-import { REPORT_VERSION } from "./reports.ts";
-import { readOutputPage } from "../shared/output-page.ts";
-import { textSpan } from "../shared/message-text.ts";
+import { interruption, notification, type Completion } from "./completion-notice.ts";
+import { allocateCompletionBudgets, type WaveBudget } from "./completion-budget.ts";
 import { journalStamp } from "../shared/native-journal.ts";
 import { errorMessage, isRecord } from "../shared/unknown.ts";
 import {
@@ -19,23 +18,16 @@ import {
   checkpointEvidenceLines,
   checkpointKindLabel,
   formatFindingsLines,
-  judgeUnavailable,
 } from "./overseer-evidence.ts";
 import { readEscalation } from "./overseer-pause.ts";
-import { readFinalNotes, readOverseerNotes } from "./overseer-sentinel.ts";
+import { readOverseerNotes } from "./overseer-sentinel.ts";
 import { conversation, launchAt, list, read, runDirectory } from "./storage.ts";
 import { actor, type ActorIdentity } from "./process.ts";
 import { actorKey, localActorAlive } from "./actor-spawn.ts";
 import { isPidDead } from "../pi-intercom/harness/paths.ts";
 import { exitReceipt } from "./generation.ts";
 import { hasQueuedRun, runAdmission } from "./run-state.ts";
-import {
-  accountingState,
-  readCanonicalResult,
-  readResult,
-  telemetryText,
-  withoutContributions,
-} from "./usage.ts";
+import { accountingState, readCanonicalResult, readResult } from "./usage.ts";
 
 function isStringSet(value: unknown): value is Set<string> {
   if (!(value instanceof Set)) {
@@ -123,16 +115,13 @@ export function published(ctx: ExtensionContext, launch: Launch): string | undef
   return completionReceipts(ctx.sessionManager, launch.owner).get(launch.id);
 }
 
-export interface Completion {
-  readonly owner: string;
-  readonly id: string;
-  readonly message: Parameters<ExtensionAPI["sendMessage"]>[0];
-}
+export type { Completion };
 
 export function deliver(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   notices: readonly Completion[],
+  dispatched?: (inlineBytes: number) => void,
 ): void {
   const idle = ctx.isIdle();
   for (const [index, notice] of notices.entries()) {
@@ -147,105 +136,8 @@ export function deliver(
       release(notice.owner, notice.id);
       throw error;
     }
+    dispatched?.(notice.inlineBytes ?? 0);
   }
-}
-
-function judgeUnavailableHint(
-  base: string,
-  launch: Launch,
-  live: ReturnType<typeof activeOverseer>,
-): string {
-  const unavailable =
-    live.enabled && live.judge !== "off" ? judgeUnavailable(base, launch.id) : undefined;
-  if (unavailable === undefined) {
-    return "";
-  }
-  const structuralNote = live.structuralCheckpoints
-    ? "Structural checkpoints still ran."
-    : "Structural checkpoints are disabled.";
-  return `\n[Overseer reviewer unavailable: no model evaluated the last changes (${unavailable.summary}). ${structuralNote}]`;
-}
-
-function finalNotesHint(
-  base: string,
-  launch: Launch,
-  live: ReturnType<typeof activeOverseer>,
-): string {
-  const notes = live.enabled && live.judge !== "off" ? readFinalNotes(base, launch.id) : [];
-  return notes
-    .filter(({ findings }) => findings.length > 0)
-    .map(({ model, findings }) =>
-      [
-        "",
-        `[Overseer review notes (non-blocking) — ${model}]`,
-        ...formatFindingsLines(findings),
-      ].join("\n"),
-    )
-    .join("");
-}
-
-function reportName(launch: Launch): string {
-  return launch.name === undefined ? "" : ` Name: ${JSON.stringify(launch.name)}.`;
-}
-
-function reportDetails({ owner, id, name }: Launch) {
-  return {
-    owner,
-    id,
-    ...(name === undefined ? {} : { name }),
-    completed: true,
-    reportVersion: REPORT_VERSION,
-  };
-}
-
-function interruption(launch: Launch): Completion {
-  const { owner, id } = launch;
-  return {
-    owner,
-    id,
-    message: {
-      customType: "agent-completion",
-      display: true,
-      content: `Child run ${id}: interrupted.${reportName(launch)} The child exited after admission without saving a result. Work may be partial; nothing was replayed. Check agent_runs inspect id=${id} before continuing.`,
-      // completed identifies a terminal notice in the native receipt index, not a saved Result.
-      details: { ...reportDetails(launch), status: "interrupted" },
-    },
-  };
-}
-
-function notification(base: string, launch: Launch, result: Result): Completion {
-  const file = path.join(runDirectory(base, launch.id), "output.txt");
-  const page = fs.existsSync(file) ? readOutputPage(file, { offset: 0, length: 32768 }) : undefined;
-  const more =
-    page?.nextOffset !== undefined
-      ? `\n[More output: agent_runs inspect id=${launch.id} offset=${page.nextOffset}; ${page.size} bytes total.]`
-      : "";
-  const telemetry = result.telemetry === undefined ? "" : ` [${telemetryText(result.telemetry)}]`;
-  const live = activeOverseer(base, launch);
-  const hint = judgeUnavailableHint(base, launch, live);
-  const review = finalNotesHint(base, launch, live);
-  const header = `Agent run ${launch.id}: ${result.status}.${reportName(launch)}${telemetry} ${result.error ?? ""}\n`;
-  return {
-    owner: launch.owner,
-    id: launch.id,
-    message: {
-      customType: "agent-completion",
-      display: true,
-      content: `${header}${page?.text ?? ""}${more}${hint}${review}`,
-      details: {
-        ...reportDetails(launch),
-        result: withoutContributions(result),
-        outputFile: file,
-        // File cursors are bytes; the output span indexes the displayed JS string.
-        page: page && {
-          offset: page.offset,
-          nextOffset: page.nextOffset,
-          size: page.size,
-          ...textSpan(header, page.text),
-        },
-      },
-    },
-  };
 }
 
 function changeLines(escalation: Escalation): string[] {
@@ -745,6 +637,7 @@ export interface CompletionInventory {
 }
 interface Reconciliation {
   readonly notices: readonly Completion[];
+  readonly deferredCount: number;
   readonly active: readonly Launch[];
   readonly remoteActors: readonly ActorIdentity[];
   readonly retainedActors: Map<string, ActorObservation>;
@@ -757,7 +650,13 @@ export function notifications(
   source: Pick<ExtensionContext, "sessionManager"> | ReceiptSource,
   base: string,
   owner: string,
-  observedActors?: ReadonlyMap<string, ActorObservation>,
+  {
+    observedActors,
+    waveBudget,
+  }: {
+    readonly observedActors?: ReadonlyMap<string, ActorObservation>;
+    readonly waveBudget?: WaveBudget | undefined;
+  } = {},
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
   const notices: Completion[] = [];
@@ -783,33 +682,45 @@ export function notifications(
     }),
   );
   const receipts = runs.length === 0 ? undefined : receiptSource.completions();
-  const { where } = receiptSource;
-  for (const run of runs) {
-    const state = completionDelivery(
-      owner,
-      run.id,
-      receipts?.get(run.id) === undefined ? undefined : where,
-    );
-    switch (state.kind) {
-      case "published":
-        release(owner, run.id);
-        continue;
-      case "held":
-        continue;
-      case "deliverable":
-        break;
+  const pending = runs.flatMap((run) => {
+    const where = receipts?.get(run.id) === undefined ? undefined : receiptSource.where;
+    const state = completionDelivery(owner, run.id, where);
+    if (state.kind === "published") {
+      release(owner, run.id);
     }
+    if (state.kind !== "deliverable") {
+      return [];
+    }
+    const file = path.join(runDirectory(base, run.id), "output.txt");
+    const size =
+      "interrupted" in run ? undefined : fs.statSync(file, { throwIfNoEntry: false })?.size;
+    return { run, file, size };
+  });
+  const budgets = allocateCompletionBudgets(
+    pending.map(({ size }) => size ?? 0),
+    waveBudget,
+  );
+  for (const [index, { run, file, size }] of pending.slice(0, budgets.length).entries()) {
     if ("interrupted" in run) {
       notices.push(interruption(run.interrupted));
       continue;
     }
     const loaded = run.loaded ?? load(base, run.id, owner);
     if (loaded.result !== undefined) {
-      notices.push(notification(base, loaded.launch, loaded.result));
+      notices.push(
+        notification(base, loaded.launch, loaded.result, {
+          file,
+          size,
+          budget: budgets[index] ?? 0,
+        }),
+      );
     }
   }
+  const deferredCount = pending.length - budgets.length;
+  appendQueueHint(notices, deferredCount);
   return {
     notices,
+    deferredCount,
     active,
     awaitedRunIds,
     watchPaths,
@@ -823,4 +734,15 @@ export function notifications(
       liveNotes,
     },
   };
+}
+
+function appendQueueHint(notices: Completion[], deferredCount: number): void {
+  const last = notices.at(-1)?.message;
+  if (
+    deferredCount > 0 &&
+    last?.customType === "agent-completion" &&
+    typeof last.content === "string"
+  ) {
+    last.content += `\n[${deferredCount} more completed run${deferredCount === 1 ? "" : "s"} queued; remaining reports will deliver automatically on the next turn.]`;
+  }
 }

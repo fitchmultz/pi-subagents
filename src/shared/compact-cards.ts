@@ -50,22 +50,25 @@ function messageText({ content, customType, details }: Parameters<MessageRendere
     : text;
 }
 
+function previewPrefix(text: string): string {
+  const prefix = text.slice(0, 4096);
+  const end = prefix.charCodeAt(prefix.length - 1);
+  const whole = end >= 0xd800 && end <= 0xdbff ? prefix.slice(0, -1) : prefix;
+  return whole.split("\n", 40).join("\n");
+}
+
 function preview(
   content: Component,
-  expanded: boolean | (() => boolean),
+  expanded: boolean,
   theme: Theme,
-  expandHint?: string,
+  { expandHint, clipped = false }: { expandHint?: string; clipped?: boolean },
 ): Component {
-  if (expanded === true) {
+  if (expanded) {
     return content;
   }
-  const isExpanded = typeof expanded === "function" ? expanded : () => expanded;
   let cache: { width: number; lines: readonly string[] } | undefined;
   return {
     render(width) {
-      if (isExpanded()) {
-        return content.render(width);
-      }
       if (cache?.width !== width) {
         const { visualLines, skippedCount } = truncateToVisualLines(
           content.render(width).join("\n"),
@@ -74,10 +77,16 @@ function preview(
           0,
           "start",
         );
-        const hint = theme.fg("dim", omittedLinesHint(skippedCount, expandHint));
+        const hint = theme.fg(
+          "dim",
+          clipped ? "… more" : omittedLinesHint(skippedCount, expandHint),
+        );
         cache = {
           width,
-          lines: skippedCount > 0 ? [...visualLines, truncateToWidth(hint, width)] : visualLines,
+          lines:
+            clipped || skippedCount > 0
+              ? [...visualLines, truncateToWidth(hint, width)]
+              : visualLines,
         };
       }
       return cache.lines;
@@ -110,7 +119,7 @@ export const renderCompactResult: NonNullable<ToolDefinition["renderResult"]> = 
     expanded,
     theme,
     // Pi injects keyHint so the hint shows the user's configured keys.
-    context.keyHint("app.tools.expand", "to expand"),
+    { expandHint: context.keyHint("app.tools.expand", "to expand") },
   );
 
 function shortRunId(value: unknown): string | undefined {
@@ -163,8 +172,20 @@ function completionBody(
   if (error !== undefined) {
     return theme.fg(status === "failed" ? "error" : "warning", error);
   }
-  const output = normalizeLine(readMessageText(message.content, recordAt(message.details, "page")));
+  const output = normalizeLine(
+    previewPrefix(readMessageText(message.content, recordAt(message.details, "page")) ?? ""),
+  );
   return output === undefined ? undefined : theme.fg("customMessageText", output);
+}
+
+function truncatedCue(details: unknown, theme: Theme): string {
+  const page = recordAt(details, "page");
+  const truncated =
+    page?.truncated === true ||
+    (typeof page?.nextOffset === "number" &&
+      typeof page.size === "number" &&
+      page.nextOffset < page.size);
+  return truncated ? theme.fg("dim", " · truncated") : "";
 }
 
 function completionCompactSummary(
@@ -181,7 +202,7 @@ function completionCompactSummary(
   if (status === undefined || actor === undefined) {
     return undefined;
   }
-  const title = `${theme.fg("customMessageLabel", theme.bold(`Agent ${actor}`))} ${theme.fg("dim", "·")} ${theme.fg(completionStatusColor(status), status)}`;
+  const title = `${theme.fg("customMessageLabel", theme.bold(`Agent ${actor}`))} ${theme.fg("dim", "·")} ${theme.fg(completionStatusColor(status), status)}${truncatedCue(details, theme)}`;
   const body = completionBody(message, status, normalizeLine(result?.error), theme);
   return { title, ...(body === undefined ? {} : { body }) };
 }
@@ -291,9 +312,10 @@ export function createCompactMessageRenderers(
       const nativeClick = compactView !== undefined;
       const text = messageText(message);
       const box = new Box(outputPad, 1, (line) => theme.bg("customMessageBg", line));
-      const markdown = new Markdown(text, 0, 0, getMarkdownTheme(), {
-        color: (line) => theme.fg("customMessageText", line),
-      });
+      const markdown = (source: string) =>
+        new Markdown(source, 0, 0, getMarkdownTheme(), {
+          color: (line) => theme.fg("customMessageText", line),
+        });
       const isExpanded = (): boolean => {
         if (nativeClick) {
           return options.expanded;
@@ -307,13 +329,30 @@ export function createCompactMessageRenderers(
         }
         return options.expanded;
       };
-      const body = preview(markdown, nativeClick ? options.expanded : isExpanded, theme);
+      const prefix = previewPrefix(text);
+      const clipped = prefix.length < text.length;
+      const summary = markdown(prefix);
+      const collapsed = preview(summary, false, theme, { clipped });
+      let full: Markdown | undefined;
+      const body: Component = {
+        render(width) {
+          if (!isExpanded()) {
+            return collapsed.render(width);
+          }
+          full ??= clipped ? markdown(text) : summary;
+          return full.render(width);
+        },
+        invalidate() {
+          collapsed.invalidate();
+          full?.invalidate();
+        },
+      };
       box.addChild(
         new (class extends Container {
           override render(width: number): readonly string[] {
             this.clear();
             const label = theme.fg("customMessageLabel", theme.bold(`[${type}]`));
-            if (markdown.render(width).length <= COMPACT_PREVIEW_LINES) {
+            if (!clipped && summary.render(width).length <= COMPACT_PREVIEW_LINES) {
               this.addChild(new Text(label, 0, 0));
             } else {
               const expanded = isExpanded();

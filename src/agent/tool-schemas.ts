@@ -2,7 +2,7 @@ import { Type, type Static } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import { THINKING_LEVELS } from "./contracts.ts";
-import { childToolHelp, nativeRunsToolHelp } from "./tool-help.ts";
+import { childToolHelp, INSPECT_MAX_BYTES, nativeRunsToolHelp } from "./tool-help.ts";
 import { isRecord } from "../shared/unknown.ts";
 
 // Main-session tool parameters only; the detached runner must not load pi-ai values.
@@ -96,11 +96,12 @@ export const runsSchema = Type.Object(
         description: "List/unhandled rows or inspect bytes (default 0).",
       }),
     ),
+    endOffset: Type.Optional(Type.Integer({ minimum: 1, description: childToolHelp.endOffset })),
     length: Type.Optional(
       Type.Integer({
         minimum: 4,
-        maximum: 262144,
-        description: "Inspect bytes (default 32768). Follow next offset (50 KiB/2000 lines).",
+        maximum: INSPECT_MAX_BYTES,
+        description: childToolHelp.length,
       }),
     ),
   },

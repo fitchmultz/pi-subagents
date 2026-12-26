@@ -593,6 +593,12 @@ function reportAction({ pi, ctx, owner }: OwnerRunContext, input: RunsInput): To
   return toolResult({ ids }, `Handled ${ids.length} child report${ids.length === 1 ? "" : "s"}.`);
 }
 
+function validateInspectRange({ offset = 0, endOffset }: RunsInput): void {
+  if (endOffset !== undefined && endOffset <= offset) {
+    throw new Error("endOffset must be greater than offset (exclusive byte range).");
+  }
+}
+
 export async function executeOwnerRuns(
   ownerCtx: OwnerRunContext,
   input: RunsInput,
@@ -623,6 +629,7 @@ export async function executeOwnerRuns(
   }
   const resolvedId = resolveRunId(base, input.id);
   if (input.action === "inspect") {
+    validateInspectRange(input);
     return renderInspection(base, savedLaunch(base, resolvedId, owner), ctx, {
       ...input,
       scanCompletions: ownerCtx.scanCompletions,

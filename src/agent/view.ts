@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { previewText } from "../pi-intercom/message-format.ts";
 import { readOutputPage } from "../shared/output-page.ts";
 import { actor, alive, observeAlive, type ActorIdentity } from "./process.ts";
 import { localActorAlive } from "./actor-spawn.ts";
@@ -15,6 +16,7 @@ import {
   type Waiting,
 } from "./contracts.ts";
 import type { RunsInput } from "./tool-schemas.ts";
+import { INSPECT_MAX_BYTES } from "./tool-help.ts";
 import {
   conversation,
   latestSaved,
@@ -220,8 +222,8 @@ function processView(
 
 // Keep room for a useful output page even when diagnostics or checkpoint evidence are huge.
 // The same exact prefix is used for the byte cursor and the model.
-const MAX_BYTES = 50 * 1024;
 const MAX_LINES = 2000;
+type InspectRange = Pick<RunsInput, "offset" | "endOffset" | "length">;
 
 function boundedHeader(header: string): string {
   const lines = header.split("\n", 501);
@@ -233,14 +235,18 @@ function boundedHeader(header: string): string {
   return `${prefix}\n[Metadata shortened; see the saved run files.]`;
 }
 
-function outputView(file: string, input: Pick<RunsInput, "offset" | "length">, header: string) {
+function outputView(file: string, input: InspectRange, header: string) {
   if (!fs.existsSync(file)) {
     return;
   }
   // Reserve a separator and the final range line (run IDs are at most 128 ASCII bytes).
-  const budget = MAX_BYTES - Buffer.byteLength(header) - 512;
+  const budget = INSPECT_MAX_BYTES - Buffer.byteLength(header) - 512;
   const length = Math.min(input.length ?? 32768, budget);
-  const limits = { offset: input.offset ?? 0, maxLines: MAX_LINES - header.split("\n").length - 2 };
+  const limits = {
+    offset: input.offset ?? 0,
+    endOffset: input.endOffset,
+    maxLines: MAX_LINES - header.split("\n").length - 2,
+  };
   const page = readOutputPage(file, { ...limits, length });
   // A malformed raw byte can render as a three-byte replacement character.
   return Buffer.byteLength(page.text) <= budget
@@ -746,21 +752,17 @@ function processSummaryText(state: ProcessState): string {
   }
 }
 
-function inspectionHeader(
-  details: RunView,
-  sectionLines: readonly string[],
-  continuation: boolean,
-): string {
+function inspectionHeader(details: RunView, sectionLines: readonly string[]): string {
   const guidance = details.guidance
     .map((command) => `  ${command.id}: ${command.state} at ${utc(command.at)}`)
     .join("\n");
   return [
     `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummaryText(details.process.state)}.`,
     details.status === "interrupted" &&
-      !continuation &&
       "Interrupted: the child exited before saving a result. Check actual work and the native journal before continuing; nothing is replayed automatically.",
     ...escalationLines(details.escalation),
-    continuation ? "" : identityText(details),
+    identityText(details),
+    details.telemetry === undefined ? "" : `Usage: ${telemetryText(details.telemetry)}.`,
     ...sectionLines,
     ...waitingLines(details.waiting),
     receiptText(details),
@@ -772,26 +774,26 @@ function inspectionHeader(
     guidance.length > 0 &&
       "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
     details.result?.error ?? "",
-    ...(continuation
-      ? []
-      : [`Native journal: ${details.sessionFile}`, `Output file: ${details.outputFile}`]),
+    `Native journal: ${details.sessionFile}`,
+    `Output file: ${details.outputFile}`,
   ]
     .filter(Boolean)
     .join("\n");
 }
 
-function outputText(id: string, page: RunView["output"], offset = 0): string {
+function outputText(id: string, page: RunView["output"], endOffset?: number): string {
   if (!page) {
     return "";
   }
-  if (offset >= page.size || page.offset >= page.size) {
+  if (page.offset >= page.size) {
     const range = page.size === 0 ? "empty output" : `valid byte offsets 0-${page.size - 1}`;
     return `\n[Output: ${page.size} bytes; ${range}.]`;
   }
+  const bound = endOffset !== undefined && endOffset < page.size ? ` endOffset=${endOffset}` : "";
   const more =
     page.nextOffset === undefined
       ? ""
-      : `\n[Output bytes ${page.offset}-${page.nextOffset - 1} of ${page.size}; continue with agent_runs inspect id=${id} offset=${page.nextOffset}]`;
+      : `\n[Output bytes ${page.offset}-${page.nextOffset - 1} of ${page.size}; continue with agent_runs inspect id=${id} offset=${page.nextOffset}${bound}]`;
   return `\n${page.text}${more}`;
 }
 
@@ -815,11 +817,21 @@ function inspectionMetadata(
   });
 }
 
+function continuationHeader({ id, name, output, outputFile }: RunView): string {
+  const title = previewText(name, 256);
+  const label = `Agent run ${id}${title === undefined ? "" : ` (${title})`}`;
+  if (!output || output.text === "") {
+    return `${label} · ${outputFile}`;
+  }
+  const end = output.nextOffset ?? output.endOffset ?? output.size;
+  return `${label} · bytes ${output.offset}-${end - 1} of ${output.size} · ${outputFile}`;
+}
+
 export function renderInspection(
   base: string,
   launch: Launch,
   ctx?: ExtensionContext,
-  input: Pick<RunsInput, "offset" | "length"> & { scanCompletions?: () => void } = {},
+  input: InspectRange & { scanCompletions?: () => void } = {},
 ): ToolReply {
   const view = inspectionMetadata(base, launch, ctx, input.scanCompletions);
   const judge = inspectJudgeCheckpoints(base, launch.id, utc);
@@ -829,16 +841,13 @@ export function renderInspection(
     telemetry: runTelemetry(base, launch, view.result),
     ...(judge.checkpoints !== undefined ? { judgeCheckpoints: judge.checkpoints } : {}),
   };
-  const lines =
-    details.telemetry === undefined
-      ? judge.lines
-      : [`Usage: ${telemetryText(details.telemetry)}.`, ...judge.lines];
-  const header = boundedHeader(inspectionHeader(details, lines, (input.offset ?? 0) > 0));
-  const page = outputView(details.outputFile, input, header);
-  details.output = page;
-  const text = header + outputText(details.id, page, input.offset);
-  return {
-    ...toolResult(details, text),
-    isError: false,
-  };
+  const continuation = (input.offset ?? 0) > 0;
+  const header = boundedHeader(
+    continuation ? continuationHeader(details) : inspectionHeader(details, judge.lines),
+  );
+  details.output = outputView(details.outputFile, input, header);
+  const text =
+    (continuation ? continuationHeader(details) : header) +
+    outputText(details.id, details.output, input.endOffset);
+  return { ...toolResult(details, text), isError: false };
 }
