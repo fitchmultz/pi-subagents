@@ -13,7 +13,11 @@ import {
   validateIntercomMessageSize,
 } from "./framing.ts";
 import { resolveSessionTarget } from "../session-targets.ts";
-import { getBrokerRuntimeDir, prepareBrokerSocketPath } from "./paths.ts";
+import {
+  getBrokerRuntimeDir,
+  prepareBrokerSocketPath,
+  reapStaleObservationSockets,
+} from "./paths.ts";
 import { BrokerPublication, candidatePaths, reapCandidates } from "./pid.ts";
 import {
   assertBrokerCanStart,
@@ -795,6 +799,7 @@ async function startDaemon(pid: string | undefined, upgrade: boolean): Promise<v
   } finally {
     release();
   }
+  await reapStaleObservationSockets();
 }
 
 const { values } = parseArgs({
