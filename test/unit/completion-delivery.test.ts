@@ -511,3 +511,23 @@ nodeTest(
     assert.deepEqual(sent, ["report-1", "report-2"]);
   },
 );
+
+nodeTest(
+  "pathological omitted fence lines never inflate synthesized output or bypass inlineBytes debit",
+  (t) => {
+    const { base } = reports(t);
+    const file = path.join(base, "output.txt");
+    const head = "opening line\n".repeat(1600);
+    const giantFence = `${"~".repeat(100 * KiB)}\n`;
+    const tail = "closing line\n".repeat(1200);
+    fs.writeFileSync(file, head + giantFence + tail);
+    const formatted = formatCompletionOutput(file, "fence-cap", 32 * KiB);
+    assert.equal(formatted.page.truncated, true);
+    assert.equal(formatted.inlineBytes, Buffer.byteLength(formatted.text, "utf8"));
+    assert.ok(
+      formatted.inlineBytes <= 33 * KiB,
+      `expected bounded output, got ${formatted.inlineBytes}`,
+    );
+    assert.doesNotMatch(formatted.text, /~{65,}/u);
+  },
+);

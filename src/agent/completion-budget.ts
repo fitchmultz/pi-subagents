@@ -6,6 +6,12 @@ const WAVE_BUDGET_MIN_BYTES = 32 * 1024;
 const WAVE_BUDGET_MAX_BYTES = 192 * 1024;
 const WAVE_BUDGET_UNKNOWN_BYTES = 128 * 1024;
 const MIN_OMISSION_BYTES = 256;
+const MAX_SYNTHETIC_FENCE_CHARS = 64;
+
+interface Fence {
+  readonly marker: "`" | "~";
+  readonly length: number;
+}
 
 export function computeWaveBudget(
   usage: { tokens: number | null; contextWindow: number } | undefined,
@@ -54,25 +60,32 @@ function validOpener(fence: string, info: string): boolean {
   return fence.startsWith("~") || !info.includes("`");
 }
 
-function advanceFenceState(text: string, initialOpen: string | undefined): string | undefined {
+function advanceFenceState(text: string, initialOpen: Fence | undefined): Fence | undefined {
   let open = initialOpen;
   for (const [, fence = "", rest = ""] of text.matchAll(/^ {0,3}(`{3,}|~{3,})(.*)$/gmu)) {
+    const marker = fence.startsWith("~") ? "~" : "`";
     if (open === undefined) {
       if (validOpener(fence, rest)) {
-        open = fence;
+        open = { marker, length: fence.length };
       }
-    } else if (fence.startsWith(open) && /^[ \t]*$/u.test(rest)) {
+    } else if (marker === open.marker && fence.length >= open.length && /^[ \t]*$/u.test(rest)) {
       open = undefined;
     }
   }
   return open;
 }
 
+function syntheticFence(open: Fence | undefined): string | undefined {
+  return open === undefined || open.length > MAX_SYNTHETIC_FENCE_CHARS
+    ? undefined
+    : open.marker.repeat(open.length);
+}
+
 function fenceAtTail(
   file: string,
   { start, end, midLine }: { start: number; end: number; midLine: boolean },
-  headOpen: string | undefined,
-): string | undefined {
+  headOpen: Fence | undefined,
+): Fence | undefined {
   if (end - start > 4 * 1024 * 1024) {
     return;
   }
@@ -110,8 +123,9 @@ function fenceAtTail(
   }
 }
 
-function closeFence(text: string, open: string | undefined): string {
-  return open === undefined ? text : `${text}${text.endsWith("\n") ? "" : "\n"}${open}`;
+function closeFence(text: string, open: Fence | undefined): string {
+  const fence = syntheticFence(open);
+  return fence === undefined ? text : `${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
 }
 
 function joinedExcerpts(
@@ -126,10 +140,10 @@ function joinedExcerpts(
     { start: headEnd, end: tailStart, midLine: headEnd > 0 && !head.endsWith("\n") },
     headOpen,
   );
-  const reopen = tailOpen === undefined ? "" : `${tailOpen}\n`;
-  return (
-    closeFence(head, headOpen) + gap + reopen + closeFence(tail, advanceFenceState(tail, tailOpen))
-  );
+  const reopenFence = syntheticFence(tailOpen);
+  const reopen = reopenFence === undefined ? "" : `${reopenFence}\n`;
+  const tailEnd = advanceFenceState(tail, reopenFence === undefined ? undefined : tailOpen);
+  return closeFence(head, headOpen) + gap + reopen + closeFence(tail, tailEnd);
 }
 
 interface CompletionOutput {
@@ -177,12 +191,13 @@ export function formatCompletionOutput(
     return wholeOutput(outputFile, size);
   }
   const gap = `\n\n[Omitted middle bytes ${headEnd}-${tailStart - 1} (${omitted} of ${size} bytes total). Full file: ${outputFile} | Unread middle: agent_runs inspect id=${runId} offset=${headEnd} endOffset=${tailStart}]\n\n`;
+  const text = joinedExcerpts(outputFile, prefix.toString("utf8"), suffix.toString("utf8"), {
+    headEnd,
+    tailStart,
+    gap,
+  });
   return {
-    text: joinedExcerpts(outputFile, prefix.toString("utf8"), suffix.toString("utf8"), {
-      headEnd,
-      tailStart,
-      gap,
-    }),
+    text,
     page: {
       offset: head.offset,
       nextOffset: headEnd,
@@ -190,6 +205,6 @@ export function formatCompletionOutput(
       truncated: true,
       tailOffset: tailStart,
     },
-    inlineBytes: prefix.length + suffix.length,
+    inlineBytes: Buffer.byteLength(text, "utf8"),
   };
 }
