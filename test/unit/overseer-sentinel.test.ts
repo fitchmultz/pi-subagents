@@ -3214,6 +3214,39 @@ nodeIt(
   },
 );
 
+for (const finished of [false, true]) {
+  nodeIt(
+    `reviews a background write ${finished ? "already finished at start" : "in a nested job directory"}`,
+    async (t) => {
+      const { repo, context, runner, settle, changedFiles } = await sharedCheckout(t);
+      const prompts = captureReviewPrompts(context);
+      const cwd = finished ? repo : path.join(repo, "src");
+      const command = "printf 'generated value\\n' > output.txt";
+      const call = {
+        toolName: "background_command",
+        toolCallId: "generate",
+        input: { action: "start", command, ...(finished ? {} : { cwd: "src" }) },
+      };
+      const generate = () => execFileSync("bash", ["-c", command], { cwd });
+      await runner.emitToolCall({ type: "tool_call", ...call });
+      if (finished) {
+        generate();
+      }
+      await runner.emitToolResult({
+        ...toolReceipt(call.toolName, call.input),
+        toolCallId: call.toolCallId,
+        details: { id: "job", cwd, ...(finished ? { finishedAt: new Date().toISOString() } : {}) },
+      });
+      if (!finished) {
+        generate();
+      }
+      await settle();
+      assert.match(prompts[0] ?? "", /\+generated value/u);
+      assert.deepEqual(await changedFiles(repo), [finished ? "output.txt" : "src/output.txt"]);
+    },
+  );
+}
+
 nodeIt(
   "a lost shell-turn baseline keeps generated files visible under the shared-worktree warning",
   async (t) => {

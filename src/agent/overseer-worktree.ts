@@ -635,7 +635,9 @@ export class ReviewWorktrees {
 
   async markActiveTouched(event: ToolResultEvent): Promise<boolean> {
     const completed = completedJob(event);
-    if (completed !== undefined) {
+    // A fast job can finish before its start receipt. Its initial window still
+    // needs to be sampled even though there's no pending job to close.
+    if (completed !== undefined && event.input.action !== "start") {
       await this.completed([completed]);
       return false;
     }

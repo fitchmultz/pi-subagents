@@ -776,8 +776,12 @@ export class OverseerSentinel {
       }
       const launch = this.options.activeLaunch();
       if (launch.readOnly !== true) {
+        const jobCwd =
+          event.toolName === "background_command"
+            ? (await import("./overseer-parent-evidence.ts")).resolveParentActionCwd(pi, ctx, event)
+            : undefined;
         await this.untilStopped(() =>
-          this.ensureState(launch).worktrees.beginMutation(event, executionCwd(pi, ctx)),
+          this.ensureState(launch).worktrees.beginMutation(event, jobCwd ?? executionCwd(pi, ctx)),
         );
       }
     });
