@@ -1,9 +1,14 @@
 import { hash } from "node:crypto";
+import { once } from "node:events";
 import * as fs from "node:fs";
+import net from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { hasErrorCode } from "../../shared/unknown.ts";
 
 const MAX_UNIX_SOCKET_PATH_BYTES = 100;
+const OBSERVATION_SUFFIX = "-agents";
+const OBSERVATION_GRACE_MS = 30_000;
 
 export function isOwnedBrokerSocket(socketPath: string): boolean {
   try {
@@ -53,7 +58,68 @@ export function agentObservationSocketPath(token: string): string {
     throw new Error("Invalid actor token.");
   }
   const name = `obs-${hash("sha256", token, "hex").slice(0, 16)}.sock`;
-  return join(runtimeDirectory(name, "-agents"), name);
+  return join(runtimeDirectory(name, OBSERVATION_SUFFIX), name);
+}
+
+async function connectionRefused(path: string): Promise<boolean> {
+  const socket = net.connect({ path, signal: AbortSignal.timeout(250) });
+  try {
+    await once(socket, "connect");
+    return false;
+  } catch (error) {
+    return hasErrorCode(error, "ECONNREFUSED");
+  } finally {
+    socket.destroy();
+  }
+}
+
+async function reapObservationSocket(path: string, cutoff: number): Promise<void> {
+  const before = fs.lstatSync(path, { bigint: true });
+  if (!before.isSocket() || Number(before.uid) !== process.getuid?.() || before.mtimeMs >= cutoff) {
+    return;
+  }
+  if (!(await connectionRefused(path))) {
+    return;
+  }
+  // Each launch has a fresh token. Never act on a replacement after the async probe.
+  const current = fs.lstatSync(path, { bigint: true });
+  if (
+    current.dev === before.dev &&
+    current.ino === before.ino &&
+    current.mtimeNs === before.mtimeNs
+  ) {
+    fs.unlinkSync(path);
+  }
+}
+
+/** A killed actor cannot unlink its socket and may never be resumed. */
+export async function reapStaleObservationSockets(): Promise<void> {
+  if (process.platform === "win32") {
+    return;
+  }
+  let directory: string;
+  let names: string[];
+  try {
+    directory = runtimeDirectory("", OBSERVATION_SUFFIX);
+    if (ownedDirectoryMode(directory) !== 0o700) {
+      return;
+    }
+    names = await fs.promises.readdir(directory);
+  } catch {
+    // Observation is optional; never create or repair its namespace on broker startup.
+    return;
+  }
+  const cutoff = Date.now() - OBSERVATION_GRACE_MS;
+  for (const name of names) {
+    if (!/^obs-[0-9a-f]{16}\.sock$/.test(name)) {
+      continue;
+    }
+    try {
+      await reapObservationSocket(join(directory, name), cutoff);
+    } catch {
+      // Concurrent removal or an unreadable entry must not block the rest of the sweep.
+    }
+  }
 }
 
 /** Private control socket for one Antigravity Language Server process. */
@@ -79,16 +145,20 @@ export function getBrokerSocketPath(): string {
   return join(getBrokerRuntimeDir(), "broker.sock");
 }
 
-/** Create or verify an owned, non-symlink, private socket directory. */
-export function preparePrivateSocketPath(socketPath: string): string {
-  const directory = dirname(socketPath);
-  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+function ownedDirectoryMode(directory: string): number {
   const stat = fs.lstatSync(directory);
   const uid = process.getuid?.();
   if (!stat.isDirectory() || stat.isSymbolicLink() || (uid !== undefined && stat.uid !== uid)) {
     throw new Error(`Unsafe intercom socket directory: ${directory}`);
   }
-  if ((stat.mode & 0o777) !== 0o700) {
+  return stat.mode & 0o777;
+}
+
+/** Create or verify an owned, non-symlink, private socket directory. */
+export function preparePrivateSocketPath(socketPath: string): string {
+  const directory = dirname(socketPath);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  if (ownedDirectoryMode(directory) !== 0o700) {
     fs.chmodSync(directory, 0o700);
   }
   return socketPath;
