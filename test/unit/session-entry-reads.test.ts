@@ -109,20 +109,43 @@ nodeTest("Intercom replays one durable body per checkpoint and visible message",
   );
 });
 
-nodeTest("native Intercom last pages invisible assistant text at its original offsets", () => {
+nodeTest("native Intercom last skips invisible replies and preserves the latest failure", () => {
   const manager = SessionManager.inMemory();
   const session = { id: "peer", cwd: process.cwd(), model: "faux" };
-  manager.appendMessage(fauxAssistantMessage("earlier answer"));
-  const entryId = manager.appendMessage(fauxAssistantMessage("\u200c\u200c\n"));
-  assert.deepEqual(readLastMessage(manager, session, { offset: 1, limit: 1 }), {
-    session,
-    entryId,
-    text: "\u200c",
-    offset: 1,
-    totalLength: 3,
-    nextOffset: 2,
+  const text = "  Earlier answer\n";
+  const entryId = manager.appendMessage(fauxAssistantMessage(text));
+  const earlier = { session, entryId, text, offset: 0, totalLength: text.length };
+  for (const blank of ["", " \t\n", "\u200b", "\u200d\ufeff", "\x1b[32m\x1b[0m"]) {
+    manager.appendMessage(fauxAssistantMessage(blank));
+    assert.deepEqual(readLastMessage(manager, session, {}), earlier);
+  }
+  manager.appendMessage(fauxAssistantMessage("", { stopReason: "length" }));
+  const failure = manager.appendMessage(
+    fauxAssistantMessage("", { stopReason: "error", errorMessage: "provider failed" }),
+  );
+  assert.deepEqual(readLastMessage(manager, session, {}), {
+    ...earlier,
+    latestTurnError: { entryId: failure, error: "provider failed" },
   });
 });
+
+nodeTest(
+  "native Intercom last pages pinned invisible assistant text at its original offsets",
+  () => {
+    const manager = SessionManager.inMemory();
+    const session = { id: "peer", cwd: process.cwd(), model: "faux" };
+    manager.appendMessage(fauxAssistantMessage("earlier answer"));
+    const entryId = manager.appendMessage(fauxAssistantMessage("\u200c\u200c\n"));
+    assert.deepEqual(readLastMessage(manager, session, { entryId, offset: 1, limit: 1 }), {
+      session,
+      entryId,
+      text: "\u200c",
+      offset: 1,
+      totalLength: 3,
+      nextOffset: 2,
+    });
+  },
+);
 
 nodeTest("Intercom last reads only the active suffix and defers screenshot data", (t) => {
   const manager = SessionManager.inMemory();

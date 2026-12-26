@@ -7,6 +7,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import type { Launch, Waiting } from "./contracts.ts";
 import type { WorkerSDK } from "./host.ts";
+import { steerTogether, type DeferredCheckpoint } from "./overseer-pause.ts";
 import { actor, observeAlive } from "./process.ts";
 import { completionReceipts } from "./receipts.ts";
 import type * as RunState from "./run-state.ts";
@@ -120,6 +121,9 @@ type Reporting = AgentSession & {
 export function reporting(session: AgentSession): session is Reporting {
   return typeof Reflect.get(session, "getBackgroundWork") === "function";
 }
+export async function hasBackgroundWork(session: AgentSession): Promise<boolean> {
+  return reporting(session) && (await session.getBackgroundWork()).length > 0;
+}
 /** The host's `background_command`, only where a run can wait for the jobs it starts. */
 export function backgroundCommands(sdk: WorkerSDK): ExtensionFactory | undefined {
   return typeof Reflect.get(sdk.AgentSession.prototype, "getBackgroundWork") === "function"
@@ -136,6 +140,7 @@ type WaitPhase = "waiting" | "ended" | "finished";
 export class BackgroundWait {
   private readonly pause = new Wake();
   private readonly prompts: Promise<void>[] = [];
+  checkpoint: DeferredCheckpoint | undefined;
   private phase: WaitPhase = "waiting";
   /** The durable record, or undefined when the run waits on nothing. */
   private recorded?: Waiting | undefined;
@@ -151,16 +156,35 @@ export class BackgroundWait {
    * an idle session would hold job notices back. A wake that starts first takes it as steering.
    */
   guide(prompt: string): void {
-    const prompted = this.session.prompt(prompt, {
-      expandPromptTemplates: false,
-      streamingBehavior: "steer",
-    });
+    if (this.checkpoint) {
+      this.checkpoint.push({ role: "user", content: prompt, timestamp: Date.now() });
+      return;
+    }
+    this.track(
+      this.session.prompt(prompt, { expandPromptTemplates: false, streamingBehavior: "steer" }),
+    );
+  }
+  private track(prompted: Promise<void>): void {
     prompted.catch(() => {
       // settled() observes this failure.
     });
     this.prompts.push(prompted);
     this.record([]);
     this.pause.raise();
+  }
+  private resume([first, ...rest]: DeferredCheckpoint): void {
+    this.checkpoint = undefined;
+    if (this.phase !== "waiting" || !first) {
+      return;
+    }
+    // Pi journals the initiating message first, then drains steering before the first request.
+    // Stage the entire tail synchronously so one turn receives the batch in admission order.
+    steerTogether(this.session, rest);
+    if (first.role === "user") {
+      this.guide(first.content);
+    } else {
+      this.track(this.session.sendCustomMessage(first, { triggerTurn: true }));
+    }
   }
   /** Stop ends the wait; the stopping owner cancels the work and aborts the session. */
   end(): void {
@@ -169,12 +193,24 @@ export class BackgroundWait {
     }
     this.pause.raise();
   }
-  async settled(): Promise<void> {
+  async settled(reviewDeferred: () => Promise<unknown> | undefined): Promise<void> {
     try {
-      while (!(await this.done())) {
-        await this.pause.sleep(POLL_MS);
+      for (;;) {
+        while (!(await this.done())) {
+          await this.pause.sleep(POLL_MS);
+        }
+        this.record([]);
+        this.checkpoint = [];
+        const review = this.phase === "waiting" ? reviewDeferred() : undefined;
+        if (!review) {
+          return;
+        }
+        await review;
+        this.resume(this.checkpoint);
+        // A parent correction can start a turn that owns more background work.
       }
     } finally {
+      this.checkpoint = undefined;
       this.phase = "finished";
       this.record([]);
     }

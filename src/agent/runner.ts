@@ -27,7 +27,7 @@ import {
   renewExhaustedDeadline,
 } from "./persistent.ts";
 import { ActorObservation, type ObservationStats } from "./observation.ts";
-import { BackgroundWait, endSession, reporting } from "./background-work.ts";
+import { BackgroundWait, endSession, hasBackgroundWork, reporting } from "./background-work.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
 import { parkedToken, recordWakeFailure, workingPath } from "./generation.ts";
 import { matchesActorLaunch, runCommandFenced } from "./run-state.ts";
@@ -75,7 +75,7 @@ type StopPhase =
   | { readonly kind: "stopping"; deadline?: NodeJS.Timeout; ended?: Promise<void> | undefined };
 class Actor {
   private work:
-    | { readonly kind: "idle" }
+    | { readonly kind: "idle"; readonly wait?: never }
     | {
         readonly kind: "running";
         readonly launch: Launch;
@@ -126,13 +126,15 @@ class Actor {
           ? this.work.baseline
           : undefined,
       isStopping: () => this.stopping,
+      hasActiveBackgroundWork: () => hasBackgroundWork(this.requireActor().session),
       admitPending: () => this.admitPending(),
       admitInlineSteer: (command) => {
         admitInlineSteer(this.dir, this.started, command);
         // Only earlier ordinary steers may precede this matching checkpoint correction.
         this.admitGuidance(this.activeLaunch(), command.createdAt);
       },
-      queueCorrections: (commands) => queueCorrections(this.requireActor().session, commands),
+      queueCorrections: (commands) =>
+        queueCorrections(this.requireActor().session, commands, this.work.wait?.checkpoint),
     });
   }
   private activeLaunch(): Launch {
@@ -172,9 +174,7 @@ class Actor {
       at: Date.now(),
       id: work.kind === "running" ? work.launch.id : undefined,
     });
-    if (work.kind === "running") {
-      work.wait?.end();
-    }
+    work.wait?.end();
     ending.ended =
       actor && !this.disposing
         ? endSession(actor.session, (error) => {
@@ -382,7 +382,7 @@ class Actor {
           // No await since the prompt: guidance for the now idle session always finds the wait.
           const file = path.join(runDirectory(this.base, launch.id), "waiting.json");
           work.wait = new BackgroundWait(session, file);
-          await work.wait.settled();
+          await work.wait.settled(() => this.sentinel.reviewDeferred(context));
         }
       } catch (failure) {
         work.error ??= errorText(failure);
@@ -519,7 +519,7 @@ class Actor {
         this.run(launch);
         return;
       case "steer":
-        if (session.isIdle && this.work.kind === "running" && this.work.wait) {
+        if (session.isIdle && this.work.wait) {
           this.work.wait.guide(command.prompt);
           return;
         }

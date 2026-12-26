@@ -20,6 +20,24 @@ function requestCwd(context: TranscriptContext): string {
   return getCurrentSystemMessage(context.messages)?.sections?.cwd ?? "";
 }
 
+function timerEdit(startJob: boolean) {
+  const calls = [
+    fauxToolCall("write", {
+      path: "src/timer.ts",
+      content: "export const INTERVAL_MS = 5 * 60_000;\n",
+    }),
+  ];
+  if (startJob) {
+    calls.push(
+      fauxToolCall("background_command", {
+        action: "start",
+        command: "while [ ! -e .git/release-job ]; do sleep 0.05; done; echo done > job.txt",
+      }),
+    );
+  }
+  return fauxAssistantMessage(calls);
+}
+
 function auditResponses(pi: ExtensionAPI, cwd: string) {
   const markerPath = (name: string) => path.join(cwd, ".git", name);
   const modeFile = markerPath("audit-mode");
@@ -188,6 +206,24 @@ export default function fixture(pi: ExtensionAPI): void {
   }
 
   if (process.env.OVERSEER_TEST_LANE_REUSE === "1") {
+    const silentWork = path.join(cwd, ".git", "silent-work");
+    if (fs.existsSync(silentWork)) {
+      // An extension can withdraw work without starting another model turn.
+      Reflect.apply(pi.on.bind(pi), undefined, [
+        "background_work",
+        () => ({
+          work: fs.existsSync(silentWork)
+            ? [
+                {
+                  id: "silent",
+                  description: "Pending edit",
+                  cancel: async () => fs.rmSync(silentWork),
+                },
+              ]
+            : [],
+        }),
+      ]);
+    }
     const triggerFile = path.join(cwd, ".git", "trigger-idle-wake");
     const idleResultFile = path.join(cwd, ".git", "idle-wake-result");
     let idleWakeInFlight = false;
@@ -232,10 +268,18 @@ export default function fixture(pi: ExtensionAPI): void {
         ]);
       }
       if (text.includes("PROMOTE_SKEPTIC_WRITE")) {
+        return timerEdit(text.includes("START_JOB"));
+      }
+      const lastReply = context.messages.findLastIndex((message) => message.role === "assistant");
+      const inputs = context.messages.slice(lastReply + 1);
+      if (
+        inputs.some((message) => JSON.stringify(message.content).includes("FIX_INTERVAL_TO_60S"))
+      ) {
+        writeFileAtomic.sync(`${skepticLog}.worker`, JSON.stringify(context.messages));
         return fauxAssistantMessage([
           fauxToolCall("write", {
             path: "src/timer.ts",
-            content: "export const INTERVAL_MS = 5 * 60_000;\n",
+            content: "export const INTERVAL_MS = 60_000;\n",
           }),
         ]);
       }

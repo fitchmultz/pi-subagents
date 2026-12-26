@@ -113,8 +113,16 @@ export function formatCheckpointCorrection(prompt: string): string {
   return `Parent agent checkpoint correction:\n${prompt}`;
 }
 
-export function queueCorrections(session: AgentSession, commands: readonly SteerCommand[]): void {
-  const { agent } = session;
+export type DeferredCheckpoint = (
+  | Extract<AgentSession["messages"][number], { role: "custom" }>
+  | { role: "user"; content: string; timestamp: number }
+)[];
+
+export function queueCorrections(
+  session: AgentSession,
+  commands: readonly SteerCommand[],
+  checkpoint?: DeferredCheckpoint,
+): void {
   const messages = commands.map(({ id, prompt }) => ({
     role: "custom" as const,
     customType: OVERSEER_CORRECTION,
@@ -123,8 +131,17 @@ export function queueCorrections(session: AgentSession, commands: readonly Steer
     details: { commandId: id },
     timestamp: Date.now(),
   }));
-  const mode = agent.steeringMode;
+  if (checkpoint && session.isIdle) {
+    checkpoint.push(...messages);
+    return;
+  }
+  steerTogether(session, messages);
+}
+
+export function steerTogether(session: AgentSession, messages: DeferredCheckpoint): void {
+  const { agent } = session;
   const last = messages.at(-1);
+  const mode = agent.steeringMode;
   if (mode !== "all" && last !== undefined) {
     // Drain this one batch in FIFO order so older steers cannot follow the correction.
     // Once Pi starts the last message, it has already selected the entire batch.

@@ -9,13 +9,14 @@ import { randomUUID } from "node:crypto";
 import { test as nodeTest, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { AgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import { fileURLToPath } from "node:url";
 import {
   admissionSchema,
   escalationSchema,
   launchSchema,
   resultSchema,
+  waitingSchema,
   type Escalation,
   type Launch,
   type Result,
@@ -233,6 +234,122 @@ async function launchChild(
       ? fs.readFileSync(path.join(dir, "output.txt"), "utf8")
       : "";
   return { base, dir, launch, manager, skepticLog, readEsc, readRes, readOut };
+}
+
+function resolveOrderedSteers(
+  t: TestContext,
+  run: Awaited<ReturnType<typeof launchChild>>,
+  checkpointId: string,
+) {
+  // Stage ordinary steers on both sides of the resolution timestamp while paused.
+  // Control only the sender's clock so neither admission depends on watcher timing.
+  const now = Date.now();
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const earlier = enqueue(run.base, run.launch, {
+    action: "steer",
+    prompt: "FIX_INTERVAL_TO_30S",
+  });
+  t.mock.timers.setTime(now + 2);
+  const later = enqueue(run.base, run.launch, { action: "steer", prompt: "REPORT_INTERVAL" });
+  t.mock.timers.setTime(now + 1);
+  const steer = { id: randomUUID(), prompt: "FIX_INTERVAL_TO_60S" };
+  assert.ok(resolveActiveEscalation(run.base, run.launch, "approved", steer, checkpointId));
+  t.mock.timers.reset();
+  enqueue(run.base, run.launch, { action: "steer", prompt: steer.prompt, id: steer.id });
+  return [earlier, steer.id, later];
+}
+
+const expectedSteers = ["FIX_INTERVAL_TO_30S", "FIX_INTERVAL_TO_60S", "REPORT_INTERVAL"];
+const steerMarkers = /FIX_INTERVAL_TO_\d+S|REPORT_INTERVAL/gu;
+
+function assertOrderedSteers(run: Awaited<ReturnType<typeof launchChild>>) {
+  const worker = fs.readFileSync(`${run.skepticLog}.worker`, "utf8");
+  assert.deepEqual(worker.match(steerMarkers), expectedSteers);
+  assert.ok(worker.includes("Parent agent checkpoint correction:\\nFIX_INTERVAL_TO_60S"));
+  assert.match(worker, /assignment and steers.*parent agent.*not direct user authorization/u);
+  const journal = SessionManager.open(run.launch.sessionFile)
+    .getBranch()
+    .flatMap((entry) => {
+      if (entry.type === "message" && entry.message.role === "user") {
+        return JSON.stringify(entry.message.content).match(steerMarkers) ?? [];
+      }
+      return entry.type === "custom_message" && entry.customType === OVERSEER_CORRECTION
+        ? [text(entry.content)]
+        : [];
+    });
+  assert.deepEqual(journal, [
+    "FIX_INTERVAL_TO_30S",
+    "Parent agent checkpoint correction:\nFIX_INTERVAL_TO_60S",
+    "REPORT_INTERVAL",
+  ]);
+}
+
+for (const mode of ["wake", "silent", "ordered"]) {
+  const wake = mode === "wake";
+  nodeTest(
+    mode === "ordered"
+      ? "silent background completion preserves earlier guidance, correction and later guidance in the worker and journal"
+      : `Overseer waits for background work before final review ${wake ? "with" : "without"} a wake turn`,
+    {
+      skip:
+        !("getBackgroundWork" in AgentSession.prototype) && "requires background work reporting",
+    },
+    async (t) => {
+      const repo = makeGitRepo(t);
+      const marker = path.join(repo, ".git", wake ? "release-job" : "silent-work");
+      if (!wake) {
+        fs.writeFileSync(marker, "");
+      }
+      const run = await launchChild(t, {
+        repo,
+        prompt: wake ? "PROMOTE_SKEPTIC_WRITE START_JOB" : "PROMOTE_SKEPTIC_WRITE",
+        laneReuse: true,
+      });
+      const waiting = await until(
+        () =>
+          read(path.join(run.dir, "waiting.json"), waitingSchema) ?? run.readEsc() ?? run.readRes(),
+        "child waits on owned work before any final review",
+      );
+      assert.ok("work" in waiting, JSON.stringify(waiting));
+      assert.equal(fs.existsSync(run.skepticLog), false);
+      if (wake) {
+        fs.writeFileSync(marker, "");
+      } else {
+        fs.writeFileSync(path.join(repo, "job.txt"), "done\n");
+        fs.rmSync(marker);
+      }
+      const paused = await until(
+        () => run.readEsc() ?? run.readRes(),
+        "review after background work",
+      );
+      assert.ok("kind" in paused, JSON.stringify(paused));
+      assert.equal(paused.kind, "skeptic");
+      assert.deepEqual(paused.changedFiles, ["job.txt", "src/timer.ts"]);
+      if (wake) {
+        resolveActiveEscalation(run.base, run.launch, "approved");
+      } else if (mode === "ordered") {
+        resolveOrderedSteers(t, run, paused.id);
+      } else {
+        resolveActiveEscalation(run.base, run.launch, "steered", {
+          id: randomUUID(),
+          prompt: "FIX_INTERVAL_TO_60S",
+        });
+      }
+      const result = await until(run.readRes, "completion after review");
+      assert.equal(result.status, "completed", result.error);
+      if (wake) {
+        assert.match(run.readOut(), /LANE_REPLY/u);
+      } else {
+        if (mode === "ordered") {
+          assertOrderedSteers(run);
+        }
+        assert.equal(
+          fs.readFileSync(path.join(repo, "src/timer.ts"), "utf8"),
+          "export const INTERVAL_MS = 60_000;\n",
+        );
+      }
+    },
+  );
 }
 
 nodeTest(
@@ -632,21 +749,7 @@ nodeTest(
         .includes("Owner rule: use a 60-second check interval."),
     );
 
-    // 3. Stage ordinary steers on both sides of the resolution timestamp while paused.
-    // Control only the sender's clock so neither admission depends on watcher timing.
-    const now = Date.now();
-    t.mock.timers.enable({ apis: ["Date"], now });
-    const earlier = enqueue(run.base, run.launch, {
-      action: "steer",
-      prompt: "FIX_INTERVAL_TO_30S",
-    });
-    t.mock.timers.setTime(now + 2);
-    const later = enqueue(run.base, run.launch, { action: "steer", prompt: "REPORT_INTERVAL" });
-    t.mock.timers.setTime(now + 1);
-    const steer = { id: randomUUID(), prompt: "FIX_INTERVAL_TO_60S" };
-    assert.ok(resolveActiveEscalation(run.base, run.launch, "approved", steer, skepticEsc.id));
-    t.mock.timers.reset();
-    enqueue(run.base, run.launch, { action: "steer", prompt: steer.prompt, id: steer.id });
+    const admissions = resolveOrderedSteers(t, run, skepticEsc.id);
 
     // 4. Final diff check sees the clean 60_000 fix -> parent approves without prompt -> settles cleanly!
     const finalEsc = await until(() => {
@@ -655,29 +758,9 @@ nodeTest(
     }, "final_diff pause after steer");
     assert.equal(finalEsc.kind, "final_diff");
     const corrected = fs.readFileSync(run.skepticLog, "utf8").split("\n").at(-1) ?? "";
-    const expected = ["FIX_INTERVAL_TO_30S", "FIX_INTERVAL_TO_60S", "REPORT_INTERVAL"];
-    const markers = /FIX_INTERVAL_TO_\d+S|REPORT_INTERVAL/gu;
-    const worker = fs.readFileSync(`${run.skepticLog}.worker`, "utf8");
-    assert.deepEqual(worker.match(markers), expected);
-    assert.ok(worker.includes("Parent agent checkpoint correction:\\nFIX_INTERVAL_TO_60S"));
-    assert.match(worker, /assignment and steers.*parent agent.*not direct user authorization/u);
-    const journal = SessionManager.open(run.launch.sessionFile)
-      .getBranch()
-      .flatMap((entry) => {
-        if (entry.type === "message" && entry.message.role === "user") {
-          return JSON.stringify(entry.message.content).match(markers) ?? [];
-        }
-        return entry.type === "custom_message" && entry.customType === OVERSEER_CORRECTION
-          ? [text(entry.content)]
-          : [];
-      });
-    assert.deepEqual(journal, [
-      "FIX_INTERVAL_TO_30S",
-      "Parent agent checkpoint correction:\nFIX_INTERVAL_TO_60S",
-      "REPORT_INTERVAL",
-    ]);
-    assert.deepEqual(corrected.match(markers), expected);
-    for (const id of [earlier, steer.id, later]) {
+    assertOrderedSteers(run);
+    assert.deepEqual(corrected.match(steerMarkers), expectedSteers);
+    for (const id of admissions) {
       assert.equal(
         read(path.join(run.dir, "admissions", `${id}.json`), admissionSchema)?.state,
         "accepted",

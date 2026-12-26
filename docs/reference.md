@@ -328,8 +328,10 @@ On a fitchmultz/pi fork whose sessions list their background work
 and its run stays `running` while the child's own background work is pending:
 `background_command` jobs and codemode background scripts, which message the
 child when they end. A child can start such work, end its turn and be woken by
-the result, all inside one run. The run ends when the child is idle and lists no
-such work. The completion notice and the saved result then carry the text the
+the result, all inside one run. Overseer defers final review until this work
+finishes, even if completion does not wake the child. Mid-run checkpoints still
+apply. The run ends when the child is idle and lists no such work.
+The completion notice and the saved result then carry the text the
 child wrote after its last wake, and the run's usage covers every turn up to it.
 The actor checks once a second, so the result can follow the child's last turn by
 up to a second.
