@@ -24,7 +24,7 @@ import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
 import { normalizeLine } from "../pi-intercom/message-format.ts";
 import { REMOTE_CLI_MODEL } from "../pi-intercom/remote-metadata.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.ts";
-import { readMessageText } from "./message-text.ts";
+import { messageTextSpan, readMessageText } from "./message-text.ts";
 import { actionText } from "./tui-action.ts";
 import { isRecord, isUnknownArray, recordAt } from "./unknown.ts";
 
@@ -294,6 +294,54 @@ function renderCompactSummaryCard(
   return box;
 }
 
+function omissionGap(
+  text: string,
+  page: Record<string, unknown>,
+  span: { readonly start: number; readonly end: number },
+): { readonly start: number; readonly end: number } | undefined {
+  if (
+    page.truncated !== true ||
+    typeof page.nextOffset !== "number" ||
+    typeof page.tailOffset !== "number"
+  ) {
+    return undefined;
+  }
+  const marker = `\n\n[Omitted middle bytes ${page.nextOffset}-${page.tailOffset - 1} (`;
+  const start = text.indexOf(marker, span.start);
+  const end = start < 0 ? -1 : text.indexOf("]\n\n", start + marker.length);
+  return end >= 0 && end + 3 <= span.end ? { start, end } : undefined;
+}
+
+function completionExpandedBody(
+  text: string,
+  page: Record<string, unknown> | undefined,
+  markdown: (source: string) => Markdown,
+  theme: Theme,
+): Component | undefined {
+  if (page === undefined) {
+    return undefined;
+  }
+  const span = messageTextSpan(text, page) ?? { start: 0, end: text.length };
+  const gap = omissionGap(text, page, span);
+  const suffix = text.slice(span.end).replace(/^\n+/u, "");
+  if (gap === undefined && suffix.length === 0) {
+    return undefined;
+  }
+  const container = new Container();
+  if (gap === undefined) {
+    container.addChild(markdown(text.slice(0, span.end)));
+  } else {
+    container.addChild(markdown(text.slice(0, gap.start)));
+    container.addChild(new Text(theme.fg("muted", text.slice(gap.start + 2, gap.end + 1)), 0, 1));
+    container.addChild(markdown(text.slice(gap.end + 3, span.end)));
+  }
+  if (suffix.length > 0) {
+    container.addChild(new Text("", 0, 0));
+    container.addChild(markdown(suffix));
+  }
+  return container;
+}
+
 export function createCompactMessageRenderers(
   types: readonly string[],
 ): Map<string, MessageRenderer> {
@@ -333,13 +381,20 @@ export function createCompactMessageRenderers(
       const clipped = prefix.length < text.length;
       const summary = markdown(prefix);
       const collapsed = preview(summary, false, theme, { clipped });
-      let full: Markdown | undefined;
+      const expandedBody = (): Component => {
+        const page = type === "agent-completion" ? recordAt(message.details, "page") : undefined;
+        return (
+          completionExpandedBody(text, page, markdown, theme) ??
+          (clipped ? markdown(text) : summary)
+        );
+      };
+      let full: Component | undefined;
       const body: Component = {
         render(width) {
           if (!isExpanded()) {
             return collapsed.render(width);
           }
-          full ??= clipped ? markdown(text) : summary;
+          full ??= expandedBody();
           return full.render(width);
         },
         invalidate() {

@@ -1,31 +1,55 @@
 import * as fs from "node:fs";
+import {
+  SettingsManager,
+  type ExtensionAPI,
+  type ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
 import { readOutputBytes } from "../shared/output-page.ts";
 
 const CHILD_INLINE_MAX_BYTES = 96 * 1024;
-const WAVE_BUDGET_MIN_BYTES = 32 * 1024;
-const WAVE_BUDGET_MAX_BYTES = 192 * 1024;
-const WAVE_BUDGET_UNKNOWN_BYTES = 128 * 1024;
+const MIN_SINGLE_REPORT_BYTES = 32 * 1024;
 const MIN_OMISSION_BYTES = 256;
-const MAX_SYNTHETIC_FENCE_CHARS = 64;
 
-interface Fence {
-  readonly marker: "`" | "~";
-  readonly length: number;
+type CompactionBudgetSettings = Readonly<ReturnType<SettingsManager["getCompactionSettings"]>>;
+
+export function createCompactionBudgetReader(
+  pi: Pick<ExtensionAPI, "getSettings">,
+): (model: ExtensionContext["model"]) => CompactionBudgetSettings {
+  let defaults: SettingsManager | undefined;
+  let cachedKey: string | undefined;
+  let cachedManager: SettingsManager | undefined;
+  return (model) => {
+    const { compaction } = pi.getSettings();
+    if (compaction === undefined) {
+      defaults ??= SettingsManager.inMemory();
+      return defaults.getCompactionSettings(model);
+    }
+    const key = JSON.stringify(compaction);
+    if (cachedManager === undefined || cachedKey !== key) {
+      cachedManager = SettingsManager.inMemory({ compaction });
+      cachedKey = key;
+    }
+    return cachedManager.getCompactionSettings(model);
+  };
 }
 
 export function computeWaveBudget(
   usage: { tokens: number | null; contextWindow: number } | undefined,
   unconsumedBytes: number,
+  compaction: CompactionBudgetSettings,
 ): number {
-  let budget = WAVE_BUDGET_UNKNOWN_BYTES;
-  if (usage !== undefined && usage.tokens !== null && usage.contextWindow > 0) {
-    const reserve = Math.min(64_000, Math.max(16_384, Math.floor(usage.contextWindow * 0.14)));
-    const remainingTokens = Math.max(0, usage.contextWindow - reserve - usage.tokens);
-    const share = Math.floor(remainingTokens * 4 * 0.25);
-    budget = Math.min(WAVE_BUDGET_MAX_BYTES, Math.max(WAVE_BUDGET_MIN_BYTES, share));
+  let budget = CHILD_INLINE_MAX_BYTES;
+  if (usage !== undefined && usage.contextWindow > 0) {
+    const usableTokens = compaction.enabled
+      ? Math.max(0, usage.contextWindow - compaction.reserveTokens)
+      : usage.contextWindow;
+    const remainingTokens = Math.max(
+      0,
+      usableTokens - (usage.tokens ?? compaction.keepRecentTokens),
+    );
+    // Estimate four bytes per token and leave half the room for the parent's reply and tools.
+    budget = Math.floor((remainingTokens * 4) / 2);
   }
-  // Debit the whole dispatch once, after clamping. Neither the minimum nor
-  // the maximum should replenish the wave on each scan of a busy parent.
   return Math.max(0, budget - unconsumedBytes);
 }
 
@@ -45,7 +69,7 @@ export function allocateCompletionBudgets(sizes: readonly number[], budget?: Wav
     const desired = Math.min(size, CHILD_INLINE_MAX_BYTES);
     if (desired > remaining) {
       if (allocations.length === 0 && budget?.unconsumedBytes === 0) {
-        allocations.push(Math.min(desired, Math.max(remaining, WAVE_BUDGET_MIN_BYTES)));
+        allocations.push(Math.min(desired, Math.max(remaining, MIN_SINGLE_REPORT_BYTES)));
       }
       break;
     }
@@ -53,97 +77,6 @@ export function allocateCompletionBudgets(sizes: readonly number[], budget?: Wav
     remaining -= desired;
   }
   return allocations;
-}
-
-// CommonMark §4.5 forbids backticks in the info string of a backtick fence.
-function validOpener(fence: string, info: string): boolean {
-  return fence.startsWith("~") || !info.includes("`");
-}
-
-function advanceFenceState(text: string, initialOpen: Fence | undefined): Fence | undefined {
-  let open = initialOpen;
-  for (const [, fence = "", rest = ""] of text.matchAll(/^ {0,3}(`{3,}|~{3,})(.*)$/gmu)) {
-    const marker = fence.startsWith("~") ? "~" : "`";
-    if (open === undefined) {
-      if (validOpener(fence, rest)) {
-        open = { marker, length: fence.length };
-      }
-    } else if (marker === open.marker && fence.length >= open.length && /^[ \t]*$/u.test(rest)) {
-      open = undefined;
-    }
-  }
-  return open;
-}
-
-function syntheticFence(open: Fence | undefined): string | undefined {
-  return open === undefined || open.length > MAX_SYNTHETIC_FENCE_CHARS
-    ? undefined
-    : open.marker.repeat(open.length);
-}
-
-function fenceAtTail(
-  file: string,
-  { start, end, midLine }: { start: number; end: number; midLine: boolean },
-  headOpen: Fence | undefined,
-): Fence | undefined {
-  if (end - start > 4 * 1024 * 1024) {
-    return;
-  }
-  const fd = fs.openSync(file, "r");
-  try {
-    const chunk = Buffer.alloc(64 * 1024);
-    const decoder = new TextDecoder();
-    let open = headOpen;
-    let partial = "";
-    let skipLine = midLine;
-    let offset = start;
-    while (offset < end) {
-      const count = fs.readSync(fd, chunk, 0, Math.min(chunk.length, end - offset), offset);
-      if (count === 0) {
-        break;
-      }
-      offset += count;
-      let text = decoder.decode(chunk.subarray(0, count), { stream: true });
-      if (skipLine) {
-        const newline = text.search(/[\r\n]/u);
-        skipLine = newline < 0;
-        text = skipLine ? "" : text.slice(newline + 1);
-      }
-      const cut = Math.max(text.lastIndexOf("\n"), text.lastIndexOf("\r")) + 1;
-      if (cut === 0) {
-        partial += text;
-      } else {
-        open = advanceFenceState(partial + text.slice(0, cut), open);
-        partial = text.slice(cut);
-      }
-    }
-    return advanceFenceState(partial + decoder.decode(), open);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-function closeFence(text: string, open: Fence | undefined): string {
-  const fence = syntheticFence(open);
-  return fence === undefined ? text : `${text}${text.endsWith("\n") ? "" : "\n"}${fence}`;
-}
-
-function joinedExcerpts(
-  file: string,
-  head: string,
-  tail: string,
-  { headEnd, tailStart, gap }: { headEnd: number; tailStart: number; gap: string },
-): string {
-  const headOpen = advanceFenceState(head, undefined);
-  const tailOpen = fenceAtTail(
-    file,
-    { start: headEnd, end: tailStart, midLine: headEnd > 0 && !head.endsWith("\n") },
-    headOpen,
-  );
-  const reopenFence = syntheticFence(tailOpen);
-  const reopen = reopenFence === undefined ? "" : `${reopenFence}\n`;
-  const tailEnd = advanceFenceState(tail, reopenFence === undefined ? undefined : tailOpen);
-  return closeFence(head, headOpen) + gap + reopen + closeFence(tail, tailEnd);
 }
 
 interface CompletionOutput {
@@ -187,15 +120,11 @@ export function formatCompletionOutput(
   const headEnd = head.offset + prefix.length;
   const tailStart = size - suffix.length;
   const omitted = tailStart - headEnd;
-  if (omitted <= MIN_OMISSION_BYTES) {
+  const gap = `\n\n[Omitted middle bytes ${headEnd}-${tailStart - 1} (${omitted} of ${size} bytes total). Full file: ${outputFile} | Unread middle: agent_runs inspect id=${runId} offset=${headEnd} endOffset=${tailStart}]\n\n`;
+  if (omitted <= Buffer.byteLength(gap, "utf8")) {
     return wholeOutput(outputFile, size);
   }
-  const gap = `\n\n[Omitted middle bytes ${headEnd}-${tailStart - 1} (${omitted} of ${size} bytes total). Full file: ${outputFile} | Unread middle: agent_runs inspect id=${runId} offset=${headEnd} endOffset=${tailStart}]\n\n`;
-  const text = joinedExcerpts(outputFile, prefix.toString("utf8"), suffix.toString("utf8"), {
-    headEnd,
-    tailStart,
-    gap,
-  });
+  const text = prefix.toString("utf8") + gap + suffix.toString("utf8");
   return {
     text,
     page: {
