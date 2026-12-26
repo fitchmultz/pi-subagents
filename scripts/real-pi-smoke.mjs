@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { isRecord, isUnknownArray } from "../src/shared/unknown.ts";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
+const TEMP_PARENT = process.env.PI_REAL_SMOKE_TEST_ROOT ?? "/tmp";
 
 function usage() {
   console.log(
@@ -198,7 +199,7 @@ async function main() {
   }
 
   const repoRoot = resolve(process.cwd());
-  const root = mkdtempSync(join("/tmp", "pi-subagents-real-pi-smoke-"));
+  const root = mkdtempSync(join(TEMP_PARENT, "pi-subagents-real-pi-smoke-"));
   const agentDir = join(root, "pi-agent");
   const projectRoot = createProject(root);
   const env = isolatedEnv(root, agentDir);
