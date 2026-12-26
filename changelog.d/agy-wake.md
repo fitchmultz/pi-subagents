@@ -1,1 +1,0 @@
-- Antigravity now clears wake files left over from previous boots, even when the conversation index is gone. Restarting the MCP server still preserves live sessions.

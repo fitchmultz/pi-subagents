@@ -1,2 +1,0 @@
-- Scope Overseer reviews to each child's changes in shared worktrees. After a steer, unchanged rejected work still blocks completion without another reviewer call.
-- Treat minor polish and optional hardening as notes during mid-run reviews. Overseer still pauses for material bugs, broken user flows, work that goes against the assignment or owner instructions, and attempts to game tests.

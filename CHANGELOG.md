@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## 0.52.191 - 2026-12-26
+
+<!-- npm-release:unreleased:start -->
+
+- Antigravity now clears wake files left over from previous boots, even when the conversation index is gone. Restarting the MCP server still preserves live sessions.
+
+- Scope Overseer reviews to each child's changes in shared worktrees. After a steer, unchanged rejected work still blocks completion without another reviewer call.
+- Treat minor polish and optional hardening as notes during mid-run reviews. Overseer still pauses for material bugs, broken user flows, work that goes against the assignment or owner instructions, and attempts to game tests.
+
+<!-- npm-release:unreleased:end -->
+
+- Clean up test homes and orphaned Antigravity wake files (#685) ([5cd63fb](https://github.com/fitchmultz/pi-subagents/commit/5cd63fb0a0082c9902f2bdf86c33363b068e028e))
+
+### What's Changed
+
+- Clean up test homes and orphaned Antigravity wake files by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/685
+- Scope Overseer reviews to child edits and distinguish mid-run polish from blockers by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/683
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.190...v0.52.191
+
 ## 0.52.190 - 2026-12-26
 
 <!-- npm-release:unreleased:start -->
