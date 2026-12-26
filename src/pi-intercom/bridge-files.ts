@@ -1,6 +1,7 @@
 import {
   constants,
   closeSync,
+  fchmodSync,
   fstatSync,
   fsyncSync,
   openSync,
@@ -33,6 +34,10 @@ export function readBridgeFile(path: string, privateFile: boolean, limit: number
 }
 
 export function writeBridgeJson(path: string, value: object): void {
+  writeBridgeFile(path, JSON.stringify(value), 0o600);
+}
+
+export function writeBridgeFile(path: string, data: string | Buffer, mode: number): void {
   const temporary = `${path}.${randomUUID()}.tmp`;
   const fd = openSync(
     temporary,
@@ -41,7 +46,8 @@ export function writeBridgeJson(path: string, value: object): void {
   );
   try {
     try {
-      writeFileSync(fd, JSON.stringify(value));
+      writeFileSync(fd, data);
+      fchmodSync(fd, mode);
       fsyncSync(fd);
     } finally {
       closeSync(fd);

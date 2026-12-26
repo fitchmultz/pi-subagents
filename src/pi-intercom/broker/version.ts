@@ -52,7 +52,15 @@ export function parseBrokerBuild(metadata: unknown): BrokerBuild | undefined {
   return { version, commit, root };
 }
 
-function readMarker(root: string): string | undefined {
+export function parseBrokerStatus(metadata: unknown): (BrokerBuild & { pid: number }) | undefined {
+  const build = parseBrokerBuild(metadata);
+  const pid = isRecord(metadata) ? metadata.pid : undefined;
+  return build && typeof pid === "number" && Number.isSafeInteger(pid) && pid > 0
+    ? { ...build, pid }
+    : undefined;
+}
+
+export function readCommitMarker(root: string): string | undefined {
   const path = join(root, ".git-commit");
   if (!existsSync(path)) {
     return undefined;
@@ -72,13 +80,13 @@ function bridgeCommit(root: string): string | undefined {
   ) {
     return undefined;
   }
-  return readMarker(release);
+  return readCommitMarker(release);
 }
 
 function packageCommit(root: string): string | undefined {
   const gitDir = join(root, ".git");
   try {
-    const marker = readMarker(root) ?? bridgeCommit(root);
+    const marker = readCommitMarker(root) ?? bridgeCommit(root);
     if (marker !== undefined) {
       return marker;
     }

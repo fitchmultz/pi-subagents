@@ -143,6 +143,38 @@ broker with a different known Git build (see [broker upgrades](intercom.md)).
 Neither this command nor
 volatile messaging starts a missing broker.
 
+### Check or activate an installed build
+
+From the installed `pi-subagents` package, run:
+
+```sh
+node dist/pi-intercom/activate.js --check --json [--commit <sha>] [--no-bridge] [--strict]
+node dist/pi-intercom/activate.js --json [--commit <sha>] [--no-bridge] [--strict]
+```
+
+`--check` reads the live broker status and, on macOS, the LaunchAgent and the
+job loaded by launchd. It never upgrades, reloads, stages or prunes. Omit
+`--check` to pin the bridge and upgrade a running broker in place. A missing
+broker stays stopped. `--no-bridge` skips only the bridge. The commit defaults
+to the installed Git revision. A check can compare against another commit;
+activation refuses to label a known checkout with a different SHA. `--strict`
+requires a verifiable commit for a running broker and reports launchd
+inspection errors separately from a missing job.
+
+The command writes one JSON object with `bridge` and `broker` receipts. Each
+has `status` (`ok` for a matching check, `updated`, `unchanged`, `skipped` or
+`failed`) and `detail`. A running component reports `pid`, `version` and
+`commit` when available. The bridge distinguishes the plist pin from
+`loaded_commit` and `loaded_version`. A failed step, including a build mismatch,
+sets exit status 1; otherwise the command exits 0.
+
+Activation only manages an existing
+`~/Library/LaunchAgents/com.fitchmultz.pi-intercom-bridge.plist`. It smoke-tests
+a copy under `~/.pi/intercom-bridge-releases/git-<version>-<commit>-<YYYYMMDD>`,
+makes it read-only, and verifies the reloaded job. A failed switch restores
+the original plist and reloads the previous script if available. Cleanup keeps
+the active release, three prior releases and any still in use.
+
 ## Protocol and maintained client
 
 Every operation requires mTLS and the current pin. Responses include
