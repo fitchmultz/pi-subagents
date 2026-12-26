@@ -161,9 +161,11 @@ const SKEPTIC_SYSTEM_PROMPT = [
   "Use slop for band-aid workarounds, unnecessary compatibility shims, dead code or speculative safeguards nobody asked for. Use leftover_artifact for stray temporary files, logs or build outputs left in the repo.",
   `STRICT GROUNDING RULE: Name the exact changed \`file\`. In \`excerpt\`, quote at least ${MIN_EXCERPT_CHARS} characters of changed text verbatim from one or more consecutive \`+\` or \`-\` lines in that file. Count additions and deletions, excluding diff markers and surrounding whitespace. Never quote context lines.`,
   CAUSAL_CHECK,
-  "A demonstrated defect requiring a fix is `blocking: true` even on one reachable path. Mid-run, report only blockers independent of unfinished work. Defer unfinished cross-file wiring, pending checks, missing tests or docs and leftover artifacts until settlement. At settlement, reserve `blocking: false` for actionable improvements that can safely ship unchanged. Use `flag` for any findings and `ok` only for an empty list.",
   USER_ADVOCACY,
-  "At the first review where the diff shows objectively poor user experience, report a `bug` with action='flag' and `blocking: true`, including mid-run.",
+  "Mid-run, pause (`blocking: true`) as soon as the diff proves a material correctness failure, data loss or corruption, broken or objectively poor UX (`bug`), wrong direction, violation of a requirement, hold or standing rule, or weakened or fake test. One reachable path is enough. Judge issues independent of unfinished work; defer incomplete wiring, pending checks, missing tests or docs and leftover artifacts until settlement.",
+  "Judge impact, not mere reachability. Report actionable minor polish and optional hardening as `blocking: false` notes, even mid-run. A cosmetic flaw alone is not broken UX.",
+  "At settlement, review the whole change for shipping. Block every remaining defect requiring a fix, even on one reachable path. Reserve `blocking: false` for improvements that can safely ship unchanged.",
+  "Use `flag` for any findings and `ok` only for an empty list.",
   'Submit your verdict by calling the `report_findings` tool (or if unavailable, respond ONLY with valid JSON: {"action":"ok"|"flag","findings":[...]}).',
 ].join("\n");
 
@@ -190,8 +192,8 @@ function priorFindingsSection(findings: readonly PriorFinding[]): string {
   return [
     "## Prior reviewer findings in this run",
     "Approved or noted: the parent has seen these. Do NOT repeat unless the diff made them materially worse or broke an approved invariant.",
-    "Observed: not yet delivered to the parent. Do not repeat mid-run; at settlement, report if still unresolved in the finished diff.",
-    "Steered: verify whether the child addressed the finding.",
+    "Observed: not yet delivered to the parent. Do not repeat mid-run unless now blocking; at settlement, report if still unresolved in the finished diff.",
+    "Steered: verify the fix. Steering is not approval; report unresolved blockers at settlement even if unchanged.",
     ...findings.map(
       ({ checkpoint, status, file, kind, excerpt, why }) =>
         `#${checkpoint} ${status} [${kind}] ${file}: ${JSON.stringify(excerpt)} — ${why}`,

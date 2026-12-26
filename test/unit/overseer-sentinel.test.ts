@@ -766,9 +766,13 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
     assert.match(systemPrompt, /In `why`.*concrete trigger.*resulting harm.*contrary evidence/u);
     assert.match(
       systemPrompt,
-      /`blocking: true` even on one reachable path.*Mid-run.*independent of unfinished work/u,
+      /Mid-run.*`blocking: true`.*material correctness.*poor UX.*hold.*weakened or fake test.*One reachable path.*independent of unfinished work/u,
     );
-    assert.match(systemPrompt, /At settlement.*`blocking: false`.*safely ship unchanged/u);
+    assert.match(systemPrompt, /minor polish and optional hardening.*`blocking: false`.*mid-run/u);
+    assert.match(
+      systemPrompt,
+      /At settlement.*Block every remaining defect.*one reachable path.*`blocking: false`.*safely ship unchanged/u,
+    );
     assert.deepEqual(asked, [
       "cloudflare-ai-gateway/claude-haiku-5-5",
       "cloudflare-ai-gateway/claude-haiku-5-5",
