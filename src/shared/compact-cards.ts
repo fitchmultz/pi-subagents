@@ -333,13 +333,33 @@ export function createCompactMessageRenderers(
       const clipped = prefix.length < text.length;
       const summary = markdown(prefix);
       const collapsed = preview(summary, false, theme, { clipped });
-      let full: Markdown | undefined;
+      const expandedBody = (): Component => {
+        const page = type === "agent-completion" ? recordAt(message.details, "page") : undefined;
+        if (
+          page?.truncated === true &&
+          typeof page.nextOffset === "number" &&
+          typeof page.tailOffset === "number"
+        ) {
+          const marker = `\n\n[Omitted middle bytes ${page.nextOffset}-${page.tailOffset - 1} (`;
+          const start = text.indexOf(marker);
+          const end = start < 0 ? -1 : text.indexOf("]\n\n", start + marker.length);
+          if (end >= 0) {
+            const excerpts = new Container();
+            excerpts.addChild(markdown(text.slice(0, start)));
+            excerpts.addChild(new Text(theme.fg("muted", text.slice(start + 2, end + 1)), 0, 1));
+            excerpts.addChild(markdown(text.slice(end + 3)));
+            return excerpts;
+          }
+        }
+        return clipped ? markdown(text) : summary;
+      };
+      let full: Component | undefined;
       const body: Component = {
         render(width) {
           if (!isExpanded()) {
             return collapsed.render(width);
           }
-          full ??= clipped ? markdown(text) : summary;
+          full ??= expandedBody();
           return full.render(width);
         },
         invalidate() {

@@ -61,19 +61,44 @@ function reports(t: TestContext) {
   return { agentDir, base, owner, sessionManager, finish, scan };
 }
 
-nodeTest("wave headroom reserves rollover space and debits dispatched bytes exactly once", () => {
-  assert.equal(computeWaveBudget(undefined, 20 * KiB), 108 * KiB);
-  assert.equal(computeWaveBudget({ contextWindow: 100_000, tokens: null }, 0), 128 * KiB);
-  assert.equal(computeWaveBudget({ contextWindow: 0, tokens: 0 }, 0), 128 * KiB);
-  assert.equal(computeWaveBudget({ contextWindow: 464_000, tokens: 0 }, 0), 192 * KiB);
-  assert.equal(computeWaveBudget({ contextWindow: 200_000, tokens: 8160 }, 0), 160 * KiB);
-  assert.equal(computeWaveBudget({ contextWindow: 100_000, tokens: 90_000 }, 32 * KiB), 0);
+const compaction = { enabled: true, reserveTokens: 30_000, keepRecentTokens: 12_000 };
+
+nodeTest("waves share pre-compaction room with the parent and debit dispatched bytes once", () => {
+  const usage = { contextWindow: 100_000, tokens: 50_000 };
+  assert.equal(computeWaveBudget(usage, 4_000, compaction), 36_000);
+  assert.equal(computeWaveBudget(usage, 0, { ...compaction, enabled: false }), 100_000);
+  assert.equal(computeWaveBudget({ ...usage, tokens: null }, 0, compaction), 116_000);
+  assert.equal(computeWaveBudget(undefined, 20 * KiB, compaction), 76 * KiB);
+  assert.equal(computeWaveBudget({ ...usage, contextWindow: 0 }, 0, compaction), 96 * KiB);
+  assert.equal(computeWaveBudget(usage, 50_000, compaction), 0);
+});
+
+nodeTest("only the first report on an empty turn gets a progress floor at rollover", () => {
+  const availableBytes = computeWaveBudget(
+    { contextWindow: 100_000, tokens: 90_000 },
+    0,
+    compaction,
+  );
+  assert.equal(availableBytes, 0);
+  const sizes = [40 * KiB, 40 * KiB];
+  assert.deepEqual(allocateCompletionBudgets(sizes, { availableBytes, unconsumedBytes: 0 }), [
+    32 * KiB,
+  ]);
+  assert.deepEqual(allocateCompletionBudgets(sizes, { availableBytes, unconsumedBytes: 1 }), []);
+});
+
+nodeTest("a million-token window delivers multiple full-size reports without a wave cap", (t) => {
+  const budget = computeWaveBudget({ contextWindow: 1_000_000, tokens: 100_000 }, 0, compaction);
+  assert.equal(budget, 1_740_000);
+  const { finish, scan } = reports(t);
+  for (const letter of ["a", "b", "c", "d"]) {
+    finish(letter.repeat(96 * KiB));
+  }
+  const { notices, deferredCount } = scan(budget);
+  assert.equal(deferredCount, 0);
   assert.deepEqual(
-    allocateCompletionBudgets(Array<number>(20).fill(40 * KiB), {
-      availableBytes: 32 * KiB,
-      unconsumedBytes: 0,
-    }),
-    [32 * KiB],
+    notices.map((notice) => notice.inlineBytes),
+    Array<number>(4).fill(96 * KiB),
   );
 });
 
@@ -162,7 +187,9 @@ nodeTest(
     const { launch, file } = finish(output);
     const [notice] = scan(192 * KiB).notices;
     assert.ok(notice);
-    const page = record(record(notice.message.details).page);
+    const details = record(notice.message.details);
+    assert.equal(details.outputFile, file);
+    const page = record(details.page);
     const { nextOffset: headEnd, tailOffset: tailStart } = page;
     assert.ok(typeof headEnd === "number" && typeof tailStart === "number");
     assert.equal(page.truncated, true);
@@ -208,32 +235,23 @@ nodeTest(
   },
 );
 
-nodeTest(
-  "a fence spanning the omitted middle reopens for its original closer before the conclusion",
-  (t) => {
-    const { finish } = reports(t);
-    const { file } = finish(
-      "   ````ts\n```\n~~~\n" + "line\n".repeat(40_000) + "`````\n## Conclusion\nDone.",
-    );
-    const { text: body } = formatCompletionOutput(file, "id", 96 * KiB);
-    assert.match(body, /line\n````\n\n\[Omitted middle/u);
-    assert.match(body, /endOffset=\d+\]\n\n````\nline\n/u);
-    assert.ok(body.endsWith("`````\n## Conclusion\nDone."));
-  },
-);
-
-nodeTest(
-  "a closer split across middle chunks leaves prose outside code; a new tail fence closes before notes",
-  (t) => {
-    const { finish } = reports(t);
-    const prefix = "````ts\n".padEnd(Math.floor(96 * KiB * 0.65) - 1, "a") + "\n";
-    const middle = "x".repeat(64 * KiB - 3) + "\n````\n";
-    const { file } = finish(prefix + middle + "line\n".repeat(10_000) + "~~~js\nlast line");
-    const { text: body } = formatCompletionOutput(file, "id", 96 * KiB);
-    assert.match(body, /endOffset=\d+\]\n\nline\n/u);
-    assert.ok(body.endsWith("~~~js\nlast line\n~~~"));
-  },
-);
+nodeTest("line-snapped excerpts preserve literal Markdown and exact file cursors", (t) => {
+  const head = "```ts\n" + "雪".repeat(210) + "\n";
+  const middle = "x".repeat(999) + "\n";
+  const tail = "😀".repeat(80) + "\n```\nDone.";
+  const { file } = reports(t).finish(head + middle + tail);
+  const { page, text: body, inlineBytes } = formatCompletionOutput(file, "id", 1000);
+  assert.deepEqual(page, {
+    offset: 0,
+    nextOffset: 637,
+    tailOffset: 1637,
+    size: 1967,
+    truncated: true,
+  });
+  const gap = `\n\n[Omitted middle bytes 637-1636 (1000 of 1967 bytes total). Full file: ${file} | Unread middle: agent_runs inspect id=id offset=637 endOffset=1637]\n\n`;
+  assert.equal(body, head + gap + tail);
+  assert.equal(inlineBytes, Buffer.byteLength(body));
+});
 
 nodeTest("tiny omissions stay whole and minified output keeps clean UTF-8 boundaries", (t) => {
   const { file } = reports(t).finish("😀".repeat(1024 + 64));
@@ -243,6 +261,9 @@ nodeTest("tiny omissions stay whole and minified output keeps clean UTF-8 bounda
   const single = "😀".repeat(1024 + 64);
   assert.equal(formatCompletionOutput(file, "id", 4096).text, single);
   fs.appendFileSync(file, "!");
+  // The full path makes the notice longer than the bytes it would replace.
+  assert.equal(formatCompletionOutput(file, "id", 4096).text, single + "!");
+  fs.appendFileSync(file, "!".repeat(1024));
   const split = formatCompletionOutput(file, "id", 4096);
   assert.equal(split.page.truncated, true);
   assert.doesNotMatch(split.text, /�/u);
@@ -250,23 +271,20 @@ nodeTest("tiny omissions stay whole and minified output keeps clean UTF-8 bounda
   assert.equal((split.page.tailOffset ?? -1) % 4, 0);
 });
 
-nodeTest(
-  "a stray continuation byte and a mid-line fence marker preserve the true excerpt boundaries",
-  (t) => {
-    const { file } = reports(t).finish("");
-    const raw = Buffer.concat([
-      Buffer.from([0x80]),
-      Buffer.alloc(Math.floor(4096 * 0.65) - 1, 0x61),
-      Buffer.from("```js\n" + "line\n".repeat(1200) + "Conclusion."),
-    ]);
-    fs.writeFileSync(file, raw);
-    const { page, text: content } = formatCompletionOutput(file, "id", 4096);
-    assert.equal(page.offset, 1);
-    assert.equal(page.nextOffset, Math.floor(4096 * 0.65));
-    assert.match(content, /endOffset=\d+\]\n\nline\n/u);
-    assert.ok(content.endsWith("Conclusion."));
-  },
-);
+nodeTest("a stray continuation byte preserves the true excerpt boundaries", (t) => {
+  const { file } = reports(t).finish("");
+  const raw = Buffer.concat([
+    Buffer.from([0x80]),
+    Buffer.alloc(Math.floor(4096 * 0.65) - 1, 0x61),
+    Buffer.from("line\n".repeat(1200) + "Conclusion."),
+  ]);
+  fs.writeFileSync(file, raw);
+  const { page, text: content } = formatCompletionOutput(file, "id", 4096);
+  assert.equal(page.offset, 1);
+  assert.equal(page.nextOffset, Math.floor(4096 * 0.65));
+  assert.match(content, /endOffset=\d+\]\n\nline\n/u);
+  assert.ok(content.endsWith("Conclusion."));
+});
 
 nodeTest("bounded UTF-8 reads never cross a partial scalar or loop at the exclusive bound", (t) => {
   const { file } = reports(t).finish("x😀雪tail");
@@ -321,10 +339,18 @@ nodeTest(
   "Pi automatically drains six 50 KiB reports in two turns with no new file events or manual reads",
   async (t) => {
     const { session, pi, faux, finish, sessionManager } = await attached(t);
+    const model = faux.getModel();
+    session.settingsManager.applyOverrides({
+      compaction: {
+        enabled: true,
+        reserveTokens: 64_000,
+        modelOverrides: { [`${model.provider}/${model.id}`]: { reserveTokens: 40_000 } },
+      },
+    });
     t.mock.method(session, "getContextUsage", () => ({
       contextWindow: 200_000,
-      tokens: 8160,
-      percent: 4.08,
+      tokens: 80_000,
+      percent: 40,
     }));
     const sends = t.mock.method(pi, "sendMessage");
     faux.setResponses([
@@ -474,6 +500,7 @@ nodeTest(
       await native.dispose();
     });
     const binding = { context, base, owner, agentDir, host: undefined };
+    const settings = t.mock.method(pi, "getSettings");
     const usage = t.mock.method(context, "getContextUsage", () => ({
       contextWindow: 100_000,
       tokens: 95_000,
@@ -497,6 +524,7 @@ nodeTest(
     coordinator.start(binding);
     coordinator.scan();
     assert.equal(usage.mock.callCount(), 0, "an empty scan must not project the session journal");
+    assert.equal(settings.mock.callCount(), 0, "an empty scan must not read settings");
     finish("a".repeat(24 * KiB));
     coordinator.scan();
     assert.equal(failure.mock.callCount(), 1);
@@ -509,25 +537,5 @@ nodeTest(
     coordinator.start(binding);
     coordinator.scan();
     assert.deepEqual(sent, ["report-1", "report-2"]);
-  },
-);
-
-nodeTest(
-  "pathological omitted fence lines never inflate synthesized output or bypass inlineBytes debit",
-  (t) => {
-    const { base } = reports(t);
-    const file = path.join(base, "output.txt");
-    const head = "opening line\n".repeat(1600);
-    const giantFence = `${"~".repeat(100 * KiB)}\n`;
-    const tail = "closing line\n".repeat(1200);
-    fs.writeFileSync(file, head + giantFence + tail);
-    const formatted = formatCompletionOutput(file, "fence-cap", 32 * KiB);
-    assert.equal(formatted.page.truncated, true);
-    assert.equal(formatted.inlineBytes, Buffer.byteLength(formatted.text, "utf8"));
-    assert.ok(
-      formatted.inlineBytes <= 33 * KiB,
-      `expected bounded output, got ${formatted.inlineBytes}`,
-    );
-    assert.doesNotMatch(formatted.text, /~{65,}/u);
   },
 );

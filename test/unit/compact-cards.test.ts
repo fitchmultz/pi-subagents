@@ -411,6 +411,25 @@ nodeDescribe("registerCompactMessages", () => {
     assert.equal(nonBlank(card, 80).includes("END"), false);
   });
 
+  nodeIt("an open code block cannot swallow the omission notice or tail heading", async () => {
+    const { renderers } = await setupRenderer();
+    const render = renderers.get("agent-completion");
+    assert.ok(render);
+    const head = "```text\nexample";
+    const notice =
+      "[Omitted middle bytes 15-1014 (1000 of 1028 bytes total). Full file: /tmp/report]";
+    const body = `${head}\n\n${notice}\n\n## Conclusion`;
+    const card = new CustomMessageComponent(
+      {
+        ...makeMessage(body, "agent-completion"),
+        details: { page: { truncated: true, nextOffset: 15, tailOffset: 1015, size: 1028 } },
+      },
+      render,
+    );
+    card.setExpanded(true);
+    assert.deepEqual(nonBlank(card, 120).slice(-2), [notice, "Conclusion"]);
+  });
+
   nodeIt("a collapsed summary never splits a surrogate pair at the preview cut", async () => {
     const { renderers, theme } = await setupRenderer();
     const render = renderers.get("agent-completion");
