@@ -1,1 +1,0 @@
-- Interrupting or timing out a test suite now stops its process group and removes its temporary home.

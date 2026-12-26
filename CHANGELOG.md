@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+## 0.52.192 - 2026-12-26
+
+<!-- npm-release:unreleased:start -->
+
+- Set `subagents.refreshPackagesOnWake` to `true` in user settings to let parked Fitch Pi children use current user packages instead of reinstalling removed ones. By default they keep their saved package list.
+
+- Interrupting or timing out a test suite now stops its process group and removes its temporary home.
+
+<!-- npm-release:unreleased:end -->
+
+- Let parked children use current user packages on wake (PIF-449) (#684) ([c624ea7](https://github.com/fitchmultz/pi-subagents/commit/c624ea7b5ed0eecaa0faa12fe89b4572a01bd16f))
+
+### What's Changed
+
+- Let parked children use current user packages on wake (PIF-449) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/684
+- Stop interrupted test suites before removing their homes by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/686
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.191...v0.52.192
+
 ## 0.52.191 - 2026-12-26
 
 <!-- npm-release:unreleased:start -->
