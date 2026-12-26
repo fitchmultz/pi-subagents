@@ -3,7 +3,7 @@ import * as path from "node:path";
 import { type Launch, escalationSchema } from "../../src/agent/contracts.ts";
 import { childReviewContext } from "../../src/agent/overseer-child-evidence.ts";
 import { diffSnapshots, type TreeSnapshot } from "../../src/agent/overseer-diff.ts";
-import { ReviewWorktrees, skepticEvidence } from "../../src/agent/overseer-worktree.ts";
+import { skepticEvidence } from "../../src/agent/overseer-worktree.ts";
 import { readOwnedWatcher, readWatcherVerdict } from "../../src/agent/overseer-watcher-evidence.ts";
 import { assertValid } from "../../src/shared/schema.ts";
 import { json, parseCase, specSchema, type Frozen, type Source, type Spec } from "./cases.ts";
@@ -61,12 +61,7 @@ function tree(repo: string, commonGitDir: string, id: string | undefined) {
   } satisfies TreeSnapshot;
 }
 
-async function gitEvidence(
-  options: Extraction,
-  child: Child,
-  source: Source,
-  base: string,
-): Promise<Child> {
+async function gitEvidence(options: Extraction, child: Child): Promise<Child> {
   if (options.repo === undefined) {
     throw new Error("Git evidence requires --repo");
   }
@@ -88,25 +83,10 @@ async function gitEvidence(
   if (full.unreadable || focus.unreadable) {
     throw new Error("Frozen tree comparison is unreadable");
   }
-  // Never snapshot the live checkout. There are no co-resident child runs
-  // in the replay workspace; use only this explicitly supplied pair of trees.
-  const checkout = await new ReviewWorktrees([], signal).select(base);
-  const evidence = await skepticEvidence(
-    base,
-    launchFor(source, child, base),
-    {
-      checkout,
-      snapshot,
-      base: options.from ?? "",
-      top: repo,
-      full,
-      focus,
-    },
-    signal,
-  );
+  const evidence = skepticEvidence({ full, focus });
   const supplementalContext = await childReviewContext(
     snapshot,
-    { ...evidence, siblingAssignments: child.siblingAssignments ?? evidence.siblingAssignments },
+    { ...evidence, siblingAssignments: child.siblingAssignments ?? [] },
     signal,
   );
   const { focus: specFocus, supplementalContext: _context, ...spec } = child;
@@ -175,7 +155,7 @@ function watcher(logFile: string, session: Parameters<typeof readOwnedWatcher>[0
   };
 }
 
-async function childEvidence(spec: Spec, options: Extraction, source: Source, base: string) {
+async function childEvidence(spec: Spec, options: Extraction) {
   if (!spec.child) {
     throw new Error("Missing child specification");
   }
@@ -184,14 +164,14 @@ async function childEvidence(spec: Spec, options: Extraction, source: Source, ba
       spec.child.siblingAssignments ?? spec.extraContext?.siblingAssignments;
     const child =
       siblingAssignments === undefined ? spec.child : { ...spec.child, siblingAssignments };
-    return gitEvidence(options, child, source, base);
+    return gitEvidence(options, child);
   }
   return options.escalation === undefined
     ? spec.child
     : escalationEvidence(spec.child, options.escalation);
 }
 
-export async function extract(spec: unknown, options: Extraction, base: string): Promise<Frozen> {
+export async function extract(spec: unknown, options: Extraction): Promise<Frozen> {
   assertValid(specSchema, spec);
   const source = readJournal(options.journal, options.cutoff);
   const common = { ...spec, version: 1, source };
@@ -200,7 +180,7 @@ export async function extract(spec: unknown, options: Extraction, base: string):
     const parent = captured.length === 0 ? spec.parent : { ...spec.parent, watchers: captured };
     return parseCase({ ...common, parent });
   }
-  const child = await childEvidence(spec, options, source, base);
+  const child = await childEvidence(spec, options);
   const ownerSource =
     options.ownerJournal === undefined
       ? undefined
