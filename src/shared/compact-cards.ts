@@ -24,7 +24,7 @@ import { readInboundEntry } from "../pi-intercom/inbound-record.ts";
 import { normalizeLine } from "../pi-intercom/message-format.ts";
 import { REMOTE_CLI_MODEL } from "../pi-intercom/remote-metadata.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./compact-card-preview.ts";
-import { readMessageText } from "./message-text.ts";
+import { messageTextSpan, readMessageText } from "./message-text.ts";
 import { actionText } from "./tui-action.ts";
 import { isRecord, isUnknownArray, recordAt } from "./unknown.ts";
 
@@ -294,18 +294,6 @@ function renderCompactSummaryCard(
   return box;
 }
 
-function completionOutputSpan(
-  page: Record<string, unknown>,
-  length: number,
-): { readonly start: number; readonly end: number } {
-  const start = typeof page.textStart === "number" && page.textStart >= 0 ? page.textStart : 0;
-  const end =
-    typeof page.textEnd === "number" && page.textEnd >= start && page.textEnd <= length
-      ? page.textEnd
-      : length;
-  return { start, end };
-}
-
 function omissionGap(
   text: string,
   page: Record<string, unknown>,
@@ -333,7 +321,7 @@ function completionExpandedBody(
   if (page === undefined) {
     return undefined;
   }
-  const span = completionOutputSpan(page, text.length);
+  const span = messageTextSpan(text, page) ?? { start: 0, end: text.length };
   const gap = omissionGap(text, page, span);
   const suffix = text.slice(span.end).replace(/^\n+/u, "");
   if (gap === undefined && suffix.length === 0) {

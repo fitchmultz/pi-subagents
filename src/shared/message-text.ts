@@ -5,9 +5,12 @@ export function textSpan(header: string, text: string): { textStart: number; tex
   return { textStart: header.length, textEnd: header.length + text.length };
 }
 
-export function readMessageText(content: unknown, metadata: unknown): string | undefined {
-  if (typeof content !== "string" || !isRecord(metadata)) {
-    return;
+export function messageTextSpan(
+  content: string,
+  metadata: unknown,
+): { readonly start: number; readonly end: number } | undefined {
+  if (!isRecord(metadata)) {
+    return undefined;
   }
   const { textStart, textEnd } = metadata;
   if (
@@ -19,7 +22,15 @@ export function readMessageText(content: unknown, metadata: unknown): string | u
     textEnd >= textStart &&
     textEnd <= content.length
   ) {
-    return content.slice(textStart, textEnd);
+    return { start: textStart, end: textEnd };
   }
-  return;
+  return undefined;
+}
+
+export function readMessageText(content: unknown, metadata: unknown): string | undefined {
+  if (typeof content !== "string") {
+    return;
+  }
+  const span = messageTextSpan(content, metadata);
+  return span === undefined ? undefined : content.slice(span.start, span.end);
 }
