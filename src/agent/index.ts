@@ -611,7 +611,13 @@ class AgentRuntime {
       this.overseer.register();
       this.pi.on("session_tree", () => {
         this.standby.close();
+        this.completion?.consumed();
         this.completion?.wake();
+      });
+      this.pi.on("session_compact", (event, ctx) => {
+        if (!event.willRetry && ctx.isIdle()) {
+          this.completion?.consumed();
+        }
       });
       this.pi.on("session_start", () => this.standby.close());
       this.pi.on("message_start", ({ message }) => {

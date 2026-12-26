@@ -13,6 +13,7 @@ import {
   type Theme,
 } from "@earendil-works/pi-coding-agent";
 import {
+  Markdown,
   stripTerminalSequences,
   type Component,
   type TuiMouseEvent,
@@ -362,6 +363,69 @@ nodeDescribe("registerCompactMessages", () => {
     const expanded = render(message, { ...compactOptions, expanded: true }, theme);
     assert.ok(expanded);
     assert.match(nonBlank(expanded, 80).join(" "), /abc12345 running/u);
+  });
+
+  nodeIt("96 KiB completion cards render only a bounded preview until expanded", async (t) => {
+    const { renderers, theme } = await setupRenderer();
+    const render = renderers.get("agent-completion");
+    assert.ok(render);
+    const markdown = t.mock.method(Markdown.prototype, "render");
+    const header = "Agent run abc: completed.\n";
+    const body =
+      ("Visible summary\n" + "line of output\n".repeat(6551)).padEnd(96 * 1024 - 4, "x") + "\nEND";
+    const message = (page: object) => ({
+      ...makeMessage(header + body, "agent-completion"),
+      details: { id: "abc", status: "completed", page: { ...textSpan(header, body), ...page } },
+    });
+    for (const page of [
+      { truncated: false, size: body.length, nextOffset: body.length },
+      { truncated: true },
+      { size: body.length + 1, nextOffset: body.length },
+    ]) {
+      const card = render(message(page), compactOptions, theme);
+      assert.ok(card);
+      const rows = nonBlank(card, 80);
+      assert.equal(rows.length, 2);
+      assert.equal(rows[0]?.includes("· truncated"), page.truncated !== false);
+      assert.match(rows[1] ?? "", /^Visible summary/u);
+    }
+    assert.equal(markdown.mock.callCount(), 0);
+    const card = render(message({}), { expanded: false, outputPad: 1, keyHint, keyText }, theme);
+    assert.ok(card);
+    assert.deepEqual(nonBlank(card, 80).slice(1, 5), [
+      "Agent run abc: completed.",
+      "Visible summary",
+      "line of output",
+      "line of output",
+    ]);
+    assert.ok(markdown.mock.callCount() > 0);
+    assert.ok(
+      markdown.mock.calls.every(({ result }) => result !== undefined && result.length <= 40),
+    );
+    clickHeader(card, "[agent-completion]");
+    assert.ok(nonBlank(card, 80).includes("END"));
+    assert.ok(
+      markdown.mock.calls.some(({ result }) => result !== undefined && result.length > 6500),
+    );
+    clickHeader(card, "[agent-completion]");
+    assert.equal(nonBlank(card, 80).includes("END"), false);
+  });
+
+  nodeIt("a collapsed summary never splits a surrogate pair at the preview cut", async () => {
+    const { renderers, theme } = await setupRenderer();
+    const render = renderers.get("agent-completion");
+    assert.ok(render);
+    const body = "summary".padEnd(4095, " ") + "😀";
+    const card = render(
+      {
+        ...makeMessage(body, "agent-completion"),
+        details: { id: "abc", status: "completed", page: textSpan("", body) },
+      },
+      compactOptions,
+      theme,
+    );
+    assert.ok(card);
+    assert.equal(nonBlank(card, 80)[1], "summary");
   });
 
   nodeIt("renders two-row compact summaries for intercom, completion, and escalation", async () => {

@@ -1,4 +1,6 @@
 // Shared by Pi and the MCP adapters without loading either host's runtime.
+export const INSPECT_MAX_BYTES = 50 * 1024;
+
 export const intercomToolHelp =
   "Message Pi, agy, claude and codex peers. `list`: mains, child counts and active siblings; filter with `to`, `children` or `device`. " +
   "`send`: wakes idle or steers busy peers (waits through prep/compaction); never send acknowledgements. " +
@@ -24,6 +26,8 @@ export const childToolHelp = {
   editing: "False restores editing tools; true restricts them, not shell writes.",
   thinking: "Changing effort can reduce cache reuse.",
   resumePersistent: "Inherited on same model; false restores fixed thinking.",
+  endOffset: "Inspect up to this exclusive UTF-8 byte offset.",
+  length: "Inspect bytes (default 32768). Follow next offset (50 KiB/2000 lines).",
   delegate:
     "Start a Pi child from a main. Spawn independent assignments as parallel children in one batch; continue the same child via agent_runs to reuse its context. Receipt only; completion is notified automatically. Work or end the turn; don’t poll.",
   runs: "List or inspect without interrupting. Continue steers live children or resumes settled ones (only then change cwd, model, readOnly, thinking or persistent). Stop requests termination.",

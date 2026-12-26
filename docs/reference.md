@@ -175,7 +175,13 @@ string. An unreadable run appears as `unavailable` without hiding healthy siblin
 output file. Retrieving a failed child succeeds and reports `failed`; scripts
 can inspect several siblings together. Stop receipts omit output.
 
-On Pi, each child still reports immediately. After acting on reports, the main can
+Pi delivers child output inline. When several reports finish together, Pi
+queues whole reports for later turns and delivers them automatically in
+completion order. If a report exceeds the 96 KiB cap or the context available
+on a fresh turn, it keeps its opening and conclusion, with a command between
+them to read just the missing bytes.
+
+After acting on reports, the main can
 record several at once with `agent_runs({ action: "handled", ids: [...] })` or use
 `id` for one. Full run IDs and unique prefixes of at least eight hex digits work.
 Repeating a decision is harmless. Starting a new successor handles its predecessor's
@@ -190,9 +196,11 @@ The journal retains decisions through restart, reload, automatic Posthorse rollo
 and `/rollover`. A fresh context (`/new-context`) or native compaction starts a
 new set. A fork does not inherit another main's reports.
 
-For `inspect`, `offset` counts UTF-8 bytes from zero. `length` requests 4–262144
-bytes (default 32768). The whole reply fits 50 KiB and 2,000 lines, so pages can
-be shorter. Use the exact next offset shown rather than adding `length`. Past
+For `inspect`, `offset` counts UTF-8 bytes from zero. Optional `endOffset` stops
+before that byte, so reading a missing middle never repeats the conclusion.
+`length` requests 4–51200 bytes (default 32768). The whole reply fits 50 KiB
+and 2,000 lines, so pages can be shorter. Continuations show the run, byte
+range and output path. Follow the exact next offset shown rather than adding `length`. Past
 the end, inspection reports the total size and valid range. The saved native
 session and full output remain available independently of the preview.
 
@@ -585,8 +593,8 @@ Without a watch, actors poll every 100 ms as before.
 All subagent completion notices, Overseer checkpoint escalations, and Overseer
 notes (both blocking and non-blocking) are always delivered as steering messages
 so a busy parent receives them at its next tool boundary instead of waiting in a
-follow-up queue. An idle backlog is published before one wakeup.
-This avoids separately deferred settlement wakeups replaying the same result.
+follow-up queue. Each batch wakes an idle main once. When more reports are
+queued, the last notice in the batch says how many will follow automatically.
 New-runtime backlogs are sorted by completion time, then launch time and ID—not
 directory order. A later scan cannot reorder messages already admitted to Pi.
 
@@ -701,6 +709,8 @@ cards use the same four-visual-line preview; cards with at most four visual line
 show no expand hint. On the maintained Pi fork, closed `intercom_message`,
 `agent-completion`, `agent-escalation`, and `agent-watchdog` cards inside an open compact Activity
 group show a sender/agent/status heading and preview line before expanding.
+The heading marks truncated reports. Expanding reveals the delivered report;
+use the command inside it to read any omitted middle.
 Clicking a message card toggles only that card—through the
 per-card header action on official Pi, or through native card click on the
 maintained Pi fork, where the header itself is plain text so left clicks bubble

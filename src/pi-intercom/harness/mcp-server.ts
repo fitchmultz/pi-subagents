@@ -13,7 +13,7 @@ import {
   type Validator,
 } from "@earendil-works/pi-schema";
 import { THINKING_LEVELS } from "../../agent/contracts.ts";
-import { childToolHelp, intercomToolHelp } from "../../agent/tool-help.ts";
+import { childToolHelp, INSPECT_MAX_BYTES, intercomToolHelp } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
 import { stringEnum } from "../../shared/schema.ts";
 import type { IntercomToolParams, ToolResultLike } from "../runtime-types.ts";
@@ -128,7 +128,8 @@ export const EXTERNAL_AGENT_RUNS_INPUT_SCHEMA = obj({
   ),
   persistent: opt(bool({ description: childToolHelp.resumePersistent })),
   offset: opt(int({ minimum: 0 })),
-  length: opt(int({ minimum: 4, maximum: 262144 })),
+  endOffset: opt(int({ minimum: 1, description: childToolHelp.endOffset })),
+  length: opt(int({ minimum: 4, maximum: INSPECT_MAX_BYTES, description: childToolHelp.length })),
 });
 
 const intercomValidator = compile(EXTERNAL_INTERCOM_INPUT_SCHEMA);
