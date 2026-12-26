@@ -179,6 +179,18 @@ nodeTest(
   },
 );
 
+function recordWrite(trees: ReviewWorktrees, file: string, content: string) {
+  return trees.markActiveTouched({
+    type: "tool_result",
+    toolName: "write",
+    toolCallId: "edit",
+    input: { path: file, content },
+    content: [],
+    details: undefined,
+    isError: false,
+  });
+}
+
 nodeTest(
   "the shared checkout scan prioritizes running work then overlapping siblings by recency",
   async (t) => {
@@ -190,7 +202,7 @@ nodeTest(
     const trees = new ReviewWorktrees([], t.signal, { base, launch });
     await trees.select(repo);
     put("file.ts", "new\n");
-    const review = await trees.reviewActive(repo);
+    await recordWrite(trees, "file.ts", "new\n");
     const save = (id: string, overrides = {}) => {
       const dir = runDirectory(base, id);
       write(path.join(dir, "launch.json"), { ...launch, id, rootId: id, ...overrides });
@@ -209,12 +221,10 @@ nodeTest(
     ended("previous", 10);
     ended("overlap", 11);
     save("active", { name: "Tests", prompt: `Test shared edits\n${"extra ".repeat(200)}` });
-    const scan = async () =>
-      childReviewContext(
-        review.snapshot,
-        await skepticEvidence(base, launch, review, t.signal),
-        t.signal,
-      );
+    const scan = async () => {
+      const review = await trees.reviewActive(repo);
+      return childReviewContext(review.snapshot, skepticEvidence(review), t.signal);
+    };
     const context = await scan();
     assert.ok(context !== undefined);
     assert.match(context, /siblingAssignments \(scope hints, not proof of authorship\)/u);
@@ -265,26 +275,88 @@ nodeTest(
     const trees = new ReviewWorktrees([], t.signal, { base, launch });
     await trees.select(repo);
     put("own.ts", "own edit\n");
+    await recordWrite(trees, "own.ts", "own edit\n");
     const review = await trees.reviewActive(repo);
-    assert.deepEqual(review.full.files, ["earlier.ts", "own.ts"]);
-    const evidence = await skepticEvidence(base, launch, review, t.signal);
+    assert.deepEqual(review.full.files, ["own.ts"]);
+    const evidence = skepticEvidence(review);
     const context = await childReviewContext(review.snapshot, evidence, t.signal);
     assert.match(context ?? "", /"id":"earlier","status":"ended"/u);
   },
 );
 
+nodeTest("two edited callers retain distinct contracts from the same local header", async (t) => {
+  const { repo, put, commit, snapshot, options } = repository(t);
+  const source = (args: string) => {
+    put("app.c", `#include "api.h"\nvoid run(void) { upload(${args}); }\n`);
+    put("sync.c", `#include "api.h"\nvoid sync(void) { download(${args}); }\n`);
+  };
+  source("data, length");
+  put(
+    "api.h",
+    "void upload(void *data, size_t length);\nvoid unrelated(void);\nvoid download(void *data, size_t length);\n",
+  );
+  commit();
+  const before = await snapshot();
+  source("data");
+  const after = await snapshot();
+  const { diff } = await diffSnapshots(repo, before, after, options);
+  const context = await childReviewContext(
+    after,
+    { diff, focus: undefined, siblingAssignments: [] },
+    t.signal,
+  );
+  assert.match(context ?? "", /"api\.h"[\s\S]*void upload\(void \*data, size_t length\);/u);
+  assert.match(context ?? "", /void download\(void \*data, size_t length\);/u);
+  assert.doesNotMatch(context ?? "", /unrelated/u);
+});
+
 nodeTest(
-  "supplemental text stays outside both Anthropic breakpoints and cannot ground a finding",
+  "a scoped call sees its captured contract outside both cache breakpoints without expanding grounding",
   async (t) => {
+    const { repo, put, commit, snapshot, options: diffOptions } = repository(t);
+    fs.mkdirSync(path.join(repo, "src"));
+    const caller = (arg: string) =>
+      put(
+        "src/app.ts",
+        `import { charge } from "../billing";\nimport { audit } from "./audit.ts";\nconst data = readFile("./config.json");\nfunction submit() {\n${"\n".repeat(30)}  charge(${arg});\n}\n`,
+      );
+    caller("50");
+    put("billing.ts", "export function charge(value: number) {}\n");
+    commit();
+    const before = await snapshot();
+    caller("100");
+    const contract = "export function charge(value: { cents: number }) {}";
+    put(
+      "billing.ts",
+      `// distant comment about charge\n${"\n".repeat(40)}${contract}\nexport function unrelated() {}\n`,
+    );
+    put("src/config.json", '{"charge":"unrelated data"}\n');
+    put("src/audit.ts", 'export function audit() { charge("unrelated"); }\n');
+    put("unrelated.ts", "export function charge(unrelated: string) {}\n");
+    const after = await snapshot();
+    const { diff, files } = await diffSnapshots(repo, before, after, {
+      ...diffOptions,
+      paths: ["src/app.ts"],
+    });
+    assert.deepEqual(files, ["src/app.ts"]);
+    assert.doesNotMatch(diff, /billing|unrelated/u);
+    put("billing.ts", "export function charge(later: number) {}\n");
+    const context = await childReviewContext(
+      after,
+      { diff, focus: undefined, siblingAssignments: ["Billing"] },
+      t.signal,
+    );
+    assert.ok(context !== undefined && context.includes(contract));
+    assert.match(context, /"billing\.ts"/u);
+    assert.doesNotMatch(context, /unrelated|later|distant comment|config\.json|audit\.ts/u);
+    assert.ok(context.length <= 8_000);
+    // Even patch-shaped text in the supplement can't supply changed lines.
+    const supplementalContext = `${context}\n${diff.replace("charge(100);", "onlySupplemental();")}`;
     const base = temp(t);
     const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
     t.after(native.dispose);
     const model = { ...native.faux.getModel(), api: "anthropic-messages" };
     const judge = `${model.provider}/${model.id}`;
-    const diff =
-      "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-old();\n+actualChange();\n";
-    const supplementalContext =
-      "## Supplemental snapshot context\n" + diff.replace("actualChange", "onlySupplemental");
     const outcome = await evaluateLiveSkeptic(
       base,
       { id: "child", overseer: { enabled: true, judge } },
@@ -293,9 +365,9 @@ nodeTest(
         modelRegistry: {
           getAvailable: () => [model],
           find: () => model,
-          streamSimple: (_, context, options) => ({
+          streamSimple: (_, request, options) => ({
             result: async () => {
-              const content = context.messages[0]?.content;
+              const content = request.messages[0]?.content;
               const owner = "## Owner intent (parent session)\nOwner";
               const task = "\n\n## Child task\nReview";
               assert.equal(textAt(content), owner + task);
@@ -308,11 +380,16 @@ nodeTest(
               assert.deepEqual(await options?.onPayload?.({ messages }, model), {
                 messages: [{ role: "user", content: [cached(owner), cached(task), block(tail)] }],
               });
-              const findings = ["actualChange();", "onlySupplemental();"].map((excerpt) => ({
-                file: "app.ts",
+              const findings = [
+                { file: "src/app.ts", excerpt: "charge(100);" },
+                { file: "src/app.ts", excerpt: "onlySupplemental();" },
+                { file: "src/app.ts", excerpt: contract },
+                { file: "billing.ts", excerpt: contract },
+              ].map(({ file, excerpt }) => ({
+                file,
                 kind: "bug",
                 excerpt,
-                why: "Review this change",
+                why: "The caller passes a number, but charge expects an object with cents.",
                 blocking: true,
               }));
               return fauxAssistantMessage(JSON.stringify({ action: "flag", findings }));
@@ -322,7 +399,7 @@ nodeTest(
         ownerContext: "Owner",
         taskPrompt: "Review",
         guidance: [],
-        changedFiles: ["app.ts"],
+        changedFiles: files,
         diff,
         supplementalContext,
         failed: new Set(),
@@ -330,10 +407,10 @@ nodeTest(
       },
     );
     assert.equal(outcome.kind, "verdict");
-    assert.equal(outcome.verdict.droppedUngrounded, 1);
+    assert.equal(outcome.verdict.droppedUngrounded, 3);
     assert.deepEqual(
       outcome.verdict.blocking.map((finding) => finding.excerpt),
-      ["actualChange();"],
+      ["charge(100);"],
     );
   },
 );
