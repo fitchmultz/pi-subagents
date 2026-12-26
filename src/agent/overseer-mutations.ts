@@ -617,8 +617,13 @@ async function shellWrites(
     return { writes: files, confirmed };
   }
   for (const redirect of outputs.redirects) {
-    const file = relativeToTop(top, safeRealpath(path.resolve(start.cwd, redirect.file)));
-    if (file === undefined || !files.includes(file)) {
+    const resolved = relativeToTop(top, safeRealpath(path.resolve(start.cwd, redirect.file)));
+    const file = files.find((candidate) => candidate === resolved);
+    if (file === undefined) {
+      continue;
+    }
+    if (targets.has(file)) {
+      confirmed.delete(file);
       continue;
     }
     targets.add(file);

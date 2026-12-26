@@ -3009,6 +3009,7 @@ for (const [command, exit] of [
   ["touch src/app.ts", 0],
   ["printf '' >> src/app.ts", 0],
   ["printf parent > src/app.ts", 0],
+  ["printf 'child edit\\n' > src/app.ts && printf parent > ./src/app.ts", 0],
 ] as const) {
   nodeIt(`shared checkout keeps opaque child edits across parent ${command}`, async (t) => {
     const { repo, context, run, settle, changedFiles, beginParent } = await parentCheckout(t);
