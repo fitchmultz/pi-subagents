@@ -133,13 +133,14 @@ function copyHoistedDependencies(source: string, root: string): void {
   const packages = new Set([source]);
   for (const pkg of packages) {
     for (const { name, path } of dependencies(pkg)) {
-      if (packages.has(path)) {
+      const realPath = fs.realpathSync(path);
+      if (packages.has(realPath)) {
         continue;
       }
       if (![...packages].some((parent) => path.startsWith(join(parent, "node_modules") + sep))) {
-        fs.cpSync(fs.realpathSync(path), join(root, "node_modules", name), copyOptions);
+        fs.cpSync(realPath, join(root, "node_modules", name), copyOptions);
       }
-      packages.add(path);
+      packages.add(realPath);
     }
   }
 }

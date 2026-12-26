@@ -310,22 +310,24 @@ nodeTest(
     const f = fixture(t);
     f.agent();
     const modules = join(f.home, "consumer/node_modules");
-    fs.renameSync(join(f.root, "node_modules/semver"), join(modules, "semver"));
+    const linked = join(f.home, "linked/node_modules");
+    fs.mkdirSync(linked, { recursive: true });
+    fs.renameSync(join(f.root, "node_modules/semver"), join(linked, "semver"));
+    fs.symlinkSync(join(linked, "semver"), join(modules, "semver"), "dir");
     fs.rmdirSync(join(f.root, "node_modules"));
     // Exercise transitive resolution without copying the consumer's unrelated packages.
     const manifest = join(modules, "semver/package.json");
     const data: unknown = JSON.parse(fs.readFileSync(manifest, "utf8"));
     assert.ok(isRecord(data));
     fs.writeFileSync(manifest, JSON.stringify({ ...data, dependencies: { ws: "^8" } }));
-    const linked = join(f.home, "linked-ws");
-    fs.cpSync(join(repo, "node_modules/ws"), linked, { recursive: true });
-    fs.symlinkSync(linked, join(modules, "ws"), "dir");
+    // Only the real package directory can resolve this sibling.
+    fs.cpSync(join(repo, "node_modules/ws"), join(linked, "ws"), { recursive: true });
     fs.mkdirSync(join(modules, "unrelated"));
     const { bridge: pin } = await f.run(0, "--json");
     assert.ok(typeof pin.release_dir === "string");
     const staged = join(pin.release_dir, "node_modules");
+    assert.ok(fs.lstatSync(join(staged, "semver")).isDirectory());
     assert.ok(fs.statSync(join(staged, "semver/functions/compare.js")).isFile());
-    assert.ok(fs.lstatSync(join(staged, "ws")).isDirectory());
     assert.ok(fs.statSync(join(staged, "ws/package.json")).isFile());
     assert.equal(fs.existsSync(join(staged, "unrelated")), false);
     assert.equal((await f.run(0, "--check", "--json")).bridge.status, "ok");
