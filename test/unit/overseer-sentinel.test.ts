@@ -2909,12 +2909,61 @@ nodeIt(
     assert.ok(patch.startsWith(first.diffExcerpt));
     assert.doesNotMatch(patch, /foreign\.txt|unrelated change/u);
 
+    fs.appendFileSync(path.join(repo, blocker.file), "// another writer\n");
+    await run({ command: "git diff -- src/app.ts" });
+    const samePath = await reject("same-path");
+    assert.equal(prompts.length, 1);
+    assert.equal(samePath.kind, "final_diff");
+    assert.deepEqual(samePath.findings, first.findings);
+    assert.equal(samePath.diffDigest, first.diffDigest);
+    assert.equal(samePath.diffCommand, first.diffCommand);
+
     await run({ command: "printf 'export const a = 42;\\n' > src/app.ts" });
     assert.equal(await settle(), undefined);
     assert.equal(prompts.length, 2);
     assert.match(prompts[1] ?? "", /#1 skeptic steered.*src\/app\.ts/u);
     assert.match(prompts[1] ?? "", /\+export const a = 42;/u);
     assert.doesNotMatch(prompts.join("\n"), /foreign\.txt|unrelated change|more outside work/u);
+  },
+);
+
+nodeIt(
+  "a sibling appending to an inferred path cannot erase a shared rejection or repeat its judge",
+  { timeout: 10_000 },
+  async (t) => {
+    const { repo, base, launch, context, run, settle, escFile, changedFiles } =
+      await sharedCheckout(t);
+    const blocker = finding("src/app.ts", "export const a = undefined;");
+    const prompts = captureReviewPrompts(context, () => [blocker]);
+    await run({ command: `printf '%s\\n' '${blocker.excerpt}' > src/app*.ts` });
+    const first = settle();
+    const pause = await waitForEscalation(escFile);
+    assert.equal(pause.kind, "skeptic");
+    resolveActiveEscalation(base, launch, "steered", { id: "fix", prompt: "Fix it." }, pause.id);
+    assert.deepEqual(await first, { continue: true });
+
+    const sibling = makeLaunch(base, repo, { id: "sibling" });
+    const peer = new ReviewWorktrees([], new AbortController().signal, { base, launch: sibling });
+    await peer.select(repo);
+    const content = `${blocker.excerpt}\n// another writer\n`;
+    fs.writeFileSync(path.join(repo, blocker.file), content);
+    await peer.markActiveTouched(toolReceipt("write", { path: blocker.file, content }));
+    let settled = false;
+    const pending = Promise.resolve(settle()).finally(() => {
+      settled = true;
+    });
+    await waitFor(() => settled || fs.existsSync(escFile), "settlement or repeated pause");
+    assert.equal(settled, false);
+    const repeated = await waitForEscalation(escFile);
+    assert.equal(repeated.kind, "final_diff");
+    assert.deepEqual(repeated.changedFiles, [blocker.file]);
+    assert.deepEqual(repeated.findings, pause.findings);
+    assert.equal(repeated.diffExcerpt, pause.diffExcerpt);
+    resolveActiveEscalation(base, launch, "approved", undefined, repeated.id);
+    await pending;
+    await settle();
+    assert.equal(prompts.length, 1);
+    assert.deepEqual(await changedFiles(repo), [blocker.file]);
   },
 );
 

@@ -593,7 +593,7 @@ export class OverseerSentinel {
         kind: "final_diff",
         final: true,
         summary:
-          "Pre-ship check: the rejected edits are unchanged. The requested fixes are still missing.",
+          "Pre-ship check: this child's rejected edits are unchanged. Confirm whether the requested changes are still needed.",
         model: review.checkout.rejection?.model,
         findings: review.checkout.rejection?.findings,
       };

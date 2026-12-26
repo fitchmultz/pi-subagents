@@ -167,6 +167,8 @@ class Checkout extends CheckoutWrites {
   seen: TreeSnapshot;
   acknowledged = false;
   rejection: Rejection | undefined;
+  writes = 0;
+  steered: Pick<WorktreeReview, "snapshot" | "writes" | "paths" | "sharedScope"> | undefined;
   acknowledgedUnreadable: { readonly key: string; readonly final: boolean } | undefined;
   turnsSinceAttempt = 0;
   lastAttemptLines = 0;
@@ -193,6 +195,10 @@ class Checkout extends CheckoutWrites {
     // A successful edit is positive evidence of a write. A shell call alone may
     // just be the cleanup that removed an already captured clean checkout.
     return this.editPending ? undefined : this.snapshot;
+  }
+
+  recordWrite(): void {
+    this.writes++;
   }
 
   get comparisonBase(): TreeSnapshot["base"] {
@@ -345,18 +351,17 @@ async function shellBaseline(
     : carryChanges(historyReader(next.commonGitDir, signal), original, snapshot, updated.start);
 }
 
-interface Selection {
+export interface WorktreeReview {
   readonly snapshot: TreeSnapshot;
   readonly checkout: Checkout;
   readonly top: string;
-}
-export interface WorktreeReview extends Selection {
+  readonly writes: number;
   readonly base: string;
   readonly full: TreeDelta;
   readonly focus: TreeDelta;
   readonly identity: string | undefined;
-  readonly paths?: readonly string[];
-  readonly sharedScope?: SharedScope;
+  readonly paths?: readonly string[] | undefined;
+  readonly sharedScope?: SharedScope | undefined;
   readonly assignments?: Parameters<typeof describeSiblings>[0];
 }
 
@@ -425,17 +430,12 @@ export function shouldSkipFinalPause(
 async function reviewDeltas(
   checkout: Checkout,
   signal: AbortSignal,
-  paths?: readonly string[],
+  { snapshot, paths }: Pick<WorktreeReview, "snapshot" | "paths">,
   deferPatch = false,
 ) {
   const start = performance.now();
-  const { snapshot, top, seen, intended } = checkout;
-  const options = {
-    signal,
-    excerptLimit: ESCALATION_EXCERPT_CHARS,
-    deferPatch,
-    paths,
-  };
+  const { top, seen, intended } = checkout;
+  const options = { signal, excerptLimit: ESCALATION_EXCERPT_CHARS, deferPatch, paths };
   const pending = diffSnapshots(top, seen, snapshot, options);
   const [focus, full] = await Promise.all([
     pending,
@@ -477,23 +477,28 @@ async function reviewScope(
   run: { base: string; launch: Launch } | undefined,
   checkout: Checkout,
   signal: AbortSignal,
-): Promise<Pick<WorktreeReview, "paths" | "sharedScope" | "assignments">> {
+): Promise<Pick<WorktreeReview, "snapshot" | "paths" | "sharedScope" | "assignments">> {
+  const { top, snapshot, entry, intended, seen, start } = checkout;
   if (run === undefined) {
-    return {};
+    return { snapshot };
   }
   const { base, launch } = run;
   const { ids, assignments } = siblings(base, launch, checkout);
-  const { top, snapshot, entry, intended, seen, start } = checkout;
   const since = entry.tree === intended.tree ? launch.createdAt : 0;
   if (ids.length === 0 && !hasParentEdits(base, top, since)) {
-    return {};
+    return { snapshot };
+  }
+  // Another writer can change the same path or even remove it from inferred
+  // scope. Replay the child's rejected Git comparison until this child writes.
+  if (checkout.steered?.writes === checkout.writes && snapshot.tree !== undefined) {
+    return { ...checkout.steered, assignments };
   }
   const foreign = await siblingEdits(base, ids, { top, snapshot, checkout }, signal);
   if (checkout.unattributed) {
     // A lost baseline or outstanding background writer cannot be scoped by
     // observed writes alone. Exclude only versions attributable to others.
     if (foreign.size === 0) {
-      return { sharedScope: "unscoped", assignments };
+      return { snapshot, sharedScope: "unscoped", assignments };
     }
     const bases = new Set([intended, seen, start]);
     const deltas = await Promise.all(
@@ -501,6 +506,7 @@ async function reviewScope(
     );
     const files = new Set(deltas.flatMap((delta) => delta.files));
     return {
+      snapshot,
       paths: [...files].filter((file) => !foreign.has(file)),
       sharedScope: "unscoped",
       assignments,
@@ -508,7 +514,8 @@ async function reviewScope(
   }
   const confirmed = [...checkout.ownFiles];
   const inferred = [...checkout.shellFiles].filter((file) => !foreign.has(file));
-  return { paths: [...confirmed, ...inferred], sharedScope: { confirmed, inferred }, assignments };
+  const paths = [...confirmed, ...inferred];
+  return { snapshot, paths, sharedScope: { confirmed, inferred }, assignments };
 }
 
 export function skepticEvidence({
@@ -696,28 +703,27 @@ export class ReviewWorktrees {
     snapshot: TreeSnapshot,
     options: { observed: number; paths?: readonly string[] | undefined; signal: AbortSignal },
   ): Promise<boolean> {
-    const { observed, paths, signal } = options;
+    const { paths, signal } = options;
+    const { top } = checkout;
     const before =
       paths === undefined ? await shellBaseline(checkout, start, snapshot, signal) : start.snapshot;
-    const delta = await diffSnapshots(checkout.top, before, snapshot, {
-      signal,
-      excerptLimit: 0,
-      ...(paths === undefined ? {} : { paths }),
-    });
+    const delta = await diffSnapshots(top, before, snapshot, { signal, paths, excerptLimit: 0 });
     let peers;
     if (this.run && paths === undefined && delta.files.length > 0) {
       const { base, launch } = this.run;
       const { ids } = siblings(base, launch, checkout);
       peers = { base, ids };
     }
-    return checkout.attribute(delta, snapshot, {
-      observed,
-      paths,
-      signal,
+    const changed = await checkout.attribute(delta, snapshot, {
+      ...options,
       peers,
       start,
       publisher: this.publisher,
     });
+    if (changed) {
+      checkout.recordWrite();
+    }
+    return changed;
   }
 
   /** A directory change may be reported by both tool_result and the outer result. */
@@ -728,21 +734,21 @@ export class ReviewWorktrees {
   }
 
   private async review(checkout: Checkout, deferPatch = false): Promise<WorktreeReview> {
-    const { snapshot, top } = checkout;
+    const { top, writes } = checkout;
     const scope = await reviewScope(this.run, checkout, this.signal);
-    const { full, focus } = await reviewDeltas(checkout, this.signal, scope.paths, deferPatch);
+    const { full, focus } = await reviewDeltas(checkout, this.signal, scope, deferPatch);
     const identity =
       full.digest ??
       focus.digest ??
       (full.unreadable || focus.unreadable
-        ? (snapshot.tree ?? unreadableKey(snapshot))
+        ? (scope.snapshot.tree ?? unreadableKey(scope.snapshot))
         : undefined);
     const comparison = checkout.comparisonBase;
     const base =
       comparison === undefined
         ? "since entry; PR base unknown"
         : `${comparison.ref} (${comparison.commit})`;
-    return { snapshot, checkout, top, base, full, focus, identity, ...scope };
+    return { checkout, top, writes, base, full, focus, identity, ...scope };
   }
 
   /** A tool-error pause inspects only the active checkout, leaving the rest queued. */
@@ -827,8 +833,8 @@ export class ReviewWorktrees {
         : await this.select(cwd, signal);
     const files = new Set<string>();
     for await (const checkout of this.refreshOthers(active, signal)) {
-      const { snapshot, start, top } = checkout;
-      const { paths } = await reviewScope(this.run, checkout, signal);
+      const { start, top } = checkout;
+      const { snapshot, paths } = await reviewScope(this.run, checkout, signal);
       const delta = await diffSnapshots(top, start, snapshot, { excerptLimit: 0, signal, paths });
       for (const file of delta.files) {
         files.add(file);
@@ -838,8 +844,12 @@ export class ReviewWorktrees {
   }
 
   markRejected(review: WorktreeReview, evidence: Omit<Rejection, "identity"> = {}): void {
-    const { checkout, identity } = review;
+    const { checkout, identity, snapshot, writes, paths, sharedScope } = review;
     checkout.rejection = { identity, ...evidence };
+    checkout.steered =
+      review.full.unreadable || review.focus.unreadable
+        ? undefined
+        : { snapshot, writes, paths, sharedScope };
   }
 
   invalidatePendingReviews(notes: ReadonlyMap<string, unknown>): void {
@@ -859,7 +869,9 @@ export class ReviewWorktrees {
         ? await captureSnapshot(top, this.excludePaths, this.signal, checkout.captureBaseline)
         : snapshot;
     if (!next.unreadable && next.gitDir === checkout.seen.gitDir) {
-      checkout.snapshot = next;
+      if (next !== snapshot) {
+        checkout.snapshot = next;
+      }
       checkout.seen = next;
       checkout.lastAttemptLines = 0;
       checkout.acknowledgedUnreadable = undefined;
