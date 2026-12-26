@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
+import { activityLabel, readRunActivity } from "./activity.ts";
 import type { Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import {
@@ -14,7 +15,7 @@ import { runTelemetry } from "./usage.ts";
 
 const WATCHDOG_INTERVAL_MS = 180_000;
 
-function childState(base: string, launch: Launch): string {
+function childState(base: string, launch: Launch, now: number): string {
   if (runAdmission(base, launch) !== "admitted") {
     return "starting";
   }
@@ -23,17 +24,21 @@ function childState(base: string, launch: Launch): string {
     return `paused: ${pauseLabel(pause)} (checkpointId=${pause.id})`;
   }
   const waiting = runWaiting(base, launch, "running");
-  return waiting ? waitingLabel(waiting) : "running";
+  if (waiting) {
+    return waitingLabel(waiting);
+  }
+  const activity = readRunActivity(base, launch, "running");
+  return activity === undefined ? "running" : activityLabel(activity, now);
 }
 
-function describe(base: string, launch: Launch, reporter: BackgroundReporter) {
+function describe(base: string, launch: Launch, reporter: BackgroundReporter, now: number) {
   const { id, name, createdAt } = launch;
   const elapsed = elapsedTime(createdAt, "running", undefined);
   const turns = runTelemetry(base, launch, undefined)?.turns;
   const diagnostic = `watchdog:${id}`;
   let state: string;
   try {
-    state = childState(base, launch);
+    state = childState(base, launch, now);
     reporter.recover(diagnostic);
   } catch (error) {
     reporter.report(diagnostic, `Agent watchdog ${id}: ${errorText(error)}`);
@@ -122,7 +127,7 @@ export class ChildWatchdog {
   };
 
   deliver(pi: ExtensionAPI, base: string, active: readonly Launch[], now: number): void {
-    const runs = active.map((launch) => describe(base, launch, this.reporter));
+    const runs = active.map((launch) => describe(base, launch, this.reporter, now));
     const activeCount = runs.length;
     const overdueCount = runs.filter(
       ({ id }) => (this.nextDueAt.get(id) ?? Infinity) <= now,

@@ -391,6 +391,27 @@ export const telemetrySchema = obj({
 });
 export type RunTelemetry = Static<typeof telemetrySchema>;
 
+const ACTIVITY_PHASES = [
+  "working",
+  "responding",
+  "thinking",
+  "writing",
+  "calling",
+  "tool",
+  "compacting",
+  "retrying",
+] as const;
+const recentToolSchema = obj({ name: str(), ok: bool(), at: num() });
+export const runActivitySchema = obj({
+  phase: union(ACTIVITY_PHASES.map((phase) => lit(phase))),
+  since: num(),
+  tools: arr(str()),
+  running: opt(int({ minimum: 0 })),
+  lastTurnAt: opt(num()),
+  recentTools: arr(recentToolSchema),
+});
+export type RunActivity = Static<typeof runActivitySchema>;
+
 export const resultSchema = obj(
   {
     id: str(),
