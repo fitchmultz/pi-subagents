@@ -7,8 +7,14 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
+import {
+  fauxAssistantMessage,
+  type Api,
+  type AssistantMessage,
+  type Model,
+} from "@earendil-works/pi-ai";
 import type { TurnEndEvent, UsageRecord } from "@earendil-works/pi-coding-agent";
+import { BackgroundWait, reporting } from "../../src/agent/background-work.ts";
 import {
   escalationResolutionSchema,
   escalationSchema,
@@ -31,6 +37,7 @@ import {
 } from "../../src/agent/overseer-evidence.ts";
 import {
   EscalationPause,
+  queueCorrections as queueCheckpointCorrections,
   readEscalation,
   resolveActiveEscalation,
   type SteerCommand,
@@ -1227,6 +1234,54 @@ async function startSentinel(
 }
 
 nodeDescribe("overseer sentinel checkpoints", () => {
+  nodeIt(
+    "a deferred checkpoint resumes once with the full correction batch in order",
+    async (t) => {
+      const cwd = initGitRepo(t);
+      const native = await createNativeSessionFixture({ cwd, agentDir: path.join(cwd, ".git") });
+      t.after(native.dispose);
+      const { session, faux } = native;
+      if (!reporting(session)) {
+        t.skip("requires background work reporting");
+        return;
+      }
+      const wait = new BackgroundWait(session, path.join(cwd, "waiting.json"));
+      const requests: string[] = [];
+      faux.setResponses([
+        (context) => {
+          requests.push(JSON.stringify(context.messages));
+          return fauxAssistantMessage("Corrected.");
+        },
+      ]);
+      const send = t.mock.method(session, "sendCustomMessage");
+      let pending = true;
+      await wait.settled(() => {
+        if (!pending) {
+          return;
+        }
+        pending = false;
+        queueCheckpointCorrections(
+          session,
+          ["First correction", "Second correction"].map((prompt, index) => ({
+            action: "steer",
+            id: `fix-${index}`,
+            prompt,
+            runId: "run-1",
+            createdAt: index,
+          })),
+          wait,
+        );
+        return Promise.resolve();
+      });
+      assert.deepEqual(
+        send.mock.calls.map(({ arguments: args }) => args[1]?.triggerTurn),
+        [false, true],
+      );
+      assert.equal(requests.length, 1);
+      assert.match(requests[0] ?? "", /First correction.*Second correction/u);
+    },
+  );
+
   nodeIt(
     "detached child shadows cannot pause, change review history or publish checkpoints",
     { timeout: 10_000 },

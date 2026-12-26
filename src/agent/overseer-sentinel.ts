@@ -2,7 +2,6 @@ import { randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
-  AgentBeforeSettleEvent,
   BoundaryResult,
   ExtensionAPI,
   ExtensionContext,
@@ -105,6 +104,7 @@ interface SentinelOptions {
   readonly signal: AbortSignal;
   readonly activeLaunch: () => Launch;
   readonly activeRunBaseline: () => ReadonlySet<string> | undefined;
+  readonly hasActiveBackgroundWork?: () => Promise<boolean>;
   readonly isStopping: () => boolean;
   readonly admitPending?: () => void;
   readonly admitInlineSteer?: ((command: SteerCommand) => void) | undefined;
@@ -254,6 +254,7 @@ function buildEscalation(
 
 export class OverseerSentinel {
   private state: RunSentinelState | undefined;
+  private deferredRun: string | undefined;
   private pause: EscalationPause | undefined;
   private readonly reviews = new ChildReviews();
   private readonly options: SentinelOptions;
@@ -742,26 +743,41 @@ export class OverseerSentinel {
     return "commands" in answer && answer.commands.length > 0 ? { continue: true } : undefined;
   }
 
-  private async onBeforeSettle(
-    event: AgentBeforeSettleEvent,
-    ctx: ExtensionContext,
-    pi: ExtensionAPI,
-  ): Promise<BoundaryResult | undefined> {
+  private async onBeforeSettle(completed: boolean, session: SkepticSession) {
     const launch = this.options.activeLaunch();
-    if (event.outcome !== "completed" || launch.readOnly === true || !this.canReview(launch)) {
-      return undefined;
+    this.deferredRun = undefined;
+    if (!completed || launch.readOnly === true || !this.canReview(launch)) {
+      return;
     }
-    const current = this.ensureState(launch);
-    for await (const review of current.worktrees.reviewAll(executionCwd(pi, ctx))) {
+    if ((await this.options.hasActiveBackgroundWork?.()) === true) {
+      this.deferredRun = launch.id;
+      return;
+    }
+    return this.reviewFinal(launch, session);
+  }
+
+  // Work can disappear without a wake turn. Only consume a still-pending review for this run.
+  reviewDeferred(session: SkepticSession): Promise<BoundaryResult | undefined> | undefined {
+    const launch = this.options.activeLaunch();
+    if (this.deferredRun === launch.id && this.canReview(launch)) {
+      this.deferredRun = undefined;
+      return this.untilStopped(() => this.reviewFinal(launch, session));
+    }
+    return;
+  }
+
+  private async reviewFinal(launch: Launch, session: SkepticSession) {
+    const { worktrees } = this.ensureState(launch);
+    for await (const review of worktrees.reviewAll(executionCwd(session.pi, session.ctx))) {
       if (!this.canReview(launch)) {
-        return undefined;
+        return;
       }
-      const result = await this.checkFinalDelta(launch, { ctx, pi }, review);
+      const result = await this.checkFinalDelta(launch, session, review);
       if (result !== undefined || !this.canReview(launch)) {
         return result;
       }
     }
-    return undefined;
+    return;
   }
 
   private async reportLocalCi(command: unknown): Promise<void> {
@@ -831,7 +847,7 @@ export class OverseerSentinel {
     pi.on("agent_before_settle", (event, ctx) =>
       this.options.activeRunBaseline() === undefined
         ? undefined
-        : this.untilStopped(() => this.onBeforeSettle(event, ctx, pi)),
+        : this.untilStopped(() => this.onBeforeSettle(event.outcome === "completed", { ctx, pi })),
     );
   }
 }

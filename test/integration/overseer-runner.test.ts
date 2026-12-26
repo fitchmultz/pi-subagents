@@ -9,13 +9,14 @@ import { randomUUID } from "node:crypto";
 import { test as nodeTest, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { AgentSession, SessionManager } from "@earendil-works/pi-coding-agent";
 import { fileURLToPath } from "node:url";
 import {
   admissionSchema,
   escalationSchema,
   launchSchema,
   resultSchema,
+  waitingSchema,
   type Escalation,
   type Launch,
   type Result,
@@ -233,6 +234,66 @@ async function launchChild(
       ? fs.readFileSync(path.join(dir, "output.txt"), "utf8")
       : "";
   return { base, dir, launch, manager, skepticLog, readEsc, readRes, readOut };
+}
+
+for (const wake of [true, false]) {
+  nodeTest(
+    `Overseer waits for background work before final review ${wake ? "with" : "without"} a wake turn`,
+    {
+      skip:
+        !("getBackgroundWork" in AgentSession.prototype) && "requires background work reporting",
+    },
+    async (t) => {
+      const repo = makeGitRepo(t);
+      const marker = path.join(repo, ".git", wake ? "release-job" : "silent-work");
+      if (!wake) {
+        fs.writeFileSync(marker, "");
+      }
+      const run = await launchChild(t, {
+        repo,
+        prompt: wake ? "PROMOTE_SKEPTIC_WRITE START_JOB" : "PROMOTE_SKEPTIC_WRITE",
+        laneReuse: true,
+      });
+      const waiting = await until(
+        () =>
+          read(path.join(run.dir, "waiting.json"), waitingSchema) ?? run.readEsc() ?? run.readRes(),
+        "child waits on owned work before any final review",
+      );
+      assert.ok("work" in waiting, JSON.stringify(waiting));
+      assert.equal(fs.existsSync(run.skepticLog), false);
+      if (wake) {
+        fs.writeFileSync(marker, "");
+      } else {
+        fs.writeFileSync(path.join(repo, "job.txt"), "done\n");
+        fs.rmSync(marker);
+      }
+      const paused = await until(
+        () => run.readEsc() ?? run.readRes(),
+        "review after background work",
+      );
+      assert.ok("kind" in paused, JSON.stringify(paused));
+      assert.equal(paused.kind, "skeptic");
+      assert.deepEqual(paused.changedFiles, ["job.txt", "src/timer.ts"]);
+      if (wake) {
+        resolveActiveEscalation(run.base, run.launch, "approved");
+      } else {
+        resolveActiveEscalation(run.base, run.launch, "steered", {
+          id: randomUUID(),
+          prompt: "FIX_INTERVAL_TO_60S",
+        });
+      }
+      const result = await until(run.readRes, "completion after review");
+      assert.equal(result.status, "completed", result.error);
+      if (wake) {
+        assert.match(run.readOut(), /LANE_REPLY/u);
+      } else {
+        assert.equal(
+          fs.readFileSync(path.join(repo, "src/timer.ts"), "utf8"),
+          "export const INTERVAL_MS = 60_000;\n",
+        );
+      }
+    },
+  );
 }
 
 nodeTest(

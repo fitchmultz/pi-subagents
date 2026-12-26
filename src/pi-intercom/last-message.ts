@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
+import { hasVisibleText } from "./harness/delivery.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
 import {
   isLastMessageQuery,
@@ -50,13 +51,16 @@ function lastResponse(manager: NativeHistory | LiveHistory, entryId?: string) {
     }
     latest ??= entry;
     if (
-      (entry.message.stopReason === "stop" || entry.message.stopReason === "length") &&
+      ["stop", "length"].includes(entry.message.stopReason) &&
       (entryId === undefined || entry.id === entryId)
     ) {
       const text = entry.message.content
         .filter((part) => part.type === "text")
         .map((part) => part.text)
         .join("\n");
+      if (entryId === undefined && !hasVisibleText(text)) {
+        continue;
+      }
       response = { id: entry.id, text };
       break;
     }

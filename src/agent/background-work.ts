@@ -120,6 +120,9 @@ type Reporting = AgentSession & {
 export function reporting(session: AgentSession): session is Reporting {
   return typeof Reflect.get(session, "getBackgroundWork") === "function";
 }
+export async function hasBackgroundWork(session: AgentSession): Promise<boolean> {
+  return reporting(session) && (await session.getBackgroundWork()).length > 0;
+}
 /** The host's `background_command`, only where a run can wait for the jobs it starts. */
 export function backgroundCommands(sdk: WorkerSDK): ExtensionFactory | undefined {
   return typeof Reflect.get(sdk.AgentSession.prototype, "getBackgroundWork") === "function"
@@ -136,6 +139,7 @@ type WaitPhase = "waiting" | "ended" | "finished";
 export class BackgroundWait {
   private readonly pause = new Wake();
   private readonly prompts: Promise<void>[] = [];
+  private review: Promise<unknown> | undefined;
   private phase: WaitPhase = "waiting";
   /** The durable record, or undefined when the run waits on nothing. */
   private recorded?: Waiting | undefined;
@@ -151,10 +155,15 @@ export class BackgroundWait {
    * an idle session would hold job notices back. A wake that starts first takes it as steering.
    */
   guide(prompt: string): void {
-    const prompted = this.session.prompt(prompt, {
-      expandPromptTemplates: false,
-      streamingBehavior: "steer",
-    });
+    this.prompt(() =>
+      this.session.prompt(prompt, { expandPromptTemplates: false, streamingBehavior: "steer" }),
+    );
+  }
+  /** Idle checkpoint corrections and ordinary guidance must not start a turn inside a review. */
+  prompt(start: () => Promise<void>): void {
+    const prompted = this.review
+      ? this.review.then(() => (this.phase === "waiting" ? start() : undefined))
+      : start();
     prompted.catch(() => {
       // settled() observes this failure.
     });
@@ -169,10 +178,20 @@ export class BackgroundWait {
     }
     this.pause.raise();
   }
-  async settled(): Promise<void> {
+  async settled(reviewDeferred: () => Promise<unknown> | undefined): Promise<void> {
     try {
-      while (!(await this.done())) {
-        await this.pause.sleep(POLL_MS);
+      for (;;) {
+        while (!(await this.done())) {
+          await this.pause.sleep(POLL_MS);
+        }
+        this.record([]);
+        this.review = this.phase === "waiting" ? reviewDeferred() : undefined;
+        if (!this.review) {
+          return;
+        }
+        await this.review;
+        this.review = undefined;
+        // A parent correction can start a turn that owns more background work.
       }
     } finally {
       this.phase = "finished";

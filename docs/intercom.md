@@ -524,8 +524,9 @@ the configured local suffix is optional; for another device run the call there.
 An offset past the end returns an empty page at the end, the total length and
 the valid offset range, including for empty history.
 
-The native owner reads the last completed assistant response on its active
-branch. This is original assistant text, not a run-status summary. No direct
+The native owner reads the last completed assistant response with visible text
+on its active branch. An explicit `entryId` reads the exact completed response,
+even if it is blank. This is original assistant text, not a run-status summary. No direct
 message, prompt, or model turn is created. Empty history is reported explicitly.
 When `entryId` is omitted and a newer assistant turn on the active branch ended
 in error (or the only assistant turn failed), the metadata block adds
