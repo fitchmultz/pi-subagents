@@ -10,7 +10,6 @@ import type {
 import {
   finalNotesSchema,
   overseerNotesSchema,
-  type CheckpointKind,
   type Escalation,
   type FinalNotes,
   type Launch,
@@ -19,8 +18,8 @@ import {
   type SkepticFinding,
 } from "./contracts.ts";
 import { executionCwd } from "./cwd.ts";
+import { onJobCompletion } from "./overseer-edit-hooks.ts";
 import {
-  ESCALATION_EXCERPT_CHARS,
   ReviewWorktrees,
   materializeTurn,
   mutates,
@@ -39,11 +38,14 @@ import {
   recordJudgeCheckpoint,
   recordJudgeUnavailable,
   ToolErrorWindow,
-  turnToolCalls,
 } from "./overseer-evidence.ts";
-import { treeDiffCommand } from "./overseer-diff.ts";
 import { childReviewContext } from "./overseer-child-evidence.ts";
-import { ChildReviews, reviewedRules } from "./overseer-child-review.ts";
+import {
+  buildEscalation,
+  ChildReviews,
+  reviewedRules,
+  type PausePayload,
+} from "./overseer-child-review.ts";
 import { recordPhase } from "./timing.ts";
 import { checkpointGuidance, type CheckpointCorrection } from "./overseer-guidance.ts";
 import { EscalationPause, type EscalationAnswer, type SteerCommand } from "./overseer-pause.ts";
@@ -60,16 +62,16 @@ const PROHIBITED_CI = new RegExp(
 );
 const TERMINAL_GIT_TIMEOUT_MS = 2_000;
 
-function turnMutated(event: TurnEndEvent, nestedMutation: boolean): boolean {
-  if (nestedMutation) {
-    return true;
+function countMutation(review: WorktreeReview): void {
+  const { checkout, identity } = review;
+  if (checkout.lastTurnIdentity !== identity) {
+    checkout.lastTurnIdentity = identity;
+    checkout.turnsSinceAttempt += 1;
   }
-  const calls = turnToolCalls(event);
-  return event.toolResults.some(
-    (result) =>
-      mutates(result.toolName, calls.get(result.toolCallId)?.arguments) ||
-      result.nestedCalls?.calls.some((call) => mutates(call.name, call.arguments)) === true,
-  );
+}
+
+function settlementAction(answer: EscalationAnswer): BoundaryResult | undefined {
+  return "commands" in answer && answer.commands.length > 0 ? { continue: true } : undefined;
 }
 
 interface RunSentinelState {
@@ -79,22 +81,13 @@ interface RunSentinelState {
   readonly priorFindings: ReviewerMemory;
   readonly finalNotes: Map<string, FinalNotes["reviews"][number]>;
   shapeChecked: boolean;
-  nestedMutation: boolean;
+  turnMutated: boolean;
   readonly toolErrors: ToolErrorWindow;
   readonly admittedCorrections: Map<string, CheckpointCorrection>;
   readonly failedJudges: Set<string>;
   readonly reportedLocalCi: Set<string>;
   pauses: number;
   steers: number;
-}
-
-interface PausePayload {
-  readonly kind: CheckpointKind;
-  readonly summary: string;
-  readonly final?: boolean | undefined;
-  readonly model?: string | undefined;
-  readonly findings?: readonly SkepticFinding[] | undefined;
-  readonly toolErrorTurns?: Escalation["toolErrorTurns"] | undefined;
 }
 
 type SkepticSession = { readonly ctx: ExtensionContext; readonly pi: ExtensionAPI };
@@ -134,13 +127,10 @@ function saveFinalNotes(
   base: string,
   current: RunSentinelState,
   top: string,
-  outcome: LiveSkepticOutcome,
+  notes: FinalNotes["reviews"][number] | undefined,
 ): void {
-  if (outcome.kind === "verdict" && outcome.verdict.notes.length > 0) {
-    current.finalNotes.set(top, {
-      model: outcome.verdict.model,
-      findings: [...outcome.verdict.notes],
-    });
+  if (notes !== undefined) {
+    current.finalNotes.set(top, notes);
   } else {
     current.finalNotes.delete(top);
   }
@@ -186,69 +176,6 @@ function structuralTurnPayload(
   return {
     kind: "shape_check",
     summary: `Early shape check: first substantive edits (${delta.files.length} file${plural}, ${delta.lineCount} diff lines).`,
-  };
-}
-
-function findingEvidence(
-  findings: readonly SkepticFinding[] | undefined,
-  review: WorktreeReview,
-): Pick<Escalation, "findings" | "intendedDiffCommand"> {
-  if (findings === undefined || findings.length === 0) {
-    return {};
-  }
-  const from = review.checkout.intended.tree;
-  const to = review.snapshot.tree;
-  return {
-    findings: [...findings],
-    ...(from !== undefined && to !== undefined && review.full.diff !== review.focus.diff
-      ? { intendedDiffCommand: treeDiffCommand(from, to, review.full.lineCount) }
-      : {}),
-  };
-}
-
-function buildEscalation(
-  launch: Launch,
-  current: RunSentinelState,
-  payload: PausePayload,
-  review: WorktreeReview | undefined,
-): Escalation {
-  const common = {
-    id: randomUUID(),
-    runId: launch.id,
-    owner: launch.owner,
-    at: Date.now(),
-    pauseNumber: current.pauses,
-    kind: payload.kind,
-    ...(payload.model !== undefined ? { model: payload.model } : {}),
-    ...(payload.toolErrorTurns !== undefined ? { toolErrorTurns: payload.toolErrorTurns } : {}),
-    steers: current.steers,
-  };
-  if (review === undefined) {
-    return {
-      ...common,
-      summary: payload.summary,
-      changedFiles: [],
-      diffExcerpt: "",
-      diffDigest: "non-git",
-      since: "entry",
-    };
-  }
-  const { delta, since } = reportedDelta(review, payload.final);
-  return {
-    ...common,
-    summary:
-      review.snapshot.intermediate === undefined
-        ? payload.summary
-        : `Intermediate worktree state: ${review.snapshot.intermediate}. Review after resolution; no finished diff is available.`,
-    reviewedWorktree: review.top,
-    comparisonBase: review.base,
-    ...findingEvidence(payload.findings, review),
-    changedFiles: [...delta.files],
-    diffExcerpt: delta.diff.slice(0, ESCALATION_EXCERPT_CHARS),
-    diffDigest: review.snapshot.tree ?? "non-git",
-    since,
-    ...(delta.stat !== "" ? { stat: delta.stat } : {}),
-    ...(delta.diffCommand !== undefined ? { diffCommand: delta.diffCommand } : {}),
   };
 }
 
@@ -327,7 +254,7 @@ export class OverseerSentinel {
       priorFindings: new ReviewerMemory(),
       finalNotes: new Map(),
       shapeChecked: false,
-      nestedMutation: false,
+      turnMutated: false,
       toolErrors: new ToolErrorWindow(),
       admittedCorrections: new Map(),
       failedJudges: new Set(),
@@ -425,10 +352,14 @@ export class OverseerSentinel {
     }
     const codeReview = payload.kind === "tool_errors" ? undefined : review;
     if (answer.verdict === "steered") {
-      clearFinalNotes(this.options.base, current);
       if (codeReview !== undefined) {
-        current.worktrees.markRejected(codeReview);
+        current.worktrees.markRejected(codeReview, {
+          model: payload.model,
+          findings: payload.findings,
+          notes: current.finalNotes.get(codeReview.top),
+        });
       }
+      clearFinalNotes(this.options.base, current);
       this.recordAnswerHistory(current, review, payload, "steered");
       this.applyCorrections(answer.commands);
       return;
@@ -459,7 +390,7 @@ export class OverseerSentinel {
     // A reviewer call or a parent pause can leave ample time for other writers.
     current.worktrees.invalidateFinal();
     const started = performance.now();
-    const evidence = await skepticEvidence(this.options.base, launch, review, this.options.signal);
+    const evidence = skepticEvidence(review);
     const { changedFiles, diff, focus, sharedScope } = evidence;
     const supplementalContext = await childReviewContext(
       review.snapshot,
@@ -484,11 +415,11 @@ export class OverseerSentinel {
       diff,
       supplementalContext,
       review: {
-        description: `${review.top}; branch: ${review.snapshot.branch ?? "detached"}; base: ${review.base}; current tree: ${review.snapshot.tree ?? "unavailable"}`,
+        description: `${review.top}; branch: ${review.snapshot.branch ?? "detached"}; base: ${review.base}; change: ${review.identity ?? "unavailable"}`,
         final,
         history: current.history,
         priorFindings: current.priorFindings.forWorktree(review.top),
-        tree: review.snapshot.tree,
+        tree: review.identity,
         sharedScope,
         focus,
       },
@@ -510,7 +441,11 @@ export class OverseerSentinel {
     if (outcome.kind === "disabled") {
       clearFinalNotes(base, current);
     } else if (final) {
-      saveFinalNotes(base, current, review.top, outcome);
+      const notes =
+        outcome.kind === "verdict" && outcome.verdict.notes.length > 0
+          ? { model: outcome.verdict.model, findings: [...outcome.verdict.notes] }
+          : undefined;
+      saveFinalNotes(base, current, review.top, notes);
     }
     if (outcome.kind === "aborted") {
       return;
@@ -522,6 +457,7 @@ export class OverseerSentinel {
     const { checkout } = review;
     priorFindings.checkpoint += 1;
     checkout.turnsSinceAttempt = 0;
+    checkout.lastTurnIdentity = review.identity;
     checkout.lastAttemptLines = review.focus.lineCount;
     recordJudgeCheckpoint(base, runId, outcome.checkpoint);
     if (outcome.kind === "unavailable") {
@@ -530,7 +466,7 @@ export class OverseerSentinel {
     }
     clearJudgeUnavailable(base, runId);
     priorFindings.remember(outcome.verdict.notes, final ? "noted" : "observed", review);
-    checkout.skeptic = { from: checkout.seen.tree, tree: review.snapshot.tree, final };
+    checkout.skeptic = { identity: review.identity, final };
   }
 
   private async checkTurnDelta(
@@ -599,7 +535,7 @@ export class OverseerSentinel {
   ): Promise<void> {
     const steers = current.steers;
     for (const [index, review] of reviews.entries()) {
-      review.checkout.turnsSinceAttempt += 1;
+      countMutation(review);
       await this.checkTurnDelta(launch, session, review);
       if (current.steers !== steers || (index + 1 < reviews.length && !this.canReview(launch))) {
         return;
@@ -629,13 +565,13 @@ export class OverseerSentinel {
       }
       return;
     }
-    const mutated = turnMutated(event, current.nestedMutation);
-    current.nestedMutation = false;
+    const mutated = current.turnMutated;
+    current.turnMutated = false;
     if (toolErrorTurns !== undefined) {
       const active = await current.worktrees.reviewActive(executionCwd(pi, ctx));
       this.options.signal.throwIfAborted();
       if (mutated) {
-        active.checkout.turnsSinceAttempt += 1;
+        countMutation(active);
       }
       await this.pauseOnToolErrors(launch, toolErrorTurns, active);
       return;
@@ -657,9 +593,9 @@ export class OverseerSentinel {
         kind: "final_diff",
         final: true,
         summary:
-          "Pre-ship check: the rejected worktree is unchanged. The requested fixes are still missing.",
-        model: skeptic?.model,
-        findings: skeptic?.findings,
+          "Pre-ship check: the rejected edits are unchanged. The requested fixes are still missing.",
+        model: review.checkout.rejection?.model,
+        findings: review.checkout.rejection?.findings,
       };
     }
     const { delta } = reportedDelta(review, true);
@@ -719,20 +655,39 @@ export class OverseerSentinel {
     return activeOverseer(this.options.base, launch).structuralCheckpoints;
   }
 
+  private confirmRejection(launch: Launch, review: WorktreeReview): Promise<EscalationAnswer> {
+    const notes = review.checkout.rejection?.notes;
+    if (notes !== undefined && !isJudgeDisabled(this.options.base, launch)) {
+      const current = this.ensureState(launch);
+      saveFinalNotes(this.options.base, current, review.top, notes);
+      current.priorFindings.remember(notes.findings, "noted", review);
+    }
+    return this.pauseForParent(launch, this.buildFinalPayload(review, undefined), review);
+  }
+
   private async checkFinalDelta(
     launch: Launch,
     session: SkepticSession,
     review: WorktreeReview,
   ): Promise<BoundaryResult | undefined> {
+    const rejected = unchangedRejection(review);
+    if (rejected) {
+      const answer = await this.confirmRejection(launch, review);
+      if (answer.verdict !== "approved" || !this.canReview(launch)) {
+        return settlementAction(answer);
+      }
+      // Approval resolves the rejection, but a mid-run verdict or shape check
+      // cannot stand in for the first review of the finished change.
+    }
     const skeptic = await this.evaluateFinalSkeptic(launch, session, review);
-    if (
-      shouldSkipFinalPause(
-        review,
-        skeptic !== undefined,
-        this.structuralCheckpointsEnabled(launch),
-      ) ||
-      this.options.isStopping()
-    ) {
+    const skip = rejected
+      ? skeptic === undefined
+      : shouldSkipFinalPause(
+          review,
+          skeptic !== undefined,
+          this.structuralCheckpointsEnabled(launch),
+        );
+    if (skip || this.options.isStopping()) {
       return undefined;
     }
     const answer = await this.pauseForParent(
@@ -740,7 +695,7 @@ export class OverseerSentinel {
       this.buildFinalPayload(review, skeptic),
       review,
     );
-    return "commands" in answer && answer.commands.length > 0 ? { continue: true } : undefined;
+    return settlementAction(answer);
   }
 
   private async onBeforeSettle(completed: boolean, session: SkepticSession) {
@@ -814,6 +769,7 @@ export class OverseerSentinel {
 
   attach(pi: ExtensionAPI): void {
     pi.on("session_shutdown", () => this.reviews.cancel());
+    onJobCompletion(pi, (ids) => this.state?.worktrees.completed(ids));
     pi.on("tool_call", async (event, ctx) => {
       if (this.options.activeRunBaseline() === undefined || !mutates(event.toolName, event.input)) {
         return;
@@ -831,12 +787,11 @@ export class OverseerSentinel {
         return;
       }
       const launch = this.options.activeLaunch();
-      if (launch.readOnly !== true && mutates(event.toolName, event.input)) {
+      if (launch.readOnly !== true) {
         const current = this.ensureState(launch);
         // Nested calls have their own IDs, even when the outer result truncates them.
-        if ((await this.untilStopped(() => current.worktrees.markActiveTouched(event))) === true) {
-          current.nestedMutation = true;
-        }
+        const changed = await this.untilStopped(() => current.worktrees.markActiveTouched(event));
+        current.turnMutated ||= changed === true;
       }
       if (
         event.toolName === "bash" ||

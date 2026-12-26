@@ -93,7 +93,7 @@ export class ReviewerMemory {
   remember(
     findings: readonly SkepticFinding[],
     status: PriorFinding["status"],
-    { top, snapshot, full }: Pick<WorktreeReview, "top" | "snapshot" | "full">,
+    { top, identity, full }: Pick<WorktreeReview, "top" | "identity" | "full">,
   ): void {
     for (const { file, kind, excerpt, why } of findings) {
       this.findings.push({
@@ -103,7 +103,7 @@ export class ReviewerMemory {
         kind,
         excerpt,
         why,
-        tree: snapshot.tree,
+        tree: identity,
         hunkDigest: status === "approved" ? hunkDigest(full.diff, file) : undefined,
         top,
       });

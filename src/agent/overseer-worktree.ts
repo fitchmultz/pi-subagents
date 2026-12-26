@@ -15,9 +15,15 @@ import {
   startedJob,
   type MutationStart,
 } from "./overseer-mutations.ts";
-import { launchSchema, type Launch, type Escalation } from "./contracts.ts";
+import {
+  launchSchema,
+  type Launch,
+  type Escalation,
+  type FinalNotes,
+  type SkepticFinding,
+} from "./contracts.ts";
 import { recordPhase } from "./timing.ts";
-import { list, read, runDirectory } from "./storage.ts";
+import { inventoryReader, read, runDirectory } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
 import { trackedAdvances } from "./overseer-commits.ts";
 import { describeSiblings, type ChildEvidence } from "./overseer-child-evidence.ts";
@@ -50,19 +56,14 @@ export function unavailableReason(delta: TreeDelta): string {
   return delta.truncated === true ? "patch exceeds 64 MiB" : "git snapshot unreadable or pruned";
 }
 
-export function unchangedRejection({ checkout, snapshot }: WorktreeReview): boolean {
-  return checkout.rejectedTree !== undefined && checkout.rejectedTree === snapshot.tree;
+export function unchangedRejection({ checkout, identity }: WorktreeReview): boolean {
+  return checkout.rejection !== undefined && checkout.rejection.identity === identity;
 }
 
 function alreadyJudged(review: WorktreeReview, final: boolean): boolean {
-  const { checkout, snapshot, focus } = review;
-  const previous = checkout.skeptic;
+  const previous = review.checkout.skeptic;
   return (
-    checkout.rejectedTree === undefined &&
-    previous !== undefined &&
-    previous.tree === snapshot.tree &&
-    (!final || previous.final) &&
-    ((checkout.acknowledged && focus.files.length === 0) || previous.from === checkout.seen.tree)
+    previous !== undefined && previous.identity === review.identity && (!final || previous.final)
   );
 }
 
@@ -75,7 +76,7 @@ function checkpointDue(review: WorktreeReview, final: boolean): boolean {
   if (full.unreadable || focus.unreadable) {
     return false;
   }
-  if (alreadyJudged(review, final)) {
+  if (unchangedRejection(review) || alreadyJudged(review, final)) {
     return false;
   }
   return (
@@ -153,22 +154,24 @@ async function switchedHistory(
   );
 }
 
+interface Rejection {
+  readonly identity: string | undefined;
+  readonly model?: string | undefined;
+  readonly findings?: readonly SkepticFinding[] | undefined;
+  readonly notes?: FinalNotes["reviews"][number] | undefined;
+}
+
 class Checkout extends CheckoutWrites {
   snapshot: TreeSnapshot;
   lastReadable: TreeSnapshot;
   seen: TreeSnapshot;
   acknowledged = false;
-  rejectedTree: string | undefined = undefined;
+  rejection: Rejection | undefined;
   acknowledgedUnreadable: { readonly key: string; readonly final: boolean } | undefined;
   turnsSinceAttempt = 0;
   lastAttemptLines = 0;
-  skeptic:
-    | {
-        readonly from: string | undefined;
-        readonly tree: string | undefined;
-        readonly final: boolean;
-      }
-    | undefined;
+  lastTurnIdentity: string | undefined;
+  skeptic: { readonly identity: string | undefined; readonly final: boolean } | undefined;
   readonly entry: TreeSnapshot;
   start: TreeSnapshot;
   intended: TreeSnapshot;
@@ -208,9 +211,7 @@ class Checkout extends CheckoutWrites {
   ): Checkout {
     const replacement = new Checkout(cwd, next, entry, resetBase);
     replacement.inheritWrites(this);
-    if (next.tree === this.rejectedTree) {
-      replacement.rejectedTree = this.rejectedTree;
-    }
+    replacement.rejection = this.rejection;
     return replacement;
   }
 
@@ -239,7 +240,7 @@ class Checkout extends CheckoutWrites {
       !this.snapshot.unreadable &&
       !next.unreadable &&
       !this.editPending &&
-      this.rejectedTree === undefined &&
+      this.rejection === undefined &&
       this.entry.clean === true &&
       this.entry.head === this.snapshot.head &&
       this.seen.tree === this.entry.tree &&
@@ -353,14 +354,19 @@ export interface WorktreeReview extends Selection {
   readonly base: string;
   readonly full: TreeDelta;
   readonly focus: TreeDelta;
+  readonly identity: string | undefined;
+  readonly paths?: readonly string[];
+  readonly sharedScope?: SharedScope;
+  readonly assignments?: Parameters<typeof describeSiblings>[0];
 }
 
 function siblings(base: string, launch: Launch, checkout: Checkout) {
-  const runs = list(base).flatMap((id) => {
+  const inventory = inventoryReader(launch, base, launch.owner);
+  const runs = inventory.ids.flatMap((id) => {
     if (id === launch.id) {
       return [];
     }
-    const sibling = read(path.join(runDirectory(base, id), "launch.json"), launchSchema);
+    const sibling = inventory.launch(id);
     if (
       sibling === undefined ||
       sibling.rootId === launch.rootId ||
@@ -368,7 +374,7 @@ function siblings(base: string, launch: Launch, checkout: Checkout) {
     ) {
       return [];
     }
-    const result = readCanonicalResult(base, sibling);
+    const result = inventory.result(id, () => readCanonicalResult(base, sibling));
     // A PR-base diff can include earlier siblings' changes from before entry.
     if (
       checkout.entry.tree === checkout.intended.tree &&
@@ -377,10 +383,22 @@ function siblings(base: string, launch: Launch, checkout: Checkout) {
     ) {
       return [];
     }
-    const { name, prompt, createdAt } = sibling;
-    return [{ id, name, prompt, createdAt, endedAt: result?.endedAt }];
+    const { name, createdAt } = sibling;
+    return [
+      {
+        id,
+        name,
+        createdAt,
+        endedAt: result?.endedAt,
+        // Inventory deliberately omits prompts. Read only the assignments
+        // selected for a real reviewer request, not on each mutating turn.
+        get prompt() {
+          return read(path.join(runDirectory(base, id), "launch.json"), launchSchema)?.prompt ?? "";
+        },
+      },
+    ];
   });
-  return { ids: runs.map(({ id }) => id), siblingAssignments: describeSiblings(runs) };
+  return { ids: runs.map(({ id }) => id), assignments: runs };
 }
 
 export function shouldSkipFinalPause(
@@ -416,7 +434,7 @@ async function reviewDeltas(
     signal,
     excerptLimit: ESCALATION_EXCERPT_CHARS,
     deferPatch,
-    ...(paths === undefined ? {} : { paths }),
+    paths,
   };
   const pending = diffSnapshots(top, seen, snapshot, options);
   const [focus, full] = await Promise.all([
@@ -434,7 +452,11 @@ export async function materializeTurn(
   structural: boolean,
 ): Promise<WorktreeReview | undefined> {
   const { focus, full } = review;
-  if (focus.files.length === 0 || (!structural && !checkpointDue(review, false))) {
+  if (
+    unchangedRejection(review) ||
+    focus.files.length === 0 ||
+    (!structural && !checkpointDue(review, false))
+  ) {
     return;
   }
   const start = performance.now();
@@ -451,46 +473,59 @@ export type SharedScope =
   | "unscoped"
   | { readonly confirmed: readonly string[]; readonly inferred: readonly string[] };
 
-function reviewScope(review: WorktreeReview, foreign: ReadonlySet<string>) {
-  const { checkout, full, focus } = review;
+async function reviewScope(
+  run: { base: string; launch: Launch } | undefined,
+  checkout: Checkout,
+  signal: AbortSignal,
+): Promise<Pick<WorktreeReview, "paths" | "sharedScope" | "assignments">> {
+  if (run === undefined) {
+    return {};
+  }
+  const { base, launch } = run;
+  const { ids, assignments } = siblings(base, launch, checkout);
+  const { top, snapshot, entry, intended, seen, start } = checkout;
+  const since = entry.tree === intended.tree ? launch.createdAt : 0;
+  if (ids.length === 0 && !hasParentEdits(base, top, since)) {
+    return {};
+  }
+  const foreign = await siblingEdits(base, ids, { top, snapshot, checkout }, signal);
+  if (checkout.unattributed) {
+    // A lost baseline or outstanding background writer cannot be scoped by
+    // observed writes alone. Exclude only versions attributable to others.
+    if (foreign.size === 0) {
+      return { sharedScope: "unscoped", assignments };
+    }
+    const bases = new Set([intended, seen, start]);
+    const deltas = await Promise.all(
+      [...bases].map((from) => diffSnapshots(top, from, snapshot, { signal, excerptLimit: 0 })),
+    );
+    const files = new Set(deltas.flatMap((delta) => delta.files));
+    return {
+      paths: [...files].filter((file) => !foreign.has(file)),
+      sharedScope: "unscoped",
+      assignments,
+    };
+  }
   const confirmed = [...checkout.ownFiles];
   const inferred = [...checkout.shellFiles].filter((file) => !foreign.has(file));
-  if (checkout.unattributed) {
-    // Without a reliable shell baseline keep every change except verified sibling versions.
-    const files = new Set([...full.files, ...focus.files]);
-    return { paths: [...files].filter((file) => !foreign.has(file)), scope: "unscoped" as const };
-  }
-  return { paths: [...confirmed, ...inferred], scope: { confirmed, inferred } };
+  return { paths: [...confirmed, ...inferred], sharedScope: { confirmed, inferred }, assignments };
 }
 
-export async function skepticEvidence(
-  base: string,
-  launch: Launch,
-  review: WorktreeReview,
-  signal: AbortSignal,
-): Promise<ChildEvidence & { changedFiles: string[]; sharedScope: SharedScope | undefined }> {
-  const { checkout } = review;
-  let { full, focus } = review;
-  let sharedScope: SharedScope | undefined;
-  const { ids, siblingAssignments } = siblings(base, launch, checkout);
-  if (ids.length > 0 || hasParentEdits(base, checkout.top)) {
-    sharedScope = "unscoped";
-    const foreign = await siblingEdits(base, ids, review, signal);
-    const { paths, scope } = reviewScope(review, foreign);
-    if (scope !== "unscoped" || foreign.size > 0) {
-      const scoped = await reviewDeltas(checkout, signal, paths);
-      if (!scoped.full.unreadable && !scoped.focus.unreadable) {
-        ({ full, focus } = scoped);
-        sharedScope = scope;
-      }
-    }
-  }
+export function skepticEvidence({
+  full,
+  focus,
+  sharedScope,
+  assignments,
+}: Pick<WorktreeReview, "full" | "focus" | "sharedScope" | "assignments">): ChildEvidence & {
+  changedFiles: string[];
+  sharedScope: SharedScope | undefined;
+} {
   return {
     changedFiles: [...new Set([...full.files, ...focus.files])],
     diff: full.diff,
     focus: focus.diff === full.diff ? undefined : focus.diff,
     sharedScope,
-    siblingAssignments,
+    siblingAssignments: describeSiblings(assignments ?? []),
   };
 }
 
@@ -692,13 +727,20 @@ export class ReviewWorktrees {
 
   private async review(checkout: Checkout, deferPatch = false): Promise<WorktreeReview> {
     const { snapshot, top } = checkout;
-    const { full, focus } = await reviewDeltas(checkout, this.signal, undefined, deferPatch);
+    const scope = await reviewScope(this.run, checkout, this.signal);
+    const { full, focus } = await reviewDeltas(checkout, this.signal, scope.paths, deferPatch);
+    const identity =
+      full.digest ??
+      focus.digest ??
+      (full.unreadable || focus.unreadable
+        ? (snapshot.tree ?? unreadableKey(snapshot))
+        : undefined);
     const comparison = checkout.comparisonBase;
     const base =
       comparison === undefined
         ? "since entry; PR base unknown"
         : `${comparison.ref} (${comparison.commit})`;
-    return { snapshot, checkout, top, base, full, focus };
+    return { snapshot, checkout, top, base, full, focus, identity, ...scope };
   }
 
   /** A tool-error pause inspects only the active checkout, leaving the rest queued. */
@@ -732,7 +774,7 @@ export class ReviewWorktrees {
     for (const [key, checkout] of this.checkouts) {
       if (checkout === active) {
         yield active;
-      } else if (checkout.touched || checkout.rejectedTree !== undefined) {
+      } else if (checkout.touched || checkout.rejection !== undefined) {
         yield (await this.capture(checkout.top, key, signal)).checkout;
       }
     }
@@ -751,10 +793,12 @@ export class ReviewWorktrees {
     const revision = this.revision;
     const active = await this.select(cwd);
     for await (const checkout of this.refreshOthers(active, this.signal)) {
+      // Settlement also covers jobs that ended without a completion message.
+      checkout.jobs.clear();
       const { snapshot, start, seen } = checkout;
       if (
         checkout === active ||
-        checkout.rejectedTree !== undefined ||
+        checkout.rejection !== undefined ||
         snapshot.unreadable ||
         snapshot.isGit !== start.isGit ||
         snapshot.tree !== start.tree ||
@@ -780,24 +824,25 @@ export class ReviewWorktrees {
         ? recent
         : await this.select(cwd, signal);
     const files = new Set<string>();
-    for await (const { snapshot, start, top } of this.refreshOthers(active, signal)) {
-      for (const file of (await diffSnapshots(top, start, snapshot, { excerptLimit: 0, signal }))
-        .files) {
+    for await (const checkout of this.refreshOthers(active, signal)) {
+      const { snapshot, start, top } = checkout;
+      const { paths } = await reviewScope(this.run, checkout, signal);
+      const delta = await diffSnapshots(top, start, snapshot, { excerptLimit: 0, signal, paths });
+      for (const file of delta.files) {
         files.add(file);
       }
     }
     return files.size === 0 ? undefined : [...files].toSorted().slice(0, 100);
   }
 
-  markRejected(review: WorktreeReview): void {
-    const { checkout, snapshot } = review;
-    checkout.rejectedTree = snapshot.tree;
-    checkout.skeptic = undefined;
+  markRejected(review: WorktreeReview, evidence: Omit<Rejection, "identity"> = {}): void {
+    const { checkout, identity } = review;
+    checkout.rejection = { identity, ...evidence };
   }
 
   invalidatePendingReviews(notes: ReadonlyMap<string, unknown>): void {
     for (const checkout of this.checkouts.values()) {
-      if (notes.has(checkout.top)) {
+      if (notes.has(checkout.top) && checkout.rejection?.identity !== checkout.skeptic?.identity) {
         checkout.skeptic = undefined;
       }
     }
@@ -805,7 +850,7 @@ export class ReviewWorktrees {
 
   async acknowledge(review: WorktreeReview, final = false): Promise<void> {
     const { checkout, snapshot, top } = review;
-    checkout.rejectedTree = undefined;
+    checkout.rejection = undefined;
     // Retry a transient unreadable or lost repository at the reviewed path only.
     const next =
       snapshot.unreadable || (!snapshot.isGit && checkout.seen.isGit)

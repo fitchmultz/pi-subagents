@@ -71,7 +71,7 @@ import {
   readLiveOverseerContext,
 } from "../../src/agent/overseer.ts";
 import { enqueue, read, runDirectory, write } from "../../src/agent/storage.ts";
-import { json, readJson, record } from "../support/assertions.ts";
+import { json, readJson, record, records } from "../support/assertions.ts";
 import { waitFor } from "../support/native-readiness.ts";
 import { killIfPresent } from "../support/cleanup.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
@@ -157,7 +157,9 @@ nodeIt(
     assert.equal(full.stat, "66560\t0\tlarge.txt\n1\t0\ttiny.txt");
     assert.match(full.diffExcerpt, /patch truncated.*64 MiB/u);
     assert.ok(before.tree !== undefined);
-    assert.equal(full.diffCommand?.endsWith(` ${before.tree} ${full.diffDigest}`), true);
+    const latest = await captureSnapshot(repo, [], signal);
+    assert.ok(latest.tree !== undefined);
+    assert.equal(full.diffCommand?.endsWith(` ${before.tree} ${latest.tree}`), true);
     assert.deepEqual(readJudgeCheckpoints(fixture.base, fixture.launch.id), []);
   },
 );
@@ -323,13 +325,14 @@ nodeDescribe("overseer-diff", () => {
         const delta = await pending;
         assert.match(delta.diff, /small edit/u);
         assert.equal(started, 2);
+        await fixture.toolResult(toolReceipt("write", { path: "tiny.txt" }), fixture.context);
         spawn.mock.resetCalls();
         await fixture.turnEnd(makeTurnEvent("write"), fixture.context);
         const queries = spawn.mock.calls.flatMap(({ arguments: [, args] }) =>
           args.includes("--no-ext-diff") ? [args] : [],
         );
         assert.equal(queries.length, 2);
-        assert.ok(queries.some((args) => args.includes("--name-only")));
+        assert.ok(queries.some((args) => args.includes("--raw") && args.includes("--no-abbrev")));
         assert.ok(queries.some((args) => args.includes("--numstat")));
         assert.deepEqual(readJudgeCheckpoints(fixture.base, fixture.launch.id), []);
       } finally {
@@ -1153,6 +1156,18 @@ function makeTurnEvent(toolName: string, toolCallId = "t1"): TurnEndEvent {
   };
 }
 
+function toolReceipt(toolName: string, input: Record<string, unknown>) {
+  return {
+    type: "tool_result" as const,
+    toolName,
+    toolCallId: "t1",
+    input,
+    content: [],
+    details: undefined,
+    isError: false,
+  };
+}
+
 const makeErrorTurn = (index: number): TurnEndEvent => ({
   type: "turn_end",
   turnIndex: index,
@@ -1414,13 +1429,12 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       const repo = initGitRepo(t);
       const app = path.join(repo, "src", "app.ts");
       fs.writeFileSync(app, "uncommitted baseline\n");
-      const { base, launch, context, turnEnd, beforeSettle, escFile } = await startSentinel(
-        t,
-        repo,
-      );
+      const { base, launch, context, turnEnd, toolResult, beforeSettle, escFile } =
+        await startSentinel(t, repo);
       writeLiveOverseer(base, { enabled: true, judge: "auto", structuralCheckpoints: true });
       fs.writeFileSync(app, "approved implementation\n");
       execFileSync("git", ["commit", "-qam", "Keep approved tree reachable"], { cwd: repo });
+      await toolResult(toolReceipt("write", { path: "src/app.ts" }), context);
       const shape = Promise.resolve(turnEnd(makeTurnEvent("write"), context));
       const checkpoint = await waitForEscalation(escFile);
       resolveActiveEscalation(base, launch, "approved");
@@ -1564,7 +1578,7 @@ nodeDescribe("overseer sentinel checkpoints", () => {
 
   nodeIt("snapshots only mutations in nested calls and background command starts", async (t) => {
     const repo = initGitRepo(t);
-    const { turnEnd, context } = await startSentinel(t, repo);
+    const { turnEnd, context, toolResult } = await startSentinel(t, repo);
     const destination = initGitRepo(t);
     const spawn = t.mock.method(childProcess, "spawn");
     syncBuiltinESMExports();
@@ -1584,7 +1598,18 @@ nodeDescribe("overseer sentinel checkpoints", () => {
             content: [{ type: "toolCall", id: result.toolCallId, name, arguments: { action } }],
           };
         }
+        const input =
+          name === "write_files"
+            ? { files: [{ path: "created.txt" }] }
+            : { action, command: "build" };
+        if (name === "write_files") {
+          fs.writeFileSync(path.join(repo, "created.txt"), "new file\n");
+        }
         spawn.mock.resetCalls();
+        await toolResult(
+          { ...toolReceipt(name, input), ...(nested ? { parentToolCallId: "t1" } : {}) },
+          ctx,
+        );
         await turnEnd(event, ctx);
         return spawn.mock.calls.some(({ arguments: [cmd] }) => cmd === "git");
       };
@@ -1839,7 +1864,11 @@ cat
       fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const a = 10;\n");
       fs.writeFileSync(path.join(repo, "src", "app.test.ts"), "assert.equal(a, 10);\n");
 
-      const shapePromise = Promise.resolve(turnEnd(makeTurnEvent("write"), native.context));
+      const writeTurn = async (file: string) => {
+        await native.session.extensionRunner.emitToolResult(toolReceipt("write", { path: file }));
+        await turnEnd(makeTurnEvent("write"), native.context);
+      };
+      const shapePromise = writeTurn("src/app.ts");
       const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
       const esc = await waitForEscalation(escFile);
       assert.equal(esc.kind, "shape_check");
@@ -1860,11 +1889,13 @@ cat
       assert.equal(await beforeSettle(settleEvent, native.context), undefined);
 
       assert.equal(prompts.length, 1, "shape approval did not stand in for a skeptic verdict");
-      fs.writeFileSync(path.join(repo, "README.md"), "The app returns ten.\n");
       for (let turn = 0; turn < 11; turn++) {
-        await turnEnd(makeTurnEvent("bash"), native.context);
+        fs.writeFileSync(path.join(repo, "README.md"), `Draft ${turn}\n`);
+        await writeTurn("README.md");
       }
-      const midTurn = Promise.resolve(turnEnd(makeTurnEvent("write"), native.context));
+      assert.equal(prompts.length, 1);
+      fs.writeFileSync(path.join(repo, "README.md"), "The app returns ten.\n");
+      const midTurn = writeTurn("README.md");
       const midEsc = await waitForEscalation(escFile);
       assert.equal(midEsc.kind, "skeptic");
       assert.deepEqual(midEsc.changedFiles, ["README.md"]);
@@ -1942,7 +1973,7 @@ cat
       assert.equal(prompts.length, beforeRetry);
       for (let turn = 1; turn <= 15; turn++) {
         fs.writeFileSync(path.join(repo, "retry-edit.md"), `Small edit ${turn}\n`);
-        await turnEnd(makeTurnEvent("write"), native.context);
+        await writeTurn("retry-edit.md");
         assert.equal(
           prompts.length,
           beforeRetry + 2 * Math.floor(turn / 12),
@@ -2115,8 +2146,11 @@ cat
       const rejected = { ...inheritedReview, snapshot: { ...snapshot, tree: "rejected" } };
       trees.markRejected(rejected);
       assert.equal(shouldSkipFinalPause(rejected, false, true), false);
+      const runner = native.session.extensionRunner;
+      await runner.emitToolResult(toolReceipt("bash", { command: "git merge incoming" }));
       await turnEnd(makeTurnEvent("bash"), native.context);
       fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 'merged';\n");
+      await runner.emitToolResult(toolReceipt("apply_patch", { path: "src/app.ts" }));
       await turnEnd(makeTurnEvent("apply_patch"), native.context);
       assert.equal(fs.existsSync(escFile), false);
 
@@ -2150,6 +2184,7 @@ cat
       assert.equal((await waitForEscalation(resolver.escFile)).kind, "final_diff");
       resolveActiveEscalation(resolver.base, resolver.launch, "approved");
       await changedOperation;
+      await runner.emitToolResult(toolReceipt("bash", { command: "git merge incoming-two" }));
       await turnEnd(makeTurnEvent("bash"), native.context);
       assert.equal(fs.existsSync(escFile), false);
       const settleSecondConflict = Promise.resolve(settle(settleEvent, native.context));
@@ -2219,6 +2254,8 @@ cat
       });
 
       fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 1;\n");
+      const edit = toolReceipt("write", { path: "src/app.ts" });
+      await native.session.extensionRunner.emitToolResult(edit);
       const firstTurn = Promise.resolve(turnEnd(makeTurnEvent("write"), native.context));
       const firstEsc = await waitForEscalation(escFile);
       assert.deepEqual(firstEsc.changedFiles, [UNREADABLE_DIFF_MARKER]);
@@ -2227,6 +2264,7 @@ cat
 
       // Subsequent edit turns while still unreadable must not spam-pause.
       fs.writeFileSync(path.join(repo, "src/app.ts"), "export const a = 2;\n");
+      await native.session.extensionRunner.emitToolResult(edit);
       await turnEnd(makeTurnEvent("write"), native.context);
       assert.equal(fs.existsSync(escFile), false);
     },
@@ -2476,6 +2514,9 @@ cat
 
       // First edit turn must NOT pause for shape_check.
       fs.writeFileSync(path.join(repo, "src", "app.ts"), "export const a = 2;\n");
+      await native.session.extensionRunner.emitToolResult(
+        toolReceipt("write", { path: "src/app.ts" }),
+      );
       await turnEnd(makeTurnEvent("write"), native.context);
       assert.equal(fs.existsSync(escFile), false);
 
@@ -2949,7 +2990,7 @@ nodeIt(
     await edit("write", { path: "../sibling.ts" }, undefined, true);
     await edit("replace_text", { files: [{ path: "../sibling.ts" }], preview: true });
     await beforeSettle(settleEvent, context);
-    assert.match(prompts[0] ?? "", /Shared worktree: another sibling[\s\S]*\+foreign change/u);
+    assert.equal(prompts.length, 0);
 
     const names = ["first.ts", "second file.ts", "third.ts", "fourth.ts", "fifth.ts"];
     for (const name of names) {
@@ -2969,7 +3010,7 @@ nodeIt(
       endedAt: launch.createdAt + 1,
     });
     await beforeSettle(settleEvent, context);
-    const scoped = prompts[1] ?? "";
+    const scoped = prompts[0] ?? "";
     assert.match(scoped, /Shared worktree: diff is scoped to the 5 file/u);
     assert.doesNotMatch(scoped, /sibling\.ts|foreign change/u);
     for (const name of names) {
@@ -2979,47 +3020,25 @@ nodeIt(
     }
     fs.writeFileSync(siblingPath, "only sibling changed\n");
     await beforeSettle(settleEvent, context);
-    assert.equal(prompts.length, 2);
+    assert.equal(prompts.length, 1);
   },
 );
 
 nodeIt(
   "shared reviews distinguish confirmed edits from codegen and concurrent sibling writes during shell turns",
   async (t) => {
-    const repo = initGitRepo(t);
-    const { base, context, toolResult, turnEnd, beforeSettle } = await startSentinel(t, repo);
-    const sibling = makeLaunch(base, repo, { id: "sibling" });
-    write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+    const { repo, context, run, settle } = await sharedCheckout(t);
     const prompts = captureReviewPrompts(context);
-    const tool = async (toolName: string, input: Record<string, unknown>) => {
-      await toolResult(
-        {
-          type: "tool_result",
-          toolName,
-          toolCallId: toolName,
-          input,
-          content: [],
-          details: undefined,
-          isError: false,
-        },
-        context,
-      );
-      await turnEnd(makeTurnEvent(toolName), context);
-    };
 
     // The sibling's file also matches the child's path if Git interprets it as a glob.
     fs.writeFileSync(path.join(repo, "a1.ts"), "sibling edit\n");
-    fs.writeFileSync(path.join(repo, "own.ts"), "confirmed change\n");
-    await tool("edit", { path: "own.ts" });
-    fs.writeFileSync(path.join(repo, "a[1].ts"), "explicit edit\n");
-    await tool("edit", { path: "a[1].ts" });
+    await run({ path: "own.ts", content: "confirmed change\n" });
+    await run({ path: "a[1].ts", content: "explicit edit\n" });
     fs.writeFileSync(path.join(repo, "concurrent.ts"), "other child\n");
-    execFileSync(process.execPath, ["--version"], { cwd: repo });
-    await tool("bash", { command: "node --version" });
+    await run({ command: "node --version" });
     const codegen = "require('node:fs').writeFileSync('generated.txt', 'generated content\\n')";
-    execFileSync(process.execPath, ["-e", codegen], { cwd: repo });
-    await tool("bash", { command: `node -e "${codegen}"` });
-    await beforeSettle(settleEvent, context);
+    await run({ command: `node -e "${codegen}"` });
+    await settle();
 
     const prompt = prompts[0] ?? "";
     assert.match(prompt, /## Changed files\na\[1\]\.ts, generated\.txt, own\.ts\n/u);
@@ -3033,11 +3052,9 @@ nodeIt(
     assert.match(prompt, /\+generated content/u);
     assert.doesNotMatch(prompt, /a1\.ts|\+sibling edit/u);
 
-    fs.appendFileSync(path.join(repo, "generated.txt"), "manual correction\n");
-    await tool("edit", { path: "generated.txt" });
-    fs.appendFileSync(path.join(repo, "own.ts"), "formatted\n");
-    await tool("bash", { command: "format own.ts" });
-    await beforeSettle(settleEvent, context);
+    await run({ path: "generated.txt", content: "generated content\nmanual correction\n" });
+    await run({ command: "printf 'formatted\\n' >> own.ts" });
+    await settle();
     const updated = prompts[1] ?? "";
     assert.match(updated, /diff is scoped to the 3 file/u);
     assert.match(updated, /## Changed files\na\[1\]\.ts, generated\.txt, own\.ts\n/u);
@@ -3073,9 +3090,10 @@ nodeIt("a later sibling's PR-base review excludes edits made before it launched"
   const trees = new ReviewWorktrees([], signal, { base, launch: later });
   await trees.select(repo);
   fs.writeFileSync(path.join(repo, "later.ts"), "later child's edit\n");
+  await trees.markActiveTouched(toolReceipt("write", { path: "later.ts" }));
   const review = await trees.reviewActive(repo);
-  assert.deepEqual(review.full.files, ["first.ts", "later.ts"]);
-  const evidence = await skepticEvidence(base, later, review, signal);
+  assert.deepEqual(review.full.files, ["later.ts"]);
+  const evidence = skepticEvidence(review);
   assert.deepEqual(evidence.changedFiles, ["later.ts"]);
   assert.match(evidence.diff, /\+later child's edit/u);
   assert.doesNotMatch(evidence.diff, /first\.ts|first child's edit/u);
@@ -3093,15 +3111,14 @@ nodeIt(
     const { signal } = new AbortController();
     const observer = new ReviewWorktrees([], signal, { base, launch: sibling });
     await observer.select(repo);
-    const evidence = async () =>
-      skepticEvidence(base, sibling, await observer.reviewActive(repo), signal);
+    const evidence = async () => skepticEvidence(await observer.reviewActive(repo));
     const metadata = path.join(runDirectory(base, launch.id), "review-edits.json");
     const trees = new ReviewWorktrees([], signal, { base, launch });
     await trees.select(repo);
     const file = "src/app.ts";
-    const edit = (content: string) => {
+    const edit = async (content: string) => {
       fs.writeFileSync(path.join(repo, file), content);
-      trees.markActiveTouched({
+      await trees.markActiveTouched({
         type: "tool_result",
         toolName: "write",
         toolCallId: "edit",
@@ -3113,13 +3130,19 @@ nodeIt(
     };
     const checkPublication = (tree: string | undefined) => {
       assert.ok(tree !== undefined);
-      assert.deepEqual(readJson(metadata), {
-        version: 1,
-        edits: [{ top: fs.realpathSync(repo), file, tree }],
-      });
+      const published = record(readJson(metadata));
+      assert.equal(published.version, 1);
+      const edits = records(published.edits);
+      assert.equal(edits.length, 1);
+      const [row] = edits;
+      assert.ok(row);
+      assert.equal(row.top, fs.realpathSync(repo));
+      assert.equal(row.file, file);
+      assert.equal(row.tree, tree);
+      assert.equal(typeof row.observed, "number");
     };
     fs.writeFileSync(metadata, "{");
-    edit("first edit\n");
+    await edit("first edit\n");
     const first = await trees.reviewActive(repo);
     checkPublication(first.snapshot.tree);
     assert.equal(first.checkout.editPending, false);
@@ -3127,13 +3150,14 @@ nodeIt(
 
     fs.unlinkSync(metadata);
     fs.mkdirSync(metadata);
-    edit("second edit\n");
+    await edit("second edit\n");
     await trees.reviewActive(repo);
-    edit("latest confirmed edit\n");
+    await edit("latest confirmed edit\n");
     const review = await trees.reviewActive(repo);
     assert.match(review.full.diff, /\+latest confirmed edit/u);
     fs.rmdirSync(metadata);
     fs.writeFileSync(path.join(repo, file), "external rewrite\n");
+    await observer.markActiveTouched(toolReceipt("bash", { command: "format src/app.ts" }));
     const retry = await trees.reviewActive(repo);
     assert.notEqual(retry.snapshot.tree, review.snapshot.tree);
     checkPublication(review.snapshot.tree);
@@ -3167,7 +3191,7 @@ nodeIt(
       isError: false,
     };
     fs.writeFileSync(path.join(repo, "sibling.ts"), "sibling version\n");
-    trees.markActiveTouched({
+    await trees.markActiveTouched({
       ...event,
       toolName: "write",
       input: { path: "sibling.ts", content: "sibling version\n" },
@@ -3397,12 +3421,16 @@ nodeIt(
   "defers leftover artifacts until settlement and rechecks changed approved files",
   async (t) => {
     const repo = initGitRepo(t);
-    const { context, beforeSettle, turnEnd, escFile, base, launch } = await startSentinel(t, repo);
+    const { context, beforeSettle, turnEnd, toolResult, escFile, base, launch } =
+      await startSentinel(t, repo);
     const file = "probe.ts";
     const artifact = { ...finding(file, "console.log('probe');"), kind: "leftover_artifact" };
     const prompts = captureReviewPrompts(context, () => [artifact]);
     fs.writeFileSync(path.join(repo, file), `${artifact.excerpt}\n${"// filler\n".repeat(400)}`);
     const run = async (final: boolean) => {
+      if (!final) {
+        await toolResult(toolReceipt("write", { path: file }), context);
+      }
       const check = final
         ? beforeSettle(settleEvent, context)
         : turnEnd(makeTurnEvent("write"), context);
@@ -3434,7 +3462,8 @@ nodeIt(
   { timeout: 10_000 },
   async (t) => {
     const repo = initGitRepo(t);
-    const { base, launch, context, turnEnd, beforeSettle, escFile } = await startSentinel(t, repo);
+    const { base, launch, context, turnEnd, toolResult, beforeSettle, escFile } =
+      await startSentinel(t, repo);
     const dir = runDirectory(base, launch.id);
     write(path.join(dir, "launch.json"), launch);
     const file = "src/app.ts";
@@ -3453,12 +3482,14 @@ nodeIt(
     });
     const app = path.join(repo, file);
     fs.writeFileSync(app, `${unresolved.excerpt}\n${approved.excerpt}\n${"// line\n".repeat(400)}`);
+    await toolResult(toolReceipt("write", { path: file }), context);
     await turnEnd(makeTurnEvent("write"), context);
     assert.match(prompts[0] ?? "", /Mid-run/u);
     assert.deepEqual(readOverseerNotes(base, launch.id), []);
     assert.deepEqual(readFinalNotes(base, launch.id), []);
     assert.deepEqual(notifications(context, base, launch.owner).notices, []);
     fs.appendFileSync(app, "// extra\n".repeat(400));
+    await toolResult(toolReceipt("write", { path: file }), context);
     const pending = Promise.resolve(turnEnd(makeTurnEvent("write"), context));
     const pause = await waitForEscalation(escFile);
     assert.equal(pause.findings?.[0]?.excerpt, approved.excerpt);
@@ -3531,7 +3562,7 @@ nodeIt(
 );
 
 nodeIt(
-  "steering rechecks the blocker and keeps an unresolved companion note eligible for settlement",
+  "steering reuses the blocker and keeps an unresolved companion note eligible for settlement",
   { timeout: 10_000 },
   async (t) => {
     const repo = initGitRepo(t);
@@ -3546,18 +3577,57 @@ nodeIt(
     for (const id of ["fix", "try-again"]) {
       const pending = Promise.resolve(beforeSettle(settleEvent, context));
       const pause = await waitForEscalation(escFile);
+      assert.equal(pause.kind, id === "fix" ? "skeptic" : "final_diff");
       assert.equal(pause.findings?.[0]?.excerpt, blocker.excerpt);
       assert.equal(readFinalNotes(base, launch.id)[0]?.findings[0]?.excerpt, note.excerpt);
       resolveActiveEscalation(base, launch, "steered", { id, prompt: "Remove broken." });
       assert.deepEqual(await pending, { continue: true });
       assert.deepEqual(readFinalNotes(base, launch.id), []);
     }
-    assert.match(prompts[1] ?? "", /#1 steered \[bug\].*export const broken/u);
+    assert.equal(prompts.length, 1);
     fs.writeFileSync(app, `${note.excerpt}\n`);
     assert.equal(await beforeSettle(settleEvent, context), undefined);
+    assert.match(prompts[1] ?? "", /#1 steered \[bug\].*export const broken/u);
     assert.equal(readFinalNotes(base, launch.id)[0]?.findings[0]?.excerpt, note.excerpt);
   },
 );
+
+for (const midRun of [true, false]) {
+  nodeIt(
+    `approving an unchanged ${midRun ? "mid-run" : "pre-ship"} rejection leaves exactly one final review`,
+    { timeout: 10_000 },
+    async (t) => {
+      const repo = initGitRepo(t);
+      const { base, launch, context, beforeSettle, turnEnd, toolResult, escFile } =
+        await startSentinel(t, repo, { queueCorrections: () => undefined });
+      const blocker = finding("src/app.ts", "export const broken = true;");
+      const prompts = captureReviewPrompts(context, () => [blocker]);
+      fs.writeFileSync(
+        path.join(repo, blocker.file),
+        `${blocker.excerpt}\n${"// line\n".repeat(400)}`,
+      );
+      await toolResult(toolReceipt("write", { path: blocker.file }), context);
+      const first = midRun
+        ? turnEnd(makeTurnEvent("write"), context)
+        : beforeSettle(settleEvent, context);
+      const pause = await waitForEscalation(escFile);
+      assert.equal(pause.kind, "skeptic");
+      resolveActiveEscalation(base, launch, "steered", { id: "fix", prompt: "Fix it." }, pause.id);
+      await first;
+
+      const pending = beforeSettle(settleEvent, context);
+      const repeated = await waitForEscalation(escFile);
+      assert.equal(repeated.kind, "final_diff");
+      assert.deepEqual(repeated.findings, pause.findings);
+      assert.equal(prompts.length, 1);
+      resolveActiveEscalation(base, launch, "approved", undefined, repeated.id);
+      await pending;
+      await beforeSettle(settleEvent, context);
+      assert.equal(prompts.length, midRun ? 2 : 1);
+      assert.match(prompts.at(-1) ?? "", /At settlement/u);
+    },
+  );
+}
 
 nodeIt(
   "a steer rejects the exact tree until the child fixes it, even with the reviewer off",
@@ -3607,7 +3677,7 @@ nodeIt(
     const again = await reject("still-broken");
     assert.notEqual(again.id, first.id);
     assert.equal(again.kind, "final_diff");
-    assert.match(again.summary, /rejected worktree is unchanged/u);
+    assert.match(again.summary, /rejected edits are unchanged/u);
     assert.equal(again.diffDigest, first.diffDigest);
     assert.equal(again.since, "entry");
     assert.deepEqual(again.changedFiles, ["src/app.ts"]);
@@ -3802,7 +3872,7 @@ nodeDescribe("Overseer worktree attribution", () => {
       advance();
       topic(update, "-q", source);
       topic("push", "-qu", "source", "topic");
-      trees.markActiveTouched({
+      await trees.markActiveTouched({
         type: "tool_result",
         toolName: "bash",
         toolCallId: update,
@@ -3966,6 +4036,7 @@ nodeDescribe("Overseer worktree attribution", () => {
       };
       fs.writeFileSync(path.join(linked, "src/app.ts"), base.replace("last", "local hunk"));
       fs.writeFileSync(path.join(linked, "local.txt"), "untracked work\n");
+      await toolResult(toolReceipt("write", { path: "src/app.ts" }), context);
       await turnEnd(makeTurnEvent("write"), context);
       fs.writeFileSync(path.join(upstream, "src/app.ts"), base.replace("first", "upstream hunk"));
       advance();
@@ -4025,7 +4096,7 @@ nodeDescribe("Overseer worktree attribution", () => {
         assert.deepEqual(review.focus.files, []);
         assert.equal(review.checkout.acknowledged, true);
       } else if (checkpoint === "rejection") {
-        assert.equal(review.checkout.rejectedTree, before.snapshot.tree);
+        assert.equal(review.checkout.rejection?.identity, before.identity);
       } else {
         assert.equal(review.snapshot.base?.commit, original);
         assert.match(review.full.diff, /\+unrelated update/u);
@@ -4145,13 +4216,13 @@ nodeDescribe("Overseer worktree attribution", () => {
       });
     advance();
     git("status", "--short");
-    shell("git status --short");
+    await shell("git status --short");
     const updated = await trees.reviewActive(repo);
     assert.deepEqual(updated.focus.files, []);
     assert.equal(shouldRunSkeptic(updated, true), false);
     const script = "require('node:fs').writeFileSync('generated', 'output')";
     execFileSync(process.execPath, ["-e", script], { cwd: repo });
-    shell(`node -e "${script}"`);
+    await shell(`node -e "${script}"`);
     const review = await trees.reviewActive(repo);
     assert.deepEqual([...review.checkout.shellFiles], ["generated"]);
     assert.deepEqual(review.full.files, ["generated"]);
@@ -4294,6 +4365,10 @@ nodeDescribe("Overseer worktree attribution", () => {
       const prompts = captureReviewPrompts(context);
       fs.writeFileSync(path.join(linked, "src/app.ts"), "export const a = 42;\n");
       git("-C", linked, "commit", "-qam", "Implement feature");
+      await toolResult(
+        toolReceipt("bash", { command: "git commit -am 'Implement feature'" }),
+        context,
+      );
       await turnEnd(makeTurnEvent("bash"), context);
       git("worktree", "remove", linked);
       await toolResult(
@@ -4539,7 +4614,7 @@ nodeDescribe("Overseer worktree attribution", () => {
       git("config", "branch.feature.gh-merge-base", "HEAD~1");
       const reset = await trees.reviewActive(repo);
       assert.equal(reset.checkout.since, "base");
-      assert.equal(reset.checkout.rejectedTree, review.snapshot.tree);
+      assert.equal(reset.checkout.rejection?.identity, review.identity);
     },
   );
 
