@@ -7,7 +7,7 @@ import { deliver } from "./notifications.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
-import { computeWaveBudget } from "./completion-budget.ts";
+import { computeWaveBudget, createCompactionBudgetReader } from "./completion-budget.ts";
 import { ChildWatchdog } from "./watchdog.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import { invalidateInventoryMembership } from "./storage.ts";
@@ -34,6 +34,7 @@ export class CompletionCoordinator {
   private unconsumedBytes = 0;
   private deferred = false;
   private readonly pi: ExtensionAPI;
+  private readonly compactionSettings: ReturnType<typeof createCompactionBudgetReader>;
   private readonly reporter: BackgroundReporter;
   private readonly loadObserver: () => Promise<ObserverFactory>;
 
@@ -43,6 +44,7 @@ export class CompletionCoordinator {
     loadObserver: () => Promise<ObserverFactory>,
   ) {
     this.pi = pi;
+    this.compactionSettings = createCompactionBudgetReader(pi);
     this.reporter = reporter;
     this.watchdog = new ChildWatchdog(() => this.scan("expiry"), reporter);
     this.loadObserver = loadObserver;
@@ -123,12 +125,16 @@ export class CompletionCoordinator {
     let showInventory = true;
     let failure: string | undefined;
     try {
-      const { unconsumedBytes } = this;
+      const { compactionSettings, unconsumedBytes } = this;
       const result = this.watches.scan(context, base, owner, {
         unconsumedBytes,
         // Pi projects the entire branch to estimate usage. Most scans have no reports.
         get availableBytes() {
-          return computeWaveBudget(context.getContextUsage(), unconsumedBytes);
+          return computeWaveBudget(
+            context.getContextUsage(),
+            unconsumedBytes,
+            compactionSettings(context.model),
+          );
         },
       });
       this.deferred = result.deferredCount > 0;

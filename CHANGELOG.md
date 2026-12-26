@@ -4,7 +4,7 @@
 
 - Keep the last visible Intercom reply when a native assistant finishes with empty or invisible text. Pinned replies still page the original entry.
 - Wait for a child's background work before Overseer's final review, including when work ends without another model turn.
-- Deliver whole child reports up to 96 KiB as context allows, automatically pacing bursts across turns. Oversized reports keep the opening and conclusion. `agent_runs inspect` now supports an exclusive byte `endOffset`, shorter continuation headers and a 51,200-byte `length` cap.
+- Deliver whole child reports up to 96 KiB, pacing bursts by the active model's compaction settings and remaining context. Oversized reports keep the opening and conclusion, rendered separately in expanded cards. `agent_runs inspect` now supports an exclusive byte `endOffset`, shorter continuation headers and a 51,200-byte `length` cap.
 - Render collapsed completion cards from a short preview and mark truncated reports in compact view.
 
 ## 0.52.189 - 2026-12-25
