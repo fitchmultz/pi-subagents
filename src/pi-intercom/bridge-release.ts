@@ -137,7 +137,7 @@ function copyHoistedDependencies(source: string, root: string): void {
         continue;
       }
       if (![...packages].some((parent) => path.startsWith(join(parent, "node_modules") + sep))) {
-        fs.cpSync(path, join(root, "node_modules", name), copyOptions);
+        fs.cpSync(fs.realpathSync(path), join(root, "node_modules", name), copyOptions);
       }
       packages.add(path);
     }

@@ -317,12 +317,15 @@ nodeTest(
     const data: unknown = JSON.parse(fs.readFileSync(manifest, "utf8"));
     assert.ok(isRecord(data));
     fs.writeFileSync(manifest, JSON.stringify({ ...data, dependencies: { ws: "^8" } }));
-    fs.cpSync(join(repo, "node_modules/ws"), join(modules, "ws"), { recursive: true });
+    const linked = join(f.home, "linked-ws");
+    fs.cpSync(join(repo, "node_modules/ws"), linked, { recursive: true });
+    fs.symlinkSync(linked, join(modules, "ws"), "dir");
     fs.mkdirSync(join(modules, "unrelated"));
     const { bridge: pin } = await f.run(0, "--json");
     assert.ok(typeof pin.release_dir === "string");
     const staged = join(pin.release_dir, "node_modules");
     assert.ok(fs.statSync(join(staged, "semver/functions/compare.js")).isFile());
+    assert.ok(fs.lstatSync(join(staged, "ws")).isDirectory());
     assert.ok(fs.statSync(join(staged, "ws/package.json")).isFile());
     assert.equal(fs.existsSync(join(staged, "unrelated")), false);
     assert.equal((await f.run(0, "--check", "--json")).bridge.status, "ok");
@@ -376,6 +379,7 @@ nodeTest(
     assert.equal(drift.bridge.status, "failed");
     assert.equal(drift.bridge.commit, commit);
     assert.equal(drift.bridge.loaded_commit, commit);
+    assert.match(String(drift.bridge.detail), /bridge-admission\.js/);
     assert.equal(fs.existsSync(imported), false);
     assert.match(f.calls(), /^launchctl print [^\n]+\n$/);
     const repaired = await f.run(0, "--json");

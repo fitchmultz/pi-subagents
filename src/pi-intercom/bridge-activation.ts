@@ -243,18 +243,20 @@ function jobFields(job: Job | undefined) {
   };
 }
 
-function pinned(agent: Agent, target: BrokerBuild): boolean {
+function pinProblem(agent: Agent, target: BrokerBuild): string | undefined {
   const { release } = agent;
   const { version, commit } = target;
   if (commit === undefined || release.version !== version || release.commit !== commit) {
-    return false;
+    return "Intercom bridge pin does not match the installed build.";
   }
   try {
     const verified = verifyRelease(release.release_dir, { version, commit }, nodeForAgent(agent));
-    return verified.script === release.script;
-  } catch {
+    return verified.script === release.script
+      ? undefined
+      : "Intercom bridge script does not match the release.";
+  } catch (error) {
     // A surviving process can hide a broken install until its next restart.
-    return false;
+    return `Intercom bridge release verification failed: ${errorMessage(error)}`;
   }
 }
 
@@ -262,13 +264,14 @@ function checkBridge(agent: Agent, target: BrokerBuild, strict: boolean): Bridge
   const { version, commit, release_dir } = agent.release;
   const job = inspectJob(strict);
   const receipt = { version, commit, release_dir, ...jobFields(job) };
-  if (pinned(agent, target) && matches(job, agent.release, agent.cwd)) {
+  const problem = pinProblem(agent, target);
+  if (problem === undefined && matches(job, agent.release, agent.cwd)) {
     return { ...receipt, status: "ok", detail: "Intercom bridge is running the installed build." };
   }
   return {
     ...receipt,
     status: "failed",
-    detail: "Intercom bridge is not running the installed build.",
+    detail: problem ?? "Intercom bridge is not running the installed build.",
   };
 }
 
@@ -301,7 +304,7 @@ async function updateBridge(
   };
   try {
     let job;
-    if (pinned(agent, target)) {
+    if (pinProblem(agent, target) === undefined) {
       receipt.release_dir = current.release_dir;
       job = inspectJob(strict);
       if (matches(job, current, agent.cwd)) {
