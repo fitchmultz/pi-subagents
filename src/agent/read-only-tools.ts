@@ -16,7 +16,7 @@ import { read, write } from "./storage.ts";
 
 const NATIVE_READ_ONLY_TOOLS = new Set(["edit", "write"]);
 const READ_ONLY_SUPPRESSED_FILE = "read-only-suppressed-tools.json";
-const READ_ONLY_EDIT_BLOCKED =
+export const READ_ONLY_EDIT_BLOCKED =
   "This child is read-only (readOnly: true); file-editing tools are disabled.";
 const hiddenParametersSchema = obj({});
 const suppressedToolsSchema = obj({

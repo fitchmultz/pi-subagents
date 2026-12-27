@@ -35,6 +35,7 @@ import {
   finishReadOnlyRestore,
   hideActiveReadOnlyTools,
   readReadOnlyMetadata,
+  READ_ONLY_EDIT_BLOCKED,
   reconcileReadOnlyTools,
   savedActiveToolNames,
   saveReadOnlyMetadata,
@@ -302,7 +303,7 @@ function blockedChildToolReason(
     return undefined;
   }
   if (EDIT_TOOLS.has(toolName)) {
-    return "This child is read-only (readOnly: true); file-editing tools are disabled.";
+    return READ_ONLY_EDIT_BLOCKED;
   }
   if (toolName === "notes" && input.op !== "list" && input.op !== "read" && input.op !== "search") {
     return 'This child is read-only (readOnly: true); only "list", "read", and "search" are allowed on notes.';
@@ -312,9 +313,20 @@ function blockedChildToolReason(
 
 function guard(pi: ExtensionAPI, options: GuardOptions): void {
   const { activeLaunch, directory, token, reconcileTools } = options;
+  let reconciledInput = false;
   pi.on("session_start", (_event, ctx) => reconcileTools(ctx));
-  pi.on("before_agent_start", async (event, ctx) => {
+  pi.on("input", async (_event, ctx) => {
+    if (!ctx.isIdle()) {
+      return;
+    }
+    reconciledInput = true;
     await reconcileTools(ctx);
+  });
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!reconciledInput || event.messageType !== "user") {
+      await reconcileTools(ctx);
+    }
+    reconciledInput = false;
     const { sections } = event.systemPromptOptions;
     sections.delegation_role =
       activeLaunch().readOnly === true
@@ -330,6 +342,24 @@ function guard(pi: ExtensionAPI, options: GuardOptions): void {
       return reconcileTools(ctx);
     }
     return;
+  });
+  pi.on("message_end", ({ message }) => {
+    if (
+      activeLaunch().readOnly !== true ||
+      message.role !== "toolResult" ||
+      !EDIT_TOOLS.has(message.toolName) ||
+      !message.isError ||
+      message.content.length !== 1
+    ) {
+      return;
+    }
+    const [part] = message.content;
+    if (part?.type !== "text" || part.text !== `Tool ${message.toolName} not found`) {
+      return;
+    }
+    return {
+      message: { ...message, content: [{ type: "text", text: READ_ONLY_EDIT_BLOCKED }] },
+    };
   });
   pi.on("tool_call", (event) => {
     const blocked = blockedChildToolReason(

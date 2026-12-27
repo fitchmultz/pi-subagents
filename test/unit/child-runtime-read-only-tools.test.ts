@@ -62,7 +62,7 @@ function writeEditorFixtureExtension(
 import fs from "node:fs";
 import * as piAi from ${JSON.stringify(aiEntry)};
 
-const { createFauxCore, createProvider, fauxAssistantMessage, getCurrentTools } = piAi;
+const { createFauxCore, createProvider, fauxAssistantMessage, fauxToolCall, getCurrentTools } = piAi;
 const optIn = new Set(${JSON.stringify(defaultActiveFalse)});
 
 export default function editorFixture(pi) {
@@ -85,6 +85,19 @@ export default function editorFixture(pi) {
     Array.from({ length: 8 }, () => (context) => {
       const declared = getCurrentTools(context.messages).map((tool) => tool.name);
       fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(declared) + "\\n");
+      const last = context.messages.at(-1);
+      if (last?.role === "toolResult") {
+        fs.appendFileSync(${JSON.stringify(`${logFile}.tool-results`)}, JSON.stringify(last.content) + "\\n");
+        return fauxAssistantMessage("result observed");
+      }
+      if (last?.role === "user") {
+        const match = /FORCE_READ_ONLY_EDIT_([a-z_]+)/.exec(JSON.stringify(last.content));
+        if (match?.[1] !== undefined) {
+          return fauxAssistantMessage(
+            fauxToolCall(match[1], { path: "src/blocked.ts", content: "nope\\n" }),
+          );
+        }
+      }
       return fauxAssistantMessage("ok");
     }),
   );
@@ -112,6 +125,13 @@ function readDeclared(logFile: string): string[][] {
       assertValid(declaredValidator, value);
       return value;
     });
+}
+
+function readToolResults(logFile: string): string[] {
+  const file = `${logFile}.tool-results`;
+  return fs.existsSync(file)
+    ? fs.readFileSync(file, "utf8").trim().split("\n").filter(Boolean)
+    : [];
 }
 
 async function openChild(
@@ -275,6 +295,23 @@ nodeTest(
     assert.ok(turn0 !== undefined && turn1 !== undefined);
     assert.equal(turn0.includes(guardTool), false, "read-only must omit added guard edit tool");
     assert.equal(turn1.includes(guardTool), true, "promotion must restore added guard edit tool");
+  },
+);
+
+nodeTest(
+  "forced edit tool calls in readOnly children report the read-only blocked error instead of missing tool",
+  async (t) => {
+    for (const tool of ["write", "edit", "apply_patch"] as const) {
+      const child = await openChild(t, { readOnly: true });
+      await child.session.prompt(`FORCE_READ_ONLY_EDIT_${tool}`);
+      const results = readToolResults(child.logFile);
+      assert.equal(results.length, 1);
+      const result = results[0];
+      assert.ok(result !== undefined);
+      assert.match(result, /read-only.*file-editing tools are disabled/);
+      assert.doesNotMatch(result, /not found/);
+      assert.equal(fs.existsSync(path.join(child.root, "cwd", "src", "blocked.ts")), false);
+    }
   },
 );
 
