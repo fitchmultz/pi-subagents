@@ -81,6 +81,8 @@ nodeTest(
       '```json\n{"action":"ok","findings":[]}\n```\n```json\n[]\n```',
       '```json\n{"action":"ok","findings":[]}\n```\n```json\n[{"action":"flag","findings":[{}]}]\n```',
       '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {"\\u0061ction":"flag","\\u0066indings":[{}]}',
+      '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {"action"',
+      '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {"\\u0061ction"',
       '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {"\\u0061ction":"flag","\\u0066indings":[{}]',
       '```json\n{"\\u0061ction":"flag","\\u0066indings":[{}]\n```\n```json\n{"action":"ok","findings":[]}\n```',
       '```json\n{"action":"ok","findings":[]}\n```\n```json\n{not valid json}\n```',

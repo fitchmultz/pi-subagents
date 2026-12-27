@@ -106,15 +106,29 @@ function skipWhitespace(text: string, start: number): number {
   return index;
 }
 
-function isDoubleQuotedVerdictKey(text: string, start: number, end: number): boolean {
+function isDoubleQuotedVerdictKey(
+  text: string,
+  start: number,
+  end: number,
+  allowEof: boolean,
+): boolean {
+  const next = skipWhitespace(text, end);
   return (
-    text.charAt(skipWhitespace(text, end)) === ":" && isVerdictKeyLiteral(text.slice(start, end))
+    isVerdictKeyLiteral(text.slice(start, end)) &&
+    (text.charAt(next) === ":" || (allowEof && next === text.length))
   );
 }
 
-function isSingleQuotedVerdictKey(text: string, start: number, end: number): boolean {
+function isSingleQuotedVerdictKey(
+  text: string,
+  start: number,
+  end: number,
+  allowEof: boolean,
+): boolean {
+  const next = skipWhitespace(text, end);
   return (
-    text.charAt(skipWhitespace(text, end)) === ":" && isVerdictKey(text.slice(start + 1, end - 1))
+    isVerdictKey(text.slice(start + 1, end - 1)) &&
+    (text.charAt(next) === ":" || (allowEof && next === text.length))
   );
 }
 
@@ -132,24 +146,24 @@ interface KeyScanStep {
   readonly verdict: boolean;
 }
 
-function scanDoubleQuotedKey(text: string, index: number): KeyScanStep {
+function scanDoubleQuotedKey(text: string, index: number, allowEof: boolean): KeyScanStep {
   const end = jsonStringEnd(text, index);
   return end === -1
     ? { next: index + 1, verdict: false }
-    : { next: end, verdict: isDoubleQuotedVerdictKey(text, index, end) };
+    : { next: end, verdict: isDoubleQuotedVerdictKey(text, index, end, allowEof) };
 }
 
 function scanSingleQuotedKey(text: string, index: number): KeyScanStep {
   const end = singleQuotedEnd(text, index);
   return end === undefined
     ? { next: index + 1, verdict: false }
-    : { next: end, verdict: isSingleQuotedVerdictKey(text, index, end) };
+    : { next: end, verdict: isSingleQuotedVerdictKey(text, index, end, true) };
 }
 
 function nextKeyScanStep(text: string, index: number, allowMalformed: boolean): KeyScanStep {
   const char = text[index];
   if (char === '"') {
-    return scanDoubleQuotedKey(text, index);
+    return scanDoubleQuotedKey(text, index, allowMalformed);
   }
   if (!allowMalformed) {
     return { next: index + 1, verdict: false };
