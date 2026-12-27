@@ -777,6 +777,7 @@ nodeTest("concurrent base config edit retries verification before returning orig
   writeFileSync(
     path.join(shimDir, "git"),
     `#!/bin/sh
+PATH=${JSON.stringify(`${shimDir}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}`)}
 if [ "$3" = "config" ] && [ ! -e ${JSON.stringify(configDone)} ]; then
   ${JSON.stringify(realGit)} "$@"
   status=$?
