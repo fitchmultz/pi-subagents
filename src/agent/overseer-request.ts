@@ -20,28 +20,170 @@ import { recordPhase } from "./timing.ts";
 
 const REVIEWER_REQUEST_MAX_RETRIES = 2;
 
-const VERDICT_HINT = /"(?:action|findings)"|['"]?\b(?:action|findings)['"]?\s*:/u;
-const JSON_ESCAPE = /\\\\|\\u([0-9a-fA-F]{4})/gu;
+function jsonStringEnd(text: string, start: number): number {
+  let index = start + 1;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === "\\") {
+      index += 2;
+    } else if (char === '"') {
+      return index + 1;
+    } else if (char === "\n" || char === "\r") {
+      return -1;
+    } else {
+      index += 1;
+    }
+  }
+  return -1;
+}
 
-/** Decode JSON string Unicode escapes so `"\u0061ction"` cannot hide a verdict hint. */
-function decodeJsonUnicode(text: string): string {
-  return text.replace(JSON_ESCAPE, (match, hex: string | undefined) =>
-    hex === undefined ? match : String.fromCharCode(Number.parseInt(hex, 16)),
+function singleQuotedEnd(text: string, start: number): number | undefined {
+  let index = start + 1;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === "\\") {
+      index += 2;
+    } else if (char === "'") {
+      return index + 1;
+    } else if (char === "\n" || char === "\r") {
+      return;
+    } else {
+      index += 1;
+    }
+  }
+  return;
+}
+
+/** Brace-balanced spans, ignoring delimiters inside JSON string literals. */
+function objectSpans(text: string): string[] {
+  const spans: string[] = [];
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] !== "{") {
+      index += 1;
+      continue;
+    }
+    const start = index;
+    let depth = 1;
+    index += 1;
+    while (index < text.length && depth > 0) {
+      const char = text[index];
+      if (char === '"') {
+        const end = jsonStringEnd(text, index);
+        index = end === -1 ? index + 1 : end;
+        continue;
+      }
+      if (char === "{") {
+        depth += 1;
+      } else if (char === "}") {
+        depth -= 1;
+      }
+      index += 1;
+    }
+    spans.push(text.slice(start, index));
+  }
+  return spans;
+}
+
+function isVerdictKey(value: unknown): boolean {
+  return value === "action" || value === "findings";
+}
+
+function isVerdictKeyLiteral(literal: string): boolean {
+  const parsed = parseJsonObject(literal);
+  return parsed.ok && isVerdictKey(parsed.value);
+}
+
+function isWordCharacter(char: string | undefined): boolean {
+  return char !== undefined && /[A-Za-z0-9_$]/u.test(char);
+}
+
+function skipWhitespace(text: string, start: number): number {
+  let index = start;
+  while (index < text.length && /\s/u.test(text.charAt(index))) {
+    index += 1;
+  }
+  return index;
+}
+
+function isDoubleQuotedVerdictKey(text: string, start: number, end: number): boolean {
+  return (
+    text.charAt(skipWhitespace(text, end)) === ":" && isVerdictKeyLiteral(text.slice(start, end))
   );
 }
 
-function hasUnparsedVerdict(text: string): boolean {
-  for (const raw of text.split(/\r?\n\r?\n/u)) {
-    const paragraph = decodeJsonUnicode(raw);
-    const brace = paragraph.indexOf("{");
-    if (brace >= 0 && VERDICT_HINT.test(paragraph.slice(brace))) {
+function isSingleQuotedVerdictKey(text: string, start: number, end: number): boolean {
+  return (
+    text.charAt(skipWhitespace(text, end)) === ":" && isVerdictKey(text.slice(start + 1, end - 1))
+  );
+}
+
+function isUnquotedVerdictKeyAt(text: string, index: number): boolean {
+  const char = text.charAt(index);
+  if ((char !== "a" && char !== "f") || isWordCharacter(text[index - 1])) {
+    return false;
+  }
+  const match = /^(?:action|findings)\b/u.exec(text.slice(index));
+  return match !== null && text.charAt(skipWhitespace(text, index + match[0].length)) === ":";
+}
+
+interface KeyScanStep {
+  readonly next: number;
+  readonly verdict: boolean;
+}
+
+function scanDoubleQuotedKey(text: string, index: number): KeyScanStep {
+  const end = jsonStringEnd(text, index);
+  return end === -1
+    ? { next: index + 1, verdict: false }
+    : { next: end, verdict: isDoubleQuotedVerdictKey(text, index, end) };
+}
+
+function scanSingleQuotedKey(text: string, index: number): KeyScanStep {
+  const end = singleQuotedEnd(text, index);
+  return end === undefined
+    ? { next: index + 1, verdict: false }
+    : { next: end, verdict: isSingleQuotedVerdictKey(text, index, end) };
+}
+
+function nextKeyScanStep(text: string, index: number, allowMalformed: boolean): KeyScanStep {
+  const char = text[index];
+  if (char === '"') {
+    return scanDoubleQuotedKey(text, index);
+  }
+  if (!allowMalformed) {
+    return { next: index + 1, verdict: false };
+  }
+  if (char === "'") {
+    return scanSingleQuotedKey(text, index);
+  }
+  return { next: index + 1, verdict: isUnquotedVerdictKeyAt(text, index) };
+}
+
+/** Tokenize key positions without interpreting escapes inside string values. */
+function hasVerdictKeySyntax(text: string, allowMalformed: boolean): boolean {
+  let index = 0;
+  while (index < text.length) {
+    const step = nextKeyScanStep(text, index, allowMalformed);
+    if (step.verdict) {
       return true;
     }
-    if (/"(?:action|findings)"\s*:/u.test(paragraph)) {
-      return true;
-    }
+    index = step.next;
   }
   return false;
+}
+
+function spanHasVerdict(span: string): boolean {
+  const parsed = parseJsonObject(span);
+  return parsed.ok ? isVerdictCandidate(parsed.value) : hasVerdictKeySyntax(span, true);
+}
+
+function paragraphHasUnparsedVerdict(paragraph: string): boolean {
+  return objectSpans(paragraph).some(spanHasVerdict) || hasVerdictKeySyntax(paragraph, false);
+}
+
+function hasUnparsedVerdict(text: string): boolean {
+  return text.split(/\r?\n\r?\n/u).some(paragraphHasUnparsedVerdict);
 }
 
 const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/u;
@@ -143,7 +285,7 @@ function checkEarlierFences(fences: readonly string[], initialCount: number): st
   for (const fence of fences) {
     const parsed = parseJsonObject(fence);
     if (!parsed.ok) {
-      if (VERDICT_HINT.test(decodeJsonUnicode(fence))) {
+      if (hasVerdictKeySyntax(fence, true)) {
         return "response did not contain valid JSON";
       }
       continue;
