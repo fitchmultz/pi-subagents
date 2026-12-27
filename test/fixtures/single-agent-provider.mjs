@@ -13,84 +13,66 @@ function utf8Text(value) {
   if (typeof value === "string") {
     return value;
   }
-  if (Buffer.isBuffer(value)) {
-    return value.toString("utf8");
+  if (ArrayBuffer.isView(value)) {
+    return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("utf8");
   }
   return;
 }
 
-/** @param {string | Uint8Array} value */
-function withoutTrailingLf(value) {
-  return typeof value === "string" ? value.slice(0, -1) : value.subarray(0, -1);
+const DELAYED_LF_MARKER = "CHILD_LITERAL_RESULT:DELAYED_LF_LITERAL";
+
+/**
+ * @param {unknown} data
+ * @returns {string | Uint8Array | undefined}
+ */
+function delayedLfPayload(data) {
+  if (typeof data !== "string" && !ArrayBuffer.isView(data)) {
+    return;
+  }
+  const text = utf8Text(data);
+  if (text === undefined || !text.includes(DELAYED_LF_MARKER) || !text.endsWith("\n")) {
+    return;
+  }
+  if (typeof data === "string") {
+    return data.slice(0, -1);
+  }
+  return Buffer.from(data.buffer, data.byteOffset, data.byteLength).subarray(0, -1);
 }
 
-/** @param {string} root */
-function withholdTerminalLf(root) {
+/**
+ * Withhold the terminal LF synchronously on whichever path or descriptor the host
+ * writes the marked assistant record through, even for a descriptor opened earlier.
+ */
+function withholdTerminalLf() {
   const append = fs.appendFileSync;
-  const open = fs.openSync;
   const write = fs.writeFileSync;
-  const close = fs.closeSync;
-  /** @type {Map<number, string>} */
-  const journals = new Map();
   const restore = () => {
     fs.appendFileSync = append;
-    fs.openSync = open;
     fs.writeFileSync = write;
-    fs.closeSync = close;
     syncBuiltinESMExports();
   };
   /** @type {typeof fs.appendFileSync} */
   const delayedAppend = (target, data, options) => {
-    const text = utf8Text(data);
-    if (
-      typeof target === "string" &&
-      text !== undefined &&
-      text.includes("CHILD_LITERAL_RESULT:DELAYED_LF_LITERAL") &&
-      text.endsWith("\n") &&
-      (typeof data === "string" || Buffer.isBuffer(data))
-    ) {
-      append(target, withoutTrailingLf(data), options);
+    const payload = delayedLfPayload(data);
+    if (payload !== undefined) {
       restore();
-      write(path.join(root, "delayed-lf.json"), JSON.stringify({ file: target }));
+      append(target, payload, options);
       return;
     }
     append(target, data, options);
   };
-  /** @type {typeof fs.openSync} */
-  const trackedOpen = (file, flags, mode) => {
-    const fd = open(file, flags, mode);
-    if (typeof file === "string" && file.endsWith(".jsonl")) {
-      journals.set(fd, file);
-    }
-    return fd;
-  };
-  /** @type {typeof fs.closeSync} */
-  const trackedClose = (fd) => {
-    journals.delete(fd);
-    close(fd);
-  };
   /** @type {typeof fs.writeFileSync} */
   const delayedWrite = (target, data, options) => {
-    const file = typeof target === "number" ? journals.get(target) : undefined;
-    const text = utf8Text(data);
-    if (
-      file !== undefined &&
-      text !== undefined &&
-      text.includes("CHILD_LITERAL_RESULT:DELAYED_LF_LITERAL") &&
-      text.endsWith("\n") &&
-      (typeof data === "string" || Buffer.isBuffer(data))
-    ) {
-      write(target, withoutTrailingLf(data), options);
+    const payload = delayedLfPayload(data);
+    if (payload !== undefined) {
       restore();
-      write(path.join(root, "delayed-lf.json"), JSON.stringify({ file }));
+      write(target, payload, options);
       return;
     }
     write(target, data, options);
   };
   fs.appendFileSync = delayedAppend;
-  fs.openSync = trackedOpen;
   fs.writeFileSync = delayedWrite;
-  fs.closeSync = trackedClose;
   syncBuiltinESMExports();
 }
 
@@ -446,7 +428,7 @@ export default async function fixture(
     );
     const hold = /^HOLD:([a-z]+)/.exec(prompt ?? "")?.[1];
     if (prompt === "DELAYED_LF_LITERAL") {
-      withholdTerminalLf(root);
+      withholdTerminalLf();
     }
     if (hold !== undefined && !(await holdUntilReleased(hold, options?.signal))) {
       return fauxAssistantMessage("PARTIAL_BEFORE_ABORT", { stopReason: "aborted" });
