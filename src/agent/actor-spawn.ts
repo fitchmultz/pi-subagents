@@ -528,19 +528,16 @@ async function abortSpawnedRunner(
   target: {
     readonly key: string | undefined;
     readonly token: string;
-    readonly exitRegistered: boolean;
   },
 ): Promise<void> {
   stopSpawnedRunner(child);
   if (!(await confirmChildExited(child))) {
     return;
   }
-  if (!target.exitRegistered) {
-    if (target.key !== undefined) {
-      localActors().delete(target.key);
-    }
-    claim.reaped(target.token);
+  if (target.key !== undefined) {
+    localActors().delete(target.key);
   }
+  claim.reaped(target.token);
   claim.releaseDead?.();
 }
 
@@ -643,7 +640,7 @@ export async function spawnActor(
       outcome.child.pid === undefined
         ? undefined
         : actorKey({ directory: dir, token, pid: outcome.child.pid });
-    await abortSpawnedRunner(outcome.child, claim, { key, token, exitRegistered: false });
+    await abortSpawnedRunner(outcome.child, claim, { key, token });
     throw outcome.error instanceof Error
       ? outcome.error
       : new Error(errorText(outcome.error), { cause: outcome.error });
@@ -651,30 +648,24 @@ export async function spawnActor(
   const { child, pid } = outcome;
   const actors = localActors();
   const key = actorKey({ directory: dir, token, pid });
-  let exitRegistered = false;
-  try {
-    actors.set(key, child);
-    child.on("exit", (code, signal) => {
-      try {
-        write(path.join(dir, `exit-${token}.json`), { pid, code, signal, at: Date.now() });
-      } catch {
-        // Persistent write errors (e.g. ENOSPC) must not turn runner exit into an uncaught exception.
-      } finally {
-        trySignalChildTree(child, "SIGKILL");
-        actors.delete(key);
-        notifyInventory(base, launch.id);
-        claim.reaped(token);
-      }
-    });
-    exitRegistered = true;
-    const control = child.stdio[3];
-    if (control instanceof Socket) {
-      control.unref();
+  actors.set(key, child);
+  child.on("exit", (code, signal) => {
+    try {
+      write(path.join(dir, `exit-${token}.json`), { pid, code, signal, at: Date.now() });
+    } catch {
+      // Persistent write errors (e.g. ENOSPC) must not turn runner exit into an uncaught exception.
+    } finally {
+      trySignalChildTree(child, "SIGKILL");
+      actors.delete(key);
+      notifyInventory(base, launch.id);
+      claim.reaped(token);
     }
-    child.unref();
-    await publishActorProcess(dir, pid, token);
-  } catch (error) {
-    await abortSpawnedRunner(child, claim, { key, token, exitRegistered });
-    throw error;
+  });
+  const control = child.stdio[3];
+  if (control instanceof Socket) {
+    control.unref();
   }
+  child.unref();
+  // The actor has started and is never killed or released by a foreground record failure.
+  await publishActorProcess(dir, pid, token);
 }
