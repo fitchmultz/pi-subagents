@@ -116,7 +116,7 @@ async function runGit(
 /** Resolve the canonical origin identity for a checkout. Git applies all config rules natively. */
 export class RepositoryIdentity {
   async lookup(cwd: string): Promise<string | undefined> {
-    const origin = await runGit(cwd, ["remote", "get-url", "origin"]);
+    const origin = await runGit(path.resolve(cwd), ["remote", "get-url", "origin"]);
     return origin === undefined ? undefined : originKey(origin);
   }
 }

@@ -321,6 +321,20 @@ nodeTest(
   },
 );
 
+nodeTest("RepositoryIdentity resolves relative cwd paths from the caller", async (t) => {
+  const { root, repo } = gitFixture(t);
+  const previousCwd = process.cwd();
+  process.chdir(root);
+  try {
+    assert.equal(
+      await new RepositoryIdentity().lookup(path.relative(root, repo)),
+      originHash("example.com/team/one"),
+    );
+  } finally {
+    process.chdir(previousCwd);
+  }
+});
+
 nodeTest("RepositoryIdentity honors GIT_CONFIG_GLOBAL and included insteadOf rules", async (t) => {
   const { root, repo } = gitFixture(t);
   const identity = new RepositoryIdentity();
