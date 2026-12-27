@@ -28,6 +28,11 @@ function evidence() {
   };
   const bump = {
     sha: plan.sourceRef,
+    author: { type: "Bot" },
+    commit: {
+      message: `chore(release): 1.0.1\n\n<!-- pi-npm-source: ${plan.releaseSource} -->`,
+      verification: { verified: true },
+    },
     parents: [{ sha: plan.releaseSource }],
     files: ["package.json", "package-lock.json", "CHANGELOG.md"].map((filename) => ({
       filename,
@@ -37,6 +42,7 @@ function evidence() {
   const pull = {
     merged_at: "2026-12-16T17:40:29Z",
     merge_commit_sha: plan.releaseSource,
+    base: { ref: "main" },
     head: { sha: receipt.prHead },
   };
   const run = {
@@ -47,9 +53,9 @@ function evidence() {
     conclusion: "success",
   };
   const routes: Record<string, unknown> = {
-    [`commits/${plan.sourceRef}`]: bump,
+    [`commits/${plan.sourceRef}?per_page=100&page=1`]: bump,
     [`commits/${plan.releaseSource}`]: { commit: { tree: { sha: receipt.testedTree } } },
-    [`commits/${plan.releaseSource}/pulls`]: [pull],
+    [`commits/${plan.releaseSource}/pulls?per_page=100`]: [pull],
     "repos/fitchmultz/pi-apply-edits/commits/main": { sha: receipt.editorRef },
     [`actions/workflows/pi-compatibility.yml/runs?event=pull_request&status=success&head_sha=${receipt.prHead}`]:
       { workflow_runs: [run] },
@@ -83,6 +89,15 @@ nodeTest("extra parents, edits, and dependency changes require the full matrix",
   const files = evidence();
   files.bump.files.push({ filename: "src/index.ts", status: "modified" });
   assert.equal(files.check().covered, false);
+  const removedSource = evidence();
+  removedSource.bump.files.push({ filename: "src/index.ts", status: "removed" });
+  assert.equal(removedSource.check().covered, false);
+  const removedReadme = evidence();
+  removedReadme.bump.files.push({ filename: "changelog.d/README.md", status: "removed" });
+  assert.equal(removedReadme.check().covered, false);
+  const addedFragment = evidence();
+  addedFragment.bump.files.push({ filename: "changelog.d/new.md", status: "added" });
+  assert.equal(addedFragment.check().covered, false);
   const manifest = evidence();
   manifest.routes[`contents/package.json?ref=${plan.sourceRef}`] = {
     version: "1.0.1",
@@ -95,7 +110,101 @@ nodeTest("extra parents, edits, and dependency changes require the full matrix",
     packages: { "": { version: "1.0.1" }, other: { version: "2" } },
   };
   assert.equal(lock.check().covered, false);
+
+  const pagedOffender = evidence();
+  pagedOffender.bump.files = Array.from({ length: 100 }, (_, index) => ({
+    filename: `changelog.d/item-${index}.md`,
+    status: "removed",
+  }));
+  pagedOffender.routes[`commits/${plan.sourceRef}?per_page=100&page=2`] = {
+    sha: plan.sourceRef,
+    files: [{ filename: "src/index.ts", status: "modified" }],
+  };
+  assert.equal(pagedOffender.check().covered, false);
+
+  const pagedClean = evidence();
+  pagedClean.bump.files = Array.from({ length: 100 }, (_, index) => ({
+    filename: `changelog.d/item-${index}.md`,
+    status: "removed",
+  }));
+  pagedClean.routes[`commits/${plan.sourceRef}?per_page=100&page=2`] = {
+    sha: plan.sourceRef,
+    files: ["package.json", "package-lock.json", "CHANGELOG.md"].map((filename) => ({
+      filename,
+      status: "modified",
+    })),
+  };
+  assert.equal(pagedClean.check().covered, true);
+
+  const justBelowCap = evidence();
+  const fullPage = Array.from({ length: 100 }, (_, index) => ({
+    filename: `changelog.d/item-${index}.md`,
+    status: "removed",
+  }));
+  justBelowCap.bump.files = fullPage;
+  for (let page = 2; page <= 29; page += 1) {
+    justBelowCap.routes[`commits/${plan.sourceRef}?per_page=100&page=${page}`] = {
+      sha: plan.sourceRef,
+      files: fullPage,
+    };
+  }
+  justBelowCap.routes[`commits/${plan.sourceRef}?per_page=100&page=30`] = {
+    sha: plan.sourceRef,
+    files: fullPage.slice(0, 99),
+  };
+  assert.equal(justBelowCap.check().covered, true, "2999 bump files must be allowed");
+
+  const atCap = evidence();
+  atCap.bump.files = fullPage;
+  for (let page = 2; page <= 30; page += 1) {
+    atCap.routes[`commits/${plan.sourceRef}?per_page=100&page=${page}`] = {
+      sha: plan.sourceRef,
+      files: fullPage,
+    };
+  }
+  atCap.routes[`commits/${plan.sourceRef}?per_page=100&page=31`] = {
+    sha: plan.sourceRef,
+    files: [],
+  };
+  assert.equal(
+    atCap.check().covered,
+    false,
+    "3000 files cannot be distinguished from a silently truncated commit and must fail closed",
+  );
 });
+
+nodeTest(
+  "a batched daily release matches the bump parent's merged main PR tree and allows removed changelog.d fragments",
+  () => {
+    const parent = "a".repeat(40);
+    const { bump, pull, receipt, routes, check } = evidence();
+    bump.parents = [{ sha: parent }];
+    bump.files.push({ filename: "changelog.d/fix-thing.md", status: "removed" });
+    pull.merge_commit_sha = parent;
+    routes[`commits/${parent}`] = { commit: { tree: { sha: receipt.testedTree } } };
+    routes[`commits/${parent}/pulls?per_page=100`] = [pull];
+    routes[`contents/package.json?ref=${parent}`] = { version: "1.0.0" };
+    routes[`contents/package-lock.json?ref=${parent}`] = {
+      version: "1.0.0",
+      packages: { "": { version: "1.0.0" } },
+    };
+    const result = check();
+    assert.equal(result.covered, true, result.reason);
+
+    // Wrong pi-npm-source marker, non-Bot author, unverified commit, or non-main base must fail.
+    bump.commit.message = `chore(release): 1.0.1\n\n<!-- pi-npm-source: ${"b".repeat(40)} -->`;
+    assert.equal(check().covered, false);
+    bump.commit.message = `chore(release): 1.0.1\n\n<!-- pi-npm-source: ${plan.releaseSource} -->`;
+    bump.author.type = "User";
+    assert.equal(check().covered, false);
+    bump.author.type = "Bot";
+    bump.commit.verification.verified = false;
+    assert.equal(check().covered, false);
+    bump.commit.verification.verified = true;
+    pull.base.ref = "release";
+    assert.equal(check().covered, false);
+  },
+);
 
 nodeTest("only the merged PR and its successful compatibility run count", () => {
   const pr = evidence();

@@ -182,6 +182,134 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
     execFileSync("git", ["-C", branchWorktree, "switch", "-q", "--detach"]);
     assert.equal(await withoutGit(), undefined, "worktree HEAD changes invalidate identity");
     assert.equal(await identity.lookup(branchWorktree), changed);
+
+    // Global insteadOf and included config files invalidate RepositoryIdentity without dropping warm caching.
+    const globalConfig = path.join(root, "global.gitconfig");
+    const includedConfig = path.join(root, "included.gitconfig");
+    writeFileSync(includedConfig, "");
+    writeFileSync(globalConfig, `[include]\n  path = ${includedConfig}\n`);
+    const previousGlobal = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = globalConfig;
+    try {
+      const beforeInclude = await identity.lookup(branchWorktree);
+      assert.equal(beforeInclude, changed);
+      assert.equal(await withoutGit(), beforeInclude, "warm lookup with global config avoids git");
+      writeFileSync(
+        includedConfig,
+        '[url "https://example.org/rewritten/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      const afterInclude = await identity.lookup(branchWorktree);
+      assert.ok(
+        afterInclude !== undefined && afterInclude !== beforeInclude,
+        "included global insteadOf rule must invalidate cached RepositoryIdentity",
+      );
+      writeFileSync(
+        globalConfig,
+        '[url "https://example.net/other/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      const afterGlobal = await identity.lookup(branchWorktree);
+      assert.ok(
+        afterGlobal !== undefined && afterGlobal !== afterInclude,
+        "direct global insteadOf rule must invalidate cached RepositoryIdentity",
+      );
+    } finally {
+      if (previousGlobal === undefined) {
+        delete process.env.GIT_CONFIG_GLOBAL;
+      } else {
+        process.env.GIT_CONFIG_GLOBAL = previousGlobal;
+      }
+    }
+
+    // Creating the resolved system gitconfig from `git var GIT_CONFIG_SYSTEM` invalidates cached identity.
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const shimDir = path.join(root, "git-shim");
+    const systemConfig = path.join(root, "system.gitconfig");
+    mkdirSync(shimDir);
+    const shimPath = path.join(shimDir, "git");
+    writeFileSync(
+      shimPath,
+      `#!/bin/sh
+if [ "$3" = "var" ] && [ "$4" = "GIT_CONFIG_SYSTEM" ]; then
+  printf '%s\\n' ${JSON.stringify(systemConfig)}
+  exit 0
+fi
+GIT_CONFIG_SYSTEM=${JSON.stringify(systemConfig)} exec ${JSON.stringify(realGit)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    const previousPath = process.env.PATH;
+    const previousSystem = process.env.GIT_CONFIG_SYSTEM;
+    const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
+    const systemIdentity = new RepositoryIdentity();
+    try {
+      delete process.env.GIT_CONFIG_SYSTEM;
+      delete process.env.GIT_CONFIG_NOSYSTEM;
+      process.env.PATH = shimDir;
+      const beforeSystem = await systemIdentity.lookup(branchWorktree);
+      assert.equal(beforeSystem, changed);
+      process.env.PATH = unrelated;
+      assert.equal(
+        await systemIdentity.lookup(branchWorktree),
+        beforeSystem,
+        "warm lookup with missing resolved system gitconfig avoids git",
+      );
+      writeFileSync(
+        systemConfig,
+        '[url "https://example.edu/system-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      process.env.PATH = unrelated;
+      assert.equal(
+        await systemIdentity.lookup(branchWorktree),
+        undefined,
+        "creating the first resolved system gitconfig must invalidate cached RepositoryIdentity",
+      );
+      process.env.PATH = shimDir;
+      const afterSystem = await systemIdentity.lookup(branchWorktree);
+      assert.ok(
+        afterSystem !== undefined && afterSystem !== beforeSystem,
+        "system insteadOf rule must change RepositoryIdentity",
+      );
+
+      // Older Git failing `git var GIT_CONFIG_SYSTEM` falls back to /etc/gitconfig without disabling caching.
+      const fallbackShimDir = path.join(root, "git-shim-old");
+      mkdirSync(fallbackShimDir);
+      writeFileSync(
+        path.join(fallbackShimDir, "git"),
+        `#!/bin/sh
+if [ "$3" = "var" ] && [ "$4" = "GIT_CONFIG_SYSTEM" ]; then
+  exit 1
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`,
+        { mode: 0o755 },
+      );
+      const fallbackIdentity = new RepositoryIdentity();
+      process.env.PATH = fallbackShimDir;
+      const beforeFallback = await fallbackIdentity.lookup(branchWorktree);
+      assert.equal(beforeFallback, changed);
+      process.env.PATH = unrelated;
+      assert.equal(
+        await fallbackIdentity.lookup(branchWorktree),
+        beforeFallback,
+        "failed git var GIT_CONFIG_SYSTEM must fall back to /etc/gitconfig and keep caching enabled",
+      );
+    } finally {
+      if (previousPath === undefined) {
+        delete process.env.PATH;
+      } else {
+        process.env.PATH = previousPath;
+      }
+      if (previousSystem === undefined) {
+        delete process.env.GIT_CONFIG_SYSTEM;
+      } else {
+        process.env.GIT_CONFIG_SYSTEM = previousSystem;
+      }
+      if (previousNoSystem === undefined) {
+        delete process.env.GIT_CONFIG_NOSYSTEM;
+      } else {
+        process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

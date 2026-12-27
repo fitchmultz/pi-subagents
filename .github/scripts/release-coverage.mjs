@@ -10,6 +10,10 @@ import { isRecord, isUnknownArray, recordAt } from "../../src/shared/unknown.ts"
 /** @typedef {(path:string) => unknown} Lookup */
 
 const sha = /^[0-9a-f]{40}$/;
+const releaseSubject = /^chore\(release\): \S+(?: \(#\d+\))?(?:\r?\n|$)/;
+const sourceMarker = /^<!-- pi-npm-source: ([0-9a-f]{40}) -->$/m;
+const COMMIT_FILES_PER_PAGE = 100;
+const MAX_COMMIT_FILES = 3000;
 
 /** @param {Lookup} api @param {string} ref */
 function manifests(api, ref) {
@@ -34,30 +38,82 @@ function manifests(api, ref) {
   };
 }
 
-/** @param {Lookup} api @param {ReleasePlan} plan */
+/** @param {unknown} bump @param {string} releaseSource */
+function verifyBumpSignature(bump, releaseSource) {
+  const commit = recordAt(bump, "commit");
+  const message = typeof commit?.message === "string" ? commit.message : "";
+  assert.ok(
+    releaseSubject.test(message) &&
+      sourceMarker.exec(message)?.[1] === releaseSource &&
+      recordAt(bump, "author")?.type === "Bot" &&
+      recordAt(commit, "verification")?.verified === true,
+    "Not a verified version-only commit for this release source",
+  );
+}
+
+/** @param {unknown} bump @param {string} sourceRef @param {string} releaseSource @returns {string} */
+function verifyBumpMetadata(bump, sourceRef, releaseSource) {
+  assert.ok(isRecord(bump) && bump.sha === sourceRef, "Unexpected bump commit SHA");
+  assert.ok(
+    isUnknownArray(bump.parents) && bump.parents.length === 1,
+    "Bump commit does not have a single valid parent",
+  );
+  const parent = recordAt(bump.parents, 0)?.sha;
+  assert.ok(typeof parent === "string" && sha.test(parent), "Invalid bump parent SHA");
+  verifyBumpSignature(bump, releaseSource);
+  return parent;
+}
+
+/** @param {unknown} file */
+function isBumpFile(file) {
+  if (!isRecord(file) || typeof file.filename !== "string") {
+    return false;
+  }
+  if (file.status === "modified") {
+    return ["package.json", "package-lock.json", "CHANGELOG.md"].includes(file.filename);
+  }
+  return (
+    file.status === "removed" &&
+    /^changelog\.d\/[^/]+\.md$/.test(file.filename) &&
+    !/^changelog\.d\/readme\.md$/i.test(file.filename)
+  );
+}
+
+/** @param {Lookup} api @param {string} sourceRef @param {unknown} firstPage */
+function verifyAllBumpFiles(api, sourceRef, firstPage) {
+  let current = firstPage;
+  let page = 1;
+  let totalFiles = 0;
+  for (;;) {
+    assert.ok(isRecord(current) && current.sha === sourceRef, "Unexpected bump commit SHA");
+    assert.ok(
+      isUnknownArray(current.files) && current.files.every(isBumpFile),
+      "Release changed files outside the version bump",
+    );
+    totalFiles += current.files.length;
+    // GitHub's REST commit API silently truncates files[] at 3,000 entries, so reaching 3,000
+    // cannot distinguish a complete listing from a truncated commit with uninspected edits.
+    assert.ok(
+      totalFiles < MAX_COMMIT_FILES,
+      "Release commit file listing reached GitHub's 3000-file cap",
+    );
+    if (current.files.length < COMMIT_FILES_PER_PAGE) {
+      break;
+    }
+    page += 1;
+    current = api(`commits/${sourceRef}?per_page=${COMMIT_FILES_PER_PAGE}&page=${page}`);
+  }
+  assert.ok(totalFiles > 0, "Release changed files outside the version bump");
+}
+
+// A batch of merged PRs can point pi-npm-source at the first change. The tree
+// actually packaged by the versioner is always the bump's immediate parent.
+/** @param {Lookup} api @param {ReleasePlan} plan @returns {string} */
 function verifyBump(api, { sourceRef, releaseSource }) {
-  const bump = api(`commits/${sourceRef}`);
-  assert.ok(
-    isRecord(bump) &&
-      bump.sha === sourceRef &&
-      isUnknownArray(bump.parents) &&
-      bump.parents.length === 1 &&
-      recordAt(bump.parents, 0)?.sha === releaseSource,
-    "Release source is not the sole parent",
-  );
-  assert.ok(
-    isUnknownArray(bump.files) &&
-      bump.files.length > 0 &&
-      bump.files.every(
-        (file) =>
-          isRecord(file) &&
-          file.status === "modified" &&
-          typeof file.filename === "string" &&
-          ["package.json", "package-lock.json", "CHANGELOG.md"].includes(file.filename),
-      ),
-    "Release changed files outside the version bump",
-  );
-  const before = manifests(api, releaseSource);
+  const bump = api(`commits/${sourceRef}?per_page=${COMMIT_FILES_PER_PAGE}&page=1`);
+  const parent = verifyBumpMetadata(bump, sourceRef, releaseSource);
+  verifyAllBumpFiles(api, sourceRef, bump);
+  const before = manifests(api, parent);
   const after = manifests(api, sourceRef);
   assert.notEqual(before.version, after.version, "No version bump");
   assert.ok(
@@ -65,20 +121,26 @@ function verifyBump(api, { sourceRef, releaseSource }) {
     "Package changed beyond its version",
   );
   assert.ok(isDeepStrictEqual(before.lock, after.lock), "Lockfile changed beyond its version");
+  return parent;
 }
 
-/** @param {Lookup} api @param {string} releaseSource */
-function mergedPR(api, releaseSource) {
-  const source = api(`commits/${releaseSource}`);
+/** @param {Lookup} api @param {string} parent */
+function mergedPR(api, parent) {
+  const source = api(`commits/${parent}`);
   const tree = recordAt(recordAt(source, "commit"), "tree")?.sha;
   assert.ok(typeof tree === "string" && sha.test(tree), "Missing release tree");
-  const pulls = api(`commits/${releaseSource}/pulls`);
+  const pulls = api(`commits/${parent}/pulls?per_page=100`);
   assert.ok(isUnknownArray(pulls));
   const pull = pulls
     .filter(isRecord)
-    .find((pr) => pr.merge_commit_sha === releaseSource && typeof pr.merged_at === "string");
+    .find(
+      (pr) =>
+        pr.merge_commit_sha === parent &&
+        typeof pr.merged_at === "string" &&
+        recordAt(pr, "base")?.ref === "main",
+    );
   const head = recordAt(pull, "head")?.sha;
-  assert.ok(typeof head === "string" && sha.test(head), "No merged PR for release source");
+  assert.ok(typeof head === "string" && sha.test(head), "No merged main PR for the bump parent");
 
   return { tree, head };
 }
@@ -133,8 +195,8 @@ export function releaseCoverage(plan, api, receiptFor) {
       assert.match(ref, sha);
     }
     assert.match(officialVersion, /^\d+\.\d+\.\d+$/);
-    verifyBump(api, plan);
-    const { tree, head } = mergedPR(api, releaseSource);
+    const parent = verifyBump(api, plan);
+    const { tree, head } = mergedPR(api, parent);
     const editor = api("repos/fitchmultz/pi-apply-edits/commits/main");
     assert.ok(
       isRecord(editor) && typeof editor.sha === "string" && sha.test(editor.sha),

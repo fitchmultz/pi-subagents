@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
 import type { Stats } from "node:fs";
 import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { safeLabel } from "./validation.ts";
@@ -72,52 +73,292 @@ async function gitStamp(file: string): Promise<string> {
   }
 }
 
-/** Each linked checkout has its own HEAD, but normally shares the origin config. */
-async function repositoryStamp(headPath: string): Promise<string | undefined> {
+const GIT_CONFIG_LIST_BYTES = 256 * 1024;
+const FALSY_GIT_CONFIG_FILES = new Set(["", "/dev/null"]);
+
+function resolvedConfigOverride(cwd: string, value: string | undefined): string[] {
+  return value === undefined || FALSY_GIT_CONFIG_FILES.has(value) ? [] : [path.resolve(cwd, value)];
+}
+
+function gitConfigEnvFiles(cwd: string): string[] {
+  const files: string[] = [];
+  if (process.env.GIT_CONFIG_GLOBAL !== undefined) {
+    files.push(...resolvedConfigOverride(cwd, process.env.GIT_CONFIG_GLOBAL));
+  } else {
+    const home = path.resolve(cwd, os.homedir());
+    const xdg = process.env.XDG_CONFIG_HOME;
+    files.push(
+      xdg !== undefined && xdg !== ""
+        ? path.resolve(cwd, xdg, "git", "config")
+        : path.join(home, ".config", "git", "config"),
+      path.join(home, ".gitconfig"),
+    );
+  }
+  const noSystem = process.env.GIT_CONFIG_NOSYSTEM?.toLowerCase() ?? "";
+  if (
+    !["1", "true", "yes", "on"].includes(noSystem) &&
+    process.env.GIT_CONFIG_SYSTEM !== undefined
+  ) {
+    files.push(...resolvedConfigOverride(cwd, process.env.GIT_CONFIG_SYSTEM));
+  }
+  return files;
+}
+
+async function gitSystemConfigFile(cwd: string): Promise<string[]> {
+  const noSystem = process.env.GIT_CONFIG_NOSYSTEM?.toLowerCase() ?? "";
+  if (["1", "true", "yes", "on"].includes(noSystem)) {
+    return [];
+  }
+  if (process.env.GIT_CONFIG_SYSTEM !== undefined) {
+    return resolvedConfigOverride(cwd, process.env.GIT_CONFIG_SYSTEM);
+  }
+  const system = await runGit(cwd, ["var", "GIT_CONFIG_SYSTEM"]);
+  if (system === undefined) {
+    // Older Git lacks GIT_CONFIG_SYSTEM; fall back to /etc/gitconfig so caching remains enabled.
+    return ["/etc/gitconfig"];
+  }
+  return resolvedConfigOverride(cwd, system);
+}
+
+const GIT_CONFIG_ENV_KEYS = new Set([
+  "HOME",
+  "XDG_CONFIG_HOME",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_PARAMETERS",
+]);
+
+function gitConfigEnvFingerprint(): string {
+  const keys = Object.keys(process.env)
+    .filter(
+      (key) =>
+        GIT_CONFIG_ENV_KEYS.has(key) ||
+        key.startsWith("GIT_CONFIG_KEY_") ||
+        key.startsWith("GIT_CONFIG_VALUE_"),
+    )
+    .sort();
+  return JSON.stringify(keys.map((key) => [key, process.env[key]]));
+}
+
+/** Each linked checkout has its own HEAD, but shares origin, global, system, and included configs. */
+async function repositoryStamp(
+  cwd: string,
+  headPath: string,
+  includedFiles: readonly string[] = [],
+): Promise<string | undefined> {
   try {
     const dir = path.dirname(headPath);
     const common = (await gitFile(path.join(dir, "commondir")))?.trim() ?? ".";
-    const stamps = await Promise.all([
-      gitStamp(headPath),
-      gitStamp(path.resolve(dir, common, "config")),
-      gitStamp(path.join(dir, "config.worktree")),
+    const files = new Set([
+      headPath,
+      path.resolve(dir, common, "config"),
+      path.join(dir, "config.worktree"),
+      ...gitConfigEnvFiles(cwd),
+      ...includedFiles,
     ]);
-    return JSON.stringify([headPath, common, ...stamps]);
+    const ordered = [...files].sort();
+    const stamps = await Promise.all(ordered.map((file) => gitStamp(file)));
+    return JSON.stringify([headPath, common, gitConfigEnvFingerprint(), ordered, stamps]);
   } catch {
     return undefined;
   }
 }
 
-async function portableRepository(cwd: string): Promise<string | undefined> {
-  const origin = await runGit(cwd, ["remote", "get-url", "origin"]);
-  return origin === undefined ? undefined : originKey(origin);
+function resolveIncludedConfigPath(
+  cwd: string,
+  originFile: string,
+  rawPath: string,
+): string | undefined {
+  if (rawPath === "~") {
+    return path.resolve(cwd, os.homedir());
+  }
+  if (rawPath.startsWith("~/")) {
+    return path.resolve(cwd, os.homedir(), rawPath.slice(2));
+  }
+  if (rawPath.startsWith("~") || rawPath.startsWith("%(prefix)/")) {
+    // Do not guess ~username/ or %(prefix)/ expansion; treat the lookup as uncacheable instead.
+    return undefined;
+  }
+  return path.resolve(path.dirname(originFile), rawPath);
+}
+
+function parseConfigOriginFiles(cwd: string, stdout: string): string[] | undefined {
+  const files = new Set<string>();
+  const fields = stdout.split("\0");
+  for (let index = 0; index + 1 < fields.length; index += 2) {
+    const origin = fields[index] ?? "";
+    if (!origin.startsWith("file:")) {
+      continue;
+    }
+    const originFile = path.resolve(cwd, origin.slice("file:".length));
+    files.add(originFile);
+    const entry = fields[index + 1] ?? "";
+    const newline = entry.indexOf("\n");
+    const key = newline < 0 ? entry : entry.slice(0, newline);
+    const value = newline < 0 ? "" : entry.slice(newline + 1);
+    if (value === "" || !/^include(?:if\..+)?\.path$/iu.test(key)) {
+      continue;
+    }
+    const included = resolveIncludedConfigPath(cwd, originFile, value);
+    if (included === undefined) {
+      return undefined;
+    }
+    files.add(included);
+  }
+  return [...files];
+}
+
+function gitConfigFiles(cwd: string): Promise<string[] | undefined> {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      ["-C", cwd, "config", "--list", "--show-origin", "--includes", "-z"],
+      {
+        cwd: path.dirname(process.execPath),
+        encoding: "utf8",
+        env: sanitizedGitEnv(),
+        maxBuffer: GIT_CONFIG_LIST_BYTES,
+        timeout: GIT_QUERY_TIMEOUT_MS,
+      },
+      (error, stdout) => {
+        resolve(error === null ? parseConfigOriginFiles(cwd, stdout) : undefined);
+      },
+    );
+  });
+}
+
+async function portableRepository(cwd: string): Promise<{
+  readonly key: string | undefined;
+  readonly configFiles: string[] | undefined;
+}> {
+  const [origin, configFiles, systemConfig] = await Promise.all([
+    runGit(cwd, ["remote", "get-url", "origin"]),
+    gitConfigFiles(cwd),
+    gitSystemConfigFile(cwd),
+  ]);
+  return {
+    key: origin === undefined ? undefined : originKey(origin),
+    configFiles:
+      configFiles === undefined ? undefined : [...new Set([...configFiles, ...systemConfig])],
+  };
 }
 
 /** Keep one checkout per session. Git still resolves includes, URL rewrites and unusual layouts. */
 export class RepositoryIdentity {
-  private cached: { stamp: string; key: Promise<string | undefined> } | undefined;
+  private cached:
+    | {
+        stamp: string;
+        configFiles: readonly string[];
+        key: Promise<string | undefined>;
+      }
+    | undefined;
+
+  private clearIfCurrent(key: Promise<string | undefined>): void {
+    if (this.cached?.key === key) {
+      this.cached = undefined;
+    }
+  }
+
+  private async resolveAndCache(
+    cwd: string,
+    target: {
+      readonly headPath: string;
+      readonly preStamp: string;
+      readonly previousFiles: readonly string[];
+    },
+    pending: Promise<{
+      readonly key: string | undefined;
+      readonly configFiles: string[] | undefined;
+    }>,
+  ): Promise<{
+    readonly key: string | undefined;
+    readonly stamp?: string;
+    readonly configFiles?: readonly string[];
+  }> {
+    const result = await pending;
+    const postPrevStamp = await repositoryStamp(cwd, target.headPath, target.previousFiles);
+    if (
+      postPrevStamp !== target.preStamp ||
+      result.key === undefined ||
+      result.configFiles === undefined
+    ) {
+      return { key: result.key };
+    }
+    const previousSet = new Set(target.previousFiles);
+    if (result.configFiles.some((file) => !previousSet.has(file))) {
+      // Re-read origin once under the full config set so an edit during discovery cannot stick.
+      const fullStamp = await repositoryStamp(cwd, target.headPath, result.configFiles);
+      const verified = await portableRepository(cwd);
+      const afterStamp =
+        verified.configFiles === undefined
+          ? undefined
+          : await repositoryStamp(cwd, target.headPath, verified.configFiles);
+      if (
+        fullStamp !== undefined &&
+        verified.configFiles !== undefined &&
+        afterStamp === fullStamp &&
+        verified.key !== undefined
+      ) {
+        return { key: verified.key, stamp: afterStamp, configFiles: verified.configFiles };
+      }
+      return { key: verified.key };
+    }
+    return { key: result.key, stamp: postPrevStamp, configFiles: target.previousFiles };
+  }
+
+  private hit(stamp: string | undefined): Promise<string | undefined> | undefined {
+    return this.cached !== undefined && this.cached.stamp === stamp ? this.cached.key : undefined;
+  }
+
+  private commitResolution(
+    key: Promise<string | undefined>,
+    settled: {
+      readonly key: string | undefined;
+      readonly stamp?: string;
+      readonly configFiles?: readonly string[];
+    },
+  ): string | undefined {
+    if (this.cached?.key === key) {
+      this.cached =
+        settled.stamp !== undefined && settled.configFiles !== undefined
+          ? { stamp: settled.stamp, configFiles: settled.configFiles, key }
+          : undefined;
+    }
+    return settled.key;
+  }
 
   async lookup(cwd: string): Promise<string | undefined> {
     const head = await readNativeGitHeadSnapshot(cwd);
     if (head?.headPath === null) {
       return undefined;
     }
-    const stamp = head === null ? undefined : await repositoryStamp(head.headPath);
-    if (this.cached !== undefined && this.cached.stamp === stamp) {
-      return this.cached.key;
+    const previousFiles = this.cached?.configFiles ?? [];
+    const stamp =
+      head === null ? undefined : await repositoryStamp(cwd, head.headPath, previousFiles);
+    const cached = this.hit(stamp);
+    if (cached !== undefined) {
+      return cached;
     }
-    const key = portableRepository(cwd);
-    if (stamp !== undefined) {
-      this.cached = { stamp, key };
+    const pending = portableRepository(cwd);
+    if (head === null || stamp === undefined) {
+      return (await pending).key;
     }
-    let result: string | undefined;
+    // Share only the verified resolution promise so concurrent callers never receive a raw stale origin.
+    const resolution = this.resolveAndCache(
+      cwd,
+      { headPath: head.headPath, preStamp: stamp, previousFiles },
+      pending,
+    );
+    const key = resolution.then((entry) => entry.key);
+    void key.catch(() => undefined);
+    this.cached = { stamp, configFiles: previousFiles, key };
     try {
-      result = await key;
-      return result;
-    } finally {
-      if (result === undefined && this.cached?.key === key) {
-        this.cached = undefined;
-      }
+      return this.commitResolution(key, await resolution);
+    } catch (error) {
+      this.clearIfCurrent(key);
+      throw error;
     }
   }
 }
