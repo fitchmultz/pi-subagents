@@ -259,6 +259,22 @@ function repositoryStampContains(base: RepositoryStampParts, full: RepositorySta
   return base.files.every((file, index) => fullStamps.get(file) === base.stamps[index]);
 }
 
+function repositoryStampSubset(
+  parts: RepositoryStampParts,
+  files: readonly string[],
+): RepositoryStampParts {
+  const wanted = new Set([...files, parts.headPath]);
+  const selected = parts.files.flatMap((file, index) => {
+    const stamp = parts.stamps[index];
+    return wanted.has(file) && stamp !== undefined ? [{ path: file, stamp }] : [];
+  });
+  return {
+    ...parts,
+    files: selected.map((entry) => entry.path),
+    stamps: selected.map((entry) => entry.stamp),
+  };
+}
+
 function allFilesCovered(
   covered: readonly string[],
   discovered: readonly string[] | undefined,
@@ -366,6 +382,7 @@ interface ConfigResolution {
 
 interface BaseConfigState {
   readonly files: readonly string[];
+  readonly currentFiles: readonly string[];
   readonly preStamp: RepositoryStampParts;
 }
 
@@ -429,9 +446,10 @@ export class RepositoryIdentity {
     if (systemConfig === undefined || globalConfig === undefined || baseConfigFiles === undefined) {
       return undefined;
     }
-    const files = uniqueFiles(baseConfigFiles, systemConfig, globalConfig, target.previousFiles);
+    const currentFiles = uniqueFiles(baseConfigFiles, systemConfig, globalConfig);
+    const files = uniqueFiles(currentFiles, target.previousFiles);
     const preStamp = await repositoryStampParts(target.headPath, files);
-    return preStamp === undefined ? undefined : { files, preStamp };
+    return preStamp === undefined ? undefined : { files, currentFiles, preStamp };
   }
 
   private async verifyNestedConfig(
@@ -452,16 +470,19 @@ export class RepositoryIdentity {
     const fullPostStamp = await repositoryStampParts(headPath, fullFiles);
     if (
       verifiedKey === undefined ||
+      verifiedFiles === undefined ||
       fullPostStamp === undefined ||
       !allFilesCovered(fullFiles, verifiedFiles) ||
       !verifiedStampsMatch(base.preStamp, fullPreStamp, fullPostStamp)
     ) {
       return { key: verifiedKey ?? discovered.key };
     }
+    const currentFiles = uniqueFiles(base.currentFiles, verifiedFiles);
+    const currentStamp = repositoryStampSubset(fullPostStamp, currentFiles);
     return {
       key: verifiedKey,
-      stamp: serializeRepositoryStamp(fullPostStamp),
-      configFiles: fullFiles,
+      stamp: serializeRepositoryStamp(currentStamp),
+      configFiles: currentFiles,
     };
   }
 
@@ -482,7 +503,9 @@ export class RepositoryIdentity {
       return { key };
     }
     if (allFilesCovered(base.files, discoveredFiles)) {
-      return { key, stamp: serializeRepositoryStamp(basePostStamp), configFiles: base.files };
+      const currentFiles = uniqueFiles(base.currentFiles, discoveredFiles);
+      const currentStamp = repositoryStampSubset(basePostStamp, currentFiles);
+      return { key, stamp: serializeRepositoryStamp(currentStamp), configFiles: currentFiles };
     }
     return await this.verifyNestedConfig(cwd, target.headPath, base, {
       files: discoveredFiles,

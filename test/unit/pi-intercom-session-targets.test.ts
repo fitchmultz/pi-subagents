@@ -694,6 +694,44 @@ exec ${JSON.stringify(realGit)} "$@"
   }
 });
 
+nodeTest("removed includes do not remain in cached dependency files", async (t) => {
+  if (!gitConfigVarSupported("GIT_CONFIG_GLOBAL") || !gitConfigVarSupported("GIT_CONFIG_SYSTEM")) {
+    t.skip("host Git lacks GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM");
+    return;
+  }
+  const { root, repo, unrelated } = gitVarFixture(t);
+  const includeFile = path.join(root, "removed.gitconfig");
+  writeFileSync(
+    includeFile,
+    '[url "https://example.dev/removed-one/"]\n  insteadOf = https://example.com/team/\n',
+  );
+  execFileSync("git", ["-C", repo, "config", "--local", "include.path", includeFile], {
+    stdio: "ignore",
+  });
+  const identity = new RepositoryIdentity();
+  const included = await identity.lookup(repo);
+  assert.ok(included !== undefined);
+  execFileSync("git", ["-C", repo, "config", "--local", "--unset", "include.path"], {
+    stdio: "ignore",
+  });
+  const withoutInclude = await identity.lookup(repo);
+  assert.ok(withoutInclude !== undefined && withoutInclude !== included);
+  writeFileSync(
+    includeFile,
+    '[url "https://example.dev/removed-two/"]\n  insteadOf = https://example.com/team/\n',
+  );
+  const restorePath = setTestEnv({ PATH: unrelated });
+  try {
+    assert.equal(
+      await identity.lookup(repo),
+      withoutInclude,
+      "removed includes must not remain in cached dependency files",
+    );
+  } finally {
+    restorePath();
+  }
+});
+
 nodeTest("path verification rediscovers nested repositories under an unchanged cwd", async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-tracked-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
