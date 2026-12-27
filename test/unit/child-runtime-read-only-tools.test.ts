@@ -1,9 +1,9 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
-import * as fs from "node:fs";
+import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { findPackageJSON } from "node:module";
+import { findPackageJSON, syncBuiltinESMExports } from "node:module";
 import { test as nodeTest, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -272,6 +272,73 @@ nodeTest(
       assert.equal(turns[1]?.includes(tool), true, `turn 2 (promoted) must restore ${tool}`);
       assert.equal(turns[2]?.includes(tool), false, `turn 3 (demoted) must omit ${tool}`);
       assert.equal(turns[3]?.includes(tool), true, `turn 4 (re-promoted) must restore ${tool}`);
+    }
+  },
+);
+
+nodeTest(
+  "repeated writable turns skip marker reads and removal until suppression occurs",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ro-tools-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const marker = path.join(root, SUPPRESSED_FILE);
+    const readSpy = t.mock.method(fs, "openSync");
+    const rmSpy = t.mock.method(fs, "rmSync");
+    syncBuiltinESMExports();
+    const markerCalls = (calls: readonly { readonly arguments: readonly unknown[] }[]) =>
+      calls.filter((call) => String(call.arguments[0]) === marker).length;
+    try {
+      const child = await openChild(t, { readOnly: false, root });
+      assert.equal(
+        markerCalls(readSpy.mock.calls),
+        1,
+        "initial writable reconciliation reads marker once",
+      );
+      assert.equal(markerCalls(rmSpy.mock.calls), 0, "missing marker is not removed");
+
+      await child.session.prompt("turn 1 writable");
+      await child.session.prompt("turn 2 writable");
+      assert.equal(markerCalls(readSpy.mock.calls), 1, "ordinary writable turns skip marker reads");
+      assert.equal(
+        markerCalls(rmSpy.mock.calls),
+        0,
+        "ordinary writable turns skip marker removals",
+      );
+
+      child.setReadOnly(true);
+      await child.session.prompt("turn 3 read-only");
+      assert.equal(fs.existsSync(marker), true);
+      const readsBeforePromotion = markerCalls(readSpy.mock.calls);
+      const removalsBeforePromotion = markerCalls(rmSpy.mock.calls);
+      child.setReadOnly(false);
+      await child.session.prompt("turn 4 promoted writable");
+      assert.equal(
+        markerCalls(readSpy.mock.calls),
+        readsBeforePromotion + 1,
+        "promotion reads the marker once",
+      );
+      assert.equal(
+        markerCalls(rmSpy.mock.calls),
+        removalsBeforePromotion + 1,
+        "promotion removes the existing marker once",
+      );
+      assert.equal(fs.existsSync(marker), false);
+
+      await child.session.prompt("turn 5 writable after restoration");
+      assert.equal(
+        markerCalls(readSpy.mock.calls),
+        readsBeforePromotion + 1,
+        "writable turns after restoration skip marker reads",
+      );
+      assert.equal(
+        markerCalls(rmSpy.mock.calls),
+        removalsBeforePromotion + 1,
+        "writable turns after restoration skip marker removals",
+      );
+    } finally {
+      readSpy.mock.restore();
+      rmSpy.mock.restore();
+      syncBuiltinESMExports();
     }
   },
 );

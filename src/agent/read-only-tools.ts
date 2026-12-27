@@ -36,6 +36,7 @@ export interface ReadOnlySuppressionState {
   readonly exposures: Map<Extension, Map<string, SavedReadOnlyTool>>;
   readonly nativeActive: Map<string, ReadOnlyActivity>;
   readonly nativeShadows: Map<Extension, Set<string>>;
+  restorePending: boolean;
 }
 
 export interface ReadOnlyMetadata {
@@ -62,7 +63,12 @@ type ToolJournal = {
 };
 
 export function createReadOnlyState(): ReadOnlySuppressionState {
-  return { exposures: new Map(), nativeActive: new Map(), nativeShadows: new Map() };
+  return {
+    exposures: new Map(),
+    nativeActive: new Map(),
+    nativeShadows: new Map(),
+    restorePending: true,
+  };
 }
 
 function configuredToolExposure(
@@ -717,17 +723,18 @@ export function finishReadOnlyRestore(
   },
   result: ReadOnlyReconciliation,
 ): void {
-  const { toActivate, toDeactivate } = mergePersistedTools(
-    readReadOnlyMetadata(target.directory),
-    target.settings,
-    result,
-  );
+  const { directory, settings, state } = target;
+  const persisted = readReadOnlyMetadata(directory);
+  const { toActivate, toDeactivate } = mergePersistedTools(persisted, settings, result);
   if (result.changed || toActivate.size > 0 || toDeactivate.size > 0) {
-    syncRestoredReadOnlyTools(pi, extensions, target.settings, { toActivate, toDeactivate });
+    syncRestoredReadOnlyTools(pi, extensions, settings, { toActivate, toDeactivate });
   }
   // Clear restoration state and delete metadata only after applying restored tools succeeds.
-  target.state.exposures.clear();
-  target.state.nativeActive.clear();
-  target.state.nativeShadows.clear();
-  fs.rmSync(suppressedToolsPath(target.directory), { force: true });
+  state.exposures.clear();
+  state.nativeActive.clear();
+  state.nativeShadows.clear();
+  if (persisted.exists) {
+    fs.rmSync(suppressedToolsPath(directory), { force: true });
+  }
+  state.restorePending = false;
 }

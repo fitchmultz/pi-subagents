@@ -665,6 +665,9 @@ export function childRuntime(
       return { activeNames: live, persisted };
     };
     const applyReadOnly = (hide: boolean, refresh: (() => void) | undefined) => {
+      if (hide) {
+        readOnlyState.restorePending = true;
+      }
       const { activeNames, persisted } = effectiveReadOnlyActive(refresh, hide);
       const readOnlyResult = reconcileReadOnlyTools(
         loadedExtensions.extensions,
@@ -705,7 +708,7 @@ export function childRuntime(
         }
         return;
       }
-      if (active.context !== "fork") {
+      if (active.context !== "fork" && readOnlyState.restorePending) {
         finishReadOnlyRestore(
           guardedTools.api,
           loadedExtensions.extensions,
