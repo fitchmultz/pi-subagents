@@ -119,8 +119,9 @@ function isMalformedVerdictLiteral(
   keyPosition: boolean,
 ): boolean {
   const next = skipWhitespace(text, end);
+  const after = text.charAt(next);
   return (
-    (keyPosition || text.charAt(next) === ":" || next === text.length) &&
+    (keyPosition || after === ":" || after === "}" || next === text.length) &&
     isVerdictKeyLiteral(text.slice(start, end))
   );
 }
@@ -132,8 +133,9 @@ function isMalformedSingleVerdictLiteral(
   keyPosition: boolean,
 ): boolean {
   const next = skipWhitespace(text, end);
+  const after = text.charAt(next);
   return (
-    (keyPosition || text.charAt(next) === ":" || next === text.length) &&
+    (keyPosition || after === ":" || after === "}" || next === text.length) &&
     isVerdictKey(text.slice(start + 1, end - 1))
   );
 }
