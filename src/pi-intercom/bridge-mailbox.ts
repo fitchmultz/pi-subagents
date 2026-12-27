@@ -349,13 +349,23 @@ export class Mailbox {
       } finally {
         // A bad row does not undo the already decoded prefix.
         if (skipped.length > 0) {
-          this.transaction(() => {
-            for (const id of skipped) {
-              this.retireNotification(id);
-            }
-          });
+          this.retireSkipped(skipped);
         }
       }
+    }
+  }
+  private retireSkipped(ids: readonly string[]): void {
+    const retire = () => {
+      for (const id of ids) {
+        this.retireNotification(id);
+      }
+    };
+    try {
+      this.transaction(retire);
+    } catch (error) {
+      // Replay in order after rollback so a failed write preserves the valid prefix.
+      retire();
+      throw error;
     }
   }
   rejectUnclassified(id: string): boolean {

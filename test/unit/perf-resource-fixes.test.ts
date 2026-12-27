@@ -220,6 +220,30 @@ nodeDescribe("performance and resource-utilization fixes", () => {
     assert.equal(mailbox.page(0, 36).messages.length, 36, "retiring wake intent does not ACK mail");
   });
 
+  nodeIt("wake retirement preserves progress up to a failing write in the batch", (t) => {
+    const stateDir = makeTempDir(t, "ps-wake-write-");
+    fs.chmodSync(stateDir, 0o700);
+    const lease = new MailboxPool(stateDir).acquire("AA".repeat(32), true);
+    t.after(() => lease.release());
+    const { mailbox } = lease;
+    const from = { id: "pi-sender", name: "sender", cwd: "/tmp", model: "test" };
+    for (const id of ["first", "blocked", "last"]) {
+      const message = { id, timestamp: Date.now(), content: { text: "note" } };
+      assert.equal(mailbox.add({ from, message }), "stored");
+    }
+    const file = fs.readdirSync(stateDir).find((name) => name.endsWith(".sqlite"));
+    assert.ok(file !== undefined);
+    using db = new DatabaseSync(path.join(stateDir, file));
+    db.exec(`CREATE TRIGGER fail_retirement BEFORE UPDATE OF notified ON mailbox
+      WHEN OLD.id='blocked' BEGIN SELECT RAISE(ABORT, 'blocked'); END`);
+    assert.throws(() => mailbox.nextNotification(() => false), /storage operation failed/);
+    assert.deepEqual(
+      mailbox.pendingNotifications().messages.map((row) => row.message.id),
+      ["blocked", "last"],
+    );
+    assert.equal(mailbox.page(0, 3).messages.length, 3);
+  });
+
   nodeIt("MailboxPool shares one SQLite Mailbox per fingerprint and ref-counts close", (t) => {
     const stateDir = makeTempDir(t, "ps-mailbox-pool-");
     fs.chmodSync(stateDir, 0o700);
