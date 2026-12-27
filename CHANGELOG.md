@@ -2,7 +2,25 @@
 
 ## [Unreleased]
 
+## 0.52.193 - 2026-12-27
+
+<!-- npm-release:unreleased:start -->
+
 - Check the live Intercom broker and macOS bridge against the installed Git build with `node dist/pi-intercom/activate.js --check --json`. Omit `--check` to activate the build. (PIF-450)
+
+<!-- npm-release:unreleased:end -->
+
+- Start the longest unit test file first so it gets the full suite budget (PIF-449) (#687) ([473c8ea](https://github.com/fitchmultz/pi-subagents/commit/473c8ea00abc5478d01dc8f12f76f031e2fa5b21))
+
+### What's Changed
+
+- Start the longest unit test file first so it gets the full suite budget (PIF-449) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/687
+- Check and activate installed Intercom builds and batch npm versions daily (PIF-450) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/688
+- fix: harden hub/broker/standby lifetimes, agy trust boundaries, dead modules, and baseline config (PIF-454) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/689
+- feat: de-thrash multi-subagent observation, scale /agents, add /peers overlay, fix Overseer JSON & Git cache (PIF-455) by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/690
+- Reduce swarm launch blocking, repeat inventory reads and Intercom backlog cost by @fitchmultz in https://github.com/fitchmultz/pi-subagents/pull/691
+
+**Full Changelog**: https://github.com/fitchmultz/pi-subagents/compare/v0.52.192...v0.52.193
 
 ## 0.52.192 - 2026-12-26
 
