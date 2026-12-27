@@ -442,7 +442,7 @@ function setTestEnv(values: Record<string, string | undefined>): () => void {
 }
 
 nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async (t) => {
-  const { root, repo } = gitVarFixture(t);
+  const { root, repo, unrelated } = gitVarFixture(t);
   const globalHome = path.join(root, "global-home");
   const xdgConfigHome = path.join(root, "xdg-config-home");
   const xdgGitConfig = path.join(xdgConfigHome, "git", "config");
@@ -460,6 +460,16 @@ nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async
     const identity = new RepositoryIdentity();
     const before = await identity.lookup(repo);
     assert.ok(before !== undefined);
+    const restorePath = setTestEnv({ PATH: unrelated });
+    try {
+      assert.equal(
+        await identity.lookup(repo),
+        before,
+        "warm lookup with both global configs avoids git",
+      );
+    } finally {
+      restorePath();
+    }
     writeFileSync(
       homeGitConfig,
       '[url "https://example.test/home-rewrite/"]\n  insteadOf = https://example.com/team/\n',
