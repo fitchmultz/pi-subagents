@@ -478,6 +478,12 @@ function inventoryLaunch(launch: Launch): Launch {
   };
 }
 
+/** Retains Overseer config while dropping multi-megabyte prompt and owner transcripts. */
+export function notificationLaunch(launch: Launch): Launch {
+  const compact = inventoryLaunch(launch);
+  return launch.overseer === undefined ? compact : { ...compact, overseer: launch.overseer };
+}
+
 function inventoryResult(result: Result | undefined): Result | undefined {
   if (!result) {
     return;

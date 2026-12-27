@@ -52,6 +52,7 @@ import { EscalationPause, type EscalationAnswer, type SteerCommand } from "./ove
 import { isJudgeDisabled, ReviewerMemory, type LiveSkepticOutcome } from "./overseer-skeptic.ts";
 import { activeOverseer, overseerUsageRecorder, readLiveOverseerContext } from "./overseer.ts";
 import { notifyInventory } from "./inventory-events.ts";
+import { clearNoteHints, flushNoteHints, queueNoteHint } from "./notification-scan-cache.ts";
 import { read, runDirectory, write } from "./storage.ts";
 
 const LOCAL_CI = /\b(?:npm|pnpm|yarn|make)\b[\s\S]*\bci\b/u;
@@ -152,6 +153,18 @@ function appendOverseerNote(base: string, note: OverseerNote): void {
   const file = path.join(runDirectory(base, note.runId), "overseer-notes.json");
   const next: OverseerNotes = { version: 1, notes: [...readOverseerNotes(base, note.runId), note] };
   write(file, next);
+  queueNoteHint(base, note.runId);
+  if (!flushNoteHints(base) && !flushNoteHints(base)) {
+    // Advance base mtime without allocating disk blocks or unlinking the shared event log,
+    // so the owner's scanner reconciles without dropping other writers' events.
+    try {
+      const now = new Date();
+      fs.utimesSync(base, now, now);
+      clearNoteHints(base);
+    } catch {
+      // Keep the runId queued in pendingNoteHints for retry on shutdown.
+    }
+  }
   notifyInventory(base, note.runId);
 }
 
@@ -768,7 +781,10 @@ export class OverseerSentinel {
   }
 
   attach(pi: ExtensionAPI): void {
-    pi.on("session_shutdown", () => this.reviews.cancel());
+    pi.on("session_shutdown", () => {
+      flushNoteHints(this.options.base);
+      this.reviews.cancel();
+    });
     onJobCompletion(pi, (ids) => this.state?.worktrees.completed(ids));
     pi.on("tool_call", async (event, ctx) => {
       if (this.options.activeRunBaseline() === undefined || !mutates(event.toolName, event.input)) {
