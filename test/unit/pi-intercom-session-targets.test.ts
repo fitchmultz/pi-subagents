@@ -78,6 +78,7 @@ nodeTest("resolveSessionTarget accepts an exact short name that only overlaps it
 
 nodeTest("resolveSessionProjectId matches a repository and linked worktree", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-project-"));
+  const initialPath = process.env.PATH;
   try {
     const repo = path.join(root, "repo");
     const branchWorktree = path.join(root, "branch-worktree");
@@ -153,20 +154,28 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
     assert.equal(nonGitContext.gitRepo, undefined);
     assert.equal(nonGitContext.gitBranch, undefined);
 
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const warmShimDir = path.join(root, "git-warm-shim");
+    const warmFail = path.join(root, "git-warm-fail");
+    mkdirSync(warmShimDir);
+    writeFileSync(
+      path.join(warmShimDir, "git"),
+      `#!/bin/sh
+if [ -e ${JSON.stringify(warmFail)} ]; then exit 1; fi
+exec ${JSON.stringify(realGit)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    process.env.PATH = warmShimDir;
     const identity = new RepositoryIdentity();
     const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args]);
     git("remote", "add", "origin", "https://example.com/team/one.git");
     const withoutGit = async () => {
-      const previous = process.env.PATH;
+      writeFileSync(warmFail, "");
       try {
-        process.env.PATH = unrelated;
         return await identity.lookup(branchWorktree);
       } finally {
-        if (previous === undefined) {
-          delete process.env.PATH;
-        } else {
-          process.env.PATH = previous;
-        }
+        rmSync(warmFail, { force: true });
       }
     };
     assert.equal(await withoutGit(), undefined, "initial lookup fails without git");
@@ -221,14 +230,15 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
     }
 
     // Creating the resolved system gitconfig from `git var GIT_CONFIG_SYSTEM` invalidates cached identity.
-    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
     const shimDir = path.join(root, "git-shim");
     const systemConfig = path.join(root, "system.gitconfig");
+    const systemFail = path.join(root, "git-system-fail");
     mkdirSync(shimDir);
     const shimPath = path.join(shimDir, "git");
     writeFileSync(
       shimPath,
       `#!/bin/sh
+if [ -e ${JSON.stringify(systemFail)} ]; then exit 1; fi
 if [ "$3" = "var" ] && [ "$4" = "GIT_CONFIG_SYSTEM" ]; then
   printf '%s\\n' ${JSON.stringify(systemConfig)}
   exit 0
@@ -237,7 +247,6 @@ GIT_CONFIG_SYSTEM=${JSON.stringify(systemConfig)} exec ${JSON.stringify(realGit)
 `,
       { mode: 0o755 },
     );
-    const previousPath = process.env.PATH;
     const previousSystem = process.env.GIT_CONFIG_SYSTEM;
     const previousNoSystem = process.env.GIT_CONFIG_NOSYSTEM;
     const systemIdentity = new RepositoryIdentity();
@@ -247,23 +256,30 @@ GIT_CONFIG_SYSTEM=${JSON.stringify(systemConfig)} exec ${JSON.stringify(realGit)
       process.env.PATH = shimDir;
       const beforeSystem = await systemIdentity.lookup(branchWorktree);
       assert.equal(beforeSystem, changed);
-      process.env.PATH = unrelated;
-      assert.equal(
-        await systemIdentity.lookup(branchWorktree),
-        beforeSystem,
-        "warm lookup with missing resolved system gitconfig avoids git",
-      );
+      writeFileSync(systemFail, "");
+      try {
+        assert.equal(
+          await systemIdentity.lookup(branchWorktree),
+          beforeSystem,
+          "warm lookup with missing resolved system gitconfig avoids git",
+        );
+      } finally {
+        rmSync(systemFail, { force: true });
+      }
       writeFileSync(
         systemConfig,
         '[url "https://example.edu/system-rewrite/"]\n  insteadOf = https://example.com/team/\n',
       );
-      process.env.PATH = unrelated;
-      assert.equal(
-        await systemIdentity.lookup(branchWorktree),
-        undefined,
-        "creating the first resolved system gitconfig must invalidate cached RepositoryIdentity",
-      );
-      process.env.PATH = shimDir;
+      writeFileSync(systemFail, "");
+      try {
+        assert.equal(
+          await systemIdentity.lookup(branchWorktree),
+          undefined,
+          "creating the first resolved system gitconfig must invalidate cached RepositoryIdentity",
+        );
+      } finally {
+        rmSync(systemFail, { force: true });
+      }
       const afterSystem = await systemIdentity.lookup(branchWorktree);
       assert.ok(
         afterSystem !== undefined && afterSystem !== beforeSystem,
@@ -272,10 +288,12 @@ GIT_CONFIG_SYSTEM=${JSON.stringify(systemConfig)} exec ${JSON.stringify(realGit)
 
       // A failed `git var GIT_CONFIG_SYSTEM` must not guess /etc/gitconfig and must keep lookups uncached.
       const fallbackShimDir = path.join(root, "git-shim-old");
+      const fallbackFail = path.join(root, "git-fallback-fail");
       mkdirSync(fallbackShimDir);
       writeFileSync(
         path.join(fallbackShimDir, "git"),
         `#!/bin/sh
+if [ -e ${JSON.stringify(fallbackFail)} ]; then exit 1; fi
 if [ "$3" = "var" ] && [ "$4" = "GIT_CONFIG_SYSTEM" ]; then
   exit 1
 fi
@@ -287,18 +305,18 @@ exec ${JSON.stringify(realGit)} "$@"
       process.env.PATH = fallbackShimDir;
       const beforeFallback = await fallbackIdentity.lookup(branchWorktree);
       assert.equal(beforeFallback, changed);
-      process.env.PATH = unrelated;
-      assert.equal(
-        await fallbackIdentity.lookup(branchWorktree),
-        undefined,
-        "failed git var GIT_CONFIG_SYSTEM must leave discovery uncacheable",
-      );
-    } finally {
-      if (previousPath === undefined) {
-        delete process.env.PATH;
-      } else {
-        process.env.PATH = previousPath;
+      writeFileSync(fallbackFail, "");
+      try {
+        assert.equal(
+          await fallbackIdentity.lookup(branchWorktree),
+          undefined,
+          "failed git var GIT_CONFIG_SYSTEM must leave discovery uncacheable",
+        );
+      } finally {
+        rmSync(fallbackFail, { force: true });
       }
+    } finally {
+      process.env.PATH = warmShimDir;
       if (previousSystem === undefined) {
         delete process.env.GIT_CONFIG_SYSTEM;
       } else {
@@ -381,6 +399,7 @@ exec ${JSON.stringify(realGit)} "$@"
       }
     }
   } finally {
+    restoreEnvValue("PATH", initialPath);
     rmSync(root, { recursive: true, force: true });
   }
 });
@@ -432,13 +451,43 @@ function setTestEnv(values: Record<string, string | undefined>): () => void {
   }
   return () => {
     for (const [key, value] of previous) {
-      if (value === undefined) {
-        delete process.env[key];
-      } else {
-        process.env[key] = value;
-      }
+      restoreEnvValue(key, value);
     }
   };
+}
+
+function restoreEnvValue(key: string, value: string | undefined): void {
+  if (value === undefined) {
+    delete process.env[key];
+  } else {
+    process.env[key] = value;
+  }
+}
+
+function countingGitShim(
+  root: string,
+  name: string,
+  realGit: string,
+): { readonly dir: string; readonly calls: () => number } {
+  const dir = path.join(root, name);
+  const log = path.join(root, `${name}.log`);
+  mkdirSync(dir);
+  writeFileSync(
+    path.join(dir, "git"),
+    `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(log)}
+exec ${JSON.stringify(realGit)} "$@"
+`,
+    { mode: 0o755 },
+  );
+  const calls = () =>
+    existsSync(log)
+      ? readFileSync(log, "utf8")
+          .trim()
+          .split("\n")
+          .filter((line) => line.length > 0).length
+      : 0;
+  return { dir, calls };
 }
 
 function gitConfigVarSupported(name: "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM"): boolean {
@@ -450,9 +499,27 @@ function gitConfigVarSupported(name: "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM"):
 }
 
 nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async (t) => {
-  const { root, repo, unrelated } = gitVarFixture(t);
+  const { root, repo, realGit } = gitVarFixture(t);
   const configVarsSupported =
     gitConfigVarSupported("GIT_CONFIG_GLOBAL") && gitConfigVarSupported("GIT_CONFIG_SYSTEM");
+  const shimDir = path.join(root, "git-xdg-shim");
+  const log = path.join(root, "git-xdg.log");
+  mkdirSync(shimDir);
+  writeFileSync(
+    path.join(shimDir, "git"),
+    `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(log)}
+exec ${JSON.stringify(realGit)} "$@"
+`,
+    { mode: 0o755 },
+  );
+  const callCount = () =>
+    existsSync(log)
+      ? readFileSync(log, "utf8")
+          .trim()
+          .split("\n")
+          .filter((line) => line.length > 0).length
+      : 0;
   const globalHome = path.join(root, "global-home");
   const xdgConfigHome = path.join(root, "xdg-config-home");
   const xdgGitConfig = path.join(xdgConfigHome, "git", "config");
@@ -462,6 +529,7 @@ nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async
   writeFileSync(xdgGitConfig, "");
   writeFileSync(homeGitConfig, "");
   const restoreEnv = setTestEnv({
+    PATH: shimDir,
     HOME: globalHome,
     XDG_CONFIG_HOME: xdgConfigHome,
     GIT_CONFIG_GLOBAL: undefined,
@@ -471,16 +539,13 @@ nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async
     const before = await identity.lookup(repo);
     assert.ok(before !== undefined);
     if (configVarsSupported) {
-      const restorePath = setTestEnv({ PATH: unrelated });
-      try {
-        assert.equal(
-          await identity.lookup(repo),
-          before,
-          "warm lookup with both global configs avoids git",
-        );
-      } finally {
-        restorePath();
-      }
+      const callsBefore = callCount();
+      assert.equal(
+        await identity.lookup(repo),
+        before,
+        "warm lookup with both global configs avoids git",
+      );
+      assert.equal(callCount(), callsBefore, "warm lookup with both global configs invokes no Git");
     }
     writeFileSync(
       homeGitConfig,
@@ -506,12 +571,14 @@ nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async
 });
 
 nodeTest("failed git var GIT_CONFIG_GLOBAL leaves discovery uncacheable", async (t) => {
-  const { root, repo, unrelated, realGit } = gitVarFixture(t);
+  const { root, repo, realGit } = gitVarFixture(t);
   const shimDir = path.join(root, "git-shim-global");
+  const fail = path.join(root, "git-global-fail");
   mkdirSync(shimDir);
   writeFileSync(
     path.join(shimDir, "git"),
     `#!/bin/sh
+if [ -e ${JSON.stringify(fail)} ]; then exit 1; fi
 if [ "$3" = "var" ] && [ "$4" = "GIT_CONFIG_GLOBAL" ]; then
   exit 1
 fi
@@ -523,22 +590,37 @@ exec ${JSON.stringify(realGit)} "$@"
   try {
     const identity = new RepositoryIdentity();
     assert.ok((await identity.lookup(repo)) !== undefined);
-    process.env.PATH = unrelated;
-    assert.equal(
-      await identity.lookup(repo),
-      undefined,
-      "failed git var GIT_CONFIG_GLOBAL must leave discovery uncacheable",
-    );
+    writeFileSync(fail, "");
+    try {
+      assert.equal(
+        await identity.lookup(repo),
+        undefined,
+        "failed git var GIT_CONFIG_GLOBAL must leave discovery uncacheable",
+      );
+    } finally {
+      rmSync(fail, { force: true });
+    }
   } finally {
     restoreEnv();
   }
 });
 
 nodeTest("GIT_CONFIG_NOSYSTEM preserves warm caching without git var", async (t) => {
-  const { repo, unrelated } = gitVarFixture(t);
+  const { root, repo, realGit } = gitVarFixture(t);
   const globalConfigVarSupported = gitConfigVarSupported("GIT_CONFIG_GLOBAL");
+  const shimDir = path.join(root, "git-nosystem-shim");
+  const log = path.join(root, "git-nosystem.log");
+  mkdirSync(shimDir);
+  writeFileSync(
+    path.join(shimDir, "git"),
+    `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(log)}
+exec ${JSON.stringify(realGit)} "$@"
+`,
+    { mode: 0o755 },
+  );
   const restoreEnv = setTestEnv({
-    PATH: process.env.PATH,
+    PATH: shimDir,
     GIT_CONFIG_SYSTEM: undefined,
     GIT_CONFIG_NOSYSTEM: "1",
   });
@@ -547,11 +629,22 @@ nodeTest("GIT_CONFIG_NOSYSTEM preserves warm caching without git var", async (t)
     const key = await identity.lookup(repo);
     assert.ok(key !== undefined);
     if (globalConfigVarSupported) {
-      process.env.PATH = unrelated;
+      const callsBefore = readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line.length > 0).length;
       assert.equal(
         await identity.lookup(repo),
         key,
         "GIT_CONFIG_NOSYSTEM must preserve warm caching",
+      );
+      assert.equal(
+        readFileSync(log, "utf8")
+          .trim()
+          .split("\n")
+          .filter((line) => line.length > 0).length,
+        callsBefore,
+        "warm GIT_CONFIG_NOSYSTEM lookup invokes no Git commands",
       );
     }
   } finally {
@@ -639,7 +732,8 @@ nodeTest("switching PATH invalidates cached git var config paths", async (t) => 
     t.skip("host Git lacks GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM");
     return;
   }
-  const { root, repo, unrelated, realGit } = gitVarFixture(t);
+  const { root, repo, realGit } = gitVarFixture(t);
+  const log = path.join(root, "git-path.log");
   const systemA = path.join(root, "system-a.gitconfig");
   const systemB = path.join(root, "system-b.gitconfig");
   writeFileSync(systemA, "");
@@ -647,12 +741,13 @@ nodeTest("switching PATH invalidates cached git var config paths", async (t) => 
     systemB,
     '[url "https://example.dev/second-git/"]\n  insteadOf = https://example.com/team/\n',
   );
-  const makeGitShim = (name: string, systemConfig: string): string => {
+  const makeGitShim = (name: string, tag: string, systemConfig: string): string => {
     const dir = path.join(root, name);
     mkdirSync(dir);
     writeFileSync(
       path.join(dir, "git"),
       `#!/bin/sh
+printf '${tag} %s\\n' "$*" >> ${JSON.stringify(log)}
 if [ "$3" = "var" ] && [ "$4" = "GIT_CONFIG_SYSTEM" ]; then
   printf '%s\\n' ${JSON.stringify(systemConfig)}
   exit 0
@@ -663,8 +758,14 @@ GIT_CONFIG_SYSTEM=${JSON.stringify(systemConfig)} exec ${JSON.stringify(realGit)
     );
     return dir;
   };
-  const shimA = makeGitShim("git-path-a", systemA);
-  const shimB = makeGitShim("git-path-b", systemB);
+  const shimA = makeGitShim("git-path-a", "A", systemA);
+  const shimB = makeGitShim("git-path-b", "B", systemB);
+  const callCount = (tag: string) =>
+    existsSync(log)
+      ? readFileSync(log, "utf8")
+          .split("\n")
+          .filter((line) => line.startsWith(`${tag} `)).length
+      : 0;
   const restoreEnv = setTestEnv({
     PATH: shimA,
     GIT_CONFIG_GLOBAL: undefined,
@@ -675,22 +776,35 @@ GIT_CONFIG_SYSTEM=${JSON.stringify(systemConfig)} exec ${JSON.stringify(realGit)
     const identity = new RepositoryIdentity();
     const before = await identity.lookup(repo);
     assert.ok(before !== undefined);
-    execFileSync(realGit, ["-C", repo, "config", "--local", "user.name", "Second"], {
-      stdio: "ignore",
-    });
+    assert.ok(callCount("A") > 0);
     process.env.PATH = shimB;
     const switched = await identity.lookup(repo);
     assert.ok(switched !== undefined && switched !== before);
-    assert.equal(switched, await new RepositoryIdentity().lookup(repo));
+    assert.ok(callCount("B") > 0);
+    const expected = await new RepositoryIdentity().lookup(repo);
+    assert.ok(expected !== undefined && expected !== before);
+    assert.equal(switched, expected);
+    const warmCalls = callCount("B");
+    assert.equal(
+      await identity.lookup(repo),
+      switched,
+      "warm lookup under the same PATH returns the cached origin",
+    );
+    assert.equal(callCount("B"), warmCalls, "warm lookup under the same PATH avoids Git");
     writeFileSync(
       systemA,
       '[url "https://example.dev/old-git/"]\n  insteadOf = https://example.com/team/\n',
     );
-    process.env.PATH = unrelated;
+    const retiredCalls = callCount("B");
     assert.equal(
       await identity.lookup(repo),
       switched,
       "config paths from the previous Git installation must not remain cached",
+    );
+    assert.equal(
+      callCount("B"),
+      retiredCalls,
+      "editing a retired Git config must not invalidate the warm identity",
     );
   } finally {
     restoreEnv();
@@ -756,7 +870,7 @@ exec ${JSON.stringify(realGit)} "$@"
   }
 });
 
-nodeTest("concurrent base config edit retries verification before returning origin", async (t) => {
+nodeTest("concurrent base config edit rereads origin without extra verification", async (t) => {
   if (!gitConfigVarSupported("GIT_CONFIG_GLOBAL") || !gitConfigVarSupported("GIT_CONFIG_SYSTEM")) {
     t.skip("host Git lacks GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM");
     return;
@@ -770,6 +884,7 @@ nodeTest("concurrent base config edit retries verification before returning orig
     '[url "https://example.dev/concurrent/"]\n  insteadOf = https://example.com/team/\n',
   );
   const shimDir = path.join(root, "git-concurrent-shim");
+  const log = path.join(root, "git-concurrent.log");
   const configDone = path.join(root, "config-done");
   const mutated = path.join(root, "mutated");
   mkdirSync(shimDir);
@@ -777,6 +892,7 @@ nodeTest("concurrent base config edit retries verification before returning orig
     path.join(shimDir, "git"),
     `#!/bin/sh
 PATH=${JSON.stringify(`${shimDir}${path.delimiter}${process.env.PATH ?? "/usr/bin:/bin"}`)}
+printf '%s\\n' "$*" >> ${JSON.stringify(log)}
 if [ "$3" = "config" ] && [ ! -e ${JSON.stringify(configDone)} ]; then
   ${JSON.stringify(realGit)} "$@"
   status=$?
@@ -806,6 +922,14 @@ exec ${JSON.stringify(realGit)} "$@"
     const first = await identity.lookup(repo);
     assert.ok(first !== undefined);
     assert.ok(existsSync(mutated), "shim must edit repo config after reading the old origin");
+    assert.equal(
+      readFileSync(log, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line.length > 0).length,
+      5,
+      "mismatch must retry only the origin read",
+    );
     const expected = await new RepositoryIdentity().lookup(repo);
     assert.ok(expected !== undefined && expected !== originalKey);
     assert.equal(first, expected, "concurrent base config edit must retry verification");
@@ -819,36 +943,101 @@ nodeTest("removed includes do not remain in cached dependency files", async (t) 
     t.skip("host Git lacks GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM");
     return;
   }
-  const { root, repo, unrelated } = gitVarFixture(t);
+  const { root, repo, realGit } = gitVarFixture(t);
   const includeFile = path.join(root, "removed.gitconfig");
   writeFileSync(
     includeFile,
     '[url "https://example.dev/removed-one/"]\n  insteadOf = https://example.com/team/\n',
   );
-  execFileSync("git", ["-C", repo, "config", "--local", "include.path", includeFile], {
+  execFileSync(realGit, ["-C", repo, "config", "--local", "include.path", includeFile], {
     stdio: "ignore",
   });
-  const identity = new RepositoryIdentity();
-  const included = await identity.lookup(repo);
-  assert.ok(included !== undefined);
-  execFileSync("git", ["-C", repo, "config", "--local", "--unset", "include.path"], {
-    stdio: "ignore",
+  const { dir: shimDir, calls } = countingGitShim(root, "git-removed-shim", realGit);
+  const restoreEnv = setTestEnv({
+    PATH: shimDir,
+    GIT_CONFIG_GLOBAL: undefined,
+    GIT_CONFIG_SYSTEM: undefined,
+    GIT_CONFIG_NOSYSTEM: undefined,
   });
-  const withoutInclude = await identity.lookup(repo);
-  assert.ok(withoutInclude !== undefined && withoutInclude !== included);
-  writeFileSync(
-    includeFile,
-    '[url "https://example.dev/removed-two/"]\n  insteadOf = https://example.com/team/\n',
-  );
-  const restorePath = setTestEnv({ PATH: unrelated });
   try {
+    const identity = new RepositoryIdentity();
+    const included = await identity.lookup(repo);
+    assert.ok(included !== undefined);
+    execFileSync(realGit, ["-C", repo, "config", "--local", "--unset", "include.path"], {
+      stdio: "ignore",
+    });
+    const withoutInclude = await identity.lookup(repo);
+    assert.ok(withoutInclude !== undefined && withoutInclude !== included);
+    writeFileSync(
+      includeFile,
+      '[url "https://example.dev/removed-two/"]\n  insteadOf = https://example.com/team/\n',
+    );
+    const callsBefore = calls();
     assert.equal(
       await identity.lookup(repo),
       withoutInclude,
       "removed includes must not remain in cached dependency files",
     );
+    assert.equal(
+      calls(),
+      callsBefore,
+      "editing a retired include must not invalidate the warm identity",
+    );
   } finally {
-    restorePath();
+    restoreEnv();
+  }
+});
+
+nodeTest("a cached config path that becomes unstatable clears on recovery", async (t) => {
+  if (!gitConfigVarSupported("GIT_CONFIG_GLOBAL") || !gitConfigVarSupported("GIT_CONFIG_SYSTEM")) {
+    t.skip("host Git lacks GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM");
+    return;
+  }
+  const { root, repo, realGit } = gitVarFixture(t);
+  const includeDir = path.join(root, "include-dir");
+  const includeFile = path.join(includeDir, "active.gitconfig");
+  mkdirSync(includeDir);
+  writeFileSync(
+    includeFile,
+    '[url "https://example.dev/active/"]\n  insteadOf = https://example.com/team/\n',
+  );
+  execFileSync(realGit, ["-C", repo, "config", "--local", "include.path", includeFile], {
+    stdio: "ignore",
+  });
+  const { dir: shimDir, calls } = countingGitShim(root, "git-enotdir-shim", realGit);
+  const restoreEnv = setTestEnv({
+    PATH: shimDir,
+    GIT_CONFIG_GLOBAL: undefined,
+    GIT_CONFIG_SYSTEM: undefined,
+    GIT_CONFIG_NOSYSTEM: undefined,
+  });
+  try {
+    const identity = new RepositoryIdentity();
+    const included = await identity.lookup(repo);
+    assert.ok(included !== undefined);
+    execFileSync(realGit, ["-C", repo, "config", "--local", "--unset", "include.path"], {
+      stdio: "ignore",
+    });
+    rmSync(includeDir, { recursive: true });
+    writeFileSync(includeDir, "not a directory\n");
+    const recovered = await identity.lookup(repo);
+    assert.ok(recovered !== undefined && recovered !== included);
+    const callsBeforeRefresh = calls();
+    assert.equal(
+      await identity.lookup(repo),
+      recovered,
+      "a poisoned cache clears and rediscovers the current config",
+    );
+    assert.ok(calls() > callsBeforeRefresh, "a cleared cache rediscovers through Git");
+    const warmCalls = calls();
+    assert.equal(
+      await identity.lookup(repo),
+      recovered,
+      "the refreshed cache serves the recovered origin",
+    );
+    assert.equal(calls(), warmCalls, "the refreshed cache avoids Git on a warm lookup");
+  } finally {
+    restoreEnv();
   }
 });
 

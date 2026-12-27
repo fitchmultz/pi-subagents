@@ -153,6 +153,7 @@ async function gitSystemConfigFiles(cwd: string): Promise<string[] | undefined> 
 const GIT_CONFIG_ENV_KEYS = new Set([
   "HOME",
   "XDG_CONFIG_HOME",
+  "PATH",
   "GIT_CONFIG_GLOBAL",
   "GIT_CONFIG_SYSTEM",
   "GIT_CONFIG_NOSYSTEM",
@@ -386,15 +387,15 @@ interface BaseConfigState {
   readonly preStamp: RepositoryStampParts;
 }
 
+interface CachedRepositoryIdentity {
+  readonly stamp: string;
+  readonly configFiles: readonly string[];
+  readonly key: Promise<string | undefined>;
+}
+
 /** Keep one checkout per session. Git still resolves includes, URL rewrites and unusual layouts. */
 export class RepositoryIdentity {
-  private cached:
-    | {
-        stamp: string;
-        configFiles: readonly string[];
-        key: Promise<string | undefined>;
-      }
-    | undefined;
+  private cached: CachedRepositoryIdentity | undefined;
   private readonly configVarCache = new Map<
     "global" | "system",
     {
@@ -406,6 +407,12 @@ export class RepositoryIdentity {
 
   private clearIfCurrent(key: Promise<string | undefined>): void {
     if (this.cached?.key === key) {
+      this.cached = undefined;
+    }
+  }
+
+  private clearEntry(entry: CachedRepositoryIdentity | undefined): void {
+    if (entry !== undefined && this.cached === entry) {
       this.cached = undefined;
     }
   }
@@ -500,10 +507,7 @@ export class RepositoryIdentity {
     }
     const basePostStamp = await repositoryStampParts(target.headPath, base.files);
     if (basePostStamp === undefined || !sameRepositoryStamp(base.preStamp, basePostStamp)) {
-      return await this.verifyNestedConfig(cwd, target.headPath, base, {
-        files: discoveredFiles,
-        key,
-      });
+      return { key: await readOriginKey(cwd) };
     }
     if (allFilesCovered(base.files, discoveredFiles)) {
       const currentFiles = uniqueFiles(base.currentFiles, discoveredFiles);
@@ -539,13 +543,18 @@ export class RepositoryIdentity {
     if (head?.headPath === null) {
       return undefined;
     }
-    const previousFiles = this.cached?.configFiles ?? [];
+    const cachedEntry = this.cached;
+    const previousFiles = cachedEntry?.configFiles ?? [];
     const stamp = head === null ? undefined : await repositoryStamp(head.headPath, previousFiles);
     const cached = this.hit(stamp);
     if (cached !== undefined) {
       return cached;
     }
-    if (head === null || stamp === undefined) {
+    if (head === null) {
+      return await readOriginKey(root);
+    }
+    if (stamp === undefined) {
+      this.clearEntry(cachedEntry);
       return await readOriginKey(root);
     }
     // Share only the verified resolution promise so concurrent callers never receive a raw stale origin.
