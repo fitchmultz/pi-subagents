@@ -996,6 +996,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
         await bridge.settled();
       });
 
+      const lookups = t.mock.method(IntercomClient.prototype, "listSessions");
       const controller = new AbortController();
       await bridge.execute(
         { route: "POST /v1/send", to: rawPiSessionId, message: "deliver to native id" },
@@ -1008,6 +1009,10 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       );
 
       await realGotMessage;
+      assert.deepEqual(
+        lookups.mock.calls.map((call) => call.arguments[0]),
+        [nativePeerId(rawPiSessionId)],
+      );
       await impostor.listSessions(); // Socket barrier: any delivery to impostor precedes this reply.
       assert.deepEqual(deliveredToReal, ["deliver to native id"]);
       assert.deepEqual(deliveredToImpostor, []);

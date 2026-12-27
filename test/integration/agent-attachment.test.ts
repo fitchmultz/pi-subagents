@@ -95,26 +95,26 @@ nodeTest("shutdown releases ownership published by a failed attachment", async (
     fs.rmSync(base, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });
   });
-  const remove = fs.rmSync;
-  const cleanup = stub(fs, "rmSync").callsFake((target, options) => {
-    remove(target, options);
-    if (typeof target === "string" && target.startsWith(`${file}.`) && target.endsWith(".tmp")) {
-      throw new Error("Attachment cleanup failed after publication.");
+  const rename = fs.renameSync;
+  const publication = stub(fs, "renameSync").callsFake((source, target) => {
+    rename(source, target);
+    if (target === file) {
+      throw new Error("Attachment failed after publication.");
     }
   });
   syncBuiltinESMExports();
   try {
     await native.session.bindExtensions({ mode: "print" });
   } finally {
-    cleanup.restore();
+    publication.restore();
     syncBuiltinESMExports();
   }
-  assert.deepEqual(errors, ["session_start: Attachment cleanup failed after publication."]);
+  assert.deepEqual(errors, ["session_start: Attachment failed after publication."]);
   const attachment = read(file, attachmentSchema);
-  assert.ok(attachment, "the real atomic write published ownership before cleanup failed");
+  assert.ok(attachment, "the real atomic write published ownership before the failure");
   assert.equal(attachment.attached, true);
   await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-  assert.deepEqual(errors, ["session_start: Attachment cleanup failed after publication."]);
+  assert.deepEqual(errors, ["session_start: Attachment failed after publication."]);
   const released = read(file, attachmentSchema);
   assert.equal(released?.attached, false);
   assert.equal(

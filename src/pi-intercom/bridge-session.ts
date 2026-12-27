@@ -7,7 +7,6 @@ import { REMOTE_BRIDGE_MODEL } from "./remote-metadata.ts";
 import type { Identity } from "./bridge-config.ts";
 import { Fault, cancelled, log, wait } from "./bridge-protocol.ts";
 import { Mailbox, type MailboxLease } from "./bridge-mailbox.ts";
-import { asError } from "./validation.ts";
 import { hasErrorCode, type UnknownRecord } from "../shared/unknown.ts";
 import type { Operation } from "./bridge-routes.ts";
 import type { RequestContext } from "./bridge-http.ts";
@@ -401,21 +400,11 @@ export class Session {
   }
   private async target(to: string, signal: AbortSignal): Promise<SessionInfo> {
     const nativeId = nativePeerId(to);
-    // A failed spelling lookup must not mask an exact native match.
-    const raw = this.peers(signal, to.trim()).then(
-      (peers) => ({ peers }),
-      (error: unknown) => ({ error: asError(error) }),
-    );
     const byNative = await this.peers(signal, nativeId);
     if (byNative.some((peer) => peer.id === nativeId)) {
       return resolveBridgeTarget(byNative, to, this.client.sessionId);
     }
-    const fallback = await raw;
-    if ("error" in fallback) {
-      throw fallback.error;
-    }
-    this.guard(signal);
-    return resolveBridgeTarget(fallback.peers, to, this.client.sessionId);
+    return resolveBridgeTarget(await this.peers(signal, to.trim()), to, this.client.sessionId);
   }
   async send(
     peer: string,

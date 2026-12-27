@@ -574,6 +574,42 @@ nodeTest(
 );
 
 nodeTest(
+  "native project leads exchange tracked paths before the first model request with a ready peer",
+  async (t) => {
+    const cwd = path.join(root, "first-request");
+    execFileSync("git", ["init", "-q", "-b", "main", cwd]);
+    writeFileSync(path.join(cwd, "mine.ts"), "");
+    execFileSync("git", ["-C", cwd, "add", "mine.ts"]);
+    const { resolveSessionGitContext } = await import("../../src/pi-intercom/session-targets.ts");
+    const witness = new IntercomClient();
+    await witness.connect({
+      ...(await resolveSessionGitContext(cwd)),
+      name: "ready-peer",
+      model: "fixture",
+      incarnation: randomUUID(),
+    });
+    t.after(() => witness.disconnect());
+    witness.updatePresence({ leadPaths: ["theirs.ts"] });
+    await witness.projectLeads(true);
+    const first = await makeSession(t, "first-request-lead", { cwd });
+    let seen = "";
+    let published = "";
+    first.faux.setResponses([
+      async ({ messages }) => {
+        seen = JSON.stringify(messages);
+        await executeIntercom(first, { action: "list" });
+        published = JSON.stringify(await witness.projectLeads(true));
+        return fauxAssistantMessage("Done.");
+      },
+    ]);
+    await first.session.prompt("Edit mine.ts.");
+    assert.match(seen, /ready-peer/);
+    assert.match(seen, /theirs\.ts/);
+    assert.match(published, /mine\.ts/);
+  },
+);
+
+nodeTest(
   "native project leads include waiting mains and follow cwd and session changes",
   async (t) => {
     const cwd = path.join(root, "waiting");

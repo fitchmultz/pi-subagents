@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { parseOwnerInputs } from "../agent/host.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
+import { settleWithin } from "./async.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { IntercomConfig } from "./config.ts";
 import { LEAD_REFRESH_MS, workReferences, type LeadSignals } from "./lead-signals.ts";
@@ -170,12 +171,15 @@ export function registerProjectLeads(
 
   async function roster(client: Client, force: boolean) {
     let rows = await client.projectLeads(force);
-    if (rows === undefined || rows.length === 0) {
+    if (rows === undefined) {
       return rows;
     }
-    if (needsPaths(request) && rows.some((row) => !("leadMatch" in row))) {
-      peerJoined();
-    }
+    // Only local peers need the index. Verify both sides concurrently under
+    // one Git budget, even when the other side already published its paths.
+    const checking =
+      needsPaths(request) && rows.some((row) => !("leadMatch" in row))
+        ? settleWithin(verify, GIT_QUERY_TIMEOUT_MS)
+        : undefined;
     // Concurrent starts can be resolving the same index. Never hold a broker
     // request open or wait for a model turn; show names alone if Git stalls.
     if (rows.some(pending)) {
@@ -184,10 +188,17 @@ export function registerProjectLeads(
         await client.waitForProjectChange(signal);
         const updated = await client.projectLeads(false);
         if (!updated) {
-          break;
+          await checking;
+          return rows;
         }
         rows = updated;
       }
+    }
+    if (checking) {
+      await checking;
+      // A changed roster during verification belongs on this first request.
+      // With no peer change this is a local dirty-bit check, not another list.
+      return (await client.projectLeads(false)) ?? rows;
     }
     return rows;
   }
