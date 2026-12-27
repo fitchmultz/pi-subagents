@@ -37,6 +37,7 @@ import {
 import {
   localActorAlive,
   releaseClaim,
+  removeObservedLock,
   signalLocalActor,
   spawnActor,
   type LaunchClaim,
@@ -248,18 +249,6 @@ async function launchClaimedActor(base: string, launch: Launch, lock: string): P
     claim.release();
     throw error;
   }
-}
-function removeObservedLock(lock: string, observed: fs.Stats | undefined): void {
-  const current = fs.lstatSync(lock, { throwIfNoEntry: false });
-  if (
-    current === undefined ||
-    observed === undefined ||
-    current.dev !== observed.dev ||
-    current.ino !== observed.ino
-  ) {
-    throw new Error("Actor launch is ambiguous; the dead claim was replaced while reclaiming.");
-  }
-  fs.rmSync(lock, { recursive: true });
 }
 function shouldReplaceActor(
   existing: OwnedProcess,

@@ -438,6 +438,18 @@ function matchesClaimToken(file: string, token: string | undefined): boolean {
   const entry = read(file, processSchema);
   return entry === undefined || entry.token === token;
 }
+export function removeObservedLock(lock: string, observed: fs.Stats | undefined): void {
+  const current = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (
+    current === undefined ||
+    observed === undefined ||
+    current.dev !== observed.dev ||
+    current.ino !== observed.ino
+  ) {
+    throw new Error("Actor launch is ambiguous; the dead claim was replaced while reclaiming.");
+  }
+  fs.rmSync(lock, { recursive: true });
+}
 export function releaseClaim(
   lock: string,
   identity: fs.Stats | undefined,
@@ -454,7 +466,8 @@ export function releaseClaim(
       return;
     }
     if (removeProcess) {
-      fs.rmSync(procFile, { force: true });
+      removeObservedLock(lock, identity);
+      return;
     }
     fs.rmSync(file, { force: true });
     fs.rmdirSync(lock);

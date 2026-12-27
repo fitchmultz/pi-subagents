@@ -856,6 +856,7 @@ nodeTest(
     );
     const realOpen = defaultFs.promises.open;
     let failProcessWrite = true;
+    const orphanTemps: string[] = [];
     const openMock = t.mock.method(
       defaultFs.promises,
       "open",
@@ -865,6 +866,10 @@ nodeTest(
         mode?: number,
       ) => {
         if (failProcessWrite && String(file).includes("process.json")) {
+          // Simulate a launcher SIGKILLed mid-publication; actor.lock keeps its temp file.
+          const orphan = String(file);
+          fs.writeFileSync(orphan, "{");
+          orphanTemps.push(orphan);
           return Promise.reject(
             Object.assign(new Error("simulated disk full"), { code: "ENOSPC" }),
           );
@@ -893,6 +898,12 @@ nodeTest(
       const first = spawned[0];
       assert.ok(first?.pid !== undefined);
       await until(() => dead(first.pid ?? 0), "failed runner terminated");
+      assert.equal(
+        orphanTemps.length,
+        1,
+        "post-spawn failure must leave an orphan publication temp",
+      );
+      assert.equal(fs.existsSync(orphanTemps[0] ?? ""), false);
       assert.equal(
         fs.existsSync(path.join(dir, "actor.lock")),
         false,

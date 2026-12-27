@@ -21,9 +21,18 @@ import { recordPhase } from "./timing.ts";
 const REVIEWER_REQUEST_MAX_RETRIES = 2;
 
 const VERDICT_HINT = /"(?:action|findings)"|['"]?\b(?:action|findings)['"]?\s*:/u;
+const JSON_ESCAPE = /\\\\|\\u([0-9a-fA-F]{4})/gu;
+
+/** Decode JSON string Unicode escapes so `"\u0061ction"` cannot hide a verdict hint. */
+function decodeJsonUnicode(text: string): string {
+  return text.replace(JSON_ESCAPE, (match, hex: string | undefined) =>
+    hex === undefined ? match : String.fromCharCode(Number.parseInt(hex, 16)),
+  );
+}
 
 function hasUnparsedVerdict(text: string): boolean {
-  for (const paragraph of text.split(/\r?\n\r?\n/u)) {
+  for (const raw of text.split(/\r?\n\r?\n/u)) {
+    const paragraph = decodeJsonUnicode(raw);
     const brace = paragraph.indexOf("{");
     if (brace >= 0 && VERDICT_HINT.test(paragraph.slice(brace))) {
       return true;
@@ -134,7 +143,7 @@ function checkEarlierFences(fences: readonly string[], initialCount: number): st
   for (const fence of fences) {
     const parsed = parseJsonObject(fence);
     if (!parsed.ok) {
-      if (VERDICT_HINT.test(fence)) {
+      if (VERDICT_HINT.test(decodeJsonUnicode(fence))) {
         return "response did not contain valid JSON";
       }
       continue;
