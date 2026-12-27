@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 const STATIC_GATES = [
   "build",
   "lint",
+  "check:shell",
   "format:check",
   "typecheck",
   "typecheck:declarations",

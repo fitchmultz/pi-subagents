@@ -18,7 +18,13 @@ function isExecutionCwdRequest(
     request !== null &&
     "sessionManager" in request &&
     request.sessionManager === context.sessionManager &&
-    (!("path" in request) || typeof request.path === "string")
+    (!("path" in request) || typeof request.path === "string") &&
+    (!("result" in request) ||
+      (typeof request.result === "object" &&
+        request.result !== null &&
+        "cwd" in request.result &&
+        typeof request.result.cwd === "string" &&
+        (!("error" in request.result) || typeof request.result.error === "string")))
   );
 }
 
@@ -57,7 +63,6 @@ export default function (pi: ExtensionAPI): void {
   pi.on("before_agent_start", (event, ctx) => {
     initialize(ctx);
     // Native before_agent_start owns a mutable structured prompt draft.
-    // oxlint-disable-next-line no-param-reassign -- QX-003: Pi reads the shared prompt draft after this handler.
     event.systemPromptOptions.cwd = cwd;
   });
   pi.on("tool_call", (event) => {
@@ -66,7 +71,6 @@ export default function (pi: ExtensionAPI): void {
       typeof event.input.path === "string"
     ) {
       // Native tool_call permits the directory owner to resolve the input path.
-      // oxlint-disable-next-line no-param-reassign -- QX-003: Pi executes this same mutable tool-call input.
       event.input.path = resolve(cwd, event.input.path);
     }
   });
@@ -80,7 +84,6 @@ export default function (pi: ExtensionAPI): void {
       }
       const rejected = name === "set" && existsSync(resolve(context.cwd, ".git", "reject-cwd"));
       // This event bus protocol explicitly requires the directory owner to fill result.
-      // oxlint-disable-next-line no-param-reassign -- QX-003: the event bus caller reads this request object.
       request.result = rejected
         ? { cwd, error: "Checkout unavailable." }
         : {

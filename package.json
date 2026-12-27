@@ -76,6 +76,7 @@
     "ci:runtime": "node quality/acceptance.ts runtime",
     "smoke:real-pi": "node scripts/real-pi-smoke.mjs",
     "check:quality": "node quality/check.ts",
+    "check:shell": "bash scripts/check-shell.sh",
     "typecheck:declarations": "node quality/declarations.ts"
   },
   "dependencies": {

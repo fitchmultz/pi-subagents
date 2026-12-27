@@ -11,6 +11,7 @@ nodeTest("acceptance partitions the full gate and stops at the first failure", (
   const gates = [
     "build",
     "lint",
+    "check:shell",
     "format:check",
     "typecheck",
     "typecheck:declarations",
@@ -39,9 +40,10 @@ process.exitCode = gate === process.env.FAIL_GATE ? 1 : 0;
   for (const [args, failed, expected] of [
     [[], "", gates],
     [["all"], "lint", ["build", "lint"]],
-    [["static"], "", gates.slice(0, 6)],
-    [["runtime"], "", gates.slice(6)],
-    [["runtime", "--phase", "base"], "", gates.slice(6, -1)],
+    [["static"], "check:shell", ["build", "lint", "check:shell"]],
+    [["static"], "", gates.slice(0, 7)],
+    [["runtime"], "", gates.slice(7)],
+    [["runtime", "--phase", "base"], "", gates.slice(7, -1)],
     [["runtime", "--phase", "integration", "--shard", "1/3"], "", ["test:integration --shard 1/3"]],
     [["runtime"], "smoke:package", ["smoke:package"]],
   ] as const) {

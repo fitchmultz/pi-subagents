@@ -18,25 +18,6 @@ interface Operation {
 // Each operation-bound decision has a contract comparison in quality-exceptions.md.
 const sites: readonly Site[] = [
   {
-    file: "test/fixtures/native-execution-cwd-owner.ts",
-    id: "QX-003",
-    rule: "no-param-reassign",
-    selector: '<anonymous>/<anonymous>/pi.on("before_agent_start")/event.systemPromptOptions.cwd',
-  },
-  {
-    file: "test/fixtures/native-execution-cwd-owner.ts",
-    id: "QX-003",
-    rule: "no-param-reassign",
-    selector: '<anonymous>/<anonymous>/pi.on("tool_call")/event.input.path',
-  },
-  {
-    file: "test/fixtures/native-execution-cwd-owner.ts",
-    id: "QX-003",
-    rule: "no-param-reassign",
-    selector:
-      "<anonymous>/<anonymous>/pi.events.on(`pi-change-working-dir:${name}-execution-cwd`)/request.result",
-  },
-  {
     file: "src/agent/host.ts",
     id: "QX-004",
     rule: "typescript/no-unsafe-assignment",
@@ -162,7 +143,6 @@ function operations(parsed: ParseResult, source: string): Operation[] {
   const found: Operation[] = [];
   const owners: string[] = [];
   const bindings: string[] = [];
-  const calls: string[] = [];
   const names = new WeakMap<Node, string>();
   const text = (node: Node): string =>
     source.slice(node.start, node.end).replace(/\s+/g, " ").trim();
@@ -191,20 +171,11 @@ function operations(parsed: ParseResult, source: string): Operation[] {
       names.set(node.value, text(node.key));
     },
     CallExpression(node) {
-      const first = node.arguments[0];
-      const argument =
-        first !== undefined && (first.type === "Literal" || first.type === "TemplateLiteral")
-          ? `(${text(first)})`
-          : "";
-      calls.push(text(node.callee) + argument);
       add(
         node,
         "typescript/no-unsafe-type-assertion",
         `${bindings.at(-1) ?? "<expression>"}/${text(node)}`,
       );
-    },
-    "CallExpression:exit"() {
-      calls.pop();
     },
     VariableDeclarator(node) {
       const binding = node.id.type === "Identifier" ? node.id.name : text(node.id);
@@ -223,7 +194,6 @@ function operations(parsed: ParseResult, source: string): Operation[] {
     },
     AssignmentExpression(node) {
       names.set(node.right, text(node.left));
-      add(node, "no-param-reassign", `${calls.join("/")}/${text(node.left)}`);
     },
   }).visit(parsed.program);
   return found;

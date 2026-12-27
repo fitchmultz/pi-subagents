@@ -97,7 +97,10 @@ type Reporting = AgentSession & {
   readonly getBackgroundWork: () => Promise<BackgroundWork[]>;
 };
 export function reporting(session: AgentSession): session is Reporting {
-  return typeof Reflect.get(session, "getBackgroundWork") === "function";
+  return (
+    typeof Reflect.get(session, "getBackgroundWork") === "function" &&
+    typeof Reflect.get(session, "isSettling") === "boolean"
+  );
 }
 export async function hasBackgroundWork(session: AgentSession): Promise<boolean> {
   return reporting(session) && (await session.getBackgroundWork()).length > 0;

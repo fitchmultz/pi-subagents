@@ -6,7 +6,9 @@ The supported `./intercom-client` export exposes a `development` types condition
 
 ## Local checks and fork qualification
 
-Use a dedicated worktree and the committed npm lockfile (`npm ci`). Run narrow owner-boundary tests locally via `scripts/run-tests.mjs`; full `npm run ci` (including package/install smokes and full integration suites) runs in hosted CI.
+Use a dedicated worktree and the committed npm lockfile (`npm ci`). Follow [Agentic Engineering Baseline v1.5](https://fitchhub.com/standards/agent-baseline/v1.5.md) and [Strict Oxlint and Oxfmt v6.2](https://fitchhub.com/standards/oxlint-oxfmt/v6.2.md). Run narrow owner-boundary tests locally via `scripts/run-tests.mjs`; full `npm run ci` (including package/install smokes and full integration suites) runs in hosted CI.
+
+`npm run check:shell` requires ShellCheck and actionlint on `PATH` (on macOS, `brew install shellcheck actionlint`). Static CI and `scripts/linux-smoke.sh` install [checksum-verified Linux binaries](../.github/scripts/install-linux-linters.mjs) in `node_modules/.bin` after npm setup. The Docker smoke checks committed `HEAD`; run `bash scripts/linux-smoke.sh --help` for archive and image requirements.
 
 Bare `@earendil-works/*` and `typebox` imports resolve to the lockfile's official Pi packages by default. `npm run test:fork` (optional `-- <file>` and `--fork-dir <path>` or `PI_FORK_DIR`) redirects `@earendil-works/pi-*` and `typebox` to the installed Fitch Pi build (`pi --build-info`) without modifying `node_modules`.
 
@@ -63,7 +65,7 @@ Reports show conditional miss and false-alarm rates, balanced accuracy, Youden's
 - Android ARM64 checkouts with development dependencies use TypeScript's npm compiler. Without it, or on other Android architectures, provide a native `tsgo` on `PATH` for source builds. The prebuilt npm tarball needs no compiler.
 - Default broker and observation sockets use `$PREFIX/tmp` on Termux (falling back to `os.tmpdir()`), keeping paths within the 100-byte Unix-domain socket limit.
 - Android process-reuse checks compare native elapsed age against a saved monotonic bound qualified by boot ID and time namespace; legacy records without clock evidence fail closed.
-- Because `tsrs` publishes no Android binary, type-aware Oxlint runs on macOS/Linux and in hosted CI.
+- `npm run lint` requires `tsrs-lint` and fails if its native backend is missing. Because `tsrs` publishes no Android binary, run type-aware lint on macOS/Linux or in hosted CI. Syntax-only lint does not qualify.
 
 ## Isolation invariants
 

@@ -120,7 +120,7 @@ nodeTest(
     checkDirectives("src/example.ts", 'export const example = "// oxlint-disable no-debugger";');
     for (const directive of [
       "// oxlint-disable no-debugger",
-      "// oxlint-disable-next-line no-debugger no-void -- QX-003: more than one rule",
+      "// oxlint-disable-next-line no-debugger no-void -- QX-999: more than one rule",
       "/* eslint-disable no-debugger */",
       "// @ts-ignore",
       "// @ts-nocheck",

@@ -182,13 +182,15 @@ async function openChild(
     options.saved !== undefined && sdk.openWorkingSession !== undefined
       ? sdk.openWorkingSession(options.saved)
       : sdk.SessionManager.open(sessionFile);
+  const reopenedHeader = reopened.getHeader();
+  assert.ok(reopenedHeader !== null);
   const baseLaunch: Launch = {
     ...usageLaunch(sessionFile),
     cwd,
     agentDir,
     sdk: sdkRoot,
     entry: runtimeEntry(),
-    sessionId: reopened.getSessionId(),
+    sessionId: reopenedHeader.id,
     context: "fresh",
     provider: "ro-schema-fixture",
     model: "test-model",
@@ -234,23 +236,23 @@ async function openChild(
   };
 }
 
-function syntheticWorkingState(
-  sessionFile: string,
-  cwd: string,
-  agentDir: string,
-  sdk: Awaited<ReturnType<typeof loadSDK>>,
-): WorkingState {
-  const manager = sdk.SessionManager.open(sessionFile);
-  const settingsManager = sdk.SettingsManager.create(cwd, agentDir, { projectTrusted: true });
-  const settings = settingsManager.getGlobalSettings();
-  return {
-    header: { id: manager.getSessionId() },
-    sessionFile,
-    leafId: manager.getLeafId(),
-    entries: manager.getEntries(),
-    settings,
-    settingsLayers: { global: settings, project: {} },
-  };
+async function park(
+  child: Awaited<ReturnType<typeof openChild>>,
+): Promise<WorkingState | undefined> {
+  if (!isParkable(child.session)) {
+    // Official Pi reopens the session journal without a native working-session snapshot.
+    assert.equal(child.sdk.openWorkingSession, undefined);
+    return undefined;
+  }
+  const hold = await child.session.acquireWorkingSession({
+    boundary: "settled",
+    entries: "journal",
+  });
+  try {
+    return hold.state;
+  } finally {
+    await hold.release();
+  }
 }
 
 nodeTest(
@@ -436,25 +438,7 @@ nodeTest(
     assert.equal(fs.existsSync(path.join(first.root, SUPPRESSED_FILE)), false);
 
     // (a) Saved writable resume keeps apply_patch deactivated.
-    let savedWritable: WorkingState;
-    if (isParkable(first.session)) {
-      const hold = await first.session.acquireWorkingSession({
-        boundary: "settled",
-        entries: "journal",
-      });
-      try {
-        savedWritable = hold.state;
-      } finally {
-        await hold.release();
-      }
-    } else {
-      savedWritable = syntheticWorkingState(
-        first.sessionFile,
-        path.join(first.root, "cwd"),
-        path.join(first.root, "agent"),
-        first.sdk,
-      );
-    }
+    const savedWritable = await park(first);
     const resumedWritable = await openChild(t, {
       readOnly: false,
       saved: savedWritable,
@@ -471,25 +455,7 @@ nodeTest(
       tools: ["edit", "replace_text", "write", "write_files"],
       inactive: ["apply_patch"],
     });
-    let savedReadOnly: WorkingState;
-    if (isParkable(resumedWritable.session)) {
-      const hold = await resumedWritable.session.acquireWorkingSession({
-        boundary: "settled",
-        entries: "journal",
-      });
-      try {
-        savedReadOnly = hold.state;
-      } finally {
-        await hold.release();
-      }
-    } else {
-      savedReadOnly = syntheticWorkingState(
-        first.sessionFile,
-        path.join(first.root, "cwd"),
-        path.join(first.root, "agent"),
-        first.sdk,
-      );
-    }
+    const savedReadOnly = await park(resumedWritable);
     const promoted = await openChild(t, {
       readOnly: false,
       saved: savedReadOnly,
@@ -532,25 +498,6 @@ nodeTest(
     assert.deepEqual(read(path.join(first.root, SUPPRESSED_FILE), suppressedSchema), {
       tools: ["apply_patch", "edit", "replace_text", "write", "write_files"],
     });
-    const park = async (child: Awaited<ReturnType<typeof openChild>>) => {
-      if (isParkable(child.session)) {
-        const hold = await child.session.acquireWorkingSession({
-          boundary: "settled",
-          entries: "journal",
-        });
-        try {
-          return hold.state;
-        } finally {
-          await hold.release();
-        }
-      }
-      return syntheticWorkingState(
-        child.sessionFile,
-        path.join(first.root, "cwd"),
-        path.join(first.root, "agent"),
-        first.sdk,
-      );
-    };
     const savedFirst = await park(first);
     const reopenedReadOnly = await openChild(t, {
       readOnly: true,
@@ -623,33 +570,14 @@ nodeTest(
       tools: ["edit", "replace_text", "write", "write_files"],
       inactive: ["apply_patch"],
     });
-    const session = first.session;
-    let saved: WorkingState;
-    if (isParkable(session)) {
-      const hold = await session.acquireWorkingSession({
-        boundary: "settled",
-        entries: "journal",
-      });
-      try {
-        saved = hold.state;
-      } finally {
-        await hold.release();
-      }
-    } else {
-      saved = syntheticWorkingState(
-        first.sessionFile,
-        path.join(first.root, "cwd"),
-        path.join(first.root, "agent"),
-        first.sdk,
-      );
-    }
+    const saved = await park(first);
 
     const cwd = path.join(first.root, "cwd");
     const agentDir = path.join(first.root, "agent");
     const sdk = first.sdk;
     const sdkRoot = packageRoot();
     const reopened =
-      sdk.openWorkingSession !== undefined
+      saved !== undefined && sdk.openWorkingSession !== undefined
         ? sdk.openWorkingSession(saved)
         : sdk.SessionManager.open(first.sessionFile);
     const launch: Launch = {
@@ -2140,7 +2068,7 @@ nodeTest(
     }
 
     const startAndReopenReadOnly = async () => {
-      const exposure = { write: "deferred", replace_text: "deferred" };
+      const exposure = { write: "deferred", replace_text: "deferred" } as const;
       const first = await openChild(t, {
         readOnly: true,
         settings: {
@@ -2284,7 +2212,9 @@ nodeTest(
     }
 
     // All editors deferred with -edit/-write writes an empty { tools: [] } marker; cold writable reopen with +edit/+write must still run overrides.
-    const allDeferred = Object.fromEntries(EDIT_SCHEMA_TOOLS.map((name) => [name, "deferred"]));
+    const allDeferred = Object.fromEntries(
+      EDIT_SCHEMA_TOOLS.map((name) => [name, "deferred"] as const),
+    );
     const emptyMarker = await openChild(t, {
       readOnly: true,
       settings: {
