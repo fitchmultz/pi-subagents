@@ -94,9 +94,10 @@ function assertSessionInfoFitsFrame(info: SessionInfo): void {
 
 function siblingChanged(previous: SessionInfo, next: SessionInfo): boolean {
   return (
-    previous.name !== next.name ||
-    previous.status !== next.status ||
-    previous.workingOn !== next.workingOn
+    previous.parentSessionId !== undefined &&
+    (previous.name !== next.name ||
+      previous.status !== next.status ||
+      previous.workingOn !== next.workingOn)
   );
 }
 
@@ -128,7 +129,10 @@ interface UpgradeControl {
 class IntercomBroker {
   private readonly build = brokerPackageBuild();
   private readonly sessions = new Map<string, ParkablePeer>();
-  private readonly siblingSnapshots = new WeakMap<ParkablePeer, string>();
+  private readonly groups = new Map<
+    string,
+    { members: Map<string, ParkablePeer>; revision: number }
+  >();
   private readonly deviceLeads = new DeviceLeads(this.sessions);
   private readonly lowerSessionIds = new Map<string, Set<string>>();
   private readonly sockets = new Set<net.Socket>();
@@ -149,7 +153,24 @@ class IntercomBroker {
     this.server = net.createServer(this.handleConnection.bind(this));
   }
 
-  private indexSessionId(id: string): void {
+  private group(info: SessionInfo) {
+    // Registration requires a child's parentSessionId to equal its rootSessionId.
+    const root = info.rootSessionId ?? info.id;
+    let group = this.groups.get(root);
+    if (!group) {
+      group = { members: new Map(), revision: 0 };
+      this.groups.set(root, group);
+    }
+    return group;
+  }
+
+  private indexSession(peer: ParkablePeer): void {
+    const { id, parentSessionId } = peer.info;
+    const group = this.group(peer.info);
+    group.members.set(id, peer);
+    if (parentSessionId !== undefined) {
+      group.revision++;
+    }
     const lower = id.toLowerCase();
     const bucket = this.lowerSessionIds.get(lower);
     if (bucket !== undefined) {
@@ -159,29 +180,20 @@ class IntercomBroker {
     }
   }
 
-  private invalidateSiblings(info: SessionInfo | undefined): void {
-    if (info?.parentSessionId === undefined) {
-      return;
-    }
-    for (const peer of this.sessions.values()) {
-      if (
-        peer.info.id !== info.id &&
-        peer.info.parentSessionId === info.parentSessionId &&
-        canSeeSession(peer.info, info)
-      ) {
-        this.siblingSnapshots.delete(peer);
-      }
-    }
-  }
-
   private setSession(id: string, peer: ParkablePeer): void {
-    this.invalidateSiblings(peer.info);
     this.sessions.set(id, peer);
-    this.indexSessionId(id);
+    this.indexSession(peer);
   }
 
-  private deleteSession(id: string): void {
-    this.invalidateSiblings(this.sessions.get(id)?.info);
+  private deleteSession(info: SessionInfo): void {
+    const { id } = info;
+    const group = this.group(info);
+    group.members.delete(id);
+    if (group.members.size === 0) {
+      this.groups.delete(info.rootSessionId ?? id);
+    } else if (info.parentSessionId !== undefined) {
+      group.revision++;
+    }
     this.sessions.delete(id);
     const lower = id.toLowerCase();
     const bucket = this.lowerSessionIds.get(lower);
@@ -196,6 +208,7 @@ class IntercomBroker {
 
   private clearSessions(): void {
     this.sessions.clear();
+    this.groups.clear();
     this.lowerSessionIds.clear();
   }
 
@@ -214,8 +227,8 @@ class IntercomBroker {
       this.publication = new BrokerPublication(PID_PATH, this.socketPath, path);
       if (previous !== undefined) {
         await prepareHandoff(this.sessions, { ...candidate, upgrade }, this.publication, previous);
-        for (const id of this.sessions.keys()) {
-          this.indexSessionId(id);
+        for (const peer of this.sessions.values()) {
+          this.indexSession(peer);
         }
       } else {
         this.publication.publish();
@@ -413,6 +426,8 @@ class IntercomBroker {
     writeMessage(socket, {
       type: "registered",
       sessionId: id,
+      siblingRevision:
+        info.parentSessionId === undefined ? undefined : String(this.group(info).revision),
       brokerVersion: this.build.version,
       brokerCommit: this.build.commit,
       brokerRoot: this.build.root,
@@ -463,7 +478,7 @@ class IntercomBroker {
     const expired = this.parking.evictExpiredOrphans();
     for (const orphan of expired) {
       this.lastMessages.disconnected(orphan.info.id);
-      this.deleteSession(orphan.info.id);
+      this.deleteSession(orphan.info);
       this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
     }
     this.scheduleOrphanSweep();
@@ -479,7 +494,7 @@ class IntercomBroker {
     }
     this.lastMessages.disconnected(sessionId);
     if (!this.parking.closed(sessionId)) {
-      this.deleteSession(sessionId);
+      this.deleteSession(session.info);
       if (session.lead !== undefined) {
         projectChanged(this.sessions, session);
       }
@@ -561,16 +576,15 @@ class IntercomBroker {
       msg.stream === true &&
       session.info.parentSessionId !== undefined
     ) {
-      const previous = this.siblingSnapshots.get(session);
-      if (previous !== undefined && previous === msg.siblingRevision) {
-        return sessionListFrames(requestId, [], true, previous);
-      }
-      const rows = this.listedRows(session, undefined).filter(
-        (row) => row.parentSessionId === session.info.parentSessionId,
-      );
-      const frames = sessionListFrames(requestId, rows, true, requestId);
-      this.siblingSnapshots.set(session, requestId);
-      return frames;
+      const group = this.group(session.info);
+      const revision = String(group.revision);
+      const rows =
+        revision === msg.siblingRevision
+          ? []
+          : [...group.members.values()]
+              .filter((peer) => peer.info.parentSessionId === session.info.parentSessionId)
+              .map((peer) => this.listed(peer));
+      return sessionListFrames(requestId, rows, true, revision);
     }
     const rows =
       msg.projectLeads === true
@@ -682,7 +696,7 @@ class IntercomBroker {
     assertSessionInfoFitsFrame(nextInfo);
     session.lead = updateProjectLead(this.sessions, session, nextInfo, msg);
     if (siblingChanged(session.info, nextInfo)) {
-      this.invalidateSiblings(nextInfo);
+      this.group(nextInfo).revision++;
     }
     session.info = nextInfo;
   }
@@ -749,7 +763,11 @@ class IntercomBroker {
   }
 
   private broadcast(msg: BrokerMessage, from: SessionInfo): void {
-    for (const [id, session] of this.sessions) {
+    const recipients =
+      from.parentSessionId === undefined
+        ? this.sessions
+        : (this.groups.get(from.parentSessionId)?.members ?? []);
+    for (const [id, session] of recipients) {
       if (id !== from.id && reachable(session) && canSeeSession(session.info, from)) {
         writeMessage(session.socket, msg);
       }

@@ -529,6 +529,20 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       await first.connect(info, "child-one");
       const before = await first.listSiblings();
       assert.equal(before.length, 1);
+      const main = new IntercomClient();
+      const other = new IntercomClient();
+      registerDisconnect(t, main);
+      registerDisconnect(t, other);
+      await main.connect({ name: "main", cwd: REPO_ROOT, model: "test" }, info.rootSessionId);
+      await other.connect(
+        { ...info, rootSessionId: "other", parentSessionId: "other" },
+        "unrelated",
+      );
+      const unrelated = await other.listSiblings();
+      assert.deepEqual(
+        unrelated.map((row) => row.id),
+        ["unrelated"],
+      );
       assert.equal(await first.listSiblings(), before);
       await second.connect({ ...info, name: "two" }, "child-two");
       let rows = await first.listSiblings();
@@ -542,9 +556,12 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
         rows = next;
       }
       const left = once(first, "session_left");
+      const mainSawDeparture = once(main, "session_left");
       await second.disconnect();
       await left;
+      assert.deepEqual(await mainSawDeparture, ["child-two"]);
       assert.equal((await first.listSiblings()).length, 1);
+      assert.equal(await other.listSiblings(), unrelated);
     },
   );
 
