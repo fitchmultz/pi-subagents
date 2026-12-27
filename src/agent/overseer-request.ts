@@ -112,16 +112,24 @@ function isQuotedVerdictKey(text: string, start: number, end: number): boolean {
   );
 }
 
+interface MalformedPosition {
+  readonly keyPosition: boolean;
+  readonly eofAllowed: boolean;
+}
+
 function isMalformedVerdictLiteral(
   text: string,
   start: number,
   end: number,
-  keyPosition: boolean,
+  position: MalformedPosition,
 ): boolean {
   const next = skipWhitespace(text, end);
   const after = text.charAt(next);
   return (
-    (keyPosition || after === ":" || after === "}" || next === text.length) &&
+    (position.keyPosition ||
+      after === ":" ||
+      after === "}" ||
+      (position.eofAllowed && next === text.length)) &&
     isVerdictKeyLiteral(text.slice(start, end))
   );
 }
@@ -130,12 +138,15 @@ function isMalformedSingleVerdictLiteral(
   text: string,
   start: number,
   end: number,
-  keyPosition: boolean,
+  position: MalformedPosition,
 ): boolean {
   const next = skipWhitespace(text, end);
   const after = text.charAt(next);
   return (
-    (keyPosition || after === ":" || after === "}" || next === text.length) &&
+    (position.keyPosition ||
+      after === ":" ||
+      after === "}" ||
+      (position.eofAllowed && next === text.length)) &&
     isVerdictKey(text.slice(start + 1, end - 1))
   );
 }
@@ -160,6 +171,10 @@ function isObjectKeyPosition(containers: readonly string[], previous: string | u
   return containers.at(-1) === "{" && (previous === "{" || previous === ",");
 }
 
+function allowsMalformedEof(containers: readonly string[], previous: string | undefined): boolean {
+  return previous !== ":" && containers.at(-1) !== "[";
+}
+
 function trackContainer(char: string, containers: string[]): void {
   if (char === "{" || char === "[") {
     containers.push(char);
@@ -177,7 +192,7 @@ interface QuotedMalformedStep {
 function malformedQuotedStep(
   text: string,
   index: number,
-  keyPosition: boolean,
+  position: MalformedPosition,
 ): QuotedMalformedStep | undefined {
   const char = text.charAt(index);
   if (char === '"') {
@@ -187,7 +202,7 @@ function malformedQuotedStep(
       : {
           next: end,
           previous: char,
-          verdict: isMalformedVerdictLiteral(text, index, end, keyPosition),
+          verdict: isMalformedVerdictLiteral(text, index, end, position),
         };
   }
   if (char === "'") {
@@ -197,7 +212,7 @@ function malformedQuotedStep(
       : {
           next: end,
           previous: char,
-          verdict: isMalformedSingleVerdictLiteral(text, index, end, keyPosition),
+          verdict: isMalformedSingleVerdictLiteral(text, index, end, position),
         };
   }
   return undefined;
@@ -214,8 +229,11 @@ function hasMalformedVerdictKeySyntax(text: string): boolean {
       index += 1;
       continue;
     }
-    const keyPosition = isObjectKeyPosition(containers, previous);
-    const quoted = malformedQuotedStep(text, index, keyPosition);
+    const position = {
+      keyPosition: isObjectKeyPosition(containers, previous),
+      eofAllowed: allowsMalformedEof(containers, previous),
+    };
+    const quoted = malformedQuotedStep(text, index, position);
     if (quoted !== undefined) {
       if (quoted.verdict) {
         return true;
@@ -224,7 +242,7 @@ function hasMalformedVerdictKeySyntax(text: string): boolean {
       index = quoted.next;
       continue;
     }
-    if (hasMalformedBareVerdictKey(text, index, keyPosition)) {
+    if (hasMalformedBareVerdictKey(text, index, position.keyPosition)) {
       return true;
     }
     trackContainer(char, containers);

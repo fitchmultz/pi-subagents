@@ -66,6 +66,11 @@ nodeTest(
       true,
       "malformed objects must not decode escapes inside string values",
     );
+    assert.equal(
+      check('Context: {"note":"action"\n\n}\n```json\n' + verdict + "\n```").ok,
+      true,
+      "blank lines inside valid context JSON are not truncated verdict keys",
+    );
     assert.equal(check('{"action":"').ok, false);
     assert.equal(check(verdict + '{"action":"ok","findings":[]}').ok, false);
     for (const bypass of [
