@@ -1536,6 +1536,58 @@ nodeTest("late-note observation follows active windows and retires after the las
   assert.equal(watches.observesLateNotes, false);
 });
 
+nodeTest("late-note watch paths and expiry share one scan clock", (t) => {
+  const owner = "owner-shared-scan-clock";
+  const base = fs.mkdtempSync(path.join(tmpdir(), "scan-shared-clock-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const runId = "settled-boundary";
+  const runDir = path.join(base, runId);
+  const boundary = 1_000_000;
+  const endedAt = boundary - LATE_OVERSEER_NOTE_WINDOW_MS;
+  write(path.join(runDir, "launch.json"), {
+    ...usageLaunch(path.join(runDir, "child.jsonl")),
+    id: runId,
+    rootId: runId,
+    owner,
+    prompt: "boundary",
+  });
+  write(path.join(runDir, "result.json"), {
+    id: runId,
+    owner,
+    status: "completed",
+    endedAt,
+  });
+  const receipts = {
+    where: "file" as const,
+    completions: () => new Map([[runId, `receipt-${runId}`]]),
+    escalations: () => new Set<string>(),
+    notes: () => new Set<string>(),
+  };
+  assert.equal(notifications(receipts, base, owner).outcome.kind, "complete");
+  let calls = 0;
+  const now = t.mock.method(Date, "now", () => {
+    calls += 1;
+    return calls <= 2 ? boundary : boundary + 1;
+  });
+  try {
+    const result = notifications(receipts, base, owner);
+    assert.equal(result.outcome.kind, "complete");
+    assert.equal(
+      result.watchPaths.has(path.join(runDir, "overseer-notes.json")),
+      true,
+      "the run at the exact window boundary stays watched",
+    );
+    assert.equal(
+      result.lateNoteExpiry,
+      boundary,
+      "a retained late-note watch must have a matching expiry wakeup",
+    );
+    assert.equal(result.lateNoteUntil, boundary);
+  } finally {
+    now.mock.restore();
+  }
+});
+
 nodeTest("note-event log compaction bounds growth and preserves cross-process hints", (t) => {
   const owner = "owner-compact-hints";
   const base = fs.mkdtempSync(path.join(tmpdir(), "scan-compact-hints-"));

@@ -297,6 +297,7 @@ function pendingOverseerNotices(
     watchPaths: Set<string>;
     liveEscalations: Set<string>;
     liveNotes: Set<string>;
+    now: number;
   },
 ): Completion[] {
   const { base, owner, unfinished, watchPaths, liveEscalations, liveNotes } = options;
@@ -342,7 +343,7 @@ function pendingOverseerNotices(
   }
   // A final note can already be on disk when the first scan sees the result, or a second
   // note can arrive later across processes (including if Overseer was enabled mid-run).
-  const now = Date.now();
+  const { now } = options;
   for (const run of options.completed) {
     if (run.hasNotes) {
       collectNotes(run.id, run.loaded?.launch);
@@ -714,6 +715,7 @@ export function notifications(
     { base, owner, watchPaths, observedActors, retainedActors, active, dirtyRunIds },
     unfinished,
   );
+  const now = Date.now();
   notices.push(
     ...pendingOverseerNotices(receiptSource, {
       base,
@@ -723,6 +725,7 @@ export function notifications(
       watchPaths,
       liveEscalations,
       liveNotes,
+      now,
     }),
   );
   const receipts = runs.length === 0 ? undefined : receiptSource.completions();
@@ -762,7 +765,7 @@ export function notifications(
   }
   const deferredCount = pending.length - budgets.length;
   appendQueueHint(notices, deferredCount);
-  const { expiry: lateNoteExpiry, until: lateNoteUntil } = lateNoteWindows(runs);
+  const { expiry: lateNoteExpiry, until: lateNoteUntil } = lateNoteWindows(runs, now);
   return {
     notices,
     deferredCount,
@@ -783,11 +786,13 @@ export function notifications(
   };
 }
 
-function lateNoteWindows(runs: readonly Completed[]): {
+function lateNoteWindows(
+  runs: readonly Completed[],
+  now: number,
+): {
   readonly expiry: number | undefined;
   readonly until: number | undefined;
 } {
-  const now = Date.now();
   let earliest: number | undefined;
   let latest: number | undefined;
   for (const run of runs) {
