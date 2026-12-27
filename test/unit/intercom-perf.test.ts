@@ -14,6 +14,7 @@ import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { sessionListFrames, MAX_FRAME_SIZE_BYTES } from "../../src/pi-intercom/broker/framing.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
 import { connectOrSpawnBroker, isBrokerRunning } from "../../src/pi-intercom/broker/spawn.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
@@ -491,6 +492,115 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
     },
   );
 
+  nodeIt("stream frames round-trip multiline and multibyte rows at the exact byte limit", () => {
+    const requestId = 'req"\\雪';
+    const info = { id: "peer", name: "雪\n", cwd: ".", model: "test" };
+    const frame = { type: "sessions", requestId, more: true, sessions: [info] };
+    const room = MAX_FRAME_SIZE_BYTES - Buffer.byteLength(JSON.stringify(frame));
+    const full = { ...info, name: info.name + "x".repeat(room) };
+    const frames = sessionListFrames(requestId, [full, info], true);
+    assert.equal(Buffer.byteLength(frames[0] ?? ""), MAX_FRAME_SIZE_BYTES);
+    assert.deepEqual(
+      frames.map((value): unknown => JSON.parse(value)),
+      [{ ...frame, sessions: [full] }, frame, { ...frame, sessions: [], more: false }],
+    );
+    assert.throws(
+      () => sessionListFrames(requestId, [info, { ...full, name: full.name + "x" }], true),
+      /too large/,
+    );
+  });
+
+  nodeIt(
+    "conditional sibling lists invalidate on join, claim, status, rename and departure",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const first = new IntercomClient();
+      const second = new IntercomClient();
+      registerDisconnect(t, first);
+      registerDisconnect(t, second);
+      const info = {
+        name: "one",
+        cwd: REPO_ROOT,
+        model: "test",
+        rootSessionId: "fixture-main",
+        parentSessionId: "fixture-main",
+        status: "working",
+      };
+      await first.connect(info, "child-one");
+      const before = await first.listSiblings();
+      assert.equal(before.length, 1);
+      const main = new IntercomClient();
+      const other = new IntercomClient();
+      registerDisconnect(t, main);
+      registerDisconnect(t, other);
+      await main.connect({ name: "main", cwd: REPO_ROOT, model: "test" }, info.rootSessionId);
+      await other.connect(
+        { ...info, rootSessionId: "other", parentSessionId: "other" },
+        "unrelated",
+      );
+      const unrelated = await other.listSiblings();
+      assert.deepEqual(
+        unrelated.map((row) => row.id),
+        ["unrelated"],
+      );
+      assert.equal(await first.listSiblings(), before);
+      await second.connect({ ...info, name: "two" }, "child-two");
+      let rows = await first.listSiblings();
+      assert.equal(rows.length, 2);
+      for (const update of [{ workingOn: "task" }, { status: "idle" }, { name: "three" }]) {
+        second.updatePresence(update);
+        await second.listSessions();
+        const next = await first.listSiblings();
+        assert.notEqual(next, rows);
+        assert.equal(await first.listSiblings(), next);
+        rows = next;
+      }
+      const left = once(first, "session_left");
+      const mainSawDeparture = once(main, "session_left");
+      await second.disconnect();
+      await left;
+      assert.deepEqual(await mainSawDeparture, ["child-two"]);
+      assert.equal((await first.listSiblings()).length, 1);
+      assert.equal(await other.listSiblings(), unrelated);
+    },
+  );
+
+  nodeIt(
+    "a reused child ID leaves its previous sibling snapshot before joining another root",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const oldPeer = new IntercomClient();
+      const newPeer = new IntercomClient();
+      const child = new IntercomClient();
+      for (const client of [oldPeer, newPeer, child]) {
+        registerDisconnect(t, client);
+      }
+      const info = { name: "child", cwd: REPO_ROOT, model: "test" };
+      const oldRoot = { ...info, rootSessionId: "old-root", parentSessionId: "old-root" };
+      const newRoot = { ...info, rootSessionId: "new-root", parentSessionId: "new-root" };
+      const id = "reused-child";
+      await oldPeer.connect(oldRoot, "old-peer");
+      await child.connect(oldRoot, id);
+      const before = await oldPeer.listSiblings();
+      assert.ok(before.some((row) => row.id === id));
+      await newPeer.connect(newRoot, id);
+      assert.notEqual(newPeer.sessionId, id, "an active ID cannot be claimed across roots");
+      assert.equal(await oldPeer.listSiblings(), before);
+      const left = once(oldPeer, "session_left");
+      await child.disconnect();
+      await left;
+      await child.connect(newRoot, id);
+      assert.equal(child.sessionId, id);
+      const after = await oldPeer.listSiblings();
+      assert.notEqual(after, before);
+      assert.deepEqual(
+        after.map((row) => row.id),
+        ["old-peer"],
+      );
+      assert.ok((await newPeer.listSiblings()).some((row) => row.id === id));
+    },
+  );
+
   nodeIt(
     "broker resolves exact sessionId in O(1) and devices.send skips listSessions when senderInfo is supplied",
     async (t) => {
@@ -939,6 +1049,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
         await bridge.settled();
       });
 
+      const lookups = t.mock.method(IntercomClient.prototype, "listSessions");
       const controller = new AbortController();
       await bridge.execute(
         { route: "POST /v1/send", to: rawPiSessionId, message: "deliver to native id" },
@@ -951,6 +1062,10 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       );
 
       await realGotMessage;
+      assert.deepEqual(
+        lookups.mock.calls.map((call) => call.arguments[0]),
+        [nativePeerId(rawPiSessionId)],
+      );
       await impostor.listSessions(); // Socket barrier: any delivery to impostor precedes this reply.
       assert.deepEqual(deliveredToReal, ["deliver to native id"]);
       assert.deepEqual(deliveredToImpostor, []);

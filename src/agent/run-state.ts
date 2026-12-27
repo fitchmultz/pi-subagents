@@ -4,6 +4,7 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import {
   commandSchema,
   escalationResolutionSchema,
+  escalationSchema,
   resultSchema,
   successorSchema,
   waitingSchema,
@@ -12,12 +13,17 @@ import {
   type Result,
   type Waiting,
 } from "./contracts.ts";
-import { checkpointKindLabel } from "./overseer-evidence.ts";
-import { readEscalation } from "./overseer-pause.ts";
 import { sameDirectory } from "./cwd.ts";
 import { parkedAuthority } from "./generation.ts";
 import { deadlineExceeded } from "./persistent.ts";
-import { conversation, read, readAdmission, runDirectory, savedLaunch } from "./storage.ts";
+import {
+  conversation,
+  read,
+  readAdmission,
+  runDirectory,
+  savedLaunch,
+  type InventoryReader,
+} from "./storage.ts";
 
 type Admission = "pending" | "admitted";
 export type RunState =
@@ -26,7 +32,12 @@ export type RunState =
 /** What a run's status can say; `unavailable` is an unreadable inventory row, not a run. */
 export type RunStatus = Result["status"] | "running" | "interrupted";
 
-const duration = new Intl.DurationFormat("en", { style: "narrow" });
+let duration: Intl.DurationFormat | undefined;
+export function narrowDuration(hours: number, minutes: number, seconds: number): string {
+  duration ??= new Intl.DurationFormat("en", { style: "narrow" });
+  const formatted = duration.format({ hours, minutes, seconds });
+  return formatted.length === 0 ? "0s" : formatted;
+}
 
 /** Wall time since this run's launch, including waits, checkpoints and parent restarts. */
 export function elapsedTime(
@@ -46,13 +57,7 @@ export function elapsedTime(
   }
   const seconds = Math.floor((end - createdAt) / 1000);
   const minutes = Math.floor(seconds / 60);
-  const formatted = duration.format({
-    hours: Math.floor(minutes / 60),
-    minutes: minutes % 60,
-    seconds: minutes === 0 ? seconds : 0,
-  });
-  // Narrow formatting omits all zero units, including a newly started run.
-  return formatted.length === 0 ? "0s" : formatted;
+  return narrowDuration(Math.floor(minutes / 60), minutes % 60, minutes === 0 ? seconds : 0);
 }
 
 export function persistentLabel(elapsed?: string): string {
@@ -198,27 +203,49 @@ export function runStatusOf(
   return live && !superseded ? "running" : "interrupted";
 }
 
-function hasSuccessor(base: string, launch: Launch): boolean {
-  return (
-    read(path.join(runDirectory(base, launch.id), "successor.json"), successorSchema) !== undefined
+export function runStatus(
+  base: string,
+  launch: Launch,
+  state: RunState,
+  { live, reader }: { live: boolean; reader?: InventoryReader | undefined },
+): RunStatus {
+  if (state.kind === "settled") {
+    return state.result.status;
+  }
+  const next = (reader?.metadata ?? read)(
+    path.join(runDirectory(base, launch.id), "successor.json"),
+    successorSchema,
   );
+  return runStatusOf(undefined, live, next !== undefined);
 }
 
-export function runStatus(base: string, launch: Launch, state: RunState, live: boolean): RunStatus {
-  return state.kind === "settled"
-    ? state.result.status
-    : runStatusOf(undefined, live, hasSuccessor(base, launch));
-}
-
-export function runWaiting(base: string, launch: Launch, status: RunStatus): Waiting | undefined {
+export function runWaiting(
+  base: string,
+  launch: Launch,
+  status: RunStatus,
+  load: InventoryReader["metadata"] = read,
+): Waiting | undefined {
   return status === "running"
-    ? read(path.join(runDirectory(base, launch.id), "waiting.json"), waitingSchema)
+    ? load(path.join(runDirectory(base, launch.id), "waiting.json"), waitingSchema)
     : undefined;
 }
 
 export function waitingLabel({ work }: Waiting): string {
   const more = work.length > 1 ? ` +${work.length - 1} more` : "";
   return `waiting on ${JSON.stringify(work[0]?.description ?? "")}${more}`;
+}
+
+export function checkpointKindLabel(escalation: Pick<Escalation, "kind">): string {
+  switch (escalation.kind) {
+    case "shape_check":
+      return "early shape check";
+    case "skeptic":
+      return "reviewer flag";
+    case "final_diff":
+      return "final diff check";
+    case "tool_errors":
+      return "tool errors";
+  }
 }
 
 export function pauseLabel(escalation: Escalation): string {
@@ -231,15 +258,16 @@ export function runEscalation(
   base: string,
   launch: Launch,
   status: RunStatus,
+  load: InventoryReader["metadata"] = read,
 ): Escalation | undefined {
   if (status !== "running") {
     return undefined;
   }
   const dir = runDirectory(base, launch.id);
-  const active = readEscalation(path.join(dir, "escalation.json"));
+  const active = load(path.join(dir, "escalation.json"), escalationSchema);
   if (active === undefined) {
     return undefined;
   }
-  const resolution = read(path.join(dir, "escalation-resolution.json"), escalationResolutionSchema);
+  const resolution = load(path.join(dir, "escalation-resolution.json"), escalationResolutionSchema);
   return resolution?.escalationId === active.id ? undefined : active;
 }

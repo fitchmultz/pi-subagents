@@ -19,7 +19,7 @@ import {
   type Result,
   type RunTelemetry,
 } from "./contracts.ts";
-import { read, runDirectory, write } from "./storage.ts";
+import { read, runDirectory, write, type InventoryReader } from "./storage.ts";
 import { DirectoryWatch } from "./wake.ts";
 
 const contributionsValidator = compile(contributionsSchema);
@@ -439,12 +439,13 @@ export function runTelemetry(
   base: string,
   launch: Launch,
   result: Result | undefined,
+  load: InventoryReader["metadata"] = read,
 ): RunTelemetry | undefined {
   if (result !== undefined) {
     return result.telemetry;
   }
   try {
-    return read(telemetryFile(base, launch), telemetrySchema);
+    return load(telemetryFile(base, launch), telemetrySchema);
   } catch {
     return undefined;
   }

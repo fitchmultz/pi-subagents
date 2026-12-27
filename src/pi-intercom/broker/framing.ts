@@ -1,10 +1,50 @@
 import type { Socket } from "node:net";
+import type { SessionInfo } from "../types.ts";
 import { errorMessage } from "../../shared/unknown.ts";
 
 export const MAX_FRAME_SIZE_BYTES = 1024 * 1024;
 
 export function intercomMessageSizeBytes(msg: unknown): number {
   return Buffer.byteLength(JSON.stringify(msg), "utf-8");
+}
+
+/** Validate every row before the first write. Reuse the sized JSON verbatim. */
+export function sessionListFrames(
+  requestId: string,
+  infos: readonly SessionInfo[],
+  stream: boolean,
+  siblingRevision?: string,
+): string[] {
+  if (!stream) {
+    return [JSON.stringify({ type: "sessions", requestId, sessions: infos })];
+  }
+  const frames: string[] = [];
+  const prefix = `{"type":"sessions","requestId":${JSON.stringify(requestId)},"more":true,"sessions":[`;
+  const overhead = Buffer.byteLength(prefix) + 2;
+  const batch: string[] = [];
+  let bytes = overhead;
+  for (const info of infos) {
+    const row = JSON.stringify(info);
+    const size = Buffer.byteLength(row);
+    if (batch.length > 0 && bytes + 1 + size > MAX_FRAME_SIZE_BYTES) {
+      frames.push(`${prefix}${batch.join(",")}]}`);
+      batch.length = 0;
+      bytes = overhead;
+    }
+    bytes += size + (batch.length > 0 ? 1 : 0);
+    const error = frameSizeError(bytes);
+    if (error) {
+      throw error;
+    }
+    batch.push(row);
+  }
+  if (batch.length > 0) {
+    frames.push(`${prefix}${batch.join(",")}]}`);
+  }
+  frames.push(
+    JSON.stringify({ type: "sessions", requestId, more: false, sessions: [], siblingRevision }),
+  );
+  return frames;
 }
 
 export function validateIntercomMessageSize(msg: unknown): Error | null {

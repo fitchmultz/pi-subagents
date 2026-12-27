@@ -36,6 +36,27 @@ function fixture(t: TestContext, owner = "parent") {
   return { base, dir, launch, ctx };
 }
 
+nodeTest("warm list reuses optional metadata without hiding replacement or deletion", async (t) => {
+  const { ctx, dir } = fixture(t);
+  const list = async () =>
+    records(record((await executeOwnerRuns(ctx, { action: "list" })).details).runs)[0];
+  const file = path.join(dir, "wake-failure.json");
+  write(file, { at: 1, reason: "first" });
+  assert.equal(record((await list())?.lastWakeFailure).reason, "first");
+  const opens = t.mock.method(fs, "openSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    opens.mock.restore();
+    syncBuiltinESMExports();
+  });
+  assert.equal(record((await list())?.lastWakeFailure).reason, "first");
+  assert.equal(opens.mock.callCount(), 0);
+  write(file, { at: 2, reason: "second" });
+  assert.equal(record((await list())?.lastWakeFailure).reason, "second");
+  fs.rmSync(file);
+  assert.equal((await list())?.lastWakeFailure, undefined);
+});
+
 nodeTest(
   "list reuses validated facts but observes the journal and each actor once per call",
   async (t) => {

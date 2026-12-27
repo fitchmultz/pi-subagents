@@ -43,12 +43,17 @@ assert.deepEqual(await exited, [0, null]);
 const command = shellCommand("exit 42", dir, token);
 const published = fs.readdirSync(ledger);
 async function refused(/** @type {RegExp} */ diagnostic, script = command, detached = true) {
-  const child = spawn("bash", ["-c", script], { detached, stdio: ["ignore", "ignore", "pipe"] });
+  const child = spawn("bash", ["-c", script], { detached, stdio: ["ignore", "pipe", "pipe"] });
+  let outputBytes = 0;
+  child.stdout.on("data", (/** @type {Buffer} */ chunk) => {
+    outputBytes += chunk.length;
+  });
   let stderr = "";
   child.stderr.on("data", (/** @type {Buffer} */ chunk) => {
     stderr += chunk.toString();
   });
   assert.deepEqual(await once(child, "close"), [125, null]);
+  assert.equal(outputBytes, 0, "failed registration must not emit private witness data");
   assert.match(stderr, diagnostic);
   assert.deepEqual(fs.readdirSync(ledger), published);
 }

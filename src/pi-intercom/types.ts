@@ -362,6 +362,7 @@ export type BrokerMessage =
   | {
       readonly type: "sessions";
       readonly requestId: string;
+      readonly siblingRevision?: string | undefined;
       readonly sessions: readonly SessionInfo[];
       readonly more?: boolean;
       readonly error?: string;

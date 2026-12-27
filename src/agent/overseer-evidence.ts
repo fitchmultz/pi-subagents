@@ -363,18 +363,7 @@ export class ToolErrorWindow {
   }
 }
 
-export function checkpointKindLabel(escalation: Pick<Escalation, "kind">): string {
-  switch (escalation.kind) {
-    case "shape_check":
-      return "early shape check";
-    case "skeptic":
-      return "reviewer flag";
-    case "final_diff":
-      return "final diff check";
-    case "tool_errors":
-      return "tool errors";
-  }
-}
+export { checkpointKindLabel } from "./run-state.ts";
 
 export function formatFindingsLines(findings: readonly SkepticFinding[]): string[] {
   return findings.map(

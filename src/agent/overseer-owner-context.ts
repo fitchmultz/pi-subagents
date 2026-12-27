@@ -1,3 +1,7 @@
+import * as fs from "node:fs";
+import { join } from "node:path";
+import { overseerLiveContextSchema, type OverseerLiveContext } from "./contracts.ts";
+import { read, write } from "./storage.ts";
 import type { ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch, getDeferredEntry } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt, type UnknownRecord } from "../shared/unknown.ts";
@@ -7,6 +11,43 @@ import {
   fitPriorityExcerpts,
   MIN_RECENT_UPDATE_BUDGET_CHARS,
 } from "./overseer-parent-prompt-budget.ts";
+
+export const OVERSEER_CONTEXT_FILE = "overseer-context.json";
+
+export function writeLiveOverseerContext(
+  base: string,
+  {
+    ownerContext,
+    standingRules,
+  }: { ownerContext?: string | undefined; standingRules?: string | undefined },
+): void {
+  if (!fs.existsSync(base)) {
+    return;
+  }
+  // Compare the shared publication itself, including after replacement by another owner.
+  try {
+    const prior = readLiveOverseerContext(base);
+    if (prior && prior.ownerContext === ownerContext && prior.standingRules === standingRules) {
+      return;
+    }
+  } catch {
+    // Replace a corrupt snapshot.
+  }
+  write(join(base, OVERSEER_CONTEXT_FILE), {
+    version: 1,
+    ownerContext,
+    standingRules,
+    updatedAt: Date.now(),
+  });
+}
+
+export function readLiveOverseerContext(base: string): OverseerLiveContext | undefined {
+  return read(join(base, OVERSEER_CONTEXT_FILE), overseerLiveContextSchema);
+}
+
+export function clearLiveOverseerContext(base: string): void {
+  fs.rmSync(join(base, OVERSEER_CONTEXT_FILE), { force: true });
+}
 
 const MAX_OWNER_CHARS = 40_000;
 const MAX_ASSISTANT_CHARS = 1_200;

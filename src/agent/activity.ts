@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { runActivitySchema, type Launch, type RunActivity } from "./contracts.ts";
-import type { RunStatus } from "./run-state.ts";
+import { narrowDuration, type RunStatus } from "./run-state.ts";
 import { read, runDirectory, write } from "./storage.ts";
 
 function activityFile(base: string, launch: Launch): string {
@@ -24,20 +24,13 @@ export function readRunActivity(
   }
 }
 
-const duration = new Intl.DurationFormat("en", { style: "narrow" });
-
 export function formatActivityAge(since: number, now = Date.now()): string {
   if (!Number.isFinite(since) || !Number.isFinite(now) || now < since) {
     return "0s";
   }
   const seconds = Math.floor((now - since) / 1000);
   const minutes = Math.floor(seconds / 60);
-  const formatted = duration.format({
-    hours: Math.floor(minutes / 60),
-    minutes: minutes % 60,
-    seconds: minutes < 60 ? seconds % 60 : 0,
-  });
-  return formatted.length === 0 ? "0s" : formatted;
+  return narrowDuration(Math.floor(minutes / 60), minutes % 60, minutes < 60 ? seconds % 60 : 0);
 }
 
 export function activityLabel(

@@ -1328,6 +1328,16 @@ nodeTest("standing rules publish after journal admission and reset on a new sess
   const live = read(file, overseerLiveContextSchema);
   assert.equal(live?.standingRules, rules);
   assert.equal(live.ownerContext?.includes(user), true);
+  const context = session.extensionRunner.createContext();
+  const inode = fs.statSync(file).ino;
+  controller.syncLiveContext(context);
+  assert.equal(fs.statSync(file).ino, inode, "a sibling reuses the same publication");
+  fs.writeFileSync(file, "truncated");
+  controller.syncLiveContext(context);
+  assert.equal(read(file, overseerLiveContextSchema)?.ownerContext, live.ownerContext);
+  fs.rmSync(file);
+  controller.syncLiveContext(context);
+  assert.equal(read(file, overseerLiveContextSchema)?.standingRules, rules);
   includeRules = false;
   await session.prompt("Continue without the release rule.");
   assert.equal(controller.currentStandingRules, undefined);

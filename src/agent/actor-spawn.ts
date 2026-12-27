@@ -13,7 +13,7 @@ import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
 import { attachmentSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { assertSpawnCwd } from "./cwd.ts";
-import { commandIdentity, conversation, read, write } from "./storage.ts";
+import { commandIdentity, conversation, read, write, writeActorRecord } from "./storage.ts";
 import { errorText, packageRoot, tryAvailableSDKRoot } from "./host.ts";
 import { recordPhase } from "./timing.ts";
 import { notifyInventory } from "./inventory-events.ts";
@@ -537,7 +537,7 @@ export async function spawnActor(
     ...(clock !== undefined ? { clock } : {}),
   };
   try {
-    write(path.join(dir, "actor.lock", "process.json"), record, true);
+    await writeActorRecord(path.join(dir, "actor.lock", "process.json"), record, true);
   } catch (error) {
     // The child may publish its richer identity (with model/cwd) before this launcher writes.
     if (!hasErrorCode(error, "EEXIST")) {

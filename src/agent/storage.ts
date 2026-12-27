@@ -57,9 +57,23 @@ function publishExclusive(temp: string, file: string): boolean {
   }
 }
 
-export function write(file: string, value: unknown, exclusive = false): void {
+function publication(file: string, exclusive: boolean) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${randomUUID()}.${exclusive ? "data" : "tmp"}`;
+  return {
+    temp,
+    publish: () => {
+      if (exclusive) {
+        return publishExclusive(temp, file);
+      }
+      fs.renameSync(temp, file);
+      return true;
+    },
+  };
+}
+
+export function write(file: string, value: unknown, exclusive = false): void {
+  const { temp, publish } = publication(file, exclusive);
   const fd = fs.openSync(temp, "wx", 0o600);
   let retained = false;
   try {
@@ -69,11 +83,31 @@ export function write(file: string, value: unknown, exclusive = false): void {
     } finally {
       fs.closeSync(fd);
     }
-    if (exclusive) {
-      retained = publishExclusive(temp, file);
-    } else {
-      fs.renameSync(temp, file);
+    retained = publish();
+  } finally {
+    if (!retained) {
+      fs.rmSync(temp, { force: true });
     }
+  }
+}
+
+/** The actor ownership lock spans the flush. Other conversations can sync concurrently. */
+export async function writeActorRecord(
+  file: string,
+  value: unknown,
+  exclusive = false,
+): Promise<void> {
+  const { temp, publish } = publication(file, exclusive);
+  const handle = await fs.promises.open(temp, "wx", 0o600);
+  let retained = false;
+  try {
+    try {
+      await handle.writeFile(`${JSON.stringify(value)}\n`);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    retained = publish();
   } finally {
     if (!retained) {
       fs.rmSync(temp, { force: true });
@@ -291,6 +325,7 @@ function* launchChain(
   base: string,
   initial: Launch,
   loaded?: ReadonlyMap<string, Launch>,
+  load: InventoryReader["metadata"] = read,
 ): Generator<Launch> {
   const seen = new Set<string>();
   let launch = initial;
@@ -300,7 +335,7 @@ function* launchChain(
     }
     seen.add(launch.id);
     yield launch;
-    const next = read(path.join(runDirectory(base, launch.id), "successor.json"), successorSchema);
+    const next = load(path.join(runDirectory(base, launch.id), "successor.json"), successorSchema);
     if (!next) {
       return;
     }
@@ -316,9 +351,10 @@ export function latestSaved(
   base: string,
   initial: Launch,
   loaded?: ReadonlyMap<string, Launch>,
+  load?: InventoryReader["metadata"],
 ): Launch {
   let last = initial;
-  for (const launch of launchChain(base, initial, loaded)) {
+  for (const launch of launchChain(base, initial, loaded, load)) {
     last = launch;
   }
   return last;
@@ -457,6 +493,7 @@ function inventoryResult(result: Result | undefined): Result | undefined {
   };
 }
 
+const metadata = inventoryFiles<unknown>();
 const launches = inventoryFiles<Launch>();
 const results = inventoryFiles<Result>();
 const commands = inventoryFiles<Static<typeof commandMetadataSchema>>();
@@ -472,6 +509,7 @@ export function invalidateInventoryMembership(scope: object): void {
 export interface InventoryReader {
   readonly scope: object;
   readonly ids: readonly string[];
+  readonly metadata: <T>(file: string, schema: Schema<T> | Validator<T>) => T | undefined;
   readonly commandNames: (directory: string) => readonly string[];
   readonly launch: (id: string) => Launch | undefined;
   readonly result: (id: string, load: () => Result | undefined) => Result | undefined;
@@ -480,6 +518,7 @@ export interface InventoryReader {
 }
 
 export function inventoryReader(scope: object, base: string, owner: string): InventoryReader {
+  const metadataFile = metadata(scope);
   const launchFile = launches(scope);
   const resultFile = results(scope);
   const command = commands(scope);
@@ -491,6 +530,14 @@ export function inventoryReader(scope: object, base: string, owner: string): Inv
     // replaced inside a run) never changes the owner's directory stamp.
     ids: directory(base, () => runDirectories(base)) ?? [],
     commandNames: (dir) => directory(dir, () => fs.readdirSync(dir)) ?? [],
+    metadata<T>(file: string, schema: Schema<T> | Validator<T>) {
+      const value = metadataFile(file, () => read(file, schema));
+      if (value === undefined) {
+        return;
+      }
+      assertValid(schema, value);
+      return structuredClone(value);
+    },
     launch(id: string) {
       // Directory entries can include unrelated folders. Check membership before parsing the ID.
       const file = path.join(base, id, "launch.json");

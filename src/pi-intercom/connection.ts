@@ -99,6 +99,9 @@ export class IntercomConnection {
   get active(): IntercomTransport | null {
     return this.client;
   }
+  get siblingClient(): Pick<IntercomClient, "sessionId" | "listSiblings"> | null {
+    return this.client;
+  }
   get projectClient():
     | Pick<
         IntercomClient,

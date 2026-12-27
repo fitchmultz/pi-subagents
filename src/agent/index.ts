@@ -19,16 +19,21 @@ import {
   type AttachmentState,
 } from "./attachment.ts";
 import { isChild, errorText, managedHost, shutdownMode, turnEvents } from "./host.ts";
-import { serveParked } from "./parking.ts";
+import { isHistoryRequest, isWakeRequest, PARKED_HISTORY, WAKE } from "../shared/parking.ts";
+import type { ParkedChildren } from "./parking.ts";
 import type { Attachment, Launch } from "./contracts.ts";
 import { actor, observeAlive, ownIdentity } from "./process.ts";
 import { runStatus } from "./run-state.ts";
-import { readCanonicalResult } from "./usage.ts";
 import type { ParentRun } from "./overseer-parent-evidence.ts";
 import { localActorAlive, RunnerStandby } from "./actor-spawn.ts";
 import { registerAgentTools, type DelegateInput, type RunsInput } from "./tool-schemas.ts";
-import { inventoryReader, ownerDirectory, type InventoryReader } from "./storage.ts";
-import { registerSubagentBackgroundWork } from "./background-work.ts";
+import {
+  inventoryReader,
+  latest as latestRun,
+  ownerDirectory,
+  type InventoryReader,
+} from "./storage.ts";
+import type { SubagentBackgroundWorkInput } from "./background-work.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
@@ -83,7 +88,7 @@ async function unfinishedStatus(base: string, launch: Launch) {
   const live =
     identity !== undefined &&
     (localActorAlive(identity) ?? (await observeAlive([identity]))[0] === true);
-  return runStatus(base, launch, { kind: "saved-unadmitted" }, live);
+  return runStatus(base, launch, { kind: "saved-unadmitted" }, { live });
 }
 
 // Memoize lazy imports so delayed warmup and concurrent runtime calls share one promise
@@ -100,6 +105,9 @@ function lazyModule<T>(load: () => Promise<T>): () => Promise<T> {
 }
 
 const agentModules = {
+  backgroundWork: lazyModule(() => import("./background-work.ts")),
+  parking: lazyModule(() => import("./parking.ts")),
+  usage: lazyModule(() => import("./usage.ts")),
   completionCoordinator: lazyModule(() => import("./completion-coordinator.ts")),
   cwd: lazyModule(() => import("./cwd.ts")),
   launch: lazyModule(() => import("./launch.ts")),
@@ -142,6 +150,7 @@ class AgentRuntime {
   private warmup: NodeJS.Timeout | undefined;
   private readonly shutdown = new AbortController();
   private readonly standby = new RunnerStandby();
+  private parked: ParkedChildren | undefined;
   private readonly child = isChild();
   private readonly pi: ExtensionAPI;
   private readonly overseer: OverseerController;
@@ -169,6 +178,7 @@ class AgentRuntime {
     } catch {
       return [];
     }
+    const { readCanonicalResult } = await agentModules.usage();
     const runs: ParentRun[] = [];
     for (const launch of latestParentLaunches(reader)) {
       try {
@@ -378,11 +388,17 @@ class AgentRuntime {
         this.attachment = { ...attaching, kind: "attached" };
         return;
       }
-      const [, { CompletionCoordinator }, { settle }] = await Promise.all([
+      const [, { CompletionCoordinator }, { settle }, { ParkedChildren }] = await Promise.all([
         fs.promises.mkdir(binding.base, { recursive: true, mode: 0o700 }),
         agentModules.completionCoordinator(),
         agentModules.notifications(),
+        agentModules.parking(),
       ]);
+      this.parked ??= new ParkedChildren(
+        () =>
+          this.attachment.kind === "attached" ? { base: this.base, owner: this.owner } : undefined,
+        this.shutdown.signal,
+      );
       publishAttachment(
         binding.base,
         ownIdentity(binding.host?.owner.pid),
@@ -685,14 +701,27 @@ class AgentRuntime {
         }
       });
     }
-    serveParked(
-      this.pi,
-      () =>
-        this.child || this.attachment.kind !== "attached"
-          ? undefined
-          : { base: this.base, owner: this.owner },
-      this.shutdown.signal,
-    );
+    this.pi.events.on(WAKE, (request) => {
+      if (isWakeRequest(request)) {
+        request.reply(
+          this.parked?.wake(request.peer, request.signal) ??
+            Promise.resolve(
+              request.signal?.aborted === true
+                ? { status: "requested" }
+                : { status: "failed", reason: "No active agent runtime owns this parked child." },
+            ),
+        );
+      } else if (typeof request === "string") {
+        this.parked
+          ?.wake(request)
+          .catch((error: unknown) => this.reporter.report(undefined, errorText(error)));
+      }
+    });
+    this.pi.events.on(PARKED_HISTORY, (request) => {
+      if (isHistoryRequest(request)) {
+        request.reply(this.parked?.history(request.peer) ?? Promise.resolve(undefined));
+      }
+    });
     this.pi.on("session_start", (event, context) => this.start(context, event));
     this.pi.on("turn_end", (event, context) => {
       this.standby.close();
@@ -706,7 +735,7 @@ class AgentRuntime {
     });
     this.pi.on("agent_settled", () => this.completion?.settled());
     this.pi.on("session_shutdown", (event) => this.dispose(event));
-    registerSubagentBackgroundWork(this.pi, () => {
+    const current = (): SubagentBackgroundWorkInput | undefined => {
       if (
         this.child ||
         this.stopping ||
@@ -724,7 +753,23 @@ class AgentRuntime {
         survivesRestart: host !== undefined,
         stop: (launch) => this.stop(binding, launch),
       };
-    });
+    };
+    Reflect.apply(this.pi.on.bind(this.pi), undefined, [
+      "background_work",
+      async () => {
+        const input = current();
+        if (!input) {
+          return;
+        }
+        const { subagentBackgroundWork } = await agentModules.backgroundWork();
+        return {
+          work: await subagentBackgroundWork({
+            ...input,
+            stop: (launch) => input.stop(latestRun(input.base, launch)),
+          }),
+        };
+      },
+    ]);
     if (this.child) {
       this.pi.on("tool_call", (event) => {
         if (event.toolName === "delegate" || event.toolName === "agent_runs") {

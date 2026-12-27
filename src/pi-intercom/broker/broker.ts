@@ -8,7 +8,8 @@ import { join } from "node:path";
 import {
   frameSizeError,
   intercomMessageSizeBytes,
-  MAX_FRAME_SIZE_BYTES,
+  sessionListFrames,
+  writeFrame,
   writeMessage,
   validateIntercomMessageSize,
 } from "./framing.ts";
@@ -91,39 +92,13 @@ function assertSessionInfoFitsFrame(info: SessionInfo): void {
   }
 }
 
-function sessionListFrames(
-  requestId: string,
-  infos: readonly SessionInfo[],
-  stream: boolean,
-): BrokerMessage[] {
-  if (!stream) {
-    return [{ type: "sessions", requestId, sessions: infos }];
-  }
-  const frames: BrokerMessage[] = [];
-  const frame = { type: "sessions", requestId, more: true } as const;
-  const overhead = intercomMessageSizeBytes({ ...frame, sessions: [] });
-  let batch: SessionInfo[] = [];
-  let bytes = overhead;
-  for (const info of infos) {
-    const size = intercomMessageSizeBytes(info);
-    // Each row after the first adds one comma to the JSON array.
-    if (batch.length > 0 && bytes + 1 + size > MAX_FRAME_SIZE_BYTES) {
-      frames.push({ ...frame, sessions: batch });
-      batch = [];
-      bytes = overhead;
-    }
-    bytes += size + (batch.length > 0 ? 1 : 0);
-    const error = frameSizeError(bytes);
-    if (error) {
-      throw error;
-    }
-    batch.push(info);
-  }
-  if (batch.length > 0) {
-    frames.push({ ...frame, sessions: batch });
-  }
-  frames.push({ ...frame, sessions: [], more: false });
-  return frames;
+function siblingChanged(previous: SessionInfo, next: SessionInfo): boolean {
+  return (
+    previous.parentSessionId !== undefined &&
+    (previous.name !== next.name ||
+      previous.status !== next.status ||
+      previous.workingOn !== next.workingOn)
+  );
 }
 
 function deliveryAcknowledgement(receipt: SendResult): BrokerMessage {
@@ -154,6 +129,10 @@ interface UpgradeControl {
 class IntercomBroker {
   private readonly build = brokerPackageBuild();
   private readonly sessions = new Map<string, ParkablePeer>();
+  private readonly groups = new Map<
+    string,
+    { members: Map<string, ParkablePeer>; revision: number }
+  >();
   private readonly deviceLeads = new DeviceLeads(this.sessions);
   private readonly lowerSessionIds = new Map<string, Set<string>>();
   private readonly sockets = new Set<net.Socket>();
@@ -174,36 +153,55 @@ class IntercomBroker {
     this.server = net.createServer(this.handleConnection.bind(this));
   }
 
-  private indexSessionId(id: string): void {
-    const lower = id.toLowerCase();
-    const bucket = this.lowerSessionIds.get(lower);
-    if (bucket !== undefined) {
-      bucket.add(id);
-    } else {
-      this.lowerSessionIds.set(lower, new Set([id]));
+  private group(info: SessionInfo) {
+    // Registration requires a child's parentSessionId to equal its rootSessionId.
+    const root = info.rootSessionId ?? info.id;
+    let group = this.groups.get(root);
+    if (!group) {
+      group = { members: new Map(), revision: 0 };
+      this.groups.set(root, group);
     }
+    return group;
+  }
+
+  private indexSession(peer: ParkablePeer): void {
+    const { id, parentSessionId } = peer.info;
+    const group = this.group(peer.info);
+    group.members.set(id, peer);
+    if (parentSessionId !== undefined) {
+      group.revision++;
+    }
+    const lower = id.toLowerCase();
+    const bucket = this.lowerSessionIds.get(lower) ?? new Set<string>();
+    this.lowerSessionIds.set(lower, bucket.add(id));
   }
 
   private setSession(id: string, peer: ParkablePeer): void {
     this.sessions.set(id, peer);
-    this.indexSessionId(id);
+    this.indexSession(peer);
   }
 
-  private deleteSession(id: string): void {
+  private deleteSession(info: SessionInfo): void {
+    const { id } = info;
     this.sessions.delete(id);
+    const group = this.group(info);
+    group.members.delete(id);
+    if (group.members.size === 0) {
+      this.groups.delete(info.rootSessionId ?? id);
+    } else if (info.parentSessionId !== undefined) {
+      group.revision++;
+    }
     const lower = id.toLowerCase();
     const bucket = this.lowerSessionIds.get(lower);
-    if (bucket === undefined) {
-      return;
-    }
-    bucket.delete(id);
-    if (bucket.size === 0) {
+    bucket?.delete(id);
+    if (bucket?.size === 0) {
       this.lowerSessionIds.delete(lower);
     }
   }
 
   private clearSessions(): void {
     this.sessions.clear();
+    this.groups.clear();
     this.lowerSessionIds.clear();
   }
 
@@ -222,8 +220,8 @@ class IntercomBroker {
       this.publication = new BrokerPublication(PID_PATH, this.socketPath, path);
       if (previous !== undefined) {
         await prepareHandoff(this.sessions, { ...candidate, upgrade }, this.publication, previous);
-        for (const id of this.sessions.keys()) {
-          this.indexSessionId(id);
+        for (const peer of this.sessions.values()) {
+          this.indexSession(peer);
         }
       } else {
         this.publication.publish();
@@ -471,7 +469,7 @@ class IntercomBroker {
     const expired = this.parking.evictExpiredOrphans();
     for (const orphan of expired) {
       this.lastMessages.disconnected(orphan.info.id);
-      this.deleteSession(orphan.info.id);
+      this.deleteSession(orphan.info);
       this.broadcast({ type: "session_left", sessionId: orphan.info.id }, orphan.info);
     }
     this.scheduleOrphanSweep();
@@ -487,7 +485,7 @@ class IntercomBroker {
     }
     this.lastMessages.disconnected(sessionId);
     if (!this.parking.closed(sessionId)) {
-      this.deleteSession(sessionId);
+      this.deleteSession(session.info);
       if (session.lead !== undefined) {
         projectChanged(this.sessions, session);
       }
@@ -549,12 +547,9 @@ class IntercomBroker {
       if (!session) {
         throw new Error("Sender session not found");
       }
-      const rows =
-        msg.projectLeads === true
-          ? projectLeads(this.sessions, session, this.deviceLeads, STREAM_SESSION_FRAME_OVERHEAD)
-          : this.listedRows(session, msg.resolveTarget);
-      for (const frame of sessionListFrames(requestId, rows, msg.stream === true)) {
-        writeMessage(socket, frame);
+      const frames = this.listFrames(session, msg, requestId);
+      for (const frame of frames) {
+        writeFrame(socket, frame);
       }
     } catch (error) {
       writeMessage(socket, {
@@ -564,6 +559,29 @@ class IntercomBroker {
         error: errorMessage(error),
       });
     }
+  }
+
+  private listFrames(session: ParkablePeer, msg: UnknownRecord, requestId: string) {
+    if (
+      msg.siblings === true &&
+      msg.stream === true &&
+      session.info.parentSessionId !== undefined
+    ) {
+      const group = this.group(session.info);
+      const revision = String(group.revision);
+      const rows =
+        revision === msg.siblingRevision
+          ? []
+          : [...group.members.values()]
+              .filter((peer) => peer.info.parentSessionId === session.info.parentSessionId)
+              .map((peer) => this.listed(peer));
+      return sessionListFrames(requestId, rows, true, revision);
+    }
+    const rows =
+      msg.projectLeads === true
+        ? projectLeads(this.sessions, session, this.deviceLeads, STREAM_SESSION_FRAME_OVERHEAD)
+        : this.listedRows(session, msg.resolveTarget);
+    return sessionListFrames(requestId, rows, msg.stream === true);
   }
 
   private send(socket: net.Socket, msg: UnknownRecord, currentId: string): void {
@@ -668,6 +686,9 @@ class IntercomBroker {
     }
     assertSessionInfoFitsFrame(nextInfo);
     session.lead = updateProjectLead(this.sessions, session, nextInfo, msg);
+    if (siblingChanged(session.info, nextInfo)) {
+      this.group(nextInfo).revision++;
+    }
     session.info = nextInfo;
   }
 
@@ -733,7 +754,11 @@ class IntercomBroker {
   }
 
   private broadcast(msg: BrokerMessage, from: SessionInfo): void {
-    for (const [id, session] of this.sessions) {
+    const recipients =
+      from.parentSessionId === undefined
+        ? this.sessions
+        : (this.groups.get(from.parentSessionId)?.members ?? []);
+    for (const [id, session] of recipients) {
       if (id !== from.id && reachable(session) && canSeeSession(session.info, from)) {
         writeMessage(session.socket, msg);
       }

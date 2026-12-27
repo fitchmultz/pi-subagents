@@ -1,7 +1,6 @@
 import * as fs from "node:fs";
 import type {
   AgentSession,
-  ExtensionAPI,
   ExtensionContext,
   ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
@@ -11,7 +10,7 @@ import { steerTogether, type DeferredCheckpoint } from "./overseer-pause.ts";
 import { actor, observeAlive } from "./process.ts";
 import { completionReceipts } from "./receipts.ts";
 import type * as RunState from "./run-state.ts";
-import { latest, launchAt, list, write } from "./storage.ts";
+import { launchAt, list, write } from "./storage.ts";
 import { Wake } from "./wake.ts";
 
 /** Unfinished work that will message its session when it ends, as the session lists it. */
@@ -59,7 +58,7 @@ async function pendingNotice(
   }
   // After admission the actor owes a notice even if it exits without a result.
   const pending = state.kind === "admitted" || (await observeAlive([claim]))[0] === true;
-  return stateModule.runStatus(base, launch, state, pending) === "running";
+  return stateModule.runStatus(base, launch, state, { live: pending }) === "running";
 }
 /** Reports active or undelivered subagent runs for the fork's `background_work` event. */
 export async function subagentBackgroundWork(
@@ -88,27 +87,6 @@ export async function subagentBackgroundWork(
     }
   }
   return work;
-}
-/** Registers the fork-only `background_work` query for main-session subagent runs. */
-export function registerSubagentBackgroundWork(
-  pi: ExtensionAPI,
-  current: () => SubagentBackgroundWorkInput | undefined,
-): void {
-  Reflect.apply(pi.on.bind(pi), undefined, [
-    "background_work",
-    async () => {
-      const input = current();
-      if (input === undefined) {
-        return;
-      }
-      return {
-        work: await subagentBackgroundWork({
-          ...input,
-          stop: (launch) => input.stop(latest(input.base, launch)),
-        }),
-      };
-    },
-  ]);
 }
 /**
  * Fork-only: the session lists the work that can still wake it. Official Pi cannot, so its

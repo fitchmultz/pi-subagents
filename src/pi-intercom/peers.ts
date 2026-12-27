@@ -75,16 +75,22 @@ export async function showPeers(
     }
     return;
   }
-  const {
-    Container,
-    ScrollView,
-    Text,
-    VStack,
-    actionText,
-    dispatchLayoutMouse,
-    renderLayoutFrame,
-  } = await import("../agent/observe-layout.ts");
+  let refresh: (() => void) | undefined;
   try {
+    void load(() => refresh?.()).catch((error: unknown) => {
+      if (!signal.aborted) {
+        ctx.ui.notify(errorMessage(error), "error");
+      }
+    });
+    const {
+      Container,
+      ScrollView,
+      Text,
+      VStack,
+      actionText,
+      dispatchLayoutMouse,
+      renderLayoutFrame,
+    } = await import("../agent/observe-layout.ts");
     await ctx.ui.custom<boolean>(
       (tui, theme, keys, done) => {
         const body = new Container();
@@ -106,12 +112,8 @@ export async function showPeers(
           }
           tui.requestRender();
         };
+        refresh = update;
         update();
-        void load(update).catch((error: unknown) => {
-          if (!signal.aborted) {
-            ctx.ui.notify(errorMessage(error), "error");
-          }
-        });
         let frame: LayoutFrame | undefined;
         return {
           render(width) {
