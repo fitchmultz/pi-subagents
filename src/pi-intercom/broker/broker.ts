@@ -172,20 +172,25 @@ class IntercomBroker {
       group.revision++;
     }
     const lower = id.toLowerCase();
-    const bucket = this.lowerSessionIds.get(lower);
-    if (bucket !== undefined) {
-      bucket.add(id);
-    } else {
-      this.lowerSessionIds.set(lower, new Set([id]));
-    }
+    const bucket = this.lowerSessionIds.get(lower) ?? new Set<string>();
+    this.lowerSessionIds.set(lower, bucket.add(id));
   }
 
   private setSession(id: string, peer: ParkablePeer): void {
+    const previous = this.sessions.get(id);
+    if (previous && previous.info.rootSessionId !== peer.info.rootSessionId) {
+      this.unindexSession(previous.info);
+    }
     this.sessions.set(id, peer);
     this.indexSession(peer);
   }
 
   private deleteSession(info: SessionInfo): void {
+    this.unindexSession(info);
+    this.sessions.delete(info.id);
+  }
+
+  private unindexSession(info: SessionInfo): void {
     const { id } = info;
     const group = this.group(info);
     group.members.delete(id);
@@ -194,14 +199,10 @@ class IntercomBroker {
     } else if (info.parentSessionId !== undefined) {
       group.revision++;
     }
-    this.sessions.delete(id);
     const lower = id.toLowerCase();
     const bucket = this.lowerSessionIds.get(lower);
-    if (bucket === undefined) {
-      return;
-    }
-    bucket.delete(id);
-    if (bucket.size === 0) {
+    bucket?.delete(id);
+    if (bucket?.size === 0) {
       this.lowerSessionIds.delete(lower);
     }
   }

@@ -566,6 +566,42 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
   );
 
   nodeIt(
+    "a reused child ID leaves its previous sibling snapshot before joining another root",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const oldPeer = new IntercomClient();
+      const newPeer = new IntercomClient();
+      const child = new IntercomClient();
+      for (const client of [oldPeer, newPeer, child]) {
+        registerDisconnect(t, client);
+      }
+      const info = { name: "child", cwd: REPO_ROOT, model: "test" };
+      const oldRoot = { ...info, rootSessionId: "old-root", parentSessionId: "old-root" };
+      const newRoot = { ...info, rootSessionId: "new-root", parentSessionId: "new-root" };
+      const id = "reused-child";
+      await oldPeer.connect(oldRoot, "old-peer");
+      await child.connect(oldRoot, id);
+      const before = await oldPeer.listSiblings();
+      assert.ok(before.some((row) => row.id === id));
+      await newPeer.connect(newRoot, id);
+      assert.notEqual(newPeer.sessionId, id, "an active ID cannot be claimed across roots");
+      assert.equal(await oldPeer.listSiblings(), before);
+      const left = once(oldPeer, "session_left");
+      await child.disconnect();
+      await left;
+      await child.connect(newRoot, id);
+      assert.equal(child.sessionId, id);
+      const after = await oldPeer.listSiblings();
+      assert.notEqual(after, before);
+      assert.deepEqual(
+        after.map((row) => row.id),
+        ["old-peer"],
+      );
+      assert.ok((await newPeer.listSiblings()).some((row) => row.id === id));
+    },
+  );
+
+  nodeIt(
     "broker resolves exact sessionId in O(1) and devices.send skips listSessions when senderInfo is supplied",
     async (t) => {
       await startIsolatedBroker(t);
