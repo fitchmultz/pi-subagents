@@ -106,29 +106,33 @@ function skipWhitespace(text: string, start: number): number {
   return index;
 }
 
-function isDoubleQuotedVerdictKey(
-  text: string,
-  start: number,
-  end: number,
-  allowEof: boolean,
-): boolean {
-  const next = skipWhitespace(text, end);
+function isQuotedVerdictKey(text: string, start: number, end: number): boolean {
   return (
-    isVerdictKeyLiteral(text.slice(start, end)) &&
-    (text.charAt(next) === ":" || (allowEof && next === text.length))
+    text.charAt(skipWhitespace(text, end)) === ":" && isVerdictKeyLiteral(text.slice(start, end))
   );
 }
 
-function isSingleQuotedVerdictKey(
+function isMalformedVerdictLiteral(
   text: string,
   start: number,
   end: number,
-  allowEof: boolean,
+  keyPosition: boolean,
 ): boolean {
-  const next = skipWhitespace(text, end);
   return (
-    isVerdictKey(text.slice(start + 1, end - 1)) &&
-    (text.charAt(next) === ":" || (allowEof && next === text.length))
+    (keyPosition || text.charAt(skipWhitespace(text, end)) === ":") &&
+    isVerdictKeyLiteral(text.slice(start, end))
+  );
+}
+
+function isMalformedSingleVerdictLiteral(
+  text: string,
+  start: number,
+  end: number,
+  keyPosition: boolean,
+): boolean {
+  return (
+    (keyPosition || text.charAt(skipWhitespace(text, end)) === ":") &&
+    isVerdictKey(text.slice(start + 1, end - 1))
   );
 }
 
@@ -141,59 +145,118 @@ function isUnquotedVerdictKeyAt(text: string, index: number): boolean {
   return match !== null && text.charAt(skipWhitespace(text, index + match[0].length)) === ":";
 }
 
-interface KeyScanStep {
+function hasMalformedBareVerdictKey(text: string, index: number, keyPosition: boolean): boolean {
+  return (
+    (keyPosition && /^(?:action|findings)\b/u.test(text.slice(index))) ||
+    isUnquotedVerdictKeyAt(text, index)
+  );
+}
+
+function isObjectKeyPosition(containers: readonly string[], previous: string | undefined): boolean {
+  return containers.at(-1) === "{" && (previous === "{" || previous === ",");
+}
+
+function trackContainer(char: string, containers: string[]): void {
+  if (char === "{" || char === "[") {
+    containers.push(char);
+  } else if (char === "}" || char === "]") {
+    containers.pop();
+  }
+}
+
+interface QuotedMalformedStep {
   readonly next: number;
+  readonly previous: string;
   readonly verdict: boolean;
 }
 
-function scanDoubleQuotedKey(text: string, index: number, allowEof: boolean): KeyScanStep {
-  const end = jsonStringEnd(text, index);
-  return end === -1
-    ? { next: index + 1, verdict: false }
-    : { next: end, verdict: isDoubleQuotedVerdictKey(text, index, end, allowEof) };
-}
-
-function scanSingleQuotedKey(text: string, index: number): KeyScanStep {
-  const end = singleQuotedEnd(text, index);
-  return end === undefined
-    ? { next: index + 1, verdict: false }
-    : { next: end, verdict: isSingleQuotedVerdictKey(text, index, end, true) };
-}
-
-function nextKeyScanStep(text: string, index: number, allowMalformed: boolean): KeyScanStep {
-  const char = text[index];
+function malformedQuotedStep(
+  text: string,
+  index: number,
+  keyPosition: boolean,
+): QuotedMalformedStep | undefined {
+  const char = text.charAt(index);
   if (char === '"') {
-    return scanDoubleQuotedKey(text, index, allowMalformed);
-  }
-  if (!allowMalformed) {
-    return { next: index + 1, verdict: false };
+    const end = jsonStringEnd(text, index);
+    return end === -1
+      ? { next: index + 1, previous: char, verdict: false }
+      : {
+          next: end,
+          previous: char,
+          verdict: isMalformedVerdictLiteral(text, index, end, keyPosition),
+        };
   }
   if (char === "'") {
-    return scanSingleQuotedKey(text, index);
+    const end = singleQuotedEnd(text, index);
+    return end === undefined
+      ? { next: index + 1, previous: char, verdict: false }
+      : {
+          next: end,
+          previous: char,
+          verdict: isMalformedSingleVerdictLiteral(text, index, end, keyPosition),
+        };
   }
-  return { next: index + 1, verdict: isUnquotedVerdictKeyAt(text, index) };
+  return undefined;
 }
 
-/** Tokenize key positions without interpreting escapes inside string values. */
-function hasVerdictKeySyntax(text: string, allowMalformed: boolean): boolean {
+/** Key-position literals in malformed objects cannot hide behind missing colons. */
+function hasMalformedVerdictKeySyntax(text: string): boolean {
+  const containers: string[] = [];
+  let previous: string | undefined;
   let index = 0;
   while (index < text.length) {
-    const step = nextKeyScanStep(text, index, allowMalformed);
-    if (step.verdict) {
+    const char = text.charAt(index);
+    if (/\s/u.test(char)) {
+      index += 1;
+      continue;
+    }
+    const keyPosition = isObjectKeyPosition(containers, previous);
+    const quoted = malformedQuotedStep(text, index, keyPosition);
+    if (quoted !== undefined) {
+      if (quoted.verdict) {
+        return true;
+      }
+      previous = quoted.previous;
+      index = quoted.next;
+      continue;
+    }
+    if (hasMalformedBareVerdictKey(text, index, keyPosition)) {
       return true;
     }
-    index = step.next;
+    trackContainer(char, containers);
+    previous = char;
+    index += 1;
+  }
+  return false;
+}
+
+function hasQuotedVerdictKey(text: string): boolean {
+  let index = 0;
+  while (index < text.length) {
+    if (text.charAt(index) !== '"') {
+      index += 1;
+      continue;
+    }
+    const end = jsonStringEnd(text, index);
+    if (end === -1) {
+      index += 1;
+      continue;
+    }
+    if (isQuotedVerdictKey(text, index, end)) {
+      return true;
+    }
+    index = end;
   }
   return false;
 }
 
 function spanHasVerdict(span: string): boolean {
   const parsed = parseJsonObject(span);
-  return parsed.ok ? isVerdictCandidate(parsed.value) : hasVerdictKeySyntax(span, true);
+  return parsed.ok ? isVerdictCandidate(parsed.value) : hasMalformedVerdictKeySyntax(span);
 }
 
 function paragraphHasUnparsedVerdict(paragraph: string): boolean {
-  return objectSpans(paragraph).some(spanHasVerdict) || hasVerdictKeySyntax(paragraph, false);
+  return objectSpans(paragraph).some(spanHasVerdict) || hasQuotedVerdictKey(paragraph);
 }
 
 function hasUnparsedVerdict(text: string): boolean {
@@ -299,7 +362,7 @@ function checkEarlierFences(fences: readonly string[], initialCount: number): st
   for (const fence of fences) {
     const parsed = parseJsonObject(fence);
     if (!parsed.ok) {
-      if (hasVerdictKeySyntax(fence, true)) {
+      if (hasMalformedVerdictKeySyntax(fence)) {
         return "response did not contain valid JSON";
       }
       continue;
