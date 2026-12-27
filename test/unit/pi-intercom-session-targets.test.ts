@@ -1,5 +1,5 @@
 import "../support/isolated-home.ts";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -270,7 +270,7 @@ GIT_CONFIG_SYSTEM=${JSON.stringify(systemConfig)} exec ${JSON.stringify(realGit)
         "system insteadOf rule must change RepositoryIdentity",
       );
 
-      // Older Git failing `git var GIT_CONFIG_SYSTEM` falls back to /etc/gitconfig without disabling caching.
+      // A failed `git var GIT_CONFIG_SYSTEM` must not guess /etc/gitconfig and must keep lookups uncached.
       const fallbackShimDir = path.join(root, "git-shim-old");
       mkdirSync(fallbackShimDir);
       writeFileSync(
@@ -290,8 +290,8 @@ exec ${JSON.stringify(realGit)} "$@"
       process.env.PATH = unrelated;
       assert.equal(
         await fallbackIdentity.lookup(branchWorktree),
-        beforeFallback,
-        "failed git var GIT_CONFIG_SYSTEM must fall back to /etc/gitconfig and keep caching enabled",
+        undefined,
+        "failed git var GIT_CONFIG_SYSTEM must leave discovery uncacheable",
       );
     } finally {
       if (previousPath === undefined) {
@@ -382,6 +382,155 @@ exec ${JSON.stringify(realGit)} "$@"
     }
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+function gitVarFixture(t: TestContext) {
+  const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-var-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = path.join(root, "repo");
+  const unrelated = path.join(root, "unrelated");
+  mkdirSync(repo);
+  mkdirSync(unrelated);
+  writeFileSync(path.join(repo, "README.md"), "test\n");
+  execFileSync("git", ["init", "-q", "-b", "main", repo], { stdio: "ignore" });
+  execFileSync("git", ["-C", repo, "add", "."], { stdio: "ignore" });
+  execFileSync(
+    "git",
+    [
+      "-C",
+      repo,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "commit",
+      "-qm",
+      "initial",
+    ],
+    { stdio: "ignore" },
+  );
+  execFileSync("git", ["-C", repo, "remote", "add", "origin", "https://example.com/team/one.git"], {
+    stdio: "ignore",
+  });
+  return {
+    root,
+    repo,
+    unrelated,
+    realGit: execFileSync("which", ["git"], { encoding: "utf8" }).trim(),
+  };
+}
+
+function setTestEnv(values: Record<string, string | undefined>): () => void {
+  const previous = new Map(Object.keys(values).map((key) => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) {
+      delete process.env[key];
+    } else {
+      process.env[key] = value;
+    }
+  }
+  return () => {
+    for (const [key, value] of previous) {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    }
+  };
+}
+
+nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async (t) => {
+  const { root, repo } = gitVarFixture(t);
+  const globalHome = path.join(root, "global-home");
+  const xdgConfigHome = path.join(root, "xdg-config-home");
+  const xdgGitConfig = path.join(xdgConfigHome, "git", "config");
+  const homeGitConfig = path.join(globalHome, ".gitconfig");
+  mkdirSync(path.dirname(xdgGitConfig), { recursive: true });
+  mkdirSync(globalHome, { recursive: true });
+  writeFileSync(xdgGitConfig, "");
+  writeFileSync(homeGitConfig, "");
+  const restoreEnv = setTestEnv({
+    HOME: globalHome,
+    XDG_CONFIG_HOME: xdgConfigHome,
+    GIT_CONFIG_GLOBAL: undefined,
+  });
+  try {
+    const identity = new RepositoryIdentity();
+    const before = await identity.lookup(repo);
+    assert.ok(before !== undefined);
+    writeFileSync(
+      homeGitConfig,
+      '[url "https://example.test/home-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+    );
+    const afterHome = await identity.lookup(repo);
+    assert.ok(
+      afterHome !== undefined && afterHome !== before,
+      "~/.gitconfig must invalidate cached RepositoryIdentity",
+    );
+    writeFileSync(
+      xdgGitConfig,
+      '[url "https://example.dev/xdg-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+    );
+    const afterXdg = await identity.lookup(repo);
+    assert.ok(
+      afterXdg !== undefined && afterXdg !== afterHome,
+      "XDG global config must remain tracked alongside ~/.gitconfig",
+    );
+  } finally {
+    restoreEnv();
+  }
+});
+
+nodeTest("failed git var GIT_CONFIG_GLOBAL leaves discovery uncacheable", async (t) => {
+  const { root, repo, unrelated, realGit } = gitVarFixture(t);
+  const shimDir = path.join(root, "git-shim-global");
+  mkdirSync(shimDir);
+  writeFileSync(
+    path.join(shimDir, "git"),
+    `#!/bin/sh
+if [ "$3" = "var" ] && [ "$4" = "GIT_CONFIG_GLOBAL" ]; then
+  exit 1
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`,
+    { mode: 0o755 },
+  );
+  const restoreEnv = setTestEnv({ PATH: shimDir });
+  try {
+    const identity = new RepositoryIdentity();
+    assert.ok((await identity.lookup(repo)) !== undefined);
+    process.env.PATH = unrelated;
+    assert.equal(
+      await identity.lookup(repo),
+      undefined,
+      "failed git var GIT_CONFIG_GLOBAL must leave discovery uncacheable",
+    );
+  } finally {
+    restoreEnv();
+  }
+});
+
+nodeTest("GIT_CONFIG_NOSYSTEM preserves warm caching without git var", async (t) => {
+  const { repo, unrelated } = gitVarFixture(t);
+  const restoreEnv = setTestEnv({
+    PATH: process.env.PATH,
+    GIT_CONFIG_SYSTEM: undefined,
+    GIT_CONFIG_NOSYSTEM: "1",
+  });
+  try {
+    const identity = new RepositoryIdentity();
+    const key = await identity.lookup(repo);
+    assert.ok(key !== undefined);
+    process.env.PATH = unrelated;
+    assert.equal(
+      await identity.lookup(repo),
+      key,
+      "GIT_CONFIG_NOSYSTEM must preserve warm caching",
+    );
+  } finally {
+    restoreEnv();
   }
 });
 

@@ -82,31 +82,20 @@ function resolvedConfigOverride(cwd: string, value: string | undefined): string[
   return value === undefined || FALSY_GIT_CONFIG_FILES.has(value) ? [] : [path.resolve(cwd, value)];
 }
 
-function gitConfigEnvFiles(cwd: string): string[] {
-  const files: string[] = [];
-  if (process.env.GIT_CONFIG_GLOBAL !== undefined) {
-    files.push(...resolvedConfigOverride(cwd, process.env.GIT_CONFIG_GLOBAL));
-  } else {
-    const home = path.resolve(cwd, os.homedir());
-    const xdg = process.env.XDG_CONFIG_HOME;
-    files.push(
-      xdg !== undefined && xdg !== ""
-        ? path.resolve(cwd, xdg, "git", "config")
-        : path.join(home, ".config", "git", "config"),
-      path.join(home, ".gitconfig"),
-    );
+/** `git var GIT_CONFIG_GLOBAL` emits both active global config files (XDG and ~/.gitconfig). */
+async function gitConfigGlobalFiles(cwd: string): Promise<string[] | undefined> {
+  // Git treats an empty override as no global config, while `git var` rejects it.
+  if (process.env.GIT_CONFIG_GLOBAL === "") {
+    return [];
   }
-  const noSystem = process.env.GIT_CONFIG_NOSYSTEM?.toLowerCase() ?? "";
-  if (
-    !["1", "true", "yes", "on"].includes(noSystem) &&
-    process.env.GIT_CONFIG_SYSTEM !== undefined
-  ) {
-    files.push(...resolvedConfigOverride(cwd, process.env.GIT_CONFIG_SYSTEM));
+  const global = await runGitLines(cwd, ["var", "GIT_CONFIG_GLOBAL"]);
+  if (!global.ok) {
+    return undefined;
   }
-  return files;
+  return global.lines.flatMap((line) => resolvedConfigOverride(cwd, line));
 }
 
-async function gitSystemConfigFile(cwd: string): Promise<string[]> {
+async function gitSystemConfigFiles(cwd: string): Promise<string[] | undefined> {
   const noSystem = process.env.GIT_CONFIG_NOSYSTEM?.toLowerCase() ?? "";
   if (["1", "true", "yes", "on"].includes(noSystem)) {
     return [];
@@ -114,12 +103,12 @@ async function gitSystemConfigFile(cwd: string): Promise<string[]> {
   if (process.env.GIT_CONFIG_SYSTEM !== undefined) {
     return resolvedConfigOverride(cwd, process.env.GIT_CONFIG_SYSTEM);
   }
-  const system = await runGit(cwd, ["var", "GIT_CONFIG_SYSTEM"]);
-  if (system === undefined) {
-    // Older Git lacks GIT_CONFIG_SYSTEM; fall back to /etc/gitconfig so caching remains enabled.
-    return ["/etc/gitconfig"];
+  const system = await runGitLines(cwd, ["var", "GIT_CONFIG_SYSTEM"]);
+  if (!system.ok) {
+    // Do not guess platform-specific system paths; unavailable discovery keeps the lookup uncached.
+    return undefined;
   }
-  return resolvedConfigOverride(cwd, system);
+  return system.lines.flatMap((line) => resolvedConfigOverride(cwd, line));
 }
 
 const GIT_CONFIG_ENV_KEYS = new Set([
@@ -146,7 +135,6 @@ function gitConfigEnvFingerprint(): string {
 
 /** Each linked checkout has its own HEAD, but shares origin, global, system, and included configs. */
 async function repositoryStamp(
-  cwd: string,
   headPath: string,
   includedFiles: readonly string[] = [],
 ): Promise<string | undefined> {
@@ -157,7 +145,6 @@ async function repositoryStamp(
       headPath,
       path.resolve(dir, common, "config"),
       path.join(dir, "config.worktree"),
-      ...gitConfigEnvFiles(cwd),
       ...includedFiles,
     ]);
     const ordered = [...files].sort();
@@ -244,15 +231,18 @@ async function portableRepository(cwd: string): Promise<{
   readonly key: string | undefined;
   readonly configFiles: string[] | undefined;
 }> {
-  const [origin, configFiles, systemConfig] = await Promise.all([
+  const [origin, configFiles, systemConfig, globalConfig] = await Promise.all([
     runGit(cwd, ["remote", "get-url", "origin"]),
     gitConfigFiles(cwd),
-    gitSystemConfigFile(cwd),
+    gitSystemConfigFiles(cwd),
+    gitConfigGlobalFiles(cwd),
   ]);
   return {
     key: origin === undefined ? undefined : originKey(origin),
     configFiles:
-      configFiles === undefined ? undefined : [...new Set([...configFiles, ...systemConfig])],
+      configFiles === undefined || systemConfig === undefined || globalConfig === undefined
+        ? undefined
+        : [...new Set([...configFiles, ...systemConfig, ...globalConfig])],
   };
 }
 
@@ -289,7 +279,7 @@ export class RepositoryIdentity {
     readonly configFiles?: readonly string[];
   }> {
     const result = await pending;
-    const postPrevStamp = await repositoryStamp(cwd, target.headPath, target.previousFiles);
+    const postPrevStamp = await repositoryStamp(target.headPath, target.previousFiles);
     if (
       postPrevStamp !== target.preStamp ||
       result.key === undefined ||
@@ -300,12 +290,12 @@ export class RepositoryIdentity {
     const previousSet = new Set(target.previousFiles);
     if (result.configFiles.some((file) => !previousSet.has(file))) {
       // Re-read origin once under the full config set so an edit during discovery cannot stick.
-      const fullStamp = await repositoryStamp(cwd, target.headPath, result.configFiles);
+      const fullStamp = await repositoryStamp(target.headPath, result.configFiles);
       const verified = await portableRepository(cwd);
       const afterStamp =
         verified.configFiles === undefined
           ? undefined
-          : await repositoryStamp(cwd, target.headPath, verified.configFiles);
+          : await repositoryStamp(target.headPath, verified.configFiles);
       if (
         fullStamp !== undefined &&
         verified.configFiles !== undefined &&
@@ -346,8 +336,7 @@ export class RepositoryIdentity {
       return undefined;
     }
     const previousFiles = this.cached?.configFiles ?? [];
-    const stamp =
-      head === null ? undefined : await repositoryStamp(cwd, head.headPath, previousFiles);
+    const stamp = head === null ? undefined : await repositoryStamp(head.headPath, previousFiles);
     const cached = this.hit(stamp);
     if (cached !== undefined) {
       return cached;
