@@ -526,12 +526,14 @@ function recordLoadedResult(
   const pending = accountingState(loaded.result).kind === "pending" ? loaded : undefined;
   const hasNotes =
     stamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined;
+  const lateWatched = shouldCheckLateNotes(order, scan.now);
   if (meta.resultStamp !== undefined && cacheableResult(loaded)) {
     scan.settled.set(id, {
       launch: meta.launchStamp,
       result: meta.resultStamp,
       pending,
       hasNotes,
+      lateWatched,
       ...order,
     });
   } else if (meta.cacheable) {
@@ -602,6 +604,7 @@ interface PartialScan {
 function completed(
   inputs: ScanInputs,
   unfinished: Launch[],
+  now: number,
 ): {
   runs: Completed[];
   awaitedRunIds: Set<string>;
@@ -613,6 +616,7 @@ function completed(
   const key = JSON.stringify([base, owner]);
   const scan = {
     ...inputs,
+    now,
     remoteActors,
     known: settledRuns.get(key) ?? new Map<string, Settled>(),
     settled: new Map<string, Settled>(),
@@ -686,7 +690,6 @@ interface Reconciliation {
   readonly awaitedRunIds: ReadonlySet<string>;
   readonly watchPaths: ReadonlySet<string>;
   readonly lateNoteExpiry: number | undefined;
-  readonly lateNoteUntil: number | undefined;
   readonly outcome: CompletionInventory | PartialScan;
 }
 export function notifications(
@@ -711,11 +714,12 @@ export function notifications(
   const liveNotes = new Set<string>();
   const active: Launch[] = [];
   const retainedActors = new Map<string, ActorObservation>();
+  const now = Date.now();
   const { runs, awaitedRunIds, failure, remoteActors } = completed(
     { base, owner, watchPaths, observedActors, retainedActors, active, dirtyRunIds },
     unfinished,
+    now,
   );
-  const now = Date.now();
   notices.push(
     ...pendingOverseerNotices(receiptSource, {
       base,
@@ -765,7 +769,7 @@ export function notifications(
   }
   const deferredCount = pending.length - budgets.length;
   appendQueueHint(notices, deferredCount);
-  const { expiry: lateNoteExpiry, until: lateNoteUntil } = lateNoteWindows(runs, now);
+  const lateNoteExpiry = nextLateNoteExpiry(runs, now);
   return {
     notices,
     deferredCount,
@@ -773,7 +777,6 @@ export function notifications(
     awaitedRunIds,
     watchPaths,
     lateNoteExpiry,
-    lateNoteUntil,
     remoteActors,
     retainedActors,
     outcome: failure ?? {
@@ -786,15 +789,8 @@ export function notifications(
   };
 }
 
-function lateNoteWindows(
-  runs: readonly Completed[],
-  now: number,
-): {
-  readonly expiry: number | undefined;
-  readonly until: number | undefined;
-} {
+function nextLateNoteExpiry(runs: readonly Completed[], now: number): number | undefined {
   let earliest: number | undefined;
-  let latest: number | undefined;
   for (const run of runs) {
     if (!shouldCheckLateNotes(run, now)) {
       continue;
@@ -803,11 +799,8 @@ function lateNoteWindows(
     if (earliest === undefined || expiry < earliest) {
       earliest = expiry;
     }
-    if (latest === undefined || expiry > latest) {
-      latest = expiry;
-    }
   }
-  return { expiry: earliest, until: latest };
+  return earliest;
 }
 function appendQueueHint(notices: Completion[], deferredCount: number): void {
   const last = notices.at(-1)?.message;

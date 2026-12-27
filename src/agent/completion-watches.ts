@@ -45,7 +45,6 @@ export class CompletionWatches {
   private noteEventsStamp = "";
   private baseStamp = "";
   private noteExpiry: number | undefined;
-  private noteUntil: number | undefined;
   private remoteActors: readonly ActorIdentity[] = [];
   private checking: readonly ActorIdentity[] | undefined;
   private observedActors = new Map<string, ActorObservation>();
@@ -58,10 +57,6 @@ export class CompletionWatches {
 
   get lateNoteExpiry(): number | undefined {
     return this.noteExpiry;
-  }
-
-  get observesLateNotes(): boolean {
-    return this.noteUntil !== undefined && Date.now() <= this.noteUntil;
   }
 
   invalidate(runId?: string): void {
@@ -149,7 +144,6 @@ export class CompletionWatches {
       // successor, or removed claim no longer does.
       this.observedActors = result.retainedActors;
       this.noteExpiry = result.lateNoteExpiry;
-      this.noteUntil = result.lateNoteUntil;
       this.baseStamp = currentBaseStamp;
       if (eventsBefore !== undefined) {
         this.noteEventsOffset = eventsBefore.offset;
@@ -273,6 +267,5 @@ export class CompletionWatches {
     this.noteEventsStamp = "";
     this.baseStamp = "";
     this.noteExpiry = undefined;
-    this.noteUntil = undefined;
   }
 }

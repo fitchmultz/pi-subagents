@@ -19,6 +19,8 @@ export interface Settled {
   readonly result: string;
   readonly pending?: Loaded | undefined;
   readonly hasNotes: boolean;
+  /** Notes were watched in-window, so the expiry scan still owes one final stat. */
+  readonly lateWatched: boolean;
   readonly endedAt: number;
   readonly createdAt: number;
 }
@@ -39,6 +41,7 @@ export type Completed = {
 export interface CacheState {
   readonly base: string;
   readonly owner: string;
+  readonly now: number;
   readonly dirtyRunIds: ReadonlySet<string> | undefined;
   readonly known: ReadonlyMap<string, Settled>;
   readonly settled: Map<string, Settled>;
@@ -84,13 +87,12 @@ export function flushNoteHints(base: string): boolean {
     return true;
   }
   const hintFile = path.join(base, OVERSEER_NOTE_EVENTS);
-  const payload = boundedNoteHints(
-    [...bucket].map((runId) => `${JSON.stringify(runId)}\n`).join(""),
-  );
+  const payload = [...bucket].map((runId) => `${JSON.stringify(runId)}\n`).join("");
   try {
     const size = fs.statSync(hintFile, { throwIfNoEntry: false })?.size ?? 0;
+    // Compare before trimming: dropped records need a new inode so readers revalidate.
     if (size + Buffer.byteLength(payload) > NOTE_EVENTS_MAX_BYTES) {
-      replaceNoteHints(hintFile, payload);
+      replaceNoteHints(hintFile, boundedNoteHints(payload));
     } else {
       fs.appendFileSync(hintFile, payload, { mode: 0o600 });
     }
@@ -301,7 +303,11 @@ export function cachedResult(
   ) {
     const hasNotes =
       stamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined;
-    const updated = hasNotes === prior.hasNotes ? prior : { ...prior, hasNotes };
+    const lateWatched = shouldCheckLateNotes(prior, scan.now);
+    const updated =
+      hasNotes === prior.hasNotes && lateWatched === prior.lateWatched
+        ? prior
+        : { ...prior, hasNotes, lateWatched };
     scan.settled.set(id, updated);
     return { id, ...updated, loaded: updated.pending };
   }
@@ -332,10 +338,11 @@ export function unchangedSettled(scan: CacheState, id: string): Completed | unde
   ) {
     return;
   }
-  if (shouldCheckLateNotes(prior)) {
+  const watching = shouldCheckLateNotes(prior, scan.now);
+  if (watching || prior.lateWatched) {
     const hasNotes =
       stamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined;
-    const updated = hasNotes === prior.hasNotes ? prior : { ...prior, hasNotes };
+    const updated = { ...prior, hasNotes, lateWatched: watching };
     scan.settled.set(id, updated);
     return { id, ...updated, loaded: undefined };
   }

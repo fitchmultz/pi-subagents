@@ -88,10 +88,7 @@ export class CompletionCoordinator {
     }
   };
   private readonly refreshProbe = (): void => {
-    const active =
-      this.inputs.size > 0 ||
-      this.observer?.needsRefresh === true ||
-      this.watches.observesLateNotes;
+    const active = this.inputs.size > 0 || this.observer?.needsRefresh === true;
     if (active) {
       this.schedule.probeIn(this.observer?.hasPendingBatch === true ? 250 : 5000);
     } else {

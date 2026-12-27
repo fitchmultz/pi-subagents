@@ -780,7 +780,7 @@ nodeTest(
     assert.equal(initialInputs.has(path.join(expiredDir, "overseer-notes.json")), true);
     const coordinatorWatches: unknown = Reflect.get(coordinator, "watches");
     assert.ok(coordinatorWatches instanceof CompletionWatches);
-    assert.equal(coordinatorWatches.observesLateNotes, true);
+    assert.equal(coordinatorWatches.lateNoteExpiry, startNow + LATE_OVERSEER_NOTE_WINDOW_MS);
     const remoteChecks = t.mock.method(CompletionWatches.prototype, "checkRemoteActors");
     try {
       t.mock.timers.tick(5000);
@@ -791,7 +791,6 @@ nodeTest(
         remoteChecks.mock.callCount() >= 1,
         "recovery probe keeps running while a late-note window is active",
       );
-      assert.equal(coordinatorWatches.observesLateNotes, true);
       t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
       t.mock.timers.tick(5000);
       await new Promise<void>((resolve) => {
@@ -804,7 +803,6 @@ nodeTest(
         0,
         `expired late-note watchers must retire on idle ticks; got ${JSON.stringify([...remaining])}`,
       );
-      assert.equal(coordinatorWatches.observesLateNotes, false);
       assert.equal(coordinatorWatches.lateNoteExpiry, undefined);
       remoteChecks.mock.resetCalls();
       t.mock.timers.tick(60_000);
@@ -922,7 +920,7 @@ nodeTest(
         assert.ok(afterExpireInputs instanceof Set && afterExpireInputs.size === 0);
         const dropWatches: unknown = Reflect.get(dropCoord, "watches");
         assert.ok(dropWatches instanceof CompletionWatches);
-        assert.equal(dropWatches.observesLateNotes, false);
+        assert.equal(dropWatches.lateNoteExpiry, undefined);
         const deliveredBefore = delivered.length;
         write(path.join(dropDir, "overseer-notes.json"), {
           version: 1,
@@ -1506,34 +1504,18 @@ nodeTest("late-note observation follows active windows and retires after the las
   t.after(() => watches.close());
   const initial = watches.scan(receipts, base, owner);
   assert.equal(initial.lateNoteExpiry, baseNow + 60_000);
-  assert.equal(initial.lateNoteUntil, baseNow + LATE_OVERSEER_NOTE_WINDOW_MS);
   assert.equal(initial.watchPaths.has(path.join(firstDir, "overseer-notes.json")), true);
   assert.equal(initial.watchPaths.has(path.join(secondDir, "overseer-notes.json")), true);
-  assert.equal(watches.observesLateNotes, true);
   t.mock.timers.setTime(baseNow + 60_000 + 1);
-  assert.equal(
-    watches.observesLateNotes,
-    true,
-    "a later active window keeps late-note observation on",
-  );
   const next = watches.scan(receipts, base, owner);
   assert.equal(next.lateNoteExpiry, baseNow + LATE_OVERSEER_NOTE_WINDOW_MS);
-  assert.equal(next.lateNoteUntil, baseNow + LATE_OVERSEER_NOTE_WINDOW_MS);
   assert.equal(next.watchPaths.has(path.join(firstDir, "overseer-notes.json")), false);
   assert.equal(next.watchPaths.has(path.join(secondDir, "overseer-notes.json")), true);
-  assert.equal(watches.observesLateNotes, true);
   t.mock.timers.setTime(baseNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
-  assert.equal(
-    watches.observesLateNotes,
-    false,
-    "expired late-note windows must not keep observation on",
-  );
   const done = watches.scan(receipts, base, owner);
   assert.equal(done.lateNoteExpiry, undefined);
-  assert.equal(done.lateNoteUntil, undefined);
   assert.equal(done.watchPaths.has(path.join(secondDir, "overseer-notes.json")), false);
   assert.equal(watches.lateNoteExpiry, undefined);
-  assert.equal(watches.observesLateNotes, false);
 });
 
 nodeTest("late-note watch paths and expiry share one scan clock", (t) => {
@@ -1582,9 +1564,172 @@ nodeTest("late-note watch paths and expiry share one scan clock", (t) => {
       boundary,
       "a retained late-note watch must have a matching expiry wakeup",
     );
-    assert.equal(result.lateNoteUntil, boundary);
   } finally {
     now.mock.restore();
+  }
+});
+
+nodeTest("hint log replacement reconciles when an oversized batch drops the first ID", (t) => {
+  const owner = "owner-oversized-first-id";
+  const base = fs.mkdtempSync(path.join(tmpdir(), "scan-oversized-first-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const now = Date.now();
+  const runId = "settled-first-id";
+  const runDir = path.join(base, runId);
+  write(path.join(runDir, "launch.json"), {
+    ...usageLaunch(path.join(runDir, "child.jsonl")),
+    id: runId,
+    rootId: runId,
+    owner,
+    prompt: "historical",
+  });
+  write(path.join(runDir, "result.json"), {
+    id: runId,
+    owner,
+    status: "completed",
+    endedAt: now - 10 * 60_000,
+  });
+  const eventsPath = path.join(base, OVERSEER_NOTE_EVENTS);
+  fs.writeFileSync(eventsPath, "");
+  const beforeIdentity = noteEventsBaseline(base)?.identity;
+  assert.ok(beforeIdentity !== undefined && beforeIdentity !== "");
+  const seenNotes = new Set<string>();
+  const receipts = {
+    where: "file" as const,
+    completions: () => new Map([[runId, `receipt-${runId}`]]),
+    escalations: () => new Set<string>(),
+    notes: () => seenNotes,
+  };
+  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+  t.after(() => watches.close());
+  assert.equal(watches.scan(receipts, base, owner).notices.length, 0);
+  write(path.join(runDir, "overseer-notes.json"), {
+    version: 1,
+    notes: [
+      {
+        id: "note-oversized-first",
+        runId,
+        owner,
+        at: now,
+        model: "test/model",
+        findings: [
+          {
+            kind: "bug",
+            file: "src/first.ts",
+            excerpt: "const first = 1;",
+            why: "First ID of an oversized batch must stay observable.",
+            blocking: false,
+          },
+        ],
+      },
+    ],
+  });
+  queueNoteHint(base, runId);
+  for (let index = 0; index < 3000; index++) {
+    queueNoteHint(base, `other-${String(index).padStart(4, "0")}-${"z".repeat(40)}`);
+  }
+  assert.equal(flushNoteHints(base), true);
+  const afterIdentity = noteEventsBaseline(base)?.identity;
+  assert.ok(afterIdentity !== undefined && afterIdentity !== "");
+  assert.notEqual(
+    afterIdentity,
+    beforeIdentity,
+    "dropping hints must replace the log inode for readers",
+  );
+  const drained = drainNoteEvents(base, 0);
+  assert.ok(drained);
+  assert.equal(
+    drained.runIds.includes(runId),
+    false,
+    "the trimmed tail drops the first ID to exercise fallback reconciliation",
+  );
+  const after = watches.scan(receipts, base, owner);
+  assert.ok(after.notices.some((notice) => notice.id === "note:note-oversized-first"));
+  seenNotes.add("note-oversized-first");
+  assert.equal(watches.scan(receipts, base, owner).notices.length, 0);
+});
+
+nodeTest("expiry scan rechecks a missed late-note file once before retiring its watch", (t) => {
+  const owner = "owner-expiry-recheck";
+  const base = fs.mkdtempSync(path.join(tmpdir(), "scan-expiry-recheck-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  t.mock.timers.enable({ apis: ["Date"] });
+  t.after(() => t.mock.timers.reset());
+  const startNow = Date.now();
+  t.mock.timers.setTime(startNow);
+  const runId = "settled-expiry-recheck";
+  const runDir = path.join(base, runId);
+  write(path.join(runDir, "launch.json"), {
+    ...usageLaunch(path.join(runDir, "child.jsonl")),
+    id: runId,
+    rootId: runId,
+    owner,
+    prompt: "recent",
+  });
+  write(path.join(runDir, "result.json"), {
+    id: runId,
+    owner,
+    status: "completed",
+    endedAt: startNow,
+  });
+  const notesPath = path.join(runDir, "overseer-notes.json");
+  const seenNotes = new Set<string>();
+  const receipts = {
+    where: "file" as const,
+    completions: () => new Map([[runId, `receipt-${runId}`]]),
+    escalations: () => new Set<string>(),
+    notes: () => seenNotes,
+  };
+  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+  t.after(() => watches.close());
+  const initial = watches.scan(receipts, base, owner);
+  assert.equal(initial.notices.length, 0);
+  assert.equal(initial.watchPaths.has(notesPath), true);
+  assert.equal(watches.lateNoteExpiry, startNow + LATE_OVERSEER_NOTE_WINDOW_MS);
+
+  // A direct writer publishes the first note just before cutoff; fs.watch misses it.
+  t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS - 1);
+  write(notesPath, {
+    version: 1,
+    notes: [
+      {
+        id: "note-just-before-expiry",
+        runId,
+        owner,
+        at: startNow + LATE_OVERSEER_NOTE_WINDOW_MS - 1,
+        model: "test/model",
+        findings: [
+          {
+            kind: "bug",
+            file: "src/cutoff.ts",
+            excerpt: "const cutoff = 1;",
+            why: "Written just before the late-note cutoff.",
+            blocking: false,
+          },
+        ],
+      },
+    ],
+  });
+  // The recovery probe wakes after expiry and triggers the expiry scan.
+  t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
+  const stats = t.mock.method(fs, "statSync");
+  syncBuiltinESMExports();
+  try {
+    const statsNotes = () =>
+      stats.mock.calls.filter((call) => String(call.arguments[0]) === notesPath).length;
+    const expiry = watches.scan(receipts, base, owner);
+    assert.ok(expiry.notices.some((notice) => notice.id === "note:note-just-before-expiry"));
+    assert.equal(expiry.watchPaths.has(notesPath), false);
+    assert.equal(watches.lateNoteExpiry, undefined);
+    assert.equal(statsNotes(), 1, "the expiring notes file is rechecked once");
+    seenNotes.add("note-just-before-expiry");
+    stats.mock.resetCalls();
+    const later = watches.scan(receipts, base, owner);
+    assert.equal(later.notices.length, 0);
+    assert.equal(statsNotes(), 0, "the retired watch is not rechecked on later scans");
+  } finally {
+    stats.mock.restore();
+    syncBuiltinESMExports();
   }
 });
 
