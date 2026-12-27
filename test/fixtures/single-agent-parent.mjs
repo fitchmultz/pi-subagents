@@ -1160,8 +1160,6 @@ const ResultSchema = obj(
 );
 /** A recorded native spawn failure. */
 const SpawnErrorSchema = obj({ error: str() }, { open: true });
-/** A delayed read marker file. */
-const DelayedReadSchema = obj({ file: str() }, { open: true });
 /** A run's recorded successor run id. */
 const SuccessorSchema = obj({ id: str() }, { open: true });
 /** A run's readiness record. */
@@ -5390,11 +5388,14 @@ try {
       "delayed-lf-launch",
     );
     runId = runDetails(launched).id;
+    const runDirectory = runDir(currentRunId());
     await until(
-      () => fs.existsSync(path.join(runDir(currentRunId()), "result.json")),
+      () => fs.existsSync(path.join(runDirectory, "result.json")),
       "native successful result with withheld terminal LF",
     );
-    const pending = readValidated(ResultSchema, path.join(runDir(currentRunId()), "result.json"));
+    const source = readValidated(LaunchSchema, path.join(runDirectory, "launch.json")).sessionFile;
+    assert.notEqual(fs.readFileSync(source).at(-1), 10);
+    const pending = readValidated(ResultSchema, path.join(runDirectory, "result.json"));
     assert.equal(pending.status, "completed");
     assert.equal(pending.terminalEntryId, undefined);
     assert.equal(pending.contributions, undefined);
@@ -5406,9 +5407,7 @@ try {
       "CHILD_LITERAL_RESULT:DELAYED_LF_LITERAL",
     );
     assert.equal(session.getSessionStats().cost, 0);
-    const source = readValidated(DelayedReadSchema, path.join(root, "delayed-lf.json")).file;
-    assert.notEqual(fs.readFileSync(source).at(-1), 10);
-    const resultFile = path.join(runDir(currentRunId()), "result.json");
+    const resultFile = path.join(runDirectory, "result.json");
     const pendingBytes = fs.readFileSync(resultFile);
     const open = mock.method(fs, "openSync");
     const usageReads = () =>
