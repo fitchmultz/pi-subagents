@@ -25,12 +25,7 @@ const suppressedToolsSchema = obj({
   inactiveOverrides: opt(arr(str())),
 });
 
-export type ReadOnlyActivity =
-  | "active"
-  | "inactive"
-  | "manual-inactive"
-  | "manual-override"
-  | undefined;
+export type ReadOnlyActivity = "active" | "inactive" | "manual-override" | undefined;
 
 export interface SavedReadOnlyTool {
   readonly exposure: ToolDefinition["exposure"];
@@ -241,12 +236,7 @@ function initialToolActivity(
     if (context.activeNames.has(name)) {
       return "active";
     }
-    if (defaultToolsOverride(context.settings, name) === true) {
-      return "manual-override";
-    }
-    return configuredToolActive(context.settings, name, defaultActive)
-      ? "manual-inactive"
-      : "inactive";
+    return defaultToolsOverride(context.settings, name) === true ? "manual-override" : "inactive";
   }
   return configuredToolActive(context.settings, name, defaultActive) ? "active" : "inactive";
 }
@@ -360,21 +350,6 @@ function hideExtensionReadOnlyTools(
   return changed;
 }
 
-type ReadOnlyToolPrecedence = "active" | "inactive" | "override";
-
-function readOnlyToolPrecedence(activity: ReadOnlyActivity): ReadOnlyToolPrecedence | undefined {
-  if (activity === "active") {
-    return "active";
-  }
-  if (activity === "inactive" || activity === "manual-inactive") {
-    return "inactive";
-  }
-  if (activity === "manual-override") {
-    return "override";
-  }
-  return undefined;
-}
-
 function recordReadOnlyBucket(
   name: string,
   activity: ReadOnlyActivity,
@@ -384,12 +359,11 @@ function recordReadOnlyBucket(
     readonly inactiveOverrides: Set<string>;
   },
 ): void {
-  const precedence = readOnlyToolPrecedence(activity);
-  if (precedence === "active") {
+  if (activity === "active") {
     buckets.suppressed.add(name);
-  } else if (precedence === "inactive") {
+  } else if (activity === "inactive") {
     buckets.inactive.add(name);
-  } else if (precedence === "override") {
+  } else if (activity === "manual-override") {
     buckets.inactive.add(name);
     buckets.inactiveOverrides.add(name);
   }
@@ -404,12 +378,11 @@ function collectActivityChanges(
     readonly toDeactivateOverrides: Set<string>;
   },
 ): void {
-  const precedence = readOnlyToolPrecedence(activity);
-  if (precedence === "active") {
+  if (activity === "active") {
     buckets.toActivate.add(name);
-  } else if (precedence === "inactive") {
+  } else if (activity === "inactive") {
     buckets.toDeactivate.add(name);
-  } else if (precedence === "override") {
+  } else if (activity === "manual-override") {
     buckets.toDeactivateOverrides.add(name);
   }
 }
