@@ -586,10 +586,7 @@ nodeTest(
 nodeTest("git lookups ignore inherited Git repository overrides", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-env-"));
   const previous = new Map(
-    ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"].map((key) => [
-      key,
-      process.env[key],
-    ]),
+    ["GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE"].map((key) => [key, process.env[key]]),
   );
   try {
     const first = path.join(root, "first");
@@ -599,7 +596,6 @@ nodeTest("git lookups ignore inherited Git repository overrides", async () => {
     process.env.GIT_DIR = path.join(first, ".git");
     process.env.GIT_COMMON_DIR = path.join(first, ".git");
     process.env.GIT_WORK_TREE = first;
-    process.env.GIT_INDEX_FILE = path.join(first, ".git", "index");
 
     assert.notEqual(await resolveSessionProjectId(first), await resolveSessionProjectId(second));
     assert.equal((await resolveSessionGitContext(second)).gitRepo, "second");
@@ -615,6 +611,21 @@ nodeTest("git lookups ignore inherited Git repository overrides", async () => {
       }
     }
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+nodeTest("trackedRequestPaths preserves alternate Git index behavior", async (t) => {
+  const { root, repo } = gitFixture(t);
+  const alternateIndex = path.join(root, "alternate.index");
+  const altEnv = { ...process.env, GIT_INDEX_FILE: alternateIndex };
+  execFileSync("git", ["-C", repo, "read-tree", "HEAD"], { env: altEnv, stdio: "ignore" });
+  writeFileSync(path.join(repo, "alt-only.ts"), "export {};\n");
+  execFileSync("git", ["-C", repo, "add", "alt-only.ts"], { env: altEnv, stdio: "ignore" });
+  const restoreEnv = setTestEnv({ GIT_INDEX_FILE: alternateIndex });
+  try {
+    assert.deepEqual(await trackedRequestPaths(repo, ["alt-only.ts"]), ["alt-only.ts"]);
+  } finally {
+    restoreEnv();
   }
 });
 

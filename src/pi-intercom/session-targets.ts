@@ -59,7 +59,6 @@ function sanitizedGitEnv(): NodeJS.ProcessEnv {
   delete env.GIT_DIR;
   delete env.GIT_COMMON_DIR;
   delete env.GIT_WORK_TREE;
-  delete env.GIT_INDEX_FILE;
   return env;
 }
 
