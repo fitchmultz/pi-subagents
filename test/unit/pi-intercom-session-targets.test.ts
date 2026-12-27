@@ -635,6 +635,69 @@ exec ${JSON.stringify(realGit)} "$@"
   }
 });
 
+nodeTest("switching PATH invalidates cached git var config paths", async (t) => {
+  if (!gitConfigVarSupported("GIT_CONFIG_GLOBAL") || !gitConfigVarSupported("GIT_CONFIG_SYSTEM")) {
+    t.skip("host Git lacks GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM");
+    return;
+  }
+  const { root, repo, unrelated, realGit } = gitVarFixture(t);
+  const systemA = path.join(root, "system-a.gitconfig");
+  const systemB = path.join(root, "system-b.gitconfig");
+  writeFileSync(systemA, "");
+  writeFileSync(
+    systemB,
+    '[url "https://example.dev/second-git/"]\n  insteadOf = https://example.com/team/\n',
+  );
+  const makeGitShim = (name: string, systemConfig: string): string => {
+    const dir = path.join(root, name);
+    mkdirSync(dir);
+    writeFileSync(
+      path.join(dir, "git"),
+      `#!/bin/sh
+if [ "$3" = "var" ] && [ "$4" = "GIT_CONFIG_SYSTEM" ]; then
+  printf '%s\\n' ${JSON.stringify(systemConfig)}
+  exit 0
+fi
+GIT_CONFIG_SYSTEM=${JSON.stringify(systemConfig)} exec ${JSON.stringify(realGit)} "$@"
+`,
+      { mode: 0o755 },
+    );
+    return dir;
+  };
+  const shimA = makeGitShim("git-path-a", systemA);
+  const shimB = makeGitShim("git-path-b", systemB);
+  const restoreEnv = setTestEnv({
+    PATH: shimA,
+    GIT_CONFIG_GLOBAL: undefined,
+    GIT_CONFIG_SYSTEM: undefined,
+    GIT_CONFIG_NOSYSTEM: undefined,
+  });
+  try {
+    const identity = new RepositoryIdentity();
+    const before = await identity.lookup(repo);
+    assert.ok(before !== undefined);
+    execFileSync(realGit, ["-C", repo, "config", "--local", "user.name", "Second"], {
+      stdio: "ignore",
+    });
+    process.env.PATH = shimB;
+    const switched = await identity.lookup(repo);
+    assert.ok(switched !== undefined && switched !== before);
+    assert.equal(switched, await new RepositoryIdentity().lookup(repo));
+    writeFileSync(
+      systemA,
+      '[url "https://example.dev/old-git/"]\n  insteadOf = https://example.com/team/\n',
+    );
+    process.env.PATH = unrelated;
+    assert.equal(
+      await identity.lookup(repo),
+      switched,
+      "config paths from the previous Git installation must not remain cached",
+    );
+  } finally {
+    restoreEnv();
+  }
+});
+
 nodeTest("mid-discovery repo include changes do not poison the cached identity", async (t) => {
   if (!gitConfigVarSupported("GIT_CONFIG_GLOBAL") || !gitConfigVarSupported("GIT_CONFIG_SYSTEM")) {
     t.skip("host Git lacks GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM");

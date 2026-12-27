@@ -159,8 +159,8 @@ const GIT_CONFIG_ENV_KEYS = new Set([
   "GIT_CONFIG_COUNT",
   "GIT_CONFIG_PARAMETERS",
 ]);
-const GLOBAL_CONFIG_ENV_KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] as const;
-const SYSTEM_CONFIG_ENV_KEYS = ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] as const;
+const GLOBAL_CONFIG_ENV_KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "PATH"] as const;
+const SYSTEM_CONFIG_ENV_KEYS = ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM", "PATH"] as const;
 
 function configVarFingerprint(keys: readonly string[]): string {
   return JSON.stringify(keys.map((key) => [key, process.env[key]]));
