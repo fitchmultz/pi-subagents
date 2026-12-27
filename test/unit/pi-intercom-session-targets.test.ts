@@ -10,8 +10,8 @@ import {
   filterProjectSessions,
   formatSessionTarget,
   GIT_QUERY_TIMEOUT_MS,
+  lookupRepositoryIdentity,
   readNativeGitHeadSnapshot,
-  RepositoryIdentity,
   resolveSessionGitContext,
   resolveSessionProjectId,
   resolveSessionTarget,
@@ -233,7 +233,7 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
   assert.equal(nonGitContext.gitBranch, undefined);
 });
 
-nodeTest("RepositoryIdentity resolves linked worktree and submodule origins", async (t) => {
+nodeTest("lookupRepositoryIdentity resolves linked worktree and submodule origins", async (t) => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-identity-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = path.join(root, "repo");
@@ -276,24 +276,22 @@ nodeTest("RepositoryIdentity resolves linked worktree and submodule origins", as
     ],
     { stdio: "ignore" },
   );
-  const identity = new RepositoryIdentity();
-  const repoKey = await identity.lookup(repo);
+  const repoKey = await lookupRepositoryIdentity(repo);
   assert.equal(repoKey, originHash("example.com/team/one"));
-  assert.equal(await identity.lookup(worktree), repoKey);
-  const childKey = await identity.lookup(path.join(repo, "sub"));
+  assert.equal(await lookupRepositoryIdentity(worktree), repoKey);
+  const childKey = await lookupRepositoryIdentity(path.join(repo, "sub"));
   assert.equal(childKey, originHash("github.com/demo/child"));
   assert.notEqual(childKey, repoKey);
   setOrigin(repo, "https://example.com/team/two.git");
-  assert.equal(await identity.lookup(worktree), originHash("example.com/team/two"));
-  assert.equal(await identity.lookup(repo), originHash("example.com/team/two"));
+  assert.equal(await lookupRepositoryIdentity(worktree), originHash("example.com/team/two"));
+  assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/two"));
 });
 
 nodeTest(
-  "RepositoryIdentity normalizes URLs and handles missing or non-repository origins",
+  "lookupRepositoryIdentity normalizes URLs and handles missing or non-repository origins",
   async (t) => {
     const { root, repo } = gitFixture(t);
-    const identity = new RepositoryIdentity();
-    assert.equal(await identity.lookup(repo), originHash("example.com/team/one"));
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
 
     for (const origin of [
       "https://github.com/Demo/Core.git",
@@ -302,27 +300,31 @@ nodeTest(
       "ssh://git@github.com/Demo/Core.git",
     ]) {
       setOrigin(repo, origin);
-      assert.equal(await identity.lookup(repo), originHash("github.com/demo/core"), origin);
+      assert.equal(
+        await lookupRepositoryIdentity(repo),
+        originHash("github.com/demo/core"),
+        origin,
+      );
     }
     setOrigin(repo, "https://github.com/demo/other.git");
-    assert.notEqual(await identity.lookup(repo), originHash("github.com/demo/core"));
+    assert.notEqual(await lookupRepositoryIdentity(repo), originHash("github.com/demo/core"));
 
     const noOrigin = path.join(root, "no-origin");
     initGitRepo(noOrigin);
-    assert.equal(await identity.lookup(noOrigin), undefined);
+    assert.equal(await lookupRepositoryIdentity(noOrigin), undefined);
     setOrigin(noOrigin, path.join(root, "local-repo"));
-    assert.equal(await identity.lookup(noOrigin), undefined);
+    assert.equal(await lookupRepositoryIdentity(noOrigin), undefined);
     setOrigin(noOrigin, "file:///tmp/example.git");
-    assert.equal(await identity.lookup(noOrigin), undefined);
+    assert.equal(await lookupRepositoryIdentity(noOrigin), undefined);
 
     const unrelated = path.join(root, "unrelated");
     mkdirSync(unrelated);
-    assert.equal(await identity.lookup(unrelated), undefined);
+    assert.equal(await lookupRepositoryIdentity(unrelated), undefined);
   },
 );
 
 nodeTest(
-  "RepositoryIdentity resolves relative and symlink-relative cwd paths from the caller",
+  "lookupRepositoryIdentity resolves relative and symlink-relative cwd paths from the caller",
   async (t) => {
     const { root, repo } = gitFixture(t);
     const nested = path.join(repo, "nested");
@@ -331,14 +333,14 @@ nodeTest(
     process.chdir(root);
     try {
       assert.equal(
-        await new RepositoryIdentity().lookup(path.relative(root, repo)),
+        await lookupRepositoryIdentity(path.relative(root, repo)),
         originHash("example.com/team/one"),
       );
       if (process.platform !== "win32") {
         const alias = path.join(root, "alias");
         symlinkSync(nested, alias, "dir");
         assert.equal(
-          await new RepositoryIdentity().lookup(`${alias}${path.sep}..`),
+          await lookupRepositoryIdentity(`${alias}${path.sep}..`),
           originHash("example.com/team/one"),
         );
       }
@@ -348,37 +350,39 @@ nodeTest(
   },
 );
 
-nodeTest("RepositoryIdentity honors GIT_CONFIG_GLOBAL and included insteadOf rules", async (t) => {
-  const { root, repo } = gitFixture(t);
-  const identity = new RepositoryIdentity();
-  const baseline = originHash("example.com/team/one");
-  assert.equal(await identity.lookup(repo), baseline);
-  const globalConfig = path.join(root, "global.gitconfig");
-  const includedConfig = path.join(root, "included.gitconfig");
-  writeFileSync(includedConfig, "");
-  writeFileSync(globalConfig, "");
-  execFileSync("git", ["config", "--file", globalConfig, "include.path", includedConfig], {
-    stdio: "ignore",
-  });
-  const restoreEnv = setTestEnv({ GIT_CONFIG_GLOBAL: globalConfig });
-  try {
-    assert.equal(await identity.lookup(repo), baseline);
-    writeFileSync(
-      includedConfig,
-      '[url "https://example.org/rewritten/"]\n  insteadOf = https://example.com/team/\n',
-    );
-    assert.equal(await identity.lookup(repo), originHash("example.org/rewritten/one"));
-    writeFileSync(
-      globalConfig,
-      '[url "https://example.net/other/"]\n  insteadOf = https://example.com/team/\n',
-    );
-    assert.equal(await identity.lookup(repo), originHash("example.net/other/one"));
-  } finally {
-    restoreEnv();
-  }
-});
+nodeTest(
+  "lookupRepositoryIdentity honors GIT_CONFIG_GLOBAL and included insteadOf rules",
+  async (t) => {
+    const { root, repo } = gitFixture(t);
+    const baseline = originHash("example.com/team/one");
+    assert.equal(await lookupRepositoryIdentity(repo), baseline);
+    const globalConfig = path.join(root, "global.gitconfig");
+    const includedConfig = path.join(root, "included.gitconfig");
+    writeFileSync(includedConfig, "");
+    writeFileSync(globalConfig, "");
+    execFileSync("git", ["config", "--file", globalConfig, "include.path", includedConfig], {
+      stdio: "ignore",
+    });
+    const restoreEnv = setTestEnv({ GIT_CONFIG_GLOBAL: globalConfig });
+    try {
+      assert.equal(await lookupRepositoryIdentity(repo), baseline);
+      writeFileSync(
+        includedConfig,
+        '[url "https://example.org/rewritten/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      assert.equal(await lookupRepositoryIdentity(repo), originHash("example.org/rewritten/one"));
+      writeFileSync(
+        globalConfig,
+        '[url "https://example.net/other/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      assert.equal(await lookupRepositoryIdentity(repo), originHash("example.net/other/one"));
+    } finally {
+      restoreEnv();
+    }
+  },
+);
 
-nodeTest("RepositoryIdentity honors local includes despite GIT_CONFIG", async (t) => {
+nodeTest("lookupRepositoryIdentity honors local includes despite GIT_CONFIG", async (t) => {
   const { root, repo } = gitFixture(t);
   const localInclude = path.join(root, "local-included.gitconfig");
   const standaloneGitConfig = path.join(root, "standalone.gitconfig");
@@ -389,13 +393,12 @@ nodeTest("RepositoryIdentity honors local includes despite GIT_CONFIG", async (t
   });
   const restoreEnv = setTestEnv({ GIT_CONFIG: standaloneGitConfig });
   try {
-    const identity = new RepositoryIdentity();
-    assert.equal(await identity.lookup(repo), originHash("example.com/team/one"));
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
     writeFileSync(
       localInclude,
       '[url "https://example.dev/local-rewrite/"]\n  insteadOf = https://example.com/team/\n',
     );
-    assert.equal(await identity.lookup(repo), originHash("example.dev/local-rewrite/one"));
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("example.dev/local-rewrite/one"));
   } finally {
     restoreEnv();
     execFileSync("git", ["-C", repo, "config", "--local", "--unset", "include.path"], {
@@ -404,7 +407,7 @@ nodeTest("RepositoryIdentity honors local includes despite GIT_CONFIG", async (t
   }
 });
 
-nodeTest("RepositoryIdentity ignores edits to a removed local include", async (t) => {
+nodeTest("lookupRepositoryIdentity ignores edits to a removed local include", async (t) => {
   const { root, repo } = gitFixture(t);
   const includeFile = path.join(root, "removed-include.gitconfig");
   writeFileSync(
@@ -414,77 +417,86 @@ nodeTest("RepositoryIdentity ignores edits to a removed local include", async (t
   execFileSync("git", ["-C", repo, "config", "--local", "include.path", includeFile], {
     stdio: "ignore",
   });
-  const identity = new RepositoryIdentity();
-  assert.equal(await identity.lookup(repo), originHash("example.dev/removed-one/one"));
+  assert.equal(await lookupRepositoryIdentity(repo), originHash("example.dev/removed-one/one"));
   execFileSync("git", ["-C", repo, "config", "--local", "--unset", "include.path"], {
     stdio: "ignore",
   });
-  const withoutInclude = await identity.lookup(repo);
+  const withoutInclude = await lookupRepositoryIdentity(repo);
   assert.equal(withoutInclude, originHash("example.com/team/one"));
   writeFileSync(
     includeFile,
     '[url "https://example.dev/removed-two/"]\n  insteadOf = https://example.com/team/\n',
   );
-  assert.equal(await identity.lookup(repo), withoutInclude);
+  assert.equal(await lookupRepositoryIdentity(repo), withoutInclude);
 });
 
-nodeTest("RepositoryIdentity honors command-line includes from GIT_CONFIG_COUNT", async (t) => {
-  const { root, repo } = gitFixture(t);
-  const envInclude = path.join(root, "env-included.gitconfig");
-  writeFileSync(envInclude, "");
-  const restoreEnv = setTestEnv({
-    GIT_CONFIG_COUNT: "1",
-    GIT_CONFIG_KEY_0: "include.path",
-    GIT_CONFIG_VALUE_0: envInclude,
-  });
-  try {
-    const identity = new RepositoryIdentity();
-    assert.equal(await identity.lookup(repo), originHash("example.com/team/one"));
-    writeFileSync(
-      envInclude,
-      '[url "https://example.test/env-rewrite/"]\n  insteadOf = https://example.com/team/\n',
-    );
-    assert.equal(await identity.lookup(repo), originHash("example.test/env-rewrite/one"));
-  } finally {
-    restoreEnv();
-  }
-});
+nodeTest(
+  "lookupRepositoryIdentity honors command-line includes from GIT_CONFIG_COUNT",
+  async (t) => {
+    const { root, repo } = gitFixture(t);
+    const envInclude = path.join(root, "env-included.gitconfig");
+    writeFileSync(envInclude, "");
+    const restoreEnv = setTestEnv({
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "include.path",
+      GIT_CONFIG_VALUE_0: envInclude,
+    });
+    try {
+      assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
+      writeFileSync(
+        envInclude,
+        '[url "https://example.test/env-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      assert.equal(
+        await lookupRepositoryIdentity(repo),
+        originHash("example.test/env-rewrite/one"),
+      );
+    } finally {
+      restoreEnv();
+    }
+  },
+);
 
-nodeTest("RepositoryIdentity honors ~/.gitconfig and XDG_CONFIG_HOME global configs", async (t) => {
-  const { root, repo } = gitFixture(t);
-  const home = path.join(root, "home");
-  const xdgConfigHome = path.join(root, "xdg-config");
-  const homeConfig = path.join(home, ".gitconfig");
-  const xdgConfig = path.join(xdgConfigHome, "git", "config");
-  mkdirSync(path.dirname(xdgConfig), { recursive: true });
-  mkdirSync(home, { recursive: true });
-  writeFileSync(homeConfig, "");
-  writeFileSync(xdgConfig, "");
-  const restoreEnv = setTestEnv({
-    HOME: home,
-    XDG_CONFIG_HOME: xdgConfigHome,
-    GIT_CONFIG_GLOBAL: undefined,
-  });
-  try {
-    const identity = new RepositoryIdentity();
-    assert.equal(await identity.lookup(repo), originHash("example.com/team/one"));
-    writeFileSync(
-      homeConfig,
-      '[url "https://example.com/home-rewrite/"]\n  insteadOf = https://example.com/team/\n',
-    );
-    assert.equal(await identity.lookup(repo), originHash("example.com/home-rewrite/one"));
+nodeTest(
+  "lookupRepositoryIdentity honors ~/.gitconfig and XDG_CONFIG_HOME global configs",
+  async (t) => {
+    const { root, repo } = gitFixture(t);
+    const home = path.join(root, "home");
+    const xdgConfigHome = path.join(root, "xdg-config");
+    const homeConfig = path.join(home, ".gitconfig");
+    const xdgConfig = path.join(xdgConfigHome, "git", "config");
+    mkdirSync(path.dirname(xdgConfig), { recursive: true });
+    mkdirSync(home, { recursive: true });
     writeFileSync(homeConfig, "");
-    writeFileSync(
-      xdgConfig,
-      '[url "https://example.com/xdg-rewrite/"]\n  insteadOf = https://example.com/team/\n',
-    );
-    assert.equal(await identity.lookup(repo), originHash("example.com/xdg-rewrite/one"));
-  } finally {
-    restoreEnv();
-  }
-});
+    writeFileSync(xdgConfig, "");
+    const restoreEnv = setTestEnv({
+      HOME: home,
+      XDG_CONFIG_HOME: xdgConfigHome,
+      GIT_CONFIG_GLOBAL: undefined,
+    });
+    try {
+      assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
+      writeFileSync(
+        homeConfig,
+        '[url "https://example.com/home-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      assert.equal(
+        await lookupRepositoryIdentity(repo),
+        originHash("example.com/home-rewrite/one"),
+      );
+      writeFileSync(homeConfig, "");
+      writeFileSync(
+        xdgConfig,
+        '[url "https://example.com/xdg-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/xdg-rewrite/one"));
+    } finally {
+      restoreEnv();
+    }
+  },
+);
 
-nodeTest("RepositoryIdentity honors GIT_CONFIG_SYSTEM and GIT_CONFIG_NOSYSTEM", async (t) => {
+nodeTest("lookupRepositoryIdentity honors GIT_CONFIG_SYSTEM and GIT_CONFIG_NOSYSTEM", async (t) => {
   const { root, repo } = gitFixture(t);
   const systemConfig = path.join(root, "system.gitconfig");
   writeFileSync(
@@ -496,17 +508,19 @@ nodeTest("RepositoryIdentity honors GIT_CONFIG_SYSTEM and GIT_CONFIG_NOSYSTEM", 
     GIT_CONFIG_NOSYSTEM: undefined,
   });
   try {
-    const identity = new RepositoryIdentity();
-    assert.equal(await identity.lookup(repo), originHash("example.edu/system-rewrite/one"));
+    assert.equal(
+      await lookupRepositoryIdentity(repo),
+      originHash("example.edu/system-rewrite/one"),
+    );
     process.env.GIT_CONFIG_NOSYSTEM = "1";
-    assert.equal(await identity.lookup(repo), originHash("example.com/team/one"));
+    assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
   } finally {
     restoreEnv();
   }
 });
 
 nodeTest(
-  "RepositoryIdentity follows Git from the current PATH",
+  "lookupRepositoryIdentity follows Git from the current PATH",
   { skip: process.platform === "win32" },
   async (t) => {
     const { root, repo } = gitFixture(t);
@@ -543,10 +557,9 @@ process.exit(result.status ?? 1);
       GIT_CONFIG_NOSYSTEM: undefined,
     });
     try {
-      const identity = new RepositoryIdentity();
-      assert.equal(await identity.lookup(repo), originHash("example.com/team/one"));
+      assert.equal(await lookupRepositoryIdentity(repo), originHash("example.com/team/one"));
       process.env.PATH = shimB;
-      assert.equal(await identity.lookup(repo), originHash("example.dev/second-git/one"));
+      assert.equal(await lookupRepositoryIdentity(repo), originHash("example.dev/second-git/one"));
     } finally {
       restoreEnv();
     }
@@ -554,7 +567,7 @@ process.exit(result.status ?? 1);
 );
 
 nodeTest(
-  "RepositoryIdentity times out a hung Git command",
+  "lookupRepositoryIdentity times out a hung Git command",
   { skip: process.platform === "win32" },
   async (t) => {
     const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-timeout-"));
@@ -571,7 +584,7 @@ nodeTest(
     });
     try {
       const started = Date.now();
-      assert.equal(await new RepositoryIdentity().lookup(root), undefined);
+      assert.equal(await lookupRepositoryIdentity(root), undefined);
       const elapsed = Date.now() - started;
       assert.ok(
         elapsed >= GIT_QUERY_TIMEOUT_MS / 2,
@@ -638,9 +651,8 @@ nodeTest("git lookups ignore inherited Git repository overrides", async () => {
     assert.notEqual(await resolveSessionProjectId(first), await resolveSessionProjectId(second));
     assert.equal((await resolveSessionGitContext(second)).gitRepo, "second");
     assert.deepEqual(await trackedRequestPaths(second, ["second-only.ts"]), ["second-only.ts"]);
-    const identity = new RepositoryIdentity();
-    assert.equal(await identity.lookup(first), originHash("example.com/team/first"));
-    assert.equal(await identity.lookup(second), originHash("example.com/team/second"));
+    assert.equal(await lookupRepositoryIdentity(first), originHash("example.com/team/first"));
+    assert.equal(await lookupRepositoryIdentity(second), originHash("example.com/team/second"));
   } finally {
     for (const [key, value] of previous) {
       if (value === undefined) {

@@ -113,11 +113,9 @@ async function runGit(
 }
 
 /** Resolve the canonical origin identity for a checkout. Git applies all config rules natively. */
-export class RepositoryIdentity {
-  async lookup(cwd: string): Promise<string | undefined> {
-    const origin = await runGit(await canonicalPath(cwd), ["remote", "get-url", "origin"]);
-    return origin === undefined ? undefined : originKey(origin);
-  }
+export async function lookupRepositoryIdentity(cwd: string): Promise<string | undefined> {
+  const origin = await runGit(await canonicalPath(cwd), ["remote", "get-url", "origin"]);
+  return origin === undefined ? undefined : originKey(origin);
 }
 
 /** Exact index matches only. A directory mention must never publish its contents. */

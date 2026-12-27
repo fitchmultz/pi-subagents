@@ -8,7 +8,7 @@ import { LEAD_REFRESH_MS, workReferences, type LeadSignals } from "./lead-signal
 import type { IntercomLifecycle } from "./lifecycle.ts";
 import {
   GIT_QUERY_TIMEOUT_MS,
-  RepositoryIdentity,
+  lookupRepositoryIdentity,
   trackedRequestPaths,
 } from "./session-targets.ts";
 import type { SessionInfo } from "./types.ts";
@@ -92,7 +92,6 @@ export function registerProjectLeads(
   let project: string | undefined;
   let last: string | undefined;
   let repository: { project: string; key?: string | undefined } | undefined;
-  const identity = new RepositoryIdentity();
   const devices = config.device !== undefined ? config.otherDevices : [];
   let nextRefresh = 0;
 
@@ -105,7 +104,7 @@ export function registerProjectLeads(
     if (git?.gitRepo === undefined) {
       return;
     }
-    const key = await (lookup?.cwd === git.cwd ? lookup.key : identity.lookup(git.cwd));
+    const key = await (lookup?.cwd === git.cwd ? lookup.key : lookupRepositoryIdentity(git.cwd));
     if (git === lifecycle.gitContext) {
       repository = { project: git.projectId, key };
     }
@@ -280,7 +279,7 @@ export function registerProjectLeads(
     const cwd = lifecycle.currentCwd(ctx);
     const lookup =
       startup || connection.projectClient
-        ? { cwd, key: identity.lookup(cwd).catch(() => undefined) }
+        ? { cwd, key: lookupRepositoryIdentity(cwd).catch(() => undefined) }
         : undefined;
     if (event.messageType === "user") {
       request = { cwd, ...requestSignals(event.prompt) };
