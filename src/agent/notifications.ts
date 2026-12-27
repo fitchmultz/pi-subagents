@@ -495,7 +495,7 @@ function settleMissingResult(
     if (cachedLaunch.cacheable) {
       nextLaunches.set(id, { stamp: launch, launch: candidate });
     }
-    return { id, ...order, hasNotes, checkNotes: true, loaded };
+    return { id, ...order, hasNotes, loaded };
   }
   return stamp(path.join(directory, "successor.json")) === undefined
     ? {
@@ -504,7 +504,6 @@ function settleMissingResult(
         endedAt: state.observedExit,
         createdAt: candidate.createdAt,
         hasNotes: stamp(path.join(directory, "overseer-notes.json")) !== undefined,
-        checkNotes: true,
       }
     : undefined;
 }
@@ -523,20 +522,18 @@ function recordLoadedResult(
   const pending = accountingState(loaded.result).kind === "pending" ? loaded : undefined;
   const hasNotes =
     stamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined;
-  const checkNotes = true;
   if (meta.resultStamp !== undefined && cacheableResult(loaded)) {
     scan.settled.set(id, {
       launch: meta.launchStamp,
       result: meta.resultStamp,
       pending,
       hasNotes,
-      checkNotes,
       ...order,
     });
   } else if (meta.cacheable) {
     scan.nextLaunches.set(id, { stamp: meta.launchStamp, launch: meta.launch });
   }
-  return { id, ...order, hasNotes, checkNotes, loaded };
+  return { id, ...order, hasNotes, loaded };
 }
 function completedRun(scan: Scan, id: string): Completed | { unfinished: Launch } | undefined {
   const skipped = unchangedSettled(scan, id);

@@ -18,7 +18,6 @@ export interface Settled {
   readonly result: string;
   readonly pending?: Loaded | undefined;
   readonly hasNotes: boolean;
-  readonly checkNotes?: boolean | undefined;
   readonly endedAt: number;
   readonly createdAt: number;
 }
@@ -31,7 +30,6 @@ export type Completed = {
   readonly endedAt: number;
   readonly createdAt: number;
   readonly hasNotes: boolean;
-  readonly checkNotes?: boolean | undefined;
 } & (
   | { readonly loaded: Loaded | undefined }
   | { readonly interrupted: Launch; readonly loaded?: never }
@@ -48,19 +46,14 @@ export interface CacheState {
 }
 
 const MAX_CACHED_OWNERS = 8;
+const NOTE_EVENTS_READ_BUDGET = 64 * 1024;
 export const LATE_OVERSEER_NOTE_WINDOW_MS = 5 * 60_000;
 export const OVERSEER_NOTE_EVENTS = ".overseer-note-events.jsonl";
 export const settledRuns = new Map<string, Map<string, Settled>>();
 export const activeLaunches = new Map<string, Map<string, CachedLaunch>>();
 
-export function shouldCheckLateNotes(
-  run: {
-    readonly checkNotes?: boolean | undefined;
-    readonly endedAt: number;
-  },
-  now = Date.now(),
-): boolean {
-  return run.checkNotes === true && now - run.endedAt <= LATE_OVERSEER_NOTE_WINDOW_MS;
+export function shouldCheckLateNotes(run: { readonly endedAt: number }, now = Date.now()): boolean {
+  return now - run.endedAt <= LATE_OVERSEER_NOTE_WINDOW_MS;
 }
 
 const pendingNoteHints = new Map<string, Set<string>>();
@@ -106,20 +99,20 @@ export interface NoteEventsBaseline extends NoteEventsInfo {
   readonly offset: number;
 }
 
-function lastNewlineOffset(fd: number, size: number): number {
-  const chunkSize = 4096;
-  const buffer = Buffer.allocUnsafe(chunkSize);
-  let end = size;
-  while (end > 0) {
-    const start = Math.max(0, end - chunkSize);
-    const bytesRead = fs.readSync(fd, buffer, 0, end - start, start);
-    const newline = buffer.subarray(0, bytesRead).lastIndexOf(0x0a);
-    if (newline >= 0) {
-      return start + newline + 1;
-    }
-    end = start;
+/** Scans one bounded tail window for the last complete LF record; undefined for an oversized tail. */
+function lastNewlineOffset(fd: number, size: number): number | undefined {
+  const length = Math.min(size, NOTE_EVENTS_READ_BUDGET);
+  if (length === 0) {
+    return 0;
   }
-  return 0;
+  const buffer = Buffer.allocUnsafe(length);
+  const start = size - length;
+  const bytesRead = fs.readSync(fd, buffer, 0, length, start);
+  const newline = buffer.subarray(0, bytesRead).lastIndexOf(0x0a);
+  if (newline >= 0) {
+    return start + newline + 1;
+  }
+  return start === 0 ? 0 : undefined;
 }
 
 /** Reads the file stamp and byte offset right after the last complete LF record. */
@@ -130,8 +123,12 @@ export function noteEventsBaseline(base: string): NoteEventsBaseline | undefined
     fd = fs.openSync(file, "r");
     const stat = fs.fstatSync(fd, { bigint: true });
     const size = Number(stat.size);
+    const offset = lastNewlineOffset(fd, size);
+    if (offset === undefined) {
+      return undefined;
+    }
     return {
-      offset: lastNewlineOffset(fd, size),
+      offset,
       size,
       identity: `${stat.dev}:${stat.ino}`,
       stamp: journalStamp(stat),
@@ -164,7 +161,7 @@ export function noteEventsInfo(base: string): NoteEventsInfo | undefined {
   }
 }
 
-/** Reads complete runId lines appended after offset; returns undefined if truncated or unreadable. */
+/** Reads complete runId lines appended after offset; returns undefined if truncated, oversized or unreadable. */
 export function drainNoteEvents(
   base: string,
   offset: number,
@@ -191,7 +188,11 @@ export function drainNoteEvents(
     if (size === offset) {
       return { offset, size, identity, stamp: fileStamp, runIds: [] };
     }
-    const buffer = Buffer.allocUnsafe(size - offset);
+    const length = size - offset;
+    if (length > NOTE_EVENTS_READ_BUDGET) {
+      return undefined;
+    }
+    const buffer = Buffer.allocUnsafe(length);
     const bytesRead = fs.readSync(fd, buffer, 0, buffer.length, offset);
     const chunk = buffer.subarray(0, bytesRead);
     const lastNewline = chunk.lastIndexOf(0x0a);

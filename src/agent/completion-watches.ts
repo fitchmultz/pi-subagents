@@ -72,39 +72,6 @@ export class CompletionWatches {
     }
   }
 
-  private noteEventsInvalidated(drained: ReturnType<typeof drainNoteEvents>): drained is undefined {
-    if (drained === undefined) {
-      return true;
-    }
-    if (this.noteEventsIdentity !== "" && drained.identity !== this.noteEventsIdentity) {
-      return true;
-    }
-    return (
-      drained.offset === this.noteEventsOffset &&
-      drained.size === this.noteEventsOffset &&
-      this.noteEventsStamp !== "" &&
-      drained.stamp !== this.noteEventsStamp
-    );
-  }
-
-  private handleNoteEventsChange(directory: string): boolean {
-    const drained = drainNoteEvents(directory, this.noteEventsOffset);
-    if (this.noteEventsInvalidated(drained)) {
-      this.revalidateAll = true;
-      return true;
-    }
-    if (drained.offset > this.noteEventsOffset) {
-      this.noteEventsOffset = drained.offset;
-      this.noteEventsIdentity = drained.identity;
-      this.noteEventsStamp = drained.stamp;
-      for (const runId of drained.runIds) {
-        this.dirtyRunIds.add(runId);
-      }
-      return drained.runIds.length > 0;
-    }
-    return false;
-  }
-
   private noteEventsChanged(currentEvents: NoteEventsInfo | undefined): boolean {
     if (currentEvents === undefined) {
       return true;
@@ -262,10 +229,9 @@ export class CompletionWatches {
           if (!every) {
             return file === null || this.files.has(path.join(directory, file));
           }
-          if (file === OVERSEER_NOTE_EVENTS) {
-            return this.handleNoteEventsChange(directory);
+          if (file !== OVERSEER_NOTE_EVENTS) {
+            this.revalidateAll = true;
           }
-          this.revalidateAll = true;
           return true;
         },
         () => {

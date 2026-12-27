@@ -10,8 +10,11 @@ import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import { CompletionWatches } from "../../src/agent/completion-watches.ts";
 import {
+  drainNoteEvents,
   LATE_OVERSEER_NOTE_WINDOW_MS,
+  noteEventsBaseline,
   OVERSEER_NOTE_EVENTS,
+  shouldCheckLateNotes,
   stamp as fileStamp,
 } from "../../src/agent/notification-scan-cache.ts";
 import { notifications } from "../../src/agent/notifications.ts";
@@ -1022,5 +1025,369 @@ nodeTest(
       afterPartial.notices.some((notice) => notice.id === "note:note-partial"),
       "baseline scan must not skip an incomplete trailing line in .overseer-note-events.jsonl",
     );
+  },
+);
+
+nodeTest("note-event watcher hints wake without draining until one coalesced scan", (t) => {
+  const owner = "owner-note-event-wake";
+  const base = fs.mkdtempSync(path.join(tmpdir(), "scan-note-event-wake-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const now = Date.now();
+  const runId = "settled-older";
+  const runDir = path.join(base, runId);
+  write(path.join(runDir, "launch.json"), {
+    ...usageLaunch(path.join(runDir, "child.jsonl")),
+    id: runId,
+    rootId: runId,
+    owner,
+    prompt: "old",
+  });
+  write(path.join(runDir, "result.json"), {
+    id: runId,
+    owner,
+    status: "completed",
+    endedAt: now - 10 * 60_000,
+  });
+  const eventsPath = path.join(base, OVERSEER_NOTE_EVENTS);
+  fs.writeFileSync(eventsPath, "");
+  const seenNotes = new Set<string>();
+  const receipts = {
+    where: "file" as const,
+    completions: () => new Map([[runId, `receipt-${runId}`]]),
+    escalations: () => new Set<string>(),
+    notes: () => seenNotes,
+  };
+  const wakes: number[] = [];
+  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => {
+    wakes.push(Date.now());
+  });
+  t.after(() => watches.close());
+  const initial = watches.scan(receipts, base, owner);
+  assert.equal(initial.notices.length, 0);
+
+  const listeners = new Map<string, (event: string, file: string | null) => void>();
+  const watchMock = t.mock.method(
+    fs,
+    "watch",
+    (
+      directory: fs.PathLike,
+      _options: fs.WatchOptions,
+      listener: (event: string, file: string | null) => void,
+    ) => {
+      listeners.set(String(directory), listener);
+      return {
+        on() {
+          return this;
+        },
+        close() {
+          return;
+        },
+      };
+    },
+  );
+  const opens = t.mock.method(fs, "openSync");
+  syncBuiltinESMExports();
+  t.after(() => {
+    watchMock.mock.restore();
+    opens.mock.restore();
+    syncBuiltinESMExports();
+  });
+  watches.update(base, initial.watchPaths);
+  const listener = listeners.get(base);
+  assert.ok(listener);
+  const eventsOpens = () =>
+    opens.mock.calls.filter((call) => String(call.arguments[0]) === eventsPath).length;
+  write(path.join(runDir, "overseer-notes.json"), {
+    version: 1,
+    notes: [
+      {
+        id: "note-coalesced",
+        runId,
+        owner,
+        at: now,
+        model: "test/model",
+        findings: [
+          {
+            kind: "bug",
+            file: "src/coalesced.ts",
+            excerpt: "const coalesced = 1;",
+            why: "Appended while watching.",
+            blocking: false,
+          },
+        ],
+      },
+    ],
+  });
+  fs.appendFileSync(eventsPath, `${JSON.stringify(runId)}\n`);
+  opens.mock.resetCalls();
+  listener("change", OVERSEER_NOTE_EVENTS);
+  listener("change", OVERSEER_NOTE_EVENTS);
+  listener("change", OVERSEER_NOTE_EVENTS);
+  assert.equal(wakes.length, 3, "each hint wakes the coalescing schedule");
+  assert.equal(eventsOpens(), 0, "watch callbacks must not synchronously drain the hint log");
+  const after = watches.scan(receipts, base, owner);
+  assert.ok(after.notices.some((notice) => notice.id === "note:note-coalesced"));
+  assert.equal(eventsOpens(), 1, "one scan drains the hint log once");
+  seenNotes.add("note-coalesced");
+  assert.equal(watches.scan(receipts, base, owner).notices.length, 0);
+  assert.equal(eventsOpens(), 1, "the consumed hint cursor skips redundant reads");
+});
+
+nodeTest("late-note observation follows endedAt alone and covers interrupted runs", (t) => {
+  const owner = "owner-late-note-age";
+  const base = fs.mkdtempSync(path.join(tmpdir(), "scan-late-age-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const now = Date.now();
+  const addInterrupted = (id: string, exitAt: number) => {
+    const dir = path.join(base, id);
+    write(path.join(dir, "launch.json"), {
+      ...usageLaunch(path.join(dir, "child.jsonl")),
+      id,
+      rootId: id,
+      owner,
+      prompt: id,
+    });
+    write(path.join(dir, "admissions", `${id}.json`), { id, action: "run", at: exitAt });
+    write(path.join(dir, "actor.lock", "process.json"), {
+      pid: process.pid,
+      token: "dead",
+      identity: "unverified",
+    });
+    write(path.join(dir, "exit-dead.json"), {
+      pid: process.pid,
+      code: 0,
+      signal: null,
+      at: exitAt,
+    });
+    return dir;
+  };
+  const recentId = "interrupted-recent";
+  const recentDir = addInterrupted(recentId, now);
+  const oldId = "interrupted-old";
+  const oldDir = addInterrupted(oldId, now - LATE_OVERSEER_NOTE_WINDOW_MS - 1);
+  assert.equal(shouldCheckLateNotes({ endedAt: now }, now), true);
+  assert.equal(
+    shouldCheckLateNotes({ endedAt: now - LATE_OVERSEER_NOTE_WINDOW_MS - 1 }, now),
+    false,
+  );
+  const seenNotes = new Set<string>();
+  const receipts = {
+    where: "file" as const,
+    completions: () => new Map([recentId, oldId].map((id) => [id, `receipt-${id}`])),
+    escalations: () => new Set<string>(),
+    notes: () => seenNotes,
+  };
+  const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+  t.after(() => watches.close());
+  const initial = watches.scan(receipts, base, owner);
+  assert.equal(initial.outcome.kind, "complete");
+  assert.equal(
+    initial.watchPaths.has(path.join(recentDir, "overseer-notes.json")),
+    true,
+    "recent interruption must stay watched for late notes without a completion opt-in",
+  );
+  assert.equal(
+    initial.watchPaths.has(path.join(oldDir, "overseer-notes.json")),
+    false,
+    "expired interruption must retire its late-note watch",
+  );
+  write(path.join(recentDir, "overseer-notes.json"), {
+    version: 1,
+    notes: [
+      {
+        id: "note-interrupted",
+        runId: recentId,
+        owner,
+        at: now + 1000,
+        model: "test/model",
+        findings: [
+          {
+            kind: "bug",
+            file: "src/interrupted.ts",
+            excerpt: "const interrupted = 1;",
+            why: "Arrived after interruption.",
+            blocking: false,
+          },
+        ],
+      },
+    ],
+  });
+  const after = watches.scan(receipts, base, owner);
+  assert.ok(after.notices.some((notice) => notice.id === "note:note-interrupted"));
+});
+
+nodeTest(
+  "note-event hint reads are bounded and oversized input falls back to full reconciliation",
+  (t) => {
+    const owner = "owner-bounded-note-hints";
+    const base = fs.mkdtempSync(path.join(tmpdir(), "scan-bounded-hints-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const now = Date.now();
+    const runId = "settled-run";
+    const runDir = path.join(base, runId);
+    write(path.join(runDir, "launch.json"), {
+      ...usageLaunch(path.join(runDir, "child.jsonl")),
+      id: runId,
+      rootId: runId,
+      owner,
+      prompt: "historical",
+    });
+    write(path.join(runDir, "result.json"), {
+      id: runId,
+      owner,
+      status: "completed",
+      endedAt: now - 10 * 60_000,
+    });
+    const eventsPath = path.join(base, OVERSEER_NOTE_EVENTS);
+    fs.writeFileSync(eventsPath, "");
+    const seenNotes = new Set<string>();
+    const receipts = {
+      where: "file" as const,
+      completions: () => new Map([[runId, `receipt-${runId}`]]),
+      escalations: () => new Set<string>(),
+      notes: () => seenNotes,
+    };
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+    t.after(() => watches.close());
+    assert.equal(watches.scan(receipts, base, owner).notices.length, 0);
+
+    const reads: {
+      readonly count: number;
+      readonly length: number;
+      readonly position: number | bigint | null;
+    }[] = [];
+    observeReads(t, (observation) => {
+      reads.push(observation);
+    });
+
+    // An unterminated tail larger than the read budget is an invalid hint stream.
+    fs.writeFileSync(eventsPath, "x".repeat(256 * 1024));
+    reads.length = 0;
+    assert.equal(noteEventsBaseline(base), undefined);
+    assert.deepEqual(
+      reads.map((read) => read.length),
+      [64 * 1024],
+      "baseline tail search uses one bounded read",
+    );
+    reads.length = 0;
+    assert.equal(drainNoteEvents(base, 0), undefined);
+    assert.equal(reads.length, 0, "oversized delta falls back before allocating it");
+
+    // A complete backlog larger than the budget reconciles fully, then advances its cursor.
+    const backlog = `${Array.from({ length: 10_000 }, () => JSON.stringify("other")).join("\n")}\n`;
+    fs.writeFileSync(eventsPath, backlog);
+    write(path.join(runDir, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-bounded",
+          runId,
+          owner,
+          at: now,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/bounded.ts",
+              excerpt: "const bounded = 1;",
+              why: "Oversized hint backlog must fall back to authoritative notes.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    reads.length = 0;
+    const fallback = watches.scan(receipts, base, owner);
+    assert.ok(fallback.notices.some((notice) => notice.id === "note:note-bounded"));
+    assert.ok(
+      reads.every((read) => read.length <= 64 * 1024),
+      "oversized hint delta must not allocate or read the whole backlog",
+    );
+    seenNotes.add("note-bounded");
+    reads.length = 0;
+    assert.equal(watches.scan(receipts, base, owner).notices.length, 0);
+    assert.ok(
+      reads.every((read) => read.position === 0),
+      "the reconciled baseline consumes the backlog cursor without rereading it",
+    );
+  },
+);
+
+nodeTest(
+  "an oversized incomplete note-event tail falls back to reconciliation without repeated backward scans",
+  (t) => {
+    const owner = "owner-invalid-note-tail";
+    const base = fs.mkdtempSync(path.join(tmpdir(), "scan-invalid-tail-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const now = Date.now();
+    const runId = "settled-tail";
+    const runDir = path.join(base, runId);
+    write(path.join(runDir, "launch.json"), {
+      ...usageLaunch(path.join(runDir, "child.jsonl")),
+      id: runId,
+      rootId: runId,
+      owner,
+      prompt: "historical",
+    });
+    write(path.join(runDir, "result.json"), {
+      id: runId,
+      owner,
+      status: "completed",
+      endedAt: now - 10 * 60_000,
+    });
+    const eventsPath = path.join(base, OVERSEER_NOTE_EVENTS);
+    fs.writeFileSync(eventsPath, "");
+    const seenNotes = new Set<string>();
+    const receipts = {
+      where: "file" as const,
+      completions: () => new Map([[runId, `receipt-${runId}`]]),
+      escalations: () => new Set<string>(),
+      notes: () => seenNotes,
+    };
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+    t.after(() => watches.close());
+    assert.equal(watches.scan(receipts, base, owner).notices.length, 0);
+
+    fs.writeFileSync(eventsPath, "x".repeat(256 * 1024));
+    write(path.join(runDir, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-tail",
+          runId,
+          owner,
+          at: now,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/tail.ts",
+              excerpt: "const tail = 1;",
+              why: "Malformed oversized tail must not hide authoritative notes.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    const reads: {
+      readonly count: number;
+      readonly length: number;
+      readonly position: number | bigint | null;
+    }[] = [];
+    observeReads(t, (observation) => {
+      reads.push(observation);
+    });
+    const scan = () => {
+      reads.length = 0;
+      const result = watches.scan(receipts, base, owner);
+      const requested = reads.reduce((total, read) => total + read.length, 0);
+      assert.ok(requested <= 128 * 1024, `expected bounded reads, requested ${requested} bytes`);
+      return result;
+    };
+    assert.ok(scan().notices.some((notice) => notice.id === "note:note-tail"));
+    seenNotes.add("note-tail");
+    assert.equal(scan().notices.length, 0);
   },
 );
