@@ -255,6 +255,31 @@ nodeIt(
 );
 
 nodeIt(
+  "a syntax-invalid fenced flag forces retry instead of accepting a prose example",
+  async () => {
+    using base = scratch();
+    const item = fixture(base.path);
+    for (const language of ["json", "", "javascript"]) {
+      const malformed =
+        'Example: {"action":"ok","findings":[]}\n```' +
+        language +
+        '\n{"action":"flag","findings":[],}\n```';
+      const result = await review(
+        base.path,
+        item,
+        tape(item, "baseline", [malformed, { action: "flag", findings: [childFinding] }]),
+      );
+      assert.equal(result.trial.calls, 2);
+      assert.match(
+        prompt(result.tape.calls[1]?.context),
+        /previous verdict was incomplete or invalid/u,
+      );
+      assert.equal(result.trial.outcome, "flag");
+    }
+  },
+);
+
+nodeIt(
   "production child retries malformed responses, drops ungrounded findings and replays the exact tape",
   async () => {
     using base = scratch();

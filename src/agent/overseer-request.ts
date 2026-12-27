@@ -45,18 +45,23 @@ function* proseObjects(text: string): Generator<string> {
 
 function reviewObjects(text: string): unknown[] {
   const objects: unknown[] = [];
-  const prose = text.replace(
-    /^[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/gimu,
-    (_block, body: string) => {
-      try {
-        objects.push(JSON.parse(body));
-        return "\n";
-      } catch {
-        return body;
+  const prose: string[] = [];
+  // Captured fence bodies alternate with prose, regardless of the language label.
+  const parts = text.split(/^[ \t]*```[^`\r\n]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/mu);
+  for (const [index, part] of parts.entries()) {
+    if (index % 2 === 0) {
+      prose.push(part);
+      continue;
+    }
+    try {
+      objects.push(JSON.parse(part));
+    } catch {
+      if (/"(?:action|findings)"/u.test(part)) {
+        return [];
       }
-    },
-  );
-  for (const candidate of proseObjects(prose)) {
+    }
+  }
+  for (const candidate of proseObjects(prose.join("\n"))) {
     try {
       objects.push(JSON.parse(candidate));
     } catch {
