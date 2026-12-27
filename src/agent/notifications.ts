@@ -336,6 +336,7 @@ function pendingOverseerNotices(
         escalations.push(notice);
       }
     }
+    // Direct writers can replace overseer-notes.json without the shared hint log.
     watchPaths.add(path.join(runDirectory(base, launch.id), "overseer-notes.json"));
     collectNotes(launch.id, launch);
   }
@@ -347,6 +348,8 @@ function pendingOverseerNotices(
       collectNotes(run.id, run.loaded?.launch);
     }
     if (shouldCheckLateNotes(run, now)) {
+      // Keep the notes file watched directly too: external/legacy writers can replace it
+      // without appending the shared .overseer-note-events.jsonl hint log.
       watchPaths.add(path.join(runDirectory(base, run.id), "overseer-notes.json"));
     }
   }
@@ -682,6 +685,7 @@ interface Reconciliation {
   readonly awaitedRunIds: ReadonlySet<string>;
   readonly watchPaths: ReadonlySet<string>;
   readonly lateNoteExpiry: number | undefined;
+  readonly lateNoteUntil: number | undefined;
   readonly outcome: CompletionInventory | PartialScan;
 }
 export function notifications(
@@ -758,7 +762,7 @@ export function notifications(
   }
   const deferredCount = pending.length - budgets.length;
   appendQueueHint(notices, deferredCount);
-  const lateNoteExpiry = nextLateNoteExpiry(runs);
+  const { expiry: lateNoteExpiry, until: lateNoteUntil } = lateNoteWindows(runs);
   return {
     notices,
     deferredCount,
@@ -766,6 +770,7 @@ export function notifications(
     awaitedRunIds,
     watchPaths,
     lateNoteExpiry,
+    lateNoteUntil,
     remoteActors,
     retainedActors,
     outcome: failure ?? {
@@ -778,9 +783,13 @@ export function notifications(
   };
 }
 
-function nextLateNoteExpiry(runs: readonly Completed[]): number | undefined {
+function lateNoteWindows(runs: readonly Completed[]): {
+  readonly expiry: number | undefined;
+  readonly until: number | undefined;
+} {
   const now = Date.now();
   let earliest: number | undefined;
+  let latest: number | undefined;
   for (const run of runs) {
     if (!shouldCheckLateNotes(run, now)) {
       continue;
@@ -789,8 +798,11 @@ function nextLateNoteExpiry(runs: readonly Completed[]): number | undefined {
     if (earliest === undefined || expiry < earliest) {
       earliest = expiry;
     }
+    if (latest === undefined || expiry > latest) {
+      latest = expiry;
+    }
   }
-  return earliest;
+  return { expiry: earliest, until: latest };
 }
 function appendQueueHint(notices: Completion[], deferredCount: number): void {
   const last = notices.at(-1)?.message;

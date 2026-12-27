@@ -1,5 +1,6 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import { journalStamp } from "../shared/native-journal.ts";
 import type { Launch, Result } from "./contracts.ts";
 import { launchAt, missing, notificationLaunch, runDirectory } from "./storage.ts";
@@ -46,7 +47,15 @@ export interface CacheState {
 }
 
 const MAX_CACHED_OWNERS = 8;
-const NOTE_EVENTS_READ_BUDGET = 64 * 1024;
+/** Bound both hint reads and the shared log size so one tail window holds every record. */
+const NOTE_EVENTS_MAX_BYTES = 64 * 1024;
+/**
+ * Grace period for Overseer notes published after a run settles. Settled runs skip
+ * note stats, but a child sentinel in another process can publish or flush a note
+ * after the parent first observes result.json (including when Overseer was enabled
+ * mid-run). Five minutes bounds per-run watchers and the recovery probe so
+ * historical runs stay idle without a timer.
+ */
 export const LATE_OVERSEER_NOTE_WINDOW_MS = 5 * 60_000;
 export const OVERSEER_NOTE_EVENTS = ".overseer-note-events.jsonl";
 export const settledRuns = new Map<string, Map<string, Settled>>();
@@ -75,13 +84,41 @@ export function flushNoteHints(base: string): boolean {
     return true;
   }
   const hintFile = path.join(base, OVERSEER_NOTE_EVENTS);
-  const payload = [...bucket].map((runId) => `${JSON.stringify(runId)}\n`).join("");
+  const payload = boundedNoteHints(
+    [...bucket].map((runId) => `${JSON.stringify(runId)}\n`).join(""),
+  );
   try {
-    fs.appendFileSync(hintFile, payload, { mode: 0o600 });
+    const size = fs.statSync(hintFile, { throwIfNoEntry: false })?.size ?? 0;
+    if (size + Buffer.byteLength(payload) > NOTE_EVENTS_MAX_BYTES) {
+      replaceNoteHints(hintFile, payload);
+    } else {
+      fs.appendFileSync(hintFile, payload, { mode: 0o600 });
+    }
     pendingNoteHints.delete(key);
     return true;
   } catch {
     return false;
+  }
+}
+
+function boundedNoteHints(payload: string): string {
+  if (Buffer.byteLength(payload) <= NOTE_EVENTS_MAX_BYTES) {
+    return payload;
+  }
+  const bytes = Buffer.from(payload);
+  const tail = bytes.subarray(bytes.length - NOTE_EVENTS_MAX_BYTES);
+  const newline = tail.indexOf(0x0a);
+  return newline < 0 ? "" : tail.subarray(newline + 1).toString("utf8");
+}
+
+function replaceNoteHints(file: string, payload: string): void {
+  const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(temp, payload, { mode: 0o600 });
+    fs.renameSync(temp, file);
+  } catch (error) {
+    fs.rmSync(temp, { force: true });
+    throw error;
   }
 }
 
@@ -101,7 +138,7 @@ export interface NoteEventsBaseline extends NoteEventsInfo {
 
 /** Scans one bounded tail window for the last complete LF record; undefined for an oversized tail. */
 function lastNewlineOffset(fd: number, size: number): number | undefined {
-  const length = Math.min(size, NOTE_EVENTS_READ_BUDGET);
+  const length = Math.min(size, NOTE_EVENTS_MAX_BYTES);
   if (length === 0) {
     return 0;
   }
@@ -189,7 +226,7 @@ export function drainNoteEvents(
       return { offset, size, identity, stamp: fileStamp, runIds: [] };
     }
     const length = size - offset;
-    if (length > NOTE_EVENTS_READ_BUDGET) {
+    if (length > NOTE_EVENTS_MAX_BYTES) {
       return undefined;
     }
     const buffer = Buffer.allocUnsafe(length);
