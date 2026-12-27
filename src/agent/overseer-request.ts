@@ -56,7 +56,7 @@ function reviewObjects(text: string): unknown[] {
     try {
       objects.push(JSON.parse(part));
     } catch {
-      if (/"(?:action|findings)"/u.test(part)) {
+      if (/["']?\b(?:action|findings)["']?\s*:/u.test(part)) {
         return [];
       }
     }

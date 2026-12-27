@@ -259,11 +259,15 @@ nodeIt(
   async () => {
     using base = scratch();
     const item = fixture(base.path);
-    for (const language of ["json", "", "javascript"]) {
-      const malformed =
-        'Example: {"action":"ok","findings":[]}\n```' +
-        language +
-        '\n{"action":"flag","findings":[],}\n```';
+    const trailingComma = '{"action":"flag","findings":[],}';
+    for (const fence of [
+      "json\n" + trailingComma,
+      "\n" + trailingComma,
+      "javascript\n" + trailingComma,
+      'javascript\n{action: "flag", findings: []}',
+      "javascript\n{'action': 'flag', 'findings': []}",
+    ]) {
+      const malformed = 'Example: {"action":"ok","findings":[]}\n```' + fence + "\n```";
       const result = await review(
         base.path,
         item,
