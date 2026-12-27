@@ -527,7 +527,7 @@ nodeTest(
     mkdirSync(fakeBin);
     writeFileSync(
       path.join(fakeBin, "git"),
-      `#!/usr/bin/env node\nsetTimeout(() => console.log("https://example.com/team/one.git"), 5000);\n`,
+      `#!${process.execPath}\nsetTimeout(() => console.log("https://example.com/team/one.git"), 5000);\n`,
       { mode: 0o755 },
     );
     const restoreEnv = setTestEnv({
