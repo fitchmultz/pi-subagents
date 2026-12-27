@@ -11,14 +11,10 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import { arr, obj, opt, str } from "@earendil-works/pi-schema";
 import type { WorkerSDK } from "./host.ts";
+import { EDIT_TOOLS } from "./mutation-input.ts";
 import { read, write } from "./storage.ts";
 
 const NATIVE_READ_ONLY_TOOLS = new Set(["edit", "write"]);
-const EXTENSION_READ_ONLY_TOOLS = new Set(["replace_text", "write_files", "apply_patch"]);
-export const READ_ONLY_HIDDEN_TOOLS = new Set([
-  ...NATIVE_READ_ONLY_TOOLS,
-  ...EXTENSION_READ_ONLY_TOOLS,
-]);
 const READ_ONLY_SUPPRESSED_FILE = "read-only-suppressed-tools.json";
 const READ_ONLY_EDIT_BLOCKED =
   "This child is read-only (readOnly: true); file-editing tools are disabled.";
@@ -178,10 +174,10 @@ export function readReadOnlyMetadata(directory: string): ReadOnlyMetadata {
   const stored = read(suppressedToolsPath(directory), suppressedToolsSchema);
   return {
     exists: stored !== undefined,
-    tools: new Set(stored?.tools.filter((name) => READ_ONLY_HIDDEN_TOOLS.has(name)) ?? []),
-    inactive: new Set(stored?.inactive?.filter((name) => READ_ONLY_HIDDEN_TOOLS.has(name)) ?? []),
+    tools: new Set(stored?.tools.filter((name) => EDIT_TOOLS.has(name)) ?? []),
+    inactive: new Set(stored?.inactive?.filter((name) => EDIT_TOOLS.has(name)) ?? []),
     inactiveOverrides: new Set(
-      stored?.inactiveOverrides?.filter((name) => READ_ONLY_HIDDEN_TOOLS.has(name)) ?? [],
+      stored?.inactiveOverrides?.filter((name) => EDIT_TOOLS.has(name)) ?? [],
     ),
   };
 }
@@ -327,7 +323,7 @@ function hideExtensionReadOnlyTools(
 ): boolean {
   let changed = false;
   const shadows = state.nativeShadows.get(extension);
-  for (const name of READ_ONLY_HIDDEN_TOOLS) {
+  for (const name of EDIT_TOOLS) {
     if (shadows?.has(name) === true) {
       continue;
     }
@@ -364,6 +360,21 @@ function hideExtensionReadOnlyTools(
   return changed;
 }
 
+type ReadOnlyToolPrecedence = "active" | "inactive" | "override";
+
+function readOnlyToolPrecedence(activity: ReadOnlyActivity): ReadOnlyToolPrecedence | undefined {
+  if (activity === "active") {
+    return "active";
+  }
+  if (activity === "inactive" || activity === "manual-inactive") {
+    return "inactive";
+  }
+  if (activity === "manual-override") {
+    return "override";
+  }
+  return undefined;
+}
+
 function recordReadOnlyBucket(
   name: string,
   activity: ReadOnlyActivity,
@@ -373,11 +384,12 @@ function recordReadOnlyBucket(
     readonly inactiveOverrides: Set<string>;
   },
 ): void {
-  if (activity === "active") {
+  const precedence = readOnlyToolPrecedence(activity);
+  if (precedence === "active") {
     buckets.suppressed.add(name);
-  } else if (activity === "inactive" || activity === "manual-inactive") {
+  } else if (precedence === "inactive") {
     buckets.inactive.add(name);
-  } else if (activity === "manual-override") {
+  } else if (precedence === "override") {
     buckets.inactive.add(name);
     buckets.inactiveOverrides.add(name);
   }
@@ -392,11 +404,12 @@ function collectActivityChanges(
     readonly toDeactivateOverrides: Set<string>;
   },
 ): void {
-  if (activity === "active") {
+  const precedence = readOnlyToolPrecedence(activity);
+  if (precedence === "active") {
     buckets.toActivate.add(name);
-  } else if (activity === "inactive") {
+  } else if (precedence === "inactive") {
     buckets.toDeactivate.add(name);
-  } else if (activity === "manual-inactive" || activity === "manual-override") {
+  } else if (precedence === "override") {
     buckets.toDeactivateOverrides.add(name);
   }
 }
@@ -592,7 +605,7 @@ export function reconcileReadOnlyTools(
 
 export function hideActiveReadOnlyTools(pi: ExtensionAPI): boolean {
   const active = pi.getActiveTools();
-  const next = active.filter((name) => !READ_ONLY_HIDDEN_TOOLS.has(name));
+  const next = active.filter((name) => !EDIT_TOOLS.has(name));
   if (next.length === active.length) {
     return false;
   }
@@ -678,7 +691,7 @@ function applyDefaultToolOverrides(
   toActivate: Set<string>,
   toDeactivate: Set<string>,
 ): void {
-  for (const name of READ_ONLY_HIDDEN_TOOLS) {
+  for (const name of EDIT_TOOLS) {
     const override = defaultToolsOverride(settings, name);
     if (override === false) {
       toActivate.delete(name);

@@ -10,6 +10,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { childRuntime, prepareChildServices } from "../../src/agent/child-runtime.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { loadSDK, packageRoot, runtimeEntry, type WorkingState } from "../../src/agent/host.ts";
+import { EDIT_TOOLS } from "../../src/agent/mutation-input.ts";
 import { read } from "../../src/agent/storage.ts";
 import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
 import { assertValid } from "../../src/shared/schema.ts";
@@ -47,6 +48,7 @@ function writeEditorFixtureExtension(
   sdkRoot: string,
   logFile: string,
   defaultActiveFalse: readonly string[] = [],
+  extraTools: readonly string[] = [],
 ): void {
   const aiManifest = findPackageJSON(
     "@earendil-works/pi-ai",
@@ -64,7 +66,7 @@ const { createFauxCore, createProvider, fauxAssistantMessage, getCurrentTools } 
 const optIn = new Set(${JSON.stringify(defaultActiveFalse)});
 
 export default function editorFixture(pi) {
-  for (const name of ${JSON.stringify(EXTENSION_EDIT_TOOLS)}) {
+  for (const name of ${JSON.stringify([...EXTENSION_EDIT_TOOLS, ...extraTools])}) {
     pi.registerTool({
       name,
       label: name,
@@ -121,6 +123,7 @@ async function openChild(
     readonly sessionFile?: string | undefined;
     readonly deactivateBeforeStart?: readonly string[] | undefined;
     readonly defaultActiveFalse?: readonly string[] | undefined;
+    readonly extraTools?: readonly string[] | undefined;
     readonly settings?: Record<string, unknown> | undefined;
   },
 ) {
@@ -145,6 +148,7 @@ async function openChild(
       sdkRoot,
       logFile,
       options.defaultActiveFalse,
+      options.extraTools ?? [],
     );
   }
   const sessionFile = options.sessionFile ?? path.join(root, "child.jsonl");
@@ -249,6 +253,28 @@ nodeTest(
       assert.equal(turns[2]?.includes(tool), false, `turn 3 (demoted) must omit ${tool}`);
       assert.equal(turns[3]?.includes(tool), true, `turn 4 (re-promoted) must restore ${tool}`);
     }
+  },
+);
+
+nodeTest(
+  "guard EDIT_TOOLS additions are suppressed from schemas and restored on promotion",
+  async (t) => {
+    const guardTool = "probe_edit_tool";
+    EDIT_TOOLS.add(guardTool);
+    t.after(() => {
+      EDIT_TOOLS.delete(guardTool);
+    });
+    const child = await openChild(t, { readOnly: true, extraTools: [guardTool] });
+    await child.session.prompt("turn 1 read-only with added guard edit tool");
+    assert.deepEqual(read(path.join(child.root, SUPPRESSED_FILE), suppressedSchema), {
+      tools: [...EDIT_SCHEMA_TOOLS, guardTool].toSorted(),
+    });
+    child.setReadOnly(false);
+    await child.session.prompt("turn 2 promoted writable with added guard edit tool");
+    const [turn0, turn1] = readDeclared(child.logFile);
+    assert.ok(turn0 !== undefined && turn1 !== undefined);
+    assert.equal(turn0.includes(guardTool), false, "read-only must omit added guard edit tool");
+    assert.equal(turn1.includes(guardTool), true, "promotion must restore added guard edit tool");
   },
 );
 
@@ -1050,6 +1076,56 @@ nodeTest(
 );
 
 nodeTest(
+  "manually disabled default-active apply_patch honors later +apply_patch consistently on hot promotion and restart",
+  async (t) => {
+    const demoteWithApplyPatchDisabled = async (
+      label: string,
+    ): Promise<Awaited<ReturnType<typeof openChild>>> => {
+      const child = await openChild(t, { readOnly: false });
+      child.pi.setActiveTools(child.pi.getActiveTools().filter((name) => name !== "apply_patch"));
+      await child.session.prompt(`${label} turn 1 writable with apply_patch manually disabled`);
+      child.setReadOnly(true);
+      await child.session.prompt(`${label} turn 2 demoted read-only`);
+      assert.deepEqual(read(path.join(child.root, SUPPRESSED_FILE), suppressedSchema), {
+        tools: ["edit", "replace_text", "write", "write_files"],
+        inactive: ["apply_patch"],
+      });
+      return child;
+    };
+
+    const hot = await demoteWithApplyPatchDisabled("hot");
+    hot.session.settingsManager.applyOverrides({ defaultTools: ["+apply_patch"] });
+    hot.setReadOnly(false);
+    await hot.session.prompt("hot turn 3 promoted writable with +apply_patch");
+    const [hot0, hot1, hot2] = readDeclared(hot.logFile);
+    assert.ok(hot0 !== undefined && hot1 !== undefined && hot2 !== undefined);
+    assert.equal(hot0.includes("apply_patch"), false);
+    assert.equal(hot1.includes("apply_patch"), false);
+    assert.equal(
+      hot2.includes("apply_patch"),
+      true,
+      "hot promotion with +apply_patch must activate manually disabled apply_patch",
+    );
+
+    const first = await demoteWithApplyPatchDisabled("cold");
+    const cold = await openChild(t, {
+      readOnly: false,
+      root: first.root,
+      sessionFile: first.sessionFile,
+      settings: { defaultTools: ["+apply_patch"] },
+    });
+    await cold.session.prompt("cold turn 3 reopened writable with +apply_patch");
+    const coldFinal = readDeclared(first.logFile).at(-1);
+    assert.ok(coldFinal !== undefined);
+    assert.equal(
+      coldFinal.includes("apply_patch"),
+      true,
+      "cold reopen with +apply_patch must activate manually disabled apply_patch",
+    );
+  },
+);
+
+nodeTest(
   "empty and malformed defaultTools keep built-in editors off while preserving extension editors",
   async (t) => {
     const cases: readonly unknown[] = [[], "read,bash", [null]];
@@ -1307,7 +1383,7 @@ nodeTest(
 );
 
 nodeTest(
-  "hot promotion keeps deactivated native edit off and honors -edit/-write settings overrides",
+  "hot promotion keeps deactivated native edit off unless +edit overrides it, and honors -edit/-write settings overrides",
   async (t) => {
     // Case A: intentionally deactivated native edit stays deactivated after unshadowing on hot promotion.
     const child = await openChild(t, { readOnly: false });
@@ -1392,7 +1468,7 @@ nodeTest(
     assert.equal(b1.includes("write"), false, "-write must stay off after hot promotion");
     assert.equal(b1.includes("replace_text"), true);
 
-    // Case C: disabling edit before hot demotion stays off on hot promotion even if settings adds +edit while read-only.
+    // Case C: explicit +edit added while read-only activates edit disabled before hot demotion.
     const rootC = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ro-keep-off-"));
     t.after(() => fs.rmSync(rootC, { recursive: true, force: true }));
     const cwdC = path.join(rootC, "cwd");
@@ -1457,10 +1533,22 @@ nodeTest(
     assert.equal(c1.includes("edit"), false);
     assert.equal(
       c2.includes("edit"),
-      false,
-      "edit disabled before hot demotion must stay off even if settings adds +edit while read-only",
+      true,
+      "hot promotion with +edit must activate manually disabled edit",
     );
     assert.equal(c2.includes("write"), true);
+
+    const coldC = await openChild(t, {
+      readOnly: false,
+      root: rootC,
+      sessionFile: sessionFileC,
+      settings: { defaultTools: ["+edit"] },
+    });
+    await coldC.session.prompt("turn 4 cold reopened writable with +edit");
+    const c3 = readDeclared(logFileC).at(-1);
+    assert.ok(c3 !== undefined);
+    assert.equal(c3.includes("edit"), true, "cold reopen with +edit must activate edit");
+    assert.equal(c3.includes("write"), true);
   },
 );
 
