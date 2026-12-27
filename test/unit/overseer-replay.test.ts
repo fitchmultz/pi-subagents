@@ -261,6 +261,7 @@ nodeIt(
     const item = fixture(base.path);
     const trailingComma = '{"action":"flag","findings":[],}';
     for (const fence of [
+      'json\n{"action"',
       "json\n" + trailingComma,
       "\n" + trailingComma,
       "javascript\n" + trailingComma,
