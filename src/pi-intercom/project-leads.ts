@@ -2,7 +2,6 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { parseOwnerInputs } from "../agent/host.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
-import { settleWithin } from "./async.ts";
 import type { IntercomConnection } from "./connection.ts";
 import type { IntercomConfig } from "./config.ts";
 import { LEAD_REFRESH_MS, workReferences, type LeadSignals } from "./lead-signals.ts";
@@ -171,34 +170,25 @@ export function registerProjectLeads(
 
   async function roster(client: Client, force: boolean) {
     let rows = await client.projectLeads(force);
-    if (rows === undefined) {
+    if (rows === undefined || rows.length === 0) {
       return rows;
     }
-    // Only local peers need the index. Verify both sides concurrently under
-    // one Git budget, even when the other side already published its paths.
-    const checking =
-      needsPaths(request) && rows.some((row) => !("leadMatch" in row))
-        ? settleWithin(verify, GIT_QUERY_TIMEOUT_MS)
-        : undefined;
+    if (needsPaths(request) && rows.some((row) => !("leadMatch" in row))) {
+      await verify();
+      rows = await client.projectLeads(true);
+    }
     // Concurrent starts can be resolving the same index. Never hold a broker
     // request open or wait for a model turn; show names alone if Git stalls.
-    if (rows.some(pending)) {
+    if (rows?.some(pending) === true) {
       const signal = AbortSignal.timeout(GIT_QUERY_TIMEOUT_MS);
       while (rows.some(pending) && !signal.aborted) {
         await client.waitForProjectChange(signal);
         const updated = await client.projectLeads(false);
         if (!updated) {
-          await checking;
-          return rows;
+          break;
         }
         rows = updated;
       }
-    }
-    if (checking) {
-      await checking;
-      // A changed roster during verification belongs on this first request.
-      // With no peer change this is a local dirty-bit check, not another list.
-      return (await client.projectLeads(false)) ?? rows;
     }
     return rows;
   }
