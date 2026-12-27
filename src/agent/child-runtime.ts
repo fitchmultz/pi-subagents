@@ -29,6 +29,17 @@ import type { ToolEvent } from "./observation-state.ts";
 import { backgroundCommands } from "./background-work.ts";
 import type { OverseerSentinel } from "./overseer-sentinel.ts";
 import { isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
+import { getDeferredEntries } from "../shared/session-entries.ts";
+import {
+  createReadOnlyState,
+  finishReadOnlyRestore,
+  hideActiveReadOnlyTools,
+  readReadOnlyMetadata,
+  READ_ONLY_EDIT_BLOCKED,
+  reconcileReadOnlyTools,
+  savedActiveToolNames,
+  saveReadOnlyMetadata,
+} from "./read-only-tools.ts";
 
 const CHILD_GUARDED_TOOLS = new Set(["delegate", "agent_runs", "ask_question"]);
 const ASK_QUESTION_BLOCKED =
@@ -193,17 +204,14 @@ function reconcileForkTools(
   extensions: readonly Extension[],
   preserved: ReadonlyMap<string, Tool | undefined>,
   tools: HostTools,
-  refresh?: () => void,
-): void {
+): boolean {
   let changed = false;
   for (const extension of extensions) {
     if (reconcileGuardedTools(extension, preserved, tools)) {
       changed = true;
     }
   }
-  if (changed) {
-    refresh?.();
-  }
+  return changed;
 }
 
 function registerMissingAskQuestion(
@@ -295,7 +303,7 @@ function blockedChildToolReason(
     return undefined;
   }
   if (EDIT_TOOLS.has(toolName)) {
-    return "This child is read-only (readOnly: true); file-editing tools are disabled.";
+    return READ_ONLY_EDIT_BLOCKED;
   }
   if (toolName === "notes" && input.op !== "list" && input.op !== "read" && input.op !== "search") {
     return 'This child is read-only (readOnly: true); only "list", "read", and "search" are allowed on notes.';
@@ -305,9 +313,20 @@ function blockedChildToolReason(
 
 function guard(pi: ExtensionAPI, options: GuardOptions): void {
   const { activeLaunch, directory, token, reconcileTools } = options;
+  let reconciledInput = false;
   pi.on("session_start", (_event, ctx) => reconcileTools(ctx));
-  pi.on("before_agent_start", async (event, ctx) => {
+  pi.on("input", async (_event, ctx) => {
+    if (!ctx.isIdle()) {
+      return;
+    }
+    reconciledInput = true;
     await reconcileTools(ctx);
+  });
+  pi.on("before_agent_start", async (event, ctx) => {
+    if (!reconciledInput || event.messageType !== "user") {
+      await reconcileTools(ctx);
+    }
+    reconciledInput = false;
     const { sections } = event.systemPromptOptions;
     sections.delegation_role =
       activeLaunch().readOnly === true
@@ -315,11 +334,32 @@ function guard(pi: ExtensionAPI, options: GuardOptions): void {
         : CHILD_ROLE_SECTION;
   });
   pi.on("turn_end", (event, ctx) => {
-    if (activeLaunch().context === "fork" && event.toolResults.length > 0) {
+    if (
+      (activeLaunch().context === "fork" || activeLaunch().readOnly === true) &&
+      event.toolResults.length > 0
+    ) {
       // Pi awaits this boundary before preparing the next turn's declarations.
       return reconcileTools(ctx);
     }
     return;
+  });
+  pi.on("message_end", ({ message }) => {
+    if (
+      activeLaunch().readOnly !== true ||
+      message.role !== "toolResult" ||
+      !EDIT_TOOLS.has(message.toolName) ||
+      !message.isError ||
+      message.content.length !== 1
+    ) {
+      return;
+    }
+    const [part] = message.content;
+    if (part?.type !== "text" || part.text !== `Tool ${message.toolName} not found`) {
+      return;
+    }
+    return {
+      message: { ...message, content: [{ type: "text", text: READ_ONLY_EDIT_BLOCKED }] },
+    };
   });
   pi.on("tool_call", (event) => {
     const blocked = blockedChildToolReason(
@@ -590,30 +630,129 @@ export function childRuntime(
       parent.filter(({ name }) => CHILD_GUARDED_TOOLS.has(name)).map((tool) => [tool.name, tool]),
     );
     const empty = new Map<string, Tool>();
+    const readOnlyState = createReadOnlyState();
     let orderGenerateContentTools = false;
     guardedTools.project = (messages) =>
       orderGenerateContentTools && parent.length > 0
         ? orderedGenerateContentDeclarations(messages, parent, tools)
         : undefined;
-    const reconcile = async (selected: Model<Api>, signal?: AbortSignal, refresh?: () => void) => {
-      const effective =
-        launch.context === "fork"
-          ? ((await sdk.resolveRequestModel?.(selected, services.agentDir, signal)) ?? selected)
-          : selected;
-      orderGenerateContentTools =
-        effective.api === "google-generative-ai" || effective.api === "google-vertex";
-      const preserved = shouldPreserveParentTools(launch, effective, tools.getMidConvoToolSupport)
-        ? parentTools
-        : empty;
+    const effectiveReadOnlyActive = (
+      refresh: (() => void) | undefined,
+      hideReadOnly: boolean,
+    ): {
+      readonly activeNames: ReadonlySet<string> | undefined;
+      readonly persisted: ReturnType<typeof readReadOnlyMetadata> | undefined;
+    } => {
+      if (!hideReadOnly) {
+        return { activeNames: undefined, persisted: undefined };
+      }
+      const persisted = readReadOnlyMetadata(hooks.directory);
+      if (refresh === undefined && persisted.exists) {
+        // Reopening an already-read-only session must never treat its suppressed journal as manual deactivations.
+        return { activeNames: undefined, persisted };
+      }
+      const live =
+        refresh !== undefined && guardedTools.api !== undefined
+          ? new Set(guardedTools.api.getActiveTools())
+          : savedActiveToolNames(
+              sdk,
+              hooks.saved ?? {
+                entries: getDeferredEntries(sessionManager),
+                leafId: sessionManager.getLeafId(),
+              },
+              tools,
+            );
+      return { activeNames: live, persisted };
+    };
+    const applyReadOnly = (hide: boolean, refresh: (() => void) | undefined) => {
+      if (hide) {
+        readOnlyState.restorePending = true;
+      }
+      const { activeNames, persisted } = effectiveReadOnlyActive(refresh, hide);
+      const readOnlyResult = reconcileReadOnlyTools(
+        loadedExtensions.extensions,
+        hide,
+        readOnlyState,
+        {
+          settings: services.settingsManager,
+          activeNames,
+          persisted,
+        },
+      );
+      if (hide && (readOnlyResult.changed || refresh === undefined)) {
+        saveReadOnlyMetadata(
+          hooks.directory,
+          readOnlyResult.suppressed,
+          readOnlyResult.inactive,
+          readOnlyResult.inactiveOverrides,
+        );
+      }
+      return readOnlyResult;
+    };
+    const applyReadOnlyPostRefresh = (
+      active: Launch,
+      hideReadOnly: boolean,
+      readOnlyResult: ReturnType<typeof reconcileReadOnlyTools>,
+    ) => {
+      if (guardedTools.api === undefined) {
+        return;
+      }
+      if (hideReadOnly) {
+        if (hideActiveReadOnlyTools(guardedTools.api) && !readOnlyResult.changed) {
+          saveReadOnlyMetadata(
+            hooks.directory,
+            readOnlyResult.suppressed,
+            readOnlyResult.inactive,
+            readOnlyResult.inactiveOverrides,
+          );
+        }
+        return;
+      }
+      if (active.context !== "fork" && readOnlyState.restorePending) {
+        finishReadOnlyRestore(
+          guardedTools.api,
+          loadedExtensions.extensions,
+          { directory: hooks.directory, settings: services.settingsManager, state: readOnlyState },
+          readOnlyResult,
+        );
+      }
+    };
+    const syncTools = (
+      active: Launch,
+      preserved: ReadonlyMap<string, Tool | undefined>,
+      refresh?: () => void,
+    ) => {
+      const hideReadOnly = active.context !== "fork" && active.readOnly === true;
       registerMissingAskQuestion(
         guardedTools.api,
         loadedExtensions.extensions,
         preserved.get("ask_question"),
       );
-      reconcileForkTools(loadedExtensions.extensions, preserved, tools, refresh);
-      if (refresh !== undefined && guardedTools.api !== undefined && preserved.size > 0) {
+      const readOnlyResult = applyReadOnly(hideReadOnly, refresh);
+      const forkChanged = reconcileForkTools(loadedExtensions.extensions, preserved, tools);
+      if (readOnlyResult.changed || forkChanged) {
+        refresh?.();
+      }
+      if (refresh === undefined || guardedTools.api === undefined) {
+        return;
+      }
+      if (preserved.size > 0) {
         activatePreservedTools(guardedTools.api, preserved);
       }
+      applyReadOnlyPostRefresh(active, hideReadOnly, readOnlyResult);
+    };
+    const reconcile = async (selected: Model<Api>, signal?: AbortSignal, refresh?: () => void) => {
+      const active = hooks.activeLaunch?.() ?? launch;
+      const effective =
+        active.context === "fork"
+          ? ((await sdk.resolveRequestModel?.(selected, services.agentDir, signal)) ?? selected)
+          : selected;
+      orderGenerateContentTools =
+        effective.api === "google-generative-ai" || effective.api === "google-vertex";
+      const preserved = shouldPreserveParentTools(active, effective, tools.getMidConvoToolSupport)
+        ? parentTools
+        : empty;
+      syncTools(active, preserved, refresh);
     };
     await reconcile(model);
     guardedTools.reconcile = (ctx) => {
