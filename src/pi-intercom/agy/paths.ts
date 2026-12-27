@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
 import { homedir, uptime } from "node:os";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { agyControlSocketPath, preparePrivateSocketPath } from "../broker/paths.ts";
 import { optionalPositivePid, parseJsonRecord } from "../harness/daemon-protocol.ts";
@@ -163,14 +163,22 @@ function parseConversationIndex(filePath: string): AgyConversationIndex | undefi
   }
   const lsPid = optionalPositivePid(parsed, "lsPid");
   const mcpPid = optionalPositivePid(parsed, "mcpPid");
+  const { socketPath } = parsed;
   if (
     lsPid === undefined ||
     mcpPid === undefined ||
-    parsed.socketPath !== agyControlSocketPath(lsPid)
+    typeof socketPath !== "string" ||
+    socketPath.includes("\0") ||
+    resolve(socketPath) !== socketPath ||
+    !socketPath.endsWith(`-agy${sep}ls-${lsPid}.sock`)
   ) {
     return;
   }
-  return { socketPath: parsed.socketPath, lsPid, mcpPid };
+  return { socketPath, lsPid, mcpPid };
+}
+
+function isLocalIndex(index: AgyConversationIndex): boolean {
+  return index.socketPath === agyControlSocketPath(index.lsPid);
 }
 
 export function readConversationIndex(conversationId: string): AgyConversationIndex | undefined {
@@ -182,7 +190,8 @@ export function readConversationIndex(conversationId: string): AgyConversationIn
     return;
   }
   try {
-    return parseConversationIndex(filePath);
+    const index = parseConversationIndex(filePath);
+    return index && isLocalIndex(index) ? index : undefined;
   } catch {
     return;
   }
@@ -239,6 +248,24 @@ function parseWakeFilePid(raw: string): number | undefined {
 
 type WakeOwner = "live" | { deadIndexMtimeMs: number };
 
+function pruneIndexOwner(
+  index: AgyConversationIndex,
+  owned: OwnedEndpoint,
+  mtimeMs: number,
+): WakeOwner {
+  const deadLs = isPidDead(index.lsPid);
+  const deadMcp = isPidDead(index.mcpPid);
+  // The agent directory can be shared across runtimes. Leave another runtime's
+  // index and wake ownership intact until both of its processes are gone.
+  if (isLocalIndex(index) ? deadLs || deadMcp : deadLs && deadMcp) {
+    removeOwnedEndpoint(owned);
+    if (deadLs) {
+      return { deadIndexMtimeMs: mtimeMs };
+    }
+  }
+  return "live";
+}
+
 function maybePruneConversationIndex(
   dir: string,
   name: string,
@@ -254,16 +281,12 @@ function maybePruneConversationIndex(
   try {
     const stat = fs.lstatSync(filePath, { bigint: true });
     const owned = { path: filePath, dev: stat.dev, ino: stat.ino };
-    const pids = parseConversationIndex(filePath);
-    if (pids === undefined) {
+    const index = parseConversationIndex(filePath);
+    if (index === undefined) {
       removeOwnedEndpoint(owned);
       return undefined;
     }
-    const deadLs = isPidDead(pids.lsPid);
-    if (deadLs || isPidDead(pids.mcpPid)) {
-      removeOwnedEndpoint(owned);
-    }
-    return [conversationId, deadLs ? { deadIndexMtimeMs: Number(stat.mtimeMs) } : "live"];
+    return [conversationId, pruneIndexOwner(index, owned, Number(stat.mtimeMs))];
   } catch {
     return undefined;
   }

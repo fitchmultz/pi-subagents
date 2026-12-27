@@ -21,6 +21,7 @@ import {
   agyWakeFilePath,
   pruneStaleAgyFiles,
   readConversationIndex,
+  writeConversationIndex,
 } from "../../src/pi-intercom/agy/paths.ts";
 import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
@@ -633,6 +634,44 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
         readFileSpy.mock.restore();
         syncBuiltinESMExports();
       }
+    },
+  );
+
+  nodeIt(
+    "a shared agent directory preserves live indexes from another runtime without routing to them",
+    async (t) => {
+      const dead = await deadPid();
+      const root = makeTempDir(t, "ic-");
+      const first = path.join(root, "a");
+      t.mock.property(process, "env", {
+        ...process.env,
+        PI_CODING_AGENT_DIR: path.join(root, "agent"),
+        PI_INTERCOM_RUNTIME_DIR: first,
+      });
+      const live = {
+        socketPath: agyControlSocketPath(process.pid),
+        lsPid: process.pid,
+        mcpPid: process.pid,
+      };
+      const deadLs = { socketPath: agyControlSocketPath(dead), lsPid: dead, mcpPid: process.pid };
+      writeConversationIndex("foreign-live", live);
+      writeConversationIndex("foreign-ls", deadLs);
+      writeConversationIndex("foreign-mcp", { ...live, mcpPid: dead });
+      writeConversationIndex("foreign-dead", { ...deadLs, mcpPid: dead });
+      writeConversationIndex("foreign-invalid", { ...live, mcpPid: -1 });
+
+      process.env.PI_INTERCOM_RUNTIME_DIR = path.join(root, "b");
+      assert.equal(readConversationIndex("foreign-live"), undefined);
+      pruneStaleAgyFiles();
+      assert.equal(fs.existsSync(agyConversationIndexPath("foreign-dead")), false);
+      assert.equal(fs.existsSync(agyConversationIndexPath("foreign-invalid")), false);
+      process.env.PI_INTERCOM_RUNTIME_DIR = first;
+      assert.deepEqual(readConversationIndex("foreign-live"), live);
+      assert.deepEqual(readConversationIndex("foreign-ls"), deadLs);
+      assert.deepEqual(readConversationIndex("foreign-mcp"), { ...live, mcpPid: dead });
+      pruneStaleAgyFiles();
+      assert.equal(readConversationIndex("foreign-ls"), undefined);
+      assert.equal(readConversationIndex("foreign-mcp"), undefined);
     },
   );
 
