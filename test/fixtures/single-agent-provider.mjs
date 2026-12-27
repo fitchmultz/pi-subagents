@@ -13,7 +13,7 @@ function utf8Text(value) {
   if (typeof value === "string") {
     return value;
   }
-  if (value instanceof Uint8Array) {
+  if (ArrayBuffer.isView(value)) {
     return Buffer.from(value.buffer, value.byteOffset, value.byteLength).toString("utf8");
   }
   return;
@@ -26,14 +26,95 @@ const DELAYED_LF_MARKER = "CHILD_LITERAL_RESULT:DELAYED_LF_LITERAL";
  * @returns {string | Uint8Array | undefined}
  */
 function delayedLfPayload(data) {
-  if (typeof data !== "string" && !(data instanceof Uint8Array)) {
+  if (typeof data !== "string" && !ArrayBuffer.isView(data)) {
     return;
   }
   const text = utf8Text(data);
   if (text === undefined || !text.includes(DELAYED_LF_MARKER) || !text.endsWith("\n")) {
     return;
   }
-  return typeof data === "string" ? data.slice(0, -1) : data.subarray(0, -1);
+  if (typeof data === "string") {
+    return data.slice(0, -1);
+  }
+  return Buffer.from(data.buffer, data.byteOffset, data.byteLength).subarray(0, -1);
+}
+
+/**
+ * @typedef {{
+ *   offset?: number | null,
+ *   length?: number | null,
+ *   position?: number | null,
+ * }} WriteSyncOptions
+ */
+
+/**
+ * @typedef {{
+ *   offset: number,
+ *   length: number,
+ *   position: number | null,
+ * }} BufferWriteWindow
+ */
+
+/**
+ * @param {NodeJS.ArrayBufferView} data
+ * @param {number | null | WriteSyncOptions | undefined} offsetOrOptions
+ * @param {number | BufferEncoding | null | undefined} lengthOrEncoding
+ * @param {number | null | undefined} position
+ * @returns {BufferWriteWindow}
+ */
+function bufferWriteWindow(data, offsetOrOptions, lengthOrEncoding, position) {
+  if (typeof offsetOrOptions === "object") {
+    const options = offsetOrOptions ?? {};
+    const offset = options.offset ?? 0;
+    const length = typeof options.length === "number" ? options.length : data.byteLength - offset;
+    return { offset, length, position: options.position ?? null };
+  }
+  const offset = offsetOrOptions ?? 0;
+  const length = typeof lengthOrEncoding === "number" ? lengthOrEncoding : data.byteLength - offset;
+  return { offset, length, position: position ?? null };
+}
+
+/**
+ * @param {typeof fs.writeSync} writeSync
+ * @param {() => void} restore
+ * @param {number} fd
+ * @param {string} data
+ * @param {number | null | undefined} position
+ * @param {BufferEncoding | null | undefined} encoding
+ * @returns {number}
+ */
+function writeStringWithDelayedLf(writeSync, restore, fd, data, position, encoding) {
+  const payload = delayedLfPayload(data);
+  if (payload === undefined) {
+    return writeSync(fd, data, position, encoding);
+  }
+  restore();
+  const body = typeof payload === "string" ? payload : data;
+  const written = writeSync(fd, body, position, encoding);
+  return (
+    written +
+    Buffer.byteLength(data, encoding ?? undefined) -
+    Buffer.byteLength(body, encoding ?? undefined)
+  );
+}
+
+/**
+ * @param {typeof fs.writeSync} writeSync
+ * @param {() => void} restore
+ * @param {number} fd
+ * @param {NodeJS.ArrayBufferView} data
+ * @param {BufferWriteWindow} window
+ * @returns {number}
+ */
+function writeBufferWithDelayedLf(writeSync, restore, fd, data, window) {
+  const slice = new Uint8Array(data.buffer, data.byteOffset + window.offset, window.length);
+  const text = slice.length > 0 ? utf8Text(slice) : undefined;
+  if (text !== undefined && text.includes(DELAYED_LF_MARKER) && text.endsWith("\n")) {
+    restore();
+    writeSync(fd, data, window.offset, window.length - 1, window.position);
+    return window.length;
+  }
+  return writeSync(fd, data, window.offset, window.length, window.position);
 }
 
 /**
@@ -73,40 +154,25 @@ function withholdTerminalLf() {
   /**
    * @param {number} fd
    * @param {string | NodeJS.ArrayBufferView} data
-   * @param {number | null} [offsetOrPosition]
+   * @param {number | null | WriteSyncOptions} [offsetOrOptions]
    * @param {number | BufferEncoding | null} [lengthOrEncoding]
    * @param {number | null} [position]
    * @returns {number}
    */
-  const delayedWriteSync = (fd, data, offsetOrPosition, lengthOrEncoding, position) => {
+  const delayedWriteSync = (fd, data, offsetOrOptions, lengthOrEncoding, position) => {
     if (typeof data === "string") {
-      const payload = delayedLfPayload(data);
-      if (payload !== undefined) {
-        restore();
-      }
-      const body = typeof payload === "string" ? payload : data;
       const encoding =
         typeof lengthOrEncoding === "string" || lengthOrEncoding === null
           ? lengthOrEncoding
           : undefined;
-      return writeSync(fd, body, offsetOrPosition, encoding);
+      const stringPosition =
+        typeof offsetOrOptions === "number" || offsetOrOptions === null
+          ? offsetOrOptions
+          : undefined;
+      return writeStringWithDelayedLf(writeSync, restore, fd, data, stringPosition, encoding);
     }
-    const offset = typeof offsetOrPosition === "number" ? offsetOrPosition : 0;
-    /** @type {number | null | undefined} */
-    let requestedLength;
-    if (typeof lengthOrEncoding === "number") {
-      requestedLength = lengthOrEncoding;
-    } else if (lengthOrEncoding === null) {
-      requestedLength = null;
-    }
-    const length = requestedLength ?? data.byteLength - offset;
-    const bytes = new Uint8Array(data.buffer, data.byteOffset + offset, length);
-    const text = bytes.length > 0 ? utf8Text(bytes) : undefined;
-    if (text !== undefined && text.includes(DELAYED_LF_MARKER) && text.endsWith("\n")) {
-      restore();
-      return writeSync(fd, data, offsetOrPosition, length - 1, position);
-    }
-    return writeSync(fd, data, offsetOrPosition, requestedLength, position);
+    const window = bufferWriteWindow(data, offsetOrOptions, lengthOrEncoding, position);
+    return writeBufferWithDelayedLf(writeSync, restore, fd, data, window);
   };
   fs.appendFileSync = delayedAppend;
   fs.writeFileSync = delayedWrite;
