@@ -326,9 +326,7 @@ nodeTest(
   async (t) => {
     const { root, repo } = gitFixture(t);
     const nested = path.join(repo, "nested");
-    const alias = path.join(root, "alias");
     mkdirSync(nested);
-    symlinkSync(nested, alias, process.platform === "win32" ? "junction" : "dir");
     const previousCwd = process.cwd();
     process.chdir(root);
     try {
@@ -337,6 +335,8 @@ nodeTest(
         originHash("example.com/team/one"),
       );
       if (process.platform !== "win32") {
+        const alias = path.join(root, "alias");
+        symlinkSync(nested, alias, "dir");
         assert.equal(
           await new RepositoryIdentity().lookup(`${alias}${path.sep}..`),
           originHash("example.com/team/one"),
@@ -629,12 +629,15 @@ nodeTest("git lookups ignore inherited Git repository overrides", async () => {
     const second = path.join(root, "second");
     initGitRepo(first, "https://example.com/team/first.git");
     initGitRepo(second, "https://example.com/team/second.git");
+    writeFileSync(path.join(second, "second-only.ts"), "export {};\n");
+    execFileSync("git", ["-C", second, "add", "second-only.ts"], { stdio: "ignore" });
     process.env.GIT_DIR = path.join(first, ".git");
     process.env.GIT_COMMON_DIR = path.join(first, ".git");
     process.env.GIT_WORK_TREE = first;
 
     assert.notEqual(await resolveSessionProjectId(first), await resolveSessionProjectId(second));
     assert.equal((await resolveSessionGitContext(second)).gitRepo, "second");
+    assert.deepEqual(await trackedRequestPaths(second, ["second-only.ts"]), ["second-only.ts"]);
     const identity = new RepositoryIdentity();
     assert.equal(await identity.lookup(first), originHash("example.com/team/first"));
     assert.equal(await identity.lookup(second), originHash("example.com/team/second"));
