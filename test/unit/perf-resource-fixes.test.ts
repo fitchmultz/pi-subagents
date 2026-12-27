@@ -220,7 +220,7 @@ nodeDescribe("performance and resource-utilization fixes", () => {
     assert.equal(mailbox.page(0, 36).messages.length, 36, "retiring wake intent does not ACK mail");
   });
 
-  nodeIt("wake retirement preserves progress up to a failing write in the batch", (t) => {
+  nodeIt("wake retirement preserves progress and recovers from transient failures", (t) => {
     const stateDir = makeTempDir(t, "ps-wake-write-");
     fs.chmodSync(stateDir, 0o700);
     const lease = new MailboxPool(stateDir).acquire("AA".repeat(32), true);
@@ -240,6 +240,15 @@ nodeDescribe("performance and resource-utilization fixes", () => {
     assert.deepEqual(
       mailbox.pendingNotifications().messages.map((row) => row.message.id),
       ["blocked", "last"],
+    );
+    db.exec("DROP TRIGGER fail_retirement");
+    t.mock.method(mailbox, "retireNotification").mock.mockImplementationOnce(() => {
+      throw new Error("transient write failure");
+    });
+    assert.equal(mailbox.nextNotification((row) => row.message.id === "last")?.message.id, "last");
+    assert.deepEqual(
+      mailbox.pendingNotifications().messages.map((row) => row.message.id),
+      ["last"],
     );
     assert.equal(mailbox.page(0, 3).messages.length, 3);
   });

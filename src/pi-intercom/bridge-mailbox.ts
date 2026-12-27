@@ -362,10 +362,9 @@ export class Mailbox {
     };
     try {
       this.transaction(retire);
-    } catch (error) {
+    } catch {
       // Replay in order after rollback so a failed write preserves the valid prefix.
       retire();
-      throw error;
     }
   }
   rejectUnclassified(id: string): boolean {
