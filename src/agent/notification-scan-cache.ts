@@ -285,7 +285,11 @@ export function unchangedPending(pending: Loaded | undefined): boolean {
   if (pending === undefined) {
     return true;
   }
-  return journal !== undefined && pendingJournal(journal.file)?.stamp === journal.stamp;
+  if (journal === undefined) {
+    return false;
+  }
+  const current = pendingJournal(journal.file);
+  return current !== undefined && current.stamp === journal.stamp;
 }
 
 export function cachedResult(
