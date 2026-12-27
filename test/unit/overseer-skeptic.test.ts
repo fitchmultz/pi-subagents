@@ -34,22 +34,62 @@ nodeTest(
     );
     assert.ok(result.ok);
     assert.equal(result.blocking[0]?.excerpt, excerpt);
-    for (const wrapped of [verdict, "```json\n" + verdict + "\n```"]) {
-      for (const stray of ["{", "}"]) {
-        assert.equal(
-          check(`Prose with ${stray} here.\n${wrapped}\nEnd with ${stray} here.`).ok,
-          true,
-        );
-      }
+    for (const stray of ["{", "}"]) {
+      assert.equal(
+        check(`Prose with ${stray} here.\n\`\`\`json\n${verdict}\n\`\`\`\nEnd with ${stray} here.`)
+          .ok,
+        true,
+      );
+      assert.equal(
+        check(`Prose with ${stray} here.\n${verdict}\nEnd with ${stray} here.`).ok,
+        false,
+        "unfenced verdict mixed with prose must fail closed",
+      );
     }
+    assert.equal(check(verdict).ok, true);
+    assert.equal(check(`  \n${verdict}\n  `).ok, true);
     assert.equal(check('{"action":"').ok, false);
     assert.equal(check(verdict + '{"action":"ok","findings":[]}').ok, false);
-    const mixed =
-      'Example: {"action":"ok","findings":[]}\n```json\n{"action":"flag","findings":[{}]}\n```';
+    for (const bypass of [
+      'Here is an example:\n{"action":"ok","findings":[]}',
+      'Example: {"action":"ok","findings":[]}\n{"action":"flag","findings":[],}',
+      'Example: {"action":"ok","findings":[]}\n{"action":"flag","findings":[]}}',
+      'Example: {"action":"ok","findings":[]}\n{"action":"flag"',
+      'Example: {"action":"ok","findings":[]}\n{action: "flag", findings: []}',
+      'Example: {"action":"ok","findings":[]}\n```json\n{"action":"flag","findings":[',
+      'Example: {"action":"ok","findings":[]}\n```json\n{"action":"flag","findings":[{}]}\n```',
+      '```json\n{"action":"ok","findings":[]}\n```\n```json\n{"verdict":{"action":"flag","findings":[{}]}}\n```',
+      '```json\n{"action":"ok","findings":[]}\n```\n```json\n{"verdict":{}}\n```',
+      '```json\n{"action":"ok","findings":[]}\n```\n```json\n[]\n```',
+      '```json\n{"action":"ok","findings":[]}\n```\n```json\n[{"action":"flag","findings":[{}]}]\n```',
+      '```json\n{"action":"ok","findings":[]}\n```\n```json\n{not valid json}\n```',
+      '```json\n{"action":"ok","findings":[]}\n```\n```json\n{"action":"flag"',
+      '```json\n{"action":"ok","findings":[]}\n```\n```json',
+      `\`\`\`json\n{"action":"ok","findings":[]}\n\`\`\`\n\`\`\`json\n${"[".repeat(500)}${"]".repeat(500)}\n\`\`\``,
+      `Example: {"action":"ok","findings":[]}\n\`\`\`json\n${verdict}\n\`\`\``,
+      '~~~json\n{"action":"ok","findings":[]}',
+      '```json\n{"action":"ok","findings":[]}\n```\n~~~json\n{"action":"flag"',
+      '```json\n{"action":"ok","findings":[]}\n```\n~~~json',
+      `~~~json\n${verdict}\n\`\`\``,
+      `\`\`\`json\n${verdict}\n\`\`\`\n~~~json\n{"action":"ok","findings":[]}\n~~~`,
+      `~~~json\n{"action":"ok","findings":[]}\n~~~\n\`\`\`json\n${verdict}\n\`\`\``,
+      '```json\n{"action":"flag","findings":[{\n```\n```json\n{"action":"ok","findings":[]}\n```',
+      '```json\n[{"action":"flag","findings":[{}]}]\n```\n```json\n{"action":"ok","findings":[]}\n```',
+      `\`\`\`json\n${"[".repeat(500)}{"action":"flag"}${"]".repeat(500)}\n\`\`\`\n\`\`\`json\n{"action":"ok","findings":[]}\n\`\`\``,
+      '```json\n{"verdict":{"action":"flag","findings":[{}]}}\n```\n```json\n{"action":"ok","findings":[]}\n```',
+      `\`\`\`json\n${'{"a":'.repeat(500)}{"action":"flag"}${"}".repeat(500)}\n\`\`\`\n\`\`\`json\n{"action":"ok","findings":[]}\n\`\`\``,
+    ]) {
+      assert.equal(
+        check(bypass).ok,
+        false,
+        `prose example or malformed verdict must fail closed: ${bypass}`,
+      );
+    }
+    assert.equal(check(`~~~json\n${verdict}\n~~~`).ok, true);
+    assert.equal(check(`\`\`\`json\n{"meta":1}\n\`\`\`\n\`\`\`json\n${verdict}\n\`\`\``).ok, true);
     assert.equal(
-      check(mixed).ok,
-      false,
-      "a malformed flag cannot turn a prose example into approval",
+      check(`\`\`\`json\n[{"note":"ok"}]\n\`\`\`\n\`\`\`json\n${verdict}\n\`\`\``).ok,
+      true,
     );
     assert.equal(check("```json\n" + verdict + "\n```\n```json\n" + verdict + "\n```").ok, false);
   },

@@ -34,7 +34,13 @@ import {
   write,
   writeActorRecord,
 } from "./storage.ts";
-import { localActorAlive, signalLocalActor, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
+import {
+  localActorAlive,
+  releaseClaim,
+  signalLocalActor,
+  spawnActor,
+  type LaunchClaim,
+} from "./actor-spawn.ts";
 import {
   exitReceipt,
   generation,
@@ -204,25 +210,6 @@ async function awaitStopping(
     }
   }
 }
-function releaseClaim(
-  lock: string,
-  identity: fs.Stats | undefined,
-  token: string | undefined,
-): void {
-  try {
-    const current = fs.lstatSync(lock, { throwIfNoEntry: false });
-    if (current && identity && current.dev === identity.dev && current.ino === identity.ino) {
-      const file = path.join(lock, "claim.json");
-      const claim = read(file, processSchema);
-      if (claim === undefined || claim.token === token) {
-        fs.rmSync(file, { force: true });
-        fs.rmdirSync(lock);
-      }
-    }
-  } catch {
-    // Keep the original failure; an unremovable claim remains safely ambiguous.
-  }
-}
 async function launchClaimedActor(base: string, launch: Launch, lock: string): Promise<void> {
   let identity: fs.Stats | undefined;
   let token: string | undefined;
@@ -243,6 +230,12 @@ async function launchClaimedActor(base: string, launch: Launch, lock: string): P
       if (state === "claimed") {
         state = "released";
         releaseClaim(lock, identity, token);
+      }
+    },
+    releaseDead: () => {
+      if (state !== "released") {
+        state = "released";
+        releaseClaim(lock, identity, token, true);
       }
     },
   };

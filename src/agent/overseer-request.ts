@@ -20,74 +20,175 @@ import { recordPhase } from "./timing.ts";
 
 const REVIEWER_REQUEST_MAX_RETRIES = 2;
 
-/** Ignore prose braces. Inside an object, quoted braces and backticks are data. */
-function* proseObjects(text: string): Generator<string> {
-  let depth = 0;
-  let start = 0;
-  for (const token of text.matchAll(/"(?:[^"\\\r\n]|\\.)*"|(\{)(?=\s*")|[{}]/gu)) {
-    if (depth === 0 && token[1] === undefined) {
+const VERDICT_HINT = /"(?:action|findings)"|['"]?\b(?:action|findings)['"]?\s*:/u;
+
+function hasUnparsedVerdict(text: string): boolean {
+  for (const paragraph of text.split(/\r?\n\r?\n/u)) {
+    const brace = paragraph.indexOf("{");
+    if (brace >= 0 && VERDICT_HINT.test(paragraph.slice(brace))) {
+      return true;
+    }
+    if (/"(?:action|findings)"\s*:/u.test(paragraph)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/u;
+const FENCE_CLOSE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/u;
+
+function parseFenceOpen(
+  line: string,
+): { readonly char: string; readonly length: number; readonly lines: string[] } | undefined {
+  const start = FENCE_OPEN.exec(line);
+  const marker = start?.[1];
+  const info = start?.[2] ?? "";
+  if (marker === undefined || (marker[0] === "`" && info.includes("`"))) {
+    return undefined;
+  }
+  return { char: marker[0] ?? "`", length: marker.length, lines: [] };
+}
+
+function isFenceClose(
+  line: string,
+  open: { readonly char: string; readonly length: number },
+): boolean {
+  const marker = FENCE_CLOSE.exec(line)?.[1];
+  return marker !== undefined && marker[0] === open.char && marker.length >= open.length;
+}
+
+function extractFences(text: string): { readonly fences: string[]; readonly valid: boolean } {
+  const fences: string[] = [];
+  let prose: string[] = [];
+  let open:
+    | { readonly char: string; readonly length: number; readonly lines: string[] }
+    | undefined;
+  const flushProse = (): boolean => {
+    const chunk = prose.join("\n");
+    prose = [];
+    return !hasUnparsedVerdict(chunk);
+  };
+  for (const line of text.split(/\r?\n/u)) {
+    if (open !== undefined) {
+      if (isFenceClose(line, open)) {
+        fences.push(open.lines.join("\n"));
+        open = undefined;
+      } else {
+        open.lines.push(line);
+      }
       continue;
     }
-    if (token[0] === "{") {
-      if (depth === 0) {
-        start = token.index;
+    const nextOpen = parseFenceOpen(line);
+    if (nextOpen !== undefined) {
+      if (!flushProse()) {
+        return { fences: [], valid: false };
       }
-      depth++;
-    } else if (token[0] === "}") {
-      depth--;
-      // An extra closing brace attached to the verdict is malformed JSON.
-      if (depth === 0 && text[token.index + 1] !== "}") {
-        yield text.slice(start, token.index + 1);
-      }
+      open = nextOpen;
+      continue;
     }
+    prose.push(line);
+  }
+  if (open !== undefined || !flushProse() || fences.length === 0) {
+    // Never scrape unfenced JSON out of narrative prose or accept unclosed fences.
+    return { fences: [], valid: false };
+  }
+  return { fences, valid: true };
+}
+
+function isVerdictCandidate(value: unknown): boolean {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (isUnknownArray(current)) {
+      for (const item of current) {
+        stack.push(item);
+      }
+      continue;
+    }
+    if (!isRecord(current)) {
+      continue;
+    }
+    if ("action" in current || "findings" in current) {
+      return true;
+    }
+    for (const nested of Object.values(current)) {
+      stack.push(nested);
+    }
+  }
+  return false;
+}
+
+function parseJsonObject(
+  source: string,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(source) };
+  } catch {
+    return { ok: false };
   }
 }
 
-function reviewObjects(text: string): unknown[] {
-  const objects: unknown[] = [];
-  const prose: string[] = [];
-  // Captured fence bodies alternate with prose, regardless of the language label.
-  const parts = text.split(/^[ \t]*```[^`\r\n]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/mu);
-  for (const [index, part] of parts.entries()) {
-    if (index % 2 === 0) {
-      prose.push(part);
+function checkEarlierFences(fences: readonly string[], initialCount: number): string | undefined {
+  let verdictCount = initialCount;
+  for (const fence of fences) {
+    const parsed = parseJsonObject(fence);
+    if (!parsed.ok) {
+      if (VERDICT_HINT.test(fence)) {
+        return "response did not contain valid JSON";
+      }
       continue;
     }
-    try {
-      objects.push(JSON.parse(part));
-    } catch {
-      if (/"(?:action|findings)"|['"]?\b(?:action|findings)['"]?\s*:/u.test(part)) {
-        return [];
+    if (isVerdictCandidate(parsed.value)) {
+      verdictCount += 1;
+      if (verdictCount > 1) {
+        return "response contained multiple reviewer verdicts";
       }
     }
   }
-  for (const candidate of proseObjects(prose.join("\n"))) {
-    try {
-      objects.push(JSON.parse(candidate));
-    } catch {
-      // A balanced code example need not be JSON.
-    }
+  return undefined;
+}
+
+function reviewObjects(
+  text: string,
+):
+  | { readonly ok: true; readonly object: unknown }
+  | { readonly ok: false; readonly reason: string } {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    const raw = parseJsonObject(trimmed);
+    return raw.ok
+      ? { ok: true, object: raw.value }
+      : { ok: false, reason: "response did not contain valid JSON" };
   }
-  return objects;
+  const { fences, valid } = extractFences(text);
+  const lastFence = fences.at(-1);
+  const lastParsed = valid && lastFence !== undefined ? parseJsonObject(lastFence) : undefined;
+  if (lastParsed === undefined || !lastParsed.ok) {
+    return { ok: false, reason: "response did not contain valid JSON" };
+  }
+  const conflict = checkEarlierFences(
+    fences.slice(0, -1),
+    isVerdictCandidate(lastParsed.value) ? 1 : 0,
+  );
+  return conflict === undefined
+    ? { ok: true, object: lastParsed.value }
+    : { ok: false, reason: conflict };
 }
 
 export function parseReviewerVerdict<T>(
   input: unknown,
   schema: CoercingValidator<T>,
 ): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: string } {
-  const objects = typeof input === "string" ? reviewObjects(input) : [input];
-  // Count even malformed reports before validation. A prose example must never
-  // become the verdict just because the actual report fails its schema.
-  const candidates = objects.filter(
-    (raw) => isRecord(raw) && ("action" in raw || "findings" in raw),
-  );
-  if (candidates.length > 1) {
-    return { ok: false, reason: "response contained multiple reviewer verdicts" };
+  let candidate: unknown = input;
+  if (typeof input === "string") {
+    const extracted = reviewObjects(input);
+    if (!extracted.ok) {
+      return extracted;
+    }
+    candidate = extracted.object;
   }
-  if (objects.length === 0) {
-    return { ok: false, reason: "response did not contain valid JSON" };
-  }
-  const parsed = schema.parse(candidates[0]);
+  const parsed = schema.parse(candidate);
   return parsed.ok
     ? parsed
     : { ok: false, reason: "response JSON did not match the Overseer reviewer schema" };

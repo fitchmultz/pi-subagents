@@ -1,6 +1,7 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import childProcess, { type ChildProcess, type ForkOptions } from "node:child_process";
+import defaultFs from "node:fs";
 import * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
@@ -11,10 +12,15 @@ import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-age
 import agents from "../../src/agent/index.ts";
 import { generation, parkedAuthority } from "../../src/agent/generation.ts";
 import { packageRoot, runtimeEntry } from "../../src/agent/host.ts";
-import { childEnvironment, RunnerStandby, RunnerPreparation } from "../../src/agent/actor-spawn.ts";
+import {
+  childEnvironment,
+  RunnerStandby,
+  RunnerPreparation,
+  spawnActor,
+} from "../../src/agent/actor-spawn.ts";
 import { preflight } from "../../src/agent/preflight.ts";
 import { prepareLaunch } from "../../src/agent/launch.ts";
-import { actor } from "../../src/agent/process.ts";
+import { ensureActor, actor } from "../../src/agent/process.ts";
 import { executeOwnerDelegate } from "../../src/agent/run-controls.ts";
 import { launchAt, ownerDirectory } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
@@ -603,5 +609,318 @@ nodeTest(
     );
     assert.equal(selection.model.provider, "fallback-static");
     assert.equal(selection.model.id, "static-model");
+  },
+);
+
+nodeTest("standby take times out and tears down a wedged warming runner", async (t) => {
+  const realFork = childProcess.fork;
+  const spawned: ChildProcess[] = [];
+  const fork = t.mock.method(
+    childProcess,
+    "fork",
+    (entry: string | URL, args: readonly string[], options: ForkOptions) => {
+      if (!args.includes("--standby")) {
+        return realFork(entry, args, options);
+      }
+      // Spawn a real detached child with IPC that never sends "ready".
+      const wedged = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+        detached: true,
+        stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
+      });
+      spawned.push(wedged);
+      return wedged;
+    },
+  );
+  syncBuiltinESMExports();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runners = new RunnerStandby();
+  try {
+    runners.update(0, "wedged", undefined);
+    const wedged = spawned[0];
+    assert.ok(wedged?.pid !== undefined);
+    const taking = runners.take(
+      "wedged",
+      new AbortController().signal,
+      process.cwd(),
+      childEnvironment({ sdk: packageRoot(), agentDir: getPiAgentDir(), owner: "wedged" }),
+    );
+    t.mock.timers.tick(10_000);
+    const result = await taking;
+    assert.equal(result, undefined);
+    assert.equal(runners.active, false);
+    t.mock.timers.reset();
+    await until(
+      () => wedged.exitCode !== null || wedged.signalCode !== null,
+      "wedged standby process terminated",
+    );
+    assert.ok(dead(wedged.pid));
+  } finally {
+    t.mock.timers.reset();
+    runners.close();
+    for (const child of spawned) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    }
+    fork.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+nodeTest("spawnActor terminates the detached runner when writeActorRecord fails", async (t) => {
+  const root = fs.mkdtempSync(path.join(text(process.env.HOME), "spawn-leak-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const base = path.join(root, "runs");
+  const dir = path.join(base, "run-1");
+  fs.mkdirSync(path.join(dir, "actor.lock"), { recursive: true });
+  const launch = {
+    version: 1 as const,
+    id: "run-1",
+    rootId: "run-1",
+    owner: "owner-1",
+    cwd: root,
+    agentDir: getPiAgentDir(),
+    sdk: packageRoot(),
+    entry: runtimeEntry(),
+    sessionFile: path.join(dir, "child.jsonl"),
+    sessionId: "child-session-1",
+    context: "fresh" as const,
+    provider: "faux",
+    model: "model",
+    thinking: "low" as const,
+    trusted: true,
+    createdAt: Date.now(),
+    prompt: "Start",
+  };
+  let spawnedPid: number | undefined;
+  const realSpawn = childProcess.spawn;
+  const spawnMock = t.mock.method(
+    childProcess,
+    "spawn",
+    (...args: Parameters<typeof childProcess.spawn>) => {
+      const child = realSpawn(...args);
+      spawnedPid = child.pid;
+      return child;
+    },
+  );
+  const openMock = t.mock.method(fs.promises, "open", () =>
+    Promise.reject(Object.assign(new Error("simulated disk full"), { code: "ENOSPC" })),
+  );
+  syncBuiltinESMExports();
+  let spawnedCalled = false;
+  let releasedCalled = false;
+  let reapedToken: string | undefined;
+  try {
+    await assert.rejects(
+      spawnActor(base, launch, "tok-1", {
+        spawned: () => {
+          spawnedCalled = true;
+        },
+        release: () => {
+          releasedCalled = true;
+        },
+        reaped: (token) => {
+          reapedToken = token;
+        },
+      }),
+      { code: "ENOSPC" },
+    );
+    assert.equal(spawnedCalled, true);
+    assert.equal(releasedCalled, false);
+    assert.ok(spawnedPid !== undefined);
+    await until(() => dead(spawnedPid ?? 0), "detached runner terminated after registration error");
+    assert.equal(reapedToken, "tok-1");
+  } finally {
+    openMock.mock.restore();
+    spawnMock.mock.restore();
+    syncBuiltinESMExports();
+    if (spawnedPid !== undefined && !dead(spawnedPid)) {
+      process.kill(-spawnedPid, "SIGKILL");
+    }
+  }
+});
+
+nodeTest(
+  "spawnActor keeps the event loop alive until post-spawn cleanup runs reaped and releaseDead",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "spawn-keepalive-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const base = path.join(root, "runs");
+    const dir = path.join(base, "run-1");
+    fs.mkdirSync(path.join(dir, "actor.lock"), { recursive: true });
+    const eventsFile = path.join(root, "events.jsonl");
+    const actorSpawnUrl = new URL("../../src/agent/actor-spawn.ts", import.meta.url).href;
+    const launch = {
+      version: 1 as const,
+      id: "run-1",
+      rootId: "run-1",
+      owner: "owner-1",
+      cwd: root,
+      agentDir: getPiAgentDir(),
+      sdk: packageRoot(),
+      entry: runtimeEntry(),
+      sessionFile: path.join(dir, "child.jsonl"),
+      sessionId: "child-session-1",
+      context: "fresh" as const,
+      provider: "faux",
+      model: "model",
+      thinking: "low" as const,
+      trusted: true,
+      createdAt: Date.now(),
+      prompt: "Start",
+    };
+    const script = `
+import fs from "node:fs";
+import { spawnActor } from ${JSON.stringify(actorSpawnUrl)};
+const eventsFile = ${JSON.stringify(eventsFile)};
+const record = (entry) => fs.appendFileSync(eventsFile, JSON.stringify(entry) + "\\n");
+fs.promises.open = () =>
+  Promise.reject(Object.assign(new Error("simulated disk full"), { code: "ENOSPC" }));
+spawnActor(${JSON.stringify(base)}, ${JSON.stringify(launch)}, "tok-keepalive", {
+  spawned: () => record("spawned"),
+  release: () => record("release"),
+  releaseDead: () => record("releaseDead"),
+  reaped: (token) => record("reaped:" + token),
+}).catch((error) => {
+  record("rejected:" + (error && typeof error === "object" && "code" in error ? error.code : String(error)));
+});
+`;
+    const child = childProcess.spawn(process.execPath, ["--input-type=module", "-e", script], {
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const stderr: Buffer[] = [];
+    child.stderr.on("data", (chunk: Buffer) => stderr.push(chunk));
+    const [code] = await new Promise<[number | null, NodeJS.Signals | null]>((resolve) => {
+      child.once("exit", (exitCode, signal) => resolve([exitCode, signal]));
+    });
+    assert.equal(code, 0, Buffer.concat(stderr).toString("utf8"));
+    const events = fs
+      .readFileSync(eventsFile, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => String(JSON.parse(line)));
+    assert.ok(events.includes("spawned"), `expected spawned in ${JSON.stringify(events)}`);
+    assert.ok(
+      events.includes("reaped:tok-keepalive"),
+      `headless Node exited before reaped ran: ${JSON.stringify(events)}`,
+    );
+    assert.ok(
+      events.includes("releaseDead"),
+      `headless Node exited before releaseDead ran: ${JSON.stringify(events)}`,
+    );
+    assert.ok(
+      events.some((entry) => entry.startsWith("rejected:")),
+      `expected rejection recorded: ${JSON.stringify(events)}`,
+    );
+  },
+);
+
+nodeTest(
+  "ensureActor releases actor.lock after post-spawn ENOSPC so retries launch cleanly and exit writes never throw",
+  async (t) => {
+    const root = fs.mkdtempSync(path.join(text(process.env.HOME), "ensure-enospc-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const base = path.join(root, "runs");
+    const dir = path.join(base, "run-1");
+    fs.mkdirSync(dir, { recursive: true });
+    const launch = {
+      version: 1 as const,
+      id: "run-1",
+      rootId: "run-1",
+      owner: "owner-1",
+      cwd: root,
+      agentDir: getPiAgentDir(),
+      sdk: packageRoot(),
+      entry: runtimeEntry(),
+      sessionFile: path.join(dir, "child.jsonl"),
+      sessionId: "child-session-1",
+      context: "fresh" as const,
+      provider: "faux",
+      model: "model",
+      thinking: "low" as const,
+      trusted: true,
+      createdAt: Date.now(),
+      prompt: "Start",
+    };
+    const spawned: ChildProcess[] = [];
+    const realSpawn = childProcess.spawn;
+    const spawnMock = t.mock.method(
+      childProcess,
+      "spawn",
+      (...args: Parameters<typeof childProcess.spawn>) => {
+        const child = realSpawn(...args);
+        spawned.push(child);
+        return child;
+      },
+    );
+    const realOpen = defaultFs.promises.open;
+    let failProcessWrite = true;
+    const openMock = t.mock.method(
+      defaultFs.promises,
+      "open",
+      (
+        file: Parameters<typeof defaultFs.promises.open>[0],
+        flags?: string | number,
+        mode?: number,
+      ) => {
+        if (failProcessWrite && String(file).includes("process.json")) {
+          return Promise.reject(
+            Object.assign(new Error("simulated disk full"), { code: "ENOSPC" }),
+          );
+        }
+        return realOpen.call(defaultFs.promises, file, flags, mode);
+      },
+    );
+    const realOpenSync = defaultFs.openSync;
+    let failExitWrite = true;
+    const openSyncMock = t.mock.method(
+      defaultFs,
+      "openSync",
+      (file: defaultFs.PathLike, flags?: defaultFs.OpenMode, mode?: defaultFs.Mode | null) => {
+        if (failExitWrite && String(file).includes("exit-")) {
+          throw Object.assign(new Error("simulated exit disk full"), { code: "ENOSPC" });
+        }
+        return realOpenSync.call(defaultFs, file, flags ?? "r", mode ?? undefined);
+      },
+    );
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => uncaught.push(error);
+    process.on("uncaughtException", onUncaught);
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(ensureActor(base, launch), { code: "ENOSPC" });
+      const first = spawned[0];
+      assert.ok(first?.pid !== undefined);
+      await until(() => dead(first.pid ?? 0), "failed runner terminated");
+      assert.equal(
+        fs.existsSync(path.join(dir, "actor.lock")),
+        false,
+        "confirmed-dead post-spawn failure must release actor.lock",
+      );
+      assert.deepEqual(uncaught, [], "ENOSPC during exit receipt write must not escape");
+
+      failProcessWrite = false;
+      failExitWrite = false;
+      await ensureActor(base, launch);
+      const second = spawned[1];
+      assert.ok(second?.pid !== undefined);
+      assert.equal(actor(base, launch)?.pid, second.pid);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      openMock.mock.restore();
+      openSyncMock.mock.restore();
+      spawnMock.mock.restore();
+      syncBuiltinESMExports();
+      for (const child of spawned) {
+        if (child.pid !== undefined && !dead(child.pid)) {
+          try {
+            process.kill(-child.pid, "SIGKILL");
+          } catch {
+            // Already exited.
+          }
+        }
+      }
+    }
   },
 );
