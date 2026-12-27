@@ -8,6 +8,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { mock } from "node:test";
 
 using fixture = fs.mkdtempDisposableSync(join(tmpdir(), "pswarm-"));
 const base = fixture.path;
@@ -43,12 +44,14 @@ const launches = Array.from({ length: 50 }, () => {
     standingRules: "rule ".repeat(800),
   };
 });
-let fsyncs = 0;
-const flush = fs.fsyncSync;
-fs.fsyncSync = (fd) => {
-  fsyncs++;
-  flush(fd);
-};
+function hasSync(value: object | null): value is Pick<fs.promises.FileHandle, "sync"> {
+  return value !== null && "sync" in value && typeof value.sync === "function";
+}
+await using probe = await fs.promises.open(import.meta.filename, "r");
+const fileHandle = Reflect.getPrototypeOf(probe);
+assert.ok(hasSync(fileHandle));
+const blocking = mock.method(fs, "fsyncSync");
+const asynchronous = mock.method(fileHandle, "sync");
 syncBuiltinESMExports();
 const begin = performance.now();
 const results = await Promise.allSettled(
@@ -63,9 +66,12 @@ const results = await Promise.allSettled(
   }),
 );
 const spawn = performance.now() - begin;
-assert.ok(results.every((result) => result.status === "fulfilled"));
-fs.fsyncSync = flush;
+const syncFsyncs = blocking.mock.callCount();
+const asyncFsyncs = asynchronous.mock.callCount();
+blocking.mock.restore();
+asynchronous.mock.restore();
 syncBuiltinESMExports();
+assert.ok(results.every((result) => result.status === "fulfilled"));
 assert.equal(readLiveOverseerContext(base)?.ownerContext, launches[0]?.ownerContext);
 for (const launch of launches) {
   assert.deepEqual(savedLaunch(base, launch.id, launch.owner), launch);
@@ -161,7 +167,18 @@ try {
   assert.equal(mailbox.pendingNotifications().messages.length, 1);
   assert.equal(mailbox.page(0, 100).messages.length, 65);
   console.log(
-    JSON.stringify({ startup, spawn, fsyncs, inventory, opens, stats, tracked, framing, wake }),
+    JSON.stringify({
+      startup,
+      spawn,
+      syncFsyncs,
+      asyncFsyncs,
+      inventory,
+      opens,
+      stats,
+      tracked,
+      framing,
+      wake,
+    }),
   );
 } finally {
   mailbox.close();
