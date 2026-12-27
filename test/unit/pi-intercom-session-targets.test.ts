@@ -502,24 +502,7 @@ nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async
   const { root, repo, realGit } = gitVarFixture(t);
   const configVarsSupported =
     gitConfigVarSupported("GIT_CONFIG_GLOBAL") && gitConfigVarSupported("GIT_CONFIG_SYSTEM");
-  const shimDir = path.join(root, "git-xdg-shim");
-  const log = path.join(root, "git-xdg.log");
-  mkdirSync(shimDir);
-  writeFileSync(
-    path.join(shimDir, "git"),
-    `#!/bin/sh
-printf '%s\\n' "$*" >> ${JSON.stringify(log)}
-exec ${JSON.stringify(realGit)} "$@"
-`,
-    { mode: 0o755 },
-  );
-  const callCount = () =>
-    existsSync(log)
-      ? readFileSync(log, "utf8")
-          .trim()
-          .split("\n")
-          .filter((line) => line.length > 0).length
-      : 0;
+  const { dir: shimDir, calls: callCount } = countingGitShim(root, "git-xdg-shim", realGit);
   const globalHome = path.join(root, "global-home");
   const xdgConfigHome = path.join(root, "xdg-config-home");
   const xdgGitConfig = path.join(xdgConfigHome, "git", "config");
@@ -608,17 +591,7 @@ exec ${JSON.stringify(realGit)} "$@"
 nodeTest("GIT_CONFIG_NOSYSTEM preserves warm caching without git var", async (t) => {
   const { root, repo, realGit } = gitVarFixture(t);
   const globalConfigVarSupported = gitConfigVarSupported("GIT_CONFIG_GLOBAL");
-  const shimDir = path.join(root, "git-nosystem-shim");
-  const log = path.join(root, "git-nosystem.log");
-  mkdirSync(shimDir);
-  writeFileSync(
-    path.join(shimDir, "git"),
-    `#!/bin/sh
-printf '%s\\n' "$*" >> ${JSON.stringify(log)}
-exec ${JSON.stringify(realGit)} "$@"
-`,
-    { mode: 0o755 },
-  );
+  const { dir: shimDir, calls: callCount } = countingGitShim(root, "git-nosystem-shim", realGit);
   const restoreEnv = setTestEnv({
     PATH: shimDir,
     GIT_CONFIG_SYSTEM: undefined,
@@ -629,20 +602,14 @@ exec ${JSON.stringify(realGit)} "$@"
     const key = await identity.lookup(repo);
     assert.ok(key !== undefined);
     if (globalConfigVarSupported) {
-      const callsBefore = readFileSync(log, "utf8")
-        .trim()
-        .split("\n")
-        .filter((line) => line.length > 0).length;
+      const callsBefore = callCount();
       assert.equal(
         await identity.lookup(repo),
         key,
         "GIT_CONFIG_NOSYSTEM must preserve warm caching",
       );
       assert.equal(
-        readFileSync(log, "utf8")
-          .trim()
-          .split("\n")
-          .filter((line) => line.length > 0).length,
+        callCount(),
         callsBefore,
         "warm GIT_CONFIG_NOSYSTEM lookup invokes no Git commands",
       );
