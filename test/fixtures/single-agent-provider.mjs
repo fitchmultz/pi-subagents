@@ -40,95 +40,15 @@ function delayedLfPayload(data) {
 }
 
 /**
- * @typedef {{
- *   offset?: number | null,
- *   length?: number | null,
- *   position?: number | null,
- * }} WriteSyncOptions
- */
-
-/**
- * @typedef {{
- *   offset: number,
- *   length: number,
- *   position: number | null,
- * }} BufferWriteWindow
- */
-
-/**
- * @param {NodeJS.ArrayBufferView} data
- * @param {number | null | WriteSyncOptions | undefined} offsetOrOptions
- * @param {number | BufferEncoding | null | undefined} lengthOrEncoding
- * @param {number | null | undefined} position
- * @returns {BufferWriteWindow}
- */
-function bufferWriteWindow(data, offsetOrOptions, lengthOrEncoding, position) {
-  if (typeof offsetOrOptions === "object") {
-    const options = offsetOrOptions ?? {};
-    const offset = options.offset ?? 0;
-    const length = typeof options.length === "number" ? options.length : data.byteLength - offset;
-    return { offset, length, position: options.position ?? null };
-  }
-  const offset = offsetOrOptions ?? 0;
-  const length = typeof lengthOrEncoding === "number" ? lengthOrEncoding : data.byteLength - offset;
-  return { offset, length, position: position ?? null };
-}
-
-/**
- * @param {typeof fs.writeSync} writeSync
- * @param {() => void} restore
- * @param {number} fd
- * @param {string} data
- * @param {number | null | undefined} position
- * @param {BufferEncoding | null | undefined} encoding
- * @returns {number}
- */
-function writeStringWithDelayedLf(writeSync, restore, fd, data, position, encoding) {
-  const payload = delayedLfPayload(data);
-  if (payload === undefined) {
-    return writeSync(fd, data, position, encoding);
-  }
-  restore();
-  const body = typeof payload === "string" ? payload : data;
-  const written = writeSync(fd, body, position, encoding);
-  return (
-    written +
-    Buffer.byteLength(data, encoding ?? undefined) -
-    Buffer.byteLength(body, encoding ?? undefined)
-  );
-}
-
-/**
- * @param {typeof fs.writeSync} writeSync
- * @param {() => void} restore
- * @param {number} fd
- * @param {NodeJS.ArrayBufferView} data
- * @param {BufferWriteWindow} window
- * @returns {number}
- */
-function writeBufferWithDelayedLf(writeSync, restore, fd, data, window) {
-  const slice = new Uint8Array(data.buffer, data.byteOffset + window.offset, window.length);
-  const text = slice.length > 0 ? utf8Text(slice) : undefined;
-  if (text !== undefined && text.includes(DELAYED_LF_MARKER) && text.endsWith("\n")) {
-    restore();
-    writeSync(fd, data, window.offset, window.length - 1, window.position);
-    return window.length;
-  }
-  return writeSync(fd, data, window.offset, window.length, window.position);
-}
-
-/**
  * Withhold the terminal LF synchronously on whichever path or descriptor the host
  * writes the marked assistant record through, even for a descriptor opened earlier.
  */
 function withholdTerminalLf() {
   const append = fs.appendFileSync;
   const write = fs.writeFileSync;
-  const writeSync = fs.writeSync;
   const restore = () => {
     fs.appendFileSync = append;
     fs.writeFileSync = write;
-    fs.writeSync = writeSync;
     syncBuiltinESMExports();
   };
   /** @type {typeof fs.appendFileSync} */
@@ -151,32 +71,8 @@ function withholdTerminalLf() {
     }
     write(target, data, options);
   };
-  /**
-   * @param {number} fd
-   * @param {string | NodeJS.ArrayBufferView} data
-   * @param {number | null | WriteSyncOptions} [offsetOrOptions]
-   * @param {number | BufferEncoding | null} [lengthOrEncoding]
-   * @param {number | null} [position]
-   * @returns {number}
-   */
-  const delayedWriteSync = (fd, data, offsetOrOptions, lengthOrEncoding, position) => {
-    if (typeof data === "string") {
-      const encoding =
-        typeof lengthOrEncoding === "string" || lengthOrEncoding === null
-          ? lengthOrEncoding
-          : undefined;
-      const stringPosition =
-        typeof offsetOrOptions === "number" || offsetOrOptions === null
-          ? offsetOrOptions
-          : undefined;
-      return writeStringWithDelayedLf(writeSync, restore, fd, data, stringPosition, encoding);
-    }
-    const window = bufferWriteWindow(data, offsetOrOptions, lengthOrEncoding, position);
-    return writeBufferWithDelayedLf(writeSync, restore, fd, data, window);
-  };
   fs.appendFileSync = delayedAppend;
   fs.writeFileSync = delayedWrite;
-  fs.writeSync = delayedWriteSync;
   syncBuiltinESMExports();
 }
 
