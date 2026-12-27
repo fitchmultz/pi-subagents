@@ -310,6 +310,76 @@ exec ${JSON.stringify(realGit)} "$@"
         process.env.GIT_CONFIG_NOSYSTEM = previousNoSystem;
       }
     }
+
+    // GIT_CONFIG only affects `git config`, not remote resolution; discovery must ignore it too.
+    const standaloneGitConfig = path.join(root, "standalone.gitconfig");
+    const localInclude = path.join(root, "local-included.gitconfig");
+    writeFileSync(standaloneGitConfig, "[user]\n  name = Standalone\n");
+    writeFileSync(localInclude, "");
+    git("config", "--local", "include.path", localInclude);
+    const previousGitConfig = process.env.GIT_CONFIG;
+    process.env.GIT_CONFIG = standaloneGitConfig;
+    try {
+      const configIdentity = new RepositoryIdentity();
+      const beforeLocalInclude = await configIdentity.lookup(branchWorktree);
+      assert.equal(beforeLocalInclude, changed);
+      writeFileSync(
+        localInclude,
+        '[url "https://example.dev/local-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      const afterLocalInclude = await configIdentity.lookup(branchWorktree);
+      assert.ok(
+        afterLocalInclude !== undefined && afterLocalInclude !== beforeLocalInclude,
+        "local include must invalidate cached RepositoryIdentity despite GIT_CONFIG",
+      );
+    } finally {
+      if (previousGitConfig === undefined) {
+        delete process.env.GIT_CONFIG;
+      } else {
+        process.env.GIT_CONFIG = previousGitConfig;
+      }
+      git("config", "--local", "--unset", "include.path");
+    }
+
+    // Command-line includes supplied through GIT_CONFIG_COUNT must be stamped even when initially empty.
+    const envInclude = path.join(root, "env-included.gitconfig");
+    writeFileSync(envInclude, "");
+    const previousCount = process.env.GIT_CONFIG_COUNT;
+    const previousKey = process.env.GIT_CONFIG_KEY_0;
+    const previousValue = process.env.GIT_CONFIG_VALUE_0;
+    process.env.GIT_CONFIG_COUNT = "1";
+    process.env.GIT_CONFIG_KEY_0 = "include.path";
+    process.env.GIT_CONFIG_VALUE_0 = envInclude;
+    try {
+      const envIdentity = new RepositoryIdentity();
+      const beforeEnvInclude = await envIdentity.lookup(branchWorktree);
+      assert.equal(beforeEnvInclude, changed);
+      writeFileSync(
+        envInclude,
+        '[url "https://example.test/env-rewrite/"]\n  insteadOf = https://example.com/team/\n',
+      );
+      const afterEnvInclude = await envIdentity.lookup(branchWorktree);
+      assert.ok(
+        afterEnvInclude !== undefined && afterEnvInclude !== beforeEnvInclude,
+        "command-line include file must invalidate cached RepositoryIdentity after population",
+      );
+    } finally {
+      if (previousCount === undefined) {
+        delete process.env.GIT_CONFIG_COUNT;
+      } else {
+        process.env.GIT_CONFIG_COUNT = previousCount;
+      }
+      if (previousKey === undefined) {
+        delete process.env.GIT_CONFIG_KEY_0;
+      } else {
+        process.env.GIT_CONFIG_KEY_0 = previousKey;
+      }
+      if (previousValue === undefined) {
+        delete process.env.GIT_CONFIG_VALUE_0;
+      } else {
+        process.env.GIT_CONFIG_VALUE_0 = previousValue;
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

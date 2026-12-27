@@ -50,6 +50,8 @@ function sanitizedGitEnv(): NodeJS.ProcessEnv {
   delete env.GIT_DIR;
   delete env.GIT_COMMON_DIR;
   delete env.GIT_WORK_TREE;
+  // `git remote get-url` ignores GIT_CONFIG while `git config` reads only that file.
+  delete env.GIT_CONFIG;
   return env;
 }
 
@@ -168,7 +170,7 @@ async function repositoryStamp(
 
 function resolveIncludedConfigPath(
   cwd: string,
-  originFile: string,
+  originFile: string | undefined,
   rawPath: string,
 ): string | undefined {
   if (rawPath === "~") {
@@ -177,27 +179,36 @@ function resolveIncludedConfigPath(
   if (rawPath.startsWith("~/")) {
     return path.resolve(cwd, os.homedir(), rawPath.slice(2));
   }
-  if (rawPath.startsWith("~") || rawPath.startsWith("%(prefix)/")) {
-    // Do not guess ~username/ or %(prefix)/ expansion; treat the lookup as uncacheable instead.
+  if (path.isAbsolute(rawPath)) {
+    return path.resolve(cwd, rawPath);
+  }
+  if (originFile === undefined || rawPath.startsWith("~") || rawPath.startsWith("%(prefix)/")) {
+    // Command-line includes have no base file; do not guess relative, ~username/ or %(prefix)/ expansion.
     return undefined;
   }
   return path.resolve(path.dirname(originFile), rawPath);
+}
+
+function configOriginFile(cwd: string, origin: string): string | undefined {
+  return origin.startsWith("file:") ? path.resolve(cwd, origin.slice("file:".length)) : undefined;
+}
+
+function configEntryKeyValue(entry: string): { readonly key: string; readonly value: string } {
+  const newline = entry.indexOf("\n");
+  return newline < 0
+    ? { key: entry, value: "" }
+    : { key: entry.slice(0, newline), value: entry.slice(newline + 1) };
 }
 
 function parseConfigOriginFiles(cwd: string, stdout: string): string[] | undefined {
   const files = new Set<string>();
   const fields = stdout.split("\0");
   for (let index = 0; index + 1 < fields.length; index += 2) {
-    const origin = fields[index] ?? "";
-    if (!origin.startsWith("file:")) {
-      continue;
+    const originFile = configOriginFile(cwd, fields[index] ?? "");
+    if (originFile !== undefined) {
+      files.add(originFile);
     }
-    const originFile = path.resolve(cwd, origin.slice("file:".length));
-    files.add(originFile);
-    const entry = fields[index + 1] ?? "";
-    const newline = entry.indexOf("\n");
-    const key = newline < 0 ? entry : entry.slice(0, newline);
-    const value = newline < 0 ? "" : entry.slice(newline + 1);
+    const { key, value } = configEntryKeyValue(fields[index + 1] ?? "");
     if (value === "" || !/^include(?:if\..+)?\.path$/iu.test(key)) {
       continue;
     }
