@@ -399,6 +399,30 @@ nodeTest("RepositoryIdentity honors local includes despite GIT_CONFIG", async (t
   }
 });
 
+nodeTest("RepositoryIdentity ignores edits to a removed local include", async (t) => {
+  const { root, repo } = gitFixture(t);
+  const includeFile = path.join(root, "removed-include.gitconfig");
+  writeFileSync(
+    includeFile,
+    '[url "https://example.dev/removed-one/"]\n  insteadOf = https://example.com/team/\n',
+  );
+  execFileSync("git", ["-C", repo, "config", "--local", "include.path", includeFile], {
+    stdio: "ignore",
+  });
+  const identity = new RepositoryIdentity();
+  assert.equal(await identity.lookup(repo), originHash("example.dev/removed-one/one"));
+  execFileSync("git", ["-C", repo, "config", "--local", "--unset", "include.path"], {
+    stdio: "ignore",
+  });
+  const withoutInclude = await identity.lookup(repo);
+  assert.equal(withoutInclude, originHash("example.com/team/one"));
+  writeFileSync(
+    includeFile,
+    '[url "https://example.dev/removed-two/"]\n  insteadOf = https://example.com/team/\n',
+  );
+  assert.equal(await identity.lookup(repo), withoutInclude);
+});
+
 nodeTest("RepositoryIdentity honors command-line includes from GIT_CONFIG_COUNT", async (t) => {
   const { root, repo } = gitFixture(t);
   const envInclude = path.join(root, "env-included.gitconfig");
@@ -494,7 +518,14 @@ nodeTest(
       mkdirSync(dir);
       writeFileSync(
         path.join(dir, "git"),
-        `#!/bin/sh\nGIT_CONFIG_SYSTEM=${JSON.stringify(systemConfig)} exec ${JSON.stringify(realGit)} "$@"\n`,
+        `#!${process.execPath}
+const { spawnSync } = process.getBuiltinModule("node:child_process");
+const result = spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), {
+  env: { ...process.env, GIT_CONFIG_SYSTEM: ${JSON.stringify(systemConfig)} },
+  stdio: "inherit",
+});
+process.exit(result.status ?? 1);
+`,
         { mode: 0o755 },
       );
       return dir;
