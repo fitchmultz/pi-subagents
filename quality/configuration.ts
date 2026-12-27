@@ -21,6 +21,13 @@ export function readJson(root: string, file: string): Record<string, unknown> {
 export function checkCompiler(config: Record<string, unknown>): void {
   assert.ok(isRecord(config.compilerOptions));
   const options = config.compilerOptions;
+  assert.ok(
+    Array.isArray(options.lib) &&
+      options.lib.some(
+        (lib: unknown) => typeof lib === "string" && lib.toLowerCase() === "esnext.disposable",
+      ),
+    "Compiler requires ESNext.Disposable",
+  );
   for (const flag of [
     "strict",
     "noUnusedLocals",

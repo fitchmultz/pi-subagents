@@ -3,11 +3,11 @@ import { homedir, uptime } from "node:os";
 import { join } from "node:path";
 import { getPiAgentDir } from "../agent-dir.ts";
 import { agyControlSocketPath, preparePrivateSocketPath } from "../broker/paths.ts";
+import { optionalPositivePid, parseJsonRecord } from "../harness/daemon-protocol.ts";
 import {
   captureEndpointIdentity,
   harnessStateDir,
   harnessSubagentsStatusPath,
-  isOwnedEndpointCurrent,
   isOwnedRegularFile,
   isPidDead,
   listHarnessSubagentsStatuses,
@@ -16,22 +16,10 @@ import {
   removeOwnedEndpoint,
   writeHarnessSubagentsStatus,
 } from "../harness/paths.ts";
-import type {
-  ExternalActiveSubagent,
-  ExternalSubagentsStatus,
-  OwnedEndpoint,
-} from "../harness/types.ts";
-import { isRecord } from "../validation.ts";
+import type { ExternalSubagentsStatus, OwnedEndpoint } from "../harness/types.ts";
 
-export {
-  captureEndpointIdentity,
-  isOwnedEndpointCurrent,
-  preparePrivateDir,
-  removeOwnedEndpoint,
-  type OwnedEndpoint,
-};
+export { captureEndpointIdentity, preparePrivateDir, removeOwnedEndpoint, type OwnedEndpoint };
 
-export type AgyActiveSubagent = ExternalActiveSubagent;
 export type AgySubagentsStatus = ExternalSubagentsStatus;
 
 const CONVERSATION_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
@@ -168,6 +156,23 @@ export function writeConversationIndex(
   return identity ? { path: target, dev: identity.dev, ino: identity.ino } : undefined;
 }
 
+function parseConversationIndex(filePath: string): AgyConversationIndex | undefined {
+  const parsed = parseJsonRecord(fs.readFileSync(filePath, "utf8"));
+  if (!parsed) {
+    return;
+  }
+  const lsPid = optionalPositivePid(parsed, "lsPid");
+  const mcpPid = optionalPositivePid(parsed, "mcpPid");
+  if (
+    lsPid === undefined ||
+    mcpPid === undefined ||
+    parsed.socketPath !== agyControlSocketPath(lsPid)
+  ) {
+    return;
+  }
+  return { socketPath: parsed.socketPath, lsPid, mcpPid };
+}
+
 export function readConversationIndex(conversationId: string): AgyConversationIndex | undefined {
   if (!isValidConversationId(conversationId)) {
     return;
@@ -177,16 +182,7 @@ export function readConversationIndex(conversationId: string): AgyConversationIn
     return;
   }
   try {
-    const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
-    if (
-      !isRecord(parsed) ||
-      typeof parsed.socketPath !== "string" ||
-      typeof parsed.lsPid !== "number" ||
-      typeof parsed.mcpPid !== "number"
-    ) {
-      return;
-    }
-    return { socketPath: parsed.socketPath, lsPid: parsed.lsPid, mcpPid: parsed.mcpPid };
+    return parseConversationIndex(filePath);
   } catch {
     return;
   }
@@ -241,16 +237,6 @@ function parseWakeFilePid(raw: string): number | undefined {
   return undefined;
 }
 
-function parseConvIndexPids(
-  filePath: string,
-): { readonly lsPid: number; readonly mcpPid: number } | undefined {
-  const parsed: unknown = JSON.parse(fs.readFileSync(filePath, "utf8"));
-  if (!isRecord(parsed) || typeof parsed.lsPid !== "number" || typeof parsed.mcpPid !== "number") {
-    return undefined;
-  }
-  return { lsPid: parsed.lsPid, mcpPid: parsed.mcpPid };
-}
-
 type WakeOwner = "live" | { deadIndexMtimeMs: number };
 
 function maybePruneConversationIndex(
@@ -266,16 +252,18 @@ function maybePruneConversationIndex(
     return undefined;
   }
   try {
-    const stat = fs.lstatSync(filePath);
-    const pids = parseConvIndexPids(filePath);
+    const stat = fs.lstatSync(filePath, { bigint: true });
+    const owned = { path: filePath, dev: stat.dev, ino: stat.ino };
+    const pids = parseConversationIndex(filePath);
     if (pids === undefined) {
+      removeOwnedEndpoint(owned);
       return undefined;
     }
     const deadLs = isPidDead(pids.lsPid);
     if (deadLs || isPidDead(pids.mcpPid)) {
-      fs.rmSync(filePath, { force: true });
+      removeOwnedEndpoint(owned);
     }
-    return [conversationId, deadLs ? { deadIndexMtimeMs: stat.mtimeMs } : "live"];
+    return [conversationId, deadLs ? { deadIndexMtimeMs: Number(stat.mtimeMs) } : "live"];
   } catch {
     return undefined;
   }

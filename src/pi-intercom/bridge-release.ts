@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { dirname, join, resolve, sep } from "node:path";
-import { isRecord } from "../shared/unknown.ts";
+import { hasErrorCode, isRecord } from "../shared/unknown.ts";
 import { isBrokerVersion, readCommitMarker } from "./broker/version.ts";
 
 const PACKAGE_NAME = "@fitchmultz/pi-subagents";
@@ -174,7 +174,7 @@ function retireDamaged(root: string, damaged: fs.Stats | undefined): string | un
 }
 
 function publishRelease(root: string, pin: Pin, node: string, damaged: fs.Stats | undefined): void {
-  const staging = fs.mkdtempSync(join(releases, ".stage-"));
+  const staging = fs.mkdtempSync(join(releases, `.stage-${process.pid}-`));
   try {
     copyPackage(staging, pin.commit);
     verifyRelease(staging, pin, node);
@@ -223,7 +223,7 @@ export function stageBridge(pin: Pin, node: string): BridgeRelease {
   return release;
 }
 
-function processReferences(): string | undefined {
+function processReferences(): { paths: string; pids: Set<number> } | undefined {
   // Never delete on incomplete process evidence. argv can be the only reference to a JS file.
   const options = {
     encoding: "utf8",
@@ -240,7 +240,26 @@ function processReferences(): string | undefined {
   if (processes.trim() === "" || files.trim() === "") {
     return;
   }
-  return `${processes}\n${files}`;
+  const pids = new Set(
+    Array.from(processes.matchAll(/^[ \t]*(\d+)\s/gm), (match) => Number(match[1])),
+  );
+  return { paths: `${processes}\n${files}`, pids };
+}
+
+function pruneUnreferenced(path: string, references: string): boolean {
+  try {
+    if (references.includes(path) || references.includes(fs.realpathSync(path))) {
+      return false;
+    }
+    removeRelease(path);
+    return true;
+  } catch (error) {
+    // Another activation may already have pruned or published this stage.
+    if (hasErrorCode(error, "ENOENT")) {
+      return false;
+    }
+    throw error;
+  }
 }
 
 export function pruneBridgeReleases(active: string): number {
@@ -251,24 +270,37 @@ export function pruneBridgeReleases(active: string): number {
   ) {
     return 0;
   }
-  const old = fs
+  const directories = fs
     .readdirSync(releases, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && /^(git|published|npm)-/.test(entry.name))
+    .filter((entry) => entry.isDirectory() && join(releases, entry.name) !== active);
+  const old = directories
+    .filter((entry) => /^(git|published|npm)-/.test(entry.name))
     .map((entry) => join(releases, entry.name))
-    .filter((path) => path !== active)
     .map((path) => ({ path, time: fs.statSync(path).mtimeMs }))
     .sort((a, b) => b.time - a.time)
-    .slice(3);
-  const references = old.length === 0 ? undefined : processReferences();
+    .slice(3)
+    .map(({ path }) => path);
+  const stages = directories.flatMap<{ path: string; pid?: number }>((entry) => {
+    if (!entry.name.startsWith(".stage-")) {
+      return [];
+    }
+    const path = join(releases, entry.name);
+    const owner = /^\.stage-(\d+)-/.exec(entry.name);
+    if (owner) {
+      return [{ path, pid: Number(owner[1]) }];
+    }
+    // Older publishers did not record their PID. Give those stages a full release day.
+    const stat = fs.lstatSync(path, { throwIfNoEntry: false });
+    return stat && Date.now() - stat.mtimeMs > 86_400_000 ? [{ path }] : [];
+  });
+  const references = old.length === 0 && stages.length === 0 ? undefined : processReferences();
   if (references === undefined) {
     return 0;
   }
-  let removed = 0;
-  for (const { path } of old) {
-    if (!references.includes(path) && !references.includes(fs.realpathSync(path))) {
-      removeRelease(path);
-      removed++;
+  for (const { path, pid } of stages) {
+    if (pid === undefined || !references.pids.has(pid)) {
+      old.push(path);
     }
   }
-  return removed;
+  return old.filter((path) => pruneUnreferenced(path, references.paths)).length;
 }

@@ -63,7 +63,6 @@ export const overseerLiveStateSchema = obj(
   },
   { open: true },
 );
-export type OverseerLiveState = Static<typeof overseerLiveStateSchema>;
 
 /** Live bounded owner intent and standing rules synced for mid-run Overseer activation. */
 export const overseerLiveContextSchema = obj(
@@ -87,7 +86,6 @@ export const skepticFindingKindSchema = stringEnum([
   "slop",
   "leftover_artifact",
 ]);
-export type SkepticFindingKind = Static<typeof skepticFindingKindSchema>;
 
 export const skepticFindingSchema = obj(
   {

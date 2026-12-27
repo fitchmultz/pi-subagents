@@ -1,8 +1,4 @@
-import {
-  ExternalMcpServer,
-  runExternalStdioMcpServer,
-  type ValidExternalToolCall,
-} from "../harness/mcp-server.ts";
+import { runExternalStdioMcpServer, type ValidExternalToolCall } from "../harness/mcp-server.ts";
 import type { ToolResultLike } from "../runtime-types.ts";
 import { errorMessage, isRecord } from "../validation.ts";
 import { AgyBridgeHub, type AgyToolCallContext } from "./hub.ts";
@@ -41,15 +37,6 @@ function executeAgyCall(
       return hub.executeDelegate(call.value, context, signal);
     case "agent_runs":
       return hub.executeAgentRuns(call.value, context, signal);
-  }
-}
-
-export class AgyMcpServer extends ExternalMcpServer<AgyToolCallContext> {
-  constructor(hub: AgyBridgeHub) {
-    super({
-      extractContext: parseMetaContext,
-      execute: (call, context, signal) => executeAgyCall(hub, call, context, signal),
-    });
   }
 }
 

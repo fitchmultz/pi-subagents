@@ -12,6 +12,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import net from "node:net";
+import { setTimeout as sleep } from "node:timers/promises";
 import { loadConfig } from "../config.ts";
 import {
   getBrokerRuntimeDir,
@@ -37,8 +38,8 @@ function brokerSpawnLockPath(): string {
   return join(getBrokerRuntimeDir(), "broker.spawn.lock");
 }
 
-function runningOwner() {
-  return observeBrokerOwner(brokerPidPath());
+function runningOwner(signal?: AbortSignal) {
+  return observeBrokerOwner(brokerPidPath(), signal);
 }
 type Owner = Awaited<ReturnType<typeof runningOwner>>;
 type LiveOwner = Extract<Owner, { kind: "live" }> & BrokerBuild;
@@ -378,12 +379,6 @@ export async function upgradeRunningBroker(): Promise<UpgradeReceipt> {
   return result;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
-}
-
 export function getBrokerLaunchSpec(
   brokerPath: string,
   brokerCommand: string,
@@ -472,9 +467,11 @@ export async function ensureBrokerReady(
   child.unref();
 
   await new Promise<void>((resolve, reject) => {
+    const controller = new AbortController();
     const cleanup = () => {
       child.off("error", onError);
       child.off("exit", onExit);
+      controller.abort();
     };
     const onError = (error: Readonly<Error>) => {
       cleanup();
@@ -483,7 +480,7 @@ export async function ensureBrokerReady(
     // An already-published competitor counts as success when our candidate exits.
     // Otherwise fail promptly so the connection owner can retry a failed launch.
     const onExit = (code: number | null, signal: NodeJS.Signals | null) => {
-      isBrokerReady()
+      isBrokerReady(controller.signal)
         .then((ready) => {
           cleanup();
           if (ready) {
@@ -500,7 +497,7 @@ export async function ensureBrokerReady(
     };
     child.once("error", onError);
     child.once("exit", onExit);
-    waitForBroker()
+    waitForBroker(undefined, controller.signal)
       .then(() => {
         cleanup();
         resolve();
@@ -601,8 +598,8 @@ export async function connectOrSpawnBroker<T extends ConnectableBrokerClient>(
   }
 }
 
-async function isBrokerReady(): Promise<boolean> {
-  return (await checkSocketConnectable()) && (await runningOwner()).kind === "live";
+async function isBrokerReady(signal?: AbortSignal): Promise<boolean> {
+  return (await checkSocketConnectable(signal)) && (await runningOwner(signal)).kind === "live";
 }
 
 export async function isBrokerRunning(): Promise<boolean> {
@@ -635,14 +632,14 @@ export async function stopUnhealthyBrokerBeforeSpawn(): Promise<void> {
   }
 }
 
-async function checkSocketConnectable(): Promise<boolean> {
+async function checkSocketConnectable(signal?: AbortSignal): Promise<boolean> {
   const socketPath = getBrokerSocketPath();
-  return isOwnedBrokerSocket(socketPath) && (await checkOneSocket(socketPath));
+  return isOwnedBrokerSocket(socketPath) && (await checkOneSocket(socketPath, signal));
 }
 
-function checkOneSocket(brokerSocket: string): Promise<boolean> {
+function checkOneSocket(brokerSocket: string, signal?: AbortSignal): Promise<boolean> {
   return new Promise((resolve) => {
-    const socket = net.connect(brokerSocket);
+    const socket = net.connect({ path: brokerSocket, signal });
     const finish = (isConnected: boolean) => {
       clearTimeout(timeout);
       socket.off("connect", onConnect);
@@ -659,16 +656,17 @@ function checkOneSocket(brokerSocket: string): Promise<boolean> {
   });
 }
 
-export async function waitForBroker(timeoutMs = 5000): Promise<void> {
+export async function waitForBroker(timeoutMs = 5000, signal?: AbortSignal): Promise<void> {
   const start = Date.now();
   let delay = 2;
   while (Date.now() - start < timeoutMs) {
+    signal?.throwIfAborted();
     // Each probe must finish before the next to avoid parallel socket attempts.
-    if (await isBrokerReady()) {
+    if (await isBrokerReady(signal)) {
       return;
     }
     // Probe frequently during a cold start, then back off for slow launchers.
-    await sleep(delay);
+    await sleep(delay, undefined, { signal });
     delay = Math.min(delay * 1.1, 100);
   }
   throw new Error(

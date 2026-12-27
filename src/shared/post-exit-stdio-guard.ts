@@ -101,10 +101,13 @@ export function readChildProcessStatus(pid: number): ProcessStatus | undefined {
     : psStatus(pid, readPsFields(pid, STATUS_FIELDS));
 }
 
-export async function observeChildProcessStatus(pid: number): Promise<ProcessStatus | undefined> {
+export async function observeChildProcessStatus(
+  pid: number,
+  signal?: AbortSignal,
+): Promise<ProcessStatus | undefined> {
   return process.platform === "linux"
     ? readLinuxProcess(pid)
-    : psStatus(pid, await observePsFields(pid, STATUS_FIELDS));
+    : psStatus(pid, await observePsFields(pid, STATUS_FIELDS, signal));
 }
 
 /** True only when the OS reports an exited, unreaped zombie/dead process. */
@@ -149,19 +152,28 @@ function readPsFields(pid: number, fields: readonly string[], zone?: string): st
 }
 
 /** Nonblocking `readPsFields`; a failed run likewise observes nothing. */
-function observePsFields(
+async function observePsFields(
   pid: number,
   fields: readonly string[],
+  signal?: AbortSignal,
   zone?: string,
 ): Promise<string | undefined> {
+  signal?.throwIfAborted();
   if (process.platform === "win32") {
-    return Promise.resolve(undefined);
+    return undefined;
   }
-  return new Promise((resolve) => {
-    execFile(PS_COMMAND, psArguments(pid, fields), psOptions(zone), (error, stdout) => {
-      resolve(error ? undefined : stdout.trim().replace(/\s+/g, " "));
-    });
+  const result = await new Promise<string | undefined>((resolve) => {
+    execFile(
+      PS_COMMAND,
+      psArguments(pid, fields),
+      { ...psOptions(zone), signal },
+      (error, stdout) => {
+        resolve(error ? undefined : stdout.trim().replace(/\s+/g, " "));
+      },
+    );
   });
+  signal?.throwIfAborted();
+  return result;
 }
 
 // C-locale ps lstart (whole-second birth, in the reader's zone), then the process group.
@@ -274,6 +286,7 @@ export interface ObserveProcessReplacementOptions {
    *   PID reuse (for example, broker PID files across a DST fallback repeated hour).
    */
   readonly mode: ProcessReplacementProofMode;
+  readonly signal?: AbortSignal | undefined;
   readonly published?: number | undefined;
   readonly clock?: ProcessClock | undefined;
 }
@@ -297,18 +310,23 @@ export async function observeChildProcessReplaced(
   }
   if (
     options.mode === "allow-local-birth-match" &&
-    groupLeader(pid, await observePsFields(pid, BIRTH_FIELDS)) === recorded
+    groupLeader(pid, await observePsFields(pid, BIRTH_FIELDS, options.signal)) === recorded
   ) {
     return false;
   }
   if (process.platform === "android") {
     const bound = clockBound(options.clock);
-    return bound !== undefined && bornAfter(bound, await observePsFields(pid, ["etimes="]));
+    return (
+      bound !== undefined &&
+      bornAfter(bound, await observePsFields(pid, ["etimes="], options.signal))
+    );
   }
   if (options.published === undefined) {
     return false;
   }
-  return utcBirth(await observePsFields(pid, BIRTH_FIELDS, "UTC0")) > options.published;
+  return (
+    utcBirth(await observePsFields(pid, BIRTH_FIELDS, options.signal, "UTC0")) > options.published
+  );
 }
 
 function trySignalChild(child: ChildWithKill, signal: NodeJS.Signals): boolean {

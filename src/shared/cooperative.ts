@@ -1,13 +1,5 @@
 import { setImmediate as yieldToInput } from "node:timers/promises";
 
-export function runSynchronously<T>(steps: Generator<void, T>): T {
-  let step = steps.next();
-  while (step.done !== true) {
-    step = steps.next();
-  }
-  return step.value;
-}
-
 /** Batched recovery and delivery leave room for input between records. */
 export async function runCooperatively<T>(steps: Generator<void, T>): Promise<T> {
   let step = steps.next();

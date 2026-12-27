@@ -1,4 +1,3 @@
-import * as fs from "node:fs";
 import net from "node:net";
 import { join } from "node:path";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
@@ -40,7 +39,8 @@ import {
 import { parseExternalToolCall } from "./mcp-server.ts";
 import {
   captureEndpointIdentity,
-  isOwnedEndpointCurrent,
+  closeControlServer,
+  listenControlServer,
   isPidDead,
   removeOwnedEndpoint,
 } from "./paths.ts";
@@ -67,7 +67,10 @@ export class ExternalHarnessHub {
   private readonly peers = new Map<string, ManagedPeer>();
   private readonly claudeToolUses = new Map<string, ClaudeToolCorrelation>();
   private readonly activeSockets = new Set<net.Socket>();
+  private readonly closingPeers = new Set<Promise<void>>();
+  private closePromise?: Promise<void>;
   private readonly codexAppServers = new CodexAppServerPool();
+  private binding: Promise<string | null> | null = null;
   private server: net.Server | null = null;
   private ownedSocket: OwnedEndpoint | null = null;
   private socketPath: string | null = null;
@@ -97,42 +100,42 @@ export class ExternalHarnessHub {
     return this.peers.size;
   }
 
-  async start(): Promise<string | null> {
+  start(): Promise<string | null> {
+    if (this.closed || this.server !== null) {
+      return Promise.resolve(this.socketPath);
+    }
+    this.binding ??= this.bindControlSocket().finally(() => {
+      this.binding = null;
+    });
+    return this.binding;
+  }
+
+  private async bindControlSocket(): Promise<string | null> {
     const socketPath = preparePrivateSocketPath(harnessControlSocketPath());
     const existing = captureEndpointIdentity(socketPath);
     if (existing) {
-      if (await isSocketLive(socketPath)) {
+      if ((await isSocketLive(socketPath)) || this.closed) {
         return null;
       }
       removeOwnedEndpoint(existing);
     }
     const server = net.createServer((socket) => this.handleConnection(socket));
+    let owned: OwnedEndpoint;
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(socketPath, () => {
-          try {
-            fs.chmodSync(socketPath, 0o600);
-            resolve();
-          } catch (error) {
-            reject(error);
-          }
-        });
-      });
+      owned = await listenControlServer(server, socketPath);
     } catch (error) {
-      server.close();
+      await server[Symbol.asyncDispose]();
       if (await isSocketLive(socketPath)) {
         return null;
       }
       throw error;
     }
     if (this.closed) {
-      removeOwnedEndpoint(captureEndpointIdentity(socketPath));
-      server.close();
+      await closeControlServer(server, owned, this.activeSockets);
       return null;
     }
     this.server = server;
-    this.ownedSocket = captureEndpointIdentity(socketPath) ?? null;
+    this.ownedSocket = owned;
     this.socketPath = socketPath;
     this.sweepTimer = setInterval(() => this.sweepDeadOwners(), LIVENESS_SWEEP_MS);
     this.sweepTimer.unref();
@@ -210,14 +213,16 @@ export class ExternalHarnessHub {
     }
     this.cancelWaiterByKey(key);
     this.peers.delete(key);
-    void entry.peer
+    const closing = entry.peer
       .close()
       .catch(() => {
         // Ignore cleanup errors for retired peers.
       })
       .finally(() => {
+        this.closingPeers.delete(closing);
         this.scheduleIdleCheck();
       });
+    this.closingPeers.add(closing);
   }
 
   private ensurePeer(options: {
@@ -286,6 +291,10 @@ export class ExternalHarnessHub {
   }
 
   private handleConnection(socket: net.Socket): void {
+    if (this.closed) {
+      socket.destroy();
+      return;
+    }
     this.clearIdleTimer();
     this.activeSockets.add(socket);
     let buffer = "";
@@ -300,7 +309,7 @@ export class ExternalHarnessHub {
       // Short-lived hook or cancelled waiter connections may close early.
     });
     socket.on("data", (chunk: string) => {
-      if (handled) {
+      if (handled || this.closed) {
         return;
       }
       buffer += chunk;
@@ -686,6 +695,9 @@ export class ExternalHarnessHub {
     request: Readonly<Record<string, unknown>>,
     signal: AbortSignal | undefined,
   ): Promise<ToolResultLike> {
+    if (this.closed) {
+      return toolError("The harness hub is shutting down.");
+    }
     const tool = request.tool;
     if (tool !== "intercom" && tool !== "delegate" && tool !== "agent_runs") {
       return toolError(`Unknown tool: ${String(tool)}`);
@@ -740,38 +752,27 @@ export class ExternalHarnessHub {
     );
   }
 
-  async close(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
+  close(): Promise<void> {
+    this.closePromise ??= this.shutdown();
+    return this.closePromise;
+  }
+
+  private async shutdown(): Promise<void> {
     this.closed = true;
     this.clearIdleTimer();
     if (this.sweepTimer !== null) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = null;
     }
-    const entries = [...this.peers.values()];
-    for (const entry of entries) {
-      this.cancelWaiterByKey(entry.key);
-    }
-    this.peers.clear();
-    this.codexAppServers.closeAll();
-    await Promise.allSettled(entries.map((entry) => entry.peer.close()));
-    const server = this.server;
-    const ownedSocket = this.ownedSocket;
+    const stopped = closeControlServer(this.server, this.ownedSocket, this.activeSockets);
     this.server = null;
     this.ownedSocket = null;
     this.socketPath = null;
-    if (server) {
-      if (isOwnedEndpointCurrent(ownedSocket ?? undefined)) {
-        removeOwnedEndpoint(ownedSocket ?? undefined);
-        await new Promise<void>((resolve) => {
-          server.close(() => resolve());
-        });
-      } else {
-        server.unref();
-      }
+    for (const key of this.peers.keys()) {
+      this.retirePeerByKey(key);
     }
+    this.codexAppServers.closeAll();
+    await Promise.allSettled([stopped, this.binding, ...this.closingPeers]);
   }
 }
 

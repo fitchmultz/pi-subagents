@@ -126,13 +126,17 @@ export function readBrokerOwner(pidPath: string): BrokerOwner {
   return liveOwner(raw, pid, status?.identity);
 }
 
-export async function observeBrokerOwner(pidPath: string): Promise<BrokerOwner> {
+export async function observeBrokerOwner(
+  pidPath: string,
+  signal?: AbortSignal,
+): Promise<BrokerOwner> {
+  signal?.throwIfAborted();
   const record = brokerOwnerRecord(pidPath);
   if (record.kind !== "record") {
     return record;
   }
   const { pid, raw, published } = record;
-  const status = await observeChildProcessStatus(pid);
+  const status = await observeChildProcessStatus(pid, signal);
   const [identity = "", savedClock = ""] = raw
     .slice(raw.indexOf("\n") + 1)
     .trim()
@@ -143,6 +147,7 @@ export async function observeBrokerOwner(pidPath: string): Promise<BrokerOwner> 
       ? isBrokerPidReused(pid, raw, published)
       : await observeChildProcessReplaced(pid, identity, {
           mode: "require-monotonic-or-utc-proof",
+          signal,
           published,
           clock: parseClock(savedClock),
         }))

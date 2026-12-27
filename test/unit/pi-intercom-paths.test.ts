@@ -1,5 +1,6 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { channel } from "node:diagnostics_channel";
 import * as fs from "node:fs";
 import net from "node:net";
@@ -12,11 +13,14 @@ import {
   agentObservationSocketPath,
   getBrokerRuntimeDir,
   getBrokerSocketPath,
+  harnessControlSocketPath,
   isOwnedBrokerSocket,
   prepareBrokerSocketPath,
   preparePrivateSocketPath,
   reapStaleObservationSockets,
 } from "../../src/pi-intercom/broker/paths.ts";
+import { waitForBroker } from "../../src/pi-intercom/broker/spawn.ts";
+import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
 
 function restoreEnvironment(t: TestContext): void {
   const original = { ...process.env };
@@ -117,6 +121,82 @@ async function leaveSocket(path: string): Promise<void> {
   await once(server, "listening");
   fs.renameSync(staging, path);
 }
+
+nodeTest("aborting broker readiness destroys a connecting probe", async (t) => {
+  observationRuntime(t);
+  const path = prepareBrokerSocketPath();
+  await using server = net.createServer((socket) => socket.end()).listen(path);
+  await once(server, "listening");
+  const controller = new AbortController();
+  const connect = t.mock.method(net, "connect");
+  const waiting = waitForBroker(2000, controller.signal);
+  const socket = connect.mock.calls[0]?.result;
+  assert.ok(socket);
+  const connected = t.mock.fn();
+  socket.once("connect", connected);
+  controller.abort();
+  await assert.rejects(waiting, { name: "AbortError" });
+  assert.equal(connected.mock.callCount(), 0);
+  assert.equal(socket.destroyed, true);
+});
+
+for (const probe of [1, 2]) {
+  nodeTest(
+    `aborting broker readiness cancels ps probe ${probe}`,
+    { skip: process.platform !== "darwin" },
+    async (t) => {
+      observationRuntime(t);
+      const path = prepareBrokerSocketPath();
+      await using server = net.createServer((socket) => socket.end()).listen(path);
+      await once(server, "listening");
+      fs.writeFileSync(
+        join(dirname(path), "broker.pid"),
+        `${process.pid}\nSat Dec 26 12:00:00 2026 ${process.pid}\nversion 1.0.0\n`,
+      );
+      const controller = new AbortController();
+      const processes: ChildProcess[] = [];
+      const onChild = (message: unknown) => {
+        const child = record(message).process;
+        assert.ok(child instanceof ChildProcess);
+        child.once("spawn", () => {
+          if (child.spawnfile === "/bin/ps" && processes.push(child) === probe) {
+            controller.abort();
+          }
+        });
+      };
+      const channelPs = channel("child_process");
+      channelPs.subscribe(onChild);
+      try {
+        await assert.rejects(waitForBroker(2000, controller.signal), { name: "AbortError" });
+        assert.equal(processes.length, probe);
+        assert.equal(processes.at(-1)?.killed, true);
+      } finally {
+        channelPs.unsubscribe(onChild);
+      }
+    },
+  );
+}
+
+nodeTest("hub startup reclaims interrupted binds without disturbing live sockets", async (t) => {
+  observationRuntime(t);
+  const directory = dirname(preparePrivateSocketPath(harnessControlSocketPath()));
+  const stale = join(directory, ".bind-dead");
+  const live = join(directory, ".bind-live");
+  const unrelated = join(directory, "other.sock");
+  await leaveSocket(stale);
+  await leaveSocket(unrelated);
+  await using server = net.createServer((socket) => socket.end()).listen(live);
+  await once(server, "listening");
+  const hub = new ExternalHarnessHub();
+  try {
+    assert.equal(await hub.start(), harnessControlSocketPath());
+    assert.equal(fs.existsSync(stale), false);
+    assert.ok(fs.lstatSync(live).isSocket());
+    assert.ok(fs.lstatSync(unrelated).isSocket());
+  } finally {
+    await hub.close();
+  }
+});
 
 nodeTest(
   "the observation sweep removes only old, refused sockets and leaves live listeners reachable",

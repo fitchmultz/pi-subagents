@@ -51,6 +51,10 @@ nodeTest("the compiler checker rejects individual strict-family downgrades", () 
   const { compilerOptions } = config;
   assert.ok(isRecord(compilerOptions));
   checkCompiler(config);
+  assert.throws(
+    () => checkCompiler({ compilerOptions: { ...compilerOptions, lib: ["ES2025"] } }),
+    /ESNext.Disposable/,
+  );
   for (const flag of [
     "strict",
     "noUnusedLocals",
