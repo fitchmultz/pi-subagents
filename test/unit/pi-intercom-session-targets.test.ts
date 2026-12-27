@@ -757,6 +757,63 @@ exec ${JSON.stringify(realGit)} "$@"
   }
 });
 
+nodeTest("concurrent base config edit retries verification before returning origin", async (t) => {
+  if (!gitConfigVarSupported("GIT_CONFIG_GLOBAL") || !gitConfigVarSupported("GIT_CONFIG_SYSTEM")) {
+    t.skip("host Git lacks GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM");
+    return;
+  }
+  const { root, repo, realGit } = gitVarFixture(t);
+  const originalKey = await new RepositoryIdentity().lookup(repo);
+  assert.ok(originalKey !== undefined);
+  const includeFile = path.join(root, "concurrent.gitconfig");
+  writeFileSync(
+    includeFile,
+    '[url "https://example.dev/concurrent/"]\n  insteadOf = https://example.com/team/\n',
+  );
+  const shimDir = path.join(root, "git-concurrent-shim");
+  const configDone = path.join(root, "config-done");
+  const mutated = path.join(root, "mutated");
+  mkdirSync(shimDir);
+  writeFileSync(
+    path.join(shimDir, "git"),
+    `#!/bin/sh
+if [ "$3" = "config" ] && [ ! -e ${JSON.stringify(configDone)} ]; then
+  ${JSON.stringify(realGit)} "$@"
+  status=$?
+  : > ${JSON.stringify(configDone)}
+  exit $status
+fi
+if [ "$3" = "remote" ] && [ ! -e ${JSON.stringify(mutated)} ]; then
+  while [ ! -e ${JSON.stringify(configDone)} ]; do sleep 0.01; done
+  output=$(${JSON.stringify(realGit)} "$@") || exit 1
+  ${JSON.stringify(realGit)} -C ${JSON.stringify(repo)} config --local include.path ${JSON.stringify(includeFile)} || exit 1
+  : > ${JSON.stringify(mutated)}
+  printf '%s\\n' "$output"
+  exit 0
+fi
+exec ${JSON.stringify(realGit)} "$@"
+`,
+    { mode: 0o755 },
+  );
+  const restoreEnv = setTestEnv({
+    PATH: shimDir,
+    GIT_CONFIG_GLOBAL: undefined,
+    GIT_CONFIG_SYSTEM: undefined,
+    GIT_CONFIG_NOSYSTEM: undefined,
+  });
+  try {
+    const identity = new RepositoryIdentity();
+    const first = await identity.lookup(repo);
+    assert.ok(first !== undefined);
+    assert.ok(existsSync(mutated), "shim must edit repo config after reading the old origin");
+    const expected = await new RepositoryIdentity().lookup(repo);
+    assert.ok(expected !== undefined && expected !== originalKey);
+    assert.equal(first, expected, "concurrent base config edit must retry verification");
+  } finally {
+    restoreEnv();
+  }
+});
+
 nodeTest("removed includes do not remain in cached dependency files", async (t) => {
   if (!gitConfigVarSupported("GIT_CONFIG_GLOBAL") || !gitConfigVarSupported("GIT_CONFIG_SYSTEM")) {
     t.skip("host Git lacks GIT_CONFIG_GLOBAL or GIT_CONFIG_SYSTEM");

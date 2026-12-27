@@ -500,7 +500,10 @@ export class RepositoryIdentity {
     }
     const basePostStamp = await repositoryStampParts(target.headPath, base.files);
     if (basePostStamp === undefined || !sameRepositoryStamp(base.preStamp, basePostStamp)) {
-      return { key };
+      return await this.verifyNestedConfig(cwd, target.headPath, base, {
+        files: discoveredFiles,
+        key,
+      });
     }
     if (allFilesCovered(base.files, discoveredFiles)) {
       const currentFiles = uniqueFiles(base.currentFiles, discoveredFiles);
