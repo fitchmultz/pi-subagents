@@ -177,21 +177,13 @@ class IntercomBroker {
   }
 
   private setSession(id: string, peer: ParkablePeer): void {
-    const previous = this.sessions.get(id);
-    if (previous && previous.info.rootSessionId !== peer.info.rootSessionId) {
-      this.unindexSession(previous.info);
-    }
     this.sessions.set(id, peer);
     this.indexSession(peer);
   }
 
   private deleteSession(info: SessionInfo): void {
-    this.unindexSession(info);
-    this.sessions.delete(info.id);
-  }
-
-  private unindexSession(info: SessionInfo): void {
     const { id } = info;
+    this.sessions.delete(id);
     const group = this.group(info);
     group.members.delete(id);
     if (group.members.size === 0) {
@@ -427,8 +419,6 @@ class IntercomBroker {
     writeMessage(socket, {
       type: "registered",
       sessionId: id,
-      siblingRevision:
-        info.parentSessionId === undefined ? undefined : String(this.group(info).revision),
       brokerVersion: this.build.version,
       brokerCommit: this.build.commit,
       brokerRoot: this.build.root,

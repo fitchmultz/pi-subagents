@@ -351,7 +351,6 @@ export type BrokerMessage =
   | { readonly type: "reconnect" }
   | {
       readonly type: "registered";
-      readonly siblingRevision?: string | undefined;
       readonly brokerVersion: string;
       readonly brokerCommit?: string | undefined;
       readonly brokerRoot?: string | undefined;
