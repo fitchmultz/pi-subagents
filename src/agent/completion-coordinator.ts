@@ -94,7 +94,7 @@ export class CompletionCoordinator {
   };
   private readonly recover = (): void => {
     if (this.observer?.hasPendingBatch === true) {
-      this.observer.scan();
+      this.observer.scan("continue");
       return;
     }
     this.watches.checkRemoteActors();

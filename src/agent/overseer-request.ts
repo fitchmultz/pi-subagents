@@ -71,19 +71,21 @@ export function parseReviewerVerdict<T>(
   schema: CoercingValidator<T>,
 ): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: string } {
   const objects = typeof input === "string" ? reviewObjects(input) : [input];
-  const matches = objects.map((raw) => schema.parse(raw)).filter((parsed) => parsed.ok);
-  if (matches.length > 1) {
+  // Count even malformed reports before validation. A prose example must never
+  // become the verdict just because the actual report fails its schema.
+  const candidates = objects.filter(
+    (raw) => isRecord(raw) && ("action" in raw || "findings" in raw),
+  );
+  if (candidates.length > 1) {
     return { ok: false, reason: "response contained multiple reviewer verdicts" };
   }
-  return (
-    matches[0] ?? {
-      ok: false,
-      reason:
-        objects.length === 0
-          ? "response did not contain valid JSON"
-          : "response JSON did not match the Overseer reviewer schema",
-    }
-  );
+  if (objects.length === 0) {
+    return { ok: false, reason: "response did not contain valid JSON" };
+  }
+  const parsed = schema.parse(candidates[0]);
+  return parsed.ok
+    ? parsed
+    : { ok: false, reason: "response JSON did not match the Overseer reviewer schema" };
 }
 
 interface PendingReview<T> {

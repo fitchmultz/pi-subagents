@@ -44,6 +44,13 @@ nodeTest(
     }
     assert.equal(check('{"action":"').ok, false);
     assert.equal(check(verdict + '{"action":"ok","findings":[]}').ok, false);
+    const mixed =
+      'Example: {"action":"ok","findings":[]}\n```json\n{"action":"flag","findings":[{}]}\n```';
+    assert.equal(
+      check(mixed).ok,
+      false,
+      "a malformed flag cannot turn a prose example into approval",
+    );
     assert.equal(check("```json\n" + verdict + "\n```\n```json\n" + verdict + "\n```").ok, false);
   },
 );

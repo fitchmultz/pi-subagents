@@ -304,6 +304,7 @@ export type InventoryPhase =
   | { readonly kind: "checking" | "ready" | "disposed" }
   | { readonly kind: "error"; readonly message: string };
 
+export type ScanTrigger = "invalidate" | "continue";
 type ScanPhase =
   | { readonly kind: "idle" }
   | { readonly kind: "running"; rescan: boolean; readonly done: Promise<void> };
@@ -444,7 +445,7 @@ export class ObserverStore {
     }
   }
 
-  private loadBatch(roots: Roots): Commit[] {
+  private loadBatch(roots: Roots, trigger: ScanTrigger): Commit[] {
     try {
       const ids = list(this.base);
       const present = new Set(ids);
@@ -456,12 +457,18 @@ export class ObserverStore {
         }
       }
       this.total = ids.length;
-      this.pending = this.pending.filter((id) => present.has(id) && !this.finished.has(id));
-      const newIds = ids.filter((id) => !this.rows.has(id) && !this.pending.includes(id));
-      this.pending.unshift(...newIds);
-      if (this.pending.length === 0) {
-        this.pending = ids.filter((id) => !this.finished.has(id));
+      const pending = new Set(this.pending);
+      const newIds = ids.filter((id) => !this.rows.has(id) && !pending.has(id));
+      // A directory wake can concern any row, including one from an earlier batch.
+      // Keep outstanding work first and enqueue each loaded unfinished row only once.
+      if (trigger === "invalidate") {
+        for (const id of this.rows.keys()) {
+          pending.add(id);
+        }
       }
+      this.pending = [...newIds, ...pending].filter(
+        (id) => present.has(id) && !this.finished.has(id),
+      );
       this.phase = { kind: this.rows.size < this.total ? "checking" : "ready" };
       return this.pending.splice(0, 50).flatMap((id) => this.loadVisible(id, roots) ?? []);
     } catch (error) {
@@ -492,18 +499,18 @@ export class ObserverStore {
   }
 
   /** One scan at a time; triggers during a scan coalesce into one follow-up. */
-  scan(): void {
-    this.scanNow().catch(() => {
+  scan(trigger: ScanTrigger = "invalidate"): void {
+    this.scanNow(trigger).catch(() => {
       // scanNow() already records failures through onError.
     });
   }
 
-  scanNow(): Promise<void> {
+  scanNow(trigger: ScanTrigger = "invalidate"): Promise<void> {
     if (this.phase.kind === "disposed") {
       return Promise.resolve();
     }
     if (this.scanning.kind === "running") {
-      this.scanning.rescan = true;
+      this.scanning.rescan ||= trigger === "invalidate";
       return this.scanning.done;
     }
     const scanning: { kind: "running"; rescan: boolean; done: Promise<void> } = {
@@ -512,7 +519,7 @@ export class ObserverStore {
       done: Promise.resolve(),
     };
     this.scanning = scanning;
-    const task = this.update()
+    const task = this.update(trigger)
       .catch((error: unknown) => {
         if (this.phase.kind === "disposed") {
           return;
@@ -533,9 +540,9 @@ export class ObserverStore {
     return task;
   }
 
-  private async update(): Promise<void> {
+  private async update(trigger: ScanTrigger): Promise<void> {
     const roots: Roots = new Map();
-    const commits = this.loadBatch(roots);
+    const commits = this.loadBatch(roots, trigger);
     const claims = [...roots].flatMap(([root, identity]) => (identity ? [{ root, identity }] : []));
     const verdicts = await observeAlive(claims.map(({ identity }) => identity));
     if (this.phase.kind === "disposed") {

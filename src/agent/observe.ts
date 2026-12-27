@@ -2,7 +2,7 @@ import { SettingsManager, type ExtensionContext } from "@earendil-works/pi-codin
 import { Container } from "@earendil-works/pi-tui";
 import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
 import { errorText } from "./host.ts";
-import { ObserverStore } from "./observe-store.ts";
+import { ObserverStore, type ScanTrigger } from "./observe-store.ts";
 import { populateStrip, type WidgetSnapshot } from "./observe-strip.ts";
 import type * as ObserveScreenMod from "./observe-screen.ts";
 
@@ -80,8 +80,8 @@ export class Observer {
     return this.store.hasPendingBatch;
   }
 
-  scan(): void {
-    this.store.scan();
+  scan(trigger?: ScanTrigger): void {
+    this.store.scan(trigger);
   }
 
   recoverActivity(): void {

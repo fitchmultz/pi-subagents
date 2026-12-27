@@ -533,6 +533,36 @@ nodeTest("watch resolves exact names before prefixes across uncached launches", 
   assert.throws(() => store.watch("build"), /Ambiguous child name/u);
 });
 
+nodeTest(
+  "an inventory wake while draining a batch refreshes already loaded live rows",
+  async (t) => {
+    const { base, store } = fixture(t);
+    for (let i = 0; i < 51; i++) {
+      saveActor(base, `worker-${i}`, i);
+    }
+    await store.scanNow();
+    const loaded = store.allRows();
+    assert.equal(loaded.length, 50);
+    assert.equal(store.hasPendingBatch, true);
+    const changed = loaded[0];
+    assert.ok(changed?.live === true);
+    write(path.join(base, changed.id, "waiting.json"), {
+      since: 400,
+      work: [{ id: "build", description: "Running CI" }],
+    });
+    await store.scanNow();
+    assert.equal(
+      store.hasPendingBatch,
+      true,
+      "the wake requeues the loaded rows behind outstanding work",
+    );
+    await store.scanNow("continue");
+    assert.equal(store.row(changed.id)?.waitingSummary, "Running CI");
+    assert.equal(store.allRows().length, 51);
+    assert.equal(store.hasPendingBatch, false, "continuation drains without starting another pass");
+  },
+);
+
 nodeTest("the strip puts a paused worker and waiting worker ahead of 23 newer runs", async (t) => {
   const { base, store } = fixture(t);
   const paused = saveActor(base, "paused", 1);
