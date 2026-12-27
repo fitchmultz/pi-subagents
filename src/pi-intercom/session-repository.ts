@@ -475,7 +475,7 @@ export class RepositoryIdentity {
       !allFilesCovered(fullFiles, verifiedFiles) ||
       !verifiedStampsMatch(base.preStamp, fullPreStamp, fullPostStamp)
     ) {
-      return { key: verifiedKey ?? discovered.key };
+      return { key: verifiedKey };
     }
     const currentFiles = uniqueFiles(base.currentFiles, verifiedFiles);
     const currentStamp = repositoryStampSubset(fullPostStamp, currentFiles);
