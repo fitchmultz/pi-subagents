@@ -37,10 +37,12 @@ set -- $birth
 [ "$#" = 7 ] && [ "$2" = "$pid" ] || refuse "cannot verify process-group birth."
 [ "$1" = "$actor" ] || refuse "owner is no longer the shell's parent."
 owner
+# A shell cannot survive a reboot. Close its complete private witness
+# before atomic publication, keeping both kernel parent checks around it.
 exec 3> "$ledger/$data"
 trap '/bin/rm -f "$ledger/$data"' EXIT
 printf '{"pid":%s,"identity":"%s %s %s %s %s %s","token":"%s"}\n' \
-  "$pid" "$3" "$4" "$5" "$6" "$7" "$pid" "$token" | /bin/dd conv=fsync status=none >&3
+  "$pid" "$3" "$4" "$5" "$6" "$7" "$pid" "$token" >&3
 exec 3>&-
 if /bin/ln "$ledger/$data" "$ledger/$file" 2>/dev/null; then
   /bin/rm "$ledger/$data"

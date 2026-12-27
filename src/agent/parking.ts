@@ -41,15 +41,7 @@ import {
   workingPath,
 } from "./generation.ts";
 import { DirectoryWatch, Wake } from "./wake.ts";
-import {
-  isHistoryRequest,
-  isWakeRequest,
-  PARK,
-  PARKED_HISTORY,
-  WAKE,
-  type ParkRequest,
-  type WakeResult,
-} from "../shared/parking.ts";
+import { PARK, type ParkRequest, type WakeResult } from "../shared/parking.ts";
 import { nativePeerId } from "../pi-intercom/session-targets.ts";
 import type { NativeHistory } from "../pi-intercom/last-message.ts";
 
@@ -686,32 +678,4 @@ export class ParkedChildren {
   history(peer: string): Promise<NativeHistory | undefined> {
     return history(this.runs(), peer);
   }
-}
-
-/**
- * Wakes this owner's parked children for broker input and reads their saved history.
- * `runs` is undefined while this session owns no children.
- */
-export function serveParked(
-  pi: ExtensionAPI,
-  runs: () => OwnedRuns | undefined,
-  signal: AbortSignal,
-): void {
-  const parked = new ParkedChildren(runs, signal);
-  pi.events.on(WAKE, (request) => {
-    const peer = isWakeRequest(request) ? request.peer : request;
-    if (typeof peer !== "string") {
-      return;
-    }
-    const registered = isWakeRequest(request) ? request.signal : undefined;
-    const result = parked.wake(peer, registered);
-    if (isWakeRequest(request)) {
-      request.reply(result);
-    }
-  });
-  pi.events.on(PARKED_HISTORY, (request) => {
-    if (isHistoryRequest(request)) {
-      request.reply(parked.history(request.peer));
-    }
-  });
 }

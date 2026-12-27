@@ -174,12 +174,11 @@ export function registerProjectLeads(
       return rows;
     }
     if (needsPaths(request) && rows.some((row) => !("leadMatch" in row))) {
-      await verify();
-      rows = await client.projectLeads(true);
+      peerJoined();
     }
     // Concurrent starts can be resolving the same index. Never hold a broker
     // request open or wait for a model turn; show names alone if Git stalls.
-    if (rows?.some(pending) === true) {
+    if (rows.some(pending)) {
       const signal = AbortSignal.timeout(GIT_QUERY_TIMEOUT_MS);
       while (rows.some(pending) && !signal.aborted) {
         await client.waitForProjectChange(signal);

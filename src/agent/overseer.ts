@@ -13,19 +13,19 @@ import { getDeferredBranch } from "../shared/session-entries.ts";
 import { errorMessage, isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import {
   overseerGlobalStateSchema,
-  overseerLiveContextSchema,
   overseerLiveStateSchema,
   THINKING_LEVELS,
   type Launch,
   type OverseerGlobalState,
   type OverseerLaunch,
-  type OverseerLiveContext,
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { shadowSettings, validSpec, type ShadowSettings } from "./overseer-shadow.ts";
 import { turnEvents } from "./host.ts";
 import {
   BranchCache,
+  clearLiveOverseerContext,
+  writeLiveOverseerContext,
   STEERED_QUESTION_REPLY,
   captureOwnerBranchContext,
   captureOwnerContext,
@@ -42,7 +42,12 @@ import type { DelegateInput } from "./tool-schemas.ts";
 export const OVERSEER_ENTRY_TYPE = "subagents-overseer";
 export const OVERSEER_GLOBAL_STATE_FILE = "subagents-overseer.json";
 export const OVERSEER_STATE_FILE = "overseer.json";
-export const OVERSEER_CONTEXT_FILE = "overseer-context.json";
+export {
+  clearLiveOverseerContext,
+  writeLiveOverseerContext,
+  readLiveOverseerContext,
+  OVERSEER_CONTEXT_FILE,
+} from "./overseer-owner-context.ts";
 export const DEFAULT_OVERSEER_MODEL = "inherit";
 export const DEFAULT_OVERSEER_JUDGE = "auto";
 
@@ -144,32 +149,6 @@ export function writeLiveOverseer(
     structuralCheckpoints: state.structuralCheckpoints === true,
     updatedAt: Date.now(),
   });
-}
-
-export function writeLiveOverseerContext(
-  base: string,
-  context: {
-    readonly ownerContext?: string | undefined;
-    readonly standingRules?: string | undefined;
-  },
-): void {
-  if (!fs.existsSync(base)) {
-    return;
-  }
-  write(path.join(base, OVERSEER_CONTEXT_FILE), {
-    version: 1,
-    ownerContext: context.ownerContext,
-    standingRules: context.standingRules,
-    updatedAt: Date.now(),
-  });
-}
-
-export function readLiveOverseerContext(base: string): OverseerLiveContext | undefined {
-  return read(path.join(base, OVERSEER_CONTEXT_FILE), overseerLiveContextSchema);
-}
-
-export function clearLiveOverseerContext(base: string): void {
-  fs.rmSync(path.join(base, OVERSEER_CONTEXT_FILE), { force: true });
 }
 
 export function activeOverseer(base: string, launch: Pick<Launch, "overseer">): ActiveOverseer {

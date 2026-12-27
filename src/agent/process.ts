@@ -32,6 +32,7 @@ import {
   runDirectory,
   safeId,
   write,
+  writeActorRecord,
 } from "./storage.ts";
 import { localActorAlive, signalLocalActor, spawnActor, type LaunchClaim } from "./actor-spawn.ts";
 import {
@@ -248,7 +249,7 @@ async function launchClaimedActor(base: string, launch: Launch, lock: string): P
   try {
     identity = fs.lstatSync(lock);
     token = randomUUID();
-    write(path.join(lock, "claim.json"), { ...ownIdentity(), token });
+    await writeActorRecord(path.join(lock, "claim.json"), { ...ownIdentity(), token });
     await spawnActor(base, launch, token, claim);
   } catch (error) {
     claim.release();

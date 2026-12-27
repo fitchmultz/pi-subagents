@@ -166,41 +166,26 @@ const processSummary = {
   exited: "process not observed live",
 };
 
-function conversationSettled(
+interface ProcessOptions {
+  readonly observed?: { identity: ActorIdentity | undefined; live: boolean };
+  readonly loaded?: ReadonlyMap<string, Launch> | undefined;
+  readonly reader?: InventoryReader | undefined;
+}
+function processState(
   base: string,
   launch: Launch,
   result: Result | undefined,
-  loaded?: ReadonlyMap<string, Launch>,
-): boolean {
-  let active: Launch;
+  { loaded, reader }: ProcessOptions,
+): keyof typeof processSummary {
   try {
-    active = latestSaved(base, launch, loaded);
+    const active = latestSaved(base, launch, loaded, reader?.metadata);
+    const settled =
+      (active.id === launch.id && result !== undefined) ||
+      fs.existsSync(path.join(runDirectory(base, active.id), "result.json"));
+    return settled ? "idle (warm-resident)" : "running";
   } catch {
-    return false;
+    return "running";
   }
-  if (active.id === launch.id && result !== undefined) {
-    return true;
-  }
-  return fs.existsSync(path.join(runDirectory(base, active.id), "result.json"));
-}
-
-function processState(options: {
-  readonly base: string;
-  readonly launch: Launch;
-  readonly result: Result | undefined;
-  readonly live: boolean;
-  readonly stopping: boolean;
-  readonly loaded?: ReadonlyMap<string, Launch> | undefined;
-}): keyof typeof processSummary {
-  if (!options.live) {
-    return "exited";
-  }
-  if (options.stopping) {
-    return "stopping";
-  }
-  return conversationSettled(options.base, options.launch, options.result, options.loaded)
-    ? "idle (warm-resident)"
-    : "running";
 }
 
 function observedLive(identity: ActorIdentity, observed?: boolean): boolean {
@@ -210,19 +195,21 @@ function processView(
   base: string,
   launch: Launch,
   result: Result | undefined,
-  options: {
-    readonly observed?: { identity: ActorIdentity | undefined; live: boolean };
-    readonly loaded?: ReadonlyMap<string, Launch> | undefined;
-  } = {},
+  options: ProcessOptions = {},
 ) {
   const identity = options.observed ? options.observed.identity : actor(base, launch);
   const exit = identity ? exitReceipt(identity.directory, identity) : undefined;
   const live =
     identity !== undefined && exit === undefined && observedLive(identity, options.observed?.live);
-  const stopping = live && stoppingGeneration(identity.directory, identity.token);
+  let state: keyof typeof processSummary = "exited";
+  if (live) {
+    state = stoppingGeneration(identity.directory, identity.token)
+      ? "stopping"
+      : processState(base, launch, result, options);
+  }
   return {
     live,
-    state: processState({ base, launch, result, live, stopping, loaded: options.loaded }),
+    state,
     exit: exit ?? null,
     exitKnown: exit !== undefined,
   };
@@ -297,7 +284,12 @@ function guidanceView(
 // Retain published identities and exit receipts, never a liveness verdict.
 const actors = inventoryFiles<ActorIdentity>();
 const exits = inventoryFiles<Exit>();
-function processObserver(base: string, loaded: ReadonlyMap<string, Launch>, scope: object) {
+function processObserver(
+  base: string,
+  loaded: ReadonlyMap<string, Launch>,
+  reader?: InventoryReader,
+) {
+  const scope = reader?.scope ?? {};
   const actorFile = actors(scope);
   const exitFile = exits(scope);
   const processes = new Map<string, Promise<ReturnType<typeof processView>>>();
@@ -316,7 +308,7 @@ function processObserver(base: string, loaded: ReadonlyMap<string, Launch>, scop
     const live =
       identity !== undefined &&
       (localActorAlive(identity) ?? (await observeAlive([identity]))[0] === true);
-    return processView(base, root, undefined, { observed: { identity, live }, loaded });
+    return processView(base, root, undefined, { observed: { identity, live }, loaded, reader });
   };
   return (launch: Launch) => {
     let process = processes.get(launch.rootId);
@@ -341,7 +333,7 @@ function runFacts(
   const process = options.process ?? processView(base, launch, result);
   const admission = runAdmission(base, launch, options.reader?.admission);
   const state = runState(result, admission);
-  const status = runStatus(base, launch, state, process.live);
+  const status = runStatus(base, launch, state, { live: process.live, reader: options.reader });
   return {
     id: launch.id,
     owner: launch.owner,
@@ -386,9 +378,9 @@ function metadata(
   const facts = runFacts(base, launch, result, options);
   return {
     ...facts,
-    waiting: runWaiting(base, launch, facts.status),
-    escalation: runEscalation(base, launch, facts.status),
-    lastWakeFailure: read(
+    waiting: runWaiting(base, launch, facts.status, options.reader?.metadata),
+    escalation: runEscalation(base, launch, facts.status, options.reader?.metadata),
+    lastWakeFailure: (options.reader?.metadata ?? read)(
       path.join(conversation(base, launch), "wake-failure.json"),
       wakeFailureSchema,
     ),
@@ -464,6 +456,7 @@ async function summaries(
       // No trustworthy shared metadata for this conversation.
     }
   }
+  const loadMetadata = options.reader?.metadata;
   return page.map((launch): InventoryRow => {
     if ("status" in launch) {
       return launch;
@@ -483,7 +476,7 @@ async function summaries(
       });
       return {
         ...view,
-        telemetry: runTelemetry(base, launch, view.result),
+        telemetry: runTelemetry(base, launch, view.result, loadMetadata),
         name: view.name?.slice(0, 256),
         result: view.result
           ? {
@@ -551,6 +544,7 @@ async function inventoryOrder(
   base: string,
   entries: readonly InventoryEntry[],
   observe: ReturnType<typeof processObserver>,
+  reader?: InventoryReader,
 ): Promise<InventoryEntry[]> {
   const running: Launch[] = [];
   const history: InventoryEntry[] = [];
@@ -567,7 +561,7 @@ async function inventoryOrder(
     }
     try {
       const { live } = await observe(launch);
-      const status = runStatus(base, launch, { kind: "saved-unadmitted" }, live);
+      const status = runStatus(base, launch, { kind: "saved-unadmitted" }, { live, reader });
       (status === "running" ? running : history).push(launch);
     } catch {
       history.push(unavailable(launch.id));
@@ -681,8 +675,8 @@ export async function renderInventory(
       .filter((entry): entry is Launch => !("status" in entry))
       .map((launch) => [launch.id, launch]),
   );
-  const observe = processObserver(base, loaded, input.reader?.scope ?? {});
-  const ordered = await inventoryOrder(base, launches, observe);
+  const observe = processObserver(base, loaded, input.reader);
+  const ordered = await inventoryOrder(base, launches, observe, input.reader);
   const runs = await summaries(base, ordered.slice(offset, offset + PAGE_ROWS), ctx, {
     observe,
     reader: input.reader,

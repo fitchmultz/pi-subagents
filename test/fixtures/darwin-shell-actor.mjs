@@ -55,7 +55,7 @@ async function refused(/** @type {RegExp} */ diagnostic, script = command, detac
 await refused(/process-group birth/, command, false);
 // A subshell inherits $$, but it is not the caller named by that PID.
 await refused(/actual parent shell/, `(${command}); exit $?`);
-// Make the kernel reject dd's write after exclusive creation, not kill it with SIGXFSZ.
+// Make the kernel reject the witness write after exclusive creation, not kill it with SIGXFSZ.
 await refused(/File too large/, `trap '' XFSZ; ulimit -f 0; ${command}`);
 // Reuse the successful registration's publication path so both link attempts fail.
 await refused(/File exists/, ready);

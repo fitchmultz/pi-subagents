@@ -14,6 +14,7 @@ import {
   resolveSessionProjectId,
   resolveSessionTarget,
   targetDisplayName,
+  trackedRequestPaths,
 } from "../../src/pi-intercom/session-targets.ts";
 import {
   formatDeviceListings,
@@ -185,6 +186,42 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+nodeTest("path verification rediscovers nested repositories under an unchanged cwd", async (t) => {
+  const root = mkdtempSync(path.join(tmpdir(), "pi-tracked-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const nested = path.join(root, "nested");
+  mkdirSync(nested);
+  writeFileSync(path.join(nested, "mod.ts"), "export {};");
+  const init = (cwd: string) => {
+    execFileSync("git", ["init", "-q", cwd]);
+    execFileSync("git", ["-C", cwd, "add", "."]);
+  };
+  init(root);
+  const verify = () => trackedRequestPaths(nested, ["mod.ts"]);
+  assert.deepEqual(await verify(), ["nested/mod.ts"]);
+  init(nested);
+  assert.deepEqual(await verify(), ["mod.ts"]);
+  rmSync(path.join(nested, ".git"), { recursive: true });
+  assert.deepEqual(await verify(), ["nested/mod.ts"]);
+});
+
+nodeTest(
+  "tracked paths honor core.worktree instead of the directory containing .git",
+  async (t) => {
+    const root = mkdtempSync(path.join(tmpdir(), "pi-worktree-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const tree = path.join(root, "work");
+    mkdirSync(tree);
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q");
+    git("config", "core.worktree", tree);
+    writeFileSync(path.join(tree, "mod.ts"), "export {};");
+    git("add", "mod.ts");
+    assert.deepEqual(await trackedRequestPaths(tree, ["mod.ts"]), ["mod.ts"]);
+  },
+);
 
 nodeTest("resolveSessionProjectId ignores inherited Git repository overrides", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-env-"));

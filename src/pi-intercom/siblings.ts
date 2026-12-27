@@ -35,13 +35,14 @@ export function registerSiblings(
     const generation = lifecycle.generation;
     const content = await settleWithin(async () => {
       // The active socket can still be waiting for the broker to accept registration.
-      const client = (await connection.prepareProject()) ?? connection.active;
+      await connection.prepareProject();
+      const client = connection.siblingClient;
       if (!client) {
         return;
       }
-      const rows = await client.listSessions();
+      const rows = await client.listSiblings();
       const self = rows.find((row) => row.id === client.sessionId);
-      if (self?.parentSessionId === undefined || client !== connection.active) {
+      if (self?.parentSessionId === undefined || client !== connection.siblingClient) {
         return;
       }
       const siblings = rows

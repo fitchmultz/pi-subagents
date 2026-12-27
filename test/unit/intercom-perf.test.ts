@@ -14,6 +14,7 @@ import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { Fault } from "../../src/pi-intercom/bridge-protocol.ts";
 import { Session as BridgeSession } from "../../src/pi-intercom/bridge-session.ts";
 import { IntercomClient } from "../../src/pi-intercom/broker/client.ts";
+import { sessionListFrames, MAX_FRAME_SIZE_BYTES } from "../../src/pi-intercom/broker/framing.ts";
 import { ParkedSessions, type ParkablePeer } from "../../src/pi-intercom/broker/parked.ts";
 import { connectOrSpawnBroker, isBrokerRunning } from "../../src/pi-intercom/broker/spawn.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
@@ -488,6 +489,62 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
       assert.equal(client.isConnected(), true);
       assert.equal(client.sessionId, "warm-peer-1");
       assert.equal(psCalls(), 0, "warm current broker must connect directly without /bin/ps");
+    },
+  );
+
+  nodeIt("stream frames round-trip multiline and multibyte rows at the exact byte limit", () => {
+    const requestId = 'req"\\雪';
+    const info = { id: "peer", name: "雪\n", cwd: ".", model: "test" };
+    const frame = { type: "sessions", requestId, more: true, sessions: [info] };
+    const room = MAX_FRAME_SIZE_BYTES - Buffer.byteLength(JSON.stringify(frame));
+    const full = { ...info, name: info.name + "x".repeat(room) };
+    const frames = sessionListFrames(requestId, [full, info], true);
+    assert.equal(Buffer.byteLength(frames[0] ?? ""), MAX_FRAME_SIZE_BYTES);
+    assert.deepEqual(
+      frames.map((value): unknown => JSON.parse(value)),
+      [{ ...frame, sessions: [full] }, frame, { ...frame, sessions: [], more: false }],
+    );
+    assert.throws(
+      () => sessionListFrames(requestId, [info, { ...full, name: full.name + "x" }], true),
+      /too large/,
+    );
+  });
+
+  nodeIt(
+    "conditional sibling lists invalidate on join, claim, status, rename and departure",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const first = new IntercomClient();
+      const second = new IntercomClient();
+      registerDisconnect(t, first);
+      registerDisconnect(t, second);
+      const info = {
+        name: "one",
+        cwd: REPO_ROOT,
+        model: "test",
+        rootSessionId: "fixture-main",
+        parentSessionId: "fixture-main",
+        status: "working",
+      };
+      await first.connect(info, "child-one");
+      const before = await first.listSiblings();
+      assert.equal(before.length, 1);
+      assert.equal(await first.listSiblings(), before);
+      await second.connect({ ...info, name: "two" }, "child-two");
+      let rows = await first.listSiblings();
+      assert.equal(rows.length, 2);
+      for (const update of [{ workingOn: "task" }, { status: "idle" }, { name: "three" }]) {
+        second.updatePresence(update);
+        await second.listSessions();
+        const next = await first.listSiblings();
+        assert.notEqual(next, rows);
+        assert.equal(await first.listSiblings(), next);
+        rows = next;
+      }
+      const left = once(first, "session_left");
+      await second.disconnect();
+      await left;
+      assert.equal((await first.listSiblings()).length, 1);
     },
   );
 

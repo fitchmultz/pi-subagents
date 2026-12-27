@@ -28,6 +28,7 @@ import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
 import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
 import { ExternalPeer } from "../../src/pi-intercom/harness/peer.ts";
+import { DatabaseSync } from "node:sqlite";
 import { MailboxPool } from "../../src/pi-intercom/bridge-mailbox.ts";
 import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
@@ -180,6 +181,44 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       assert.equal(hub.close(), closing);
     });
   }
+
+  nodeIt("wake retires only the decoded non-actionable prefix, even before corrupt mail", (t) => {
+    const stateDir = makeTempDir(t, "ps-wake-prefix-");
+    fs.chmodSync(stateDir, 0o700);
+    const lease = new MailboxPool(stateDir).acquire("AA".repeat(32), true);
+    t.after(() => {
+      lease.release();
+    });
+    const { mailbox } = lease;
+    const from = { id: "pi-sender", name: "sender", cwd: "/tmp", model: "test" };
+    for (let i = 0; i < 38; i++) {
+      const message = {
+        id: `msg-${i}`,
+        from: from.id,
+        to: "remote-peer",
+        timestamp: Date.now(),
+        content: { text: i === 34 ? "act" : "note" },
+      };
+      assert.equal(mailbox.add({ from, message }), "stored");
+    }
+    const file = fs.readdirSync(stateDir).find((name) => name.endsWith(".sqlite"));
+    assert.ok(file !== undefined);
+    using db = new DatabaseSync(path.join(stateDir, file));
+    db.exec("UPDATE mailbox SET envelope='not JSON' WHERE id='msg-36'");
+    assert.equal(
+      mailbox.nextNotification((row) => row.message.content.text === "act")?.message.id,
+      "msg-34",
+    );
+    assert.throws(() => mailbox.nextNotification(() => false), /storage operation failed/);
+    assert.deepEqual(
+      db
+        .prepare("SELECT id FROM mailbox WHERE notified=0 ORDER BY sequence")
+        .all()
+        .map((row) => row.id),
+      ["msg-36", "msg-37"],
+    );
+    assert.equal(mailbox.page(0, 36).messages.length, 36, "retiring wake intent does not ACK mail");
+  });
 
   nodeIt("MailboxPool shares one SQLite Mailbox per fingerprint and ref-counts close", (t) => {
     const stateDir = makeTempDir(t, "ps-mailbox-pool-");

@@ -35,6 +35,7 @@ export interface NotificationPage extends InboxPage {
 }
 
 const PARK_AFTER = 5;
+const NOTIFICATION_BATCH = 32;
 
 function database(stateDir: string, fingerprint: string): DatabaseSync {
   const { db } = privateDatabase(stateDir, `${certificateFingerprint(fingerprint)}.sqlite`);
@@ -281,24 +282,29 @@ export class Mailbox {
       this.entries.delete(id);
     }
   }
-  ack(ids: readonly string[]): UnknownRecord {
-    const acked: string[] = [];
+  private transaction(action: () => void): void {
     this.stored(() => {
-      // One FULL commit per ACK group; a rollback leaves every listed payload and intent pending.
       this.db?.exec("BEGIN IMMEDIATE");
       try {
-        for (const id of ids) {
-          const entry = this.get(id);
-          if (entry) {
-            this.retireNotification(id);
-            this.remove(id);
-            acked.push(id);
-          }
-        }
+        action();
         this.db?.exec("COMMIT");
       } catch (error) {
         this.db?.exec("ROLLBACK");
         throw error;
+      }
+    });
+  }
+  ack(ids: readonly string[]): UnknownRecord {
+    const acked: string[] = [];
+    // One FULL commit per ACK group; a rollback leaves every listed payload and intent pending.
+    this.transaction(() => {
+      for (const id of ids) {
+        const entry = this.get(id);
+        if (entry) {
+          this.retireNotification(id);
+          this.remove(id);
+          acked.push(id);
+        }
       }
     });
     return { acked };
@@ -308,6 +314,49 @@ export class Mailbox {
   }
   pendingNotifications(after = 0, limit = INBOX_COUNT): NotificationPage {
     return this.readPage(after, limit, true);
+  }
+  /** Stop decoding at the first actionable item. Later corrupt mail cannot hide it. */
+  nextNotification(
+    actionable: (entry: PendingNotification) => boolean,
+  ): PendingNotification | undefined {
+    let after = 0;
+    for (;;) {
+      const skipped: string[] = [];
+      try {
+        const next = this.stored(() => {
+          for (const candidate of this.candidates(after, NOTIFICATION_BATCH, true)) {
+            const row = indexRow(candidate);
+            const payload = storedPayload(candidate, row.acked);
+            if (payload.kind === "tombstone") {
+              throw new Fault(507, "mailbox_storage_failed", "Mailbox page contains a tombstone.");
+            }
+            const entry = {
+              ...payload.envelope,
+              receivedAt: row.receivedAt,
+              acknowledged: payload.kind === "acked-notification",
+            };
+            if (actionable(entry)) {
+              return entry;
+            }
+            skipped.push(entry.message.id);
+            after = row.sequence;
+          }
+          return;
+        });
+        if (next || skipped.length < NOTIFICATION_BATCH) {
+          return next;
+        }
+      } finally {
+        // A bad row does not undo the already decoded prefix.
+        if (skipped.length > 0) {
+          this.transaction(() => {
+            for (const id of skipped) {
+              this.retireNotification(id);
+            }
+          });
+        }
+      }
+    }
   }
   rejectUnclassified(id: string): boolean {
     const sql = this.sql;
@@ -347,7 +396,7 @@ export class Mailbox {
       throw new Fault(400, "invalid_input", "Invalid mailbox page bounds.");
     }
     return this.stored(() => {
-      const candidates = this.candidates(after, limit, notifications);
+      const candidates = this.candidates(after, limit + 1, notifications);
       const messages: (Envelope & {
         readonly receivedAt?: number;
         readonly acknowledged?: boolean;
@@ -385,12 +434,12 @@ export class Mailbox {
     if (this.sql) {
       const sql = this.sql;
       return notifications
-        ? sql.iterate`SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE notified=0 AND id NOT IN (SELECT id FROM wake_rejections WHERE attempts>=${PARK_AFTER}) AND sequence>${after} ORDER BY sequence LIMIT ${limit + 1}`
-        : sql.iterate`SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE acked=0 AND sequence>${after} ORDER BY sequence LIMIT ${limit + 1}`;
+        ? sql.iterate`SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE notified=0 AND id NOT IN (SELECT id FROM wake_rejections WHERE attempts>=${PARK_AFTER}) AND sequence>${after} ORDER BY sequence LIMIT ${limit}`
+        : sql.iterate`SELECT sequence,bytes,receivedAt,acked,notified,envelope FROM mailbox WHERE acked=0 AND sequence>${after} ORDER BY sequence LIMIT ${limit}`;
     }
     return notifications
       ? []
-      : [...this.entries.values()].filter((entry) => entry.sequence > after).slice(0, limit + 1);
+      : [...this.entries.values()].filter((entry) => entry.sequence > after).slice(0, limit);
   }
   status(volatileLosses: number): UnknownRecord {
     this.requireOpen();

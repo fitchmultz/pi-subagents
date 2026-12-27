@@ -140,10 +140,12 @@ export class IntercomClient extends EventEmitter {
     readonly resolve: (r: SendResult) => void;
     readonly reject: (e: Readonly<Error>) => void;
   }>();
+  private siblingSnapshot: { revision: string; rows: SessionInfo[] } | undefined;
   private readonly pendingLists = new PendingRequests<{
     readonly resolve: (sessions: SessionInfo[]) => void;
     readonly reject: (e: Readonly<Error>) => void;
     readonly sessions: SessionInfo[];
+    readonly siblings: boolean;
   }>();
   private phase: ClientPhase = { kind: "idle" };
   private readonly sendTimeoutMs: number;
@@ -369,6 +371,7 @@ export class IntercomClient extends EventEmitter {
     if (this.registration !== undefined) {
       throw new Error("Received duplicate registered message");
     }
+    this.siblingSnapshot = undefined;
     this.registration = {
       projectLeads: msg.projectLeads === 1,
       brokerVersion: isBrokerVersion(msg.brokerVersion) ? msg.brokerVersion : null,
@@ -442,8 +445,21 @@ export class IntercomClient extends EventEmitter {
       pending.sessions.push(info);
     }
     if (!more) {
-      this.pendingLists.take(requestId)?.resolve(pending.sessions);
+      const rows = pending.siblings
+        ? this.siblingRows(pending.sessions, brokerMessage.siblingRevision)
+        : pending.sessions;
+      this.pendingLists.take(requestId)?.resolve(rows);
     }
+  }
+
+  private siblingRows(rows: SessionInfo[], revision: unknown): SessionInfo[] {
+    if (typeof revision === "string") {
+      if (this.siblingSnapshot?.revision === revision && rows.length === 0) {
+        return this.siblingSnapshot.rows;
+      }
+      this.siblingSnapshot = { revision, rows };
+    }
+    return rows;
   }
 
   park(on = true): Promise<boolean> {
@@ -483,6 +499,11 @@ export class IntercomClient extends EventEmitter {
   /** A resolution hint lets the broker omit unrelated rows on a unique match. */
   listSessions(resolveTarget?: string): Promise<SessionInfo[]> {
     return this.requestSessions(resolveTarget);
+  }
+
+  // Validate at the broker on every boundary. A legacy broker simply returns a full list.
+  listSiblings(): Promise<readonly SessionInfo[]> {
+    return this.requestSessions(undefined, undefined, true);
   }
 
   private projectChanged = true;
@@ -534,7 +555,11 @@ export class IntercomClient extends EventEmitter {
     writeMessage(this.requireActiveSocket(), { type: "last_response", requestId, result });
   }
 
-  private requestSessions(resolveTarget?: string, projectLeads?: true): Promise<SessionInfo[]> {
+  private requestSessions(
+    resolveTarget?: string,
+    projectLeads?: true,
+    siblings = false,
+  ): Promise<SessionInfo[]> {
     let socket: net.Socket;
     try {
       socket = this.requireActiveSocket();
@@ -550,6 +575,7 @@ export class IntercomClient extends EventEmitter {
           resolve,
           reject,
           sessions: [],
+          siblings,
         },
         projectLeads === true
           ? Math.min(BROKER_CONNECT_TIMEOUT_MS, this.listTimeoutMs)
@@ -563,6 +589,7 @@ export class IntercomClient extends EventEmitter {
           stream: true,
           resolveTarget,
           projectLeads,
+          ...(siblings ? { siblings, siblingRevision: this.siblingSnapshot?.revision } : {}),
         });
       } catch (error) {
         this.pendingLists.take(requestId)?.reject(toError(error));
