@@ -10,8 +10,9 @@ import {
   trySignalChildTree,
 } from "../shared/post-exit-stdio-guard.ts";
 import { resolveRuntimeModulePath } from "../shared/runtime-module-path.ts";
+import { isPidDead } from "../pi-intercom/harness/paths.ts";
 import { hasErrorCode } from "../shared/unknown.ts";
-import { attachmentSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
+import { attachmentSchema, processSchema, type Launch, type ProcessIdentity } from "./contracts.ts";
 import { assertSpawnCwd } from "./cwd.ts";
 import { commandIdentity, conversation, read, write, writeActorRecord } from "./storage.ts";
 import { errorText, packageRoot, tryAvailableSDKRoot } from "./host.ts";
@@ -116,6 +117,8 @@ function runtimeIdentity(sdk: string): string {
   ]);
 }
 
+const STANDBY_READY_TIMEOUT_MS = 10_000;
+
 /** A slot belongs to one streamed content index, then to at most one tool invocation. */
 export class RunnerStandby {
   private readonly slots = new Map<number, Standby>();
@@ -149,12 +152,22 @@ export class RunnerStandby {
       const runtime = runtimeIdentity(sdk);
       const child = forkRunner(sdk, env, ["--standby"]);
       const { promise, resolve } = Promise.withResolvers<undefined>();
+      const onMessage = (message: unknown) => {
+        if (slot.state !== "warming" || message !== "ready") {
+          discard();
+          return;
+        }
+        slot.state = "ready";
+        recordPhase("ready", start);
+        resolve(undefined);
+      };
       const release = () => {
         this.slots.delete(index);
         abort?.[Symbol.dispose]();
         child.off("error", discard);
         child.off("exit", discard);
         child.off("disconnect", discard);
+        child.off("message", onMessage);
         resolve(undefined);
       };
       const discard = () => {
@@ -164,7 +177,7 @@ export class RunnerStandby {
         slot.state = "discarded";
         release();
         if (child.exitCode === null && child.signalCode === null) {
-          child.kill();
+          trySignalChildTree(child, "SIGKILL");
         }
       };
       const slot: Standby = {
@@ -182,15 +195,7 @@ export class RunnerStandby {
       child.once("error", discard);
       child.once("exit", discard);
       child.once("disconnect", discard);
-      child.once("message", (message: unknown) => {
-        if (slot.state !== "warming" || message !== "ready") {
-          discard();
-          return;
-        }
-        slot.state = "ready";
-        recordPhase("ready", start);
-        resolve(undefined);
-      });
+      child.once("message", onMessage);
       const control = child.stdio[3];
       if (control instanceof Socket) {
         control.unref();
@@ -237,7 +242,13 @@ export class RunnerStandby {
     child.ref();
     child.channel?.ref();
     using _abort = addAbortListener(signal, slot.discard);
-    await slot.ready;
+    const timer =
+      slot.state === "warming" ? setTimeout(slot.discard, STANDBY_READY_TIMEOUT_MS) : undefined;
+    try {
+      await slot.ready;
+    } finally {
+      clearTimeout(timer);
+    }
     signal.throwIfAborted();
     if (slot.state !== "ready") {
       recordPhase("runnerWait", start, false);
@@ -381,9 +392,15 @@ export class RunnerPreparation {
     // Authorize atomically with claim.spawned() so a started actor still runs if process.json fails later.
     claim.spawned();
     this.worker = undefined;
-    child.on("error", (error) => saveSpawnFailure(dir, error));
-    child.send({ type: "authorize", ...authorization });
-    child.disconnect();
+    try {
+      child.on("error", (error) => {
+        saveSpawnFailure(dir, error);
+      });
+      child.send({ type: "authorize", ...authorization });
+      child.disconnect();
+    } catch (error) {
+      return { kind: "aborted", child, error };
+    }
     return { kind: "spawned", child, pid: child.pid };
   }
 
@@ -408,7 +425,55 @@ export class RunnerPreparation {
 export interface LaunchClaim {
   readonly spawned: () => void;
   readonly release: () => void;
+  readonly releaseDead?: () => void;
   readonly reaped: (token: string) => void;
+}
+function sameLockInode(lock: string, identity: fs.Stats | undefined): boolean {
+  const current = fs.lstatSync(lock, { throwIfNoEntry: false });
+  return Boolean(
+    current && identity && current.dev === identity.dev && current.ino === identity.ino,
+  );
+}
+function matchesClaimToken(file: string, token: string | undefined): boolean {
+  const entry = read(file, processSchema);
+  return entry === undefined || entry.token === token;
+}
+export function removeObservedLock(lock: string, observed: fs.Stats | undefined): void {
+  const current = fs.lstatSync(lock, { throwIfNoEntry: false });
+  if (
+    current === undefined ||
+    observed === undefined ||
+    current.dev !== observed.dev ||
+    current.ino !== observed.ino
+  ) {
+    throw new Error("Actor launch is ambiguous; the dead claim was replaced while reclaiming.");
+  }
+  fs.rmSync(lock, { recursive: true });
+}
+export function releaseClaim(
+  lock: string,
+  identity: fs.Stats | undefined,
+  token: string | undefined,
+  removeProcess = false,
+): void {
+  try {
+    if (!sameLockInode(lock, identity)) {
+      return;
+    }
+    const file = path.join(lock, "claim.json");
+    const procFile = path.join(lock, "process.json");
+    if (!matchesClaimToken(file, token) || (removeProcess && !matchesClaimToken(procFile, token))) {
+      return;
+    }
+    if (removeProcess) {
+      removeObservedLock(lock, identity);
+      return;
+    }
+    fs.rmSync(file, { force: true });
+    fs.rmdirSync(lock);
+  } catch {
+    // Keep the original failure; an unremovable claim remains safely ambiguous.
+  }
 }
 function saveSpawnFailure(dir: string, error: Error): Error {
   try {
@@ -429,7 +494,54 @@ type SpawnOutcome =
       readonly child: ChildProcess;
       readonly pid: number;
     }
+  | { readonly kind: "aborted"; readonly child: ChildProcess; readonly error: unknown }
   | { readonly kind: "failed"; readonly failure: Promise<Error> };
+
+function stopSpawnedRunner(child: ChildProcess): void {
+  if (child.exitCode === null && child.signalCode === null) {
+    trySignalChildTree(child, "SIGKILL");
+  }
+}
+
+async function confirmChildExited(child: ChildProcess): Promise<boolean> {
+  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
+    return true;
+  }
+  const pid = child.pid;
+  return await new Promise<boolean>((resolve) => {
+    const onExit = () => {
+      clearTimeout(timer);
+      resolve(true);
+    };
+    const timer = setTimeout(() => {
+      child.off("exit", onExit);
+      resolve(isPidDead(pid));
+    }, 5000);
+    // Keep the event loop alive until exit confirmation and post-spawn cleanup finish.
+    child.once("exit", onExit);
+  });
+}
+
+async function abortSpawnedRunner(
+  child: ChildProcess,
+  claim: LaunchClaim,
+  token: string,
+): Promise<void> {
+  stopSpawnedRunner(child);
+  if (!(await confirmChildExited(child))) {
+    return;
+  }
+  claim.reaped(token);
+  claim.releaseDead?.();
+}
+
+function runnerControl(base: string): string | undefined {
+  const owner = read(path.join(base, "attachment.json"), attachmentSchema);
+  // A managed launcher's lifetime must never depend on a worker's file descriptors.
+  return owner?.attached === true && owner.pid === process.pid && owner.lifetime !== undefined
+    ? `${owner.pid}:${owner.lifetime}`
+    : undefined;
+}
 
 /** Starts the runner, or names the failure that prevented a usable process. */
 function startRunner(
@@ -440,22 +552,11 @@ function startRunner(
 ): SpawnOutcome {
   assertSpawnCwd(launch.cwd);
   const dir = conversation(base, launch);
-  const owner = read(path.join(base, "attachment.json"), attachmentSchema);
-  // A managed launcher's lifetime must never depend on a worker's file descriptors.
-  const control =
-    owner?.attached === true && owner.pid === process.pid && owner.lifetime !== undefined
-      ? `${owner.pid}:${owner.lifetime}`
-      : undefined;
+  const control = runnerControl(base);
   const candidate = preparations.get(launch);
   if (candidate) {
     return candidate.claim(
-      {
-        base,
-        rootId: launch.rootId,
-        token,
-        firstId: launch.id,
-        control,
-      },
+      { base, rootId: launch.rootId, token, firstId: launch.id, control },
       dir,
       claim,
     );
@@ -486,49 +587,21 @@ function startRunner(
       child.once("error", (error) => resolve(saveSpawnFailure(dir, error)));
     });
     fs.closeSync(log);
-    return {
-      kind: "failed",
-      failure,
-    };
+    return { kind: "failed", failure };
   }
   claim.spawned();
   // The claim is spawned before any later failure: a started runner is never released.
-  fs.closeSync(log);
-  child.on("error", (error) => {
-    write(path.join(dir, "spawn-error.json"), { error: error.message });
-  });
+  try {
+    fs.closeSync(log);
+    child.on("error", (error) => {
+      saveSpawnFailure(dir, error);
+    });
+  } catch (error) {
+    return { kind: "aborted", child, error };
+  }
   return { kind: "spawned", child, pid };
 }
-export async function spawnActor(
-  base: string,
-  launch: Launch,
-  token: string,
-  claim: LaunchClaim,
-): Promise<void> {
-  const dir = conversation(base, launch);
-  const outcome = startRunner(base, launch, token, claim);
-  if (outcome.kind === "failed") {
-    throw await outcome.failure;
-  }
-  const { child, pid } = outcome;
-  const actors = localActors();
-  const key = actorKey({ directory: dir, token, pid });
-  actors.set(key, child);
-  child.on("exit", (code, signal) => {
-    try {
-      write(path.join(dir, `exit-${token}.json`), { pid, code, signal, at: Date.now() });
-    } finally {
-      trySignalChildTree(child, "SIGKILL");
-      actors.delete(key);
-      notifyInventory(base, launch.id);
-      claim.reaped(token);
-    }
-  });
-  const control = child.stdio[3];
-  if (control instanceof Socket) {
-    control.unref();
-  }
-  child.unref();
+async function publishActorProcess(dir: string, pid: number, token: string): Promise<void> {
   const clock = readProcessClock();
   const record = {
     pid,
@@ -544,4 +617,45 @@ export async function spawnActor(
       throw error;
     }
   }
+}
+export async function spawnActor(
+  base: string,
+  launch: Launch,
+  token: string,
+  claim: LaunchClaim,
+): Promise<void> {
+  const dir = conversation(base, launch);
+  const outcome = startRunner(base, launch, token, claim);
+  if (outcome.kind === "failed") {
+    throw await outcome.failure;
+  }
+  if (outcome.kind === "aborted") {
+    await abortSpawnedRunner(outcome.child, claim, token);
+    throw outcome.error instanceof Error
+      ? outcome.error
+      : new Error(errorText(outcome.error), { cause: outcome.error });
+  }
+  const { child, pid } = outcome;
+  const actors = localActors();
+  const key = actorKey({ directory: dir, token, pid });
+  actors.set(key, child);
+  child.on("exit", (code, signal) => {
+    try {
+      write(path.join(dir, `exit-${token}.json`), { pid, code, signal, at: Date.now() });
+    } catch {
+      // Persistent write errors (e.g. ENOSPC) must not turn runner exit into an uncaught exception.
+    } finally {
+      trySignalChildTree(child, "SIGKILL");
+      actors.delete(key);
+      notifyInventory(base, launch.id);
+      claim.reaped(token);
+    }
+  });
+  const control = child.stdio[3];
+  if (control instanceof Socket) {
+    control.unref();
+  }
+  child.unref();
+  // The actor has started and is never killed or released by a foreground record failure.
+  await publishActorProcess(dir, pid, token);
 }

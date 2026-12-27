@@ -20,74 +20,423 @@ import { recordPhase } from "./timing.ts";
 
 const REVIEWER_REQUEST_MAX_RETRIES = 2;
 
-/** Ignore prose braces. Inside an object, quoted braces and backticks are data. */
-function* proseObjects(text: string): Generator<string> {
-  let depth = 0;
-  let start = 0;
-  for (const token of text.matchAll(/"(?:[^"\\\r\n]|\\.)*"|(\{)(?=\s*")|[{}]/gu)) {
-    if (depth === 0 && token[1] === undefined) {
+function jsonStringEnd(text: string, start: number): number {
+  let index = start + 1;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === "\\") {
+      index += 2;
+    } else if (char === '"') {
+      return index + 1;
+    } else if (char === "\n" || char === "\r") {
+      return -1;
+    } else {
+      index += 1;
+    }
+  }
+  return -1;
+}
+
+function singleQuotedEnd(text: string, start: number): number | undefined {
+  let index = start + 1;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === "\\") {
+      index += 2;
+    } else if (char === "'") {
+      return index + 1;
+    } else if (char === "\n" || char === "\r") {
+      return;
+    } else {
+      index += 1;
+    }
+  }
+  return;
+}
+
+/** Brace-balanced spans, ignoring delimiters inside JSON string literals. */
+function objectSpans(text: string): string[] {
+  const spans: string[] = [];
+  let index = 0;
+  while (index < text.length) {
+    if (text[index] !== "{") {
+      index += 1;
       continue;
     }
-    if (token[0] === "{") {
-      if (depth === 0) {
-        start = token.index;
+    const start = index;
+    let depth = 1;
+    index += 1;
+    while (index < text.length && depth > 0) {
+      const char = text[index];
+      if (char === '"') {
+        const end = jsonStringEnd(text, index);
+        index = end === -1 ? index + 1 : end;
+        continue;
       }
-      depth++;
-    } else if (token[0] === "}") {
-      depth--;
-      // An extra closing brace attached to the verdict is malformed JSON.
-      if (depth === 0 && text[token.index + 1] !== "}") {
-        yield text.slice(start, token.index + 1);
+      if (char === "{") {
+        depth += 1;
+      } else if (char === "}") {
+        depth -= 1;
       }
+      index += 1;
     }
+    spans.push(text.slice(start, index));
+  }
+  return spans;
+}
+
+function isVerdictKey(value: unknown): boolean {
+  return value === "action" || value === "findings";
+}
+
+function isVerdictKeyLiteral(literal: string): boolean {
+  const parsed = parseJsonObject(literal);
+  return parsed.ok && isVerdictKey(parsed.value);
+}
+
+function isWordCharacter(char: string | undefined): boolean {
+  return char !== undefined && /[A-Za-z0-9_$]/u.test(char);
+}
+
+function skipWhitespace(text: string, start: number): number {
+  let index = start;
+  while (index < text.length && /\s/u.test(text.charAt(index))) {
+    index += 1;
+  }
+  return index;
+}
+
+function isQuotedVerdictKey(text: string, start: number, end: number): boolean {
+  return (
+    text.charAt(skipWhitespace(text, end)) === ":" && isVerdictKeyLiteral(text.slice(start, end))
+  );
+}
+
+interface MalformedPosition {
+  readonly keyPosition: boolean;
+  readonly eofAllowed: boolean;
+}
+
+function isMalformedVerdictLiteral(
+  text: string,
+  start: number,
+  end: number,
+  position: MalformedPosition,
+): boolean {
+  const next = skipWhitespace(text, end);
+  const after = text.charAt(next);
+  return (
+    (position.keyPosition ||
+      after === ":" ||
+      after === "}" ||
+      (position.eofAllowed && next === text.length)) &&
+    isVerdictKeyLiteral(text.slice(start, end))
+  );
+}
+
+function isMalformedSingleVerdictLiteral(
+  text: string,
+  start: number,
+  end: number,
+  position: MalformedPosition,
+): boolean {
+  const next = skipWhitespace(text, end);
+  const after = text.charAt(next);
+  return (
+    (position.keyPosition ||
+      after === ":" ||
+      after === "}" ||
+      (position.eofAllowed && next === text.length)) &&
+    isVerdictKey(text.slice(start + 1, end - 1))
+  );
+}
+
+function isUnquotedVerdictKeyAt(text: string, index: number): boolean {
+  const char = text.charAt(index);
+  if ((char !== "a" && char !== "f") || isWordCharacter(text[index - 1])) {
+    return false;
+  }
+  const match = /^(?:action|findings)\b/u.exec(text.slice(index));
+  return match !== null && text.charAt(skipWhitespace(text, index + match[0].length)) === ":";
+}
+
+function hasMalformedBareVerdictKey(text: string, index: number, keyPosition: boolean): boolean {
+  return (
+    (keyPosition && /^(?:action|findings)\b/u.test(text.slice(index))) ||
+    isUnquotedVerdictKeyAt(text, index)
+  );
+}
+
+function isObjectKeyPosition(containers: readonly string[], previous: string | undefined): boolean {
+  return containers.at(-1) === "{" && (previous === "{" || previous === ",");
+}
+
+function allowsMalformedEof(containers: readonly string[], previous: string | undefined): boolean {
+  return previous !== ":" && containers.at(-1) !== "[";
+}
+
+function trackContainer(char: string, containers: string[]): void {
+  if (char === "{" || char === "[") {
+    containers.push(char);
+  } else if (char === "}" || char === "]") {
+    containers.pop();
   }
 }
 
-function reviewObjects(text: string): unknown[] {
-  const objects: unknown[] = [];
-  const prose: string[] = [];
-  // Captured fence bodies alternate with prose, regardless of the language label.
-  const parts = text.split(/^[ \t]*```[^`\r\n]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/mu);
-  for (const [index, part] of parts.entries()) {
-    if (index % 2 === 0) {
-      prose.push(part);
+interface QuotedMalformedStep {
+  readonly next: number;
+  readonly previous: string;
+  readonly verdict: boolean;
+}
+
+function malformedQuotedStep(
+  text: string,
+  index: number,
+  position: MalformedPosition,
+): QuotedMalformedStep | undefined {
+  const char = text.charAt(index);
+  if (char === '"') {
+    const end = jsonStringEnd(text, index);
+    return end === -1
+      ? { next: index + 1, previous: char, verdict: false }
+      : {
+          next: end,
+          previous: char,
+          verdict: isMalformedVerdictLiteral(text, index, end, position),
+        };
+  }
+  if (char === "'") {
+    const end = singleQuotedEnd(text, index);
+    return end === undefined
+      ? { next: index + 1, previous: char, verdict: false }
+      : {
+          next: end,
+          previous: char,
+          verdict: isMalformedSingleVerdictLiteral(text, index, end, position),
+        };
+  }
+  return undefined;
+}
+
+/** Key-position literals in malformed objects cannot hide behind missing colons. */
+function hasMalformedVerdictKeySyntax(text: string): boolean {
+  const containers: string[] = [];
+  let previous: string | undefined;
+  let index = 0;
+  while (index < text.length) {
+    const char = text.charAt(index);
+    if (/\s/u.test(char)) {
+      index += 1;
       continue;
     }
-    try {
-      objects.push(JSON.parse(part));
-    } catch {
-      if (/"(?:action|findings)"|['"]?\b(?:action|findings)['"]?\s*:/u.test(part)) {
-        return [];
+    const position = {
+      keyPosition: isObjectKeyPosition(containers, previous),
+      eofAllowed: allowsMalformedEof(containers, previous),
+    };
+    const quoted = malformedQuotedStep(text, index, position);
+    if (quoted !== undefined) {
+      if (quoted.verdict) {
+        return true;
+      }
+      previous = quoted.previous;
+      index = quoted.next;
+      continue;
+    }
+    if (hasMalformedBareVerdictKey(text, index, position.keyPosition)) {
+      return true;
+    }
+    trackContainer(char, containers);
+    previous = char;
+    index += 1;
+  }
+  return false;
+}
+
+function hasQuotedVerdictKey(text: string): boolean {
+  let index = 0;
+  while (index < text.length) {
+    if (text.charAt(index) !== '"') {
+      index += 1;
+      continue;
+    }
+    const end = jsonStringEnd(text, index);
+    if (end === -1) {
+      index += 1;
+      continue;
+    }
+    if (isQuotedVerdictKey(text, index, end)) {
+      return true;
+    }
+    index = end;
+  }
+  return false;
+}
+
+function spanHasVerdict(span: string): boolean {
+  const parsed = parseJsonObject(span);
+  return parsed.ok ? isVerdictCandidate(parsed.value) : hasMalformedVerdictKeySyntax(span);
+}
+
+function hasUnparsedVerdict(text: string): boolean {
+  return (
+    objectSpans(text).some(spanHasVerdict) || text.split(/\r?\n\r?\n/u).some(hasQuotedVerdictKey)
+  );
+}
+
+const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/u;
+const FENCE_CLOSE = /^[ \t]*(`{3,}|~{3,})[ \t]*$/u;
+
+function parseFenceOpen(
+  line: string,
+): { readonly char: string; readonly length: number; readonly lines: string[] } | undefined {
+  const start = FENCE_OPEN.exec(line);
+  const marker = start?.[1];
+  const info = start?.[2] ?? "";
+  if (marker === undefined || (marker[0] === "`" && info.includes("`"))) {
+    return undefined;
+  }
+  return { char: marker[0] ?? "`", length: marker.length, lines: [] };
+}
+
+function isFenceClose(
+  line: string,
+  open: { readonly char: string; readonly length: number },
+): boolean {
+  const marker = FENCE_CLOSE.exec(line)?.[1];
+  return marker !== undefined && marker[0] === open.char && marker.length >= open.length;
+}
+
+function extractFences(text: string): { readonly fences: string[]; readonly valid: boolean } {
+  const fences: string[] = [];
+  let prose: string[] = [];
+  let open:
+    | { readonly char: string; readonly length: number; readonly lines: string[] }
+    | undefined;
+  const flushProse = (): boolean => {
+    const chunk = prose.join("\n");
+    prose = [];
+    return !hasUnparsedVerdict(chunk);
+  };
+  for (const line of text.split(/\r?\n/u)) {
+    if (open !== undefined) {
+      if (isFenceClose(line, open)) {
+        fences.push(open.lines.join("\n"));
+        open = undefined;
+      } else {
+        open.lines.push(line);
+      }
+      continue;
+    }
+    const nextOpen = parseFenceOpen(line);
+    if (nextOpen !== undefined) {
+      if (!flushProse()) {
+        return { fences: [], valid: false };
+      }
+      open = nextOpen;
+      continue;
+    }
+    prose.push(line);
+  }
+  if (open !== undefined || !flushProse() || fences.length === 0) {
+    // Never scrape unfenced JSON out of narrative prose or accept unclosed fences.
+    return { fences: [], valid: false };
+  }
+  return { fences, valid: true };
+}
+
+function isVerdictCandidate(value: unknown): boolean {
+  const stack: unknown[] = [value];
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (isUnknownArray(current)) {
+      for (const item of current) {
+        stack.push(item);
+      }
+      continue;
+    }
+    if (!isRecord(current)) {
+      continue;
+    }
+    if ("action" in current || "findings" in current) {
+      return true;
+    }
+    for (const nested of Object.values(current)) {
+      stack.push(nested);
+    }
+  }
+  return false;
+}
+
+function parseJsonObject(
+  source: string,
+): { readonly ok: true; readonly value: unknown } | { readonly ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(source) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function checkEarlierFences(fences: readonly string[], initialCount: number): string | undefined {
+  let verdictCount = initialCount;
+  for (const fence of fences) {
+    const parsed = parseJsonObject(fence);
+    if (!parsed.ok) {
+      if (hasMalformedVerdictKeySyntax(fence)) {
+        return "response did not contain valid JSON";
+      }
+      continue;
+    }
+    if (isVerdictCandidate(parsed.value)) {
+      verdictCount += 1;
+      if (verdictCount > 1) {
+        return "response contained multiple reviewer verdicts";
       }
     }
   }
-  for (const candidate of proseObjects(prose.join("\n"))) {
-    try {
-      objects.push(JSON.parse(candidate));
-    } catch {
-      // A balanced code example need not be JSON.
-    }
+  return undefined;
+}
+
+function reviewObjects(
+  text: string,
+):
+  | { readonly ok: true; readonly object: unknown }
+  | { readonly ok: false; readonly reason: string } {
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    const raw = parseJsonObject(trimmed);
+    return raw.ok
+      ? { ok: true, object: raw.value }
+      : { ok: false, reason: "response did not contain valid JSON" };
   }
-  return objects;
+  const { fences, valid } = extractFences(text);
+  const lastFence = fences.at(-1);
+  const lastParsed = valid && lastFence !== undefined ? parseJsonObject(lastFence) : undefined;
+  if (lastParsed === undefined || !lastParsed.ok) {
+    return { ok: false, reason: "response did not contain valid JSON" };
+  }
+  const conflict = checkEarlierFences(
+    fences.slice(0, -1),
+    isVerdictCandidate(lastParsed.value) ? 1 : 0,
+  );
+  return conflict === undefined
+    ? { ok: true, object: lastParsed.value }
+    : { ok: false, reason: conflict };
 }
 
 export function parseReviewerVerdict<T>(
   input: unknown,
   schema: CoercingValidator<T>,
 ): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: string } {
-  const objects = typeof input === "string" ? reviewObjects(input) : [input];
-  // Count even malformed reports before validation. A prose example must never
-  // become the verdict just because the actual report fails its schema.
-  const candidates = objects.filter(
-    (raw) => isRecord(raw) && ("action" in raw || "findings" in raw),
-  );
-  if (candidates.length > 1) {
-    return { ok: false, reason: "response contained multiple reviewer verdicts" };
+  let candidate: unknown = input;
+  if (typeof input === "string") {
+    const extracted = reviewObjects(input);
+    if (!extracted.ok) {
+      return extracted;
+    }
+    candidate = extracted.object;
   }
-  if (objects.length === 0) {
-    return { ok: false, reason: "response did not contain valid JSON" };
-  }
-  const parsed = schema.parse(candidates[0]);
+  const parsed = schema.parse(candidate);
   return parsed.ok
     ? parsed
     : { ok: false, reason: "response JSON did not match the Overseer reviewer schema" };

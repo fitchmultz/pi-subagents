@@ -184,7 +184,7 @@ nodeTest(
     const { a, b, directory } = await setup(t);
     const inspector = await a.debug();
     const breakpoint = await inspector.before(
-      path.join(repo, "src/agent/process.ts"),
+      path.join(repo, "src/agent/actor-spawn.ts"),
       "fs.rmSync(lock, { recursive: true })",
     );
     const first = a.request("ensure");
@@ -206,7 +206,7 @@ nodeTest(
     await inspector.resume(breakpoint);
     const publishing = await inspector.pause();
     const frame = records(publishing.callFrames)[0];
-    assert.equal(frame?.functionName, "spawnActor");
+    assert.equal(frame?.functionName, "publishActorProcess");
     const evaluated = await inspector.call("Debugger.evaluateOnCallFrame", {
       callFrameId: frame.callFrameId,
       expression: "pid",

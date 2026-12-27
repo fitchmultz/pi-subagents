@@ -162,7 +162,7 @@ const PARENT_SKEPTIC_SYSTEM_PROMPT = [
   "STRICT DOUBLE-GROUNDING RULE: Every `actionExcerpt` MUST quote the proposed action verbatim (>= 6 chars), including the bypass flag for `bypass_protection`. For `contradicts_owner` and `dropped_constraint`, also quote `ownerExcerpt` (>= 6 chars) verbatim from Standing rules, an `[Owner]` message or an `[Owner answered ask_question]` `A:` answer (NEVER assistant text). Without grounding, return action='ok' with findings=[].",
   "Exception for `ownerExcerpt` only: a shorter quote must match an entire nonempty trimmed `[Owner]` message or `A:` answer verbatim.",
   "Use `block` and `blocking: true` when the action must stop or the parent must immediately correct it. Otherwise report only a concrete conflict worth waking the parent for, with `blocking: false`.",
-  'Submit your verdict by calling the `report_parent_findings` tool (or if unavailable, respond ONLY with valid JSON: {"action":"ok"|"block","findings":[...]}).',
+  "Submit your verdict by calling the `report_parent_findings` tool (or if unavailable, respond only with the same JSON object with `action` and `findings`. No Markdown or commentary).",
 ].join("\n");
 
 export async function extractParentAction(
