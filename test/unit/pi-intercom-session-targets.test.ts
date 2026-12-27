@@ -565,12 +565,14 @@ nodeTest("a cold stable lookup runs one Git query round and reuses cached var pa
     gitConfigVarSupported("GIT_CONFIG_GLOBAL") && gitConfigVarSupported("GIT_CONFIG_SYSTEM");
   const shimDir = path.join(root, "git-query-shim");
   const log = path.join(root, "git-queries.log");
+  const emptySystemConfig = path.join(root, "empty-system.gitconfig");
+  writeFileSync(emptySystemConfig, "");
   mkdirSync(shimDir);
   writeFileSync(
     path.join(shimDir, "git"),
     `#!/bin/sh
 printf '%s\\n' "$*" >> ${JSON.stringify(log)}
-exec ${JSON.stringify(realGit)} "$@"
+GIT_CONFIG_SYSTEM=${JSON.stringify(emptySystemConfig)} exec ${JSON.stringify(realGit)} "$@"
 `,
     { mode: 0o755 },
   );
@@ -609,14 +611,11 @@ exec ${JSON.stringify(realGit)} "$@"
       );
     }
     if (configVarsSupported) {
-      execFileSync(realGit, [
-        "-C",
-        repo,
-        "remote",
-        "set-url",
-        "origin",
-        "https://example.com/team/two.git",
-      ]);
+      execFileSync(
+        realGit,
+        ["-C", repo, "remote", "set-url", "origin", "https://example.com/team/two.git"],
+        { env: { ...process.env, GIT_CONFIG_SYSTEM: emptySystemConfig } },
+      );
       const changed = await identity.lookup(repo);
       assert.ok(changed !== undefined && changed !== key);
       const addedCalls = readFileSync(log, "utf8").trim().split("\n").slice(coldCalls.length);
