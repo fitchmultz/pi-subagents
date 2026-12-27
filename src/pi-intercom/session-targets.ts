@@ -120,6 +120,12 @@ const GIT_CONFIG_ENV_KEYS = new Set([
   "GIT_CONFIG_COUNT",
   "GIT_CONFIG_PARAMETERS",
 ]);
+const GLOBAL_CONFIG_ENV_KEYS = ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] as const;
+const SYSTEM_CONFIG_ENV_KEYS = ["GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] as const;
+
+function configVarFingerprint(keys: readonly string[]): string {
+  return JSON.stringify(keys.map((key) => [key, process.env[key]]));
+}
 
 function gitConfigEnvFingerprint(): string {
   const keys = Object.keys(process.env)
@@ -227,23 +233,9 @@ function gitConfigFiles(cwd: string): Promise<string[] | undefined> {
   });
 }
 
-async function portableRepository(cwd: string): Promise<{
-  readonly key: string | undefined;
-  readonly configFiles: string[] | undefined;
-}> {
-  const [origin, configFiles, systemConfig, globalConfig] = await Promise.all([
-    runGit(cwd, ["remote", "get-url", "origin"]),
-    gitConfigFiles(cwd),
-    gitSystemConfigFiles(cwd),
-    gitConfigGlobalFiles(cwd),
-  ]);
-  return {
-    key: origin === undefined ? undefined : originKey(origin),
-    configFiles:
-      configFiles === undefined || systemConfig === undefined || globalConfig === undefined
-        ? undefined
-        : [...new Set([...configFiles, ...systemConfig, ...globalConfig])],
-  };
+async function readOriginKey(cwd: string): Promise<string | undefined> {
+  const origin = await runGit(cwd, ["remote", "get-url", "origin"]);
+  return origin === undefined ? undefined : originKey(origin);
 }
 
 /** Keep one checkout per session. Git still resolves includes, URL rewrites and unusual layouts. */
@@ -255,11 +247,55 @@ export class RepositoryIdentity {
         key: Promise<string | undefined>;
       }
     | undefined;
+  private readonly configVarCache = new Map<
+    "global" | "system",
+    {
+      readonly fingerprint: string;
+      readonly cwd: string;
+      readonly files: Promise<string[] | undefined>;
+    }
+  >();
 
   private clearIfCurrent(key: Promise<string | undefined>): void {
     if (this.cached?.key === key) {
       this.cached = undefined;
     }
+  }
+
+  private configVarPaths(kind: "global" | "system", cwd: string): Promise<string[] | undefined> {
+    const fingerprint = configVarFingerprint(
+      kind === "global" ? GLOBAL_CONFIG_ENV_KEYS : SYSTEM_CONFIG_ENV_KEYS,
+    );
+    const cached = this.configVarCache.get(kind);
+    if (cached?.fingerprint === fingerprint && cached.cwd === cwd) {
+      return cached.files;
+    }
+    const files = kind === "global" ? gitConfigGlobalFiles(cwd) : gitSystemConfigFiles(cwd);
+    const entry = { fingerprint, cwd, files };
+    this.configVarCache.set(kind, entry);
+    const clearFailure = () => {
+      if (this.configVarCache.get(kind) === entry) {
+        this.configVarCache.delete(kind);
+      }
+    };
+    void files.then((resolved) => {
+      if (resolved === undefined) {
+        clearFailure();
+      }
+    }, clearFailure);
+    return files;
+  }
+
+  private async discoverConfigFiles(cwd: string): Promise<string[] | undefined> {
+    const [configFiles, systemConfig, globalConfig] = await Promise.all([
+      gitConfigFiles(cwd),
+      this.configVarPaths("system", cwd),
+      this.configVarPaths("global", cwd),
+    ]);
+    if (configFiles === undefined || systemConfig === undefined || globalConfig === undefined) {
+      return undefined;
+    }
+    return [...new Set([...configFiles, ...systemConfig, ...globalConfig])];
   }
 
   private async resolveAndCache(
@@ -269,44 +305,32 @@ export class RepositoryIdentity {
       readonly preStamp: string;
       readonly previousFiles: readonly string[];
     },
-    pending: Promise<{
-      readonly key: string | undefined;
-      readonly configFiles: string[] | undefined;
-    }>,
   ): Promise<{
     readonly key: string | undefined;
     readonly stamp?: string;
     readonly configFiles?: readonly string[];
   }> {
-    const result = await pending;
+    const configFiles = await this.discoverConfigFiles(cwd);
+    if (configFiles === undefined) {
+      return { key: await readOriginKey(cwd) };
+    }
     const postPrevStamp = await repositoryStamp(target.headPath, target.previousFiles);
-    if (
-      postPrevStamp !== target.preStamp ||
-      result.key === undefined ||
-      result.configFiles === undefined
-    ) {
-      return { key: result.key };
+    if (postPrevStamp !== target.preStamp) {
+      return { key: await readOriginKey(cwd) };
     }
-    const previousSet = new Set(target.previousFiles);
-    if (result.configFiles.some((file) => !previousSet.has(file))) {
-      // Re-read origin once under the full config set so an edit during discovery cannot stick.
-      const fullStamp = await repositoryStamp(target.headPath, result.configFiles);
-      const verified = await portableRepository(cwd);
-      const afterStamp =
-        verified.configFiles === undefined
-          ? undefined
-          : await repositoryStamp(target.headPath, verified.configFiles);
-      if (
-        fullStamp !== undefined &&
-        verified.configFiles !== undefined &&
-        afterStamp === fullStamp &&
-        verified.key !== undefined
-      ) {
-        return { key: verified.key, stamp: afterStamp, configFiles: verified.configFiles };
-      }
-      return { key: verified.key };
+    const preStamp = await repositoryStamp(target.headPath, configFiles);
+    if (preStamp === undefined) {
+      return { key: await readOriginKey(cwd) };
     }
-    return { key: result.key, stamp: postPrevStamp, configFiles: target.previousFiles };
+    const key = await readOriginKey(cwd);
+    if (key === undefined) {
+      return { key };
+    }
+    const postStamp = await repositoryStamp(target.headPath, configFiles);
+    if (postStamp !== preStamp) {
+      return { key };
+    }
+    return { key, stamp: postStamp, configFiles };
   }
 
   private hit(stamp: string | undefined): Promise<string | undefined> | undefined {
@@ -341,16 +365,15 @@ export class RepositoryIdentity {
     if (cached !== undefined) {
       return cached;
     }
-    const pending = portableRepository(cwd);
     if (head === null || stamp === undefined) {
-      return (await pending).key;
+      return await readOriginKey(cwd);
     }
     // Share only the verified resolution promise so concurrent callers never receive a raw stale origin.
-    const resolution = this.resolveAndCache(
-      cwd,
-      { headPath: head.headPath, preStamp: stamp, previousFiles },
-      pending,
-    );
+    const resolution = this.resolveAndCache(cwd, {
+      headPath: head.headPath,
+      preStamp: stamp,
+      previousFiles,
+    });
     const key = resolution.then((entry) => entry.key);
     void key.catch(() => undefined);
     this.cached = { stamp, configFiles: previousFiles, key };

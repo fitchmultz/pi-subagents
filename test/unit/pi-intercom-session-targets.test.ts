@@ -1,7 +1,7 @@
 import "../support/isolated-home.ts";
 import { test as nodeTest, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -441,8 +441,19 @@ function setTestEnv(values: Record<string, string | undefined>): () => void {
   };
 }
 
+function supportsGitConfigVars(): boolean {
+  const env = { ...process.env };
+  delete env.GIT_CONFIG_GLOBAL;
+  delete env.GIT_CONFIG_SYSTEM;
+  delete env.GIT_CONFIG_NOSYSTEM;
+  return ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"].every(
+    (name) => spawnSync("git", ["var", name], { env }).status === 0,
+  );
+}
+
 nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async (t) => {
   const { root, repo, unrelated } = gitVarFixture(t);
+  const configVarsSupported = supportsGitConfigVars();
   const globalHome = path.join(root, "global-home");
   const xdgConfigHome = path.join(root, "xdg-config-home");
   const xdgGitConfig = path.join(xdgConfigHome, "git", "config");
@@ -460,15 +471,17 @@ nodeTest("XDG and home global configs both invalidate RepositoryIdentity", async
     const identity = new RepositoryIdentity();
     const before = await identity.lookup(repo);
     assert.ok(before !== undefined);
-    const restorePath = setTestEnv({ PATH: unrelated });
-    try {
-      assert.equal(
-        await identity.lookup(repo),
-        before,
-        "warm lookup with both global configs avoids git",
-      );
-    } finally {
-      restorePath();
+    if (configVarsSupported) {
+      const restorePath = setTestEnv({ PATH: unrelated });
+      try {
+        assert.equal(
+          await identity.lookup(repo),
+          before,
+          "warm lookup with both global configs avoids git",
+        );
+      } finally {
+        restorePath();
+      }
     }
     writeFileSync(
       homeGitConfig,
@@ -524,6 +537,7 @@ exec ${JSON.stringify(realGit)} "$@"
 
 nodeTest("GIT_CONFIG_NOSYSTEM preserves warm caching without git var", async (t) => {
   const { repo, unrelated } = gitVarFixture(t);
+  const configVarsSupported = supportsGitConfigVars();
   const restoreEnv = setTestEnv({
     PATH: process.env.PATH,
     GIT_CONFIG_SYSTEM: undefined,
@@ -533,12 +547,83 @@ nodeTest("GIT_CONFIG_NOSYSTEM preserves warm caching without git var", async (t)
     const identity = new RepositoryIdentity();
     const key = await identity.lookup(repo);
     assert.ok(key !== undefined);
-    process.env.PATH = unrelated;
+    if (configVarsSupported) {
+      process.env.PATH = unrelated;
+      assert.equal(
+        await identity.lookup(repo),
+        key,
+        "GIT_CONFIG_NOSYSTEM must preserve warm caching",
+      );
+    }
+  } finally {
+    restoreEnv();
+  }
+});
+
+nodeTest("a cold stable lookup runs one Git query round and reuses cached var paths", async (t) => {
+  const { root, repo, realGit } = gitVarFixture(t);
+  const configVarsSupported = supportsGitConfigVars();
+  const shimDir = path.join(root, "git-query-shim");
+  const log = path.join(root, "git-queries.log");
+  mkdirSync(shimDir);
+  writeFileSync(
+    path.join(shimDir, "git"),
+    `#!/bin/sh
+printf '%s\\n' "$*" >> ${JSON.stringify(log)}
+exec ${JSON.stringify(realGit)} "$@"
+`,
+    { mode: 0o755 },
+  );
+  const restoreEnv = setTestEnv({
+    PATH: shimDir,
+    GIT_CONFIG_GLOBAL: undefined,
+    GIT_CONFIG_SYSTEM: undefined,
+    GIT_CONFIG_NOSYSTEM: undefined,
+  });
+  try {
+    const identity = new RepositoryIdentity();
+    const key = await identity.lookup(repo);
+    assert.ok(key !== undefined);
+    const coldCalls = readFileSync(log, "utf8").trim().split("\n");
     assert.equal(
-      await identity.lookup(repo),
-      key,
-      "GIT_CONFIG_NOSYSTEM must preserve warm caching",
+      coldCalls.length,
+      4,
+      `expected one cold Git query round, got:\n${coldCalls.join("\n")}`,
     );
+    for (const query of [
+      " config --list ",
+      " remote get-url ",
+      " var GIT_CONFIG_GLOBAL",
+      " var GIT_CONFIG_SYSTEM",
+    ]) {
+      assert.equal(
+        coldCalls.filter((call) => call.includes(query)).length,
+        1,
+        `expected one ${query.trim()} query, got:\n${coldCalls.join("\n")}`,
+      );
+    }
+    if (configVarsSupported) {
+      execFileSync(realGit, [
+        "-C",
+        repo,
+        "remote",
+        "set-url",
+        "origin",
+        "https://example.com/team/two.git",
+      ]);
+      const changed = await identity.lookup(repo);
+      assert.ok(changed !== undefined && changed !== key);
+      const addedCalls = readFileSync(log, "utf8").trim().split("\n").slice(coldCalls.length);
+      assert.equal(
+        addedCalls.length,
+        2,
+        `expected only config and origin queries after a stable-env edit, got:\n${addedCalls.join("\n")}`,
+      );
+      assert.ok(
+        addedCalls.every((call) => !call.includes(" var ")),
+        "stable environment must reuse cached git var config paths",
+      );
+    }
   } finally {
     restoreEnv();
   }
