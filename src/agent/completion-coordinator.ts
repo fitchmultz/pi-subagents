@@ -1,9 +1,11 @@
 import * as fs from "node:fs";
+import * as path from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { AttachmentBinding } from "./attachment.ts";
 import { errorText } from "./host.ts";
 import { deliver } from "./notifications.ts";
+import { OVERSEER_NOTE_EVENTS } from "./notification-scan-cache.ts";
 import { pathStamp } from "./wake.ts";
 import { CompletionWatches, observerInputs } from "./completion-watches.ts";
 import { CompletionSchedule } from "./completion-schedule.ts";
@@ -55,6 +57,7 @@ export class CompletionCoordinator {
     this.binding = binding;
     this.unsubscribeInventory = subscribeInventory(binding.base, (runId) => {
       invalidateInventoryMembership(binding);
+      this.watches.invalidate(runId);
       if (runId !== undefined) {
         this.observer?.prioritize(runId);
       }
@@ -85,7 +88,10 @@ export class CompletionCoordinator {
     }
   };
   private readonly refreshProbe = (): void => {
-    const active = this.inputs.size > 0 || this.observer?.needsRefresh === true;
+    const active =
+      this.inputs.size > 0 ||
+      this.observer?.needsRefresh === true ||
+      this.watches.observesLateNotes;
     if (active) {
       this.schedule.probeIn(this.observer?.hasPendingBatch === true ? 250 : 5000);
     } else {
@@ -98,6 +104,11 @@ export class CompletionCoordinator {
       return;
     }
     this.watches.checkRemoteActors();
+    const expiry = this.watches.lateNoteExpiry;
+    if (expiry !== undefined && Date.now() >= expiry) {
+      this.wake();
+      return;
+    }
     for (const [file, seen] of this.observed) {
       if (pathStamp(file) !== seen) {
         this.wake();
@@ -112,7 +123,8 @@ export class CompletionCoordinator {
       return;
     }
     const { base } = this.binding;
-    const inputs = () => [base, ...this.inputs];
+    const noteEvents = path.join(base, OVERSEER_NOTE_EVENTS);
+    const inputs = () => [base, noteEvents, ...this.inputs];
     const before = new Map(inputs().map((file) => [file, pathStamp(file)]));
     const reconciled = this.reconcile(this.binding, check);
     this.observed = new Map(inputs().map((file) => [file, before.get(file) ?? ""]));

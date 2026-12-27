@@ -7,7 +7,16 @@ import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
+import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
+import { CompletionWatches } from "../../src/agent/completion-watches.ts";
+import {
+  LATE_OVERSEER_NOTE_WINDOW_MS,
+  OVERSEER_NOTE_EVENTS,
+  stamp as fileStamp,
+} from "../../src/agent/notification-scan-cache.ts";
+import { notifications } from "../../src/agent/notifications.ts";
 import { enqueue, write } from "../../src/agent/storage.ts";
+import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { renderInspection, renderReceipt } from "../../src/agent/view.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { json, record, records, text, textAt } from "../support/assertions.ts";
@@ -300,5 +309,718 @@ nodeTest(
         );
       }
     }
+  },
+);
+
+nodeTest(
+  "completion scans cache active launch payloads and skip settled historical runs unless invalidated",
+  (t) => {
+    const owner = "owner-scan-perf";
+    const base = fs.mkdtempSync(path.join(tmpdir(), "scan-perf-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const settledIds: string[] = [];
+    for (let index = 0; index < 40; index++) {
+      const id = `settled-${String(index).padStart(3, "0")}`;
+      settledIds.push(id);
+      const dir = path.join(base, id);
+      write(path.join(dir, "launch.json"), {
+        ...usageLaunch(path.join(dir, "child.jsonl")),
+        id,
+        rootId: id,
+        owner,
+        prompt: "historical",
+      });
+      write(path.join(dir, "result.json"), {
+        id,
+        owner,
+        status: "completed",
+        endedAt: 1000 + index,
+      });
+    }
+    const activeId = "active-large";
+    const activeDir = path.join(base, activeId);
+    const activeLaunchPath = path.join(activeDir, "launch.json");
+    write(activeLaunchPath, {
+      ...usageLaunch(path.join(activeDir, "child.jsonl")),
+      id: activeId,
+      rootId: activeId,
+      owner,
+      prompt: "x".repeat(250_000),
+    });
+    const receipts = {
+      where: "file" as const,
+      completions: () => new Map(settledIds.map((id) => [id, `receipt-${id}`])),
+      escalations: () => new Set<string>(),
+      notes: () => new Set<string>(),
+    };
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+    t.after(() => watches.close());
+
+    // Initial scan populates settled run and active launch caches.
+    const first = watches.scan(receipts, base, owner);
+    assert.equal(first.outcome.kind, "complete");
+    assert.equal(first.outcome.unfinished.length, 1);
+
+    const opens = t.mock.method(fs, "openSync");
+    const stats = t.mock.method(fs, "statSync");
+    const lstats = t.mock.method(fs, "lstatSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      opens.mock.restore();
+      stats.mock.restore();
+      lstats.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // Incremental scan (e.g. active telemetry/waiting tick) skips settled stats and large active launch reads.
+    const second = watches.scan(receipts, base, owner);
+    assert.equal(second.outcome.kind, "complete");
+    assert.equal(
+      opens.mock.calls.filter((call) => call.arguments[0] === activeLaunchPath).length,
+      0,
+      "unchanged active launch.json must not be re-read",
+    );
+    const settledPrefix = `${base}${path.sep}settled-`;
+    assert.equal(
+      stats.mock.calls.filter((call) => String(call.arguments[0]).startsWith(settledPrefix)).length,
+      0,
+      "settled historical runs must not be re-stat'd on incremental scans",
+    );
+    assert.equal(
+      lstats.mock.calls.filter((call) => String(call.arguments[0]).startsWith(settledPrefix))
+        .length,
+      0,
+      "settled historical runs must not be lstat'd via list(base)",
+    );
+
+    // Direct notifications() still caches the large active launch.json and skips list(base) lstatSync.
+    opens.mock.resetCalls();
+    lstats.mock.resetCalls();
+    const direct = notifications(receipts, base, owner);
+    assert.equal(direct.outcome.kind, "complete");
+    assert.equal(
+      opens.mock.calls.filter((call) => call.arguments[0] === activeLaunchPath).length,
+      0,
+      "direct notifications() must reuse cached active launch.json",
+    );
+    assert.equal(
+      lstats.mock.calls.filter((call) => String(call.arguments[0]).startsWith(settledPrefix))
+        .length,
+      0,
+      "notifications() must not call list(base) lstatSync on every run",
+    );
+
+    // Invalidating a specific settled run detects newly written overseer-notes.json.
+    const targetId = "settled-005";
+    write(path.join(base, targetId, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-late",
+          runId: targetId,
+          owner,
+          at: 2000,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/a.ts",
+              excerpt: "const x = 1;",
+              why: "Late note.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    assert.equal(watches.scan(receipts, base, owner).notices.length, 0);
+    watches.invalidate(targetId);
+    const invalidated = watches.scan(receipts, base, owner);
+    assert.equal(invalidated.notices.length, 1);
+    assert.equal(invalidated.notices[0]?.id, "note:note-late");
+  },
+);
+
+nodeTest(
+  "recently settled Overseer runs observe late notes without full invalidation or launch re-reads",
+  (t) => {
+    const owner = "owner-late-overseer-note";
+    const base = fs.mkdtempSync(path.join(tmpdir(), "scan-late-note-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const now = Date.now();
+
+    const recentId = "settled-recent-overseer";
+    const recentDir = path.join(base, recentId);
+    const recentLaunchPath = path.join(recentDir, "launch.json");
+    write(recentLaunchPath, {
+      ...usageLaunch(path.join(recentDir, "child.jsonl")),
+      id: recentId,
+      rootId: recentId,
+      owner,
+      prompt: "x".repeat(250_000),
+      overseer: { enabled: true, judge: "auto" },
+    });
+    write(path.join(recentDir, "result.json"), {
+      id: recentId,
+      owner,
+      status: "completed",
+      endedAt: now,
+    });
+
+    const oldId = "settled-old-overseer";
+    const oldDir = path.join(base, oldId);
+    write(path.join(oldDir, "launch.json"), {
+      ...usageLaunch(path.join(oldDir, "child.jsonl")),
+      id: oldId,
+      rootId: oldId,
+      owner,
+      prompt: "historical",
+      overseer: { enabled: true, judge: "auto" },
+    });
+    write(path.join(oldDir, "result.json"), {
+      id: oldId,
+      owner,
+      status: "completed",
+      endedAt: now - 10 * 60_000,
+    });
+
+    const receipts = {
+      where: "file" as const,
+      completions: () => new Map([recentId, oldId].map((id) => [id, `receipt-${id}`])),
+      escalations: () => new Set<string>(),
+      notes: () => new Set<string>(),
+    };
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+    t.after(() => watches.close());
+
+    const initial = watches.scan(receipts, base, owner);
+    assert.equal(initial.outcome.kind, "complete");
+    assert.equal(initial.notices.length, 0);
+    assert.equal(
+      initial.watchPaths.has(path.join(recentDir, "overseer-notes.json")),
+      true,
+      "recently settled Overseer run must keep overseer-notes.json watched",
+    );
+    assert.equal(
+      initial.watchPaths.has(path.join(oldDir, "overseer-notes.json")),
+      false,
+      "long-settled Overseer run must not keep overseer-notes.json watched",
+    );
+
+    const opens = t.mock.method(fs, "openSync");
+    const stats = t.mock.method(fs, "statSync");
+    syncBuiltinESMExports();
+    t.after(() => {
+      opens.mock.restore();
+      stats.mock.restore();
+      syncBuiltinESMExports();
+    });
+
+    // Incremental tick with no notes skips long-settled run completely and does not re-read launch.json.
+    const quiet = watches.scan(receipts, base, owner);
+    assert.equal(quiet.notices.length, 0);
+    assert.equal(
+      stats.mock.calls.filter((call) =>
+        String(call.arguments[0]).startsWith(`${oldDir}${path.sep}`),
+      ).length,
+      0,
+      "long-settled Overseer run must not be re-stat'd on incremental ticks",
+    );
+    assert.equal(
+      opens.mock.calls.filter((call) => call.arguments[0] === recentLaunchPath).length,
+      0,
+      "incremental note check must not re-read launch.json",
+    );
+
+    // Writing a late note without calling watches.invalidate() is observed on the next incremental scan.
+    write(path.join(recentDir, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-final-late",
+          runId: recentId,
+          owner,
+          at: now + 1000,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/late.ts",
+              excerpt: "const y = 2;",
+              why: "Arrived after settlement.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    const observed = watches.scan(receipts, base, owner);
+    assert.equal(observed.notices.length, 1);
+    assert.equal(observed.notices[0]?.id, "note:note-final-late");
+    assert.equal(
+      observed.watchPaths.has(path.join(recentDir, "overseer-notes.json")),
+      true,
+      "recently settled run must stay watched so a second late note is still detected",
+    );
+
+    // Once all notes are published, incremental scans must not reread launch.json.
+    const seenAll = {
+      ...receipts,
+      notes: () => new Set(["note-final-late"]),
+    };
+    opens.mock.resetCalls();
+    assert.equal(watches.scan(seenAll, base, owner).notices.length, 0);
+    assert.equal(
+      opens.mock.calls.filter((call) => call.arguments[0] === recentLaunchPath).length,
+      0,
+      "published notes must not trigger a launch.json reread",
+    );
+
+    // A second late note arriving inside the late-note window is still detected without invalidation.
+    write(path.join(recentDir, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-final-late",
+          runId: recentId,
+          owner,
+          at: now + 1000,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/late.ts",
+              excerpt: "const y = 2;",
+              why: "Arrived after settlement.",
+              blocking: false,
+            },
+          ],
+        },
+        {
+          id: "note-second-late",
+          runId: recentId,
+          owner,
+          at: now + 2000,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/late2.ts",
+              excerpt: "const z = 3;",
+              why: "Second late note.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    const second = watches.scan(seenAll, base, owner);
+    assert.equal(second.notices.length, 1);
+    assert.equal(second.notices[0]?.id, "note:note-second-late");
+  },
+);
+
+nodeTest(
+  "mid-run Overseer notes, cross-process note hints after the window, and idle watcher retirement all work",
+  async (t) => {
+    const owner = "owner-late-note-window";
+    const base = fs.mkdtempSync(path.join(tmpdir(), "scan-late-window-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const now = Date.now();
+
+    // No overseer field in launch.json (simulating Overseer enabled mid-run).
+    const recentId = "settled-midrun";
+    const recentDir = path.join(base, recentId);
+    write(path.join(recentDir, "launch.json"), {
+      ...usageLaunch(path.join(recentDir, "child.jsonl")),
+      id: recentId,
+      rootId: recentId,
+      owner,
+      prompt: "mid-run",
+    });
+    write(path.join(recentDir, "result.json"), {
+      id: recentId,
+      owner,
+      status: "completed",
+      endedAt: now,
+    });
+
+    const oldId = "settled-ancient";
+    const oldDir = path.join(base, oldId);
+    write(path.join(oldDir, "launch.json"), {
+      ...usageLaunch(path.join(oldDir, "child.jsonl")),
+      id: oldId,
+      rootId: oldId,
+      owner,
+      prompt: "ancient",
+      overseer: { enabled: true, judge: "auto" },
+    });
+    write(path.join(oldDir, "result.json"), {
+      id: oldId,
+      owner,
+      status: "completed",
+      endedAt: now - 10 * 60_000,
+    });
+
+    const receipts = {
+      where: "file" as const,
+      completions: () => new Map([recentId, oldId].map((id) => [id, `receipt-${id}`])),
+      escalations: () => new Set<string>(),
+      notes: () => new Set<string>(),
+    };
+    let woken: (() => void) | undefined;
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => {
+      woken?.();
+    });
+    t.after(() => watches.close());
+
+    // Pre-create the event log so appending a late note ID does not change base's directory mtime.
+    const eventsPath = path.join(base, OVERSEER_NOTE_EVENTS);
+    fs.writeFileSync(eventsPath, "");
+
+    const initial = watches.scan(receipts, base, owner);
+    assert.equal(initial.watchPaths.has(path.join(recentDir, "overseer-notes.json")), true);
+    assert.equal(initial.watchPaths.has(path.join(oldDir, "overseer-notes.json")), false);
+    assert.equal(watches.lateNoteExpiry, now + LATE_OVERSEER_NOTE_WINDOW_MS);
+    watches.update(base, initial.watchPaths);
+    const baseMtimeBefore = fs.statSync(base).mtimeMs;
+
+    // A cross-process note written for a long-settled run triggers the base event log hint.
+    const wakePromise = new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        woken = undefined;
+        reject(new Error("timed out waiting for note event watcher wake"));
+      }, 2000);
+      timer.unref();
+      woken = () => {
+        clearTimeout(timer);
+        woken = undefined;
+        resolve();
+      };
+    });
+    write(path.join(oldDir, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-ancient",
+          runId: oldId,
+          owner,
+          at: now + 1000,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/old.ts",
+              excerpt: "const old = 1;",
+              why: "Arrived after 5 minutes.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    fs.appendFileSync(eventsPath, `${JSON.stringify(oldId)}\n`);
+    await wakePromise;
+    assert.equal(fs.statSync(base).mtimeMs, baseMtimeBefore);
+    const afterHint = watches.scan(receipts, base, owner);
+    assert.ok(
+      afterHint.notices.some((notice) => notice.id === "note:note-ancient"),
+      "cross-process note event log must surface late notes for long-settled runs",
+    );
+
+    // CompletionCoordinator retires expired late-note watchers on idle recovery ticks.
+    const coordBase = fs.mkdtempSync(path.join(tmpdir(), "scan-coord-retire-"));
+    t.after(() => fs.rmSync(coordBase, { recursive: true, force: true }));
+    const native = await createNativeSessionFixture({ cwd: coordBase, agentDir: coordBase });
+    t.after(native.dispose);
+    const coordinator = new CompletionCoordinator(
+      native.pi,
+      new BackgroundReporter(() => undefined),
+      () => Promise.reject(new Error("observer unused")),
+    );
+    t.after(() => coordinator.close());
+    t.mock.timers.enable({ apis: ["Date", "setInterval"] });
+    const startNow = Date.now();
+    t.mock.timers.setTime(startNow);
+    const expiredId = "settled-expiring";
+    const expiredDir = path.join(coordBase, expiredId);
+    write(path.join(expiredDir, "launch.json"), {
+      ...usageLaunch(path.join(expiredDir, "child.jsonl")),
+      id: expiredId,
+      rootId: expiredId,
+      owner: native.session.sessionId,
+      prompt: "expiring",
+    });
+    write(path.join(expiredDir, "result.json"), {
+      id: expiredId,
+      owner: native.session.sessionId,
+      status: "completed",
+      endedAt: startNow,
+    });
+    coordinator.start({
+      base: coordBase,
+      agentDir: coordBase,
+      host: undefined,
+      owner: native.session.sessionId,
+      context: {
+        ...native.context,
+        mode: "print",
+        isIdle: () => true,
+        hasPendingMessages: () => false,
+      },
+    });
+    coordinator.scan();
+    const initialInputs: unknown = Reflect.get(coordinator, "inputs");
+    assert.ok(initialInputs instanceof Set);
+    assert.equal(initialInputs.has(path.join(expiredDir, "overseer-notes.json")), true);
+    t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
+    t.mock.timers.tick(5000);
+    await new Promise<void>((resolve) => {
+      setImmediate(resolve);
+    });
+    const remaining: unknown = Reflect.get(coordinator, "inputs");
+    assert.ok(remaining instanceof Set);
+    assert.equal(
+      remaining.size,
+      0,
+      `expired late-note watchers must retire on idle ticks; got ${JSON.stringify([...remaining])}`,
+    );
+
+    // A dropped fs.watch event appending to .overseer-note-events.jsonl after noteExpiry elapses
+    // is still recovered by the coordinator's recovery probe without directory mtime changing.
+    const dropBase = fs.mkdtempSync(path.join(tmpdir(), "scan-coord-drop-"));
+    t.after(() => fs.rmSync(dropBase, { recursive: true, force: true }));
+    const dropEvents = path.join(dropBase, OVERSEER_NOTE_EVENTS);
+    fs.writeFileSync(dropEvents, "");
+    const dropId = "settled-dropped-watch";
+    const dropDir = path.join(dropBase, dropId);
+    write(path.join(dropDir, "launch.json"), {
+      ...usageLaunch(path.join(dropDir, "child.jsonl")),
+      id: dropId,
+      rootId: dropId,
+      owner: native.session.sessionId,
+      prompt: "dropped",
+    });
+    write(path.join(dropDir, "result.json"), {
+      id: dropId,
+      owner: native.session.sessionId,
+      status: "completed",
+      endedAt: startNow,
+    });
+    const delivered: string[] = [];
+    const dropCoord = new CompletionCoordinator(
+      native.pi,
+      new BackgroundReporter(() => undefined),
+      () => Promise.reject(new Error("observer unused")),
+    );
+    t.after(() => dropCoord.close());
+    const watchMock = t.mock.method(fs, "watch", () => {
+      return {
+        on() {
+          return this;
+        },
+        close() {
+          return;
+        },
+      };
+    });
+    syncBuiltinESMExports();
+    try {
+      dropCoord.start({
+        base: dropBase,
+        agentDir: dropBase,
+        host: undefined,
+        owner: native.session.sessionId,
+        context: {
+          ...native.context,
+          mode: "print",
+          isIdle: () => true,
+          hasPendingMessages: () => false,
+        },
+      });
+      const sendSpy = t.mock.method(native.pi, "sendMessage", (message: { content?: unknown }) => {
+        delivered.push(typeof message.content === "string" ? message.content : "");
+      });
+      try {
+        dropCoord.scan();
+        t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
+        t.mock.timers.tick(5000);
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+        const afterExpireInputs: unknown = Reflect.get(dropCoord, "inputs");
+        assert.ok(afterExpireInputs instanceof Set && afterExpireInputs.size === 0);
+        const dropBaseMtime = fs.statSync(dropBase).mtimeMs;
+        write(path.join(dropDir, "overseer-notes.json"), {
+          version: 1,
+          notes: [
+            {
+              id: "note-post-expiry",
+              runId: dropId,
+              owner: native.session.sessionId,
+              at: startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 2000,
+              model: "test/model",
+              findings: [
+                {
+                  kind: "bug",
+                  file: "src/drop.ts",
+                  excerpt: "const dropped = 1;",
+                  why: "Late note appended with dropped watch.",
+                  blocking: false,
+                },
+              ],
+            },
+          ],
+        });
+        fs.appendFileSync(dropEvents, `${JSON.stringify(dropId)}\n`);
+        assert.equal(fs.statSync(dropBase).mtimeMs, dropBaseMtime);
+        t.mock.timers.tick(5000);
+        await new Promise<void>((resolve) => {
+          setImmediate(resolve);
+        });
+        assert.ok(
+          delivered.some((body) => body.includes("Late note appended with dropped watch.")),
+          `recovery probe must detect post-expiry .overseer-note-events.jsonl append; delivered=${JSON.stringify(delivered)}`,
+        );
+      } finally {
+        sendSpy.mock.restore();
+      }
+    } finally {
+      watchMock.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    // Same-size replacement of .overseer-note-events.jsonl invalidates CompletionWatches.
+    const sameSizeBase = fs.mkdtempSync(path.join(tmpdir(), "scan-same-size-"));
+    t.after(() => fs.rmSync(sameSizeBase, { recursive: true, force: true }));
+    const sameSizeId = "run-a";
+    const sameSizeDir = path.join(sameSizeBase, sameSizeId);
+    write(path.join(sameSizeDir, "launch.json"), {
+      ...usageLaunch(path.join(sameSizeDir, "child.jsonl")),
+      id: sameSizeId,
+      rootId: sameSizeId,
+      owner,
+      prompt: "same-size",
+    });
+    write(path.join(sameSizeDir, "result.json"), {
+      id: sameSizeId,
+      owner,
+      status: "completed",
+      endedAt: startNow - 10 * 60_000,
+    });
+    const sameSizeEvents = path.join(sameSizeBase, OVERSEER_NOTE_EVENTS);
+    fs.writeFileSync(sameSizeEvents, `${JSON.stringify("other")}\n`);
+    const sameSizeWatches = new CompletionWatches(
+      new BackgroundReporter(() => undefined),
+      () => undefined,
+    );
+    t.after(() => sameSizeWatches.close());
+    const sameSizeReceipts = {
+      where: "file" as const,
+      completions: () => new Map([[sameSizeId, "receipt-run-a"]]),
+      escalations: () => new Set<string>(),
+      notes: () => new Set<string>(),
+    };
+    assert.equal(sameSizeWatches.scan(sameSizeReceipts, sameSizeBase, owner).notices.length, 0);
+    const sameSizeBaseStampBefore = fileStamp(sameSizeBase);
+    const sameSizeEventsStatBefore = fs.statSync(sameSizeEvents, { bigint: true });
+    const sameSizeEventsStampBefore = fileStamp(sameSizeEvents);
+    write(path.join(sameSizeDir, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-same-size",
+          runId: sameSizeId,
+          owner,
+          at: startNow,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/same.ts",
+              excerpt: "const same = 1;",
+              why: "Same-size rewrite.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    // Overwrite in place with the same byte length so base's directory stamp never changes.
+    fs.writeFileSync(sameSizeEvents, `${JSON.stringify(sameSizeId)}\n`);
+    if (fileStamp(sameSizeEvents) === sameSizeEventsStampBefore) {
+      const bumped = new Date(Number(sameSizeEventsStatBefore.mtimeMs) + 1000);
+      fs.utimesSync(sameSizeEvents, bumped, bumped);
+    }
+    const sameSizeEventsStatAfter = fs.statSync(sameSizeEvents, { bigint: true });
+    assert.equal(sameSizeEventsStatAfter.ino, sameSizeEventsStatBefore.ino);
+    assert.equal(sameSizeEventsStatAfter.size, sameSizeEventsStatBefore.size);
+    assert.notEqual(fileStamp(sameSizeEvents), sameSizeEventsStampBefore);
+    assert.equal(fileStamp(sameSizeBase), sameSizeBaseStampBefore);
+    const afterSameSize = sameSizeWatches.scan(sameSizeReceipts, sameSizeBase, owner);
+    assert.ok(
+      afterSameSize.notices.some((notice) => notice.id === "note:note-same-size"),
+      "same-size in-place rewrite of .overseer-note-events.jsonl must revalidate",
+    );
+
+    // Baseline scan leaves an incomplete trailing line unread until its terminating newline arrives.
+    const partialBase = fs.mkdtempSync(path.join(tmpdir(), "scan-partial-line-"));
+    t.after(() => fs.rmSync(partialBase, { recursive: true, force: true }));
+    const partialId = "run-partial";
+    const partialDir = path.join(partialBase, partialId);
+    write(path.join(partialDir, "launch.json"), {
+      ...usageLaunch(path.join(partialDir, "child.jsonl")),
+      id: partialId,
+      rootId: partialId,
+      owner,
+      prompt: "partial",
+    });
+    write(path.join(partialDir, "result.json"), {
+      id: partialId,
+      owner,
+      status: "completed",
+      endedAt: startNow - 10 * 60_000,
+    });
+    const partialEvents = path.join(partialBase, OVERSEER_NOTE_EVENTS);
+    fs.writeFileSync(partialEvents, JSON.stringify(partialId));
+    const partialWatches = new CompletionWatches(
+      new BackgroundReporter(() => undefined),
+      () => undefined,
+    );
+    t.after(() => partialWatches.close());
+    const partialReceipts = {
+      where: "file" as const,
+      completions: () => new Map([[partialId, "receipt-run-partial"]]),
+      escalations: () => new Set<string>(),
+      notes: () => new Set<string>(),
+    };
+    assert.equal(partialWatches.scan(partialReceipts, partialBase, owner).notices.length, 0);
+    write(path.join(partialDir, "overseer-notes.json"), {
+      version: 1,
+      notes: [
+        {
+          id: "note-partial",
+          runId: partialId,
+          owner,
+          at: startNow,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/partial.ts",
+              excerpt: "const partial = 1;",
+              why: "Completed trailing line after baseline.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    fs.appendFileSync(partialEvents, "\n");
+    const afterPartial = partialWatches.scan(partialReceipts, partialBase, owner);
+    assert.ok(
+      afterPartial.notices.some((notice) => notice.id === "note:note-partial"),
+      "baseline scan must not skip an incomplete trailing line in .overseer-note-events.jsonl",
+    );
   },
 );

@@ -4,6 +4,14 @@ import { errorMessage } from "../shared/unknown.ts";
 import { actorKey } from "./actor-spawn.ts";
 import type { WaveBudget } from "./completion-budget.ts";
 import { notifications, type ActorObservation } from "./notifications.ts";
+import {
+  drainNoteEvents,
+  noteEventsBaseline,
+  noteEventsInfo,
+  OVERSEER_NOTE_EVENTS,
+  stamp,
+  type NoteEventsInfo,
+} from "./notification-scan-cache.ts";
 import { observeAlive, type ActorIdentity } from "./process.ts";
 import type { Launch } from "./contracts.ts";
 import { runDirectory } from "./storage.ts";
@@ -29,6 +37,15 @@ export function observerInputs(base: string, active: readonly Launch[]): Readonl
 export class CompletionWatches {
   private readonly watches = new Map<string, DirectoryWatch>();
   private files: ReadonlySet<string> = new Set();
+  private baseDir = "";
+  private revalidateAll = true;
+  private readonly dirtyRunIds = new Set<string>();
+  private noteEventsOffset = 0;
+  private noteEventsIdentity = "";
+  private noteEventsStamp = "";
+  private hasRuns = false;
+  private baseStamp = "";
+  private noteExpiry: number | undefined;
   private remoteActors: readonly ActorIdentity[] = [];
   private checking: readonly ActorIdentity[] | undefined;
   private observedActors = new Map<string, ActorObservation>();
@@ -39,20 +56,141 @@ export class CompletionWatches {
     this.wake = wake;
   }
 
+  get lateNoteExpiry(): number | undefined {
+    return this.noteExpiry;
+  }
+
+  get observesLateNotes(): boolean {
+    return this.hasRuns;
+  }
+
+  invalidate(runId?: string): void {
+    if (runId === undefined) {
+      this.revalidateAll = true;
+    } else {
+      this.dirtyRunIds.add(runId);
+    }
+  }
+
+  private noteEventsInvalidated(drained: ReturnType<typeof drainNoteEvents>): drained is undefined {
+    if (drained === undefined) {
+      return true;
+    }
+    if (this.noteEventsIdentity !== "" && drained.identity !== this.noteEventsIdentity) {
+      return true;
+    }
+    return (
+      drained.offset === this.noteEventsOffset &&
+      drained.size === this.noteEventsOffset &&
+      this.noteEventsStamp !== "" &&
+      drained.stamp !== this.noteEventsStamp
+    );
+  }
+
+  private handleNoteEventsChange(directory: string): boolean {
+    const drained = drainNoteEvents(directory, this.noteEventsOffset);
+    if (this.noteEventsInvalidated(drained)) {
+      this.revalidateAll = true;
+      return true;
+    }
+    if (drained.offset > this.noteEventsOffset) {
+      this.noteEventsOffset = drained.offset;
+      this.noteEventsIdentity = drained.identity;
+      this.noteEventsStamp = drained.stamp;
+      for (const runId of drained.runIds) {
+        this.dirtyRunIds.add(runId);
+      }
+      return drained.runIds.length > 0;
+    }
+    return false;
+  }
+
+  private noteEventsChanged(currentEvents: NoteEventsInfo | undefined): boolean {
+    if (currentEvents === undefined) {
+      return true;
+    }
+    if (this.noteEventsIdentity !== "" && currentEvents.identity !== this.noteEventsIdentity) {
+      return true;
+    }
+    if (currentEvents.size < this.noteEventsOffset) {
+      return true;
+    }
+    return (
+      currentEvents.size === this.noteEventsOffset &&
+      this.noteEventsStamp !== "" &&
+      currentEvents.stamp !== this.noteEventsStamp
+    );
+  }
+
+  private syncNoteEvents(
+    base: string,
+    currentBaseStamp: string,
+    currentEvents: NoteEventsInfo | undefined,
+  ) {
+    if (this.revalidateAll) {
+      return;
+    }
+    if (currentEvents === undefined || this.noteEventsChanged(currentEvents)) {
+      this.revalidateAll = true;
+      return;
+    }
+    if (currentEvents.size > this.noteEventsOffset) {
+      this.consumeNoteEvents(base);
+    }
+    if (this.baseStamp !== "" && currentBaseStamp !== this.baseStamp) {
+      this.revalidateAll = true;
+    }
+  }
+
+  private consumeNoteEvents(base: string): void {
+    const drained = drainNoteEvents(base, this.noteEventsOffset);
+    if (
+      drained === undefined ||
+      (this.noteEventsIdentity !== "" && drained.identity !== this.noteEventsIdentity)
+    ) {
+      this.revalidateAll = true;
+      return;
+    }
+    if (drained.offset > this.noteEventsOffset) {
+      this.noteEventsOffset = drained.offset;
+      this.noteEventsIdentity = drained.identity;
+      this.noteEventsStamp = drained.stamp;
+      for (const runId of drained.runIds) {
+        this.dirtyRunIds.add(runId);
+      }
+    }
+  }
+
   scan(
     source: Parameters<typeof notifications>[0],
     base: string,
     owner: string,
     budget?: WaveBudget,
   ): ReturnType<typeof notifications> {
+    this.baseDir = base;
+    const currentBaseStamp = stamp(base) ?? "";
+    const currentEvents = noteEventsInfo(base);
+    this.syncNoteEvents(base, currentBaseStamp, currentEvents);
+    const eventsBefore = this.revalidateAll ? noteEventsBaseline(base) : undefined;
     const result = notifications(source, base, owner, {
       observedActors: this.observedActors,
       waveBudget: budget,
+      dirtyRunIds: this.revalidateAll ? undefined : this.dirtyRunIds,
     });
     if (result.outcome.kind === "complete") {
       // A missing result still needs its proof on the next scan. A real result,
       // successor, or removed claim no longer does.
       this.observedActors = result.retainedActors;
+      this.noteExpiry = result.lateNoteExpiry;
+      this.baseStamp = currentBaseStamp;
+      this.hasRuns = result.outcome.completedIds.size > 0 || result.outcome.unfinished.length > 0;
+      if (eventsBefore !== undefined) {
+        this.noteEventsOffset = eventsBefore.offset;
+        this.noteEventsIdentity = eventsBefore.identity;
+        this.noteEventsStamp = eventsBefore.stamp;
+      }
+      this.revalidateAll = false;
+      this.dirtyRunIds.clear();
     }
     this.remoteActors = result.remoteActors;
     if (this.remoteActors.some((claim) => !this.observedActors.has(actorKey(claim)))) {
@@ -94,6 +232,7 @@ export class CompletionWatches {
   }
 
   update(base: string, files: ReadonlySet<string>): "poll" | "rescan" | "hints" {
+    this.baseDir = base;
     this.files = files;
     const directories = new Set([base, ...[...files].map((file) => path.dirname(file))]);
     for (const [directory, watch] of this.watches) {
@@ -108,6 +247,7 @@ export class CompletionWatches {
       this.ensure(directory, directory === base),
     ]);
     if (states.some(([, state]) => state === "unwatched")) {
+      this.revalidateAll = true;
       return "poll";
     }
     return states.some(([, state]) => state === "armed") ? "rescan" : "hints";
@@ -118,8 +258,22 @@ export class CompletionWatches {
     if (watch === undefined) {
       watch = new DirectoryWatch(
         directory,
-        (file) => every || file === null || this.files.has(path.join(directory, file)),
-        this.wake,
+        (file) => {
+          if (!every) {
+            return file === null || this.files.has(path.join(directory, file));
+          }
+          if (file === OVERSEER_NOTE_EVENTS) {
+            return this.handleNoteEventsChange(directory);
+          }
+          this.revalidateAll = true;
+          return true;
+        },
+        () => {
+          if (!every && path.dirname(directory) === this.baseDir) {
+            this.dirtyRunIds.add(path.basename(directory));
+          }
+          this.wake();
+        },
       );
       this.watches.set(directory, watch);
     }
@@ -145,5 +299,14 @@ export class CompletionWatches {
     }
     this.watches.clear();
     this.files = new Set();
+    this.baseDir = "";
+    this.revalidateAll = true;
+    this.dirtyRunIds.clear();
+    this.noteEventsOffset = 0;
+    this.noteEventsIdentity = "";
+    this.noteEventsStamp = "";
+    this.hasRuns = false;
+    this.baseStamp = "";
+    this.noteExpiry = undefined;
   }
 }
