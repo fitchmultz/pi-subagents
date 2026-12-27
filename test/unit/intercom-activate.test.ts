@@ -116,8 +116,11 @@ function fixture(t: TestContext) {
     esac`,
     );
     Object.assign(env, { OLD: oldPackage, FAIL_NEW: "", PRINT_ERROR: "" });
-    command("ps", 'echo "1 $ARGV_REF"');
-    command("lsof", 'echo "n$OPEN_REF"');
+    command("ps", 'echo "$TEST_PID $ARGV_REF"');
+    command(
+      "lsof",
+      'if [ -n "${CONCURRENT_PRUNE:-}" ]; then /bin/rmdir "$CONCURRENT_PRUNE"; fi\necho "n$OPEN_REF"',
+    );
     return { bytes, args };
   }
   function stubBroker(output: string) {
@@ -527,6 +530,33 @@ nodeTest("staging rejects external symlinks before publication or chmod", mac, a
   assert.deepEqual(fs.readdirSync(f.releases), ["git-old"]);
   assert.equal(fs.statSync(outside).mode & 0o777, 0o750);
   assert.equal(f.calls(), "");
+});
+
+nodeTest("pruning removes abandoned stages without touching active publishers", mac, async (t) => {
+  const f = fixture(t);
+  f.agent();
+  const orphan = join(f.releases, ".stage-AbCdEf");
+  const crashed = join(f.releases, `.stage-${process.pid + 1}-AbCdEf`);
+  const active = join(f.releases, `.stage-${process.pid}-AbCdEf`);
+  const recent = join(f.releases, ".stage-XyZ123");
+  const referenced = join(f.releases, ".stage-inUse1");
+  const concurrent = join(f.releases, ".stage-alsoOld");
+  for (const stage of [orphan, crashed, active, recent, referenced, concurrent]) {
+    fs.mkdirSync(stage, { mode: 0o500 });
+    if (stage !== recent && stage !== crashed) {
+      fs.utimesSync(stage, 1, 1);
+    }
+  }
+  f.env.ARGV_REF = "";
+  f.env.OPEN_REF = join(referenced, "package.json");
+  f.env.CONCURRENT_PRUNE = concurrent;
+  assert.equal((await f.run(0, "--json")).bridge.pruned, 2);
+  assert.equal(fs.existsSync(orphan), false);
+  assert.equal(fs.existsSync(crashed), false);
+  assert.equal(fs.existsSync(concurrent), false);
+  for (const stage of [active, recent, referenced]) {
+    assert.equal(fs.existsSync(stage), true);
+  }
 });
 
 nodeTest(

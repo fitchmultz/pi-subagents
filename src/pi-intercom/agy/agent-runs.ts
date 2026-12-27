@@ -1,11 +1,6 @@
-import {
-  ExternalAgentOwner,
-  type ExternalNoticeCallbacks,
-  type ExternalNoticeDeliverer,
-} from "../harness/agent-runs.ts";
+import { ExternalAgentOwner, type ExternalNoticeDeliverer } from "../harness/agent-runs.ts";
 import { conversationIdFromAgyPeerId } from "./paths.ts";
 
-export type AgyNoticeCallbacks = ExternalNoticeCallbacks;
 export type AgyNoticeDeliverer = ExternalNoticeDeliverer;
 
 export class AgyAgentOwner extends ExternalAgentOwner {

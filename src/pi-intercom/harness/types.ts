@@ -41,10 +41,6 @@ export interface WakeDeliveryResult {
   readonly reason?: string | undefined;
 }
 
-export function isHarnessKind(value: unknown): value is HarnessKind {
-  return value === "agy" || value === "claude" || value === "codex";
-}
-
 declare const externalSessionId: unique symbol;
 type ExternalSessionId = string & { readonly [externalSessionId]: true };
 

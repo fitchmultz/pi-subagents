@@ -90,6 +90,10 @@ function forkRunner(cwd: string, env: NodeJS.ProcessEnv, args: string[] = []): C
   });
 }
 
+function canAssign(child: ChildProcess): boolean {
+  return child.connected && child.exitCode === null && child.signalCode === null;
+}
+
 interface Standby {
   readonly child: ChildProcess;
   readonly env: NodeJS.ProcessEnv;
@@ -98,7 +102,7 @@ interface Standby {
   readonly ready: Promise<void>;
   readonly discard: () => void;
   readonly release: () => void;
-  state: "warming" | "ready" | "assigned" | "discarded";
+  state: "warming" | "ready" | "assigning" | "assigned" | "discarded";
 }
 
 // A CLI upgrade can replace Node or repoint an installed SDK while Pi stays open.
@@ -235,26 +239,43 @@ export class RunnerStandby {
     using _abort = addAbortListener(signal, slot.discard);
     await slot.ready;
     signal.throwIfAborted();
+    if (slot.state !== "ready") {
+      recordPhase("runnerWait", start, false);
+      return;
+    }
     const {
       PI_CODING_AGENT_DIR: agentDir,
       PI_INTERCOM_PARENT_SESSION_ID: owner,
       PI_INTERCOM_ROOT_SESSION_ID: root,
       ...runtime
     } = env;
-    if (
-      slot.state !== "ready" ||
-      !child.connected ||
-      child.exitCode !== null ||
-      child.signalCode !== null ||
-      !this.matches(slot, runtime)
-    ) {
+    if (!canAssign(child) || !this.matches(slot, runtime)) {
+      slot.discard();
+      recordPhase("runnerWait", start, false);
+      return;
+    }
+    slot.state = "assigning";
+    try {
+      await new Promise<void>((resolve, reject) => {
+        child.send({ cwd, agentDir, owner, root }, (error) => {
+          if (error) {
+            reject(error);
+          } else {
+            resolve();
+          }
+        });
+      });
+    } catch {
+      slot.discard();
+    }
+    signal.throwIfAborted();
+    if (this.find(id) !== slot || !canAssign(child)) {
       slot.discard();
       recordPhase("runnerWait", start, false);
       return;
     }
     slot.state = "assigned";
     slot.release();
-    child.send({ cwd, agentDir, owner, root });
     recordPhase("runnerWait", start, true);
     return child;
   }

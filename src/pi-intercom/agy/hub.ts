@@ -10,12 +10,12 @@ import {
   writeHookResponse,
   writeJsonLineAndEnd,
 } from "../harness/daemon-protocol.ts";
+import { closeControlServer, listenControlServer } from "../harness/paths.ts";
 import { isRecord, isUnknownArray } from "../validation.ts";
 import { inspectConversationLineage } from "./delivery.ts";
 import {
   agyWakeDir,
   captureEndpointIdentity,
-  isOwnedEndpointCurrent,
   isValidConversationId,
   prepareAgyControlSocketPath,
   preparePrivateDir,
@@ -119,6 +119,9 @@ export class AgyBridgeHub {
   private readonly lsPid: number;
   private readonly config: IntercomConfig;
   private readonly peers = new Map<string, AgyPeer>();
+  private readonly activeSockets = new Set<net.Socket>();
+  private readonly closingPeers = new Set<Promise<void>>();
+  private closePromise?: Promise<void>;
   private readonly subagentIds = new Set<string>();
   private readonly ownedIndexFiles = new Map<string, OwnedEndpoint>();
   private activeMainId: string | null = null;
@@ -127,7 +130,7 @@ export class AgyBridgeHub {
   private socketPath: string | null = null;
   private reclaimTimer: NodeJS.Timeout | null = null;
   private reclaimWatcher: fs.FSWatcher | null = null;
-  private reclaiming = false;
+  private binding: Promise<string | null> | null = null;
   private reclaimPending = false;
   private closed = false;
 
@@ -168,14 +171,12 @@ export class AgyBridgeHub {
   }
 
   private attemptControlReclaim(): void {
-    if (this.closed || this.server !== null || this.reclaiming) {
+    if (this.closed || this.server !== null || this.binding !== null) {
       return;
     }
-    this.reclaiming = true;
     void this.tryBindControlSocket()
       .catch(() => null)
       .finally(() => {
-        this.reclaiming = false;
         if (this.reclaimPending) {
           this.reclaimPending = false;
           this.attemptControlReclaim();
@@ -206,7 +207,7 @@ export class AgyBridgeHub {
       try {
         const watcher = fs.watch(dirname(targetPath), { persistent: false }, (_event, filename) => {
           if (this.reclaimWatcher === watcher && (filename === null || filename === targetName)) {
-            this.reclaimPending ||= this.reclaiming;
+            this.reclaimPending ||= this.binding !== null;
             this.attemptControlReclaim();
           }
         });
@@ -224,51 +225,43 @@ export class AgyBridgeHub {
     this.scheduleReclaimFallback();
   }
 
-  private isClosed(): boolean {
-    return this.closed;
+  private tryBindControlSocket(): Promise<string | null> {
+    if (this.closed || this.server !== null) {
+      return Promise.resolve(this.socketPath);
+    }
+    this.binding ??= this.bindControlSocket().finally(() => {
+      this.binding = null;
+    });
+    return this.binding;
   }
 
-  private async tryBindControlSocket(): Promise<string | null> {
-    if (this.isClosed() || this.server !== null) {
-      return this.socketPath;
-    }
+  private async bindControlSocket(): Promise<string | null> {
     const socketPath = prepareAgyControlSocketPath(this.lsPid);
     const existing = captureEndpointIdentity(socketPath);
     if (existing) {
-      if (await isControlSocketLive(socketPath)) {
+      if ((await isControlSocketLive(socketPath)) || this.closed) {
         return null;
       }
       removeOwnedEndpoint(existing);
     }
     const server = net.createServer((socket) => this.handleControlConnection(socket));
+    let owned: OwnedEndpoint;
     try {
-      await new Promise<void>((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(socketPath, () => {
-          try {
-            fs.chmodSync(socketPath, 0o600);
-            resolve();
-          } catch (error) {
-            reject(error);
-          }
-        });
-      });
+      owned = await listenControlServer(server, socketPath);
     } catch (error) {
-      server.close();
+      await server[Symbol.asyncDispose]();
       if (await isControlSocketLive(socketPath)) {
         return null;
       }
       throw error;
     }
-    if (this.isClosed()) {
-      const owned = captureEndpointIdentity(socketPath);
-      removeOwnedEndpoint(owned);
-      server.close();
+    if (this.closed) {
+      await closeControlServer(server, owned, this.activeSockets);
       return null;
     }
     this.stopControlReclaim();
     this.server = server;
-    this.ownedSocket = captureEndpointIdentity(socketPath) ?? null;
+    this.ownedSocket = owned;
     this.socketPath = socketPath;
     for (const conversationId of this.peers.keys()) {
       this.publishIndex(conversationId);
@@ -277,11 +270,19 @@ export class AgyBridgeHub {
   }
 
   private handleControlConnection(socket: net.Socket): void {
+    if (this.closed) {
+      socket.destroy();
+      return;
+    }
+    this.activeSockets.add(socket);
+    socket.once("close", () => {
+      this.activeSockets.delete(socket);
+    });
     let buffer = "";
     let handled = false;
     socket.setEncoding("utf8");
     socket.on("data", (chunk: string) => {
-      if (handled) {
+      if (handled || this.closed) {
         return;
       }
       buffer += chunk;
@@ -382,11 +383,21 @@ export class AgyBridgeHub {
     if (this.activeMainId === conversationId) {
       this.activeMainId = null;
     }
-    removeOwnedEndpoint(this.ownedIndexFiles.get(conversationId));
+    try {
+      removeOwnedEndpoint(this.ownedIndexFiles.get(conversationId));
+    } catch {
+      // Best-effort title index cleanup must not interrupt peer shutdown.
+    }
     this.ownedIndexFiles.delete(conversationId);
-    void existing.close().catch(() => {
-      // Ignore cleanup errors for retired peers.
-    });
+    const closing = existing
+      .close()
+      .catch(() => {
+        // Ignore cleanup errors for retired peers.
+      })
+      .finally(() => {
+        this.closingPeers.delete(closing);
+      });
+    this.closingPeers.add(closing);
   }
 
   private publishIndex(conversationId: string): void {
@@ -446,7 +457,11 @@ export class AgyBridgeHub {
   private async handleHookRequest(socket: net.Socket, payload: AgyHookInput): Promise<void> {
     const convId = payload.conversationId;
     const isPreTool = payload.hookEventName === "PreToolUse";
-    if (!isValidConversationId(convId) || (await this.isSubagentConversation(convId))) {
+    if (
+      !isValidConversationId(convId) ||
+      (await this.isSubagentConversation(convId)) ||
+      this.closed
+    ) {
       writeJsonLineAndEnd(socket, isPreTool ? { decision: "allow" } : {});
       return;
     }
@@ -494,6 +509,9 @@ export class AgyBridgeHub {
     toolName: string,
     context: AgyToolCallContext,
   ): AgyPeer | ToolResultLike {
+    if (this.closed) {
+      return toolError("The Antigravity hub is shutting down.");
+    }
     if (
       isValidConversationId(context.conversationId) &&
       isValidConversationId(context.rootConversationId) &&
@@ -549,36 +567,21 @@ export class AgyBridgeHub {
     return await resolved.executeAgentRuns(params, signal);
   }
 
-  async close(): Promise<void> {
-    if (this.closed) {
-      return;
-    }
+  close(): Promise<void> {
+    this.closePromise ??= this.shutdown();
+    return this.closePromise;
+  }
+
+  private async shutdown(): Promise<void> {
     this.closed = true;
     this.stopControlReclaim();
-    const peers = [...this.peers.values()];
-    this.peers.clear();
-    this.activeMainId = null;
-    await Promise.allSettled(peers.map((peer) => peer.close()));
-    const server = this.server;
-    const ownedSocket = this.ownedSocket;
+    const stopped = closeControlServer(this.server, this.ownedSocket, this.activeSockets);
     this.server = null;
     this.ownedSocket = null;
     this.socketPath = null;
-    if (server) {
-      if (isOwnedEndpointCurrent(ownedSocket ?? undefined)) {
-        removeOwnedEndpoint(ownedSocket ?? undefined);
-        await new Promise<void>((resolve) => {
-          server.close(() => resolve());
-        });
-      } else {
-        // Unref instead of server.close(): Node's net.Server.close() unlinks Unix socket paths by name,
-        // which would delete a successor server's socket inode.
-        server.unref();
-      }
+    for (const conversationId of this.peers.keys()) {
+      this.retirePeer(conversationId);
     }
-    for (const endpoint of this.ownedIndexFiles.values()) {
-      removeOwnedEndpoint(endpoint);
-    }
-    this.ownedIndexFiles.clear();
+    await Promise.allSettled([stopped, this.binding, ...this.closingPeers]);
   }
 }

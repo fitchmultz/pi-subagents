@@ -73,7 +73,7 @@ async function connectionRefused(path: string): Promise<boolean> {
   }
 }
 
-async function reapObservationSocket(path: string, cutoff: number): Promise<void> {
+export async function reapRefusedSocket(path: string, cutoff: number): Promise<void> {
   const before = fs.lstatSync(path, { bigint: true });
   if (!before.isSocket() || Number(before.uid) !== process.getuid?.() || before.mtimeMs >= cutoff) {
     return;
@@ -115,7 +115,7 @@ export async function reapStaleObservationSockets(): Promise<void> {
       continue;
     }
     try {
-      await reapObservationSocket(join(directory, name), cutoff);
+      await reapRefusedSocket(join(directory, name), cutoff);
     } catch {
       // Concurrent removal or an unreadable entry must not block the rest of the sweep.
     }

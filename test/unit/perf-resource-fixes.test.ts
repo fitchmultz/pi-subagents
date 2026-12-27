@@ -5,9 +5,11 @@ import { hash } from "node:crypto";
 import { once } from "node:events";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import net, { createConnection } from "node:net";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
+import { setImmediate as nextTurn } from "node:timers/promises";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import { CompletionSchedule } from "../../src/agent/completion-schedule.ts";
@@ -18,8 +20,14 @@ import {
   agyWakeDir,
   agyWakeFilePath,
   pruneStaleAgyFiles,
+  readConversationIndex,
+  writeConversationIndex,
 } from "../../src/pi-intercom/agy/paths.ts";
 import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
+import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
+import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
+import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
+import { ExternalPeer } from "../../src/pi-intercom/harness/peer.ts";
 import { MailboxPool } from "../../src/pi-intercom/bridge-mailbox.ts";
 import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
@@ -45,6 +53,134 @@ async function deadPid(): Promise<number> {
 }
 
 nodeDescribe("performance and resource-utilization fixes", () => {
+  for (const failure of ["error", "exit"]) {
+    nodeIt(`broker ${failure} leaves no startup retry timer`, () => {
+      const probe = execFileSync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `
+        import assert from "node:assert/strict";
+        import { ensureBrokerReady } from "./src/pi-intercom/broker/spawn.ts";
+        await assert.rejects(
+          ${failure === "error" ? 'ensureBrokerReady("./missing-broker", [])' : 'ensureBrokerReady(process.execPath, ["-e", "process.exit(12)"])'},
+          ${failure === "error" ? "/Failed to spawn/" : "/exited before startup with code 12/"}
+        );
+        console.log(process.getActiveResourcesInfo().filter(name => name === "Timeout").length);
+        process.exit(0);
+      `,
+        ],
+        { cwd: REPO_ROOT, encoding: "utf8" },
+      );
+      assert.equal(probe.trim(), "0");
+    });
+  }
+
+  for (const harness of ["agy", "claude"]) {
+    nodeIt(`${harness} concurrent binds publish only one listener`, async (t) => {
+      const hubs = Array.from({ length: 2 }, () =>
+        harness === "agy" ? new AgyBridgeHub(process.pid) : new ExternalHarnessHub(),
+      );
+      t.after(async () => {
+        await Promise.all(hubs.map((hub) => hub.close()));
+      });
+      const results = await Promise.all(hubs.map((hub) => hub.start()));
+      assert.equal(results.filter((socketPath) => socketPath !== null).length, 1);
+    });
+
+    nodeIt(`${harness} shutdown joins an in-flight socket bind`, async (t) => {
+      const hub = harness === "agy" ? new AgyBridgeHub(process.pid) : new ExternalHarnessHub();
+      const create = t.mock.method(net, "createServer");
+      const started = hub.start();
+      const listener = create.mock.calls[0]?.result;
+      assert.equal(listener?.listening, true);
+      await hub.close();
+      assert.equal(listener.listening, false);
+      assert.equal(await started, null);
+    });
+
+    nodeIt(`${harness} closes the listener without unlinking its successor`, async (t) => {
+      const hub = harness === "agy" ? new AgyBridgeHub(process.pid) : new ExternalHarnessHub();
+      const create = t.mock.method(net, "createServer");
+      t.after(() => hub.close());
+      const socketPath = await hub.start();
+      assert.ok(socketPath !== null);
+      const listener = create.mock.calls[0]?.result;
+      assert.equal(listener?.listening, true);
+      fs.unlinkSync(socketPath);
+      await using successor = net.createServer((socket) => {
+        socket.once("data", () => socket.end("successor\n"));
+      });
+      successor.listen(socketPath);
+      await once(successor, "listening");
+      await hub.close();
+      assert.equal(listener.listening, false);
+      assert.equal((await readLineFromSocket(socketPath, "ping", 2000)).line, "successor");
+    });
+
+    nodeIt(`${harness} shutdown stops admission and joins active and retired peers`, async (t) => {
+      const hub = harness === "agy" ? new AgyBridgeHub(process.pid) : new ExternalHarnessHub();
+      const retired = Promise.withResolvers<undefined>();
+      const current = Promise.withResolvers<undefined>();
+      const start = t.mock.method(ExternalPeer.prototype, "start", () => undefined);
+      const close = t.mock.method(ExternalPeer.prototype, "close", () => retired.promise);
+      const socketPath = await hub.start();
+      assert.ok(socketPath !== null);
+      const idle = createConnection(socketPath);
+      t.after(async () => {
+        idle.destroy();
+        retired.resolve(undefined);
+        current.resolve(undefined);
+        await hub.close();
+      });
+      await once(idle, "connect");
+      idle.write('{"type":"hook"');
+      const hook = async (id: string, event: string) => {
+        const payload =
+          harness === "agy"
+            ? { conversationId: id, hookEventName: event, fullyIdle: event === "Stop" }
+            : { session_id: id, hook_event_name: event };
+        const response = await readLineFromSocket(
+          socketPath,
+          JSON.stringify({ type: "hook", harness, payload }),
+          2000,
+        );
+        assert.equal(response.line, "{}");
+      };
+      await hook("retired-peer", harness === "agy" ? "Stop" : "SessionEnd");
+      await hook("active-peer", "UserPromptSubmit");
+      assert.equal(close.mock.callCount(), 1);
+      close.mock.mockImplementation(() => current.promise);
+      const closing = hub.close();
+      assert.equal(hub.close(), closing);
+      assert.equal(fs.existsSync(socketPath), false);
+      const result =
+        hub instanceof AgyBridgeHub
+          ? await hub.executeTool({ action: "status" }, { conversationId: "late-peer" }, undefined)
+          : await hub.executeToolDirect({
+              harness: "claude",
+              tool: "intercom",
+              args: { action: "status" },
+              context: { sessionId: "late-peer" },
+            });
+      assert.equal(result.isError, true);
+      assert.equal(start.mock.callCount(), 2);
+      assert.equal(close.mock.callCount(), 2);
+      const settled = t.mock.fn();
+      const done = closing.then(settled);
+      current.resolve(undefined);
+      if (!idle.destroyed) {
+        await once(idle, "close", { signal: AbortSignal.timeout(2000) });
+      }
+      await nextTurn();
+      assert.equal(settled.mock.callCount(), 0);
+      retired.resolve(undefined);
+      await done;
+      assert.equal(hub.close(), closing);
+    });
+  }
+
   nodeIt("MailboxPool shares one SQLite Mailbox per fingerprint and ref-counts close", (t) => {
     const stateDir = makeTempDir(t, "ps-mailbox-pool-");
     fs.chmodSync(stateDir, 0o700);
@@ -502,6 +638,74 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
   );
 
   nodeIt(
+    "a shared agent directory preserves live indexes from another runtime without routing to them",
+    async (t) => {
+      const dead = await deadPid();
+      const root = makeTempDir(t, "ic-");
+      const first = path.join(root, "a");
+      t.mock.property(process, "env", {
+        ...process.env,
+        PI_CODING_AGENT_DIR: path.join(root, "agent"),
+        PI_INTERCOM_RUNTIME_DIR: first,
+      });
+      const live = {
+        socketPath: agyControlSocketPath(process.pid),
+        lsPid: process.pid,
+        mcpPid: process.pid,
+      };
+      const deadLs = { socketPath: agyControlSocketPath(dead), lsPid: dead, mcpPid: process.pid };
+      writeConversationIndex("foreign-live", live);
+      writeConversationIndex("foreign-ls", deadLs);
+      writeConversationIndex("foreign-mcp", { ...live, mcpPid: dead });
+      writeConversationIndex("foreign-dead", { ...deadLs, mcpPid: dead });
+      writeConversationIndex("foreign-invalid", { ...live, mcpPid: -1 });
+
+      process.env.PI_INTERCOM_RUNTIME_DIR = path.join(root, "b");
+      assert.equal(readConversationIndex("foreign-live"), undefined);
+      pruneStaleAgyFiles();
+      assert.equal(fs.existsSync(agyConversationIndexPath("foreign-dead")), false);
+      assert.equal(fs.existsSync(agyConversationIndexPath("foreign-invalid")), false);
+      process.env.PI_INTERCOM_RUNTIME_DIR = first;
+      assert.deepEqual(readConversationIndex("foreign-live"), live);
+      assert.deepEqual(readConversationIndex("foreign-ls"), deadLs);
+      assert.deepEqual(readConversationIndex("foreign-mcp"), { ...live, mcpPid: dead });
+      pruneStaleAgyFiles();
+      assert.equal(readConversationIndex("foreign-ls"), undefined);
+      assert.equal(readConversationIndex("foreign-mcp"), undefined);
+    },
+  );
+
+  nodeIt("conversation indexes require safe PIDs and the language server's own socket", () => {
+    fs.mkdirSync(agyStateDir(), { recursive: true, mode: 0o700 });
+    const id = "invalid-index";
+    const file = agyConversationIndexPath(id);
+    const valid = {
+      lsPid: process.pid,
+      mcpPid: process.pid,
+      socketPath: agyControlSocketPath(process.pid),
+    };
+    fs.writeFileSync(file, JSON.stringify(valid));
+    assert.deepEqual(readConversationIndex(id), valid);
+    fs.writeFileSync(file, "{");
+    assert.equal(readConversationIndex(id), undefined);
+    pruneStaleAgyFiles();
+    assert.equal(fs.existsSync(file), false);
+    for (const invalid of [
+      { socketPath: "/tmp/evil.sock" },
+      { socketPath: agyControlSocketPath(process.pid + 1) },
+      ...[-1, 0, 1.5, Number.MAX_SAFE_INTEGER + 1].flatMap((pid) => [
+        { lsPid: pid },
+        { mcpPid: pid },
+      ]),
+    ]) {
+      fs.writeFileSync(file, JSON.stringify({ ...valid, ...invalid }));
+      assert.equal(readConversationIndex(id), undefined);
+      pruneStaleAgyFiles();
+      assert.equal(fs.existsSync(file), false);
+    }
+  });
+
+  nodeIt(
     "pruneStaleAgyFiles removes dead-PID conv and wake files while keeping live entries",
     async (t) => {
       const expiredPid = await deadPid();
@@ -538,7 +742,11 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
       );
       fs.writeFileSync(
         deadConvPath,
-        JSON.stringify({ socketPath: "/tmp/dead.sock", lsPid: expiredPid, mcpPid: expiredPid }),
+        JSON.stringify({
+          socketPath: agyControlSocketPath(expiredPid),
+          lsPid: expiredPid,
+          mcpPid: expiredPid,
+        }),
         { mode: 0o600 },
       );
       fs.writeFileSync(
@@ -548,7 +756,11 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
       );
       fs.writeFileSync(
         liveConvPath,
-        JSON.stringify({ socketPath: "/tmp/live.sock", lsPid: process.pid, mcpPid: process.pid }),
+        JSON.stringify({
+          socketPath: agyControlSocketPath(process.pid),
+          lsPid: process.pid,
+          mcpPid: process.pid,
+        }),
         { mode: 0o600 },
       );
       fs.writeFileSync(
@@ -589,9 +801,17 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
       fs.writeFileSync(file, "no PID\n", { mode: 0o600 });
     }
     fs.mkdirSync(agyStateDir(), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(liveIndex, JSON.stringify({ lsPid: process.pid, mcpPid: process.pid }), {
-      mode: 0o600,
-    });
+    fs.writeFileSync(
+      liveIndex,
+      JSON.stringify({
+        socketPath: agyControlSocketPath(process.pid),
+        lsPid: process.pid,
+        mcpPid: process.pid,
+      }),
+      {
+        mode: 0o600,
+      },
+    );
     fs.writeFileSync(byPid, `ANTIGRAVITY_LS_PID=${process.pid}\n`, { mode: 0o600 });
     fs.symlinkSync(unrelated, link);
     fs.utimesSync(current, 1, 1);
@@ -620,7 +840,6 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
     assert.ok(socketPath !== null);
 
     const sendHook = async (payload: Record<string, unknown>) => {
-      const { createConnection } = await import("node:net");
       await new Promise<void>((resolve, reject) => {
         const sock = createConnection(socketPath);
         sock.once("error", reject);

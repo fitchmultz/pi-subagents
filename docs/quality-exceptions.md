@@ -1,6 +1,6 @@
 # Quality standard and exceptions
 
-## [Strict Oxlint and Oxfmt v6.0](https://fitchhub.com/standards/oxlint-oxfmt/v6.0.md)
+## [Agentic Engineering Baseline v1.0](https://fitchhub.com/standards/agent-baseline/v1.0.md) and [Strict Oxlint and Oxfmt v6.0](https://fitchhub.com/standards/oxlint-oxfmt/v6.0.md)
 
 Use `npm ci` and the [locked tools](../package-lock.json) on the [supported Node versions](../package.json). The [CI workflow](../.github/workflows/pi-compatibility.yml) partitions `npm run ci` into a static build and checks, then package, unit and integration tests on official Pi and Fitch Pi. The compatibility check requires every selected lane.
 
@@ -8,11 +8,11 @@ Use `npm ci` and the [locked tools](../package-lock.json) on the [supported Node
 - The root [NodeNext project](../tsconfig.json) checks TS and JS. `skipLibCheck` isolates dependency errors (including TS1543 on Pi AI's generated JSON imports). The declaration gate checks handwritten declarations separately without skipping dependencies. The build and client configs only emit; their `noCheck` does not replace the root compiler or the [installed consumer checks](development.md).
 - [Oxfmt](../.oxfmtrc.json) owns supported maintained files. npm owns the lockfile; the [build](../scripts/build.mjs) stages and replaces untracked runtime and declaration outputs. There are no standalone templates.
 
-### Adoption evidence at [4da3513a](https://github.com/fitchmultz/pi-subagents/commit/4da3513a2db09a2d244ff6eb6b16a1d93a4ad99e)
+### Adoption evidence
 
-On macOS arm64, Node 26.15.1 and npm 12.2.3, a frozen install resolved Oxlint 1.98.0, tsrs 7.1.0-rc.5, Oxfmt 0.83.0 and TypeScript 7.1.2. `git ls-files` matched `oxlint --debug=files .` and `tsc --listFilesOnly` on all 349 maintained sources: 196 runtime, 18 scripts, 8 quality tools, 2 hidden CI scripts, 78 suites, 20 support and 27 fixtures. They included 31 JS files and no handwritten declarations. `--showConfig`, `check:quality`, lint, format (including explicit source paths), typecheck, the declaration gate, build and packed official Pi smoke passed.
+The [14c997b7 lockfile](https://github.com/fitchmultz/pi-subagents/blob/14c997b7c723db2cbf6df66aef5b18e82fb8fec4/package-lock.json) resolved Oxlint 1.99.0, tsrs 7.1.0, Oxfmt 0.84.0 and TypeScript 7.1.2 on macOS arm64, Node 26.15.1 and npm 12.2.3. The baseline update explicitly enables `ESNext.Disposable`. `npm run check:quality` verified 397 maintained sources: 222 runtime, 19 scripts, 10 evals, 8 quality tools, 2 hidden CI scripts, 89 suites, 20 support and 27 fixtures. `npm run lint`, `npm run format:check`, `npm run typecheck`, `npm run typecheck:declarations` and `npm run build` passed.
 
-In a disposable copy, a floating call to the public client from hidden JS failed typed lint without `dist`. So did an unawaited context subtest, an unrelated Promise, a discarded `forEach` return and an unused disable. Removing the four type-test directives exposed only the private import, forbidden spawn, missing guard and missing message ID diagnostics. Removing all lint directives exposed exactly the reviewed operations below.
+At [initial adoption](https://github.com/fitchmultz/pi-subagents/commit/4da3513a2db09a2d244ff6eb6b16a1d93a4ad99e), a floating call to the public client from hidden JS failed typed lint without `dist`. So did an unawaited context subtest, an unrelated Promise, a discarded `forEach` return and an unused disable. Removing the four type-test directives exposed only the private import, forbidden spawn, missing guard and missing message ID diagnostics. Removing all lint directives exposed exactly the reviewed operations below.
 
 ## Directive policy
 
@@ -20,11 +20,15 @@ In a disposable copy, a floating call to the public client from hidden JS failed
 
 ## QX-003 Shared native event mutation (`no-param-reassign`)
 
+- **Expiry:** Remove each directive and its policy entry when its assignment disappears or the fixture passes the native execution-cwd tests on both hosts with a returned value instead of that mutation.
+
 `test/fixtures/native-execution-cwd-owner.ts` mutates `event.systemPromptOptions.cwd` (`before_agent_start`), `event.input.path` (`tool_call`), and `request.result` (execution-cwd bus) in place because Pi and the event-bus caller read those exact mutated objects rather than a returned shallow copy.
 
 - **Remaining protection, lost detection, and verification:** Only those three AST assignments are exempted; all other parameter and property mutations remain checked. Native execution-cwd integration tests verify shared-object behavior against the real host, and `quality/directives.ts` rejects moved or copied directives. Revisit if the SDK or directory-owner protocol introduces a returned-value API.
 
 ## QX-004 Selected-runtime and built-artifact dynamic imports (`typescript/no-unsafe-assignment`)
+
+- **Expiry:** Remove a site's directive and policy entry when the computed import disappears or `npm run lint` no longer reports `no-unsafe-assignment` there with the directive removed.
 
 Computed `await import(url)` returns `any` in TypeScript. Static specifiers would resolve the checkout's `devDependencies` and TypeScript source instead of the caller-selected Pi host (`src/agent/host.ts`, `src/agent/observe-layout.ts`, `test/support/native-host.ts`), workflow-pinned CI automation (`.github/scripts/ci-host.mjs`), or packed emitted `dist/` modules (`scripts/package-smoke.mjs`, `test/fixtures/single-agent-*.mjs`).
 
@@ -34,17 +38,23 @@ Computed `await import(url)` returns `any` in TypeScript. Static specifiers woul
 
 ## QX-005 Pre-import home isolation (`import/no-unassigned-import`)
 
+- **Expiry:** Remove each directive with its isolation import. Retire the rule exception when no maintained source side-effect imports `test/support/isolated-home.ts` and direct `node --test` runs still pass with isolated homes.
+
 Tests side-effect import `../support/isolated-home.ts` / `./isolated-home.ts` first so `HOME`, runtime socket directories, and child environment variables are isolated before static production imports evaluate (calling an initializer later can touch the real user home, and dummy exports add noise without changing the side-effect contract).
 
 - **Remaining protection, lost detection, and verification:** Other unassigned imports remain errors; `quality/directives.ts` resolves relative specifiers to require the exact owner `test/support/isolated-home.ts`, and isolated filesystem/process tests plus `test/unit/strict-oxlint-policy.test.ts` verify runtime isolation and wrong-origin rejection. Revisit if a native runner preloader covers direct test execution.
 
 ## QX-006 Fork `working_session_save` event registration (`typescript/no-unsafe-type-assertion`)
 
+- **Expiry:** Remove the cast, directive and policy entry when the registration disappears or `npm run typecheck` accepts direct `pi.on("working_session_save", ...)` registration against the official SDK.
+
 `test/fixtures/single-agent-provider.mjs` casts bound `pi.on` only to register `working_session_save`, which exists on `fitchmultz/pi` (parking) and is absent from official Pi's `ExtensionAPI` event overloads (`pi.events.on` uses a separate bus).
 
 - **Remaining protection, lost detection, and verification:** Only that bound `pi.on` registration is exempted; all other SDK calls remain type-checked. Safety assumes the fork emits `{ signal, boundary, ... }` matching the fixture's compatibility shape while official Pi never emits `working_session_save` and keeps actors resident. Fork native park/orphan/saved-generation tests and official resident-fallback tests verify both hosts. Revisit when official Pi declares `working_session_save` or the fork changes its contract.
 
 ## QX-007 Native SQLite prototype forwarding (`typescript/unbound-method`)
+
+- **Expiry:** Remove the directive and policy entry when the prototype capture disappears or `npm run lint` accepts that capture without the directive.
 
 `test/fixtures/intercom-wake-window.ts` captures `DatabaseSync.prototype.exec` and invokes it exclusively via `nativeExec.call(this, sql)` inside a real instance method to pause exclusive-lock tests after publication without exposing private production `DatabaseSync` handles (`bind(DatabaseSync.prototype)` throws `Illegal invocation`).
 

@@ -1,8 +1,12 @@
+import { randomBytes } from "node:crypto";
+import { once } from "node:events";
 import * as fs from "node:fs";
-import { join } from "node:path";
+import type { Server, Socket } from "node:net";
+import { dirname, join } from "node:path";
 import { arr, compile, int, lit, num, obj, opt, str, union } from "@earendil-works/pi-schema";
 import { hasErrorCode } from "../../shared/unknown.ts";
 import { getPiAgentDir } from "../agent-dir.ts";
+import { reapRefusedSocket } from "../broker/paths.ts";
 import {
   EXTERNAL_HARNESS_KINDS,
   harnessDisplayLabel,
@@ -99,6 +103,49 @@ export function removeOwnedEndpoint(owned: OwnedEndpoint | undefined): void {
     fs.unlinkSync(owned.path);
   } catch {
     // A missing or unreadable endpoint is not ours to remove.
+  }
+}
+
+export async function listenControlServer(server: Server, path: string): Promise<OwnedEndpoint> {
+  // libuv unlinks the bind name on close, even if a successor now owns it.
+  const directory = dirname(path);
+  for (const name of fs.readdirSync(directory)) {
+    if (name.startsWith(".bind-")) {
+      await reapRefusedSocket(join(directory, name), Infinity).catch(() => {
+        // A concurrent publisher can rename its socket during the probe.
+      });
+    }
+  }
+  const candidate = join(directory, `.bind-${randomBytes(3).toString("base64url")}`);
+  server.listen(candidate);
+  await once(server, "listening");
+  fs.chmodSync(candidate, 0o600);
+  const { dev, ino } = fs.lstatSync(candidate, { bigint: true });
+  // rename alone would replace another publisher. Claim the name exclusively
+  // with a link that already serves connections, including on Termux.
+  fs.symlinkSync(candidate, path);
+  const claim = captureEndpointIdentity(path);
+  try {
+    fs.renameSync(candidate, path);
+  } catch (error) {
+    removeOwnedEndpoint(claim);
+    throw error;
+  }
+  return { path, dev, ino };
+}
+
+export async function closeControlServer(
+  server: Server | null,
+  endpoint: OwnedEndpoint | null,
+  sockets: ReadonlySet<Socket>,
+): Promise<void> {
+  for (const socket of sockets) {
+    socket.destroy();
+  }
+  try {
+    removeOwnedEndpoint(endpoint ?? undefined);
+  } finally {
+    await server?.[Symbol.asyncDispose]();
   }
 }
 

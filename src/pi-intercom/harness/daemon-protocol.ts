@@ -80,10 +80,6 @@ export interface WaitInboundResponse {
   readonly text?: string | undefined;
 }
 
-export interface ToolHubResponse {
-  readonly result: ToolResultLike;
-}
-
 const DEFAULT_REQUEST_TIMEOUT_MS = 8000;
 const SPAWN_WAIT_MS = 5000;
 const SPAWN_RETRY_MS = 50;

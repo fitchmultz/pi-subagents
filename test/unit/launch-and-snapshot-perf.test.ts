@@ -11,7 +11,7 @@ import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-age
 import agents from "../../src/agent/index.ts";
 import { generation, parkedAuthority } from "../../src/agent/generation.ts";
 import { packageRoot, runtimeEntry } from "../../src/agent/host.ts";
-import { RunnerStandby, RunnerPreparation } from "../../src/agent/actor-spawn.ts";
+import { childEnvironment, RunnerStandby, RunnerPreparation } from "../../src/agent/actor-spawn.ts";
 import { preflight } from "../../src/agent/preflight.ts";
 import { prepareLaunch } from "../../src/agent/launch.ts";
 import { actor } from "../../src/agent/process.ts";
@@ -82,6 +82,56 @@ nodeTest("preflight validates the exact joined SDK worker without another fork",
     syncBuiltinESMExports();
   }
 });
+
+for (const failure of ["throw", "callback"] as const) {
+  nodeTest(`standby assignment falls back to a fresh runner on EPIPE (${failure})`, async (t) => {
+    const fork = t.mock.method(childProcess, "fork");
+    syncBuiltinESMExports();
+    const runners = new RunnerStandby();
+    const signal = new AbortController().signal;
+    try {
+      runners.update(0, "broken", signal);
+      const standby = fork.mock.calls[0]?.result;
+      assert.ok(standby?.pid !== undefined);
+      const send = t.mock.method(
+        standby,
+        "send",
+        (_message: unknown, callback?: (error: Error) => void) => {
+          const error = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+          if (failure === "throw") {
+            throw error;
+          }
+          process.nextTick(() => (callback ? callback(error) : standby.emit("error", error)));
+          return false;
+        },
+      );
+      using preparation = new RunnerPreparation(signal, { runners, id: "broken" });
+      const env = childEnvironment({
+        sdk: packageRoot(),
+        agentDir: getPiAgentDir(),
+        owner: "broken",
+      });
+      const worker = await RunnerPreparation.validate(preparation.signal, process.cwd(), env);
+      assert.equal(send.mock.callCount(), 1);
+      assert.equal(worker?.connected, true);
+      assert.notEqual(worker.pid, standby.pid);
+      assert.equal(runners.active, false);
+      await until(
+        () => standby.exitCode !== null || standby.signalCode !== null,
+        "broken standby exited",
+      );
+    } finally {
+      runners.close();
+      for (const { result } of fork.mock.calls) {
+        if (result?.exitCode === null && result.signalCode === null) {
+          result.kill();
+        }
+      }
+      fork.mock.restore();
+      syncBuiltinESMExports();
+    }
+  });
+}
 
 nodeTest("a waiting delegate keeps the host alive until SDK readiness", () => {
   const spawnModule = new URL("../../src/agent/actor-spawn.ts", import.meta.url);
