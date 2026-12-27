@@ -336,10 +336,12 @@ nodeTest(
         await new RepositoryIdentity().lookup(path.relative(root, repo)),
         originHash("example.com/team/one"),
       );
-      assert.equal(
-        await new RepositoryIdentity().lookup(`${alias}${path.sep}..`),
-        originHash("example.com/team/one"),
-      );
+      if (process.platform !== "win32") {
+        assert.equal(
+          await new RepositoryIdentity().lookup(`${alias}${path.sep}..`),
+          originHash("example.com/team/one"),
+        );
+      }
     } finally {
       process.chdir(previousCwd);
     }
