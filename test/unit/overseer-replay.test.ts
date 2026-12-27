@@ -255,6 +255,36 @@ nodeIt(
 );
 
 nodeIt(
+  "a syntax-invalid fenced flag forces retry instead of accepting a prose example",
+  async () => {
+    using base = scratch();
+    const item = fixture(base.path);
+    const trailingComma = '{"action":"flag","findings":[],}';
+    for (const fence of [
+      'json\n{"action"',
+      "json\n" + trailingComma,
+      "\n" + trailingComma,
+      "javascript\n" + trailingComma,
+      'javascript\n{action: "flag", findings: []}',
+      "javascript\n{'action': 'flag', 'findings': []}",
+    ]) {
+      const malformed = 'Example: {"action":"ok","findings":[]}\n```' + fence + "\n```";
+      const result = await review(
+        base.path,
+        item,
+        tape(item, "baseline", [malformed, { action: "flag", findings: [childFinding] }]),
+      );
+      assert.equal(result.trial.calls, 2);
+      assert.match(
+        prompt(result.tape.calls[1]?.context),
+        /previous verdict was incomplete or invalid/u,
+      );
+      assert.equal(result.trial.outcome, "flag");
+    }
+  },
+);
+
+nodeIt(
   "production child retries malformed responses, drops ungrounded findings and replays the exact tape",
   async () => {
     using base = scratch();
@@ -277,6 +307,9 @@ nodeIt(
     assert.equal(request.options.reasoning, "medium");
     assert.equal(request.options.cacheRetention, "short");
     assert.match(prompt(request.context), /Keep the guard/u);
+    const retry = prompt(result.tape.calls[1]?.context);
+    assert.ok(retry.startsWith(prompt(request.context)));
+    assert.match(retry, /previous verdict was incomplete or invalid/u);
     assert.doesNotMatch(prompt(request.context), /POST_CUTOFF|SECRET_LABEL/u);
     const saved = join(base.path, "recorded.json");
     fs.writeFileSync(saved, JSON.stringify([result.tape]));

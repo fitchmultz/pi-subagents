@@ -10,6 +10,11 @@ export interface WidgetSnapshot {
   readonly error: string;
 }
 
+function stripDetail(row: ObserverRow): string {
+  const waiting = row.waitingCount === undefined ? undefined : `waiting (${row.waitingCount})`;
+  return row.paused ?? waiting ?? row.activity ?? row.status;
+}
+
 /** Builds the above-editor active-agent strip into `content` from one presentation snapshot. */
 export function populateStrip(
   content: Container,
@@ -23,7 +28,7 @@ export function populateStrip(
     const active = row.live && row.paused === undefined;
     const glyph = active ? "●" : "○";
     const color = active ? "accent" : "warning";
-    const detail = row.paused ?? row.activity ?? row.status;
+    const detail = stripDetail(row);
     const mode = row.mode === undefined ? "" : ` · ${row.mode}`;
     content.addChild(
       actionText(`${theme.fg(color, glyph)} ${theme.bold(row.name)}${mode} · ${detail}`, () =>

@@ -7,6 +7,7 @@ import { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import { IntercomConnection } from "./connection.ts";
 import { IntercomInbound } from "./inbound.ts";
 import type { IntercomTools } from "./tools.ts";
+import type * as Peers from "./peers.ts";
 import { IntercomSessionEvents } from "./session-events.ts";
 import { registerProjectLeads } from "./project-leads.ts";
 import { registerSiblings } from "./siblings.ts";
@@ -155,22 +156,31 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     );
     return toolsPromise;
   };
-  let warmup: NodeJS.Immediate | undefined;
+  let peersPromise: Promise<typeof Peers> | undefined;
+  const loadPeers = () => {
+    peersPromise ??= import("./peers.ts");
+    return peersPromise;
+  };
+  let warmup: NodeJS.Timeout | undefined;
   pi.on("session_start", () => {
     // Children can also use Intercom. Pin the tool and broker modules after startup
     // yields, without opening a connection or delaying an earlier tool call.
-    warmup ??= setImmediate(() => {
+    warmup ??= setTimeout(() => {
       warmup = undefined;
-      void Promise.all([loadTools(), connection.loadBroker()]).catch((error: unknown) => {
+      void Promise.all([
+        loadTools(),
+        connection.loadBroker(),
+        child ? undefined : loadPeers(),
+      ]).catch((error: unknown) => {
         reporter.report(
           "intercom-tool-warmup",
           `Intercom tool warmup: ${error instanceof Error ? error.message : String(error)}. Try /reload in interactive Pi, or restart Pi to retry.`,
         );
       });
-    }).unref();
+    }, 0).unref();
   });
   pi.on("session_shutdown", () => {
-    clearImmediate(warmup);
+    clearTimeout(warmup);
     warmup = undefined;
   });
   new IntercomSessionEvents(pi, {
@@ -184,6 +194,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     registerSiblings(pi, lifecycle, connection);
   } else {
     publishWaitingLead = registerProjectLeads(pi, lifecycle, connection, config);
+    pi.registerCommand("peers", {
+      description: "Show Intercom peers, work claims and device availability",
+      handler: async (_args, ctx) => {
+        const { showPeers } = await loadPeers();
+        await showPeers(ctx, config, connection);
+      },
+    });
   }
   registerIntercomTools(
     pi,

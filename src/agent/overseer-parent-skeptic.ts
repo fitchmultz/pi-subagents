@@ -23,6 +23,7 @@ import {
   InFlightReviews,
   reviewSummary,
   oversizedRequest,
+  parseReviewerVerdict,
   requestReviewer,
   type ReviewerPrompt,
 } from "./overseer-request.ts";
@@ -58,7 +59,6 @@ import {
 import {
   assistantText,
   CAUSAL_CHECK,
-  extractJsonObject,
   isPermanentReviewerFailure,
   MIN_EXCERPT_CHARS,
   modelLabel,
@@ -237,13 +237,9 @@ export async function validateParentFindings(
   | ({ readonly ok: true } & Omit<ParentSkepticVerdict, "model">)
   | { readonly ok: false; readonly reason: string }
 > {
-  const raw = typeof rawInput === "string" ? extractJsonObject(rawInput) : rawInput;
-  if (raw === undefined) {
-    return { ok: false, reason: "response did not contain valid JSON" };
-  }
-  const parsed = parseParentResponse.parse(raw);
+  const parsed = parseReviewerVerdict(rawInput, parseParentResponse);
   if (!parsed.ok) {
-    return { ok: false, reason: "response JSON did not match the Overseer reviewer schema" };
+    return parsed;
   }
   const blocking: ParentSkepticFinding[] = [];
   const notes: ParentSkepticFinding[] = [];

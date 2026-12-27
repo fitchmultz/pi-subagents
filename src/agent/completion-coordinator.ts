@@ -87,12 +87,16 @@ export class CompletionCoordinator {
   private readonly refreshProbe = (): void => {
     const active = this.inputs.size > 0 || this.observer?.needsRefresh === true;
     if (active) {
-      this.schedule.probeIn(1000);
+      this.schedule.probeIn(this.observer?.hasPendingBatch === true ? 250 : 5000);
     } else {
       this.schedule.stopProbe();
     }
   };
   private readonly recover = (): void => {
+    if (this.observer?.hasPendingBatch === true) {
+      this.observer.scan("continue");
+      return;
+    }
     this.watches.checkRemoteActors();
     for (const [file, seen] of this.observed) {
       if (pathStamp(file) !== seen) {
@@ -100,9 +104,7 @@ export class CompletionCoordinator {
         return;
       }
     }
-    if (this.observer?.needsRefresh === true) {
-      this.observer.scan();
-    }
+    this.observer?.recoverActivity();
   };
   readonly scan = (check?: WatchdogCheck): void => {
     this.schedule.cancelPoll();

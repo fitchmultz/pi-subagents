@@ -60,9 +60,66 @@ interface GitOutput {
 const GIT_OUTPUT_BYTES = 4096;
 export const GIT_QUERY_TIMEOUT_MS = 500;
 
-export async function portableRepository(cwd: string): Promise<string | undefined> {
+async function gitStamp(file: string): Promise<string> {
+  try {
+    const entry = await stat(file, { bigint: true });
+    return `${entry.dev}:${entry.ino}:${entry.size}:${entry.mtimeNs}:${entry.ctimeNs}`;
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT")) {
+      return "";
+    }
+    throw error;
+  }
+}
+
+/** Each linked checkout has its own HEAD, but normally shares the origin config. */
+async function repositoryStamp(headPath: string): Promise<string | undefined> {
+  try {
+    const dir = path.dirname(headPath);
+    const common = (await gitFile(path.join(dir, "commondir")))?.trim() ?? ".";
+    const stamps = await Promise.all([
+      gitStamp(headPath),
+      gitStamp(path.resolve(dir, common, "config")),
+      gitStamp(path.join(dir, "config.worktree")),
+    ]);
+    return JSON.stringify([headPath, common, ...stamps]);
+  } catch {
+    return undefined;
+  }
+}
+
+async function portableRepository(cwd: string): Promise<string | undefined> {
   const origin = await runGit(cwd, ["remote", "get-url", "origin"]);
-  return origin !== undefined ? originKey(origin) : undefined;
+  return origin === undefined ? undefined : originKey(origin);
+}
+
+/** Keep one checkout per session. Git still resolves includes, URL rewrites and unusual layouts. */
+export class RepositoryIdentity {
+  private cached: { stamp: string; key: Promise<string | undefined> } | undefined;
+
+  async lookup(cwd: string): Promise<string | undefined> {
+    const head = await readNativeGitHeadSnapshot(cwd);
+    if (head?.headPath === null) {
+      return undefined;
+    }
+    const stamp = head === null ? undefined : await repositoryStamp(head.headPath);
+    if (this.cached !== undefined && this.cached.stamp === stamp) {
+      return this.cached.key;
+    }
+    const key = portableRepository(cwd);
+    if (stamp !== undefined) {
+      this.cached = { stamp, key };
+    }
+    let result: string | undefined;
+    try {
+      result = await key;
+      return result;
+    } finally {
+      if (result === undefined && this.cached?.key === key) {
+        this.cached = undefined;
+      }
+    }
+  }
 }
 
 /** Exact index matches only. A directory mention must never publish its contents. */
@@ -70,12 +127,14 @@ export async function trackedRequestPaths(
   cwd: string,
   candidates: readonly string[],
 ): Promise<string[]> {
-  const root = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
+  const [root, current] = await Promise.all([
+    runGit(cwd, ["rev-parse", "--show-toplevel"]),
+    canonicalPath(cwd),
+  ]);
   if (root === undefined) {
     return [];
   }
   const files = new Set<string>();
-  const current = await canonicalPath(cwd);
   for (const candidate of candidates) {
     const relative = path
       .relative(root, path.resolve(current, candidate))

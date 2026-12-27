@@ -471,8 +471,8 @@ nodeTest(
     assert.equal(ps(blocking.mock.calls), 0, "routine observation never waits on a sync ps");
     assert.equal(
       ps(batched.mock.calls),
-      process.platform === "linux" ? 0 : 5,
-      "one single-PID birth read per comparable live claim, plus one UTC read for the changed birth",
+      process.platform === "linux" ? 0 : 1,
+      "one UTC snapshot for all comparable live claims, or native Linux birth reads",
     );
     assert.deepEqual(
       cases.map(([claim]) => alive(claim)),

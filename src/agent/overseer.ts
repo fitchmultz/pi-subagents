@@ -464,6 +464,7 @@ export class OverseerController {
     structuralCheckpoints: false,
   };
   private baselineGlobalEnabled: boolean | null | undefined;
+  private reviewerModels: () => string[] = () => [];
   private promptRules: () => readonly string[] = () => [];
   private promptFilesForDirectory: ReviewContext["getContextFilesForDirectory"];
   private contextPending = false;
@@ -603,10 +604,15 @@ export class OverseerController {
     if (!ctx.hasUI) {
       return;
     }
-    ctx.ui.setStatus(
-      "overseer",
-      this.state.enabled ? ctx.ui.theme.fg("dim", "overseer") : undefined,
-    );
+    const configured = overseerFromSettings(hostSettings(this.pi));
+    const enabled = readGlobalOverseerEnabled(resolveAgentDir(ctx)) ?? configured.enabled;
+    let label: string | undefined;
+    if (this.state.enabled && this.state.judge !== configured.judge) {
+      label = `overseer: judge ${this.state.judge}`;
+    } else if (this.state.enabled !== enabled) {
+      label = `overseer: ${this.state.enabled ? "on" : "off"}`;
+    }
+    ctx.ui.setStatus("overseer", label === undefined ? undefined : ctx.ui.theme.fg("dim", label));
   }
 
   private sync(
@@ -619,6 +625,13 @@ export class OverseerController {
     this.contextPending = false;
     this.shadowPublishDirty = false;
     const defaults = sessionDefaults(this.pi, ctx, event);
+    this.reviewerModels = () =>
+      ctx.scopedModels.length > 0
+        ? ctx.scopedModels.map(
+            ({ model, thinkingLevel }) =>
+              `${model.provider}/${model.id}${thinkingLevel === undefined ? "" : `:${thinkingLevel}`}`,
+          )
+        : ctx.modelRegistry.getAvailable().map(({ provider, id }) => `${provider}/${id}`);
     this.baselineGlobalEnabled = defaults.baselineGlobalEnabled;
     this.state = branchState(ctx.sessionManager, defaults.state);
     this.render(ctx);
@@ -674,6 +687,7 @@ export class OverseerController {
       return;
     }
     const current = this.state.enabled ? "on" : "off";
+    this.render(ctx);
     ctx.ui.notify(
       next === undefined
         ? `Global overseer default reset to Pi settings (${fromSettings ? "on" : "off"}; new sessions only; this session: ${current})`
@@ -756,7 +770,7 @@ export class OverseerController {
     }
     if (low !== "auto" && low !== "off" && !validSpec(s)) {
       ctx.ui.notify(
-        "Usage: /overseer-reviewer [auto|off|provider/model[:thinking]|reset|status]",
+        "Usage: /overseer-judge [auto|off|provider/model[:thinking]|reset|status]",
         "warning",
       );
       return;
@@ -845,28 +859,14 @@ export class OverseerController {
       getArgumentCompletions: (p) => completions(p, ["inherit", "status", "reset"]),
       handler: (args, ctx) => this.onModel(args, ctx),
     });
-    for (const name of ["overseer-reviewer", "overseer-judge"]) {
+    for (const name of ["overseer-judge", "overseer-reviewer"]) {
       this.pi.registerCommand(name, {
         description:
-          "Set or inspect the Overseer reviewer: auto, off, provider/model[:thinking], reset or status",
+          name === "overseer-judge"
+            ? "Set or inspect the Overseer reviewer: auto, off, provider/model[:thinking], reset or status"
+            : "Alias for /overseer-judge",
         getArgumentCompletions: (p) =>
-          completions(p, [
-            "auto",
-            "off",
-            "status",
-            "reset",
-            "cloudflare-ai-gateway/gpt-6.2-sol:low",
-            "openai/gpt-6.2-sol:low",
-            "cloudflare-ai-gateway/gpt-6.1-terra:low",
-            "openai/gpt-6.1-terra:low",
-            "cloudflare-ai-gateway/gpt-6.1-terra:medium",
-            "cloudflare-ai-gateway/claude-haiku-5-5:medium",
-            "anthropic/claude-haiku-5-5:medium",
-            "google/gemini-helium:medium",
-            "google/gemini-4-hydrogen:medium",
-            "google/gemini-3.8-flash:medium",
-            "cloudflare-ai-gateway/gpt-6-luna:medium",
-          ]),
+          completions(p, ["auto", "off", "status", "reset", ...this.reviewerModels()]),
         handler: (args, ctx) => this.onReviewer(args, ctx),
       });
     }

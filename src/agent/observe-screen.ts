@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import type { Container, TuiMouseEvent } from "@earendil-works/pi-tui";
 import { errorMessage } from "../shared/unknown.ts";
 import { plainText } from "./journal-tail.ts";
@@ -465,10 +466,11 @@ export class ObserverScreen extends layout.VStack {
       }
     }
     this.reconcileVisibility();
+    const previousDetails = this.detailsCache;
     if (this.drawerOpen) {
       this.refreshDetailsCache();
     }
-    this.flush(this.drawerOpen);
+    this.flush(!isDeepStrictEqual(previousDetails, this.detailsCache));
   }
 
   private setFilterTab(next: ObserverFilter): void {

@@ -6,7 +6,7 @@ import {
   darwinBirthAtPublication,
   isChildProcessReplaced,
   isShellBirth,
-  observeChildProcessReplaced,
+  observeProcessReplacements,
   readChildProcessIdentity,
   readProcessClock,
   trySignalChildTree,
@@ -106,22 +106,21 @@ export function alive(identity: ClaimedProcess | ActorIdentity): boolean {
 export async function observeAlive(
   identities: readonly (ClaimedProcess | ActorIdentity)[],
 ): Promise<boolean[]> {
-  const verdicts: boolean[] = [];
-  for (const claim of identities) {
-    // One `ps` at a time: each spawn briefly holds the event loop, so concurrent spawns add up.
-    const { pid, identity, clock } = claim;
-    verdicts.push(
-      "directory" in claim && hasExitReceipt(claim)
-        ? false
-        : (("directory" in claim ? localActorAlive(claim) : undefined) ??
-            probe(claim) ??
-            !(await observeChildProcessReplaced(pid, identity, {
-              mode: "allow-local-birth-match",
-              published: claim.published,
-              clock,
-            }))),
-    );
-  }
+  const pending: { index: number; claim: ClaimedProcess }[] = [];
+  const verdicts = identities.map((claim, index) => {
+    if ("directory" in claim && hasExitReceipt(claim)) {
+      return false;
+    }
+    const live = ("directory" in claim ? localActorAlive(claim) : undefined) ?? probe(claim);
+    if (live === undefined) {
+      pending.push({ index, claim });
+    }
+    return live ?? true;
+  });
+  const replacements = await observeProcessReplacements(pending.map(({ claim }) => claim));
+  pending.forEach(({ index }, i) => {
+    verdicts[index] = replacements[i] !== true;
+  });
   return verdicts;
 }
 function replaced(identity: ClaimedProcess): boolean {

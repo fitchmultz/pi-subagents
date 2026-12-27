@@ -22,6 +22,7 @@ import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
 import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
+import intercom from "../../src/pi-intercom/index.ts";
 import { formatSendReceipt } from "../../src/pi-intercom/outbound-results.ts";
 import { IntercomSessionEvents } from "../../src/pi-intercom/session-events.ts";
 import {
@@ -198,6 +199,45 @@ async function connectGitSession(t: TestContext, repo: string) {
 }
 
 nodeDescribe("Track 3 Intercom performance optimizations", () => {
+  nodeIt(
+    "/peers reports live work without sending a message or starting a model turn",
+    async (t) => {
+      await startIsolatedBroker(t);
+      const cwd = makeTempDir(t, "peers-");
+      const peer = new IntercomClient();
+      registerDisconnect(t, peer);
+      await peer.connect(
+        {
+          name: "audit",
+          cwd,
+          model: "fixture",
+          status: "working",
+          workingOn: "Reviewing the cache",
+        },
+        "fixture-peer",
+      );
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: getPiAgentDir(),
+        configure: intercom,
+      });
+      try {
+        const before = native.session.sessionManager.getLeafId();
+        const log = t.mock.method(console, "log", () => undefined);
+        await native.session.prompt("/peers");
+        assert.equal(native.faux.state.callCount, 0);
+        assert.equal(log.mock.callCount(), 1);
+        assert.match(
+          String(log.mock.calls[0]?.arguments[0]),
+          /audit · working · Reviewing the cache/u,
+        );
+        assert.equal(native.session.sessionManager.getLeafId(), before);
+      } finally {
+        await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+        await native.dispose();
+      }
+    },
+  );
   nodeIt(
     "preserves parked children during main reload grace window and evicts empty orphans after TTL expiry",
     async (t) => {

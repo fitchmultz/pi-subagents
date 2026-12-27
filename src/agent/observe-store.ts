@@ -14,7 +14,13 @@ import {
 } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { plainText } from "./journal-tail.ts";
-import type { JudgeCheckpointSummary, ObserverRow, RunDetailsSnapshot } from "./observe-model.ts";
+import {
+  isActiveRow,
+  isAttentionRow,
+  type JudgeCheckpointSummary,
+  type ObserverRow,
+  type RunDetailsSnapshot,
+} from "./observe-model.ts";
 import { ObservationClient, type Watch } from "./observe-client.ts";
 import { judgeUnavailable, readJudgeCheckpoints } from "./overseer-evidence.ts";
 import { actor, observeAlive } from "./process.ts";
@@ -31,6 +37,16 @@ import { conversation, launchAt, list, read, runDirectory, safeId } from "./stor
 import { readCanonicalResult, runTelemetry } from "./usage.ts";
 
 const DEFAULT_ACTIVITY_LIMIT = 4;
+
+function stripPriority(row: ObserverRow): number {
+  if (row.paused !== undefined) {
+    return 0;
+  }
+  if (isAttentionRow(row)) {
+    return 1;
+  }
+  return (row.waitingCount ?? 0) > 0 ? 2 : 3;
+}
 
 function adoptedJournal(base: string, launch: Launch): boolean {
   const root = launchAt(base, launch.rootId, launch.owner);
@@ -288,6 +304,7 @@ export type InventoryPhase =
   | { readonly kind: "checking" | "ready" | "disposed" }
   | { readonly kind: "error"; readonly message: string };
 
+export type ScanTrigger = "invalidate" | "continue";
 type ScanPhase =
   | { readonly kind: "idle" }
   | { readonly kind: "running"; rescan: boolean; readonly done: Promise<void> };
@@ -335,6 +352,16 @@ export class ObserverStore {
 
   get needsRefresh(): boolean {
     return this.pending.length > 0 || [...this.rows.values()].some((row) => row.live);
+  }
+
+  get hasPendingBatch(): boolean {
+    return this.pending.length > 0;
+  }
+
+  recoverActivity(): void {
+    if (!this.disposed) {
+      this.refreshActivity();
+    }
   }
 
   dispose(): void {
@@ -418,7 +445,7 @@ export class ObserverStore {
     }
   }
 
-  private loadBatch(roots: Roots): Commit[] {
+  private loadBatch(roots: Roots, trigger: ScanTrigger): Commit[] {
     try {
       const ids = list(this.base);
       const present = new Set(ids);
@@ -430,15 +457,22 @@ export class ObserverStore {
         }
       }
       this.total = ids.length;
-      this.pending = this.pending.filter((id) => present.has(id) && !this.finished.has(id));
-      const newIds = ids.filter((id) => !this.rows.has(id) && !this.pending.includes(id));
-      this.pending.unshift(...newIds);
-      if (this.pending.length === 0) {
-        this.pending = ids.filter((id) => !this.finished.has(id));
+      const pending = new Set(this.pending);
+      const newIds = ids.filter((id) => !this.rows.has(id) && !pending.has(id));
+      // A directory wake can concern any row, including one from an earlier batch.
+      // Keep outstanding work first and enqueue each loaded unfinished row only once.
+      if (trigger === "invalidate") {
+        for (const id of this.rows.keys()) {
+          pending.add(id);
+        }
       }
+      this.pending = [...newIds, ...pending].filter(
+        (id) => present.has(id) && !this.finished.has(id),
+      );
       this.phase = { kind: this.rows.size < this.total ? "checking" : "ready" };
       return this.pending.splice(0, 50).flatMap((id) => this.loadVisible(id, roots) ?? []);
     } catch (error) {
+      this.pending = [];
       this.phase = { kind: "error", message: plainText(errorText(error)) };
       return [];
     }
@@ -465,18 +499,18 @@ export class ObserverStore {
   }
 
   /** One scan at a time; triggers during a scan coalesce into one follow-up. */
-  scan(): void {
-    this.scanNow().catch(() => {
+  scan(trigger: ScanTrigger = "invalidate"): void {
+    this.scanNow(trigger).catch(() => {
       // scanNow() already records failures through onError.
     });
   }
 
-  scanNow(): Promise<void> {
+  scanNow(trigger: ScanTrigger = "invalidate"): Promise<void> {
     if (this.phase.kind === "disposed") {
       return Promise.resolve();
     }
     if (this.scanning.kind === "running") {
-      this.scanning.rescan = true;
+      this.scanning.rescan ||= trigger === "invalidate";
       return this.scanning.done;
     }
     const scanning: { kind: "running"; rescan: boolean; done: Promise<void> } = {
@@ -485,7 +519,7 @@ export class ObserverStore {
       done: Promise.resolve(),
     };
     this.scanning = scanning;
-    const task = this.update()
+    const task = this.update(trigger)
       .catch((error: unknown) => {
         if (this.phase.kind === "disposed") {
           return;
@@ -506,9 +540,9 @@ export class ObserverStore {
     return task;
   }
 
-  private async update(): Promise<void> {
+  private async update(trigger: ScanTrigger): Promise<void> {
     const roots: Roots = new Map();
-    const commits = this.loadBatch(roots);
+    const commits = this.loadBatch(roots, trigger);
     const claims = [...roots].flatMap(([root, identity]) => (identity ? [{ root, identity }] : []));
     const verdicts = await observeAlive(claims.map(({ identity }) => identity));
     if (this.phase.kind === "disposed") {
@@ -631,7 +665,9 @@ export class ObserverStore {
 
   /** The always-visible strip shows active work and unreadable runs; /agents keeps history. */
   strip(): ObserverRow[] {
-    return this.inventory().filter((row) => row.live || row.status === "unavailable");
+    return this.allRows()
+      .filter(isActiveRow)
+      .sort((a, b) => stripPriority(a) - stripPriority(b));
   }
 
   private tryLaunch(id: string): Launch | undefined {
@@ -705,17 +741,36 @@ export class ObserverStore {
   }
 
   watch(id: string): Watch {
-    const matches = list(this.base).filter((candidate) => candidate.startsWith(id));
-    const exact = matches.includes(id);
-    if (!exact && id.length < 8) {
-      throw new Error("Use a full child run ID or a unique prefix of at least 8 characters.");
+    const ids = list(this.base);
+    if (ids.includes(id)) {
+      return this.openJournal(id);
     }
-    if (!exact && matches.length > 1) {
+    const matches = id.length >= 8 ? ids.filter((candidate) => candidate.startsWith(id)) : [];
+    if (matches.length > 1) {
       throw new Error("Ambiguous child run prefix; use a longer ID from this parent session.");
     }
-    const resolved = exact ? id : matches.at(0);
+    const prefix = id.toLowerCase();
+    const candidates =
+      matches.length > 0 || prefix === ""
+        ? []
+        : ids.filter(
+            (candidate) =>
+              this.tryLaunch(candidate)?.name?.toLowerCase().startsWith(prefix) === true,
+          );
+    const exact = candidates.filter(
+      (candidate) => this.launch(candidate).name?.toLowerCase() === prefix,
+    );
+    const names = exact.length > 0 ? exact : candidates;
+    if (names.length > 1) {
+      throw new Error(
+        "Ambiguous child name; use a longer name or a run ID from this parent session.",
+      );
+    }
+    const resolved = matches[0] ?? names[0];
     if (resolved === undefined) {
-      throw new Error("No child run matches that ID in this parent session.");
+      throw new Error(
+        "No child run matches that ID or name. Use a unique name prefix or at least 8 characters of the ID.",
+      );
     }
     return this.openJournal(resolved);
   }

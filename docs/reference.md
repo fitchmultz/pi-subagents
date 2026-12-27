@@ -642,7 +642,7 @@ and the elapsed wall time since the current run launched, including pauses and
 managed restarts. After settlement, the duration stays fixed at the run's end time.
 
 The above-editor widget shows up to four active runs with circle indicators, status
-and name; unreadable (unavailable) runs also stay listed. The widget header total
+and name. Paused, unreadable and waiting runs come before ordinary activity. The widget header total
 counts all saved runs; the widget rows and overflow count include only active work
 and unreadable runs. The widget clears once a complete error-free scan finds no
 active or unreadable runs, or when the native parent is replaced; it stays while
@@ -670,7 +670,8 @@ The workbench organizes saved runs into three filter tabs:
 
 An incomplete scan shows `checking…` in the top bar (and `Checking saved child runs…`
 on an empty filtered roster) rather than claiming no runs exist. `/agents <run-id>`
-(or a unique 8+ character prefix) opens that run directly in the inspector,
+(or a unique 8+ character ID prefix) and `/agents <name>` (or a unique name prefix)
+open that run directly in the inspector,
 including completed runs, and an already-open watch stays open through settlement.
 Settled runs display a truthful terminal strip (`Completed · end of transcript`,
 `Failed · end of transcript`, `Cancelled · end of transcript`, or
@@ -792,9 +793,10 @@ default saved in `<agentDir>/subagents-overseer.json` (typically
 `~/.pi/agent/subagents-overseer.json`). `/overseer global reset` clears that override
 and falls back to `subagents.overseer.enabled` in Pi settings (default `false`).
 
-- `/overseer-reviewer` or `subagents.overseer.reviewer` selects the **Overseer reviewer**:
-  `auto` (default), `off`, or `provider/model[:thinking]`. `/overseer-judge` and
-  `subagents.overseer.judge` remain supported aliases.
+- `/overseer-judge` or `subagents.overseer.reviewer` selects the **Overseer reviewer**:
+  `auto` (default), `off`, or `provider/model[:thinking]`. Completions follow the session's
+  enabled models. `/overseer-reviewer` and `subagents.overseer.judge` remain supported aliases.
+  The footer shows only changes from the default enabled state or configured reviewer.
 - `/overseer-model` or `subagents.overseer.model` sets the default **child** model. `inherit`
   keeps normal `delegate` model and effort inheritance; `provider/model[:thinking]` overrides it.
 - `subagents.overseer.structuralCheckpoints` defaults to `false`. Set it to `true` for routine
@@ -807,7 +809,7 @@ owner conversation, and standing rules, including after `/tree` or context rollo
 When Pi refreshes the effective instructions between model requests, Overseer
 uses the refreshed rules for subsequent reviews in the same run.
 
-`/overseer off` cancels checks and releases open pauses. `/overseer-reviewer off` cancels model
+`/overseer off` cancels checks and releases open pauses. `/overseer-judge off` cancels model
 reviews and releases pauses caused by reviewer findings. Automatic checks and any opted-in
 structural checkpoints stay active. Both commands cancel pending parent reviews.
 
@@ -848,7 +850,7 @@ differences in decisions, not which judge was right.
 
 ### Reviewer models
 
-`/overseer-reviewer auto` tries available models in this order for both parent and child reviews:
+`/overseer-judge auto` tries available models in this order for both parent and child reviews:
 
 1. `cloudflare-ai-gateway/gpt-6.2-sol:low` → `openai/gpt-6.2-sol:low`
 2. `cloudflare-ai-gateway/gpt-6.1-terra:low` → `openai/gpt-6.1-terra:low`

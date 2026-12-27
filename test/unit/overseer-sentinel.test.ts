@@ -1017,13 +1017,13 @@ nodeDescribe("overseer controller & owner context", () => {
       assert.deepEqual(prepared, { overseer: { enabled: true, judge: "auto" } });
 
       const judgeCmd = native.extensions[0]?.commands.get("overseer-judge");
+      native.session.setScopedModels([
+        { model: makeModel("google", "scoped-reviewer"), thinkingLevel: "medium" },
+        { model: native.faux.getModel() },
+      ]);
       const completionItems = await judgeCmd?.getArgumentCompletions?.("google/");
       const googleCompletions = completionItems?.map((c) => c.value);
-      assert.deepEqual(googleCompletions, [
-        "google/gemini-helium:medium",
-        "google/gemini-4-hydrogen:medium",
-        "google/gemini-3.8-flash:medium",
-      ]);
+      assert.deepEqual(googleCompletions, ["google/scoped-reviewer:medium"]);
 
       const ownerContext = captureOwnerContext({
         getBranch: () =>

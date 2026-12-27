@@ -139,7 +139,7 @@ class AgentRuntime {
   private managedAttachment: Promise<void> | undefined;
   private deferredAttachment: Promise<void> | undefined;
   private unsubscribeDeferredInventory: (() => void) | undefined;
-  private warmup: NodeJS.Immediate | undefined;
+  private warmup: NodeJS.Timeout | undefined;
   private readonly shutdown = new AbortController();
   private readonly standby = new RunnerStandby();
   private readonly child = isChild();
@@ -348,11 +348,11 @@ class AgentRuntime {
     if (this.child || this.stopping || this.warmup !== undefined) {
       return;
     }
-    this.warmup = setImmediate(() => {
+    this.warmup = setTimeout(() => {
       this.warmup = undefined;
       // Pin the package's modules after attachment yields; first use can load them sooner.
       warmAgentModules(mode, this.reporter);
-    }).unref();
+    }, 0).unref();
   }
   private queueAttachment(binding: AttachmentBinding): Promise<void> {
     const attempt = this.attachmentTail.then(() => this.attach(binding));
@@ -456,7 +456,7 @@ class AgentRuntime {
   }
   private async dispose(event: SessionShutdownEvent): Promise<void> {
     this.clearDeferredInventory();
-    clearImmediate(this.warmup);
+    clearTimeout(this.warmup);
     this.warmup = undefined;
     this.standby.close();
     this.reporter.shutdown();

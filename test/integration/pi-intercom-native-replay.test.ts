@@ -3981,6 +3981,16 @@ nodeTest(
       ),
     );
     assert.equal(devices.calls().length, 6, "one alias runs one ssh");
+    const output = t.mock.method(console, "log", () => undefined);
+    await main.session.prompt("/peers");
+    const roster = String(output.mock.calls[0]?.arguments[0]);
+    assert.match(roster, /home · online/u);
+    assert.match(roster, /peer · online[^]*bridge-bot/u);
+    assert.match(roster, /quiet · online · 0 peers/u);
+    assert.match(roster, /down · unavailable · unreachable/u);
+    assert.equal(devices.calls().length, 11, "the command queries each configured alias once");
+    assert.equal(main.faux.state.callCount, 0);
+    assert.equal(child.session.extensionRunner.getCommand("peers"), undefined);
     assert.deepEqual([main.errors, child.errors, unset.errors], [[], [], []]);
   },
 );

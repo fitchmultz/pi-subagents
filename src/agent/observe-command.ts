@@ -10,7 +10,7 @@ export function registerAgentsCommand(
 ): void {
   pi.registerCommand("agents", {
     description:
-      "List this parent's children; /agents <run-id or unique 8+ prefix> watches native activity read-only",
+      "Watch child activity read-only by name, unique name prefix, run ID or 8+ character ID prefix",
     handler: async (args, ctx) => {
       const observer = await current();
       if (!observer) {

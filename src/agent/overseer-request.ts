@@ -1,5 +1,6 @@
 import { hash } from "node:crypto";
 import { addAbortListener } from "node:events";
+import type { CoercingValidator } from "@earendil-works/pi-schema";
 import type {
   Api,
   AssistantMessage,
@@ -18,6 +19,79 @@ import type { ReviewMeasurement, ReviewOutcome, GroundedVerdict } from "./overse
 import { recordPhase } from "./timing.ts";
 
 const REVIEWER_REQUEST_MAX_RETRIES = 2;
+
+/** Ignore prose braces. Inside an object, quoted braces and backticks are data. */
+function* proseObjects(text: string): Generator<string> {
+  let depth = 0;
+  let start = 0;
+  for (const token of text.matchAll(/"(?:[^"\\\r\n]|\\.)*"|(\{)(?=\s*")|[{}]/gu)) {
+    if (depth === 0 && token[1] === undefined) {
+      continue;
+    }
+    if (token[0] === "{") {
+      if (depth === 0) {
+        start = token.index;
+      }
+      depth++;
+    } else if (token[0] === "}") {
+      depth--;
+      // An extra closing brace attached to the verdict is malformed JSON.
+      if (depth === 0 && text[token.index + 1] !== "}") {
+        yield text.slice(start, token.index + 1);
+      }
+    }
+  }
+}
+
+function reviewObjects(text: string): unknown[] {
+  const objects: unknown[] = [];
+  const prose: string[] = [];
+  // Captured fence bodies alternate with prose, regardless of the language label.
+  const parts = text.split(/^[ \t]*```[^`\r\n]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/mu);
+  for (const [index, part] of parts.entries()) {
+    if (index % 2 === 0) {
+      prose.push(part);
+      continue;
+    }
+    try {
+      objects.push(JSON.parse(part));
+    } catch {
+      if (/"(?:action|findings)"|['"]?\b(?:action|findings)['"]?\s*:/u.test(part)) {
+        return [];
+      }
+    }
+  }
+  for (const candidate of proseObjects(prose.join("\n"))) {
+    try {
+      objects.push(JSON.parse(candidate));
+    } catch {
+      // A balanced code example need not be JSON.
+    }
+  }
+  return objects;
+}
+
+export function parseReviewerVerdict<T>(
+  input: unknown,
+  schema: CoercingValidator<T>,
+): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: string } {
+  const objects = typeof input === "string" ? reviewObjects(input) : [input];
+  // Count even malformed reports before validation. A prose example must never
+  // become the verdict just because the actual report fails its schema.
+  const candidates = objects.filter(
+    (raw) => isRecord(raw) && ("action" in raw || "findings" in raw),
+  );
+  if (candidates.length > 1) {
+    return { ok: false, reason: "response contained multiple reviewer verdicts" };
+  }
+  if (objects.length === 0) {
+    return { ok: false, reason: "response did not contain valid JSON" };
+  }
+  const parsed = schema.parse(candidates[0]);
+  return parsed.ok
+    ? parsed
+    : { ok: false, reason: "response JSON did not match the Overseer reviewer schema" };
+}
 
 interface PendingReview<T> {
   readonly controller: AbortController;
