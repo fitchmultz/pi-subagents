@@ -20,6 +20,7 @@ export class Observer {
   private readonly store: ObserverStore;
   /** The open overlay, or undefined while no screen reads this inventory. */
   private screen?: ScreenHandle | undefined;
+  private widgetTimer: NodeJS.Timeout | undefined;
   private readonly loadScreen: () => Promise<typeof ObserveScreenMod>;
   private widgetCache?:
     | {
@@ -59,7 +60,7 @@ export class Observer {
     if (this.store.disposed) {
       return;
     }
-    this.store.setActivityLimit(4);
+    clearTimeout(this.widgetTimer);
     this.store.dispose();
     this.widgetCache = undefined;
     this.screen?.close();
@@ -75,11 +76,26 @@ export class Observer {
     return this.store.needsRefresh;
   }
 
+  get hasPendingBatch(): boolean {
+    return this.store.hasPendingBatch;
+  }
+
   scan(): void {
     this.store.scan();
   }
 
+  recoverActivity(): void {
+    this.store.recoverActivity();
+  }
+
   private widget(): void {
+    this.widgetTimer ??= setTimeout(() => {
+      this.widgetTimer = undefined;
+      this.renderWidget();
+    }, 250).unref();
+  }
+
+  private renderWidget(): void {
     const ctx = this.ctx;
     if (this.store.disposed) {
       return;
@@ -154,7 +170,7 @@ export class Observer {
       return;
     }
     this.screen?.close();
-    this.store.setActivityLimit(16);
+    this.store.setActivityLimit(32);
     this.scan();
     let ownedHandle: ScreenHandle | undefined;
     let disposeOwned: (() => void) | undefined;

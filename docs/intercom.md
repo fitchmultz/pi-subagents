@@ -1,7 +1,7 @@
 # Local agent communication
 
 `intercom` is always available with the package. There is no `load_intercom`,
-child-only supervisor tool, peer overlay, topic registry, or separate extension
+child-only supervisor tool, topic registry, or separate extension
 to install. Ordinary and delegated sessions use the same messaging tool.
 
 Background failures appear as native notifications when a UI is active and on
@@ -12,6 +12,11 @@ If that directory is not writable, the fallback cannot record them. Repeated
 identical failures are reported once until the affected operation recovers.
 
 ## Discovery and groups
+
+In a main session, `/peers` shows local peers and main sessions on every configured
+device, with current work claims first. Devices report independently. Scroll with the
+arrow keys, Page Up, Page Down or the mouse wheel. Press Esc to close. This read-only
+snapshot sends no messages and starts no model turn.
 
 ```js
 intercom({ action: "list" });

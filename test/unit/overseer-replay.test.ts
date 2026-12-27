@@ -277,6 +277,9 @@ nodeIt(
     assert.equal(request.options.reasoning, "medium");
     assert.equal(request.options.cacheRetention, "short");
     assert.match(prompt(request.context), /Keep the guard/u);
+    const retry = prompt(result.tape.calls[1]?.context);
+    assert.ok(retry.startsWith(prompt(request.context)));
+    assert.match(retry, /previous verdict was incomplete or invalid/u);
     assert.doesNotMatch(prompt(request.context), /POST_CUTOFF|SECRET_LABEL/u);
     const saved = join(base.path, "recorded.json");
     fs.writeFileSync(saved, JSON.stringify([result.tape]));

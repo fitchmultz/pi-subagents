@@ -42,6 +42,7 @@ import {
 } from "../../src/agent/observe-model.ts";
 import { ObserverScreen, type ObserverData } from "../../src/agent/observe-screen.ts";
 import { ObserverStore } from "../../src/agent/observe-store.ts";
+import { Observer } from "../../src/agent/observe.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
 import { writeMessage } from "../../src/pi-intercom/broker/framing.ts";
@@ -51,6 +52,7 @@ import {
 } from "../../src/pi-intercom/broker/paths.ts";
 import { createTuiActions } from "../../src/shared/tui-action-factory.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
 
 const now = new Date(2026, 0, 1, 12).getTime();
 
@@ -465,12 +467,13 @@ function fixture(t: TestContext, onActivity?: () => void) {
   return { base, store };
 }
 
-function saveRun(base: string, id: string, createdAt: number): string {
+function saveRun(base: string, id: string, createdAt: number, name?: string): string {
   const dir = path.join(base, id);
   const launch: Launch = {
     ...usageLaunch(path.join(dir, "session.jsonl")),
     id,
     rootId: id,
+    ...(name === undefined ? {} : { name }),
     sessionId: `session-${id}`,
     createdAt,
     provider: "hosted",
@@ -489,6 +492,81 @@ function saveActor(base: string, id: string, createdAt: number): string {
   write(path.join(dir, "actor.lock", "process.json"), { ...ownIdentity(), token: id });
   return dir;
 }
+
+nodeTest("observer coalesces strip updates and cancels a pending render on dispose", async (t) => {
+  const { base } = fixture(t);
+  const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+  t.after(native.dispose);
+  const widget = t.mock.method(native.context.ui, "setWidget");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  let scanned = Promise.withResolvers<undefined>();
+  const observer = new Observer(native.context, base, () => scanned.resolve(undefined));
+  t.after(() => observer.dispose());
+  for (const id of ["broken-a", "broken-b"]) {
+    write(path.join(base, id, "launch.json"), { version: 1 });
+    scanned = Promise.withResolvers<undefined>();
+    observer.scan();
+    await scanned.promise;
+  }
+  t.mock.timers.tick(249);
+  assert.equal(widget.mock.callCount(), 0);
+  t.mock.timers.tick(1);
+  assert.equal(widget.mock.callCount(), 1);
+  scanned = Promise.withResolvers<undefined>();
+  observer.scan();
+  await scanned.promise;
+  observer.dispose();
+  t.mock.timers.tick(250);
+  assert.equal(widget.mock.callCount(), 2);
+  assert.equal(widget.mock.calls[1]?.arguments[1], undefined);
+});
+
+nodeTest("watch resolves exact names before prefixes across uncached launches", (t) => {
+  const { base, store } = fixture(t);
+  saveRun(base, "abcde123-first", 1, "Build");
+  saveRun(base, "abcde123-second", 2, "build-tests");
+  assert.equal(store.watch("build").launch.id, "abcde123-first");
+  assert.equal(store.watch("BUILD-t").launch.id, "abcde123-second");
+  assert.throws(() => store.watch("bui"), /Ambiguous child name/u);
+  assert.throws(() => store.watch("abcde123"), /Ambiguous child run prefix/u);
+  saveRun(base, "other", 3, "BUILD");
+  assert.throws(() => store.watch("build"), /Ambiguous child name/u);
+});
+
+nodeTest("the strip puts a paused worker and waiting worker ahead of 23 newer runs", async (t) => {
+  const { base, store } = fixture(t);
+  const paused = saveActor(base, "paused", 1);
+  write(path.join(paused, "escalation.json"), {
+    id: "pause",
+    runId: "paused",
+    owner: "parent",
+    at: 300,
+    pauseNumber: 1,
+    kind: "final_diff",
+    summary: "Review deletion",
+    changedFiles: ["old.ts"],
+    diffExcerpt: "-old",
+    diffDigest: "digest",
+    since: "launch",
+    steers: 1,
+  });
+  const waiting = saveActor(base, "waiting", 2);
+  write(path.join(waiting, "waiting.json"), {
+    since: 400,
+    work: [{ id: "build", description: "Running CI" }],
+  });
+  for (let i = 3; i <= 25; i++) {
+    saveActor(base, `worker-${i}`, i);
+  }
+  await store.scanNow();
+  assert.deepEqual(
+    store
+      .strip()
+      .slice(0, 4)
+      .map(({ id }) => id),
+    ["paused", "waiting", "worker-25", "worker-24"],
+  );
+});
 
 nodeTest(
   "inventory keeps failures, All keeps completions, and only live or unavailable runs reach the strip",
@@ -524,7 +602,7 @@ nodeTest(
     );
     assert.deepEqual(
       store.strip().map((item) => item.id),
-      ["live", "broken"],
+      ["broken", "live"],
     );
     assert.partialDeepStrictEqual(store.row("failed"), {
       provider: "hosted",
@@ -1297,7 +1375,7 @@ function mountScreen(
   const width = options.width ?? 120;
   const terminal = new VirtualTerminal(width, 24);
   const hostTui = new tui.TuiAltScreen(terminal, false);
-  hostTui.requestRender = () => undefined;
+  const requests = t.mock.method(hostTui, "requestRender", () => undefined);
   const keys = new tui.KeybindingsManager({
     ...tui.TUI_KEYBINDINGS,
     "app.session.togglePath": { defaultKeys: "ctrl+p" },
@@ -1336,6 +1414,7 @@ function mountScreen(
     watchCalls,
     detailsCalls,
     renderText,
+    requests,
   };
 }
 
@@ -1377,18 +1456,21 @@ nodeTest(
 
     mounted.screen.update();
     assert.deepEqual(mounted.detailsCalls, ["run-a", "run-b", "run-b"]);
+    const paints = mounted.requests.mock.callCount();
+    mounted.screen.update();
+    assert.equal(mounted.requests.mock.callCount(), paints, "unchanged details do not repaint");
 
     mounted.screen.handleInput("i");
     mounted.screen.update();
     mounted.renderText();
     assert.deepEqual(
       mounted.detailsCalls,
-      ["run-a", "run-b", "run-b"],
+      ["run-a", "run-b", "run-b", "run-b"],
       "closing Details clears cache and stops reloading on update()",
     );
 
     mounted.screen.handleInput("i");
-    assert.deepEqual(mounted.detailsCalls, ["run-a", "run-b", "run-b", "run-b"]);
+    assert.deepEqual(mounted.detailsCalls, ["run-a", "run-b", "run-b", "run-b", "run-b"]);
   },
 );
 

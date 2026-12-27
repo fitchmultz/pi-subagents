@@ -219,7 +219,14 @@ nodeDescribe("lazy extension factory startup", () => {
 
       assert.deepEqual(registered.flags.get("overseer")?.type, "boolean");
       assert.equal(registered.flags.get("overseer")?.default, false);
-      for (const command of ["agents", "overseer", "overseer-model", "overseer-judge"]) {
+      for (const command of [
+        "agents",
+        "peers",
+        "overseer",
+        "overseer-model",
+        "overseer-judge",
+        "overseer-reviewer",
+      ]) {
         assert.ok(registered.commands.has(command), `missing synchronous command ${command}`);
       }
       for (const type of messageTypes) {
@@ -291,7 +298,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { createFauxCore, createProvider } from "@earendil-works/pi-ai";
 import {
@@ -315,6 +322,7 @@ const deferred = [
   "pi-intercom/inspection.ts",
   "pi-intercom/devices.ts",
   "pi-intercom/tools.ts",
+  "pi-intercom/peers.ts",
 ];
 const observer = ["agent/observe.ts", "agent/observe-screen.ts"];
 const renderers = ["shared/compact-cards.ts", ...observer];
@@ -330,6 +338,7 @@ globalThis.moduleEvaluated = (file) => {
 };
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ps-lazy-probe-"));
+process.env.PI_CODING_AGENT_DIR = tempDir;
 const source = path.join(tempDir, "src");
 const modulePath = (file) => path.join(source, file);
 try {
@@ -383,11 +392,11 @@ try {
   const { session } = await createAgentSessionFromServices({ services, sessionManager, model });
   try {
     await session.bindExtensions({ mode });
-    const delayed = ["agent/overseer-parent-skeptic.ts", "pi-intercom/tools.ts", ...observer];
+    const delayed = ["agent/overseer-parent-skeptic.ts", "pi-intercom/tools.ts", "pi-intercom/peers.ts", ...observer];
     assert.deepEqual(missing(delayed), delayed, "execution modules warmed during startup");
     if (stopBeforeWarmup) {
       await session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
-      await nextTurn();
+      await delay(0);
       assert.deepEqual(missing(delayed), delayed, "warmup ran after shutdown");
     } else {
       const timeout = new AbortController();
@@ -431,7 +440,10 @@ try {
             ...process.env,
             PROBE_MODE: mode,
             STOP_BEFORE_WARMUP: stopBeforeWarmup,
-            PI_INTERCOM_RUNTIME_DIR: path.join(os.tmpdir(), `ps-ic-${process.pid}`),
+            PI_INTERCOM_RUNTIME_DIR: path.join(
+              process.env.PI_SUBAGENTS_TEST_SUITE_HOME ?? os.tmpdir(),
+              `ps-ic-${process.pid}`,
+            ),
           },
           encoding: "utf8",
           timeout: 30_000,
@@ -467,7 +479,7 @@ try {
         "utf8",
       );
       const intercomLoader = intercomSource.match(
-        /const loadTools = \(\)[\s\S]*?return toolsPromise;\s*\};/,
+        /const loadTools = \(\)[\s\S]*?return peersPromise;\s*\};/,
       );
       assert.ok(intercomLoader !== null, "expected intercom loadTools loader");
       const warmedIntercomImports = [
@@ -495,6 +507,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "ps-warmup-reject-"));
+process.env.PI_CODING_AGENT_DIR = tempDir;
 const source = path.join(tempDir, "src");
 const modulePath = (file) => path.join(source, file);
 const agentErrors = [];
@@ -621,7 +634,10 @@ try {
         cwd: REPO_ROOT,
         env: {
           ...process.env,
-          PI_INTERCOM_RUNTIME_DIR: path.join(os.tmpdir(), `ps-ic-reject-${process.pid}`),
+          PI_INTERCOM_RUNTIME_DIR: path.join(
+            process.env.PI_SUBAGENTS_TEST_SUITE_HOME ?? os.tmpdir(),
+            `ps-ic-reject-${process.pid}`,
+          ),
         },
         encoding: "utf8",
         timeout: 30_000,

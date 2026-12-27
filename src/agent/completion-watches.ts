@@ -19,6 +19,8 @@ export function observerInputs(base: string, active: readonly Launch[]): Readonl
     files.add(path.join(run, "escalation-resolution.json"));
     files.add(path.join(run, "telemetry.json"));
     files.add(path.join(run, "waiting.json"));
+    files.add(path.join(run, "judge-checkpoints.json"));
+    files.add(path.join(run, "judge-unavailable.json"));
   }
   return files;
 }

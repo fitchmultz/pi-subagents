@@ -13,8 +13,40 @@ import { oversizedRequest, requestReviewer } from "../../src/agent/overseer-requ
 import {
   evaluateLiveSkeptic,
   isPermanentReviewerFailure,
+  validateGroundedFindings,
 } from "../../src/agent/overseer-skeptic.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
+
+nodeTest(
+  "quoted Markdown fences survive JSON extraction without accepting partial verdicts",
+  () => {
+    const excerpt = '```javascript console.log("} \\\\ {")';
+    const diff = `diff --git a/a.md b/a.md\n--- a/a.md\n+++ b/a.md\n@@ -0,0 +1 @@\n+${excerpt}`;
+    const verdict = JSON.stringify({
+      action: "flag",
+      findings: [{ file: "a.md", kind: "bug", why: "Unclosed block", blocking: true, excerpt }],
+    });
+    const check = (text: string) => validateGroundedFindings(text, ["a.md"], diff);
+    const result = check(
+      'The example `if (ready) { go(); }` emits `{"ready":true}`.\n```json\n' +
+        verdict +
+        "\n```\nEnd of report.",
+    );
+    assert.ok(result.ok);
+    assert.equal(result.blocking[0]?.excerpt, excerpt);
+    for (const wrapped of [verdict, "```json\n" + verdict + "\n```"]) {
+      for (const stray of ["{", "}"]) {
+        assert.equal(
+          check(`Prose with ${stray} here.\n${wrapped}\nEnd with ${stray} here.`).ok,
+          true,
+        );
+      }
+    }
+    assert.equal(check('{"action":"').ok, false);
+    assert.equal(check(verdict + '{"action":"ok","findings":[]}').ok, false);
+    assert.equal(check("```json\n" + verdict + "\n```\n```json\n" + verdict + "\n```").ok, false);
+  },
+);
 
 nodeTest("reviewer caches the prefix with or without trailing effort messages", async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skeptic-"));

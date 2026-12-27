@@ -1,5 +1,6 @@
 import { hash } from "node:crypto";
 import { addAbortListener } from "node:events";
+import type { CoercingValidator } from "@earendil-works/pi-schema";
 import type {
   Api,
   AssistantMessage,
@@ -18,6 +19,72 @@ import type { ReviewMeasurement, ReviewOutcome, GroundedVerdict } from "./overse
 import { recordPhase } from "./timing.ts";
 
 const REVIEWER_REQUEST_MAX_RETRIES = 2;
+
+/** Ignore prose braces. Inside an object, quoted braces and backticks are data. */
+function* proseObjects(text: string): Generator<string> {
+  let depth = 0;
+  let start = 0;
+  for (const token of text.matchAll(/"(?:[^"\\\r\n]|\\.)*"|(\{)(?=\s*")|[{}]/gu)) {
+    if (depth === 0 && token[1] === undefined) {
+      continue;
+    }
+    if (token[0] === "{") {
+      if (depth === 0) {
+        start = token.index;
+      }
+      depth++;
+    } else if (token[0] === "}") {
+      depth--;
+      // An extra closing brace attached to the verdict is malformed JSON.
+      if (depth === 0 && text[token.index + 1] !== "}") {
+        yield text.slice(start, token.index + 1);
+      }
+    }
+  }
+}
+
+function reviewObjects(text: string): unknown[] {
+  const objects: unknown[] = [];
+  const prose = text.replace(
+    /^[ \t]*```(?:json)?[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*\r?$/gimu,
+    (_block, body: string) => {
+      try {
+        objects.push(JSON.parse(body));
+        return "\n";
+      } catch {
+        return body;
+      }
+    },
+  );
+  for (const candidate of proseObjects(prose)) {
+    try {
+      objects.push(JSON.parse(candidate));
+    } catch {
+      // A balanced code example need not be JSON.
+    }
+  }
+  return objects;
+}
+
+export function parseReviewerVerdict<T>(
+  input: unknown,
+  schema: CoercingValidator<T>,
+): { readonly ok: true; readonly value: T } | { readonly ok: false; readonly reason: string } {
+  const objects = typeof input === "string" ? reviewObjects(input) : [input];
+  const matches = objects.map((raw) => schema.parse(raw)).filter((parsed) => parsed.ok);
+  if (matches.length > 1) {
+    return { ok: false, reason: "response contained multiple reviewer verdicts" };
+  }
+  return (
+    matches[0] ?? {
+      ok: false,
+      reason:
+        objects.length === 0
+          ? "response did not contain valid JSON"
+          : "response JSON did not match the Overseer reviewer schema",
+    }
+  );
+}
 
 interface PendingReview<T> {
   readonly controller: AbortController;

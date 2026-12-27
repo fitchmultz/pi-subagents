@@ -9,6 +9,7 @@ import {
   filterProjectSessions,
   formatSessionTarget,
   readNativeGitHeadSnapshot,
+  RepositoryIdentity,
   resolveSessionGitContext,
   resolveSessionProjectId,
   resolveSessionTarget,
@@ -150,6 +151,36 @@ nodeTest("resolveSessionProjectId matches a repository and linked worktree", asy
     assert.equal(detachedContext.gitBranch, headSha);
     assert.equal(nonGitContext.gitRepo, undefined);
     assert.equal(nonGitContext.gitBranch, undefined);
+
+    const identity = new RepositoryIdentity();
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args]);
+    git("remote", "add", "origin", "https://example.com/team/one.git");
+    const withoutGit = async () => {
+      const previous = process.env.PATH;
+      try {
+        process.env.PATH = unrelated;
+        return await identity.lookup(branchWorktree);
+      } finally {
+        if (previous === undefined) {
+          delete process.env.PATH;
+        } else {
+          process.env.PATH = previous;
+        }
+      }
+    };
+    assert.equal(await withoutGit(), undefined, "initial lookup fails without git");
+    const key = await identity.lookup(branchWorktree);
+    assert.ok(key !== undefined, "a failed origin lookup is retried with unchanged metadata");
+    assert.equal(await withoutGit(), key, "a warm request needs no git executable");
+    git("remote", "set-url", "origin", "https://example.com/team/two.git");
+    const changed = await identity.lookup(branchWorktree);
+    assert.ok(
+      changed !== undefined && changed !== key,
+      "linked checkout follows the common config",
+    );
+    execFileSync("git", ["-C", branchWorktree, "switch", "-q", "--detach"]);
+    assert.equal(await withoutGit(), undefined, "worktree HEAD changes invalidate identity");
+    assert.equal(await identity.lookup(branchWorktree), changed);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

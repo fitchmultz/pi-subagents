@@ -125,8 +125,7 @@ function groupLeader(pid: number, birth: string | undefined): string | undefined
   return Number(birth?.split(" ").at(-1)) === pid ? birth : undefined;
 }
 
-// Always one PID: Darwin ps given several PIDs scans every process at many times the cost.
-function psArguments(pid: number, fields: readonly string[]): string[] {
+function psArguments(pid: number | string, fields: readonly string[]): string[] {
   return ["-p", String(pid), ...fields.flatMap((field) => ["-o", field])];
 }
 
@@ -151,9 +150,8 @@ function readPsFields(pid: number, fields: readonly string[], zone?: string): st
   }
 }
 
-/** Nonblocking `readPsFields`; a failed run likewise observes nothing. */
-async function observePsFields(
-  pid: number,
+async function observePsRows(
+  pid: number | string,
   fields: readonly string[],
   signal?: AbortSignal,
   zone?: string,
@@ -168,12 +166,22 @@ async function observePsFields(
       psArguments(pid, fields),
       { ...psOptions(zone), signal },
       (error, stdout) => {
-        resolve(error ? undefined : stdout.trim().replace(/\s+/g, " "));
+        resolve(error ? undefined : stdout);
       },
     );
   });
   signal?.throwIfAborted();
   return result;
+}
+
+/** Nonblocking `readPsFields`; a failed run likewise observes nothing. */
+async function observePsFields(
+  pid: number,
+  fields: readonly string[],
+  signal?: AbortSignal,
+  zone?: string,
+): Promise<string | undefined> {
+  return (await observePsRows(pid, fields, signal, zone))?.trim().replace(/\s+/g, " ");
 }
 
 // C-locale ps lstart (whole-second birth, in the reader's zone), then the process group.
@@ -272,6 +280,53 @@ export function isChildProcessReplaced(
     return bound !== undefined && bornAfter(bound, readPsFields(pid, ["etimes="]));
   }
   return darwinBirthAtPublication(pid, published) === "after";
+}
+
+/** One process-table snapshot for a roster. Missing rows never prove replacement. */
+export async function observeProcessReplacements(
+  claims: readonly {
+    readonly pid: number;
+    readonly identity: string;
+    readonly published: number | undefined;
+    readonly clock?: ProcessClock | undefined;
+  }[],
+): Promise<boolean[]> {
+  if (process.platform === "linux") {
+    return claims.map(({ pid, identity }) => isLinuxProcessReplaced(pid, identity));
+  }
+  const android = process.platform === "android";
+  const bounds = claims.map(({ clock }) => (android ? clockBound(clock) : undefined));
+  const pids = new Set(
+    claims.flatMap(({ pid, identity, published }, index) =>
+      PS_IDENTITY.test(identity) &&
+      (android ? bounds[index] !== undefined : published !== undefined)
+        ? [pid]
+        : [],
+    ),
+  );
+  const rows = new Map<number, string>();
+  if (pids.size > 0) {
+    const output = await observePsRows(
+      [...pids].join(","),
+      ["pid=", ...(android ? ["etimes="] : BIRTH_FIELDS)],
+      undefined,
+      "UTC0",
+    );
+    for (const line of output?.split("\n") ?? []) {
+      const [pid, ...fields] = line.trim().split(/\s+/u);
+      rows.set(Number(pid), fields.join(" "));
+    }
+  }
+  return claims.map(({ pid, identity, published }, index) => {
+    const row = rows.get(pid);
+    if (row === undefined || !PS_IDENTITY.test(identity)) {
+      return false;
+    }
+    const bound = bounds[index];
+    return android
+      ? bound !== undefined && bornAfter(bound, row)
+      : published !== undefined && utcBirth(row) > published;
+  });
 }
 
 export type ProcessReplacementProofMode =

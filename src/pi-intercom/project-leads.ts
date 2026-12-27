@@ -8,7 +8,7 @@ import { LEAD_REFRESH_MS, workReferences, type LeadSignals } from "./lead-signal
 import type { IntercomLifecycle } from "./lifecycle.ts";
 import {
   GIT_QUERY_TIMEOUT_MS,
-  portableRepository,
+  RepositoryIdentity,
   trackedRequestPaths,
 } from "./session-targets.ts";
 import type { SessionInfo } from "./types.ts";
@@ -20,6 +20,7 @@ const CUE =
 const SOLO = "Intercom: no other active Pi mains with known overlap.";
 
 type Client = NonNullable<IntercomConnection["projectClient"]>;
+type RepositoryLookup = { readonly cwd: string; readonly key: Promise<string | undefined> };
 
 function requestSignals(text: string) {
   const candidates = new Set<string>();
@@ -91,6 +92,7 @@ export function registerProjectLeads(
   let project: string | undefined;
   let last: string | undefined;
   let repository: { project: string; key?: string | undefined } | undefined;
+  const identity = new RepositoryIdentity();
   const devices = config.device !== undefined ? config.otherDevices : [];
   let nextRefresh = 0;
 
@@ -98,13 +100,13 @@ export function registerProjectLeads(
     return lifecycle.gitContext?.projectId;
   }
 
-  async function identify(): Promise<void> {
+  async function identify(lookup?: RepositoryLookup): Promise<void> {
     const git = lifecycle.gitContext;
-    if (git?.gitRepo === undefined || repository?.project === git.projectId) {
+    if (git?.gitRepo === undefined) {
       return;
     }
-    const key = await portableRepository(git.cwd);
-    if (git.projectId === currentProject()) {
+    const key = await (lookup?.cwd === git.cwd ? lookup.key : identity.lookup(git.cwd));
+    if (git === lifecycle.gitContext) {
       repository = { project: git.projectId, key };
     }
   }
@@ -208,7 +210,7 @@ export function registerProjectLeads(
     return true;
   }
 
-  async function snapshot(ctx: ExtensionContext, start: boolean) {
+  async function snapshot(ctx: ExtensionContext, start: boolean, lookup?: RepositoryLookup) {
     const generation = lifecycle.generation;
     const client = connection.projectClient;
     const live = () =>
@@ -223,7 +225,7 @@ export function registerProjectLeads(
     const changed = currentProject() !== project;
     const refresh = start || changed;
     if (refresh) {
-      await identify();
+      await identify(lookup);
       if (!live()) {
         return;
       }
@@ -275,10 +277,13 @@ export function registerProjectLeads(
   });
   pi.on("before_agent_start", async (event, ctx) => {
     const startup = connection.prepareProject();
+    const cwd = lifecycle.currentCwd(ctx);
+    const lookup =
+      startup || connection.projectClient
+        ? { cwd, key: identity.lookup(cwd).catch(() => undefined) }
+        : undefined;
     if (event.messageType === "user") {
-      const cwd = lifecycle.currentCwd(ctx);
       request = { cwd, ...requestSignals(event.prompt) };
-      repository = undefined;
     }
     if (startup) {
       await Promise.race([startup, delay(GIT_QUERY_TIMEOUT_MS, undefined, { ref: false })]);
@@ -287,7 +292,7 @@ export function registerProjectLeads(
     // could start another model request behind an existing one-at-a-time steer.
     running = true;
     try {
-      const message = await snapshot(ctx, true);
+      const message = await snapshot(ctx, true, lookup);
       return message ? { message } : undefined;
     } finally {
       // Preparation may still fail in another extension without a settlement.
