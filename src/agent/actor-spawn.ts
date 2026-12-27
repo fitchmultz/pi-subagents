@@ -525,19 +525,13 @@ async function confirmChildExited(child: ChildProcess): Promise<boolean> {
 async function abortSpawnedRunner(
   child: ChildProcess,
   claim: LaunchClaim,
-  target: {
-    readonly key: string | undefined;
-    readonly token: string;
-  },
+  token: string,
 ): Promise<void> {
   stopSpawnedRunner(child);
   if (!(await confirmChildExited(child))) {
     return;
   }
-  if (target.key !== undefined) {
-    localActors().delete(target.key);
-  }
-  claim.reaped(target.token);
+  claim.reaped(token);
   claim.releaseDead?.();
 }
 
@@ -636,11 +630,7 @@ export async function spawnActor(
     throw await outcome.failure;
   }
   if (outcome.kind === "aborted") {
-    const key =
-      outcome.child.pid === undefined
-        ? undefined
-        : actorKey({ directory: dir, token, pid: outcome.child.pid });
-    await abortSpawnedRunner(outcome.child, claim, { key, token });
+    await abortSpawnedRunner(outcome.child, claim, token);
     throw outcome.error instanceof Error
       ? outcome.error
       : new Error(errorText(outcome.error), { cause: outcome.error });

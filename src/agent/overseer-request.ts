@@ -277,12 +277,10 @@ function spanHasVerdict(span: string): boolean {
   return parsed.ok ? isVerdictCandidate(parsed.value) : hasMalformedVerdictKeySyntax(span);
 }
 
-function paragraphHasUnparsedVerdict(paragraph: string): boolean {
-  return objectSpans(paragraph).some(spanHasVerdict) || hasQuotedVerdictKey(paragraph);
-}
-
 function hasUnparsedVerdict(text: string): boolean {
-  return text.split(/\r?\n\r?\n/u).some(paragraphHasUnparsedVerdict);
+  return (
+    objectSpans(text).some(spanHasVerdict) || text.split(/\r?\n\r?\n/u).some(hasQuotedVerdictKey)
+  );
 }
 
 const FENCE_OPEN = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/u;

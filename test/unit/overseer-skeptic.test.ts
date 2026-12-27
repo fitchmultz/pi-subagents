@@ -89,6 +89,7 @@ nodeTest(
       '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {"action" "flag"}',
       '```json\n{"action" "flag"}\n```\n```json\n{"action":"ok","findings":[]}\n```',
       '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {"\\u0061ction" "flag"}',
+      '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {\n\n"action"\n\n: "flag", "findings"\n\n: []}',
       '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {"reason":"rechecked" "action"',
       '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {"reason":"rechecked" "action"}',
       '```json\n{"action":"ok","findings":[]}\n```\nCorrection: {"action"',
