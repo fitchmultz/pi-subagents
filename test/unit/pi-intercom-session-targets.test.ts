@@ -328,7 +328,7 @@ nodeTest(
     const nested = path.join(repo, "nested");
     const alias = path.join(root, "alias");
     mkdirSync(nested);
-    symlinkSync(nested, alias, "dir");
+    symlinkSync(nested, alias, process.platform === "win32" ? "junction" : "dir");
     const previousCwd = process.cwd();
     process.chdir(root);
     try {
