@@ -824,14 +824,15 @@ fs.openSync = (...args) => {
   if (String(args[0]).endsWith("runner.log")) runnerLogFd = fd;
   return fd;
 };
-const realCloseSync = fs.closeSync.bind(fs);
+const originalCloseSync = fs.closeSync.bind(fs);
 let failed = false;
 fs.closeSync = (fd) => {
   if (!failed && fd === runnerLogFd) {
     failed = true;
+    originalCloseSync(fd);
     throw Object.assign(new Error("simulated aborted spawn"), { code: "EIO" });
   }
-  return realCloseSync(fd);
+  return originalCloseSync(fd);
 };
 syncBuiltinESMExports();
 spawnActor(${JSON.stringify(base)}, ${JSON.stringify(launch)}, "tok-keepalive", {
@@ -925,7 +926,7 @@ nodeTest(
         return fd;
       },
     );
-    const realCloseSync = defaultFs.closeSync;
+    const originalCloseSync = defaultFs.closeSync;
     let faultPending = true;
     const orphanTemps: string[] = [];
     const closeSyncMock = t.mock.method(defaultFs, "closeSync", (fd: number) => {
@@ -939,9 +940,10 @@ nodeTest(
         );
         fs.writeFileSync(orphan, "{");
         orphanTemps.push(orphan);
+        originalCloseSync.call(defaultFs, fd);
         throw Object.assign(new Error("simulated interrupted publication"), { code: "EIO" });
       }
-      realCloseSync.call(defaultFs, fd);
+      originalCloseSync.call(defaultFs, fd);
     });
     syncBuiltinESMExports();
     try {
