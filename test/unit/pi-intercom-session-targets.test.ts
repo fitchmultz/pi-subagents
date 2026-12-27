@@ -354,7 +354,10 @@ nodeTest("RepositoryIdentity honors GIT_CONFIG_GLOBAL and included insteadOf rul
   const globalConfig = path.join(root, "global.gitconfig");
   const includedConfig = path.join(root, "included.gitconfig");
   writeFileSync(includedConfig, "");
-  writeFileSync(globalConfig, `[include]\n  path = ${includedConfig}\n`);
+  writeFileSync(globalConfig, "");
+  execFileSync("git", ["config", "--file", globalConfig, "include.path", includedConfig], {
+    stdio: "ignore",
+  });
   const restoreEnv = setTestEnv({ GIT_CONFIG_GLOBAL: globalConfig });
   try {
     assert.equal(await identity.lookup(repo), baseline);
