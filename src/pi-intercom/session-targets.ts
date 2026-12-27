@@ -1,18 +1,13 @@
+import { execFile } from "node:child_process";
 import { hash } from "node:crypto";
+import type { Stats } from "node:fs";
+import { lstat, readFile, realpath, stat } from "node:fs/promises";
 import path from "node:path";
+import { hasErrorCode } from "../shared/unknown.ts";
+import { originKey } from "./lead-signals.ts";
 import { safeLabel } from "./validation.ts";
-import {
-  canonicalPath,
-  GIT_QUERY_TIMEOUT_MS,
-  RepositoryIdentity,
-  readNativeGitHeadSnapshot,
-  runGit,
-  runGitLines,
-  type NativeGitHeadSnapshot,
-} from "./session-repository.ts";
 
-export { GIT_QUERY_TIMEOUT_MS, RepositoryIdentity, readNativeGitHeadSnapshot };
-export type { NativeGitHeadSnapshot };
+export const GIT_QUERY_TIMEOUT_MS = 500;
 
 export interface TargetIdentity {
   readonly id: string;
@@ -49,6 +44,78 @@ export function shortSessionId(sessionId: string): string {
 
 function normalizedPath(value: string): string {
   return path.resolve(value);
+}
+
+async function canonicalPath(target: string): Promise<string> {
+  try {
+    return await realpath(target);
+  } catch {
+    return normalizedPath(target);
+  }
+}
+
+function sanitizedGitEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env.GIT_DIR;
+  delete env.GIT_COMMON_DIR;
+  delete env.GIT_WORK_TREE;
+  return env;
+}
+
+interface GitOutput {
+  readonly ok: boolean;
+  readonly lines: readonly string[];
+}
+
+const GIT_OUTPUT_BYTES = 4096;
+
+function runGitLines(
+  cwd: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+): Promise<GitOutput> {
+  return new Promise((resolve) => {
+    execFile(
+      "git",
+      ["-C", cwd, ...args],
+      {
+        cwd: path.dirname(process.execPath),
+        encoding: "utf8",
+        env: sanitizedGitEnv(),
+        maxBuffer: GIT_OUTPUT_BYTES,
+        timeout: GIT_QUERY_TIMEOUT_MS,
+        ...(signal ? { signal } : {}),
+      },
+      (error, stdout) => {
+        if (stdout.includes("\0")) {
+          resolve({ ok: false, lines: [] });
+          return;
+        }
+        const stripped = stdout.replace(/\r?\n$/, "");
+        const lines = stripped === "" ? [] : stripped.split(/\r?\n/);
+        resolve({ ok: error === null, lines });
+      },
+    );
+  });
+}
+
+async function runGit(
+  cwd: string,
+  args: readonly string[],
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const result = await runGitLines(cwd, args, signal);
+  if (!result.ok || result.lines.length !== 1) {
+    return undefined;
+  }
+  const value = result.lines[0]?.trim();
+  return value !== undefined && value !== "" ? value : undefined;
+}
+
+/** Resolve the canonical origin identity for a checkout. Git applies all config rules natively. */
+export async function lookupRepositoryIdentity(cwd: string): Promise<string | undefined> {
+  const origin = await runGit(await canonicalPath(cwd), ["remote", "get-url", "origin"]);
+  return origin === undefined ? undefined : originKey(origin);
 }
 
 /** Exact index matches only. A directory mention must never publish its contents. */
@@ -180,6 +247,117 @@ async function resolveGitRepoAndBranch(
 
 export async function resolveSessionProjectId(cwd: string): Promise<string> {
   return projectIdFromGitCommonDirectory(cwd, await resolveGitCommonDirectory(cwd));
+}
+
+const REFTABLE_HEAD_STUB = "ref: refs/heads/.invalid";
+
+async function gitEntry(file: string): Promise<Stats | undefined> {
+  try {
+    return await lstat(file);
+  } catch (error) {
+    if (hasErrorCode(error, "ENOENT") || hasErrorCode(error, "ENOTDIR")) {
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+async function gitFile(file: string): Promise<string | undefined> {
+  const entry = await gitEntry(file);
+  if (entry === undefined) {
+    return undefined;
+  }
+  if (!entry.isFile() || entry.size > GIT_OUTPUT_BYTES) {
+    throw new Error("Unsupported Git metadata file");
+  }
+  return await readFile(file, "utf8");
+}
+
+async function resolveGitFilePointer(dir: string, target: string): Promise<string> {
+  const pointer = await gitFile(target);
+  const gitDir = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(pointer ?? "")?.[1];
+  if (gitDir === undefined) {
+    throw new Error("Unsupported .git pointer");
+  }
+  return await realpath(path.resolve(dir, gitDir));
+}
+
+async function resolveDotGit(dir: string, dotGit: string, entry: Stats): Promise<string> {
+  const uid = process.getuid?.();
+  if (uid !== undefined && (entry.uid !== uid || (await stat(dir)).uid !== uid)) {
+    // Only Git can apply the user's safe.directory policy for another owner's checkout.
+    throw new Error("Different checkout owner");
+  }
+  let gitDir = await realpath(dotGit);
+  let metadata = entry.isSymbolicLink() ? await stat(gitDir) : entry;
+  if (!metadata.isDirectory()) {
+    gitDir = await resolveGitFilePointer(dir, gitDir);
+    metadata = await stat(gitDir);
+  }
+  if (uid !== undefined && metadata.uid !== uid) {
+    throw new Error("Different gitdir owner");
+  }
+  return gitDir;
+}
+
+async function findNativeGitDirectory(cwd: string): Promise<string | undefined> {
+  let dir = await realpath(cwd);
+  const start = await stat(dir);
+  if (!start.isDirectory()) {
+    return undefined;
+  }
+  for (;;) {
+    const dotGit = path.join(dir, ".git");
+    const entry = await gitEntry(dotGit);
+    if (entry !== undefined) {
+      return await resolveDotGit(dir, dotGit, entry);
+    }
+    // A bare repository can itself be nested in a checkout.
+    if ((await gitEntry(path.join(dir, "HEAD"))) !== undefined) {
+      throw new Error("Possible bare repository");
+    }
+    const parent = path.dirname(dir);
+    if (dir === parent || (await stat(parent)).dev !== start.dev) {
+      return undefined;
+    }
+    dir = parent;
+  }
+}
+
+export type NativeGitHeadSnapshot =
+  | { readonly headPath: string; readonly headContent: string }
+  | { readonly headPath: null; readonly headContent: null };
+
+/**
+ * Inspect `.git/HEAD` natively in Node without spawning `git`.
+ * Returns `null` when the directory needs a full `git` probe (bare repo, unreadable, etc.).
+ */
+export async function readNativeGitHeadSnapshot(
+  cwd: string,
+): Promise<NativeGitHeadSnapshot | null> {
+  if (
+    process.env.GIT_DIR !== undefined ||
+    process.env.GIT_WORK_TREE !== undefined ||
+    process.env.GIT_COMMON_DIR !== undefined ||
+    process.env.GIT_CEILING_DIRECTORIES !== undefined ||
+    process.env.GIT_DISCOVERY_ACROSS_FILESYSTEM !== undefined
+  ) {
+    return null;
+  }
+  try {
+    const gitDir = await findNativeGitDirectory(cwd);
+    if (gitDir === undefined) {
+      return { headPath: null, headContent: null };
+    }
+    const headPath = path.join(gitDir, "HEAD");
+    const headContent = await gitFile(headPath);
+    if (headContent === undefined || headContent.trim() === REFTABLE_HEAD_STUB) {
+      return null;
+    }
+    return { headPath, headContent };
+  } catch {
+    return null;
+  }
 }
 
 function buildGitContext(
