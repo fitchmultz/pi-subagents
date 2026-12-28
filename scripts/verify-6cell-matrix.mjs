@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import assert from "node:assert/strict";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -301,7 +300,9 @@ async function main() {
       const passedCount = results.filter((r) => r.passed === true).length;
       console.log(`\nSummary: ${passedCount}/${results.length} cells passed.`);
     }
-    assert.ok(allPassed, "One or more compatibility matrix cells failed");
+    if (!allPassed) {
+      process.exitCode = 1;
+    }
   } finally {
     if (!keepTemp) {
       removeTempDir(reportsDir);

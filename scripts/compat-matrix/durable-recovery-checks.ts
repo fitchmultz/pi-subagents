@@ -452,8 +452,16 @@ export async function checkStopNoResurrectionAndIntercomWake(
           stopRunId = assertNumber(stopReceipt.runId, "stopRunId");
           await Promise.race([
             stopChildReadyToAbort,
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 250);
+            new Promise<never>((_resolve, reject) => {
+              setTimeout(
+                () =>
+                  reject(
+                    new Error(
+                      "stop-before-dispatch gate was never intercepted before stopping child",
+                    ),
+                  ),
+                10_000,
+              );
             }),
           ]);
           await submitAndWait(host, opened1.root, "ISSUE_STOP");
@@ -529,19 +537,12 @@ export async function checkStopNoResurrectionAndIntercomWake(
               isRecord(r) &&
               r.conversationId === idleChildConvId &&
               r.runId !== idleInitialRunId &&
-              (r.predecessor === idleInitialRunId || r.predecessor === undefined),
+              r.predecessor === idleInitialRunId,
           );
           const wokenRec = assertRecord(
             wokenRun,
-            `expected new tracked run on child conversation ${idleChildConvId} after intercom wake`,
+            `expected new tracked run on child conversation ${idleChildConvId} with predecessor=${idleInitialRunId} after intercom wake`,
           );
-          if (wokenRec.predecessor !== undefined) {
-            assert.equal(
-              wokenRec.predecessor,
-              idleInitialRunId,
-              `woken run predecessor must equal ${idleInitialRunId}`,
-            );
-          }
           wokenRunId = assertNumber(wokenRec.runId, "wokenRunId");
 
           await submitAndWait(host, opened2.root, "INSPECT_WOKEN_RUN");

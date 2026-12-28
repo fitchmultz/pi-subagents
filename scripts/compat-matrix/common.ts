@@ -203,6 +203,7 @@ const FITCH_WORKSPACE_PATHS: Readonly<Record<string, string>> = {
   "@earendil-works/pi-coding-agent": "packages/coding-agent",
   "@earendil-works/pi-durable": "packages/durable",
   "@earendil-works/pi-env": "packages/env",
+  "@earendil-works/pi-evals": "packages/evals",
   "@earendil-works/pi-mcp": "packages/mcp",
   "@earendil-works/pi-roam": "apps/roam",
   "@earendil-works/pi-schema": "packages/schema",
@@ -210,15 +211,22 @@ const FITCH_WORKSPACE_PATHS: Readonly<Record<string, string>> = {
   "@earendil-works/pi-tui": "packages/tui",
 };
 
-function readScopedDependencies(packageDir: string): readonly string[] {
+function readScopedDependencies(packageDir: string): ReadonlyMap<string, string> {
   const raw: unknown = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
   const manifest = assertRecord(raw, `${packageDir}/package.json`);
+  const deps = new Map<string, string>();
   if (!isRecord(manifest.dependencies)) {
-    return [];
+    return deps;
   }
-  return Object.keys(manifest.dependencies).filter(
-    (name) => name === "@earendil-works/chord" || name.startsWith("@earendil-works/pi-"),
-  );
+  for (const [name, version] of Object.entries(manifest.dependencies)) {
+    if (
+      (name === "@earendil-works/chord" || name.startsWith("@earendil-works/pi-")) &&
+      typeof version === "string"
+    ) {
+      deps.set(name, version);
+    }
+  }
+  return deps;
 }
 
 export function assertSame(actual: unknown, expected: unknown, message?: string): void {
@@ -243,9 +251,15 @@ export function verifyPackageGraph(
   fitchForkRoot?: string,
 ): Record<string, string> {
   const resolved: Record<string, string> = {};
-  const queue: { readonly name: string; readonly fromAnchor: string }[] = packageNames.map(
-    (name) => ({ name, fromAnchor: anchorFile }),
-  );
+  const queue: {
+    readonly name: string;
+    readonly fromAnchor: string;
+    readonly expectedDepVersion: string | undefined;
+  }[] = packageNames.map((name) => ({
+    name,
+    fromAnchor: anchorFile,
+    expectedDepVersion: expectedVersion,
+  }));
   const visitedAnchors = new Set<string>();
 
   while (queue.length > 0) {
@@ -254,32 +268,39 @@ export function verifyPackageGraph(
       break;
     }
     const dir = resolvePackageDir(next.name, next.fromAnchor);
-    if (next.name !== "@earendil-works/pi-images") {
-      assertPathUnder(dir, expectedAncestor, `${next.name} (from ${next.fromAnchor})`);
-      const workspaceRel = FITCH_WORKSPACE_PATHS[next.name];
-      if (fitchForkRoot !== undefined && workspaceRel !== undefined) {
-        const expectedWorkspaceDir = realpathSync(join(fitchForkRoot, workspaceRel));
-        assertSame(
-          dir,
-          expectedWorkspaceDir,
-          `Fitch fork workspace package ${next.name} must resolve to exact workspace ${expectedWorkspaceDir}, got ${dir}`,
-        );
-      }
-      const version = readPackageVersion(dir);
+    assertPathUnder(dir, expectedAncestor, `${next.name} (from ${next.fromAnchor})`);
+    const workspaceRel = FITCH_WORKSPACE_PATHS[next.name];
+    if (fitchForkRoot !== undefined && workspaceRel !== undefined) {
+      const expectedWorkspaceDir = realpathSync(join(fitchForkRoot, workspaceRel));
+      assertSame(
+        dir,
+        expectedWorkspaceDir,
+        `Fitch fork workspace package ${next.name} must resolve to exact workspace ${expectedWorkspaceDir}, got ${dir}`,
+      );
+    }
+    const version = readPackageVersion(dir);
+    if (workspaceRel !== undefined) {
       assertSame(
         version,
         expectedVersion,
         `${next.name}: expected version ${expectedVersion}, got ${version}`,
       );
-      resolved[next.name] = `${version}@${dir}`;
-    } else {
-      resolved[next.name] = `${readPackageVersion(dir)}@${dir}`;
+    } else if (
+      next.expectedDepVersion !== undefined &&
+      /^\d+\.\d+\.\d+$/.test(next.expectedDepVersion)
+    ) {
+      assertSame(
+        version,
+        next.expectedDepVersion,
+        `${next.name}: expected pinned version ${next.expectedDepVersion}, got ${version}`,
+      );
     }
+    resolved[next.name] = `${version}@${dir}`;
     const pkgAnchor = join(dir, "package.json");
     if (!visitedAnchors.has(pkgAnchor)) {
       visitedAnchors.add(pkgAnchor);
-      for (const dep of readScopedDependencies(dir)) {
-        queue.push({ name: dep, fromAnchor: pkgAnchor });
+      for (const [dep, depVersion] of readScopedDependencies(dir)) {
+        queue.push({ name: dep, fromAnchor: pkgAnchor, expectedDepVersion: depVersion });
       }
     }
   }

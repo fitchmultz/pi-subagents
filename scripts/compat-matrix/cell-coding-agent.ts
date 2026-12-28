@@ -72,10 +72,7 @@ async function runFileBackedLifecycle(
               return false;
             }
             const serialized = JSON.stringify(entry);
-            return (
-              (serialized.includes(detachedId) || serialized.includes(detachedId.slice(0, 8))) &&
-              serialized.includes("DETACHED_CHILD_OK")
-            );
+            return serialized.includes(detachedId) && serialized.includes("DETACHED_CHILD_OK");
           });
         },
         `parent custom_message(agent-completion) receipt for ${detachedId}`,
