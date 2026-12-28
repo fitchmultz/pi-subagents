@@ -299,11 +299,26 @@ nodeTest(
     const runtimeDir = isolatedRuntimeDir(t, "pi-ic-toolhost-");
     withEnv(t, { PI_INTERCOM_RUNTIME_DIR: runtimeDir });
     const stopBroker = await startFixtureBroker(runtimeDir);
+    const cleanup: {
+      observer?: IntercomClient;
+      native?: Awaited<ReturnType<typeof createNativeSessionFixture>>;
+    } = {};
+    t.after(async () => {
+      await cleanup.observer?.disconnect();
+      if (cleanup.native !== undefined) {
+        await cleanup.native.session.extensionRunner.emit({
+          type: "session_shutdown",
+          reason: "quit",
+        });
+        await cleanup.native.dispose();
+      }
+      await stopBroker();
+    });
 
     const agentDir = getPiAgentDir();
     const manager = SessionManager.inMemory(process.cwd());
     const peerId = nativePeerId(manager.getSessionId());
-    const native = await createNativeSessionFixture({
+    const fixture = await createNativeSessionFixture({
       cwd: process.cwd(),
       agentDir,
       sessionManager: manager,
@@ -311,42 +326,38 @@ nodeTest(
         intercom(pi);
       },
     });
-    const observer = new IntercomClient();
-    observer.on("error", () => {
+    cleanup.native = fixture;
+    const probe = new IntercomClient();
+    probe.on("error", () => {
       // Errors during teardown are handled by explicit disconnect before broker stop.
     });
-    await observer.connect({ name: "probe", cwd: process.cwd(), model: "probe" }, "probe-1");
-    t.after(async () => {
-      await observer.disconnect();
-      await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-      await native.dispose();
-      await stopBroker();
-    });
+    cleanup.observer = probe;
+    await probe.connect({ name: "probe", cwd: process.cwd(), model: "probe" }, "probe-1");
 
     const emitStart = (extra: object = {}) => {
       const event: SessionStartEvent = Object.assign(
         { type: "session_start" as const, reason: "startup" as const },
         extra,
       );
-      return native.session.extensionRunner.emit(event);
+      return fixture.session.extensionRunner.emit(event);
     };
 
     // First enter tool-host mode: broker must not see this session and intercom tool must fail.
     await emitStart({ toolHost: true });
-    const tool = native.session.agent.state.tools.find((item) => item.name === "intercom");
+    const tool = fixture.session.agent.state.tools.find((item) => item.name === "intercom");
     assert.ok(tool !== undefined);
     const blocked = await tool.execute(randomUUID(), { action: "list" });
     assert.equal(blocked.isError, true);
     assert.match(JSON.stringify(blocked.content), /tool-host mode/i);
     assert.equal(
-      (await observer.listSessions()).some((row) => row.id === peerId),
+      (await probe.listSessions()).some((row) => row.id === peerId),
       false,
     );
 
     // Next normal session_start resets toolHost and allows broker enrollment + tool usage.
     await emitStart();
     await t.waitFor(async () => {
-      const rows = await observer.listSessions();
+      const rows = await probe.listSessions();
       assert.equal(
         rows.some((row) => row.id === peerId),
         true,
@@ -358,7 +369,7 @@ nodeTest(
     // Switching back to toolHost: true disconnects the session from the broker again.
     await emitStart({ toolHost: true });
     await t.waitFor(async () => {
-      const rows = await observer.listSessions();
+      const rows = await probe.listSessions();
       assert.equal(
         rows.some((row) => row.id === peerId),
         false,

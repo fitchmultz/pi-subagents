@@ -718,21 +718,69 @@ nodeTest(
     );
     assert.equal(reports.length, 0);
 
-    // Also verify stopChildren serializes phase check + stop under OwnershipLock(base).
+    // Also verify stopChildren waits through transient OwnershipLock(base) contention
+    // and then checks canContinue() under the lock (skipping if a new owner attached).
+    const checkCounts = { skip: 0, proceed: 0 };
     const lock = new OwnershipLock(base);
+    let stoppedWithNewOwner: Promise<void>;
     try {
-      await assert.rejects(
-        stopChildren(
-          base,
-          launch.owner,
-          (message) => reports.push(message),
-          () => true,
-        ),
-        /ownership is changing/i,
+      stoppedWithNewOwner = stopChildren(
+        base,
+        launch.owner,
+        (message) => reports.push(message),
+        () => {
+          checkCounts.skip += 1;
+          return false;
+        },
+      );
+      await nextTurn();
+      assert.equal(
+        checkCounts.skip,
+        0,
+        "canContinue must wait until OwnershipLock(base) is acquired",
       );
     } finally {
       lock.close();
     }
+    await stoppedWithNewOwner;
+    assert.equal(checkCounts.skip, 1);
     assert.equal(fs.existsSync(path.join(dir, "commands")), false);
+
+    // When the lock clears and the attachment is still retired, stopChildren proceeds to stop.
+    const liveChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    t.after(() => {
+      if (liveChild.exitCode === null && liveChild.signalCode === null) {
+        liveChild.kill("SIGKILL");
+      }
+    });
+    await once(liveChild, "spawn");
+    assert.ok(liveChild.pid !== undefined);
+    write(path.join(dir, "actor.lock", "process.json"), {
+      ...ownIdentity(liveChild.pid),
+      token: "tok-live-stop",
+    });
+    const proceedCount = () => checkCounts.proceed;
+    const liveLock = new OwnershipLock(base);
+    let stopLive: Promise<void>;
+    try {
+      stopLive = stopChildren(
+        base,
+        launch.owner,
+        (message) => reports.push(message),
+        () => {
+          checkCounts.proceed += 1;
+          return true;
+        },
+      );
+      await nextTurn();
+      assert.equal(proceedCount(), 0);
+    } finally {
+      liveLock.close();
+    }
+    await stopLive;
+    assert.ok(proceedCount() >= 1);
+    assert.equal(fs.existsSync(path.join(dir, "commands")), true);
   },
 );

@@ -3,6 +3,7 @@ import { STOP_ESCALATION_TIMEOUT_MS, type Launch } from "./contracts.ts";
 import { errorText } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
 import { OwnershipLock } from "./ownership-lock.ts";
+import { isRecord } from "../shared/unknown.ts";
 import {
   alive,
   requestStop,
@@ -39,12 +40,28 @@ export function stopRun(
   return stop;
 }
 
-function underOwnershipLock<T>(base: string, operation: () => T): T {
-  const lock = new OwnershipLock(base);
-  try {
-    return operation();
-  } finally {
-    lock.close();
+function isLockBusy(error: unknown): boolean {
+  return error instanceof Error && isRecord(error.cause) && error.cause.errcode === 5;
+}
+
+async function underOwnershipLock<T>(base: string, operation: () => T): Promise<T> {
+  const deadline = Date.now() + STOP_ESCALATION_TIMEOUT_MS;
+  for (;;) {
+    let lock: OwnershipLock;
+    try {
+      lock = new OwnershipLock(base);
+    } catch (error) {
+      if (!isLockBusy(error) || Date.now() >= deadline) {
+        throw error;
+      }
+      await delay(25);
+      continue;
+    }
+    try {
+      return operation();
+    } finally {
+      lock.close();
+    }
   }
 }
 
@@ -54,11 +71,11 @@ export async function stopChildren(
   report: (message: string) => void,
   canContinue?: () => boolean,
 ): Promise<void> {
-  const runPhase = <T>(operation: () => T): T | undefined =>
+  const runPhase = <T>(operation: () => T): Promise<T | undefined> =>
     canContinue === undefined
-      ? operation()
+      ? Promise.resolve(operation())
       : underOwnershipLock(base, () => (canContinue() ? operation() : undefined));
-  const phase1 = runPhase(() => {
+  const phase1 = await runPhase(() => {
     const roots = new Set<string>();
     const targets: ReturnType<typeof requestStop>["targets"] = [];
     const cooperativeActors: ActorIdentity[] = [];
@@ -88,7 +105,7 @@ export async function stopChildren(
   const { targets, cooperativeActors } = phase1;
   const owned = [...targets, ...cooperativeActors];
   await waitForExit(owned, STOP_ESCALATION_TIMEOUT_MS, canContinue);
-  const killed = runPhase(() => {
+  const killed = await runPhase(() => {
     for (const target of targets) {
       try {
         signalProcess(target, "SIGKILL");
