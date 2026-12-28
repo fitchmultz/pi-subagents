@@ -7,6 +7,8 @@ import {
   requireRun,
   type Documents,
   type Fence,
+  type Member,
+  type Group,
   type Run,
 } from "./state.ts";
 import type {
@@ -17,6 +19,7 @@ import type {
   Submission,
   SubagentsDurablePrimitives,
   TaskRuntime,
+  TaskOptions,
   Tx,
 } from "./types.ts";
 
@@ -51,6 +54,46 @@ function settlement(record: Submission): Pick<Run, "status" | "answerEntryId" | 
   };
 }
 
+export function background(conversationId: number): TaskOptions {
+  return { conversationId, ownership: { kind: "conversation" }, background: true } as const;
+}
+export async function startRun(
+  reporter: Tasks["reporter"],
+  tx: Tx,
+  group: Group,
+  member: Member,
+  input: { conversationId: number; anchorId: number; prompt: string; message: boolean },
+  predecessor?: Run,
+): Promise<Run> {
+  const runId = member.latestRunId;
+  const { conversationId, anchorId, prompt, message } = input;
+  const reporterId = await tx.createTask(
+    reporter,
+    { runId, conversationId, prompt, message },
+    background(member.parentId),
+  );
+  const run: Run = {
+    runId,
+    conversationId,
+    anchorId,
+    reporterId,
+    name: member.name,
+    status: "pending",
+    readOnly: member.readOnly,
+    handled: false,
+  };
+  if (predecessor !== undefined) {
+    run.predecessor = predecessor.runId;
+    predecessor.successor = runId;
+    if (!message) {
+      predecessor.handled = true;
+    }
+  }
+  group.runs[runId] = run;
+  group.children[conversationId] = { latestRunId: runId, name: member.name };
+  return run;
+}
+
 export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const decision = p.defineSignal({
@@ -69,13 +112,14 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
   });
 
   async function current(tx: Tx, runtime: TaskRuntime<ReporterState>, input: Report) {
-    const run = requireRun(await tx.doc(docs.group, runtime.conversationId), input.runId);
+    const group = await tx.doc(docs.group, runtime.conversationId);
+    const run = requireRun(group, input.runId);
     if (run.reporterId !== runtime.taskId || run.conversationId !== input.conversationId) {
       throw new Error("Stale reporter");
     }
-    return run;
+    return { group, run };
   }
-  const reporter = p.defineTask<Report, ReporterState>({
+  const reporter: Tasks["reporter"] = p.defineTask<Report, ReporterState>({
     name: `${NAME}.reporter`,
     version: 1,
     initial: () => ({ phase: "dispatch" }),
@@ -83,22 +127,47 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
       dispatch: async ({ input }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
-          const run = await current(tx, runtime, input);
-          const group = await tx.doc(docs.group, runtime.conversationId);
-          const messages = group.pendingMessages[input.runId] ?? [];
+          const { group, run } = await current(tx, runtime, input);
+          const messages = [
+            { content: input.prompt, keep: input.message },
+            ...(group.pendingMessages[input.runId] ?? []),
+          ];
+          const kept = messages.filter((message) => message.keep).map((message) => message.content);
           // Stop and dispatch serialize on the group document. No input exists to withdraw yet.
           if (run.status === "stopping") {
             delete group.pendingMessages[input.runId];
             run.status = "aborted";
+            if (kept.length > 0) {
+              const member = (await tx.doc(docs.member, run.conversationId)).child;
+              if (member?.latestRunId !== run.runId) {
+                throw new Error("Stale child run");
+              }
+              // No tool call starts this wake. The interrupted reporter's own
+              // durable task ID is unique and stable across dispatch replays.
+              member.latestRunId = runtime.taskId;
+              await startRun(
+                reporter,
+                tx,
+                group,
+                member,
+                {
+                  conversationId: run.conversationId,
+                  anchorId: run.anchorId,
+                  prompt: kept.join("\n\n"),
+                  message: true,
+                },
+                run,
+              );
+            }
             return completed({ status: "aborted" });
           }
           const submissionId = await child.admit(tx, {
             type: "input",
-            content: [input.prompt, ...messages].join("\n\n"),
+            content: messages.map((message) => message.content).join("\n\n"),
             requestId: `${NAME}:input:${runtime.taskId}`,
             notify: { taskId: runtime.taskId, key: "settled" },
             whenBusy: "steer",
-            onAbort: input.message || messages.length > 0 ? "keep" : "withdraw",
+            onAbort: kept.length > 0 ? "keep" : "withdraw",
           });
           delete group.pendingMessages[input.runId];
           run.submissionId = submissionId;
@@ -136,7 +205,7 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
         }
         const parent = await handle(runtime, runtime.conversationId, context);
         return runtime.commit(async (tx) => {
-          const run = await current(tx, runtime, input);
+          const { run } = await current(tx, runtime, input);
           const record = await tx.submission(state.checkpoint.submissionId);
           if (record?.type !== "input" || record.conversationId !== run.conversationId) {
             throw new Error("Missing child submission");
@@ -161,7 +230,7 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
     },
     abort: ({ input }, runtime, context) =>
       runtime.commit(async (tx) => {
-        const run = await current(tx, runtime, input);
+        const { run } = await current(tx, runtime, input);
         run.status = "failed";
         run.reason = "Reporter aborted";
         delete run.checkpoint;

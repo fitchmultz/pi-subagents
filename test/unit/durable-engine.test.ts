@@ -594,6 +594,46 @@ nodeTest("review parks only when requested and decisions are fenced across retri
   assert.equal((await h.runs("inspect", 1)).checkpoint, undefined);
 });
 
+nodeTest(
+  "stop before dispatch hands kept messages to one tracked successor without the abandoned task or steers",
+  async () => {
+    const h = memory();
+    const first = await h.call("delegate", { task: "abandoned" }, 1);
+    const child = numberValue(first.conversationId);
+    const send = { action: "send", to: child, message: "keep one" };
+    const receipt = await h.call("intercom", send, 2);
+    await h.runs("continue", 1, { prompt: "withdraw me" }, 3);
+    await h.call("intercom", { ...send, message: "keep two" }, 4);
+    await h.runs("stop", 1, {}, 5);
+    await h.step(numberValue(first.reporterId));
+    assert.equal(h.admissions.length, 0);
+    const prior = await h.runs("inspect", 1);
+    assert.equal(prior.status, "aborted");
+    const successor = await h.runs("inspect", numberValue(prior.successor));
+    assert.equal(successor.predecessor, 1);
+    assert.equal(successor.status, "pending");
+    assert.equal(successor.conversationId, child);
+    assert.equal(successor.anchorId, first.anchorId);
+    assert.deepEqual(await h.call("intercom", send, 2), receipt);
+    assert.equal(h.tasks.size, 3);
+    // A second stop cannot lose the wake message that is now the primary input.
+    await h.runs("stop", numberValue(successor.runId), {}, 6);
+    await h.step(numberValue(successor.reporterId));
+    const again = await h.runs("inspect", numberValue(successor.runId));
+    const final = await h.runs("inspect", numberValue(again.successor));
+    await h.step(numberValue(final.reporterId));
+    const sent = h.admissions.at(0);
+    assert.ok(sent);
+    assert.equal(sent.conversationId, child);
+    assert.equal(sent.draft.content, "Intercom from 1: keep one\n\nIntercom from 1: keep two");
+    assert.equal(sent.draft.onAbort, "keep");
+    assert.equal(sent.draft.notify?.taskId, final.reporterId);
+    h.settle(sent.id, "received");
+    await h.step(numberValue(final.reporterId));
+    assert.equal((await h.runs("inspect", numberValue(final.runId))).text, "received");
+  },
+);
+
 nodeTest("stop before dispatch, live abort, and answer winning the race", async () => {
   for (const stage of ["pending", "running", "answered"]) {
     const h = memory();

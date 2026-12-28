@@ -13,7 +13,7 @@ import {
   type Member,
   type Run,
 } from "./state.ts";
-import type { Tasks } from "./tasks.ts";
+import { background, startRun, type Tasks } from "./tasks.ts";
 import type {
   Agent,
   AgentChange,
@@ -190,45 +190,6 @@ async function configure(
   }
   await engine.p.configure(tx, conversationId, change);
 }
-function background(conversationId: number) {
-  return { conversationId, ownership: { kind: "conversation" }, background: true } as const;
-}
-async function startRun(
-  engine: Engine,
-  tx: Tx,
-  group: Group,
-  member: Member,
-  input: { conversationId: number; anchorId: number; prompt: string; message: boolean },
-  predecessor?: Run,
-) {
-  const runId = member.latestRunId;
-  const { conversationId, anchorId, prompt, message } = input;
-  const reporterId = await tx.createTask(
-    engine.tasks.reporter,
-    { runId, conversationId, prompt, message },
-    background(member.parentId),
-  );
-  const run: Run = {
-    runId,
-    conversationId,
-    anchorId,
-    reporterId,
-    name: member.name,
-    status: "pending",
-    readOnly: member.readOnly,
-    handled: false,
-  };
-  if (predecessor !== undefined) {
-    run.predecessor = predecessor.runId;
-    predecessor.successor = runId;
-    if (!message) {
-      predecessor.handled = true;
-    }
-  }
-  group.runs[runId] = run;
-  group.children[conversationId] = { latestRunId: runId, name: member.name };
-  return reply(run);
-}
 async function forkPoint(engine: Engine, tx: Tx, parentId: number, args: Delegate) {
   if (args.context !== "fork" && args.forkEntryId === undefined) {
     return;
@@ -275,12 +236,14 @@ async function delegate(
     await configure(engine, tx, child.id, member, args, agent);
     const doc = await tx.doc(engine.docs.member, child.id);
     doc.child = member;
-    return startRun(engine, tx, group, member, {
-      conversationId: child.id,
-      anchorId,
-      prompt: args.task,
-      message: false,
-    });
+    return reply(
+      await startRun(engine.tasks.reporter, tx, group, member, {
+        conversationId: child.id,
+        anchorId,
+        prompt: args.task,
+        message: false,
+      }),
+    );
   }, context);
 }
 function pageBytes(value: string, args: Control) {
@@ -389,8 +352,13 @@ async function routeChild(
     throw new Error("Only settled runs can change settings");
   }
   if (run.status === "pending") {
-    const queued = group.pendingMessages[run.runId] ?? [];
-    group.pendingMessages[run.runId] = [...queued, content];
+    const queue = group.pendingMessages[run.runId];
+    const message = { content, keep: args === undefined };
+    if (queue === undefined) {
+      group.pendingMessages[run.runId] = [message];
+    } else {
+      queue.push(message);
+    }
     return remember(group, taskId, {
       conversationId: run.conversationId,
       runId: run.runId,
@@ -463,13 +431,15 @@ async function restart(
     member.readOnly = args.readOnly ?? member.readOnly;
     await configure(engine, tx, conversationId, member, args);
   }
-  return startRun(
-    engine,
-    tx,
-    group,
-    member,
-    { conversationId, anchorId, prompt, message: args === undefined },
-    run,
+  return reply(
+    await startRun(
+      engine.tasks.reporter,
+      tx,
+      group,
+      member,
+      { conversationId, anchorId, prompt, message: args === undefined },
+      run,
+    ),
   );
 }
 async function controls(
