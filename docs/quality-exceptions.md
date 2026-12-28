@@ -1,30 +1,29 @@
 # Quality standard and exceptions
 
-## [Agentic Engineering Baseline v1.0](https://fitchhub.com/standards/agent-baseline/v1.0.md) and [Strict Oxlint and Oxfmt v6.0](https://fitchhub.com/standards/oxlint-oxfmt/v6.0.md)
+## [Agentic Engineering Baseline v1.5](https://fitchhub.com/standards/agent-baseline/v1.5.md) and [Strict Oxlint and Oxfmt v6.2](https://fitchhub.com/standards/oxlint-oxfmt/v6.2.md)
 
 Use `npm ci` and the [locked tools](../package-lock.json) on the [supported Node versions](../package.json). The [CI workflow](../.github/workflows/pi-compatibility.yml) partitions `npm run ci` into a static build and checks, then package, unit and integration tests on official Pi and Fitch Pi. The compatibility check requires every selected lane.
 
-- [Oxlint](../.oxlintrc.json) retains the Node plugin, four-parameter production limit and viewer host-import boundary. Test suites, fixtures and support use test limits. Only suite patterns get the `node:test` registration aliases. The package smokes and their host assertion helper keep production limits but use the test predicate setting: Node's equality assertions compare actual values even when their static types agree.
+- [Oxlint](../.oxlintrc.json) retains the Node plugin and viewer host-import boundary. Production uses the standard limits for modified complexity, depth, parameters, and lines (15/4/7/1000). Suites, fixtures, test support, and dedicated type tests use 20/5/8 with no line cap. Only suite patterns get the `node:test` registration aliases. The package smokes and their host assertion helper keep production limits but use the test predicate setting: Node's equality assertions compare actual values even when their static types agree.
 - The root [NodeNext project](../tsconfig.json) checks TS and JS. `skipLibCheck` isolates dependency errors (including TS1543 on Pi AI's generated JSON imports). The declaration gate checks handwritten declarations separately without skipping dependencies. The build and client configs only emit; their `noCheck` does not replace the root compiler or the [installed consumer checks](development.md).
 - [Oxfmt](../.oxfmtrc.json) owns supported maintained files. npm owns the lockfile; the [build](../scripts/build.mjs) stages and replaces untracked runtime and declaration outputs. There are no standalone templates.
 
 ### Adoption evidence
 
-The [14c997b7 lockfile](https://github.com/fitchmultz/pi-subagents/blob/14c997b7c723db2cbf6df66aef5b18e82fb8fec4/package-lock.json) resolved Oxlint 1.99.0, tsrs 7.1.0, Oxfmt 0.84.0 and TypeScript 7.1.2 on macOS arm64, Node 26.15.1 and npm 12.2.3. The baseline update explicitly enables `ESNext.Disposable`. `npm run check:quality` verified 397 maintained sources: 222 runtime, 19 scripts, 10 evals, 8 quality tools, 2 hidden CI scripts, 89 suites, 20 support and 27 fixtures. `npm run lint`, `npm run format:check`, `npm run typecheck`, `npm run typecheck:declarations` and `npm run build` passed.
+For the 27 December 2026 migration on [c1c78c26](https://github.com/fitchmultz/pi-subagents/commit/c1c78c267946651c48142d67e9ead3184d11d10e), `npm ci --ignore-scripts` resolved Oxlint 1.99.0, Oxfmt 0.84.0, tsrs 7.1.0, and TypeScript 7.1.2 from the unchanged lockfile on macOS arm64, Node 26.15.1, and npm 12.2.3. `npm run check:quality` compared the [maintained source inventory](../quality/inventory.ts) with TypeScript project and program membership and Oxlint's file list. All 403 sources were covered: 225 runtime, 19 scripts, 10 evals, 8 quality tools, 3 hidden CI scripts, 61 unit suites, 29 integration suites, 20 support files, and 28 fixtures.
+
+`npm run lint`, `npm run format:check`, `npm run typecheck`, `npm run typecheck:declarations` (no handwritten declarations), `npm run check:shell`, and `npm run build` passed. With the native backend missing, `tsrs-lint` failed and `npm run lint` exited 1. Focused unit tests passed on official Pi and Fitch Pi, and the official Pi observer integration suite passed. Full host qualification remains a hosted CI gate.
+
+### Workflow checks
+
+- First-party `fitchmultz/.github` workflows use `@main` for fleet updates. The called workflows check out their own automation at `job.workflow_sha` unless given the exact automation revision from the resolver or release plan. The compatibility receipt records that revision. External actions use full commit SHAs.
+- `npm run check:shell` requires ShellCheck and actionlint. [actionlint 1.7.12 issue #657](https://github.com/rhysd/actionlint/issues/657) reports `unexpected key "queue" for "concurrency" section` on [npm version](../.github/workflows/npm-version.yml). The [shell gate](../scripts/check-shell.sh) checks for `queue: max` to avoid dropping waiting release reconciliations and ignores that diagnostic only for this file. All other workflows run without the filter. Remove the filter once actionlint recognizes the key.
 
 At [initial adoption](https://github.com/fitchmultz/pi-subagents/commit/4da3513a2db09a2d244ff6eb6b16a1d93a4ad99e), a floating call to the public client from hidden JS failed typed lint without `dist`. So did an unawaited context subtest, an unrelated Promise, a discarded `forEach` return and an unused disable. Removing the four type-test directives exposed only the private import, forbidden spawn, missing guard and missing message ID diagnostics. Removing all lint directives exposed exactly the reviewed operations below.
 
 ## Directive policy
 
 [`quality/directives.ts`](../quality/directives.ts) (`npm run check:quality`) and [`test/unit/strict-oxlint-policy.test.ts`](../test/unit/strict-oxlint-policy.test.ts) bind each `oxlint-disable-next-line` directive to its exact file, rule, enclosing owner and AST operation. Oxlint rejects unused directives. Range, file and bulk suppressions are forbidden.
-
-## QX-003 Shared native event mutation (`no-param-reassign`)
-
-- **Expiry:** Remove each directive and its policy entry when its assignment disappears or the fixture passes the native execution-cwd tests on both hosts with a returned value instead of that mutation.
-
-`test/fixtures/native-execution-cwd-owner.ts` mutates `event.systemPromptOptions.cwd` (`before_agent_start`), `event.input.path` (`tool_call`), and `request.result` (execution-cwd bus) in place because Pi and the event-bus caller read those exact mutated objects rather than a returned shallow copy.
-
-- **Remaining protection, lost detection, and verification:** Only those three AST assignments are exempted; all other parameter and property mutations remain checked. Native execution-cwd integration tests verify shared-object behavior against the real host, and `quality/directives.ts` rejects moved or copied directives. Revisit if the SDK or directory-owner protocol introduces a returned-value API.
 
 ## QX-004 Selected-runtime and built-artifact dynamic imports (`typescript/no-unsafe-assignment`)
 
@@ -38,7 +37,7 @@ Computed `await import(url)` returns `any` in TypeScript. Static specifiers woul
 
 ## QX-005 Pre-import home isolation (`import/no-unassigned-import`)
 
-- **Expiry:** Remove each directive with its isolation import. Retire the rule exception when no maintained source side-effect imports `test/support/isolated-home.ts` and direct `node --test` runs still pass with isolated homes.
+- **Expiry:** Remove each allowlisted specifier from the test override when its last isolation import disappears. Retire the override when direct `node --test` runs isolate homes without side-effect imports of `test/support/isolated-home.ts`.
 
 Tests side-effect import `../support/isolated-home.ts` / `./isolated-home.ts` first so `HOME`, runtime socket directories, and child environment variables are isolated before static production imports evaluate (calling an initializer later can touch the real user home, and dummy exports add noise without changing the side-effect contract).
 

@@ -30,6 +30,7 @@ export function checkQuality(root: string): void {
     "smoke:package": "node scripts/package-smoke.mjs",
     "smoke:install": "node scripts/local-install-smoke.mjs",
     "check:quality": "node quality/check.ts",
+    "check:shell": "bash scripts/check-shell.sh",
     lint: "oxlint --type-aware --deny-warnings .",
     "format:check": "oxfmt --check .",
     ci: "node quality/acceptance.ts",

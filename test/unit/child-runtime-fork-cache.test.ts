@@ -6,7 +6,6 @@ import * as path from "node:path";
 import { findPackageJSON } from "node:module";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
-import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj, opt, str } from "@earendil-works/pi-schema";
 import { backgroundCommands } from "../../src/agent/background-work.ts";
@@ -23,7 +22,6 @@ import { parkedState, Parking } from "../../src/agent/parking.ts";
 import { runDirectory } from "../../src/agent/storage.ts";
 import { isParkRequest, PARK } from "../../src/shared/parking.ts";
 import { assertValid } from "../../src/shared/schema.ts";
-import { isRecord } from "../../src/shared/unknown.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 
 const GEMINI_PRESERVING_PROVIDERS = [
@@ -420,10 +418,6 @@ function readToolExposureSetting(settingsManager: object, name: string): unknown
     return undefined;
   }
   return Reflect.apply(fn, settingsManager, [name]);
-}
-
-function isToolResult(value: unknown): value is ToolResultMessage {
-  return isRecord(value) && value.role === "toolResult" && typeof value.toolName === "string";
 }
 
 function withChildEnv(t: TestContext, owner: string): void {
@@ -892,7 +886,7 @@ async function runChildScenario(t: TestContext, options: ScenarioOptions) {
     parentRemovalRequest: requests.find((r) => r.prompt === "PARENT_REMOVE_ASK"),
     childRequests: requests.filter((r) => r.prompt === options.prompt),
     afterGoogleSwitch: requests.find((r) => r.prompt === resumePrompt),
-    toolResults: runtime.session.messages.filter(isToolResult),
+    toolResults: runtime.session.messages.filter((message) => message.role === "toolResult"),
   };
 }
 

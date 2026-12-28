@@ -49,11 +49,15 @@ function components(component: Component): Component[] {
   ];
 }
 
-function observesNativeProgress(component: Component): component is ObserverTranscript {
+function observesNativeProgress(
+  component: Component,
+): component is Container & Pick<ObserverTranscript, "observe" | "version"> {
   return (
     component instanceof Container &&
     "observe" in component &&
-    typeof component.observe === "function"
+    typeof component.observe === "function" &&
+    "version" in component &&
+    typeof component.version === "number"
   );
 }
 

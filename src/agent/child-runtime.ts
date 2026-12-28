@@ -379,7 +379,10 @@ type Exposing = SettingsManager & {
   readonly applyOverrides: (overrides: { toolExposure: UnknownRecord }) => void;
 };
 function exposing(settings: SettingsManager): settings is Exposing {
-  return typeof Reflect.get(settings, "getToolExposure") === "function";
+  return (
+    typeof Reflect.get(settings, "getToolExposure") === "function" &&
+    typeof Reflect.get(settings, "applyOverrides") === "function"
+  );
 }
 
 function exposeChildTools(settings: SettingsManager): void {
