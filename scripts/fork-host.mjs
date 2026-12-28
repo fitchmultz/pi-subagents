@@ -143,19 +143,35 @@ const STRIPPED_ENV_KEYS = new Set([
   "PI_MANAGED_WORKER",
 ]);
 
+function isProviderAuthKey(/** @type {string} */ key) {
+  return key.endsWith("_API_KEY") || key === "ANTHROPIC_AUTH_TOKEN" || key === "HF_TOKEN";
+}
+
+function isScopedPiEnvKey(/** @type {string} */ key) {
+  return (
+    key.startsWith("PI_SUBAGENT_") ||
+    key.startsWith("PI_INTERCOM_") ||
+    key.startsWith("PI_ROAM_") ||
+    STRIPPED_ENV_KEYS.has(key)
+  );
+}
+
 export function sanitizedEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
-    if (
-      key.startsWith("PI_SUBAGENT_") ||
-      key.startsWith("PI_INTERCOM_") ||
-      key.startsWith("PI_ROAM_") ||
-      key.endsWith("_API_KEY") ||
-      key === "ANTHROPIC_AUTH_TOKEN" ||
-      key === "HF_TOKEN" ||
-      STRIPPED_ENV_KEYS.has(key)
-    ) {
+    if (isScopedPiEnvKey(key) || isProviderAuthKey(key)) {
       delete env[key];
+    }
+  }
+  return env;
+}
+
+export function providerAuthEnv() {
+  /** @type {NodeJS.ProcessEnv} */
+  const env = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined && isProviderAuthKey(key) && !isScopedPiEnvKey(key)) {
+      env[key] = value;
     }
   }
   return env;

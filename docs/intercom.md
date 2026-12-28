@@ -40,9 +40,9 @@ With `device`, `list` prints the main sessions of the owner's
 
 1. **Main sessions.** Rows show each main's name, target, cwd, model and status.
    `git: <repo> (<branch>)` appears when the peer is in a Git repository (branch
-   name or detached short SHA; omitted outside Git repos). Sessions of one
-   repository and its worktrees share a group header and are sorted by project,
-   then by name. Bracketed tags include `self` or `same cwd`, duplicate-name
+   name or detached short SHA; omitted outside Git repos). Sessions with the same
+   cwd, repository, and branch share a group header; rows are sorted by project,
+   then cwd, then name. Bracketed tags include `self` or `same cwd`, duplicate-name
    `target:<target>` disambiguation, `working_on:<note>` with claim age,
    `last_intercom_activity:<age>` when recorded, `last_seen:<age>` after 10
    minutes or when parked, and `last_turn_error:<error>` when the latest
