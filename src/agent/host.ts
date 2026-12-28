@@ -245,8 +245,19 @@ function bundledPackage(): string | undefined {
     return undefined;
   }
 }
+function rememberedPackage(): string | undefined {
+  if ((process.env.PI_PACKAGE_DIR ?? "") !== "" || resolvedSDK === undefined) {
+    return undefined;
+  }
+  try {
+    const root = resolvedSDK.getPackageDir();
+    return root !== "" && packageManifest(root) !== undefined ? root : undefined;
+  } catch {
+    return undefined;
+  }
+}
 function discoveredPackage(): string | undefined {
-  return launcherPackage() ?? bundledPackage() ?? pathLauncherPackage();
+  return launcherPackage() ?? rememberedPackage() ?? bundledPackage() ?? pathLauncherPackage();
 }
 
 // A headless owner may outlive its release before its first delegation.

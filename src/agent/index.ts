@@ -37,10 +37,12 @@ import type { SubagentBackgroundWorkInput } from "./background-work.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
+import { isToolHostEvent } from "../shared/tool-host.ts";
 import { OverseerController, resolveAgentDir } from "./overseer.ts";
 import { registerAgentsCommand } from "./observe-command.ts";
 import { subscribeInventory } from "./inventory-events.ts";
 import type { CompletionCoordinator, ObserverFactory } from "./completion-coordinator.ts";
+import type { settle } from "./notifications.ts";
 import type { Observer } from "./observe.ts";
 
 export interface AgentUI {
@@ -142,15 +144,16 @@ class AgentRuntime {
   private attachment: AttachmentState = { kind: "detached" };
   private readonly reporter = new BackgroundReporter(() => this.ctx);
   private completion: CompletionCoordinator | undefined;
-  private settleRun: ((owner: string, hasPending: boolean) => boolean) | undefined;
+  private settleRun: typeof settle | undefined;
   private attachmentTail: Promise<void> = Promise.resolve();
   private managedAttachment: Promise<void> | undefined;
   private deferredAttachment: Promise<void> | undefined;
   private unsubscribeDeferredInventory: (() => void) | undefined;
   private warmup: NodeJS.Timeout | undefined;
-  private readonly shutdown = new AbortController();
+  private shutdown = new AbortController();
   private readonly standby = new RunnerStandby();
   private parked: ParkedChildren | undefined;
+  private toolHost = false;
   private readonly child = isChild();
   private readonly pi: ExtensionAPI;
   private readonly overseer: OverseerController;
@@ -196,7 +199,7 @@ class AgentRuntime {
     return this.attachment.kind === "attached" ? this.base : undefined;
   }
   private async ensureOverseerBase(): Promise<string | undefined> {
-    if (this.child || this.stopping) {
+    if (this.child || this.toolHost || this.stopping) {
       return undefined;
     }
     const existing = this.attachedBasePath();
@@ -243,7 +246,7 @@ class AgentRuntime {
   }
   private checkMain(): void {
     this.assertMain();
-    if (this.stopping || this.attachment.kind !== "attached") {
+    if (this.stopping || this.toolHost || this.attachment.kind !== "attached") {
       throw new Error("Agent runtime is not attached.");
     }
   }
@@ -301,11 +304,38 @@ class AgentRuntime {
     this.unsubscribeDeferredInventory?.();
     this.unsubscribeDeferredInventory = undefined;
   }
+  private async detachForToolHost(): Promise<void> {
+    const previous = this.attachment;
+    this.attachment = { kind: "detached" };
+    if (!this.child && previous.kind !== "detached") {
+      await this.leaveAttachment(previous, { type: "session_shutdown", reason: "quit" });
+    }
+  }
+  private releaseForToolHost(): Promise<void> {
+    this.shutdown.abort();
+    this.shutdown = new AbortController();
+    this.parked = undefined;
+    clearTimeout(this.warmup);
+    this.warmup = undefined;
+    this.completion?.close();
+    this.completion = undefined;
+    this.standby.close();
+    this.deferredAttachment = undefined;
+    const task = this.attachmentTail.then(() => this.detachForToolHost());
+    this.attachmentTail = task.catch(() => {
+      // Later lifecycle work joins settlement while callers receive the release error.
+    });
+    return task;
+  }
   private start(context: ExtensionContext, event: SessionStartEvent): Promise<void> | undefined {
     if (this.stopping) {
       return;
     }
     this.clearDeferredInventory();
+    this.toolHost = isToolHostEvent(event);
+    if (this.toolHost) {
+      return this.releaseForToolHost();
+    }
     this.reporter.start();
     const { mode } = context;
     const owner = context.sessionManager.getSessionId();
@@ -318,7 +348,7 @@ class AgentRuntime {
       next: context.sessionManager.getSessionFile(),
     });
     claimRetainedHandoff(handoff, this.runtime);
-    const agentDir = resolveAgentDir(context);
+    const agentDir = resolveAgentDir(context, event);
     const binding = { context, owner, agentDir, base: ownerDirectory(agentDir, owner), host };
     this.deferredAttachment = undefined;
     if (this.child) {
@@ -374,8 +404,12 @@ class AgentRuntime {
   private readonly loadObserver = async (): Promise<ObserverFactory> => {
     const ObserverView = this.uiObserver ?? (await tuiAgentModules.observe()).Observer;
     return (binding, changed) =>
-      new ObserverView(binding.context, binding.base, changed, () =>
-        tuiAgentModules.observeScreen(),
+      new ObserverView(
+        binding.context,
+        binding.base,
+        changed,
+        () => tuiAgentModules.observeScreen(),
+        binding.agentDir,
       );
   };
   private async attach(binding: AttachmentBinding): Promise<void> {
@@ -394,6 +428,10 @@ class AgentRuntime {
         agentModules.notifications(),
         agentModules.parking(),
       ]);
+      if (this.toolHost) {
+        this.attachment = { kind: "detached" };
+        return;
+      }
       this.parked ??= new ParkedChildren(
         () =>
           this.attachment.kind === "attached" ? { base: this.base, owner: this.owner } : undefined,
@@ -446,6 +484,10 @@ class AgentRuntime {
       }
       return;
     }
+    // Reload retains the native queue and its admissions; switching and quitting discard it.
+    if (mode === "release" || mode === "detach") {
+      this.settleRun?.(owner, false, state);
+    }
     if (mode === "release") {
       const { releaseOwnerAttachment } = await agentModules.runControls();
       await releaseOwnerAttachment({
@@ -462,9 +504,8 @@ class AgentRuntime {
       next: event.targetSessionFile,
     });
     try {
-      if (mode === "detach" && detachAttachment({ ...options, runtime: this.runtime })) {
-        // A session switch discards the native queue. Reload keeps it and its admissions.
-        this.settleRun?.(owner, false);
+      if (mode === "detach") {
+        detachAttachment({ ...options, runtime: this.runtime });
       }
     } finally {
       beginRetainedHandoff(this.runtime, handoff);
@@ -533,6 +574,10 @@ class AgentRuntime {
     signal: AbortSignal | undefined,
     context: ExtensionContext,
   ) {
+    if (this.toolHost) {
+      throw new Error("Delegation is disabled in tool-host mode.");
+    }
+    const { signal: shutdown } = this.shutdown;
     await this.awaitAttachment();
     const [{ executeOwnerDelegate }, { prepareLaunch }, { executionCwd }] = await Promise.all([
       agentModules.runControls(),
@@ -543,7 +588,7 @@ class AgentRuntime {
     return executeOwnerDelegate({
       base: this.base,
       standby: { runners: this.standby, id: toolCallId },
-      shutdown: this.shutdown.signal,
+      shutdown,
       signal,
       ctx: this.ctx,
       diagnostics,
@@ -584,6 +629,7 @@ class AgentRuntime {
   }
   private async runs(input: RunsInput, signal: AbortSignal | undefined, context: ExtensionContext) {
     signal?.throwIfAborted();
+    const { signal: shutdown } = this.shutdown;
     await this.awaitAttachment();
     const [{ executeOwnerRuns }, { executionCwd }] = await Promise.all([
       agentModules.runControls(),
@@ -597,7 +643,7 @@ class AgentRuntime {
       {
         base: this.base,
         owner: this.owner,
-        shutdown: this.shutdown.signal,
+        shutdown,
         inventoryScope: this.binding,
         ctx: this.ctx,
         pi: this.pi,
@@ -644,6 +690,9 @@ class AgentRuntime {
       turnEvents(this.pi).on(
         "message_update",
         ({ assistantMessageEvent: event }, ctx) => {
+          if (this.toolHost) {
+            return;
+          }
           if (
             event.type === "toolcall_start" ||
             event.type === "toolcall_delta" ||
@@ -703,6 +752,15 @@ class AgentRuntime {
     }
     this.pi.events.on(WAKE, (request) => {
       if (isWakeRequest(request)) {
+        if (this.toolHost) {
+          request.reply(
+            Promise.resolve({
+              status: "failed",
+              reason: "Parked child wake is disabled in tool-host mode.",
+            }),
+          );
+          return;
+        }
         request.reply(
           this.parked?.wake(request.peer, request.signal) ??
             Promise.resolve(
@@ -711,7 +769,7 @@ class AgentRuntime {
                 : { status: "failed", reason: "No active agent runtime owns this parked child." },
             ),
         );
-      } else if (typeof request === "string") {
+      } else if (typeof request === "string" && !this.toolHost) {
         this.parked
           ?.wake(request)
           .catch((error: unknown) => this.reporter.report(undefined, errorText(error)));
@@ -726,7 +784,10 @@ class AgentRuntime {
     this.pi.on("turn_end", (event, context) => {
       this.standby.close();
       const pending = context.hasPendingMessages() || event.context.pendingMessages.length > 0;
-      if (this.attachment.kind === "attached" && this.settleRun?.(this.owner, pending) === true) {
+      if (
+        this.attachment.kind === "attached" &&
+        this.settleRun?.(this.owner, pending, this.attachment) === true
+      ) {
         this.completion?.wake();
       }
       if (!pending) {

@@ -8,7 +8,8 @@ import type {
   SessionStartEvent,
   UsageRecord,
 } from "@earendil-works/pi-coding-agent";
-import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
+import { resolveAgentDir } from "../pi-intercom/agent-dir.ts";
+import { eventAgentDir, isToolHostEvent } from "../shared/tool-host.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { errorMessage, isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
 import {
@@ -51,12 +52,7 @@ export {
 export const DEFAULT_OVERSEER_MODEL = "inherit";
 export const DEFAULT_OVERSEER_JUDGE = "auto";
 
-export function resolveAgentDir(ctx?: Pick<ExtensionContext, "cwd">): string {
-  const profile: unknown = ctx === undefined ? undefined : Reflect.get(ctx, "agentDir");
-  return path.resolve(
-    typeof profile === "string" && profile.trim() !== "" ? profile : getPiAgentDir(),
-  );
-}
+export { resolveAgentDir };
 
 function readGlobalOverseerState(agentDir: string): OverseerGlobalState | undefined {
   try {
@@ -303,7 +299,7 @@ function initialGlobalEnabled(
   sessionId: string,
   event: SessionStartEvent,
 ): boolean | undefined {
-  const agentDir = resolveAgentDir(ctx);
+  const agentDir = resolveAgentDir(ctx, event);
   const restored = isRestoredWorkingSession(event);
   if (!restored && ["new", "fork"].includes(event.reason)) {
     return readGlobalOverseerEnabled(agentDir);
@@ -422,6 +418,7 @@ interface ReviewContext extends ExtensionContext {
 }
 
 export interface ParentReviewSources {
+  readonly agentDir: (ctx: ExtensionContext) => string;
   readonly owner: BranchCache<OwnerBranchContext | undefined>;
   readonly snapshotRuns: (() => Promise<readonly ParentRun[]>) | undefined;
 }
@@ -442,6 +439,8 @@ export class OverseerController {
     judge: DEFAULT_OVERSEER_JUDGE,
     structuralCheckpoints: false,
   };
+  private toolHost = false;
+  private eventDir: string | undefined;
   private baselineGlobalEnabled: boolean | null | undefined;
   private reviewerModels: () => string[] = () => [];
   private promptRules: () => readonly string[] = () => [];
@@ -474,15 +473,25 @@ export class OverseerController {
     this.snapshotRuns = runtime?.snapshotRuns;
   }
 
+  private agentDir(ctx: Pick<ExtensionContext, "cwd">): string {
+    return resolveAgentDir(
+      ctx,
+      this.eventDir === undefined ? undefined : { agentDir: this.eventDir },
+    );
+  }
+
   private ensureParentSkeptic(): Promise<void> {
-    if (!this.state.enabled || this.state.judge === "off") {
+    if (this.toolHost || !this.state.enabled || this.state.judge === "off") {
       return Promise.resolve();
     }
     this.skepticPromise ??= (async () => {
       const { attachParentSkeptic } = await this.loadParentSkeptic();
       this.cancelParentReviews = attachParentSkeptic(
         this.pi,
-        (refresh) => (refresh === "review" ? this.refreshShadow() : this.state),
+        (refresh) => {
+          const state = refresh === "review" ? this.refreshShadow() : this.state;
+          return this.toolHost ? { ...state, enabled: false } : state;
+        },
         (ctx) => {
           const readFiles = this.promptFilesForDirectory ?? ctx.getContextFilesForDirectory;
           const startup = this.promptRules();
@@ -491,7 +500,11 @@ export class OverseerController {
               ? startup
               : normalizeStandingRuleSections(readFiles(cwd));
         },
-        { owner: this.owner, snapshotRuns: this.snapshotRuns },
+        {
+          agentDir: (ctx) => this.agentDir(ctx),
+          owner: this.owner,
+          snapshotRuns: this.snapshotRuns,
+        },
       );
     })();
     return this.skepticPromise;
@@ -507,6 +520,9 @@ export class OverseerController {
   }
 
   private refreshShadow(base = this.attachedBase?.()): OverseerState {
+    if (this.toolHost) {
+      return this.state;
+    }
     const next = shadowSettings(overseerConfig(hostSettings(this.pi)));
     const { shadowJudge, shadowReceiptPath, ...branch } = this.state;
     const changed =
@@ -531,6 +547,9 @@ export class OverseerController {
   }
 
   syncLiveContext(ctx: ExtensionContext, base = this.attachedBase?.()): string | undefined {
+    if (this.toolHost) {
+      return;
+    }
     this.refreshShadow(base);
     if (!this.state.enabled) {
       return;
@@ -558,6 +577,9 @@ export class OverseerController {
   }
 
   publishLive(base: string, ctx: ExtensionContext, force = false): void {
+    if (this.toolHost) {
+      return;
+    }
     if (!this.state.enabled) {
       clearLiveOverseerContext(base);
     }
@@ -583,8 +605,12 @@ export class OverseerController {
     if (!ctx.hasUI) {
       return;
     }
+    if (this.toolHost) {
+      ctx.ui.setStatus("overseer", undefined);
+      return;
+    }
     const configured = overseerFromSettings(hostSettings(this.pi));
-    const enabled = readGlobalOverseerEnabled(resolveAgentDir(ctx)) ?? configured.enabled;
+    const enabled = readGlobalOverseerEnabled(this.agentDir(ctx)) ?? configured.enabled;
     let label: string | undefined;
     if (this.state.enabled && this.state.judge !== configured.judge) {
       label = `overseer: judge ${this.state.judge}`;
@@ -603,6 +629,10 @@ export class OverseerController {
     this.promptFilesForDirectory = undefined;
     this.contextPending = false;
     this.shadowPublishDirty = false;
+    if (event !== "tree") {
+      this.toolHost = isToolHostEvent(event);
+      this.eventDir = eventAgentDir(event);
+    }
     const defaults = sessionDefaults(this.pi, ctx, event);
     this.reviewerModels = () =>
       ctx.scopedModels.length > 0
@@ -614,6 +644,9 @@ export class OverseerController {
     this.baselineGlobalEnabled = defaults.baselineGlobalEnabled;
     this.state = branchState(ctx.sessionManager, defaults.state);
     this.render(ctx);
+    if (this.toolHost) {
+      return undefined;
+    }
     const base = this.attachedBase?.();
     if (base !== undefined) {
       this.publishLive(base, ctx);
@@ -625,7 +658,7 @@ export class OverseerController {
   }
 
   private async save(next: OverseerState, ctx: ExtensionContext): Promise<void> {
-    if (!next.enabled || next.judge !== this.state.judge) {
+    if (!next.enabled || next.judge !== this.state.judge || this.toolHost) {
       this.cancelParentReviews?.();
     }
     this.state = next;
@@ -637,6 +670,9 @@ export class OverseerController {
       reviewer: next.judge,
     });
     this.render(ctx);
+    if (this.toolHost) {
+      return;
+    }
     const base = this.attachedBase?.() ?? (await this.ensureLiveBase?.());
     if (base !== undefined) {
       this.publishLive(base, ctx, true);
@@ -685,7 +721,7 @@ export class OverseerController {
       return;
     }
     const { global, verb } = parsed;
-    const agentDir = resolveAgentDir(ctx);
+    const agentDir = this.agentDir(ctx);
     const fromSettings = overseerFromSettings(hostSettings(this.pi)).enabled;
     const newSessions = readGlobalOverseerEnabled(agentDir) ?? fromSettings;
     if (verb === "status") {
@@ -761,6 +797,9 @@ export class OverseerController {
   }
 
   prepareDelegation(_input: DelegateInput): PreparedOverseerDelegation {
+    if (this.toolHost) {
+      return {};
+    }
     return prepareOverseerFromState(this.refreshShadow());
   }
 
@@ -800,7 +839,7 @@ export class OverseerController {
         return rules;
       };
       this.contextPending = true;
-      if (this.state.enabled) {
+      if (this.state.enabled && !this.toolHost) {
         sections.overseer = PROMPT_SECTION;
         await this.ensureParentSkeptic();
       } else {

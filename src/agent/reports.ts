@@ -68,6 +68,10 @@ function readReport(details: unknown, owner: string): ChildReport | undefined {
   };
 }
 
+function handled(reports: BranchReports, id: string): boolean {
+  return reports.has(id) && reports.get(id) === undefined;
+}
+
 function applyDecision(
   reports: Map<string, ChildReport | undefined>,
   owner: string,
@@ -77,7 +81,7 @@ function applyDecision(
     return;
   }
   for (const id of data.ids) {
-    if (typeof id === "string" && reports.has(id)) {
+    if (typeof id === "string" && (reports.has(id) || data.continued === true)) {
       reports.set(id, undefined);
     }
   }
@@ -101,7 +105,7 @@ export function branchReports(manager: ExtensionContext["sessionManager"]): Bran
       !removed.has(entry.id)
     ) {
       const report = readReport(entry.details, owner);
-      if (report !== undefined) {
+      if (report !== undefined && !handled(reports, report.id)) {
         reports.set(report.id, report);
       }
     }
@@ -143,8 +147,10 @@ export function markHandled(
   reports: BranchReports,
   requested: readonly string[],
 ): void {
-  const ids = requested.filter((id) => reports.get(id) !== undefined);
+  // Manual decisions resolve existing reports. A continuation can precede its queued notice.
+  const ids = requested.filter((id) => !handled(reports, id));
   if (ids.length > 0) {
-    pi.appendEntry(HANDLED, { owner, ids });
+    const continued = ids.some((id) => !reports.has(id));
+    pi.appendEntry(HANDLED, { owner, ids, ...(continued ? { continued } : {}) });
   }
 }

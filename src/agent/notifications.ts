@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AttachmentState } from "./attachment.ts";
 import { completionReceipts, escalationReceipts, noteReceipts } from "./receipts.ts";
 import { interruption, notification, type Completion } from "./completion-notice.ts";
 import { allocateCompletionBudgets, type WaveBudget } from "./completion-budget.ts";
@@ -23,6 +24,7 @@ import {
   type Settled,
 } from "./notification-scan-cache.ts";
 import {
+  attachmentSchema,
   escalationResolutionSchema,
   type Escalation,
   type Launch,
@@ -60,14 +62,16 @@ function isStringSet(value: unknown): value is Set<string> {
   return [...entries].every((entry) => typeof entry === "string");
 }
 
+const ADMISSIONS_KEY = Symbol.for("@fitchmultz/pi-subagents/admissions");
+
 function queuedAdmissions(): Set<string> {
-  const store = globalThis as Record<string, unknown>;
-  const existing = store.__pi_single_agent_admissions__;
+  const store: Record<symbol, unknown> = globalThis;
+  const existing = store[ADMISSIONS_KEY];
   if (isStringSet(existing)) {
     return existing;
   }
   const queued = new Set<string>();
-  store.__pi_single_agent_admissions__ = queued;
+  store[ADMISSIONS_KEY] = queued;
   return queued;
 }
 const admissions = queuedAdmissions();
@@ -119,7 +123,7 @@ export function completionDelivery(
   return deliveryDecision(receipt, admissions.has(`${owner}/${id}`));
 }
 
-export function settle(owner: string, pending: boolean): boolean {
+export function settle(owner: string, pending: boolean, state?: AttachmentState): boolean {
   if (pending) {
     return false;
   }
@@ -127,6 +131,16 @@ export function settle(owner: string, pending: boolean): boolean {
   const prefix = `${owner}/`;
   for (const key of admissions) {
     if (key.startsWith(prefix)) {
+      // A replacement SDK runtime can start before the old one finishes its turn or quits.
+      if (!released && state !== undefined) {
+        if (state.kind !== "attached") {
+          return false;
+        }
+        const current = read(path.join(state.binding.base, "attachment.json"), attachmentSchema);
+        if (current?.attached !== true || current.generation !== state.generation) {
+          return false;
+        }
+      }
       admissions.delete(key);
       released = true;
     }
@@ -734,7 +748,7 @@ export function notifications(
   );
   const receipts = runs.length === 0 ? undefined : receiptSource.completions();
   const pending = runs.flatMap((run) => {
-    const where = receipts?.get(run.id) === undefined ? undefined : receiptSource.where;
+    const where = receipts?.has(run.id) === true ? receiptSource.where : undefined;
     const state = completionDelivery(owner, run.id, where);
     if (state.kind === "published") {
       release(owner, run.id);

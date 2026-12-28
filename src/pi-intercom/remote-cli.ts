@@ -235,7 +235,13 @@ async function deliver(base: RemoteRequest, input: Input): Promise<RemoteReply> 
     peer = await recipient(client, request);
     await validateReturnAddress(client, request.message.returnAddress);
     progress = { kind: "unconfirmed" };
-    return { version: 1, receipt: await client.send(peer ?? request.to, request.message) };
+    return {
+      version: 1,
+      receipt: await client.send(
+        { to: peer ?? request.to, ...(request.command === "send-exact" ? { exact: true } : {}) },
+        request.message,
+      ),
+    };
   } catch (error) {
     const words = errorMessage(error);
     return failed(

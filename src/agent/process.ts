@@ -332,6 +332,7 @@ async function startActor(
   });
   notifyInventory(base, launch.id);
 }
+
 async function ensureClaimedActor(
   base: string,
   launch: Launch,

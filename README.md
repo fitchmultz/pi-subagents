@@ -28,13 +28,19 @@ Open `/agents` to watch the review. You’ll get the result in your main session
 
 ## Compatibility and limits
 
+Supported host configurations form a 2x3 matrix across Official Pi (`earendil-works/pi`) and [Fitch Pi](https://github.com/fitchmultz/pi) (`fitchmultz/pi`). Both upstream `earendil-works/pi` and the `fitchmultz/pi` fork ship their own matching `@earendil-works/pi-durable` and `@earendil-works/pi-roam` packages:
+
+- **Base (1.9.0+):** coding-agent extension (`@fitchmultz/pi-subagents`), registering `delegate`, `agent_runs`, and `intercom` on both Official Pi and Fitch Pi.
+- **`+ @earendil-works/pi-durable`:** `@fitchmultz/pi-subagents/durable` entry point exposing the Durable-native subagent and Intercom engine on Official and Fitch Pi Durable.
+- **`+ @earendil-works/pi-roam`:** the `fitchmultz.subagents` Chord plugin under `roam/` for Official and Fitch Pi Roam, coexisting with Roam's built-in `pi.subagents` and `pi.agent-to-agent` plugins.
+
 Apple Silicon macOS, Linux, and Android/Termux are supported. Windows support is best-effort; please report issues or send a PR. Intercom requires Unix user IDs and Unix sockets, so it won’t run on native Windows. Other devices need [remote messaging setup](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom.md#main-sessions-on-other-devices).
 
 Children use Pi’s tools and your machine’s permissions. Read-only mode disables file-editing tools but doesn’t sandbox shell commands. Don’t install the separate `pi-intercom` package alongside this one: both register the `intercom` tool.
 
 ## More docs
 
-- [Delegation, controls, and saved runs](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md)
+- [Delegation, controls, saved runs, and host integrations](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md)
 - [Intercom, external agents, and the Node client](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom.md) · [Remote bridge](https://github.com/fitchmultz/pi-subagents/blob/main/docs/intercom-bridge.md)
 - [Development](https://github.com/fitchmultz/pi-subagents/blob/main/docs/development.md) · [Upgrades](https://github.com/fitchmultz/pi-subagents/blob/main/docs/reference.md#installation-and-upgrade)
 - **For AI agents:** the [built-in tool descriptions](https://github.com/fitchmultz/pi-subagents/blob/main/src/agent/tool-help.ts) explain delegation and messaging in Pi and MCP. See [AGENTS.md](https://github.com/fitchmultz/pi-subagents/blob/main/AGENTS.md) for the architecture map, invariants, and verification commands.

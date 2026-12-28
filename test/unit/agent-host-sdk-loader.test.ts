@@ -772,4 +772,44 @@ try {
       assert.equal(typeof tool.definition.renderResult, "function", `${name} renderResult`);
     }
   });
+
+  nodeIt(
+    "uses a valid remembered SDK root in packageRoot() only when PI_PACKAGE_DIR is unset and argv[1] is non-Pi",
+    (t) => {
+      const remembered = createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+      );
+      const explicit = createFakePackage(
+        t,
+        JSON.stringify({ name: "@earendil-works/pi-coding-agent", type: "module" }),
+      );
+      const entry = path.join(path.dirname(remembered), "embedded-host.mjs");
+      const hostUrl = pathToFileURL(path.join(REPO_ROOT, "src/agent/host.ts")).href;
+      fs.writeFileSync(
+        entry,
+        `import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import { packageRoot, rememberSDK } from ${JSON.stringify(hostUrl)};
+const [remembered, explicit] = process.argv.slice(2);
+delete process.env.PI_PACKAGE_DIR;
+const fallback = packageRoot();
+rememberSDK({ getPackageDir: () => remembered });
+assert.equal(packageRoot(), remembered);
+process.env.PI_PACKAGE_DIR = explicit;
+assert.equal(packageRoot(), explicit);
+delete process.env.PI_PACKAGE_DIR;
+fs.rmSync(remembered, { recursive: true, force: true });
+assert.equal(packageRoot(), fallback);
+`,
+      );
+      const result = spawnSync(process.execPath, [entry, remembered, explicit], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, PI_PACKAGE_DIR: "" },
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      assert.equal(result.status, 0, result.stdout + result.stderr);
+    },
+  );
 });

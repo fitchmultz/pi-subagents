@@ -11,6 +11,7 @@ import intercom from "./pi-intercom/index.ts";
 import { COMPACT_PREVIEW_LINES, omittedLinesHint } from "./shared/compact-card-preview.ts";
 import type * as CompactCardsMod from "./shared/compact-cards.ts";
 import type { CompactCards } from "./shared/compact-cards.ts";
+import { queryHostCapabilities } from "./shared/tool-host.ts";
 
 function textContent(
   content: string | ReadonlyArray<{ readonly type: string; readonly text?: string }>,
@@ -173,6 +174,9 @@ function createCompactCardsBridge(): {
 }
 
 export default function extension(pi: ExtensionAPI): void {
+  if (queryHostCapabilities(pi).toolHost === true) {
+    return;
+  }
   if (isChild()) {
     agents(pi);
     intercom(pi);

@@ -11,8 +11,15 @@ import {
   formatCompletionOutput,
 } from "../../src/agent/completion-budget.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
+import { subagentBackgroundWork } from "../../src/agent/background-work.ts";
 import agents from "../../src/agent/index.ts";
-import { notifications, settle, type Completion } from "../../src/agent/notifications.ts";
+import {
+  completionDelivery,
+  hold,
+  notifications,
+  settle,
+  type Completion,
+} from "../../src/agent/notifications.ts";
 import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { runsSchema } from "../../src/agent/tool-schemas.ts";
 import { renderInspection } from "../../src/agent/view.ts";
@@ -539,3 +546,84 @@ nodeTest(
     assert.deepEqual(sent, ["report-1", "report-2"]);
   },
 );
+
+nodeTest(
+  "completion receipts without an entry id still suppress redelivery and quit releases holds",
+  async (t) => {
+    const { base, owner, agentDir, finish, sessionManager } = reports(t);
+    const { launch } = finish("done");
+    hold(owner, launch.id);
+    const source = {
+      where: "file" as const,
+      completions: () => new Map<string, string | undefined>([[launch.id, undefined]]),
+      escalations: () => new Set<string>(),
+      notes: () => new Set<string>(),
+    };
+    const reconciled = notifications(source, base, owner);
+    assert.deepEqual(reconciled.notices, []);
+    assert.equal(completionDelivery(owner, launch.id, undefined).kind, "deliverable");
+    const journal = path.join(base, "parent.jsonl");
+    const receipt = {
+      type: "custom_message",
+      customType: "agent-completion",
+      details: { owner, id: launch.id, completed: true },
+    };
+    fs.writeFileSync(
+      journal,
+      `${JSON.stringify(sessionManager.getHeader())}\n${JSON.stringify(receipt)}\n`,
+    );
+    const file = t.mock.method(sessionManager, "getSessionFile", () => journal);
+    const pending = await subagentBackgroundWork({
+      base,
+      owner,
+      sessionManager,
+      survivesRestart: false,
+      stop: () => assert.fail("Background work must not stop the child."),
+    });
+    file.mock.restore();
+    assert.deepEqual(pending, []);
+
+    // Failed async sendMessage during quit must not leak permanent holds for the owner.
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir,
+      sessionManager,
+      configure(pi) {
+        agents(pi);
+      },
+    });
+    t.after(() => native.dispose());
+    hold(owner, "leaked-on-quit");
+    assert.equal(completionDelivery(owner, "leaked-on-quit", undefined).kind, "held");
+    await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    assert.equal(completionDelivery(owner, "leaked-on-quit", undefined).kind, "deliverable");
+  },
+);
+
+nodeTest("a superseded runtime cannot release its replacement's completion holds", async (t) => {
+  const { owner, sessionManager, agentDir } = reports(t);
+  const attach = async () => {
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir,
+      sessionManager,
+      configure: agents,
+    });
+    t.after(() => native.dispose());
+    return native;
+  };
+  const old = await attach();
+  const replaced = await attach();
+  const current = await attach();
+  const id = "in-flight";
+  hold(owner, id);
+  old.faux.setResponses([fauxAssistantMessage("Done")]);
+  await old.session.prompt("Finish the turn.");
+  assert.equal(completionDelivery(owner, id, undefined).kind, "held");
+  await old.session.extensionRunner.emit({ type: "session_shutdown", reason: "new" });
+  assert.equal(completionDelivery(owner, id, undefined).kind, "held");
+  await replaced.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  assert.equal(completionDelivery(owner, id, undefined).kind, "held");
+  await current.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  assert.equal(completionDelivery(owner, id, undefined).kind, "deliverable");
+});

@@ -53,19 +53,33 @@ export function signalLocalActor(identity: ActorKey, signal: NodeJS.Signals): bo
   return child && child.exitCode === null && child.signalCode === null && child.kill(signal);
 }
 
+const STRIPPED_RUNTIME_ENV_KEYS = new Set([
+  "PI_SESSION_FILE",
+  "PI_SESSION_ID",
+  "PI_INTERCOM_SESSION_NAME",
+  "PI_CODING_AGENT_DIR",
+  "PI_INTERCOM_ROOT_SESSION_ID",
+  "PI_INTERCOM_PARENT_SESSION_ID",
+  "PI_RESTART_SOCKET",
+  "PI_RESTART_HANDOFF",
+  "PI_MANAGED_CLI",
+  "PI_MANAGED_PROTOCOL",
+  "PI_MANAGED_INVOCATION",
+  "PI_MANAGED_WORKER",
+]);
+
 function runtimeEnvironment(sdk: string): NodeJS.ProcessEnv {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
     if (
       key.startsWith("PI_SUBAGENT_") ||
-      ["PI_SESSION_FILE", "PI_SESSION_ID", "PI_INTERCOM_SESSION_NAME"].includes(key)
+      key.startsWith("PI_WORKING_SESSION_") ||
+      key.startsWith("PI_ROAM_") ||
+      STRIPPED_RUNTIME_ENV_KEYS.has(key)
     ) {
       delete env[key];
     }
   }
-  delete env.PI_CODING_AGENT_DIR;
-  delete env.PI_INTERCOM_ROOT_SESSION_ID;
-  delete env.PI_INTERCOM_PARENT_SESSION_ID;
   env.PI_PACKAGE_DIR = tryAvailableSDKRoot(sdk) ?? sdk;
   return env;
 }

@@ -4,5 +4,5 @@
     "declaration": true,
     "emitDeclarationOnly": true
   },
-  "include": ["src/intercom-client.ts"]
+  "include": ["src/intercom-client.ts", "src/durable/index.ts"]
 }

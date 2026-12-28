@@ -308,8 +308,8 @@ export function successor(
   const id = randomUUID();
   const next = buildSuccessorLaunch({ launch, id, prompt, options });
   fs.mkdirSync(runDirectory(base, id), { mode: 0o700 });
-  write(path.join(runDirectory(base, id), "launch.json"), next, true);
   try {
+    write(path.join(runDirectory(base, id), "launch.json"), next, true);
     write(path.join(runDirectory(base, launch.id), "successor.json"), { id }, true);
   } catch (error) {
     fs.rmSync(runDirectory(base, id), { recursive: true });
