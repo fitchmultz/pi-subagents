@@ -44,21 +44,27 @@ function isLockBusy(error: unknown): boolean {
   return error instanceof Error && isRecord(error.cause) && error.cause.errcode === 5;
 }
 
-async function underOwnershipLock<T>(base: string, operation: () => T): Promise<T> {
-  const deadline = Date.now() + STOP_ESCALATION_TIMEOUT_MS;
+async function underOwnershipLock<T>(
+  base: string,
+  operation: () => T,
+  canContinue: () => boolean,
+): Promise<T | undefined> {
   for (;;) {
     let lock: OwnershipLock;
     try {
       lock = new OwnershipLock(base);
     } catch (error) {
-      if (!isLockBusy(error) || Date.now() >= deadline) {
+      if (!isLockBusy(error)) {
         throw error;
+      }
+      if (!canContinue()) {
+        return undefined;
       }
       await delay(25);
       continue;
     }
     try {
-      return operation();
+      return canContinue() ? operation() : undefined;
     } finally {
       lock.close();
     }
@@ -74,7 +80,7 @@ export async function stopChildren(
   const runPhase = <T>(operation: () => T): Promise<T | undefined> =>
     canContinue === undefined
       ? Promise.resolve(operation())
-      : underOwnershipLock(base, () => (canContinue() ? operation() : undefined));
+      : underOwnershipLock(base, operation, canContinue);
   const phase1 = await runPhase(() => {
     const roots = new Set<string>();
     const targets: ReturnType<typeof requestStop>["targets"] = [];

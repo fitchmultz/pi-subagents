@@ -13,7 +13,7 @@ export function queryHostCapabilities(pi: Pick<ExtensionAPI, "events">): Subagen
   pi.events.emit(PI_SUBAGENTS_HOST_CAPABILITIES_EVENT, {
     reply(value: unknown) {
       if (isRecord(value) && typeof value.toolHost === "boolean") {
-        capabilities = { toolHost: value.toolHost };
+        capabilities = { toolHost: capabilities?.toolHost === true || value.toolHost };
       }
     },
   });

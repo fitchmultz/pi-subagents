@@ -718,13 +718,12 @@ nodeTest(
     );
     assert.equal(reports.length, 0);
 
-    // Also verify stopChildren waits through transient OwnershipLock(base) contention
-    // and then checks canContinue() under the lock (skipping if a new owner attached).
+    // Also verify stopChildren exits early during OwnershipLock(base) contention
+    // when canContinue() becomes false (a new owner took over).
     const checkCounts = { skip: 0, proceed: 0 };
     const lock = new OwnershipLock(base);
-    let stoppedWithNewOwner: Promise<void>;
     try {
-      stoppedWithNewOwner = stopChildren(
+      await stopChildren(
         base,
         launch.owner,
         (message) => reports.push(message),
@@ -733,16 +732,9 @@ nodeTest(
           return false;
         },
       );
-      await nextTurn();
-      assert.equal(
-        checkCounts.skip,
-        0,
-        "canContinue must wait until OwnershipLock(base) is acquired",
-      );
     } finally {
       lock.close();
     }
-    await stoppedWithNewOwner;
     assert.equal(checkCounts.skip, 1);
     assert.equal(fs.existsSync(path.join(dir, "commands")), false);
 
@@ -775,12 +767,13 @@ nodeTest(
         },
       );
       await nextTurn();
-      assert.equal(proceedCount(), 0);
+      assert.equal(fs.existsSync(path.join(dir, "commands")), false);
+      assert.ok(proceedCount() >= 1);
     } finally {
       liveLock.close();
     }
     await stopLive;
-    assert.ok(proceedCount() >= 1);
+    assert.ok(proceedCount() >= 2);
     assert.equal(fs.existsSync(path.join(dir, "commands")), true);
   },
 );

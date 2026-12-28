@@ -194,6 +194,25 @@ nodeTest(
     assert.equal(registered.handlers.size, 0);
     assert.equal(registered.messageRenderers.size, 0);
 
+    // A later false reply must not undo an earlier toolHost: true signal.
+    assert.deepEqual(
+      queryHostCapabilities({
+        events: {
+          on: () => () => undefined,
+          emit: (_channel, payload) => {
+            if (typeof payload === "object" && payload !== null && "reply" in payload) {
+              const reply: unknown = Reflect.get(payload, "reply");
+              if (typeof reply === "function") {
+                Reflect.apply(reply, payload, [{ toolHost: true }]);
+                Reflect.apply(reply, payload, [{ toolHost: false }]);
+              }
+            }
+          },
+        },
+      }),
+      { toolHost: true },
+    );
+
     // No responder leaves capabilities empty (normal Pi host behavior unchanged).
     assert.deepEqual(
       queryHostCapabilities({
@@ -304,15 +323,18 @@ nodeTest(
       native?: Awaited<ReturnType<typeof createNativeSessionFixture>>;
     } = {};
     t.after(async () => {
-      await cleanup.observer?.disconnect();
-      if (cleanup.native !== undefined) {
-        await cleanup.native.session.extensionRunner.emit({
-          type: "session_shutdown",
-          reason: "quit",
-        });
-        await cleanup.native.dispose();
+      try {
+        await cleanup.observer?.disconnect();
+        if (cleanup.native !== undefined) {
+          await cleanup.native.session.extensionRunner.emit({
+            type: "session_shutdown",
+            reason: "quit",
+          });
+          await cleanup.native.dispose();
+        }
+      } finally {
+        await stopBroker();
       }
-      await stopBroker();
     });
 
     const agentDir = getPiAgentDir();
