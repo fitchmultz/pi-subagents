@@ -8,21 +8,43 @@
   flex: 1 1 auto;
   min-inline-size: 0;
   max-inline-size: none;
+  grid-template-columns: auto minmax(0, max-content) minmax(0, 1fr) auto;
 }
 
-.model {
-  display: inline-block;
-  max-inline-size: 22cqi;
+.title {
+  max-inline-size: 55cqi;
+}
+
+.description {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-self: stretch;
+  margin-inline-start: var(--semantic-dimension-space-gap-small);
+  min-inline-size: 0;
+  max-block-size: 1lh;
+  overflow: hidden;
+}
+
+.status {
+  flex: 0 1 auto;
+  min-inline-size: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  vertical-align: bottom;
+  white-space: nowrap;
+}
+
+.flag {
+  flex: 0 0 auto;
   white-space: pre;
 }
 
-@container (inline-size < 32rem) {
-  .model {
-    max-inline-size: 16cqi;
-  }
+.model {
+  flex: 1 1 7ch;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: pre;
 }
 
 @media (pointer: coarse) {

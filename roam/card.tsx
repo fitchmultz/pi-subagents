@@ -70,13 +70,19 @@ function DelegationCard({ call }: { call: ItemCall }) {
           <SmartToyIcon />
         </FileCard.Icon>
         <FileCard.Title
+          className={styles.title}
           render={press === undefined ? undefined : <button onClick={press} type="button" />}
         >
           {name}
         </FileCard.Title>
-        <FileCard.Description>
-          {t(forked ? "forked" : "delegated")}
-          {readOnly ? ` · ${t("readOnly")}` : ""}
+        <FileCard.Description className={styles.description}>
+          <span className={styles.status}>{t(forked ? "forked" : "delegated")}</span>
+          {readOnly ? (
+            <span className={styles.flag}>
+              {" · "}
+              {t("readOnly")}
+            </span>
+          ) : null}
           {model === undefined ? null : <ModelName model={model} session={call.session} />}
         </FileCard.Description>
         {press === undefined ? null : (
