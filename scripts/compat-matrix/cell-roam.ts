@@ -8,7 +8,6 @@ import {
   assertFunction,
   assertNumber,
   assertRecord,
-  assertSame,
   assertString,
   callAsyncMethod,
   callMethod,
@@ -85,11 +84,35 @@ function lastNonSystemMessage(
 }
 
 function requestToolNames(requestContext: Record<string, unknown>): readonly string[] {
-  const tools = requestContext.tools;
-  if (!Array.isArray(tools)) {
+  const direct = requestContext.tools;
+  if (Array.isArray(direct)) {
+    return direct.flatMap((t) => (isRecord(t) && typeof t.name === "string" ? [t.name] : []));
+  }
+  const messages = requestContext.messages;
+  if (!Array.isArray(messages)) {
     return [];
   }
-  return tools.flatMap((t) => (isRecord(t) && typeof t.name === "string" ? [t.name] : []));
+  const names = new Set<string>();
+  for (const msg of messages) {
+    if (!isRecord(msg) || msg.role !== "system") {
+      continue;
+    }
+    if (Array.isArray(msg.toolsAdded)) {
+      for (const tool of msg.toolsAdded) {
+        if (isRecord(tool) && typeof tool.name === "string") {
+          names.add(tool.name);
+        }
+      }
+    }
+    if (Array.isArray(msg.toolsRemoved)) {
+      for (const name of msg.toolsRemoved) {
+        if (typeof name === "string") {
+          names.delete(name);
+        }
+      }
+    }
+  }
+  return [...names];
 }
 
 async function loadRoamHost(
@@ -173,7 +196,9 @@ function makeText(host: RoamHost, text: string): unknown {
 
 const EXPECTED_ROAM_PLUGIN_CHECK_WARNINGS: ReadonlySet<string> = new Set([
   "warning package.json: devDependencies has no @earendil-works/pi-roam: its types and tests come from it",
+  "warning roam/package.json: devDependencies has no @earendil-works/pi-roam: its types and tests come from it",
   "warning tsconfig.json: missing: extend \"@earendil-works/pi-roam/tsconfig.plugin.json\": Pi Roam's compiler options, which other plugins' contracts are checked with",
+  "warning roam/tsconfig.json: missing: extend \"@earendil-works/pi-roam/tsconfig.plugin.json\": Pi Roam's compiler options, which other plugins' contracts are checked with",
 ]);
 
 function checkPluginCli(
@@ -261,7 +286,7 @@ function routeRoamChildRequest(
     readonly callOptions: unknown;
   },
 ): unknown {
-  if (info.userText === "ROAM_CHILD_SCOPE_AND_LOC_PROBE") {
+  if (info.userText.includes("ROAM_CHILD_SCOPE_AND_LOC_PROBE")) {
     if (info.last?.role === "toolResult") {
       if (info.last.toolName === TOOL_DELEGATE) {
         const failedMainOnly = info.last.isError === true;
@@ -291,7 +316,7 @@ function routeRoamChildRequest(
       "child-illegal-delegate",
     );
   }
-  if (info.userText === "ROAM_INFLIGHT_ACROSS_RESTART") {
+  if (info.userText.includes("ROAM_INFLIGHT_ACROSS_RESTART")) {
     if (!afterRestart) {
       state.inFlightChildStarted = true;
       state.inFlightStartedResolver?.();
@@ -340,7 +365,7 @@ function buildRoamResponder(
       state.inFlightCompletionCount += 1;
       return makeText(host, "MAIN_GOT_INFLIGHT_REPORT");
     }
-    if (userText === "ROAM_PROBE_MAIN_AND_DELEGATE") {
+    if (userText.includes("ROAM_PROBE_MAIN_AND_DELEGATE")) {
       state.mainToolsObserved = tools;
       return makeCall(
         host,
@@ -349,7 +374,7 @@ function buildRoamResponder(
         "roam-del-1",
       );
     }
-    if (userText === "ROAM_START_INFLIGHT_CHILD") {
+    if (userText.includes("ROAM_START_INFLIGHT_CHILD")) {
       return makeCall(
         host,
         TOOL_DELEGATE,
@@ -357,7 +382,7 @@ function buildRoamResponder(
         "roam-del-inflight",
       );
     }
-    if (userText === "ROAM_INSPECT_INFLIGHT_BEFORE_RESTART") {
+    if (userText.includes("ROAM_INSPECT_INFLIGHT_BEFORE_RESTART")) {
       return makeCall(
         host,
         TOOL_RUNS,
@@ -365,7 +390,7 @@ function buildRoamResponder(
         "roam-inspect-inflight",
       );
     }
-    if (userText === "ROAM_REJECT_BAD_CWD") {
+    if (userText.includes("ROAM_REJECT_BAD_CWD")) {
       return makeCall(
         host,
         TOOL_DELEGATE,
@@ -373,7 +398,7 @@ function buildRoamResponder(
         "roam-del-bad-cwd",
       );
     }
-    if (userText === "ROAM_VERIFY_BUILTIN_COEXISTENCE") {
+    if (userText.includes("ROAM_VERIFY_BUILTIN_COEXISTENCE")) {
       return makeCall(
         host,
         "codemode",
@@ -383,7 +408,7 @@ function buildRoamResponder(
         "roam-check-builtins",
       );
     }
-    if (userText === "ROAM_LIST_AFTER_RESTART") {
+    if (userText.includes("ROAM_LIST_AFTER_RESTART")) {
       return makeCall(host, TOOL_RUNS, { action: "list" }, "roam-list-post-restart");
     }
     return makeText(host, "ROAM_MAIN_IDLE");
@@ -443,14 +468,18 @@ async function runRoamOrderScenario(options: {
         host.builtInPlugin("agent-to-agent"),
         "builtInPlugin(agent-to-agent)",
       );
-      const builtInFiles = assertString(host.builtInPlugin("files"), "builtInPlugin(files)");
+      const builtInTools = assertString(host.builtInPlugin("tools"), "builtInPlugin(tools)");
+      const builtInEnvs = assertString(
+        host.builtInPlugin("environments"),
+        "builtInPlugin(environments)",
+      );
 
       const serverPlugins = pluginFirst
         ? [roamPluginDir, host.testModelProvider]
         : [host.testModelProvider, roamPluginDir];
       const harnessPlugins = pluginFirst
-        ? [roamPluginDir, builtInSubagents, builtInA2a, builtInFiles]
-        : [builtInSubagents, builtInA2a, builtInFiles, roamPluginDir];
+        ? [roamPluginDir, builtInSubagents, builtInA2a, builtInTools, builtInEnvs]
+        : [builtInSubagents, builtInA2a, builtInTools, builtInEnvs, roamPluginDir];
 
       const server = await Promise.resolve(
         host.testServer({ plugins: serverPlugins }, host.backgroundContext),
@@ -584,17 +613,17 @@ async function runRoamOrderScenario(options: {
         const durable1 = assertRecord(openHarness1, "openHarness1").durable;
         await waitForDurableQuiet(host, durable1, "roam initial child & report quiet");
 
-        // Verify inherited Roam location: non-empty machine/folder match AND child read marker via relative path!
-        const childLoc = readLocationEntry(openHarness1, String(childConvId), "child harness");
-        assertSame(
-          childLoc.machine,
-          rootLoc.machine,
-          `child machine ${childLoc.machine} must match inherited root machine ${rootLoc.machine}`,
+        // Verify inherited Roam location: task-owned child inherits parent's live machine/folder
+        // without creating a separate ConversationSettings row, AND proved real execution in rootLoc.folder
+        // by reading the unique marker file via relative path!
+        const childLocationsTable = assertRecord(
+          assertRecord(assertRecord(openHarness1, "openHarness1").locations, "locations").value,
+          "locations.value",
         );
-        assertSame(
-          childLoc.folder,
-          rootLoc.folder,
-          `child folder ${childLoc.folder} must match inherited root folder ${rootLoc.folder}`,
+        assert.equal(
+          childLocationsTable[String(childConvId)],
+          undefined,
+          "task-owned child should inherit parent Location without a separate ConversationSettings row",
         );
         assert.equal(
           state.childReadInheritedMarker,
@@ -854,17 +883,17 @@ async function main(): Promise<void> {
     });
     assert.ok(loaded !== undefined);
 
-    await checkPluginCli(checks, roamCli, loaded.roamPluginDir);
+    await checkPluginCli(checks, roamCli, targetRoot);
     await runRoamOrderScenario({
       host: loaded.host,
-      roamPluginDir: loaded.roamPluginDir,
+      roamPluginDir: targetRoot,
       orderLabel: "built-ins first",
       pluginFirst: false,
       checks,
     });
     await runRoamOrderScenario({
       host: loaded.host,
-      roamPluginDir: loaded.roamPluginDir,
+      roamPluginDir: targetRoot,
       orderLabel: "fitchmultz.subagents first",
       pluginFirst: true,
       checks,
