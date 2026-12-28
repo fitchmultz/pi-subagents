@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, readFileSync, rmSync, watch, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { test as nodeTest } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
@@ -14,18 +14,15 @@ import { isChildProcessZombie } from "../../src/shared/post-exit-stdio-guard.ts"
 const COMMON_MODULE_URL = pathToFileURL(
   resolve(import.meta.dirname, "../../scripts/compat-matrix/common.ts"),
 ).href;
+const realSetTimeout = setTimeout;
+const realClearTimeout = clearTimeout;
 
 async function waitForFile(file: string, signal: AbortSignal): Promise<void> {
   while (!existsSync(file)) {
     signal.throwIfAborted();
-    const watcher = watch(dirname(file));
-    try {
-      if (!existsSync(file)) {
-        await once(watcher, "change", { signal });
-      }
-    } finally {
-      watcher.close();
-    }
+    await new Promise<void>((resolveDelay) => {
+      realSetTimeout(resolveDelay, 20);
+    });
   }
 }
 
@@ -104,21 +101,47 @@ renameSync(\`\${process.argv[4]}.tmp\`, process.argv[4]);
 setInterval(() => {}, 1000);`,
     );
     t.mock.timers.enable({ apis: ["setTimeout"] });
+    const readinessAbort = new AbortController();
+    const readinessTimeout = realSetTimeout(() => {
+      readinessAbort.abort(new Error("timed out waiting for child readiness"));
+    }, 10_000);
+    let childReady = false;
+    const childTimeoutMs = 400;
     const pending = runNodeChild([script, grandchildScript, pidFile, readyFile], {
       cwd: dir,
       env: process.env,
-      timeoutMs: 400,
+      timeoutMs: childTimeoutMs,
     });
+    void pending.then(
+      (result) => {
+        if (!childReady) {
+          readinessAbort.abort(
+            new Error(
+              `child exited before readiness (status=${String(result.status)}, signal=${String(result.signal)}, timedOut=${String(result.timedOut)})`,
+            ),
+          );
+        }
+      },
+      (error: unknown) => {
+        if (!childReady) {
+          readinessAbort.abort(new Error("child failed before readiness", { cause: error }));
+        }
+      },
+    );
+    const readinessSignal = AbortSignal.any([t.signal, readinessAbort.signal]);
     let leaderPid: number | undefined;
     let grandchildPid: number | undefined;
+    let timeoutTicked = false;
     try {
-      await waitForFile(readyFile, t.signal);
+      await waitForFile(readyFile, readinessSignal);
       leaderPid = Number(readFileSync(readyFile, "utf8"));
       assert.ok(Number.isSafeInteger(leaderPid) && leaderPid > 0);
-      await waitForFile(pidFile, t.signal);
+      await waitForFile(pidFile, readinessSignal);
       grandchildPid = Number(readFileSync(pidFile, "utf8"));
       assert.ok(Number.isSafeInteger(grandchildPid) && grandchildPid > 0);
-      t.mock.timers.tick(400);
+      childReady = true;
+      t.mock.timers.tick(childTimeoutMs);
+      timeoutTicked = true;
       const result = await pending;
       assert.equal(result.timedOut, true);
       assert.equal(
@@ -127,6 +150,10 @@ setInterval(() => {}, 1000);`,
         "timed-out process group must not survive",
       );
     } finally {
+      realClearTimeout(readinessTimeout);
+      if (!timeoutTicked) {
+        t.mock.timers.tick(childTimeoutMs + 3_000);
+      }
       forceKillTree(leaderPid, grandchildPid);
       await pending.catch(() => undefined);
       t.mock.timers.reset();
@@ -144,6 +171,11 @@ for (const scenario of [
     name: "SIGTERM escalates to SIGKILL when detached cell leader and grandchild ignore SIGTERM",
     signal: "SIGTERM" as const,
     leaderIgnoresSigterm: true,
+  },
+  {
+    name: "SIGHUP tears down active detached cell and SIGTERM-ignoring grandchild",
+    signal: "SIGHUP" as const,
+    leaderIgnoresSigterm: false,
   },
 ]) {
   nodeTest(

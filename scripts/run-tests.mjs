@@ -2,7 +2,6 @@
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { globSync, mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { parseArgs } from "node:util";
@@ -10,7 +9,7 @@ import {
   attachChildProcessLifecycle,
   isChildTreeAlive,
 } from "../src/shared/post-exit-stdio-guard.ts";
-import { resolveFork, sanitizedEnv } from "./fork-host.mjs";
+import { resolveFork, sanitizedEnv, tempRootParent } from "./fork-host.mjs";
 
 const DEFAULT_TIMEOUT_MS = { unit: 300_000, integration: 1_200_000 };
 // Node's setTimeout clamps larger delays to 1 ms.
@@ -184,12 +183,8 @@ async function runSuite(args, hostEnv, timeoutMs) {
   };
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", interrupt);
-  const tempRoot = mkdtempSync(
-    join(
-      process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp",
-      "pi-subagents-",
-    ),
-  );
+  process.on("SIGHUP", interrupt);
+  const tempRoot = mkdtempSync(join(tempRootParent(), "run-"));
   env.PI_SUBAGENTS_TEST_SUITE_HOME = tempRoot;
   env.PI_INTERCOM_RUNTIME_DIR = join(tempRoot, "ic");
   env.HOME = tempRoot;
@@ -223,6 +218,7 @@ async function runSuite(args, hostEnv, timeoutMs) {
     }
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);
+    process.off("SIGHUP", interrupt);
     if (interrupted !== undefined) {
       process.kill(process.pid, interrupted);
     }

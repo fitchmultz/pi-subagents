@@ -305,23 +305,34 @@ async function main() {
   const keepTemp = values["keep-temp"];
   const jsonOutput = values.json;
 
-  const prepared = prepareTarget(targetInput, values.pack, REPO_ROOT);
   /** @type {string | undefined} */
   let reportsDir;
+  /** @type {string | undefined} */
+  let cleanupDir;
   let cleanedUp = false;
   const cleanupFixtures = () => {
     if (cleanedUp) {
       return;
     }
     cleanedUp = true;
-    cleanupMatrixFixtures(reportsDir, prepared.cleanupDir, keepTemp, jsonOutput);
+    cleanupMatrixFixtures(reportsDir, cleanupDir, keepTemp, jsonOutput);
   };
   /** @type {Record<string, unknown>[]} */
   const results = [];
   const signals = installSupervisorSignalHandlers();
 
   try {
-    // Cell fixtures and their Unix sockets must fit under the supervisor's cleanup root.
+    const prepared = await prepareTarget(
+      targetInput,
+      values.pack,
+      REPO_ROOT,
+      (stageDir) => {
+        cleanupDir = stageDir;
+      },
+      signals.signal,
+    );
+    cleanupDir = prepared.cleanupDir;
+    // Cell fixtures and their Unix sockets stay under the supervisor's short cleanup root.
     reportsDir = createShortTempDir("m");
     if (!jsonOutput) {
       console.log(
@@ -364,7 +375,7 @@ async function main() {
       mkdirSync(cellDir);
       const childRes = await runNodeChild(invocation.args, {
         cwd: REPO_ROOT,
-        env: { ...invocation.env, TMPDIR: cellDir },
+        env: { ...invocation.env, TMPDIR: cellDir, TEMP: cellDir, TMP: cellDir },
         timeoutMs: 240_000,
         inheritStderr: false,
       });

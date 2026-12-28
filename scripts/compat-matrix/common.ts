@@ -14,14 +14,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { findPackageJSON } from "node:module";
-import { tmpdir } from "node:os";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, join, relative, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { trySignalChildTree } from "../../src/shared/post-exit-stdio-guard.ts";
 import { errorMessage, isRecord, isUnknownArray } from "../../src/shared/unknown.ts";
-import { resolveFork, sanitizedEnv } from "../fork-host.mjs";
+import { resolveFork, sanitizedEnv, tempRootParent } from "../fork-host.mjs";
 
 export type CellId = 1 | 2 | 3 | 4 | 5 | 6;
 
@@ -146,9 +145,7 @@ export async function importDynamicModule(filePath: string): Promise<Record<stri
 }
 
 export function createShortTempDir(prefix: string): string {
-  const base = tmpdir();
-  const shortBase = Buffer.byteLength(base) <= 40 || !existsSync("/tmp") ? base : "/tmp";
-  return mkdtempSync(join(shortBase, prefix));
+  return mkdtempSync(join(tempRootParent(), prefix));
 }
 
 export function removeTempDir(dir: string | undefined): void {
@@ -156,6 +153,13 @@ export function removeTempDir(dir: string | undefined): void {
     return;
   }
   rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
+}
+
+export function removeRuntimeTempDir(dir: string | undefined): void {
+  removeTempDir(dir);
+  if (dir !== undefined) {
+    removeTempDir(`${dir}-agents`);
+  }
 }
 
 export function isPathUnder(candidate: string, ancestor: string): boolean {
@@ -407,9 +411,11 @@ export function installSupervisorSignalHandlers(): SupervisorSignalGuard {
   };
   process.on("SIGINT", onSignal);
   process.on("SIGTERM", onSignal);
+  process.on("SIGHUP", onSignal);
   const dispose = (): void => {
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);
+    process.off("SIGHUP", onSignal);
   };
   return {
     signal: () => received,
@@ -431,6 +437,8 @@ export function installSupervisorSignalHandlers(): SupervisorSignalGuard {
 export async function runNodeChild(
   args: readonly string[],
   options: {
+    readonly command?: string | undefined;
+    readonly shell?: boolean | undefined;
     readonly cwd: string;
     readonly env: NodeJS.ProcessEnv;
     readonly timeoutMs?: number | undefined;
@@ -443,10 +451,11 @@ export async function runNodeChild(
   readonly stdout: string;
   readonly stderr: string;
 }> {
-  const child = spawn(process.execPath, args, {
+  const child = spawn(options.command ?? process.execPath, args, {
     cwd: options.cwd,
     env: options.env,
     stdio: ["ignore", "pipe", options.inheritStderr === true ? "inherit" : "pipe"],
+    shell: options.shell ?? false,
     detached: process.platform !== "win32",
   });
   let stdout = "";
@@ -463,6 +472,22 @@ export async function runNodeChild(
       stderr += chunk;
     });
   }
+  const signalChildTree = (signal: NodeJS.Signals): void => {
+    if (process.platform === "win32" && child.pid !== undefined && child.pid !== 0) {
+      try {
+        const result = spawnSync("taskkill", ["/T", "/F", "/PID", String(child.pid)], {
+          stdio: "ignore",
+          windowsHide: true,
+        });
+        if (result.error === undefined && result.status === 0) {
+          return;
+        }
+      } catch {
+        // Fall through to child.kill when taskkill cannot run.
+      }
+    }
+    trySignalChildTree(child, signal);
+  };
   const timeoutMs = options.timeoutMs ?? 180_000;
   const state = { timedOut: false, terminated: false };
   let killTimer: ReturnType<typeof setTimeout> | undefined;
@@ -471,21 +496,21 @@ export async function runNodeChild(
       state.terminated = true;
       clearTimeout(killTimer);
       killTimer = undefined;
-      trySignalChildTree(child, "SIGKILL");
+      signalChildTree("SIGKILL");
       return;
     }
     if (state.terminated) {
       return;
     }
     state.terminated = true;
-    trySignalChildTree(child, "SIGTERM");
+    signalChildTree("SIGTERM");
     killTimer = setTimeout(() => {
-      trySignalChildTree(child, "SIGKILL");
+      signalChildTree("SIGKILL");
     }, 3000);
   };
   const onExit = (): void => {
     if (state.terminated) {
-      trySignalChildTree(child, "SIGKILL");
+      signalChildTree("SIGKILL");
     }
   };
   child.once("exit", onExit);
@@ -497,7 +522,7 @@ export async function runNodeChild(
   try {
     await once(child, "close");
     if (state.timedOut || state.terminated) {
-      trySignalChildTree(child, "SIGKILL");
+      signalChildTree("SIGKILL");
     }
     return {
       status: child.exitCode,
@@ -629,11 +654,13 @@ export function parseCellsArg(raw: string | undefined): readonly CellId[] {
   return [...seen].sort((a, b) => a - b);
 }
 
-export function prepareTarget(
+export async function prepareTarget(
   targetInput: string,
   packRequested: boolean,
   repoRoot: string,
-): PreparedTarget {
+  onCleanupDir?: (dir: string) => void,
+  signal?: () => NodeJS.Signals | undefined,
+): Promise<PreparedTarget> {
   const resolved = resolve(targetInput);
   assert.ok(existsSync(resolved), `Target path does not exist: ${resolved}`);
   const stats = statSync(resolved);
@@ -653,28 +680,81 @@ export function prepareTarget(
       cleanupDir: undefined,
     };
   }
-  return installPackedTarget(resolved, isTarballFile, repoRoot);
+  return await installPackedTarget(resolved, isTarballFile, repoRoot, onCleanupDir, signal);
 }
 
-function installPackedTarget(
+function npmSpawnSpec(args: readonly string[]): {
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly shell: boolean;
+} {
+  if (process.platform !== "win32") {
+    return { command: "npm", args, shell: false };
+  }
+  const configured = process.env.npm_execpath;
+  if (configured !== undefined) {
+    const npmCli = resolve(configured);
+    if (basename(npmCli).toLowerCase() === "npm-cli.js" && existsSync(npmCli)) {
+      return { command: process.execPath, args: [npmCli, ...args], shell: false };
+    }
+  }
+  const npmCli = join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js");
+  if (existsSync(npmCli)) {
+    return { command: process.execPath, args: [npmCli, ...args], shell: false };
+  }
+  for (const directory of (process.env.PATH ?? "").split(delimiter)) {
+    if (directory === "") {
+      continue;
+    }
+    const candidate = resolve(directory, "node_modules", "npm", "bin", "npm-cli.js");
+    if (existsSync(candidate)) {
+      return { command: process.execPath, args: [candidate, ...args], shell: false };
+    }
+  }
+  return {
+    command: "npm.cmd",
+    args: args.map((arg) => (/[\s"&|<>^()]/.test(arg) ? `"${arg.replaceAll('"', '""')}"` : arg)),
+    shell: true,
+  };
+}
+
+function throwIfSignaled(signal: (() => NodeJS.Signals | undefined) | undefined): void {
+  const received = signal?.();
+  if (received !== undefined) {
+    throw new Error(`Cancelled by ${received}`);
+  }
+}
+
+async function installPackedTarget(
   resolved: string,
   isTarballFile: boolean,
   repoRoot: string,
-): PreparedTarget {
+  onCleanupDir: ((dir: string) => void) | undefined,
+  signal: (() => NodeJS.Signals | undefined) | undefined,
+): Promise<PreparedTarget> {
   const stageDir = createShortTempDir("ps-6cell-pack-");
+  onCleanupDir?.(stageDir);
   try {
     const packDir = join(stageDir, "pack");
     const installDir = join(stageDir, "install");
+    const npmTmpDir = join(stageDir, "tmp");
     mkdirSync(packDir, { recursive: true });
     mkdirSync(installDir, { recursive: true });
+    mkdirSync(npmTmpDir, { recursive: true });
+    const npmEnv = { ...process.env, TMPDIR: npmTmpDir, TEMP: npmTmpDir, TMP: npmTmpDir };
     let tarballPath: string;
     if (isTarballFile) {
       tarballPath = join(packDir, "candidate.tgz");
       cpSync(resolved, tarballPath);
     } else {
-      const packRes = runCommandSync("npm", ["pack", "--json", "--pack-destination", packDir], {
+      throwIfSignaled(signal);
+      const packSpec = npmSpawnSpec(["pack", "--json", "--pack-destination", packDir]);
+      const packRes = await runNodeChild(packSpec.args, {
+        command: packSpec.command,
+        shell: packSpec.shell,
         cwd: resolved,
-        env: process.env,
+        env: npmEnv,
+        timeoutMs: 120_000,
       });
       assert.equal(packRes.status, 0, `npm pack failed:\n${packRes.stdout}\n${packRes.stderr}`);
       const parsed: unknown = JSON.parse(packRes.stdout);
@@ -689,19 +769,23 @@ function installPackedTarget(
       join(installDir, "package.json"),
       JSON.stringify({ name: "ps-6cell-packed-consumer", private: true, type: "module" }),
     );
-    const installRes = runCommandSync(
-      "npm",
-      [
-        "install",
-        "--ignore-scripts",
-        "--omit=dev",
-        "--legacy-peer-deps",
-        "--no-audit",
-        "--no-fund",
-        tarballPath,
-      ],
-      { cwd: installDir, env: process.env },
-    );
+    throwIfSignaled(signal);
+    const installSpec = npmSpawnSpec([
+      "install",
+      "--ignore-scripts",
+      "--omit=dev",
+      "--legacy-peer-deps",
+      "--no-audit",
+      "--no-fund",
+      tarballPath,
+    ]);
+    const installRes = await runNodeChild(installSpec.args, {
+      command: installSpec.command,
+      shell: installSpec.shell,
+      cwd: installDir,
+      env: npmEnv,
+      timeoutMs: 120_000,
+    });
     assert.equal(
       installRes.status,
       0,
@@ -719,18 +803,22 @@ function installPackedTarget(
     const { devDependencies: _devDeps, ...runtimeOnlyManifest } = standaloneManifest;
     writeFileSync(standaloneManifestPath, `${JSON.stringify(runtimeOnlyManifest, null, 2)}\n`);
     try {
-      const standaloneInstall = runCommandSync(
-        "npm",
-        [
-          "install",
-          "--ignore-scripts",
-          "--omit=dev",
-          "--legacy-peer-deps",
-          "--no-audit",
-          "--no-fund",
-        ],
-        { cwd: standaloneRoot, env: process.env },
-      );
+      throwIfSignaled(signal);
+      const standaloneSpec = npmSpawnSpec([
+        "install",
+        "--ignore-scripts",
+        "--omit=dev",
+        "--legacy-peer-deps",
+        "--no-audit",
+        "--no-fund",
+      ]);
+      const standaloneInstall = await runNodeChild(standaloneSpec.args, {
+        command: standaloneSpec.command,
+        shell: standaloneSpec.shell,
+        cwd: standaloneRoot,
+        env: npmEnv,
+        timeoutMs: 120_000,
+      });
       assert.equal(
         standaloneInstall.status,
         0,
@@ -766,7 +854,9 @@ function installPackedTarget(
       cleanupDir: stageDir,
     };
   } catch (error) {
-    removeTempDir(stageDir);
+    if (onCleanupDir === undefined) {
+      removeTempDir(stageDir);
+    }
     throw new Error(
       `Failed preparing packed target from ${resolved} (repo ${repoRoot}): ${errorMessage(error)}`,
       { cause: error },

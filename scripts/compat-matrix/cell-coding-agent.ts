@@ -29,6 +29,7 @@ import {
   isCallable,
   pollUntil,
   removeTempDir,
+  removeRuntimeTempDir,
   runCheck,
   runCommandSync,
   writeReportFile,
@@ -628,8 +629,7 @@ async function runFitchSpecificChecks(
         }
         if (!keepTemp) {
           removeTempDir(root);
-          removeTempDir(icDir);
-          removeTempDir(`${icDir}-agents`);
+          removeRuntimeTempDir(icDir);
         }
       }
     }

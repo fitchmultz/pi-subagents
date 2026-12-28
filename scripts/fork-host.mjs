@@ -5,6 +5,19 @@ import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isRecord } from "../src/shared/unknown.ts";
 
+/** Known short temp parent, or the supervisor-owned cell temp root inherited by matrix cells. */
+export function tempRootParent() {
+  if (
+    process.env.COMPAT_REPORT_FILE !== undefined &&
+    process.env.COMPAT_REPORT_FILE !== "" &&
+    process.env.TMPDIR !== undefined &&
+    process.env.TMPDIR !== ""
+  ) {
+    return process.env.TMPDIR;
+  }
+  return process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp";
+}
+
 function parseBuildInfo(/** @type {string} */ stdout) {
   try {
     /** @type {unknown} */
@@ -33,12 +46,7 @@ function probeBuildInfo(
   /** @type {string[]} */ args,
   /** @type {NodeJS.ProcessEnv} */ baseEnv,
 ) {
-  const probeRoot = mkdtempSync(
-    join(
-      process.platform === "android" || process.platform === "win32" ? tmpdir() : "/tmp",
-      "pi-fork-probe-",
-    ),
-  );
+  const probeRoot = mkdtempSync(join(tempRootParent(), "pi-fork-probe-"));
   try {
     const result = spawnSync(command, args, {
       encoding: "utf8",
