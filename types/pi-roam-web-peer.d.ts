@@ -92,6 +92,8 @@ declare module "@earendil-works/pi-roam/v1/web/providers" {
 
 declare module "@earendil-works/pi-roam/v1/web/sessions" {
   import type { ConversationKey } from "@earendil-works/pi-roam/v1/harness";
+  export type RunFailed = { readonly reason: string; readonly detail?: string | undefined };
+  export function useFailureWords(failure: RunFailed | undefined): string | undefined;
   export type PaneConversation =
     | { readonly kind: "main"; readonly conversation: ConversationKey }
     | { readonly kind: "subagent"; readonly conversation: ConversationKey; readonly name: string };

@@ -339,13 +339,18 @@ function memory(options: SubagentsDurableOptions = {}) {
       inside = false;
     }
   }
-  function settle(id: number, answer?: string, reason = "aborted") {
+  function settle(id: number, answer?: string, reason = "aborted", detail?: string) {
     const submission = submissions.get(id);
     assert.ok(submission);
     const { conversationId } = submission;
     delete doc(live, conversationId).run;
     if (answer === undefined) {
-      submissions.set(id, { ...submission, status: "unanswered", reason });
+      submissions.set(id, {
+        ...submission,
+        status: "unanswered",
+        reason,
+        ...(detail === undefined ? {} : { detail }),
+      });
       return;
     }
     const entryId = ++next;
@@ -587,8 +592,9 @@ nodeTest(
     const subject = first.subject();
     assert.equal(subject.action, "delegate");
     assert.equal(subject.conversation, String(first.output.conversationId));
-    assert.ok(text(subject.label).startsWith("🪴"));
-    assert.ok(text(subject.label).isWellFormed());
+    assert.equal(first.details.label, name);
+    assert.equal(subject.label, undefined);
+    assert.equal(subject.model, undefined);
     assert.ok(JSON.stringify(subject).length <= 1024);
     assert.doesNotMatch(JSON.stringify(subject), /secret/);
     const reporter = numberValue(first.output.reporterId);
@@ -601,6 +607,27 @@ nodeTest(
     const peers = await h.execution("intercom", { action: "list", to: "Not a recipient" });
     assert.deepEqual(peers.details, { action: "list", status: "listed", count: 2 });
     assert.deepEqual(peers.subject(), { action: "list", status: "listed", count: 2 });
+
+    const derived = await h.execution("delegate", { task: `\n  ${"🪴".repeat(2000)}\nsecret` });
+    assert.equal(derived.details.label, `${"🪴".repeat(95)}…`);
+    assert.equal(derived.subject().label, derived.details.label);
+    const tool = h.extension.tools.find(({ name: id }) => id === "delegate");
+    const identity = { action: "delegate", conversation: "17", label: '🪴"\\' };
+    const label = identity.label + "x".repeat(1024 - JSON.stringify(identity).length);
+    const project = (value: string) =>
+      record(
+        invoke(
+          tool?.subject,
+          { task: "secret" },
+          {
+            details: { ...identity, label: value, model: "vendor/model" },
+          },
+        ),
+      );
+    const exact = project(label);
+    assert.equal(JSON.stringify(exact).length, 1024);
+    assert.deepEqual(exact, { ...identity, label });
+    assert.equal(project(`${label}x`).label, undefined);
   },
 );
 
@@ -660,16 +687,24 @@ nodeTest(
     assert.match(textAt(truncated?.content), /agent_runs inspect runId=3 offset=32768/);
     assert.equal(record(truncated?.entry?.data).body, `${"x".repeat(32_768)}…`);
     let previous = numberValue(next.runId);
-    for (const reason of ["The provider stopped responding.", "turn_limit"]) {
+    for (const [reason, detail] of [
+      ["model_error", "The provider stopped responding."],
+      ["turn_limit", undefined],
+    ] as const) {
       const retry = await h.runs("continue", previous, { prompt: "Try again" });
       const retryReporter = numberValue(retry.reporterId);
       await h.step(retryReporter);
-      h.settle(numberValue(h.admissions.at(-1)?.id), undefined, reason);
+      h.settle(numberValue(h.admissions.at(-1)?.id), undefined, reason, detail);
       await h.step(retryReporter);
       const failure = record(h.admissions.at(-1)?.draft.entry?.data);
       assert.equal(failure.outcome, "failed");
-      assert.equal(failure.body, reason);
+      assert.equal(failure.body, "");
+      assert.deepEqual(failure.failure, detail === undefined ? { reason } : { reason, detail });
       previous = numberValue(retry.runId);
+      assert.equal(
+        (await h.runs("inspect", previous)).reason,
+        detail === undefined ? reason : `${reason}: ${detail}`,
+      );
     }
   },
 );

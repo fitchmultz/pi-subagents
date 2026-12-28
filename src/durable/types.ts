@@ -63,6 +63,7 @@ export type InputNotice = { label: string; text: string } & (
       conversation: string;
       outcome: "answered" | "failed" | "stopped";
       body: string;
+      failure?: { readonly reason: string; readonly detail?: string };
     }
 );
 export type SubmissionDraft = InputFields & {

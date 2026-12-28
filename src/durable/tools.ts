@@ -775,10 +775,10 @@ function subject(action: string, details: unknown) {
     if (
       typeof value === "boolean" ||
       (typeof value === "number" && Number.isFinite(value)) ||
-      (typeof value === "string" && value.length <= 960 && value.isWellFormed())
+      (typeof value === "string" && value.isWellFormed())
     ) {
       result[key] = value;
-      if (JSON.stringify(result).length > 960) {
+      if (JSON.stringify(result).length > 1024) {
         delete result[key];
       }
     }

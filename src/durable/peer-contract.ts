@@ -43,7 +43,10 @@ export const roamTools = defaultNames(roamNamespace.name);
 /** At most one line of the task, bounded by code points, not UTF-16 units. */
 export function humanLabel(name?: string, task?: string): string | undefined {
   const explicit = name?.trim() ?? "";
-  const line = explicit === "" ? task?.trim().split(/[\r\n]/u, 1)[0] : explicit;
+  if (explicit !== "") {
+    return explicit.replace(/\s+/gu, " ").toWellFormed();
+  }
+  const line = task?.trim().split(/[\r\n]/u, 1)[0];
   if (line === undefined || line === "") {
     return;
   }

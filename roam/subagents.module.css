@@ -5,92 +5,33 @@
 }
 
 .column .card {
-  max-inline-size: none;
-  grid-template-rows: minmax(var(--semantic-dimension-size-medium), auto);
-}
-
-.card .meta {
-  display: flex;
-  column-gap: var(--semantic-dimension-space-gap-large);
-  overflow: clip;
-  min-inline-size: min-content;
-  max-inline-size: 100%;
-  font-variant-numeric: tabular-nums;
-}
-
-.meta .model {
-  position: relative;
+  flex: 1 1 auto;
   min-inline-size: 0;
+  max-inline-size: none;
+}
+
+.model {
+  display: inline-block;
   max-inline-size: 22cqi;
-}
-
-/* Center the separator in the gap. At the start of a wrapped line it falls
-   outside the description's clip, leaving the model flush with the title. */
-.model::before {
-  content: "·" / "";
-  position: absolute;
-  inset-inline-end: 100%;
-  inline-size: var(--semantic-dimension-space-gap-large);
-  text-align: center;
-}
-
-.model > span {
-  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: nowrap;
+  vertical-align: bottom;
+  white-space: pre;
 }
 
 @container (inline-size < 32rem) {
-  .column .card {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    grid-template-rows: auto auto;
-    padding-block: var(--semantic-dimension-space-padding-small);
+  .model {
+    display: none;
   }
-
-  .card .icon,
-  .card .actions {
-    grid-row: 1 / 3;
-  }
-
-  .card .actions {
-    grid-column: 3;
-  }
-
-  .card .title {
-    align-self: end;
-    margin-block-start: 0;
-  }
-
-  .card .meta {
-    grid-area: 2 / 2;
-    align-self: start;
-    min-inline-size: 0;
-    margin-inline-start: 0;
-    flex-wrap: wrap;
-  }
-
-  .meta .model {
-    max-inline-size: 100%;
-  }
-}
-
-/* Preserve FileCard's native full-width hit area and focus ring across both rows. */
-.card button.title::before,
-.card button.title::after {
-  block-size: 100%;
 }
 
 @media (pointer: coarse) {
+  /* Let the touch target extend past the clipped card without changing row height. */
   .column .card {
-    min-block-size: var(--semantic-dimension-size-x-large);
+    overflow-clip-margin: var(--semantic-dimension-space-gap-small);
   }
 
-  .card .open {
-    position: relative;
-  }
-
-  .card .open::after {
+  .open::after {
     content: "";
     position: absolute;
     inset: calc((var(--semantic-dimension-size-x-large) - 100%) / -2);

@@ -47,13 +47,13 @@ export default defineFacet((_host, self) => {
             { kind: CheckpointEntry.kind, data: { label, reason: notice.reason } },
           );
         }
-        const { conversation, outcome } = notice;
+        const { conversation, outcome, body, failure } = notice;
         if (!isConversationKey(conversation)) {
           throw new Error("Invalid child conversation");
         }
         return inputDraft({ kind: "subagent", conversation, name: label, outcome }, text, [], {
           kind: ReportEntry.kind,
-          data: { body: notice.body, outcome },
+          data: failure === undefined ? { body, outcome } : { body: "", outcome, failure },
         });
       },
     }),

@@ -148,9 +148,14 @@ export function tasks(
     abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
   });
 
-  function notice(run: Run, status: Run["status"], text?: string): SubmissionDraft {
+  function notice(
+    run: Run,
+    status: Run["status"],
+    text?: string,
+    record?: Submission,
+  ): SubmissionDraft {
     let preview = text;
-    let body = status === "failed" || status === "unanswered" ? (text ?? "") : "";
+    let body = "";
     if (status === "answered" && text !== undefined) {
       const page = pageBytes(text, { length: MAX_NOTICE_BYTES });
       body = page.text;
@@ -168,6 +173,14 @@ export function tasks(
       outcome,
       text: `Subagent ${run.name} (runId ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
       body,
+      ...(outcome === "failed" && record?.status === "unanswered"
+        ? {
+            failure: {
+              reason: record.reason,
+              ...(typeof record.detail === "string" ? { detail: record.detail } : {}),
+            },
+          }
+        : {}),
     });
     return {
       type: "input",
@@ -395,7 +408,7 @@ export function tasks(
             result.answerEntryId === undefined
               ? result.reason
               : await answerText(p, tx, run.conversationId, result.answerEntryId);
-          await parent.admit(tx, notice(run, result.status, text));
+          await parent.admit(tx, notice(run, result.status, text, record));
           const remaining = pending(group, input.runId);
           if (remaining.length > 0) {
             await handoff(

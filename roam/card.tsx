@@ -8,6 +8,7 @@ import {
   useRegistry,
 } from "@earendil-works/pi-roam/v1/web";
 import { useSessionModels } from "@earendil-works/pi-roam/v1/web/providers";
+import { useFailureWords } from "@earendil-works/pi-roam/v1/web/sessions";
 import { SubagentPane } from "@earendil-works/pi-roam/v1/web/subagents";
 import {
   type EntryRendererProps,
@@ -32,11 +33,7 @@ function ModelName({ session, model }: { session: SessionId; model: string }) {
   const slash = model.indexOf("/");
   const provider = models.rows.find((row) => row.provider === model.slice(0, slash));
   const name = provider?.models.find((row) => row.model === model.slice(slash + 1))?.name;
-  return name === undefined || name === "" ? null : (
-    <span className={styles.model}>
-      <span>{name}</span>
-    </span>
-  );
+  return name === undefined || name === "" ? null : <span className={styles.model}> · {name}</span>;
 }
 
 function Delegated({ call }: { call: ItemCall }) {
@@ -62,24 +59,21 @@ function DelegationCard({ call }: { call: ItemCall }) {
   return (
     <div className={styles.column}>
       <FileCard.Root className={styles.card} data-subagent-card={name}>
-        <FileCard.Icon className={styles.icon}>
+        <FileCard.Icon>
           <SmartToyIcon />
         </FileCard.Icon>
         <FileCard.Title
-          className={styles.title}
           render={press === undefined ? undefined : <button onClick={press} type="button" />}
         >
           {name}
         </FileCard.Title>
-        <FileCard.Description className={styles.meta}>
-          <span>
-            {t(forked ? "forked" : "delegated")}
-            {readOnly ? ` · ${t("readOnly")}` : ""}
-          </span>
+        <FileCard.Description>
+          {t(forked ? "forked" : "delegated")}
+          {readOnly ? ` · ${t("readOnly")}` : ""}
           {model === undefined ? null : <ModelName model={model} session={call.session} />}
         </FileCard.Description>
         {press === undefined ? null : (
-          <FileCard.Actions className={styles.actions}>
+          <FileCard.Actions>
             <Tooltip.Root>
               <Tooltip.Trigger
                 render={
@@ -129,11 +123,7 @@ function outputPreview(output: string): string | undefined {
       return;
     }
   }
-  if (text === "") {
-    return;
-  }
-  const prefix = Array.from(text.slice(0, 1024)).slice(0, 512).join("").toWellFormed();
-  return prefix.length < text.length ? `${prefix}…` : prefix;
+  return text === "" ? undefined : text.toWellFormed();
 }
 
 function answer(call: ItemCall) {
@@ -216,25 +206,18 @@ export function CheckpointEntryView({
 
 export function ReportEntryView({ entry }: EntryRendererProps<Report>): ReactElement | null {
   const { t } = useMessages(messages);
-  if (checkValue(Report, entry.data) !== undefined) {
+  const report = checkValue(Report, entry.data) === undefined ? entry.data : undefined;
+  const failureWords = useFailureWords(report?.outcome === "failed" ? report.failure : undefined);
+  if (report === undefined) {
     return null;
   }
-  const { body, outcome } = entry.data;
+  const { body, outcome } = report;
   const content = () => {
+    if (outcome === "failed") {
+      return failureWords ?? (body === "" ? t("failed") : body);
+    }
     if (body === "") {
       return t(outcome);
-    }
-    if (outcome === "failed") {
-      switch (body) {
-        case "turn_limit":
-          return t("turnLimit");
-        case "reset":
-          return t("reset");
-        case "nothing_to_answer":
-          return t("nothingToAnswer");
-        default:
-          return body;
-      }
     }
     return <Markdown breaks components={imageLinks} text={body} />;
   };
