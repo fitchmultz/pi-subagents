@@ -1073,7 +1073,7 @@ so switching branches with `/tree` surfaces open pauses there too.
 
 ### Pi Durable (`@fitchmultz/pi-subagents/durable`)
 
-The `./durable` subpath export provides a Durable-native engine for official and Fitch `@earendil-works/pi-durable` hosts without taking a runtime dependency on the coding-agent UI or filesystem broker.
+The `./durable` subpath export provides a Durable-native engine for `@earendil-works/pi-durable` hosts from both upstream `earendil-works/pi` and the `fitchmultz/pi` fork, without taking a runtime dependency on the coding-agent UI or filesystem broker.
 
 - **Entry points:** `createSubagentsDurableExtension(durable, options?)` binds an injected `@earendil-works/pi-durable` (or compatible) host module synchronously and returns a Durable extension named `fitchmultz.subagents`. `loadSubagentsDurableExtension(options?)` dynamically imports `@earendil-works/pi-durable` for standalone Durable hosts and forwards to the factory; it rejects `host: "roam"` because Roam must inject its worker namespace directly.
 - **Peer capabilities and composition negotiation:** `SUBAGENTS_PEER_PROTOCOL` (`"fitchmultz.subagents/v1"`), `validateSubagentsPeerCapabilities(value)`, and `negotiateSubagentsComposition(input)` validate and resolve `host` (`"coding-agent"`, `"durable"`, or `"roam"`), `toolNames`, optional `namespace`, `direct`, `mainToolScope`, `locationPolicy`, `externalTransport`, and `toolHostOnly`. Validation rejects duplicate tool names, reserved Roam namespace prefixes (`pi__`, `earendil__`, `mcp__`), Roam tool names that omit the negotiated `<namespace>__` prefix, and `locationPolicy: "agent-cwd"` on Roam.
@@ -1087,7 +1087,7 @@ The `./durable` subpath export provides a Durable-native engine for official and
 
 ### Pi Roam plugin (`fitchmultz.subagents`)
 
-The package ships a Chord plugin under `roam/` (`package.json` declares `"chord": { "plugins": ["roam"] }`, and `roam/plugin.json` defines `fitchmultz.subagents` with `"default": "on"`). `roam/worker.ts` contributes the shared Durable engine to `HarnessPlugins` using Roam's worker namespace and Chord schema primitives with `host: "roam"`.
+The package ships a Chord plugin under `roam/` (`package.json` declares `"chord": { "plugins": ["roam"] }`, and `roam/plugin.json` defines `fitchmultz.subagents` with `"default": "on"`) targeting `@earendil-works/pi-roam` from both upstream `earendil-works/pi` and the `fitchmultz/pi` fork. `roam/worker.ts` contributes the shared Durable engine to `HarnessPlugins` using Roam's worker namespace and Chord schema primitives with `host: "roam"`.
 
 - **Tools:** registered under the `fitchmultz__subagents__tools` namespace as `fitchmultz__subagents__tools__delegate` (main-scoped), `fitchmultz__subagents__tools__agent_runs` (main-scoped), and `fitchmultz__subagents__tools__intercom`.
 - **Coexistence:** the distinct plugin name, non-reserved namespace, and prefixed tool names avoid collisions with Roam's built-in `pi.subagents` and `pi.agent-to-agent` plugins so both can stay enabled.

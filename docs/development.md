@@ -18,14 +18,14 @@ Native Intercom replay and its restart processes use `PI_PACKAGE_DIR`, which the
 
 ### 6-cell compatibility matrix
 
-Qualify the package across all six host and companion combinations:
+Qualify the package across the 2x3 host matrix: Official Pi (`earendil-works/pi`) and Fitch Pi (`fitchmultz/pi`), each tested in base, `+ @earendil-works/pi-durable`, and `+ @earendil-works/pi-roam` configurations. Both upstream `earendil-works/pi` and the `fitchmultz/pi` fork ship their own matching `@earendil-works/pi-durable` and `@earendil-works/pi-roam` packages:
 
-1. Official Pi (coding-agent base)
-2. Fitch Pi (coding-agent base)
-3. Official `@earendil-works/pi-durable`
-4. Fitch `@earendil-works/pi-durable`
-5. Official `@earendil-works/pi-roam`
-6. Fitch `@earendil-works/pi-roam`
+1. Official Pi (`earendil-works/pi`), base
+2. Fitch Pi (`fitchmultz/pi`), base
+3. Official Pi (`earendil-works/pi`) `+ @earendil-works/pi-durable`
+4. Fitch Pi (`fitchmultz/pi`) `+ @earendil-works/pi-durable`
+5. Official Pi (`earendil-works/pi`) `+ @earendil-works/pi-roam`
+6. Fitch Pi (`fitchmultz/pi`) `+ @earendil-works/pi-roam`
 
 Use these checks together to cover the matrix:
 
