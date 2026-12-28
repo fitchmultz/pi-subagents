@@ -427,14 +427,20 @@ function setUserPackages(
   }
 }
 
+type ChildServiceTarget = Pick<Launch, "cwd" | "agentDir" | "trusted" | "entry"> & {
+  readonly provider?: string;
+};
+type ChildServiceOptions = Parameters<WorkerSDK["createAgentSessionServices"]>[0] & {
+  startupProvider?: string;
+  resourceLoaderOptions: { extensionFactories: InlineExtension[] };
+};
+
 /** Both admission and the actual worker load the target project's providers this way. */
 export function childServiceOptions(
   sdk: WorkerSDK,
-  launch: Pick<Launch, "cwd" | "agentDir" | "trusted" | "entry">,
+  launch: ChildServiceTarget,
   saved: WorkingState | undefined,
-): Parameters<typeof sdk.createAgentSessionServices>[0] & {
-  resourceLoaderOptions: { extensionFactories: InlineExtension[] };
-} {
+): ChildServiceOptions {
   const { cwd, agentDir } = launch;
   const settingsManager = sdk.SettingsManager.create(cwd, agentDir, {
     projectTrusted: launch.trusted,
@@ -463,13 +469,17 @@ export function childServiceOptions(
       factory: cwdExtension,
     });
   }
-  return {
+  // Only a resolved launch can start before the rest of the provider catalog is ready.
+  const startupProvider = saved === undefined ? launch.provider?.trim() : undefined;
+  const options: ChildServiceOptions = {
+    ...(startupProvider === undefined || startupProvider === "" ? {} : { startupProvider }),
     ...(saved ? { workingSession: saved } : {}),
     cwd,
     agentDir,
     settingsManager,
     resourceLoaderOptions: { additionalExtensionPaths: [launch.entry], extensionFactories },
   };
+  return options;
 }
 
 interface GuardedTools {
@@ -486,7 +496,7 @@ export interface PreparedChild {
 /** Load project factories before authorization; only the claimed actor can bind its hooks. */
 export async function prepareChildServices(
   sdk: WorkerSDK,
-  target: Pick<Launch, "cwd" | "agentDir" | "trusted" | "entry">,
+  target: ChildServiceTarget,
   saved: WorkingState | undefined,
 ): Promise<PreparedChild> {
   const started = performance.now();
@@ -577,7 +587,7 @@ export async function prepareChildServices(
           },
           { readOnly: true },
         );
-        hooks.sentinel?.attach(pi);
+        hooks.sentinel?.attach(pi, services.modelRuntime);
         pi.on("session_start", (_event, ctx) => {
           hooks.started(pi, ctx);
         });

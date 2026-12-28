@@ -2,6 +2,7 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import childProcess, { execFileSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { createServer, type Socket } from "node:net";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -19,6 +20,8 @@ import {
   type UsageRecord,
 } from "@earendil-works/pi-coding-agent";
 import { BackgroundWait, reporting } from "../../src/agent/background-work.ts";
+import { prepareChildServices } from "../../src/agent/child-runtime.ts";
+import { hasStartupWait, loadSDK, packageRoot } from "../../src/agent/host.ts";
 import {
   escalationResolutionSchema,
   escalationSchema,
@@ -1323,6 +1326,133 @@ nodeDescribe("overseer sentinel checkpoints", () => {
       },
     );
   }
+
+  nodeIt("starts a pinned child before its live and shadow judges are ready", async (t) => {
+    const sdk = await loadSDK(packageRoot());
+    if (process.env.PI_COMPAT_HOST !== "fork") {
+      t.skip("This host loads all providers before returning services");
+      return;
+    }
+    const repo = initGitRepo(t);
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-judges-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const gateway = "cloudflare-ai-gateway";
+    const launch = makeLaunch(base, repo, {
+      entry: path.join(base, "fixture.js"),
+      provider: "openai",
+      model: "gpt-6.2-sol",
+      overseer: { enabled: true, judge: "auto", shadowJudge: `${gateway}/gpt-6.1-terra:low` },
+    });
+    fs.writeFileSync(launch.entry, "export default () => {};");
+    fs.mkdirSync(launch.agentDir);
+    let credential: Socket | undefined;
+    const server = createServer((socket) => {
+      credential = socket;
+    });
+    t.after(() => {
+      credential?.destroy();
+      server.close();
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const address = server.address();
+    assert.ok(address !== null && typeof address === "object");
+    const key = `!node -e "require('net').connect(${address.port},'127.0.0.1').pipe(process.stdout)"`;
+    fs.writeFileSync(
+      path.join(launch.agentDir, "auth.json"),
+      JSON.stringify({
+        openai: { type: "api_key", key: "test" },
+        [gateway]: { type: "api_key", key },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(launch.agentDir, "models.json"),
+      JSON.stringify({
+        providers: {
+          [gateway]: {
+            baseUrl: "https://example.invalid",
+            api: "openai-responses",
+            models: [{ id: "gpt-6.2-sol" }, { id: "gpt-6.1-terra" }],
+          },
+        },
+      }),
+    );
+    const stalled = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      credential?.destroy();
+      stalled.reject(
+        new assert.AssertionError({
+          message:
+            "Pinned child services did not start within 5s with the gateway credential gated",
+        }),
+      );
+    }, 5_000);
+    const prepared = await Promise.race([
+      prepareChildServices(sdk, launch, undefined),
+      stalled.promise,
+    ]).finally(() => clearTimeout(timer));
+    const { services } = prepared;
+    const { modelRuntime } = services;
+    t.after(() => modelRuntime.dispose());
+    await waitFor(() => credential !== undefined, "judge credential command");
+    assert.ok(credential && !credential.destroyed);
+    const model = modelRuntime.getModel(launch.provider, launch.model);
+    assert.ok(model);
+    const sentinel = new OverseerSentinel({
+      base,
+      signal: t.signal,
+      activeLaunch: () => launch,
+      activeRunBaseline: () => new Set(),
+      isStopping: () => false,
+      queueCorrections: () => assert.fail("unexpected correction"),
+    });
+    const { api } = prepared.bind(launch, {
+      directory: runDirectory(base, launch.id),
+      token: "test",
+      saved: undefined,
+      sentinel,
+      started: () => undefined,
+      tool: () => assert.fail("unexpected tool execution"),
+    });
+    assert.ok(api);
+    const { session } = await sdk.createAgentSessionFromServices({
+      services,
+      model,
+      sessionManager: sdk.SessionManager.inMemory(repo),
+    });
+    t.after(() => session.dispose());
+    await session.bindExtensions({ mode: "print" });
+    const context = session.extensionRunner.createContext();
+    await sentinel.enter(api, context);
+    const registry = context.modelRegistry;
+    const available = registry.getAvailable();
+    assert.ok(available.some((m) => m.provider === "openai" && m.id === launch.model));
+    assert.ok(!available.some((m) => m.provider === gateway));
+    const { streamSimple } = makeStreamRegistry([], () =>
+      Promise.resolve(fakeAssistant('{"action":"ok","findings":[]}')),
+    );
+    Object.assign(registry, { streamSimple });
+    assert.ok(hasStartupWait(modelRuntime));
+    const waits = t.mock.method(modelRuntime, "waitForStartup");
+    const reads = t.mock.method(registry, "getAvailable");
+    fs.writeFileSync(path.join(repo, "change.txt"), "review me\n");
+    const review = session.extensionRunner.emitBoundary(settleEvent, () => emptyBoundaryContext);
+    await waitFor(() => waits.mock.callCount() >= 2 || reads.mock.callCount() > 0, "judge lookup");
+    assert.equal(reads.mock.callCount(), 0);
+    assert.deepEqual(
+      waits.mock.calls.map(({ arguments: args }) => args[0]),
+      [undefined, gateway],
+    );
+    credential.end("test-key");
+    await review;
+    const receipt = path.join(launch.agentDir, "overseer-shadow", "comparisons.jsonl");
+    await waitFor(() => fs.existsSync(receipt) && fs.statSync(receipt).size > 0, "shadow review");
+    const row = json(fs.readFileSync(receipt, "utf8"));
+    assert.equal(record(row.production).model, `${gateway}/gpt-6.2-sol`);
+    assert.equal(record(row.shadow).model, `${gateway}/gpt-6.1-terra`);
+    assert.equal(row.comparison, "agree-ok");
+  });
 
   nodeIt(
     "detached child shadows cannot pause, change review history or publish checkpoints",

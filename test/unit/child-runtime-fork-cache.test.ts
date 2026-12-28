@@ -945,9 +945,9 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       await parkChildFixture(t, initial);
       const snapshot = () => parkedState(runDir, launch, sdk.readWorkingSession)?.saved;
       fs.writeFileSync(settings, JSON.stringify({ packages: [bundle] }));
-      const unchanged = await sdk.createAgentSessionServices(
-        childServiceOptions(sdk, launch, snapshot()),
-      );
+      const restore = childServiceOptions(sdk, launch, snapshot());
+      assert.ok(!Object.hasOwn(restore, "startupProvider"));
+      const unchanged = await sdk.createAgentSessionServices(restore);
       assert.deepEqual(
         unchanged.settingsManager.getPackages(),
         old,
@@ -979,7 +979,17 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
     },
   );
 
-  nodeIt("registers the child's request projection as read-only", async (t) => {
+  nodeIt("leaves unpinned preflight on the complete provider snapshot", async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "ps-preflight-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const sdk = await loadSDK(packageRoot());
+    const target = { cwd: root, agentDir: root, entry: runtimeEntry(), trusted: false };
+    for (const request of [target, { ...target, provider: "   " }]) {
+      assert.ok(!Object.hasOwn(childServiceOptions(sdk, request, undefined), "startupProvider"));
+    }
+  });
+
+  nodeIt("pins the child provider and registers a read-only request projection", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "ps-child-hooks-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const launch = { ...usageLaunch(path.join(root, "session.jsonl")), entry: runtimeEntry() };
@@ -990,6 +1000,7 @@ nodeDescribe("child-runtime fork prompt-cache tool preservation", () => {
       {
         ...sdk,
         createAgentSessionServices(options) {
+          assert.equal("startupProvider" in options && options.startupProvider, launch.provider);
           const loader = options.resourceLoaderOptions;
           const factories = loader?.extensionFactories ?? [];
           const bind = factories.at(-1);
