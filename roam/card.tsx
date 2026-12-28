@@ -20,7 +20,7 @@ import {
   useOpenConversation,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import type { ReactElement } from "react";
-import { description, failed, presentation, words } from "./card-words.ts";
+import { description, failed, presentation, refusalReason, words } from "./card-words.ts";
 import { Checkpoint, Report } from "./checkpoint-entry.ts";
 import { messages } from "./messages.ts";
 import styles from "./subagents.module.css";
@@ -156,7 +156,8 @@ function Detail({ call }: { call: ToolCall | NestedCall }) {
   const { t } = useMessages(messages);
   const data = presentation(call);
   if (data.action === "send" && data.status === "failed") {
-    return <div className={styles.error}>{t("failedMessage", data.label ?? "")}</div>;
+    const reason = refusalReason(call) ?? failureText(call) ?? t("failedMessage", data.label ?? "");
+    return <div className={styles.error}>{reason}</div>;
   }
   if (failed(call)) {
     const fallback = call.status === "interrupted" ? "interrupted" : "callFailed";

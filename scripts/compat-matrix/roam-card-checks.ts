@@ -45,6 +45,17 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
       "Could not message Editor",
       "Editor · Failed",
     ]);
+    const refusal = (output: string, reason?: string) =>
+      callMethod(cards, "refusalReason", {
+        output,
+        details: { action: "send", status: "failed", reason },
+      });
+    const offline = JSON.stringify({ accepted: false, reason: "offline" });
+    assert.equal(refusal(offline), "offline");
+    assert.equal(refusal(offline, "  Recipient disconnected  "), "Recipient disconnected");
+    assert.equal(refusal(offline, " "), "offline");
+    assert.equal(refusal('{"accepted":false,"reason":"off'), undefined);
+    assert.equal(refusal('{"accepted":false,"reason":false}'), undefined);
     const uncertain = line("send", { status: "uncertain", targetLabel: "Editor" }, true);
     assert.equal(uncertain[2], "Editor · Delivery uncertain");
     const cutClaim = (text: string, status: "running" | "done", subject?: object) => {
@@ -93,7 +104,7 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
       ),
       "Forked · Read-only · anthropic/claude-opus-4-6",
     );
-    return "list, status, claim, cut claim, queued send, uncertain delivery, and delegation steps";
+    return "list, status, claim, cut claim, queued send, refusal reasons, uncertain delivery, and delegation steps";
   } finally {
     hooks.deregister();
   }

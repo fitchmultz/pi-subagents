@@ -173,6 +173,27 @@ export function failed(call: ItemCall): boolean {
   return call.status === "error" || call.status === "interrupted" || call.error !== undefined;
 }
 
+export function refusalReason(call: ItemCall): string | undefined {
+  function reason(value: unknown) {
+    if (typeof value === "object" && value !== null && "reason" in value) {
+      const text = string(value.reason)?.trim();
+      return text === "" ? undefined : text?.toWellFormed();
+    }
+    return;
+  }
+  const detail = reason(call.details);
+  const output = call.output?.trim();
+  if (detail !== undefined || output?.startsWith("{") !== true) {
+    return detail;
+  }
+  try {
+    return reason(JSON.parse(output));
+  } catch {
+    // A cut receipt isn't a message to show in the card.
+    return;
+  }
+}
+
 export function description(call: ItemCall): MessageData | "" | undefined {
   if (failed(call)) {
     // The panel owns the error. Suppress the steps view's raw first-line fallback.
