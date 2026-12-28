@@ -132,6 +132,10 @@ declare module "@earendil-works/pi-roam/v1/web/transcript" {
   };
   export type ToolCall = CardCall & {
     readonly details?: Json;
+    readonly diagnostics: readonly {
+      readonly severity: "info" | "warn" | "error";
+      readonly message: string;
+    }[];
     readonly output: string;
     readonly toolCall: string;
   };
@@ -152,8 +156,15 @@ declare module "@earendil-works/pi-roam/v1/web/transcript" {
     standalone?: true;
     item?: ComponentType<{ call: ItemCall }>;
   };
+  type EntryRecord = {
+    readonly id: number;
+    readonly conversationId: number;
+    readonly kind: string;
+    readonly data?: Json;
+  };
   export type EntryRendererProps<D> = {
     readonly entry: { readonly kind: string; readonly data: D };
+    readonly committed: EntryRecord | undefined;
     readonly session: SessionId;
     readonly conversation: ConversationKey;
   };

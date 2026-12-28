@@ -290,7 +290,7 @@ function checkPluginCli(
       const isNoFindings =
         stderrLines.length === 0 &&
         stdoutLines.length === 1 &&
-        /^no findings$/i.test(stdoutLines[0] ?? "");
+        /(?:^|:\s*)no findings$/i.test(stdoutLines[0] ?? "");
       if (!isNoFindings) {
         const unexpectedLines = allLines.filter(
           (line) => !EXPECTED_ROAM_PLUGIN_CHECK_WARNINGS.has(line),

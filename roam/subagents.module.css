@@ -11,17 +11,34 @@
 
 .card .meta {
   display: flex;
+  column-gap: var(--semantic-dimension-space-gap-large);
+  overflow: clip;
   min-inline-size: min-content;
   max-inline-size: 100%;
   font-variant-numeric: tabular-nums;
 }
 
 .meta .model {
+  position: relative;
   min-inline-size: 0;
   max-inline-size: 22cqi;
+}
+
+/* Center the separator in the gap. At the start of a wrapped line it falls
+   outside the description's clip, leaving the model flush with the title. */
+.model::before {
+  content: "·" / "";
+  position: absolute;
+  inset-inline-end: 100%;
+  inline-size: var(--semantic-dimension-space-gap-large);
+  text-align: center;
+}
+
+.model > span {
+  display: block;
   overflow: hidden;
   text-overflow: ellipsis;
-  white-space: pre;
+  white-space: nowrap;
 }
 
 @container (inline-size < 32rem) {
@@ -58,48 +75,25 @@
   }
 }
 
-@media (hover: hover) {
-  .card .open {
-    color: var(--semantic-color-icon-secondary);
-  }
-
-  .card:hover .open,
-  .card:focus-within .open {
-    color: var(--semantic-color-icon-primary);
-  }
-}
-
-.card button.title:focus-visible::before,
-.card .open:focus-visible {
-  outline: var(--semantic-dimension-border-width-focus-halo) solid var(--semantic-color-focus-halo);
-  outline-offset: calc(-1 * var(--semantic-dimension-border-width-focus-halo));
-}
-
-/* FileCard stretches the title's press target. Reserve the action's own end strip. */
+/* Preserve FileCard's native full-width hit area and focus ring across both rows. */
 .card button.title::before,
 .card button.title::after {
   block-size: 100%;
-  inset-inline-end: calc(
-    var(--semantic-dimension-size-medium) + var(--semantic-dimension-space-padding-x-large)
-  );
 }
 
 @media (pointer: coarse) {
-  .column .card,
-  .card .open {
+  .column .card {
     min-block-size: var(--semantic-dimension-size-x-large);
   }
 
   .card .open {
-    min-inline-size: var(--semantic-dimension-size-x-large);
+    position: relative;
   }
 
-  .card button.title::before,
-  .card button.title::after {
-    min-block-size: var(--semantic-dimension-size-x-large);
-    inset-inline-end: calc(
-      var(--semantic-dimension-size-x-large) + var(--semantic-dimension-space-padding-x-large)
-    );
+  .card .open::after {
+    content: "";
+    position: absolute;
+    inset: calc((var(--semantic-dimension-size-x-large) - 100%) / -2);
   }
 }
 
@@ -121,6 +115,7 @@
 }
 
 .copy,
+.error,
 .report {
   min-inline-size: 0;
   overflow-wrap: anywhere;
@@ -129,10 +124,35 @@
   font-variant-numeric: tabular-nums;
 }
 
-.copy {
+.copy,
+.error {
   white-space: pre-wrap;
   font: var(--semantic-typography-ui-secondary);
   color: var(--semantic-color-text-primary);
+}
+
+.error {
+  color: var(--semantic-color-text-negative);
+}
+
+.running {
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-secondary);
+}
+
+.reportBody {
+  --semantic-typography-code-primary: var(--semantic-typography-code-secondary);
+  --semantic-typography-prose-primary-font-family: var(
+    --semantic-typography-ui-primary-font-family
+  );
+  --semantic-typography-prose-secondary-font-family: var(
+    --semantic-typography-ui-secondary-font-family
+  );
+}
+
+.reportBody :not(pre) > code {
+  font: var(--semantic-typography-code-primary);
+  overflow-wrap: anywhere;
 }
 
 .report > span[aria-hidden]:first-child {

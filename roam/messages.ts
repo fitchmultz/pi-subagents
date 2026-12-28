@@ -32,6 +32,8 @@ function state(status: string): string {
       return "Reply read";
     case "sent":
       return "Message sent";
+    case "uncertain":
+      return "Delivery uncertain";
     case "connected":
       return "Connected";
     case "updated":
@@ -54,6 +56,13 @@ export const messages = subagentsPlugin.messages({
     forked: "Forked",
     readOnly: "Read-only",
     paused: "Paused for review",
+    running: "Running…",
+    interrupted: "Interrupted",
+    callFailed: "The call failed.",
+    uncertain: state("uncertain"),
+    turnLimit: "Reached the turn limit.",
+    reset: "The conversation was reset.",
+    nothingToAnswer: "There was nothing to answer.",
     showMore: "Show more",
     showLess: "Show less",
     stopped: "Stopped",

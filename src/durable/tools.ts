@@ -610,7 +610,11 @@ async function last(engine: Engine, tx: Tx, group: Group, conversationId: number
           endOffset,
           length: value.length,
         },
-        { action: "last", ...sent(group, conversationId, "read"), text },
+        {
+          action: "last",
+          ...sent(group, conversationId, "read"),
+          ...(text === "" ? {} : { text }),
+        },
       );
     }
     cursor = page.next;
@@ -633,7 +637,12 @@ async function external(
     throw new Error("External send requires a transport, recipient, and message");
   }
   const receipt = await api.memo("external.receipt", context);
-  const details = { action: "send", status: "sent" };
+  const targetLabel = humanLabel(args.to);
+  const details = {
+    action: "send",
+    status: "sent",
+    ...(targetLabel === undefined ? {} : { targetLabel }),
+  };
   if (receipt !== undefined) {
     return reply(receipt, details);
   }
@@ -641,7 +650,7 @@ async function external(
     return {
       ...reply(
         { status: "uncertain", operationId: api.taskId },
-        { action: "send", status: "uncertain" },
+        { ...details, status: "uncertain" },
       ),
       isError: true,
     };

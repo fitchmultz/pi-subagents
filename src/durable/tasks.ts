@@ -150,7 +150,7 @@ export function tasks(
 
   function notice(run: Run, status: Run["status"], text?: string): SubmissionDraft {
     let preview = text;
-    let body = "";
+    let body = status === "failed" || status === "unanswered" ? (text ?? "") : "";
     if (status === "answered" && text !== undefined) {
       const page = pageBytes(text, { length: MAX_NOTICE_BYTES });
       body = page.text;

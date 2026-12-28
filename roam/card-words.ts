@@ -38,11 +38,13 @@ function displayName(value: unknown) {
     : undefined;
 }
 
-function fallbackName(tool: string, args: Readonly<Record<string, unknown>>) {
+function fallbackName(tool: string, action: string, args: Readonly<Record<string, unknown>>) {
   if (tool === roamTools.delegate) {
     return displayName(args.name) ?? displayName(humanLabel(undefined, string(args.task)));
   }
-  return tool === roamTools.intercom ? displayName(args.to) : undefined;
+  return tool === roamTools.intercom && (action === "send" || action === "last")
+    ? displayName(args.to)
+    : undefined;
 }
 
 function retained(call: ItemCall) {
@@ -87,7 +89,7 @@ export function presentation(call: ItemCall): Presentation {
       ? "delegate"
       : (string(kept("action")) ?? string(args.action) ?? "");
   const label =
-    string(kept("label")) ?? string(kept("targetLabel")) ?? fallbackName(call.name, args);
+    string(kept("label")) ?? string(kept("targetLabel")) ?? fallbackName(call.name, action, args);
   const conversation = kept("conversation");
   const status = kept("awaitingReview") === true ? "review" : string(kept("status"));
   const count = kept(intercom ? "count" : "total");
@@ -128,7 +130,7 @@ function continuation({ decision, checkpoint, prompt }: Presentation, args: Card
 export function words(call: ItemCall, running = false): Label {
   // Roam calls describe even on failed, interrupted, and parked steps. Its own
   // status marker says how the attempt ended; only a done call claims success.
-  const live = running || call.status !== "done";
+  const live = running || call.status !== "done" || call.error !== undefined;
   const data = presentation(call);
   const { action, label, status, intercom, clearing } = data;
   const name = label ?? "";
@@ -161,7 +163,15 @@ export function words(call: ItemCall, running = false): Label {
   return { kind: "agent", verb: verb(), ...(label === undefined ? {} : { object: label }) };
 }
 
-export function description(call: ItemCall): MessageData | undefined {
+export function failed(call: ItemCall): boolean {
+  return call.status === "error" || call.status === "interrupted" || call.error !== undefined;
+}
+
+export function description(call: ItemCall): MessageData | "" | undefined {
+  if (failed(call)) {
+    // The panel owns the error. Suppress the steps view's raw first-line fallback.
+    return "";
+  }
   if (call.status !== "done") {
     return;
   }

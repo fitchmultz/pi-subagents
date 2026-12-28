@@ -12,12 +12,14 @@ import { SubagentPane } from "@earendil-works/pi-roam/v1/web/subagents";
 import {
   type EntryRendererProps,
   type ItemCall,
+  type NestedCall,
   SessionParts,
   type ToolCard,
+  type ToolCall,
   useOpenConversation,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import type { ReactElement } from "react";
-import { description, presentation, words } from "./card-words.ts";
+import { description, failed, presentation, words } from "./card-words.ts";
 import { Checkpoint, Report } from "./checkpoint-entry.ts";
 import { messages } from "./messages.ts";
 import styles from "./subagents.module.css";
@@ -30,7 +32,11 @@ function ModelName({ session, model }: { session: SessionId; model: string }) {
   const slash = model.indexOf("/");
   const provider = models.rows.find((row) => row.provider === model.slice(0, slash));
   const name = provider?.models.find((row) => row.model === model.slice(slash + 1))?.name;
-  return name === undefined || name === "" ? null : <span className={styles.model}> · {name}</span>;
+  return name === undefined || name === "" ? null : (
+    <span className={styles.model}>
+      <span>{name}</span>
+    </span>
+  );
 }
 
 function Delegated({ call }: { call: ItemCall }) {
@@ -131,19 +137,40 @@ function outputPreview(output: string): string | undefined {
 }
 
 function answer(call: ItemCall) {
-  const { details, output } = call;
-  const text = answerText(details);
-  if (text !== undefined || output === undefined || call.status !== "done") {
-    return text;
-  }
   const { action } = presentation(call);
-  return action === "inspect" || action === "last" ? outputPreview(output) : undefined;
+  if (action !== "inspect" && action !== "last") {
+    return;
+  }
+  return answerText(call.details) ?? outputPreview(call.output ?? "");
 }
 
-function Detail({ call }: { call: ItemCall }) {
+function failureText(call: ToolCall | NestedCall) {
+  const error = "error" in call ? call.error : undefined;
+  const diagnostic =
+    "diagnostics" in call
+      ? call.diagnostics.find((item) => item.severity === "error")?.message
+      : undefined;
+  return (
+    outputPreview(error ?? "") ??
+    outputPreview(call.output ?? "") ??
+    outputPreview(diagnostic ?? "")
+  );
+}
+
+function Detail({ call }: { call: ToolCall | NestedCall }) {
   const { t } = useMessages(messages);
-  const result = description(call);
-  const body = answer(call) ?? (result === undefined ? undefined : t.render(result));
+  if (failed(call)) {
+    const fallback = call.status === "interrupted" ? "interrupted" : "callFailed";
+    const error =
+      presentation(call).status === "uncertain"
+        ? t("uncertain")
+        : (failureText(call) ?? t(fallback));
+    return <div className={styles.error}>{error}</div>;
+  }
+  if (call.status === "running" || call.status === "pending") {
+    return <div className={styles.running}>{t("running")}</div>;
+  }
+  const body = call.status === "done" ? answer(call) : undefined;
   return body === undefined || body === "" ? null : <div className={styles.copy}>{body}</div>;
 }
 
@@ -193,13 +220,31 @@ export function ReportEntryView({ entry }: EntryRendererProps<Report>): ReactEle
     return null;
   }
   const { body, outcome } = entry.data;
+  const content = () => {
+    if (body === "") {
+      return t(outcome);
+    }
+    if (outcome === "failed") {
+      switch (body) {
+        case "turn_limit":
+          return t("turnLimit");
+        case "reset":
+          return t("reset");
+        case "nothing_to_answer":
+          return t("nothingToAnswer");
+        default:
+          return body;
+      }
+    }
+    return <Markdown breaks components={imageLinks} text={body} />;
+  };
   return (
     <Message.Text
       className={styles.report}
       showLessLabel={t("showLess")}
       showMoreLabel={t("showMore")}
     >
-      {body !== "" ? <Markdown breaks components={imageLinks} text={body} /> : t(outcome)}
+      <div className={styles.reportBody}>{content()}</div>
     </Message.Text>
   );
 }
