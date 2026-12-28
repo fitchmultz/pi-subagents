@@ -138,6 +138,9 @@ export function words(call: ItemCall, running = false): Label {
   const { action, label, status, intercom, clearing } = data;
   const name = label ?? "";
   const verb = () => {
+    if (action === "send" && status === "failed") {
+      return messages.message("failedMessage", name);
+    }
     if (!live && action === "send" && status === "queued") {
       return messages.message("queuedMessage", name);
     }

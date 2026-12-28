@@ -1,8 +1,10 @@
 import {
+  agentSettings,
   answerText,
   handle,
   isLatest,
   isPrimaryActive,
+  LocationInterrupted,
   NAME,
   pageBytes,
   requireRun,
@@ -10,6 +12,7 @@ import {
   type Fence,
   type Member,
   type PendingMessage,
+  type Placement,
   type Group,
   type Run,
 } from "./state.ts";
@@ -29,9 +32,16 @@ import type {
   Tx,
 } from "./types.ts";
 
-type Report = { runId: number; conversationId: number; prompt: string; message: boolean };
+type Report = {
+  runId: number;
+  conversationId: number;
+  prompt: string;
+  message: boolean;
+  placement?: Placement;
+};
 type BeforeSubmission = { submissionId: number; key: string };
 type ReporterState =
+  | { phase: "move" }
   | { phase: "dispatch"; before?: BeforeSubmission }
   | { phase: "drainBefore"; abortedNotified: true }
   | { phase: "flush"; submissionId: number; flushed?: number }
@@ -83,14 +93,15 @@ export async function startRun(
   tx: Tx,
   group: Group,
   member: Member,
-  input: { conversationId: number; anchorId: number; prompt: string; message: boolean },
+  input: Omit<Report, "runId"> & { anchorId: number },
   predecessor?: Run,
 ): Promise<Run> {
   const runId = member.latestRunId;
-  const { conversationId, anchorId, prompt, message } = input;
+  const { anchorId, ...report } = input;
+  const { conversationId, message } = report;
   const reporterId = await tx.createTask(
     reporter,
-    { runId, conversationId, prompt, message },
+    { runId, ...report },
     background(member.parentId),
   );
   const run: Run = {
@@ -131,6 +142,7 @@ export function tasks(
   { int, obj, opt, str }: SchemaPrimitives,
   agentRuns: string,
   inputDraft: SubagentsDurableOptions["inputDraft"],
+  hostLocation: SubagentsDurableOptions["hostLocation"],
 ): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const decision = p.defineSignal({
@@ -152,7 +164,7 @@ export function tasks(
     run: Run,
     status: Run["status"],
     text?: string,
-    record?: Submission,
+    record?: { reason: string; detail?: Json },
   ): SubmissionDraft {
     let preview = text;
     let body = "";
@@ -173,7 +185,7 @@ export function tasks(
       outcome,
       text: `Subagent ${run.name} (runId ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
       body,
-      ...(outcome === "failed" && record?.status === "unanswered"
+      ...(outcome === "failed" && record !== undefined
         ? {
             failure: {
               reason: record.reason,
@@ -276,8 +288,69 @@ export function tasks(
   const reporter: Tasks["reporter"] = p.defineTask<Report, ReporterState>({
     name: `${NAME}.reporter`,
     version: 1,
-    initial: () => ({ phase: "dispatch" }),
+    initial: ({ placement }) =>
+      placement === undefined ? { phase: "dispatch" } : { phase: "move" },
     phases: {
+      move: async ({ input }, runtime, context) => {
+        const { placement, conversationId } = input;
+        if (placement === undefined) {
+          throw new Error("Missing child placement");
+        }
+        const parent = await handle(runtime, runtime.conversationId, context);
+        let failure: string | undefined;
+        try {
+          if (hostLocation === undefined) {
+            throw new Error("This host inherits its location. Omit cwd.");
+          }
+          await hostLocation.apply({ conversationId, target: placement.target }, context);
+        } catch (error) {
+          if (context.abortSignal?.aborted === true || error instanceof LocationInterrupted) {
+            throw error;
+          }
+          failure = error instanceof Error ? error.message : String(error);
+        }
+        return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
+          const { group, run } = await current(tx, runtime, input);
+          if (!isLatest(group, run) || (run.status !== "pending" && run.status !== "stopping")) {
+            return aborted;
+          }
+          if (failure !== undefined || run.status === "stopping") {
+            // A failed fresh placement must never wake at the inherited location.
+            // Keep a continuation's inbox for its next explicit wake, not a handoff.
+            if (failure !== undefined && placement.fresh) {
+              delete group.children[conversationId];
+              delete group.pendingMessages[run.runId];
+            }
+            if (run.status === "stopping") {
+              const kept = pending(group, run.runId).filter((message) => message.keep);
+              if (kept.length > 0) {
+                group.pendingMessages[run.runId] = kept;
+              } else {
+                delete group.pendingMessages[run.runId];
+              }
+              run.status = "aborted";
+              await parent.admit(tx, notice(run, run.status));
+            } else if (failure !== undefined) {
+              run.status = "failed";
+              run.reason = failure;
+              await parent.admit(
+                tx,
+                notice(run, run.status, failure, { reason: "failed", detail: failure }),
+              );
+            }
+            return completed({ status: run.status });
+          }
+          if (placement.settings !== undefined) {
+            const member = (await tx.doc(docs.member, conversationId)).child;
+            if (member?.latestRunId !== run.runId) {
+              throw new Error("Stale child run");
+            }
+            await p.configure(tx, conversationId, agentSettings(member, placement.settings));
+            run.readOnly = member.readOnly;
+          }
+          return { status: "running", checkpoint: { phase: "dispatch" } };
+        }, context);
+      },
       dispatch: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
         const parent = await handle(runtime, runtime.conversationId, context);
@@ -408,7 +481,10 @@ export function tasks(
             result.answerEntryId === undefined
               ? result.reason
               : await answerText(p, tx, run.conversationId, result.answerEntryId);
-          await parent.admit(tx, notice(run, result.status, text, record));
+          await parent.admit(
+            tx,
+            notice(run, result.status, text, record.status === "unanswered" ? record : undefined),
+          );
           const remaining = pending(group, input.runId);
           if (remaining.length > 0) {
             await handoff(
@@ -426,7 +502,15 @@ export function tasks(
     },
     abort: ({ input, state }, runtime, context) =>
       runtime.commit(async (tx) => {
-        const { run } = await current(tx, runtime, input);
+        const { group, run } = await current(tx, runtime, input);
+        if (
+          state.checkpoint.phase === "move" &&
+          input.placement?.fresh === true &&
+          isLatest(group, run)
+        ) {
+          delete group.children[input.conversationId];
+          delete group.pendingMessages[input.runId];
+        }
         if (state.checkpoint.phase === "drainBefore") {
           delete run.drainingBefore;
           return aborted;

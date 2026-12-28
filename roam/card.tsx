@@ -154,12 +154,13 @@ function failureText(call: ToolCall | NestedCall) {
 
 function Detail({ call }: { call: ToolCall | NestedCall }) {
   const { t } = useMessages(messages);
+  const data = presentation(call);
+  if (data.action === "send" && data.status === "failed") {
+    return <div className={styles.error}>{t("failedMessage", data.label ?? "")}</div>;
+  }
   if (failed(call)) {
     const fallback = call.status === "interrupted" ? "interrupted" : "callFailed";
-    const error =
-      presentation(call).status === "uncertain"
-        ? t("uncertain")
-        : (failureText(call) ?? t(fallback));
+    const error = data.status === "uncertain" ? t("uncertain") : (failureText(call) ?? t(fallback));
     return <div className={styles.error}>{error}</div>;
   }
   if (call.status === "running" || call.status === "pending") {

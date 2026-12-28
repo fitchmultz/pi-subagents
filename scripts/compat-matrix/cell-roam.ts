@@ -4,7 +4,6 @@ import { join } from "node:path";
 import { errorMessage, isRecord } from "../../src/shared/unknown.ts";
 import {
   assertArray,
-  assertBoolean,
   assertFunction,
   assertNumber,
   assertRecord,
@@ -24,6 +23,7 @@ import {
   writeReportFile,
 } from "./common.ts";
 import { checkIntercomWords } from "./roam-card-checks.ts";
+import { checkRoamAdapters } from "./roam-adapter-checks.ts";
 import {
   type RoamOverseerHost,
   runRoamOverseerCheckpointRestartCheck,
@@ -426,6 +426,9 @@ function buildRoamResponder(
         "roam-inspect-inflight",
       );
     }
+    if (userText.includes("ROAM_INTERCOM_STATUS")) {
+      return makeCall(host, TOOL_INTERCOM, { action: "status" }, "intercom-without-bridge");
+    }
     if (userText.includes("ROAM_REJECT_BAD_CWD")) {
       return makeCall(
         host,
@@ -497,7 +500,7 @@ async function runRoamOrderScenario(options: {
   const { host, roamPluginDir, orderLabel, pluginFirst, checks } = options;
   await runCheck(
     checks,
-    `roam (${orderLabel}): coexistence, scoping, inherited location, cwd reject & restart`,
+    `roam (${orderLabel}): coexistence, scoping, inherited location, optional bridge & restart`,
     async () => {
       const builtInSubagents = assertString(
         host.builtInPlugin("subagents"),
@@ -706,37 +709,29 @@ async function runRoamOrderScenario(options: {
           `child must see intercom tool ${TOOL_INTERCOM}; got ${JSON.stringify(state.childToolsObserved)}`,
         );
 
-        // Arbitrary unsupported cwd MUST be explicitly rejected!
-        const prevResultsLen = assertArray(
-          await callAsyncMethod(harness, "results"),
-          "harness.results() before bad cwd",
-        ).length;
-        const askBadCwd = assertRecord(
-          await callAsyncMethod(harness, "ask", "ROAM_REJECT_BAD_CWD", host.backgroundContext),
-          "askBadCwd result",
-        );
-        assert.equal(askBadCwd.status, "done");
-        const allBadCwdResults = assertArray(
-          await callAsyncMethod(harness, "results"),
-          "harness.results() after bad cwd",
-        );
-        const newResults = allBadCwdResults.slice(prevResultsLen);
-        const badCwdToolResult = newResults.findLast(
-          (entry) => isRecord(entry) && entry.tool === TOOL_DELEGATE,
-        );
-        const badRec = assertRecord(badCwdToolResult, "bad cwd delegate tool result (latest turn)");
-        assert.equal(
-          assertBoolean(badRec.isError, "bad cwd isError"),
-          true,
-          "arbitrary cwd in Roam must be explicitly rejected (isError: true)",
-        );
-        assert.match(
-          assertString(badRec.text, "bad cwd error text"),
-          /This host inherits its location\. Omit cwd\./,
-          `unexpected cwd rejection message: ${String(badRec.text)}`,
-        );
+        const probe = async (prompt: string, tool: string) => {
+          const before = assertArray(callMethod(harness, "results"), "before probe").length;
+          const asked = await callAsyncMethod(harness, "ask", prompt, host.backgroundContext);
+          assert.equal(assertRecord(asked, prompt).status, "done");
+          const results = assertArray(callMethod(harness, "results"), prompt).slice(before);
+          return assertRecord(
+            results.find((entry) => isRecord(entry) && entry.tool === tool),
+            tool,
+          );
+        };
+        const status = await probe("ROAM_INTERCOM_STATUS", TOOL_INTERCOM);
+        assert.equal(status.isError, false);
+        const connection: unknown = JSON.parse(assertString(status.text, "status"));
+        assert.equal(assertRecord(connection, "Intercom status").externalTransport, false);
+        if (typeof assertRecord(openHarness1, "open harness").moveLocation !== "function") {
+          const bad = await probe("ROAM_REJECT_BAD_CWD", TOOL_DELEGATE);
+          assert.equal(bad.isError, true);
+          assert.match(
+            assertString(bad.text, "cwd rejection"),
+            /This host inherits its location\. Omit cwd\./,
+          );
+        }
 
-        // Start an in-flight running child, verify its status is "running" BEFORE restart, then restart worker!
         const prevInFlightLen = assertArray(
           await callAsyncMethod(harness, "results"),
           "results before in-flight child",
@@ -905,7 +900,7 @@ async function runRoamOrderScenario(options: {
           `Roam worker harness reported errors/withheld diagnostics (${orderLabel}): ${JSON.stringify(harnessErrors)}`,
         );
 
-        return `${orderLabel}: 0 errors/withheld, scope enforced, cwd rejected, ${runs.length} runs and all three nested subjects survived restart`;
+        return `${orderLabel}: 0 errors/withheld, scope enforced, no bridge, ${runs.length} runs and all three nested subjects survived restart`;
       } finally {
         try {
           if (harness !== undefined) {
@@ -983,6 +978,10 @@ async function main(): Promise<void> {
       roamPluginDir: targetRoot,
       checks,
     });
+    const { host } = loaded;
+    await runCheck(checks, "roam: host placement and live bridge adapters", () =>
+      checkRoamAdapters(host, roamRoot, targetRoot),
+    );
 
     const report: CellReport = {
       cell,

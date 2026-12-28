@@ -66,6 +66,8 @@ export function createSubagentsDurableExtensionWithPrimitives(
     toolErrorStreak,
     mainOnlyTools: _main,
     moveLocation,
+    hostLocation,
+    hostAdapters: _adapters,
     externalTransport,
     inputDraft,
     host = "durable",
@@ -87,11 +89,15 @@ export function createSubagentsDurableExtensionWithPrimitives(
     },
     schema,
   );
-  if (plan.locationPolicy === "host-adapter" && moveLocation === undefined) {
-    throw new TypeError("host-adapter requires moveLocation");
+  if (
+    plan.locationPolicy === "host-adapter" &&
+    moveLocation === undefined &&
+    hostLocation === undefined
+  ) {
+    throw new TypeError("host-adapter requires moveLocation or hostLocation");
   }
   const docs = documents(p);
-  const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, inputDraft);
+  const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, inputDraft, hostLocation);
   return p.defineExtension({
     name: NAME,
     ...(plan.namespace === undefined ? {} : { namespace: plan.namespace }),

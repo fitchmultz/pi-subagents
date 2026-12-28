@@ -21,6 +21,7 @@ import {
   type Submission,
   type SubmissionDraft,
   type SubagentsDurableOptions,
+  type SubagentsHostAdapters,
   type TaskOptions,
   type TaskToken,
 } from "../../src/durable/index.ts";
@@ -434,7 +435,7 @@ function memory(options: SubagentsDurableOptions = {}) {
       },
     };
   }
-  async function step(taskId: number, cancel = false) {
+  async function step(taskId: number, cancel = false, context: object = {}) {
     const task = tasks.get(taskId);
     assert.ok(task);
     const { definition, state, conversationId } = task;
@@ -447,7 +448,7 @@ function memory(options: SubagentsDurableOptions = {}) {
         task.state = record(await commit(change));
       },
     };
-    await invoke(handler, task, runtime, {});
+    await invoke(handler, task, runtime, context);
     if (task.state.status === "running") {
       assert.notDeepEqual(
         task.state.checkpoint,
@@ -466,6 +467,7 @@ function memory(options: SubagentsDurableOptions = {}) {
     const output = json(textAt(result.output));
     return {
       output,
+      isError: result.isError,
       details: record(result.details),
       subject: () => record(invoke(tool.subject, args, result)),
     };
@@ -499,6 +501,7 @@ function memory(options: SubagentsDurableOptions = {}) {
     );
   }
   return {
+    inCommit: () => inside,
     call,
     execution,
     round,
@@ -1591,6 +1594,257 @@ nodeTest(
     assert.equal(sends, 2);
   },
 );
+nodeTest(
+  "live bridge receipts and uncertain intents survive unload without resending",
+  async () => {
+    let live: SubagentsHostAdapters | undefined;
+    const h = memory({ hostAdapters: () => live });
+    const status = async () => (await h.call("intercom", { action: "status" })).externalTransport;
+    const send = (id: number) =>
+      h.execution("intercom", { action: "send", external: true, to: "Editor", message: "Hi" }, id);
+    assert.equal(await status(), false);
+    const sends: number[] = [];
+    live = {
+      externalTransport: {
+        async send({ operationId }) {
+          sends.push(operationId);
+          if (operationId === 3) {
+            throw new Error("interrupted");
+          }
+          return operationId === 1
+            ? { accepted: false, delivered: false, reason: "offline" }
+            : { accepted: true, delivered: false, queued: true };
+        },
+      },
+    };
+    assert.equal(await status(), true);
+    const checkReceipts = async () => {
+      const failed = await send(1);
+      assert.equal(failed.isError, true);
+      assert.equal(failed.output.reason, "offline");
+      assert.deepEqual(failed.details, { action: "send", targetLabel: "Editor", status: "failed" });
+      const queued = await send(2);
+      assert.equal(queued.isError, undefined);
+      assert.deepEqual(queued.details, { action: "send", targetLabel: "Editor", status: "queued" });
+    };
+    await checkReceipts();
+    await assert.rejects(send(3), /interrupted/);
+    live = undefined;
+    assert.equal(await status(), false);
+    await checkReceipts();
+    const uncertain = await send(3);
+    assert.equal(uncertain.isError, true);
+    assert.equal(uncertain.details.status, "uncertain");
+    await assert.rejects(send(4), /requires a transport/);
+    assert.deepEqual(sends, [1, 2, 3]);
+  },
+);
+
+nodeTest("Overseer picks up live reviewers and streak changes between tool turns", async () => {
+  let live: SubagentsHostAdapters | undefined;
+  const h = memory({ hostAdapters: () => live });
+  const run = await h.call("delegate", { task: "retry" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  const fail = () => h.round(child, true);
+  assert.equal(await fail(), undefined);
+  live = { toolErrorStreak: 0 };
+  assert.equal(await fail(), undefined);
+  assert.equal(
+    checkpointRequest(await fail()).input.prompt,
+    "3 consecutive turns reported tool errors.",
+  );
+  live = { toolErrorStreak: false };
+  assert.equal(await fail(), undefined);
+  live = { toolErrorStreak: 1 };
+  assert.equal(
+    checkpointRequest(await fail()).input.prompt,
+    "1 consecutive turns reported tool errors.",
+  );
+  live = { toolErrorStreak: false };
+  assert.equal(await fail(), undefined);
+  const yieldReview = () =>
+    invoke(h.hook("pi.generation")?.onYield, { content: [] }, h.api(42, child), {});
+  assert.equal(await yieldReview(), undefined);
+  live = { review: () => ({ prompt: "yield" }), reviewAfterTools: () => ({ prompt: "after" }) };
+  assert.equal(checkpointRequest(await yieldReview()).input.prompt, "yield");
+  assert.equal(checkpointRequest(await fail()).input.prompt, "after");
+  live = undefined;
+  assert.equal(await yieldReview(), undefined);
+});
+
+function placementFixture() {
+  const started = Promise.withResolvers<undefined>();
+  const placed = Promise.withResolvers<undefined>();
+  const notices: Json[] = [];
+  const moves: Json[] = [];
+  const prepared: string[] = [];
+  const h = memory({
+    locationPolicy: "host-adapter",
+    inputDraft(notice) {
+      notices.push(notice);
+      return { content: notice.text };
+    },
+    hostLocation: {
+      async prepare({ parentConversationId, cwd }) {
+        assert.equal(h.inCommit(), false);
+        assert.equal(parentConversationId, 1);
+        prepared.push(cwd);
+        return { machine: "local", folder: cwd };
+      },
+      async apply(input, context) {
+        assert.equal(h.inCommit(), false);
+        moves.push(input);
+        started.resolve(undefined);
+        await placed.promise;
+        context.abortSignal?.throwIfAborted();
+      },
+    },
+  });
+  return { h, started, placed, notices, moves, prepared };
+}
+
+async function queuedContinuation() {
+  const fixture = placementFixture();
+  const { h } = fixture;
+  const first = await h.call(
+    "delegate",
+    { task: "start", thinking: "low", model: "base/small" },
+    1,
+  );
+  const to = numberValue(first.conversationId);
+  const reporter = numberValue(first.reporterId);
+  await h.call("intercom", { action: "send", to, message: "earlier" });
+  await h.step(reporter);
+  h.settle(numberValue(h.admissions[0]?.id), "finished");
+  const options = {
+    cwd: "/next",
+    readOnly: true,
+    model: "new/large",
+    thinking: "high",
+    prompt: "next",
+  };
+  const run = await h.runs("continue", 1, options, 2);
+  const replay = async () => assert.deepEqual(await h.runs("continue", 1, options, 2), run);
+  await replay();
+  await h.step(reporter);
+  await h.step(reporter);
+  const childInputs = () => h.admissions.filter((a) => a.conversationId === to).slice(1);
+  return { ...fixture, to, childInputs, replay, reporterId: numberValue(run.reporterId) };
+}
+
+nodeTest(
+  "a move gates earlier Intercom messages, settings, and the primary submission",
+  async () => {
+    const { h, placed, started, moves, prepared, childInputs, to, reporterId, replay } =
+      await queuedContinuation();
+    const moving = h.step(reporterId);
+    await started.promise;
+    assert.deepEqual(prepared, ["/next"]);
+    assert.deepEqual(moves, [
+      { conversationId: to, target: { machine: "local", folder: "/next" } },
+    ]);
+    assert.deepEqual(childInputs(), []);
+    assert.equal(h.config.get(to)?.thinkingLevel, "low");
+    placed.resolve(undefined);
+    assert.deepEqual((await moving).checkpoint, { phase: "dispatch" });
+    await replay();
+    assert.deepEqual(childInputs(), []);
+    assert.equal(h.config.get(to)?.thinkingLevel, "high");
+    assert.deepEqual(h.config.get(to)?.model, { provider: "new", modelId: "large" });
+    assert.equal(
+      h.config.get(to)?.tools?.some(({ name }) => name === "edit"),
+      false,
+    );
+    await h.step(reporterId);
+    assert.equal(childInputs()[0]?.draft.content, "Intercom from 1: earlier");
+    h.settle(numberValue(childInputs()[0]?.id), "done");
+    await h.step(reporterId);
+    assert.equal(childInputs()[1]?.draft.content, "next");
+  },
+);
+
+nodeTest("failed continuation preserves settings and inbox until an explicit wake", async () => {
+  const { h, placed, started, notices, childInputs, to, reporterId } = await queuedContinuation();
+  const count = h.tasks.size;
+  const moving = h.step(reporterId);
+  await started.promise;
+  placed.reject(new Error("missing folder"));
+  assert.equal((await moving).status, "terminal");
+  assert.equal(h.tasks.size, count);
+  assert.deepEqual(childInputs(), []);
+  assert.equal(h.config.get(to)?.thinkingLevel, "low");
+  assert.deepEqual(h.config.get(to)?.model, { provider: "base", modelId: "small" });
+  assert.equal((await h.runs("inspect", 2)).readOnly, false);
+  assert.equal(notices.length, 2);
+  assert.deepEqual(record(notices[1]).failure, { reason: "failed", detail: "missing folder" });
+  const retry = await h.runs("continue", 2, { prompt: "retry" });
+  assert.equal(retry.readOnly, false);
+  assert.equal(
+    h.config.get(to)?.tools?.some(({ name }) => name === "edit"),
+    true,
+  );
+  await h.step(numberValue(retry.reporterId));
+  assert.equal(childInputs()[0]?.draft.content, "Intercom from 1: earlier");
+});
+
+nodeTest("a failed fresh move reports once and retires the unplaced child", async () => {
+  const { h, placed, started, notices, prepared } = placementFixture();
+  const args = { task: "first", cwd: "/gone" };
+  const run = await h.call("delegate", args, 1);
+  await h.call("delegate", args, 1);
+  assert.deepEqual(prepared, ["/gone"]);
+  const send = () =>
+    h.call("intercom", { action: "send", to: run.conversationId, message: "hello" });
+  assert.equal((await send()).status, "queued");
+  const moving = h.step(numberValue(run.reporterId));
+  await started.promise;
+  placed.reject(new Error("not found"));
+  assert.equal((await moving).status, "terminal");
+  assert.equal((await h.runs("inspect", 1)).status, "failed");
+  assert.equal(notices.length, 1);
+  assert.deepEqual(record(notices[0]).failure, { reason: "failed", detail: "not found" });
+  await assert.rejects(send(), /Unknown recipient/);
+  await assert.rejects(h.runs("continue", 1, { prompt: "retry" }), /Stale child/);
+  assert.equal(h.tasks.size, 2);
+  assert.deepEqual(
+    h.admissions.map((a) => a.conversationId),
+    [1],
+  );
+});
+
+nodeTest("stop during placement prevents dispatch and staged changes", async () => {
+  const { h, placed, started, to, childInputs, reporterId } = await queuedContinuation();
+  const moving = h.step(reporterId);
+  await started.promise;
+  await h.runs("stop", 2);
+  placed.resolve(undefined);
+  assert.equal((await moving).status, "terminal");
+  assert.equal((await h.runs("inspect", 2)).status, "aborted");
+  assert.deepEqual(childInputs(), []);
+  assert.equal(h.config.get(to)?.thinkingLevel, "low");
+});
+
+nodeTest("worker cancellation resumes the saved move before dispatch", async () => {
+  const { h, placed, started, moves, notices } = placementFixture();
+  const run = await h.call("delegate", { task: "start", cwd: "/next" }, 1);
+  const reporter = numberValue(run.reporterId);
+  const abort = new AbortController();
+  const moving = h.step(reporter, false, { abortSignal: abort.signal });
+  await started.promise;
+  abort.abort(new Error("worker restart"));
+  placed.resolve(undefined);
+  await assert.rejects(moving, /worker restart/);
+  assert.deepEqual(h.tasks.get(reporter)?.state.checkpoint, { phase: "move" });
+  assert.deepEqual(notices, []);
+  assert.equal((await h.runs("inspect", 1)).status, "pending");
+  assert.deepEqual((await h.step(reporter)).checkpoint, { phase: "dispatch" });
+  assert.equal(moves.length, 2);
+  assert.deepEqual(moves[0], moves[1]);
+  await h.step(reporter);
+  assert.equal(h.admissions[0]?.draft.content, "start");
+});
+
 nodeTest("Roam scope, explicit location adapters, and swapped tool names", async () => {
   const roam = memory({ host: "roam" });
   assert.deepEqual(

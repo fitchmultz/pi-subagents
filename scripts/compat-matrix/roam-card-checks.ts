@@ -39,6 +39,12 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
     }
     const queued = line("send", { status: "queued", targetLabel: "Editor" });
     assert.deepEqual(queued, ["Editor", "Queued message for Editor", "Editor · Message queued"]);
+    assert.deepEqual(line("send", { status: "queued" }, true), queued);
+    assert.deepEqual(line("send", { status: "failed" }, true), [
+      "Editor",
+      "Could not message Editor",
+      "Editor · Failed",
+    ]);
     const uncertain = line("send", { status: "uncertain", targetLabel: "Editor" }, true);
     assert.equal(uncertain[2], "Editor · Delivery uncertain");
     const cutClaim = (text: string, status: "running" | "done", subject?: object) => {
