@@ -146,7 +146,9 @@ export async function importDynamicModule(filePath: string): Promise<Record<stri
 }
 
 export function createShortTempDir(prefix: string): string {
-  return mkdtempSync(join(tmpdir(), prefix));
+  const base = tmpdir();
+  const shortBase = Buffer.byteLength(base) <= 40 || !existsSync("/tmp") ? base : "/tmp";
+  return mkdtempSync(join(shortBase, prefix));
 }
 
 export function removeTempDir(dir: string | undefined): void {

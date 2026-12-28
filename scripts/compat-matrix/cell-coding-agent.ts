@@ -628,6 +628,8 @@ async function runFitchSpecificChecks(
         }
         if (!keepTemp) {
           removeTempDir(root);
+          removeTempDir(icDir);
+          removeTempDir(`${icDir}-agents`);
         }
       }
     }

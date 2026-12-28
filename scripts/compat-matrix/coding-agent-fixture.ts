@@ -406,6 +406,8 @@ export async function openBaseSession(options: {
         restoreEnv();
         if (!options.keepTemp) {
           removeTempDir(root);
+          removeTempDir(icDir);
+          removeTempDir(`${icDir}-agents`);
         }
       }
     };
@@ -438,6 +440,8 @@ export async function openBaseSession(options: {
       restoreEnv();
       if (!options.keepTemp) {
         removeTempDir(root);
+        removeTempDir(icDir);
+        removeTempDir(`${icDir}-agents`);
       }
     }
     throw error;
