@@ -743,7 +743,7 @@ nodeTest(
 );
 
 nodeTest(
-  "a continuation racing settlement admits older kept messages first and newer messages last",
+  "a continuation racing settlement admits older messages and corrections first in acceptance order",
   async () => {
     const reviews: number[] = [];
     const review = ({ runId }: { runId: number }) => {
@@ -756,6 +756,7 @@ nodeTest(
     const send = (message: string, id: number) =>
       h.call("intercom", { action: "send", to, message }, id);
     await send("before one", 2);
+    await h.runs("continue", 1, { prompt: "before correction" }, 6);
     await send("before two", 3);
     await h.step(numberValue(run.reporterId));
     h.settle(numberValue(h.admissions.at(0)?.id), "finished");
@@ -765,9 +766,14 @@ nodeTest(
     const hooks = h.hook("pi.generation");
     const yieldReview = () => invoke(hooks?.onYield, { content: [] }, h.api(42, to), {});
     const roundReview = () => invoke(hooks?.afterTools, 1, [], h.api(42, to), {});
-    for (const [index, message] of ["before one", "before two"].entries()) {
+    const expected = [
+      { id: 2, content: "Intercom from 1: before one", onAbort: "keep", kind: "send" },
+      { id: 6, content: "before correction", onAbort: "withdraw", kind: "steer" },
+      { id: 3, content: "Intercom from 1: before two", onAbort: "keep", kind: "send" },
+    ];
+    for (const [index, message] of expected.entries()) {
       const waiting = await h.step(reporter);
-      const key = `before:${index + 2}`;
+      const key = `before:${message.id}`;
       assert.equal(waiting.status, "sleeping");
       assert.deepEqual(
         records(waiting.signals).map((item) => item.key),
@@ -777,8 +783,9 @@ nodeTest(
       const earlier = h.admissions.at(-1);
       assert.ok(earlier);
       const { draft } = earlier;
-      assert.equal(draft.content, `Intercom from 1: ${message}`);
-      assert.equal(draft.onAbort, "keep");
+      assert.equal(draft.content, message.content);
+      assert.equal(draft.onAbort, message.onAbort);
+      assert.equal(draft.requestId, `fitchmultz.subagents:${message.kind}:${message.id}`);
       assert.equal(draft.whenBusy, "followUp");
       assert.deepEqual(draft.notify, { taskId: reporter, key });
       assert.equal(await yieldReview(), undefined);

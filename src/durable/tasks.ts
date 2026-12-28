@@ -113,9 +113,7 @@ export async function startRun(
     const remaining = pending(group, predecessor.runId);
     if (remaining.length > 0) {
       for (const item of remaining) {
-        if (item.keep) {
-          item.beforePrimary = true;
-        }
+        item.beforePrimary = true;
       }
       group.pendingMessages[runId] = remaining;
       delete group.pendingMessages[predecessor.runId];
@@ -251,10 +249,10 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
             const submissionId = await child.admit(tx, {
               type: "input",
               content: earlier.content,
-              requestId: `${NAME}:send:${earlier.operationId}`,
+              requestId: `${NAME}:${earlier.keep ? "send" : "steer"}:${earlier.operationId}`,
               notify: { taskId: runtime.taskId, key },
               whenBusy: "followUp",
-              onAbort: "keep",
+              onAbort: earlier.keep ? "keep" : "withdraw",
             });
             queue.splice(index, 1);
             if (queue.length === 0) {
