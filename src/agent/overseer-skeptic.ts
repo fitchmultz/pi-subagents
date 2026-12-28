@@ -720,17 +720,17 @@ function verdictOutcome(verdict: SkepticVerdict): "ok" | "flagged" | "notes" {
   return verdict.notes.length > 0 ? "notes" : "ok";
 }
 
-function startupProvider(spec: string): string | undefined {
+function startupProviders(spec: string): (string | undefined)[] {
   const providers = new Set<string>();
   for (const entry of spec.split(",")) {
     const token = entry.trim();
     const slash = token.indexOf("/");
     if (token === "auto" || slash <= 0) {
-      return undefined;
+      return [undefined];
     }
     providers.add(token.slice(0, slash));
   }
-  return providers.size === 1 ? [...providers][0] : undefined;
+  return [...providers];
 }
 
 async function runSkepticCheckpoint(
@@ -741,9 +741,12 @@ async function runSkepticCheckpoint(
   if (spec === "off" || input.changedFiles.length === 0) {
     return { kind: "skipped" };
   }
-  // Live and shadow reviews choose independently. Multi-provider and auto chains need all providers.
+  // Live and shadow reviews choose independently. Auto needs every provider;
+  // explicit chains only need their named providers.
   if (input.modelRuntime && hasStartupWait(input.modelRuntime)) {
-    await input.modelRuntime.waitForStartup(startupProvider(spec), input.signal);
+    for (const provider of startupProviders(spec)) {
+      await input.modelRuntime.waitForStartup(provider, input.signal);
+    }
   }
   const candidates = resolveCandidates(input.modelRegistry, spec).filter(
     (candidate) => !input.failed.has(modelLabel(candidate)),

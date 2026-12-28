@@ -6,7 +6,12 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
-import { fauxAssistantMessage, InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import {
+  fauxAssistantMessage,
+  InMemoryCredentialStore,
+  normalizeContext,
+} from "@earendil-works/pi-ai";
+import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { PriorFinding } from "../../src/agent/contracts.ts";
 import { compactDiff, distinctFocus } from "../../src/agent/overseer-evidence.ts";
@@ -533,6 +538,7 @@ nodeTest(
       ...native.faux.getModel(),
       id: "review",
       contextWindow: 200_000,
+      maxTokens: 65_536,
       compat: { supportsExplicitPromptCacheMode: true },
     };
     const codex = { ...common, provider: "openai-codex", api: "openai-codex-responses" };
@@ -541,11 +547,14 @@ nodeTest(
     const diff = `diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+${"source".repeat(66_000)}\n`;
     const failed = new Set<string>();
     let limit = 0;
-    const tokens = (value: string) => Math.ceil(value.length / 3.5);
-    for (const mode of ["measure", "length", "correct", "oversized"]) {
+    let measured = 0;
+    for (const mode of ["measure", "length", "correct", "oversized", "small-output"] as const) {
       const calls: string[] = [];
       const usage: string[] = [];
-      if (mode !== "measure") {
+      if (mode === "small-output") {
+        codex.maxTokens = 16_384;
+        codex.contextWindow = measured + 16_384 + 4_096;
+      } else if (mode !== "measure") {
         codex.contextWindow = mode === "oversized" ? limit - 1 : limit;
       }
       const outcome = await evaluateLiveSkeptic(
@@ -581,13 +590,10 @@ nodeTest(
                 );
                 assert.ok(tail.content.startsWith("## Changed files\n"));
                 assert.ok(tail.content.includes(diff));
+                assert.equal(options?.maxTokens, undefined);
                 if (mode === "measure") {
-                  limit =
-                    36_864 +
-                    tokens(context.systemPrompt ?? "") +
-                    tokens(JSON.stringify(context.tools)) +
-                    tokens(prefix.content) +
-                    tokens(tail.content);
+                  measured = estimateContextTokens(normalizeContext(context)).tokens;
+                  limit = 36_864 + measured;
                 }
                 const primary = model === codex;
                 const answer =
@@ -604,7 +610,8 @@ nodeTest(
         },
       );
       assert.equal(outcome.kind, "verdict", mode);
-      const expected = mode === "measure" ? [codex.provider] : [rotate.provider];
+      const expected =
+        mode === "measure" || mode === "small-output" ? [codex.provider] : [rotate.provider];
       if (mode === "length" || mode === "correct") {
         expected.unshift(codex.provider);
       }
@@ -751,7 +758,7 @@ nodeTest("thrown permanent provider errors blacklist immediately without retryin
 });
 
 nodeTest(
-  "startup wait stays provider-scoped only for single-provider reviewer specs",
+  "startup wait joins named providers in explicit chains and all providers for auto",
   async (t) => {
     const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skeptic-startup-"));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
@@ -773,13 +780,16 @@ nodeTest(
     const ok = fauxAssistantMessage(JSON.stringify({ action: "ok", findings: [] }));
     const diff =
       "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ a/a.ts\n@@ -0,0 +1 @@\n+export const x = 1;\n";
-    for (const judgeSpec of [
-      `${model.provider}/${model.id}`,
-      `${model.provider}/${model.id},${model.provider}/other`,
-      `${model.provider}/${model.id},auto`,
-      `auto,${model.provider}/${model.id}`,
-      `${model.provider}/${model.id},other-provider/model`,
-    ]) {
+    for (const [judgeSpec, expected] of [
+      [`${model.provider}/${model.id}`, [model.provider]],
+      [
+        `${model.provider}/${model.id},${model.provider}/other,other-provider/model`,
+        [model.provider, "other-provider"],
+      ],
+      [`${model.provider}/${model.id},auto`, [undefined]],
+      [`auto,${model.provider}/${model.id}`, [undefined]],
+    ] as const) {
+      waited.length = 0;
       const outcome = await evaluateLiveSkeptic(
         base,
         { id: "child", overseer: { enabled: true, judge: judgeSpec } },
@@ -800,8 +810,8 @@ nodeTest(
           signal: undefined,
         },
       );
-      assert.equal(outcome.kind, "verdict");
+      assert.equal(outcome.kind, "verdict", judgeSpec);
+      assert.deepEqual(waited, expected, judgeSpec);
     }
-    assert.deepEqual(waited, [model.provider, model.provider, undefined, undefined, undefined]);
   },
 );

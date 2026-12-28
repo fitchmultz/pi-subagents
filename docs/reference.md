@@ -983,12 +983,12 @@ Git patches use eight lines of context (`-U8`) for up to 500 changed lines and t
 above that. Known generated files and assets, such as lockfiles, source maps, minified bundles,
 and 3D models, get a stat-only summary. Normal source patches aren't silently sliced.
 Overseer sends identical file patches once, keeping distinct incremental changes such as reverts.
-It budgets the complete request at 3.5 characters per token, reserving a quarter of the window
-or 36,864 tokens, whichever is smaller, for output and safety. On overflow or a provider size
-rejection it drops supplemental context, then incremental views of files already in the full
-diff, before replacing whole patches with explicit omission notices. If no whole patch with
-a changed hunk fits, Overseer tries the next reviewer. Exhausting the candidates records
-`judge-unavailable.json`.
+It budgets the complete request at 3.5 characters per token. It reserves the model's output limit
+up to 32,768 tokens plus 4,096 tokens of safety, capped at a quarter of the window. On overflow
+or a provider size rejection it drops supplemental context, then incremental views of files
+already in the full diff, before replacing whole patches with explicit omission notices. If no
+whole patch with a changed hunk fits, Overseer tries the next reviewer. Exhausting the candidates
+records `judge-unavailable.json`.
 
 Each finding must name a changed file, explain the failure, and quote at least six characters
 verbatim from consecutive `+` or `-` lines in a visible hunk. Markers, surrounding whitespace,

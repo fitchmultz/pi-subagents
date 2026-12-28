@@ -845,8 +845,11 @@ function reviewerContext(
   };
 }
 
+// Match pi-ai/utils/estimate for normalized text-only requests; the extension loader
+// does not expose that subpath. Use api/simple-options' near-full output ceiling and safety margin.
 const CHARS_PER_TOKEN = 3.5;
-const REVIEW_HEADROOM = 32_768 + 4_096;
+const MIN_OUTPUT_WITH_RATIO_MARGIN = 32_768;
+const CONTEXT_SAFETY_TOKENS = 4_096;
 
 export async function remainingReviewChars(
   { model }: SkepticCandidate,
@@ -872,7 +875,10 @@ export async function remainingReviewChars(
     return sum + estimate(ai.contentText(message.content, ""));
   }, 0);
   const window = model.contextWindow;
-  const reserve = Math.min(REVIEW_HEADROOM, Math.floor(window / 4));
+  const reserve = Math.min(
+    Math.min(model.maxTokens, MIN_OUTPUT_WITH_RATIO_MARGIN) + CONTEXT_SAFETY_TOKENS,
+    Math.floor(window / 4),
+  );
   return Math.floor((window - reserve - tokens) * CHARS_PER_TOKEN);
 }
 
