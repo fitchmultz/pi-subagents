@@ -20,28 +20,28 @@ export function recordAt(value: unknown, key: string | number): UnknownRecord | 
 }
 
 export function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  if (error === null) {
-    return "null";
-  }
-  switch (typeof error) {
-    case "string":
+  try {
+    if (error instanceof Error) {
+      return error.message;
+    }
+    if (typeof error === "string") {
       return error;
-    case "undefined":
+    }
+    if (error === undefined) {
       return "undefined";
-    case "boolean":
-    case "number":
-    case "bigint":
-    case "symbol":
+    }
+    if (
+      typeof error === "number" ||
+      typeof error === "boolean" ||
+      typeof error === "bigint" ||
+      typeof error === "symbol"
+    ) {
       return String(error);
-    case "object":
-    case "function":
-      // Do not inspect arbitrary thrown objects: they can contain private state.
-      return "Unserializable failure";
-    default:
-      return "Unknown error";
+    }
+    const serialized: string | undefined = JSON.stringify(error);
+    return typeof serialized === "string" ? serialized : "Unserializable failure";
+  } catch {
+    return "Unserializable failure";
   }
 }
 
