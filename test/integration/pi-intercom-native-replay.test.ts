@@ -4374,18 +4374,22 @@ nodeTest(
     });
     const shutdown = async () => {
       process.env.PI_INTERCOM_RUNTIME_DIR = original;
-      if (home.exitCode === null) {
-        const exited = once(home, "exit");
-        home.kill("SIGTERM");
-        await exited;
+      try {
+        if (home.exitCode === null) {
+          const exited = once(home, "exit");
+          home.kill("SIGTERM");
+          await exited;
+        }
+      } finally {
+        rmSync(configPath, { force: true });
       }
     };
     const sessions = async () => {
       try {
         await waitFor(() => log.includes("Intercom broker started"), "configured local broker");
         process.env.PI_INTERCOM_RUNTIME_DIR = local;
-        const here = await makeSession(t, "device-lead", { config });
-        const other = await makeSession(t, "different-device-lead", { config });
+        const here = await makeSession(t, "device-lead");
+        const other = await makeSession(t, "different-device-lead");
         return { here, other };
       } finally {
         t.after(shutdown);
