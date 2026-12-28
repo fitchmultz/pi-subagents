@@ -106,13 +106,36 @@ export function presentation(call: ItemCall): Presentation {
   };
 }
 
+function continuation({ decision, checkpoint, prompt }: Presentation, args: CardArgs) {
+  if (decision === "queued") {
+    return "queue";
+  }
+  // Direct labels get no details. With whole arguments, resume → decide
+  // rejects stale fences and undelivered signals, so done without a prompt
+  // proves approval. A cut argument preview might have lost the prompt.
+  if (
+    decision === "approved" ||
+    (decision === undefined && checkpoint && !prompt && args.kind === "object")
+  ) {
+    return "approve";
+  }
+  if (decision === "steered" || decision === "corrected" || (checkpoint && prompt)) {
+    return "steer";
+  }
+  return "continue";
+}
+
 export function words(call: ItemCall, running = false): Label {
   // Roam calls describe even on failed, interrupted, and parked steps. Its own
   // status marker says how the attempt ended; only a done call claims success.
   const live = running || call.status !== "done";
-  const { action, label, decision, checkpoint, prompt, intercom, clearing } = presentation(call);
+  const data = presentation(call);
+  const { action, label, status, intercom, clearing } = data;
   const name = label ?? "";
   const verb = () => {
+    if (!live && action === "send" && status === "queued") {
+      return messages.message("queuedMessage", name);
+    }
     switch (action) {
       case "delegate":
       case "inspect":
@@ -130,22 +153,7 @@ export function words(call: ItemCall, running = false): Label {
       case "status":
         return messages.message("status", live);
       case "continue":
-        if (decision === "queued") {
-          return messages.message("queue", name, live);
-        }
-        // Direct labels get no details. With whole arguments, resume → decide
-        // rejects stale fences and undelivered signals, so done without a prompt
-        // proves approval. A cut argument preview might have lost the prompt.
-        if (
-          decision === "approved" ||
-          (decision === undefined && checkpoint && !prompt && call.args.kind === "object")
-        ) {
-          return messages.message("approve", name, live);
-        }
-        if (decision === "steered" || decision === "corrected" || (checkpoint && prompt)) {
-          return messages.message("steer", name, live);
-        }
-        return messages.message("continue", name, live);
+        return messages.message(continuation(data, call.args), name, live);
       default:
         return messages.message(intercom ? "communicate" : "manage", live);
     }
@@ -166,7 +174,8 @@ export function description(call: ItemCall): MessageData | undefined {
     return messages.message(forked ? "forked" : "delegated");
   }
   if (status !== undefined || label !== undefined) {
-    return messages.message("result", label ?? "", status ?? "");
+    const state = action === "send" && status === "queued" ? "messageQueued" : status;
+    return messages.message("result", label ?? "", state ?? "");
   }
   return;
 }

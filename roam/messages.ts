@@ -26,6 +26,8 @@ function state(status: string): string {
       return "Steered";
     case "queued":
       return "Instructions queued";
+    case "messageQueued":
+      return "Message queued";
     case "read":
       return "Reply read";
     case "sent":
@@ -85,6 +87,7 @@ export const messages = subagentsPlugin.messages({
     handled: (name: string, live: boolean) =>
       `${live ? "Marking" : "Marked"} ${name !== "" ? `${name}’s run` : "a run"} as handled`,
     listPeers: (live: boolean) => (live ? "Listing peers" : "Listed peers"),
+    queuedMessage: (name: string) => `Queued message for ${name !== "" ? name : "a peer"}`,
     send: (name: string, live: boolean) =>
       `${live ? "Messaging" : "Messaged"} ${name !== "" ? name : "a peer"}`,
     last: (name: string, live: boolean) =>
