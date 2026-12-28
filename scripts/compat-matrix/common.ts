@@ -480,7 +480,7 @@ function extractImportTarget(entry: unknown): string | undefined {
   if (Array.isArray(entry)) {
     for (const item of entry) {
       if (item === null) {
-        return undefined;
+        continue;
       }
       const target = extractImportTarget(item);
       if (target !== undefined) {
