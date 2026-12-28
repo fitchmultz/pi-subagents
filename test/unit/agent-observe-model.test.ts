@@ -10,11 +10,15 @@ import * as tui from "@earendil-works/pi-tui";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { Card } from "../../src/agent/observe-card.ts";
 import {
+  activityLabel,
   buildFooterHints,
+  buildInspectorHeader,
+  buildStatusBanner,
   type FooterActionId,
   type FooterHintsOptions,
 } from "../../src/agent/observe-chrome.ts";
 import { DetailsDrawer } from "../../src/agent/observe-details.ts";
+import { nextMovedId, resolveScreenInput } from "../../src/agent/observe-keymap.ts";
 import { initTheme } from "../../src/agent/observe-layout.ts";
 import { RosterList } from "../../src/agent/observe-list.ts";
 import {
@@ -31,6 +35,7 @@ import {
   formatModelForBudget,
   formatModelLabel,
   formatThinkingBadge,
+  rowSearchText,
   shortenCwd,
   statusGlyph,
   tabCounts,
@@ -42,6 +47,7 @@ import {
 } from "../../src/agent/observe-model.ts";
 import { ObserverScreen, type ObserverData } from "../../src/agent/observe-screen.ts";
 import { ObserverStore } from "../../src/agent/observe-store.ts";
+import { ObserverTranscript } from "../../src/agent/observe-transcript.ts";
 import { Observer } from "../../src/agent/observe.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { write } from "../../src/agent/storage.ts";
@@ -119,11 +125,6 @@ nodeTest(
       ["Waiting", "waiting-new", "waiting-old"],
     ]);
     assert.deepEqual(tabCounts(rows, 83, pinnedSettledIds), { active: 9, attention: 4, all: 83 });
-    assert.deepEqual(tabCounts(rows, 83, pinnedSettledIds, false), {
-      active: 7,
-      attention: 4,
-      all: 83,
-    });
     assert.deepEqual(tabCounts(rows, 0, new Set()), { active: 7, attention: 4, all: 10 });
   },
 );
@@ -1332,8 +1333,8 @@ nodeTest(
 );
 
 class VirtualTerminal extends tui.ProcessTerminal {
-  readonly width: number;
-  readonly height: number;
+  width: number;
+  height: number;
   constructor(width = 120, height = 24) {
     super();
     this.width = width;
@@ -1397,13 +1398,17 @@ async function waitUntil(check: () => boolean, label: string, timeoutMs = 4000):
 function mountScreen(
   t: TestContext,
   store: ObserverStore,
-  options: { readonly selected?: string | undefined; readonly width?: number | undefined } = {},
+  options: {
+    readonly selected?: string | undefined;
+    readonly width?: number | undefined;
+    readonly height?: number | undefined;
+  } = {},
 ) {
   initTheme("dark", false);
   const watchCalls: string[] = [];
   const detailsCalls: string[] = [];
   const width = options.width ?? 120;
-  const terminal = new VirtualTerminal(width, 24);
+  const terminal = new VirtualTerminal(width, options.height ?? 24);
   const hostTui = new tui.TuiAltScreen(terminal, false);
   const requests = t.mock.method(hostTui, "requestRender", () => undefined);
   const keys = new tui.KeybindingsManager({
@@ -1441,6 +1446,7 @@ function mountScreen(
   const renderText = () => screen.render(width).map(tui.stripTerminalSequences).join("\n");
   return {
     screen,
+    terminal,
     watchCalls,
     detailsCalls,
     renderText,
@@ -1781,5 +1787,443 @@ nodeTest(
     const applyX = search.line.indexOf("enter apply");
     assert.ok(applyX > 12);
     assert.deepEqual(click(search.component, applyX, 120), ["apply-search"]);
+
+    assert.match(
+      renderHints({ paneFocus: "inspector", width: 120, thinkingKey: "ctrl+t" }).line,
+      /ctrl\+t thinking/u,
+    );
+    assert.match(
+      renderHints({ paneFocus: "inspector", width: 120, thinkingKey: "alt+t" }).line,
+      /alt\+t thinking/u,
+    );
+    assert.doesNotMatch(renderHints({ paneFocus: "inspector", width: 120 }).line, /thinking/u);
+  },
+);
+
+nodeTest(
+  "RosterList keeps a visible selected row on live updates without overriding wheel-away",
+  () => {
+    const rows = Array.from({ length: 20 }, (_, index) =>
+      row(`run-${String(index).padStart(2, "0")}`, "running", { name: `worker-${index}` }),
+    );
+    const { roster, baseState } = makeRoster(rows, "run-10");
+    const state = {
+      ...baseState,
+      breakpoint: "narrow" as const,
+      zoomed: false,
+      bodyHeight: 10,
+    };
+    roster.update(state);
+    const initial = roster.render(40);
+    roster.updateLayout(initial.length, 10, () => undefined);
+    assert.ok(
+      initial
+        .slice(roster.scrollTop, roster.scrollTop + 10)
+        .some((line) => line.includes("◉") && line.includes("worker-10")),
+      "selected row starts visible",
+    );
+
+    const inserted = [
+      ...Array.from({ length: 15 }, (_, index) =>
+        row(`new-${index}`, "running", { name: `new-worker-${index}` }),
+      ),
+      ...rows,
+    ];
+    roster.update({
+      ...state,
+      groups: [{ key: "running", label: "Running", rows: inserted }],
+      loadedCount: inserted.length,
+      totalCount: inserted.length,
+    });
+    const updated = roster.render(40);
+    roster.updateLayout(updated.length, 10, () => undefined);
+    assert.ok(
+      updated
+        .slice(roster.scrollTop, roster.scrollTop + 10)
+        .some((line) => line.includes("◉") && line.includes("worker-10")),
+      "selected row remains visible after rows are inserted above it",
+    );
+
+    roster.scrollTo(0);
+    roster.update({
+      ...state,
+      groups: [
+        {
+          key: "running",
+          label: "Running",
+          rows: [row("new-extra", "running", { name: "new-extra" }), ...inserted],
+        },
+      ],
+      loadedCount: inserted.length + 1,
+      totalCount: inserted.length + 1,
+    });
+    const away = roster.render(40);
+    roster.updateLayout(away.length, 10, () => undefined);
+    assert.equal(roster.scrollTop, 0, "wheeled-away scroll position is not overridden");
+    assert.ok(
+      away
+        .slice(roster.scrollTop, roster.scrollTop + 10)
+        .every((line) => !line.includes("worker-10")),
+      "selected row stays off-screen after the reader scrolled away",
+    );
+
+    const scrollable = makeRoster(
+      Array.from({ length: 20 }, (_, index) => row(`many-${index}`, "running")),
+      "many-0",
+    );
+    scrollable.roster.update({
+      ...scrollable.baseState,
+      breakpoint: "narrow",
+      zoomed: false,
+      bodyHeight: 10,
+    });
+    const lines = scrollable.roster.render(40);
+    scrollable.roster.updateLayout(lines.length, 10, () => undefined);
+    assert.equal(scrollable.roster.getContentWidth(40), 39, "scrollbar reserves the right column");
+  },
+);
+
+nodeTest(
+  "metadata drops trailing tokens whole while model truncates, and statuses use display labels",
+  () => {
+    const component = buildInspectorHeader({
+      width: 30,
+      theme: plainTheme,
+      row: row("run", "running", {
+        name: "worker",
+        provider: "openai",
+        model: "gpt-5.4",
+        thinking: "high",
+        turns: 4,
+        costUsd: 1.25,
+        cwd: "/tmp/project",
+      }),
+      position: undefined,
+      activity: "Working",
+      provider: undefined,
+      model: undefined,
+      thinking: undefined,
+      drawerOpen: false,
+      zoomed: false,
+      compactHeight: false,
+      now,
+      onToggleDetails: () => undefined,
+      onToggleZoom: () => undefined,
+    });
+    const meta = tui.stripTerminalSequences(component.render(30)[1] ?? "").trimEnd();
+    assert.match(meta, /gpt-5\.4/u);
+    assert.match(meta, /high/u);
+    assert.match(meta, /4t/u);
+    assert.doesNotMatch(meta, /\$/u, "cost is dropped whole, never sliced to $...");
+
+    assert.equal(
+      activityLabel({
+        row: row("stopped", "stopped", { live: false }),
+        client: undefined,
+        connecting: false,
+      }),
+      "Cancelled",
+    );
+    const errorBanner = buildStatusBanner({
+      theme: plainTheme,
+      row: row("stopped", "stopped", { live: false, error: "boom" }),
+    });
+    assert.ok(errorBanner !== undefined);
+    assert.match(tui.stripTerminalSequences(errorBanner.render(80)[0] ?? ""), /^Cancelled: boom/u);
+    assert.match(rowSearchText(row("alpha", "completed", { live: false })), /\bdone\b/u);
+    assert.match(rowSearchText(row("wait", "running", { waitingCount: 1 })), /\bwaiting\b/u);
+  },
+);
+
+nodeTest(
+  "DetailsDrawer hangs wrapped values under their labels and formats checkpoint names",
+  () => {
+    const drawer = new DetailsDrawer({ theme: plainTheme });
+    const launch = usageLaunch("/tmp/session.jsonl");
+    drawer.update(
+      {
+        launch: { ...launch, cwd: "/very/long/project/path/that/wraps/across/several/columns" },
+        row: row("r1", "running"),
+        escalation: {
+          id: "checkpoint-1",
+          runId: "r1",
+          owner: "parent",
+          at: now,
+          pauseNumber: 2,
+          kind: "final_diff",
+          summary: "Review this change",
+          changedFiles: ["src/a.ts"],
+          diffExcerpt: "",
+          diffDigest: "digest",
+          since: "launch",
+          steers: 1,
+        },
+      },
+      now,
+    );
+    const lines = drawer.render(44).map((line) => tui.stripTerminalSequences(line));
+    assert.ok(lines.some((line) => line.includes("Paused: final diff check #2, 1 steer")));
+    assert.ok(!lines.some((line) => line.includes("final_diff")));
+    const cwdIndex = lines.findIndex((line) => line.trimStart().startsWith("Cwd:"));
+    assert.ok(cwdIndex >= 0);
+    const continuation = lines[cwdIndex + 1] ?? "";
+    assert.match(continuation, /^ {5}\S/u, "wrapped value starts under the value column");
+  },
+);
+
+nodeTest("roster Down starts at the first row and roster End is never Follow Live", () => {
+  assert.equal(nextMovedId(["a", "b", "c"], "", 1), "a");
+  assert.equal(nextMovedId(["a", "b", "c"], "", -1), "c");
+  const keys = new tui.KeybindingsManager(tui.TUI_KEYBINDINGS);
+  assert.deepEqual(resolveScreenInput("\x1b[F", "roster", keys), {
+    scope: "roster",
+    kind: "roster-edge",
+    edge: "end",
+  });
+});
+
+nodeTest("entry-relative anchors clamp offsets to the current card height", () => {
+  const terminal = new VirtualTerminal(80, 24);
+  const hostTui = new tui.TuiAltScreen(terminal, false);
+  hostTui.requestRender = () => undefined;
+  const transcript = new ObserverTranscript({
+    file: "/unused",
+    sessionId: "unused",
+    cwd: "/",
+    tui: hostTui,
+    hideThinking: false,
+    changed: () => undefined,
+    loaded: () => undefined,
+  });
+  transcript.positions.push({ id: "card", start: 10, end: 14 });
+  const anchor = transcript.anchor(12);
+  assert.deepEqual(anchor, { id: "card", offset: 2 });
+  transcript.positions[0] = { id: "card", start: 10, end: 11 };
+  assert.equal(transcript.line(anchor), 10, "offset clamps to the collapsed card height");
+  transcript.positions[0] = { id: "card", start: 10, end: 11 };
+  assert.deepEqual(transcript.anchor(10), { id: "card", offset: 0 });
+});
+
+nodeTest("peek rows keep a readable urgent status fallback at narrow widths", () => {
+  const paused = row("paused", "running", {
+    name: "worker",
+    paused: "paused: reviewer flag #1",
+  });
+  const failed = row("failed", "failed", {
+    name: "worker",
+    live: false,
+    error: "Compiler timed out with a very long diagnostic message",
+  });
+  const { roster, baseState } = makeRoster([paused, failed], "paused");
+  roster.update({
+    ...baseState,
+    breakpoint: "narrow",
+    zoomed: false,
+    bodyHeight: 10,
+  });
+  const pausedLine = tui.stripTerminalSequences(roster.render(28)[0] ?? "").trimEnd();
+  assert.match(pausedLine, /\bpaused\b/u);
+  const failedLine = tui.stripTerminalSequences(roster.render(28)[1] ?? "").trimEnd();
+  assert.match(failedLine, /\bfailed\b/u);
+});
+
+nodeTest(
+  "ObserverScreen keeps filter selection in sync, avoids autoOpen during search, and normalizes zoom drawer state",
+  async (t) => {
+    const { base, store } = fixture(t);
+    saveSettledRun(base, "done-run", 300, "DONE_TEXT");
+    const failedDir = saveRun(base, "failed-run", 200);
+    writeSessionJournal(failedDir, "failed-run", "FAILED_TEXT");
+    write(path.join(failedDir, "result.json"), {
+      id: "failed-run",
+      owner: "parent",
+      status: "failed",
+      endedAt: 2300,
+      error: "Build failed",
+    });
+    await store.scanNow();
+
+    const mounted = mountScreen(t, store, { selected: "done-run" });
+    await waitUntil(() => mounted.renderText().includes("DONE_TEXT"), "selected run loads");
+    mounted.watchCalls.length = 0;
+    mounted.screen.handleInput("2");
+    await waitUntil(
+      () =>
+        mounted.watchCalls.includes("failed-run") && mounted.renderText().includes("FAILED_TEXT"),
+      "filter switch opens the highlighted target",
+    );
+
+    mounted.screen.handleInput("i");
+    assert.ok(mounted.renderText().includes("Identity & Lineage"));
+    mounted.screen.handleInput("\t");
+    mounted.screen.handleInput("\t");
+    mounted.screen.handleInput("z");
+    assert.ok(!mounted.renderText().includes("Identity & Lineage"));
+    mounted.screen.handleInput("i");
+    const reopened = mounted.renderText();
+    assert.ok(reopened.includes("Identity & Lineage"), "first i in zoom-roster opens Details");
+    assert.ok(reopened.includes("▾ details"), "opening Details exits zoom-roster to split");
+  },
+);
+
+nodeTest("background scan does not steal focus from active search", async (t) => {
+  const { base, store } = fixture(t);
+  await store.scanNow();
+  const mounted = mountScreen(t, store);
+  mounted.screen.handleInput("/");
+  saveSettledRun(base, "late-run", 100, "LATE_TEXT");
+  await store.scanNow();
+  mounted.screen.update();
+  assert.deepEqual(mounted.watchCalls, [], "search focus blocks autoOpen of a new run");
+});
+
+nodeTest(
+  "short stacked Details keeps banner, reading, and follow visible, omits the orphan divider, and survives resize",
+  { timeout: 5000 },
+  async (t) => {
+    const { base, store } = fixture(t);
+    for (const [id, createdAt, name, marker] of [
+      ["fail-a", 300, "worker-a", "FAIL_A_TEXT"],
+      ["fail-b", 200, "worker-b", "FAIL_B_TEXT"],
+    ] as const) {
+      const dir = saveRun(base, id, createdAt, name);
+      writeSessionJournal(dir, id, marker);
+      write(path.join(dir, "result.json"), {
+        id,
+        owner: "parent",
+        status: "failed",
+        endedAt: createdAt + 1000,
+        error: `banner ${id}`,
+      });
+    }
+    await store.scanNow();
+    const mounted = mountScreen(t, store, {
+      selected: "fail-a",
+      width: 100,
+      height: 10,
+    });
+    await waitUntil(() => mounted.renderText().includes("FAIL_A_TEXT"), "failed transcript loads");
+    mounted.terminal.height = 8;
+    const compactClosed = mounted.renderText();
+    assert.match(compactClosed, /◉ ✗ worker-a/);
+    assert.match(compactClosed, /\bInspector\b/);
+    assert.match(compactClosed, /banner fail-a/);
+    assert.match(compactClosed, /FAIL_A_TEXT/);
+    assert.match(compactClosed, /Failed · end of transcript/);
+    mounted.terminal.height = 10;
+    mounted.screen.handleInput("i");
+    const guarded = mounted.renderText();
+    assert.match(guarded, /worker-a/);
+    assert.match(guarded, /Inspector/);
+    assert.match(guarded, /banner fail-a/);
+    assert.match(guarded, /── Details ─/);
+    assert.match(guarded, /Inherited parent context \(fork\)/);
+    assert.match(guarded, /FAIL_A_TEXT/);
+    assert.match(guarded, /Failed · end of transcript/);
+
+    mounted.terminal.height = 8;
+    const compact = mounted.renderText();
+    assert.doesNotMatch(compact, /\bInspector\b/, "orphan outer divider is omitted with no roster");
+    assert.doesNotMatch(compact, /◉ ✗ worker-a/, "roster yields when the body cannot fit it");
+    assert.match(compact, /banner fail-a/);
+    assert.match(compact, /── Details ─/);
+    assert.match(compact, /Inherited parent context \(fork\)/);
+    assert.match(compact, /FAIL_A_TEXT/);
+    assert.match(compact, /Failed · end of transcript/);
+
+    mounted.terminal.height = 30;
+    const tall = mounted.renderText();
+    assert.match(tall, /worker-a/);
+    assert.match(tall, /worker-b/);
+    mounted.screen.handleInput("\x1b");
+    mounted.screen.handleInput("\t");
+    mounted.screen.handleInput("\x1b[B");
+    await waitUntil(
+      () => mounted.renderText().includes("FAIL_B_TEXT"),
+      "navigation selects the next run after returning to a taller layout",
+    );
+  },
+);
+
+nodeTest(
+  "paused reading resumes with refreshed journal and pending indicator",
+  { timeout: 15000 },
+  async (t) => {
+    const { base, store } = fixture(t);
+    const previous = process.env.PI_INTERCOM_RUNTIME_DIR;
+    process.env.PI_INTERCOM_RUNTIME_DIR = path.join(base, "ic");
+    t.after(() => {
+      if (previous === undefined) {
+        delete process.env.PI_INTERCOM_RUNTIME_DIR;
+      } else {
+        process.env.PI_INTERCOM_RUNTIME_DIR = previous;
+      }
+    });
+    const dir = saveActor(base, "resume-run", 300);
+    writeSessionJournal(dir, "resume-run", "OLD_MARKER");
+    const socketPath = preparePrivateSocketPath(agentObservationSocketPath("resume-run"));
+    const sockets: net.Socket[] = [];
+    const server = net.createServer((socket) => {
+      socket.resume();
+      sockets.push(socket);
+    });
+    t.after(() => {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      server.close();
+    });
+    server.listen(socketPath);
+    await once(server, "listening");
+    fs.chmodSync(socketPath, 0o600);
+    await store.scanNow();
+    const mounted = mountScreen(t, store, { selected: "resume-run" });
+    await waitUntil(() => mounted.renderText().includes("OLD_MARKER"), "transcript loads");
+    const journal = path.join(dir, "session.jsonl");
+    mounted.screen.handleInput("\t");
+    mounted.screen.handleInput("z");
+    assert.doesNotMatch(mounted.renderText(), /OLD_MARKER/, "zoom-roster hides reading");
+    fs.appendFileSync(
+      journal,
+      `${JSON.stringify({
+        type: "message",
+        id: "m-new",
+        parentId: "m-resume-run",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "NEW_MARKER" }],
+          timestamp: now,
+        },
+      })}\n`,
+    );
+    mounted.screen.handleInput("z");
+    await waitUntil(
+      () => mounted.renderText().includes("NEW_MARKER"),
+      "following reading syncs newly appended journal records after resume",
+    );
+
+    mounted.screen.handleInput("\t");
+    mounted.screen.handleInput("\x1b[5~");
+    await waitUntil(() => mounted.renderText().includes("Reading earlier"), "reading freezes");
+    mounted.screen.handleInput("\t");
+    mounted.screen.handleInput("z");
+    fs.appendFileSync(
+      journal,
+      `${JSON.stringify({
+        type: "message",
+        id: "m-newer",
+        parentId: "m-new",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "NEWER_MARKER" }],
+          timestamp: now + 1,
+        },
+      })}\n`,
+    );
+    mounted.screen.handleInput("z");
+    await waitUntil(
+      () => mounted.renderText().includes("New activity below"),
+      "frozen reading marks appended journal activity pending after resume",
+    );
   },
 );

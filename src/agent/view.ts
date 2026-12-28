@@ -654,11 +654,16 @@ export function renderUnhandled(reports: BranchReports, offset: number): ToolRep
   const nextOffset = offset + runs.length < total ? offset + runs.length : undefined;
   const details = { runs, offset, nextOffset, total };
   const lines = [`Unhandled child reports: ${total}`];
-  for (const { id, name, status } of runs) {
-    lines.push(`${id} ${status}${name === undefined ? "" : ` ${JSON.stringify(name)}`}`);
-  }
-  if (nextOffset !== undefined) {
-    lines.push(`Next: agent_runs unhandled offset=${nextOffset}`);
+  if (runs.length === 0 && total > 0) {
+    lines.push(`No unhandled child reports at offset ${offset}; ${total} outstanding.`);
+    lines.push("Next: agent_runs unhandled offset=0");
+  } else {
+    for (const { id, name, status } of runs) {
+      lines.push(`${id} ${status}${name === undefined ? "" : ` ${JSON.stringify(name)}`}`);
+    }
+    if (nextOffset !== undefined) {
+      lines.push(`Next: agent_runs unhandled offset=${nextOffset}`);
+    }
   }
   return { ...toolResult(details, lines.join("\n")), structuredContent: JSON.stringify(details) };
 }
@@ -728,24 +733,53 @@ function waitingLines(waiting: Waiting | undefined): string[] {
 }
 
 function escalationLines(escalation: Escalation | undefined): string[] {
-  return escalation === undefined
-    ? []
-    : [
-        `Paused on Overseer checkpoint (${pauseLabel(escalation)}) since ${utc(escalation.at)}.`,
-        `checkpointId: ${escalation.id}`,
-        ...checkpointEvidenceLines(escalation),
-        `Changed files: ${escalation.changedFiles.length > 0 ? escalation.changedFiles.join(", ") : "(none)"}`,
-      ];
+  if (escalation === undefined) {
+    return [];
+  }
+  const isDiffCommandLine = (line: string): boolean => line.startsWith("Full intended change");
+  const evidence = checkpointEvidenceLines(escalation);
+  const maxEvidenceLines = 8;
+  const leadingEvidence = evidence.slice(0, maxEvidenceLines);
+  const remainingEvidence = evidence.slice(maxEvidenceLines);
+  const diffCommands = remainingEvidence.filter(isDiffCommandLine);
+  const omittedEvidence = remainingEvidence.length - diffCommands.length;
+  const boundedLine = (line: string): string =>
+    isDiffCommandLine(line) ? line : (previewText(line, 512) ?? "");
+  const boundedEvidence = leadingEvidence.map(boundedLine);
+  if (omittedEvidence > 0) {
+    boundedEvidence.push(`… +${omittedEvidence} more evidence lines`);
+  }
+  boundedEvidence.push(...diffCommands.map(boundedLine));
+  const changedFiles = escalation.changedFiles
+    .slice(0, 12)
+    .map((file) => previewText(file, 160) ?? "");
+  const moreFiles = escalation.changedFiles.length - changedFiles.length;
+  const changedFilesText =
+    changedFiles.length > 0
+      ? `${changedFiles.join(", ")}${moreFiles > 0 ? ` (+${moreFiles} more)` : ""}`
+      : "(none)";
+  return [
+    `Paused on Overseer checkpoint (${pauseLabel(escalation)}) since ${utc(escalation.at)}.`,
+    `checkpointId: ${escalation.id}`,
+    ...boundedEvidence.filter((line) => line.length > 0),
+    `Changed files: ${changedFilesText}`,
+  ];
 }
 
 function activityText({ activity, waiting, escalation }: RunView): string {
   return activity && !waiting && !escalation ? `Activity: ${activitySummary(activity)}.` : "";
 }
 
-function inspectionHeader(details: RunView, lines: readonly string[], hasOutput: boolean): string {
+function inspectionHeader(
+  details: RunView,
+  lines: readonly string[],
+  hasOutput: boolean,
+  launchFile: string,
+): string {
   const guidance = details.guidance
     .map((command) => `  ${command.id}: ${command.state} at ${utc(command.at)}`)
     .join("\n");
+  const error = details.result?.error;
   return [
     `Agent run ${details.id}: ${details.status}; admission ${details.admission}; ${processSummary[details.process.state]}.`,
     details.status === "interrupted" &&
@@ -759,14 +793,16 @@ function inspectionHeader(details: RunView, lines: readonly string[], hasOutput:
     receiptText(details),
     exitText(details),
     details.lastWakeFailure
-      ? `Last wake failure at ${new Date(details.lastWakeFailure.at).toISOString()}: ${details.lastWakeFailure.reason} Retained intercom messages may still arrive after a later wake.`
+      ? `Last wake failure at ${new Date(details.lastWakeFailure.at).toISOString()}: ${previewText(details.lastWakeFailure.reason, 1024) ?? ""} Retained intercom messages may still arrive after a later wake.`
       : "",
     guidance.length > 0 && `Guidance (latest 20):\n${guidance}`,
     guidance.length > 0 &&
       "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
-    details.result?.error ?? "",
+    error !== undefined && error.length > 0 ? `Error: ${previewText(error, 2048) ?? ""}` : "",
     `Native journal: ${details.sessionFile}`,
     (details.result !== undefined || hasOutput) && `Output file: ${details.outputFile}`,
+    (details.admission !== "admitted" || details.result === undefined) &&
+      `Launch file: ${launchFile}`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -834,9 +870,12 @@ export function renderInspection(
     ...(judge.checkpoints !== undefined ? { judgeCheckpoints: judge.checkpoints } : {}),
   };
   const hasOutput = fs.existsSync(details.outputFile);
+  const launchFile = path.join(runDirectory(base, details.id), "launch.json");
   const continuation = hasOutput && (input.offset ?? 0) > 0;
   const header = boundedHeader(
-    continuation ? continuationHeader(details) : inspectionHeader(details, judge.lines, hasOutput),
+    continuation
+      ? continuationHeader(details)
+      : inspectionHeader(details, judge.lines, hasOutput, launchFile),
   );
   details.output = hasOutput ? outputView(details.outputFile, input, header) : undefined;
   const text =

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { TUI } from "@earendil-works/pi-tui";
 import { recordAt, errorMessage } from "../shared/unknown.ts";
 import { ConversationJournal, plainText, type ConversationPage } from "./journal-tail.ts";
@@ -39,22 +40,32 @@ function jsonField(value: unknown): string {
   return value === undefined ? "" : JSON.stringify(value);
 }
 
+function valueSignature(value: unknown): string {
+  const text = jsonField(value);
+  return text.length === 0 ? "" : createHash("sha256").update(text).digest("base64");
+}
+
+function activeClient(client: ObservationClient | undefined): ObservationClient | undefined {
+  return client?.connected === true ? client : undefined;
+}
+
 function liveSignature(client?: ObservationClient): string {
-  if (client === undefined || !client.connected) {
+  const active = activeClient(client);
+  if (active === undefined) {
     return "";
   }
-  const msg = client.message;
+  const msg = active.message;
   const msgPart =
     msg !== undefined
       ? `${msg.key}:${msg.ended ? 1 : 0}:${msg.blocks
           .map((block) =>
             block.type === "toolCall"
-              ? `c:${block.id ?? ""}:${block.name ?? ""}`
+              ? `c:${block.id ?? ""}:${block.name ?? ""}:${valueSignature(block.args)}`
               : `${block.type}:${block.text?.length ?? 0}`,
           )
           .join(",")}`
       : "";
-  const toolsPart = [...client.tools.values()]
+  const toolsPart = [...active.tools.values()]
     .map((tool) => `${tool.id}:${jsonField(tool.partial)}:${jsonField(tool.end)}`)
     .join(",");
   return msgPart.length > 0 || toolsPart.length > 0 ? `${msgPart}|${toolsPart}` : "";
@@ -127,38 +138,52 @@ export class ObserverTranscript extends Container {
     return live.length > 0 && live !== this.syncedLive;
   }
   observe(client?: ObservationClient): void {
+    const active = activeClient(client);
     const native = this.journal.native;
     native.refresh();
     this.waiting = !native.indexed;
-    if (client && !client.settle((id) => native.byId.has(id))) {
+    if (active && !active.settle((id) => native.byId.has(id))) {
       this.waiting = true;
     }
   }
   private refresh(client?: ObservationClient): boolean {
-    this.observe(client);
+    const active = activeClient(client);
+    this.observe(active);
     const anchor = this.window.kind === "history" ? this.window.before : "";
-    const revision = `${this.journal.native.records.length}:${client?.revision ?? -1}:${anchor}`;
-    if (revision === this.revision && client === this.client) {
+    const revision = `${this.journal.native.records.length}:${active?.revision ?? -1}:${anchor}`;
+    if (revision === this.revision && active === this.client) {
       return false;
     }
     this.revision = revision;
-    this.client = client;
+    this.client = active;
     return true;
   }
   sync(client?: ObservationClient): boolean {
-    if (!this.refresh(client)) {
+    const active = activeClient(client);
+    if (!this.refresh(active)) {
       return false;
     }
-    const entries = this.journal.entries(client?.leaf);
+    const entries = this.journal.entries(active?.leaf);
     this.entries = entries;
-    this.syncedRecords = this.journal.native.records.length;
-    this.syncedLive = liveSignature(client);
+    this.syncedRecords = this.recordCoverage(active?.leaf);
+    this.syncedLive = liveSignature(active);
     const stop = this.boundary(entries);
     const start = Math.max(0, stop - 24);
     this.start = start;
     this.stop = stop;
-    this.mount(client);
+    this.mount(active);
     return true;
+  }
+  private recordCoverage(leaf: string | null | undefined): number {
+    const records = this.journal.native.records;
+    if (leaf === undefined) {
+      return records.length;
+    }
+    if (leaf === null) {
+      return Math.min(1, records.length);
+    }
+    const index = records.findIndex((record) => record.value.id === leaf);
+    return index < 0 ? records.length : index + 1;
   }
   private mountTail(client?: ObservationClient, preservedLive: readonly Card[] = []): void {
     if (this.window.kind === "live") {
@@ -240,15 +265,21 @@ export class ObserverTranscript extends Container {
     }
     this.jobs.clear();
   }
-  resume(): void {
+  resume(client?: ObservationClient): boolean {
     if (!this.paused) {
-      return;
+      return false;
     }
     this.paused = false;
-    if (this.backingJournal === undefined) {
-      this.sync(this.client);
-      return;
-    }
+    const active = activeClient(client);
+    const previousRecords = this.syncedRecords;
+    const previousLive = this.syncedLive;
+    this.revision = "";
+    this.syncedRecords = 0;
+    this.syncedLive = "";
+    this.client = active;
+    this.observe(active);
+    this.syncedRecords = previousRecords;
+    this.syncedLive = previousLive;
     // Match sync(): fill earlier history from the overlap back, without gaps.
     for (const card of this.mounted.toReversed()) {
       const entry = this.journal.native.byId.get(card.id);
@@ -257,6 +288,7 @@ export class ObserverTranscript extends Container {
         this.load(entry, card, request);
       }
     }
+    return true;
   }
   private card(entry: NativeRecord, latest: boolean): Card {
     const id = entry.value.id;
@@ -549,11 +581,22 @@ export class ObserverTranscript extends Container {
   }
   anchor(line: number): EntryAnchor | undefined {
     const position = this.positions.find((item) => item.start <= line && line < item.end);
-    return position && { id: position.id, offset: line - position.start };
+    return (
+      position && {
+        id: position.id,
+        offset: Math.min(line - position.start, Math.max(0, position.end - position.start - 1)),
+      }
+    );
   }
   line(anchor: EntryAnchor): number {
     const position = this.positions.find((item) => item.id === anchor.id);
-    return (anchor.end === true ? (position?.end ?? 0) : (position?.start ?? 0)) + anchor.offset;
+    if (position === undefined) {
+      return anchor.offset;
+    }
+    const height = Math.max(0, position.end - position.start);
+    const offset =
+      anchor.offset < 0 ? anchor.offset : Math.min(anchor.offset, Math.max(0, height - 1));
+    return (anchor.end === true ? position.end : position.start) + offset;
   }
   override render(width: number): readonly string[] {
     this.positions.length = 0;

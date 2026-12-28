@@ -27,6 +27,7 @@ import {
 import type { RosterList } from "./observe-list.ts";
 import {
   breakpointOf,
+  nonEmpty,
   tabCounts,
   type ObserverFilter,
   type ObserverGroup,
@@ -93,20 +94,13 @@ export interface WorkbenchScreenLayout {
   readonly client: ObservationClient | undefined;
   readonly connecting: boolean;
   readonly expandKey: string;
+  readonly thinkingKey: string;
   readonly detailsSnapshot: RunDetailsSnapshot | undefined;
   readonly onIntent: (intent: ScreenIntent) => void;
   readonly onOpenInspectorFromZoom: () => void;
 }
 
 const EMPTY_PINNED: ReadonlySet<string> = new Set();
-
-function splitDividerLabel(paneFocus: PaneFocus): string {
-  return paneFocus === "details" ? "Details" : "Inspector";
-}
-
-function nonEmpty(value: string | undefined): string | undefined {
-  return value !== undefined && value.length > 0 ? value : undefined;
-}
 
 export function clientMetadata(
   row: ObserverRow | undefined,
@@ -183,7 +177,13 @@ function groupLineCount(
 
 function verticalRosterLines(options: WorkbenchScreenLayout, peek: boolean): number {
   if (options.groups.length === 0) {
-    return 1;
+    const message = emptyRosterMessage({
+      checking: options.checking,
+      totalRows: options.rows.length,
+      query: options.searchQuery,
+      tab: options.filterTab,
+    });
+    return Math.max(1, new Text(message, 0, 0).render(Math.max(1, options.width)).length);
   }
   const singleGroupPeek = peek && options.groups.length === 1;
   let lines = 0;
@@ -206,6 +206,24 @@ function verticalSplitRosterRows(
   return Math.min(maxRows, verticalRosterLines(options, bp === "narrow"));
 }
 
+function stackedRosterRows(
+  options: WorkbenchScreenLayout,
+  bodyHeight: number,
+  bp: "medium" | "narrow",
+): number {
+  const rows = verticalSplitRosterRows(options, bodyHeight, bp);
+  if (options.reading === undefined) {
+    return rows;
+  }
+  const display =
+    options.storedRow ??
+    fallbackWatchedRow(options.reading.watch.launch, options.client?.connected === true);
+  const hasBanner = buildStatusBanner({ theme: options.theme, row: display }) !== undefined;
+  // Header, optional banner, reading, follow strip, plus Details divider and row when open.
+  const minimumInspectorRows = 1 + (hasBanner ? 1 : 0) + 1 + 1 + (options.drawerOpen ? 2 : 0);
+  return Math.min(rows, Math.max(0, bodyHeight - 1 - minimumInspectorRows));
+}
+
 function resolveRosterBodyHeight(options: WorkbenchScreenLayout, bodyHeight: number): number {
   if (options.layoutMode === "zoom-roster") {
     return Math.max(3, bodyHeight - (options.reading !== undefined ? 2 : 0));
@@ -214,29 +232,34 @@ function resolveRosterBodyHeight(options: WorkbenchScreenLayout, bodyHeight: num
   if (bp === "wide") {
     return bodyHeight;
   }
-  return verticalSplitRosterRows(options, bodyHeight, bp);
+  return stackedRosterRows(options, bodyHeight, bp);
 }
 
 function appendDetailsDrawer(
   pane: InstanceType<typeof VStack>,
   options: WorkbenchScreenLayout,
-  paneHeight: number,
+  availableRows: number,
+  preferredHeight: number,
 ): void {
   if (!options.drawerOpen) {
     return;
   }
   options.detailsDrawer.update(options.detailsSnapshot, options.now);
-  const drawerHeight = Math.min(10, Math.max(4, Math.floor(paneHeight * 0.4)));
-  pane.addChild(options.detailsDrawer, { basis: drawerHeight, maxSize: drawerHeight });
+  const drawerHeight = Math.min(preferredHeight, Math.max(1, availableRows));
   const focused = options.paneFocus === "details";
   pane.addChild(
     buildHorizontalDivider({
       theme: options.theme,
-      label: focused ? "Details" : "",
+      label: "Details",
       focused,
     }),
-    { basis: 1 },
+    { basis: 1, shrink: 0 },
   );
+  pane.addChild(options.detailsDrawer, {
+    basis: drawerHeight,
+    maxSize: drawerHeight,
+    shrink: 0,
+  });
 }
 
 function buildInspectorPane(
@@ -260,6 +283,7 @@ function buildInspectorPane(
   const liveMeta = clientMetadata(options.storedRow, options.client);
   const compactHeight = paneHeight < 12;
   const banner = buildStatusBanner({ theme: options.theme, row: display });
+  const headerRows = compactHeight ? 1 : 2;
   pane.addChild(
     buildInspectorHeader({
       width: paneWidth,
@@ -283,17 +307,21 @@ function buildInspectorPane(
       onToggleZoom: () =>
         options.onIntent({ scope: "global", kind: "toggle-zoom", preferred: "zoom-inspector" }),
     }),
-    { basis: compactHeight ? 1 : 2 },
+    { basis: headerRows, shrink: 0 },
   );
   if (banner !== undefined) {
-    pane.addChild(banner, { basis: 1 });
+    pane.addChild(banner, { basis: 1, shrink: 0 });
   }
-  appendDetailsDrawer(pane, options, paneHeight);
+  const drawerRoom = paneHeight - (headerRows + (banner !== undefined ? 1 : 0) + 1 + 1);
+  const readingMinimum = options.drawerOpen && drawerRoom < 2 ? 0 : 1;
+  const fixedRows = headerRows + (banner !== undefined ? 1 : 0) + readingMinimum + 1;
+  const preferredDrawerHeight = Math.min(10, Math.max(4, Math.floor(paneHeight * 0.4)));
+  appendDetailsDrawer(pane, options, paneHeight - fixedRows - 1, preferredDrawerHeight);
   pane.addChild(
     options.failure.length > 0
       ? new Text(options.theme.fg("error", options.failure), 0, 0)
       : reading.scroll,
-    { basis: 0, grow: 1, minSize: 1 },
+    { basis: 0, grow: 1, minSize: readingMinimum },
   );
   pane.addChild(
     buildFollowStrip({
@@ -303,7 +331,7 @@ function buildInspectorPane(
       pending: reading.pending,
       onFollow: () => options.onIntent({ scope: "inspector", kind: "follow-live" }),
     }),
-    { basis: 1 },
+    { basis: 1, shrink: 0 },
   );
   return pane;
 }
@@ -339,17 +367,22 @@ function appendSplitBody(
     );
     return;
   }
-  const rosterRows = verticalSplitRosterRows(options, bodyHeight, bp);
-  const inspector = buildInspectorPane(
-    options,
-    options.width,
-    Math.max(4, bodyHeight - rosterRows - 1),
-  );
+  const rosterRows = stackedRosterRows(options, bodyHeight, bp);
+  if (rosterRows === 0) {
+    target.addChild(buildInspectorPane(options, options.width, bodyHeight), {
+      basis: 0,
+      grow: 1,
+      minSize: 1,
+    });
+    return;
+  }
+  const inspectorHeight = Math.max(1, bodyHeight - rosterRows - 1);
+  const inspector = buildInspectorPane(options, options.width, inspectorHeight);
   target.addChild(options.roster, { basis: rosterRows, shrink: 0 });
   target.addChild(
     buildHorizontalDivider({
       theme: options.theme,
-      label: splitDividerLabel(options.paneFocus),
+      label: "Inspector",
       focused: options.paneFocus === "inspector" || options.paneFocus === "details",
     }),
     { basis: 1, shrink: 0 },
@@ -372,7 +405,6 @@ function appendZoomRosterBody(
   const liveMeta = clientMetadata(options.storedRow, options.client);
   target.addChild(
     buildWatchedSummaryBar({
-      width: options.width,
       theme: options.theme,
       row: display,
       activity: activityLabel({
@@ -480,6 +512,7 @@ export function composeWorkbenchScreen(
       drawerOpen: options.drawerOpen,
       hasQuery: options.searchQuery.length > 0,
       expandKey: options.expandKey,
+      thinkingKey: options.thinkingKey,
       onAction: (action) => options.onIntent(FOOTER_INTENTS[action]),
     }),
     { basis: 1 },

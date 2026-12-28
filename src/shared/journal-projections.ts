@@ -1,5 +1,4 @@
 import type { Projection } from "./json-projection.ts";
-import { isUnknownArray, recordAt, type UnknownRecord } from "./unknown.ts";
 
 const entryFields = new Set([
   "type",
@@ -38,36 +37,19 @@ const messageFields = new Set([
   "exitCode",
   "cancelled",
 ]);
-function argumentCount(root: UnknownRecord | undefined, index: number): number {
-  const content = recordAt(root, "message")?.content;
-  const part = isUnknownArray(content) ? content[index] : undefined;
-  return Object.keys(recordAt(part, "arguments") ?? {}).length;
-}
-function contentProjection(
-  path: readonly (string | number)[],
-  root?: UnknownRecord,
-): boolean | number {
+function contentProjection(path: readonly (string | number)[]): boolean | number {
   if (path.length <= 3) {
     return 2048;
   }
-  if (path[3] !== "arguments") {
-    return ["type", "id", "name", "text", "thinking", "mimeType"].includes(String(path[3]))
-      ? 2048
-      : false;
-  }
-  if (path.length === 4) {
+  if (path[3] === "arguments") {
     return true;
   }
-  if (path.length === 5) {
-    return argumentCount(root, Number(path[2])) < 32 ? 2048 : false;
-  }
-  return path.length === 6 && path[5] === 0 ? 2048 : false;
+  return ["type", "id", "name", "text", "thinking", "mimeType"].includes(String(path[3]))
+    ? 2048
+    : false;
 }
 /** Metadata/previews, never unrelated custom data, image bytes or raw tool details. */
-function messageProjection(
-  path: readonly (string | number)[],
-  root?: UnknownRecord,
-): boolean | number {
+function messageProjection(path: readonly (string | number)[]): boolean | number {
   if (path.length === 1) {
     return true;
   }
@@ -75,16 +57,16 @@ function messageProjection(
     return false;
   }
   if (path[1] === "content") {
-    return contentProjection(path, root);
+    return contentProjection(path);
   }
   return path[1] === "usage" ? true : 4096;
 }
-export const nativeProjection: Projection = (path, root) => {
+export const nativeProjection: Projection = (path) => {
   if (path.length === 0) {
     return true;
   }
   if (path[0] === "message") {
-    return messageProjection(path, root);
+    return messageProjection(path);
   }
   if (path[0] === "summary" || path[0] === "content") {
     return 2048;

@@ -3,7 +3,7 @@ import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest } from "node:test";
-import { ConversationJournal } from "../../src/agent/journal-tail.ts";
+import { ConversationJournal, plainText } from "../../src/agent/journal-tail.ts";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 
 function fixture() {
@@ -277,3 +277,77 @@ nodeTest(
     }
   },
 );
+
+nodeTest(
+  "published tool-call arguments and error messages hydrate without projection loss",
+  async () => {
+    const { root, file } = fixture();
+    try {
+      const edits = Array.from({ length: 40 }, (_, index) => ({
+        oldText: `old-${index}`,
+        newText: `new-${index}-${"x".repeat(200)}`,
+        nested: { index, keep: true },
+      }));
+      fs.appendFileSync(
+        file,
+        entry("call-entry", null, {
+          role: "assistant",
+          content: [
+            {
+              type: "toolCall",
+              id: "edit-call",
+              name: "edit",
+              arguments: { path: "src/example.ts", edits },
+            },
+          ],
+        }),
+      );
+      fs.appendFileSync(
+        file,
+        entry("result-entry", "call-entry", {
+          role: "toolResult",
+          toolName: "edit",
+          toolCallId: "edit-call",
+          content: [{ type: "text", text: "done" }],
+          errorMessage: `full failure ${"y".repeat(5000)}`,
+          isError: true,
+        }),
+      );
+      const journal = new ConversationJournal(file, "child-session");
+      const [callEntry, resultEntry] = journal.entries();
+      assert.ok(callEntry !== undefined && resultEntry !== undefined);
+      const page = await journal.page(callEntry);
+      const content = page.message.content;
+      assert.ok(Array.isArray(content));
+      assert.deepEqual(content[0], {
+        type: "toolCall",
+        id: "edit-call",
+        name: "edit",
+        arguments: { path: "src/example.ts", edits },
+      });
+      assert.deepEqual((await journal.call("edit-call", resultEntry.value.id))?.arguments, {
+        path: "src/example.ts",
+        edits,
+      });
+      const resultPage = await journal.page(resultEntry);
+      assert.equal(resultPage.message.errorMessage, `full failure ${"y".repeat(5000)}`);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+nodeTest("plainText truncates by code point without leaving lone surrogates", () => {
+  assert.equal(plainText("a😀b", 2), "a😀");
+  assert.equal(plainText("ab😀c", 2), "ab");
+  assert.equal(plainText("a😀b", 1), "a");
+  assert.equal(plainText("😀x", 1), "😀");
+  const mixed = `😀${"a".repeat(510)}😀tail`;
+  const bounded = plainText(mixed, 512);
+  assert.equal(bounded.isWellFormed(), true);
+  assert.equal(Array.from(bounded).length, 512);
+  assert.equal(bounded, `😀${"a".repeat(510)}😀`);
+  const many = plainText(`😀雪${"ab".repeat(400)}`, 512);
+  assert.equal(many.isWellFormed(), true);
+  assert.equal(Array.from(many).length, 512);
+});

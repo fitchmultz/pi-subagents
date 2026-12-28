@@ -22,7 +22,7 @@ import {
   type ScreenOptions,
 } from "./observe-workbench-layout.ts";
 
-export type { ObserverData, ScreenOptions };
+export type { ObserverData };
 
 const MAX_SAVED_READINGS = 16;
 const SCRUB_DEBOUNCE_MS = 100;
@@ -301,8 +301,8 @@ export class ObserverScreen extends layout.VStack {
 
   private resumeVisibleReading(visible: Reading): boolean {
     try {
-      visible.transcript.resume();
-      return true;
+      const client = this.connection.current;
+      return visible.resume(client?.connected === true ? client : undefined);
     } catch (error) {
       this.failReading(visible.watch.launch.id, error);
       return false;
@@ -324,9 +324,13 @@ export class ObserverScreen extends layout.VStack {
     }
     this.attached = reading !== undefined ? { reading, view } : undefined;
     const visible = this.activeReading();
-    if (visible !== undefined && this.resumeVisibleReading(visible)) {
+    const resumed = visible !== undefined ? this.resumeVisibleReading(visible) : false;
+    if (visible !== undefined && this.failure.length === 0 && this.activeReading() === visible) {
       this.connect();
       this.index();
+      if (resumed) {
+        this.schedule();
+      }
     }
   }
 
@@ -442,7 +446,8 @@ export class ObserverScreen extends layout.VStack {
     }
     try {
       const live = this.options.data.row(reading.watch.launch.id)?.live === true;
-      return reading.syncClient(live ? this.connection.current : undefined);
+      const client = this.connection.current;
+      return reading.syncClient(live && client?.connected === true ? client : undefined);
     } catch (error) {
       this.failReading(reading.watch.launch.id, error);
       return true;
@@ -456,7 +461,10 @@ export class ObserverScreen extends layout.VStack {
   update(): void {
     const visible = this.visibleRoster(Date.now());
     const autoOpen =
-      this.reading === undefined && this.selectionFailure.length === 0 && visible.rows.length > 0;
+      this.reading === undefined &&
+      this.selectionFailure.length === 0 &&
+      this.paneFocus !== "search" &&
+      visible.rows.length > 0;
     if (autoOpen) {
       if (!this.userSelectedTab && visible.orderedIds.length === 0) {
         this.filterTab = keymap.chooseInitialTab(visible.rows);
@@ -481,14 +489,18 @@ export class ObserverScreen extends layout.VStack {
       this.pinnedSettledIds.clear();
       this.filterTab = next;
     }
+    const visible = this.visibleRoster(Date.now());
+    const candidateIds = visible.groups.flatMap((group) => group.rows.map((row) => row.id));
     const target = keymap.selectTabTarget(
-      this.visibleRoster(Date.now()).orderedIds,
+      visible.orderedIds,
       this.reading?.watch.launch.id,
       this.selected,
+      candidateIds,
     );
     if (target !== undefined) {
       this.selected = target;
       this.pendingRevealId = target;
+      this.scheduleOpen(target);
     }
     this.paint();
   }
@@ -623,6 +635,10 @@ export class ObserverScreen extends layout.VStack {
   private applyModeChange(next: ModeState, flushPending = false): void {
     this.layoutMode = next.layoutMode;
     this.paneFocus = next.paneFocus;
+    if (this.layoutMode === "zoom-roster") {
+      this.drawerOpen = false;
+      this.detailsCache = undefined;
+    }
     if (flushPending) {
       this.flushPendingOpen();
     } else {
@@ -737,14 +753,7 @@ export class ObserverScreen extends layout.VStack {
   }
 
   handleInput(data: string): void {
-    const followFromRoster =
-      this.drawerOpen && this.reading !== undefined && !this.reading.following;
-    const intent = keymap.resolveScreenInput(
-      data,
-      this.paneFocus,
-      this.options.keys,
-      followFromRoster,
-    );
+    const intent = keymap.resolveScreenInput(data, this.paneFocus, this.options.keys);
     if (intent !== undefined) {
       this.executeIntent(intent);
     }
@@ -787,6 +796,7 @@ export class ObserverScreen extends layout.VStack {
       client: this.connection.current,
       connecting: this.connection.connecting,
       expandKey: keys.getKeys("app.tools.expand")[0] ?? "enter",
+      thinkingKey: keys.getKeys("app.thinking.toggle")[0] ?? "",
       detailsSnapshot: this.cachedDetails(),
       onIntent: (intent) => this.executeIntent(intent),
       onOpenInspectorFromZoom: () => this.openSelected(undefined, true),
@@ -807,11 +817,10 @@ export class ObserverScreen extends layout.VStack {
 
   override render(width: number): string[] {
     const height = Math.max(1, this.options.tui.terminal.rows);
-    const anchor = this.reading?.anchor();
+    const widthChanged = width !== this.lastWidth;
+    const anchor = widthChanged ? undefined : this.reading?.anchor();
     const resized =
-      this.reading?.resize(width) === true ||
-      width !== this.lastWidth ||
-      height !== this.lastHeight;
+      this.reading?.resize(width) === true || widthChanged || height !== this.lastHeight;
     this.lastWidth = width;
     this.lastHeight = height;
     this.reconcileVisibility();

@@ -1,0 +1,111 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test as nodeTest, type TestContext } from "node:test";
+import type { Launch } from "../../src/agent/contracts.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
+import type { BranchReports } from "../../src/agent/reports.ts";
+import { runDirectory, write } from "../../src/agent/storage.ts";
+import { renderInspection, renderUnhandled } from "../../src/agent/view.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
+
+function tempBase(t: TestContext): string {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "view-bounds-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  return base;
+}
+
+function savedLaunch(base: string, id: string): Launch {
+  const dir = path.join(base, id);
+  fs.mkdirSync(dir, { recursive: true });
+  const launch: Launch = {
+    ...usageLaunch(path.join(dir, "child.jsonl")),
+    id,
+    rootId: id,
+    owner: "parent",
+    cwd: base,
+  };
+  write(path.join(dir, "launch.json"), launch);
+  return launch;
+}
+
+nodeTest("unhandled offset past the end reports no reports at that offset and resets", () => {
+  const reports: BranchReports = new Map([
+    ["run-1", { id: "run-1", status: "completed", name: "worker" }],
+  ]);
+  const reply = renderUnhandled(reports, 50);
+  const text = reply.content[0]?.text ?? "";
+  assert.match(text, /No unhandled child reports at offset 50; 1 outstanding\./);
+  assert.match(text, /Next: agent_runs unhandled offset=0/);
+  assert.deepEqual(reply.details, { runs: [], offset: 50, nextOffset: undefined, total: 1 });
+});
+
+nodeTest(
+  "inspection bounds huge errors while preserving journal, output, and launch paths",
+  (t) => {
+    const base = tempBase(t);
+    const id = "unadmitted-run";
+    const launch = savedLaunch(base, id);
+    const dir = runDirectory(base, id);
+    fs.writeFileSync(path.join(dir, "output.txt"), "failed output");
+    write(path.join(dir, "result.json"), {
+      id,
+      owner: "parent",
+      status: "failed",
+      endedAt: Date.now(),
+      error: `first line\n${"failure details ".repeat(5000)}`,
+    });
+    const reply = renderInspection(base, launch);
+    const text = reply.content[0]?.text ?? "";
+    assert.match(text, /: failed;/);
+    assert.match(text, /^Error: first line failure details /m);
+    assert.ok(!text.includes("failure details ".repeat(200)), "error field is bounded");
+    assert.ok(text.includes(`Native journal: ${launch.sessionFile}`));
+    assert.ok(text.includes(`Output file: ${path.join(dir, "output.txt")}`));
+    assert.ok(text.includes(`Launch file: ${path.join(dir, "launch.json")}`));
+  },
+);
+
+nodeTest("inspection preserves the full intended diff command beyond the evidence cap", (t) => {
+  const base = tempBase(t);
+  const id = "paused-run";
+  const launch = savedLaunch(base, id);
+  const dir = runDirectory(base, id);
+  write(path.join(dir, "actor.lock", "process.json"), { ...ownIdentity(), token: id });
+  const command = `git -c core.quotePath=false diff --no-ext-diff --no-color ${Array.from(
+    { length: 12 },
+    (_, index) => `':(top,literal)src/very/long/path/component-${index}/file-${index}.ts'`,
+  ).join(" ")}`;
+  assert.ok(command.length > 512);
+  write(path.join(dir, "escalation.json"), {
+    id: "esc-diff",
+    runId: id,
+    owner: "parent",
+    at: 1000,
+    pauseNumber: 1,
+    kind: "final_diff",
+    summary: "Review the full change",
+    findings: Array.from({ length: 12 }, (_, index) => ({
+      kind: "bug",
+      file: `src/file-${index}.ts`,
+      excerpt: `excerpt ${index}`,
+      why: `finding ${index}`,
+      blocking: true,
+    })),
+    changedFiles: ["src/file-0.ts"],
+    diffExcerpt: "",
+    diffDigest: "digest",
+    since: "launch",
+    intendedDiffCommand: command,
+  });
+  const reply = renderInspection(base, launch);
+  const text = reply.content[0]?.text ?? "";
+  assert.match(text, /… \+6 more evidence lines/u);
+  assert.ok(
+    text.includes(`Full intended change for these findings: ${command}`),
+    "the full intended diff command stays verbatim beyond the evidence cap",
+  );
+  assert.doesNotMatch(text, /7 more|5 more/u);
+});

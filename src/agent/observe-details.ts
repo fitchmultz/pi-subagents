@@ -1,7 +1,7 @@
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { Escalation, Launch, Waiting } from "./contracts.ts";
 import { plainText } from "./journal-tail.ts";
-import { Container, ScrollView, Text } from "./observe-layout.ts";
+import { Container, ScrollView, Text, truncateToWidth, visibleWidth } from "./observe-layout.ts";
 import {
   effectiveModel,
   effectiveProvider,
@@ -12,6 +12,7 @@ import {
   type ObserverTheme,
   type RunDetailsSnapshot,
 } from "./observe-model.ts";
+import { pauseLabel } from "./run-state.ts";
 
 export interface DetailsDrawerOptions {
   readonly theme: ObserverTheme;
@@ -101,13 +102,6 @@ function changedFilesPreview(files: readonly string[]): string {
   return files.length > limit ? `${head} (+${files.length - limit} more)` : head;
 }
 
-function formatSteerCount(steers: number | undefined): string {
-  if (steers === undefined) {
-    return "";
-  }
-  return ` (${steers} ${steers === 1 ? "steer" : "steers"})`;
-}
-
 function hasOverseerDetails(snapshot: RunDetailsSnapshot): boolean {
   return (
     snapshot.escalation !== undefined ||
@@ -130,6 +124,31 @@ function formatCheckpointLine(checkpoint: JudgeCheckpointSummary): string {
   const when = isoUtc(checkpoint.at);
   const timeSuffix = when !== undefined ? ` · ${when}` : "";
   return `- ${checkpoint.kind} [${checkpoint.verdict}] ${checkpoint.id}${timeSuffix}: ${plainText(checkpoint.summary, 256)}`;
+}
+
+class KeyValueLine {
+  private readonly label: string;
+  private readonly value: InstanceType<typeof Text>;
+  constructor(label: string, value: string) {
+    this.label = label;
+    this.value = new Text(value, 0, 0);
+  }
+  invalidate(): void {
+    this.value.invalidate();
+  }
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width));
+    const label = truncateToWidth(this.label, Math.max(1, safeWidth - 1), "…");
+    const labelWidth = Math.min(visibleWidth(label), Math.max(0, safeWidth - 1));
+    const valueWidth = Math.max(1, safeWidth - labelWidth);
+    const wrapped = this.value.render(valueWidth).map((line) => line.replace(/ +$/u, ""));
+    const lines = wrapped.length > 0 ? wrapped : [""];
+    const prefix = " ".repeat(labelWidth);
+    return lines.map((line, index) => {
+      const rendered = index === 0 ? `${label}${line}` : `${prefix}${line}`;
+      return rendered + " ".repeat(Math.max(0, safeWidth - visibleWidth(rendered)));
+    });
+  }
 }
 
 export class DetailsDrawer extends ScrollView {
@@ -189,7 +208,7 @@ export class DetailsDrawer extends ScrollView {
 
   private addKeyValue(label: string, value: string, color?: ThemeColor): void {
     const styledValue = color !== undefined ? this.theme.fg(color, value) : value;
-    this.addLine(`${this.theme.fg("muted", `${label}: `)}${styledValue}`);
+    this.body.addChild(new KeyValueLine(this.theme.fg("muted", `${label}: `), styledValue));
   }
 
   private addContextNotice(launch: Launch): void {
@@ -257,7 +276,7 @@ export class DetailsDrawer extends ScrollView {
   }
 
   private addEscalationDetails(escalation: Escalation): void {
-    const header = `Paused: ${escalation.kind} #${escalation.pauseNumber}${formatSteerCount(escalation.steers)} · checkpoint ${escalation.id}`;
+    const header = `Paused: ${pauseLabel(escalation)} · checkpoint ${escalation.id}`;
     this.addLine(this.theme.bold(this.theme.fg("warning", header)));
     this.addKeyValue("Summary", plainText(escalation.summary, 1024), "warning");
     if (escalation.changedFiles.length > 0) {

@@ -2660,8 +2660,14 @@ async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
   assert.doesNotMatch(shown(), /Following live/, "completed run never claims Following live");
   terminal.send("\x1b");
   await until(() => shown().includes("[/]"), "Esc clears active search filter", shown);
-  terminal.click(screen, "▾ Active");
-  await until(() => shown().includes("stop-run"), "reveal settled stop-run on All tab", shown);
+  terminal.send("g");
+  await until(() => shown().includes("◉ … worker-02"), "select active group row", shown);
+  terminal.send("\x1b[D");
+  await until(
+    () => shown().includes("▸ Active") && shown().includes("stop-run"),
+    "collapse Active group to reveal settled stop-run on All tab",
+    shown,
+  );
   terminal.click(screen, "stop-run");
   await until(
     () => shown().includes("STOP_TRANSCRIPT") && shown().includes("Cancelled · end of transcript"),
@@ -2670,7 +2676,11 @@ async function verifyTabsSearchAndSettled(fx: WorkbenchFixture): Promise<void> {
   );
   assert.doesNotMatch(shown(), /Following live/, "stopped run never claims Following live");
   terminal.click(screen, "▸ Active");
-  await until(() => shown().includes("▾ Active"), "restore Active group on All tab", shown);
+  await until(
+    () => shown().includes("worker-17"),
+    "restore Active group on All tab while keeping selected stop-run visible",
+    shown,
+  );
 }
 
 async function verifyDetailsEscThinkingAndMouse(fx: WorkbenchFixture): Promise<void> {

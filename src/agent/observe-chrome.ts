@@ -1,6 +1,7 @@
 import type { ThemeColor } from "@earendil-works/pi-coding-agent";
 import type { Component, Input } from "@earendil-works/pi-tui";
 import {
+  actionRow,
   actionText,
   HStack,
   packedHints,
@@ -14,6 +15,7 @@ import {
   formatCost,
   formatModelLabel,
   formatThinkingBadge,
+  displayStatusLabel,
   shortenCwd,
   statusGlyph,
   type ObserverFilter,
@@ -21,8 +23,6 @@ import {
   type ObserverTheme,
   type TabCounts,
 } from "./observe-model.ts";
-
-export type { ObserverRow };
 
 export type PaneFocus = "roster" | "inspector" | "details" | "search";
 export type LayoutMode = "split" | "zoom-roster" | "zoom-inspector";
@@ -107,11 +107,11 @@ export interface FooterHintsOptions {
   readonly drawerOpen: boolean;
   readonly hasQuery: boolean;
   readonly expandKey: string;
+  readonly thinkingKey?: string | undefined;
   readonly onAction: (action: FooterActionId) => void;
 }
 
 export interface WatchedSummaryBarOptions {
-  readonly width: number;
   readonly theme: ObserverTheme;
   readonly row: ObserverRow;
   readonly activity: string;
@@ -145,7 +145,7 @@ interface HintSpec {
 export function activityLabel(options: ActivityLabelOptions): string {
   const { row, client } = options;
   if (row?.live !== true) {
-    return row?.status ?? "checking";
+    return row === undefined ? "checking" : displayStatusLabel(row.status);
   }
   if (row.paused !== undefined) {
     return row.paused;
@@ -205,16 +205,83 @@ function formatReasoningSegment(row: ObserverRow, theme: ObserverTheme, now: num
   return badge !== undefined ? theme.fg(badge.color, badge.text) : "";
 }
 
-function formatTelemetrySegment(row: ObserverRow, theme: ObserverTheme): string {
-  const parts: string[] = [];
-  if (row.turns !== undefined && row.turns > 0) {
-    parts.push(`${row.turns}t`);
+interface MetadataSegment {
+  readonly text: string;
+  readonly width: number;
+  readonly truncatable: boolean;
+}
+
+function buildMetadataSegments(
+  row: ObserverRow,
+  theme: ObserverTheme,
+  now: number,
+  overrides: {
+    readonly provider: string | undefined;
+    readonly model: string | undefined;
+    readonly thinking: string | undefined;
+  },
+): readonly MetadataSegment[] {
+  const resolved = effectiveRow(row, overrides);
+  const segments: MetadataSegment[] = [];
+  const push = (text: string, truncatable = false): void => {
+    const width = visibleWidth(text);
+    if (width > 0) {
+      segments.push({ text, width, truncatable });
+    }
+  };
+  const model = formatModelLabel(resolved, { compact: false, forceProvider: true });
+  if (model.length > 0) {
+    push(theme.fg("muted", model), true);
   }
-  const cost = formatCost(row.costUsd);
+  push(formatReasoningSegment(resolved, theme, now));
+  if (resolved.readOnly === true) {
+    push(theme.fg("dim", "read-only"));
+  }
+  if (resolved.context === "fork") {
+    push(theme.fg("dim", "fork"));
+  }
+  if (resolved.turns !== undefined && resolved.turns > 0) {
+    push(theme.fg("muted", `${resolved.turns}t`));
+  }
+  const cost = formatCost(resolved.costUsd);
   if (cost.length > 0) {
-    parts.push(cost);
+    push(theme.fg("muted", cost));
   }
-  return parts.length > 0 ? theme.fg("muted", parts.join(" · ")) : "";
+  const cwd = shortenCwd(resolved.cwd);
+  if (cwd.length > 0) {
+    push(theme.fg("dim", cwd));
+  }
+  return segments;
+}
+
+class MetadataLine implements Component {
+  private readonly segments: readonly MetadataSegment[];
+  private readonly separator: string;
+  constructor(segments: readonly MetadataSegment[], separator: string) {
+    this.segments = segments;
+    this.separator = separator;
+  }
+  invalidate(): void {
+    // Derived from immutable metadata props.
+  }
+  render(width: number): readonly string[] {
+    const safeWidth = Math.max(1, Math.floor(width));
+    let line = "";
+    for (let count = this.segments.length; count > 0; count -= 1) {
+      const candidate = this.segments.slice(0, count).map((segment) => segment.text);
+      const joined = candidate.join(this.separator);
+      if (visibleWidth(joined) <= safeWidth) {
+        line = joined;
+        break;
+      }
+      const first = this.segments[0];
+      if (count === 1 && first?.truncatable === true) {
+        line = truncateToWidth(first.text, safeWidth, "…");
+        break;
+      }
+    }
+    return [line + " ".repeat(Math.max(0, safeWidth - visibleWidth(line)))];
+  }
 }
 
 function buildMetadataLine(
@@ -226,32 +293,11 @@ function buildMetadataLine(
     readonly model: string | undefined;
     readonly thinking: string | undefined;
   },
-): string {
-  const resolved = effectiveRow(row, overrides);
-  const parts: string[] = [];
-  const model = formatModelLabel(resolved, { compact: false, forceProvider: true });
-  if (model.length > 0) {
-    parts.push(theme.fg("muted", model));
-  }
-  const reasoning = formatReasoningSegment(resolved, theme, now);
-  if (reasoning.length > 0) {
-    parts.push(reasoning);
-  }
-  if (resolved.readOnly === true) {
-    parts.push(theme.fg("dim", "read-only"));
-  }
-  if (resolved.context === "fork") {
-    parts.push(theme.fg("dim", "fork"));
-  }
-  const telemetry = formatTelemetrySegment(resolved, theme);
-  if (telemetry.length > 0) {
-    parts.push(telemetry);
-  }
-  const cwd = shortenCwd(resolved.cwd);
-  if (cwd.length > 0) {
-    parts.push(theme.fg("dim", cwd));
-  }
-  return parts.join(theme.fg("dim", " · "));
+): Component {
+  return new MetadataLine(
+    buildMetadataSegments(row, theme, now, overrides),
+    theme.fg("dim", " · "),
+  );
 }
 
 function buildTabComponents(
@@ -432,7 +478,7 @@ export function buildInspectorHeader(options: InspectorHeaderOptions): Component
   });
   const header = new VStack();
   header.addChild(row1, { basis: 1 });
-  header.addChild(new TruncatedText(metaLine, 0, 0), { basis: 1 });
+  header.addChild(metaLine, { basis: 1 });
   return header;
 }
 
@@ -453,10 +499,18 @@ function buildPausedBanner(theme: ObserverTheme, row: ObserverRow): Component | 
 
 function buildErrorBanner(theme: ObserverTheme, row: ObserverRow): Component | undefined {
   if (row.error !== undefined && row.error.length > 0) {
-    return new TruncatedText(theme.fg("error", `${row.status}: ${row.error}`), 0, 0);
+    return new TruncatedText(
+      theme.fg("error", `${displayStatusLabel(row.status)}: ${row.error}`),
+      0,
+      0,
+    );
   }
   if (row.status === "unavailable") {
-    return new TruncatedText(theme.fg("error", "unavailable: metadata unavailable"), 0, 0);
+    return new TruncatedText(
+      theme.fg("error", `${displayStatusLabel(row.status)}: metadata unavailable`),
+      0,
+      0,
+    );
   }
   return undefined;
 }
@@ -481,23 +535,6 @@ export function buildStatusBanner(options: StatusBannerOptions): Component | und
   );
 }
 
-function settledWord(status: ObserverRow["status"]): string {
-  switch (status) {
-    case "completed":
-      return "Completed";
-    case "failed":
-      return "Failed";
-    case "stopped":
-      return "Cancelled";
-    case "interrupted":
-      return "Interrupted";
-    case "unavailable":
-      return "Unavailable";
-    case "running":
-      return "Running";
-  }
-}
-
 /** Truthful 1-row Follow / Terminal strip that never claims Following live on settled runs. */
 export function buildFollowStrip(options: FollowStripOptions): Component {
   const { theme, row, following, pending, onFollow } = options;
@@ -518,7 +555,7 @@ export function buildFollowStrip(options: FollowStripOptions): Component {
   }
   const glyph = statusGlyph(row);
   return new TruncatedText(
-    `${theme.fg(glyph.color, `${glyph.glyph} ${settledWord(row.status)}`)}${theme.fg("dim", " · end of transcript")}`,
+    `${theme.fg(glyph.color, `${glyph.glyph} ${displayStatusLabel(row.status)}`)}${theme.fg("dim", " · end of transcript")}`,
     0,
     0,
   );
@@ -647,9 +684,9 @@ function inspectorWideHints(options: FooterHintsOptions): readonly HintSpec[] {
       action: () => options.onAction("follow-live"),
     });
   }
-  if (options.live) {
+  if (options.live && options.thinkingKey !== undefined && options.thinkingKey.length > 0) {
     specs.push({
-      key: "ctrl+t",
+      key: options.thinkingKey,
       label: "thinking",
       priority: 3,
       action: () => options.onAction("toggle-thinking"),
@@ -768,14 +805,19 @@ export function buildWatchedSummaryBar(options: WatchedSummaryBarOptions): Compo
     shrink: 0,
   });
 
-  const metaLine = buildMetadataLine(row, theme, options.now, {
-    provider: options.provider,
-    model: options.model,
-    thinking: options.thinking,
-  });
   const bar = new VStack();
   bar.addChild(row1, { basis: 1 });
-  bar.addChild(actionText(metaLine, onOpenInspector), { basis: 1 });
+  bar.addChild(
+    actionRow(
+      buildMetadataLine(row, theme, options.now, {
+        provider: options.provider,
+        model: options.model,
+        thinking: options.thinking,
+      }),
+      { onClick: onOpenInspector },
+    ),
+    { basis: 1 },
+  );
   return bar;
 }
 
