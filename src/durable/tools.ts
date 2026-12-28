@@ -8,6 +8,7 @@ import {
   entryText,
   handle,
   NAME,
+  pageBytes,
   requireRun,
   type Documents,
   type Group,
@@ -252,37 +253,6 @@ async function delegate(
     );
   }, context);
 }
-function pageBytes(value: string, args: Control) {
-  const bytes = new TextEncoder().encode(value);
-  const start = args.offset ?? 0;
-  if (start > bytes.length || (args.endOffset !== undefined && args.endOffset <= start)) {
-    throw new Error("Invalid byte range");
-  }
-  const continuation = (index: number) => ((bytes[index] ?? 0) & 192) === 128;
-  if (continuation(start)) {
-    throw new Error("Use a UTF-8 character boundary for offset");
-  }
-  let end = Math.min(bytes.length, args.endOffset ?? bytes.length, start + (args.length ?? 16384));
-  while (end > start && continuation(end)) {
-    end--;
-  }
-  if (end === start && start !== bytes.length) {
-    // A length budget can be smaller than a single code point. Always advance
-    // one complete character, without crossing an explicit exclusive end.
-    do {
-      end++;
-    } while (continuation(end));
-    if (args.endOffset !== undefined && end > args.endOffset) {
-      throw new Error("endOffset must include at least one complete UTF-8 character");
-    }
-  }
-  return {
-    offset: start,
-    endOffset: end,
-    length: bytes.length,
-    text: new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(start, end)),
-  };
-}
 function delivered(result: SignalResult) {
   switch (result) {
     case "delivered":
@@ -459,6 +429,8 @@ async function restart(
     ),
   );
 }
+const DEFAULT_LIST_PAGE = 50;
+
 async function controls(
   engine: Engine,
   args: Control,
@@ -480,7 +452,16 @@ async function controls(
       const runs = Object.values(group.runs).filter(
         (run) => args.action === "list" || (!active(run) && !run.handled),
       );
-      return reply({ runs: runs.slice(args.offset ?? 0).map(snapshot) });
+      const offset = args.offset ?? 0;
+      const length = Math.min(200, Math.max(1, args.length ?? DEFAULT_LIST_PAGE));
+      const end = offset + length;
+      const nextOffset = end < runs.length ? end : undefined;
+      return reply({
+        runs: runs.slice(offset, end).map(snapshot),
+        offset,
+        total: runs.length,
+        ...(nextOffset === undefined ? {} : { nextOffset }),
+      });
     }
     const run = requireRun(group, args.runId);
     switch (args.action) {
@@ -698,7 +679,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
       ...main,
       name: plan.toolNames.agentRuns,
       description:
-        "List runs, inspect UTF-8 byte ranges, stop, or continue by runId. Include checkpointId to approve a review, and prompt to correct it. Mark settled runs handled.",
+        "Page list/unhandled by rows with offset/length (default 50, max 200). Inspect by runId with UTF-8 byte offset/endOffset/length. Stop or continue by runId. Include checkpointId to approve a review, and prompt to correct it. Mark settled runs handled.",
       parameters: runsSchema,
       execute: (args, api, context) => controls(engine, args, api, context),
     }),

@@ -4,6 +4,7 @@ import {
   isLatest,
   isPrimaryActive,
   NAME,
+  pageBytes,
   requireRun,
   type Documents,
   type Fence,
@@ -46,15 +47,7 @@ const completed = (result: Json = null) =>
   ({ status: "terminal", outcome: { status: "completed", result } }) as const;
 const aborted = { status: "terminal", outcome: { status: "aborted" } } as const;
 
-function notice(run: Run, status: Run["status"], text?: string): SubmissionDraft {
-  return {
-    type: "input",
-    content: `Subagent ${run.name} (run ${run.runId}) ${status}${text === undefined ? "" : `: ${text}`}`,
-    whenBusy: "followUp",
-    onAbort: "keep",
-    requestId: `${NAME}:report:${run.reporterId}`,
-  };
-}
+const MAX_NOTICE_BYTES = 32_768;
 
 function settlement(record: Submission): Pick<Run, "status" | "answerEntryId" | "reason"> {
   if (record.status === "done" && record.answer !== undefined) {
@@ -134,6 +127,7 @@ export function tasks(
   p: SubagentsDurablePrimitives,
   docs: Documents,
   { int, obj, opt, str }: SchemaPrimitives,
+  agentRuns: string,
 ): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const decision = p.defineSignal({
@@ -151,6 +145,22 @@ export function tasks(
     abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
   });
 
+  function notice(run: Run, status: Run["status"], text?: string): SubmissionDraft {
+    let preview = text;
+    if (status === "answered" && text !== undefined) {
+      const page = pageBytes(text, { length: MAX_NOTICE_BYTES });
+      if (page.endOffset < page.length) {
+        preview = `${page.text}\n[Truncated: bytes 0-${page.endOffset - 1} of ${page.length}; continue with ${agentRuns} inspect runId=${run.runId} offset=${page.endOffset}]`;
+      }
+    }
+    return {
+      type: "input",
+      content: `Subagent ${run.name} (run ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
+      whenBusy: "followUp",
+      onAbort: "keep",
+      requestId: `${NAME}:report:${run.reporterId}`,
+    };
+  }
   async function current(tx: Tx, runtime: TaskRuntime<ReporterState>, input: Report) {
     const group = await tx.doc(docs.group, runtime.conversationId);
     const run = requireRun(group, input.runId);

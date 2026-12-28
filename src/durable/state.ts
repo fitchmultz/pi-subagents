@@ -124,6 +124,40 @@ export function entryText(entry: Entry | undefined, conversationId: number): str
     ? message.content
     : assistantText({ content: message.content });
 }
+export function pageBytes(
+  value: string,
+  args: { offset?: number; endOffset?: number; length?: number },
+): { offset: number; endOffset: number; length: number; text: string } {
+  const bytes = new TextEncoder().encode(value);
+  const start = args.offset ?? 0;
+  if (start > bytes.length || (args.endOffset !== undefined && args.endOffset <= start)) {
+    throw new Error("Invalid byte range");
+  }
+  const continuation = (index: number) => ((bytes[index] ?? 0) & 192) === 128;
+  if (continuation(start)) {
+    throw new Error("Use a UTF-8 character boundary for offset");
+  }
+  let end = Math.min(bytes.length, args.endOffset ?? bytes.length, start + (args.length ?? 16_384));
+  while (end > start && continuation(end)) {
+    end--;
+  }
+  if (end === start && start !== bytes.length) {
+    // A length budget can be smaller than a single code point. Always advance
+    // one complete character, without crossing an explicit exclusive end.
+    do {
+      end++;
+    } while (continuation(end));
+    if (args.endOffset !== undefined && end > args.endOffset) {
+      throw new Error("endOffset must include at least one complete UTF-8 character");
+    }
+  }
+  return {
+    offset: start,
+    endOffset: end,
+    length: bytes.length,
+    text: new TextDecoder("utf-8", { ignoreBOM: true }).decode(bytes.subarray(start, end)),
+  };
+}
 export async function answerText(
   p: SubagentsDurablePrimitives,
   tx: Tx,

@@ -600,7 +600,7 @@ nodeTest(
     assert.equal(notice.requestId, `fitchmultz.subagents:report:${reporter}`);
     assert.equal(notice.whenBusy, "followUp");
     assert.equal(notice.onAbort, "keep");
-    assert.match(notice.content, /a🪴b/);
+    assert.equal(notice.content, "Subagent main (run 12) answered: a🪴b");
     const page = await h.runs("inspect", 12, { offset: 1, endOffset: 5 });
     assert.equal(page.text, "🪴");
     assert.equal(page.length, 6);
@@ -623,6 +623,68 @@ nodeTest(
     );
   },
 );
+
+nodeTest("completion previews stop at a UTF-8 boundary and inspect reads the rest", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "report", name: "writer" }, 7);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const prefix = `${"x".repeat(32_765)}é`;
+  const answer = `${prefix}🪴done`;
+  h.settle(numberValue(h.admissions[0]?.id), answer);
+  await h.step(reporter);
+  const notice = text(h.admissions.at(-1)?.draft.content);
+  const header = "Subagent writer (run 7) answered: ";
+  assert.equal(
+    notice,
+    `${header}${prefix}\n[Truncated: bytes 0-32766 of 32775; continue with agent_runs inspect runId=7 offset=32767]`,
+  );
+  const preview = notice.slice(header.length, notice.indexOf("\n"));
+  const rest = await h.runs("inspect", 7, { offset: 32_767 });
+  assert.equal(preview + text(rest.text), answer);
+});
+
+nodeTest("list and unhandled page matching runs without gaps or duplicates", async () => {
+  const h = memory();
+  const ids = Array.from({ length: 54 }, (_, index) => index + 1);
+  for (const id of ids) {
+    const run = await h.call("delegate", { task: "report" }, id);
+    if (id === 2) {
+      continue;
+    }
+    const reporter = numberValue(run.reporterId);
+    await h.step(reporter);
+    h.settle(numberValue(h.admissions.at(-1)?.id), "done");
+    await h.step(reporter);
+  }
+  await h.runs("handled", 1);
+  for (const action of ["list", "unhandled"]) {
+    const expected = action === "list" ? ids : ids.slice(2);
+    const first = await h.call("agent_runs", { action });
+    assert.equal(first.offset, 0);
+    assert.equal(first.total, expected.length);
+    assert.equal(first.nextOffset, 50);
+    assert.deepEqual(
+      records(first.runs).map((run) => run.runId),
+      expected.slice(0, 50),
+    );
+    const second = await h.call("agent_runs", { action, offset: first.nextOffset, length: 1 });
+    assert.equal(second.offset, 50);
+    assert.equal(second.nextOffset, 51);
+    assert.deepEqual(
+      records(second.runs).map((run) => run.runId),
+      expected.slice(50, 51),
+    );
+    const last = await h.call("agent_runs", { action, offset: second.nextOffset, length: 4 });
+    assert.equal(last.offset, 51);
+    assert.equal(last.total, expected.length);
+    assert.equal("nextOffset" in last, false);
+    assert.deepEqual(
+      records(last.runs).map((run) => run.runId),
+      expected.slice(51),
+    );
+  }
+});
 
 nodeTest(
   "continue queues before dispatch, steers while busy, and restarts before the reporter catches up",
