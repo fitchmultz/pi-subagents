@@ -161,6 +161,7 @@ nodeTest("the unit command starts long files first and reports failed assertions
   const root = project(t);
   for (const file of [
     "scripts/run-tests.mjs",
+    "scripts/run-tests-supervisor.mjs",
     "scripts/run-suite.mjs",
     "scripts/fork-host.mjs",
     "src/shared/post-exit-stdio-guard.ts",
