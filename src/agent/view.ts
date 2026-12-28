@@ -776,13 +776,13 @@ function inspectionHeader(
     ...waitingLines(details.waiting),
     receiptText(details),
     exitText(details),
-    details.lastWakeFailure
-      ? `Last wake failure at ${new Date(details.lastWakeFailure.at).toISOString()}: ${normalizeLine(details.lastWakeFailure.reason) ?? ""} Retained intercom messages may still arrive after a later wake.`
-      : "",
     guidance.length > 0 && `Guidance (latest 20):\n${guidance}`,
     guidance.length > 0 &&
       "Guidance states: pending = not yet admitted; accepted = native queue admission, not journal publication or model consumption; stale = rejected, no new work was started (retry the entire prompt as a continuation).",
     error !== undefined && error.length > 0 ? `Error: ${normalizeLine(error) ?? ""}` : "",
+    details.lastWakeFailure
+      ? `Last wake failure at ${new Date(details.lastWakeFailure.at).toISOString()}: ${normalizeLine(details.lastWakeFailure.reason) ?? ""} Retained intercom messages may still arrive after a later wake.`
+      : "",
   ]
     .filter(Boolean)
     .join("\n");
