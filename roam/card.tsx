@@ -20,7 +20,7 @@ import {
   useOpenConversation,
 } from "@earendil-works/pi-roam/v1/web/transcript";
 import type { ReactElement } from "react";
-import { description, failed, presentation, words } from "./card-words.ts";
+import { description, failed, presentation, refusalReason, words } from "./card-words.ts";
 import { Checkpoint, Report } from "./checkpoint-entry.ts";
 import { messages } from "./messages.ts";
 import styles from "./subagents.module.css";
@@ -139,13 +139,14 @@ function answer(call: ItemCall) {
   return answerText(call.details) ?? outputPreview(call.output ?? "");
 }
 
-function failureText(call: ToolCall | NestedCall) {
+function failureText(call: ToolCall | NestedCall, intercom: boolean) {
   const error = "error" in call ? call.error : undefined;
   const diagnostic =
     "diagnostics" in call
       ? call.diagnostics.find((item) => item.severity === "error")?.message
       : undefined;
   return (
+    (intercom ? refusalReason(call) : undefined) ??
     outputPreview(error ?? "") ??
     outputPreview(call.output ?? "") ??
     outputPreview(diagnostic ?? "")
@@ -154,12 +155,17 @@ function failureText(call: ToolCall | NestedCall) {
 
 function Detail({ call }: { call: ToolCall | NestedCall }) {
   const { t } = useMessages(messages);
+  const data = presentation(call);
+  if (data.action === "send" && data.status === "failed") {
+    const reason = failureText(call, data.intercom) ?? t("failedMessage", data.label ?? "");
+    return <div className={styles.error}>{reason}</div>;
+  }
   if (failed(call)) {
     const fallback = call.status === "interrupted" ? "interrupted" : "callFailed";
     const error =
-      presentation(call).status === "uncertain"
+      data.status === "uncertain"
         ? t("uncertain")
-        : (failureText(call) ?? t(fallback));
+        : (failureText(call, data.intercom) ?? t(fallback));
     return <div className={styles.error}>{error}</div>;
   }
   if (call.status === "running" || call.status === "pending") {

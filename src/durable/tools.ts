@@ -2,17 +2,20 @@ import type { Static } from "@earendil-works/pi-schema";
 import { humanLabel, type SubagentsCompositionPlan } from "./peer-contract.ts";
 import {
   active,
+  agentSettings,
   isLatest,
   isPrimaryActive,
   answerText,
   entryText,
   handle,
   NAME,
+  modelRef,
   pageBytes,
   requireRun,
   type Documents,
   type Group,
   type Member,
+  type Placement,
   type Run,
 } from "./state.ts";
 import { background, startRun, type Tasks } from "./tasks.ts";
@@ -73,7 +76,7 @@ function toolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrimitive
 }
 type Schemas = ReturnType<typeof toolSchemas>;
 type Delegate = Static<Schemas["delegateSchema"]>;
-type Control = Static<Schemas["runsSchema"]>;
+type Control = Static<Schemas["runsSchema"]> & { placement?: Placement };
 type Intercom = Static<Schemas["intercomSchema"]>;
 type Engine = {
   p: SubagentsDurablePrimitives;
@@ -82,7 +85,6 @@ type Engine = {
   plan: SubagentsCompositionPlan;
   options: SubagentsDurableOptions;
 };
-export const edits = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
 export function mainOnly(
   plan: SubagentsCompositionPlan,
   options: SubagentsDurableOptions,
@@ -151,6 +153,10 @@ function creation(group: Group, run: Run, args: Delegate | Control | Intercom, r
     ...(predecessor === undefined ? {} : { predecessor }),
   };
   if ("action" in args) {
+    // The receipt describes the request. The member still uses its old settings until placement.
+    if (args.action === "continue" && args.placement !== undefined) {
+      return remember(group, runId, args.action, { ...value, readOnly: args.readOnly ?? readOnly });
+    }
     return operation(group, args.action, value);
   }
   return reply(value, {
@@ -194,12 +200,41 @@ function baseline(agent: Agent, engine: Engine) {
     modelTools: agent.tools.map((tool) => tool.name).filter((name) => tools.has(name)),
   };
 }
-function modelRef(model: string) {
-  const split = model.indexOf("/");
-  if (split <= 0 || split === model.length - 1) {
-    throw new Error("Expected model provider/modelId");
+async function preparePlacement(
+  engine: Engine,
+  args: Delegate | Control,
+  api: ToolExecutionApi,
+  context: DurableContext,
+): Promise<ToolExecutionResult | { placement?: Placement }> {
+  const { hostLocation, moveLocation } = engine.options;
+  const { cwd, model, readOnly, thinking } = args;
+  if (
+    cwd === undefined ||
+    engine.plan.locationPolicy !== "host-adapter" ||
+    moveLocation !== undefined ||
+    hostLocation === undefined
+  ) {
+    return {};
   }
-  return { provider: model.slice(0, split), modelId: model.slice(split + 1) };
+  const group = await api.snapshot(engine.docs.group, api.conversationId, context);
+  const prior = group === undefined ? undefined : replay(group, api.taskId, args);
+  if (prior !== undefined) {
+    return prior;
+  }
+  if (model !== undefined) {
+    modelRef(model);
+  }
+  const target = await hostLocation.prepare(
+    { parentConversationId: api.conversationId, cwd },
+    context,
+  );
+  const fresh = !("action" in args);
+  const settings = {
+    ...(readOnly === undefined ? {} : { readOnly }),
+    ...(model === undefined ? {} : { model }),
+    ...(thinking === undefined ? {} : { thinking }),
+  };
+  return { placement: { target, fresh, ...(fresh ? {} : { settings }) } };
 }
 async function configure(
   engine: Engine,
@@ -209,37 +244,23 @@ async function configure(
   args: Delegate | Control,
   parent?: Agent,
 ) {
-  const allowed = (name: string) => !member.readOnly || !edits.has(name);
   const change: AgentChange = {
-    tools: member.tools.filter(allowed).map((name) => ({ name })),
-    modelTools: member.modelTools.filter(allowed).map((name) => ({ name })),
+    ...(parent === undefined
+      ? {}
+      : { extensions: parent.extensions, thinkingLevel: parent.thinkingLevel }),
+    ...(parent?.model === undefined ? {} : { model: parent.model }),
+    ...agentSettings(member, args),
   };
-  if (parent !== undefined) {
-    change.extensions = parent.extensions;
-    change.thinkingLevel = parent.thinkingLevel;
-    if (parent.model !== undefined) {
-      change.model = parent.model;
-    }
-  }
-  if (args.model !== undefined) {
-    change.model = modelRef(args.model);
-  }
-  if (args.thinking !== undefined) {
-    change.thinkingLevel = args.thinking;
-  }
   if (engine.plan.locationPolicy === "agent-cwd") {
     const cwd = args.cwd ?? parent?.cwd;
     if (cwd !== undefined) {
       change.cwd = cwd;
     }
   } else if (args.cwd !== undefined) {
-    if (
-      engine.plan.locationPolicy !== "host-adapter" ||
-      engine.options.moveLocation === undefined
-    ) {
+    if (engine.plan.locationPolicy !== "host-adapter") {
       throw new Error("This host inherits its location. Omit cwd.");
     }
-    await engine.options.moveLocation(tx, conversationId, args.cwd);
+    await engine.options.moveLocation?.(tx, conversationId, args.cwd);
   }
   await engine.p.configure(tx, conversationId, change);
 }
@@ -265,6 +286,10 @@ async function delegate(
   api: ToolExecutionApi,
   context: DurableContext,
 ) {
+  const prepared = await preparePlacement(engine, args, api, context);
+  if ("output" in prepared) {
+    return prepared;
+  }
   const agent = await api.agent(context);
   return api.commit(async (tx) => {
     const group = await mainGroup(tx, engine.docs, api.conversationId);
@@ -298,6 +323,7 @@ async function delegate(
         anchorId,
         prompt: args.task,
         message: false,
+        ...prepared,
       }),
       args,
     );
@@ -356,6 +382,13 @@ async function decide(
     status: args.prompt === undefined ? "approved" : "corrected",
   });
 }
+function requirePlacement(engine: Engine, group: Group, run: Run, args?: Control) {
+  if (group.children[run.conversationId]?.placementIncomplete === true && args?.cwd === undefined) {
+    throw new Error(
+      `Child placement was interrupted. Use ${engine.plan.toolNames.agentRuns} continue with cwd before sending messages or resuming.`,
+    );
+  }
+}
 // Submission settlement and the reporter's notice are separate commits. Decide
 // whether to wake, queue, or steer on the same transaction line as the input.
 async function routeChild(
@@ -367,6 +400,7 @@ async function routeChild(
   content: string,
   args?: Control,
 ) {
+  requirePlacement(engine, group, run, args);
   const queue = group.pendingMessages[run.runId];
   // Inbox items take precedence over Durable's onYield continuation.
   const draining =
@@ -460,12 +494,11 @@ async function restart(
 ) {
   const { conversationId, anchorId } = run;
   const member = (await tx.doc(engine.docs.member, conversationId)).child;
-  if (member?.latestRunId !== run.runId) {
+  if (member?.latestRunId !== run.runId || !isLatest(group, run)) {
     throw new Error("Stale child run");
   }
   member.latestRunId = taskId;
-  if (args !== undefined) {
-    member.readOnly = args.readOnly ?? member.readOnly;
+  if (args !== undefined && args.placement === undefined) {
     await configure(engine, tx, conversationId, member, args);
   }
   return creation(
@@ -475,7 +508,13 @@ async function restart(
       tx,
       group,
       member,
-      { conversationId, anchorId, prompt, message: args === undefined },
+      {
+        conversationId,
+        anchorId,
+        prompt,
+        message: args === undefined,
+        ...(args?.placement === undefined ? {} : { placement: args.placement }),
+      },
       run,
     ),
     args ?? { action: "send" },
@@ -489,6 +528,11 @@ async function controls(
   api: ToolExecutionApi,
   context: DurableContext,
 ) {
+  const prepared =
+    args.action === "continue" ? await preparePlacement(engine, args, api, context) : {};
+  if ("output" in prepared) {
+    return prepared;
+  }
   const prior =
     args.action === "continue" && args.runId !== undefined
       ? (await api.snapshot(engine.docs.group, api.conversationId, context))?.runs[args.runId]
@@ -549,7 +593,7 @@ async function controls(
         if (child?.id !== run.conversationId) {
           throw new Error("Unknown child");
         }
-        return resume(engine, tx, group, run, api.taskId, args, child);
+        return resume(engine, tx, group, run, api.taskId, { ...args, ...prepared }, child);
     }
   }, context);
 }
@@ -621,30 +665,37 @@ async function last(engine: Engine, tx: Tx, group: Group, conversationId: number
   } while (cursor !== undefined);
   throw new Error("No assistant reply yet");
 }
+function transport({ hostAdapters, externalTransport }: SubagentsDurableOptions) {
+  return hostAdapters?.()?.externalTransport ?? externalTransport;
+}
 async function external(
   engine: Engine,
   args: Intercom,
   api: ToolExecutionApi,
   context: DurableContext,
 ) {
-  const adapter = engine.options.externalTransport;
-  if (
-    adapter === undefined ||
-    args.action !== "send" ||
-    typeof args.to !== "string" ||
-    args.message === undefined
-  ) {
+  if (args.action !== "send" || typeof args.to !== "string" || args.message === undefined) {
     throw new Error("External send requires a transport, recipient, and message");
   }
   const receipt = await api.memo("external.receipt", context);
   const targetLabel = humanLabel(args.to);
   const details = {
     action: "send",
-    status: "sent",
     ...(targetLabel === undefined ? {} : { targetLabel }),
   };
+  function received(value: Json) {
+    if (typeof value === "object" && value !== null && !Array.isArray(value)) {
+      if (value.accepted === false) {
+        return { ...reply(value, { ...details, status: "failed" }), isError: true };
+      }
+      if (value.accepted === true && value.delivered === false && value.queued === true) {
+        return reply(value, { ...details, status: "queued" });
+      }
+    }
+    return reply(value, { ...details, status: "sent" });
+  }
   if (receipt !== undefined) {
-    return reply(receipt, details);
+    return received(receipt);
   }
   if ((await api.memo("external.intent", context)) !== undefined) {
     return {
@@ -655,6 +706,10 @@ async function external(
       isError: true,
     };
   }
+  const adapter = transport(engine.options);
+  if (adapter === undefined) {
+    throw new Error("External send requires a transport, recipient, and message");
+  }
   const intent = {
     operationId: api.taskId,
     conversationId: api.conversationId,
@@ -663,7 +718,7 @@ async function external(
   };
   await api.memo("external.intent", intent, context);
   const result = await adapter.send(intent, context);
-  return reply(await api.memo("external.receipt", result, context), details);
+  return received(await api.memo("external.receipt", result, context));
 }
 async function intercom(
   engine: Engine,
@@ -706,7 +761,7 @@ async function intercom(
           {
             conversationId: api.conversationId,
             parentId,
-            externalTransport: engine.plan.externalTransport,
+            externalTransport: transport(engine.options) !== undefined,
           },
           { action: args.action, status: "connected" },
         );

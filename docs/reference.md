@@ -1083,7 +1083,8 @@ The `./durable` subpath export provides a Durable-native engine for `@earendil-w
   - Signals: `fitchmultz.subagents.stop` and `fitchmultz.subagents.decision`.
   - Hooks and prompt section: `ToolTask` (`beforeTool` blocks main-only tools and read-only edits or `notes` writes), `GenerationTask` (optional `options.review` on `onYield` and `options.reviewAfterTools` on `afterTools` that spawn checkpoint pauses), and the `fitchmultz_subagents` prompt section.
   - **Overseer:** Durable and Roam pause a child for review after three consecutive turns with tool errors by default; set `toolErrorStreak` to a positive integer to change the threshold or `false` to use only the optional `review` and `reviewAfterTools` judges.
-- **`locationPolicy`:** controls how child working directories are handled. `"agent-cwd"` (default on standalone Durable) passes `cwd` through `configure`. `"inherit-only"` (default on Roam) inherits the host location and rejects explicit `cwd` arguments. `"host-adapter"` delegates explicit `cwd` moves to `options.moveLocation(tx, conversationId, cwd)`, which is required whenever `"host-adapter"` is selected.
+- **`locationPolicy`:** `"agent-cwd"` (default on standalone Durable) passes `cwd` through `configure`. `"inherit-only"` rejects explicit `cwd` arguments. `"host-adapter"` requires either `options.moveLocation(tx, conversationId, cwd)` or `options.hostLocation`. The transactional callback takes precedence. Otherwise `prepare` resolves the target before the transaction, and the reporter calls `apply` before admitting any input or applying continuation settings. A worker restart can repeat `apply` with the same target.
+- **Live adapters:** `options.hostAdapters()` supplies the current `externalTransport`, `review`, `reviewAfterTools`, and `toolErrorStreak`. Omitted values fall back to the corresponding static options. A refused external send is a tool error; an accepted but queued message is reported as queued.
 - **External transport memoization:** passing `options.externalTransport` enables `intercom({ action: "send", external: true, to, message })`. Before calling `adapter.send(...)`, the tool writes `external.intent` with `api.memo`, then stores the returned value under `external.receipt`. On replay, a saved `external.receipt` returns immediately without re-sending; an `external.intent` without a receipt returns an error result (`{ status: "uncertain", operationId }`) instead of risking duplicate delivery.
 
 ### Pi Roam plugin (`fitchmultz.subagents`)
@@ -1092,7 +1093,8 @@ The package ships a Chord plugin under `roam/` (`package.json` declares `"chord"
 
 - **Tools:** registered under the `fitchmultz__subagents__tools` namespace as `fitchmultz__subagents__tools__delegate` (main-scoped), `fitchmultz__subagents__tools__agent_runs` (main-scoped), and `fitchmultz__subagents__tools__intercom`.
 - **Coexistence:** the distinct plugin name, non-reserved namespace, and prefixed tool names avoid collisions with Roam's built-in `pi.subagents` and `pi.agent-to-agent` plugins so both can stay enabled.
-- **Location policy:** inherits `"inherit-only"` from the Roam composition plan. Children inherit the session location, and callers omit `cwd` when starting or continuing a run.
+- **Location policy:** omit `cwd` to inherit the session location for a new child or keep a child's current location on continuation. Hosts with worker `moveLocation` accept absolute paths and paths relative to the parent's folder on the same machine. Roam workers do not expand `~`. Official Roam 1.12.0 requires omitting `cwd`.
+- **Optional bridge:** `fitchmultz.subagents.bridge` supplies external Intercom transport and Overseer reviews when available. Local messaging and the default tool-error threshold work without the bridge. `intercom({ action: "status" })` reports current transport availability.
 
 ### Tool-only host capability handshake
 

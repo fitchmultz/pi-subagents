@@ -1,7 +1,7 @@
 import type { SubagentsCompositionPlan } from "./peer-contract.ts";
-import { assistantText, isPrimaryActive, type Documents } from "./state.ts";
+import { assistantText, edits, isPrimaryActive, type Documents } from "./state.ts";
 import type { Tasks } from "./tasks.ts";
-import { edits, mainOnly } from "./tools.ts";
+import { mainOnly } from "./tools.ts";
 import type {
   Cursor,
   DurableExtension,
@@ -129,9 +129,26 @@ export function hooks(
       lastErrorCheckpointEntryId: run.lastErrorCheckpointEntryId,
     };
   }
-  const { review, reviewAfterTools, toolErrorStreak = 3 } = options;
-  if (review !== undefined) {
+  const { hostAdapters, toolErrorStreak: fallback = 3 } = options;
+  function toolReview() {
+    const live = hostAdapters?.();
+    const reviewAfterTools = live?.reviewAfterTools ?? options.reviewAfterTools;
+    const threshold = live?.toolErrorStreak;
+    const toolErrorStreak =
+      threshold === false ||
+      (threshold !== undefined && Number.isInteger(threshold) && threshold > 0)
+        ? threshold
+        : fallback;
+    return toolErrorStreak === false && reviewAfterTools === undefined
+      ? undefined
+      : { reviewAfterTools, toolErrorStreak };
+  }
+  if (hostAdapters !== undefined || options.review !== undefined) {
     handlers.onYield = async (answer, api, context) => {
+      const review = hostAdapters?.()?.review ?? options.review;
+      if (review === undefined) {
+        return;
+      }
       const child = await reviewTarget(api, context);
       if (child === undefined) {
         return;
@@ -163,8 +180,13 @@ export function hooks(
       };
     };
   }
-  if (reviewAfterTools !== undefined || toolErrorStreak !== false) {
+  if (hostAdapters !== undefined || options.reviewAfterTools !== undefined || fallback !== false) {
     handlers.afterTools = async (assistant, results, api, context) => {
+      const current = toolReview();
+      if (current === undefined) {
+        return;
+      }
+      const { reviewAfterTools, toolErrorStreak } = current;
       const child = await reviewTarget(api, context);
       if (child === undefined) {
         return;

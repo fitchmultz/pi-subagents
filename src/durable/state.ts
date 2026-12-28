@@ -1,16 +1,49 @@
 import type {
+  AgentChange,
   Doc,
   ConversationHandle,
   Assistant,
   DurableContext,
   Entry,
   Invocation,
+  Json,
   LiveRun,
   SubagentsDurablePrimitives,
+  ThinkingLevel,
   Tx,
 } from "./types.ts";
 
 export const NAME = "fitchmultz.subagents";
+export const edits = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
+type Settings = {
+  readonly readOnly?: boolean;
+  readonly model?: string;
+  readonly thinking?: ThinkingLevel;
+};
+export type Placement = {
+  readonly target: Json;
+  readonly fresh: boolean;
+  readonly settings?: Settings;
+};
+
+export function modelRef(model: string): NonNullable<AgentChange["model"]> {
+  const split = model.indexOf("/");
+  if (split <= 0 || split === model.length - 1) {
+    throw new Error("Expected model provider/modelId");
+  }
+  return { provider: model.slice(0, split), modelId: model.slice(split + 1) };
+}
+
+export function agentSettings(member: Member, settings: Settings): AgentChange {
+  member.readOnly = settings.readOnly ?? member.readOnly;
+  const allowed = (name: string) => !member.readOnly || !edits.has(name);
+  return {
+    tools: member.tools.filter(allowed).map((name) => ({ name })),
+    modelTools: member.modelTools.filter(allowed).map((name) => ({ name })),
+    ...(settings.model === undefined ? {} : { model: modelRef(settings.model) }),
+    ...(settings.thinking === undefined ? {} : { thinkingLevel: settings.thinking }),
+  };
+}
 export type Fence = { checkpointId: number; runId: number; key: string };
 export type Run = {
   runId: number;
@@ -48,7 +81,7 @@ export type PendingMessage = {
 };
 export type Group = {
   runs: Record<string, Run>;
-  children: Record<string, { name: string; latestRunId: number }>;
+  children: Record<string, { name: string; latestRunId: number; placementIncomplete?: true }>;
   claims: Record<string, string>;
   pendingMessages: Record<string, PendingMessage[]>;
   receipts: Record<string, Record<string, string | number | boolean>>;

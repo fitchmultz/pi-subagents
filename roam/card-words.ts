@@ -138,6 +138,9 @@ export function words(call: ItemCall, running = false): Label {
   const { action, label, status, intercom, clearing } = data;
   const name = label ?? "";
   const verb = () => {
+    if (action === "send" && status === "failed") {
+      return messages.message("failedMessage", name);
+    }
     if (!live && action === "send" && status === "queued") {
       return messages.message("queuedMessage", name);
     }
@@ -168,6 +171,28 @@ export function words(call: ItemCall, running = false): Label {
 
 export function failed(call: ItemCall): boolean {
   return call.status === "error" || call.status === "interrupted" || call.error !== undefined;
+}
+
+export function refusalReason(call: ItemCall): string | undefined {
+  function reason(value: unknown) {
+    if (typeof value === "object" && value !== null && "reason" in value) {
+      const text = string(value.reason)?.trim();
+      return text === "" ? undefined : text?.toWellFormed();
+    }
+    return;
+  }
+  function receipt(output: string | undefined) {
+    if (output?.trimStart().startsWith("{") !== true) {
+      return;
+    }
+    try {
+      return reason(JSON.parse(output));
+    } catch {
+      // A cut receipt isn't a message to show in the card.
+      return;
+    }
+  }
+  return reason(call.details) ?? receipt(call.output) ?? receipt(call.error);
 }
 
 export function description(call: ItemCall): MessageData | "" | undefined {

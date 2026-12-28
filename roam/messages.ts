@@ -98,6 +98,7 @@ export const messages = subagentsPlugin.messages({
       `${live ? "Marking" : "Marked"} ${name !== "" ? `${name}’s run` : "a run"} as handled`,
     listPeers: (live: boolean) => (live ? "Listing peers" : "Listed peers"),
     queuedMessage: (name: string) => `Queued message for ${name !== "" ? name : "a peer"}`,
+    failedMessage: (name: string) => `Could not message ${name !== "" ? name : "a peer"}`,
     send: (name: string, live: boolean) =>
       `${live ? "Messaging" : "Messaged"} ${name !== "" ? name : "a peer"}`,
     last: (name: string, live: boolean) =>

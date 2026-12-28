@@ -1,4 +1,5 @@
 import {
+  agentSettings,
   answerText,
   handle,
   isLatest,
@@ -10,12 +11,14 @@ import {
   type Fence,
   type Member,
   type PendingMessage,
+  type Placement,
   type Group,
   type Run,
 } from "./state.ts";
 import type {
   Json,
   ConversationHandle,
+  DurableContext,
   Task,
   SchemaPrimitives,
   SignalToken,
@@ -29,9 +32,17 @@ import type {
   Tx,
 } from "./types.ts";
 
-type Report = { runId: number; conversationId: number; prompt: string; message: boolean };
+type Report = {
+  runId: number;
+  conversationId: number;
+  prompt: string;
+  message: boolean;
+  placement?: Placement;
+};
 type BeforeSubmission = { submissionId: number; key: string };
+type MoveCheckpoint = { phase: "move"; attempted?: true };
 type ReporterState =
+  | MoveCheckpoint
   | { phase: "dispatch"; before?: BeforeSubmission }
   | { phase: "drainBefore"; abortedNotified: true }
   | { phase: "flush"; submissionId: number; flushed?: number }
@@ -83,14 +94,15 @@ export async function startRun(
   tx: Tx,
   group: Group,
   member: Member,
-  input: { conversationId: number; anchorId: number; prompt: string; message: boolean },
+  input: Omit<Report, "runId"> & { anchorId: number },
   predecessor?: Run,
 ): Promise<Run> {
   const runId = member.latestRunId;
-  const { conversationId, anchorId, prompt, message } = input;
+  const { anchorId, ...report } = input;
+  const { conversationId, message } = report;
   const reporterId = await tx.createTask(
     reporter,
-    { runId, conversationId, prompt, message },
+    { runId, ...report },
     background(member.parentId),
   );
   const run: Run = {
@@ -121,7 +133,12 @@ export async function startRun(
     }
   }
   group.runs[runId] = run;
-  group.children[conversationId] = { latestRunId: runId, name: member.name };
+  // Starting a retry must not lift a placement fence before its move commits.
+  group.children[conversationId] = {
+    ...group.children[conversationId],
+    latestRunId: runId,
+    name: member.name,
+  };
   return run;
 }
 
@@ -131,6 +148,7 @@ export function tasks(
   { int, obj, opt, str }: SchemaPrimitives,
   agentRuns: string,
   inputDraft: SubagentsDurableOptions["inputDraft"],
+  hostLocation: SubagentsDurableOptions["hostLocation"],
 ): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const decision = p.defineSignal({
@@ -152,7 +170,7 @@ export function tasks(
     run: Run,
     status: Run["status"],
     text?: string,
-    record?: Submission,
+    record?: { reason: string; detail?: Json },
   ): SubmissionDraft {
     let preview = text;
     let body = "";
@@ -173,7 +191,7 @@ export function tasks(
       outcome,
       text: `Subagent ${run.name} (runId ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
       body,
-      ...(outcome === "failed" && record?.status === "unanswered"
+      ...(outcome === "failed" && record !== undefined
         ? {
             failure: {
               reason: record.reason,
@@ -273,11 +291,146 @@ export function tasks(
     await handoff(tx, group, run, kept);
     return completed({ status: "aborted" });
   }
+  async function place(
+    input: Report,
+    placement: Placement,
+    runtime: TaskRuntime<ReporterState>,
+    context: DurableContext,
+  ) {
+    const group = await runtime.snapshot(docs.group, runtime.conversationId, context);
+    const run = group?.runs[input.runId];
+    if (
+      group === undefined ||
+      run?.status !== "pending" ||
+      !isLatest(group, run) ||
+      run.reporterId !== runtime.taskId ||
+      run.conversationId !== input.conversationId
+    ) {
+      return { status: "skipped" } as const;
+    }
+    try {
+      if (hostLocation === undefined) {
+        throw new Error("This host inherits its location. Omit cwd.");
+      }
+      await hostLocation.apply(
+        { conversationId: input.conversationId, target: placement.target },
+        context,
+      );
+      return { status: "placed" } as const;
+    } catch (error) {
+      if (context.abortSignal?.aborted === true) {
+        throw error;
+      }
+      return {
+        status: "failed",
+        detail: error instanceof Error ? error.message : String(error),
+      } as const;
+    }
+  }
+  function interruptedPlacement(
+    group: Group,
+    run: Run,
+    placement: Placement,
+    status: Awaited<ReturnType<typeof place>>["status"] | "unknown",
+  ) {
+    const entry = group.children[run.conversationId];
+    if (entry?.latestRunId !== run.runId) {
+      return;
+    }
+    if (placement.fresh) {
+      // An unplaced new child must never wake at the inherited location.
+      if (status !== "placed") {
+        delete group.children[run.conversationId];
+        delete group.pendingMessages[run.runId];
+      }
+    } else if (status === "placed" || status === "unknown") {
+      // The host may have moved the child without the new permissions taking effect.
+      entry.placementIncomplete = true;
+    }
+  }
+  async function stopMove(tx: Tx, group: Group, run: Run, parent: ConversationHandle) {
+    const kept = pending(group, run.runId).filter((message) => message.keep);
+    if (kept.length > 0) {
+      group.pendingMessages[run.runId] = kept;
+    } else {
+      delete group.pendingMessages[run.runId];
+    }
+    run.status = "aborted";
+    await parent.admit(tx, notice(run, run.status));
+    return completed({ status: run.status });
+  }
   const reporter: Tasks["reporter"] = p.defineTask<Report, ReporterState>({
     name: `${NAME}.reporter`,
     version: 1,
-    initial: () => ({ phase: "dispatch" }),
+    initial: ({ placement }) =>
+      placement === undefined ? { phase: "dispatch" } : { phase: "move" },
     phases: {
+      move: async ({ input, state }, runtime, context) => {
+        const { placement, conversationId } = input;
+        if (placement === undefined) {
+          throw new Error("Missing child placement");
+        }
+        const priorAttempt = state.checkpoint.attempted === true;
+        const parent = await handle(runtime, runtime.conversationId, context);
+        if (!priorAttempt) {
+          // The host can commit its move before Durable records the outcome. Persist
+          // intent first so a skipped or failed replay cannot erase that uncertainty.
+          const intent: MoveCheckpoint = { phase: "move" };
+          await runtime.commit(async (tx): Promise<Next<ReporterState>> => {
+            const { group, run } = await current(tx, runtime, input);
+            if (!isLatest(group, run) || (run.status !== "pending" && run.status !== "stopping")) {
+              return aborted;
+            }
+            if (run.status === "stopping") {
+              interruptedPlacement(group, run, placement, "skipped");
+              return stopMove(tx, group, run, parent);
+            }
+            intent.attempted = true;
+            return { status: "running", checkpoint: intent };
+          }, context);
+          if (intent.attempted !== true) {
+            return;
+          }
+        }
+        const result = await place(input, placement, runtime, context);
+        return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
+          const { group, run } = await current(tx, runtime, input);
+          const entry = group.children[conversationId];
+          if (
+            entry === undefined ||
+            !isLatest(group, run) ||
+            (run.status !== "pending" && run.status !== "stopping")
+          ) {
+            return aborted;
+          }
+          if (result.status !== "placed" || run.status === "stopping") {
+            const status = priorAttempt && result.status !== "placed" ? "unknown" : result.status;
+            interruptedPlacement(group, run, placement, status);
+            if (run.status === "stopping" || result.status === "skipped") {
+              return stopMove(tx, group, run, parent);
+            }
+            if (result.status === "failed") {
+              run.status = "failed";
+              run.reason = result.detail;
+              await parent.admit(
+                tx,
+                notice(run, run.status, result.detail, { reason: "failed", detail: result.detail }),
+              );
+            }
+            return completed({ status: run.status });
+          }
+          if (placement.settings !== undefined) {
+            const member = (await tx.doc(docs.member, conversationId)).child;
+            if (member?.latestRunId !== run.runId) {
+              throw new Error("Stale child run");
+            }
+            await p.configure(tx, conversationId, agentSettings(member, placement.settings));
+            run.readOnly = member.readOnly;
+          }
+          delete entry.placementIncomplete;
+          return { status: "running", checkpoint: { phase: "dispatch" } };
+        }, context);
+      },
       dispatch: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
         const parent = await handle(runtime, runtime.conversationId, context);
@@ -408,7 +561,10 @@ export function tasks(
             result.answerEntryId === undefined
               ? result.reason
               : await answerText(p, tx, run.conversationId, result.answerEntryId);
-          await parent.admit(tx, notice(run, result.status, text, record));
+          await parent.admit(
+            tx,
+            notice(run, result.status, text, record.status === "unanswered" ? record : undefined),
+          );
           const remaining = pending(group, input.runId);
           if (remaining.length > 0) {
             await handoff(
@@ -426,7 +582,15 @@ export function tasks(
     },
     abort: ({ input, state }, runtime, context) =>
       runtime.commit(async (tx) => {
-        const { run } = await current(tx, runtime, input);
+        const { group, run } = await current(tx, runtime, input);
+        if (state.checkpoint.phase === "move" && input.placement !== undefined) {
+          interruptedPlacement(
+            group,
+            run,
+            input.placement,
+            state.checkpoint.attempted === true ? "unknown" : "skipped",
+          );
+        }
         if (state.checkpoint.phase === "drainBefore") {
           delete run.drainingBefore;
           return aborted;

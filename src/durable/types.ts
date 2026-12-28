@@ -12,7 +12,7 @@ export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
 
 // Only the common 1.12 surface used by the engine. The host owns the opaque context,
 // branded numeric IDs, task definitions, and (importantly) the signal token registry.
-export type DurableContext = object;
+export type DurableContext = { readonly abortSignal?: AbortSignal | undefined };
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
 export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ToolNamespace = { name: string; description: string; instructions?: string };
@@ -52,7 +52,11 @@ type InputFields = {
     | string
     | readonly (
         | { type: "text"; text: string }
-        | { type: "image"; data: string; mimeType: string }
+        | { type: "image" | "audio"; data: string; mimeType: string }
+        | ({ type: "video" | "document"; mimeType: string } & (
+            | { data: string }
+            | { source: object }
+          ))
       )[];
   entry?: { kind: string; data?: Json };
 };
@@ -305,19 +309,34 @@ export type ExternalTransport = {
     context: DurableContext,
   ) => Promise<Json>;
 };
-export type SubagentsDurableOptions = Partial<
-  Pick<
-    SubagentsPeerCapabilities,
-    "toolNames" | "namespace" | "direct" | "mainToolScope" | "locationPolicy"
-  >
-> & {
-  host?: "durable" | "roam";
-  inputDraft?: (notice: InputNotice) => InputFields;
-  mainOnlyTools?: readonly string[];
-  moveLocation?: (tx: Tx, conversationId: number, cwd: string) => void | Promise<void>;
+export type HostLocationAdapter = {
+  readonly prepare: (
+    input: { readonly parentConversationId: number; readonly cwd: string },
+    context: DurableContext,
+  ) => Promise<Json>;
+  readonly apply: (
+    input: { readonly conversationId: number; readonly target: Json },
+    context: DurableContext,
+  ) => Promise<void>;
+};
+export type SubagentsHostAdapters = {
   externalTransport?: ExternalTransport;
   review?: Review;
   reviewAfterTools?: Review;
   /** Pause after this many consecutive tool-error turns (default 3), or false to disable. */
   toolErrorStreak?: number | false;
 };
+export type SubagentsDurableOptions = Partial<
+  Pick<
+    SubagentsPeerCapabilities,
+    "toolNames" | "namespace" | "direct" | "mainToolScope" | "locationPolicy"
+  >
+> &
+  SubagentsHostAdapters & {
+    host?: "durable" | "roam";
+    inputDraft?: (notice: InputNotice) => InputFields;
+    mainOnlyTools?: readonly string[];
+    moveLocation?: (tx: Tx, conversationId: number, cwd: string) => void | Promise<void>;
+    hostLocation?: HostLocationAdapter;
+    hostAdapters?: () => SubagentsHostAdapters | undefined;
+  };

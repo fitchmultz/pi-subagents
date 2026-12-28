@@ -445,7 +445,7 @@ export async function openDurableHarness(
 }
 
 export async function waitForHarnessQuiet(
-  host: DurableHost,
+  host: Pick<DurableHost, "backgroundContext">,
   harness: unknown,
   description = "harness background & foreground tasks quiet",
   timeoutMs = 20_000,
