@@ -184,7 +184,6 @@ const editsFile = (base: string, id?: string) =>
   path.join(id === undefined ? base : runDirectory(base, id), "review-edits.json");
 const treeId = str({ pattern: "^[a-f0-9]{40,64}$" });
 const priorEdit = obj({ before: treeId, started: num(), observed: num() });
-const MAX_PRIOR_EDITS = 32;
 const editsSchema = obj({
   version: lit(1),
   tops: opt(arr(str())),
@@ -223,12 +222,9 @@ export function hasParentEdits(base: string, top: string, since = 0): boolean {
 
 export function sharesWorktree(
   base: string,
-  launch: Pick<Launch, "id" | "cwd" | "readOnly">,
+  launch: Pick<Launch, "id" | "cwd">,
   top: string,
 ): boolean {
-  if (launch.readOnly === true && !fs.existsSync(editsFile(base, launch.id))) {
-    return false;
-  }
   return (
     relativeToTop(top, safeRealpath(launch.cwd)) !== undefined ||
     readEdits(base, launch.id)?.tops?.includes(top) === true
@@ -333,7 +329,7 @@ async function priorEdits(
     }
   }
   const { before, started, observed } = previous;
-  return [{ before, started, observed }, ...(previous.chain ?? [])].slice(0, MAX_PRIOR_EDITS);
+  return [{ before, started, observed }, ...(previous.chain ?? [])];
 }
 
 // Opaque, overlapping shells may see the exact same delta. Never let two
@@ -478,16 +474,9 @@ export class CheckoutWrites {
   editPending = false;
   unattributed = false;
   touched = false;
-  backgroundWriter = false;
-
-  addJob(id: string, start: MutationStart): void {
-    this.backgroundWriter = true;
-    this.jobs.set(id, start);
-  }
 
   inheritWrites(previous: CheckoutWrites): void {
     this.touched = previous.touched;
-    this.backgroundWriter = previous.backgroundWriter;
     this.unattributed = previous.unattributed;
     for (const [id, job] of previous.jobs) {
       this.jobs.set(id, job);

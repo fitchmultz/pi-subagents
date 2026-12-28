@@ -1300,6 +1300,47 @@ async function startSentinel(
   };
 }
 
+type SentinelFixture = Awaited<ReturnType<typeof startSentinel>>;
+
+function sendTool(
+  fixture: Pick<SentinelFixture, "context" | "toolResult">,
+  cwd: string,
+  toolName: string,
+  input: Record<string, unknown>,
+) {
+  return fixture.toolResult(toolReceipt(toolName, input), { ...fixture.context, cwd });
+}
+
+function startJob(
+  fixture: Pick<SentinelFixture, "context" | "toolResult">,
+  cwd: string,
+  id: string,
+  command = "generate",
+) {
+  return fixture.toolResult(
+    {
+      ...toolReceipt("background_command", { action: "start", command }),
+      toolCallId: id,
+      details: { id },
+    },
+    { ...fixture.context, cwd },
+  );
+}
+
+function completeJobs(runner: SentinelFixture["runner"], ...jobIds: string[]) {
+  return runner.emitMessageEnd({
+    type: "message_end",
+    message: {
+      role: "custom",
+      customType: "background-command-complete",
+      details: { jobIds },
+      content: "",
+      display: false,
+      timestamp: Date.now(),
+    },
+  });
+}
+
 nodeDescribe("overseer sentinel checkpoints", () => {
   for (const guided of [false, true]) {
     nodeIt(
@@ -3251,6 +3292,28 @@ for (const interrupted of [false, true]) {
   );
 }
 
+nodeIt("shared shell excludes a long uninterrupted sibling edit chain", async (t) => {
+  const { repo, base, context, run, settle, changedFiles } = await sharedCheckout(t);
+  const prompts = captureReviewPrompts(context);
+  const sibling = makeLaunch(base, repo, { id: "sibling" });
+  const peer = new ReviewWorktrees([], t.signal, { base, launch: sibling });
+  const file = "src/app.ts";
+  await run({ command: opaqueRead }, async () => {
+    for (let index = 1; index <= 34; index += 1) {
+      const input = { path: file, content: `sibling ${index}\n` };
+      await peer.beginMutation(
+        { type: "tool_call", toolName: "write", toolCallId: "t1", input },
+        repo,
+      );
+      fs.writeFileSync(path.join(repo, file), input.content);
+      await peer.markActiveTouched(toolReceipt("write", input));
+    }
+  });
+  await settle();
+  assert.equal(await changedFiles(repo), undefined);
+  assert.equal(prompts.length, 0);
+});
+
 function failFirstWriteTree(t: TestContext, onCapture: () => void) {
   const { spawn } = childProcess;
   let failed = false;
@@ -3955,41 +4018,94 @@ nodeIt(
   },
 );
 
+nodeIt("PR-base settlement skips inherited work for an isolated writer", async (t) => {
+  const repo = initGitRepo(t);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+  git("branch", "stack-base");
+  git("switch", "-qc", "feature");
+  git("config", "branch.feature.gh-merge-base", "stack-base");
+  fs.writeFileSync(path.join(repo, "src/app.ts"), "pre-existing branch commit\n");
+  git("commit", "-qam", "Earlier commit");
+  fs.writeFileSync(path.join(repo, "dirty.ts"), "pre-existing dirty file\n");
+  const fixture = await startSentinel(t, repo);
+  const { context, beforeSettle, toolResult } = fixture;
+  const prompts = captureReviewPrompts(context);
+  await beforeSettle(settleEvent, context);
+  assert.equal(prompts.length, 0);
+  const trees = new ReviewWorktrees([], t.signal);
+  await trees.select(repo);
+  git("branch", "moved-base", "stack-base");
+  git("config", "branch.feature.gh-merge-base", "moved-base");
+  const inherited = await trees.reviewActive(repo);
+  assert.equal(shouldRunSkeptic(inherited, true), false);
+  assert.equal(shouldSkipFinalPause(inherited, false, true), true);
+  await beforeSettle(settleEvent, context);
+  assert.equal(prompts.length, 0, "resetting the base does not make inherited work a child edit");
+  const destination = initGitRepo(t);
+  await sendTool(fixture, destination, "change_dir", { path: destination });
+  await beforeSettle(settleEvent, { ...context, cwd: destination });
+  assert.equal(prompts.length, 0, "leaving a base-reset checkout does not review inherited work");
+  await sendTool(fixture, repo, "change_dir", { path: repo });
+  await toolResult(
+    toolReceipt("background_command", { action: "start", command: "npm run check" }),
+    context,
+  );
+  await beforeSettle(settleEvent, context);
+  assert.equal(prompts.length, 0);
+  fs.writeFileSync(path.join(repo, "own.ts"), "own edit\n");
+  await toolResult(toolReceipt("write", { path: "own.ts", content: "own edit\n" }), context);
+  await beforeSettle(settleEvent, context);
+  assert.equal(prompts.length, 1);
+  const prompt = prompts[0] ?? "";
+  assert.match(prompt, /\+pre-existing branch commit/u);
+  assert.match(prompt, /\+own edit/u);
+  assert.doesNotMatch(prompt, /Shared worktree/u);
+});
+
 nodeIt(
-  "PR-base settlement skips inherited work and ignores read-only observers without edits",
+  "a read-only sibling's shell output stays outside the writer's receipt and prompt",
   async (t) => {
     const repo = initGitRepo(t);
-    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+    const fixture = await startSentinel(t, repo);
+    const { base, context, beforeSettle, changedFiles } = fixture;
+    const prompts = captureReviewPrompts(context);
+    const observer = makeLaunch(base, repo, { id: "observer", readOnly: true });
+    write(path.join(runDirectory(base, observer.id), "launch.json"), observer);
+    fs.writeFileSync(path.join(repo, "sample.out"), "observer output\n");
+    fs.writeFileSync(path.join(repo, "own.ts"), "own edit\n");
+    await sendTool(fixture, repo, "write", { path: "own.ts", content: "own edit\n" });
+    assert.deepEqual(await changedFiles(repo), ["own.ts"]);
+    await beforeSettle(settleEvent, context);
+    assert.equal(prompts.length, 1);
+    assert.match(prompts[0] ?? "", /Shared worktree: diff is scoped to the 1 file/u);
+    assert.match(prompts[0] ?? "", /\+own edit/u);
+    assert.doesNotMatch(prompts[0] ?? "", /sample\.out|observer output/u);
+  },
+);
+
+nodeIt(
+  "a multi-directory turn reviews the departed change without inherited PR-base work",
+  async (t) => {
+    const source = initGitRepo(t);
+    const target = initGitRepo(t);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: target });
     git("branch", "stack-base");
     git("switch", "-qc", "feature");
     git("config", "branch.feature.gh-merge-base", "stack-base");
-    fs.writeFileSync(path.join(repo, "src/app.ts"), "pre-existing branch commit\n");
-    git("commit", "-qam", "Earlier commit");
-    fs.writeFileSync(path.join(repo, "dirty.ts"), "pre-existing dirty file\n");
-    const { base, context, beforeSettle, toolResult } = await startSentinel(t, repo);
+    fs.writeFileSync(path.join(target, "inherited.ts"), "inherited work\n");
+    git("add", ".");
+    git("commit", "-qm", "Inherited commit");
+    const fixture = await startSentinel(t, source);
+    const { context, turnEnd, beforeSettle } = fixture;
     const prompts = captureReviewPrompts(context);
-    await beforeSettle(settleEvent, context);
-    assert.equal(prompts.length, 0);
-    git("branch", "moved-base", "stack-base");
-    git("config", "branch.feature.gh-merge-base", "moved-base");
-    await beforeSettle(settleEvent, context);
-    assert.equal(prompts.length, 0, "resetting the base does not make inherited work a child edit");
-    await toolResult(
-      toolReceipt("background_command", { action: "start", command: "npm run check" }),
-      context,
-    );
-    await beforeSettle(settleEvent, context);
-    assert.equal(prompts.length, 0);
-    const observer = makeLaunch(base, repo, { id: "observer", readOnly: true });
-    write(path.join(runDirectory(base, observer.id), "launch.json"), observer);
-    fs.writeFileSync(path.join(repo, "own.ts"), "own edit\n");
-    await toolResult(toolReceipt("write", { path: "own.ts", content: "own edit\n" }), context);
-    await beforeSettle(settleEvent, context);
+    fs.writeFileSync(path.join(source, "own.ts"), "child edit\n");
+    await sendTool(fixture, source, "write", { path: "own.ts", content: "child edit\n" });
+    await sendTool(fixture, target, "change_dir", { path: target });
+    await turnEnd(makeTurnEvent("write"), { ...context, cwd: target });
+    await beforeSettle(settleEvent, { ...context, cwd: target });
     assert.equal(prompts.length, 1);
-    const prompt = prompts[0] ?? "";
-    assert.match(prompt, /\+pre-existing branch commit/u);
-    assert.match(prompt, /\+own edit/u);
-    assert.doesNotMatch(prompt, /Shared worktree/u);
+    assert.match(prompts[0] ?? "", /\+child edit/u);
+    assert.doesNotMatch(prompts[0] ?? "", /inherited\.ts|inherited work/u);
   },
 );
 
@@ -5370,35 +5486,12 @@ nodeDescribe("Overseer worktree attribution", () => {
       const parent = initGitRepo(t);
       const job = initGitRepo(t);
       const destination = initGitRepo(t);
-      const { context, toolResult, beforeSettle, changedFiles } = await startSentinel(t, parent);
+      const fixture = await startSentinel(t, parent);
+      const { context, beforeSettle, changedFiles } = fixture;
       const prompts = captureReviewPrompts(context);
-      const move = (cwd: string) =>
-        toolResult(
-          {
-            type: "tool_result",
-            toolName: "change_dir",
-            toolCallId: cwd,
-            input: { path: cwd },
-            content: [],
-            details: undefined,
-            isError: false,
-          },
-          { ...context, cwd },
-        );
-      await move(job);
-      await toolResult(
-        {
-          type: "tool_result",
-          toolName: "background_command",
-          toolCallId: "job",
-          input: { action: "start", command: "generate" },
-          content: [],
-          details: undefined,
-          isError: false,
-        },
-        { ...context, cwd: job },
-      );
-      await move(destination);
+      await sendTool(fixture, job, "change_dir", { path: job });
+      await startJob(fixture, job, "job");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
       fs.writeFileSync(path.join(parent, "parent.txt"), "parent commit\n");
       execFileSync("git", ["add", "."], { cwd: parent });
       execFileSync("git", ["commit", "-qm", "Parent update"], { cwd: parent });
@@ -5416,33 +5509,12 @@ nodeDescribe("Overseer worktree attribution", () => {
     async (t) => {
       const job = initGitRepo(t);
       const destination = initGitRepo(t);
-      const { context, toolResult, beforeSettle, changedFiles } = await startSentinel(t, job);
+      const fixture = await startSentinel(t, job);
+      const { context, beforeSettle, changedFiles } = fixture;
       const prompts = captureReviewPrompts(context);
-      await toolResult(
-        {
-          type: "tool_result",
-          toolName: "background_command",
-          toolCallId: "job-late",
-          input: { action: "start", command: "generate" },
-          content: [],
-          details: undefined,
-          isError: false,
-        },
-        { ...context, cwd: job },
-      );
-      await toolResult(
-        {
-          type: "tool_result",
-          toolName: "change_dir",
-          toolCallId: "move-dest",
-          input: { path: destination },
-          content: [],
-          details: undefined,
-          isError: false,
-        },
-        { ...context, cwd: destination },
-      );
-      // Settle while the departed checkout is still clean (clears pending jobs).
+      await startJob(fixture, job, "job-late");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      // Settle while the departed checkout is still clean; the job stays pending.
       await beforeSettle(settleEvent, { ...context, cwd: destination });
       assert.equal(prompts.length, 0);
       fs.writeFileSync(path.join(job, "after-settle.txt"), "late job write\n");
@@ -5450,6 +5522,49 @@ nodeDescribe("Overseer worktree attribution", () => {
       await beforeSettle(settleEvent, { ...context, cwd: destination });
       assert.equal(prompts.length, 1);
       assert.match(prompts[0] ?? "", /\+late job write/u);
+    },
+  );
+
+  nodeIt(
+    "attributes a shared job's late write when completion arrives after settlement",
+    async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const fixture = await startSentinel(t, job);
+      const { base, launch, context, runner, beforeSettle, changedFiles } = fixture;
+      const prompts = captureReviewPrompts(context);
+      write(path.join(runDirectory(base, launch.id), "launch.json"), launch);
+      const sibling = makeLaunch(base, job, { id: "sibling" });
+      write(path.join(runDirectory(base, sibling.id), "launch.json"), sibling);
+      await startJob(fixture, job, "job-late");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      // Settle while the shared checkout is still clean and the generator is running.
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 0);
+      fs.writeFileSync(path.join(job, "report.txt"), "generated report\n");
+      await completeJobs(runner, "job-late");
+      assert.deepEqual(await changedFiles(destination), ["report.txt"]);
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0] ?? "", /\+generated report/u);
+    },
+  );
+
+  nodeIt(
+    "stops refreshing an isolated completed job's clean checkout after settlement",
+    async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const fixture = await startSentinel(t, job);
+      const { context, runner, beforeSettle, changedFiles } = fixture;
+      const prompts = captureReviewPrompts(context);
+      await startJob(fixture, job, "job-noop", "true");
+      await sendTool(fixture, destination, "change_dir", { path: destination });
+      await completeJobs(runner, "job-noop");
+      fs.writeFileSync(path.join(job, "unrelated.txt"), "other writer\n");
+      assert.equal(await changedFiles(destination), undefined);
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 0);
     },
   );
 });

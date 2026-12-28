@@ -83,17 +83,21 @@ export function shouldRunSkeptic(review: WorktreeReview, final: boolean): boolea
   return (review.full.diff !== "" || review.focus.diff !== "") && checkpointDue(review, final);
 }
 
-function checkpointDue(review: WorktreeReview, final: boolean): boolean {
-  const { full, focus, checkout } = review;
-  // Resetting the PR base can repopulate focus without changing the entry tree.
-  // Actual work after entry may be visible only through Git, without a tool receipt.
-  if (
-    final &&
+// Resetting the PR base can repopulate focus without changing the entry tree.
+// Actual work after entry may be visible only through Git, without a tool receipt.
+function untouchedInheritedPR(review: WorktreeReview): boolean {
+  const { checkout, focus, snapshot } = review;
+  return (
     !checkout.touched &&
     !checkout.unattributed &&
-    (focus.files.length === 0 || checkout.entry.tree === review.snapshot.tree) &&
+    (focus.files.length === 0 || checkout.entry.tree === snapshot.tree) &&
     checkout.comparisonBase !== undefined
-  ) {
+  );
+}
+
+function checkpointDue(review: WorktreeReview, final: boolean): boolean {
+  const { full, focus, checkout } = review;
+  if (final && untouchedInheritedPR(review)) {
     return false;
   }
   if (full.unreadable || focus.unreadable) {
@@ -226,6 +230,12 @@ class Checkout extends CheckoutWrites {
 
   get comparisonBase(): TreeSnapshot["base"] {
     return this.snapshot.base ?? (this.start === this.entry ? undefined : this.start.base);
+  }
+
+  // A base reset can move start/seen without changing the worktree. Compare
+  // entry so inherited PR-base work is not treated as an unreceipted change.
+  get changedFromEntry(): boolean {
+    return this.snapshot.unreadable || this.snapshot.tree !== this.entry.tree;
   }
 
   private comparison(snapshot: TreeSnapshot): TreeSnapshot {
@@ -447,6 +457,9 @@ export function shouldSkipFinalPause(
       entry.intermediateKey === review.snapshot.intermediateKey;
     return inherited || review.checkout.unreadableAcknowledged(review.snapshot, true);
   }
+  if (untouchedInheritedPR(review)) {
+    return true;
+  }
   return !structuralCheckpoints;
 }
 
@@ -618,8 +631,7 @@ export class ReviewWorktrees {
     const active = this.active;
     if (active !== undefined && active.cwd !== cwd) {
       const prev = await this.capture(active.cwd, active.key, signal);
-      const { snapshot, start, seen } = prev.checkout;
-      if (snapshot.unreadable || snapshot.tree !== start.tree || snapshot.tree !== seen.tree) {
+      if (prev.checkout.changedFromEntry) {
         prev.checkout.touched = true;
       }
       this.departed.add(prev.key);
@@ -720,7 +732,7 @@ export class ReviewWorktrees {
     });
     const id = startedJob(event);
     if (id !== undefined) {
-      checkout.addJob(id, { ...start, snapshot: result.snapshot });
+      checkout.jobs.set(id, { ...start, snapshot: result.snapshot });
     }
     if (this.run) {
       this.publisher.publish(this.run.base, this.run.launch.id);
@@ -821,7 +833,9 @@ export class ReviewWorktrees {
       return [];
     }
     const active = await this.reviewActive(cwd, true);
-    active.checkout.touched = true;
+    if (active.checkout.changedFromEntry) {
+      active.checkout.touched = true;
+    }
     const reviews = [active];
     for (const key of this.departed) {
       const checkout = this.checkouts.get(key);
@@ -837,11 +851,7 @@ export class ReviewWorktrees {
     for (const [key, checkout] of this.checkouts) {
       if (checkout === active) {
         yield active;
-      } else if (
-        checkout.touched ||
-        checkout.backgroundWriter ||
-        checkout.rejection !== undefined
-      ) {
+      } else if (checkout.touched || checkout.jobs.size > 0 || checkout.rejection !== undefined) {
         yield (await this.capture(checkout.top, key, signal)).checkout;
       }
     }
@@ -860,8 +870,6 @@ export class ReviewWorktrees {
     const revision = this.revision;
     const active = await this.select(cwd);
     for await (const checkout of this.refreshOthers(active, this.signal)) {
-      // Settlement also covers jobs that ended without a completion message.
-      checkout.jobs.clear();
       const { snapshot, start, seen } = checkout;
       if (
         checkout === active ||
