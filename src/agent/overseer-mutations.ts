@@ -478,9 +478,16 @@ export class CheckoutWrites {
   editPending = false;
   unattributed = false;
   touched = false;
+  backgroundWriter = false;
+
+  addJob(id: string, start: MutationStart): void {
+    this.backgroundWriter = true;
+    this.jobs.set(id, start);
+  }
 
   inheritWrites(previous: CheckoutWrites): void {
     this.touched = previous.touched;
+    this.backgroundWriter = previous.backgroundWriter;
     this.unattributed = previous.unattributed;
     for (const [id, job] of previous.jobs) {
       this.jobs.set(id, job);

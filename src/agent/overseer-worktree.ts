@@ -720,7 +720,7 @@ export class ReviewWorktrees {
     });
     const id = startedJob(event);
     if (id !== undefined) {
-      checkout.jobs.set(id, { ...start, snapshot: result.snapshot });
+      checkout.addJob(id, { ...start, snapshot: result.snapshot });
     }
     if (this.run) {
       this.publisher.publish(this.run.base, this.run.launch.id);
@@ -837,7 +837,11 @@ export class ReviewWorktrees {
     for (const [key, checkout] of this.checkouts) {
       if (checkout === active) {
         yield active;
-      } else if (checkout.touched || checkout.jobs.size > 0 || checkout.rejection !== undefined) {
+      } else if (
+        checkout.touched ||
+        checkout.backgroundWriter ||
+        checkout.rejection !== undefined
+      ) {
         yield (await this.capture(checkout.top, key, signal)).checkout;
       }
     }

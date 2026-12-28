@@ -5410,6 +5410,48 @@ nodeDescribe("Overseer worktree attribution", () => {
       assert.deepEqual(await changedFiles(destination), ["generated.txt", "last.txt"]);
     },
   );
+
+  nodeIt(
+    "keeps a clean departed background-writer checkout refreshable after settlement",
+    async (t) => {
+      const job = initGitRepo(t);
+      const destination = initGitRepo(t);
+      const { context, toolResult, beforeSettle, changedFiles } = await startSentinel(t, job);
+      const prompts = captureReviewPrompts(context);
+      await toolResult(
+        {
+          type: "tool_result",
+          toolName: "background_command",
+          toolCallId: "job-late",
+          input: { action: "start", command: "generate" },
+          content: [],
+          details: undefined,
+          isError: false,
+        },
+        { ...context, cwd: job },
+      );
+      await toolResult(
+        {
+          type: "tool_result",
+          toolName: "change_dir",
+          toolCallId: "move-dest",
+          input: { path: destination },
+          content: [],
+          details: undefined,
+          isError: false,
+        },
+        { ...context, cwd: destination },
+      );
+      // Settle while the departed checkout is still clean (clears pending jobs).
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 0);
+      fs.writeFileSync(path.join(job, "after-settle.txt"), "late job write\n");
+      assert.deepEqual(await changedFiles(destination), ["after-settle.txt"]);
+      await beforeSettle(settleEvent, { ...context, cwd: destination });
+      assert.equal(prompts.length, 1);
+      assert.match(prompts[0] ?? "", /\+late job write/u);
+    },
+  );
 });
 
 nodeIt(
