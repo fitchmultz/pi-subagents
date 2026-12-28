@@ -566,17 +566,17 @@ export class OverseerSentinel {
       return;
     }
     const current = this.ensureState(launch);
-    // A new turn means settlement was interrupted, e.g. by queued steering.
-    current.worktrees.invalidateFinal();
-    if (current.finalNotes.size > 0) {
-      clearFinalNotes(this.options.base, current);
-    }
     const toolErrorTurns = current.toolErrors.record(event);
     if (launch.readOnly === true) {
       if (toolErrorTurns !== undefined) {
         await this.pauseOnToolErrors(launch, toolErrorTurns, undefined);
       }
       return;
+    }
+    // A new turn means settlement was interrupted, e.g. by queued steering.
+    current.worktrees.invalidateFinal();
+    if (current.finalNotes.size > 0) {
+      clearFinalNotes(this.options.base, current);
     }
     const mutated = current.turnMutated;
     current.turnMutated = false;
@@ -785,7 +785,11 @@ export class OverseerSentinel {
       flushNoteHints(this.options.base);
       this.reviews.cancel();
     });
-    onJobCompletion(pi, (ids) => this.state?.worktrees.completed(ids));
+    onJobCompletion(pi, (ids) =>
+      this.options.activeLaunch().readOnly === true
+        ? undefined
+        : this.state?.worktrees.completed(ids),
+    );
     pi.on("tool_call", async (event, ctx) => {
       if (this.options.activeRunBaseline() === undefined || !mutates(event.toolName, event.input)) {
         return;
@@ -802,13 +806,13 @@ export class OverseerSentinel {
       }
     });
     pi.on("tool_result", async (event, ctx) => {
-      this.state?.worktrees.invalidateFinal(event);
       if (this.options.activeRunBaseline() === undefined) {
         return;
       }
       const launch = this.options.activeLaunch();
       if (launch.readOnly !== true) {
         const current = this.ensureState(launch);
+        current.worktrees.invalidateFinal(event);
         // Nested calls have their own IDs, even when the outer result truncates them.
         const changed = await this.untilStopped(() => current.worktrees.markActiveTouched(event));
         current.turnMutated ||= changed === true;
@@ -821,7 +825,7 @@ export class OverseerSentinel {
       }
       // Pi dispatches this hook for nested calls too, before the next script call.
       // Capture the destination before a same-script edit, not at turn_end.
-      if (event.toolName === "change_dir" && !event.isError) {
+      if (launch.readOnly !== true && event.toolName === "change_dir" && !event.isError) {
         await this.enter(pi, ctx);
       }
     });

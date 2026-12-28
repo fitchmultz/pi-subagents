@@ -6,7 +6,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { describe as nodeDescribe, it as nodeIt, type TestContext } from "node:test";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import timers, { setImmediate as nextTurn } from "node:timers/promises";
 import {
   fauxAssistantMessage,
   type Api,
@@ -247,8 +247,9 @@ function makeStreamRegistry(
     getAvailable: () => models,
     find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
     streamSimple: (model, context, options) => {
-      const user = context.messages[0];
-      const text = typeof user?.content === "string" ? user.content : "";
+      const text = context.messages
+        .map(({ content }) => (typeof content === "string" ? content : ""))
+        .join("\n\n");
       const promise = responder(model, text, options?.signal);
       return { result: () => promise };
     },
@@ -879,6 +880,45 @@ nodeDescribe("overseer-skeptic grounding and fallback", () => {
       ]);
     }
   });
+
+  nodeIt(
+    "expands ordered reviewer chains, skipping missing and duplicate routes before demotion",
+    () => {
+      const sol = makeModel("openai", "gpt-6.2-sol");
+      const gateway = makeModel("cloudflare-ai-gateway", sol.id);
+      const codex = makeModel("openai-codex", sol.id);
+      const registry = makeStreamRegistry([gateway, sol, codex], async () => fakeAssistant(""));
+      const spec = "missing/model,openai-codex/gpt-6.2-sol:low,openai/gpt-6.2-sol:low,auto,auto";
+      const first = { model: codex, thinking: "low" };
+      const second = { model: sol, thinking: "low" };
+      const third = { model: gateway, thinking: "low" };
+      assert.deepEqual(resolveCandidates(registry, spec), [first, second, third]);
+      const unauthenticated = { ...registry, getAvailable: () => [gateway] };
+      assert.deepEqual(resolveCandidates(unauthenticated, "openai-codex/gpt-6.2-sol:low,auto"), [
+        third,
+      ]);
+      assert.deepEqual(resolveCandidates(unauthenticated, "openai-codex/gpt-6.2-sol:low"), [first]);
+      assert.throws(
+        () => resolveCandidates(unauthenticated, "openai-codex/gpt-6.2-sol,openai/gpt-6.2-sol"),
+        /No Overseer reviewer/u,
+      );
+      assert.deepEqual(
+        resolveCandidates(registry, spec, new Set(["openai-codex/gpt-6.2-sol:low"])),
+        [second, third, first],
+      );
+      assert.throws(() => resolveCandidates(registry, "missing/model"), {
+        message: "Configured Overseer reviewer 'missing/model' is not an available model.",
+      });
+      assert.throws(
+        () => resolveCandidates(registry, "missing/model,absent/id"),
+        /No Overseer reviewer/u,
+      );
+      assert.throws(
+        () => resolveCandidates(registry, "typo,auto"),
+        /'typo' is not an available model/u,
+      );
+    },
+  );
 
   nodeIt(
     "aborts an in-flight skeptic request when overseer judge is toggled off live",
@@ -1921,7 +1961,8 @@ cat
       assert.ok(mid !== undefined);
       assert.match(mid, /Mid-run/u);
       assertScorecardContext(mid);
-      assert.match(mid, /## Incremental review focus[\s\S]*\+The app returns ten/u);
+      assert.equal(mid.match(/^\+The app returns ten\.$/gmu)?.length, 1);
+      assert.doesNotMatch(mid, /## Incremental review focus/u);
 
       // Save the note for completion while the final structural pause is still open.
       fs.writeFileSync(
@@ -1939,7 +1980,8 @@ cat
       assert.match(final, /At settlement/u);
       assertScorecardContext(final);
       assert.match(final, /#2 skeptic approved/u);
-      assert.match(final, /## Incremental review focus[\s\S]*\+export const extraTimeout/u);
+      assert.equal(final.match(/^\+export const extraTimeout/gmu)?.length, 1);
+      assert.doesNotMatch(final, /## Incremental review focus/u);
 
       assert.deepEqual(readOverseerNotes(base, launch.id), []);
       const notes = readFinalNotes(base, launch.id);
@@ -2584,6 +2626,30 @@ cat
         const beforeSettle = native.extensions[0]?.handlers.get("agent_before_settle")?.[0];
         assert.ok(turnEnd !== undefined && beforeSettle !== undefined);
 
+        const runner = native.session.extensionRunner;
+        const input = { action: "start", command: "npm run check" };
+        await runner.emitToolCall({
+          type: "tool_call",
+          toolName: "background_command",
+          toolCallId: "t1",
+          input,
+        });
+        await runner.emitToolResult({
+          ...toolReceipt("background_command", input),
+          details: { id: "job" },
+        });
+        await runner.emitToolResult(toolReceipt("change_dir", { path: repo }));
+        await runner.emitMessageEnd({
+          type: "message_end",
+          message: {
+            role: "custom",
+            customType: "background-command-complete",
+            details: { jobIds: ["job"] },
+            content: "",
+            display: false,
+            timestamp: Date.now(),
+          },
+        });
         await turnEnd(makeErrorTurn(0), native.context);
         await turnEnd(makeErrorTurn(1), native.context);
         const escFile = path.join(runDirectory(base, launch.id), "escalation.json");
@@ -2979,6 +3045,195 @@ nodeIt("shared checkout scopes a child during an opaque parent generator", async
 
 const opaqueWrite = `node -e 'require("node:fs").writeFileSync("src/app.ts", "child edit\\n")'`;
 const opaqueRead = `node -e 'require("node:fs").readFileSync("src/app.ts")'`;
+
+nodeIt(
+  "an overlapping first edit cannot excuse a terminal edit after the shell finished",
+  async (t) => {
+    const { context, repo, run, settle, changedFiles, beginParent } = await parentCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    const pending: (() => Promise<void>)[] = [];
+    await run({ command: opaqueRead }, async () => {
+      pending.push(await beginParent("printf 'parent first\\n' > src/app.ts"));
+    });
+    for (const finish of pending) {
+      await finish();
+    }
+    const append = await beginParent("printf 'parent second\\n' >> src/app.ts");
+    await append();
+    await settle();
+    assert.match(prompts[0] ?? "", /\+parent first/u);
+    assert.deepEqual(await changedFiles(repo), ["src/app.ts"]);
+  },
+);
+
+for (const interrupted of [false, true]) {
+  nodeIt(
+    `shared shell ${interrupted ? "retains interrupted" : "excludes uninterrupted"} sibling edit chains`,
+    async (t) => {
+      const { repo, base, context, run, settle, changedFiles } = await sharedCheckout(t);
+      const prompts = captureReviewPrompts(context);
+      const sibling = makeLaunch(base, repo, { id: "sibling" });
+      const peer = new ReviewWorktrees([], t.signal, { base, launch: sibling });
+      const file = "src/app.ts";
+      const edit = async (content: string) => {
+        const input = { path: file, content };
+        await peer.beginMutation(
+          { type: "tool_call", toolName: "write", toolCallId: "t1", input },
+          repo,
+        );
+        fs.writeFileSync(path.join(repo, file), content);
+        await peer.markActiveTouched(toolReceipt("write", input));
+      };
+      const spawn = t.mock.method(childProcess, "spawn");
+      syncBuiltinESMExports();
+      try {
+        await run({ command: opaqueRead }, async () => {
+          // Neither endpoint has the shell's exact tree ID, but the path still matches.
+          if (!interrupted) {
+            fs.writeFileSync(path.join(repo, "other.ts"), "unrelated\n");
+          }
+          await edit("sibling one\n");
+          fs.writeFileSync(path.join(repo, interrupted ? file : "other.ts"), "third writer\n");
+          await edit(interrupted ? "third writer\nsibling two\n" : "sibling two\n");
+          if (!interrupted) {
+            fs.unlinkSync(path.join(repo, "other.ts"));
+          }
+          spawn.mock.resetCalls();
+        });
+        if (!interrupted) {
+          const checks = spawn.mock.calls.filter(
+            ({ arguments: [, args] }) =>
+              args.includes("--name-only") && args.includes(`:(top,literal)${file}`),
+          );
+          assert.equal(checks.length, 2, "one final comparison and one matching oldest start");
+        }
+      } finally {
+        spawn.mock.restore();
+        syncBuiltinESMExports();
+      }
+      await settle();
+      assert.deepEqual(await changedFiles(repo), interrupted ? [file] : undefined);
+      assert.equal(prompts.length, interrupted ? 1 : 0);
+      if (interrupted) {
+        assert.match(prompts[0] ?? "", /\+third writer/u);
+      }
+    },
+  );
+}
+
+function failFirstWriteTree(t: TestContext, onCapture: () => void) {
+  const { spawn } = childProcess;
+  let failed = false;
+  const mock = t.mock.method(
+    childProcess,
+    "spawn",
+    (command: string, args: readonly string[], options: childProcess.SpawnOptions) => {
+      if (command === "git" && args.includes("write-tree")) {
+        onCapture();
+        if (!failed) {
+          failed = true;
+          return spawn(command, ["--invalid-option"], options);
+        }
+      }
+      return spawn(command, args, options);
+    },
+  );
+  syncBuiltinESMExports();
+  t.after(() => {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  });
+}
+
+nodeIt("records shell observation after the successful snapshot, including a retry", async (t) => {
+  const repo = initGitRepo(t);
+  const trees = new ReviewWorktrees([], t.signal);
+  const checkout = await trees.select(repo);
+  t.mock.timers.enable({ apis: ["Date"], now: 1000 });
+  failFirstWriteTree(t, () => t.mock.timers.tick(10));
+  for (const [file, observed] of [
+    ["first.ts", 1020],
+    ["next.ts", 1030],
+  ] as const) {
+    fs.writeFileSync(path.join(repo, file), "generated\n");
+    await trees.markActiveTouched(toolReceipt("bash", { command: "npm run generate" }));
+    assert.equal(checkout.shellWindows.get(file)?.firstObserved, observed);
+    assert.equal(checkout.unattributed, false);
+  }
+});
+
+nodeIt(
+  "stopping during an unreadable snapshot retry propagates the exact stop reason",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const stop = new AbortController();
+    const trees = new ReviewWorktrees([], stop.signal);
+    await trees.select(repo);
+    fs.writeFileSync(path.join(repo, "dirty.ts"), "dirty\n");
+    failFirstWriteTree(t, () => undefined);
+    const { setTimeout } = timers;
+    const reason = new Error("stopping");
+    const timer = t.mock.method(timers, "setTimeout", (...args: Parameters<typeof setTimeout>) => {
+      const waiting = setTimeout(...args);
+      if (args[0] === 100) {
+        stop.abort(reason);
+      }
+      return waiting;
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        trees.beginMutation(
+          {
+            type: "tool_call",
+            toolName: "bash",
+            toolCallId: "job",
+            input: { command: "npm run check" },
+          },
+          repo,
+        ),
+        (error) => error === reason,
+      );
+    } finally {
+      timer.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeIt(
+  "a single failed attribution diff retries without leaking later sibling edits",
+  async (t) => {
+    const { repo, run, context, settle, changedFiles } = await sharedCheckout(t);
+    const prompts = captureReviewPrompts(context);
+    const { spawn } = childProcess;
+    let comparisons = 0;
+    const mock = t.mock.method(
+      childProcess,
+      "spawn",
+      (command: string, args: readonly string[], options: childProcess.SpawnOptions) => {
+        if (command === "git" && args.includes("--name-only") && ++comparisons === 1) {
+          // Another lane writes after the shell's snapshot, before its diff can be retried.
+          fs.writeFileSync(path.join(repo, "other.ts"), "sibling edit\n");
+          return spawn(command, ["--invalid-option"], options);
+        }
+        return spawn(command, args, options);
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      await run({ command: `node -e 'require("node:fs").writeFileSync("own.ts", "own edit\\n")'` });
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.ok(comparisons >= 2);
+    await settle();
+    assert.deepEqual(await changedFiles(repo), ["own.ts"]);
+    assert.match(prompts[0] ?? "", /Files observed changing during shell turns \(own\.ts\)/u);
+    assert.doesNotMatch(prompts[0] ?? "", /other\.ts|\+sibling edit/u);
+  },
+);
 
 nodeIt(
   "shared checkout compares each file's starting contents before excluding a parent append",
@@ -3567,6 +3822,44 @@ nodeIt(
     await beforeSettle(settleEvent, context);
     assert.doesNotMatch(prompts[0] ?? "", /Shared worktree/u);
     assert.match(prompts[0] ?? "", /generated\.ts, own\.ts[\s\S]*\+bash artifact/u);
+  },
+);
+
+nodeIt(
+  "PR-base settlement skips inherited work and ignores read-only observers without edits",
+  async (t) => {
+    const repo = initGitRepo(t);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo });
+    git("branch", "stack-base");
+    git("switch", "-qc", "feature");
+    git("config", "branch.feature.gh-merge-base", "stack-base");
+    fs.writeFileSync(path.join(repo, "src/app.ts"), "pre-existing branch commit\n");
+    git("commit", "-qam", "Earlier commit");
+    fs.writeFileSync(path.join(repo, "dirty.ts"), "pre-existing dirty file\n");
+    const { base, context, beforeSettle, toolResult } = await startSentinel(t, repo);
+    const prompts = captureReviewPrompts(context);
+    await beforeSettle(settleEvent, context);
+    assert.equal(prompts.length, 0);
+    git("branch", "moved-base", "stack-base");
+    git("config", "branch.feature.gh-merge-base", "moved-base");
+    await beforeSettle(settleEvent, context);
+    assert.equal(prompts.length, 0, "resetting the base does not make inherited work a child edit");
+    await toolResult(
+      toolReceipt("background_command", { action: "start", command: "npm run check" }),
+      context,
+    );
+    await beforeSettle(settleEvent, context);
+    assert.equal(prompts.length, 0);
+    const observer = makeLaunch(base, repo, { id: "observer", readOnly: true });
+    write(path.join(runDirectory(base, observer.id), "launch.json"), observer);
+    fs.writeFileSync(path.join(repo, "own.ts"), "own edit\n");
+    await toolResult(toolReceipt("write", { path: "own.ts", content: "own edit\n" }), context);
+    await beforeSettle(settleEvent, context);
+    assert.equal(prompts.length, 1);
+    const prompt = prompts[0] ?? "";
+    assert.match(prompt, /\+pre-existing branch commit/u);
+    assert.match(prompt, /\+own edit/u);
+    assert.doesNotMatch(prompt, /Shared worktree/u);
   },
 );
 

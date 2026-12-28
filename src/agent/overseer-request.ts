@@ -4,11 +4,14 @@ import type { CoercingValidator } from "@earendil-works/pi-schema";
 import type {
   Api,
   AssistantMessage,
+  contentText,
   Context,
   getOverflowPatterns,
+  getSystemMessageText,
   isContextOverflow,
   Model,
   ModelsSimpleStreamOptions,
+  normalizeContext,
   ThinkingLevel,
   Tool,
 } from "@earendil-works/pi-ai";
@@ -580,32 +583,38 @@ const REVIEWER_OVERFLOWS = [
   /\bstring_above_max_length\b|\bInvalid 'input\[\d+\]\.content\[\d+\]\.text': string too long\b/iu,
 ];
 
-interface OverflowAI {
+interface ReviewerAI {
   getOverflowPatterns: typeof getOverflowPatterns;
   isContextOverflow: typeof isContextOverflow;
+  normalizeContext: typeof normalizeContext;
+  getSystemMessageText: typeof getSystemMessageText;
+  contentText: typeof contentText;
 }
 
-let overflowAI: Promise<OverflowAI | undefined> | undefined;
+let reviewerAI: Promise<ReviewerAI | undefined> | undefined;
 
-function hasOverflowAI(ai: unknown): ai is OverflowAI {
+function hasReviewerAI(ai: unknown): ai is ReviewerAI {
   return (
     isRecord(ai) &&
+    typeof ai.normalizeContext === "function" &&
+    typeof ai.getSystemMessageText === "function" &&
+    typeof ai.contentText === "function" &&
     typeof ai.getOverflowPatterns === "function" &&
     typeof ai.isContextOverflow === "function"
   );
 }
 
-async function loadOverflowAI(): Promise<OverflowAI | undefined> {
+async function loadReviewerAI(): Promise<ReviewerAI | undefined> {
   try {
     const ai = await loadHostAI(packageRoot());
-    if (hasOverflowAI(ai)) {
+    if (hasReviewerAI(ai)) {
       return ai;
     }
   } catch {
     // Bundled hosts may expose pi-ai only through the extension loader.
   }
   const ai = await import("@earendil-works/pi-ai").catch(() => undefined);
-  return hasOverflowAI(ai) ? ai : undefined;
+  return hasReviewerAI(ai) ? ai : undefined;
 }
 
 // The raw patterns omit Pi's rate-limit exclusions. Bedrock also exposes
@@ -613,7 +622,7 @@ async function loadOverflowAI(): Promise<OverflowAI | undefined> {
 const transientError =
   /ThrottlingException|^(?:Throttling error|Service unavailable):|rate limit|too many requests/iu;
 
-function overflowText(ai: OverflowAI | undefined, reason: string, code = ""): boolean {
+function overflowText(ai: ReviewerAI | undefined, reason: string, code = ""): boolean {
   const patterns = [...(ai?.getOverflowPatterns() ?? []), ...REVIEWER_OVERFLOWS];
   return (
     !transientError.test(reason) &&
@@ -623,8 +632,8 @@ function overflowText(ai: OverflowAI | undefined, reason: string, code = ""): bo
 }
 
 export async function oversizedRequest(failure: string | AssistantMessage): Promise<boolean> {
-  overflowAI ??= loadOverflowAI();
-  const ai = await overflowAI;
+  reviewerAI ??= loadReviewerAI();
+  const ai = await reviewerAI;
   if (typeof failure === "string") {
     return overflowText(ai, failure);
   }
@@ -756,8 +765,12 @@ function reviewerCacheKey(owner: ReviewerInput): string {
 
 function isResponsesModel(
   model: Model<Api>,
-): model is Model<"openai-responses" | "azure-openai-responses"> {
-  return model.api === "openai-responses" || model.api === "azure-openai-responses";
+): model is Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses"> {
+  return (
+    model.api === "openai-responses" ||
+    model.api === "azure-openai-responses" ||
+    model.api === "openai-codex-responses"
+  );
 }
 
 function reviewerCacheOptions(
@@ -775,6 +788,8 @@ function reviewerCacheOptions(
   const sessionId = input.measurement?.shadow === true ? `shadow:${key}` : key;
   // Sign in with ChatGPT rejects prompt_cache_options even on capable models.
   if (
+    model.api === "openai-codex-responses" ||
+    model.provider === "chatgpt-rotate" ||
     model.compat?.supportsExplicitPromptCacheMode !== true ||
     (model.provider === "openai" && input.modelRegistry.isUsingOAuth?.(model) === true)
   ) {
@@ -789,49 +804,98 @@ function recordInference(measurement: ReviewMeasurement | undefined, start: numb
   }
 }
 
+interface ReviewRequest {
+  systemPrompt: string;
+  tool: Tool;
+  prompt: ReviewerPrompt;
+}
+
+function reviewerContext(
+  model: Model<Api>,
+  input: ReviewerInput,
+  { systemPrompt, tool, prompt }: ReviewRequest,
+) {
+  const { prefix, tail } = prompt;
+  const suffix = tail === "" ? "" : "\n\n" + tail;
+  const { onPayload, ...cache } = reviewerCacheOptions(model, input, prompt.sharedPrefixLength);
+  const split = onPayload !== undefined && suffix !== "";
+  const timestamp = Date.now();
+  const messages: Context["messages"] = [];
+  if (isResponsesModel(model) && onPayload === undefined && prefix !== "" && tail !== "") {
+    // Implicit Responses caching needs a message boundary after the stable prefix.
+    messages.push(
+      { role: "user", content: prefix, timestamp },
+      { role: "user", content: tail, timestamp },
+    );
+  } else {
+    messages.push({
+      role: "user",
+      content: split
+        ? [
+            { type: "text", text: prefix },
+            { type: "text", text: suffix },
+          ]
+        : prefix + suffix,
+      timestamp,
+    });
+  }
+  return {
+    context: { systemPrompt, tools: [tool], messages },
+    cache: split ? { ...cache, onPayload } : cache,
+  };
+}
+
+const CHARS_PER_TOKEN = 3.5;
+const REVIEW_HEADROOM = 32_768 + 4_096;
+
+export async function remainingReviewChars(
+  { model }: SkepticCandidate,
+  input: ReviewerInput,
+  request: ReviewRequest,
+): Promise<number> {
+  reviewerAI ??= loadReviewerAI();
+  const ai = await reviewerAI;
+  if (!ai) {
+    throw new Error("Pi AI is unavailable for reviewer prompt estimation.");
+  }
+  const { context } = reviewerContext(model, input, request);
+  const normalized = ai.normalizeContext(context);
+  const estimate = (text: string) => Math.ceil(text.length / CHARS_PER_TOKEN);
+  const tokens = normalized.messages.reduce((sum, message) => {
+    if (message.role === "system") {
+      return (
+        sum +
+        estimate(ai.getSystemMessageText(message)) +
+        estimate(JSON.stringify(message.toolsAdded))
+      );
+    }
+    return sum + estimate(ai.contentText(message.content, ""));
+  }, 0);
+  const window = model.contextWindow;
+  const reserve = Math.min(REVIEW_HEADROOM, Math.floor(window / 4));
+  return Math.floor((window - reserve - tokens) * CHARS_PER_TOKEN);
+}
+
 export async function requestReviewer(
   candidate: SkepticCandidate,
   input: ReviewerInput,
-  { systemPrompt, tool, prompt }: { systemPrompt: string; tool: Tool; prompt: ReviewerPrompt },
+  request: ReviewRequest,
 ): Promise<AssistantMessage> {
-  const { prefix, tail } = prompt;
-  const suffix = tail === "" ? "" : "\n\n" + tail;
   const { model } = candidate;
-  const { onPayload, ...cache } = reviewerCacheOptions(model, input, prompt.sharedPrefixLength);
-  const split = onPayload !== undefined && suffix !== "";
+  const { context, cache } = reviewerContext(model, input, request);
   const start = performance.now();
   input.measurement?.attempt(`${model.provider}/${model.id}`, resolvedThinking(candidate));
   try {
     const message = await input.modelRegistry
-      .streamSimple(
-        model,
-        {
-          systemPrompt,
-          tools: [tool],
-          messages: [
-            {
-              role: "user",
-              content: split
-                ? [
-                    { type: "text", text: prefix },
-                    { type: "text", text: suffix },
-                  ]
-                : prefix + suffix,
-              timestamp: Date.now(),
-            },
-          ],
-        },
-        {
-          maxRetries: REVIEWER_REQUEST_MAX_RETRIES,
-          cacheRetention: "short",
-          ...cache,
-          ...(split ? { onPayload } : {}),
-          ...(candidate.thinking !== undefined && model.reasoning
-            ? { reasoning: candidate.thinking }
-            : {}),
-          ...(input.signal === undefined ? {} : { signal: input.signal }),
-        },
-      )
+      .streamSimple(model, context, {
+        maxRetries: REVIEWER_REQUEST_MAX_RETRIES,
+        cacheRetention: "short",
+        ...cache,
+        ...(candidate.thinking !== undefined && model.reasoning
+          ? { reasoning: candidate.thinking }
+          : {}),
+        ...(input.signal === undefined ? {} : { signal: input.signal }),
+      })
       .result();
     input.measurement?.record(message);
     return message;

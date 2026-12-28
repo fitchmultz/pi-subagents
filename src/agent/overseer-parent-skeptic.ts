@@ -60,6 +60,7 @@ import {
   assistantText,
   CAUSAL_CHECK,
   isPermanentReviewerFailure,
+  isProgrammingError,
   MIN_EXCERPT_CHARS,
   modelLabel,
   nonEmpty,
@@ -367,19 +368,27 @@ type AskParentOutcome =
   | { readonly verdict: ParentSkepticVerdict }
   | {
       readonly failure: JudgeFailure;
-      readonly kind: "permanent" | "transient" | "malformed" | "oversized";
+      readonly kind: "permanent" | "transient" | "malformed" | "oversized" | "truncated";
     };
 
-async function providerFailure(
+async function classifyParentFailure(
   model: string,
-  message: AssistantMessage,
+  message: AssistantMessage | string,
 ): Promise<AskParentOutcome> {
-  const reason = nonEmpty(message.errorMessage, "model error");
+  const reason = nonEmpty(
+    typeof message === "string" ? message : message.errorMessage,
+    "model error",
+  );
   const failure = { model, reason };
   if (await oversizedRequest(message)) {
     return { failure, kind: "oversized" };
   }
-  if (isPermanentReviewerFailure(reason, message.diagnostics)) {
+  if (
+    isPermanentReviewerFailure(
+      reason,
+      typeof message === "string" ? undefined : message.diagnostics,
+    )
+  ) {
     return { failure, kind: "permanent" };
   }
   return { failure, kind: /schema|json/iu.test(reason) ? "malformed" : "transient" };
@@ -400,18 +409,17 @@ async function askParentSkeptic(
     });
   } catch (error) {
     input.signal?.throwIfAborted();
-    const reason = errorText(error);
-    if (!(await oversizedRequest(reason))) {
+    if (isProgrammingError(error)) {
       throw error;
     }
-    return { kind: "oversized", failure: { model: label, reason } };
+    return classifyParentFailure(label, errorText(error));
   }
   input.signal?.throwIfAborted();
   if (message.stopReason === "aborted") {
     throw new Error(`Overseer reviewer '${label}' request was cancelled.`);
   }
   if (message.stopReason === "error") {
-    return providerFailure(label, message);
+    return classifyParentFailure(label, message);
   }
   input.recordUsage?.({
     kind: "overseer_parent_skeptic",
@@ -419,6 +427,9 @@ async function askParentSkeptic(
     model: message.responseModel ?? message.model,
     usage: message.usage,
   });
+  if (message.stopReason === "length") {
+    return { kind: "truncated", failure: { model: label, reason: "Reviewer response truncated" } };
+  }
   return readParentVerdict(message, input, label);
 }
 
@@ -550,7 +561,7 @@ async function reviewCandidate(
 ): Promise<AskParentOutcome> {
   metrics.push(candidate);
   const first = await askParentSkeptic(candidate, input, prompt);
-  if ("verdict" in first || first.kind === "permanent" || first.kind === "oversized") {
+  if ("verdict" in first || (first.kind !== "transient" && first.kind !== "malformed")) {
     return first;
   }
   if (first.kind === "transient") {

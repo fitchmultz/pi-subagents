@@ -898,6 +898,21 @@ nodeTest(
   },
 );
 
+nodeTest("reviewer arrays normalize to strings without silently replacing invalid choices", () => {
+  const configured = (value: unknown) =>
+    overseerFromSettings({ subagents: { overseer: { reviewer: value } } });
+  assert.equal(configured([reviewer, "auto"]).judge, `${reviewer},auto`);
+  assert.equal(configured("typo").judge, "typo");
+  assert.equal(configured(["typo"]).judge, "typo");
+  assert.notEqual(configured([false]).judge, "auto");
+  assert.equal(configured([]).judge, "auto");
+  assert.equal(
+    overseerFromSettings({ subagents: { overseer: { shadowJudge: `${reviewer},auto` } } })
+      .shadowJudge,
+    undefined,
+  );
+});
+
 nodeTest(
   "/overseer-reviewer and /overseer-judge follow the active tree, configured /new defaults and resumed journal",
   async (t) => {
@@ -917,8 +932,16 @@ nodeTest(
     await session.prompt("Start the shared branch.");
     const root = manager.getLeafId();
     assert.ok(root !== null);
-    await session.prompt(`/overseer-reviewer ${alternate}`);
-    check(true, alternate);
+    const chain = `${alternate},auto`;
+    const model = controller.current.model;
+    await session.prompt(`/overseer-model ${chain}`);
+    assert.equal(controller.current.model, model);
+    for (const invalid of [`${alternate},off`, `${alternate},`, `bad,${alternate}`]) {
+      await session.prompt(`/overseer-judge ${invalid}`);
+      check(true, reviewer);
+    }
+    await session.prompt(`/overseer-reviewer ${alternate}, auto`);
+    check(true, chain);
     const a = manager.getLeafId();
     assert.ok(a !== null);
     await session.navigateTree(root, { summarize: false });
@@ -930,7 +953,7 @@ nodeTest(
     const b = manager.getLeafId();
     assert.ok(b !== null);
     await session.navigateTree(a, { summarize: false });
-    check(true, alternate);
+    check(true, chain);
     await session.navigateTree(b, { summarize: false });
     check(false, "off");
 

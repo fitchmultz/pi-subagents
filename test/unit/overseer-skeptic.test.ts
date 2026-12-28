@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { test as nodeTest } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import type { PriorFinding } from "../../src/agent/contracts.ts";
-import { compactDiff } from "../../src/agent/overseer-evidence.ts";
+import { compactDiff, distinctFocus } from "../../src/agent/overseer-evidence.ts";
 import { oversizedRequest, requestReviewer } from "../../src/agent/overseer-request.ts";
 import {
   evaluateLiveSkeptic,
@@ -494,14 +494,125 @@ nodeTest(
   },
 );
 
-nodeTest("drops incremental focus before omitting any full patch, never the last hunk", () => {
+nodeTest("deduplicates only byte-identical file sections, preserving focus-only reverts", () => {
   const diff = `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old();\n+${"source".repeat(500)}\n`;
   const focus = diff.replace("old();", "intermediate();");
+  const revert =
+    "diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n-temporary();\n+original();\n";
+  const same = revert.replaceAll("b.ts", "c.ts");
+  const summary = "## Summarized generated/asset files (stat only)\nlockfile +1/-2\n\n";
+  assert.equal(distinctFocus(summary + diff, summary + focus + revert), focus + revert);
+  assert.equal(distinctFocus(summary + diff, summary), undefined);
+  assert.deepEqual(compactDiff(diff + same, same + focus + revert, 10_000), {
+    diff: diff + same,
+    focus: focus + revert,
+  });
+  assert.deepEqual(compactDiff(diff, diff, diff.length), { diff, focus: undefined });
   assert.deepEqual(compactDiff(diff, focus, diff.length), { diff, focus: undefined });
+  assert.deepEqual(compactDiff(diff, focus + revert, diff.length + revert.length), {
+    diff,
+    focus: revert,
+  });
   assert.equal(compactDiff(diff, focus, diff.length - 1), undefined);
+  const compact = compactDiff(diff, focus + revert, 512);
+  assert.equal(compact?.focus, revert);
+  assert.match(compact.diff, /Omitted 2 lines in a\.ts/u);
   const empty = "diff --git a/b.ts b/b.ts\n--- a/b.ts\n+++ b/b.ts\n@@ -1 +1 @@\n context\n";
   assert.equal(compactDiff(diff + empty, focus, 1024), undefined);
 });
+
+nodeTest(
+  "implicit Responses cache separate messages and budget the normalized request on retries",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-review-budget-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const common = {
+      ...native.faux.getModel(),
+      id: "review",
+      contextWindow: 200_000,
+      compat: { supportsExplicitPromptCacheMode: true },
+    };
+    const codex = { ...common, provider: "openai-codex", api: "openai-codex-responses" };
+    const rotate = { ...common, provider: "chatgpt-rotate", api: "openai-responses" };
+    const judge = "openai-codex/review,chatgpt-rotate/review";
+    const diff = `diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-old\n+${"source".repeat(66_000)}\n`;
+    const failed = new Set<string>();
+    let limit = 0;
+    const tokens = (value: string) => Math.ceil(value.length / 3.5);
+    for (const mode of ["measure", "length", "correct", "oversized"]) {
+      const calls: string[] = [];
+      const usage: string[] = [];
+      if (mode !== "measure") {
+        codex.contextWindow = mode === "oversized" ? limit - 1 : limit;
+      }
+      const outcome = await evaluateLiveSkeptic(
+        base,
+        { id: "child", overseer: { enabled: true, judge } },
+        {
+          judgeSpec: judge,
+          failed,
+          ownerContext: "Policy",
+          taskPrompt: "Inspect",
+          guidance: [],
+          changedFiles: ["a"],
+          diff,
+          signal: t.signal,
+          recordUsage: ({ provider }) => usage.push(provider),
+          modelRegistry: {
+            getAvailable: () => [codex, rotate],
+            find: () => undefined,
+            streamSimple: (model, context, options) => ({
+              result: async () => {
+                calls.push(model.provider);
+                assert.match(options?.sessionId ?? "", /^overseer:child:/u);
+                assert.equal(options?.onPayload, undefined);
+                assert.deepEqual(
+                  context.messages.map(({ role }) => role),
+                  ["user", "user"],
+                );
+                const [prefix, tail] = context.messages;
+                assert.ok(typeof prefix?.content === "string" && typeof tail?.content === "string");
+                assert.equal(
+                  prefix.content,
+                  "## Owner intent (parent session)\nPolicy\n\n## Child task\nInspect",
+                );
+                assert.ok(tail.content.startsWith("## Changed files\n"));
+                assert.ok(tail.content.includes(diff));
+                if (mode === "measure") {
+                  limit =
+                    36_864 +
+                    tokens(context.systemPrompt ?? "") +
+                    tokens(JSON.stringify(context.tools)) +
+                    tokens(prefix.content) +
+                    tokens(tail.content);
+                }
+                const primary = model === codex;
+                const answer =
+                  primary && mode === "correct" ? "{}" : '{"action":"ok","findings":[]}';
+                return {
+                  ...fauxAssistantMessage(answer, {
+                    stopReason: primary && mode === "length" ? "length" : "stop",
+                  }),
+                  provider: model.provider,
+                };
+              },
+            }),
+          },
+        },
+      );
+      assert.equal(outcome.kind, "verdict", mode);
+      const expected = mode === "measure" ? [codex.provider] : [rotate.provider];
+      if (mode === "length" || mode === "correct") {
+        expected.unshift(codex.provider);
+      }
+      assert.deepEqual(calls, expected, mode);
+      assert.deepEqual(usage, expected, mode);
+      assert.equal(failed.size, 0);
+    }
+  },
+);
 
 nodeTest(
   "preserves fitting patches once and reports whole-file omissions only on overflow",
@@ -515,7 +626,7 @@ nodeTest(
     const source =
       "diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-before();\n+after();\n";
     const deleted = `diff --git a/old.ts b/old.ts\ndeleted file mode 100644\n--- a/old.ts\n+++ /dev/null\n@@ -1,2000 +0,0 @@\n${"-old removed implementation\n".repeat(2000)}`;
-    const blob = `diff --git a/big.ts b/big.ts\n--- /dev/null\n+++ b/big.ts\n@@ -0,0 +1 @@\n+${"huge".repeat(9000)}\n`;
+    const blob = `diff --git a/big.ts b/big.ts\n--- /dev/null\n+++ b/big.ts\n@@ -0,0 +1 @@\n+${"huge".repeat(5000)}\n`;
     const diff = deleted + blob + source;
     assert.equal(compactDiff(diff, undefined, 0), undefined);
     assert.equal(compactDiff(blob, undefined, 1024), undefined);
@@ -524,6 +635,7 @@ nodeTest(
     assert.ok(compact.diff.endsWith(source));
     for (const [mode, contextWindow, reject] of [
       ["fit", 32_000, false],
+      ["fit", 40_960, false],
       ["small", 8192, false],
       ["rejected", 200_000, true],
       ["both", 14_000, true],

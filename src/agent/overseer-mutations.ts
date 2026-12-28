@@ -183,6 +183,8 @@ export function startedJob(event: ToolResultEvent): string | undefined {
 const editsFile = (base: string, id?: string) =>
   path.join(id === undefined ? base : runDirectory(base, id), "review-edits.json");
 const treeId = str({ pattern: "^[a-f0-9]{40,64}$" });
+const priorEdit = obj({ before: treeId, started: num(), observed: num() });
+const MAX_PRIOR_EDITS = 32;
 const editsSchema = obj({
   version: lit(1),
   tops: opt(arr(str())),
@@ -195,6 +197,7 @@ const editsSchema = obj({
       before: opt(treeId),
       started: opt(num()),
       observed: opt(num()),
+      chain: opt(arr(priorEdit)),
     }),
   ),
 });
@@ -220,9 +223,12 @@ export function hasParentEdits(base: string, top: string, since = 0): boolean {
 
 export function sharesWorktree(
   base: string,
-  launch: Pick<Launch, "id" | "cwd">,
+  launch: Pick<Launch, "id" | "cwd" | "readOnly">,
   top: string,
 ): boolean {
+  if (launch.readOnly === true && !fs.existsSync(editsFile(base, launch.id))) {
+    return false;
+  }
   return (
     relativeToTop(top, safeRealpath(launch.cwd)) !== undefined ||
     readEdits(base, launch.id)?.tops?.includes(top) === true
@@ -246,12 +252,12 @@ function updatedActivity(previous: ReturnType<typeof readEdits>, next?: Activity
 export class EditPublisher {
   private readonly rows = new Map<string, ReviewEdit>();
   private readonly tops = new Set<string>();
-  private moved = false;
+  private changed = false;
 
   entered(launch: Launch, top: string): void {
     if (!this.tops.has(top) && relativeToTop(top, safeRealpath(launch.cwd)) === undefined) {
       this.tops.add(top);
-      this.moved = true;
+      this.changed = true;
     }
   }
 
@@ -272,12 +278,16 @@ export class EditPublisher {
         }
       }
       const row = { top, file, tree, before, started: start.started, observed };
-      this.rows.set(editKey(row), row);
+      const key = editKey(row);
+      const previous = this.rows.get(key);
+      const chain = await priorEdits(previous, start, file, signal);
+      this.rows.set(key, chain === undefined ? row : { ...row, chain });
+      this.changed = true;
     }
   }
 
   publish(base: string, id?: string, participation?: Activity): void {
-    if (this.rows.size === 0 && !this.moved && participation === undefined) {
+    if (!this.changed && participation === undefined) {
       return;
     }
     const previous = readEdits(base, id);
@@ -289,17 +299,49 @@ export class EditPublisher {
         activity: updatedActivity(previous, participation),
         ...(this.tops.size > 0 ? { tops: [...this.tops] } : {}),
       });
-      this.rows.clear();
-      this.moved = false;
+      this.changed = false;
     } catch {
       // Retry the captured version, never a later tree that could contain another writer's edit.
     }
   }
 }
 
+async function priorEdits(
+  previous: ReviewEdit | undefined,
+  start: MutationStart,
+  file: string,
+  signal: AbortSignal,
+) {
+  if (
+    previous?.before === undefined ||
+    previous.started === undefined ||
+    previous.observed === undefined ||
+    previous.observed > start.started
+  ) {
+    return;
+  }
+  // Other lanes can change the tree between calls. Only bridge a verified, unchanged file.
+  const { snapshot } = start;
+  if (previous.tree !== snapshot.tree) {
+    const gap = await diffSnapshots(previous.top, { ...snapshot, tree: previous.tree }, snapshot, {
+      signal,
+      paths: [file],
+      excerptLimit: 0,
+    });
+    if (gap.unreadable || gap.files.length !== 0) {
+      return;
+    }
+  }
+  const { before, started, observed } = previous;
+  return [{ before, started, observed }, ...(previous.chain ?? [])].slice(0, MAX_PRIOR_EDITS);
+}
+
 // Opaque, overlapping shells may see the exact same delta. Never let two
 // observations cancel one another or a stale version hide a genuine rewrite.
-function independentEdit(edit: ReviewEdit, own: ShellWindow | undefined): boolean {
+function independentEdit(
+  edit: Pick<ReviewEdit, "started" | "observed">,
+  own: ShellWindow | undefined,
+): boolean {
   if (own === undefined) {
     return true;
   }
@@ -328,12 +370,11 @@ type Selection = {
 interface PeerDelta {
   readonly before: string | undefined;
   readonly peerBefore: string | undefined;
-  readonly tree: string;
   readonly paths: string[];
 }
 
 function siblingTrees(base: string, ids: readonly string[], { top, checkout }: Selection) {
-  const groups = new Map<string, PeerDelta>();
+  const groups = new Map<string, { paths: Set<string>; starts: Map<string, PeerDelta> }>();
   const candidate = (file: string) =>
     !checkout.ownFiles.has(file) && (checkout.unattributed || checkout.shellFiles.has(file));
   for (const id of [undefined, ...ids]) {
@@ -344,13 +385,27 @@ function siblingTrees(base: string, ids: readonly string[], { top, checkout }: S
         continue;
       }
       const before = own === undefined ? edit.before : own.before;
-      const key = [before, edit.before, tree].join(":");
-      const group = groups.get(key) ?? { before, peerBefore: edit.before, tree, paths: [] };
-      group.paths.push(file);
-      groups.set(key, group);
+      const group = groups.get(tree) ?? {
+        paths: new Set<string>(),
+        starts: new Map<string, PeerDelta>(),
+      };
+      groups.set(tree, group);
+      group.paths.add(file);
+      const starts = [
+        ...(edit.chain ?? []).filter((start) => independentEdit(start, own)).reverse(),
+        edit,
+      ];
+      const exact = starts.find((start) => start.before === before);
+      for (const start of exact === undefined ? starts : [exact]) {
+        const peerBefore = start.before;
+        const key = [before, peerBefore].join(":");
+        const initial = group.starts.get(key) ?? { before, peerBefore, paths: [] };
+        initial.paths.push(file);
+        group.starts.set(key, initial);
+      }
     }
   }
-  return groups.values();
+  return groups;
 }
 
 export async function siblingEdits(
@@ -361,21 +416,45 @@ export async function siblingEdits(
 ): Promise<Set<string>> {
   const { top, snapshot } = review;
   const matches = new Set<string>();
-  for (const { before, peerBefore, tree, paths } of siblingTrees(base, ids, review)) {
+  for (const [tree, group] of siblingTrees(base, ids, review)) {
     // A peer may have appended to an in-flight child edit. Both endpoints
     // must match for this path, even when unrelated files changed in between.
-    const options = { signal, paths, excerptLimit: 0 };
-    const initial = await diffSnapshots(
-      top,
-      { ...snapshot, tree: before },
-      { ...snapshot, tree: peerBefore },
-      options,
-    );
-    const final = await diffSnapshots(top, { ...snapshot, tree }, snapshot, options);
-    if (!initial.unreadable && !final.unreadable) {
-      const changed = new Set([...initial.files, ...final.files]);
-      for (const file of paths.filter((f) => !changed.has(f))) {
+    const unmatched = group.paths.difference(matches);
+    if (unmatched.size === 0) {
+      continue;
+    }
+    const final = await diffSnapshots(top, { ...snapshot, tree }, snapshot, {
+      signal,
+      paths: [...unmatched],
+      excerptLimit: 0,
+    });
+    if (final.unreadable) {
+      continue;
+    }
+    for (const file of final.files) {
+      unmatched.delete(file);
+    }
+    for (const { before, peerBefore, paths } of group.starts.values()) {
+      if (unmatched.size === 0) {
+        break;
+      }
+      const pending = paths.filter((file) => unmatched.has(file));
+      if (pending.length === 0) {
+        continue;
+      }
+      const initial = await diffSnapshots(
+        top,
+        { ...snapshot, tree: before },
+        { ...snapshot, tree: peerBefore },
+        { signal, paths: pending, excerptLimit: 0 },
+      );
+      if (initial.unreadable) {
+        continue;
+      }
+      const changed = new Set(initial.files);
+      for (const file of pending.filter((f) => !changed.has(f))) {
         matches.add(file);
+        unmatched.delete(file);
       }
     }
   }
@@ -399,11 +478,6 @@ export class CheckoutWrites {
   editPending = false;
   unattributed = false;
   touched = false;
-
-  addJob(id: string, start: MutationStart): void {
-    this.touched = true;
-    this.jobs.set(id, start);
-  }
 
   inheritWrites(previous: CheckoutWrites): void {
     this.touched = previous.touched;
