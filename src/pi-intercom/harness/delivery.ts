@@ -72,6 +72,9 @@ function completionRunId(notice: Completion): string {
 
 function completionStatusLabel(notice: Completion): string {
   const details = notice.message.details;
+  if (isRecord(details) && typeof details.status === "string") {
+    return details.status;
+  }
   const result = isRecord(details) && isRecord(details.result) ? details.result : undefined;
   return typeof result?.status === "string" ? result.status : "settled";
 }
@@ -235,8 +238,8 @@ export function sliceLastPage(options: {
   readonly latestTurnError?: { readonly entryId: string; readonly error: string } | undefined;
 }): LastMessageResult {
   const { session, entryId, fullText, limit, latestTurnError } = options;
-  const offset = Math.min(options.offset, fullText.length);
-  const end = Math.min(fullText.length, offset + limit);
+  const offset = alignPageOffset(fullText, Math.min(options.offset, fullText.length));
+  const end = alignPageEnd(fullText, offset, Math.min(fullText.length, offset + limit));
   return {
     session,
     entryId,
@@ -246,4 +249,33 @@ export function sliceLastPage(options: {
     ...(end < fullText.length ? { nextOffset: end } : {}),
     ...(latestTurnError ? { latestTurnError } : {}),
   };
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
+function alignPageOffset(text: string, offset: number): number {
+  return offset > 0 &&
+    offset < text.length &&
+    isHighSurrogate(text.charCodeAt(offset - 1)) &&
+    isLowSurrogate(text.charCodeAt(offset))
+    ? offset - 1
+    : offset;
+}
+
+function alignPageEnd(text: string, start: number, end: number): number {
+  if (
+    end <= start ||
+    end >= text.length ||
+    !isHighSurrogate(text.charCodeAt(end - 1)) ||
+    !isLowSurrogate(text.charCodeAt(end))
+  ) {
+    return end;
+  }
+  return end - start > 1 ? end - 1 : end + 1;
 }

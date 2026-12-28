@@ -179,6 +179,27 @@ function userHookState(result: JsonObject): JsonObject {
   return hookState(isRecord(user) ? user.config : undefined) ?? hookState(result.config) ?? {};
 }
 
+type PriorHooksFeature =
+  | { readonly present: true; readonly value: unknown }
+  | { readonly present: false };
+
+function priorHooksFeature(result: JsonObject): PriorHooksFeature {
+  const layers = isUnknownArray(result.layers) ? result.layers : undefined;
+  let config: unknown;
+  if (layers === undefined) {
+    config = result.config;
+  } else {
+    const user = layers.find(
+      (layer) => isRecord(layer) && isRecord(layer.name) && layer.name.type === "user",
+    );
+    config = isRecord(user) && isRecord(user.config) ? user.config : undefined;
+  }
+  if (isRecord(config) && isRecord(config.features) && Object.hasOwn(config.features, "hooks")) {
+    return { present: true, value: config.features.hooks };
+  }
+  return { present: false };
+}
+
 async function trustHooks(
   request: CodexRequest,
   hashes: ReadonlyMap<string, string>,
@@ -227,11 +248,32 @@ async function rollback(options: {
   readonly cause: unknown;
   readonly request: CodexRequest;
   readonly priorState: JsonObject;
+  readonly priorHooksFeature: PriorHooksFeature;
+  readonly wroteHooksFeature: boolean;
   readonly wroteHooks: boolean;
   readonly wroteTrust: boolean;
   readonly restoreHooks: () => void;
 }): Promise<void> {
   const failures: Error[] = [];
+  if (options.wroteHooksFeature) {
+    try {
+      await options.request("config/batchWrite", {
+        edits: [
+          {
+            keyPath: "features.hooks",
+            mergeStrategy: "replace",
+            value: options.priorHooksFeature.present ? options.priorHooksFeature.value : null,
+          },
+        ],
+      });
+    } catch (error) {
+      failures.push(
+        new Error(`Failed to restore Codex features.hooks: ${errorMessage(error)}`, {
+          cause: error,
+        }),
+      );
+    }
+  }
   if (options.wroteHooks) {
     try {
       options.restoreHooks();
@@ -271,16 +313,21 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
   await withCodexAppServer(home, options.codexExe, async (request) => {
     const initial = await readConfig(request, true);
     const priorState = userHookState(initial);
+    const previousHooksFeature = priorHooksFeature(initial);
     const enable = !enabled(initial);
-    if (enable) {
-      await request("config/batchWrite", {
-        edits: [{ keyPath: "features.hooks", mergeStrategy: "replace", value: true }],
-      });
-    }
-    const previous = (await listHooks(request, home, command)).map(hookKey);
+    let wroteHooksFeature = false;
+    let wroteHooks = false;
     let wroteTrust = false;
     try {
+      if (enable) {
+        await request("config/batchWrite", {
+          edits: [{ keyPath: "features.hooks", mergeStrategy: "replace", value: true }],
+        });
+        wroteHooksFeature = true;
+      }
+      const previous = (await listHooks(request, home, command)).map(hookKey);
       if (hooksChanged) {
+        wroteHooks = true;
         writeFileSync(path, updated, { mode: 0o600 });
       }
       const hooks = await listHooks(request, home, command);
@@ -301,7 +348,9 @@ export async function installCodexHooks(options: HookOptions = {}): Promise<void
         cause: error,
         request,
         priorState,
-        wroteHooks: hooksChanged,
+        priorHooksFeature: previousHooksFeature,
+        wroteHooksFeature,
+        wroteHooks,
         wroteTrust,
         restoreHooks: restore,
       });

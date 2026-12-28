@@ -1,18 +1,7 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import {
-  formatExternalAgentNotice,
-  formatExternalInboundMessage,
-  formatExternalInboundTitle,
-} from "../harness/delivery.ts";
 import { errorMessage, isRecord } from "../validation.ts";
 import { resolveAgentApiCommand, type AgyWakeCredentials } from "./paths.ts";
-
-export {
-  formatExternalAgentNotice as formatAgyAgentNotice,
-  formatExternalInboundMessage as formatAgyInboundMessage,
-  formatExternalInboundTitle as formatAgyInboundTitle,
-};
 
 const execFileAsync = promisify(execFile);
 const AGENTAPI_TIMEOUT_MS = 10_000;
@@ -75,7 +64,9 @@ export async function inspectConversationLineage(
     const parentId =
       typeof metadata.parentConversationId === "string" ? metadata.parentConversationId : "";
     const nestingDepth = typeof metadata.nestingDepth === "number" ? metadata.nestingDepth : 0;
-    const isSubagent = parentId !== "" || nestingDepth > 0 || metadata.subagentSpec !== null;
+    const spec = metadata.subagentSpec;
+    const hasSubagentSpec = spec !== undefined && spec !== null && spec !== false && spec !== "";
+    const isSubagent = parentId !== "" || nestingDepth > 0 || hasSubagentSpec;
     return { isSubagent };
   } catch {
     return;

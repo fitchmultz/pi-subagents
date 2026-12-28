@@ -35,8 +35,8 @@ import {
 } from "../../src/agent/notifications.ts";
 import { ownerDirectory, write } from "../../src/agent/storage.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
-import { AgyAgentOwner } from "../../src/pi-intercom/agy/agent-runs.ts";
 import { agyPeerId } from "../../src/pi-intercom/agy/paths.ts";
+import { ExternalAgentOwner } from "../../src/pi-intercom/harness/agent-runs.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 import { waitFor } from "../support/native-readiness.ts";
@@ -197,7 +197,7 @@ nodeTest(
 );
 
 function agyOwner(owner: string, cwd: string, delivered: string[]) {
-  return new AgyAgentOwner({
+  return new ExternalAgentOwner({
     owner,
     cwd: () => cwd,
     deliverNotice: (notice, callbacks) => {
@@ -227,7 +227,7 @@ for (const kind of ["native", "agy"]) {
     });
     fs.mkdirSync(base, { recursive: true });
     const ledger = path.join(base, "agy-receipts.json");
-    if (coordinator instanceof AgyAgentOwner) {
+    if (coordinator instanceof ExternalAgentOwner) {
       write(ledger, { version: 1, completions: ["old"], escalations: [], notes: [] });
       await coordinator.runs({ action: "list" });
     } else {
@@ -284,7 +284,7 @@ for (const kind of ["native", "agy"]) {
       rename.restore();
       syncBuiltinESMExports();
     }
-    if (coordinator instanceof AgyAgentOwner) {
+    if (coordinator instanceof ExternalAgentOwner) {
       assert.deepEqual(record(JSON.parse(fs.readFileSync(ledger, "utf8"))).completions, [
         "old",
         "healthy",

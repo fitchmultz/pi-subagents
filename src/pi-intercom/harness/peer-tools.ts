@@ -38,9 +38,16 @@ export interface ExternalToolPeer {
   readonly senderInfo?: () => Pick<SessionInfo, "id" | "name" | "cwd">;
 }
 
+function withReaderStatus(peer: SessionInfo): SessionInfo {
+  return peer.lastReader === false
+    ? { ...peer, status: [peer.status, "no last reader"].filter(Boolean).join(", ") }
+    : peer;
+}
+
 function formatLastPage(
   result: Exclude<LastMessageResult, { readonly error: string }>,
   requested = 0,
+  limit?: number,
 ): ToolResultLike {
   const identity = `${result.session.name ?? result.session.id} (${result.session.id})`;
   const page =
@@ -58,7 +65,13 @@ function formatLastPage(
   const next =
     result.nextOffset === undefined
       ? ""
-      : `\nNext page: intercom(${JSON.stringify({ action: "last", to: result.session.id, entryId: result.entryId, offset: result.nextOffset })})`;
+      : `\nNext page: intercom(${JSON.stringify({
+          action: "last",
+          to: result.session.id,
+          entryId: result.entryId,
+          offset: result.nextOffset,
+          ...(limit === undefined ? {} : { limit }),
+        })})`;
   return {
     content: [
       { type: "text", text: result.text },
@@ -94,7 +107,7 @@ async function executeList(
     if (id === null || id === "") {
       throw new Error("Current intercom session id is unavailable.");
     }
-    const all = await active.listSessions();
+    const all = (await active.listSessions()).map(withReaderStatus);
     const view = { scope: params.scope, query: params.to, children: params.children };
     return toolText(formatSessionListSections(all, id, view), {
       sessionCount: sessionsForScope(all, id, params.scope ?? "all").length,
@@ -115,7 +128,7 @@ async function executeStatus(
       throw new Error("Current intercom session id is unavailable.");
     }
     const scope = params.scope ?? "all";
-    const all = await active.listSessions();
+    const all = (await active.listSessions()).map(withReaderStatus);
     return toolText(
       [
         "**Intercom Status:**",
@@ -156,7 +169,9 @@ async function executeLast(
       offset: params.offset,
       limit: params.limit,
     });
-    return "error" in result ? toolError(result.error) : formatLastPage(result, params.offset);
+    return "error" in result
+      ? toolError(result.error)
+      : formatLastPage(result, params.offset, params.limit);
   } catch (error) {
     return toolError(`Failed to read last response: ${errorMessage(error)}`);
   }
@@ -238,9 +253,6 @@ async function executeSend(
   signal: AbortSignal | undefined,
 ): Promise<ToolResultLike> {
   const to = params.to ?? "";
-  if (to === "" || (params.message ?? "") === "") {
-    return toolError("Missing 'to' or 'message' parameter");
-  }
   let progress: SendProgress = { kind: "not-sent" };
   try {
     const target = await resolveSendTarget(active, peer.devices, to, () => params.exact === true);

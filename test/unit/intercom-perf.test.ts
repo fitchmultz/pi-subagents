@@ -21,6 +21,7 @@ import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { IntercomConnection } from "../../src/pi-intercom/connection.ts";
 import { RemoteDevices } from "../../src/pi-intercom/devices.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
+import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
 import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
 import intercom from "../../src/pi-intercom/index.ts";
@@ -1294,12 +1295,18 @@ rl.on("line", (line) => {
 
       // Read-only MCP tool call must skip extra thread/read once a title is already known.
       const readsBeforeTool = readCount();
-      await hub.executeToolDirect({
-        harness: "codex",
-        tool: "intercom",
-        args: { action: "status" },
-        context: { threadId, cwd: REPO_ROOT, codexHome },
-      });
+      const toolReply = await readLineFromSocket(
+        controlSocket,
+        JSON.stringify({
+          type: "tool",
+          harness: "codex",
+          tool: "intercom",
+          args: { action: "status" },
+          context: { threadId, cwd: REPO_ROOT, codexHome },
+        }),
+        5000,
+      );
+      assert.match(toolReply.line ?? "", /Intercom Status/);
       await delay(50);
       assert.equal(
         readCount(),

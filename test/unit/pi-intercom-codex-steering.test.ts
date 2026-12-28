@@ -1,7 +1,15 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { CodexAppServerPool } from "../../src/pi-intercom/codex/app-server.ts";
@@ -20,6 +28,19 @@ nodeTest("Codex daemon absence is a local no-op", async (t) => {
     ok: false,
     reason: "no_control_socket",
   });
+});
+
+nodeTest("Codex control WebSocket connects through paths with spaces and non-ASCII", async (t) => {
+  const home = mkdtempSync("/tmp/icx space 😀-");
+  deferCleanup(t, () => rmSync(home, { recursive: true, force: true }));
+  const daemon = await startCodexDaemon(t, home, "active");
+  const outcome = await trySteerCodexDaemon("thread", "hello", home);
+  assert.equal(outcome.ok, true, outcome.reason);
+  await daemon.closed;
+  assert.deepEqual(
+    daemon.calls.map((call) => call.method),
+    ["initialize", "initialized", "thread/read", "thread/turns/list", "turn/steer"],
+  );
 });
 
 for (const mode of ["active", "idle", "noTurn", "rejected", "stall"] as const) {
@@ -130,7 +151,10 @@ function rpc(method, params) {
     if (keyPath === 'hooks.state' && mergeStrategy === 'replace' && flag('fail-rollback')) {
       throw new Error('rollback write rejected');
     }
-    if (keyPath === 'features.hooks') user.features.hooks = value;
+    if (keyPath === 'features.hooks') {
+      if (value === null) delete user.features.hooks;
+      else user.features.hooks = value;
+    }
     else if (keyPath === 'hooks.state' && mergeStrategy === 'upsert') Object.assign(user.hooks.state, value);
     else if (keyPath === 'hooks.state' && mergeStrategy === 'replace') user.hooks.state = value;
     else throw new Error('bad edit');
@@ -262,7 +286,7 @@ for (const existing of [true, false]) {
   nodeTest(
     `Failed native verification restores ${existing ? "existing trusted hooks and trust state" : "absent hooks.json and prior trust state"}`,
     async (t) => {
-      const { home, file, options, state } = fakeCodex(t);
+      const { home, file, config, options, state } = fakeCodex(t);
       const oldCommand = "node /old/pi-intercom/codex/hook-cli.js";
       let original: string | undefined;
       let priorState: Record<string, unknown> = { other };
@@ -276,6 +300,7 @@ for (const existing of [true, false]) {
       await assert.rejects(installCodexHooks(options), /post-write verification failed/);
       assert.equal(existsSync(file), existing);
       assert.deepEqual(state(), priorState);
+      assert.equal(record(record(readJson(config)).features).hooks, existing);
       if (existing) {
         assert.equal(readFileSync(file, "utf8"), original);
         assert.equal(statSync(file).mtimeMs, 1700000000000);
@@ -284,6 +309,19 @@ for (const existing of [true, false]) {
     },
   );
 }
+
+nodeTest(
+  "Failed native verification clears features.hooks when it was previously absent",
+  async (t) => {
+    const { home, file, config, options } = fakeCodex(t);
+    writeFileSync(config, JSON.stringify({ features: {}, hooks: { state: { other } } }));
+    writeFileSync(join(home, "reject-trust"), "");
+    await assert.rejects(installCodexHooks(options), /post-write verification failed/);
+    const features = record(record(readJson(config)).features);
+    assert.equal(Object.hasOwn(features, "hooks"), false);
+    assert.equal(existsSync(file), false);
+  },
+);
 
 nodeTest("Failed hooks.state rollback surfaces both errors via AggregateError", async (t) => {
   const { home, options } = fakeCodex(t);

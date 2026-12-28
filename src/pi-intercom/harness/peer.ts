@@ -466,16 +466,25 @@ export class ExternalPeer {
     if (this.connecting) {
       return await this.connecting;
     }
-    this.clearReconnectTimer();
     const attempt = this.connectOnce();
     this.connecting = attempt;
+    let connected: IntercomTransport;
     try {
-      return await attempt;
-    } finally {
+      connected = await attempt;
+    } catch (error) {
       if (this.connecting === attempt) {
         this.connecting = null;
       }
+      if (!this.isClosed()) {
+        this.scheduleReconnect();
+      }
+      throw error;
     }
+    if (this.connecting === attempt) {
+      this.connecting = null;
+    }
+    this.clearReconnectTimer();
+    return connected;
   }
 
   private async discardClient(client: IntercomClient): Promise<void> {
@@ -767,6 +776,14 @@ export class ExternalPeer {
       entryId: entryId ?? `error-${randomUUID()}`,
       error: sanitized,
     };
+    this.syncPresence();
+  }
+
+  clearTurnError(): void {
+    if (this.cachedError === undefined) {
+      return;
+    }
+    this.cachedError = undefined;
     this.syncPresence();
   }
 

@@ -24,18 +24,10 @@ import { writeGlobalOverseerEnabled } from "../../src/agent/overseer.ts";
 import { ownIdentity } from "../../src/agent/process.ts";
 import { executeOwnerDelegate, releaseOwnerAttachment } from "../../src/agent/run-controls.ts";
 import { ownerDirectory, write } from "../../src/agent/storage.ts";
-import { AgyAgentOwner } from "../../src/pi-intercom/agy/agent-runs.ts";
-import { formatAgyAgentNotice } from "../../src/pi-intercom/agy/delivery.ts";
 import { AgyInboundQueue, applyHookTransition } from "../../src/pi-intercom/agy/inbound-queue.ts";
+import { inspectConversationLineage } from "../../src/pi-intercom/agy/delivery.ts";
 import { AgyPeer } from "../../src/pi-intercom/agy/peer.ts";
-import {
-  agyPeerId,
-  agySubagentsStatusPath,
-  listAgySubagentsStatuses,
-  parseWakeCredentials,
-  readAgySubagentsStatus,
-  writeAgySubagentsStatus,
-} from "../../src/pi-intercom/agy/paths.ts";
+import { agyPeerId, parseWakeCredentials } from "../../src/pi-intercom/agy/paths.ts";
 import {
   parseObserveCliArgs,
   readPaneConversationId,
@@ -43,6 +35,14 @@ import {
 } from "../../src/pi-intercom/agy/observe-cli.ts";
 import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
+import { ExternalAgentOwner } from "../../src/pi-intercom/harness/agent-runs.ts";
+import { formatExternalAgentNotice } from "../../src/pi-intercom/harness/delivery.ts";
+import {
+  harnessSubagentsStatusPath,
+  listHarnessSubagentsStatuses,
+  readHarnessSubagentsStatus,
+  writeHarnessSubagentsStatus,
+} from "../../src/pi-intercom/harness/paths.ts";
 import type { SessionInfo } from "../../src/pi-intercom/types.ts";
 import { readJson, record, strings, text } from "../support/assertions.ts";
 
@@ -170,6 +170,41 @@ nodeTest("parseWakeCredentials validates loopback address and required CSRF toke
 });
 
 nodeTest(
+  "inspectConversationLineage only classifies a present subagentSpec as a subagent",
+  async (t) => {
+    const dir = mkdtempSync(path.join(text(process.env.HOME), "agy-lineage-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const executable = path.join(dir, "fake-agentapi.mjs");
+    const inspect = async (metadata: Record<string, unknown>) => {
+      writeFileSync(
+        executable,
+        [
+          `#!${process.execPath}`,
+          `console.log(${JSON.stringify(JSON.stringify({ response: { conversationMetadata: { metadata } } }))});`,
+        ].join("\n"),
+        { mode: 0o755 },
+      );
+      return await inspectConversationLineage(
+        { lsAddress: "localhost:54321", csrfToken: "token", agentApiExe: executable },
+        "conv-lineage-1234",
+      );
+    };
+    for (const [metadata, isSubagent] of [
+      [{ parentConversationId: "", nestingDepth: 0 }, false],
+      [{ parentConversationId: "", nestingDepth: 0, subagentSpec: null }, false],
+      [{ parentConversationId: "", nestingDepth: 0, subagentSpec: false }, false],
+      [{ parentConversationId: "", nestingDepth: 0, subagentSpec: "" }, false],
+      [{ parentConversationId: "", nestingDepth: 0, subagentSpec: { role: "worker" } }, true],
+      [{ parentConversationId: "conv-parent-1234", nestingDepth: 0 }, true],
+      [{ parentConversationId: "", nestingDepth: 2 }, true],
+    ] as const) {
+      const lineage = await inspect(metadata);
+      assert.equal(lineage?.isSubagent, isSubagent, JSON.stringify(metadata));
+    }
+  },
+);
+
+nodeTest(
   "applyHookTransition drains queued inbound on PreInvocation/Stop and always allows PreToolUse",
   () => {
     const queue = new AgyInboundQueue();
@@ -195,6 +230,21 @@ nodeTest(
     preInv.batch?.commit();
     assert.equal(queue.hasPending, false);
 
+    const postQueue = new AgyInboundQueue();
+    postQueue.enqueue("post-1", "Post invocation batch");
+    const postInv = applyHookTransition({ hookEventName: "PostInvocation" }, postQueue);
+    assert.equal(postInv.status, "working");
+    assert.deepEqual(postInv.response, {
+      injectSteps: [{ systemMessage: { systemMessage: "Post invocation batch" } }],
+      terminationBehavior: "force_continue",
+    });
+    assert.ok(postInv.batch);
+    postInv.batch.commit();
+    assert.deepEqual(applyHookTransition({ hookEventName: "PostInvocation" }, postQueue), {
+      status: "working",
+      response: {},
+    });
+
     queue.enqueue("msg-2", "Queued before stop");
     const stopContinue = applyHookTransition(
       { hookEventName: "Stop", terminationReason: "NO_TOOL_CALL" },
@@ -211,6 +261,12 @@ nodeTest(
     );
     assert.equal(stopCanceled.status, "idle");
     assert.deepEqual(stopCanceled.response, {});
+    assert.equal(queue.length, 1);
+    const stopNotFullyIdle = applyHookTransition(
+      { hookEventName: "Stop", terminationReason: "USER_CANCELED", fullyIdle: false },
+      queue,
+    );
+    assert.deepEqual(stopNotFullyIdle, { status: "working", response: {} });
     assert.equal(queue.length, 1);
   },
 );
@@ -275,7 +331,7 @@ nodeTest("AgyInboundQueue invokes onDrain on commit and onEvict on overflow or c
   assert.equal(queue.remember("notice-clear"), true);
 });
 
-nodeTest("formatAgyAgentNotice formats completions, checkpoints, and heads-up notes", () => {
+nodeTest("formatExternalAgentNotice formats completions, checkpoints, and heads-up notes", () => {
   const completion: Completion = {
     id: "run-12345678-aaaa",
     owner: "agy-conv-1",
@@ -286,7 +342,7 @@ nodeTest("formatAgyAgentNotice formats completions, checkpoints, and heads-up no
       details: { id: "run-12345678-aaaa", result: { status: "completed" } },
     },
   };
-  const formattedCompletion = formatAgyAgentNotice(completion);
+  const formattedCompletion = formatExternalAgentNotice(completion);
   assert.equal(formattedCompletion.title, "Child run completed (run-1234)");
   assert.match(formattedCompletion.text, /Child run completed.*run-12345678-aaaa/);
   assert.match(formattedCompletion.text, /agent_runs/);
@@ -302,7 +358,7 @@ nodeTest("formatAgyAgentNotice formats completions, checkpoints, and heads-up no
       details: { id: "run-87654321-bbbb" },
     },
   };
-  const formattedEscalation = formatAgyAgentNotice(escalation);
+  const formattedEscalation = formatExternalAgentNotice(escalation);
   assert.equal(formattedEscalation.title, "Overseer checkpoint (run-8765)");
   assert.match(formattedEscalation.text, /Overseer checkpoint paused child run/);
   assert.match(formattedEscalation.text, /run-87654321-bbbb/);
@@ -317,16 +373,16 @@ nodeTest("formatAgyAgentNotice formats completions, checkpoints, and heads-up no
       details: { id: "run-87654321-bbbb" },
     },
   };
-  const formattedNote = formatAgyAgentNotice(note);
+  const formattedNote = formatExternalAgentNotice(note);
   assert.equal(formattedNote.title, "Overseer heads-up (run-8765)");
   assert.match(formattedNote.text, /Overseer non-blocking heads-up/);
 });
 
 nodeTest(
-  "AgyAgentOwner rejects context:fork and unconfigured headless models cleanly and lists empty inventory",
+  "ExternalAgentOwner rejects context:fork and unconfigured headless models cleanly and lists empty inventory",
   async (t) => {
     const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-owner-unit-"));
-    const owner = new AgyAgentOwner({
+    const owner = new ExternalAgentOwner({
       owner: agyPeerId("conv-unit-owner"),
       cwd: () => cwd,
       deliverNotice: () => Promise.resolve(),
@@ -433,7 +489,7 @@ for (const [kind, name] of [
               loadConfig(() => undefined),
               { cwd },
             )
-          : new AgyAgentOwner({
+          : new ExternalAgentOwner({
               owner: agyPeerId(id),
               cwd: () => cwd,
               deliverNotice: async () => assert.fail("unexpected delivery"),
@@ -659,7 +715,7 @@ function seedStoredRun(
 }
 
 nodeTest(
-  "AgyAgentOwner prunes agy-receipts.json entries when completion files are gone while retaining live ones",
+  "ExternalAgentOwner prunes agy-receipts.json entries when completion files are gone while retaining live ones",
   async (t) => {
     const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-prune-cwd-"));
     const agentDir = text(
@@ -668,7 +724,7 @@ nodeTest(
     const ownerId = agyPeerId("conv-unit-prune");
     const delivered: string[] = [];
     const makeOwner = () =>
-      new AgyAgentOwner({
+      new ExternalAgentOwner({
         owner: ownerId,
         cwd: () => cwd,
         deliverNotice: (notice, callbacks) => {
@@ -936,7 +992,7 @@ nodeTest(
 );
 
 nodeTest(
-  "AgyAgentOwner publishes active subagent metadata with provider/model/thinking and preserves successor status inodes on close",
+  "ExternalAgentOwner publishes active subagent metadata with provider/model/thinking and preserves successor status inodes on close",
   async (t) => {
     const cwd = mkdtempSync(path.join(text(process.env.HOME), "agy-status-cwd-"));
     const agentDir = text(
@@ -944,8 +1000,7 @@ nodeTest(
     );
     const convId = "conv-status-unit-1234";
     const ownerId = agyPeerId(convId);
-    const owner = new AgyAgentOwner({
-      conversationId: convId,
+    const owner = new ExternalAgentOwner({
       owner: ownerId,
       cwd: () => cwd,
       deliverNotice: (_notice, callbacks) => {
@@ -953,7 +1008,7 @@ nodeTest(
         return Promise.resolve();
       },
     });
-    const statusPath = agySubagentsStatusPath(convId);
+    const statusPath = harnessSubagentsStatusPath("agy", convId);
     const children = [0, 1].map(() =>
       spawn(process.execPath, ["-e", "setInterval(() => {}, 60_000)"], {
         detached: true,
@@ -1021,10 +1076,10 @@ nodeTest(
     await owner.runs({ action: "list" });
     owner.scan();
 
-    let published = readAgySubagentsStatus(convId);
+    let published = readHarnessSubagentsStatus("agy", convId);
     for (let attempt = 0; attempt < 50 && published === undefined; attempt += 1) {
       await delay(20);
-      published = readAgySubagentsStatus(convId);
+      published = readHarnessSubagentsStatus("agy", convId);
     }
     assert.ok(published !== undefined, "expected subagents status file to be published");
     assert.equal(published.activeCount, 1);
@@ -1044,13 +1099,13 @@ nodeTest(
     assert.equal(row.waiting, "watch CI checks");
 
     // A successor MCP server replacing the status file inode must survive the old owner's close().
-    writeAgySubagentsStatus(convId, {
+    writeHarnessSubagentsStatus("agy", convId, {
       ...published,
       mcpPid: process.pid + 1,
       updatedAt: published.updatedAt + 1000,
     });
     await owner.close();
-    const retained = readAgySubagentsStatus(convId);
+    const retained = readHarnessSubagentsStatus("agy", convId);
     assert.ok(retained !== undefined, "successor status inode must not be deleted on close");
     assert.equal(retained.mcpPid, process.pid + 1);
   },
@@ -1097,6 +1152,14 @@ nodeTest(
       conversationId: convPane,
       source: "pane",
     });
+    assert.throws(
+      () => resolveAgyObserverTarget({ paneId: "%99" }, { home: fakeHome, env: {} }),
+      /pane %99/,
+    );
+    assert.equal(
+      resolveAgyObserverTarget({}, { home: fakeHome, env: { TMUX_PANE: "%99" } }),
+      undefined,
+    );
   },
 );
 
@@ -1130,7 +1193,7 @@ nodeTest(
       }
       rmSync(fakeHome, { recursive: true, force: true });
       for (const convId of convs) {
-        rmSync(agySubagentsStatusPath(convId), { force: true });
+        rmSync(harnessSubagentsStatusPath("agy", convId), { force: true });
         rmSync(ownerDirectory(agentDir, agyPeerId(convId)), { recursive: true, force: true });
       }
     });
@@ -1172,7 +1235,7 @@ nodeTest(
         createdAt: updatedAt - 500,
       });
       const stored = seedStoredRun(base, launch, endedAt);
-      writeAgySubagentsStatus(convId, {
+      writeHarnessSubagentsStatus("agy", convId, {
         version: 1,
         conversationId: convId,
         owner: ownerId,
@@ -1229,7 +1292,7 @@ nodeTest(
       token: "tok-live",
     });
 
-    assert.equal(listAgySubagentsStatuses().length >= 5, true);
+    assert.equal(listHarnessSubagentsStatuses("agy").length >= 5, true);
     assert.deepEqual(resolveAgyObserverTarget({}, { home: fakeHome, env: {} }), {
       conversationId: convLive,
       source: "active-status",

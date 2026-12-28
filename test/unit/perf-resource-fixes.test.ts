@@ -26,7 +26,10 @@ import {
 import { readAgyLastMessage } from "../../src/pi-intercom/agy/transcript.ts";
 import { agyControlSocketPath } from "../../src/pi-intercom/broker/paths.ts";
 import { ExternalHarnessHub } from "../../src/pi-intercom/harness/daemon.ts";
-import { readLineFromSocket } from "../../src/pi-intercom/harness/daemon-protocol.ts";
+import {
+  parseJsonRecord,
+  readLineFromSocket,
+} from "../../src/pi-intercom/harness/daemon-protocol.ts";
 import { ExternalPeer } from "../../src/pi-intercom/harness/peer.ts";
 import { DatabaseSync } from "node:sqlite";
 import { MailboxPool } from "../../src/pi-intercom/bridge-mailbox.ts";
@@ -153,19 +156,54 @@ nodeDescribe("performance and resource-utilization fixes", () => {
       await hook("active-peer", "UserPromptSubmit");
       assert.equal(close.mock.callCount(), 1);
       close.mock.mockImplementation(() => current.promise);
+      const lateSocket = hub instanceof AgyBridgeHub ? undefined : createConnection(socketPath);
+      t.after(() => lateSocket?.destroy());
+      let lateReply: Promise<string | undefined> | undefined;
+      if (lateSocket !== undefined) {
+        await once(lateSocket, "connect");
+        lateSocket.setEncoding("utf8");
+        lateReply = new Promise<string | undefined>((resolve) => {
+          let buffer = "";
+          lateSocket.on("data", (chunk: string) => {
+            buffer += chunk;
+            const newline = buffer.indexOf("\n");
+            if (newline !== -1) {
+              resolve(buffer.slice(0, newline));
+            }
+          });
+          lateSocket.once("close", () => resolve(undefined));
+          lateSocket.once("error", () => resolve(undefined));
+        });
+      }
       const closing = hub.close();
       assert.equal(hub.close(), closing);
       assert.equal(fs.existsSync(socketPath), false);
-      const result =
-        hub instanceof AgyBridgeHub
-          ? await hub.executeTool({ action: "status" }, { conversationId: "late-peer" }, undefined)
-          : await hub.executeToolDirect({
-              harness: "claude",
-              tool: "intercom",
-              args: { action: "status" },
-              context: { sessionId: "late-peer" },
-            });
-      assert.equal(result.isError, true);
+      if (hub instanceof AgyBridgeHub) {
+        const result = await hub.executeTool(
+          { action: "status" },
+          { conversationId: "late-peer" },
+          undefined,
+        );
+        assert.equal(result.isError, true);
+      } else {
+        assert.ok(lateSocket !== undefined);
+        assert.ok(lateReply !== undefined);
+        lateSocket.write(
+          `${JSON.stringify({
+            type: "tool",
+            harness: "claude",
+            tool: "intercom",
+            args: { action: "status" },
+            context: { sessionId: "late-peer" },
+          })}\n`,
+        );
+        const replyText = await lateReply;
+        if (replyText !== undefined) {
+          const reply = parseJsonRecord(replyText);
+          assert.ok(reply !== undefined);
+          assert.equal(reply.isError, true);
+        }
+      }
       assert.equal(start.mock.callCount(), 2);
       assert.equal(close.mock.callCount(), 2);
       const settled = t.mock.fn();
@@ -943,6 +981,14 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
       "idle convB retired on switch",
     );
     assert.equal(fs.existsSync(agyConversationIndexPath(convC)), true, "active convC alive");
+
+    // Stop with fullyIdle:false keeps convA working and does not retire idle peers.
+    await sendHook({ hookEventName: "Stop", conversationId: convA, fullyIdle: false });
+    assert.equal(
+      fs.existsSync(agyConversationIndexPath(convA)),
+      true,
+      "convA stays alive while not fully idle",
+    );
 
     // Once convA finishes its turn with Stop while convC is active, convA must retire immediately.
     await sendHook({ hookEventName: "Stop", conversationId: convA, fullyIdle: true });

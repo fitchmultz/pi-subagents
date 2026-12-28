@@ -16,11 +16,9 @@ import {
 } from "../types.ts";
 import { errorMessage, isRecord, isUnknownArray, MAX_TURN_ERROR_LENGTH } from "../validation.ts";
 import { hasTrustedSteeringHooks } from "./hook-state.ts";
-import { resolveCodexExecutable } from "./wake.ts";
+import { resolveCodexLaunch } from "./wake.ts";
 
 const RPC_TIMEOUT_MS = 10_000;
-const DESKTOP_CODEX =
-  "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex";
 export const CODEX_INITIALIZE = {
   clientInfo: { name: "pi-intercom", version: "1.0" },
   capabilities: { experimentalApi: true },
@@ -154,14 +152,12 @@ class CodexAppServerConnection {
   private idleTimer: NodeJS.Timeout | null = null;
   private readonly onClose: () => void;
 
-  constructor(codexHome: string, onClose: () => void, executable = resolveCodexExecutable()) {
+  constructor(codexHome: string, onClose: () => void, executable?: string) {
     this.onClose = onClose;
-    this.proc = spawn(executable, ["app-server"], {
+    const launch = resolveCodexLaunch({ codexHome, codexExe: executable });
+    this.proc = spawn(launch.command, ["app-server"], {
       stdio: ["pipe", "pipe", "ignore"],
-      env: {
-        ...process.env,
-        ...(codexHome !== "" ? { CODEX_HOME: codexHome } : {}),
-      },
+      env: launch.env,
     });
     this.proc.stdin.on("error", (error) => this.close(error));
     this.proc.stdout.on("error", (error) => this.close(error));
@@ -315,23 +311,11 @@ export async function withCodexAppServer<T>(
   executable: string | undefined,
   fn: (request: CodexRequest) => Promise<T>,
 ): Promise<T> {
-  const open = (exe: string) =>
-    new CodexAppServerConnection(codexHome, () => undefined, exe).initialize();
-  let conn: CodexAppServerConnection;
-  try {
-    conn = await open(resolveCodexExecutable(executable));
-  } catch (error) {
-    if (
-      executable !== undefined ||
-      process.platform !== "darwin" ||
-      !isRecord(error) ||
-      error.code !== "ENOENT" ||
-      !existsSync(DESKTOP_CODEX)
-    ) {
-      throw error;
-    }
-    conn = await open(DESKTOP_CODEX);
-  }
+  const conn = await new CodexAppServerConnection(
+    codexHome,
+    () => undefined,
+    executable,
+  ).initialize();
   try {
     return await fn((method, params) => conn.request(method, params));
   } finally {
@@ -384,13 +368,6 @@ export class CodexAppServerPool {
     const ready = conn.initialize();
     this.connections.set(codexHome, ready);
     return ready;
-  }
-
-  async readThreadTitle(
-    threadId: string,
-    codexHome: string = defaultCodexHome(),
-  ): Promise<string | undefined> {
-    return (await this.readThreadInfo(threadId, codexHome)).title;
   }
 
   async readThreadInfo(

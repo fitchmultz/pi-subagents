@@ -1,17 +1,6 @@
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
-import {
-  arr,
-  bool,
-  compile,
-  int,
-  lit,
-  obj,
-  opt,
-  str,
-  union,
-  type Validator,
-} from "@earendil-works/pi-schema";
+import { arr, bool, compile, int, obj, opt, str, type Validator } from "@earendil-works/pi-schema";
 import { THINKING_LEVELS } from "../../agent/contracts.ts";
 import { childToolHelp, INSPECT_MAX_BYTES, intercomToolHelp } from "../../agent/tool-help.ts";
 import type { DelegateInput, RunsInput } from "../../agent/tool-schemas.ts";
@@ -26,24 +15,24 @@ const INTERCOM_REQUIRED_KEYS: ReadonlySet<string> = new Set(["action"]);
 const DELEGATE_REQUIRED_KEYS: ReadonlySet<string> = new Set(["prompt"]);
 const DELEGATE_STRING_NULL_KEYS: ReadonlySet<string> = new Set(["model", "thinking"]);
 const AGENT_RUNS_REQUIRED_KEYS: ReadonlySet<string> = new Set(["action"]);
-const AGENT_RUNS_STRING_NULL_KEYS: ReadonlySet<string> = new Set(["thinking"]);
+const AGENT_RUNS_STRING_NULL_KEYS: ReadonlySet<string> = new Set(["model", "thinking"]);
 
 export const EXTERNAL_INTERCOM_INPUT_SCHEMA = obj({
-  action: union([lit("list"), lit("send"), lit("status"), lit("last"), lit("claim")]),
+  action: stringEnum(["list", "send", "status", "last", "claim"] as const),
   scope: opt(
-    union([lit("project"), lit("all")], {
+    stringEnum(["project", "all"] as const, {
       description: "list/status: all (default) or project; omit with device",
     }),
   ),
   children: opt(bool({ description: "list: print child rows" })),
   device: opt(str({ description: "list: remote alias or all; omit scope and children" })),
   to: opt(str({ description: "send/last: target; list: filter" })),
-  exact: opt(lit(true, { description: "send: match only the supplied peer ID" })),
+  exact: opt(bool({ description: "send: match only the supplied peer ID" })),
   message: opt(str({ description: "send text, or claim note (≤256 chars; empty clears)" })),
   attachments: opt(
     arr(
       obj({
-        type: union([lit("file"), lit("snippet"), lit("context")]),
+        type: stringEnum(["file", "snippet", "context"] as const),
         name: str(),
         content: str(),
         language: opt(str()),
@@ -240,12 +229,18 @@ export function parseExternalToolCall(
         intercomValidator,
         stripNullOptionals(params.arguments, INTERCOM_REQUIRED_KEYS),
       );
-      if (checked.ok && checked.value.exact && checked.value.action !== "send") {
+      if (!checked.ok) {
+        return { ok: false, kind: "invalid", message: checked.message };
+      }
+      const { exact, ...rest } = checked.value;
+      if (exact === true && rest.action !== "send") {
         return { ok: false, kind: "invalid", message: "'exact' is only valid for action='send'." };
       }
-      return checked.ok
-        ? { ok: true, tool: "intercom", value: checked.value }
-        : { ok: false, kind: "invalid", message: checked.message };
+      return {
+        ok: true,
+        tool: "intercom",
+        value: exact === true ? { ...rest, exact: true } : rest,
+      };
     }
     case "delegate": {
       const checked = validateWith(
@@ -335,15 +330,19 @@ export class ExternalMcpServer<TContext> {
     try {
       const context = this.dispatcher.extractContext(params);
       const result = await this.dispatcher.execute(parsed, context, controller.signal);
-      writeResult(id, {
-        content: result.content,
-        ...(result.isError === true ? { isError: true } : {}),
-      });
+      if (!controller.signal.aborted) {
+        writeResult(id, {
+          content: result.content,
+          ...(result.isError === true ? { isError: true } : {}),
+        });
+      }
     } catch (error) {
-      writeResult(id, {
-        content: [{ type: "text", text: `${parsed.tool} tool failed: ${errorMessage(error)}` }],
-        isError: true,
-      });
+      if (!controller.signal.aborted) {
+        writeResult(id, {
+          content: [{ type: "text", text: `${parsed.tool} tool failed: ${errorMessage(error)}` }],
+          isError: true,
+        });
+      }
     } finally {
       if (key !== null && this.inflight.get(key) === controller) {
         this.inflight.delete(key);
