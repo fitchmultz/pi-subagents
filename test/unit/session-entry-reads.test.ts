@@ -8,6 +8,7 @@ import { checkpointGuidance } from "../../src/agent/overseer-guidance.ts";
 import { OVERSEER_CORRECTION } from "../../src/agent/overseer-pause.ts";
 import { prepareParentEvidence } from "../../src/agent/overseer-parent-evidence.ts";
 import intercom from "../../src/pi-intercom/index.ts";
+import { isInboundCheckpoint } from "../../src/pi-intercom/inbound-record.ts";
 import { InboundDeliveryOwner } from "../../src/pi-intercom/inbound-delivery.ts";
 import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
 import { IntercomInbound } from "../../src/pi-intercom/inbound.ts";
@@ -53,8 +54,23 @@ nodeTest("UTF-16 pages never split surrogate pairs and report returned offsets",
   assert.deepEqual(sliceUtf16Page(text, 3, 5), { text: "b", offset: 3, endOffset: 4 });
 });
 
+nodeTest("inbound checkpoints accept explicit queue ownership only for native stage", () => {
+  const checkpoint = (stage: string, queueOwned?: unknown) => ({
+    sessionId: "session",
+    messageId: "message",
+    stage,
+    queueOwned,
+  });
+  assert.equal(isInboundCheckpoint(checkpoint("native", true)), true);
+  assert.equal(isInboundCheckpoint(checkpoint("native", false)), true);
+  assert.equal(isInboundCheckpoint(checkpoint("native")), true);
+  assert.equal(isInboundCheckpoint(checkpoint("native", "true")), false);
+  assert.equal(isInboundCheckpoint(checkpoint("queued", false)), false);
+  assert.equal(isInboundCheckpoint(checkpoint("discarded", false)), false);
+});
+
 nodeTest(
-  "InboundJournal tracks live native ownership and requeues absent handoffs on reload",
+  "InboundJournal tracks live native ownership and explicit queue-ownership across reload",
   async (t) => {
     const sessionManager = SessionManager.inMemory();
     const native = await createNativeSessionFixture({
@@ -87,20 +103,98 @@ nodeTest(
     assert.equal(journal.pendingKind("steer"), "handoff");
     journal.markNative("steer");
     assert.equal(journal.pendingKind("steer"), "queue-owned");
-    journal.prepareReload();
+    journal.prepareReload(native.context);
     assert.equal(journal.pendingKind("trigger"), "queued");
     assert.equal(journal.pendingKind("steer"), "queue-owned");
     journal.reset();
     Array.from(journal.restore(native.context, 1));
     assert.equal(journal.pendingKind("trigger"), "queued");
     assert.equal(journal.pendingKind("steer"), "handoff");
-    journal.reload();
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
     assert.equal(journal.pendingKind("trigger"), "queued");
     assert.equal(journal.pendingKind("steer"), "queue-owned");
     journal.clearNative();
     assert.equal(journal.pendingKind("steer"), "handoff");
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "steer",
+      stage: "queued",
+    });
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "queued");
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "steer",
+      stage: "native",
+      queueOwned: true,
+    });
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "steer",
+      stage: "native",
+      queueOwned: false,
+    });
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "handoff");
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      messageId: "steer",
+      stage: "native",
+      queueOwned: true,
+    });
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    journal.clearNative();
+    journal.prepareReload({ isIdle: () => false });
+    t.mock.method(native.context, "hasPendingMessages", () => true);
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind("steer"), "handoff");
   },
 );
+
+nodeTest("InboundJournal promotes legacy native records on reload", async (t) => {
+  const sessionManager = SessionManager.inMemory();
+  const native = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir: getPiAgentDir(),
+    sessionManager,
+  });
+  t.after(native.dispose);
+  const sessionId = sessionManager.getSessionId();
+  const lifecycle = { generation: 1, currentSessionId: sessionId, live: () => native.context };
+  const journal = new InboundJournal(native.pi, lifecycle);
+  const from = { id: "peer", cwd: "/tmp", model: "test", rootSessionId: "parent" };
+  const entry = (id: string) => ({
+    from,
+    message: { id, timestamp: 1, content: { text: id } },
+    bodyText: id,
+    stage: "native" as const,
+    receivedAt: 1,
+  });
+  const seed = (id: string) => {
+    sessionManager.appendCustomEntry("intercom_delivery", { sessionId, entry: entry(id) });
+  };
+  seed("legacy-entry");
+  seed("legacy-checkpoint");
+  sessionManager.appendCustomEntry("intercom_delivery", {
+    sessionId,
+    messageId: "legacy-checkpoint",
+    stage: "native",
+  });
+  for (const id of ["legacy-entry", "legacy-checkpoint"]) {
+    journal.reset();
+    Array.from(journal.restore(native.context, 1, true));
+    assert.equal(journal.pendingKind(id), "queue-owned");
+  }
+});
 
 nodeTest("Intercom replays one durable body per checkpoint and visible message", async (t) => {
   const sessionManager = SessionManager.inMemory();

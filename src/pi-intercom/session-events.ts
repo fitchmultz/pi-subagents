@@ -166,9 +166,9 @@ export class IntercomSessionEvents {
     this.pi.on("session_start", async (event, ctx) => {
       await this.start(event.reason, ctx, event);
     });
-    this.pi.on("session_shutdown", async (event) => {
+    this.pi.on("session_shutdown", async (event, ctx) => {
       if (event.reason === "reload") {
-        this.owners.journal.prepareReload();
+        this.owners.journal.prepareReload(ctx);
       }
       await this.shutdown();
     });

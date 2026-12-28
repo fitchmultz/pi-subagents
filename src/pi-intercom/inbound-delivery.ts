@@ -22,7 +22,6 @@ type Journal = Readonly<
     | "owns"
     | "queued"
     | "reconcileConsumed"
-    | "reload"
     | "remember"
     | "reset"
     | "restore"
@@ -109,7 +108,7 @@ export class InboundDeliveryOwner {
   }
   async start(ctx: ExtensionContext, reason: string, generation: number): Promise<void> {
     this.journal.reset();
-    const task = Promise.resolve().then(() => this.restore(ctx, generation));
+    const task = Promise.resolve().then(() => this.restore(ctx, generation, reason === "reload"));
     this.phase.restoration = { kind: "owned", task };
     await task;
     if (!this.lifecycle.live(ctx, generation)) {
@@ -118,9 +117,6 @@ export class InboundDeliveryOwner {
     if (this.restoring === task) {
       this.phase.restoration = { kind: "idle" };
     }
-    if (reason === "reload") {
-      this.journal.reload();
-    }
     if (reason !== "reload" && !ctx.signal && !ctx.hasPendingMessages()) {
       this.journal.freshRuntime();
     }
@@ -128,8 +124,8 @@ export class InboundDeliveryOwner {
       this.schedule();
     }
   }
-  private async restore(ctx: ExtensionContext, generation: number): Promise<void> {
-    await runCooperatively(this.journal.restore(ctx, generation));
+  private async restore(ctx: ExtensionContext, generation: number, reload: boolean): Promise<void> {
+    await runCooperatively(this.journal.restore(ctx, generation, reload));
     if (!this.lifecycle.live(ctx, generation)) {
       return;
     }
@@ -187,7 +183,7 @@ export class InboundDeliveryOwner {
         return;
       }
       this.phase.batch = { kind: "idle" };
-      if (this.lifecycle.generation === generation && this.lifecycle.live()) {
+      if (this.live(generation)) {
         if (this.journal.hasQueued) {
           this.schedule(0);
         }
@@ -223,12 +219,16 @@ export class InboundDeliveryOwner {
       this.send(entry, "steer", generation);
       yield;
     }
-    if (trigger) {
+    if (trigger && this.live(generation)) {
       this.send(trigger, "trigger", generation);
     }
   }
   private live(generation: number): boolean {
-    return this.lifecycle.generation === generation && this.lifecycle.live() !== null;
+    return (
+      this.phase.kind !== "draining" &&
+      this.lifecycle.generation === generation &&
+      this.lifecycle.live() !== null
+    );
   }
   private *sendSteers(
     entries: readonly PendingInboundMessage[],
@@ -304,6 +304,10 @@ export class InboundDeliveryOwner {
   ): void {
     const ctx = this.lifecycle.live(undefined, generation);
     if (!ctx || !this.journal.owns(entry)) {
+      return;
+    }
+    if (this.phase.kind === "draining") {
+      this.queue(entry);
       return;
     }
     // A cooperative batch can yield across a compaction boundary.

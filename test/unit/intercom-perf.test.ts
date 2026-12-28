@@ -1000,7 +1000,6 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
             return [];
           },
           reconcileConsumed: () => undefined,
-          reload: () => undefined,
           remember: () => undefined,
           reset: () => undefined,
           restore: function* () {
@@ -1066,7 +1065,6 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
           owns: () => true,
           queued: () => entries,
           reconcileConsumed: () => undefined,
-          reload: () => undefined,
           remember: (entry) => {
             remembered.push(entry.message.id);
           },

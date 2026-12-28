@@ -113,7 +113,9 @@ export function isInboundCheckpoint(
   }
   return (
     typeof value.messageId === "string" &&
-    (value.stage === "queued" || value.stage === "native" || value.stage === "discarded")
+    (value.stage === "queued" || value.stage === "native" || value.stage === "discarded") &&
+    (value.queueOwned === undefined ||
+      (typeof value.queueOwned === "boolean" && value.stage === "native"))
   );
 }
 /** Unvalidated: lets a receipt skip checkpoints for other messages before full validation. */
