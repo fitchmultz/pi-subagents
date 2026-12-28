@@ -6,11 +6,13 @@ import {
   assertBoolean,
   assertNumber,
   assertRecord,
+  assertSame,
   assertString,
   callAsyncMethod,
   callMethod,
   type CellCheckResult,
   createShortTempDir,
+  getProp,
   pollUntil,
   removeTempDir,
   runCheck,
@@ -29,6 +31,7 @@ import {
   openDurableHarness,
   parseToolResultMessageJson,
   submitAndWait,
+  waitForHarnessQuiet,
 } from "./durable-helpers.ts";
 
 export async function checkCheckpointsReopenAndSleepWake(
@@ -44,10 +47,11 @@ export async function checkCheckpointsReopenAndSleepWake(
       const tempDir = createShortTempDir("ps-6cell-dur-cp-");
       const dbPath = join(tempDir, "checkpoint.sqlite");
       let activeRunId = 0;
-      let activeCheckpointId = "";
+      let activeCheckpointId = 0;
       let approveRunId = 0;
-      let approveCheckpointId = "";
+      let approveCheckpointId = 0;
       let correctedReportCount = 0;
+      let modelCalls = 0;
 
       const review = (info: unknown): { readonly prompt: string } | undefined => {
         const rec = assertRecord(info, "review info");
@@ -60,6 +64,7 @@ export async function checkCheckpointsReopenAndSleepWake(
 
       const makeResponses = (): readonly unknown[] =>
         createRoutedResponder((ctx) => {
+          modelCalls += 1;
           const last = lastNonSystemMessage(ctx);
           const userText = latestUserText(ctx);
 
@@ -104,7 +109,7 @@ export async function checkCheckpointsReopenAndSleepWake(
             return makeToolCallMessage(helpers, [
               [
                 "agent_runs",
-                { action: "continue", runId: activeRunId, checkpointId: "stale-invalid-cp" },
+                { action: "continue", runId: activeRunId, checkpointId: activeCheckpointId + 999 },
                 "cont-stale",
               ],
             ]);
@@ -176,20 +181,28 @@ export async function checkCheckpointsReopenAndSleepWake(
           await opened1.close();
         }
 
+        const callsBeforeReopen = modelCalls;
         const opened2 = await openDurableHarness(host, {
           sqliteFile: dbPath,
           extensionOptions: { review },
           responses: makeResponses(),
         });
         try {
+          callMethod(opened2.harness, "resume");
+          await waitForHarnessQuiet(host, opened2.harness, "reopened checkpoint sleep quiet");
           const wakeAfterReopen = assertRecord(
             callMethod(opened2.harness, "wake"),
             "wake after reopen",
           );
+          assertSame(
+            modelCalls,
+            callsBeforeReopen,
+            "reopening sleeping checkpoint must not invoke the model",
+          );
           assert.equal(
             wakeAfterReopen.active,
             false,
-            "reopened checkpoint sleep must stay inactive",
+            `reopened checkpoint sleep must stay inactive after resume; wake=${JSON.stringify(wakeAfterReopen)}`,
           );
           assert.equal(
             wakeAfterReopen.at,
@@ -204,7 +217,7 @@ export async function checkCheckpointsReopenAndSleepWake(
             "inspect checkpoint",
           );
           const checkpoint = assertRecord(inspected.checkpoint, "inspected.checkpoint");
-          activeCheckpointId = assertString(checkpoint.checkpointId, "checkpoint.checkpointId");
+          activeCheckpointId = assertNumber(checkpoint.checkpointId, "checkpoint.checkpointId");
 
           await submitAndWait(host, opened2.root, "TRY_STALE_CP");
           const staleEntries = await allConversationEntries(host, opened2.root);
@@ -216,7 +229,7 @@ export async function checkCheckpointsReopenAndSleepWake(
           );
 
           await submitAndWait(host, opened2.root, "CORRECT_CP_NOW");
-          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened2.harness, "corrected checkpoint child quiet");
           await pollUntil(
             async () => correctedReportCount >= 1,
             "parent report after correction",
@@ -247,12 +260,12 @@ export async function checkCheckpointsReopenAndSleepWake(
             ) ?? {},
             "inspect approve checkpoint",
           );
-          approveCheckpointId = assertString(
+          approveCheckpointId = assertNumber(
             assertRecord(appInspect.checkpoint, "approve checkpoint").checkpointId,
             "approve checkpointId",
           );
           await submitAndWait(host, opened2.root, "APPROVE_CP_NOW");
-          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened2.harness, "approved checkpoint child quiet");
           await submitAndWait(host, opened2.root, "INSPECT_APPROVE_RUN");
           const approvedFinal = parseToolResultMessageJson(
             findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
@@ -262,8 +275,8 @@ export async function checkCheckpointsReopenAndSleepWake(
           );
           assert.equal(
             approvedFinal.status,
-            "completed",
-            `approved checkpoint run must settle as completed, got ${String(approvedFinal.status)}`,
+            "answered",
+            `approved checkpoint run must settle as answered, got ${String(approvedFinal.status)}`,
           );
           assert.ok(
             assertString(approvedFinal.text, "approved final text").includes("DRAFT_NEEDS_REVIEW"),
@@ -279,7 +292,7 @@ export async function checkCheckpointsReopenAndSleepWake(
           responses: makeResponses(),
         });
         try {
-          await callAsyncMethod(opened3.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened3.harness, "post-settlement reopen quiet");
           assert.equal(
             correctedReportCount,
             1,
@@ -292,7 +305,7 @@ export async function checkCheckpointsReopenAndSleepWake(
             ) ?? {},
             "post-reopen inspect",
           );
-          assert.equal(finalInspect.status, "completed");
+          assert.equal(finalInspect.status, "answered");
           const text = assertString(finalInspect.text, "post-reopen inspect text");
           assert.ok(
             text.includes("CORRECTED_FINAL_ANSWER"),
@@ -324,6 +337,7 @@ function extractIntercomMembers(parsed: Record<string, unknown>): readonly unkno
 }
 
 interface StopIntercomState {
+  parentConvId: number;
   stopRunId: number;
   stopChildModelCalls: number;
   idleChildConvId: number;
@@ -353,7 +367,7 @@ function buildStopIntercomResponses(
       return makeToolCallMessage(helpers, [
         [
           "intercom",
-          { action: "send", to: 0, message: "CHILD_TO_PARENT_GROUP_MSG_99" },
+          { action: "send", to: state.parentConvId, message: "CHILD_TO_PARENT_GROUP_MSG_99" },
           "ic-child-reply",
         ],
       ]);
@@ -421,6 +435,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
       const tempDir = createShortTempDir("ps-6cell-dur-stop-");
       const dbPath = join(tempDir, "stop-ic.sqlite");
       const state: StopIntercomState = {
+        parentConvId: 0,
         stopRunId: 0,
         stopChildModelCalls: 0,
         idleChildConvId: 0,
@@ -428,6 +443,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
         childSentIntercomToParent: false,
         parentReceivedChildIntercom: false,
       };
+      let parentConvId: number | undefined;
       let stopChildConvId: number | undefined;
       let reporterPendingSeen = false;
       let reporterDispatchGateSeen = false;
@@ -476,6 +492,9 @@ export async function checkStopNoResurrectionAndIntercomWake(
             });
           },
           onCommit: (batches) => {
+            if (parentConvId === undefined) {
+              return;
+            }
             const writes = flattenStorageWrites(batches);
             if (stopChildConvId === undefined) {
               const childCreate = writes.find(
@@ -483,7 +502,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
                   write.type === "conversation" &&
                   isRecord(write.value) &&
                   typeof write.value.id === "number" &&
-                  write.value.id !== 0,
+                  write.value.id !== parentConvId,
               );
               if (
                 childCreate !== undefined &&
@@ -509,6 +528,8 @@ export async function checkStopNoResurrectionAndIntercomWake(
             }
           },
         });
+        parentConvId = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
+        state.parentConvId = parentConvId;
         try {
           await submitAndWait(host, opened1.root, "LAUNCH_STOP_CHILD");
           const entries = await allConversationEntries(host, opened1.root);
@@ -546,7 +567,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
             `agent_runs stop failed: ${JSON.stringify(stopToolMsg)}`,
           );
           releaseAllGates();
-          await callAsyncMethod(opened1.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened1.harness, "stopped child quiet before close");
           assert.equal(
             state.stopChildModelCalls,
             0,
@@ -563,7 +584,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
         });
         try {
           callMethod(opened2.harness, "resume");
-          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened2.harness, "reopened stopped child quiet");
           assert.equal(
             state.stopChildModelCalls,
             0,
@@ -602,7 +623,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
 
           // Intercom group membership (structured match on BOTH name and conversationId) + bidirectional group routing + idle wake.
           await submitAndWait(host, opened2.root, "LAUNCH_IDLE_CHILD");
-          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened2.harness, "idle child quiet");
           const entriesAfterIdle = await allConversationEntries(host, opened2.root);
           const icDelegate = parseToolResultMessageJson(
             findToolResults(entriesAfterIdle, "delegate").at(-1) ?? {},
@@ -631,7 +652,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
           );
 
           await submitAndWait(host, opened2.root, "SEND_INTERCOM_WAKE");
-          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened2.harness, "intercom woken child quiet");
           assert.equal(
             state.childSentIntercomToParent,
             true,
@@ -671,7 +692,7 @@ export async function checkStopNoResurrectionAndIntercomWake(
             ) ?? {},
             "inspect woken run",
           );
-          assert.equal(wokenInspect.status, "completed");
+          assert.equal(wokenInspect.status, "answered");
           assert.ok(
             assertString(wokenInspect.text, "woken run text").includes("INTERCOM_WOKEN_REPLY_99"),
             `expected woken run answer to include INTERCOM_WOKEN_REPLY_99, got ${String(wokenInspect.text)}`,
@@ -703,7 +724,7 @@ export async function checkExternalTransportCrashReplaySafety(
       const tempDir = createShortTempDir("ps-6cell-dur-ext-");
       const dbPath = join(tempDir, "ext-crash.sqlite");
       let receiverEffectCount = 0;
-      const seenOperationIds: string[] = [];
+      const seenOperationIds: number[] = [];
 
       let acceptedResolver: (() => void) | undefined;
       const deliveryAccepted = new Promise<void>((resolve) => {
@@ -713,18 +734,23 @@ export async function checkExternalTransportCrashReplaySafety(
       const makeTransport = (crashMidFlight: boolean) => ({
         send: async (req: unknown, sendCtx: unknown) => {
           const rec = assertRecord(req, "externalTransport.send req");
-          const opId = assertString(rec.operationId, "externalTransport operationId");
+          const opId = assertNumber(rec.operationId, "externalTransport operationId");
           receiverEffectCount += 1;
           seenOperationIds.push(opId);
           if (crashMidFlight) {
             acceptedResolver?.();
-            const signal = isRecord(sendCtx) ? sendCtx.signal : undefined;
+            const rawSignal = getProp(sendCtx, "abortSignal") ?? getProp(sendCtx, "signal");
+            assert.ok(
+              rawSignal instanceof AbortSignal,
+              "externalTransport.send context must provide an AbortSignal",
+            );
+            if (rawSignal.aborted) {
+              throw new Error("CRASH_AFTER_DELIVERY");
+            }
             await new Promise((_resolve, reject) => {
-              if (signal instanceof AbortSignal) {
-                signal.addEventListener("abort", () => reject(new Error("CRASH_AFTER_DELIVERY")), {
-                  once: true,
-                });
-              }
+              rawSignal.addEventListener("abort", () => reject(new Error("CRASH_AFTER_DELIVERY")), {
+                once: true,
+              });
             });
           }
           return { delivered: true, operationId: opId, to: rec.to };
@@ -786,7 +812,7 @@ export async function checkExternalTransportCrashReplaySafety(
         });
         try {
           callMethod(opened2.harness, "resume");
-          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened2.harness, "reopened external transport quiet");
           assert.equal(
             receiverEffectCount,
             1,
@@ -804,7 +830,7 @@ export async function checkExternalTransportCrashReplaySafety(
             "uncertain",
             `expected status:"uncertain" after interrupted external send, got ${JSON.stringify(receipt)}`,
           );
-          return `receiverEffectCount=${receiverEffectCount}, status=uncertain (opId=${seenOperationIds[0] ?? ""})`;
+          return `receiverEffectCount=${receiverEffectCount}, status=uncertain (opId=${String(seenOperationIds[0] ?? "")})`;
         } finally {
           await opened2.close();
         }

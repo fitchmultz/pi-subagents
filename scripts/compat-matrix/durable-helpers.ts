@@ -13,6 +13,7 @@ import {
   getProp,
   importDynamicModule,
   isCallable,
+  pollUntil,
   resolveDurableEntryFromTarget,
   resolvePackageDir,
   verifyPackageGraph,
@@ -24,6 +25,7 @@ export interface DurableHost {
   readonly envNode: Record<string, unknown>;
   readonly toolsMod: Record<string, unknown>;
   readonly codemodeMod: Record<string, unknown>;
+  readonly piCodemode: Record<string, unknown>;
   readonly piAi: Record<string, unknown>;
   readonly backgroundContext: unknown;
   readonly createSubagentsDurableExtension: DynamicFn;
@@ -159,38 +161,60 @@ export function flattenStorageWrites(batches: unknown): readonly Record<string, 
   return writes;
 }
 
-export function hasChildConversationCreate(batches: unknown): boolean {
+export function hasChildConversationCreate(
+  batches: unknown,
+  parentConversationId: number,
+): boolean {
   return flattenStorageWrites(batches).some(
-    (write) => write.type === "conversation" && isRecord(write.value) && write.value.id !== 0,
+    (write) =>
+      write.type === "conversation" &&
+      isRecord(write.value) &&
+      typeof write.value.id === "number" &&
+      write.value.id !== parentConversationId,
   );
 }
 
-export function hasTerminalToolTaskWrite(batches: unknown): boolean {
-  return flattenStorageWrites(batches).some(
-    (write) =>
+export function findTerminalToolTaskId(batches: unknown): number | undefined {
+  for (const write of flattenStorageWrites(batches)) {
+    if (
       write.type === "task" &&
       isRecord(write.value) &&
       write.value.kind === "pi.tool" &&
       isRecord(write.value.state) &&
-      write.value.state.status === "terminal",
-  );
+      write.value.state.status === "terminal" &&
+      typeof write.value.id === "number"
+    ) {
+      return write.value.id;
+    }
+  }
+  return undefined;
 }
 
-export function hasChildAssistantAnswerWrite(batches: unknown, needle: string): boolean {
+export function hasTerminalToolTaskWrite(batches: unknown): boolean {
+  return findTerminalToolTaskId(batches) !== undefined;
+}
+
+export function hasChildAssistantAnswerWrite(
+  batches: unknown,
+  needle: string,
+  parentConversationId: number,
+): boolean {
   return flattenStorageWrites(batches).some(
     (write) =>
       write.type === "entry" &&
       isRecord(write.value) &&
-      write.value.conversationId !== 0 &&
+      write.value.conversationId !== parentConversationId &&
       write.value.kind === "pi.assistant" &&
       JSON.stringify(write.value.model).includes(needle),
   );
 }
 
-export function hasParentSubmissionWrite(batches: unknown): boolean {
+export function hasParentSubmissionWrite(batches: unknown, parentConversationId: number): boolean {
   return flattenStorageWrites(batches).some(
     (write) =>
-      write.type === "submission" && isRecord(write.value) && write.value.conversationId === 0,
+      write.type === "submission" &&
+      isRecord(write.value) &&
+      write.value.conversationId === parentConversationId,
   );
 }
 
@@ -301,6 +325,7 @@ export async function openDurableHarness(
   const createRegistry = assertFunction(host.durable.createRegistry, "durable.createRegistry");
   const registry = createRegistry();
 
+  let sandbox: unknown;
   if (options.withCodingTools === true) {
     const createCodingTools = assertFunction(
       host.toolsMod.createCodingTools,
@@ -310,8 +335,13 @@ export async function openDurableHarness(
       host.codemodeMod.createCodemodeExtension,
       "codemode.createCodemodeExtension",
     );
+    const CodemodeSandboxCtor = assertConstructor(
+      host.piCodemode.CodemodeSandbox,
+      "pi-codemode.CodemodeSandbox",
+    );
+    sandbox = new CodemodeSandboxCtor();
     callMethod(registry, "install", createCodingTools());
-    callMethod(registry, "install", createCodemodeExtension());
+    callMethod(registry, "install", createCodemodeExtension({ sandbox, models: false }));
   }
 
   const rawSubagentsExt = host.createSubagentsDurableExtension(
@@ -398,14 +428,38 @@ export async function openDurableHarness(
     try {
       await callAsyncMethod(harness, "close", host.backgroundContext);
     } finally {
-      const closeStorage = getProp(rawStorage, "close");
-      if (typeof closeStorage === "function") {
-        await callAsyncMethod(rawStorage, "close", host.backgroundContext);
+      try {
+        if (sandbox !== undefined && typeof getProp(sandbox, "close") === "function") {
+          await callAsyncMethod(sandbox, "close");
+        }
+      } finally {
+        const closeStorage = getProp(rawStorage, "close");
+        if (typeof closeStorage === "function") {
+          await callAsyncMethod(rawStorage, "close", host.backgroundContext);
+        }
       }
     }
   };
 
   return { storage, harness, root, models, faux, registry, reports, close };
+}
+
+export async function waitForHarnessQuiet(
+  host: DurableHost,
+  harness: unknown,
+  description = "harness background & foreground tasks quiet",
+  timeoutMs = 20_000,
+): Promise<void> {
+  await callAsyncMethod(harness, "waitForIdle", host.backgroundContext);
+  await pollUntil(
+    () => {
+      const wake = assertRecord(callMethod(harness, "wake"), "harness.wake()");
+      return wake.active === false;
+    },
+    description,
+    timeoutMs,
+  );
+  await callAsyncMethod(harness, "waitForIdle", host.backgroundContext);
 }
 
 export async function submitAndWait(
@@ -485,18 +539,29 @@ export async function loadDurableHost(
 
   const piAiDir = resolvePackageDir("@earendil-works/pi-ai", anchor);
   const chordDir = resolvePackageDir("@earendil-works/chord", anchor);
+  const piCodemodeDir = resolvePackageDir("@earendil-works/pi-codemode", anchor);
 
-  const [durable, sqliteNode, envNode, toolsMod, codemodeMod, piAi, chordCtx, targetMod] =
-    await Promise.all([
-      importDynamicModule(join(durableRoot, "dist/index.js")),
-      importDynamicModule(join(durableRoot, "dist/storage/sqlite/node.js")),
-      importDynamicModule(join(durableRoot, "dist/env/node.js")),
-      importDynamicModule(join(durableRoot, "dist/tools/index.js")),
-      importDynamicModule(join(durableRoot, "dist/codemode/index.js")),
-      importDynamicModule(join(piAiDir, "dist/index.js")),
-      importDynamicModule(join(chordDir, "dist/context/index.js")),
-      importDynamicModule(durableEntry),
-    ]);
+  const [
+    durable,
+    sqliteNode,
+    envNode,
+    toolsMod,
+    codemodeMod,
+    piCodemode,
+    piAi,
+    chordCtx,
+    targetMod,
+  ] = await Promise.all([
+    importDynamicModule(join(durableRoot, "dist/index.js")),
+    importDynamicModule(join(durableRoot, "dist/storage/sqlite/node.js")),
+    importDynamicModule(join(durableRoot, "dist/env/node.js")),
+    importDynamicModule(join(durableRoot, "dist/tools/index.js")),
+    importDynamicModule(join(durableRoot, "dist/codemode/index.js")),
+    importDynamicModule(join(piCodemodeDir, "dist/index.js")),
+    importDynamicModule(join(piAiDir, "dist/index.js")),
+    importDynamicModule(join(chordDir, "dist/context/index.js")),
+    importDynamicModule(durableEntry),
+  ]);
 
   const createSubagentsDurableExtension = assertFunction(
     targetMod.createSubagentsDurableExtension,
@@ -516,6 +581,7 @@ export async function loadDurableHost(
       envNode,
       toolsMod,
       codemodeMod,
+      piCodemode,
       piAi,
       backgroundContext: chordCtx.BACKGROUND_CONTEXT,
       createSubagentsDurableExtension,

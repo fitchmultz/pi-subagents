@@ -6,6 +6,7 @@ import {
   assertArray,
   assertNumber,
   assertRecord,
+  assertSame,
   assertString,
   callAsyncMethod,
   callMethod,
@@ -13,6 +14,7 @@ import {
   type CellId,
   type CellReport,
   createShortTempDir,
+  getProp,
   pollUntil,
   removeTempDir,
   runCheck,
@@ -23,13 +25,13 @@ import {
   allUserText,
   createRoutedResponder,
   type DurableHost,
+  findTerminalToolTaskId,
   findToolResults,
   flattenStorageWrites,
   getFauxHelpers,
   hasChildAssistantAnswerWrite,
   hasChildConversationCreate,
   hasParentSubmissionWrite,
-  hasTerminalToolTaskWrite,
   lastNonSystemMessage,
   latestUserText,
   loadDurableHost,
@@ -39,6 +41,7 @@ import {
   openDurableHarness,
   parseToolResultMessageJson,
   submitAndWait,
+  waitForHarnessQuiet,
 } from "./durable-helpers.ts";
 import {
   checkCheckpointsReopenAndSleepWake,
@@ -101,7 +104,7 @@ async function checkDelegationForkAndCompletion(
       try {
         await submitAndWait(host, opened.root, "SEED_FORK PARENT_FORK_FACT_99");
         await submitAndWait(host, opened.root, "LAUNCH_DETACHED");
-        await callAsyncMethod(opened.harness, "waitForIdle", host.backgroundContext);
+        await waitForHarnessQuiet(host, opened.harness, "detached child & notice quiet");
 
         const entries = await allConversationEntries(host, opened.root);
         const delegateResults = findToolResults(entries, "delegate");
@@ -128,7 +131,7 @@ async function checkDelegationForkAndCompletion(
           "single parent completion notice",
           15_000,
         );
-        await callAsyncMethod(opened.harness, "waitForIdle", host.backgroundContext);
+        await waitForHarnessQuiet(host, opened.harness, "worker-alpha quiet");
         assert.equal(
           completionNotices,
           1,
@@ -136,9 +139,9 @@ async function checkDelegationForkAndCompletion(
         );
 
         await submitAndWait(host, opened.root, "LAUNCH_FORK");
-        await callAsyncMethod(opened.harness, "waitForIdle", host.backgroundContext);
+        await waitForHarnessQuiet(host, opened.harness, "fork child & notice quiet");
         await pollUntil(async () => completionNotices >= 2, "fork completion notice", 15_000);
-        await callAsyncMethod(opened.harness, "waitForIdle", host.backgroundContext);
+        await waitForHarnessQuiet(host, opened.harness, "fork parent quiet");
         const parentAfterFork = await allConversationEntries(host, opened.root);
         assert.equal(
           parentAfterFork.some(
@@ -160,10 +163,13 @@ async function checkDelegationForkAndCompletion(
   );
 }
 
-function findRunIdInStructuredValue(value: unknown, targetName: string): number | undefined {
+function findRunInStructuredValue(
+  value: unknown,
+  targetName: string,
+): { readonly runId: number; readonly conversationId?: number } | undefined {
   if (Array.isArray(value)) {
     for (const item of value) {
-      const found = findRunIdInStructuredValue(item, targetName);
+      const found = findRunInStructuredValue(item, targetName);
       if (found !== undefined) {
         return found;
       }
@@ -174,10 +180,12 @@ function findRunIdInStructuredValue(value: unknown, targetName: string): number 
     return undefined;
   }
   if (value.name === targetName && typeof value.runId === "number") {
-    return value.runId;
+    return typeof value.conversationId === "number"
+      ? { runId: value.runId, conversationId: value.conversationId }
+      : { runId: value.runId };
   }
   for (const nested of Object.values(value)) {
-    const found = findRunIdInStructuredValue(nested, targetName);
+    const found = findRunInStructuredValue(nested, targetName);
     if (found !== undefined) {
       return found;
     }
@@ -185,15 +193,42 @@ function findRunIdInStructuredValue(value: unknown, targetName: string): number 
   return undefined;
 }
 
-function extractCommittedChildConvId(batches: unknown): number | undefined {
+function nonParentId(value: unknown, parentConversationId: number): number | undefined {
+  return typeof value === "number" && value !== parentConversationId ? value : undefined;
+}
+
+function extractChildConvIdFromWrite(
+  write: Record<string, unknown>,
+  parentConversationId: number,
+  targetName: string,
+): number | undefined {
+  if (write.type === "conversation" && isRecord(write.value)) {
+    return nonParentId(write.value.id, parentConversationId);
+  }
+  if (
+    write.type === "task" &&
+    isRecord(write.value) &&
+    write.value.kind === "fitchmultz.subagents.reporter" &&
+    isRecord(write.value.input)
+  ) {
+    return nonParentId(write.value.input.conversationId, parentConversationId);
+  }
+  if (write.type === "document.create" || write.type === "document.change") {
+    const found = findRunInStructuredValue(write.content, targetName);
+    return nonParentId(found?.conversationId, parentConversationId);
+  }
+  return undefined;
+}
+
+function extractCommittedChildConvId(
+  batches: unknown,
+  parentConversationId: number,
+  targetName: string,
+): number | undefined {
   for (const write of flattenStorageWrites(batches)) {
-    if (
-      write.type === "conversation" &&
-      isRecord(write.value) &&
-      typeof write.value.id === "number" &&
-      write.value.id !== 0
-    ) {
-      return write.value.id;
+    const found = extractChildConvIdFromWrite(write, parentConversationId, targetName);
+    if (found !== undefined) {
+      return found;
     }
   }
   return undefined;
@@ -211,9 +246,9 @@ function extractCommittedRunId(batches: unknown, targetName: string): number | u
       return write.value.input.runId;
     }
     if (write.type === "document.create" || write.type === "document.change") {
-      const found = findRunIdInStructuredValue(write.content, targetName);
+      const found = findRunInStructuredValue(write.content, targetName);
       if (found !== undefined) {
-        return found;
+        return found.runId;
       }
     }
   }
@@ -271,8 +306,10 @@ async function checkCallIdCollisionAndNativeReplay(
         });
 
       try {
+        const parentRef: { id: number | undefined } = { id: undefined };
         let sawChildCreateCommit = false;
         let blockedToolTerminal = false;
+        let interruptedDelegateTaskId: number | undefined;
         let preCloseDupAConvId: number | undefined;
         let preCloseDupARunId: number | undefined;
         let crashResolver: (() => void) | undefined;
@@ -284,24 +321,32 @@ async function checkCallIdCollisionAndNativeReplay(
           sqliteFile: dbPath,
           responses: makeResponses(),
           beforeCommit: (batches) => {
-            if (sawChildCreateCommit && hasTerminalToolTaskWrite(batches)) {
-              blockedToolTerminal = true;
-              crashResolver?.();
-              throw new Error("SIMULATED_CRASH_BEFORE_DELEGATE_TOOL_TERMINAL");
+            if (sawChildCreateCommit) {
+              const terminalTaskId = findTerminalToolTaskId(batches);
+              if (terminalTaskId !== undefined) {
+                blockedToolTerminal = true;
+                interruptedDelegateTaskId = terminalTaskId;
+                crashResolver?.();
+                throw new Error("SIMULATED_CRASH_BEFORE_DELEGATE_TOOL_TERMINAL");
+              }
             }
           },
           onCommit: (batches) => {
+            if (parentRef.id === undefined) {
+              return;
+            }
             if (preCloseDupAConvId === undefined) {
-              preCloseDupAConvId = extractCommittedChildConvId(batches);
+              preCloseDupAConvId = extractCommittedChildConvId(batches, parentRef.id, "dup-a");
             }
             if (preCloseDupARunId === undefined) {
               preCloseDupARunId = extractCommittedRunId(batches, "dup-a");
             }
-            if (!sawChildCreateCommit && hasChildConversationCreate(batches)) {
+            if (!sawChildCreateCommit && hasChildConversationCreate(batches, parentRef.id)) {
               sawChildCreateCommit = true;
             }
           },
         });
+        parentRef.id = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
         try {
           await callAsyncMethod(
             opened1.root,
@@ -324,25 +369,50 @@ async function checkCallIdCollisionAndNativeReplay(
           true,
           "must intercept delegate ToolTask terminal commit so reopen genuinely replays api.taskId",
         );
+        const expectedInterruptedTaskId = assertNumber(
+          interruptedDelegateTaskId,
+          "interrupted delegate ToolTask id",
+        );
         const expectedDupAConvId = assertNumber(
           preCloseDupAConvId,
           "pre-close committed dup-a childConversationId",
+        );
+        assert.notEqual(
+          expectedDupAConvId,
+          parentRef.id,
+          "pre-close dup-a childConversationId must not equal parentConversationId",
         );
         const expectedDupARunId = assertNumber(
           preCloseDupARunId,
           "pre-close committed dup-a runId",
         );
+        assertSame(
+          expectedDupARunId,
+          expectedInterruptedTaskId,
+          "pre-close dup-a runId must match the interrupted delegate ToolTask id",
+        );
 
+        const replayedTerminalToolTaskIds: number[] = [];
         const opened2 = await openDurableHarness(host, {
           sqliteFile: dbPath,
           responses: makeResponses(),
+          onCommit: (batches) => {
+            const terminalTaskId = findTerminalToolTaskId(batches);
+            if (terminalTaskId !== undefined) {
+              replayedTerminalToolTaskIds.push(terminalTaskId);
+            }
+          },
         });
         try {
           callMethod(opened2.harness, "resume");
-          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened2.harness, "replayed dup-a quiet");
+          assert.ok(
+            replayedTerminalToolTaskIds.includes(expectedInterruptedTaskId),
+            `reopen replay must settle the exact interrupted delegate ToolTask id=${expectedInterruptedTaskId}; saw ${JSON.stringify(replayedTerminalToolTaskIds)}`,
+          );
 
           await submitAndWait(host, opened2.root, "START_DUP_B");
-          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened2.harness, "dup-b quiet");
 
           await submitAndWait(host, opened2.root, "LIST_RUNS_CHECK");
           const entries = await allConversationEntries(host, opened2.root);
@@ -369,10 +439,15 @@ async function checkCallIdCollisionAndNativeReplay(
             expectedDupAConvId,
             "resumed dup-a ToolResult must reuse exact pre-close childConversationId",
           );
-          assert.equal(
+          assertSame(
             delegateAJson.runId,
             expectedDupARunId,
             "resumed dup-a ToolResult must reuse exact pre-close runId",
+          );
+          assertSame(
+            delegateAJson.runId,
+            expectedInterruptedTaskId,
+            "resumed dup-a ToolResult runId must match exact interrupted delegate ToolTask id",
           );
           const listResults = findToolResults(entries, "agent_runs");
           assert.ok(listResults.length >= 1, "expected agent_runs list result");
@@ -402,8 +477,8 @@ async function checkCallIdCollisionAndNativeReplay(
           );
           assert.equal(
             runARec.status,
-            "completed",
-            "resumed dup-a ToolTask must settle as completed",
+            "answered",
+            "resumed dup-a ToolTask must settle as answered",
           );
           assert.equal(
             runARec.conversationId,
@@ -417,8 +492,8 @@ async function checkCallIdCollisionAndNativeReplay(
           );
           assert.equal(
             runBRec.status,
-            "completed",
-            "second identical-callId run dup-b must settle as completed",
+            "answered",
+            "second identical-callId run dup-b must settle as answered",
           );
           const convA = await callAsyncMethod(
             opened2.harness,
@@ -546,7 +621,7 @@ async function checkReadOnlyAndContinuationUpgrade(
         });
         try {
           await submitAndWait(host, opened.root, "START_READONLY_CHILD");
-          await callAsyncMethod(opened.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened.harness, "readOnly child quiet");
           const entries = await allConversationEntries(host, opened.root);
           const delResults = findToolResults(entries, "delegate");
           const receipt = parseToolResultMessageJson(delResults[0] ?? {}, "ro delegate");
@@ -569,7 +644,10 @@ async function checkReadOnlyAndContinuationUpgrade(
             (msg) => msg.toolCallId === "ro-direct-write",
           );
           assert.equal(
-            assertRecord(directProbe, "readOnly child direct write probe ToolResult").isError,
+            assertRecord(
+              directProbe,
+              `readOnly child direct write probe ToolResult (entries=${JSON.stringify(roChildEntries)}, reports=${JSON.stringify(opened.reports)})`,
+            ).isError,
             true,
             `direct write probe must be explicitly blocked under readOnly:true; got ${JSON.stringify(directProbe)}`,
           );
@@ -578,8 +656,10 @@ async function checkReadOnlyAndContinuationUpgrade(
             (msg) => msg.toolCallId === "ro-nested-write",
           );
           assert.equal(
-            assertRecord(nestedProbe, "readOnly child nested codemode write probe ToolResult")
-              .isError,
+            assertRecord(
+              nestedProbe,
+              `readOnly child nested codemode write probe ToolResult (entries=${JSON.stringify(roChildEntries)})`,
+            ).isError,
             true,
             `nested codemode write probe must be explicitly blocked under readOnly:true; got ${JSON.stringify(nestedProbe)}`,
           );
@@ -591,7 +671,7 @@ async function checkReadOnlyAndContinuationUpgrade(
           );
 
           await submitAndWait(host, opened.root, "UNLOCK_CHILD_NOW");
-          await callAsyncMethod(opened.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened.harness, "unlocked child quiet");
           assert.equal(
             readFileSync(targetFile, "utf8"),
             "UNLOCKED_MUTATION_OK",
@@ -659,11 +739,16 @@ async function checkCrashBeforeReporterDispatch(
         });
 
       try {
+        const parentRef: { id: number | undefined } = { id: undefined };
         const opened1 = await openDurableHarness(host, {
           sqliteFile: dbPath,
           responses: makeResponses("crash"),
           beforeCommit: (batches) => {
-            if (sawChildAnswer && hasParentSubmissionWrite(batches)) {
+            if (
+              parentRef.id !== undefined &&
+              sawChildAnswer &&
+              hasParentSubmissionWrite(batches, parentRef.id)
+            ) {
               blockedReporterDispatch = true;
               releaseCrash?.();
               throw new Error("SIMULATED_CRASH_BEFORE_REPORTER_DISPATCH");
@@ -671,13 +756,15 @@ async function checkCrashBeforeReporterDispatch(
           },
           onCommit: (batches) => {
             if (
+              parentRef.id !== undefined &&
               !sawChildAnswer &&
-              hasChildAssistantAnswerWrite(batches, "REPORTER_CRASH_ANSWER_77")
+              hasChildAssistantAnswerWrite(batches, "REPORTER_CRASH_ANSWER_77", parentRef.id)
             ) {
               sawChildAnswer = true;
             }
           },
         });
+        parentRef.id = assertNumber(getProp(opened1.root, "id"), "opened1.root.id");
         try {
           await callAsyncMethod(
             opened1.root,
@@ -708,7 +795,7 @@ async function checkCrashBeforeReporterDispatch(
         });
         try {
           callMethod(opened2.harness, "resume");
-          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await waitForHarnessQuiet(host, opened2.harness, "recovered reporter quiet");
           const parentEntries = await allConversationEntries(host, opened2.root);
           const matchingNotices = parentEntries.filter(
             (entry) =>

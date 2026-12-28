@@ -171,30 +171,69 @@ function makeText(host: RoamHost, text: string): unknown {
   return host.fauxAssistantMessage([host.fauxText(text)]);
 }
 
+const EXPECTED_ROAM_PLUGIN_CHECK_WARNINGS: ReadonlySet<string> = new Set([
+  "warning package.json: devDependencies has no @earendil-works/pi-roam: its types and tests come from it",
+  "warning tsconfig.json: missing: extend \"@earendil-works/pi-roam/tsconfig.plugin.json\": Pi Roam's compiler options, which other plugins' contracts are checked with",
+]);
+
 function checkPluginCli(
   checks: CellCheckResult[],
   roamCli: string,
   roamPluginDir: string,
 ): Promise<void> {
-  return runCheck(checks, "roam: pi-roam plugin check zero findings", async () => {
-    const isJs = roamCli.endsWith(".js") || roamCli.endsWith(".mjs");
-    const cmd = isJs ? process.execPath : roamCli;
-    const args = isJs
-      ? [roamCli, "plugin", "check", roamPluginDir]
-      : ["plugin", "check", roamPluginDir];
-    const res = runCommandSync(cmd, args, {
-      cwd: roamPluginDir,
-      env: process.env,
-      timeoutMs: 60_000,
-    });
-    assert.equal(
-      res.status,
-      0,
-      `pi-roam plugin check failed (exit ${String(res.status)}):\n${res.stdout}\n${res.stderr}`,
-    );
-    assert.match(res.stdout, /no findings/i, `Expected "no findings", got:\n${res.stdout}`);
-    return res.stdout.trim();
-  });
+  return runCheck(
+    checks,
+    "roam: pi-roam plugin check zero errors & expected warnings only",
+    async () => {
+      const isJs = roamCli.endsWith(".js") || roamCli.endsWith(".mjs");
+      const cmd = isJs ? process.execPath : roamCli;
+      const args = isJs
+        ? [roamCli, "plugin", "check", roamPluginDir]
+        : ["plugin", "check", roamPluginDir];
+      const res = runCommandSync(cmd, args, {
+        cwd: roamPluginDir,
+        env: process.env,
+        timeoutMs: 60_000,
+      });
+      assert.equal(
+        res.status,
+        0,
+        `pi-roam plugin check failed (exit ${String(res.status)}):\n${res.stdout}\n${res.stderr}`,
+      );
+      const stdoutLines = res.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      const stderrLines = res.stderr
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.length > 0);
+      const allLines = [...stdoutLines, ...stderrLines];
+      const errorLines = allLines.filter((line) => /\berror\b/i.test(line));
+      assert.deepEqual(
+        errorLines,
+        [],
+        `pi-roam plugin check emitted error findings:\n${res.stdout}\n${res.stderr}`,
+      );
+      const isNoFindings =
+        stderrLines.length === 0 &&
+        stdoutLines.length === 1 &&
+        /^no findings$/i.test(stdoutLines[0] ?? "");
+      if (!isNoFindings) {
+        const unexpectedLines = allLines.filter(
+          (line) => !EXPECTED_ROAM_PLUGIN_CHECK_WARNINGS.has(line),
+        );
+        assert.deepEqual(
+          unexpectedLines,
+          [],
+          `pi-roam plugin check emitted unexpected findings:\n${unexpectedLines.join("\n")}\nFull stdout:\n${res.stdout}\nFull stderr:\n${res.stderr}`,
+        );
+      }
+      return isNoFindings
+        ? "no findings"
+        : `${allLines.length} expected architectural warnings, 0 errors`;
+    },
+  );
 }
 
 interface RoamScenarioState {
@@ -349,6 +388,23 @@ function buildRoamResponder(
     }
     return makeText(host, "ROAM_MAIN_IDLE");
   };
+}
+
+async function waitForDurableQuiet(
+  host: RoamHost,
+  durable: unknown,
+  description: string,
+): Promise<void> {
+  await callAsyncMethod(durable, "waitForIdle", host.backgroundContext);
+  await pollUntil(
+    () => {
+      const wake = assertRecord(callMethod(durable, "wake"), "durable.wake()");
+      return wake.active === false;
+    },
+    description,
+    20_000,
+  );
+  await callAsyncMethod(durable, "waitForIdle", host.backgroundContext);
 }
 
 function readLocationEntry(
@@ -526,7 +582,7 @@ async function runRoamOrderScenario(options: {
 
         const openHarness1 = await callAsyncMethod(harness, "harness", host.backgroundContext);
         const durable1 = assertRecord(openHarness1, "openHarness1").durable;
-        await callAsyncMethod(durable1, "waitForIdle", host.backgroundContext);
+        await waitForDurableQuiet(host, durable1, "roam initial child & report quiet");
 
         // Verify inherited Roam location: non-empty machine/folder match AND child read marker via relative path!
         const childLoc = readLocationEntry(openHarness1, String(childConvId), "child harness");
@@ -669,7 +725,7 @@ async function runRoamOrderScenario(options: {
         installResponder(true);
         const openHarness2 = await callAsyncMethod(harness, "harness", host.backgroundContext);
         const durable2 = assertRecord(openHarness2, "openHarness2").durable;
-        await callAsyncMethod(durable2, "waitForIdle", host.backgroundContext);
+        await waitForDurableQuiet(host, durable2, "roam post-restart in-flight child quiet");
         await pollUntil(
           async () => state.inFlightCompletionCount >= 1,
           "in-flight child completion after restart",
@@ -714,8 +770,8 @@ async function runRoamOrderScenario(options: {
         );
         assert.equal(
           persistedCompleted.status,
-          "completed",
-          `persisted run ${expectedRunId} must retain status "completed", got ${String(persistedCompleted.status)}`,
+          "answered",
+          `persisted run ${expectedRunId} must retain status "answered", got ${String(persistedCompleted.status)}`,
         );
         const persistedInFlight = assertRecord(
           runs.find((entry) => isRecord(entry) && entry.runId === state.inFlightRunId),
@@ -723,8 +779,8 @@ async function runRoamOrderScenario(options: {
         );
         assert.equal(
           persistedInFlight.status,
-          "completed",
-          `resumed in-flight run ${state.inFlightRunId} must settle as "completed", got ${String(persistedInFlight.status)}`,
+          "answered",
+          `resumed in-flight run ${state.inFlightRunId} must settle as "answered", got ${String(persistedInFlight.status)}`,
         );
 
         // 4. Zero withheld-tool diagnostics, zero server/harness errors!

@@ -468,18 +468,41 @@ export function resolveDurableEntryFromTarget(targetRoot: string): string {
   return realpathSync(candidate);
 }
 
+const NODE_IMPORT_CONDITIONS: ReadonlySet<string> = new Set(["node", "import", "default"]);
+
 function extractImportTarget(entry: unknown): string | undefined {
+  if (entry === null) {
+    assert.fail('exports["./durable"] matched a blocked (null) export target');
+  }
   if (typeof entry === "string") {
     return entry;
+  }
+  if (Array.isArray(entry)) {
+    for (const item of entry) {
+      if (item === null) {
+        return undefined;
+      }
+      const target = extractImportTarget(item);
+      if (target !== undefined) {
+        return target;
+      }
+    }
+    return undefined;
   }
   if (!isRecord(entry)) {
     return undefined;
   }
-  if (typeof entry.import === "string") {
-    return entry.import;
-  }
-  if (typeof entry.default === "string") {
-    return entry.default;
+  for (const [condition, value] of Object.entries(entry)) {
+    if (!NODE_IMPORT_CONDITIONS.has(condition)) {
+      continue;
+    }
+    if (value === null) {
+      assert.fail(`exports["./durable"] condition "${condition}" maps to null (blocked export)`);
+    }
+    const target = extractImportTarget(value);
+    if (target !== undefined) {
+      return target;
+    }
   }
   return undefined;
 }
