@@ -71,7 +71,7 @@ async function main(t: TestContext, ids: string[]) {
     sessionManager,
     configure: agents,
   });
-  const { session, pi, faux } = native;
+  const { session, pi, faux, context } = native;
   let closed = false;
   const close = async () => {
     if (!closed) {
@@ -98,6 +98,7 @@ async function main(t: TestContext, ids: string[]) {
   };
   return {
     session,
+    context,
     owner,
     base,
     launch,
@@ -520,14 +521,18 @@ nodeTest(
 );
 
 nodeTest("idle recovery scan delivers and re-arms after a failed expiry scan", async (t) => {
-  const { base, session, types, faux } = await timedMain(t, ["first"]);
+  const { base, session, context, types, faux, finish } = await timedMain(t, ["first", "done"]);
   faux.setResponses([fauxAssistantMessage("Checked."), fauxAssistantMessage("Rechecked.")]);
-  // An unreadable notes file throws after inventory enumeration, outside per-run recovery.
-  const damaged = path.join(base, "first", "overseer-notes.json");
-  fs.writeFileSync(damaged, "{");
+  finish("done");
+  const errors = t.mock.method(console, "error", () => undefined);
+  const usage = t.mock.method(context, "getContextUsage", () => {
+    throw new Error("usage unavailable");
+  });
   t.mock.timers.tick(180_000);
   assert.deepEqual(types(), []);
-  fs.rmSync(damaged);
+  assert.match(text(errors.mock.calls[0]?.arguments[0]), /usage unavailable/u);
+  fs.rmSync(path.join(base, "done", "result.json"));
+  usage.mock.restore();
   t.mock.timers.tick(200);
   await session.waitForIdle();
   assert.deepEqual(types(), ["agent-watchdog"]);
@@ -535,6 +540,28 @@ nodeTest("idle recovery scan delivers and re-arms after a failed expiry scan", a
   await session.waitForIdle();
   assert.deepEqual(types(), ["agent-watchdog", "agent-watchdog"]);
 });
+
+nodeTest(
+  "malformed notes isolate their diagnostic without blocking watchdog expiry delivery",
+  async (t) => {
+    const { base, session, types, faux } = await timedMain(t, ["first"]);
+    faux.setResponses([fauxAssistantMessage("Checked."), fauxAssistantMessage("Rechecked.")]);
+    const damaged = path.join(base, "first", "overseer-notes.json");
+    fs.writeFileSync(damaged, "{");
+    const errors = t.mock.method(console, "error", () => undefined);
+    t.mock.timers.tick(180_000);
+    await session.waitForIdle();
+    assert.deepEqual(types(), ["agent-watchdog"]);
+    assert.match(
+      text(errors.mock.calls[0]?.arguments[0]),
+      /Run first notes .*overseer-notes\.json/u,
+    );
+    fs.rmSync(damaged);
+    t.mock.timers.tick(180_000);
+    await session.waitForIdle();
+    assert.deepEqual(types(), ["agent-watchdog", "agent-watchdog"]);
+  },
+);
 
 nodeTest(
   "partial inventory still wakes for healthy runs and preserves the repaired child's deadline",

@@ -5,9 +5,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   darwinBirthAtPublication,
   isChildProcessReplaced,
+  isChildProcessZombie,
   isShellBirth,
   observeProcessReplacements,
   readChildProcessIdentity,
+  readChildProcessStatus,
   readProcessClock,
   trySignalChildTree,
 } from "../shared/post-exit-stdio-guard.ts";
@@ -94,7 +96,7 @@ function hasExitReceipt(identity: ActorIdentity): boolean {
   return exitReceipt(identity.directory, identity) !== undefined;
 }
 function presence(identity: ClaimedProcess | ActorIdentity): "live" | "exited" | "uncertain" {
-  if ("directory" in identity && hasExitReceipt(identity)) {
+  if (isChildProcessZombie(identity.pid) || ("directory" in identity && hasExitReceipt(identity))) {
     return "exited";
   }
   const probed = probe(identity);
@@ -116,7 +118,10 @@ export async function observeAlive(
 ): Promise<boolean[]> {
   const pending: { index: number; claim: ClaimedProcess }[] = [];
   const verdicts = identities.map((claim, index) => {
-    if ("directory" in claim && hasExitReceipt(claim)) {
+    if (
+      (process.platform === "linux" && readChildProcessStatus(claim.pid)?.zombie === true) ||
+      ("directory" in claim && hasExitReceipt(claim))
+    ) {
       return false;
     }
     const live = ("directory" in claim ? localActorAlive(claim) : undefined) ?? probe(claim);
@@ -359,7 +364,7 @@ async function ensureClaimedActor(
     removeObservedLock(lock, observed);
   }
   try {
-    fs.mkdirSync(lock);
+    fs.mkdirSync(lock, { mode: 0o700 });
   } catch (error) {
     if (error instanceof Error && "code" in error && error.code === "EEXIST") {
       throw new Error("Actor launch is ambiguous; retained claim prevents duplicate launch.", {
@@ -428,7 +433,11 @@ function verifyDarwinBirth(identity: OwnedProcess, actual: string | undefined): 
   throw new Error("Cannot verify actor process identity; no signal sent.");
 }
 export function verifyProcess(identity: OwnedProcess | ActorIdentity): boolean {
-  if (("directory" in identity && hasExitReceipt(identity)) || !verifyLiveness(identity)) {
+  if (
+    isChildProcessZombie(identity.pid) ||
+    ("directory" in identity && hasExitReceipt(identity)) ||
+    !verifyLiveness(identity)
+  ) {
     return false;
   }
   if (identity.identity === "unverified") {
@@ -720,20 +729,15 @@ export function pruneParkingOrphans(dir: string): void {
   }
 }
 
-function parkingFenceClosed(
-  dir: string,
-  claim: ActorClaim,
-  token: string | undefined,
-  apply: boolean,
-): boolean {
+function parkingFenceClosed(dir: string, claim: ActorClaim, apply: boolean): boolean {
   const marker = parkingMarker(dir);
   const preparing = fs.lstatSync(marker, { throwIfNoEntry: false });
   if (!preparing) {
     return true;
   }
   // Successful parking leaves this fence in place until the actor has actually exited.
-  // Also recognize fences left behind before reaping learned to retire them.
-  if (!preparing.isFile() || claim.kind !== "actor-exited" || token !== claim.process.token) {
+  // A stale marker is also retired once the actor is exited even without matching authority.
+  if (!preparing.isFile() || claim.kind !== "actor-exited") {
     return false;
   }
   if (apply) {
@@ -803,7 +807,7 @@ function pruneObservedParking(
   }
   const parked = parkedAuthority(dir);
   const parkedToken = parked?.token;
-  if (!parkingFenceClosed(dir, claim, parkedToken, apply)) {
+  if (!parkingFenceClosed(dir, claim, apply)) {
     return 0;
   }
   const liveToken = claim.kind === "actor-live" ? claim.process.token : undefined;
@@ -826,9 +830,6 @@ export function pruneParkingSnapshots(
   const dir = conversation(base, launch);
   // Enumerate before checking the marker: a later cut cannot be among these files.
   const files = workingFiles(dir);
-  if (files.length === 0) {
-    return 0;
-  }
   const ownership = apply ? new OwnershipLock(dir) : undefined;
   try {
     const lock = fs.lstatSync(path.dirname(parkingMarker(dir)), { throwIfNoEntry: false });

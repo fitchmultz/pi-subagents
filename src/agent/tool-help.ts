@@ -21,10 +21,16 @@ export const childToolHelp = {
   prompt: "Continue: omit only to approve a checkpoint.",
   checkpointId: "Active pause ID. Without it, guidance queues behind the pause.",
   cwd: "Resume directory.",
+  delegateCwd: "Working directory for the child (default: the parent session's directory).",
+  delegateModel:
+    "Exact provider/model, or provider/model:thinking on hosts supporting thinking suffixes (default: Overseer model or parent).",
+  delegateContext:
+    "Default fresh. Fork reuses parent history; cross-model forks warn that prompt-cache reuse may be lost.",
   resumeModel:
     "Exact provider/model (optional :thinking on hosts supporting suffixes). Changing models resets persistent unless set.",
   editing: "False restores editing tools; true restricts them, not shell writes.",
-  thinking: "Changing effort can reduce cache reuse.",
+  thinking:
+    "Changing effort can reduce cache reuse. Omit to inherit the saved level on the same model; switching models defaults to the target model's configured level.",
   resumePersistent: "Inherited on same model; false restores fixed thinking.",
   endOffset: "Inspect up to this exclusive UTF-8 byte offset.",
   length: "Inspect bytes (default 32768). Follow next offset (50 KiB/2000 lines).",

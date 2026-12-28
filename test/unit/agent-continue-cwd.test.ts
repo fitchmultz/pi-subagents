@@ -252,6 +252,16 @@ nodeTest(
     };
     await assert.rejects(() => retry("."), missing);
     await assert.rejects(() => retry(), missing);
+    await assert.rejects(
+      () =>
+        executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
+          action: "continue",
+          id: unadmittedId,
+          prompt: saved.prompt,
+          model: "anthropic/claude-sonnet-4-5:low",
+        }),
+      missing,
+    );
     enqueue(base, saved, { action: "run" });
     await assert.rejects(
       executeOwnerRuns(ownerCtx(base, owner, parentCwd), {
@@ -260,9 +270,15 @@ nodeTest(
         prompt: "different",
       }),
       {
-        message: `Run ${unadmittedId} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${unadmittedId} and the exact saved prompt.`,
+        message: `Run ${unadmittedId} is awaiting native admission with no live actor. The prompt did not match; nothing was sent. Retry with agent_runs continue id=${unadmittedId} and the exact saved prompt from ${path.join(unadmittedDir, "launch.json")}.`,
       },
     );
+    fs.rmSync(parentCwd, { recursive: true });
+    await assert.rejects(
+      () => retry(),
+      /Saved child working directory does not exist: .*Retrying unadmitted run .* cannot switch cwd; delegate fresh work/,
+    );
+    fs.mkdirSync(parentCwd);
 
     // readOnly and thinking are rejected on non-continue actions, live steering mutations, and unadmitted retries.
     for (const action of ["list", "inspect", "stop"] as const) {

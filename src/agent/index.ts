@@ -629,6 +629,9 @@ class AgentRuntime {
   }
   private async runs(input: RunsInput, signal: AbortSignal | undefined, context: ExtensionContext) {
     signal?.throwIfAborted();
+    if (this.toolHost) {
+      throw new Error("Run control is disabled in tool-host mode.");
+    }
     const { signal: shutdown } = this.shutdown;
     await this.awaitAttachment();
     const [{ executeOwnerRuns }, { executionCwd }] = await Promise.all([
@@ -673,13 +676,25 @@ class AgentRuntime {
       this.overseer.register();
       this.pi.on("session_tree", () => {
         this.standby.close();
+        this.completion?.clearDeferredPhase();
+        this.completion?.branchChanged();
         this.completion?.consumed();
         this.completion?.wake();
       });
+      this.pi.on("session_before_compact", () => {
+        this.completion?.beginDeferredPhase();
+      });
       this.pi.on("session_compact", (event, ctx) => {
-        if (!event.willRetry && ctx.isIdle()) {
-          this.completion?.consumed();
-        }
+        this.completion?.endDeferredPhase(!event.willRetry, ctx);
+      });
+      this.pi.on("session_compact_failed", (event, ctx) => {
+        this.completion?.endDeferredPhase(!event.willRetry, ctx);
+      });
+      this.pi.on("session_before_tree", (event) => {
+        this.completion?.beginDeferredPhase("tree", event.signal);
+      });
+      this.pi.on("agent_start", () => {
+        this.completion?.endTreeIfPending();
       });
       this.pi.on("session_start", () => this.standby.close());
       this.pi.on("message_start", ({ message }) => {

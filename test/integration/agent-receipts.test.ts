@@ -787,12 +787,16 @@ nodeTest(
     fs.appendFileSync(h.file, "\n");
     assert.equal(published(h.context, h.launch), receiptId);
     fs.appendFileSync(h.file, "not JSON\n");
-    assert.throws(() => published(h.context, h.launch), SyntaxError);
+    assert.equal(
+      published(h.context, h.launch),
+      receiptId,
+      "a malformed appended line does not disable healthy physical receipts",
+    );
     fs.writeFileSync(h.file, complete);
     assert.equal(
       published(h.context, h.launch),
       receiptId,
-      "a failed scan does not poison recovery",
+      "a malformed line does not poison later scans",
     );
     assert.equal(
       h.manager.getEntries().length,

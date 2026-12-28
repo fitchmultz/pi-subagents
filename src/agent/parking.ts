@@ -651,7 +651,7 @@ export class ParkedChildren {
       await awaitWake(current.base, launch, cancelled, registered === undefined);
       return { status: "requested" };
     } catch (error) {
-      if (registered?.aborted === true) {
+      if (this.signal.aborted || registered?.aborted === true) {
         return { status: "requested" };
       }
       return wakeFailed(current, launch, error);

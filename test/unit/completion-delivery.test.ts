@@ -11,6 +11,7 @@ import {
   formatCompletionOutput,
 } from "../../src/agent/completion-budget.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
+import { LATE_OVERSEER_NOTE_WINDOW_MS } from "../../src/agent/notification-scan-cache.ts";
 import { subagentBackgroundWork } from "../../src/agent/background-work.ts";
 import agents from "../../src/agent/index.ts";
 import {
@@ -486,6 +487,283 @@ nodeTest(
     }
   },
 );
+
+nodeTest(
+  "malformed notes and escalation files stay isolated while healthy notices deliver",
+  (t) => {
+    const { base, owner, sessionManager, finish } = reports(t);
+    const healthy = finish("Healthy output");
+    const incomplete = (id: string) => {
+      const dir = runDirectory(base, id);
+      write(path.join(dir, "launch.json"), {
+        ...usageLaunch(path.join(dir, "child.jsonl")),
+        id,
+        rootId: id,
+        owner,
+        prompt: id,
+        overseer: { enabled: true, judge: "auto" },
+      });
+      return dir;
+    };
+    const notesDir = incomplete("bad-notes");
+    fs.writeFileSync(path.join(notesDir, "overseer-notes.json"), "{");
+    const escalationDir = incomplete("bad-escalation");
+    fs.writeFileSync(path.join(escalationDir, "escalation.json"), "{");
+    const resolutionDir = incomplete("bad-resolution");
+    write(path.join(resolutionDir, "escalation.json"), {
+      id: "esc-bad-resolution",
+      runId: "bad-resolution",
+      owner,
+      at: Date.now(),
+      pauseNumber: 1,
+      kind: "skeptic",
+      summary: "Paused for review.",
+      changedFiles: [],
+      diffExcerpt: "",
+      diffDigest: "digest",
+      since: "launch",
+    });
+    fs.writeFileSync(path.join(resolutionDir, "escalation-resolution.json"), "{");
+    const result = notifications({ sessionManager }, base, owner);
+    assert.equal(result.outcome.kind, "complete");
+    assert.ok(result.notices.some((notice) => notice.id === healthy.launch.id));
+    for (const id of ["bad-notes", "bad-escalation", "bad-resolution"]) {
+      assert.ok(
+        result.warnings.some((warning) => new RegExp(`Run ${id} `).test(warning)),
+        `missing warning for ${id}`,
+      );
+    }
+    const damagedFiles = [
+      path.join(notesDir, "overseer-notes.json"),
+      path.join(escalationDir, "escalation.json"),
+      path.join(resolutionDir, "escalation-resolution.json"),
+    ];
+    for (const file of damagedFiles) {
+      assert.equal(result.watchPaths.has(file), true, `${file} must stay watched`);
+    }
+    const repeated = notifications({ sessionManager }, base, owner);
+    assert.equal(repeated.outcome.kind, "complete");
+    assert.deepEqual(repeated.warnings, []);
+    for (const file of damagedFiles) {
+      assert.equal(repeated.watchPaths.has(file), true, `${file} must stay watched`);
+    }
+    const retained = notifications(
+      {
+        where: "file",
+        completions: () => new Map([[healthy.launch.id, "receipt-healthy"]]),
+        escalations: () => new Set(["kept-escalation"]),
+        notes: () => new Set(["kept-note"]),
+      },
+      base,
+      owner,
+    );
+    assert.equal(retained.outcome.kind, "complete");
+    assert.equal(retained.outcome.liveNotes.has("kept-note"), true);
+    assert.equal(retained.outcome.liveEscalations.has("kept-escalation"), true);
+  },
+);
+
+nodeTest("overflow retry deferral clears on settlement or terminal end", async (t) => {
+  const { base, owner, agentDir, finish, sessionManager } = reports(t);
+  const native = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir,
+    sessionManager,
+  });
+  const { pi, context } = native;
+  const reporter = new BackgroundReporter(() => context);
+  const coordinator = new CompletionCoordinator(pi, reporter, () =>
+    Promise.reject(new Error("unused")),
+  );
+  t.after(async () => {
+    coordinator.close();
+    await native.dispose();
+  });
+  const binding = { context, base, owner, agentDir, host: undefined };
+  t.mock.method(pi, "getSettings");
+  t.mock.method(context, "getContextUsage", () => ({
+    contextWindow: 100_000,
+    tokens: 100_000,
+    percent: 100,
+  }));
+  const sent: unknown[] = [];
+  t.mock.method(pi, "sendMessage", (message: Completion["message"]) => {
+    sent.push(record(message.details).id);
+    sessionManager.appendCustomMessageEntry(
+      message.customType,
+      message.content,
+      true,
+      message.details,
+    );
+  });
+  const first = finish("first").launch.id;
+  coordinator.start(binding);
+  coordinator.beginDeferredPhase();
+  coordinator.scan();
+  assert.deepEqual(sent, [], "active compaction defers delivery");
+  coordinator.endDeferredPhase(false, context);
+  coordinator.scan();
+  assert.deepEqual(sent, [], "overflow retry keeps delivery deferred");
+  coordinator.settled();
+  assert.deepEqual(sent, [first]);
+
+  const second = finish("second").launch.id;
+  coordinator.beginDeferredPhase();
+  coordinator.scan();
+  assert.deepEqual(sent, [first]);
+  coordinator.endDeferredPhase(true, context);
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  assert.deepEqual(sent, [first, second]);
+
+  const third = finish("third").launch.id;
+  coordinator.beginDeferredPhase();
+  coordinator.scan();
+  coordinator.endDeferredPhase(true, context);
+  coordinator.beginDeferredPhase();
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  await new Promise<void>((resolve) => {
+    setImmediate(resolve);
+  });
+  assert.deepEqual(sent, [first, second]);
+  coordinator.settled();
+  assert.deepEqual(sent, [first, second, third]);
+});
+
+nodeTest("expiry notes stay eligible when delivery is deferred", async (t) => {
+  const { base, owner, agentDir, finish, sessionManager } = reports(t);
+  const native = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir,
+    sessionManager,
+  });
+  const { pi, context } = native;
+  const reporter = new BackgroundReporter(() => context);
+  const coordinator = new CompletionCoordinator(pi, reporter, () =>
+    Promise.reject(new Error("unused")),
+  );
+  t.after(async () => {
+    coordinator.close();
+    await native.dispose();
+  });
+  const binding = { context, base, owner, agentDir, host: undefined };
+  let now = 1_000_000;
+  t.mock.method(Date, "now", () => now);
+  t.mock.method(pi, "getSettings");
+  t.mock.method(context, "getContextUsage", () => ({
+    contextWindow: 100_000,
+    tokens: 0,
+    percent: 0,
+  }));
+  const sent: string[] = [];
+  t.mock.method(pi, "sendMessage", (message: Completion["message"]) => {
+    const details = record(message.details);
+    sent.push(typeof details.noteId === "string" ? `note:${details.noteId}` : String(details.id));
+    sessionManager.appendCustomMessageEntry(
+      message.customType,
+      message.content,
+      true,
+      message.details,
+    );
+  });
+  const { launch } = finish("output");
+  const dir = runDirectory(base, launch.id);
+  write(path.join(dir, "result.json"), {
+    owner,
+    id: launch.id,
+    status: "completed",
+    endedAt: now,
+  });
+  hold(owner, launch.id);
+  coordinator.start(binding);
+  coordinator.scan();
+  assert.deepEqual(sent, []);
+  now += LATE_OVERSEER_NOTE_WINDOW_MS - 1;
+  write(path.join(dir, "overseer-notes.json"), {
+    version: 1,
+    notes: [
+      {
+        id: "note-deferred",
+        runId: launch.id,
+        owner,
+        at: now,
+        model: "test/model",
+        findings: [
+          {
+            kind: "bug",
+            file: "src/deferred.ts",
+            excerpt: "const deferred = 1;",
+            why: "Published just before the late-note cutoff.",
+            blocking: false,
+          },
+        ],
+      },
+    ],
+  });
+  now += 2;
+  coordinator.beginDeferredPhase();
+  coordinator.scan();
+  assert.deepEqual(sent, []);
+  coordinator.endDeferredPhase(true, context);
+  await t.waitFor(() => assert.deepEqual(sent, ["note:note-deferred"]));
+});
+
+nodeTest("tree deferral recovers after abort or cancelled navigation", async (t) => {
+  const { base, owner, agentDir, finish, sessionManager } = reports(t);
+  const native = await createNativeSessionFixture({
+    cwd: process.cwd(),
+    agentDir,
+    sessionManager,
+  });
+  const { pi, context } = native;
+  const reporter = new BackgroundReporter(() => context);
+  const coordinator = new CompletionCoordinator(pi, reporter, () =>
+    Promise.reject(new Error("unused")),
+  );
+  t.after(async () => {
+    coordinator.close();
+    await native.dispose();
+  });
+  const binding = { context, base, owner, agentDir, host: undefined };
+  t.mock.method(pi, "getSettings");
+  t.mock.method(context, "getContextUsage", () => ({
+    contextWindow: 100_000,
+    tokens: 0,
+    percent: 0,
+  }));
+  const idle = t.mock.method(context, "isIdle", () => false);
+  const sent: unknown[] = [];
+  t.mock.method(pi, "sendMessage", (message: Completion["message"]) => {
+    sent.push(record(message.details).id);
+    sessionManager.appendCustomMessageEntry(
+      message.customType,
+      message.content,
+      true,
+      message.details,
+    );
+  });
+  coordinator.start(binding);
+  const controller = new AbortController();
+  coordinator.beginDeferredPhase("tree", controller.signal);
+  const first = finish("first").launch.id;
+  coordinator.scan();
+  assert.deepEqual(sent, []);
+  controller.abort();
+  await t.waitFor(() => assert.deepEqual(sent, [first]));
+
+  const second = finish("second").launch.id;
+  coordinator.beginDeferredPhase("tree");
+  coordinator.scan();
+  assert.deepEqual(sent, [first]);
+  idle.mock.mockImplementation(() => true);
+  await t.waitFor(() => assert.deepEqual(sent, [first, second]));
+});
 
 nodeTest(
   "failed dispatch is retriable without a debit and closing clears the previous attachment ledger",

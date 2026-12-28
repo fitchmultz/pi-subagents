@@ -582,6 +582,9 @@ export default async function blocked() {
     const handled = text(json(await run(localId, { prompt: "Handle locally" })).id);
     await until(() => settled(handled), "input hook handles the delegated prompt");
     assert.ok(fs.existsSync(path.join(project, "handled")));
+    const handledStatus = await inspect(handled);
+    assert.match(handledStatus, /handled by an extension input hook/);
+    assert.doesNotMatch(handledStatus, /Native run produced no terminal assistant message/);
     fs.writeFileSync(path.join(project, "wake"), "");
     const renewal = path.join(project, "wake-renewal");
     await until(() => fs.existsSync(renewal), "independent wake reaches the provider");

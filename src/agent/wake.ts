@@ -1,13 +1,11 @@
 import * as fs from "node:fs";
 import assert from "node:assert/strict";
-import { journalStamp } from "../shared/native-journal.ts";
-import { missing } from "./storage.ts";
+import { fileStamp, missing } from "./storage.ts";
 
 /** Identity and change stamp of a path; "" when absent. */
 export function pathStamp(file: string): string {
   try {
-    const stat = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-    return stat === undefined ? "" : journalStamp(stat);
+    return fileStamp(file) ?? "";
   } catch {
     return "unreadable";
   }

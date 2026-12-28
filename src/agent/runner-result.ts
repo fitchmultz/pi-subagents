@@ -25,6 +25,7 @@ export interface EndedRun {
   readonly accounting: UsageIndex;
   readonly stopping: boolean;
   readonly error?: string | undefined;
+  readonly handled?: boolean | undefined;
 }
 
 function usage(
@@ -83,7 +84,7 @@ export function captureResult(
 ): { result: Result; output: string; terminalFailure: boolean } {
   const terminal = settledReply(getDeferredBranch(run.session.sessionManager), run.baseline);
   const message = terminal?.message;
-  const outcome = runOutcome(run.stopping, message, run.error);
+  const outcome = runOutcome(run.stopping, message, run.error, run.handled === true);
   const result: Result = {
     id: launch.id,
     owner: launch.owner,

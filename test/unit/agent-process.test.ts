@@ -622,7 +622,7 @@ nodeTest(
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
     const launch = {
       ...usageLaunch(path.join(base, "child.jsonl")),
-      cwd: path.join(base, "deleted-worktree"),
+      cwd: base,
     };
     fs.writeFileSync(launch.sessionFile, "");
     write(path.join(base, launch.id, "launch.json"), launch);

@@ -26,12 +26,12 @@ export function stopRun(
   }
   if (stop.targets.length > 0) {
     const escalation = setTimeout(() => {
-      try {
-        for (const target of stop.targets) {
+      for (const target of stop.targets) {
+        try {
           signalProcess(target, "SIGKILL");
+        } catch (error) {
+          report(`Agent stop escalation ${launch.id}: ${errorText(error)}`);
         }
-      } catch (error) {
-        report(`Agent stop escalation ${launch.id}: ${errorText(error)}`);
       }
     }, STOP_ESCALATION_TIMEOUT_MS);
     escalation.unref();

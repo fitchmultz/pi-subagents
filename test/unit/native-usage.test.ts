@@ -6,13 +6,7 @@ import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { runDirectory } from "../../src/agent/storage.ts";
-import {
-  childUsage,
-  readResult,
-  runTelemetry,
-  settledReply,
-  UsageIndex,
-} from "../../src/agent/usage.ts";
+import { readResult, runTelemetry, settledReply, UsageIndex } from "../../src/agent/usage.ts";
 import { getDeferredBranch } from "../../src/shared/session-entries.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { waitFor } from "../support/native-readiness.ts";
@@ -111,7 +105,7 @@ nodeTest(
       usage,
     });
     assert.deepEqual(
-      childUsage(
+      new UsageIndex().read(
         usageLaunch(file),
         new Set([
           "inherited",
@@ -123,7 +117,7 @@ nodeTest(
           "background",
           "review",
         ]),
-      ),
+      ).contributions,
       [],
     );
   },
@@ -281,11 +275,14 @@ nodeTest("missing, foreign and malformed journals cannot authorize native accoun
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "native-usage-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const file = path.join(dir, "session.jsonl");
-  assert.throws(() => childUsage(usageLaunch(file), new Set()), /ENOENT/);
+  assert.throws(() => new UsageIndex().read(usageLaunch(file), new Set()), /ENOENT/);
   fs.writeFileSync(file, JSON.stringify({ type: "session", id: "foreign" }) + "\n");
-  assert.throws(() => childUsage(usageLaunch(file), new Set()), /Foreign native usage journal/);
+  assert.throws(
+    () => new UsageIndex().read(usageLaunch(file), new Set()),
+    /Foreign native usage journal/,
+  );
   fs.writeFileSync(file, "not JSON\n");
-  assert.throws(() => childUsage(usageLaunch(file), new Set()), SyntaxError);
+  assert.throws(() => new UsageIndex().read(usageLaunch(file), new Set()), SyntaxError);
 });
 
 nodeTest(
@@ -307,16 +304,19 @@ nodeTest(
     ]) {
       write([entry]);
       assert.throws(
-        () => childUsage(usageLaunch(file), new Set()),
+        () => new UsageIndex().read(usageLaunch(file), new Set()),
         /Required native usage is unavailable/,
       );
-      assert.deepEqual(childUsage(usageLaunch(file), new Set(["required"])), []);
+      assert.deepEqual(
+        new UsageIndex().read(usageLaunch(file), new Set(["required"])).contributions,
+        [],
+      );
     }
     write([
       { type: "message", id: "tool", message: { role: "toolResult" } },
       { type: "compaction", id: "summary" },
     ]);
-    assert.deepEqual(childUsage(usageLaunch(file), new Set()), []);
+    assert.deepEqual(new UsageIndex().read(usageLaunch(file), new Set()).contributions, []);
   },
 );
 
