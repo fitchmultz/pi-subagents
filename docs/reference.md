@@ -113,11 +113,14 @@ or forking sessions in place (`/new`, `/resume`, `/fork`) detaches the previous
 session while keeping its active background children running; exiting the parent
 process stops its children, including active work, and preserves their saved conversations.
 
-As each `delegate` call streams in, the main session starts one Node process to
-load the Pi SDK while the model writes the arguments. Delegation waits for that
-worker if it is still loading. Each worker serves one child only, with no project,
-session or Intercom identity before assignment. Cancelled and unused calls release
-their workers. Calls without streaming start normally on demand.
+As each `delegate` call streams in, the main session keeps at most one unclaimed
+Node process loading the Pi SDK while the model writes the arguments. That
+lookahead serves the first streamed call; other calls start normally on demand.
+Delegation waits for that worker if it is still loading. Each worker serves one
+child only, with no project, session or Intercom identity before assignment.
+Cancelled, timed-out, and unused lookahead workers are released; an unclaimed
+lookahead expires after the same 10-second readiness budget without waiting for
+session events. Calls without streaming start normally on demand.
 
 `readOnly: true` disables repository file-editing tools (`edit`, `write`, `replace_text`,
 `write_files`, `apply_patch`) and limits `notes` to `list`, `read`, and `search`.

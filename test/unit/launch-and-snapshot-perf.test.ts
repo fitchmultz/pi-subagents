@@ -186,7 +186,7 @@ nodeTest("standby subscribes only to tool calls and skips idle assistant content
 });
 
 nodeTest(
-  "streaming joins one SDK worker per delegate; cancellation and shutdown retire only unassigned workers",
+  "streaming keeps one lookahead worker for a delegate burst; cancellation and shutdown retire only unassigned workers",
   async (t) => {
     const cwd = text(process.env.HOME);
     const agentDir = getPiAgentDir();
@@ -287,8 +287,10 @@ export default function fixture(pi) {
       for (const index of [0, 0, 1, 2]) {
         await update(names, index);
       }
-      assert.equal(workers.length, 3);
-      assert.equal(ready.size, 0);
+      assert.equal(workers.length, 1);
+      const warm = workers[0];
+      assert.ok(warm);
+      await until(() => ready.has(warm), "one unclaimed SDK ready");
       assert.equal(fs.existsSync(marker), false);
       await native.session.extensionRunner.emitMessageEnd({
         type: "message_end",
@@ -305,10 +307,7 @@ export default function fixture(pi) {
       const ids = receipts.map((receipt) => text(json(textAt(receipt.content)).id));
       const pids = ids.map((id) => actor(base, launchAt(base, id, owner))?.pid);
       assert.equal(new Set(pids).size, 3);
-      assert.deepEqual(
-        pids,
-        workers.map((worker) => worker.pid),
-      );
+      assert.equal(pids[0], warm.pid);
       await until(
         () => ids.every((id) => fs.existsSync(path.join(base, id, "result.json"))),
         "all native completions",
@@ -327,7 +326,7 @@ export default function fixture(pi) {
       const coldId = text(json(textAt(cold.content)).id);
       await until(() => fs.existsSync(path.join(base, coldId, "result.json")), "cold completion");
       assert.ok(!pids.includes(actor(base, launchAt(base, coldId, owner))?.pid));
-      assert.equal(workers.length, 3);
+      assert.equal(workers.length, 1);
       await update(["delegate"], 0, "replaced");
       await update(["bash"], 0, "other");
       await update(["delegate"], 0, "aborted");
@@ -337,14 +336,14 @@ export default function fixture(pi) {
       });
       await update(["delegate"], 0, "unexecuted");
       await native.session.extensionRunner.emit({ type: "agent_end", messages: [] });
-      assert.equal(workers.length, 6);
+      assert.equal(workers.length, 4);
       await until(
         () =>
-          workers.slice(3).every((child) => child.exitCode !== null || child.signalCode !== null),
+          workers.slice(1).every((child) => child.exitCode !== null || child.signalCode !== null),
         "unused workers exited before shutdown",
       );
       await update(["delegate"], 0, "shutdown");
-      assert.equal(workers.length, 7);
+      assert.equal(workers.length, 5);
       assert.equal(fs.readFileSync(marker, "utf8").trim().split("\n").length, 4);
     } finally {
       await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
@@ -654,6 +653,57 @@ nodeTest("standby take times out and tears down a wedged warming runner", async 
       "wedged standby process terminated",
     );
     assert.ok(dead(wedged.pid));
+  } finally {
+    t.mock.timers.reset();
+    runners.close();
+    for (const child of spawned) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    }
+    fork.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+nodeTest("idle standby expires after the readiness budget without session events", async (t) => {
+  const realFork = childProcess.fork;
+  const spawned: ChildProcess[] = [];
+  const ready = Promise.withResolvers<undefined>();
+  const fork = t.mock.method(
+    childProcess,
+    "fork",
+    (entry: string | URL, args: readonly string[], options: ForkOptions) => {
+      if (!args.includes("--standby")) {
+        return realFork(entry, args, options);
+      }
+      const idle = childProcess.spawn(
+        process.execPath,
+        ["-e", 'process.send?.("ready"); setInterval(() => {}, 1000)'],
+        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
+      );
+      spawned.push(idle);
+      idle.once("message", () => ready.resolve(undefined));
+      return idle;
+    },
+  );
+  syncBuiltinESMExports();
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runners = new RunnerStandby();
+  try {
+    runners.update(0, "idle", undefined);
+    const idle = spawned[0];
+    assert.ok(idle?.pid !== undefined);
+    await ready.promise;
+    assert.equal(runners.active, true);
+    t.mock.timers.tick(10_000);
+    t.mock.timers.reset();
+    await until(
+      () => idle.exitCode !== null || idle.signalCode !== null,
+      "idle standby process expired",
+    );
+    assert.ok(dead(idle.pid));
+    assert.equal(runners.active, false);
   } finally {
     t.mock.timers.reset();
     runners.close();
