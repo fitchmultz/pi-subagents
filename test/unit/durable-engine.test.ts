@@ -391,6 +391,7 @@ function memory(options: SubagentsDurableOptions = {}) {
     spawn,
     failures,
     memos,
+    signals,
   };
 }
 
@@ -485,6 +486,9 @@ nodeTest(
     const page = await h.runs("inspect", 12, { offset: 1, endOffset: 5 });
     assert.equal(page.text, "🪴");
     assert.equal(page.length, 6);
+    const tiny = await h.runs("inspect", 12, { offset: 1, length: 1 });
+    assert.deepEqual([tiny.text, tiny.offset, tiny.endOffset, tiny.length], ["🪴", 1, 5, 6]);
+    assert.equal((await h.runs("inspect", 12, { offset: tiny.endOffset, length: 1 })).text, "b");
     assert.equal(records((await h.runs("unhandled", 12)).runs).length, 1);
     const resumed = await h.runs("continue", 12, { prompt: "fix", readOnly: false }, 16);
     assert.equal(resumed.conversationId, child);
@@ -524,13 +528,17 @@ nodeTest(
     assert.equal(next.conversationId, run.conversationId);
     assert.equal(next.readOnly, false);
     assert.equal(next.predecessor, 1);
+    await h.step(numberValue(next.reporterId));
+    assert.equal(h.admissions.at(-1)?.draft.content, "next");
+    await assert.rejects(h.runs("stop", 1), /superseded/);
+    // Replay an old, already-durable stop after the successor starts.
+    h.signals.set(`${reporter}:stop`, { runId: 1 });
     await h.step(reporter);
+    assert.deepEqual(h.aborted, []);
     const prior = await h.runs("inspect", 1);
     assert.equal(prior.text, "answer");
     assert.equal(prior.handled, true);
     assert.equal(prior.successor, 4);
-    await h.step(numberValue(next.reporterId));
-    assert.equal(h.admissions.at(-1)?.draft.content, "next");
   },
 );
 nodeTest("review parks only when requested and decisions are fenced across retries", async () => {

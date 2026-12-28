@@ -75,6 +75,11 @@ export function requireRun(group: Group, id: number | undefined): Run {
 export function active(run: Run): boolean {
   return run.status === "pending" || run.status === "running" || run.status === "stopping";
 }
+export function isLatest(group: Readonly<Group>, run: Run): boolean {
+  return (
+    run.successor === undefined && group.children[run.conversationId]?.latestRunId === run.runId
+  );
+}
 export async function handle(
   api: Invocation,
   id: number,

@@ -2,6 +2,7 @@ import { bool, int, obj, oneOf, opt, str, union, type Static } from "@earendil-w
 import type { SubagentsCompositionPlan } from "./peer-contract.ts";
 import {
   active,
+  isLatest,
   answerText,
   entryText,
   handle,
@@ -297,7 +298,14 @@ function pageBytes(value: string, args: Control) {
     end--;
   }
   if (end === start && start !== bytes.length) {
-    throw new Error("Range too short for a UTF-8 character");
+    // A length budget can be smaller than a single code point. Always advance
+    // one complete character, without crossing an explicit exclusive end.
+    do {
+      end++;
+    } while (continuation(end));
+    if (args.endOffset !== undefined && end > args.endOffset) {
+      throw new Error("endOffset must include at least one complete UTF-8 character");
+    }
   }
   return {
     offset: start,
@@ -318,6 +326,9 @@ function delivered(result: SignalResult) {
   }
 }
 async function stop(engine: Engine, tx: Tx, group: Group, run: Run, taskId: number) {
+  if (!isLatest(group, run)) {
+    throw new Error("Cannot stop a superseded run");
+  }
   if (!active(run) || run.status === "stopping") {
     throw new Error(`Run is already ${run.status}`);
   }

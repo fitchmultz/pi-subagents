@@ -2,6 +2,7 @@ import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import {
   answerText,
   handle,
+  isLatest,
   NAME,
   requireRun,
   type Documents,
@@ -117,9 +118,21 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
           stopped.value.runId === input.runId &&
           settled === undefined
         ) {
-          // The reporter is the sole aborter. A replay of the tool cannot abort a later continuation.
+          // Recheck after reacquiring the handle. Only the latest run's stopping
+          // state prevents a concurrent continuation from reusing this conversation.
           const child = await handle(runtime, input.conversationId, context);
-          await child.abort(context);
+          const group = await runtime.snapshot(docs.group, runtime.conversationId, context);
+          if (group !== undefined) {
+            const run = requireRun(group, input.runId);
+            if (
+              run.status === "stopping" &&
+              run.reporterId === runtime.taskId &&
+              run.conversationId === child.id &&
+              isLatest(group, run)
+            ) {
+              await child.abort(context);
+            }
+          }
         }
         const parent = await handle(runtime, runtime.conversationId, context);
         return runtime.commit(async (tx) => {
