@@ -142,34 +142,60 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
       callMethod(cards, "words", continuedCall),
       "Continued run label",
     );
+    assert.equal(continuedLabel.object, "Editor");
     assert.equal(render(continuedLabel.verb), "Continued Editor");
     assert.equal(render(callMethod(cards, "description", continuedCall)), "Editor · Continued");
-    for (const [call, verb, description] of [
-      [
-        {
-          name: roamTools.intercom,
-          args: { kind: "object", value: { action: "send", to: "Editor", message: "Hi" } },
-          status: "cancelled",
-          subject: { action: "send", targetLabel: "Editor", status: "sent" },
-        },
-        "Stopped messaging Editor",
-        "Stopped",
-      ],
-      [
-        {
-          name: roamTools.delegate,
-          args: { kind: "object", value: { task: "Audit" } },
-          status: "cancelled",
-          subject: { action: "delegate", status: "pending" },
-        },
-        "Cancelled",
-        "Stopped",
-      ],
-    ] as const) {
+    const cancelled = (call: object) => {
       const label = assertRecord(callMethod(cards, "words", call), "Cancelled call label");
-      assert.equal(render(label.verb), verb);
-      assert.equal(render(callMethod(cards, "description", call)), description);
+      return [label.object, render(label.verb), render(callMethod(cards, "description", call))];
+    };
+    assert.deepEqual(
+      cancelled({
+        name: roamTools.intercom,
+        args: { kind: "object", value: { action: "send", to: "Editor", message: "Hi" } },
+        status: "cancelled",
+        subject: { action: "send", targetLabel: "Editor", status: "sent" },
+      }),
+      ["Editor", "Stopped messaging Editor", "Stopped"],
+    );
+    assert.deepEqual(
+      cancelled({
+        name: roamTools.delegate,
+        args: { kind: "object", value: { task: "Audit" } },
+        status: "cancelled",
+        subject: { action: "delegate", status: "pending" },
+      }),
+      ["Audit", "Cancelled delegation to Audit", "Stopped"],
+    );
+    assert.deepEqual(
+      cancelled({
+        name: roamTools.delegate,
+        args: { kind: "cut", text: '{"task":"' },
+        status: "cancelled",
+        subject: { action: "delegate", status: "pending" },
+      }),
+      [undefined, "Cancelled delegation", "Stopped"],
+    );
+    for (const action of ["inspect", "stop", "continue", "handled"] as const) {
+      assert.deepEqual(
+        cancelled({
+          name: roamTools.agentRuns,
+          args: { kind: "object", value: { action, runId: 1 } },
+          status: "cancelled",
+          subject: { action, label: "Editor" },
+        }),
+        [undefined, "Cancelled", "Stopped"],
+      );
     }
+    assert.deepEqual(
+      cancelled({
+        name: roamTools.intercom,
+        args: { kind: "object", value: { action: "last", to: "Editor" } },
+        status: "cancelled",
+        subject: { action: "last", targetLabel: "Editor" },
+      }),
+      [undefined, "Cancelled", "Stopped"],
+    );
     const cutClaim = (text: string, status: "running" | "done", subject?: object) => {
       const label = assertRecord(
         callMethod(

@@ -204,9 +204,13 @@ export function words(call: ItemCall, running = false): Label {
   const name = label ?? "";
   const verb = () => {
     if (call.status === "cancelled") {
-      return action === "send"
-        ? messages.message("cancelledMessage", name)
-        : messages.message("cancelled");
+      if (action === "send") {
+        return messages.message("cancelledMessage", name);
+      }
+      if (action === "delegate") {
+        return messages.message("cancelledDelegation", name);
+      }
+      return messages.message("cancelled");
     }
     if (action === "send" && status === "uncertain") {
       return messages.message("uncertainMessage", name);
@@ -239,7 +243,12 @@ export function words(call: ItemCall, running = false): Label {
         return messages.message(intercom ? "communicate" : "manage", live);
     }
   };
-  return { kind: "agent", verb: verb(), ...(label === undefined ? {} : { object: label }) };
+  const message = verb();
+  return {
+    kind: "agent",
+    verb: message,
+    ...(label === undefined || !message.params.includes(label) ? {} : { object: label }),
+  };
 }
 
 export function failed(call: ItemCall): boolean {

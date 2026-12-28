@@ -71,6 +71,8 @@ export const messages = subagentsPlugin.messages({
     stopped: "Stopped",
     cancelled: "Cancelled",
     cancelledMessage: (name: string) => `Stopped messaging ${name !== "" ? name : "a peer"}`,
+    cancelledDelegation: (name: string) =>
+      name === "" ? "Cancelled delegation" : `Cancelled delegation to ${name}`,
     failed: "Ended without an answer",
     answered: "Answered",
     open: (name: string) => `Open ${name}’s transcript`,
