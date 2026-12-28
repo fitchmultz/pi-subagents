@@ -81,7 +81,7 @@ export type PendingMessage = {
 };
 export type Group = {
   runs: Record<string, Run>;
-  children: Record<string, { name: string; latestRunId: number }>;
+  children: Record<string, { name: string; latestRunId: number; placementIncomplete?: true }>;
   claims: Record<string, string>;
   pendingMessages: Record<string, PendingMessage[]>;
   receipts: Record<string, Record<string, string | number | boolean>>;

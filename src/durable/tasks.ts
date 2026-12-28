@@ -132,7 +132,12 @@ export async function startRun(
     }
   }
   group.runs[runId] = run;
-  group.children[conversationId] = { latestRunId: runId, name: member.name };
+  // Starting a retry must not lift a placement fence before its move commits.
+  group.children[conversationId] = {
+    ...group.children[conversationId],
+    latestRunId: runId,
+    name: member.name,
+  };
   return run;
 }
 
@@ -321,6 +326,27 @@ export function tasks(
       } as const;
     }
   }
+  function interruptedPlacement(
+    group: Group,
+    run: Run,
+    placement: Placement,
+    status: Awaited<ReturnType<typeof place>>["status"] | "unknown",
+  ) {
+    const entry = group.children[run.conversationId];
+    if (entry?.latestRunId !== run.runId) {
+      return;
+    }
+    if (placement.fresh) {
+      // An unplaced new child must never wake at the inherited location.
+      if (status !== "placed") {
+        delete group.children[run.conversationId];
+        delete group.pendingMessages[run.runId];
+      }
+    } else if (status === "placed" || status === "unknown") {
+      // The host may have moved the child without the new permissions taking effect.
+      entry.placementIncomplete = true;
+    }
+  }
   const reporter: Tasks["reporter"] = p.defineTask<Report, ReporterState>({
     name: `${NAME}.reporter`,
     version: 1,
@@ -336,16 +362,16 @@ export function tasks(
         const result = await place(input, placement, runtime, context);
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
-          if (!isLatest(group, run) || (run.status !== "pending" && run.status !== "stopping")) {
+          const entry = group.children[conversationId];
+          if (
+            entry === undefined ||
+            !isLatest(group, run) ||
+            (run.status !== "pending" && run.status !== "stopping")
+          ) {
             return aborted;
           }
           if (result.status !== "placed" || run.status === "stopping") {
-            // A failed fresh placement must never wake at the inherited location.
-            // Keep a continuation's inbox for its next explicit wake, not a handoff.
-            if (result.status !== "placed" && placement.fresh) {
-              delete group.children[conversationId];
-              delete group.pendingMessages[run.runId];
-            }
+            interruptedPlacement(group, run, placement, result.status);
             if (run.status === "stopping" || result.status === "skipped") {
               const kept = pending(group, run.runId).filter((message) => message.keep);
               if (kept.length > 0) {
@@ -373,6 +399,7 @@ export function tasks(
             await p.configure(tx, conversationId, agentSettings(member, placement.settings));
             run.readOnly = member.readOnly;
           }
+          delete entry.placementIncomplete;
           return { status: "running", checkpoint: { phase: "dispatch" } };
         }, context);
       },
@@ -528,13 +555,8 @@ export function tasks(
     abort: ({ input, state }, runtime, context) =>
       runtime.commit(async (tx) => {
         const { group, run } = await current(tx, runtime, input);
-        if (
-          state.checkpoint.phase === "move" &&
-          input.placement?.fresh === true &&
-          isLatest(group, run)
-        ) {
-          delete group.children[input.conversationId];
-          delete group.pendingMessages[input.runId];
+        if (state.checkpoint.phase === "move" && input.placement !== undefined) {
+          interruptedPlacement(group, run, input.placement, "unknown");
         }
         if (state.checkpoint.phase === "drainBefore") {
           delete run.drainingBefore;

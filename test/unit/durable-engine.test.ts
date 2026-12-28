@@ -1705,7 +1705,7 @@ function placementFixture() {
   return { h, started, placed, notices, moves, prepared };
 }
 
-async function queuedContinuation() {
+async function queuedContinuation(cwd = "/next") {
   const fixture = placementFixture();
   const { h } = fixture;
   const first = await h.call(
@@ -1719,7 +1719,7 @@ async function queuedContinuation() {
   await h.step(reporter);
   h.settle(numberValue(h.admissions[0]?.id), "finished");
   const options = {
-    cwd: "/next",
+    cwd,
     readOnly: true,
     model: "new/large",
     thinking: "high",
@@ -1841,8 +1841,28 @@ nodeTest("stop before placement skips the host move and retires an unplaced chil
   );
 });
 
-nodeTest("stop during placement prevents dispatch and staged changes", async () => {
-  const { h, placed, started, to, childInputs, reporterId } = await queuedContinuation();
+nodeTest(
+  "stop before a continuation moves leaves the original child available to Intercom",
+  async () => {
+    const { h, moves, placed, to, childInputs, reporterId } = await queuedContinuation();
+    await h.runs("stop", 2);
+    placed.resolve(undefined);
+    await h.step(reporterId);
+    assert.deepEqual(moves, []);
+    const wake = await h.call("intercom", { action: "send", to, message: "hello" });
+    const reporter = numberValue(wake.reporterId);
+    await h.step(reporter);
+    assert.equal(childInputs()[0]?.draft.content, "Intercom from 1: earlier");
+    h.settle(numberValue(childInputs()[0]?.id), "done");
+    await h.step(reporter);
+    assert.equal(childInputs()[1]?.draft.content, "Intercom from 1: hello");
+    assert.equal(h.member(to).readOnly, false);
+  },
+);
+
+nodeTest("stop after the host moves fences implicit wakes until re-placement commits", async () => {
+  const { h, placed, started, moves, to, childInputs, reporterId } = await queuedContinuation("/B");
+  const send = () => h.call("intercom", { action: "send", to, message: "hello" });
   const moving = h.step(reporterId);
   await started.promise;
   await h.runs("stop", 2);
@@ -1851,6 +1871,47 @@ nodeTest("stop during placement prevents dispatch and staged changes", async () 
   assert.equal((await h.runs("inspect", 2)).status, "aborted");
   assert.deepEqual(childInputs(), []);
   assert.equal(h.config.get(to)?.thinkingLevel, "low");
+  assert.equal(h.member(to).readOnly, false);
+  const count = h.tasks.size;
+  await assert.rejects(send(), /continue.*cwd/);
+  await assert.rejects(h.runs("continue", 2, { prompt: "unsafe" }), /continue.*cwd/);
+  assert.equal(h.tasks.size, count);
+
+  const retry = await h.runs("continue", 2, { cwd: "/B", readOnly: true, prompt: "retry" });
+  await assert.rejects(send(), /continue.*cwd/);
+  const reporter = numberValue(retry.reporterId);
+  await h.step(reporter);
+  assert.deepEqual(moves, [
+    { conversationId: to, target: { machine: "local", folder: "/B" } },
+    { conversationId: to, target: { machine: "local", folder: "/B" } },
+  ]);
+  assert.equal(h.member(to).readOnly, true);
+  assert.equal(
+    h.config.get(to)?.tools?.some(({ name }) => name === "edit"),
+    false,
+  );
+  assert.deepEqual(childInputs(), []);
+  await h.step(reporter);
+  assert.equal(childInputs()[0]?.draft.content, "Intercom from 1: earlier");
+  h.settle(numberValue(childInputs()[0]?.id), "done");
+  await h.step(reporter);
+  assert.equal(childInputs()[1]?.draft.content, "retry");
+  assert.equal((await send()).status, "sent");
+  assert.equal(childInputs()[2]?.draft.content, "Intercom from 1: hello");
+});
+
+nodeTest("aborting a move keeps the wake fence through a failed re-placement", async () => {
+  const { h, placed, started, to, childInputs, reporterId } = await queuedContinuation();
+  const send = () => h.call("intercom", { action: "send", to, message: "hello" });
+  await h.step(reporterId, true);
+  await assert.rejects(send(), /continue.*cwd/);
+  const retry = await h.runs("continue", 2, { cwd: "/missing", prompt: "retry" });
+  const moving = h.step(numberValue(retry.reporterId));
+  await started.promise;
+  placed.reject(new Error("missing folder"));
+  await moving;
+  await assert.rejects(send(), /continue.*cwd/);
+  assert.deepEqual(childInputs(), []);
 });
 
 nodeTest("worker cancellation resumes the saved move before dispatch", async () => {

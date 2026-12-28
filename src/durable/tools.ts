@@ -382,6 +382,13 @@ async function decide(
     status: args.prompt === undefined ? "approved" : "corrected",
   });
 }
+function requirePlacement(engine: Engine, group: Group, run: Run, args?: Control) {
+  if (group.children[run.conversationId]?.placementIncomplete === true && args?.cwd === undefined) {
+    throw new Error(
+      `Child placement was interrupted. Use ${engine.plan.toolNames.agentRuns} continue with cwd before sending messages or resuming.`,
+    );
+  }
+}
 // Submission settlement and the reporter's notice are separate commits. Decide
 // whether to wake, queue, or steer on the same transaction line as the input.
 async function routeChild(
@@ -393,6 +400,7 @@ async function routeChild(
   content: string,
   args?: Control,
 ) {
+  requirePlacement(engine, group, run, args);
   const queue = group.pendingMessages[run.runId];
   // Inbox items take precedence over Durable's onYield continuation.
   const draining =
