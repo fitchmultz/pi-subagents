@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { fork, spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import * as fs from "node:fs";
+import { tmpdir } from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test as nodeTest, type TestContext } from "node:test";
@@ -99,7 +100,13 @@ class Main {
 }
 
 async function setup(t: TestContext) {
-  const root = fs.realpathSync(fs.mkdtempSync("/tmp/pso-"));
+  const suiteHome = process.env.PI_SUBAGENTS_TEST_SUITE_HOME;
+  const rootPath =
+    suiteHome !== undefined && suiteHome !== ""
+      ? path.join(suiteHome, "o")
+      : fs.mkdtempSync(path.join(tmpdir(), "pso-"));
+  fs.mkdirSync(rootPath, { recursive: true });
+  const root = fs.realpathSync(rootPath);
   const base = path.join(root, "owner");
   const directory = path.join(base, "run");
   fs.mkdirSync(path.join(directory, "actor.lock"), { recursive: true });
@@ -278,3 +285,24 @@ nodeTest(
     assert.equal(current.ino, initial.ino);
   },
 );
+
+nodeTest("held runners follow fixture owner disconnect and exit", async (t) => {
+  const { a, b } = await setup(t);
+  const ensured = await a.request("ensure");
+  assert.equal(ensured.ok, true, JSON.stringify(ensured));
+  assertRecord(ensured.record);
+  const actor = ensured.record.pid;
+  assert.ok(typeof actor === "number" && alive(actor));
+  a.child.disconnect();
+  const [code, signal] = await a.exited;
+  assert.equal(code, 0);
+  assert.equal(signal, null);
+  await waitFor(() => !alive(actor), "held runner exits when its fixture owner disconnects");
+  const reclaimed = await b.request("ensure");
+  assert.equal(reclaimed.ok, true, JSON.stringify(reclaimed));
+  assertRecord(reclaimed.record);
+  const nextActor = reclaimed.record.pid;
+  assert.ok(typeof nextActor === "number" && alive(nextActor));
+  await b.stop();
+  await waitFor(() => !alive(nextActor), "held runner exits when its fixture owner is killed");
+});
