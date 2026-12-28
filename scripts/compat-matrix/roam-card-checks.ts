@@ -71,7 +71,23 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
       }),
       "Cleared activity",
     );
-    return "list, status, claim, cut claim, queued send, and uncertain delivery";
+    assert.equal(
+      render(
+        callMethod(cards, "description", {
+          name: roamTools.delegate,
+          args: { kind: "object", value: { task: "Audit" } },
+          status: "done",
+          subject: {
+            action: "delegate",
+            forked: true,
+            readOnly: true,
+            model: "anthropic/claude-opus-4-6",
+          },
+        }),
+      ),
+      "Forked · Read-only · anthropic/claude-opus-4-6",
+    );
+    return "list, status, claim, cut claim, queued send, uncertain delivery, and delegation steps";
   } finally {
     hooks.deregister();
   }

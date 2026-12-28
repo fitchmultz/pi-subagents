@@ -178,13 +178,13 @@ export function description(call: ItemCall): MessageData | "" | undefined {
   if (call.status !== "done") {
     return;
   }
-  const { action, label, count, status, intercom, forked } = presentation(call);
+  const { action, label, count, status, intercom, forked, readOnly, model } = presentation(call);
   if (count !== undefined) {
     const runs = action === "unhandled" ? "unhandled" : "runs";
     return messages.message(intercom ? "peers" : runs, count);
   }
   if (action === "delegate") {
-    return messages.message(forked ? "forked" : "delegated");
+    return messages.message("delegation", forked, readOnly, model ?? "");
   }
   if (status !== undefined || label !== undefined) {
     const state = action === "send" && status === "queued" ? "messageQueued" : status;

@@ -66,6 +66,10 @@ export const messages = subagentsPlugin.messages({
     failed: "Ended without an answer",
     answered: "Answered",
     open: (name: string) => `Open ${name}’s transcript`,
+    delegation: (forked: boolean, readOnly: boolean, model: string) =>
+      [forked ? "Forked" : "Delegated", readOnly ? "Read-only" : "", model]
+        .filter(Boolean)
+        .join(" · "),
     result: (name: string, status: string) => [name, state(status)].filter(Boolean).join(" · "),
     runs: (n: number) => count(n, "run"),
     unhandled: (n: number) => count(n, "unhandled run"),
