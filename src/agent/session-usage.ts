@@ -194,9 +194,7 @@ function resolveAdoptedJournal(
     return cached.resolved ?? undefined;
   }
   const resolved = verifiedAdoptedJournal(base, id, owner)?.sessionFile ?? null;
-  if (resolved !== null || hasSuccessor) {
-    ownerCache.adoptedJournals.set(dir, { hasSuccessor, resolved });
-  }
+  ownerCache.adoptedJournals.set(dir, { hasSuccessor, resolved });
   return resolved ?? undefined;
 }
 

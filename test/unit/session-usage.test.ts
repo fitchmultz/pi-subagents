@@ -1315,10 +1315,18 @@ nodeTest(
 
     let waitTarget = "$1.00";
     let notifyMatch: (() => void) | undefined;
-    const waitForUsage = (expected: string) =>
-      new Promise<void>((resolve) => {
+    const waitForUsage = (expected: string, message: string) =>
+      new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          notifyMatch = undefined;
+          reject(new Error(message));
+        }, 5_000);
         waitTarget = expected;
-        notifyMatch = resolve;
+        notifyMatch = () => {
+          clearTimeout(timer);
+          notifyMatch = undefined;
+          resolve();
+        };
       });
     const store = new ObserverStore({
       owner,
@@ -1331,7 +1339,7 @@ nodeTest(
     });
     t.after(() => store.dispose());
 
-    const firstReady = waitForUsage("$1.00");
+    const firstReady = waitForUsage("$1.00", "expected initial usage refresh");
     store.setUsageTracking(true);
     await store.scanNow("invalidate");
     assert.equal(store.needsRefresh, true);
@@ -1339,7 +1347,7 @@ nodeTest(
     assert.equal(store.usageSummary(), "$1.00 · 100.0K tok");
 
     // Settled child wakes via Intercom and writes a new turn while /agents stays open.
-    const secondReady = waitForUsage("$2.50");
+    const secondReady = waitForUsage("$2.50", "expected wake-triggered usage refresh");
     fs.appendFileSync(
       childJournal,
       `${JSON.stringify(assistantEntry("sw2", makeUsage({ totalTokens: 150_000, cost: { total: 1.5 } })))}\n`,
