@@ -4134,6 +4134,14 @@ nodeIt(
         `${argument} tilde expansion makes the assignment argument nonliteral`,
       );
     }
+    const procSubst = await shell(
+      "input-proc-subst",
+      "cat < <(printf hello | tee copy.txt) > proc-out.txt",
+    );
+    assert.ok(procSubst !== undefined);
+    assert.equal(fs.readFileSync(path.join(repo, "copy.txt"), "utf8"), "hello");
+    assert.equal(fs.readFileSync(path.join(repo, "proc-out.txt"), "utf8"), "hello");
+
     const review = await trees.reviewActive(repo);
     for (const file of [
       "config.txt",
@@ -4141,10 +4149,12 @@ nodeIt(
       "subscript.txt",
       "quoted-subscript.txt",
       "nested-subscript.txt",
+      "copy.txt",
+      "proc-out.txt",
     ]) {
       assert.ok(
         review.checkout.shellFiles.has(file),
-        "expanded assignment output stays attributed as a shell edit",
+        "expanded assignment and process-substitution outputs stay attributed as shell edits",
       );
     }
   },

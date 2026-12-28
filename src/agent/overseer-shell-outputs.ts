@@ -88,12 +88,37 @@ async function simpleProgram(command: string | undefined, inspect: Inspect) {
     RedirOperator.RdrOut,
     RedirOperator.AppOut,
     RedirOperator.ClbOut,
+    RedirOperator.AppClob,
     RedirOperator.RdrAll,
+    RedirOperator.RdrAllClob,
     RedirOperator.AppAll,
+    RedirOperator.AppAllClob,
   ]);
+  const append = new Set<number>([
+    RedirOperator.AppOut,
+    RedirOperator.AppClob,
+    RedirOperator.AppAll,
+    RedirOperator.AppAllClob,
+  ]);
+  const redirectTarget = (
+    r: Stmt["redirs"][number],
+    file: string | undefined,
+  ): "skip" | "write" | "append" => {
+    if (r.op === RedirOperator.DplOut) {
+      return r.n !== null || file === "-" || /^\d+-?$/u.test(file ?? "") ? "skip" : "write";
+    }
+    if (!output.has(r.op)) {
+      return "skip";
+    }
+    return append.has(r.op) ? "append" : "write";
+  };
+  const nonLiteralRedirect = (r: Stmt["redirs"][number], file: string | undefined): boolean =>
+    (r.word !== null && file === undefined) ||
+    (r.hdoc !== null && literalWord(r.hdoc) === undefined) ||
+    r.op === RedirOperator.RdrInOut;
   return calls.map(({ cmd, redirs }) => {
     const words = cmd.args.map(literalWord);
-    const literal = cmd.assigns.length === 0 && literalCommand(words, inspect);
+    let literal = cmd.assigns.length === 0 && literalCommand(words, inspect);
     const outputs: {
       readonly file: string | undefined;
       readonly kind: "write" | "append";
@@ -102,16 +127,16 @@ async function simpleProgram(command: string | undefined, inspect: Inspect) {
     }[] = [];
     for (const r of redirs) {
       const file = r.word === null ? undefined : literalWord(r.word);
-      if (r.op === RedirOperator.DplOut) {
-        if (r.n !== null || file === "-" || /^\d+-?$/u.test(file ?? "")) {
-          continue;
-        }
-      } else if (!output.has(r.op)) {
+      if (nonLiteralRedirect(r, file)) {
+        literal = false;
+      }
+      const kind = redirectTarget(r, file);
+      if (kind === "skip") {
         continue;
       }
       outputs.push({
         file,
-        kind: r.op === RedirOperator.AppOut || r.op === RedirOperator.AppAll ? "append" : "write",
+        kind,
         text: redirs.length === 1 && r.n === null ? literalOutput(words) : undefined,
         wildcard: r.word !== null && hasUnquotedWildcard(r.word),
       });
