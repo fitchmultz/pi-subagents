@@ -100,8 +100,9 @@ function appendExtra(context: Context, extra: string | undefined): Context {
   if (extra === undefined) {
     return context;
   }
-  const messages = context.messages.map((message) => {
-    if (message.role !== "user") {
+  const lastUser = context.messages.findLastIndex((message) => message.role === "user");
+  const messages = context.messages.map((message, index) => {
+    if (message.role !== "user" || index !== lastUser) {
       return message;
     }
     const content = message.content;

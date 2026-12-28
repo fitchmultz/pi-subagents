@@ -212,14 +212,47 @@ function omission(file: string, hunks: string): string {
   return `[Omitted ${added + removed} lines in ${file} due to context limit — inspect file directly] +${added}/-${removed}\n`;
 }
 
+const patchParts = (diff: string) => diff.split(/^(?=diff --git )/gmu);
+
+/** Incremental patches compare against the last checkpoint, so even a revert may appear only here. */
+export function distinctFocus(diff: string, focus: string | undefined): string | undefined {
+  if (focus === undefined || focus === "" || diff === focus) {
+    return undefined;
+  }
+  const full = new Set(patchParts(diff));
+  const unique = patchParts(focus).filter((part) => !full.has(part));
+  return unique.length === 0 ? undefined : unique.join("");
+}
+
 function omissions(parts: string[]) {
   return parts.flatMap((part, index) => {
     const section = patchSection(part);
     if (!section || !part.startsWith("diff --git ") || !/\n[+-][^\n]*\S/u.test(section.hunks)) {
       return [];
     }
-    return [{ ...section, index, length: part.length }];
+    return [{ ...section, parts, index, length: part.length }];
   });
+}
+
+function focusOnlyParts(full: string[], diff: string, focus: string | undefined) {
+  const incremental = distinctFocus(diff, focus);
+  // Under pressure, keep the intended patch over a second view of the same file.
+  const files = new Set(omissions(full).map((candidate) => candidate.file));
+  const extra = patchParts(incremental ?? "").filter((part) => {
+    const section = patchSection(part);
+    return section === undefined || !files.has(section.file);
+  });
+  return { incremental, extra };
+}
+
+function hasDroppableFocus(diff: string, full: string[], extra: string[]): boolean {
+  return diff.length > 0 && (omissions(full).length > 0 || omissions(extra).length === 0);
+}
+
+export function canDropFocus(diff: string, focus: string | undefined): boolean {
+  const full = patchParts(diff);
+  const { extra } = focusOnlyParts(full, diff, focus);
+  return hasDroppableFocus(diff, full, extra);
 }
 
 /** Keep file patches indivisible. Spend the budget on source before pure deletions. */
@@ -231,40 +264,69 @@ export function compactDiff(
   if (budget <= 0) {
     return;
   }
-  const full = diff.split(/^(?=diff --git )/gmu);
-  const candidates = omissions(full);
-  // The full comparison already includes the incremental edits.
-  if (focus !== undefined && diff.length <= budget && candidates.length > 0) {
-    return { diff, focus: undefined };
+  const full = patchParts(diff);
+  const { incremental, extra } = focusOnlyParts(full, diff, focus);
+  if (diff.length + (incremental?.length ?? 0) <= budget) {
+    return { diff, focus: incremental };
   }
-  candidates.sort((a, b) =>
-    a.deleted === b.deleted ? b.length - a.length : Number(b.deleted) - Number(a.deleted),
-  );
-  const banner = "## Context limit — summarized files: ";
-  const omitted = new Set<string>();
-  let separator = "";
-  let retained = candidates.length;
-  let size = diff.length + banner.length + 1;
-  for (const { index, length, file, hunks } of candidates) {
-    const note = omission(file, hunks);
-    const label = omitted.has(file) ? "" : separator + file;
-    const saved = length - note.length - label.length;
-    if (saved <= 0) {
-      continue;
-    }
-    omitted.add(file);
-    separator = ", ";
-    retained--;
-    full[index] = note;
-    size -= saved;
-    if (size <= budget && retained > 0) {
-      return {
-        diff: `${banner}${[...omitted].join(", ")}\n${full.join("")}`,
-        focus: undefined,
-      };
-    }
+  const focusOnly = extra.join("");
+  const droppableFocus = hasDroppableFocus(diff, full, extra);
+  const total = diff.length + focusOnly.length;
+  if (total <= budget) {
+    return { diff, focus: focusOnly === "" ? undefined : focusOnly };
   }
-  return undefined;
+  const omitToFit = (
+    fullParts: readonly string[],
+    extraParts: readonly string[],
+    limit: number,
+    omitFull: boolean,
+  ): { diff: string; focus: string | undefined } | undefined => {
+    const compactedFull = [...fullParts];
+    const compactedExtra = [...extraParts];
+    const fullCandidates = omissions(compactedFull);
+    const extraCandidates = omissions(compactedExtra);
+    let retained = fullCandidates.length + extraCandidates.length;
+    const candidates = omitFull ? [...fullCandidates, ...extraCandidates] : extraCandidates;
+    candidates.sort((a, b) =>
+      a.deleted === b.deleted ? b.length - a.length : Number(b.deleted) - Number(a.deleted),
+    );
+    const banner = "## Context limit — summarized files: ";
+    const omitted = new Set<string>();
+    let separator = "";
+    let size = compactedFull.join("").length + compactedExtra.join("").length + banner.length + 1;
+    for (const { parts, index, length, file, hunks } of candidates) {
+      const note = omission(file, hunks);
+      const label = omitted.has(file) ? "" : separator + file;
+      const saved = length - note.length - label.length;
+      if (saved <= 0) {
+        continue;
+      }
+      omitted.add(file);
+      separator = ", ";
+      retained--;
+      parts[index] = note;
+      size -= saved;
+      if (size <= limit && retained > 0) {
+        const compactedFocus = compactedExtra.join("");
+        return {
+          diff: `${banner}${[...omitted].join(", ")}\n${compactedFull.join("")}`,
+          focus: compactedFocus === "" ? undefined : compactedFocus,
+        };
+      }
+    }
+    return undefined;
+  };
+  if (diff.length > 0 && diff.length <= budget) {
+    return (
+      omitToFit(full, extra, budget, false) ??
+      (droppableFocus ? { diff, focus: undefined } : undefined)
+    );
+  }
+  const compacted = omitToFit(full, extra, budget, true);
+  if (compacted !== undefined || focusOnly === "" || !droppableFocus) {
+    return compacted;
+  }
+  return omitToFit(full, [], budget, true);
 }
 
 function literalPart(part: WordPart): string {

@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { ToolCallEvent, ToolResultEvent, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import {
@@ -28,7 +29,8 @@ import {
 import { recordPhase } from "./timing.ts";
 import { inventoryReader, read, runDirectory } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
-import { trackedAdvances } from "./overseer-commits.ts";
+import { switchedLanding, trackedAdvances } from "./overseer-commits.ts";
+import { distinctFocus } from "./overseer-evidence.ts";
 import { describeSiblings, type ChildEvidence } from "./overseer-child-evidence.ts";
 import { carryChanges, upstreamBaseline } from "./overseer-upstream.ts";
 import {
@@ -45,6 +47,15 @@ import {
 export { mutates };
 const SKEPTIC_TURN_INTERVAL = 12;
 const SKEPTIC_DIFF_DELTA = 400;
+
+async function retryDelay(signal: AbortSignal): Promise<void> {
+  try {
+    await delay(100, undefined, { signal });
+  } catch (error) {
+    signal.throwIfAborted();
+    throw error;
+  }
+}
 
 export function nestedDirectoryChange(event: TurnEndEvent): boolean {
   return event.toolResults.some(
@@ -74,8 +85,23 @@ export function shouldRunSkeptic(review: WorktreeReview, final: boolean): boolea
   return (review.full.diff !== "" || review.focus.diff !== "") && checkpointDue(review, final);
 }
 
+// Resetting the PR base can repopulate focus without changing the entry tree.
+// Actual work after entry may be visible only through Git, without a tool receipt.
+function untouchedInheritedPR(review: WorktreeReview): boolean {
+  const { checkout, focus, snapshot } = review;
+  return (
+    !checkout.touched &&
+    !checkout.unattributed &&
+    (focus.files.length === 0 || checkout.entry.tree === snapshot.tree) &&
+    checkout.comparisonBase !== undefined
+  );
+}
+
 function checkpointDue(review: WorktreeReview, final: boolean): boolean {
   const { full, focus, checkout } = review;
+  if (final && untouchedInheritedPR(review)) {
+    return false;
+  }
   if (full.unreadable || focus.unreadable) {
     return false;
   }
@@ -134,6 +160,31 @@ async function branchEntry(
   });
   const tree = stdout.trim();
   return tree === snapshot.tree ? snapshot : { ...snapshot, tree };
+}
+
+async function switchedEntry(
+  cwd: string,
+  previous: TreeSnapshot,
+  next: TreeSnapshot,
+  signal: AbortSignal,
+): Promise<TreeSnapshot> {
+  const { gitDir, head } = next;
+  if (
+    previous.gitDir !== gitDir ||
+    gitDir === undefined ||
+    previous.head === undefined ||
+    head === undefined
+  ) {
+    return branchEntry(cwd, next, signal);
+  }
+  const landing = await switchedLanding(
+    historyReader(gitDir, signal),
+    { head: previous.head, branch: previous.branch },
+    { head, branch: next.branch },
+  );
+  return landing === undefined
+    ? branchEntry(cwd, next, signal)
+    : { ...next, head: landing.head, tree: landing.tree, clean: true };
 }
 
 function baseChanged(previous: TreeSnapshot, next: TreeSnapshot): boolean {
@@ -206,6 +257,12 @@ class Checkout extends CheckoutWrites {
 
   get comparisonBase(): TreeSnapshot["base"] {
     return this.snapshot.base ?? (this.start === this.entry ? undefined : this.start.base);
+  }
+
+  // A base reset can move start/seen without changing the worktree. Compare
+  // entry so inherited PR-base work is not treated as an unreceipted change.
+  get changedFromEntry(): boolean {
+    return this.snapshot.unreadable || this.snapshot.tree !== this.entry.tree;
   }
 
   private comparison(snapshot: TreeSnapshot): TreeSnapshot {
@@ -302,7 +359,7 @@ class Checkout extends CheckoutWrites {
   ): Promise<Checkout> {
     const previous = this.lastReadable;
     if (await switchedHistory(cwd, previous, next, signal)) {
-      return this.replacement(cwd, next, await branchEntry(cwd, next, signal), false);
+      return this.replacement(cwd, next, await switchedEntry(cwd, previous, next, signal), false);
     }
     const changed = baseChanged(previous, next);
     if (this.entry.unreadable || (previous.branch === next.branch && changed)) {
@@ -427,6 +484,9 @@ export function shouldSkipFinalPause(
       entry.intermediateKey === review.snapshot.intermediateKey;
     return inherited || review.checkout.unreadableAcknowledged(review.snapshot, true);
   }
+  if (untouchedInheritedPR(review)) {
+    return true;
+  }
   return !structuralCheckpoints;
 }
 
@@ -533,7 +593,7 @@ export function skepticEvidence({
   return {
     changedFiles: [...new Set([...full.files, ...focus.files])],
     diff: full.diff,
-    focus: focus.diff === full.diff ? undefined : focus.diff,
+    focus: distinctFocus(full.diff, focus.diff),
     sharedScope,
     siblingAssignments: describeSiblings(assignments ?? []),
   };
@@ -572,14 +632,17 @@ export class ReviewWorktrees {
     const snapshot = await captureSnapshot(cwd, this.excludePaths, signal, known?.captureBaseline);
     const key = snapshot.gitDir ?? previousKey ?? cwd;
     const previous = this.checkouts.get(key);
-    const checkout =
+    let checkout =
       previous === undefined
         ? new Checkout(cwd, snapshot)
         : await previous.update(cwd, snapshot, signal);
     if (snapshot.tree !== undefined) {
       checkout.editPending = false;
     }
-    await this.refreshJobs(checkout, snapshot, signal, succeeded);
+    const latest = await this.refreshJobs(checkout, snapshot, signal, succeeded);
+    if (latest !== snapshot) {
+      checkout = await checkout.update(cwd, latest, signal);
+    }
     if (this.run) {
       if (previous === undefined) {
         this.publisher.entered(this.run.launch, checkout.top);
@@ -596,8 +659,7 @@ export class ReviewWorktrees {
     const active = this.active;
     if (active !== undefined && active.cwd !== cwd) {
       const prev = await this.capture(active.cwd, active.key, signal);
-      const { snapshot, start, seen } = prev.checkout;
-      if (snapshot.unreadable || snapshot.tree !== start.tree || snapshot.tree !== seen.tree) {
+      if (prev.checkout.changedFromEntry) {
         prev.checkout.touched = true;
       }
       this.departed.add(prev.key);
@@ -612,29 +674,29 @@ export class ReviewWorktrees {
     snapshot: TreeSnapshot,
     signal: AbortSignal,
     succeeded?: ReadonlySet<string>,
-  ): Promise<void> {
+  ): Promise<TreeSnapshot> {
+    let latest = snapshot;
     for (const [id, job] of checkout.jobs) {
-      const verified = succeeded?.has(id) === true;
-      if (job.snapshot.tree === snapshot.tree) {
+      if (job.snapshot.tree === latest.tree) {
         continue;
       }
+      const verified = succeeded?.has(id) === true;
       const start = verified
         ? { ...job.start, snapshot: job.snapshot }
         : unverifiedMutation({ ...job.start, snapshot: job.snapshot });
-      await this.attributeEdits(checkout, start, snapshot, {
-        signal,
-        observed: Date.now(),
-      });
-      checkout.jobs.set(id, { start: job.start, snapshot });
+      const result = await this.attributeEdits(checkout, start, latest, { signal });
+      latest = result.snapshot;
+      checkout.jobs.set(id, { start: job.start, snapshot: latest });
     }
+    return latest;
   }
 
-  async completed(jobs: readonly CompletedJob[]): Promise<void> {
+  async completed(jobs: readonly CompletedJob[], signal: AbortSignal = this.signal): Promise<void> {
     const ids = jobs.map(({ id }) => id);
     const succeeded = new Set(jobs.filter((job) => job.succeeded).map((job) => job.id));
     for (const [key, checkout] of this.checkouts) {
       if (ids.some((id) => checkout.jobs.has(id))) {
-        const current = await this.capture(checkout.top, key, this.signal, succeeded);
+        const current = await this.capture(checkout.top, key, signal, succeeded);
         for (const { id, succeeded: didSucceed } of jobs) {
           const job = current.checkout.jobs.get(id);
           if (job === undefined) {
@@ -643,7 +705,7 @@ export class ReviewWorktrees {
           if (didSucceed) {
             await current.checkout.confirmLiteralOutputs(job.start, current.checkout.snapshot, {
               observed: Date.now(),
-              signal: this.signal,
+              signal,
               publisher: this.publisher,
             });
           }
@@ -660,12 +722,16 @@ export class ReviewWorktrees {
     await this.enter(cwd);
     const active = this.active;
     const previous = active === undefined ? undefined : this.checkouts.get(active.key);
-    const snapshot = await captureSnapshot(
+    let snapshot = await captureSnapshot(
       cwd,
       this.excludePaths,
       this.signal,
       previous?.captureBaseline,
     );
+    if (snapshot.unreadable && snapshot.intermediate === undefined) {
+      await retryDelay(this.signal);
+      snapshot = await captureSnapshot(cwd, this.excludePaths, this.signal);
+    }
     this.calls.set(event.toolCallId, mutationStart(cwd, snapshot, event));
   }
 
@@ -704,7 +770,6 @@ export class ReviewWorktrees {
     if (paths?.length === 0) {
       return false;
     }
-    const observed = Date.now();
     const snapshot = await captureSnapshot(
       start.cwd,
       this.excludePaths,
@@ -716,33 +781,58 @@ export class ReviewWorktrees {
       checkout.addJob(id, start, snapshot);
     }
     const attribution = observedMutation(start, event);
-    const changed = await this.attributeEdits(checkout, attribution, snapshot, {
-      observed,
+    const result = await this.attributeEdits(checkout, attribution, snapshot, {
       paths,
       signal: this.signal,
     });
+    if (id !== undefined) {
+      checkout.jobs.set(id, { start, snapshot: result.snapshot });
+    }
     if (this.run) {
       this.publisher.publish(this.run.base, this.run.launch.id);
     }
-    return changed;
+    return result.changed;
   }
 
   private async attributeEdits(
     checkout: Checkout,
     start: MutationStart,
-    snapshot: TreeSnapshot,
+    captured: TreeSnapshot,
     options: {
-      observed: number;
       paths?: readonly string[] | undefined;
       signal: AbortSignal;
       countWrite?: boolean;
     },
-  ): Promise<boolean> {
+  ): Promise<{ changed: boolean; snapshot: TreeSnapshot }> {
     const { paths, signal } = options;
+    let observed = Date.now();
     const { top } = checkout;
-    const before =
-      paths === undefined ? await shellBaseline(checkout, start, snapshot, signal) : start.snapshot;
-    const delta = await diffSnapshots(top, before, snapshot, { signal, paths, excerptLimit: 0 });
+    let before = start.snapshot;
+    const compare = async (after: TreeSnapshot) => {
+      before =
+        paths === undefined ? await shellBaseline(checkout, start, after, signal) : start.snapshot;
+      return diffSnapshots(top, before, after, { signal, paths, excerptLimit: 0 });
+    };
+    let snapshot = captured;
+    let delta = await compare(snapshot);
+    if (
+      delta.unreadable &&
+      start.snapshot.intermediate === undefined &&
+      snapshot.intermediate === undefined
+    ) {
+      await retryDelay(signal);
+      // Retry a failed comparison against the original endpoint, not a later writer's tree.
+      if (snapshot.unreadable) {
+        snapshot = await captureSnapshot(
+          start.cwd,
+          this.excludePaths,
+          signal,
+          paths === undefined ? start.snapshot : undefined,
+        );
+        observed = Date.now();
+      }
+      delta = await compare(snapshot);
+    }
     let peers;
     if (this.run && paths === undefined && delta.files.length > 0) {
       const { base, launch } = this.run;
@@ -751,14 +841,15 @@ export class ReviewWorktrees {
     }
     const changed = await checkout.attribute(delta, snapshot, {
       ...options,
+      observed,
       peers,
-      start,
+      start: before === start.snapshot ? start : { ...start, snapshot: before },
       publisher: this.publisher,
     });
     if (changed && options.countWrite !== false) {
       checkout.recordWrite();
     }
-    return changed;
+    return { changed, snapshot };
   }
 
   /** A directory change may be reported by both tool_result and the outer result. */
@@ -801,7 +892,9 @@ export class ReviewWorktrees {
       return [];
     }
     const active = await this.reviewActive(cwd, true);
-    active.checkout.touched = true;
+    if (active.checkout.changedFromEntry) {
+      active.checkout.touched = true;
+    }
     const reviews = [active];
     for (const key of this.departed) {
       const checkout = this.checkouts.get(key);
@@ -817,7 +910,7 @@ export class ReviewWorktrees {
     for (const [key, checkout] of this.checkouts) {
       if (checkout === active) {
         yield active;
-      } else if (checkout.touched || checkout.rejection !== undefined) {
+      } else if (checkout.touched || checkout.jobs.size > 0 || checkout.rejection !== undefined) {
         yield (await this.capture(checkout.top, key, signal)).checkout;
       }
     }
@@ -836,8 +929,6 @@ export class ReviewWorktrees {
     const revision = this.revision;
     const active = await this.select(cwd);
     for await (const checkout of this.refreshOthers(active, this.signal)) {
-      // Settlement also covers jobs that ended without a completion message.
-      checkout.jobs.clear();
       const { snapshot, start, seen } = checkout;
       if (
         checkout === active ||

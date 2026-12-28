@@ -19,8 +19,12 @@ export type ReviewOutcome =
 
 export const validSpec = (s: string): boolean => {
   const i = s.indexOf("/");
-  return i > 0 && i < s.length - 1 && !/\s/u.test(s);
+  return i > 0 && i < s.length - 1 && !/[\s,]/u.test(s);
 };
+
+export function validReviewerList(spec: string): boolean {
+  return spec === "off" || spec.split(",").every((token) => token === "auto" || validSpec(token));
+}
 
 export type ShadowSettings = Pick<OverseerLaunch, "shadowJudge" | "shadowReceiptPath">;
 

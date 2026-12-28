@@ -12,6 +12,12 @@ import {
   unwrapSimpleCommand,
 } from "./overseer-bash-wrappers.ts";
 
+const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
+
+export function isTerminalJobStatus(value: unknown): value is string {
+  return typeof value === "string" && TERMINAL_STATUSES.has(value);
+}
+
 type WatcherSession = Pick<
   ExtensionContext["sessionManager"],
   "getSessionDir" | "getSessionFile" | "getSessionId"
@@ -50,7 +56,6 @@ function nodeWatcher(args: readonly string[]): boolean {
   return false;
 }
 
-const COMPLETED_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
 const VERDICT_HEADER =
   /^(?:(?:READY|MERGED|PASSED)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+\r?\n(?:workflow: [^\r\n]*\r?\n)?commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$)|(?:BLOCKED|UNKNOWN|TIMEOUT|FAILED|CANCELLED|SETTLED|PENDING)(?:: [^\r\n]*)?\r?\n(?:pr|run): https:\/\/[^\s]+(?:\r?\n(?:workflow: [^\r\n]*)?(?:\r?\n)?)?(?:commit: [\da-f]{40}(?: [^\r\n]*)?(?:\r?\n|$))?)/gmu;
 const VERDICT_SUMMARY =
@@ -114,8 +119,7 @@ function parseJobLine(
     !JOB_ID.test(record.id) ||
     typeof record.logFile !== "string" ||
     typeof record.commandPreview !== "string" ||
-    typeof record.status !== "string" ||
-    !COMPLETED_STATUSES.has(record.status)
+    !isTerminalJobStatus(record.status)
   ) {
     return undefined;
   }

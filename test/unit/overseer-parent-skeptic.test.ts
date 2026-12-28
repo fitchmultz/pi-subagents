@@ -11,6 +11,7 @@ import {
   normalizeContext,
   type Api,
   type AssistantMessage,
+  type Context,
   type FauxResponseFactory,
   type Model,
   type ModelsSimpleStreamOptions,
@@ -97,6 +98,10 @@ function fakeAssistant(
   };
 }
 
+function userPrompt(context: Context): string {
+  return context.messages.map(({ content }) => text(content)).join("\n\n");
+}
+
 function makeRegistry(
   models: readonly Model<Api>[],
   responder: (model: Model<Api>, prompt: string, systemPrompt: string) => Promise<AssistantMessage>,
@@ -105,9 +110,7 @@ function makeRegistry(
     getAvailable: () => models,
     find: (provider, id) => models.find((m) => m.provider === provider && m.id === id),
     streamSimple: (model, context) => {
-      const first = context.messages[0];
-      const prompt = typeof first?.content === "string" ? first.content : "";
-      const promise = responder(model, prompt, context.systemPrompt ?? "");
+      const promise = responder(model, userPrompt(context), context.systemPrompt ?? "");
       return { result: () => promise };
     },
   };
@@ -315,7 +318,7 @@ nodeIt(
         },
         find: () => undefined,
         streamSimple: (_model, context, options) => {
-          assert.match(text(context.messages[0]?.content), /\n  READY/u);
+          assert.match(userPrompt(context), /\n  READY/u);
           signals.push(options?.signal);
           return { result: () => pending.promise };
         },
@@ -441,6 +444,10 @@ nodeIt(
     assert.equal(options.onPayload, undefined);
     assert.equal(payload.prompt_cache_key, options.sessionId);
     assert.equal(payload.prompt_cache_options, undefined);
+    const users = records(payload.input).filter((item) => item.role === "user");
+    assert.equal(users.length, 2);
+    assert.match(JSON.stringify(users[0]), /Push the branch/u);
+    assert.match(JSON.stringify(users[1]), /git push origin feature/u);
   },
 );
 
@@ -498,9 +505,7 @@ nodeIt(
         find: () => selected,
         streamSimple: (_, context, options) => {
           if (selected !== model) {
-            const content = context.messages[0]?.content;
-            assert.ok(typeof content === "string");
-            prompts.push(content);
+            prompts.push(userPrompt(context));
             return { result: async () => fauxAssistantMessage('{"action":"ok","findings":[]}') };
           }
           assert.equal(options?.cacheRetention, "short");
@@ -4349,6 +4354,49 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
     assert.equal(failed.size, 0);
   });
 
+  nodeIt("parent falls through thrown requests and rejects even valid JSON on length", async () => {
+    const models = ["auth", "oversized", "network", "truncated", "backup"].map((id) =>
+      makeModel("test", id),
+    );
+    const failed = new Set<string>();
+    const attempts: string[] = [];
+    const usage: string[] = [];
+    const outcome = await evaluateParentAction({
+      sessionId: "parent",
+      judgeSpec: models.map(({ id }) => `test/${id}`).join(","),
+      failed,
+      context: { ownerConversation: "Push", ownerTexts: ["Push"], recentAssistantUpdates: [] },
+      evidence: { checks: [], otherVerification: [], peers: [] },
+      action: { kind: "bash", label: "bash", text: "git push origin feature" },
+      signal: undefined,
+      recordUsage: ({ model }) => usage.push(model),
+      modelRegistry: makeRegistry(models, async ({ id }) => {
+        attempts.push(id);
+        if (id === "auth") {
+          throw new Error("invalid_grant");
+        }
+        if (id === "oversized") {
+          throw new Error("prompt is too long");
+        }
+        if (id === "network") {
+          throw new Error("socket hang up");
+        }
+        return {
+          ...fakeAssistant(
+            [{ type: "text", text: '{"action":"ok","findings":[]}' }],
+            id === "truncated" ? "length" : "stop",
+          ),
+          model: id,
+        };
+      }),
+    });
+    assert.equal(outcome.kind, "verdict");
+    assert.equal(outcome.verdict.model, "test/backup");
+    assert.deepEqual(attempts, ["auth", "oversized", "network", "network", "truncated", "backup"]);
+    assert.deepEqual(usage, ["truncated", "backup"]);
+    assert.deepEqual([...failed], ["test/auth"]);
+  });
+
   nodeIt("surfaces unexpected stream exceptions without retry or fallback", async () => {
     const failed = new Set<string>();
     const attempts: string[] = [];
@@ -5003,8 +5051,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
           provider === haiku.provider && id === haiku.id ? haiku : undefined,
         streamSimple: (_model, context, options) => {
           systemPrompt = context.systemPrompt ?? "";
-          const first = context.messages[0];
-          seenPrompt = typeof first?.content === "string" ? first.content : "";
+          seenPrompt = userPrompt(context);
           seenReasoning = options?.reasoning;
           return {
             result: async () =>
@@ -5139,8 +5186,7 @@ nodeDescribe("Overseer parent reviewer tool hooks", () => {
         find: (provider, id) =>
           provider === haiku.provider && id === haiku.id ? haiku : undefined,
         streamSimple: (_model, context) => {
-          const first = context.messages[0];
-          seenPrompt = typeof first?.content === "string" ? first.content : "";
+          seenPrompt = userPrompt(context);
           return {
             result: async () =>
               fakeAssistant([

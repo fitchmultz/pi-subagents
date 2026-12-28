@@ -11,7 +11,13 @@ import type {
 import { resolveAgentDir } from "../pi-intercom/agent-dir.ts";
 import { eventAgentDir, isToolHostEvent } from "../shared/tool-host.ts";
 import { getDeferredBranch } from "../shared/session-entries.ts";
-import { errorMessage, isRecord, recordAt, type UnknownRecord } from "../shared/unknown.ts";
+import {
+  errorMessage,
+  isRecord,
+  isUnknownArray,
+  recordAt,
+  type UnknownRecord,
+} from "../shared/unknown.ts";
 import {
   overseerGlobalStateSchema,
   overseerLiveStateSchema,
@@ -21,7 +27,12 @@ import {
   type OverseerLaunch,
 } from "./contracts.ts";
 import { notifyInventory } from "./inventory-events.ts";
-import { shadowSettings, validSpec, type ShadowSettings } from "./overseer-shadow.ts";
+import {
+  shadowSettings,
+  validReviewerList,
+  validSpec,
+  type ShadowSettings,
+} from "./overseer-shadow.ts";
 import { turnEvents } from "./host.ts";
 import {
   BranchCache,
@@ -178,6 +189,20 @@ export interface PreparedOverseerDelegation {
 const strOr = (v: unknown, fb: string): string =>
   typeof v === "string" && v.trim().length > 0 ? v.trim() : fb;
 
+function reviewerList(value: unknown): string {
+  const spec = isUnknownArray(value)
+    ? value.map((item) => (typeof item === "string" ? item : "invalid reviewer entry")).join(",")
+    : strOr(value, DEFAULT_OVERSEER_JUDGE);
+  return spec
+    .split(",")
+    .map((part) => {
+      const token = part.trim();
+      const lower = token.toLowerCase();
+      return lower === "auto" || lower === "off" ? lower : token;
+    })
+    .join(",");
+}
+
 const normModel = (v: unknown, fb: string): string => {
   const s = strOr(v, fb);
   return s.toLowerCase() === "inherit" ? "inherit" : s;
@@ -225,10 +250,11 @@ export function overseerFromSettings(
   globalEnabled?: boolean,
 ): OverseerState {
   const cfg: UnknownRecord = overseerConfig(settings) ?? {};
+  const judge = reviewerList(cfg.reviewer ?? cfg.judge);
   return {
     enabled: flagEnabled || (globalEnabled ?? cfg.enabled === true),
     model: normModel(cfg.model ?? cfg.worker, DEFAULT_OVERSEER_MODEL),
-    judge: strOr(cfg.reviewer ?? cfg.judge, DEFAULT_OVERSEER_JUDGE),
+    judge: strOr(judge, DEFAULT_OVERSEER_JUDGE),
     ...shadowSettings(cfg),
     structuralCheckpoints: cfg.structuralCheckpoints === true,
   };
@@ -815,14 +841,14 @@ export class OverseerController {
       await Promise.all([saved, this.ensureParentSkeptic()]);
       return;
     }
-    if (low !== "auto" && low !== "off" && !validSpec(s)) {
+    const judge = reviewerList(s);
+    if (!validReviewerList(judge)) {
       ctx.ui.notify(
-        "Usage: /overseer-judge [auto|off|provider/model[:thinking]|reset|status]",
+        "Usage: /overseer-judge [auto|off|provider/model[:thinking][,auto,...]|reset|status]",
         "warning",
       );
       return;
     }
-    const judge = low === "auto" || low === "off" ? low : s;
     const saved = this.save({ ...this.state, judge }, ctx, { judge });
     ctx.ui.notify(`Overseer reviewer for this branch set to ${judge}`, "info");
     await Promise.all([saved, this.ensureParentSkeptic()]);
@@ -920,7 +946,7 @@ export class OverseerController {
       this.pi.registerCommand(name, {
         description:
           name === "overseer-judge"
-            ? "Set or inspect this branch's Overseer reviewer: auto, off, provider/model[:thinking], reset or status"
+            ? "Set or inspect this branch's ordered Overseer reviewers (provider/model[:thinking],auto), off, reset, or status"
             : "Alias for /overseer-judge (this branch)",
         getArgumentCompletions: (p) =>
           completions(p, ["auto", "off", "status", "reset", ...this.reviewerModels()]),

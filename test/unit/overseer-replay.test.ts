@@ -142,14 +142,20 @@ function answerMessage(body: unknown): AssistantMessage {
   };
 }
 
-function tape(item: Frozen, strategy: string, answers: unknown[], contextWindow = 200000): Tape {
+function tape(
+  item: Frozen,
+  strategy: string,
+  answers: unknown[],
+  contextWindow = 200000,
+  maxTokens?: number,
+): Tape {
   return {
     caseId: item.id,
     strategy,
     judge: "auto",
     repeat: 1,
     calls: answers.map((body) => ({
-      model: { ...options, contextWindow },
+      model: { ...options, contextWindow, ...(maxTokens === undefined ? {} : { maxTokens }) },
       response: answerMessage(body),
     })),
   };
@@ -586,6 +592,61 @@ nodeIt(
   },
 );
 
+nodeIt(
+  "rich strategies append extra evidence once to the final implicit Responses message",
+  async () => {
+    using base = scratch();
+    const item = fixture(base.path, "parent-shell");
+    const model = {
+      ...options,
+      provider: "openai",
+      id: "gpt-6-luna",
+      api: "openai-codex-responses",
+    };
+    const answer = {
+      action: "block",
+      findings: [{ ...parentFinding, actionExcerpt: "private helper" }],
+    };
+    const contexts = new Map<string, Context>();
+    for (const strategy of ["baseline", "evidence-rich", "causal-rich"]) {
+      const result = await review(base.path, item, {
+        ...tape(item, strategy, []),
+        calls: [{ model, response: answerMessage(answer) }],
+      });
+      const context = result.tape.calls[0]?.context;
+      assert.ok(context);
+      assert.equal(context.messages.length, 2);
+      contexts.set(strategy, context);
+    }
+    const baseline = contexts.get("baseline");
+    assert.ok(baseline);
+    const baselinePrefix = baseline.messages[0];
+    if (baselinePrefix?.role !== "user" || typeof baselinePrefix.content !== "string") {
+      throw new Error("Expected a string user prefix");
+    }
+    const baselineTail = baseline.messages[1];
+    if (baselineTail?.role !== "user" || typeof baselineTail.content !== "string") {
+      throw new Error("Expected a string user tail");
+    }
+    for (const strategy of ["evidence-rich", "causal-rich"]) {
+      const context = contexts.get(strategy);
+      assert.ok(context);
+      const [enrichedPrefix, tail] = context.messages;
+      if (
+        enrichedPrefix?.role !== "user" ||
+        typeof enrichedPrefix.content !== "string" ||
+        tail?.role !== "user" ||
+        typeof tail.content !== "string"
+      ) {
+        throw new Error("Expected two string user messages");
+      }
+      assert.equal(enrichedPrefix.content, baselinePrefix.content);
+      assert.ok(tail.content.startsWith(baselineTail.content));
+      assert.equal(tail.content.split("## Additional context").length - 1, 1);
+    }
+  },
+);
+
 nodeIt("evidence-rich skips appending supplemental context when empty", async () => {
   using base = scratch();
   const { extraContext: _extraContext, ...bare } = fixture(base.path, "parent-shell");
@@ -843,23 +904,54 @@ nodeIt(
 nodeIt("records exceptions and replays unavailable reviews without fabricating usage", async () => {
   using base = scratch();
   const item = fixture(base.path, "parent-shell");
+  const transient = { name: "Error", message: "Rate limit exceeded: retry after backoff" };
   const record = {
     ...tape(item, "baseline", []),
-    calls: [{ model: options, thrown: { name: "Error", message: "missing provider" } }],
+    calls: [
+      { model: options, thrown: transient },
+      { model: options, thrown: transient },
+    ],
   };
   const result = await review(base.path, item, record);
+  const error =
+    "Overseer reviewer 'anthropic/claude-haiku-5-5:medium' failed: Rate limit exceeded: retry after backoff.";
   assert.equal(result.trial.outcome, "unavailable");
-  assert.equal(result.trial.error, "missing provider");
-  assert.equal(result.trial.calls, 1);
+  assert.equal(result.trial.error, error);
+  assert.equal(result.trial.calls, 2);
   assert.equal(result.trial.totalTokens, 0);
   const replayed = await review(base.path, item, result.tape);
   assert.equal(replayed.trial.outcome, "unavailable");
-  assert.equal(replayed.trial.error, "missing provider");
+  assert.equal(replayed.trial.error, error);
   const summary = report([result.trial], host, false);
-  assert.equal(summary.trials[0]?.error, "missing provider");
-  assert.match(JSON.stringify(summary), /"error":"missing provider"/u);
-  assert.match(markdown(summary), /missing provider/u);
+  assert.equal(summary.trials[0]?.error, error);
+  assert.match(JSON.stringify(summary), /"error":"Overseer reviewer/u);
+  assert.match(markdown(summary), /Rate limit exceeded/u);
 });
+
+nodeIt(
+  "captures maxTokens and defaults legacy snapshots to the context window on child replay",
+  async () => {
+    using base = scratch();
+    const item = fixture(base.path, "child-final");
+    for (const [name, recorded, maxTokens] of [
+      ["legacy", tape(item, "baseline", [ok]), 200000],
+      ["current", tape(item, "baseline", [ok], 200000, 4096), 4096],
+      ["unknown", tape(item, "baseline", [ok], 200000, 0), 0],
+    ] as const) {
+      const file = join(base.path, name + ".json");
+      fs.writeFileSync(file, JSON.stringify([recorded]));
+      const [restored] = readTapes(file);
+      assert.ok(restored);
+      const result = await review(base.path, item, restored);
+      assert.equal(result.tape.calls[0]?.model.maxTokens, maxTokens);
+      fs.writeFileSync(file, JSON.stringify([result.tape]));
+      const [replayedTape] = readTapes(file);
+      assert.ok(replayedTape);
+      const replayed = await review(base.path, item, replayedTape);
+      assert.equal(replayed.tape.calls[0]?.model.maxTokens, maxTokens);
+    }
+  },
+);
 
 nodeIt("rewrites Windows watcher paths in tool details and embedded completion JSON", () => {
   using base = scratch();
