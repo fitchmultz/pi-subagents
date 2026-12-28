@@ -495,7 +495,7 @@ function skippedUpgradeWarning(launch: Launch, owner: Owner): string | undefined
 }
 
 function blockedUpgradeWarning(reason: string): string {
-  return `Intercom broker automatic in-place upgrade was skipped: ${reason}. Run "node dist/pi-intercom/broker/broker.js --upgrade" to upgrade it explicitly.`;
+  return `Intercom broker automatic in-place upgrade was skipped: ${reason}. The current broker keeps running; the new version can start once the current broker exits.`;
 }
 
 async function prepareRunningBroker(

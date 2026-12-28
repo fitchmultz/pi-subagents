@@ -879,7 +879,7 @@ nodeTest(
 
 for (const uncertainty of ["version", "identity"] as const) {
   nodeTest(
-    `automatic upgrade warns with --upgrade when broker ${uncertainty} is uncertain`,
+    `automatic upgrade keeps the running broker when ${uncertainty} is uncertain`,
     async (t) => {
       isolatedAgent(t);
       const old = await startBroker(t, release(t, "0.52.80"));
@@ -895,7 +895,9 @@ for (const uncertainty of ["version", "identity"] as const) {
         false,
       );
       assert.equal(warnings.length, 1);
-      assert.match(warnings[0] ?? "", /--upgrade/);
+      assert.doesNotMatch(warnings[0] ?? "", /--upgrade/);
+      assert.match(warnings[0] ?? "", /The current broker keeps running/);
+      assert.match(warnings[0] ?? "", /the new version can start once the current broker exits/);
       assert.match(
         warnings[0] ?? "",
         uncertainty === "version"
