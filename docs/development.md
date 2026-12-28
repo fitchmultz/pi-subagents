@@ -1,6 +1,6 @@
 # Development
 
-Node.js requirements and scripts live in `package.json`. `npm run check:quality` verifies compiler options, source coverage, formatter ownership, test isolation and directive authorization. See the [adoption evidence and quality exceptions](https://github.com/fitchmultz/pi-subagents/blob/main/docs/quality-exceptions.md).
+Node.js 26.13.1+ is the supported runtime; Node.js 24 is unguaranteed and best-effort only. Node.js requirements and scripts live in `package.json`. `npm run check:quality` verifies compiler options, source coverage, formatter ownership, test isolation and directive authorization. See the [adoption evidence and quality exceptions](https://github.com/fitchmultz/pi-subagents/blob/main/docs/quality-exceptions.md).
 
 The supported `./intercom-client` and `./durable` exports expose `development` types conditions pointing at `./src/intercom-client.ts` and `./src/durable/index.ts` so cold lint and typechecks run without a prior build. `npm run smoke:package` checks both `./intercom-client` consumer fixtures against the emitted default `.d.ts` export with library checking enabled, then runs the external client against an isolated broker.
 
