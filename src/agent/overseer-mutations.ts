@@ -38,14 +38,7 @@ const READ_COMMANDS = new Set([
   "printf",
 ]);
 
-const GIT_GLOBAL_VALUE_FLAGS = new Set([
-  "-C",
-  "-c",
-  "--git-dir",
-  "--work-tree",
-  "--namespace",
-  "--config-env",
-]);
+const GIT_GLOBAL_VALUE_FLAGS = new Set(["-C", "--git-dir", "--work-tree", "--namespace"]);
 const GIT_GLOBAL_FLAGS = new Set([
   "-P",
   "--no-pager",
@@ -53,8 +46,7 @@ const GIT_GLOBAL_FLAGS = new Set([
   "--no-replace-objects",
   "--literal-pathspecs",
 ]);
-const RG_LONG_FLAGS =
-  /^--(?:(?:files(?:-with-matches|-without-match)?|hidden|line-number|count(?:-matches)?|type-clear|no-(?:line-number|heading|ignore|color|filename)|heading|ignore-case|case-sensitive|smart-case|fixed-strings|word-regexp|invert-match|with-filename|column|vimgrep|json|only-matching|quiet|passthru|text|multiline(?:-dotall)?|pcre2)|(?:glob|iglob|type(?:-not|-add)?|color|max-(?:count|depth|columns)|(?:after-|before-)?context|threads|sortr?|encoding|replace|ignore-file|path-separator|field-match-regexp)(?:=.*)?|engine=.*)$/u;
+const RG_EXTERNAL_COMMAND_FLAG = /^--(?:pre|hostname-bin)(?:=|$)/u;
 
 function gitInspection(args: readonly string[]): boolean {
   let index = 0;
@@ -71,7 +63,7 @@ function gitInspection(args: readonly string[]): boolean {
       index += 2;
       continue;
     }
-    if (/^--(?:git-dir|work-tree|namespace|config-env)=/u.test(arg)) {
+    if (/^--(?:git-dir|work-tree|namespace)=/u.test(arg)) {
       index += 1;
       continue;
     }
@@ -99,7 +91,7 @@ function rgInspection(args: readonly string[]): boolean {
       options = false;
       continue;
     }
-    if (options && arg.startsWith("--") && !RG_LONG_FLAGS.test(arg)) {
+    if (options && RG_EXTERNAL_COMMAND_FLAG.test(arg)) {
       return false;
     }
   }

@@ -411,6 +411,7 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "printf 'a > b\\n'",
       "cat file 2>&1",
       "rg --type=ts pattern src",
+      "rg pattern -- --pre",
     ]) {
       assert.equal(mutates("bash", { command }), false, `expected read-only: ${command}`);
     }
@@ -421,7 +422,12 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "git diff --output /tmp/out HEAD",
       "git diff --output=/tmp/out HEAD",
       "git diff --ext-diff HEAD",
+      "git -c core.fsmonitor=sh status",
+      "git --config-env=core.fsmonitor=CMD status",
       "rg --pre cat pattern src",
+      "rg --pre=cat pattern src",
+      "rg --hostname-bin /bin/sh pattern src",
+      "rg --hostname-bin=/bin/sh pattern src",
       "echo hi >| /tmp/out",
       "echo hi >& /tmp/out",
       "echo hi > $out",
