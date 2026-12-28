@@ -68,7 +68,7 @@ jobs:
           echo 'lanes=[{"os":"ubuntu-latest","host":"official"},{"os":"ubuntu-latest","host":"fork"},{"os":"macos-latest","host":"fork"}]' >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ">=26.13.1"
+          node-version: ">=26.13.1 <27"
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: node .github/scripts/install-linux-linters.mjs
@@ -81,7 +81,6 @@ jobs:
           name: static-candidate
           path: ${{ runner.temp }}/*.tgz
           if-no-files-found: error
-          overwrite: true
 
   resolve:
     uses: fitchmultz/.github/.github/workflows/resolve-hosts.yml@main
@@ -103,7 +102,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ">=26.13.1"
+          node-version: ">=26.13.1 <27"
           package-manager-cache: false
       - working-directory: editor
         run: |
@@ -117,7 +116,6 @@ jobs:
           name: prepared-editor
           path: ${{ runner.temp }}/editor.tgz
           if-no-files-found: error
-          overwrite: true
 
   fork:
     if: inputs.fork-artifact == ''
@@ -143,7 +141,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ">=26.13.1"
+          node-version: ">=26.13.1 <27"
           package-manager-cache: false
       - name: Use the reviewed automation npm
         run: |
@@ -170,7 +168,6 @@ jobs:
           name: fork-${{ matrix.os }}
           path: ${{ runner.temp }}/fork-package
           if-no-files-found: error
-          overwrite: true
 
   qualification:
     needs: [static, resolve, editor, fork]
@@ -206,7 +203,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: ">=26.13.1"
+          node-version: ">=26.13.1 <27"
           check-latest: true
           package-manager-cache: false
       - name: Configure backup DNS resolvers

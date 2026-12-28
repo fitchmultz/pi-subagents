@@ -54,7 +54,7 @@ Browser-origin/fetch-metadata requests are denied.
 ## Configuration
 
 Use the packaged `dist/pi-intercom/bridge.js` with Node 26.13.1 and newer.
-Node.js 24 is unguaranteed and best-effort only. Provision an
+Provision an
 immutable reviewed release, keep the prior compiled release for rollback and
 point a separately supervised service at it. Installation/restart is an explicit
 operator gate, not an effect of editing this repository.
@@ -120,10 +120,9 @@ KeepAlive restarts a terminated helper; boot out the service to stay stopped.
 
 Ordinary session startup and durable presence read `brokerCommand` and `brokerArgs`
 from `<PI_CODING_AGENT_DIR>/intercom/config.json` and start a missing broker. When
-`brokerCommand` equals `process.execPath` exactly as a string, they upgrade an
-older broker in place once its PID record proves native identity and version;
-any other `brokerCommand` (including another path or symlink to the same Node
-binary) attaches with a warning until `--upgrade` is run.
+`brokerCommand` resolves to `process.execPath`, they upgrade an older broker
+in place once its PID record proves native identity and version;
+custom `brokerCommand` launchers attach with a warning until `--upgrade` is run.
 Because the successor binds `c<pid>`, receives parked children and queued messages,
 and atomically renames onto `broker.sock` before `{ type: "reconnect" }` is sent,
 `bridge-session.ts` cuts over in 0 ms without dropping active `/v1/inbox` waits or

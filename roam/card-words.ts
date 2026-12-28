@@ -223,6 +223,7 @@ export function words(call: ItemCall, running = false): Label {
     }
     switch (action) {
       case "delegate":
+        return messages.message("delegate", name, live);
       case "inspect":
       case "stop":
       case "handled":

@@ -1,4 +1,5 @@
 import type * as schema from "@earendil-works/pi-schema";
+import type { Attachment } from "../pi-intercom/types.ts";
 import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
 
 type Described = { readonly description?: string };
@@ -359,12 +360,7 @@ export type ExternalTransport = {
       messageId?: string;
       device?: string;
       exact?: boolean;
-      attachments?: readonly {
-        type: "file" | "snippet" | "context";
-        name: string;
-        content: string;
-        language?: string;
-      }[];
+      attachments?: readonly Attachment[];
     },
     context: DurableContext,
   ) => Promise<Json>;

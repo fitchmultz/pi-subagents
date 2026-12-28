@@ -12,7 +12,7 @@ Example:
 
 Environment:
   PI_LINUX_PI_ARCHIVE  Absolute archive path (required)
-  PI_LINUX_IMAGE       Custom Node 26.13.1+ Linux image (default: pinned node:26.13.1-bookworm)
+  PI_LINUX_IMAGE       Custom Node 26.13.1+ Linux image (default: pinned node:26.15.1-bookworm)
 
 Exit codes: 0 passed; 1 validation failed; 2 invalid arguments.'
   exit 0
@@ -23,7 +23,7 @@ if [[ $# -ne 0 ]]; then
 fi
 : "${PI_LINUX_PI_ARCHIVE:?Set PI_LINUX_PI_ARCHIVE to an absolute path to a credential-free prebuilt supported Linux Pi .tar.gz (top-level pi/) with its Linux dependencies and built SDK/CLI.}"
 
-image=${PI_LINUX_IMAGE:-node:26.13.1-bookworm@sha256:893ea48106e988a5f91e69629d6472600daa9d0494adf7db87eb0b886ce82255}
+image=${PI_LINUX_IMAGE:-node:26.15.1-bookworm@sha256:46b1474ea201f33d5e7e48161021d9951de265d886ec0e638ebfb430ac3e84be}
 child=
 container_name=
 scratch=$(mktemp -d)
@@ -85,32 +85,9 @@ uname -sm
 git init --quiet
 npm ci
 node .github/scripts/install-linux-linters.mjs
-archive="$PWD/../native-pi"
-agent_root="$archive/packages/coding-agent"
-test -f "$agent_root/package.json"
-test -f "$agent_root/dist/index.js"
-for package_dir in "$archive"/packages/*; do
-  test -f "$package_dir/package.json" || continue
-  package_name=$(node -p "JSON.parse(require(\"node:fs\").readFileSync(process.argv[1], \"utf8\")).name" "$package_dir/package.json")
-  case "$package_name" in
-    @earendil-works/pi-*)
-      rm -rf "node_modules/$package_name"
-      mkdir -p "node_modules/$(dirname "$package_name")"
-      ln -s "$(realpath "$package_dir")" "node_modules/$package_name"
-      ;;
-  esac
-done
-agent_root=$(realpath "$agent_root")
-host_cli="$agent_root/$(node -p "JSON.parse(require(\"node:fs\").readFileSync(process.argv[1], \"utf8\")).bin.pi" "$agent_root/package.json")"
-unset PI_PACKAGE_DIR
-export PI_COMPAT_HOST=fork
-export PI_COMPAT_EXPECTED_PACKAGE_DIR="$agent_root"
-export PI_COMPAT_EXPECTED_VERSION="$(node -p "JSON.parse(require(\"node:fs\").readFileSync(process.argv[1], \"utf8\")).version" "$agent_root/package.json")"
-export PI_HOST_INDEX="$agent_root/dist/index.js"
-export PI_HOST_CLI="$host_cli"
-ln -sf "$host_cli" node_modules/.bin/pi
+export PI_PACKAGE_DIR="$PWD/../native-pi/packages/coding-agent"
+ln -sf "$PI_PACKAGE_DIR/dist/bundle/cli.js" node_modules/.bin/pi
 export PATH="$PWD/node_modules/.bin:$PATH"
-node scripts/compat-host.mjs
 pi --version
 exec npm run ci
 '\''
