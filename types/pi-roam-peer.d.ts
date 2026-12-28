@@ -107,7 +107,7 @@ declare module "@earendil-works/pi-roam/v1/harness" {
     drawn: { kind: string; data: Json },
   ): {
     readonly type: "input";
-    readonly content: Exclude<SubmissionDraft["content"], string>;
+    readonly content: Exclude<Extract<SubmissionDraft, { type: "input" }>["content"], string>;
     readonly entry: { readonly kind: string; readonly data?: Json };
     readonly onAbort?: "keep";
   };
