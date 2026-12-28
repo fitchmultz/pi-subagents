@@ -181,17 +181,18 @@ export function refusalReason(call: ItemCall): string | undefined {
     }
     return;
   }
-  const detail = reason(call.details);
-  const output = call.output?.trim();
-  if (detail !== undefined || output?.startsWith("{") !== true) {
-    return detail;
+  function receipt(output: string | undefined) {
+    if (output?.trimStart().startsWith("{") !== true) {
+      return;
+    }
+    try {
+      return reason(JSON.parse(output));
+    } catch {
+      // A cut receipt isn't a message to show in the card.
+      return;
+    }
   }
-  try {
-    return reason(JSON.parse(output));
-  } catch {
-    // A cut receipt isn't a message to show in the card.
-    return;
-  }
+  return reason(call.details) ?? receipt(call.output) ?? receipt(call.error);
 }
 
 export function description(call: ItemCall): MessageData | "" | undefined {

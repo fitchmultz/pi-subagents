@@ -15,6 +15,7 @@ import {
   TypedPath,
   union,
   until,
+  untilAborted,
 } from "@earendil-works/pi-roam/v1";
 import {
   conversationKey,
@@ -31,7 +32,7 @@ import {
 } from "@earendil-works/pi-roam/v1/worker/harness";
 import { createSubagentsDurableExtensionWithPrimitives } from "../src/durable/core.ts";
 import { roamStringOptions } from "../src/durable/peer-contract.ts";
-import { LocationInterrupted } from "../src/durable/state.ts";
+import { recordAt } from "../src/shared/unknown.ts";
 import type {
   DurableContext,
   Json,
@@ -81,6 +82,20 @@ function assertId(id: number): asserts id is worker.ConversationId {
   }
 }
 
+function workEnded(error: unknown) {
+  return (
+    recordAt(recordAt(error, "details"), "message")?.key === "workEnded" ||
+    (error instanceof Error && error.message.includes("this session's work ended"))
+  );
+}
+
+// Roam can start closing before Durable seals its scheduler. An earlier throw
+// would fault the reporter permanently instead of preserving its move checkpoint.
+async function waitForSeal(context: Context) {
+  await untilAborted(context);
+  context.abortSignal?.throwIfAborted();
+}
+
 export default defineFacet((host) => {
   contribute(host, subagentsPlugin.id("worker"), (part) => {
     const runtime = part.registry(worker.WorkerRuntime);
@@ -114,9 +129,11 @@ export default defineFacet((host) => {
           return { machine: parent.machine, folder };
         },
         async apply({ conversationId, target }, context) {
-          const open: PlacementHarness | undefined = harness.value;
-          if (open === undefined || open.closing) {
-            throw new LocationInterrupted("Roam worker is closing or restarting.");
+          assertContext(context);
+          const open: PlacementHarness | undefined =
+            harness.value ?? (await until(harness, (value) => value !== undefined, context));
+          if (open === undefined || open.closing || harness.value !== open) {
+            return waitForSeal(context);
           }
           if (typeof open.moveLocation !== "function") {
             throw new Error("This host inherits its location. Omit cwd.");
@@ -125,7 +142,6 @@ export default defineFacet((host) => {
             throw new Error("Invalid saved Roam working location.");
           }
           assertId(conversationId);
-          assertContext(context);
           const childKey = conversationKey(conversationId);
           try {
             const placed = await open.moveLocation(
@@ -144,12 +160,13 @@ export default defineFacet((host) => {
             );
             await open.ready(context);
           } catch (error) {
-            if (harness.value !== open || harness.value.closing) {
-              throw new LocationInterrupted("Roam worker closed during placement.", {
-                cause: error,
-              });
+            if (harness.value !== open || harness.value.closing || workEnded(error)) {
+              return waitForSeal(context);
             }
             throw error;
+          }
+          if (harness.value !== open || harness.value.closing) {
+            return waitForSeal(context);
           }
         },
       },

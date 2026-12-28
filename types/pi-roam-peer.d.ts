@@ -8,23 +8,28 @@ declare module "@earendil-works/pi-roam/v1" {
   export type SessionId = string & { readonly session: unique symbol };
   export type PluginName = string & { readonly plugin: unique symbol };
   export type Context = {
-    readonly abortSignal: AbortSignal | undefined;
+    readonly abortSignal?: AbortSignal | undefined;
     readonly telemetry: object;
     readonly value: unknown;
   };
-  export type Registry<I, O> = {
+  export type Registry<C, V> = {
+    readonly kind: "registry";
     readonly name: string;
-    readonly "~input"?: I;
-    readonly "~output"?: O;
+    readonly version: number;
+    readonly "~types"?: (contribution: C) => V;
   };
-  export type Watchable<T> = { readonly value: T };
+  export type NativeWatchable<T> = {
+    readonly value: T;
+    watch: (context: Context) => Promise<{ readonly value: T }>;
+  };
   export const TypedPath: Schema<string>;
   export function resolvedPath(folder: string, relative: string): string | undefined;
   export function until<T>(
-    source: Watchable<T>,
+    source: NativeWatchable<T>,
     done: (value: T) => boolean,
     context: Context,
   ): Promise<T>;
+  export function untilAborted(context: Context): Promise<void>;
   export type Entry<D> = { readonly kind: string; readonly "~data"?: D };
   export type MessageData = {
     readonly namespace: string;
@@ -62,13 +67,15 @@ declare module "@earendil-works/pi-roam/v1" {
     id: <const S extends string>(short: S) => `${P}.${S}`;
   };
   export interface FacetSelf {
-    registry: <I, O>(registry: Registry<I, O>) => Watchable<O>;
     contribute: {
       (registry: typeof HarnessPlugins, value: readonly DurableExtension[]): void;
       (registry: typeof Translations, value: readonly Translation[]): void;
     };
   }
-  export function contribute(host: object, name: string, register: (part: FacetSelf) => void): void;
+  export interface StoreSelf extends FacetSelf {
+    registry: <C, V>(registry: Registry<C, V>) => NativeWatchable<V>;
+  }
+  export function contribute(host: object, name: string, register: (part: StoreSelf) => void): void;
   export function defineFacet(setup: (host: object, self: FacetSelf) => void): {
     readonly setup: typeof setup;
   };
@@ -106,13 +113,13 @@ declare module "@earendil-works/pi-roam/v1/harness" {
 }
 
 declare module "@earendil-works/pi-roam/v1/worker" {
-  import type { Registry, Watchable } from "@earendil-works/pi-roam/v1";
+  import type { Registry, NativeWatchable } from "@earendil-works/pi-roam/v1";
   export type ConversationId = number & { readonly conversation: unique symbol };
   export const WorkerRuntime: Registry<
     never,
     {
       readonly host: {
-        usableRegistry: <I, O>(registry: Registry<I, O>) => Watchable<O> | undefined;
+        usableRegistry: <C, V>(registry: Registry<C, V>) => NativeWatchable<V> | undefined;
       };
     }
   >;
@@ -135,11 +142,11 @@ declare module "@earendil-works/pi-roam/v1/worker" {
 }
 
 declare module "@earendil-works/pi-roam/v1/worker/harness" {
-  import type { Context, Registry, Watchable } from "@earendil-works/pi-roam/v1";
+  import type { Context, Registry, NativeWatchable } from "@earendil-works/pi-roam/v1";
   import type { ConversationKey, Location } from "@earendil-works/pi-roam/v1/harness";
   export type OpenHarness = {
     readonly closing: boolean;
-    readonly locations: Watchable<Readonly<Record<ConversationKey, Location>>>;
+    readonly locations: NativeWatchable<Readonly<Record<ConversationKey, Location>>>;
     location: (key: ConversationKey, context: Context) => Promise<Location | undefined>;
     ready: (context: Context) => Promise<void>;
   };

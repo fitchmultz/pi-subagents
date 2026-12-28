@@ -54,6 +54,14 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
     assert.equal(refusal(offline), "offline");
     assert.equal(refusal(offline, "  Recipient disconnected  "), "Recipient disconnected");
     assert.equal(refusal(offline, " "), "offline");
+    assert.equal(
+      callMethod(cards, "refusalReason", {
+        details: undefined,
+        output: undefined,
+        error: '{"accepted":false,"delivered":false,"reason":"offline"}',
+      }),
+      "offline",
+    );
     assert.equal(refusal('{"accepted":false,"reason":"off'), undefined);
     assert.equal(refusal('{"accepted":false,"reason":false}'), undefined);
     const uncertain = line("send", { status: "uncertain", targetLabel: "Editor" }, true);

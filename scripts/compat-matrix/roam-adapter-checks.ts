@@ -3,8 +3,7 @@ import { execFileSync } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
-import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { roamTools } from "../../src/durable/peer-contract.ts";
 import { createMessageReader, writeMessage } from "../../src/pi-intercom/broker/framing.ts";
 import {
@@ -32,10 +31,6 @@ import {
 } from "./durable-helpers.ts";
 import type { RoamOverseerHost } from "./roam-overseer-check.ts";
 
-const bridge = join(
-  homedir(),
-  "Projects/AI/pi-ecosystem/pi-roam-fitch/plugins/fitch-subagents-bridge",
-);
 const marker = "placement.txt";
 const diffFile = "review.txt";
 const excerpt = "incomplete child edit";
@@ -289,13 +284,19 @@ export async function checkRoamAdapters(
   host: RoamOverseerHost,
   roamRoot: string,
   targetRoot: string,
+  cell: 5 | 6,
 ): Promise<string> {
+  const repoRoot = assertString(process.env.COMPAT_REPO_ROOT, "COMPAT_REPO_ROOT");
+  const bridge =
+    process.env.PI_ROAM_FITCH_BRIDGE_DIR ??
+    resolve(repoRoot, "../pi-roam-fitch/plugins/fitch-subagents-bridge");
+  const hasBridge = existsSync(bridge);
   const dir = createShortTempDir("ps-ra-");
   const socket = join(dir, "broker.sock");
   const sent: string[] = [];
   const broker = brokerServer(sent);
   const context = host.backgroundContext;
-  const plugins = existsSync(bridge) ? [targetRoot, bridge] : [targetRoot];
+  const plugins = hasBridge ? [targetRoot, bridge] : [targetRoot];
   const previous = process.env.PI_INTERCOM_RUNTIME_DIR;
   process.env.PI_INTERCOM_RUNTIME_DIR = dir;
   try {
@@ -306,9 +307,7 @@ export async function checkRoamAdapters(
       context,
     );
     try {
-      const reload = existsSync(bridge)
-        ? await bridgeConfig(host, roamRoot, server, socket)
-        : undefined;
+      const reload = hasBridge ? await bridgeConfig(host, roamRoot, server, socket) : undefined;
       await reload?.(false);
       const harness = await host.testHarness(
         server,
@@ -335,8 +334,19 @@ export async function checkRoamAdapters(
         if (reload !== undefined) {
           await checkBridge(ask, sent, reload, harness, folder);
         }
-        if (typeof open.moveLocation === "function") {
+        if (cell === 6) {
+          assert.equal(
+            typeof open.moveLocation,
+            "function",
+            "Fitch Roam must provide OpenHarness.moveLocation",
+          );
           await checkPlacement(ask, open, folder);
+        } else {
+          assert.equal(
+            typeof open.moveLocation,
+            "undefined",
+            "Official Roam 1.12.0 inherits location",
+          );
         }
         assert.deepEqual(getProp(server, "errors"), []);
         assert.deepEqual(getProp(harness, "errors"), []);
@@ -344,9 +354,7 @@ export async function checkRoamAdapters(
           reload === undefined
             ? "bridge not installed"
             : "broker delivery/refusal, diff review, and live streak reload",
-          typeof open.moveLocation === "function"
-            ? "symlink, continuation, missing cwd"
-            : "inherit only",
+          cell === 6 ? "symlink, continuation, missing cwd" : "inherit only",
         ].join("; ");
       } finally {
         await callAsyncMethod(harness, "close", context);

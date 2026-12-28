@@ -502,6 +502,7 @@ function memory(options: SubagentsDurableOptions = {}) {
   }
   return {
     inCommit: () => inside,
+    member: (id: number) => record(docs.get(`fitchmultz.subagents.member:${id}`)?.child),
     call,
     execution,
     round,
@@ -1725,7 +1726,13 @@ async function queuedContinuation() {
     prompt: "next",
   };
   const run = await h.runs("continue", 1, options, 2);
-  const replay = async () => assert.deepEqual(await h.runs("continue", 1, options, 2), run);
+  assert.equal(run.readOnly, true);
+  assert.equal(h.member(to).readOnly, false);
+  const replay = async () => {
+    const receipt = await h.runs("continue", 1, options, 2);
+    assert.equal(receipt.readOnly, true);
+    assert.deepEqual(receipt, run);
+  };
   await replay();
   await h.step(reporter);
   await h.step(reporter);
@@ -1749,6 +1756,8 @@ nodeTest(
     placed.resolve(undefined);
     assert.deepEqual((await moving).checkpoint, { phase: "dispatch" });
     await replay();
+    assert.equal((await h.runs("inspect", 2)).readOnly, true);
+    assert.equal(h.member(to).readOnly, true);
     assert.deepEqual(childInputs(), []);
     assert.equal(h.config.get(to)?.thinkingLevel, "high");
     assert.deepEqual(h.config.get(to)?.model, { provider: "new", modelId: "large" });
@@ -1776,6 +1785,7 @@ nodeTest("failed continuation preserves settings and inbox until an explicit wak
   assert.equal(h.config.get(to)?.thinkingLevel, "low");
   assert.deepEqual(h.config.get(to)?.model, { provider: "base", modelId: "small" });
   assert.equal((await h.runs("inspect", 2)).readOnly, false);
+  assert.equal(h.member(to).readOnly, false);
   assert.equal(notices.length, 2);
   assert.deepEqual(record(notices[1]).failure, { reason: "failed", detail: "missing folder" });
   const retry = await h.runs("continue", 2, { prompt: "retry" });
@@ -1807,6 +1817,24 @@ nodeTest("a failed fresh move reports once and retires the unplaced child", asyn
   await assert.rejects(send(), /Unknown recipient/);
   await assert.rejects(h.runs("continue", 1, { prompt: "retry" }), /Stale child/);
   assert.equal(h.tasks.size, 2);
+  assert.deepEqual(
+    h.admissions.map((a) => a.conversationId),
+    [1],
+  );
+});
+
+nodeTest("stop before placement skips the host move and retires an unplaced child", async () => {
+  const { h, placed, moves } = placementFixture();
+  const run = await h.call("delegate", { task: "start", cwd: "/next" }, 1);
+  await h.runs("stop", 1);
+  placed.resolve(undefined);
+  assert.equal((await h.step(numberValue(run.reporterId))).status, "terminal");
+  assert.deepEqual(moves, []);
+  assert.equal((await h.runs("inspect", 1)).status, "aborted");
+  await assert.rejects(
+    h.call("intercom", { action: "send", to: run.conversationId, message: "hello" }),
+    /Unknown recipient/,
+  );
   assert.deepEqual(
     h.admissions.map((a) => a.conversationId),
     [1],

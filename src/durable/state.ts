@@ -25,7 +25,6 @@ export type Placement = {
   readonly fresh: boolean;
   readonly settings?: Settings;
 };
-export class LocationInterrupted extends Error {}
 
 export function modelRef(model: string): NonNullable<AgentChange["model"]> {
   const split = model.indexOf("/");

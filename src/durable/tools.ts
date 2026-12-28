@@ -153,9 +153,9 @@ function creation(group: Group, run: Run, args: Delegate | Control | Intercom, r
     ...(predecessor === undefined ? {} : { predecessor }),
   };
   if ("action" in args) {
-    // A successful move can change readOnly after the creation receipt was returned.
-    if (args.action === "continue" && args.placement?.settings?.readOnly !== undefined) {
-      return remember(group, runId, args.action, value);
+    // The receipt describes the request. The member still uses its old settings until placement.
+    if (args.action === "continue" && args.placement !== undefined) {
+      return remember(group, runId, args.action, { ...value, readOnly: args.readOnly ?? readOnly });
     }
     return operation(group, args.action, value);
   }

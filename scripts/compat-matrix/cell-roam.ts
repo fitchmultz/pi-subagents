@@ -980,7 +980,7 @@ async function main(): Promise<void> {
     });
     const { host } = loaded;
     await runCheck(checks, "roam: host placement and live bridge adapters", () =>
-      checkRoamAdapters(host, roamRoot, targetRoot),
+      checkRoamAdapters(host, roamRoot, targetRoot, cell),
     );
 
     const report: CellReport = {

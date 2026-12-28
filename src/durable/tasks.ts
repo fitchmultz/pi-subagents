@@ -4,7 +4,6 @@ import {
   handle,
   isLatest,
   isPrimaryActive,
-  LocationInterrupted,
   NAME,
   pageBytes,
   requireRun,
@@ -19,6 +18,7 @@ import {
 import type {
   Json,
   ConversationHandle,
+  DurableContext,
   Task,
   SchemaPrimitives,
   SignalToken,
@@ -285,6 +285,42 @@ export function tasks(
     await handoff(tx, group, run, kept);
     return completed({ status: "aborted" });
   }
+  async function place(
+    input: Report,
+    placement: Placement,
+    runtime: TaskRuntime<ReporterState>,
+    context: DurableContext,
+  ) {
+    const group = await runtime.snapshot(docs.group, runtime.conversationId, context);
+    const run = group?.runs[input.runId];
+    if (
+      group === undefined ||
+      run?.status !== "pending" ||
+      !isLatest(group, run) ||
+      run.reporterId !== runtime.taskId ||
+      run.conversationId !== input.conversationId
+    ) {
+      return { status: "skipped" } as const;
+    }
+    try {
+      if (hostLocation === undefined) {
+        throw new Error("This host inherits its location. Omit cwd.");
+      }
+      await hostLocation.apply(
+        { conversationId: input.conversationId, target: placement.target },
+        context,
+      );
+      return { status: "placed" } as const;
+    } catch (error) {
+      if (context.abortSignal?.aborted === true) {
+        throw error;
+      }
+      return {
+        status: "failed",
+        detail: error instanceof Error ? error.message : String(error),
+      } as const;
+    }
+  }
   const reporter: Tasks["reporter"] = p.defineTask<Report, ReporterState>({
     name: `${NAME}.reporter`,
     version: 1,
@@ -297,31 +333,20 @@ export function tasks(
           throw new Error("Missing child placement");
         }
         const parent = await handle(runtime, runtime.conversationId, context);
-        let failure: string | undefined;
-        try {
-          if (hostLocation === undefined) {
-            throw new Error("This host inherits its location. Omit cwd.");
-          }
-          await hostLocation.apply({ conversationId, target: placement.target }, context);
-        } catch (error) {
-          if (context.abortSignal?.aborted === true || error instanceof LocationInterrupted) {
-            throw error;
-          }
-          failure = error instanceof Error ? error.message : String(error);
-        }
+        const result = await place(input, placement, runtime, context);
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           if (!isLatest(group, run) || (run.status !== "pending" && run.status !== "stopping")) {
             return aborted;
           }
-          if (failure !== undefined || run.status === "stopping") {
+          if (result.status !== "placed" || run.status === "stopping") {
             // A failed fresh placement must never wake at the inherited location.
             // Keep a continuation's inbox for its next explicit wake, not a handoff.
-            if (failure !== undefined && placement.fresh) {
+            if (result.status !== "placed" && placement.fresh) {
               delete group.children[conversationId];
               delete group.pendingMessages[run.runId];
             }
-            if (run.status === "stopping") {
+            if (run.status === "stopping" || result.status === "skipped") {
               const kept = pending(group, run.runId).filter((message) => message.keep);
               if (kept.length > 0) {
                 group.pendingMessages[run.runId] = kept;
@@ -330,12 +355,12 @@ export function tasks(
               }
               run.status = "aborted";
               await parent.admit(tx, notice(run, run.status));
-            } else if (failure !== undefined) {
+            } else if (result.status === "failed") {
               run.status = "failed";
-              run.reason = failure;
+              run.reason = result.detail;
               await parent.admit(
                 tx,
-                notice(run, run.status, failure, { reason: "failed", detail: failure }),
+                notice(run, run.status, result.detail, { reason: "failed", detail: result.detail }),
               );
             }
             return completed({ status: run.status });
