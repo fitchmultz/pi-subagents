@@ -14,11 +14,14 @@ import {
   type Placement,
   type Group,
   type Run,
+  type UsageTotals,
 } from "./state.ts";
+import { formatCompactTokens, formatCompactUsd } from "./usage-format.ts";
 import type {
   Json,
   ConversationHandle,
   DurableContext,
+  DurableUsageState,
   Task,
   SchemaPrimitives,
   SignalToken,
@@ -45,8 +48,8 @@ type ReporterState =
   | MoveCheckpoint
   | { phase: "dispatch"; before?: BeforeSubmission }
   | { phase: "drainBefore"; abortedNotified: true }
-  | { phase: "flush"; submissionId: number; flushed?: number }
-  | { phase: "settled"; submissionId: number };
+  | { phase: "flush"; submissionId: number; flushed?: number; usageStart?: UsageTotals }
+  | { phase: "settled"; submissionId: number; usageStart?: UsageTotals };
 type Checkpoint = {
   parentId: number;
   runId: number;
@@ -60,6 +63,53 @@ const completed = (result: Json = null) =>
 const aborted = { status: "terminal", outcome: { status: "aborted" } } as const;
 
 const MAX_NOTICE_BYTES = 32_768;
+
+function summarizeUsageState(state: Readonly<DurableUsageState>): UsageTotals {
+  let costUsd = 0;
+  let totalTokens = 0;
+  for (const bucket of [state.models, state.tools]) {
+    for (const usage of Object.values(bucket)) {
+      if (Number.isFinite(usage.cost.total) && usage.cost.total > 0) {
+        costUsd += usage.cost.total;
+      }
+      const tokens = Number.isFinite(usage.totalTokens)
+        ? usage.totalTokens
+        : usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+      if (Number.isFinite(tokens) && tokens > 0) {
+        totalTokens += tokens;
+      }
+    }
+  }
+  return { costUsd, totalTokens };
+}
+
+function subtractUsageTotals(
+  end: UsageTotals | undefined,
+  start: UsageTotals | undefined,
+): UsageTotals | undefined {
+  if (end === undefined || start === undefined) {
+    return undefined;
+  }
+  return {
+    costUsd: Math.max(0, end.costUsd - start.costUsd),
+    totalTokens: Math.max(0, end.totalTokens - start.totalTokens),
+  };
+}
+
+function formatUsageSummary(usage: UsageTotals | undefined): string | undefined {
+  if (usage === undefined || (usage.costUsd <= 0 && usage.totalTokens <= 0)) {
+    return undefined;
+  }
+  const parts = [
+    formatCompactUsd(usage.costUsd),
+    formatCompactTokens(usage.totalTokens, "token"),
+  ].filter((part) => part.length > 0);
+  return parts.length > 0 ? parts.join(", ") : undefined;
+}
+
+function formatUsageTag(summary: string | undefined): string {
+  return summary === undefined ? "" : ` [${summary}]`;
+}
 
 function settlement(record: Submission): Pick<Run, "status" | "answerEntryId" | "reason"> {
   if (record.status === "done" && record.answer !== undefined) {
@@ -89,6 +139,38 @@ function pending(group: Group, runId: number): PendingMessage[] {
     keep,
   }));
 }
+export async function freezePredecessorUsage(
+  p: SubagentsDurablePrimitives,
+  tx: Tx,
+  predecessor: Run | undefined,
+  options: { readonly usageNow?: UsageTotals | undefined; readonly markOverlapped?: boolean } = {},
+): Promise<boolean> {
+  if (predecessor === undefined || predecessor.submissionId === undefined) {
+    return false;
+  }
+  const record = await tx.submission(predecessor.submissionId);
+  if (record === undefined) {
+    return false;
+  }
+  if (record.status === "queued" || record.status === "placed") {
+    if (options.markOverlapped === true) {
+      predecessor.usageOverlapped = true;
+    }
+    return true;
+  }
+  if (predecessor.usageEnd === undefined) {
+    const end =
+      options.usageNow ??
+      (p.UsageDoc === undefined
+        ? undefined
+        : summarizeUsageState(await tx.doc(p.UsageDoc, predecessor.conversationId)));
+    if (end !== undefined) {
+      predecessor.usageEnd = end;
+    }
+  }
+  return false;
+}
+
 export async function startRun(
   reporter: Tasks["reporter"],
   tx: Tx,
@@ -166,11 +248,19 @@ export function tasks(
     abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
   });
 
+  async function readUsage(tx: Tx, conversationId: number): Promise<UsageTotals | undefined> {
+    if (p.UsageDoc === undefined) {
+      return undefined;
+    }
+    return summarizeUsageState(await tx.doc(p.UsageDoc, conversationId));
+  }
+
   function notice(
     run: Run,
     status: Run["status"],
     text?: string,
     record?: { reason: string; detail?: Json },
+    usage?: UsageTotals,
   ): SubmissionDraft {
     let preview = text;
     let body = "";
@@ -182,6 +272,8 @@ export function tasks(
         preview = `${page.text}\n[Truncated: bytes 0-${page.endOffset - 1} of ${page.length}; continue with ${agentRuns} inspect runId=${run.runId} offset=${page.endOffset}]`;
       }
     }
+    const usageSummary = formatUsageSummary(usage);
+    const usageTag = formatUsageTag(usageSummary);
     const unsuccessful = status === "aborted" ? "stopped" : "failed";
     const outcome = status === "answered" ? "answered" : unsuccessful;
     const input = inputDraft?.({
@@ -189,8 +281,9 @@ export function tasks(
       conversation: String(run.conversationId),
       label: run.label ?? "Subagent",
       outcome,
-      text: `Subagent ${run.name} (runId ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
+      text: `Subagent ${run.name} (runId ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
       body,
+      ...(usageSummary === undefined ? {} : { usage: usageSummary }),
       ...(outcome === "failed" && record !== undefined
         ? {
             failure: {
@@ -203,7 +296,7 @@ export function tasks(
     return {
       type: "input",
       ...(input ?? {
-        content: `Subagent ${run.name} (run ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
+        content: `Subagent ${run.name} (run ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
       }),
       whenBusy: "followUp",
       onAbort: "keep",
@@ -218,10 +311,14 @@ export function tasks(
     }
     return { group, run };
   }
-  function waitForSettlement(submissionId: number): Next<ReporterState> {
+  function waitForSettlement(submissionId: number, usageStart?: UsageTotals): Next<ReporterState> {
     return {
       status: "sleeping",
-      checkpoint: { phase: "settled", submissionId },
+      checkpoint: {
+        phase: "settled",
+        submissionId,
+        ...(usageStart === undefined ? {} : { usageStart }),
+      },
       signals: [p.SubmissionSettled.key("settled"), stop.key("stop")],
     };
   }
@@ -440,10 +537,13 @@ export function tasks(
           if (run.status === "stopping") {
             return stopBeforeDispatch(tx, group, run, input, parent, state.checkpoint.before);
           }
+          const usageNow = await readUsage(tx, run.conversationId);
+          const pred = group.runs[String(run.predecessor)];
           const queue = group.pendingMessages[input.runId];
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
           if (queue !== undefined && earlier !== undefined) {
+            await freezePredecessorUsage(p, tx, pred, { usageNow, markOverlapped: true });
             const key = `before:${earlier.operationId}`;
             const submissionId = await child.admit(tx, {
               type: "input",
@@ -463,6 +563,11 @@ export function tasks(
               signals: [p.SubmissionSettled.key(key), stop.key("stop")],
             };
           }
+          const overlapped = await freezePredecessorUsage(p, tx, pred, {
+            usageNow,
+            markOverlapped: true,
+          });
+          const usageStart = overlapped ? undefined : usageNow;
           const submissionId = await child.admit(tx, {
             type: "input",
             content: input.prompt,
@@ -475,9 +580,16 @@ export function tasks(
           run.submissionId = submissionId;
           run.status = "running";
           if (queue === undefined || queue.length === 0) {
-            return waitForSettlement(submissionId);
+            return waitForSettlement(submissionId, usageStart);
           }
-          return { status: "running", checkpoint: { phase: "flush", submissionId } };
+          return {
+            status: "running",
+            checkpoint: {
+              phase: "flush",
+              submissionId,
+              ...(usageStart === undefined ? {} : { usageStart }),
+            },
+          };
         }, context);
       },
       drainBefore: ({ input }, runtime, context) =>
@@ -489,7 +601,7 @@ export function tasks(
         }, context),
       flush: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
-        const { submissionId, flushed = 0 } = state.checkpoint;
+        const { submissionId, flushed = 0, usageStart } = state.checkpoint;
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           const queue = group.pendingMessages[input.runId];
@@ -504,7 +616,7 @@ export function tasks(
           ) {
             // Leave unsent work for a successor rather than steering an older
             // input or competing with a pending checkpoint correction.
-            return waitForSettlement(submissionId);
+            return waitForSettlement(submissionId, usageStart);
           }
           await child.admit(tx, {
             type: "input",
@@ -518,11 +630,16 @@ export function tasks(
           if (queue.length > 0) {
             return {
               status: "running",
-              checkpoint: { phase: "flush", submissionId, flushed: flushed + 1 },
+              checkpoint: {
+                phase: "flush",
+                submissionId,
+                flushed: flushed + 1,
+                ...(usageStart === undefined ? {} : { usageStart }),
+              },
             };
           }
           delete group.pendingMessages[input.runId];
-          return waitForSettlement(submissionId);
+          return waitForSettlement(submissionId, usageStart);
         }, context);
       },
       settled: async ({ input, state }, runtime, context) => {
@@ -561,9 +678,23 @@ export function tasks(
             result.answerEntryId === undefined
               ? result.reason
               : await answerText(p, tx, run.conversationId, result.answerEntryId);
+          let runUsage: UsageTotals | undefined;
+          if (run.usageOverlapped !== true) {
+            const usageEnd = run.usageEnd ?? (await readUsage(tx, run.conversationId));
+            if (usageEnd !== undefined && run.usageEnd === undefined) {
+              run.usageEnd = usageEnd;
+            }
+            runUsage = subtractUsageTotals(usageEnd, state.checkpoint.usageStart);
+          }
           await parent.admit(
             tx,
-            notice(run, result.status, text, record.status === "unanswered" ? record : undefined),
+            notice(
+              run,
+              result.status,
+              text,
+              record.status === "unanswered" ? record : undefined,
+              runUsage,
+            ),
           );
           const remaining = pending(group, input.runId);
           if (remaining.length > 0) {

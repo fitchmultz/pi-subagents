@@ -313,6 +313,7 @@ const stopBeforeWarmup = process.env.STOP_BEFORE_WARMUP === "1";
 const deferred = [
   "agent/background-work.ts",
   "agent/parking.ts",
+  "agent/session-usage.ts",
   "agent/usage.ts",
   "agent/overseer-evidence.ts",
   "agent/completion-coordinator.ts",

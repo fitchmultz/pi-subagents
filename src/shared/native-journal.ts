@@ -241,10 +241,12 @@ export class NativeJournal {
     }
   }
 }
+export type JournalStat = Pick<fs.BigIntStats, "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs">;
+
 /** Live v3 writers only append. On ext4 the timestamps can advance before the size does. */
 function liveJournalContinuous(
-  before: fs.BigIntStats,
-  after: fs.BigIntStats,
+  before: JournalStat,
+  after: JournalStat,
   header: UnknownRecord | undefined,
 ): boolean {
   return (
@@ -257,12 +259,12 @@ function liveJournalContinuous(
 }
 /** Receipt and usage caches must invalidate on same-size edits. */
 export function nativeAppend(
-  before: fs.BigIntStats,
-  after: fs.BigIntStats,
+  before: JournalStat,
+  after: JournalStat,
   header: UnknownRecord | undefined,
 ): boolean {
   return after.size > before.size && liveJournalContinuous(before, after, header);
 }
-export function journalStamp(stat: fs.BigIntStats): string {
+export function journalStamp(stat: JournalStat): string {
   return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
 }

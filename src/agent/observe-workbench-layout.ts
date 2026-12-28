@@ -40,6 +40,7 @@ export interface ObserverData {
   readonly inventory: () => ObserverRow[];
   readonly allRows?: (() => ObserverRow[]) | undefined;
   readonly totalCount?: (() => number) | undefined;
+  readonly usageSummary?: (() => string) | undefined;
   readonly checking: () => boolean;
   readonly row: (id: string) => ObserverRow | undefined;
   readonly status: () => string;
@@ -73,6 +74,7 @@ export interface WorkbenchScreenLayout {
   readonly paneFocus: PaneFocus;
   readonly filterTab: ObserverFilter;
   readonly drawerOpen: boolean;
+  readonly usageSummary?: string | undefined;
   readonly checking: boolean;
   readonly searchQuery: string;
   readonly searchInput: Input;
@@ -430,6 +432,7 @@ export function composeWorkbenchScreen(
         options.totalCount,
         options.filterTab === "active" ? options.pinnedSettledIds : EMPTY_PINNED,
       ),
+      usageSummary: options.usageSummary,
       checking: options.checking,
       error: options.storeError,
       searching: options.paneFocus === "search",

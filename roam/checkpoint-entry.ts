@@ -8,6 +8,7 @@ export const CheckpointEntry = subagentsPlugin.entry<Checkpoint>("checkpoint");
 export const Report = obj({
   body: str(),
   outcome: oneOf("answered", "failed", "stopped"),
+  usage: opt(str()),
   failure: opt(obj({ reason: str(), detail: opt(str()) })),
 });
 export type Report = Static<typeof Report>;

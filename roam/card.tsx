@@ -222,7 +222,7 @@ export function ReportEntryView({ entry }: EntryRendererProps<Report>): ReactEle
   if (report === undefined) {
     return null;
   }
-  const { body, outcome } = report;
+  const { body, outcome, usage } = report;
   const content = () => {
     if (outcome === "failed") {
       return failureWords ?? (body === "" ? t("failed") : body);
@@ -238,6 +238,7 @@ export function ReportEntryView({ entry }: EntryRendererProps<Report>): ReactEle
       showLessLabel={t("showLess")}
       showMoreLabel={t("showMore")}
     >
+      {usage !== undefined && usage !== "" ? <div className={styles.usage}>{usage}</div> : null}
       <div className={styles.reportBody}>{content()}</div>
     </Message.Text>
   );

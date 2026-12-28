@@ -584,6 +584,21 @@ remain in its native totals. For workflow totals, count shared continuation
 journals once and do not count child contributions again when an older parent
 tool result already includes them.
 
+On Fitch Pi hosts that emit the read-only `session_usage` hook, main sessions
+report aggregated physical child-conversation spend (including continuations,
+Intercom wakes, active and interrupted turns, tool/compaction/branch summary
+usage, and child-side `usage` entries such as `overseer_skeptic` and
+`cache_warm`) without charging or writing to the parent journal or repairing
+saved results. Forked children exclude only inherited parent entries, and
+historical pre-Oct-23 parent tool-result or `subagent:` usage receipts are
+deduplicated by verified contribution ID. Settled child runs may write a
+non-durable `conversation-usage.json` sidecar watermark beside their journal to
+accelerate cold queries; read-only queries never write it and fall back to the
+child journal if it is missing or stale. Interactive `/agents` surfaces the same
+session-wide subagent spend rollup in its top bar on both Official Pi and Fitch
+Pi. In Durable and Roam runtimes that expose `UsageDoc`, settled subagent
+completion notices include the run's compact spend and token total.
+
 ## Completion delivery
 
 Fresh sessions with no saved runs defer attachment until first use or an

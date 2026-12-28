@@ -69,6 +69,7 @@ export type InputNotice = { label: string; text: string } & (
       conversation: string;
       outcome: "answered" | "failed" | "stopped";
       body: string;
+      usage?: string;
       failure?: { readonly reason: string; readonly detail?: string };
     }
 );
@@ -272,6 +273,18 @@ export type DocDefinition<T> = {
   ) => boolean;
 };
 export type LiveRun = { first?: number; inputs: number[] };
+export type DurableUsageBucket = {
+  readonly input: number;
+  readonly output: number;
+  readonly cacheRead: number;
+  readonly cacheWrite: number;
+  readonly totalTokens: number;
+  readonly cost: { readonly total: number };
+};
+export type DurableUsageState = {
+  readonly models: Readonly<Record<string, DurableUsageBucket>>;
+  readonly tools: Readonly<Record<string, DurableUsageBucket>>;
+};
 export interface SubagentsDurablePrimitives {
   defineExtension: (extension: DurableExtension) => DurableExtension;
   defineTool: <T>(tool: Tool<T> & { parameters: schema.Schema<T> }) => Tool<T>;
@@ -287,6 +300,7 @@ export interface SubagentsDurablePrimitives {
   section: (key: string, render: PromptSection["render"], options: { tag: true }) => PromptSection;
   configure: (tx: Tx, id: number, change: AgentChange) => Promise<void>;
   readonly LiveDoc: Doc<{ run?: LiveRun }>;
+  readonly UsageDoc?: Doc<DurableUsageState> | undefined;
   readonly AssistantEntry: EntryToken;
   readonly ToolResultEntry: EntryToken;
   readonly GenerationTask: TaskToken;

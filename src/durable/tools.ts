@@ -18,7 +18,7 @@ import {
   type Placement,
   type Run,
 } from "./state.ts";
-import { background, startRun, type Tasks } from "./tasks.ts";
+import { background, freezePredecessorUsage, startRun, type Tasks } from "./tasks.ts";
 import type {
   Agent,
   AgentChange,
@@ -512,28 +512,15 @@ async function restart(
   if (member?.latestRunId !== run.runId || !isLatest(group, run)) {
     throw new Error("Stale child run");
   }
+  await freezePredecessorUsage(engine.p, tx, run);
   member.latestRunId = taskId;
   if (args !== undefined && args.placement === undefined) {
     await configure(engine, tx, conversationId, member, args);
   }
-  return creation(
-    group,
-    await startRun(
-      engine.tasks.reporter,
-      tx,
-      group,
-      member,
-      {
-        conversationId,
-        anchorId,
-        prompt,
-        message: args === undefined,
-        ...(args?.placement === undefined ? {} : { placement: args.placement }),
-      },
-      run,
-    ),
-    args ?? { action: "send" },
-  );
+  const placement = args?.placement === undefined ? {} : { placement: args.placement };
+  const input = { conversationId, anchorId, prompt, message: args === undefined, ...placement };
+  const next = await startRun(engine.tasks.reporter, tx, group, member, input, run);
+  return creation(group, next, args ?? { action: "send" });
 }
 const DEFAULT_LIST_PAGE = 50;
 
