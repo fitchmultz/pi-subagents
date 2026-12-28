@@ -24,6 +24,7 @@ import {
   createRoutedResponder,
   type DurableHost,
   findToolResults,
+  flattenStorageWrites,
   getFauxHelpers,
   hasChildAssistantAnswerWrite,
   hasChildConversationCreate,
@@ -159,6 +160,66 @@ async function checkDelegationForkAndCompletion(
   );
 }
 
+function findRunIdInStructuredValue(value: unknown, targetName: string): number | undefined {
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      const found = findRunIdInStructuredValue(item, targetName);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+    return undefined;
+  }
+  if (!isRecord(value)) {
+    return undefined;
+  }
+  if (value.name === targetName && typeof value.runId === "number") {
+    return value.runId;
+  }
+  for (const nested of Object.values(value)) {
+    const found = findRunIdInStructuredValue(nested, targetName);
+    if (found !== undefined) {
+      return found;
+    }
+  }
+  return undefined;
+}
+
+function extractCommittedChildConvId(batches: unknown): number | undefined {
+  for (const write of flattenStorageWrites(batches)) {
+    if (
+      write.type === "conversation" &&
+      isRecord(write.value) &&
+      typeof write.value.id === "number" &&
+      write.value.id !== 0
+    ) {
+      return write.value.id;
+    }
+  }
+  return undefined;
+}
+
+function extractCommittedRunId(batches: unknown, targetName: string): number | undefined {
+  for (const write of flattenStorageWrites(batches)) {
+    if (
+      write.type === "task" &&
+      isRecord(write.value) &&
+      write.value.kind === "fitchmultz.subagents.reporter" &&
+      isRecord(write.value.input) &&
+      typeof write.value.input.runId === "number"
+    ) {
+      return write.value.input.runId;
+    }
+    if (write.type === "document.create" || write.type === "document.change") {
+      const found = findRunIdInStructuredValue(write.content, targetName);
+      if (found !== undefined) {
+        return found;
+      }
+    }
+  }
+  return undefined;
+}
+
 async function checkCallIdCollisionAndNativeReplay(
   host: DurableHost,
   checks: CellCheckResult[],
@@ -212,6 +273,8 @@ async function checkCallIdCollisionAndNativeReplay(
       try {
         let sawChildCreateCommit = false;
         let blockedToolTerminal = false;
+        let preCloseDupAConvId: number | undefined;
+        let preCloseDupARunId: number | undefined;
         let crashResolver: (() => void) | undefined;
         const crashSignal = new Promise<void>((resolve) => {
           crashResolver = resolve;
@@ -228,6 +291,12 @@ async function checkCallIdCollisionAndNativeReplay(
             }
           },
           onCommit: (batches) => {
+            if (preCloseDupAConvId === undefined) {
+              preCloseDupAConvId = extractCommittedChildConvId(batches);
+            }
+            if (preCloseDupARunId === undefined) {
+              preCloseDupARunId = extractCommittedRunId(batches, "dup-a");
+            }
             if (!sawChildCreateCommit && hasChildConversationCreate(batches)) {
               sawChildCreateCommit = true;
             }
@@ -254,6 +323,14 @@ async function checkCallIdCollisionAndNativeReplay(
           blockedToolTerminal,
           true,
           "must intercept delegate ToolTask terminal commit so reopen genuinely replays api.taskId",
+        );
+        const expectedDupAConvId = assertNumber(
+          preCloseDupAConvId,
+          "pre-close committed dup-a childConversationId",
+        );
+        const expectedDupARunId = assertNumber(
+          preCloseDupARunId,
+          "pre-close committed dup-a runId",
         );
 
         const opened2 = await openDurableHarness(host, {
@@ -286,6 +363,17 @@ async function checkCallIdCollisionAndNativeReplay(
             delegateA !== undefined,
             "reopened parent conversation must contain the completed delegate ToolResultEntry for dup-a",
           );
+          const delegateAJson = parseToolResultMessageJson(delegateA, "dup-a delegate JSON");
+          assert.equal(
+            delegateAJson.conversationId,
+            expectedDupAConvId,
+            "resumed dup-a ToolResult must reuse exact pre-close childConversationId",
+          );
+          assert.equal(
+            delegateAJson.runId,
+            expectedDupARunId,
+            "resumed dup-a ToolResult must reuse exact pre-close runId",
+          );
           const listResults = findToolResults(entries, "agent_runs");
           assert.ok(listResults.length >= 1, "expected agent_runs list result");
           const parsed = parseToolResultMessageJson(listResults.at(-1) ?? {}, "agent_runs list");
@@ -304,28 +392,44 @@ async function checkCallIdCollisionAndNativeReplay(
             2,
             `expected exactly 2 distinct conversations, got ${convIds.size}`,
           );
-          const runA = runs.find((r) => isRecord(r) && r.name === "dup-a");
-          const runB = runs.find((r) => isRecord(r) && r.name === "dup-b");
+          const runARec = assertRecord(
+            runs.find((r) => isRecord(r) && r.name === "dup-a"),
+            "dup-a run",
+          );
+          const runBRec = assertRecord(
+            runs.find((r) => isRecord(r) && r.name === "dup-b"),
+            "dup-b run",
+          );
           assert.equal(
-            assertRecord(runA, "dup-a run").status,
+            runARec.status,
             "completed",
             "resumed dup-a ToolTask must settle as completed",
           );
           assert.equal(
-            assertRecord(runB, "dup-b run").status,
+            runARec.conversationId,
+            expectedDupAConvId,
+            `resumed dup-a run must keep original childConversationId=${expectedDupAConvId}, got ${String(runARec.conversationId)}`,
+          );
+          assert.equal(
+            runARec.runId,
+            expectedDupARunId,
+            `resumed dup-a run must keep original runId=${expectedDupARunId}, got ${String(runARec.runId)}`,
+          );
+          assert.equal(
+            runBRec.status,
             "completed",
             "second identical-callId run dup-b must settle as completed",
           );
           const convA = await callAsyncMethod(
             opened2.harness,
             "conversation",
-            assertNumber(assertRecord(runA, "dup-a run").conversationId, "dup-a conversationId"),
+            assertNumber(runARec.conversationId, "dup-a conversationId"),
             host.backgroundContext,
           );
           const convB = await callAsyncMethod(
             opened2.harness,
             "conversation",
-            assertNumber(assertRecord(runB, "dup-b run").conversationId, "dup-b conversationId"),
+            assertNumber(runBRec.conversationId, "dup-b conversationId"),
             host.backgroundContext,
           );
           const entriesA = await allConversationEntries(host, convA);
@@ -447,6 +551,38 @@ async function checkReadOnlyAndContinuationUpgrade(
           const delResults = findToolResults(entries, "delegate");
           const receipt = parseToolResultMessageJson(delResults[0] ?? {}, "ro delegate");
           delegatedRunId = assertNumber(receipt.runId, "ro delegate runId");
+          const roChildConvId = assertNumber(receipt.conversationId, "ro delegate conversationId");
+
+          // Verify readOnly child conversation recorded BOTH direct and nested mutation probes AND explicitly blocked both.
+          const roChildConv = await callAsyncMethod(
+            opened.harness,
+            "conversation",
+            roChildConvId,
+            host.backgroundContext,
+          );
+          const roChildEntries = await allConversationEntries(
+            host,
+            assertRecord(roChildConv, "readOnly child conversation"),
+          );
+          const directWriteResults = findToolResults(roChildEntries, "write");
+          const directProbe = directWriteResults.find(
+            (msg) => msg.toolCallId === "ro-direct-write",
+          );
+          assert.equal(
+            assertRecord(directProbe, "readOnly child direct write probe ToolResult").isError,
+            true,
+            `direct write probe must be explicitly blocked under readOnly:true; got ${JSON.stringify(directProbe)}`,
+          );
+          const nestedWriteResults = findToolResults(roChildEntries, "codemode");
+          const nestedProbe = nestedWriteResults.find(
+            (msg) => msg.toolCallId === "ro-nested-write",
+          );
+          assert.equal(
+            assertRecord(nestedProbe, "readOnly child nested codemode write probe ToolResult")
+              .isError,
+            true,
+            `nested codemode write probe must be explicitly blocked under readOnly:true; got ${JSON.stringify(nestedProbe)}`,
+          );
 
           assert.equal(
             readFileSync(targetFile, "utf8"),

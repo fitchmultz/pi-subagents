@@ -334,6 +334,16 @@ function buildRoamResponder(
         "roam-del-bad-cwd",
       );
     }
+    if (userText === "ROAM_VERIFY_BUILTIN_COEXISTENCE") {
+      return makeCall(
+        host,
+        "codemode",
+        {
+          code: 'return { subagents: await api("pi__subagents__tools"), a2a: await api("pi__agent_to_agent__messages") };',
+        },
+        "roam-check-builtins",
+      );
+    }
     if (userText === "ROAM_LIST_AFTER_RESTART") {
       return makeCall(host, TOOL_RUNS, { action: "list" }, "roam-list-post-restart");
     }
@@ -467,6 +477,52 @@ async function runRoamOrderScenario(options: {
         );
         assert.ok(state.mainToolsObserved.includes(TOOL_RUNS), `main missing ${TOOL_RUNS}`);
         assert.ok(state.mainToolsObserved.includes(TOOL_INTERCOM), `main missing ${TOOL_INTERCOM}`);
+
+        // Verify built-in pi__subagents__tools__* and pi__agent_to_agent__messages__* coexist in BOTH load orders.
+        const rawSections = callMethod(harness, "sections");
+        assert.ok(rawSections instanceof Map, "harness.sections() must return a Map");
+        const codemodeSection: unknown = rawSections.get("codemode");
+        assert.ok(
+          typeof codemodeSection === "string" &&
+            codemodeSection.includes("pi__subagents__tools") &&
+            codemodeSection.includes("pi__agent_to_agent__messages"),
+          `codemode section must list both built-in pi__subagents__tools and pi__agent_to_agent__messages alongside fitchmultz tools; got ${String(codemodeSection)}`,
+        );
+        const prevCoexistLen = assertArray(
+          await callAsyncMethod(harness, "results"),
+          "results before coexistence probe",
+        ).length;
+        const askCoexist = assertRecord(
+          await callAsyncMethod(
+            harness,
+            "ask",
+            "ROAM_VERIFY_BUILTIN_COEXISTENCE",
+            host.backgroundContext,
+          ),
+          "askCoexist result",
+        );
+        assert.equal(askCoexist.status, "done");
+        const coexistResult = assertRecord(
+          assertArray(await callAsyncMethod(harness, "results"), "results after coexistence probe")
+            .slice(prevCoexistLen)
+            .findLast((entry) => isRecord(entry) && entry.tool === "codemode"),
+          "codemode coexistence probe tool result",
+        );
+        assert.equal(
+          coexistResult.isError,
+          false,
+          `built-in coexistence probe failed: ${String(coexistResult.text)}`,
+        );
+        const coexistText = assertString(coexistResult.text, "coexistence probe text");
+        assert.ok(
+          coexistText.includes("pi__subagents__tools__") || coexistText.includes("spawn"),
+          `built-in pi__subagents__tools__* tools missing in ${orderLabel}: ${coexistText}`,
+        );
+        assert.ok(
+          coexistText.includes("pi__agent_to_agent__messages__") ||
+            (coexistText.includes("send") && coexistText.includes("list")),
+          `built-in pi__agent_to_agent__messages__* tools missing in ${orderLabel}: ${coexistText}`,
+        );
 
         const openHarness1 = await callAsyncMethod(harness, "harness", host.backgroundContext);
         const durable1 = assertRecord(openHarness1, "openHarness1").durable;

@@ -222,20 +222,24 @@ async function main() {
   const jsonOutput = values.json;
 
   const prepared = prepareTarget(targetInput, values.pack, REPO_ROOT);
-  const reportsDir = createShortTempDir("ps-6cell-reports-");
+  /** @type {string | undefined} */
+  let reportsDir;
   let cleanedUp = false;
   const cleanupFixtures = () => {
     if (cleanedUp || keepTemp) {
       return;
     }
     cleanedUp = true;
-    removeTempDir(reportsDir);
+    if (reportsDir !== undefined) {
+      removeTempDir(reportsDir);
+    }
     removeTempDir(prepared.cleanupDir);
   };
   /** @type {Record<string, unknown>[]} */
   const results = [];
 
   try {
+    reportsDir = createShortTempDir("ps-6cell-reports-");
     if (!jsonOutput) {
       console.log(
         `6-Cell Compatibility Matrix — target ${prepared.packageRoot} (v${prepared.version}, ${prepared.packed ? "packed" : "checkout"})`,

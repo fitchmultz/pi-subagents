@@ -276,6 +276,27 @@ async function runInMemoryLifecycle(
   }
 }
 
+function restoreEnvMap(prevEnv: Readonly<Record<string, string | undefined>>): void {
+  for (const [k, v] of Object.entries(prevEnv)) {
+    if (v === undefined) {
+      delete process.env[k];
+    } else {
+      process.env[k] = v;
+    }
+  }
+}
+
+async function teardownToolHostSession(session: sdk.AgentSession | undefined): Promise<void> {
+  if (session === undefined) {
+    return;
+  }
+  try {
+    await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  } finally {
+    await Promise.try(session.dispose.bind(session));
+  }
+}
+
 async function runConnectedMacToolHostCheck(
   checks: CellCheckResult[],
   packageRoot: string,
@@ -411,19 +432,16 @@ async function runConnectedMacToolHostCheck(
         assert.deepEqual(errors, [], `Tool-host session emitted errors: ${JSON.stringify(errors)}`);
         return "zero tools, zero broker enrollment, zero child spawn, zero local inference";
       } finally {
-        if (session !== undefined) {
-          await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-          await Promise.try(session.dispose.bind(session));
-        }
-        for (const [k, v] of Object.entries(prevEnv)) {
-          if (v === undefined) {
-            delete process.env[k];
-          } else {
-            process.env[k] = v;
+        try {
+          await teardownToolHostSession(session);
+        } finally {
+          try {
+            restoreEnvMap(prevEnv);
+          } finally {
+            if (!keepTemp) {
+              removeTempDir(root);
+            }
           }
-        }
-        if (!keepTemp) {
-          removeTempDir(root);
         }
       }
     },
