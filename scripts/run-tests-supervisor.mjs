@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   attachChildProcessLifecycle,
+  isChildTreeAlive,
   trySignalChildTree,
 } from "../src/shared/post-exit-stdio-guard.ts";
 
@@ -87,27 +88,11 @@ const killStoppedTree = () => {
   killTree();
 };
 const settleStoppedGroup = async () => {
-  if (
-    !(lifecycle.stopping || ownerLost() || !isConnected()) ||
-    process.platform === "win32" ||
-    child.pid === undefined
-  ) {
+  if (!(lifecycle.stopping || ownerLost() || !isConnected())) {
     return;
   }
   const deadline = Date.now() + 2000;
-  while (Date.now() < deadline) {
-    try {
-      process.kill(-child.pid, 0);
-    } catch (error) {
-      if (
-        typeof error === "object" &&
-        error !== null &&
-        "code" in error &&
-        error.code === "ESRCH"
-      ) {
-        return;
-      }
-    }
+  while (Date.now() < deadline && isChildTreeAlive(child)) {
     await delay(10);
   }
 };
