@@ -53,33 +53,7 @@ function setupReporting(pi: ExtensionAPI) {
     configError = message;
   };
   let activeAgentDir = resolveAgentDir();
-  let loaded = loadConfig(reportConfig, activeAgentDir);
-  const config: IntercomConfig = {
-    get brokerCommand() {
-      return loaded.brokerCommand;
-    },
-    get brokerArgs() {
-      return loaded.brokerArgs;
-    },
-    get confirmSend() {
-      return loaded.confirmSend;
-    },
-    get status() {
-      return loaded.status;
-    },
-    get sendTimeoutMs() {
-      return loaded.sendTimeoutMs;
-    },
-    get listTimeoutMs() {
-      return loaded.listTimeoutMs;
-    },
-    get device() {
-      return loaded.device;
-    },
-    get otherDevices() {
-      return loaded.otherDevices;
-    },
-  };
+  const config: IntercomConfig = loadConfig(reportConfig, activeAgentDir);
   const lineage = readIntercomLineage();
   const lifecycle = new IntercomLifecycle(pi, config, lineage);
   const reporter = new BackgroundReporter(() => lifecycle.live());
@@ -89,7 +63,7 @@ function setupReporting(pi: ExtensionAPI) {
     if (!isToolHostEvent(event)) {
       activeAgentDir = resolveAgentDir(ctx, event);
       configError = undefined;
-      loaded = loadConfig(reportConfig, activeAgentDir);
+      Object.assign(config, loadConfig(reportConfig, activeAgentDir));
       pendingConfigError = configError;
     }
     if (pendingConfigError !== undefined) {

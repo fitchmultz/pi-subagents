@@ -26,8 +26,10 @@ const defaults: IntercomConfig = {
   brokerCommand: process.execPath,
   brokerArgs: [],
   confirmSend: false,
+  status: undefined,
   sendTimeoutMs: 8000,
   listTimeoutMs: 5000,
+  device: undefined,
   otherDevices: [],
 };
 function configuredString(
