@@ -5,7 +5,7 @@ import defaultFs from "node:fs";
 import * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxToolCall, fauxProvider } from "@earendil-works/pi-ai";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -611,9 +611,14 @@ nodeTest(
   },
 );
 
-nodeTest("standby take times out and tears down a wedged warming runner", async (t) => {
+function standbyStubs(t: TestContext, mode: "ready" | "wedged") {
   const realFork = childProcess.fork;
   const spawned: ChildProcess[] = [];
+  const readiness = new Map<ChildProcess, Promise<void>>();
+  const script =
+    mode === "ready"
+      ? 'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); process.send?.("ready"); setInterval(() => {}, 1000)'
+      : 'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); setInterval(() => {}, 1000)';
   const fork = t.mock.method(
     childProcess,
     "fork",
@@ -621,20 +626,53 @@ nodeTest("standby take times out and tears down a wedged warming runner", async 
       if (!args.includes("--standby")) {
         return realFork(entry, args, options);
       }
-      // Spawn a real detached child with IPC that never sends "ready".
-      const wedged = childProcess.spawn(
-        process.execPath,
-        [
-          "-e",
-          'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); setInterval(() => {}, 1000)',
-        ],
-        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
-      );
-      spawned.push(wedged);
-      return wedged;
+      const child = childProcess.spawn(process.execPath, ["-e", script], {
+        detached: true,
+        stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
+      });
+      spawned.push(child);
+      if (mode === "ready") {
+        readiness.set(
+          child,
+          new Promise<void>((resolve) => {
+            child.once("message", (message: unknown) => {
+              if (message === "ready") {
+                resolve();
+              }
+            });
+          }),
+        );
+      }
+      return child;
     },
   );
   syncBuiltinESMExports();
+  const waitReady = async (child: ChildProcess) => {
+    await readiness.get(child);
+  };
+  const waitExited = async (child: ChildProcess) => {
+    assert.ok(child.pid !== undefined);
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+      });
+    }
+    assert.ok(dead(child.pid));
+  };
+  t.after(() => {
+    for (const child of spawned) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    }
+    fork.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { spawned, waitReady, waitExited };
+}
+
+nodeTest("standby take times out and tears down a wedged warming runner", async (t) => {
+  const { spawned } = standbyStubs(t, "wedged");
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const runners = new RunnerStandby();
   try {
@@ -661,13 +699,6 @@ nodeTest("standby take times out and tears down a wedged warming runner", async 
   } finally {
     t.mock.timers.reset();
     runners.close();
-    for (const child of spawned) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
-    }
-    fork.mock.restore();
-    syncBuiltinESMExports();
   }
 });
 
@@ -759,28 +790,7 @@ nodeTest(
 );
 
 nodeTest("timed-out warming call ID does not fork again on late updates", async (t) => {
-  const realFork = childProcess.fork;
-  const spawned: ChildProcess[] = [];
-  const fork = t.mock.method(
-    childProcess,
-    "fork",
-    (entry: string | URL, args: readonly string[], options: ForkOptions) => {
-      if (!args.includes("--standby")) {
-        return realFork(entry, args, options);
-      }
-      const wedged = childProcess.spawn(
-        process.execPath,
-        [
-          "-e",
-          'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); setInterval(() => {}, 1000)',
-        ],
-        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
-      );
-      spawned.push(wedged);
-      return wedged;
-    },
-  );
-  syncBuiltinESMExports();
+  const { spawned } = standbyStubs(t, "wedged");
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const runners = new RunnerStandby();
   try {
@@ -810,39 +820,11 @@ nodeTest("timed-out warming call ID does not fork again on late updates", async 
   } finally {
     t.mock.timers.reset();
     runners.close();
-    for (const child of spawned) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
-    }
-    fork.mock.restore();
-    syncBuiltinESMExports();
   }
 });
 
 nodeTest("timed-out warming calls remain suppressed per call index", async (t) => {
-  const realFork = childProcess.fork;
-  const spawned: ChildProcess[] = [];
-  const fork = t.mock.method(
-    childProcess,
-    "fork",
-    (entry: string | URL, args: readonly string[], options: ForkOptions) => {
-      if (!args.includes("--standby")) {
-        return realFork(entry, args, options);
-      }
-      const standby = childProcess.spawn(
-        process.execPath,
-        [
-          "-e",
-          'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); setInterval(() => {}, 1000)',
-        ],
-        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
-      );
-      spawned.push(standby);
-      return standby;
-    },
-  );
-  syncBuiltinESMExports();
+  const { spawned } = standbyStubs(t, "wedged");
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const runners = new RunnerStandby();
   const expire = async (index: number, id: string) => {
@@ -869,63 +851,12 @@ nodeTest("timed-out warming calls remain suppressed per call index", async (t) =
   } finally {
     t.mock.timers.reset();
     runners.close();
-    for (const child of spawned) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
-    }
-    fork.mock.restore();
-    syncBuiltinESMExports();
   }
 });
 
 nodeTest("retain, close, abort, and claim deterministically retire a ready standby", async (t) => {
-  const realFork = childProcess.fork;
-  const spawned: ChildProcess[] = [];
-  const readiness = new Map<ChildProcess, Promise<void>>();
-  const fork = t.mock.method(
-    childProcess,
-    "fork",
-    (entry: string | URL, args: readonly string[], options: ForkOptions) => {
-      if (!args.includes("--standby")) {
-        return realFork(entry, args, options);
-      }
-      const standby = childProcess.spawn(
-        process.execPath,
-        [
-          "-e",
-          'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); process.send?.("ready"); setInterval(() => {}, 1000)',
-        ],
-        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
-      );
-      spawned.push(standby);
-      readiness.set(
-        standby,
-        new Promise<void>((resolve) => {
-          standby.once("message", (message: unknown) => {
-            if (message === "ready") {
-              resolve();
-            }
-          });
-        }),
-      );
-      return standby;
-    },
-  );
-  syncBuiltinESMExports();
+  const { spawned, waitReady, waitExited } = standbyStubs(t, "ready");
   const runners = new RunnerStandby();
-  const waitReady = async (standby: ChildProcess) => {
-    await readiness.get(standby);
-  };
-  const waitExited = async (standby: ChildProcess) => {
-    assert.ok(standby.pid !== undefined);
-    if (standby.exitCode === null && standby.signalCode === null) {
-      await new Promise<void>((resolve) => {
-        standby.once("exit", () => resolve());
-      });
-    }
-    assert.ok(dead(standby.pid));
-  };
   try {
     runners.update(0, "retained", undefined);
     const retained = spawned[0];
@@ -967,65 +898,14 @@ nodeTest("retain, close, abort, and claim deterministically retire a ready stand
     assert.equal(dead(claimed.pid), false);
   } finally {
     runners.close();
-    for (const child of spawned) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
-    }
-    fork.mock.restore();
-    syncBuiltinESMExports();
   }
 });
 
 nodeTest(
   "post-ready standby exit or disconnect suppresses late updates for its call",
   async (t) => {
-    const realFork = childProcess.fork;
-    const spawned: ChildProcess[] = [];
-    const readiness = new Map<ChildProcess, Promise<void>>();
-    const fork = t.mock.method(
-      childProcess,
-      "fork",
-      (entry: string | URL, args: readonly string[], options: ForkOptions) => {
-        if (!args.includes("--standby")) {
-          return realFork(entry, args, options);
-        }
-        const standby = childProcess.spawn(
-          process.execPath,
-          [
-            "-e",
-            'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); process.send?.("ready"); setInterval(() => {}, 1000)',
-          ],
-          { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
-        );
-        spawned.push(standby);
-        readiness.set(
-          standby,
-          new Promise<void>((resolve) => {
-            standby.once("message", (message: unknown) => {
-              if (message === "ready") {
-                resolve();
-              }
-            });
-          }),
-        );
-        return standby;
-      },
-    );
-    syncBuiltinESMExports();
+    const { spawned, waitReady, waitExited } = standbyStubs(t, "ready");
     const runners = new RunnerStandby();
-    const waitReady = async (standby: ChildProcess) => {
-      await readiness.get(standby);
-    };
-    const waitExited = async (standby: ChildProcess) => {
-      assert.ok(standby.pid !== undefined);
-      if (standby.exitCode === null && standby.signalCode === null) {
-        await new Promise<void>((resolve) => {
-          standby.once("exit", () => resolve());
-        });
-      }
-      assert.ok(dead(standby.pid));
-    };
     try {
       runners.update(0, "warm-call", undefined);
       const exited = spawned[0];
@@ -1055,13 +935,6 @@ nodeTest(
       assert.equal(runners.active, false);
     } finally {
       runners.close();
-      for (const child of spawned) {
-        if (child.exitCode === null && child.signalCode === null) {
-          child.kill("SIGKILL");
-        }
-      }
-      fork.mock.restore();
-      syncBuiltinESMExports();
     }
   },
 );
