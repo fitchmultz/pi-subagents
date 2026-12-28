@@ -271,6 +271,7 @@ function scanTailIntoCached(
   cached: CachedChildJournal,
   parent: ParentContext,
   trackEntries: boolean,
+  requireNewline: boolean,
 ): CachedChildJournal {
   const newRecords: { readonly id: string; readonly value: UnknownRecord }[] = [];
   const nextEnd = scanJournal(
@@ -281,7 +282,7 @@ function scanTailIntoCached(
         newRecords.push({ id: value.id, value });
       }
     },
-    { policy: "live", requireNewline: true, start: cached.end, end: Number(before.size) },
+    { policy: "live", requireNewline, start: cached.end, end: Number(before.size) },
   );
   if (!isStableOrAppendedRead(before, fs.fstatSync(fd, { bigint: true }), cached.header)) {
     throw new Error("Child journal was replaced or truncated while reading.");
@@ -326,6 +327,7 @@ function scanJournalFromStart(
   rootDir: string,
   parent: ParentContext,
   forceEntries: boolean,
+  requireNewline: boolean,
 ): CachedChildJournal | undefined {
   if (before.size === 0n) {
     return undefined;
@@ -344,7 +346,7 @@ function scanJournalFromStart(
         rawRecords.push({ id: value.id, value });
       }
     },
-    { policy: "live", requireNewline: true, start: 0, end: Number(before.size) },
+    { policy: "live", requireNewline, start: 0, end: Number(before.size) },
   );
   if (header === undefined) {
     return undefined;
@@ -416,6 +418,7 @@ function projectChildJournal(
   journalFile: string,
   ownerCache: OwnerCache,
   parent: ParentContext,
+  requireNewline: boolean,
   forceEntries = false,
 ): CachedChildJournal | undefined {
   const stat = fs.statSync(journalFile, { bigint: true });
@@ -449,6 +452,7 @@ function projectChildJournal(
             cached,
             parent,
             forceEntries || parent.chargedSessions.has(cached.childSessionId),
+            requireNewline,
           );
         }
       } finally {
@@ -464,6 +468,7 @@ function projectChildJournal(
       rootDir,
       parent,
       forceEntries,
+      requireNewline,
     );
     if (fresh === undefined) {
       ownerCache.journals.delete(journalFile);
@@ -496,6 +501,7 @@ function mergeAllChildRows(
   projectedFiles: readonly ProjectedChildFile[],
   ownerCache: OwnerCache,
   parent: ParentContext,
+  liveRoots: ReadonlySet<string>,
 ): { readonly totals: Map<string, SessionUsageRow>; readonly extraUnreadable: number } {
   const totals = new Map<string, SessionUsageRow>();
   const sessionCounts = new Map<string, number>();
@@ -518,7 +524,14 @@ function mergeAllChildRows(
     let resolved: CachedChildJournal | undefined = item.child;
     if (resolved.entries === undefined) {
       try {
-        resolved = projectChildJournal(item.rootDir, item.journalFile, ownerCache, parent, true);
+        resolved = projectChildJournal(
+          item.rootDir,
+          item.journalFile,
+          ownerCache,
+          parent,
+          liveRoots.has(item.rootDir),
+          true,
+        );
       } catch {
         ownerCache.journals.delete(item.journalFile);
         extraUnreadable += 1;
@@ -564,13 +577,9 @@ function compareUsageRows(a: SessionUsageRow, b: SessionUsageRow): number {
   return providerCmp !== 0 ? providerCmp : a.model.localeCompare(b.model);
 }
 
-async function countActiveRuns(
-  unfinishedRootDirs: readonly string[],
+async function resolveLiveRoots(
   pendingActiveRoots: ReadonlyMap<string, ActorIdentity | undefined>,
-): Promise<number> {
-  if (unfinishedRootDirs.length === 0) {
-    return 0;
-  }
+): Promise<ReadonlySet<string>> {
   const claims: { readonly rootDir: string; readonly identity: ActorIdentity }[] = [];
   for (const [rootDir, identity] of pendingActiveRoots) {
     if (identity !== undefined) {
@@ -578,7 +587,7 @@ async function countActiveRuns(
     }
   }
   if (claims.length === 0) {
-    return 0;
+    return new Set();
   }
   const verdicts = await observeAlive(claims.map((claim) => claim.identity));
   const liveRoots = new Set<string>();
@@ -587,7 +596,7 @@ async function countActiveRuns(
       liveRoots.add(claim.rootDir);
     }
   });
-  return unfinishedRootDirs.filter((rootDir) => liveRoots.has(rootDir)).length;
+  return liveRoots;
 }
 
 function yieldToEventLoop(): Promise<void> {
@@ -596,9 +605,15 @@ function yieldToEventLoop(): Promise<void> {
   });
 }
 
+interface DiscoveredJournal {
+  readonly rootDir: string;
+  readonly journalFile: string;
+}
+
 interface ScanAccumulator {
   readonly seenJournals: Set<string>;
   readonly seenDirs: Set<string>;
+  readonly discoveredJournals: DiscoveredJournal[];
   readonly projectedFiles: ProjectedChildFile[];
   readonly pendingActiveRoots: Map<string, ActorIdentity | undefined>;
   readonly unfinishedRootDirs: string[];
@@ -621,11 +636,10 @@ function resolveUnfinishedRootDir(
   return rootId === undefined ? dir : path.join(base, rootId);
 }
 
-function scanRunDirectory(
+function discoverRunDirectory(
   base: string,
   id: string,
   ownerCache: OwnerCache,
-  parent: ParentContext,
   acc: ScanAccumulator,
 ): void {
   const dir = path.join(base, id);
@@ -641,16 +655,20 @@ function scanRunDirectory(
   }
   const hasLaunch = entries.includes("launch.json");
   const hasResult = entries.includes("result.json");
+  const hasActorLock = entries.includes("actor.lock");
   const journalNames = entries.filter((name) => name.endsWith(".jsonl"));
   if (!hasLaunch && !hasResult && journalNames.length === 0) {
     return;
   }
   acc.runs += 1;
+  if (hasActorLock && !acc.pendingActiveRoots.has(dir)) {
+    acc.pendingActiveRoots.set(dir, readActorIdentityAtRoot(dir));
+  }
   if (!hasResult && !entries.includes("successor.json")) {
     const rootDir = resolveUnfinishedRootDir(
       base,
       dir,
-      entries.includes("actor.lock"),
+      hasActorLock,
       journalNames.length > 0,
       hasLaunch,
       ownerCache,
@@ -663,15 +681,7 @@ function scanRunDirectory(
   for (const journalName of journalNames) {
     const journalFile = path.join(dir, journalName);
     acc.seenJournals.add(journalFile);
-    try {
-      const projected = projectChildJournal(dir, journalFile, ownerCache, parent);
-      if (projected !== undefined) {
-        acc.projectedFiles.push({ rootDir: dir, journalFile, child: projected });
-      }
-    } catch {
-      ownerCache.journals.delete(journalFile);
-      acc.unreadable += 1;
-    }
+    acc.discoveredJournals.push({ rootDir: dir, journalFile });
   }
 }
 
@@ -728,6 +738,7 @@ export async function collectSubagentSessionUsage(
   const acc: ScanAccumulator = {
     seenJournals: new Set(),
     seenDirs: new Set(),
+    discoveredJournals: [],
     projectedFiles: [],
     pendingActiveRoots: new Map(),
     unfinishedRootDirs: [],
@@ -737,7 +748,31 @@ export async function collectSubagentSessionUsage(
 
   let lastYield = performance.now();
   for (const id of dirs) {
-    scanRunDirectory(base, id, ownerCache, parent, acc);
+    discoverRunDirectory(base, id, ownerCache, acc);
+    if (performance.now() - lastYield >= YIELD_BUDGET_MS) {
+      await yieldToEventLoop();
+      lastYield = performance.now();
+    }
+  }
+  const liveRoots = await resolveLiveRoots(acc.pendingActiveRoots);
+
+  lastYield = performance.now();
+  for (const { rootDir, journalFile } of acc.discoveredJournals) {
+    try {
+      const projected = projectChildJournal(
+        rootDir,
+        journalFile,
+        ownerCache,
+        parent,
+        liveRoots.has(rootDir),
+      );
+      if (projected !== undefined) {
+        acc.projectedFiles.push({ rootDir, journalFile, child: projected });
+      }
+    } catch {
+      ownerCache.journals.delete(journalFile);
+      acc.unreadable += 1;
+    }
     if (performance.now() - lastYield >= YIELD_BUDGET_MS) {
       await yieldToEventLoop();
       lastYield = performance.now();
@@ -745,9 +780,14 @@ export async function collectSubagentSessionUsage(
   }
   pruneOwnerCache(ownerCache, acc);
 
-  const { totals, extraUnreadable } = mergeAllChildRows(acc.projectedFiles, ownerCache, parent);
+  const { totals, extraUnreadable } = mergeAllChildRows(
+    acc.projectedFiles,
+    ownerCache,
+    parent,
+    liveRoots,
+  );
   acc.unreadable += extraUnreadable;
-  const activeRuns = await countActiveRuns(acc.unfinishedRootDirs, acc.pendingActiveRoots);
+  const activeRuns = acc.unfinishedRootDirs.filter((rootDir) => liveRoots.has(rootDir)).length;
   const rows = [...totals.values()]
     .filter((row) => isNonEmptyUsage(row.usage))
     .sort(compareUsageRows);

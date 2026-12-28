@@ -1037,3 +1037,52 @@ nodeTest(
     assert.ok(Math.abs((second.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 1.0) < 1e-9);
   },
 );
+
+nodeTest(
+  "settled journals count valid final lines without trailing newline, increment cleanly on later append, and flag truncated trailing JSON as partial",
+  async (t) => {
+    const base = makeTempDir(t, "session-usage-eof-newline-");
+    const owner = "owner-eof";
+
+    // 1. Settled journal with valid final JSON record missing trailing newline.
+    const validDir = runDirectory(base, "run-settled-no-nl");
+    const validJournal = path.join(validDir, "child.jsonl");
+    fs.mkdirSync(validDir, { recursive: true });
+    fs.writeFileSync(
+      validJournal,
+      [
+        JSON.stringify({ type: "session", version: 3, id: "child-no-nl" }),
+        JSON.stringify(assistantEntry("n1", makeUsage({ cost: { total: 0.3 } }))),
+      ].join("\n"),
+    );
+
+    const first = await collectSubagentSessionUsage({ base, owner });
+    assert.equal(first.sources[0]?.partial, undefined);
+    assert.ok(Math.abs((first.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 0.3) < 1e-9);
+
+    // Later append writes the missing newline plus a new record: incremental scan stays clean.
+    fs.appendFileSync(
+      validJournal,
+      `\n${JSON.stringify(assistantEntry("n2", makeUsage({ cost: { total: 0.2 } })))}\n`,
+    );
+    const second = await collectSubagentSessionUsage({ base, owner });
+    assert.equal(second.sources[0]?.partial, undefined);
+    assert.ok(Math.abs((second.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 0.5) < 1e-9);
+
+    // 2. Settled journal with truncated/corrupt final JSON line missing trailing newline -> partial.
+    const truncatedDir = runDirectory(base, "run-settled-truncated");
+    fs.mkdirSync(truncatedDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(truncatedDir, "child.jsonl"),
+      `${JSON.stringify({ type: "session", version: 3, id: "child-trunc" })}\n{"type":"message","id":"cut`,
+    );
+
+    const third = await collectSubagentSessionUsage({ base, owner });
+    const [thirdSource] = third.sources;
+    assert.ok(thirdSource !== undefined);
+    assert.equal(thirdSource.partial, true);
+    assert.equal(thirdSource.note, "2 runs, 1 unreadable");
+    // Healthy sibling's spend is still preserved.
+    assert.ok(Math.abs((thirdSource.rows[0]?.usage.cost.total ?? 0) - 0.5) < 1e-9);
+  },
+);
