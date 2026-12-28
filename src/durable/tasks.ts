@@ -15,6 +15,7 @@ import {
 } from "./state.ts";
 import type {
   Json,
+  ConversationHandle,
   Task,
   SignalToken,
   Next,
@@ -27,8 +28,10 @@ import type {
 } from "./types.ts";
 
 type Report = { runId: number; conversationId: number; prompt: string; message: boolean };
+type BeforeSubmission = { submissionId: number; key: string };
 type ReporterState =
-  | { phase: "dispatch" }
+  | { phase: "dispatch"; before?: BeforeSubmission }
+  | { phase: "drainBefore"; abortedNotified: true }
   | { phase: "flush"; submissionId: number }
   | { phase: "settled"; submissionId: number };
 type Checkpoint = {
@@ -189,46 +192,62 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
       group.pendingMessages[member.latestRunId] = rest;
     }
   }
+  async function stopBeforeDispatch(
+    tx: Tx,
+    group: Group,
+    run: Run,
+    input: Report,
+    parent: ConversationHandle,
+    before: BeforeSubmission | undefined,
+  ): Promise<Next<ReporterState>> {
+    const messages = pending(group, input.runId);
+    const prior = before === undefined ? undefined : await tx.submission(before.submissionId);
+    await parent.admit(tx, notice(run, "aborted"));
+    run.status = "aborted";
+    if (input.message) {
+      const lastBefore =
+        group.pendingMessages[input.runId]?.findLastIndex((item) => item.beforePrimary === true) ??
+        -1;
+      messages.splice(lastBefore + 1, 0, {
+        operationId: input.runId,
+        content: input.prompt,
+        keep: true,
+      });
+    }
+    const kept = messages.filter((message) => message.keep);
+    // The stop may race settlement. Only wait again if the submission
+    // is still open: a settled key may have already woken dispatch.
+    if (before !== undefined && (prior?.status === "queued" || prior?.status === "placed")) {
+      group.pendingMessages[input.runId] = kept;
+      return {
+        status: "sleeping",
+        checkpoint: { phase: "drainBefore", abortedNotified: true },
+        signals: [p.SubmissionSettled.key(before.key)],
+      };
+    }
+    await handoff(tx, group, run, kept);
+    return completed({ status: "aborted" });
+  }
   const reporter: Tasks["reporter"] = p.defineTask<Report, ReporterState>({
     name: `${NAME}.reporter`,
     version: 1,
     initial: () => ({ phase: "dispatch" }),
     phases: {
-      dispatch: async ({ input }, runtime, context) => {
+      dispatch: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
         const parent = await handle(runtime, runtime.conversationId, context);
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           // Stop and dispatch serialize on the group document. The primary is not admitted yet.
           if (run.status === "stopping") {
-            const messages = pending(group, input.runId);
-            await parent.admit(tx, notice(run, "aborted"));
-            run.status = "aborted";
-            if (input.message) {
-              const lastBefore =
-                group.pendingMessages[input.runId]?.findLastIndex(
-                  (item) => item.beforePrimary === true,
-                ) ?? -1;
-              messages.splice(lastBefore + 1, 0, {
-                operationId: input.runId,
-                content: input.prompt,
-                keep: true,
-              });
-            }
-            await handoff(
-              tx,
-              group,
-              run,
-              messages.filter((message) => message.keep),
-            );
-            return completed({ status: "aborted" });
+            return stopBeforeDispatch(tx, group, run, input, parent, state.checkpoint.before);
           }
           const queue = group.pendingMessages[input.runId];
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
           if (queue !== undefined && earlier !== undefined) {
             const key = `before:${earlier.operationId}`;
-            await child.admit(tx, {
+            const submissionId = await child.admit(tx, {
               type: "input",
               content: earlier.content,
               requestId: `${NAME}:send:${earlier.operationId}`,
@@ -237,35 +256,37 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
               onAbort: "keep",
             });
             queue.splice(index, 1);
+            if (queue.length === 0) {
+              delete group.pendingMessages[input.runId];
+            }
             return {
               status: "sleeping",
-              checkpoint: { phase: "dispatch" },
+              checkpoint: { phase: "dispatch", before: { submissionId, key } },
               signals: [p.SubmissionSettled.key(key), stop.key("stop")],
             };
           }
-          const messages = pending(group, input.runId);
-          const steers = input.message
-            ? []
-            : messages.filter((message) => !message.keep).map((message) => message.content);
-          const remaining = input.message ? messages : messages.filter((message) => message.keep);
           const submissionId = await child.admit(tx, {
             type: "input",
-            content: [input.prompt, ...steers].join("\n\n"),
+            content: input.prompt,
             requestId: `${NAME}:input:${runtime.taskId}`,
             notify: { taskId: runtime.taskId, key: "settled" },
             whenBusy: run.predecessor !== undefined ? "followUp" : "steer",
             onAbort: input.message ? "keep" : "withdraw",
           });
-          delete group.pendingMessages[input.runId];
           run.submissionId = submissionId;
           run.status = "running";
-          if (remaining.length === 0) {
+          if (queue === undefined || queue.length === 0) {
             return waitForSettlement(submissionId);
           }
-          group.pendingMessages[input.runId] = remaining;
           return { status: "running", checkpoint: { phase: "flush", submissionId } };
         }, context);
       },
+      drainBefore: ({ input }, runtime, context) =>
+        runtime.commit(async (tx) => {
+          const { group, run } = await current(tx, runtime, input);
+          await handoff(tx, group, run, pending(group, input.runId));
+          return completed({ status: "aborted" });
+        }, context),
       flush: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
         const { submissionId } = state.checkpoint;
@@ -352,8 +373,11 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
         }, context);
       },
     },
-    abort: ({ input }, runtime, context) =>
+    abort: ({ input, state }, runtime, context) =>
       runtime.commit(async (tx) => {
+        if (state.checkpoint.phase === "drainBefore") {
+          return aborted;
+        }
         const { run } = await current(tx, runtime, input);
         run.status = "failed";
         run.reason = "Reporter aborted";

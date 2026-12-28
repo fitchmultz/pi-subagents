@@ -556,7 +556,10 @@ nodeTest(
     assert.deepEqual(await h.runs("continue", 1, { prompt: "second" }, 2), pending);
     assert.equal(h.admissions.length, 0);
     await h.step(reporter);
-    assert.equal(h.admissions[0]?.draft.content, "first\n\nsecond");
+    assert.equal(h.admissions[0]?.draft.content, "first");
+    await h.step(reporter);
+    assert.equal(h.admissions.at(-1)?.draft.content, "second");
+    assert.equal(h.admissions.at(-1)?.draft.onAbort, "withdraw");
     const steer = await h.runs("continue", 1, { prompt: "third" }, 3);
     assert.equal(steer.status, "steered");
     assert.equal(h.admissions.at(-1)?.draft.whenIdle, "reject");
@@ -694,7 +697,7 @@ nodeTest(
       assert.equal(h.admissions.length, 1);
       const primary = h.admissions.at(0);
       assert.ok(primary);
-      assert.equal(primary.draft.content, "primary\n\nsteer");
+      assert.equal(primary.draft.content, "primary");
       assert.equal(primary.draft.onAbort, "withdraw");
       const next = await h.step(reporter);
       assert.equal(record(next.checkpoint).phase, "flush");
@@ -711,7 +714,16 @@ nodeTest(
         assert.equal(old.status, "aborted");
         const followup = await h.runs("inspect", numberValue(old.successor));
         await h.step(numberValue(followup.reporterId));
+        assert.equal(
+          h.admissions.some((item) => item.draft.content === "steer"),
+          false,
+        );
       } else {
+        const steering = await h.step(reporter);
+        assert.equal(record(steering.checkpoint).phase, "flush");
+        assert.equal(h.admissions.at(-1)?.draft.content, "steer");
+        assert.equal(h.admissions.at(-1)?.draft.onAbort, "withdraw");
+        assert.equal(h.admissions.at(-1)?.draft.requestId, "fitchmultz.subagents:steer:3");
         const waiting = await h.step(reporter);
         assert.equal(waiting.status, "sleeping");
         assert.deepEqual(
@@ -788,6 +800,54 @@ nodeTest(
     assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after");
     await h.runs("continue", 4, { prompt: "now active" }, 8);
     assert.equal(h.admissions.at(-1)?.draft.whenBusy, "steer");
+  },
+);
+
+nodeTest(
+  "stop immediately reports an aborted primary and drains the in-flight backlog before handoff",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "first" }, 1);
+    const to = numberValue(run.conversationId);
+    await h.call("intercom", { action: "send", to, message: "in flight" }, 2);
+    await h.call("intercom", { action: "send", to, message: "later" }, 3);
+    await h.step(numberValue(run.reporterId));
+    h.settle(numberValue(h.admissions.at(0)?.id), "done");
+    const next = await h.runs("continue", 1, { prompt: "cancelled", readOnly: true }, 4);
+    const reporter = numberValue(next.reporterId);
+    const wait = await h.step(reporter);
+    const earlier = h.admissions.at(-1);
+    assert.ok(earlier);
+    assert.equal(earlier.draft.content, "Intercom from 1: in flight");
+    await h.runs("stop", 4, {}, 5);
+    assert.deepEqual(
+      records(wait.signals).map((item) => item.key),
+      ["before:2", "stop"],
+    );
+    const drain = await h.step(reporter);
+    assert.equal(drain.status, "sleeping");
+    assert.equal(record(drain.checkpoint).phase, "drainBefore");
+    assert.equal(record(drain.checkpoint).abortedNotified, true);
+    assert.deepEqual(drain.signals, [{ signal: "pi.submission-settled", key: "before:2" }]);
+    const stopped = await h.runs("inspect", 4);
+    assert.equal(stopped.status, "aborted");
+    assert.equal(stopped.successor, undefined);
+    const reports = () =>
+      h.admissions.filter(
+        (item) => item.draft.requestId === `fitchmultz.subagents:report:${reporter}`,
+      );
+    assert.equal(reports().length, 1);
+    assert.match(text(reports().at(0)?.draft.content), /aborted/);
+    h.settle(earlier.id, "delivered");
+    const done = await h.step(reporter);
+    assert.deepEqual(record(done.outcome).result, { status: "aborted" });
+    assert.equal(reports().length, 1);
+    const successor = await h.runs("inspect", numberValue((await h.runs("inspect", 4)).successor));
+    await h.step(numberValue(successor.reporterId));
+    assert.deepEqual(
+      h.admissions.filter((item) => item.conversationId === to).map((item) => item.draft.content),
+      ["first", "Intercom from 1: in flight", "Intercom from 1: later"],
+    );
   },
 );
 
