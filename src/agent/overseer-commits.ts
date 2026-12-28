@@ -228,6 +228,9 @@ function checkoutBoundary(
   for (const [offset, row] of rows.slice(newIndex, oldIndex).entries()) {
     const index = newIndex + offset;
     if (localCommit(row.subject) || noOpReset(rows, index)) {
+      if (expectedTo === row.commit) {
+        expectedTo = rows[index + 1]?.commit;
+      }
       continue;
     }
     const checkout = checkoutSubject(row.subject);
@@ -255,10 +258,13 @@ function matchesBoundary(
   previous: SwitchState,
 ): boolean {
   let expected = boundary.checkout.from;
-  let oldestCheckout = boundary.index;
   for (const [offset, row] of rows.slice(boundary.index + 1, oldIndex).entries()) {
     const index = boundary.index + 1 + offset;
     if (localCommit(row.subject) || noOpReset(rows, index)) {
+      const prior = rows[index + 1];
+      if (expected === row.commit && prior !== undefined) {
+        expected = prior.commit;
+      }
       continue;
     }
     const chained = checkoutSubject(row.subject);
@@ -266,12 +272,8 @@ function matchesBoundary(
       return false;
     }
     expected = chained.from;
-    oldestCheckout = index;
   }
-  const origin =
-    previous.branch ??
-    (oldestCheckout < oldIndex - 1 ? rows[oldestCheckout + 1]?.commit : previous.head);
-  return origin !== undefined && expected === origin;
+  return expected === (previous.branch ?? previous.head);
 }
 
 export async function switchedLanding(

@@ -5691,6 +5691,10 @@ nodeDescribe("Overseer worktree attribution", () => {
     ["git switch -c temp && git reset --hard HEAD && git switch feature", "feature"],
     ["git switch --detach origin/feature && git switch -c fix", "fix"],
     ["git switch --detach origin/temp && git switch feature", "feature"],
+    [
+      "git switch --detach origin/temp && printf 'stray\\n' > stray.ts && git add stray.ts && git commit -qm stray && git switch feature",
+      "feature",
+    ],
   ] satisfies [string, string][]) {
     nodeIt(`preserves a cherry-pick after ${switches}`, async (t) => {
       const { cwd, git, feature } = divergentSwitchFixture(t, "linked");
@@ -5783,9 +5787,11 @@ nodeDescribe("Overseer worktree attribution", () => {
   for (const command of [
     "git switch feature && git switch -c fix && printf 'chained\\n' > new.ts && git add new.ts && git commit -qm chained",
     "git switch feature && printf 'chained\\n' > new.ts && git add new.ts && git commit -qm chained && git switch -c fix",
+    "git switch --detach origin/feature && printf 'chained\\n' > new.ts && git add new.ts && git commit -qm chained && git switch -c fix",
   ]) {
     nodeIt(`attributes a chained branch switch with commit: ${command}`, async (t) => {
-      const { cwd, feature } = divergentSwitchFixture(t, "linked");
+      const { cwd, git, feature } = divergentSwitchFixture(t, "linked");
+      git("update-ref", "refs/remotes/origin/feature", feature);
       const trees = new ReviewWorktrees([], new AbortController().signal);
       await trees.select(cwd);
       const input = { command };
