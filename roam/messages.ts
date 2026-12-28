@@ -80,6 +80,8 @@ export const messages = subagentsPlugin.messages({
       `${place === "first" ? "Used" : "used"} Intercom ${formatNumber(n)} ${n === 1 ? "time" : "times"}`,
     delegate: (name: string, live: boolean) =>
       `${live ? "Delegating" : "Delegated"} to ${name !== "" ? name : "a subagent"}`,
+    cancelledDelegation: (name: string) =>
+      name === "" ? "Cancelled delegation" : `Cancelled delegation to ${name}`,
     list: (live: boolean) => (live ? "Listing runs" : "Listed runs"),
     listUnhandled: (live: boolean) => (live ? "Checking unhandled runs" : "Checked unhandled runs"),
     inspect: (name: string, live: boolean) =>

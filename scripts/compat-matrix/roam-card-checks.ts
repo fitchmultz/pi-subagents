@@ -16,6 +16,21 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
     const cards = await importDynamicModule(join(plugin, "card-words.ts"));
     const { messages } = await importDynamicModule(join(plugin, "messages.ts"));
     const render = (value: unknown) => callMethod(messages, "render", value);
+    for (const [status, expected] of [
+      ["running", "Delegating to Reviewer"],
+      ["cancelled", "Cancelled delegation to Reviewer"],
+      ["done", "Delegated to Reviewer"],
+    ]) {
+      const label = assertRecord(
+        callMethod(cards, "words", {
+          name: roamTools.delegate,
+          args: { kind: "object", value: { name: "Reviewer", task: "Check" } },
+          status,
+        }),
+        "Delegation label",
+      );
+      assert.equal(render(label.verb), expected);
+    }
     const line = (action: string, result: object, external = false) => {
       const value =
         action === "send"
