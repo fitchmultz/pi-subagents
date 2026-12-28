@@ -42,6 +42,13 @@
   ],
   "type": "module",
   "exports": {
+    "./durable": {
+      "types": {
+        "development": "./src/durable/index.ts",
+        "default": "./dist/durable/index.d.ts"
+      },
+      "import": "./dist/durable/index.js"
+    },
     "./intercom-client": {
       "types": {
         "development": "./src/intercom-client.ts",
@@ -111,6 +118,8 @@
     "@earendil-works/pi-agent-core": "*",
     "@earendil-works/pi-ai": "*",
     "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-durable": "*",
+    "@earendil-works/pi-roam": "*",
     "@earendil-works/pi-tui": "*",
     "typebox": "*"
   },
@@ -122,6 +131,12 @@
       "optional": true
     },
     "@earendil-works/pi-coding-agent": {
+      "optional": true
+    },
+    "@earendil-works/pi-durable": {
+      "optional": true
+    },
+    "@earendil-works/pi-roam": {
       "optional": true
     },
     "@earendil-works/pi-tui": {

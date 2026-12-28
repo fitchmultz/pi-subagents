@@ -1,0 +1,113 @@
+import type {
+  Doc,
+  ConversationHandle,
+  Assistant,
+  DurableContext,
+  Entry,
+  Invocation,
+  SubagentsDurablePrimitives,
+  Tx,
+} from "./types.ts";
+
+export const NAME = "fitchmultz.subagents";
+export type Fence = { checkpointId: number; runId: number; key: string };
+export type Run = {
+  runId: number;
+  conversationId: number;
+  name: string;
+  anchorId: number;
+  reporterId: number;
+  status: "pending" | "running" | "stopping" | "answered" | "unanswered" | "aborted" | "failed";
+  readOnly: boolean;
+  handled: boolean;
+  submissionId?: number;
+  answerEntryId?: number;
+  reason?: string;
+  predecessor?: number;
+  successor?: number;
+  checkpoint?: Fence;
+};
+export type Member = {
+  parentId: number;
+  latestRunId: number;
+  name: string;
+  readOnly: boolean;
+  tools: string[];
+  modelTools: string[];
+};
+export type Group = {
+  runs: Record<string, Run>;
+  children: Record<string, { name: string; latestRunId: number }>;
+  claims: Record<string, string>;
+  pendingMessages: Record<string, string[]>;
+  receipts: Record<string, Record<string, string | number | boolean>>;
+};
+export function documents(p: SubagentsDurablePrimitives): Documents {
+  const common = {
+    version: 1,
+    scope: "conversation",
+    history: "latest",
+    fork: "initial",
+    checkpointWhen: (_value: object, _ops: readonly unknown[], info: { deltasSinceBase: number }) =>
+      info.deltasSinceBase >= 32,
+  } as const;
+  return {
+    group: p.defineDoc<Group>({
+      ...common,
+      kind: `${NAME}.group`,
+      initial: () => ({ runs: {}, children: {}, claims: {}, pendingMessages: {}, receipts: {} }),
+    }),
+    member: p.defineDoc<{ child?: Member }>({
+      ...common,
+      kind: `${NAME}.member`,
+      initial: () => ({}),
+    }),
+  };
+}
+export type Documents = { group: Doc<Group>; member: Doc<{ child?: Member }> };
+export function requireRun(group: Group, id: number | undefined): Run {
+  const run = id === undefined ? undefined : group.runs[id];
+  if (run === undefined) {
+    throw new Error("Unknown runId in this group");
+  }
+  return run;
+}
+export function active(run: Run): boolean {
+  return run.status === "pending" || run.status === "running" || run.status === "stopping";
+}
+export async function handle(
+  api: Invocation,
+  id: number,
+  context: DurableContext,
+): Promise<ConversationHandle> {
+  const result = await api.conversation(id, context);
+  if (result === undefined) {
+    throw new Error(`Missing conversation ${id}`);
+  }
+  return result;
+}
+export function assistantText(answer: Assistant): string {
+  return answer.content
+    .flatMap((block) => (block.type === "text" ? [block.text ?? ""] : []))
+    .join("\n");
+}
+export function entryText(entry: Entry | undefined, conversationId: number): string {
+  if (entry?.conversationId !== conversationId) {
+    throw new Error("Missing assistant entry in this conversation");
+  }
+  const message = entry.model?.find((item) => item.role === "assistant");
+  if (message === undefined) {
+    throw new Error("Entry has no assistant message");
+  }
+  return typeof message.content === "string"
+    ? message.content
+    : assistantText({ content: message.content });
+}
+export async function answerText(
+  p: SubagentsDurablePrimitives,
+  tx: Tx,
+  conversationId: number,
+  entryId: number,
+): Promise<string> {
+  return entryText(await tx.entry(p.AssistantEntry, entryId), conversationId);
+}

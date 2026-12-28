@@ -1,0 +1,84 @@
+import { bool, compile, lit, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
+import type { ToolNamespace } from "./types.ts";
+
+export const SUBAGENTS_PEER_PROTOCOL = "fitchmultz.subagents/v1";
+const identifier = str({ pattern: "^[A-Za-z_][A-Za-z0-9_-]*$" });
+const capabilities = obj({
+  protocol: lit(SUBAGENTS_PEER_PROTOCOL),
+  host: oneOf(["coding-agent", "durable", "roam"]),
+  toolNames: opt(
+    obj({ delegate: opt(identifier), agentRuns: opt(identifier), intercom: opt(identifier) }),
+  ),
+  namespace: opt(
+    obj({ name: identifier, description: str({ minLength: 1 }), instructions: opt(str()) }),
+  ),
+  direct: opt(bool()),
+  mainToolScope: opt(lit("main")),
+  locationPolicy: opt(oneOf(["agent-cwd", "inherit-only", "host-adapter"])),
+  externalTransport: opt(bool()),
+  toolHostOnly: opt(bool()),
+});
+const validator = compile(capabilities);
+export type SubagentsPeerCapabilities = Static<typeof capabilities>;
+export type SubagentsToolNames = Required<NonNullable<SubagentsPeerCapabilities["toolNames"]>>;
+export type SubagentsCompositionPlan = {
+  host: SubagentsPeerCapabilities["host"];
+  toolHostOnly: boolean;
+  toolNames: SubagentsToolNames;
+  namespace?: ToolNamespace;
+  direct: boolean;
+  mainToolScope?: "main";
+  locationPolicy: NonNullable<SubagentsPeerCapabilities["locationPolicy"]>;
+  externalTransport: boolean;
+};
+export function validateSubagentsPeerCapabilities(value: unknown): SubagentsPeerCapabilities {
+  if (!validator.check(value)) {
+    throw new TypeError(
+      `Invalid subagents capabilities: ${validator.errors(value)[0]?.message ?? "protocol mismatch"}`,
+    );
+  }
+  const names = Object.values(value.toolNames ?? {});
+  if (new Set(names).size !== names.length) {
+    throw new TypeError("Duplicate tool names");
+  }
+  if (value.host === "roam") {
+    if (value.locationPolicy === "agent-cwd") {
+      throw new TypeError("Roam locations require inheritance or a host adapter");
+    }
+    if (names.some((name) => name.startsWith("pi__"))) {
+      throw new TypeError("Reserved Roam tool name");
+    }
+  }
+  return value;
+}
+export function negotiateSubagentsComposition(
+  input: SubagentsPeerCapabilities,
+): SubagentsCompositionPlan {
+  const peer = validateSubagentsPeerCapabilities(input);
+  const roam = peer.host === "roam";
+  const prefix = roam ? "fitchmultz__subagents__tools__" : "";
+  const toolNames = {
+    delegate: `${prefix}delegate`,
+    agentRuns: `${prefix}agent_runs`,
+    intercom: `${prefix}intercom`,
+    ...peer.toolNames,
+  };
+  if (new Set(Object.values(toolNames)).size !== 3) {
+    throw new TypeError("Duplicate tool names");
+  }
+  const namespace =
+    peer.namespace ??
+    (roam
+      ? { name: "fitchmultz__subagents", description: "Subagent coordination and messaging" }
+      : undefined);
+  return {
+    host: peer.host,
+    toolHostOnly: peer.toolHostOnly ?? false,
+    toolNames,
+    ...(namespace === undefined ? {} : { namespace }),
+    direct: peer.direct ?? true,
+    ...(roam || peer.mainToolScope === "main" ? { mainToolScope: "main" } : {}),
+    locationPolicy: peer.locationPolicy ?? (roam ? "inherit-only" : "agent-cwd"),
+    externalTransport: peer.externalTransport ?? false,
+  };
+}

@@ -1,0 +1,283 @@
+import type { Schema } from "@earendil-works/pi-schema";
+import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
+
+// Only the common 1.12 surface used by the engine. The host owns the opaque context,
+// branded numeric IDs, task definitions, and (importantly) the signal token registry.
+export type DurableContext = object;
+export type Json = string | number | boolean | null | Json[] | { [key: string]: Json };
+export type ThinkingLevel = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+export type ToolNamespace = { name: string; description: string; instructions?: string };
+export type AgentTool = { readonly name: string; readonly scope?: "main" };
+export type AgentChange = {
+  model?: { provider: string; modelId: string };
+  thinkingLevel?: ThinkingLevel;
+  cwd?: string;
+  extensions?: readonly { name: string }[];
+  tools?: readonly AgentTool[];
+  modelTools?: readonly AgentTool[];
+};
+export type Agent = Required<Pick<AgentChange, "extensions" | "tools" | "thinkingLevel">> &
+  Pick<AgentChange, "cwd" | "model"> & {
+    callable: readonly AgentTool[];
+    deferred: readonly AgentTool[];
+  };
+export type Doc<T> = { readonly definition: { readonly kind: string; initial: () => T } };
+export type SignalKey<T> = { readonly signal: string; readonly key: string; readonly "~value"?: T };
+export type SignalToken<T> = {
+  readonly name: string;
+  readonly version: number;
+  key: (key: string) => SignalKey<T>;
+};
+export type SignalResult = "delivered" | "duplicate" | "closed" | "invalid" | "not_found";
+export type Submission = {
+  id: number;
+  conversationId: number;
+  type: "input" | "write" | "continue";
+} & (
+  | { status: "queued" | "placed" }
+  | { status: "done"; answer?: number }
+  | { status: "unanswered"; reason: string; detail?: Json }
+);
+export type SubmissionDraft = {
+  type: "input";
+  content: string;
+  requestId: string;
+  whenBusy: "steer" | "followUp";
+  whenIdle?: "reject";
+  onAbort?: "keep" | "withdraw";
+  notify?: { taskId: number; key: string };
+};
+export interface ConversationHandle {
+  readonly id: number;
+  admit: (tx: Tx, input: SubmissionDraft) => Promise<number>;
+  abort: (context: DurableContext) => Promise<{ readonly withdrawn: readonly unknown[] }>;
+}
+export type Conversation = { id: number; owner?: { conversationId: number; taskId: number } };
+export type Entry = {
+  id: number;
+  conversationId: number;
+  kind: string;
+  model?: readonly {
+    role: string;
+    content: string | readonly { type: string; text?: string }[];
+    isError?: boolean;
+  }[];
+};
+export type EntryToken = { readonly kind: string };
+export type EntryQuery = { conversationId: number; maxEntryId?: number; minEntryId?: number };
+export type Cursor = Readonly<Record<string, Json>>;
+export type Page = { items: readonly Entry[]; next?: Cursor };
+export type TaskOptions = {
+  ownership: { kind: "conversation" };
+  conversationId: number;
+  background: true;
+};
+export type ConversationOptions = { ownership: { kind: "task"; taskId: number } };
+export interface Tx {
+  doc: <T extends object>(token: Doc<T>, id: number) => Promise<T>;
+  conversation: (id: number) => Promise<Conversation | undefined>;
+  createConversation: (options: ConversationOptions) => Promise<Conversation>;
+  forkConversation: (
+    parent: number,
+    at: number,
+    options: ConversationOptions,
+  ) => Promise<Conversation>;
+  createTask: <I, S extends Phase>(
+    task: Task<I, S>,
+    input: NoInfer<I>,
+    options: TaskOptions,
+  ) => Promise<number>;
+  submission: (id: number) => Promise<Submission | undefined>;
+  signal: <T>(
+    taskId: number,
+    token: SignalToken<T>,
+    key: string,
+    value: NoInfer<T>,
+  ) => Promise<SignalResult>;
+  entry: (token: EntryToken, id: number) => Promise<Entry | undefined>;
+  scanEntries: (query: EntryQuery, limit: number, cursor?: Cursor) => Promise<Page>;
+}
+export interface Reader {
+  snapshot: <T extends object>(
+    token: Doc<T>,
+    id: number,
+    context: DurableContext,
+  ) => Promise<Readonly<T> | undefined>;
+}
+export interface HookApi extends Reader {
+  readonly conversationId: number;
+  readonly taskId: number;
+  entry: (token: EntryToken, id: number, context: DurableContext) => Promise<Entry | undefined>;
+  entries: (
+    query: Omit<EntryQuery, "conversationId">,
+    limit: number,
+    cursor: Cursor | undefined,
+    context: DurableContext,
+  ) => Promise<Page>;
+}
+export interface Invocation extends Reader {
+  readonly conversationId: number;
+  readonly taskId: number;
+  conversation: (id: number, context: DurableContext) => Promise<ConversationHandle | undefined>;
+}
+export interface ToolExecutionApi extends Invocation {
+  readonly callId: string;
+  agent: (context: DurableContext) => Promise<Agent>;
+  commit: <T>(change: (tx: Tx) => Promise<T>, context: DurableContext) => Promise<T>;
+  memo: {
+    <T extends Json>(key: string, context: DurableContext): Promise<T | undefined>;
+    <T extends Json>(key: string, value: T, context: DurableContext): Promise<T>;
+  };
+}
+export type ToolExecutionResult = {
+  output: { type: "text"; text: string }[];
+  details: Json;
+  isError?: boolean;
+};
+export type Tool<T = unknown> = AgentTool & {
+  description: string;
+  replay: "safe";
+  parameters: Schema;
+  direct?: true;
+  execute: (
+    args: T,
+    api: ToolExecutionApi,
+    context: DurableContext,
+  ) => Promise<ToolExecutionResult>;
+};
+export type Phase = { phase: string };
+export type Next<S> =
+  | { status: "terminal"; outcome: { status: "completed"; result: Json } | { status: "aborted" } }
+  | { status: "sleeping"; checkpoint: S; signals: SignalKey<unknown>[] };
+export interface TaskRuntime<S> extends Invocation {
+  commit: (
+    change: (tx: Tx) => Next<S> | Promise<Next<S>>,
+    context: DurableContext,
+  ) => Promise<void>;
+  readSignal: <T>(
+    token: SignalToken<T>,
+    key: string,
+    context: DurableContext,
+  ) => Promise<{ kind: "value"; value: T } | { kind: "expired" } | undefined>;
+}
+export type PhaseHandler<I, S, P = S> = (
+  task: { input: I; state: { checkpoint: P } },
+  runtime: TaskRuntime<S>,
+  context: DurableContext,
+) => Promise<void>;
+export type TaskDefinition<I, S extends Phase> = {
+  name: string;
+  version: number;
+  initial: (input: I) => S;
+  phases: { [K in S["phase"]]: PhaseHandler<I, S, Extract<S, { phase: K }>> };
+  abort: PhaseHandler<I, S>;
+};
+export type Task<I, S extends Phase> = { definition: TaskDefinition<I, S> };
+export type TaskToken = { readonly definition: { readonly name: string } };
+export type HookTask = { task: TaskToken; input: Json };
+export type Assistant = { content: readonly { type: string; text?: string }[] };
+export type ToolCall = {
+  name: string;
+  arguments: Record<string, unknown>;
+  parent?: { taskId: number; callId: string };
+};
+export type HookHandlers = {
+  beforeTool?: (
+    call: ToolCall,
+    api: HookApi,
+    context: DurableContext,
+  ) => Promise<{ block: string } | undefined>;
+  afterTools?: (
+    assistant: number,
+    results: readonly number[],
+    api: HookApi,
+    context: DurableContext,
+  ) => Promise<{ tasks: HookTask[] } | undefined>;
+  onYield?: (
+    answer: Assistant,
+    api: HookApi,
+    context: DurableContext,
+  ) => Promise<{ kind: "tasks"; tasks: HookTask[] } | undefined>;
+};
+export type HookRegistration = { task: string; handlers: HookHandlers };
+export type PromptSection = {
+  key: string;
+  tag?: boolean;
+  render: (
+    input: { conversationId: number; read: Reader },
+    context: DurableContext,
+  ) => Promise<string | undefined>;
+};
+export type DurableExtension = {
+  name: string;
+  namespace?: ToolNamespace;
+  tools: Tool<never>[];
+  tasks: TaskToken[];
+  hooks: HookRegistration[];
+  sections: PromptSection[];
+};
+export type DocDefinition<T> = {
+  kind: string;
+  version: number;
+  scope: "conversation";
+  history: "latest";
+  fork: "initial";
+  initial: () => T;
+  checkpointWhen: (
+    value: Readonly<T>,
+    ops: readonly unknown[],
+    info: { deltasSinceBase: number },
+  ) => boolean;
+};
+export interface SubagentsDurablePrimitives {
+  defineExtension: (extension: DurableExtension) => DurableExtension;
+  defineTool: <T>(tool: Tool<T> & { parameters: Schema<T> }) => Tool<T>;
+  defineDoc: <T extends object>(definition: DocDefinition<T>) => Doc<T>;
+  defineSignal: <T>(definition: {
+    name: string;
+    version: number;
+    schema: Schema<T>;
+  }) => SignalToken<T>;
+  defineTask: <I, S extends Phase>(definition: TaskDefinition<I, S>) => Task<I, S>;
+  hook: (task: TaskToken, handlers: HookHandlers) => HookRegistration;
+  hookTask: <I extends Json, S extends Phase>(task: Task<I, S>, input: NoInfer<I>) => HookTask;
+  section: (key: string, render: PromptSection["render"], options: { tag: true }) => PromptSection;
+  configure: (tx: Tx, id: number, change: AgentChange) => Promise<void>;
+  readonly LiveDoc: Doc<{ run?: { first?: number; inputs: number[] } }>;
+  readonly AssistantEntry: EntryToken;
+  readonly ToolResultEntry: EntryToken;
+  readonly GenerationTask: TaskToken;
+  readonly ToolTask: TaskToken;
+  readonly SubmissionSettled: SignalToken<Submission>;
+}
+export type ReviewInput = {
+  runId: number;
+  conversationId: number;
+  stage: "yield" | "afterTools";
+  answer: string;
+  toolErrors: readonly number[];
+};
+export type ReviewDecision = { prompt: string } | undefined;
+export type Review = (
+  input: ReviewInput,
+  context: DurableContext,
+) => ReviewDecision | Promise<ReviewDecision>;
+export type ExternalTransport = {
+  send: (
+    input: { operationId: number; conversationId: number; to: string; message: string },
+    context: DurableContext,
+  ) => Promise<Json>;
+};
+export type SubagentsDurableOptions = Partial<
+  Pick<
+    SubagentsPeerCapabilities,
+    "toolNames" | "namespace" | "direct" | "mainToolScope" | "locationPolicy"
+  >
+> & {
+  host?: "durable" | "roam";
+  mainOnlyTools?: readonly string[];
+  moveLocation?: (tx: Tx, conversationId: number, cwd: string) => void | Promise<void>;
+  externalTransport?: ExternalTransport;
+  review?: Review;
+  reviewAfterTools?: Review;
+};

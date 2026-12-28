@@ -1,0 +1,732 @@
+import "../support/isolated-home.ts";
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { test as nodeTest } from "node:test";
+import { compile, type Schema } from "@earendil-works/pi-schema";
+import {
+  createSubagentsDurableExtension,
+  negotiateSubagentsComposition,
+  SUBAGENTS_PEER_PROTOCOL,
+  validateSubagentsPeerCapabilities,
+  type AgentChange,
+  type ConversationOptions,
+  type Doc,
+  type DurableExtension,
+  type Entry,
+  type EntryQuery,
+  type Json,
+  type SignalResult,
+  type Submission,
+  type SubmissionDraft,
+  type SubagentsDurableOptions,
+  type TaskOptions,
+  type TaskToken,
+} from "../../src/durable/index.ts";
+import { array, json, numberValue, record, records, text, textAt } from "../support/assertions.ts";
+
+const protocol = SUBAGENTS_PEER_PROTOCOL;
+nodeTest("Durable stays host-injected and separate from the Node Intercom client", () => {
+  const dist = resolve(import.meta.dirname, "../../dist");
+  const folder = resolve(dist, "durable");
+  const files = readdirSync(folder).filter((name) => name.endsWith(".js"));
+  assert.ok(files.includes("index.js"));
+  for (const file of files) {
+    const source = readFileSync(resolve(folder, file), "utf8");
+    assert.doesNotMatch(
+      source,
+      /node:|@earendil-works\/(?:pi-coding-agent|pi-roam|chord)|(?:from|import)\s*[("'\s]+@earendil-works\/pi-durable/,
+    );
+    for (const [, specifier] of source.matchAll(/(?:from|import)\s*["']([^"']+)["']/g)) {
+      assert.match(text(specifier), /^(?:\.\/[^/]+\.js|@earendil-works\/pi-schema)$/);
+    }
+  }
+  const queue = [resolve(dist, "intercom-client.js")];
+  const seen = new Set<string>();
+  for (const path of queue) {
+    if (seen.has(path)) {
+      continue;
+    }
+    seen.add(path);
+    const source = readFileSync(path, "utf8");
+    assert.doesNotMatch(source, /@earendil-works\/|["'][^"']*\/durable\//);
+    for (const [, target] of source.matchAll(/(?:from|import)\s*\(?["'](\.[^"']+)["']/g)) {
+      queue.push(resolve(dirname(path), text(target)));
+    }
+  }
+  assert.ok(seen.size > 1);
+});
+nodeTest("peers explicitly negotiate host, tool-only mode, names, and location", () => {
+  const base = negotiateSubagentsComposition({
+    protocol,
+    host: "coding-agent",
+    toolHostOnly: true,
+  });
+  assert.equal(base.toolHostOnly, true);
+  assert.deepEqual(base.toolNames, {
+    delegate: "delegate",
+    agentRuns: "agent_runs",
+    intercom: "intercom",
+  });
+  const durable = negotiateSubagentsComposition({
+    protocol,
+    host: "durable",
+    externalTransport: true,
+  });
+  assert.equal(durable.locationPolicy, "agent-cwd");
+  assert.equal(durable.externalTransport, true);
+  const roam = negotiateSubagentsComposition({ protocol, host: "roam", direct: false });
+  assert.equal(roam.locationPolicy, "inherit-only");
+  assert.equal(roam.direct, false);
+  assert.equal(roam.mainToolScope, "main");
+  for (const name of Object.values(roam.toolNames)) {
+    assert.match(name, /^fitchmultz__subagents__tools__/);
+  }
+  for (const invalid of [
+    { host: "other" },
+    { protocol: "v0" },
+    { host: "roam", locationPolicy: "agent-cwd" },
+    { toolNames: { delegate: "bad.name" } },
+    { host: "roam", toolNames: { delegate: "pi__subagents__tools__list" } },
+  ]) {
+    assert.throws(() =>
+      validateSubagentsPeerCapabilities({ protocol, host: "durable", ...invalid }),
+    );
+  }
+  assert.throws(
+    () =>
+      negotiateSubagentsComposition({
+        protocol,
+        host: "durable",
+        toolNames: { delegate: "intercom" },
+      }),
+    /Duplicate/,
+  );
+});
+
+// The registry erases task input/checkpoint types. Dispatch by the stored phase,
+// just as a reopened host does, without importing an optional host in this suite.
+function callable(value: unknown): value is (...args: unknown[]) => unknown {
+  return typeof value === "function";
+}
+function invoke(value: unknown, ...args: unknown[]) {
+  assert.ok(callable(value));
+  return value(...args);
+}
+function signal(name: string) {
+  return { name, version: 1, key: (key: string) => ({ key, signal: name }) };
+}
+function named(name: string) {
+  return { name };
+}
+type Stored = {
+  definition: Record<string, unknown>;
+  input: unknown;
+  conversationId: number;
+  state: Record<string, unknown>;
+};
+function memory(options: SubagentsDurableOptions = {}) {
+  let next = 100;
+  let inside = false;
+  let written = false;
+  const docs = new Map<string, Record<string, unknown>>();
+  const tasks = new Map<number, Stored>();
+  const owners = new Map<number, ConversationOptions["ownership"]>();
+  const entries: Entry[] = [];
+  const config = new Map<number, AgentChange>();
+  const admissions: { conversationId: number; draft: SubmissionDraft; id: number }[] = [];
+  const submissions = new Map<number, Submission>();
+  const aborted: number[] = [];
+  const tokens = new Set<object>();
+  const signals = new Map<string, unknown>();
+  const memos = new Map<string, unknown>();
+  const forks: number[] = [];
+  const failures: { result?: SignalResult } = {};
+  const live = { definition: { kind: "pi.live", initial: () => ({}) } };
+  const primitives = {
+    LiveDoc: live,
+    ToolTask: { definition: { name: "pi.tool" } },
+    GenerationTask: { definition: { name: "pi.generation" } },
+    AssistantEntry: { kind: "pi.assistant" },
+    ToolResultEntry: { kind: "pi.tool-result" },
+    SubmissionSettled: signal("pi.submission-settled"),
+    defineTool: (tool: object) => tool,
+    defineExtension: (extension: DurableExtension) => extension,
+    defineTask: (definition: object) => ({ definition }),
+    defineDoc: (definition: Record<string, unknown>) => {
+      assert.deepEqual(
+        [definition.scope, definition.history, definition.fork, definition.version],
+        ["conversation", "latest", "initial", 1],
+      );
+      return { definition };
+    },
+    defineSignal: ({ name }: { name: string }) => {
+      const token = signal(name);
+      tokens.add(token);
+      return token;
+    },
+    configure: (_tx: object, id: number, change: AgentChange) => {
+      config.set(id, change);
+    },
+    section: (key: string, render: object, opts: object) => ({ key, render, ...opts }),
+    hook: (task: TaskToken, handlers: object) => ({ task: task.definition.name, handlers }),
+    hookTask: (task: TaskToken, input: Json) => ({ task, input }),
+  };
+  const extension = createSubagentsDurableExtension(primitives, options);
+  function doc(token: Doc<object>, id: number) {
+    const key = `${token.definition.kind}:${id}`;
+    const value = docs.get(key) ?? record(token.definition.initial());
+    docs.set(key, value);
+    return value;
+  }
+  function createConversation({ ownership }: ConversationOptions) {
+    written = true;
+    const id = ++next;
+    owners.set(id, ownership);
+    return { id };
+  }
+  function spawn(task: TaskToken, input: unknown, conversationId: number) {
+    const definition = record(task.definition);
+    const taskId = ++next;
+    tasks.set(taskId, {
+      definition,
+      input,
+      conversationId,
+      state: { checkpoint: invoke(definition.initial, input) },
+    });
+    return taskId;
+  }
+  function readable() {
+    assert.equal(written, false, "ReadAfterWrite");
+  }
+  const tx = {
+    doc,
+    conversation: (id: number) => {
+      readable();
+      return { id, owner: owners.get(id) };
+    },
+    createConversation,
+    forkConversation: (_parent: number, at: number, opts: ConversationOptions) => {
+      forks.push(at);
+      return createConversation(opts);
+    },
+    createTask: (task: TaskToken, input: unknown, opts: TaskOptions) => {
+      assert.equal(opts.background, true);
+      assert.equal(opts.ownership.kind, "conversation");
+      written = true;
+      return spawn(task, input, opts.conversationId);
+    },
+    entry: (token: { kind: string }, id: number) => {
+      readable();
+      return entries.find((entry) => entry.id === id && entry.kind === token.kind);
+    },
+    scanEntries: (query: EntryQuery, limit: number) => {
+      readable();
+      return {
+        items: entries
+          .filter(
+            (e) =>
+              e.conversationId === query.conversationId && e.id <= (query.maxEntryId ?? Infinity),
+          )
+          .reverse()
+          .slice(0, limit),
+      };
+    },
+    submission: (id: number) => {
+      readable();
+      return submissions.get(id);
+    },
+    signal: (taskId: number, token: object, key: string, value: unknown) => {
+      readable();
+      assert.ok(tokens.has(token));
+      written = true;
+      if (failures.result !== undefined) {
+        return failures.result;
+      }
+      const address = `${taskId}:${key}`;
+      if (signals.has(address)) {
+        return "duplicate";
+      }
+      signals.set(address, value);
+      return "delivered";
+    },
+  };
+  async function commit(change: unknown) {
+    assert.equal(inside, false, "nested transaction");
+    inside = true;
+    written = false;
+    try {
+      return await invoke(change, tx);
+    } finally {
+      inside = false;
+    }
+  }
+  function settle(id: number, answer?: string, reason = "aborted") {
+    const submission = submissions.get(id);
+    assert.ok(submission);
+    const { conversationId } = submission;
+    delete doc(live, conversationId).run;
+    if (answer === undefined) {
+      submissions.set(id, { ...submission, status: "unanswered", reason });
+      return;
+    }
+    const entryId = ++next;
+    entries.push({
+      id: entryId,
+      conversationId,
+      kind: "pi.assistant",
+      model: [{ role: "assistant", content: [{ type: "text", text: answer }] }],
+    });
+    submissions.set(id, { ...submission, status: "done", answer: entryId });
+  }
+  function conversation(conversationId: number) {
+    assert.equal(inside, false, "handle acquired in commit");
+    return {
+      id: conversationId,
+      admit: (_tx: object, draft: SubmissionDraft) => {
+        assert.ok(inside);
+        readable();
+        written = true;
+        const state = doc(live, conversationId);
+        if (draft.whenIdle === "reject") {
+          assert.notEqual(state.run, undefined, "conversation idle");
+        }
+        const id = ++next;
+        state.run ??= { first: id, inputs: [id] };
+        admissions.push({ conversationId, draft, id });
+        submissions.set(id, { conversationId, id, type: "input", status: "placed" });
+        return id;
+      },
+      abort: () => {
+        assert.equal(inside, false);
+        aborted.push(conversationId);
+        for (const item of submissions.values()) {
+          if (item.conversationId === conversationId && item.status === "placed") {
+            settle(item.id);
+          }
+        }
+      },
+    };
+  }
+  const agent = {
+    extensions: [named("base"), named(extension.name)],
+    thinkingLevel: "off",
+    tools: [...extension.tools, "read", "write", "edit", "ask_question", "private"].map((tool) =>
+      typeof tool === "string" ? named(tool) : tool,
+    ),
+    callable: [named("apply_patch"), named("nested")],
+    deferred: [named("deferred")],
+  };
+  function api(taskId: number, conversationId: number) {
+    return {
+      taskId,
+      conversationId,
+      callId: "same-provider-id",
+      conversation,
+      commit,
+      agent: () => agent,
+      snapshot: doc,
+      entry: tx.entry,
+      entries: () => ({
+        items: entries.filter((entry) => entry.conversationId === conversationId),
+      }),
+      memo: (name: string, ...args: unknown[]) => {
+        const key = `${taskId}:${name}`;
+        if (args.length === 2 && !memos.has(key)) {
+          memos.set(key, args[0]);
+        }
+        return memos.get(key);
+      },
+      readSignal: (_token: object, key: string) => {
+        const value = signals.get(`${taskId}:${key}`);
+        return value === undefined ? undefined : { kind: "value", value };
+      },
+    };
+  }
+  async function step(taskId: number, cancel = false) {
+    const task = tasks.get(taskId);
+    assert.ok(task);
+    const { definition, state, conversationId } = task;
+    const phase = text(record(state.checkpoint).phase);
+    const handler = cancel ? definition.abort : record(definition.phases)[phase];
+    const runtime = {
+      ...api(taskId, conversationId),
+      commit: async (change: unknown) => {
+        task.state = record(await commit(change));
+      },
+    };
+    await invoke(handler, task, runtime, {});
+    return task.state;
+  }
+  async function call(name: string, args: object, taskId = ++next, conversationId = 1) {
+    const tool = extension.tools.find((item) => item.name === name);
+    assert.ok(tool);
+    const schema: Schema = tool.parameters;
+    assert.ok(compile(schema).check(args), `Invalid ${name} input`);
+    const result = record(await invoke(tool.execute, args, api(taskId, conversationId), {}));
+    const output = json(textAt(result.output));
+    assert.deepEqual(result.details, output);
+    return output;
+  }
+  const runs = (action: string, runId: number, params: object = {}, taskId?: number) =>
+    call("agent_runs", { action, runId, ...params }, taskId);
+  const hook = (name: string) => extension.hooks.find((item) => item.task === name)?.handlers;
+  return {
+    call,
+    runs,
+    step,
+    api,
+    doc,
+    live,
+    tasks,
+    admissions,
+    settle,
+    aborted,
+    entries,
+    owners,
+    forks,
+    config,
+    extension,
+    hook,
+    spawn,
+    failures,
+    memos,
+  };
+}
+
+nodeTest(
+  "atomic fork and task identity, child authority, UTF-8 paging, and settled continuation",
+  async () => {
+    const h = memory({ mainOnlyTools: ["private"] });
+    h.doc(h.live, 1).run = { first: 7, inputs: [] };
+    for (const id of [2, 5, 7, 9]) {
+      h.entries.push({ id, conversationId: 1, kind: "pi.user" });
+    }
+    const args = {
+      task: "inspect",
+      name: "main",
+      context: "fork",
+      model: "vendor/family/name",
+      thinking: "high",
+      readOnly: true,
+      cwd: "/work",
+    };
+    const first = await h.call("delegate", args, 12);
+    assert.deepEqual(await h.call("delegate", args, 12), first);
+    const second = await h.call("delegate", { ...args, forkEntryId: 2 }, 13);
+    assert.notEqual(first.conversationId, second.conversationId);
+    assert.deepEqual(h.forks, [5, 2]);
+    assert.equal(h.tasks.size, 4);
+    assert.equal(h.admissions.length, 0);
+    const child = numberValue(first.conversationId);
+    assert.equal(h.owners.get(child)?.taskId, first.anchorId);
+    const change = h.config.get(child);
+    assert.ok(change);
+    assert.deepEqual(change.model, { provider: "vendor", modelId: "family/name" });
+    assert.equal(change.thinkingLevel, "high");
+    assert.equal(change.cwd, "/work");
+    assert.deepEqual(
+      change.extensions?.map((t) => t.name),
+      ["base", "fitchmultz.subagents"],
+    );
+    assert.deepEqual(
+      change.tools?.map((t) => t.name),
+      ["intercom", "read", "nested", "deferred"],
+    );
+    assert.deepEqual(
+      change.modelTools?.map((t) => t.name),
+      ["intercom", "read"],
+    );
+    await assert.rejects(h.call("delegate", args, 14, child), /main conversation/);
+    const gate = h.hook("pi.tool")?.beforeTool;
+    assert.ok(gate);
+    for (const name of [
+      "edit",
+      "write",
+      "replace_text",
+      "write_files",
+      "apply_patch",
+      "delegate",
+      "agent_runs",
+      "notes",
+    ]) {
+      for (const parent of [undefined, { taskId: 17, callId: "nested" }]) {
+        assert.ok(
+          record(
+            await invoke(gate, { name, arguments: { op: "append" }, parent }, h.api(15, child), {}),
+          ).block !== undefined,
+        );
+      }
+    }
+    assert.equal(
+      await invoke(gate, { name: "notes", arguments: { op: "list" } }, h.api(15, child), {}),
+      undefined,
+    );
+    assert.equal((await h.step(numberValue(first.anchorId))).status, "terminal");
+    const reporter = numberValue(first.reporterId);
+    const waiting = await h.step(reporter);
+    assert.equal(waiting.status, "sleeping");
+    assert.deepEqual(
+      records(waiting.signals).map((s) => s.key),
+      ["settled", "stop"],
+    );
+    const input = h.admissions.at(0);
+    assert.ok(input);
+    assert.equal(input.draft.requestId, `fitchmultz.subagents:input:${reporter}`);
+    assert.deepEqual(input.draft.notify, { taskId: reporter, key: "settled" });
+    h.settle(input.id, "a🪴b");
+    await h.step(reporter);
+    const notice = h.admissions.at(-1)?.draft;
+    assert.ok(notice);
+    assert.equal(notice.requestId, `fitchmultz.subagents:report:${reporter}`);
+    assert.equal(notice.whenBusy, "followUp");
+    assert.equal(notice.onAbort, "keep");
+    assert.match(notice.content, /a🪴b/);
+    const page = await h.runs("inspect", 12, { offset: 1, endOffset: 5 });
+    assert.equal(page.text, "🪴");
+    assert.equal(page.length, 6);
+    assert.equal(records((await h.runs("unhandled", 12)).runs).length, 1);
+    const resumed = await h.runs("continue", 12, { prompt: "fix", readOnly: false }, 16);
+    assert.equal(resumed.conversationId, child);
+    assert.equal(resumed.predecessor, 12);
+    assert.equal((await h.runs("inspect", 12)).successor, 16);
+    assert.deepEqual((await h.runs("unhandled", 12)).runs, []);
+    assert.deepEqual(
+      h.config.get(child)?.tools?.map((t) => t.name),
+      ["intercom", "read", "write", "edit", "apply_patch", "nested", "deferred"],
+    );
+    assert.deepEqual(
+      h.config.get(child)?.modelTools?.map((t) => t.name),
+      ["intercom", "read", "write", "edit"],
+    );
+  },
+);
+
+nodeTest(
+  "continue queues before dispatch, steers while busy, and restarts before the reporter catches up",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "first", readOnly: true }, 1);
+    const reporter = numberValue(run.reporterId);
+    const pending = await h.runs("continue", 1, { prompt: "second" }, 2);
+    assert.equal(pending.status, "queued");
+    assert.deepEqual(await h.runs("continue", 1, { prompt: "second" }, 2), pending);
+    assert.equal(h.admissions.length, 0);
+    await h.step(reporter);
+    assert.equal(h.admissions[0]?.draft.content, "first\n\nsecond");
+    const steer = await h.runs("continue", 1, { prompt: "third" }, 3);
+    assert.equal(steer.status, "steered");
+    assert.equal(h.admissions.at(-1)?.draft.whenIdle, "reject");
+    await assert.rejects(h.runs("continue", 1, { prompt: "next", readOnly: false }), /settled/);
+    h.settle(h.admissions[0].id, "answer");
+    const next = await h.runs("continue", 1, { prompt: "next", readOnly: false }, 4);
+    assert.equal(next.status, "pending");
+    assert.equal(next.conversationId, run.conversationId);
+    assert.equal(next.readOnly, false);
+    assert.equal(next.predecessor, 1);
+    await h.step(reporter);
+    const prior = await h.runs("inspect", 1);
+    assert.equal(prior.text, "answer");
+    assert.equal(prior.handled, true);
+    assert.equal(prior.successor, 4);
+    await h.step(numberValue(next.reporterId));
+    assert.equal(h.admissions.at(-1)?.draft.content, "next");
+  },
+);
+nodeTest("review parks only when requested and decisions are fenced across retries", async () => {
+  const h = memory({
+    review: ({ answer }) => (answer === "pause" ? { prompt: "check" } : undefined),
+  });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  await h.step(numberValue(run.reporterId));
+  const review = h.hook("pi.generation")?.onYield;
+  assert.ok(review);
+  const ask = (value: string) =>
+    invoke(review, { content: [{ type: "text", text: value }] }, h.api(42, child), {});
+  assert.equal(await ask("okay"), undefined);
+  async function park() {
+    const request = records(record(await ask("pause")).tasks)[0];
+    assert.ok(request);
+    const task = record(request.task);
+    const id = h.spawn(
+      { definition: { name: text(record(task.definition).name), ...record(task.definition) } },
+      request.input,
+      child,
+    );
+    const parked = await h.step(id);
+    assert.equal(parked.status, "sleeping");
+    assert.ok(!("until" in parked));
+    assert.equal(array(parked.signals).length, 1);
+    const fence = record((await h.runs("inspect", 1)).checkpoint);
+    assert.equal(fence.checkpointId, id);
+    assert.equal(fence.runId, 1);
+    return fence;
+  }
+  const first = await park();
+  const checkpointId = numberValue(first.checkpointId);
+  for (const result of ["invalid", "closed", "not_found", "duplicate"] as const) {
+    h.failures.result = result;
+    await assert.rejects(h.runs("continue", 1, { checkpointId }), new RegExp(result));
+  }
+  delete h.failures.result;
+  const correction = { checkpointId, prompt: "change" };
+  const receipt = await h.runs("continue", 1, correction, 30);
+  assert.equal(receipt.status, "corrected");
+  assert.deepEqual(await h.runs("continue", 1, correction, 30), receipt);
+  await assert.rejects(h.runs("continue", 1, correction), /duplicate/);
+  assert.deepEqual(record((await h.step(checkpointId)).outcome).result, { continue: "change" });
+  const second = await park();
+  assert.notEqual(second.key, first.key);
+  await assert.rejects(h.runs("continue", 1, correction), /Stale/);
+  await h.runs("continue", 1, { checkpointId: second.checkpointId });
+  assert.deepEqual(record((await h.step(numberValue(second.checkpointId))).outcome).result, {});
+  const third = await park();
+  await h.step(numberValue(third.checkpointId), true);
+  assert.equal((await h.runs("inspect", 1)).checkpoint, undefined);
+});
+
+nodeTest("stop before dispatch, live abort, and answer winning the race", async () => {
+  for (const stage of ["pending", "running", "answered"]) {
+    const h = memory();
+    const run = await h.call("delegate", { task: "go" }, 1);
+    const reporter = numberValue(run.reporterId);
+    if (stage !== "pending") {
+      await h.step(reporter);
+    }
+    const request = await h.runs("stop", 1, {}, 2);
+    assert.equal(request.status, "stopping");
+    assert.deepEqual(await h.runs("stop", 1, {}, 2), request);
+    if (stage === "answered") {
+      h.settle(numberValue(h.admissions[0]?.id), "finished");
+    }
+    await h.step(reporter);
+    const result = await h.runs("inspect", 1);
+    assert.equal(result.status, stage === "answered" ? "answered" : "aborted");
+    if (stage === "pending") {
+      assert.equal(h.admissions.length, 0);
+    } else {
+      assert.deepEqual(h.aborted, [run.conversationId]);
+    }
+    if (stage === "answered") {
+      assert.equal(result.text, "finished");
+    }
+  }
+});
+
+nodeTest(
+  "Intercom scopes peers and tracks idle wake even if the earlier reporter has not run",
+  async () => {
+    for (const lag of [false, true]) {
+      const h = memory();
+      const run = await h.call("delegate", { task: "hi", name: "one" }, 1);
+      const child = numberValue(run.conversationId);
+      const reporter = numberValue(run.reporterId);
+      await h.step(reporter);
+      await assert.rejects(
+        h.call("intercom", { action: "send", to: child, message: "no" }, 6, 2),
+        /Unknown recipient/,
+      );
+      await h.call("intercom", { action: "claim", workingOn: "paper" }, 7, child);
+      assert.equal(
+        records((await h.call("intercom", { action: "list" })).peers).at(-1)?.workingOn,
+        "paper",
+      );
+      h.settle(numberValue(h.admissions[0]?.id), "x🪴y");
+      if (!lag) {
+        await h.step(reporter);
+      }
+      assert.equal(
+        (await h.call("intercom", { action: "last", to: "one", offset: 1, limit: 2 })).text,
+        "🪴",
+      );
+      const args = { action: "send", to: "one", message: "again" };
+      const wake = await h.call("intercom", args, 8);
+      assert.equal(wake.conversationId, child);
+      assert.equal(wake.runId, 8);
+      assert.equal(wake.predecessor, 1);
+      assert.deepEqual(await h.call("intercom", args, 8), wake);
+      if (lag) {
+        await h.step(reporter);
+      }
+      const pending = { ...args, message: "queued before dispatch" };
+      const queued = await h.call("intercom", pending, 12);
+      assert.deepEqual(queued, { conversationId: child, runId: 8, status: "queued" });
+      assert.deepEqual(await h.call("intercom", pending, 12), queued);
+      await h.step(numberValue(wake.reporterId));
+      assert.equal(
+        h.admissions.at(-1)?.draft.content,
+        "Intercom from 1: again\n\nIntercom from 1: queued before dispatch",
+      );
+      assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
+      const steer = await h.call("intercom", args, 9);
+      assert.equal(steer.status, "sent");
+      assert.equal(h.admissions.at(-1)?.draft.whenBusy, "steer");
+      await h.call("delegate", { task: "hi", name: "one" }, 10);
+      await assert.rejects(h.call("intercom", args, 11), /Ambiguous/);
+      const count = h.admissions.length;
+      assert.deepEqual(await h.call("intercom", args, 9), steer);
+      assert.deepEqual(await h.call("intercom", args, 8), wake);
+      assert.deepEqual(await h.call("intercom", pending, 12), queued);
+      assert.equal(h.admissions.length, count);
+    }
+  },
+);
+
+nodeTest(
+  "external intent precedes the side effect; replay returns a receipt or uncertainty",
+  async () => {
+    let sends = 0;
+    const h = memory({
+      externalTransport: {
+        send: async ({ operationId }) => {
+          assert.ok(h.memos.has(`${operationId}:external.intent`));
+          sends++;
+          if (operationId === 2) {
+            throw new Error("interrupted");
+          }
+          return { receipt: "ok" };
+        },
+      },
+    });
+    const args = { action: "send", external: true, to: "away", message: "hi" };
+    assert.deepEqual(await h.call("intercom", args, 1), { receipt: "ok" });
+    assert.deepEqual(await h.call("intercom", args, 1), { receipt: "ok" });
+    await assert.rejects(h.call("intercom", args, 2), /interrupted/);
+    assert.equal((await h.call("intercom", args, 2)).status, "uncertain");
+    assert.equal(sends, 2);
+  },
+);
+nodeTest("Roam scope, explicit location adapters, and swapped tool names", async () => {
+  const roam = memory({ host: "roam" });
+  const delegate = roam.extension.tools[0];
+  assert.ok(delegate);
+  assert.equal(delegate.scope, "main");
+  assert.equal(delegate.direct, true);
+  await assert.rejects(
+    roam.call(delegate.name, { task: "go", cwd: "/elsewhere" }),
+    /inherits its location/,
+  );
+  const moved: string[] = [];
+  const h = memory({
+    locationPolicy: "host-adapter",
+    moveLocation: (_tx, _id, cwd) => {
+      moved.push(cwd);
+    },
+    toolNames: { delegate: "launch", agentRuns: "manage", intercom: "delegate" },
+  });
+  const run = await h.call("launch", { task: "hi", cwd: "/elsewhere" });
+  assert.deepEqual(moved, ["/elsewhere"]);
+  const child = numberValue(run.conversationId);
+  assert.ok(h.config.get(child)?.tools?.some((t) => t.name === "delegate") === true);
+  assert.equal(h.config.get(child)?.cwd, undefined);
+  const before = h.hook("pi.tool")?.beforeTool;
+  assert.equal(
+    await invoke(before, { name: "delegate", arguments: {} }, h.api(3, child), {}),
+    undefined,
+  );
+  assert.notEqual(
+    await invoke(before, { name: "launch", arguments: {} }, h.api(3, child), {}),
+    undefined,
+  );
+});
