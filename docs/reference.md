@@ -1068,3 +1068,35 @@ any newer guidance already queued. The child sees assignments and steers as pare
 not direct user authorization. The correction also identifies the parent agent in the child's
 transcript. Delivery receipts are scoped to the active session branch,
 so switching branches with `/tree` surfaces open pauses there too.
+
+## Host integrations
+
+### Pi Durable (`@fitchmultz/pi-subagents/durable`)
+
+The `./durable` subpath export provides a Durable-native engine for official and Fitch `@earendil-works/pi-durable` hosts without taking a runtime dependency on the coding-agent UI or filesystem broker.
+
+- **Entry points:** `createSubagentsDurableExtension(durable, options?)` binds an injected `@earendil-works/pi-durable` (or compatible) host module synchronously and returns a Durable extension named `fitchmultz.subagents`. `loadSubagentsDurableExtension(options?)` dynamically imports `@earendil-works/pi-durable` for standalone Durable hosts and forwards to the factory; it rejects `host: "roam"` because Roam must inject its worker namespace directly.
+- **Peer capabilities and composition negotiation:** `SUBAGENTS_PEER_PROTOCOL` (`"fitchmultz.subagents/v1"`), `validateSubagentsPeerCapabilities(value)`, and `negotiateSubagentsComposition(input)` validate and resolve `host` (`"coding-agent"`, `"durable"`, or `"roam"`), `toolNames`, optional `namespace`, `direct`, `mainToolScope`, `locationPolicy`, `externalTransport`, and `toolHostOnly`. Validation rejects duplicate tool names, reserved Roam namespace prefixes (`pi__`, `earendil__`, `mcp__`), Roam tool names that omit the negotiated `<namespace>__` prefix, and `locationPolicy: "agent-cwd"` on Roam.
+- **Durable-native primitives:** state and orchestration run on host-owned primitives:
+  - Conversation-scoped documents: `fitchmultz.subagents.group` (runs, children, Intercom claims, pending messages, and idempotent receipts) and `fitchmultz.subagents.member` (child metadata and tool allowlists).
+  - Background tasks: `fitchmultz.subagents.anchor`, `fitchmultz.subagents.reporter`, and `fitchmultz.subagents.checkpoint`.
+  - Signals: `fitchmultz.subagents.stop` and `fitchmultz.subagents.decision`.
+  - Hooks and prompt section: `ToolTask` (`beforeTool` blocks main-only tools and read-only edits or `notes` writes), `GenerationTask` (optional `options.review` on `onYield` and `options.reviewAfterTools` on `afterTools` that spawn checkpoint pauses), and the `fitchmultz_subagents` prompt section.
+- **`locationPolicy`:** controls how child working directories are handled. `"agent-cwd"` (default on standalone Durable) passes `cwd` through `configure`. `"inherit-only"` (default on Roam) inherits the host location and rejects explicit `cwd` arguments. `"host-adapter"` delegates explicit `cwd` moves to `options.moveLocation(tx, conversationId, cwd)`, which is required whenever `"host-adapter"` is selected.
+- **External transport memoization:** passing `options.externalTransport` enables `intercom({ action: "send", external: true, to, message })`. Before calling `adapter.send(...)`, the tool writes `external.intent` with `api.memo`, then stores the returned value under `external.receipt`. On replay, a saved `external.receipt` returns immediately without re-sending; an `external.intent` without a receipt returns an error result (`{ status: "uncertain", operationId }`) instead of risking duplicate delivery.
+
+### Pi Roam plugin (`fitchmultz.subagents`)
+
+The package ships a Chord plugin under `roam/` (`package.json` declares `"chord": { "plugins": ["roam"] }`, and `roam/plugin.json` defines `fitchmultz.subagents` with `"default": "on"`). `roam/worker.ts` contributes the shared Durable engine to `HarnessPlugins` using Roam's worker namespace and Chord schema primitives with `host: "roam"`.
+
+- **Tools:** registered under the `fitchmultz__subagents__tools` namespace as `fitchmultz__subagents__tools__delegate` (main-scoped), `fitchmultz__subagents__tools__agent_runs` (main-scoped), and `fitchmultz__subagents__tools__intercom`.
+- **Coexistence:** the distinct plugin name, non-reserved namespace, and prefixed tool names avoid collisions with Roam's built-in `pi.subagents` and `pi.agent-to-agent` plugins so both can stay enabled.
+- **Location policy:** inherits `"inherit-only"` from the Roam composition plan. Children inherit the session location, and callers omit `cwd` when starting or continuing a run.
+
+### Tool-only host capability handshake
+
+No-inference tool hosts, such as the Connected Mac companion, load Pi extensions to expose local tools without running a main conversation, delegation, Overseer, or Intercom.
+
+- **Load-time handshake (`pi-subagents:host-capabilities`):** when the coding-agent extension loads, it emits a synchronous `pi-subagents:host-capabilities` event on `pi.events` with a `{ reply(value) }` callback. If any listener replies `{ toolHost: true }`, the extension returns immediately without registering delegation, Intercom, or Overseer hooks.
+- **Session-start fallback (`toolHost`):** hosts can also pass `toolHost: true` on the `session_start` event object. When set, the extension cancels warmup timers, closes completion watchers and standby workers, detaches live attachments, clears Overseer status and parent reviews, shuts down Intercom, and rejects `delegate` and `intercom` calls in tool-host mode.
+- **Agent directory (`agentDir`):** `session_start` events may also include a non-empty `agentDir` string. Agent-directory resolution and Overseer use it when `ctx.agentDir` is absent, ahead of `PI_CODING_AGENT_DIR` and the default `~/.pi/agent` directory.
