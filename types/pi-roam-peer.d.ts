@@ -57,6 +57,7 @@ declare module "@earendil-works/pi-roam/v1" {
   export function str(options?: { min?: number; pattern?: string }): Schema<string>;
   export function oneOf<const V extends string[]>(...values: V): Schema<V[number]>;
   export function checkValue(shape: Schema, value: unknown): string | undefined;
+  export function described<S>(schema: S, text: string): S;
   export function plugin<const P extends string>(
     name: P,
   ): {
@@ -134,6 +135,7 @@ declare module "@earendil-works/pi-roam/v1/worker" {
   export const hook: Worker["hook"];
   export const hookTask: Worker["hookTask"];
   export const LiveDoc: Worker["LiveDoc"];
+  export const AgentDoc: Worker["AgentDoc"];
   export const AssistantEntry: Worker["AssistantEntry"];
   export const ToolResultEntry: Worker["ToolResultEntry"];
   export const ToolTask: Worker["ToolTask"];

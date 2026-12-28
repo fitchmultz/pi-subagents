@@ -6,4 +6,4 @@ Delegations appear as native transcript cards. Select the child’s name or Open
 
 Run controls and Intercom messages appear in the activity steps. Overseer pauses show the reason for review, and child reports arrive as messages in the main conversation.
 
-Only the main conversation can delegate or manage runs. Children inherit the session location. Omit `cwd` when starting or continuing a run.
+Only the main conversation can delegate or manage runs. Children inherit the session location. Omit `cwd` on Official Roam 1.12.0; hosts with worker `moveLocation` accept absolute paths and paths relative to the parent's folder on the same machine (Roam workers do not expand `~`).

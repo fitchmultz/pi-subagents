@@ -1,13 +1,24 @@
 import type * as schema from "@earendil-works/pi-schema";
 import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
 
+type Described = { readonly description?: string };
 export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
-  bool: () => schema.Schema<boolean>;
-  int: (bounds?: { minimum: number }) => schema.Schema<number>;
-  str: (options?: { minLength?: number; pattern?: string }) => schema.Schema<string>;
-  lit: <const V extends string>(value: V) => schema.Schema<V>;
-  oneOf: <const V extends readonly string[]>(values: V) => schema.Schema<V[number]>;
+  bool: (options?: Described) => schema.Schema<boolean>;
+  int: (bounds?: { minimum?: number } & Described) => schema.Schema<number>;
+  str: (options?: { minLength?: number; pattern?: string } & Described) => schema.Schema<string>;
+  lit: <const V extends string>(value: V, options?: Described) => schema.Schema<V>;
+  oneOf: <const V extends readonly string[]>(
+    values: V,
+    options?: Described,
+  ) => schema.Schema<V[number]>;
   checkValue: (shape: schema.Schema, value: unknown) => string | undefined;
+};
+export type AgentToolFilter =
+  | readonly string[]
+  | { readonly remove?: readonly string[]; readonly add?: readonly string[] };
+export type AgentDocState = {
+  tools?: AgentToolFilter;
+  modelTools?: AgentToolFilter;
 };
 
 // Only the common 1.12 surface used by the engine. The host owns the opaque context,
@@ -70,14 +81,20 @@ export type InputNotice = { label: string; text: string } & (
       failure?: { readonly reason: string; readonly detail?: string };
     }
 );
-export type SubmissionDraft = InputFields & {
-  type: "input";
-  requestId: string;
-  whenBusy: "steer" | "followUp";
-  whenIdle?: "reject";
-  onAbort?: "keep" | "withdraw";
-  notify?: { taskId: number; key: string };
-};
+export type SubmissionDraft =
+  | (InputFields & {
+      type: "input";
+      requestId: string;
+      whenBusy: "steer" | "followUp";
+      whenIdle?: "reject";
+      onAbort?: "keep" | "withdraw";
+      notify?: { taskId: number; key: string };
+    })
+  | {
+      type: "continue";
+      requestId?: string;
+      notify?: { taskId: number; key: string };
+    };
 export interface ConversationHandle {
   readonly id: number;
   admit: (tx: Tx, input: SubmissionDraft) => Promise<number>;
@@ -92,6 +109,7 @@ export type Entry = {
     role: string;
     content: string | readonly { type: string; text?: string }[];
     isError?: boolean;
+    stopReason?: string;
   }[];
 };
 export type EntryToken = { readonly kind: string };
@@ -145,6 +163,7 @@ export interface HookApi extends Reader {
     cursor: Cursor | undefined,
     context: DurableContext,
   ) => Promise<Page>;
+  commit: <T>(change: (tx: Tx) => Promise<T>, context: DurableContext) => Promise<T>;
 }
 export interface Invocation extends Reader {
   readonly conversationId: number;
@@ -232,7 +251,13 @@ export type HookHandlers = {
   ) => Promise<{ kind: "tasks"; tasks: HookTask[] } | undefined>;
 };
 export type HookRegistration = { task: string; handlers: HookHandlers };
-export type PromptSection<Input = { conversationId: number; read: Reader }> = {
+export type PromptSection<
+  Input = {
+    conversationId: number;
+    read: Reader;
+    agent?: { readonly tools: readonly { readonly name: string }[] };
+  },
+> = {
   key: string;
   tag?: boolean;
   render: (input: Input, context: DurableContext) => Promise<string | undefined>;
@@ -285,6 +310,7 @@ export interface SubagentsDurablePrimitives {
   section: (key: string, render: PromptSection["render"], options: { tag: true }) => PromptSection;
   configure: (tx: Tx, id: number, change: AgentChange) => Promise<void>;
   readonly LiveDoc: Doc<{ run?: LiveRun }>;
+  readonly AgentDoc: Doc<AgentDocState>;
   readonly AssistantEntry: EntryToken;
   readonly ToolResultEntry: EntryToken;
   readonly GenerationTask: TaskToken;

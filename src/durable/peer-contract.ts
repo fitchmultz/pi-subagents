@@ -5,7 +5,11 @@ export const SUBAGENTS_PEER_PROTOCOL = "fitchmultz.subagents/v1";
 export function roamStringOptions({
   minLength,
   ...rest
-}: Parameters<SchemaPrimitives["str"]>[0] = {}): { min?: number; pattern?: string } {
+}: Parameters<SchemaPrimitives["str"]>[0] = {}): {
+  min?: number;
+  pattern?: string;
+  description?: string;
+} {
   return minLength === undefined ? rest : { ...rest, min: minLength };
 }
 function capabilities({ bool, lit, obj, oneOf, opt, str }: SchemaPrimitives) {
@@ -66,6 +70,19 @@ export type SubagentsCompositionPlan = {
   locationPolicy: NonNullable<SubagentsPeerCapabilities["locationPolicy"]>;
   externalTransport: boolean;
 };
+function normalizeCapabilities(value: unknown): unknown {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return value;
+  }
+  const toolNames: unknown = Reflect.get(value, "toolNames");
+  if (typeof toolNames !== "object" || toolNames === null || Array.isArray(toolNames)) {
+    return value;
+  }
+  const defined = Object.fromEntries(
+    Object.entries(toolNames).filter(([, name]) => name !== undefined),
+  );
+  return { ...value, toolNames: defined };
+}
 function assertCapabilities(
   value: unknown,
   schema: SchemaPrimitives,
@@ -79,16 +96,18 @@ export function validateSubagentsPeerCapabilities(
   value: unknown,
   schema: SchemaPrimitives,
 ): SubagentsPeerCapabilities {
-  assertCapabilities(value, schema);
-  const names = Object.values(value.toolNames ?? {});
+  const normalized = normalizeCapabilities(value);
+  assertCapabilities(normalized, schema);
+  const peer = normalized;
+  const names = Object.values(peer.toolNames ?? {});
   if (new Set(names).size !== names.length) {
     throw new TypeError("Duplicate tool names");
   }
-  if (value.host === "roam") {
-    if (value.locationPolicy === "agent-cwd") {
+  if (peer.host === "roam") {
+    if (peer.locationPolicy === "agent-cwd") {
       throw new TypeError("Roam locations require inheritance or a host adapter");
     }
-    const namespace = (value.namespace ?? roamNamespace).name;
+    const namespace = (peer.namespace ?? roamNamespace).name;
     if ([namespace, ...names].some((name) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))) {
       throw new TypeError("Roam namespace and tool names must be code-mode identifiers");
     }
@@ -102,7 +121,7 @@ export function validateSubagentsPeerCapabilities(
       );
     }
   }
-  return value;
+  return peer;
 }
 export function negotiateSubagentsComposition(
   input: SubagentsPeerCapabilities,
@@ -113,7 +132,7 @@ export function negotiateSubagentsComposition(
   const namespace = peer.namespace ?? (roam ? roamNamespace : undefined);
   const toolNames = {
     ...defaultNames(roam ? namespace?.name : undefined),
-    ...peer.toolNames,
+    ...Object.fromEntries(Object.entries(peer.toolNames ?? {})),
   };
   if (new Set(Object.values(toolNames)).size !== 3) {
     throw new TypeError("Duplicate tool names");

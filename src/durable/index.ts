@@ -21,7 +21,14 @@ const schema: SchemaPrimitives = {
   ...builders,
   checkValue(shape, value) {
     const result = builders.compile(shape).validate(value);
-    return result.ok ? undefined : (result.errors[0]?.message ?? "protocol mismatch");
+    if (result.ok) {
+      return;
+    }
+    return result.errors.length === 0
+      ? "protocol mismatch"
+      : result.errors
+          .map((error) => `${error.path === "" ? "/" : error.path}: ${error.message}`)
+          .join("; ");
   },
 };
 

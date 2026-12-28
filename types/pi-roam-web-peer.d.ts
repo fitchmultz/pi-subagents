@@ -7,6 +7,10 @@ declare module "react" {
   };
   export type ReactNode = ReactElement | string | number | null | undefined | readonly ReactNode[];
   export type ComponentType<P> = (props: P) => ReactElement | null;
+  export function useCallback<T extends (...args: never[]) => unknown>(
+    callback: T,
+    dependencies: readonly unknown[],
+  ): T;
 }
 
 declare module "react/jsx-runtime" {
@@ -57,6 +61,11 @@ declare module "@earendil-works/elanor-react" {
     Popup: Part;
   };
   export const Message: { Text: Part<{ showLessLabel: string; showMoreLabel: string }> };
+  export const Heading: Part<{ level?: number; size?: number; dir?: string }>;
+}
+
+declare module "@earendil-works/elanor-markdown/core" {
+  export const githubTags: unknown;
 }
 
 declare module "@earendil-works/elanor-markdown/react" {
@@ -65,7 +74,9 @@ declare module "@earendil-works/elanor-markdown/react" {
   export const Markdown: ComponentType<{
     text: string;
     breaks?: boolean;
-    components?: typeof imageLinks;
+    components?: Readonly<Record<string, unknown>>;
+    allowedTags?: unknown;
+    urlTransform?: (url: string, kind: "link" | "image", address: string | null) => string | null;
   }>;
 }
 
@@ -76,6 +87,7 @@ declare module "@earendil-works/pi-roam/v1/web" {
   export function SmartToyIcon(): ReactElement;
   export function OpenInFullIcon(): ReactElement;
   export function useMessages<M>(messages: Messages<M>): { t: Translator<M> };
+  export function useLinkHref(): (path: string) => string;
   export function useRegistry(
     registry: typeof SessionParts,
   ): readonly { slot: "side" | "header"; part: string }[] | undefined;
@@ -155,6 +167,7 @@ declare module "@earendil-works/pi-roam/v1/web/transcript" {
     describe?: (call: CardCall) => Label;
     running?: (call: CardCall) => Label;
     description?: (call: ToolCall) => MessageData | string | undefined;
+    failure?: (call: ToolCall) => MessageData | undefined;
     summary?: (count: number, place: "first" | "later") => { message: MessageData; count: number };
     input?: (call: ToolCall) => { code: string } | null;
     detail?: ComponentType<{ call: ToolCall }>;

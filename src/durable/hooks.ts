@@ -1,7 +1,7 @@
 import type { SubagentsCompositionPlan } from "./peer-contract.ts";
-import { assistantText, edits, isPrimaryActive, type Documents } from "./state.ts";
+import { assistantText, isPrimaryActive, mutatingTool, type Documents } from "./state.ts";
 import type { Tasks } from "./tasks.ts";
-import { mainOnly } from "./tools.ts";
+import { mainOnly } from "./tool-core.ts";
 import type {
   Cursor,
   DurableExtension,
@@ -52,6 +52,24 @@ async function evidence(
   return errors.reverse();
 }
 
+function assistantMessage(entry: Entry) {
+  return entry.model?.find((message) => message.role === "assistant");
+}
+function retryNoise(entry: Entry): boolean {
+  const message = assistantMessage(entry);
+  return (
+    message?.isError === true ||
+    message?.stopReason === "error" ||
+    message?.stopReason === "aborted"
+  );
+}
+function toolTurn(entry: Entry): boolean {
+  const message = assistantMessage(entry);
+  if (message === undefined || typeof message.content === "string") {
+    return false;
+  }
+  return message.content.some((block) => block.type === "toolCall");
+}
 async function reachedStreak(
   p: SubagentsDurablePrimitives,
   api: HookApi,
@@ -72,15 +90,24 @@ async function reachedStreak(
   for await (const entry of newestFirst(api, context, { minEntryId, maxEntryId: assistant - 1 })) {
     if (entry.kind === p.ToolResultEntry.kind) {
       turnFailed ||= failed(entry);
-    } else if (entry.kind === p.AssistantEntry.kind && turnFailed !== undefined) {
-      if (!turnFailed) {
+    } else if (entry.kind === p.AssistantEntry.kind) {
+      if (retryNoise(entry)) {
+        continue;
+      }
+      if (assistantMessage(entry) !== undefined && !toolTurn(entry)) {
+        // A completed answer ends the streak, even if an earlier failed turn predates it.
         return false;
       }
-      streak += 1;
-      if (streak === threshold) {
-        return true;
+      if (turnFailed !== undefined) {
+        if (!turnFailed) {
+          return false;
+        }
+        streak += 1;
+        if (streak === threshold) {
+          return true;
+        }
+        turnFailed = undefined;
       }
-      turnFailed = undefined;
     }
   }
   return false;
@@ -102,9 +129,7 @@ export function hooks(
       if (blocked.has(call.name)) {
         return { block: `${call.name} is for main conversations only` };
       }
-      const notes =
-        call.name === "notes" && (call.arguments.op === "write" || call.arguments.op === "append");
-      if (child.readOnly && (edits.has(call.name) || notes)) {
+      if (child.readOnly && mutatingTool(call.name, call.arguments.op)) {
         return { block: `${call.name} cannot edit in a read-only child` };
       }
       return;
@@ -154,6 +179,18 @@ export function hooks(
         return;
       }
       const { runId } = child;
+      const marked = await api.commit(async (tx) => {
+        const group = await tx.doc(docs.group, child.parentId);
+        const run = group.runs[runId];
+        if (run?.status !== "running") {
+          return false;
+        }
+        run.reviewing = true;
+        return true;
+      }, context);
+      if (!marked) {
+        return;
+      }
       const result = await review(
         {
           stage: "yield",
@@ -165,6 +202,13 @@ export function hooks(
         context,
       );
       if (result === undefined) {
+        await api.commit(async (tx) => {
+          const group = await tx.doc(docs.group, child.parentId);
+          const run = group.runs[runId];
+          if (run?.reviewing === true && run.status === "running") {
+            delete run.reviewing;
+          }
+        }, context);
         return;
       }
       return {
@@ -230,10 +274,29 @@ export function hooks(
   }
   const section = p.section(
     "fitchmultz_subagents",
-    async ({ conversationId, read }, context) => {
+    async ({ conversationId, read, agent }, context) => {
+      const offered = new Set(agent?.tools.map((tool) => tool.name) ?? []);
       const child = (await read.snapshot(docs.member, conversationId, context))?.child;
       if (child === undefined) {
-        return `Delegate with ${plan.toolNames.delegate}. Results arrive automatically. Use ${plan.toolNames.agentRuns} for follow-up and ${plan.toolNames.intercom} for peer messages.`;
+        const parts: string[] = [];
+        if (offered.has(plan.toolNames.delegate)) {
+          parts.push(`Delegate with ${plan.toolNames.delegate}. Results arrive automatically.`);
+        }
+        const hasRuns = offered.has(plan.toolNames.agentRuns);
+        const hasIntercom = offered.has(plan.toolNames.intercom);
+        if (hasRuns && hasIntercom) {
+          parts.push(
+            `Use ${plan.toolNames.agentRuns} for follow-up and ${plan.toolNames.intercom} for peer messages.`,
+          );
+        } else if (hasRuns) {
+          parts.push(`Use ${plan.toolNames.agentRuns} for follow-up.`);
+        } else if (hasIntercom) {
+          parts.push(`Use ${plan.toolNames.intercom} for peer messages.`);
+        }
+        return parts.length === 0 ? undefined : parts.join(" ");
+      }
+      if (!offered.has(plan.toolNames.intercom)) {
+        return;
       }
       return `You are ${child.name}, a ${child.readOnly ? "read-only " : ""}child. Report your result in your answer. Use ${plan.toolNames.intercom} for peer messages.`;
     },

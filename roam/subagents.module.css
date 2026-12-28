@@ -31,6 +31,11 @@
     position: absolute;
     inset: calc((var(--semantic-dimension-size-x-large) - 100%) / -2);
   }
+
+  .reportEntry button {
+    min-block-size: 24px;
+    min-inline-size: 24px;
+  }
 }
 
 .checkpoint {
@@ -76,7 +81,18 @@
   font: var(--semantic-typography-ui-secondary);
 }
 
+.truncation {
+  color: var(--semantic-color-text-secondary);
+  font: var(--semantic-typography-ui-tertiary);
+  margin-block-start: var(--semantic-dimension-space-gap-small);
+}
+
+.reportEntry {
+  min-inline-size: 0;
+}
+
 .reportBody {
+  tab-size: 2;
   --semantic-typography-code-primary: var(--semantic-typography-code-secondary);
   --semantic-typography-prose-primary-font-family: var(
     --semantic-typography-ui-primary-font-family
@@ -84,6 +100,17 @@
   --semantic-typography-prose-secondary-font-family: var(
     --semantic-typography-ui-secondary-font-family
   );
+}
+
+.reportBody table {
+  max-inline-size: 100%;
+  overflow-x: auto;
+}
+
+.reportBody th,
+.reportBody td {
+  overflow-wrap: anywhere;
+  white-space: normal;
 }
 
 .reportBody :not(pre) > code {

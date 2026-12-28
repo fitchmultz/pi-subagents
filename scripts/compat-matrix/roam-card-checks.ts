@@ -33,6 +33,7 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
     for (const [action, subject, verb, description] of [
       ["list", { count: 2 }, "Listed peers", "2 peers"],
       ["status", { status: "connected" }, "Checked connection", "Connected"],
+      ["status", { status: "local" }, "Checked connection", "Local"],
       ["claim", { status: "cleared" }, "Cleared activity", "Activity cleared"],
     ] as const) {
       assert.deepEqual(line(action, subject), [undefined, verb, description]);
@@ -98,7 +99,7 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
         render(nestedUncertainLabel.verb),
         callMethod(cards, "description", nestedUncertainSend),
       ],
-      ["Editor", "Messaging Editor", ""],
+      ["Editor", "Could not confirm message to Editor", ""],
     );
     const refusal = (output: string, reason?: string) =>
       callMethod(cards, "refusalReason", {
@@ -121,6 +122,54 @@ export async function checkIntercomWords(roamRoot: string, plugin: string): Prom
     assert.equal(refusal('{"accepted":false,"reason":false}'), undefined);
     const uncertain = line("send", { status: "uncertain", targetLabel: "Editor" }, true);
     assert.equal(uncertain[2], "Editor · Delivery uncertain");
+    const uncertainFailure = callMethod(cards, "failure", nestedUncertainSend);
+    assert.equal(render(uncertainFailure), "Delivery uncertain");
+    assert.equal(
+      render(callMethod(messages, "message", "managed", 1, "first")),
+      "Used subagent tools once",
+    );
+    assert.equal(
+      render(callMethod(messages, "message", "managed", 3, "later")),
+      "used subagent tools 3 times",
+    );
+    const continuedCall = {
+      name: roamTools.agentRuns,
+      args: { kind: "object", value: { action: "continue", runId: 1, prompt: "next" } },
+      status: "done",
+      subject: { action: "continue", label: "Editor", decision: "continued", status: "pending" },
+    };
+    const continuedLabel = assertRecord(
+      callMethod(cards, "words", continuedCall),
+      "Continued run label",
+    );
+    assert.equal(render(continuedLabel.verb), "Continued Editor");
+    assert.equal(render(callMethod(cards, "description", continuedCall)), "Editor · Continued");
+    for (const [call, verb, description] of [
+      [
+        {
+          name: roamTools.intercom,
+          args: { kind: "object", value: { action: "send", to: "Editor", message: "Hi" } },
+          status: "cancelled",
+          subject: { action: "send", targetLabel: "Editor", status: "sent" },
+        },
+        "Stopped messaging Editor",
+        "Stopped",
+      ],
+      [
+        {
+          name: roamTools.delegate,
+          args: { kind: "object", value: { task: "Audit" } },
+          status: "cancelled",
+          subject: { action: "delegate", status: "pending" },
+        },
+        "Cancelled",
+        "Stopped",
+      ],
+    ] as const) {
+      const label = assertRecord(callMethod(cards, "words", call), "Cancelled call label");
+      assert.equal(render(label.verb), verb);
+      assert.equal(render(callMethod(cards, "description", call)), description);
+    }
     const cutClaim = (text: string, status: "running" | "done", subject?: object) => {
       const label = assertRecord(
         callMethod(
