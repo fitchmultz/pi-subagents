@@ -19,10 +19,19 @@ import { isRecord, isUnknownArray, type UnknownRecord } from "../shared/unknown.
 import type { Launch } from "./contracts.ts";
 import { runDirectory, writeLiveSnapshot } from "./storage.ts";
 
+export type InputModality = "text" | "image" | "audio" | "video" | "document";
+
+const INPUT_MODALITIES: readonly InputModality[] = ["text", "image", "audio", "video", "document"];
+
+export type SessionUsageTotals = Usage & {
+  cacheWrite12h?: number;
+  inputTokensByModality?: Partial<Record<InputModality, number>>;
+};
+
 export interface SessionUsageRow {
   provider: string;
   model: string;
-  usage: Usage;
+  usage: SessionUsageTotals;
 }
 
 export interface SessionUsageSource {
@@ -59,12 +68,22 @@ const SUBAGENT_CONTRIBUTION_PREFIX = "subagent:";
 const snapshotUsageSchema = obj(
   {
     input: num({ minimum: 0 }),
+    inputTokensByModality: opt(
+      obj({
+        text: opt(num({ minimum: 0 })),
+        image: opt(num({ minimum: 0 })),
+        audio: opt(num({ minimum: 0 })),
+        video: opt(num({ minimum: 0 })),
+        document: opt(num({ minimum: 0 })),
+      }),
+    ),
     output: num({ minimum: 0 }),
     cacheRead: num({ minimum: 0 }),
     cacheWrite: num({ minimum: 0 }),
     totalTokens: num({ minimum: 0 }),
     reasoning: opt(num({ minimum: 0 })),
     cacheWrite1h: opt(num({ minimum: 0 })),
+    cacheWrite12h: opt(num({ minimum: 0 })),
     imageOutput: opt(num({ minimum: 0 })),
     cost: obj(
       {
@@ -141,7 +160,49 @@ function normalizeCost(raw: unknown): Usage["cost"] | undefined {
   };
 }
 
-export function normalizeUsage(raw: unknown): Usage | undefined {
+function normalizeInputTokensByModality(
+  raw: unknown,
+): Partial<Record<InputModality, number>> | undefined {
+  if (!isRecord(raw)) {
+    return undefined;
+  }
+  const result: Partial<Record<InputModality, number>> = {};
+  let hasAny = false;
+  for (const modality of INPUT_MODALITIES) {
+    if (!Object.hasOwn(raw, modality)) {
+      continue;
+    }
+    const count = finiteNonNegative(raw[modality]);
+    if (count !== undefined) {
+      result[modality] = count;
+      hasAny = true;
+    }
+  }
+  return hasAny ? result : undefined;
+}
+
+function addInputTokensByModality(
+  first: Partial<Record<InputModality, number>> | undefined,
+  second: Partial<Record<InputModality, number>> | undefined,
+): Partial<Record<InputModality, number>> | undefined {
+  if (first === undefined && second === undefined) {
+    return undefined;
+  }
+  const result: Partial<Record<InputModality, number>> = {};
+  let hasAny = false;
+  for (const modality of INPUT_MODALITIES) {
+    const a = first !== undefined && Object.hasOwn(first, modality) ? first[modality] : undefined;
+    const b =
+      second !== undefined && Object.hasOwn(second, modality) ? second[modality] : undefined;
+    if (a !== undefined || b !== undefined) {
+      result[modality] = (a ?? 0) + (b ?? 0);
+      hasAny = true;
+    }
+  }
+  return hasAny ? result : undefined;
+}
+
+export function normalizeUsage(raw: unknown): SessionUsageTotals | undefined {
   if (!isRecord(raw)) {
     return undefined;
   }
@@ -161,15 +222,19 @@ export function normalizeUsage(raw: unknown): Usage | undefined {
   ) {
     return undefined;
   }
+  const inputTokensByModality = normalizeInputTokensByModality(raw.inputTokensByModality);
   const cacheWrite1h = finiteNonNegative(raw.cacheWrite1h);
+  const cacheWrite12h = finiteNonNegative(raw.cacheWrite12h);
   const reasoning = finiteNonNegative(raw.reasoning);
   const imageOutput = finiteNonNegative(raw.imageOutput);
   return {
     input,
+    ...(inputTokensByModality === undefined ? {} : { inputTokensByModality }),
     output,
     cacheRead,
     cacheWrite,
     ...(cacheWrite1h === undefined ? {} : { cacheWrite1h }),
+    ...(cacheWrite12h === undefined ? {} : { cacheWrite12h }),
     ...(reasoning === undefined ? {} : { reasoning }),
     ...(imageOutput === undefined ? {} : { imageOutput }),
     totalTokens,
@@ -177,26 +242,39 @@ export function normalizeUsage(raw: unknown): Usage | undefined {
   };
 }
 
-function cloneUsage(usage: Usage): Usage {
-  return { ...usage, cost: { ...usage.cost } };
+function cloneUsage(usage: SessionUsageTotals): SessionUsageTotals {
+  return {
+    ...usage,
+    ...(usage.inputTokensByModality === undefined
+      ? {}
+      : { inputTokensByModality: { ...usage.inputTokensByModality } }),
+    cost: { ...usage.cost },
+  };
 }
 
 function addOptional(a: number | undefined, b: number | undefined): number | undefined {
   return a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
 }
 
-export function addUsage(first: Usage, second: Usage): Usage {
+function addUsage(first: SessionUsageTotals, second: SessionUsageTotals): SessionUsageTotals {
+  const inputTokensByModality = addInputTokensByModality(
+    first.inputTokensByModality,
+    second.inputTokensByModality,
+  );
   const cacheWrite1h = addOptional(first.cacheWrite1h, second.cacheWrite1h);
+  const cacheWrite12h = addOptional(first.cacheWrite12h, second.cacheWrite12h);
   const reasoning = addOptional(first.reasoning, second.reasoning);
   const imageOutput = addOptional(first.imageOutput, second.imageOutput);
   const totalFromProvider =
     first.cost.totalFromProvider === true && second.cost.totalFromProvider === true;
   return {
     input: first.input + second.input,
+    ...(inputTokensByModality === undefined ? {} : { inputTokensByModality }),
     output: first.output + second.output,
     cacheRead: first.cacheRead + second.cacheRead,
     cacheWrite: first.cacheWrite + second.cacheWrite,
     ...(cacheWrite1h === undefined ? {} : { cacheWrite1h }),
+    ...(cacheWrite12h === undefined ? {} : { cacheWrite12h }),
     ...(reasoning === undefined ? {} : { reasoning }),
     ...(imageOutput === undefined ? {} : { imageOutput }),
     totalTokens: first.totalTokens + second.totalTokens,
@@ -232,7 +310,7 @@ export function addRowToMap(map: Map<string, SessionUsageRow>, row: SessionUsage
   }
 }
 
-export function extractAttributedUsage(raw: UnknownRecord): SessionUsageRow | undefined {
+function extractAttributedUsage(raw: UnknownRecord): SessionUsageRow | undefined {
   const usage = normalizeUsage(raw.usage);
   if (usage === undefined) {
     return undefined;
@@ -395,17 +473,19 @@ function closeEnough(a: number, b: number): boolean {
   return Math.abs(a - b) <= 1e-12;
 }
 
-function sameTokens(a: Usage, b: Usage): boolean {
-  return (
-    a.input === b.input &&
-    a.output === b.output &&
-    a.cacheRead === b.cacheRead &&
-    a.cacheWrite === b.cacheWrite &&
-    a.totalTokens === b.totalTokens &&
-    (a.reasoning ?? 0) === (b.reasoning ?? 0) &&
-    (a.cacheWrite1h ?? 0) === (b.cacheWrite1h ?? 0) &&
-    (a.imageOutput ?? 0) === (b.imageOutput ?? 0)
-  );
+function sameTokens(a: SessionUsageTotals, b: SessionUsageTotals): boolean {
+  const pairs: readonly (readonly [number | undefined, number | undefined])[] = [
+    [a.input, b.input],
+    [a.output, b.output],
+    [a.cacheRead, b.cacheRead],
+    [a.cacheWrite, b.cacheWrite],
+    [a.totalTokens, b.totalTokens],
+    [a.reasoning, b.reasoning],
+    [a.cacheWrite1h, b.cacheWrite1h],
+    [a.cacheWrite12h, b.cacheWrite12h],
+    [a.imageOutput, b.imageOutput],
+  ];
+  return pairs.every(([first, second]) => (first ?? 0) === (second ?? 0));
 }
 
 function sameCosts(a: Usage["cost"], b: Usage["cost"]): boolean {
@@ -420,11 +500,11 @@ function sameCosts(a: Usage["cost"], b: Usage["cost"]): boolean {
 
 function parseLegacyContributions(
   raw: unknown,
-): { readonly id: string; readonly usage: Usage }[] | undefined {
+): { readonly id: string; readonly usage: SessionUsageTotals }[] | undefined {
   if (!isUnknownArray(raw) || raw.length === 0) {
     return undefined;
   }
-  const items: { readonly id: string; readonly usage: Usage }[] = [];
+  const items: { readonly id: string; readonly usage: SessionUsageTotals }[] = [];
   for (const item of raw) {
     if (!isRecord(item) || typeof item.id !== "string" || item.id.trim().length === 0) {
       return undefined;
@@ -439,9 +519,9 @@ function parseLegacyContributions(
 }
 
 function sumLegacyContributions(
-  contributions: readonly { readonly id: string; readonly usage: Usage }[],
-): Usage {
-  let total: Usage | undefined;
+  contributions: readonly { readonly id: string; readonly usage: SessionUsageTotals }[],
+): SessionUsageTotals {
+  let total: SessionUsageTotals | undefined;
   for (const { usage } of contributions) {
     total = total === undefined ? cloneUsage(usage) : addUsage(total, usage);
   }

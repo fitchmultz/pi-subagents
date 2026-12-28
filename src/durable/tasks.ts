@@ -14,6 +14,7 @@ import {
   type Placement,
   type Group,
   type Run,
+  type UsageTotals,
 } from "./state.ts";
 import type {
   Json,
@@ -33,7 +34,6 @@ import type {
   Tx,
 } from "./types.ts";
 
-type UsageTotals = { readonly costUsd: number; readonly totalTokens: number };
 type Report = {
   runId: number;
   conversationId: number;
@@ -112,9 +112,9 @@ function formatCompactUsageTokens(tokens: number): string {
   return `${rounded} ${rounded === 1 ? "token" : "tokens"}`;
 }
 
-function formatUsageTag(usage: UsageTotals | undefined): string {
+function formatUsageSummary(usage: UsageTotals | undefined): string | undefined {
   if (usage === undefined || (usage.costUsd <= 0 && usage.totalTokens <= 0)) {
-    return "";
+    return undefined;
   }
   const parts: string[] = [];
   if (Number.isFinite(usage.costUsd) && usage.costUsd > 0) {
@@ -126,7 +126,11 @@ function formatUsageTag(usage: UsageTotals | undefined): string {
   if (tokens.length > 0) {
     parts.push(tokens);
   }
-  return parts.length > 0 ? ` [${parts.join(", ")}]` : "";
+  return parts.length > 0 ? parts.join(", ") : undefined;
+}
+
+function formatUsageTag(summary: string | undefined): string {
+  return summary === undefined ? "" : ` [${summary}]`;
 }
 
 function settlement(record: Submission): Pick<Run, "status" | "answerEntryId" | "reason"> {
@@ -157,6 +161,36 @@ function pending(group: Group, runId: number): PendingMessage[] {
     keep,
   }));
 }
+export async function freezePredecessorUsage(
+  p: SubagentsDurablePrimitives,
+  tx: Tx,
+  predecessor: Run | undefined,
+  usageNow?: UsageTotals,
+): Promise<boolean> {
+  if (predecessor === undefined || predecessor.submissionId === undefined) {
+    return false;
+  }
+  const record = await tx.submission(predecessor.submissionId);
+  if (record === undefined) {
+    return false;
+  }
+  if (record.status === "queued" || record.status === "placed") {
+    predecessor.usageOverlapped = true;
+    return true;
+  }
+  if (predecessor.usageEnd === undefined) {
+    const end =
+      usageNow ??
+      (p.UsageDoc === undefined
+        ? undefined
+        : summarizeUsageState(await tx.doc(p.UsageDoc, predecessor.conversationId)));
+    if (end !== undefined) {
+      predecessor.usageEnd = end;
+    }
+  }
+  return false;
+}
+
 export async function startRun(
   reporter: Tasks["reporter"],
   tx: Tx,
@@ -258,7 +292,8 @@ export function tasks(
         preview = `${page.text}\n[Truncated: bytes 0-${page.endOffset - 1} of ${page.length}; continue with ${agentRuns} inspect runId=${run.runId} offset=${page.endOffset}]`;
       }
     }
-    const usageTag = formatUsageTag(usage);
+    const usageSummary = formatUsageSummary(usage);
+    const usageTag = formatUsageTag(usageSummary);
     const unsuccessful = status === "aborted" ? "stopped" : "failed";
     const outcome = status === "answered" ? "answered" : unsuccessful;
     const input = inputDraft?.({
@@ -268,6 +303,7 @@ export function tasks(
       outcome,
       text: `Subagent ${run.name} (runId ${run.runId}) ${status}${usageTag}${preview === undefined ? "" : `: ${preview}`}`,
       body,
+      ...(usageSummary === undefined ? {} : { usage: usageSummary }),
       ...(outcome === "failed" && record !== undefined
         ? {
             failure: {
@@ -521,6 +557,13 @@ export function tasks(
           if (run.status === "stopping") {
             return stopBeforeDispatch(tx, group, run, input, parent, state.checkpoint.before);
           }
+          const usageNow = await readUsage(tx, run.conversationId);
+          const overlapped = await freezePredecessorUsage(
+            p,
+            tx,
+            group.runs[String(run.predecessor)],
+            usageNow,
+          );
           const queue = group.pendingMessages[input.runId];
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
@@ -544,7 +587,7 @@ export function tasks(
               signals: [p.SubmissionSettled.key(key), stop.key("stop")],
             };
           }
-          const usageStart = await readUsage(tx, run.conversationId);
+          const usageStart = overlapped ? undefined : usageNow;
           const submissionId = await child.admit(tx, {
             type: "input",
             content: input.prompt,
@@ -655,10 +698,14 @@ export function tasks(
             result.answerEntryId === undefined
               ? result.reason
               : await answerText(p, tx, run.conversationId, result.answerEntryId);
-          const runUsage = subtractUsageTotals(
-            await readUsage(tx, run.conversationId),
-            state.checkpoint.usageStart,
-          );
+          let runUsage: UsageTotals | undefined;
+          if (run.usageOverlapped !== true) {
+            const usageEnd = run.usageEnd ?? (await readUsage(tx, run.conversationId));
+            if (usageEnd !== undefined && run.usageEnd === undefined) {
+              run.usageEnd = usageEnd;
+            }
+            runUsage = subtractUsageTotals(usageEnd, state.checkpoint.usageStart);
+          }
           await parent.admit(
             tx,
             notice(

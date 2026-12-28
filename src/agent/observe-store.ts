@@ -363,7 +363,9 @@ export class ObserverStore {
   }
 
   get needsRefresh(): boolean {
-    return this.pending.length > 0 || [...this.rows.values()].some((row) => row.live);
+    return (
+      this.trackUsage || this.pending.length > 0 || [...this.rows.values()].some((row) => row.live)
+    );
   }
 
   get hasPendingBatch(): boolean {
@@ -373,6 +375,9 @@ export class ObserverStore {
   recoverActivity(): void {
     if (!this.disposed) {
       this.refreshActivity();
+      if (this.trackUsage) {
+        this.refreshUsage();
+      }
     }
   }
 
@@ -507,11 +512,18 @@ export class ObserverStore {
   }
 
   setUsageTracking(enabled: boolean): void {
+    const changed = this.trackUsage !== enabled;
     this.trackUsage = enabled;
     if (!enabled) {
       this.usageGeneration += 1;
       this.usageRescan = false;
+      if (changed && !this.disposed) {
+        this.onUpdate();
+      }
       return;
+    }
+    if (changed && !this.disposed) {
+      this.onUpdate();
     }
     this.refreshUsage();
   }
@@ -694,6 +706,9 @@ export class ObserverStore {
             }
           }
           this.onActivity?.();
+          if (this.trackUsage) {
+            this.refreshUsage();
+          }
         },
       );
       this.peers.set(runId, { token: identity.token, client });

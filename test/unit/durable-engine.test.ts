@@ -2247,3 +2247,142 @@ nodeTest(
     );
   },
 );
+
+nodeTest(
+  "delayed Durable reporter freezes predecessor usageEnd before successor bills and passes usage to inputDraft",
+  async () => {
+    const reports: Record<string, unknown>[] = [];
+    const h = memory(
+      {
+        inputDraft: (notice) => {
+          if (notice.kind === "report") {
+            reports.push(notice);
+          }
+          return { content: notice.text };
+        },
+      },
+      { withUsageDoc: true },
+    );
+    const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
+    const child = numberValue(first.conversationId);
+    const reporter1 = numberValue(first.reporterId);
+    await h.step(reporter1);
+    const input1 = h.admissions.at(-1);
+    assert.ok(input1 !== undefined);
+
+    // Run 1 incurs $1.00 / 100K tokens and settles, BEFORE reporter 1 runs settled.
+    const usageState = h.doc(h.usageDoc, child);
+    usageState.models = {
+      "openai/gpt-6.3-astra": {
+        input: 80_000,
+        output: 20_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 100_000,
+        cost: { total: 1.0 },
+      },
+    };
+    h.settle(input1.id, "run 1 done");
+
+    // Continuation run 2 starts immediately, incurs $2.00 / 200K tokens (total $3.00 / 300K),
+    // and settles BEFORE reporter 1 ever runs!
+    const second = await h.runs("continue", 10, { prompt: "run 2" }, 20);
+    const reporter2 = numberValue(second.reporterId);
+    await h.step(reporter2);
+    const input2 = h.admissions.at(-1);
+    assert.ok(input2 !== undefined);
+    usageState.models = {
+      "openai/gpt-6.3-astra": {
+        input: 240_000,
+        output: 60_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 300_000,
+        cost: { total: 3.0 },
+      },
+    };
+    h.settle(input2.id, "run 2 done");
+
+    // Now reporter 1 wakes up late — it MUST report $1.00 (not $3.00), and reporter 2 reports $2.00!
+    await h.step(reporter1);
+    await h.step(reporter2);
+
+    assert.equal(reports.length, 2);
+    const [firstReport, secondReport] = reports;
+    assert.ok(firstReport !== undefined && secondReport !== undefined);
+    assert.equal(firstReport.usage, "$1.00, 100.0K tokens");
+    assert.match(String(firstReport.text), /runId 10\) answered \[\$1\.00, 100\.0K tokens\]/);
+    assert.equal(secondReport.usage, "$2.00, 200.0K tokens");
+    assert.match(String(secondReport.text), /runId 20\) answered \[\$2\.00, 200\.0K tokens\]/);
+  },
+);
+
+nodeTest(
+  "overlapped follow-up dispatched while predecessor is still placed omits usage on both runs instead of reporting combined spend",
+  async () => {
+    const reports: Record<string, unknown>[] = [];
+    const h = memory(
+      {
+        inputDraft: (notice) => {
+          if (notice.kind === "report") {
+            reports.push(notice);
+          }
+          return { content: notice.text };
+        },
+      },
+      { withUsageDoc: true },
+    );
+    const first = await h.call("delegate", { task: "run 1", name: "worker" }, 10);
+    const child = numberValue(first.conversationId);
+    const reporter1 = numberValue(first.reporterId);
+    await h.step(reporter1);
+    const input1 = h.admissions.at(-1);
+    assert.ok(input1 !== undefined);
+
+    // Simulate a follow-up continuation dispatched while submission 1 is still "placed"
+    // (LiveDoc cleared before submission 1 transitions out of "placed").
+    delete h.doc(h.live, child).run;
+    const second = await h.runs("continue", 10, { prompt: "run 2" }, 20);
+    const reporter2 = numberValue(second.reporterId);
+    await h.step(reporter2);
+    const input2 = h.admissions.at(-1);
+    assert.ok(input2 !== undefined);
+
+    // Now run 1 finishes ($1) and run 2 finishes ($2 -> total $3).
+    const usageState = h.doc(h.usageDoc, child);
+    usageState.models = {
+      "openai/gpt-6.3-astra": {
+        input: 80_000,
+        output: 20_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 100_000,
+        cost: { total: 1.0 },
+      },
+    };
+    h.settle(input1.id, "run 1 done");
+    usageState.models = {
+      "openai/gpt-6.3-astra": {
+        input: 240_000,
+        output: 60_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 300_000,
+        cost: { total: 3.0 },
+      },
+    };
+    h.settle(input2.id, "run 2 done");
+
+    await h.step(reporter1);
+    await h.step(reporter2);
+
+    assert.equal(reports.length, 2);
+    const [firstReport, secondReport] = reports;
+    assert.ok(firstReport !== undefined && secondReport !== undefined);
+    // Neither notice lies by claiming combined $3 spend or run 1's unbilled remainder.
+    assert.equal(firstReport.usage, undefined);
+    assert.equal(firstReport.text, "Subagent worker (runId 10) answered: run 1 done");
+    assert.equal(secondReport.usage, undefined);
+    assert.equal(secondReport.text, "Subagent worker (runId 20) answered: run 2 done");
+  },
+);

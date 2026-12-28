@@ -44,6 +44,7 @@ export function agentSettings(member: Member, settings: Settings): AgentChange {
     ...(settings.thinking === undefined ? {} : { thinkingLevel: settings.thinking }),
   };
 }
+export type UsageTotals = { readonly costUsd: number; readonly totalTokens: number };
 export type Fence = { checkpointId: number; runId: number; key: string };
 export type Run = {
   runId: number;
@@ -63,6 +64,8 @@ export type Run = {
   drainingBefore?: true;
   checkpoint?: Fence;
   lastErrorCheckpointEntryId?: number;
+  usageEnd?: UsageTotals;
+  usageOverlapped?: true;
 };
 export type Member = {
   parentId: number;

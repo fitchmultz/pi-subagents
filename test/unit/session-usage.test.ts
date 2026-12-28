@@ -8,6 +8,7 @@ import type { JsonObject, Usage } from "@earendil-works/pi-ai";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import agents from "../../src/agent/index.ts";
+import { prepareLaunch } from "../../src/agent/launch.ts";
 import { buildTopBar } from "../../src/agent/observe-chrome.ts";
 import { Input } from "../../src/agent/observe-layout.ts";
 import type { ObserverTheme } from "../../src/agent/observe-model.ts";
@@ -97,7 +98,7 @@ function writeJournal(file: string, items: readonly object[]): void {
 
 function assistantEntry(
   id: string,
-  usage: Usage,
+  usage: Usage | (Usage & Record<string, unknown>),
   options: {
     readonly provider?: string;
     readonly model?: string;
@@ -1084,5 +1085,263 @@ nodeTest(
     assert.equal(thirdSource.note, "2 runs, 1 unreadable");
     // Healthy sibling's spend is still preserved.
     assert.ok(Math.abs((thirdSource.rows[0]?.usage.cost.total ?? 0) - 0.5) < 1e-9);
+  },
+);
+
+nodeTest(
+  "preserves billed prefix before torn/corrupt lines (both unterminated and newline-terminated) and marks partial",
+  async (t) => {
+    const base = makeTempDir(t, "session-usage-damaged-prefix-");
+    const owner = "owner-damaged";
+
+    // 1. Settled journal with $0.50 valid entry followed by an unterminated truncated line.
+    const truncDir = runDirectory(base, "run-trunc-tail");
+    const truncJournal = path.join(truncDir, "child.jsonl");
+    fs.mkdirSync(truncDir, { recursive: true });
+    fs.writeFileSync(
+      truncJournal,
+      `${JSON.stringify({ type: "session", version: 3, id: "child-trunc-tail" })}\n` +
+        `${JSON.stringify(assistantEntry("t1", makeUsage({ cost: { total: 0.5 } })))}\n` +
+        '{"type":"message","id":"torn',
+    );
+
+    // 2. Settled journal with $0.40 valid entry followed by a corrupt newline-terminated line.
+    const corruptLineDir = runDirectory(base, "run-corrupt-line");
+    fs.mkdirSync(corruptLineDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(corruptLineDir, "child.jsonl"),
+      `${JSON.stringify({ type: "session", version: 3, id: "child-corrupt-line" })}\n` +
+        `${JSON.stringify(assistantEntry("c1", makeUsage({ cost: { total: 0.4 } })))}\n` +
+        "{corrupt-json-line\n",
+    );
+
+    const first = await collectSubagentSessionUsage({ base, owner });
+    const [source] = first.sources;
+    assert.ok(source !== undefined);
+    assert.equal(source.partial, true);
+    assert.equal(source.note, "2 runs, 2 unreadable");
+    // Both valid billed prefixes ($0.50 + $0.40 = $0.90) are preserved!
+    assert.ok(Math.abs((source.rows[0]?.usage.cost.total ?? 0) - 0.9) < 1e-9);
+
+    // Cached repeat scan still reports partial: true and $0.90!
+    const repeat = await collectSubagentSessionUsage({ base, owner });
+    const [repeatSource] = repeat.sources;
+    assert.ok(repeatSource !== undefined);
+    assert.equal(repeatSource.partial, true);
+    assert.ok(Math.abs((repeatSource.rows[0]?.usage.cost.total ?? 0) - 0.9) < 1e-9);
+  },
+);
+
+nodeTest(
+  "active-only runs set partial: true, duplicate journals include later appends, in-memory parent forks exclude inherited spend, and adopted conversations + extended usage counters are preserved",
+  async (t) => {
+    const base = makeTempDir(t, "session-usage-edge-cases-");
+
+    // A. Active-only run (zero unreadable journals) sets partial: true.
+    const activeBase = path.join(base, "active-only");
+    const activeDir = runDirectory(activeBase, "run-live");
+    fs.mkdirSync(path.join(activeDir, "actor.lock"), { recursive: true });
+    write(path.join(activeDir, "actor.lock", "process.json"), {
+      ...ownIdentity(),
+      token: "tok-live-only",
+    });
+    writeJournal(path.join(activeDir, "child.jsonl"), [
+      { type: "session", version: 3, id: "child-live-only" },
+      assistantEntry("l1", makeUsage({ cost: { total: 0.25 } })),
+    ]);
+    const activeRes = await collectSubagentSessionUsage({
+      base: activeBase,
+      owner: "owner-active-only",
+    });
+    const [activeSource] = activeRes.sources;
+    assert.ok(activeSource !== undefined);
+    assert.equal(activeSource.activeRuns, 1);
+    assert.equal(activeSource.partial, true);
+    assert.equal(activeSource.note, "1 run, 1 active");
+
+    // B. Duplicate childSessionId files include newly appended entries on subsequent scans.
+    const dupBase = path.join(base, "dup-append");
+    const dupFileA = path.join(runDirectory(dupBase, "dup-a"), "a.jsonl");
+    const dupFileB = path.join(runDirectory(dupBase, "dup-b"), "b.jsonl");
+    writeJournal(dupFileA, [
+      { type: "session", version: 3, id: "dup-sess" },
+      assistantEntry("d1", makeUsage({ cost: { total: 0.3 } })),
+    ]);
+    writeJournal(dupFileB, [
+      { type: "session", version: 3, id: "dup-sess" },
+      assistantEntry("d1", makeUsage({ cost: { total: 0.3 } })),
+    ]);
+    const dupFirst = await collectSubagentSessionUsage({ base: dupBase, owner: "owner-dup" });
+    assert.ok(Math.abs((dupFirst.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 0.3) < 1e-9);
+    fs.appendFileSync(
+      dupFileB,
+      `${JSON.stringify(assistantEntry("d2", makeUsage({ cost: { total: 0.4 } })))}\n`,
+    );
+    const dupSecond = await collectSubagentSessionUsage({ base: dupBase, owner: "owner-dup" });
+    assert.ok(Math.abs((dupSecond.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 0.7) < 1e-9);
+
+    // C. Real in-memory parent fork via prepareLaunch() (header omits parentSession) excludes inherited spend.
+    const memAgentDir = makeTempDir(t, "session-usage-mem-agent-");
+    const memCwd = makeTempDir(t, "session-usage-mem-cwd-");
+    const memParent = SessionManager.inMemory(memCwd);
+    const memFixture = await createNativeSessionFixture({
+      cwd: memCwd,
+      agentDir: memAgentDir,
+      sessionManager: memParent,
+    });
+    t.after(() => memFixture.dispose());
+    memParent.appendMessage({
+      role: "assistant",
+      content: [{ type: "text", text: "parent turn" }],
+      api: "openai-responses",
+      provider: "openai",
+      model: "gpt-6.3-astra",
+      usage: makeUsage({ cost: { total: 5.0 } }),
+      stopReason: "stop",
+      timestamp: Date.now(),
+    });
+    const memOwner = memParent.getSessionId();
+    const memBase = ownerDirectory(memAgentDir, memOwner);
+    fs.mkdirSync(memBase, { recursive: true });
+    const launched = await prepareLaunch({
+      input: { prompt: "child task", context: "fork" },
+      context: memFixture.context,
+      base: memBase,
+      owner: memOwner,
+      agentDir: memAgentDir,
+      executionCwd: memCwd,
+      thinking: "off",
+      signal: undefined,
+    });
+    // Confirm launch.ts truly omitted parentSession in the written header for an in-memory parent.
+    const rawFirstLine = fs.readFileSync(launched.sessionFile, "utf8").split("\n")[0] ?? "";
+    const parsedHeader = record(JSON.parse(rawFirstLine));
+    assert.equal(parsedHeader.parentSession, undefined);
+    // Append the child's own $0.50 turn to the real forked journal.
+    fs.appendFileSync(
+      launched.sessionFile,
+      `${JSON.stringify(assistantEntry("child-new-1", makeUsage({ cost: { total: 0.5 } })))}\n`,
+    );
+    const memRes = await collectSubagentSessionUsage({
+      base: memBase,
+      owner: memOwner,
+      sessionManager: memParent,
+    });
+    assert.ok(Math.abs((memRes.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 0.5) < 1e-9);
+
+    // D. Adopted legacy conversation (verified via legacy-<pred>.json) is counted; unverified external path is ignored.
+    const adoptBase = path.join(base, "adopted");
+    const adoptOwner = "owner-adopt";
+    const externalDir = path.join(base, "external-journals");
+    fs.mkdirSync(externalDir, { recursive: true });
+    const verifiedExternal = path.join(externalDir, "verified.jsonl");
+    const unverifiedExternal = path.join(externalDir, "unverified.jsonl");
+    writeJournal(verifiedExternal, [
+      { type: "session", version: 3, id: "adopted-sess" },
+      assistantEntry("ad1", {
+        ...makeUsage({ cost: { total: 0.65 } }),
+        cacheWrite12h: 120,
+        inputTokensByModality: { text: 100, image: 40 },
+      }),
+      assistantEntry("ad2", {
+        ...makeUsage({ cost: { total: 0.35 } }),
+        cacheWrite12h: 80,
+        inputTokensByModality: JSON.parse('{"text":50,"audio":10,"__proto__":999,"bogus":123}'),
+      }),
+    ]);
+    writeJournal(unverifiedExternal, [
+      { type: "session", version: 3, id: "unverified-sess" },
+      assistantEntry("unv1", makeUsage({ cost: { total: 99.0 } })),
+    ]);
+    const adoptedDir = runDirectory(adoptBase, "run-adopted");
+    write(path.join(adoptedDir, "launch.json"), {
+      ...usageLaunch(verifiedExternal),
+      id: "run-adopted",
+      rootId: "run-adopted",
+      owner: adoptOwner,
+      predecessor: "old-predecessor",
+      sessionId: "adopted-sess",
+    });
+    write(path.join(adoptBase, "legacy-old-predecessor.json"), { id: "run-adopted" });
+    const unverifiedDir = runDirectory(adoptBase, "run-unverified");
+    write(path.join(unverifiedDir, "launch.json"), {
+      ...usageLaunch(unverifiedExternal),
+      id: "run-unverified",
+      rootId: "run-unverified",
+      owner: adoptOwner,
+      predecessor: "missing-link",
+      sessionId: "unverified-sess",
+    });
+    const adoptRes = await collectSubagentSessionUsage({ base: adoptBase, owner: adoptOwner });
+    const [adoptRow] = adoptRes.sources[0]?.rows ?? [];
+    assert.ok(adoptRow !== undefined);
+    assert.ok(Math.abs(adoptRow.usage.cost.total - 1.0) < 1e-9);
+    assert.equal(adoptRow.usage.cacheWrite12h, 200);
+    assert.deepEqual(adoptRow.usage.inputTokensByModality, { text: 150, image: 40, audio: 10 });
+  },
+);
+
+nodeTest(
+  "open /agents ObserverStore refreshes spend when a settled child wakes via Intercom",
+  async (t) => {
+    const base = makeTempDir(t, "session-usage-open-wake-");
+    const owner = "owner-open-wake";
+    const childDir = runDirectory(base, "run-settled-wake");
+    const childJournal = path.join(childDir, "child.jsonl");
+    writeJournal(childJournal, [
+      { type: "session", version: 3, id: "child-settled-wake" },
+      assistantEntry("sw1", makeUsage({ totalTokens: 100_000, cost: { total: 1.0 } })),
+    ]);
+    write(path.join(childDir, "launch.json"), {
+      ...usageLaunch(childJournal),
+      id: "run-settled-wake",
+      rootId: "run-settled-wake",
+      owner,
+      sessionId: "child-settled-wake",
+    });
+    write(path.join(childDir, "result.json"), {
+      id: "run-settled-wake",
+      owner,
+      status: "completed",
+      endedAt: Date.now(),
+    });
+
+    let waitTarget = "$1.00";
+    let notifyMatch: (() => void) | undefined;
+    const waitForUsage = (expected: string) =>
+      new Promise<void>((resolve) => {
+        waitTarget = expected;
+        notifyMatch = resolve;
+      });
+    const store = new ObserverStore({
+      owner,
+      base,
+      onUpdate: () => {
+        if (store.usageSummary().startsWith(waitTarget)) {
+          notifyMatch?.();
+        }
+      },
+    });
+    t.after(() => store.dispose());
+
+    const firstReady = waitForUsage("$1.00");
+    store.setUsageTracking(true);
+    await store.scanNow("invalidate");
+    assert.equal(store.needsRefresh, true);
+    await firstReady;
+    assert.equal(store.usageSummary(), "$1.00 · 100.0K tok");
+
+    // Settled child wakes via Intercom and writes a new turn while /agents stays open.
+    const secondReady = waitForUsage("$2.50");
+    fs.appendFileSync(
+      childJournal,
+      `${JSON.stringify(assistantEntry("sw2", makeUsage({ totalTokens: 150_000, cost: { total: 1.5 } })))}\n`,
+    );
+    store.recoverActivity();
+    await secondReady;
+    assert.equal(store.usageSummary(), "$2.50 · 250.0K tok");
+
+    store.setUsageTracking(false);
+    assert.equal(store.needsRefresh, false);
   },
 );

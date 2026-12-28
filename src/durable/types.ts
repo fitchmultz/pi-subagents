@@ -69,6 +69,7 @@ export type InputNotice = { label: string; text: string } & (
       conversation: string;
       outcome: "answered" | "failed" | "stopped";
       body: string;
+      usage?: string;
       failure?: { readonly reason: string; readonly detail?: string };
     }
 );

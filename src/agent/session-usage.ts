@@ -5,8 +5,8 @@ import { readJsonProjection, scanJournal } from "../shared/journal-frames.ts";
 import type { Projection } from "../shared/json-projection.ts";
 import { journalStamp, nativeAppend, type JournalStat } from "../shared/native-journal.ts";
 import type { UnknownRecord } from "../shared/unknown.ts";
-import { processSchema } from "./contracts.ts";
-import { observeAlive, published, type ActorIdentity } from "./process.ts";
+import { processSchema, successorSchema } from "./contracts.ts";
+import { published, type ActorIdentity } from "./process.ts";
 import {
   addRowToMap,
   CONVERSATION_USAGE_FILE,
@@ -21,7 +21,7 @@ import {
   type SessionUsageRow,
   type SessionUsageSource,
 } from "./session-usage-records.ts";
-import { missing, read, runDirectories } from "./storage.ts";
+import { missing, read, runDirectories, safeId } from "./storage.ts";
 
 export {
   buildConversationUsageSnapshot,
@@ -31,7 +31,6 @@ export {
   type ConversationUsageSnapshot,
   type SessionUsageRow,
   type SessionUsageSource,
-  type UsagePrefixView,
 } from "./session-usage-records.ts";
 
 export interface SessionUsageResult {
@@ -87,6 +86,18 @@ const forkLaunchProjection: Projection = (keys) =>
 const rootIdProjection: Projection = (keys) =>
   keys.length === 0 || (keys.length === 1 && keys[0] === "rootId");
 
+const adoptedLaunchFields = new Set([
+  "id",
+  "rootId",
+  "owner",
+  "predecessor",
+  "sessionFile",
+  "sessionId",
+]);
+
+const adoptedLaunchProjection: Projection = (keys) =>
+  keys.length === 0 || (keys.length === 1 && adoptedLaunchFields.has(String(keys[0])));
+
 function headerStub(version: number | undefined): UnknownRecord {
   return version === undefined ? { type: "session" } : { type: "session", version };
 }
@@ -103,8 +114,10 @@ interface CachedChildJournal {
   stat: JournalStat;
   stamp: string;
   end: number;
+  damaged: boolean;
   header: UnknownRecord;
   childSessionId: string;
+  firstEntryId: string | undefined;
   fork: boolean;
   forkParentEntryId: string | null | undefined;
   hadParentIds: boolean;
@@ -117,6 +130,7 @@ interface CachedChildJournal {
 interface OwnerCache {
   readonly journals: Map<string, CachedChildJournal>;
   readonly rootIds: Map<string, string>;
+  readonly adoptedJournals: Map<string, string | null>;
 }
 
 const ownerCaches = new Map<string, OwnerCache>();
@@ -128,7 +142,11 @@ function getOwnerCache(base: string): OwnerCache {
     ownerCaches.set(base, existing);
     return existing;
   }
-  const created: OwnerCache = { journals: new Map(), rootIds: new Map() };
+  const created: OwnerCache = {
+    journals: new Map(),
+    rootIds: new Map(),
+    adoptedJournals: new Map(),
+  };
   ownerCaches.set(base, created);
   if (ownerCaches.size > MAX_CACHED_OWNERS) {
     const oldest = ownerCaches.keys().next().value;
@@ -168,6 +186,52 @@ function resolveCachedRootId(dir: string, ownerCache: OwnerCache): string | unde
     // Missing or unreadable continuation launch falls back to the current directory.
   }
   return undefined;
+}
+
+function isAdoptedLaunchMetadata(
+  data: UnknownRecord,
+  id: string,
+  owner: string,
+): data is UnknownRecord & { predecessor: string; sessionFile: string } {
+  if (data.id !== id || data.rootId !== id || data.owner !== owner) {
+    return false;
+  }
+  return (
+    typeof data.predecessor === "string" &&
+    data.predecessor.length > 0 &&
+    typeof data.sessionFile === "string" &&
+    path.isAbsolute(data.sessionFile) &&
+    path.extname(data.sessionFile) === ".jsonl" &&
+    typeof data.sessionId === "string" &&
+    data.sessionId.length > 0
+  );
+}
+
+function resolveAdoptedJournal(
+  base: string,
+  id: string,
+  dir: string,
+  owner: string,
+  ownerCache: OwnerCache,
+): string | undefined {
+  const cached = ownerCache.adoptedJournals.get(dir);
+  if (cached !== undefined) {
+    return cached ?? undefined;
+  }
+  let resolved: string | null = null;
+  try {
+    const data = readJsonProjection(path.join(dir, "launch.json"), adoptedLaunchProjection);
+    if (
+      isAdoptedLaunchMetadata(data, id, owner) &&
+      read(path.join(base, `legacy-${safeId(data.predecessor)}.json`), successorSchema)?.id === id
+    ) {
+      resolved = data.sessionFile;
+    }
+  } catch {
+    // Missing or unreadable launch.json is not an adopted conversation.
+  }
+  ownerCache.adoptedJournals.set(dir, resolved);
+  return resolved ?? undefined;
 }
 
 function parseSnapshotStat(snap: ConversationUsageSnapshot): JournalStat | undefined {
@@ -228,8 +292,10 @@ function readConversationSnapshot(
     stat: snapStat,
     stamp: journalStamp(snapStat),
     end: snap.end,
+    damaged: false,
     header: snapHeader,
     childSessionId: snap.sessionId,
+    firstEntryId: snap.excludedIds[0] ?? snap.entryIds[0],
     fork: snap.fork,
     forkParentEntryId: snap.forkParentEntryId,
     hadParentIds: parent.parentEntryIds.size > 0,
@@ -265,6 +331,33 @@ function appendRecordToCached(
   }
 }
 
+function scanRangeWithPartialRecovery(
+  fd: number,
+  start: number,
+  end: number,
+  requireNewline: boolean,
+  onRecord: (value: UnknownRecord) => void,
+): { readonly end: number; readonly damaged: boolean } {
+  let lastValidEnd = start;
+  try {
+    const nextEnd = scanJournal(
+      fd,
+      sessionUsageProjection,
+      ({ value, end: recordEnd }) => {
+        lastValidEnd = recordEnd;
+        onRecord(value);
+      },
+      { policy: "live", requireNewline, start, end },
+    );
+    return { end: nextEnd, damaged: false };
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) {
+      throw error;
+    }
+    return { end: lastValidEnd, damaged: true };
+  }
+}
+
 function scanTailIntoCached(
   fd: number,
   before: fs.BigIntStats,
@@ -274,15 +367,16 @@ function scanTailIntoCached(
   requireNewline: boolean,
 ): CachedChildJournal {
   const newRecords: { readonly id: string; readonly value: UnknownRecord }[] = [];
-  const nextEnd = scanJournal(
+  const scanned = scanRangeWithPartialRecovery(
     fd,
-    sessionUsageProjection,
-    ({ value }) => {
+    cached.end,
+    Number(before.size),
+    requireNewline,
+    (value) => {
       if (typeof value.id === "string" && typeof value.type === "string") {
         newRecords.push({ id: value.id, value });
       }
     },
-    { policy: "live", requireNewline, start: cached.end, end: Number(before.size) },
   );
   if (!isStableOrAppendedRead(before, fs.fstatSync(fd, { bigint: true }), cached.header)) {
     throw new Error("Child journal was replaced or truncated while reading.");
@@ -290,9 +384,13 @@ function scanTailIntoCached(
   for (const record of newRecords) {
     appendRecordToCached(cached, record.id, record.value, parent, trackEntries);
   }
+  if (cached.firstEntryId === undefined && newRecords[0] !== undefined) {
+    cached.firstEntryId = newRecords[0].id;
+  }
   cached.stat = before;
   cached.stamp = journalStamp(before);
-  cached.end = nextEnd;
+  cached.end = scanned.end;
+  cached.damaged = scanned.damaged;
   return cached;
 }
 
@@ -321,6 +419,28 @@ function resolveForkStart(
   return { startIndex: 0, excludedIds: new Set(), resolvedCutoff: undefined };
 }
 
+function validateSessionHeader(
+  header: UnknownRecord | undefined,
+  damaged: boolean,
+):
+  | { readonly id: string; readonly version: number | undefined; readonly isParentFork: boolean }
+  | undefined {
+  if (header === undefined) {
+    if (damaged) {
+      throw new Error("Child journal has invalid session header.");
+    }
+    return undefined;
+  }
+  if (header.type !== "session" || typeof header.id !== "string" || header.id.length === 0) {
+    throw new Error("Child journal has invalid session header.");
+  }
+  return {
+    id: header.id,
+    version: validHeaderVersion(header.version),
+    isParentFork: typeof header.parentSession === "string",
+  };
+}
+
 function scanJournalFromStart(
   fd: number,
   before: fs.BigIntStats,
@@ -334,10 +454,12 @@ function scanJournalFromStart(
   }
   let header: UnknownRecord | undefined;
   const rawRecords: { readonly id: string; readonly value: UnknownRecord }[] = [];
-  const nextEnd = scanJournal(
+  const scanned = scanRangeWithPartialRecovery(
     fd,
-    sessionUsageProjection,
-    ({ value }) => {
+    0,
+    Number(before.size),
+    requireNewline,
+    (value) => {
       if (header === undefined) {
         header = value;
         return;
@@ -346,28 +468,30 @@ function scanJournalFromStart(
         rawRecords.push({ id: value.id, value });
       }
     },
-    { policy: "live", requireNewline, start: 0, end: Number(before.size) },
   );
-  if (header === undefined) {
+  const parsedHeader = validateSessionHeader(header, scanned.damaged);
+  if (parsedHeader === undefined) {
     return undefined;
   }
-  if (header.type !== "session" || typeof header.id !== "string" || header.id.length === 0) {
-    throw new Error("Child journal has invalid session header.");
-  }
-  const normalizedHeader = headerStub(validHeaderVersion(header.version));
+  const normalizedHeader = headerStub(parsedHeader.version);
   if (!isStableOrAppendedRead(before, fs.fstatSync(fd, { bigint: true }), normalizedHeader)) {
     throw new Error("Child journal was replaced or truncated while reading.");
   }
-  const childSessionId = header.id;
-  const isFork = typeof header.parentSession === "string";
+  const childSessionId = parsedHeader.id;
+  const firstEntryId = rawRecords[0]?.id;
+  const isFork =
+    parsedHeader.isParentFork ||
+    (firstEntryId !== undefined && parent.parentEntryIds.has(firstEntryId));
   const fork = resolveForkStart(rawRecords, isFork, isFork ? readForkCutoff(rootDir) : undefined);
   const trackEntries = forceEntries || parent.chargedSessions.has(childSessionId);
   const cached: CachedChildJournal = {
     stat: before,
     stamp: journalStamp(before),
-    end: nextEnd,
+    end: scanned.end,
+    damaged: scanned.damaged,
     header: normalizedHeader,
     childSessionId,
+    firstEntryId,
     fork: isFork,
     forkParentEntryId: fork.resolvedCutoff,
     hadParentIds: parent.parentEntryIds.size > 0,
@@ -397,16 +521,16 @@ function canReuseCached(
   ) {
     return "rebuild";
   }
-  if (
-    cached.fork &&
-    cached.forkParentEntryId === undefined &&
-    !cached.hadParentIds &&
-    parent.parentEntryIds.size > 0
-  ) {
-    return "rebuild";
+  if (!cached.hadParentIds && parent.parentEntryIds.size > 0) {
+    const needsForkRebuild =
+      (cached.fork && cached.forkParentEntryId === undefined) ||
+      (cached.firstEntryId !== undefined && parent.parentEntryIds.has(cached.firstEntryId));
+    if (needsForkRebuild) {
+      return "rebuild";
+    }
   }
   if (cached.stamp === journalStamp(stat)) {
-    return cached.end === Number(stat.size) ? "exact" : "append";
+    return cached.end === Number(stat.size) || cached.damaged ? "exact" : "append";
   }
   return nativeAppend(cached.stat, stat, cached.header) && Number(stat.size) >= cached.end
     ? "append"
@@ -451,7 +575,9 @@ function projectChildJournal(
             before,
             cached,
             parent,
-            forceEntries || parent.chargedSessions.has(cached.childSessionId),
+            forceEntries ||
+              cached.entries !== undefined ||
+              parent.chargedSessions.has(cached.childSessionId),
             requireNewline,
           );
         }
@@ -577,25 +703,27 @@ function compareUsageRows(a: SessionUsageRow, b: SessionUsageRow): number {
   return providerCmp !== 0 ? providerCmp : a.model.localeCompare(b.model);
 }
 
-async function resolveLiveRoots(
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return false;
+  }
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error instanceof Error && "code" in error && error.code === "EPERM";
+  }
+}
+
+function resolveLiveRoots(
   pendingActiveRoots: ReadonlyMap<string, ActorIdentity | undefined>,
-): Promise<ReadonlySet<string>> {
-  const claims: { readonly rootDir: string; readonly identity: ActorIdentity }[] = [];
-  for (const [rootDir, identity] of pendingActiveRoots) {
-    if (identity !== undefined) {
-      claims.push({ rootDir, identity });
-    }
-  }
-  if (claims.length === 0) {
-    return new Set();
-  }
-  const verdicts = await observeAlive(claims.map((claim) => claim.identity));
+): ReadonlySet<string> {
   const liveRoots = new Set<string>();
-  claims.forEach((claim, index) => {
-    if (verdicts[index] === true) {
-      liveRoots.add(claim.rootDir);
+  for (const [rootDir, identity] of pendingActiveRoots) {
+    if (identity !== undefined && isPidAlive(identity.pid)) {
+      liveRoots.add(rootDir);
     }
-  });
+  }
   return liveRoots;
 }
 
@@ -636,9 +764,41 @@ function resolveUnfinishedRootDir(
   return rootId === undefined ? dir : path.join(base, rootId);
 }
 
+function collectRunJournals(
+  options: {
+    readonly base: string;
+    readonly id: string;
+    readonly dir: string;
+    readonly owner: string;
+    readonly hasLaunch: boolean;
+    readonly journalNames: readonly string[];
+  },
+  ownerCache: OwnerCache,
+  acc: ScanAccumulator,
+): void {
+  const { base, id, dir, owner, hasLaunch, journalNames } = options;
+  if (journalNames.length > 0) {
+    for (const journalName of journalNames) {
+      const journalFile = path.join(dir, journalName);
+      acc.seenJournals.add(journalFile);
+      acc.discoveredJournals.push({ rootDir: dir, journalFile });
+    }
+    return;
+  }
+  if (!hasLaunch) {
+    return;
+  }
+  const adopted = resolveAdoptedJournal(base, id, dir, owner, ownerCache);
+  if (adopted !== undefined && !acc.seenJournals.has(adopted)) {
+    acc.seenJournals.add(adopted);
+    acc.discoveredJournals.push({ rootDir: dir, journalFile: adopted });
+  }
+}
+
 function discoverRunDirectory(
   base: string,
   id: string,
+  owner: string,
   ownerCache: OwnerCache,
   acc: ScanAccumulator,
 ): void {
@@ -678,11 +838,7 @@ function discoverRunDirectory(
       acc.pendingActiveRoots.set(rootDir, readActorIdentityAtRoot(rootDir));
     }
   }
-  for (const journalName of journalNames) {
-    const journalFile = path.join(dir, journalName);
-    acc.seenJournals.add(journalFile);
-    acc.discoveredJournals.push({ rootDir: dir, journalFile });
-  }
+  collectRunJournals({ base, id, dir, owner, hasLaunch, journalNames }, ownerCache, acc);
 }
 
 function pruneOwnerCache(ownerCache: OwnerCache, acc: ScanAccumulator): void {
@@ -694,6 +850,44 @@ function pruneOwnerCache(ownerCache: OwnerCache, acc: ScanAccumulator): void {
   for (const cachedDir of ownerCache.rootIds.keys()) {
     if (!acc.seenDirs.has(cachedDir)) {
       ownerCache.rootIds.delete(cachedDir);
+    }
+  }
+  for (const cachedDir of ownerCache.adoptedJournals.keys()) {
+    if (!acc.seenDirs.has(cachedDir)) {
+      ownerCache.adoptedJournals.delete(cachedDir);
+    }
+  }
+}
+
+async function projectDiscoveredJournals(
+  acc: ScanAccumulator,
+  ownerCache: OwnerCache,
+  parent: ParentContext,
+  liveRoots: ReadonlySet<string>,
+): Promise<void> {
+  let lastYield = performance.now();
+  for (const { rootDir, journalFile } of acc.discoveredJournals) {
+    try {
+      const projected = projectChildJournal(
+        rootDir,
+        journalFile,
+        ownerCache,
+        parent,
+        liveRoots.has(rootDir),
+      );
+      if (projected !== undefined) {
+        acc.projectedFiles.push({ rootDir, journalFile, child: projected });
+        if (projected.damaged) {
+          acc.unreadable += 1;
+        }
+      }
+    } catch {
+      ownerCache.journals.delete(journalFile);
+      acc.unreadable += 1;
+    }
+    if (performance.now() - lastYield >= YIELD_BUDGET_MS) {
+      await yieldToEventLoop();
+      lastYield = performance.now();
     }
   }
 }
@@ -748,36 +942,14 @@ export async function collectSubagentSessionUsage(
 
   let lastYield = performance.now();
   for (const id of dirs) {
-    discoverRunDirectory(base, id, ownerCache, acc);
+    discoverRunDirectory(base, id, owner, ownerCache, acc);
     if (performance.now() - lastYield >= YIELD_BUDGET_MS) {
       await yieldToEventLoop();
       lastYield = performance.now();
     }
   }
-  const liveRoots = await resolveLiveRoots(acc.pendingActiveRoots);
-
-  lastYield = performance.now();
-  for (const { rootDir, journalFile } of acc.discoveredJournals) {
-    try {
-      const projected = projectChildJournal(
-        rootDir,
-        journalFile,
-        ownerCache,
-        parent,
-        liveRoots.has(rootDir),
-      );
-      if (projected !== undefined) {
-        acc.projectedFiles.push({ rootDir, journalFile, child: projected });
-      }
-    } catch {
-      ownerCache.journals.delete(journalFile);
-      acc.unreadable += 1;
-    }
-    if (performance.now() - lastYield >= YIELD_BUDGET_MS) {
-      await yieldToEventLoop();
-      lastYield = performance.now();
-    }
-  }
+  const liveRoots = resolveLiveRoots(acc.pendingActiveRoots);
+  await projectDiscoveredJournals(acc, ownerCache, parent, liveRoots);
   pruneOwnerCache(ownerCache, acc);
 
   const { totals, extraUnreadable } = mergeAllChildRows(
@@ -796,6 +968,7 @@ export async function collectSubagentSessionUsage(
     return { sources: [] };
   }
 
+  const partial = activeRuns > 0 || acc.unreadable > 0;
   const note = buildNote(acc.runs, activeRuns, acc.unreadable);
   return {
     sources: [
@@ -805,7 +978,7 @@ export async function collectSubagentSessionUsage(
         rows,
         runs: acc.runs,
         activeRuns,
-        ...(acc.unreadable > 0 ? { partial: true } : {}),
+        ...(partial ? { partial: true } : {}),
         ...(note === undefined ? {} : { note }),
       },
     ],

@@ -44,7 +44,8 @@
   font: var(--semantic-typography-ui-label);
 }
 
-.pause {
+.pause,
+.usage {
   color: var(--semantic-color-text-secondary);
   font: var(--semantic-typography-ui-tertiary);
   margin-block-end: var(--semantic-dimension-space-gap-small);
