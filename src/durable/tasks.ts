@@ -565,7 +565,7 @@ export function tasks(
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
           if (queue !== undefined && earlier !== undefined) {
-            await freezePredecessorUsage(p, tx, pred, { usageNow });
+            await freezePredecessorUsage(p, tx, pred, { usageNow, markOverlapped: true });
             const key = `before:${earlier.operationId}`;
             const submissionId = await child.admit(tx, {
               type: "input",
