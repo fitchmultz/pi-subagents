@@ -577,7 +577,7 @@ const SHELL_RESERVED_WORDS = new Set([
   "]]",
 ]);
 
-const SIMPLE_ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/u;
+const SIMPLE_ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u;
 const PLAIN_SAFE_WORD_CHAR = /^[A-Za-z0-9_./:@%+=,*?-]$/u;
 const SIMPLE_SEPARATORS = new Set([" ", "\t", ";", "&", "|", ">"]);
 const UNSAFE_DOUBLE_QUOTE_CHARS = /[$`\\\n\r\0]/u;
@@ -590,11 +590,13 @@ interface SimpleToken {
 
 interface SimpleParseState {
   hasFileOutput: boolean;
+  hasEnvAssignment: boolean;
 }
 
 interface SimpleParse {
   readonly commands: readonly (readonly string[])[];
   readonly hasFileOutput: boolean;
+  readonly hasEnvAssignment: boolean;
 }
 
 function isDigitChar(ch: string | undefined): boolean {
@@ -661,8 +663,11 @@ function readSimpleWord(
 }
 
 function isSimpleOutputRedirectStart(source: string, index: number): boolean {
-  const ch = source[index];
-  return ch === ">" || (isDigitChar(ch) && source[index + 1] === ">");
+  let i = index;
+  while (isDigitChar(source[i])) {
+    i += 1;
+  }
+  return source[i] === ">";
 }
 
 function consumeSimpleOutputRedirect(
@@ -670,7 +675,10 @@ function consumeSimpleOutputRedirect(
   start: number,
   state: SimpleParseState,
 ): number | undefined {
-  let i = isDigitChar(source[start]) ? start + 1 : start;
+  let i = start;
+  while (isDigitChar(source[i])) {
+    i += 1;
+  }
   if (source[i] !== ">") {
     return undefined;
   }
@@ -711,10 +719,16 @@ function isSafeSimpleCommand(tokens: readonly string[]): boolean {
   );
 }
 
-function finalizeSimpleSegment(tokens: readonly SimpleToken[]): readonly string[] | undefined {
+function finalizeSimpleSegment(
+  tokens: readonly SimpleToken[],
+  state: SimpleParseState,
+): readonly string[] | undefined {
   let start = 0;
   while (start < tokens.length && tokens[start]?.envAssignment === true) {
     start += 1;
+  }
+  if (start > 0) {
+    state.hasEnvAssignment = true;
   }
   const cmdTokens = tokens.slice(start).map((token) => token.value);
   return cmdTokens.length > 0 ? cmdTokens : undefined;
@@ -756,7 +770,7 @@ function consumeSimpleSegmentItem(
   current: SimpleToken[],
   state: SimpleParseState,
 ): number | undefined {
-  if (current.length > 0 && isSimpleOutputRedirectStart(command, index)) {
+  if (isSimpleOutputRedirectStart(command, index)) {
     return consumeSimpleOutputRedirect(command, index, state);
   }
   const parsed = readSimpleWord(command, index);
@@ -783,7 +797,7 @@ function readSimpleSegment(
   while (i < command.length) {
     const sep = consumeSimpleSeparator(command, i);
     if (sep !== undefined) {
-      const tokens = finalizeSimpleSegment(current);
+      const tokens = finalizeSimpleSegment(current, state);
       return tokens === undefined
         ? undefined
         : { tokens, next: sep.next, expectNext: sep.expectNext };
@@ -794,18 +808,19 @@ function readSimpleSegment(
     }
     i = skipHorizontalSpace(command, next);
   }
-  const tokens = finalizeSimpleSegment(current);
+  const tokens = finalizeSimpleSegment(current, state);
   return tokens === undefined ? undefined : { tokens, next: i, expectNext: false };
 }
 
 /**
  * Literal single-line commands and pipelines (`&&`, `||`, `|`, `;`) without
  * expansions, subshells, escapes or heredocs. Reports file-output redirects
- * separately from fd duplications. Callers must check command heads.
+ * and leading env assignments separately from fd duplications. Callers must
+ * check command heads.
  */
 export function parseSimpleCommands(command: string): SimpleParse | undefined {
   const segments: (readonly string[])[] = [];
-  const state: SimpleParseState = { hasFileOutput: false };
+  const state: SimpleParseState = { hasFileOutput: false, hasEnvAssignment: false };
   let i = skipHorizontalSpace(command, 0);
   let expectNext = false;
   while (i < command.length) {
@@ -818,7 +833,11 @@ export function parseSimpleCommands(command: string): SimpleParse | undefined {
     i = skipHorizontalSpace(command, segment.next);
   }
   return !expectNext && segments.length > 0
-    ? { commands: segments, hasFileOutput: state.hasFileOutput }
+    ? {
+        commands: segments,
+        hasFileOutput: state.hasFileOutput,
+        hasEnvAssignment: state.hasEnvAssignment,
+      }
     : undefined;
 }
 

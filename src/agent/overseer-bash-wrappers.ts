@@ -40,7 +40,8 @@ export function isCommandWrapper(tokens: readonly string[]): boolean {
 }
 
 const SHELL_LONG_VALUE_FLAGS = new Set(["--rcfile", "--init-file"]);
-const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/u;
+const SHELL_PATH_VALUE_FLAGS = new Set(["--script-shell", "--shell"]);
+const ENV_ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*\+?=/u;
 
 const NPM_RUNNER_VALUE_FLAGS = new Set([
   "--package",
@@ -49,10 +50,13 @@ const NPM_RUNNER_VALUE_FLAGS = new Set([
   "--cache",
   "--registry",
   "--workspace",
+  "--fetch-retries",
   "--script-shell",
+  "--shell",
   "--loglevel",
   "--omit",
   "--include",
+  "--allow-scripts",
 ]);
 
 const PNPM_RUNNER_VALUE_FLAGS = new Set([
@@ -85,8 +89,8 @@ const PNPM_DLX_WRAPPER: WrapperSpec = {
 };
 
 const NPM_EXEC_WRAPPER: WrapperSpec = {
-  shortValueFlags: new Set(["p", "w"]),
-  longValueFlags: new Set([...NPM_RUNNER_VALUE_FLAGS, "--allow-scripts"]),
+  shortValueFlags: new Set(["w", "C"]),
+  longValueFlags: new Set(NPM_RUNNER_VALUE_FLAGS),
   callShort: "c",
   callLongFlags: new Set(["--call"]),
 };
@@ -193,7 +197,7 @@ const COMMAND_WRAPPERS = new Map<string, WrapperSpec>([
   [
     "npx",
     {
-      shortValueFlags: new Set(["p", "w"]),
+      shortValueFlags: new Set(["p", "w", "C"]),
       longValueFlags: NPM_RUNNER_VALUE_FLAGS,
       callShort: "c",
       callLongFlags: new Set(["--call"]),
@@ -250,8 +254,10 @@ const PACKAGE_RUNNERS = new Map<string, PackageRunner>([
     "npm",
     {
       options: {
-        shortValueFlags: new Set(["w"]),
+        shortValueFlags: new Set(["w", "C"]),
         longValueFlags: NPM_RUNNER_VALUE_FLAGS,
+        callShort: "c",
+        callLongFlags: new Set(["--call"]),
       },
       subcommands: new Map([
         ["exec", NPM_EXEC_WRAPPER],
@@ -304,7 +310,42 @@ const PACKAGE_RUNNERS = new Map<string, PackageRunner>([
   ],
 ]);
 
-function classifyLongWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
+function classifyLongCallFlag(arg: string, spec: WrapperSpec): WrapperStep | undefined {
+  if (spec.callLongFlags === undefined) {
+    return;
+  }
+  if (spec.callLongFlags.has(arg)) {
+    return { kind: "call_next" };
+  }
+  for (const flag of spec.callLongFlags) {
+    const prefix = `${flag}=`;
+    if (arg.startsWith(prefix)) {
+      return { kind: "call_inline", payload: arg.slice(prefix.length) };
+    }
+  }
+  return;
+}
+
+function classifyLongSplitFlag(arg: string, spec: WrapperSpec): WrapperStep | undefined {
+  const split = spec.splitStringLong;
+  if (split === undefined) {
+    return;
+  }
+  if (arg === split) {
+    return { kind: "split_next" };
+  }
+  const prefix = `${split}=`;
+  if (arg.startsWith(prefix)) {
+    return { kind: "split_inline", payload: arg.slice(prefix.length) };
+  }
+  return;
+}
+
+function classifyLongWrapperFlag(
+  arg: string,
+  spec: WrapperSpec,
+  next: string | undefined,
+): WrapperStep {
   if (arg === "--") {
     return { kind: "end_options" };
   }
@@ -314,27 +355,22 @@ function classifyLongWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
   ) {
     return { kind: "advance", count: 1, shellMode: true };
   }
-  if (spec.callLongFlags !== undefined) {
-    if (spec.callLongFlags.has(arg)) {
-      return { kind: "call_next" };
-    }
-    for (const flag of spec.callLongFlags) {
-      const prefix = `${flag}=`;
-      if (arg.startsWith(prefix)) {
-        return { kind: "call_inline", payload: arg.slice(prefix.length) };
-      }
-    }
+  const call = classifyLongCallFlag(arg, spec);
+  if (call !== undefined) {
+    return call;
   }
-  if (spec.splitStringLong !== undefined) {
-    if (arg === spec.splitStringLong) {
-      return { kind: "split_next" };
-    }
-    const prefix = `${spec.splitStringLong}=`;
-    if (arg.startsWith(prefix)) {
-      return { kind: "split_inline", payload: arg.slice(prefix.length) };
-    }
+  const split = classifyLongSplitFlag(arg, spec);
+  if (split !== undefined) {
+    return split;
   }
-  return { kind: "advance", count: spec.longValueFlags?.has(arg) === true ? 2 : 1 };
+  if (spec.longValueFlags?.has(arg) === true) {
+    const consumesNext =
+      next !== undefined &&
+      !(NPM_RUNNER_VALUE_FLAGS.has(arg) && next === "--") &&
+      !(SHELL_PATH_VALUE_FLAGS.has(arg) && next.length > 1 && next.startsWith("-"));
+    return { kind: "advance", count: consumesNext ? 2 : 1 };
+  }
+  return { kind: "advance", count: 1 };
 }
 
 function classifyShortWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
@@ -349,9 +385,14 @@ function classifyShortWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
       continue;
     }
     if (spec.callShort === ch) {
-      return j < arg.length - 1
-        ? { kind: "call_inline", payload: arg.slice(j + 1) }
-        : { kind: "call_next" };
+      if (j === arg.length - 1) {
+        return { kind: "call_next" };
+      }
+      const payload = arg.slice(j + 1);
+      return {
+        kind: "call_inline",
+        payload: payload.startsWith("=") ? payload.slice(1) : payload,
+      };
     }
     if (spec.splitStringShort === ch) {
       return j < arg.length - 1
@@ -365,9 +406,13 @@ function classifyShortWrapperFlag(arg: string, spec: WrapperSpec): WrapperStep {
   return { kind: "advance", count: 1, shellMode };
 }
 
-function classifyWrapperOption(arg: string, spec: WrapperSpec): WrapperStep {
+function classifyWrapperOption(
+  arg: string,
+  spec: WrapperSpec,
+  next: string | undefined,
+): WrapperStep {
   if (arg.startsWith("--")) {
-    return classifyLongWrapperFlag(arg, spec);
+    return classifyLongWrapperFlag(arg, spec, next);
   }
   if (arg === "-") {
     return spec.allowBareDashFlag === true ? { kind: "advance", count: 1 } : { kind: "stop" };
@@ -414,6 +459,15 @@ function shellRunnerTokens(script: string | undefined): readonly string[] {
   return script === undefined || script.trim() === "" ? [] : ["sh", "-c", script];
 }
 
+function normalizeCallPayload(payload: string | undefined): string | undefined {
+  return payload === undefined || payload.trim().length === 0 ? undefined : payload;
+}
+
+function nextCallOperand(args: readonly string[], index: number): string | undefined {
+  const next = args[index + 1];
+  return next === undefined || next.startsWith("-") ? undefined : next;
+}
+
 function positionalWrapperTokens(
   spec: WrapperSpec,
   rest: readonly string[],
@@ -451,11 +505,12 @@ function positionalWrapperTokens(
   return;
 }
 
-function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
+function wrapperOperands(spec: WrapperSpec, args: readonly string[], initialCallPayload?: string) {
   let index = 0;
   let shellMode = false;
+  let callPayload = normalizeCallPayload(initialCallPayload);
   while (index < args.length) {
-    const step = classifyWrapperOption(args[index] ?? "", spec);
+    const step = classifyWrapperOption(args[index] ?? "", spec, args[index + 1]);
     if (step.kind === "stop") {
       break;
     }
@@ -472,12 +527,20 @@ function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
       continue;
     }
     if (step.kind === "call_inline") {
-      return { tokens: shellRunnerTokens(step.payload) };
+      callPayload = normalizeCallPayload(step.payload);
+      index += 1;
+      continue;
     }
     if (step.kind === "call_next") {
-      return { tokens: shellRunnerTokens(args[index + 1]) };
+      const next = nextCallOperand(args, index);
+      callPayload = normalizeCallPayload(next);
+      index += next === undefined ? 1 : 2;
+      continue;
     }
     return { index, step };
+  }
+  if (callPayload !== undefined) {
+    return { tokens: shellRunnerTokens(callPayload) };
   }
   const rest = args.slice(index + (spec.positionalBeforeCommand ?? 0));
   if (shellMode) {
@@ -486,19 +549,12 @@ function wrapperOperands(spec: WrapperSpec, args: readonly string[]) {
   return { tokens: positionalWrapperTokens(spec, rest) ?? rest };
 }
 
-function wrapperInvocation(
+function scanPackageRunnerOptions(
   tokens: readonly string[],
-): { readonly spec: WrapperSpec; readonly consumed: number } | undefined {
-  const head = path.posix.basename(tokens[0] ?? "");
-  const single = COMMAND_WRAPPERS.get(head);
-  if (single !== undefined) {
-    return { spec: single, consumed: 1 };
-  }
-  const runner = PACKAGE_RUNNERS.get(head);
-  if (runner === undefined) {
-    return;
-  }
+  spec: WrapperSpec,
+): { readonly index: number; readonly callPayload: string | undefined } {
   let index = 1;
+  let callPayload: string | undefined;
   while (index < tokens.length) {
     const token = tokens[index] ?? "";
     if (token === "--") {
@@ -508,16 +564,54 @@ function wrapperInvocation(
     if (!token.startsWith("-")) {
       break;
     }
-    const step = classifyWrapperOption(token, runner.options);
+    const step = classifyWrapperOption(token, spec, tokens[index + 1]);
+    if (step.kind === "call_inline") {
+      callPayload = normalizeCallPayload(step.payload);
+      index += 1;
+      continue;
+    }
+    if (step.kind === "call_next") {
+      const next = nextCallOperand(tokens, index);
+      callPayload = normalizeCallPayload(next);
+      index += next === undefined ? 1 : 2;
+      continue;
+    }
     if (step.kind === "advance") {
       index += step.count;
       continue;
     }
     break;
   }
+  return { index, callPayload };
+}
+
+function wrapperInvocation(tokens: readonly string[]):
+  | {
+      readonly spec: WrapperSpec;
+      readonly consumed: number;
+      readonly initialCallPayload: string | undefined;
+    }
+  | undefined {
+  const head = path.posix.basename(tokens[0] ?? "");
+  const single = COMMAND_WRAPPERS.get(head);
+  if (single !== undefined) {
+    return { spec: single, consumed: 1, initialCallPayload: undefined };
+  }
+  const runner = PACKAGE_RUNNERS.get(head);
+  if (runner === undefined) {
+    return;
+  }
+  const { index, callPayload } = scanPackageRunnerOptions(tokens, runner.options);
   const subcommand = tokens[index];
   const spec = subcommand === undefined ? undefined : runner.subcommands.get(subcommand);
-  return spec === undefined ? undefined : { spec, consumed: index + 1 };
+  if (spec === undefined) {
+    return;
+  }
+  return {
+    spec,
+    consumed: index + 1,
+    initialCallPayload: subcommand === "exec" || subcommand === "x" ? callPayload : undefined,
+  };
 }
 
 /** Literal command arguments only. env -S needs a separate shell parse. */
@@ -528,7 +622,12 @@ export function unwrapSimpleCommand(tokens: readonly string[]): readonly string[
     if (invocation === undefined) {
       break;
     }
-    current = wrapperOperands(invocation.spec, current.slice(invocation.consumed)).tokens ?? [];
+    current =
+      wrapperOperands(
+        invocation.spec,
+        current.slice(invocation.consumed),
+        invocation.initialCallPayload,
+      ).tokens ?? [];
   }
   return current;
 }
@@ -546,13 +645,13 @@ export async function unwrapCommandTokens(
       return current;
     }
     let args = current.slice(invocation.consumed);
-    let operands = wrapperOperands(invocation.spec, args);
+    let operands = wrapperOperands(invocation.spec, args, invocation.initialCallPayload);
     while (operands.step !== undefined) {
       if (currentDepth >= MAX_SHELL_NESTING) {
         return [];
       }
       args = [...(await spliceSplitString(splitEnvString, args, operands.index, operands.step))];
-      operands = wrapperOperands(invocation.spec, args);
+      operands = wrapperOperands(invocation.spec, args, invocation.initialCallPayload);
       currentDepth++;
     }
     current = operands.tokens;

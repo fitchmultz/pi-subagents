@@ -47,6 +47,61 @@ const GIT_GLOBAL_FLAGS = new Set([
   "--literal-pathspecs",
 ]);
 const RG_EXTERNAL_COMMAND_FLAG = /^--(?:pre|hostname-bin)(?:=|$)/u;
+const RG_SHORT_VALUE_FLAGS = new Set([
+  "e",
+  "f",
+  "g",
+  "G",
+  "t",
+  "T",
+  "m",
+  "A",
+  "B",
+  "C",
+  "M",
+  "j",
+  "E",
+  "d",
+  "r",
+]);
+const RG_LONG_VALUE_FLAGS = new Set([
+  "--regexp",
+  "--file",
+  "--glob",
+  "--glob-not",
+  "--iglob",
+  "--type",
+  "--type-not",
+  "--type-add",
+  "--type-clear",
+  "--max-count",
+  "--after-context",
+  "--before-context",
+  "--context",
+  "--max-columns",
+  "--max-depth",
+  "--max-filesize",
+  "--max-bytes",
+  "--threads",
+  "--encoding",
+  "--engine",
+  "--replace",
+  "--pre",
+  "--pre-glob",
+  "--hostname-bin",
+  "--ignore-file",
+  "--colors",
+  "--color",
+  "--sort",
+  "--sortr",
+  "--context-separator",
+  "--field-context-separator",
+  "--field-match-separator",
+  "--path-separator",
+  "--hyperlink-format",
+  "--dfa-size-limit",
+  "--regex-size-limit",
+]);
 
 function gitInspection(args: readonly string[]): boolean {
   let index = 0;
@@ -84,15 +139,36 @@ function gitInspection(args: readonly string[]): boolean {
     .some((arg) => arg === "--output" || arg.startsWith("--output=") || arg === "--ext-diff");
 }
 
+function isRgValueFlag(arg: string | undefined): boolean {
+  if (arg === undefined || !arg.startsWith("-") || arg === "--" || arg.includes("=")) {
+    return false;
+  }
+  if (arg.startsWith("--")) {
+    return RG_LONG_VALUE_FLAGS.has(arg);
+  }
+  for (let index = 1; index < arg.length; index += 1) {
+    if (RG_SHORT_VALUE_FLAGS.has(arg[index] ?? "")) {
+      return index === arg.length - 1;
+    }
+  }
+  return false;
+}
+
 function rgInspection(args: readonly string[]): boolean {
-  let options = true;
+  let expectValue = false;
   for (const arg of args) {
-    if (options && arg === "--") {
-      options = false;
+    if (expectValue) {
+      expectValue = false;
       continue;
     }
-    if (options && RG_EXTERNAL_COMMAND_FLAG.test(arg)) {
+    if (arg === "--") {
+      return true;
+    }
+    if (RG_EXTERNAL_COMMAND_FLAG.test(arg)) {
       return false;
+    }
+    if (isRgValueFlag(arg)) {
+      expectValue = true;
     }
   }
   return true;
@@ -136,7 +212,12 @@ export function mutates(name: string, input: Record<string, unknown> | undefined
   }
   const command = input === undefined ? undefined : submittedCommand(input);
   const parsed = typeof command === "string" ? parseSimpleCommands(command) : undefined;
-  return parsed === undefined || parsed.hasFileOutput || !parsed.commands.every(inspection);
+  return (
+    parsed === undefined ||
+    parsed.hasFileOutput ||
+    parsed.hasEnvAssignment ||
+    !parsed.commands.every(inspection)
+  );
 }
 
 function editedPaths({ input, details, toolName, isError }: ToolResultEvent): string[] {
@@ -743,7 +824,12 @@ function onlyLiteralOutputs(command?: string): boolean {
     return false;
   }
   const parsed = parseSimpleCommands(command);
-  return parsed !== undefined && parsed.hasFileOutput && parsed.commands.every(inspection);
+  return (
+    parsed !== undefined &&
+    parsed.hasFileOutput &&
+    !parsed.hasEnvAssignment &&
+    parsed.commands.every(inspection)
+  );
 }
 
 async function committedTargets(before: TreeSnapshot, after: TreeSnapshot, signal: AbortSignal) {
