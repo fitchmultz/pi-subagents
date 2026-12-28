@@ -27,7 +27,7 @@ import {
 import { recordPhase } from "./timing.ts";
 import { inventoryReader, read, runDirectory } from "./storage.ts";
 import { readCanonicalResult } from "./usage.ts";
-import { trackedAdvances } from "./overseer-commits.ts";
+import { switchedLanding, trackedAdvances } from "./overseer-commits.ts";
 import { distinctFocus } from "./overseer-evidence.ts";
 import { describeSiblings, type ChildEvidence } from "./overseer-child-evidence.ts";
 import { carryChanges, upstreamBaseline } from "./overseer-upstream.ts";
@@ -158,6 +158,31 @@ async function branchEntry(
   });
   const tree = stdout.trim();
   return tree === snapshot.tree ? snapshot : { ...snapshot, tree };
+}
+
+async function switchedEntry(
+  cwd: string,
+  previous: TreeSnapshot,
+  next: TreeSnapshot,
+  signal: AbortSignal,
+): Promise<TreeSnapshot> {
+  const { gitDir, head } = next;
+  if (
+    previous.gitDir !== gitDir ||
+    gitDir === undefined ||
+    previous.head === undefined ||
+    head === undefined
+  ) {
+    return branchEntry(cwd, next, signal);
+  }
+  const landing = await switchedLanding(
+    historyReader(gitDir, signal),
+    { head: previous.head, branch: previous.branch },
+    { head, branch: next.branch },
+  );
+  return landing === undefined
+    ? branchEntry(cwd, next, signal)
+    : { ...next, head: landing.head, tree: landing.tree, clean: true };
 }
 
 function baseChanged(previous: TreeSnapshot, next: TreeSnapshot): boolean {
@@ -332,7 +357,7 @@ class Checkout extends CheckoutWrites {
   ): Promise<Checkout> {
     const previous = this.lastReadable;
     if (await switchedHistory(cwd, previous, next, signal)) {
-      return this.replacement(cwd, next, await branchEntry(cwd, next, signal), false);
+      return this.replacement(cwd, next, await switchedEntry(cwd, previous, next, signal), false);
     }
     const changed = baseChanged(previous, next);
     if (this.entry.unreadable || (previous.branch === next.branch && changed)) {
@@ -657,10 +682,10 @@ export class ReviewWorktrees {
     return latest;
   }
 
-  async completed(ids: readonly string[]): Promise<void> {
+  async completed(ids: readonly string[], signal = this.signal): Promise<void> {
     for (const [key, checkout] of this.checkouts) {
       if (ids.some((id) => checkout.jobs.has(id))) {
-        const current = await this.capture(checkout.top, key);
+        const current = await this.capture(checkout.top, key, signal);
         for (const id of ids) {
           current.checkout.jobs.delete(id);
         }
@@ -749,8 +774,9 @@ export class ReviewWorktrees {
     const { paths, signal } = options;
     let observed = Date.now();
     const { top } = checkout;
+    let before = start.snapshot;
     const compare = async (after: TreeSnapshot) => {
-      const before =
+      before =
         paths === undefined ? await shellBaseline(checkout, start, after, signal) : start.snapshot;
       return diffSnapshots(top, before, after, { signal, paths, excerptLimit: 0 });
     };
@@ -784,7 +810,7 @@ export class ReviewWorktrees {
       ...options,
       observed,
       peers,
-      start,
+      start: before === start.snapshot ? start : { ...start, snapshot: before },
       publisher: this.publisher,
     });
     if (changed) {

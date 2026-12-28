@@ -136,6 +136,164 @@ export async function trackedAdvances(
   return advances;
 }
 
+type SwitchState = { readonly head: string; readonly branch: string | undefined };
+type ReflogRow = { readonly commit: string; readonly tree: string; readonly subject: string };
+const LOCAL_COMMIT_PREFIXES = [
+  "commit:",
+  "commit (amend):",
+  "commit (cherry-pick):",
+  "commit (revert):",
+  "cherry-pick:",
+  "revert:",
+] as const;
+const CHECKOUT_PREFIX = "checkout: moving from ";
+
+function reflogRows(log: string): ReflogRow[] | undefined {
+  const rows: ReflogRow[] = [];
+  for (const line of log.split("\n").filter(Boolean)) {
+    const [commit, tree, ...subject] = line.split("\0");
+    if (commit === undefined || tree === undefined || subject.length === 0) {
+      return;
+    }
+    rows.push({ commit, tree, subject: subject.join("\0") });
+  }
+  return rows;
+}
+
+const localCommit = (subject: string): boolean =>
+  LOCAL_COMMIT_PREFIXES.some((prefix) => subject.startsWith(prefix));
+
+function checkoutSubject(subject: string): { from: string; to: string } | undefined {
+  const rest = subject.slice(CHECKOUT_PREFIX.length);
+  const separator = rest.indexOf(" to ");
+  const to = separator <= 0 ? "" : rest.slice(separator + 4);
+  return !subject.startsWith(CHECKOUT_PREFIX) || separator <= 0 || to === ""
+    ? undefined
+    : { from: rest.slice(0, separator), to };
+}
+
+const noOpReset = (rows: readonly ReflogRow[], index: number): boolean =>
+  rows[index]?.subject.startsWith("reset:") === true &&
+  rows[index + 1]?.commit === rows[index].commit;
+
+function reflogAnchor(rows: readonly ReflogRow[], previous: SwitchState, next: SwitchState) {
+  const newIndex = rows.findIndex((row, index) => {
+    if (row.commit !== next.head) {
+      return false;
+    }
+    const checkout = checkoutSubject(row.subject);
+    if (
+      (next.branch !== undefined && checkout !== undefined && checkout.to !== next.branch) ||
+      noOpReset(rows, index)
+    ) {
+      return false;
+    }
+    if (checkout === undefined) {
+      return true;
+    }
+    const limit = rows.findIndex((candidate, i) => i > index && candidate.commit === previous.head);
+    return (
+      limit <= index ||
+      rows[index + 1]?.commit === next.head ||
+      !rows
+        .slice(index + 1, limit)
+        .some((candidate) => candidate.commit === next.head && localCommit(candidate.subject))
+    );
+  });
+  let oldIndex = rows.findIndex((row, index) => index > newIndex && row.commit === previous.head);
+  if (newIndex < 0 || oldIndex < 0) {
+    return;
+  }
+  while (rows[oldIndex + 1]?.commit === previous.head) {
+    const checkout = checkoutSubject(rows[oldIndex]?.subject ?? "");
+    const advances =
+      previous.branch === undefined
+        ? checkout?.from === previous.head
+        : checkout !== undefined && checkout.to !== previous.branch;
+    if (!advances) {
+      break;
+    }
+    oldIndex += 1;
+  }
+  return { newIndex, oldIndex };
+}
+
+function checkoutBoundary(
+  rows: readonly ReflogRow[],
+  { newIndex, oldIndex }: { newIndex: number; oldIndex: number },
+  nextBranch: string | undefined,
+) {
+  let expectedTo = nextBranch;
+  for (const [offset, row] of rows.slice(newIndex, oldIndex).entries()) {
+    const index = newIndex + offset;
+    if (localCommit(row.subject) || noOpReset(rows, index)) {
+      continue;
+    }
+    const checkout = checkoutSubject(row.subject);
+    if (checkout === undefined) {
+      return;
+    }
+    if (checkout.from !== checkout.to) {
+      if (expectedTo !== undefined && checkout.to !== expectedTo) {
+        return;
+      }
+      if (index + 1 >= oldIndex || row.commit !== rows[index + 1]?.commit) {
+        return { index, checkout, row };
+      }
+      expectedTo = checkout.from;
+    }
+  }
+  return;
+}
+
+function matchesBoundary(
+  rows: readonly ReflogRow[],
+  boundary: { index: number; checkout: { from: string; to: string } },
+  oldIndex: number,
+  previous: SwitchState,
+): boolean {
+  let expected = boundary.checkout.from;
+  let oldestCheckout = boundary.index;
+  for (const [offset, row] of rows.slice(boundary.index + 1, oldIndex).entries()) {
+    const index = boundary.index + 1 + offset;
+    if (localCommit(row.subject) || noOpReset(rows, index)) {
+      continue;
+    }
+    const chained = checkoutSubject(row.subject);
+    if (chained === undefined || chained.to !== expected) {
+      return false;
+    }
+    expected = chained.from;
+    oldestCheckout = index;
+  }
+  const origin =
+    previous.branch ??
+    (oldestCheckout < oldIndex - 1 ? rows[oldestCheckout + 1]?.commit : previous.head);
+  return origin !== undefined && expected === origin;
+}
+
+export async function switchedLanding(
+  git: ReadGit,
+  previous: SwitchState,
+  next: SwitchState,
+): Promise<{ readonly head: string; readonly tree: string } | undefined> {
+  const log = await git(["reflog", "show", "--format=%H%x00%T%x00%gs", "HEAD"]);
+  const rows = log === undefined ? undefined : reflogRows(log);
+  const anchors = rows === undefined ? undefined : reflogAnchor(rows, previous, next);
+  if (rows === undefined || anchors === undefined) {
+    return;
+  }
+  const candidate = checkoutBoundary(rows, anchors, next.branch);
+  if (candidate === undefined || !matchesBoundary(rows, candidate, anchors.oldIndex, previous)) {
+    return;
+  }
+  const verified = await git(["rev-parse", "--verify", `${candidate.row.commit}^{tree}`]);
+  if (verified?.trim() !== candidate.row.tree) {
+    return;
+  }
+  return { head: candidate.row.commit, tree: candidate.row.tree };
+}
+
 // A removed checkout may have followed the same fast-forward and committed
 // on top of any of its commits. Check every batch against the entire range,
 // independent of Git's object enumeration order.

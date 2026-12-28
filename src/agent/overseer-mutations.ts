@@ -865,8 +865,8 @@ export class ParentEdits {
     for (const id of ids) {
       const start = this.jobs.get(id);
       if (start !== undefined) {
-        this.jobs.delete(id);
         await this.finish(start, ctx);
+        this.jobs.delete(id);
       }
     }
   }
