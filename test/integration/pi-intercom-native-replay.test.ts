@@ -4122,10 +4122,12 @@ nodeTest(
     const sent = sessions.find((session) => session.name === "device-main");
     assertDefined(sent);
     assert.ok(numberValue(sent.startedAt) <= listedAt && numberValue(sent.startedAt) > 0);
+    assert.equal(sent.lastReader, true);
     assert.deepEqual(Object.keys(sent).toSorted(), [
       "cwd",
       "id",
       "lastIntercomActivity",
+      "lastReader",
       "lastSeen",
       "model",
       "name",

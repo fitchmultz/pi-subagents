@@ -6,7 +6,15 @@ import { resolveConnectedTarget } from "./connected-target.ts";
 import { REMOTE_BRIDGE_MODEL, REMOTE_CLI_MODEL } from "./remote-metadata.ts";
 import { resolveSessionTarget } from "./session-targets.ts";
 import { RecoveryError, sendErrorFacts, type SendProgress } from "./tool-results.ts";
-import { isMessage, type SendOptions, type SendResult, type SessionInfo } from "./types.ts";
+import {
+  isLastMessageQuery,
+  isMessage,
+  LAST_MESSAGE_PAGE_LIMIT,
+  type LastMessageResult,
+  type SendOptions,
+  type SendResult,
+  type SessionInfo,
+} from "./types.ts";
 import { isAddressName, safeLabel } from "./validation.ts";
 import { errorMessage, hasErrorCode, isRecord } from "../shared/unknown.ts";
 
@@ -39,6 +47,7 @@ export type RemoteSession = Pick<
   | "lastSeen"
   | "lastIntercomActivity"
   | "lastTurnError"
+  | "lastReader"
 >;
 export type RemoteReply =
   | {
@@ -47,6 +56,7 @@ export type RemoteReply =
       readonly sessions: readonly RemoteSession[];
     }
   | { readonly version: 1; readonly receipt: SendResult }
+  | { readonly version: 1; readonly result: LastMessageResult }
   | {
       readonly version: 1;
       readonly error: string;
@@ -95,6 +105,7 @@ function listed(session: SessionInfo): RemoteSession {
     lastSeen: session.lastSeen,
     lastIntercomActivity: session.lastIntercomActivity,
     lastTurnError: session.lastTurnError,
+    lastReader: session.lastReader,
   };
 }
 
@@ -104,6 +115,29 @@ function print(reply: RemoteReply): void {
   process.stdout.write(`${JSON.stringify(reply)}\n`);
 }
 
+async function last(request: RemoteRequest, input: Input): Promise<RemoteReply> {
+  const { to, query } = input;
+  if (!safeLabel(to) || !isRecord(query) || !isLastMessageQuery(query)) {
+    throw new Error(
+      `Expected a target and a last-message query (limit 1-${LAST_MESSAGE_PAGE_LIMIT}).`,
+    );
+  }
+  const client = await joinBroker({ name: `intercom-last@${request.origin}`, cwd: process.cwd() });
+  if (client === undefined) {
+    return { version: 1, error: "No Pi session is connected there" };
+  }
+  try {
+    const peer = await resolveConnectedTarget(client, to);
+    const result = await client.last(peer ?? to, {
+      ...(typeof query.entryId === "string" ? { entryId: query.entryId } : {}),
+      ...(typeof query.offset === "number" ? { offset: query.offset } : {}),
+      ...(typeof query.limit === "number" ? { limit: query.limit } : {}),
+    });
+    return "error" in result ? { version: 1, error: result.error } : { version: 1, result };
+  } finally {
+    await client.disconnect();
+  }
+}
 async function list(request: RemoteRequest): Promise<RemoteReply> {
   const client = await joinBroker({
     name: `intercom-list@${request.origin}`,
@@ -260,6 +294,7 @@ const commands: ReadonlyMap<
 > = new Map([
   ["list", list],
   ["leads", list],
+  ["last", last],
   ["send", deliver],
   ["send-exact", deliver],
 ]);

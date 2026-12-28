@@ -21,16 +21,18 @@ import {
   configure,
   creation,
   delegate,
+  delegatePanel,
   identity,
+  intercomPanel,
   remember,
   replay,
   reply,
   sent,
   snapshot,
+  subject,
   toolSchemas,
   type ClosedSignal,
   type Control,
-  type Delegate,
   type Engine,
   type Intercom,
   type ToolOutcome,
@@ -39,6 +41,7 @@ import type {
   ConversationHandle,
   Cursor,
   DurableContext,
+  ExternalTransport,
   Json,
   LiveRun,
   SchemaPrimitives,
@@ -589,7 +592,7 @@ function lastReply(
   );
 }
 async function last(engine: Engine, tx: Tx, group: Group, conversationId: number, args: Intercom) {
-  if (args.entryId !== undefined) {
+  if (typeof args.entryId === "number") {
     const entry = await tx.entry(engine.p.AssistantEntry, args.entryId);
     if (entry === undefined || entry.conversationId !== conversationId) {
       throw new Error(`Assistant entry ${args.entryId} was not found in this conversation`);
@@ -619,15 +622,102 @@ function transport({ hostAdapters, externalTransport }: SubagentsDurableOptions)
 const FAILED_GUIDANCE = "Delivery failed. Check the refusal reason and recipient before retrying.";
 const UNCERTAIN_GUIDANCE =
   "Delivery uncertain: the message may have been sent. Do not retry automatically; check the recipient or delivery status first.";
+function statusInput({ device, scope }: Intercom) {
+  return {
+    ...(device === undefined ? {} : { device }),
+    ...(scope === undefined ? {} : { scope }),
+  };
+}
+function listInput(args: Intercom) {
+  const { to, children } = args;
+  return {
+    ...statusInput(args),
+    ...(to === undefined ? {} : { resolveTarget: String(to) }),
+    ...(children === undefined ? {} : { children }),
+  };
+}
+function lastInput({ device, to, entryId, offset, limit }: Intercom) {
+  if (typeof to !== "string" || to.trim() === "") {
+    throw new Error("External last requires a recipient");
+  }
+  if (typeof entryId === "number") {
+    throw new Error("External last requires a string entryId");
+  }
+  return {
+    to,
+    ...(device === undefined ? {} : { device }),
+    ...(entryId === undefined ? {} : { entryId }),
+    ...(offset === undefined ? {} : { offset }),
+    ...(limit === undefined ? {} : { limit }),
+  };
+}
 async function external(
   engine: Engine,
   args: Intercom,
   api: ToolExecutionApi,
   context: DurableContext,
 ) {
-  if (args.action !== "send") {
-    throw new Error("Only send supports external: true");
+  const { action } = args;
+  if (action === "send") {
+    return externalSend(engine, args, api, context);
   }
+  const adapter = transport(engine.options);
+  let result: Json | undefined;
+  switch (action) {
+    case "list":
+      result = await adapter?.list?.(listInput(args), context);
+      break;
+    case "last":
+      result = await adapter?.last?.(lastInput(args), context);
+      break;
+    case "status":
+      result = await adapter?.status?.(context, statusInput(args));
+      break;
+    case "claim":
+      result = await adapter?.claim?.({ workingOn: args.workingOn ?? args.message ?? "" }, context);
+      break;
+  }
+  if (result === undefined) {
+    throw new Error(`External ${action} requires a transport supporting ${action}`);
+  }
+  return externalReply(args, result);
+}
+function externalReply({ action, workingOn, message }: Intercom, result: Json) {
+  if (
+    typeof result === "object" &&
+    result !== null &&
+    !Array.isArray(result) &&
+    result.ok === false
+  ) {
+    return { ...reply(result, { action, status: "failed" }), isError: true };
+  }
+  if (action === "claim") {
+    return reply(result, {
+      action,
+      status: (workingOn ?? message ?? "") === "" ? "cleared" : "updated",
+    });
+  }
+  return reply(result, { action });
+}
+function sendOptions({ device, exact, attachments }: Intercom, adapter: ExternalTransport) {
+  if (adapter.sendMessage === undefined) {
+    if (device !== undefined || exact === true || attachments !== undefined) {
+      throw new Error("External device, exact, and attachment sends require sendMessage support");
+    }
+    return {};
+  }
+  return {
+    ...(device === undefined ? {} : { device }),
+    ...(exact === undefined ? {} : { exact }),
+    ...(attachments === undefined ? {} : { attachments }),
+  };
+}
+async function externalSend(
+  engine: Engine,
+  args: Intercom,
+  api: ToolExecutionApi,
+  context: DurableContext,
+) {
   if (typeof args.to !== "string" || args.to.trim() === "") {
     throw new Error("External send requires a recipient name (to)");
   }
@@ -649,7 +739,7 @@ async function external(
   });
   function received(value: Json) {
     if (typeof value === "object" && value !== null && !Array.isArray(value)) {
-      if (value.accepted === false) {
+      if (value.accepted === false || value.ok === false) {
         const failed: Json = { ...value, guidance: FAILED_GUIDANCE };
         return {
           ...reply(failed, { ...details, status: "failed", guidance: FAILED_GUIDANCE }),
@@ -677,15 +767,45 @@ async function external(
     conversationId: api.conversationId,
     to: args.to,
     message: args.message,
+    ...sendOptions(args, adapter),
   };
   await api.memo("external.intent", intent, context);
   let result: Json;
   try {
-    result = await adapter.send(intent, context);
+    result =
+      adapter.sendMessage === undefined
+        ? await adapter.send(intent, context)
+        : await adapter.sendMessage(intent, context);
   } catch {
     return uncertain();
   }
   return received(await api.memo("external.receipt", result, context));
+}
+function validateRouting(args: Intercom) {
+  const { action, device, scope, children } = args;
+  const options = {
+    scope,
+    children,
+    device,
+    exact: args.exact,
+    entryId: typeof args.entryId === "string" ? args.entryId : undefined,
+    attachments: args.attachments,
+  };
+  if (args.external !== true && Object.values(options).some((value) => value !== undefined)) {
+    throw new Error("Bridge options require external: true");
+  }
+  if (device !== undefined && (scope !== undefined || children !== undefined)) {
+    throw new Error("Omit scope and children with device");
+  }
+  if (scope !== undefined && action !== "list" && action !== "status") {
+    throw new Error("Scope is only valid for list and status");
+  }
+  if (children !== undefined && action !== "list") {
+    throw new Error("Children is only valid for list");
+  }
+  if (device !== undefined && action === "claim") {
+    throw new Error("Claims apply to this session; omit device");
+  }
 }
 async function intercom(
   engine: Engine,
@@ -693,6 +813,7 @@ async function intercom(
   api: ToolExecutionApi,
   context: DurableContext,
 ) {
+  validateRouting(args);
   if (args.external === true) {
     return external(engine, args, api, context);
   }
@@ -806,60 +927,6 @@ async function intercom(
     }
   }, context);
 }
-// A settled script keeps only this subject. Copy scalars in priority order,
-// measuring escaped JSON, and omit optional fields rather than lose the subject.
-function subject(action: string, details: unknown) {
-  const result: Record<string, unknown> = { action };
-  if (typeof details !== "object" || details === null) {
-    return result;
-  }
-  for (const key of [
-    "conversation",
-    "label",
-    "targetLabel",
-    "status",
-    "decision",
-    "awaitingReview",
-    "checkpointId",
-    "forked",
-    "readOnly",
-    "total",
-    "count",
-    "model",
-  ]) {
-    const value: unknown = Reflect.get(details, key);
-    if (
-      typeof value === "boolean" ||
-      (typeof value === "number" && Number.isFinite(value)) ||
-      (typeof value === "string" && value.isWellFormed())
-    ) {
-      result[key] = value;
-      if (JSON.stringify(result).length > 1024) {
-        delete result[key];
-      }
-    }
-  }
-  return result;
-}
-function delegatePanel(args: Delegate): Record<string, unknown> {
-  const label = humanLabel(args.name, args.task);
-  return {
-    action: "delegate",
-    ...(label === undefined ? {} : { label }),
-    forked: args.context === "fork" || args.forkEntryId !== undefined,
-    readOnly: args.readOnly === true,
-    ...(args.model === undefined ? {} : { model: args.model }),
-  };
-}
-function intercomPanel(args: Intercom): Record<string, unknown> {
-  const target = typeof args.to === "string" ? humanLabel(args.to) : undefined;
-  return {
-    action: args.action,
-    ...((args.action === "send" || args.action === "last") && target !== undefined
-      ? { targetLabel: target }
-      : {}),
-  };
-}
 export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<never>[] {
   const { p, plan } = engine;
   const { delegateSchema, runsSchema, intercomSchema } = toolSchemas(schema);
@@ -890,7 +957,7 @@ export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<ne
     p.defineTool({
       ...common,
       name: plan.toolNames.intercom,
-      description: `List group peers. Send or read last by numeric conversation ID or unique name; pin entryId and page last in UTF-16 units. Acceptance is not delivery: check uncertain delivery before retrying. Claim sets or clears workingOn; message stands in for workingOn when omitted. status reports connection and external transport availability; external sends through the host transport when available.`,
+      description: `List group peers. Send or read last by numeric conversation ID or unique name; pin entryId and page last in UTF-16 units. Acceptance is not delivery: check uncertain delivery before retrying. Claim sets or clears workingOn; message stands in for workingOn when omitted. status reports connection and external transport availability; use external:true for bridge peers, device (alias or all for list), scope, children, exact sends, attachments, and last by string entryId.`,
       parameters: intercomSchema,
       subject: (args, outcome) => subject(args.action, outcome?.details ?? intercomPanel(args)),
       execute: (args, api, context) => intercom(engine, args, api, context),

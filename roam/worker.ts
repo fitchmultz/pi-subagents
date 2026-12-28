@@ -1,4 +1,5 @@
 import {
+  arr,
   bool,
   checkValue,
   contribute,
@@ -49,6 +50,7 @@ function annotated<S>(value: S, description: string | undefined): S {
   return description === undefined ? value : described(value, description);
 }
 const schema: SchemaPrimitives = {
+  arr,
   bool: (options) => annotated(bool(), options?.description),
   checkValue,
   lit: (value, options) => annotated(lit(value), options?.description),

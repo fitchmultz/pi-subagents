@@ -645,7 +645,7 @@ nodeTest(
   },
 );
 
-nodeTest("remote-cli send-exact transmits toId instead of display-name to", async (t) => {
+nodeTest("remote-cli handles exact sends and pinned last reads", async (t) => {
   const runtimeDir = isolatedRuntimeDir(t, "pi-rcli-exact-");
   withEnv(t, { PI_INTERCOM_RUNTIME_DIR: runtimeDir });
   const socketPath = getBrokerSocketPath();
@@ -670,12 +670,25 @@ nodeTest("remote-cli send-exact transmits toId instead of display-name to", asyn
               type: "registered",
               brokerVersion: "1",
               sessionId: "relay-1",
+              lastMessages: true,
             });
           } else if (msg.type === "list") {
             writeMessage(socket, {
               type: "sessions",
               requestId: msg.requestId,
               sessions: [{ id: "peer-1", name: "Alpha", cwd: "/repo", model: "fixture" }],
+            });
+          } else if (msg.type === "last_request") {
+            writeMessage(socket, {
+              type: "last_response",
+              requestId: msg.requestId,
+              result: {
+                session: { id: "peer-1", cwd: "/repo", model: "fixture" },
+                entryId: "entry",
+                offset: 1,
+                totalLength: 3,
+                text: "ok",
+              },
             });
           } else if (msg.type === "send") {
             const message = record(msg.message);
@@ -704,39 +717,53 @@ nodeTest("remote-cli send-exact transmits toId instead of display-name to", asyn
     });
   });
 
-  const child = spawn(process.execPath, ["src/pi-intercom/remote-cli.ts"], {
-    cwd: process.cwd(),
-    env: { ...process.env, PI_INTERCOM_RUNTIME_DIR: runtimeDir },
-    stdio: ["pipe", "pipe", "pipe"],
-  });
-  let stdout = "";
-  let stderr = "";
-  child.stdout.setEncoding("utf8");
-  child.stderr.setEncoding("utf8");
-  child.stdout.on("data", (chunk: string) => {
-    stdout += chunk;
-  });
-  child.stderr.on("data", (chunk: string) => {
-    stderr += chunk;
-  });
-  const closed = new Promise<number | null>((resolve) => {
-    child.once("close", (status) => {
-      resolve(status);
+  async function invoke(request: object) {
+    const child = spawn(process.execPath, ["src/pi-intercom/remote-cli.ts"], {
+      cwd: process.cwd(),
+      env: { ...process.env, PI_INTERCOM_RUNTIME_DIR: runtimeDir },
+      stdio: ["pipe", "pipe", "pipe"],
     });
-  });
-  child.stdin.end(
-    JSON.stringify({
-      version: 1,
-      command: "send-exact",
-      origin: "desk",
-      device: "mac",
-      from: { id: "caller-1", name: "caller", cwd: "/src" },
-      to: "peer-1",
-      message: { messageId: randomUUID(), text: "exact only" },
-    }),
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    const closed = new Promise<number | null>((resolve) => {
+      child.once("close", (status) => {
+        resolve(status);
+      });
+    });
+    child.stdin.end(
+      JSON.stringify({
+        version: 1,
+        ...request,
+        origin: "desk",
+        device: "mac",
+        to: "peer-1",
+      }),
+    );
+    const code = await closed;
+    assert.equal(code, 0, stderr + stdout);
+    return record(JSON.parse(stdout));
+  }
+  const query = { entryId: "entry", offset: 1, limit: 2 };
+  const reply = await invoke({ command: "last", query });
+  assert.equal(record(reply.result).text, "ok");
+  assert.deepEqual(received.find((frame) => frame.type === "last_request")?.query, query);
+  assert.equal(
+    received.some((frame) => frame.type === "send"),
+    false,
   );
-  const code = await closed;
-  assert.equal(code, 0, stderr + stdout);
+  await invoke({
+    command: "send-exact",
+    from: { id: "caller-1", name: "caller", cwd: "/src" },
+    message: { messageId: randomUUID(), text: "exact only" },
+  });
   const sendFrame = received.find((frame) => frame.type === "send");
   assert.ok(sendFrame !== undefined);
   assert.equal(sendFrame.toId, "peer-1");

@@ -39,7 +39,7 @@ const help = {
   endOffset: "Inspect up to this exclusive UTF-8 byte offset.",
   length: "List/unhandled rows (default 50, max 200) or inspect UTF-8 bytes (default 32768).",
 } as const;
-function buildToolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrimitives) {
+function buildToolSchemas({ arr, bool, int, obj, oneOf, opt, str, union }: SchemaPrimitives) {
   const text = (description: string) => str({ minLength: 1, description });
   const id = (description: string) => int({ minimum: 1, description });
   const model = opt(str({ pattern: "^[^/]+/.+$", description: help.resumeModel }));
@@ -94,8 +94,27 @@ function buildToolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrim
     workingOn: opt(str({ description: "Claim text to set; empty clears the current claim." })),
     offset: opt(int({ minimum: 0, description: "last: UTF-16 code unit offset (default 0)." })),
     limit: opt(id("last: UTF-16 page size (default 16384).")),
-    external: opt(bool({ description: "Send through the host's external transport." })),
-    entryId: opt(id("Pin an assistant reply entry returned by an earlier last call.")),
+    external: opt(bool({ description: "Use the host's external transport for this action." })),
+    scope: opt(oneOf(["project", "all"], { description: "External list or status scope." })),
+    children: opt(bool({ description: "Include children in an external list." })),
+    device: opt(text("External device alias or all for list; omit scope and children.")),
+    exact: opt(bool({ description: "External send: address the exact session ID." })),
+    entryId: opt(
+      union([
+        id("Local last: pin a numeric assistant reply entry ID."),
+        text("External last: pin a string reply entry ID."),
+      ]),
+    ),
+    attachments: opt(
+      arr(
+        obj({
+          type: oneOf(["file", "snippet", "context"]),
+          name: text("Attachment name."),
+          content: str(),
+          language: opt(text("Snippet language.")),
+        }),
+      ),
+    ),
   });
   return { delegateSchema, runsSchema, intercomSchema };
 }
@@ -133,6 +152,60 @@ export function mainOnly(
 }
 export function reply(value: Json, details: Json): ToolExecutionResult {
   return { output: [{ type: "text", text: JSON.stringify(value) }], details };
+}
+// A settled script keeps only this subject. Copy scalars in priority order,
+// measuring escaped JSON, and omit optional fields rather than lose the subject.
+export function subject(action: string, details: unknown): Record<string, unknown> {
+  const result: Record<string, unknown> = { action };
+  if (typeof details !== "object" || details === null) {
+    return result;
+  }
+  for (const key of [
+    "conversation",
+    "label",
+    "targetLabel",
+    "status",
+    "decision",
+    "awaitingReview",
+    "checkpointId",
+    "forked",
+    "readOnly",
+    "total",
+    "count",
+    "model",
+  ]) {
+    const value: unknown = Reflect.get(details, key);
+    if (
+      typeof value === "boolean" ||
+      (typeof value === "number" && Number.isFinite(value)) ||
+      (typeof value === "string" && value.isWellFormed())
+    ) {
+      result[key] = value;
+      if (JSON.stringify(result).length > 1024) {
+        delete result[key];
+      }
+    }
+  }
+  return result;
+}
+export function delegatePanel(args: Delegate): Record<string, unknown> {
+  const label = humanLabel(args.name, args.task);
+  return {
+    action: "delegate",
+    ...(label === undefined ? {} : { label }),
+    forked: args.context === "fork" || args.forkEntryId !== undefined,
+    readOnly: args.readOnly === true,
+    ...(args.model === undefined ? {} : { model: args.model }),
+  };
+}
+export function intercomPanel(args: Intercom): Record<string, unknown> {
+  const target = typeof args.to === "string" ? humanLabel(args.to) : undefined;
+  return {
+    action: args.action,
+    ...((args.action === "send" || args.action === "last") && target !== undefined
+      ? { targetLabel: target }
+      : {}),
+  };
 }
 // Keep private presentation state out of the existing model-facing protocol.
 export function snapshot({ label: _label, ...run }: Run): Run {
