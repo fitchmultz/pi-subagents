@@ -320,7 +320,10 @@ export type ExternalTransport = {
     context: DurableContext,
   ) => Promise<Json>;
   claim?: (input: { workingOn: string }, context: DurableContext) => Promise<Json>;
-  status?: (context: DurableContext) => Promise<Json>;
+  status?: (
+    context: DurableContext,
+    input?: { scope?: "project" | "all"; device?: string },
+  ) => Promise<Json>;
   sendMessage?: (
     input: {
       operationId?: number;

@@ -1575,7 +1575,10 @@ nodeTest(
           calls.push(input);
           return { text: "ok" };
         },
-        status: async () => ({ connected: true }),
+        status: async (_context, input) => {
+          assert.deepEqual(input, { scope: "project" });
+          return { connected: true };
+        },
         claim: async (input) => {
           calls.push(input);
           return { ok: true };
@@ -1594,9 +1597,15 @@ nodeTest(
     });
     const page = { to: "away", device: "desk", offset: 0, limit: 2, entryId: "entry" };
     assert.deepEqual(await call("last", page, 2), { text: "ok" });
-    assert.deepEqual(await call("status", {}, 3), { connected: true });
-    await call("claim", { workingOn: "docs" }, 4);
-    await call("claim", { workingOn: "" }, 5);
+    assert.deepEqual(await call("status", { scope: "project" }, 3), { connected: true });
+    const claim = (message: string, id: number) =>
+      h.execution("intercom", { external: true, action: "claim", message }, id);
+    assert.equal((await claim("docs", 4)).details.status, "updated");
+    assert.equal(
+      (await h.execution("intercom", { external: true, action: "claim", workingOn: "" }, 5)).details
+        .status,
+      "cleared",
+    );
     const send = {
       to: "away",
       device: "desk",
@@ -1613,6 +1622,46 @@ nodeTest(
       { workingOn: "docs" },
       { workingOn: "" },
       { ...send, operationId: 6, conversationId: 1 },
+    ]);
+  },
+);
+nodeTest(
+  "bridge options cannot silently route locally and refused legacy sends replay as errors",
+  async () => {
+    const sent: unknown[] = [];
+    const h = memory({
+      externalTransport: {
+        send: async (input) => {
+          sent.push(input);
+          return { ok: false };
+        },
+      },
+    });
+    const send = { action: "send", to: "main", message: "only remote" };
+    for (const option of [
+      { device: "away" },
+      { scope: "project" },
+      { children: false },
+      { entryId: "entry" },
+      { exact: false },
+      { attachments: [] },
+    ]) {
+      await assert.rejects(h.call("intercom", { ...send, ...option }), /external: true/);
+    }
+    assert.equal(h.admissions.length, 0);
+    for (const option of [{ scope: "project" }, { children: true }]) {
+      await assert.rejects(
+        h.call("intercom", { external: true, action: "list", device: "all", ...option }),
+        /Omit scope/,
+      );
+    }
+    for (let replay = 0; replay < 2; replay++) {
+      const result = await h.execution("intercom", { ...send, external: true, exact: false }, 10);
+      assert.equal(result.isError, true);
+      assert.equal(result.details.status, "failed");
+    }
+    assert.deepEqual(sent, [
+      { to: "main", message: "only remote", conversationId: 1, operationId: 10 },
     ]);
   },
 );
