@@ -60,14 +60,16 @@ function isStringSet(value: unknown): value is Set<string> {
   return [...entries].every((entry) => typeof entry === "string");
 }
 
+const ADMISSIONS_KEY = Symbol.for("@fitchmultz/pi-subagents/admissions");
+
 function queuedAdmissions(): Set<string> {
-  const store = globalThis as Record<string, unknown>;
-  const existing = store.__pi_single_agent_admissions__;
+  const store: Record<symbol, unknown> = globalThis;
+  const existing = store[ADMISSIONS_KEY];
   if (isStringSet(existing)) {
     return existing;
   }
   const queued = new Set<string>();
-  store.__pi_single_agent_admissions__ = queued;
+  store[ADMISSIONS_KEY] = queued;
   return queued;
 }
 const admissions = queuedAdmissions();
@@ -734,7 +736,7 @@ export function notifications(
   );
   const receipts = runs.length === 0 ? undefined : receiptSource.completions();
   const pending = runs.flatMap((run) => {
-    const where = receipts?.get(run.id) === undefined ? undefined : receiptSource.where;
+    const where = receipts?.has(run.id) === true ? receiptSource.where : undefined;
     const state = completionDelivery(owner, run.id, where);
     if (state.kind === "published") {
       release(owner, run.id);

@@ -113,6 +113,25 @@ export function resolveFork(/** @type {string | undefined} */ forkDir) {
   return { ...target, commit: target.commit ?? installedCommit };
 }
 
+const STRIPPED_ENV_KEYS = new Set([
+  "PI_PROVIDER",
+  "PI_MODEL",
+  "PI_REASONING_LEVEL",
+  "PI_SESSION_ID",
+  "PI_SESSION_FILE",
+  "PI_RESTART_SOCKET",
+  "PI_RESTART_HANDOFF",
+  "PI_PACKAGE_DIR",
+  "PI_WORKING_SESSION_LAUNCH",
+  "PI_WORKING_SESSION_WORKER",
+  "PI_WORKING_SESSION_SOCKET",
+  "PI_WORKING_SESSION_EXIT_PATH",
+  "PI_MANAGED_CLI",
+  "PI_MANAGED_PROTOCOL",
+  "PI_MANAGED_INVOCATION",
+  "PI_MANAGED_WORKER",
+]);
+
 export function sanitizedEnv() {
   const env = { ...process.env };
   for (const key of Object.keys(env)) {
@@ -121,16 +140,11 @@ export function sanitizedEnv() {
       key.startsWith("PI_INTERCOM_") ||
       key.endsWith("_API_KEY") ||
       key === "ANTHROPIC_AUTH_TOKEN" ||
-      key === "HF_TOKEN"
+      key === "HF_TOKEN" ||
+      STRIPPED_ENV_KEYS.has(key)
     ) {
       delete env[key];
     }
   }
-  delete env.PI_PROVIDER;
-  delete env.PI_MODEL;
-  delete env.PI_REASONING_LEVEL;
-  delete env.PI_SESSION_ID;
-  delete env.PI_SESSION_FILE;
-  delete env.PI_RESTART_SOCKET;
   return env;
 }

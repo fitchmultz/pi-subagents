@@ -170,4 +170,48 @@ process.exit(1);`,
   );
   assert.equal(integrationRejected.status, 2);
   assert.match(integrationRejected.stderr, /unit tests only/);
+
+  // Official non-fork lanes must never inherit Fitch Pi package or managed control env vars.
+  const envProbe = join(checkout, "env-probe.mjs");
+  writeFileSync(
+    envProbe,
+    `import assert from "node:assert/strict";
+for (const key of [
+  "PI_PACKAGE_DIR",
+  "PI_WORKING_SESSION_LAUNCH",
+  "PI_WORKING_SESSION_WORKER",
+  "PI_WORKING_SESSION_SOCKET",
+  "PI_WORKING_SESSION_EXIT_PATH",
+  "PI_RESTART_HANDOFF",
+  "PI_RESTART_SOCKET",
+  "PI_MANAGED_CLI",
+  "PI_MANAGED_PROTOCOL",
+  "PI_MANAGED_INVOCATION",
+  "PI_MANAGED_WORKER",
+]) {
+  assert.equal(process.env[key], undefined, key + " must be stripped");
+}
+assert.equal(process.env.PI_MANAGED_INSTALL_ROOT, "/opt/fitch-pi");
+`,
+  );
+  const officialClean = spawnSync(process.execPath, [runner, "unit", envProbe], {
+    cwd: checkout,
+    encoding: "utf8",
+    env: {
+      ...env,
+      PI_PACKAGE_DIR: agent,
+      PI_WORKING_SESSION_LAUNCH: "1",
+      PI_WORKING_SESSION_WORKER: "1",
+      PI_WORKING_SESSION_SOCKET: "/tmp/ws.sock",
+      PI_WORKING_SESSION_EXIT_PATH: "/tmp/ws.exit",
+      PI_RESTART_HANDOFF: "1",
+      PI_RESTART_SOCKET: "/tmp/restart.sock",
+      PI_MANAGED_CLI: "/opt/fitch-pi/bin/pi",
+      PI_MANAGED_PROTOCOL: "1",
+      PI_MANAGED_INVOCATION: "inv-1",
+      PI_MANAGED_WORKER: "w-1",
+      PI_MANAGED_INSTALL_ROOT: "/opt/fitch-pi",
+    },
+  });
+  assert.equal(officialClean.status, 0, officialClean.stdout + officialClean.stderr);
 });

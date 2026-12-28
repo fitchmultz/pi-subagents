@@ -1,9 +1,11 @@
+import * as fs from "node:fs";
+import * as path from "node:path";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
 import { isRecord, isUnknownArray, recordAt } from "../shared/unknown.ts";
 import { completionDisposition, type CompletionDisposition } from "./completion-disposition.ts";
 import { ownedCompletion } from "./receipts.ts";
-import { resolveRunPrefix } from "./storage.ts";
+import { resolveRunPrefix, runDirectory } from "./storage.ts";
 import type { RunsInput } from "./tool-schemas.ts";
 
 export const REPORT_VERSION = 1;
@@ -85,7 +87,10 @@ function applyDecision(
 
 // Keep handled keys for idempotent retries and prefix disambiguation. Direct and nested
 // calls append the same journal entry, so there's no need to interpret tool transcripts.
-export function branchReports(manager: ExtensionContext["sessionManager"]): BranchReports {
+export function branchReports(
+  manager: ExtensionContext["sessionManager"],
+  base?: string,
+): BranchReports {
   const owner = manager.getSessionId();
   const branch = getDeferredBranch(manager);
   const chain = branch.slice(branch.findLastIndex(resetsReports) + 1);
@@ -102,7 +107,13 @@ export function branchReports(manager: ExtensionContext["sessionManager"]): Bran
     ) {
       const report = readReport(entry.details, owner);
       if (report !== undefined) {
-        reports.set(report.id, report);
+        reports.set(
+          report.id,
+          base !== undefined &&
+            fs.existsSync(path.join(runDirectory(base, report.id), "successor.json"))
+            ? undefined
+            : report,
+        );
       }
     }
   }

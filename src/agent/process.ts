@@ -332,6 +332,42 @@ async function startActor(
   });
   notifyInventory(base, launch.id);
 }
+function reclaimStaleLock(
+  base: string,
+  launch: Launch,
+  dir: string,
+  lock: string,
+  observed: fs.Stats | undefined,
+  claim: ActorClaim,
+): void {
+  if (
+    observed?.isDirectory() !== true ||
+    fs.lstatSync(path.join(lock, "process.json"), { throwIfNoEntry: false }) !== undefined
+  ) {
+    return;
+  }
+  if (claim.kind === "uncertain" && claim.process === undefined) {
+    if (fs.readdirSync(lock).length === 0) {
+      removeObservedLock(lock, observed);
+    }
+    return;
+  }
+  if (claim.kind !== "launcher-only") {
+    return;
+  }
+  const claimFile = path.join(lock, "claim.json");
+  const claimRecord = published(claimFile, read(claimFile, processSchema));
+  if (claimRecord === undefined || presence(claimRecord) !== "exited") {
+    return;
+  }
+  pruneAfterExit(dir, claimRecord.token);
+  if (shells(base, launch, claimRecord.token).some(alive)) {
+    throw new Error("Owned native shell work remains live; stop it before continuing.");
+  }
+  removeObservationEndpoint(claimRecord.token);
+  removeObservedLock(lock, observed);
+}
+
 async function ensureClaimedActor(
   base: string,
   launch: Launch,
@@ -356,6 +392,8 @@ async function ensureClaimedActor(
     }
     removeObservationEndpoint(existing.token);
     removeObservedLock(lock, observed);
+  } else {
+    reclaimStaleLock(base, launch, dir, lock, observed, claim);
   }
   try {
     fs.mkdirSync(lock);

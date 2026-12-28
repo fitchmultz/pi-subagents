@@ -8,6 +8,7 @@ import type { IntercomConnection } from "./connection.ts";
 import type { InboundDeliveryOwner } from "./inbound-delivery.ts";
 import type { InboundJournal } from "./inbound-journal.ts";
 import { isRecord } from "./validation.ts";
+import { isToolHostEvent } from "../shared/tool-host.ts";
 import { inboundIdFromCustomMessage } from "./message-format.ts";
 
 function isExplicitContextReset(event: SessionCompactEvent): boolean {
@@ -65,6 +66,7 @@ interface SessionOwners {
   readonly connection: Connection;
   readonly delivery: InboundDeliveryHandle;
   readonly journal: Journal;
+  readonly setToolHost?: (toolHost: boolean) => void;
 }
 const NON_GIT_TOOLS: ReadonlySet<string> = new Set([
   "read",
@@ -106,7 +108,13 @@ export class IntercomSessionEvents {
       }
     });
   }
-  private async start(reason: string, ctx: ExtensionContext): Promise<void> {
+  private async start(reason: string, ctx: ExtensionContext, event: object): Promise<void> {
+    const toolHost = isToolHostEvent(event);
+    this.owners.setToolHost?.(toolHost);
+    if (toolHost) {
+      await this.shutdown();
+      return;
+    }
     const { lifecycle, connection, delivery } = this.owners;
     this.gitMayHaveChanged = false;
     const generation = lifecycle.start(ctx);
@@ -151,7 +159,7 @@ export class IntercomSessionEvents {
   private registerSessionBoundaries(): void {
     const { lifecycle, connection, journal } = this.owners;
     this.pi.on("session_start", async (event, ctx) => {
-      await this.start(event.reason, ctx);
+      await this.start(event.reason, ctx, event);
     });
     this.pi.on("session_shutdown", async () => {
       await this.shutdown();

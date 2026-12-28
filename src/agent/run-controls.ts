@@ -2,9 +2,16 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { errorMessage } from "../shared/unknown.ts";
+import { errorMessage, hasErrorCode } from "../shared/unknown.ts";
 import { RunnerPreparation, type RunnerStandby } from "./actor-spawn.ts";
-import type { Attachment, Escalation, Launch, OverseerLaunch } from "./contracts.ts";
+import {
+  attachmentSchema,
+  successorSchema,
+  type Attachment,
+  type Escalation,
+  type Launch,
+  type OverseerLaunch,
+} from "./contracts.ts";
 import { retireAttachment, retainedForRuntime, forgetRetainedOwner } from "./attachment.ts";
 import { loadSDK, runtimeEntry } from "./host.ts";
 import { notifyInventory } from "./inventory-events.ts";
@@ -29,6 +36,7 @@ import {
   inventoryReader,
   latest,
   launchAt,
+  read,
   savedLaunch,
   resolveRunId,
   runDirectory,
@@ -112,11 +120,19 @@ export interface OwnerAttachmentRelease {
   readonly ownerPid?: number | undefined;
 }
 
+function attachmentStillRetired(base: string, retiredGeneration: string): boolean {
+  const current = read(path.join(base, "attachment.json"), attachmentSchema);
+  return current === undefined || (!current.attached && current.generation === retiredGeneration);
+}
+
 export async function releaseOwnerAttachment(options: OwnerAttachmentRelease): Promise<void> {
-  if (!retireAttachment(options)) {
+  const retired = retireAttachment(options);
+  if (retired === undefined) {
     return;
   }
-  await stopChildren(options.base, options.owner, options.report);
+  await stopChildren(options.base, options.owner, options.report, () =>
+    attachmentStillRetired(options.base, retired.generation),
+  );
 }
 
 export async function releaseRetainedAttachments(
@@ -210,6 +226,17 @@ function assertRetryOverridesUnchanged(
   }
 }
 
+function hasPublishedSuccessor(base: string, launch: Launch): boolean {
+  if (launch.predecessor === undefined || launch.predecessor === launch.id) {
+    return false;
+  }
+  const link = read(
+    path.join(runDirectory(base, launch.predecessor), "successor.json"),
+    successorSchema,
+  );
+  return link?.id === launch.id;
+}
+
 async function retryContinuation(
   ownerCtx: OwnerRunContext,
   launch: Launch,
@@ -218,12 +245,18 @@ async function retryContinuation(
 ): Promise<ToolReply> {
   const { base, shutdown, ctx } = ownerCtx;
   assertRetryOverridesUnchanged(ownerCtx, launch, input);
-  if (!hasQueuedRun(base, launch)) {
+  const queued = hasQueuedRun(base, launch);
+  const claim = inspectActorClaim(base, launch);
+  const canRecover =
+    !queued &&
+    claim.kind === "absent" &&
+    input.prompt === launch.prompt &&
+    hasPublishedSuccessor(base, launch);
+  if (!queued && !canRecover) {
     throw new Error(
       `Run ${launch.id} is awaiting native admission but has no matching queued Run command. No retry was launched. Inspect with agent_runs inspect id=${launch.id} before delegating new work.`,
     );
   }
-  const claim = inspectActorClaim(base, launch);
   if (claim.kind === "actor-live") {
     throw new Error(
       `Run ${launch.id} is awaiting native admission with a live actor. No retry was launched. Wait for the completion notification before sending another prompt.`,
@@ -242,6 +275,15 @@ async function retryContinuation(
   using preparation = new RunnerPreparation(signal);
   await assertContinuationMode(base, launch, preparation.signal);
   signal.throwIfAborted();
+  if (!queued && !hasQueuedRun(base, launch)) {
+    try {
+      enqueue(base, launch, { action: "run" });
+    } catch (error) {
+      if (!hasErrorCode(error, "EEXIST") || !hasQueuedRun(base, launch)) {
+        throw error;
+      }
+    }
+  }
   preparation.bind(launch);
   await ensureActor(base, launch, shutdown);
   return renderReceipt(base, launch, ctx, { receipt: "continuation" });
@@ -485,11 +527,11 @@ async function continueSettled(
     readOnly: input.readOnly,
     thinking: resolved.thinking,
     persistent: persistentOverride(launch, input, resolved.persistent),
+    enqueue: true,
   });
   if (!next) {
     return existingSuccessor(ownerCtx, latest(base, launch), input);
   }
-  enqueue(base, next, { action: "run" });
   preparation.bind(next);
   await ensureActor(base, next, shutdown, {
     replaceLiveActor: cwdChanged || resolved.modelChanged,
@@ -580,11 +622,11 @@ export function assertContinueOnlyOverrides(input: RunsInput): void {
   }
 }
 
-function reportAction({ pi, ctx, owner }: OwnerRunContext, input: RunsInput): ToolReply {
+function reportAction({ pi, ctx, owner, base }: OwnerRunContext, input: RunsInput): ToolReply {
   if (!pi || !ctx || ctx.sessionManager.getSessionId() !== owner) {
     throw new Error("Child report decisions require the owning Pi main.");
   }
-  const reports = branchReports(ctx.sessionManager);
+  const reports = branchReports(ctx.sessionManager, base);
   if (input.action === "unhandled") {
     return renderUnhandled(reports, input.offset ?? 0);
   }

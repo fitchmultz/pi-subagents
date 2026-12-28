@@ -12,7 +12,13 @@ import {
 } from "../../src/agent/completion-budget.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
 import agents from "../../src/agent/index.ts";
-import { notifications, settle, type Completion } from "../../src/agent/notifications.ts";
+import {
+  completionDelivery,
+  hold,
+  notifications,
+  settle,
+  type Completion,
+} from "../../src/agent/notifications.ts";
 import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { runsSchema } from "../../src/agent/tool-schemas.ts";
 import { renderInspection } from "../../src/agent/view.ts";
@@ -537,5 +543,38 @@ nodeTest(
     coordinator.start(binding);
     coordinator.scan();
     assert.deepEqual(sent, ["report-1", "report-2"]);
+  },
+);
+
+nodeTest(
+  "completion receipts without an entry id still suppress redelivery and quit releases holds",
+  async (t) => {
+    const { base, owner, agentDir, finish, sessionManager } = reports(t);
+    const { launch } = finish("done");
+    hold(owner, launch.id);
+    const source = {
+      where: "file" as const,
+      completions: () => new Map<string, string | undefined>([[launch.id, undefined]]),
+      escalations: () => new Set<string>(),
+      notes: () => new Set<string>(),
+    };
+    const reconciled = notifications(source, base, owner);
+    assert.deepEqual(reconciled.notices, []);
+    assert.equal(completionDelivery(owner, launch.id, undefined).kind, "deliverable");
+
+    // Failed async sendMessage during quit must not leak permanent holds for the owner.
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir,
+      sessionManager,
+      configure(pi) {
+        agents(pi);
+      },
+    });
+    t.after(() => native.dispose());
+    hold(owner, "leaked-on-quit");
+    assert.equal(completionDelivery(owner, "leaked-on-quit", undefined).kind, "held");
+    await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    assert.equal(completionDelivery(owner, "leaked-on-quit", undefined).kind, "deliverable");
   },
 );

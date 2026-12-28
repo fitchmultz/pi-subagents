@@ -157,19 +157,29 @@ export class ObservationChannel {
     }
     return undefined;
   }
-  isActive(target?: { readonly rootId: string; readonly sessionId: string }): boolean {
+  isActive(target?: {
+    readonly rootId: string;
+    readonly sessionId: string;
+    readonly token?: string | undefined;
+  }): boolean {
     const active = this.activeClient();
     if (active === undefined) {
       return false;
     }
-    return target === undefined || active.matchesSession(target.rootId, target.sessionId);
+    return (
+      target === undefined || active.matchesSession(target.rootId, target.sessionId, target.token)
+    );
   }
   private retain(client: ObservationClient | undefined): void {
     this.phase = client === undefined ? { kind: "empty" } : { kind: "current", client };
   }
   connect(identity: ObservationIdentity): void {
-    if (this.isActive()) {
+    if (this.isActive(identity)) {
       return;
+    }
+    const previous = this.current;
+    if (this.phase.kind === "connecting") {
+      this.phase.client.close();
     }
     const client = new ObservationClient(identity, "detail", () => {
       const phase = this.phase;
@@ -179,6 +189,7 @@ export class ObservationChannel {
       }
       if (phase.kind === "connecting" && phase.client === client) {
         if (client.connected) {
+          phase.previous?.close();
           this.retain(client);
         } else if (client.closed) {
           this.retain(phase.previous);
@@ -186,7 +197,7 @@ export class ObservationChannel {
       }
       this.changed();
     });
-    this.phase = { kind: "connecting", previous: this.current, client };
+    this.phase = { kind: "connecting", previous, client };
   }
   pause(): void {
     const current = this.current;
@@ -274,8 +285,12 @@ export class ObservationClient {
   get closed(): boolean {
     return this.phase === "closing" || this.phase === "closed";
   }
-  matchesSession(rootId: string, sessionId: string): boolean {
-    return this.identity.rootId === rootId && this.identity.sessionId === sessionId;
+  matchesSession(rootId: string, sessionId: string, token?: string): boolean {
+    return (
+      this.identity.rootId === rootId &&
+      this.identity.sessionId === sessionId &&
+      (token === undefined || this.identity.token === token)
+    );
   }
   private receive(value: unknown): void {
     if (this.closed) {

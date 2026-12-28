@@ -336,9 +336,10 @@ export class ObserverScreen extends layout.VStack {
       return;
     }
     const { id, rootId, sessionId } = reading.watch.launch;
+    const row = this.options.data.row(id);
     if (
-      this.options.data.row(id)?.live !== true ||
-      this.connection.isActive({ rootId, sessionId })
+      row?.live !== true ||
+      this.connection.isActive({ rootId, sessionId, token: row.actorToken })
     ) {
       return;
     }

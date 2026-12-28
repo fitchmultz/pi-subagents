@@ -442,6 +442,8 @@ export function readJudgeCheckpoints(base: string, runId: string): JudgeCheckpoi
   return read(judgeCheckpointsFile(base, runId), judgeCheckpointsSchema)?.checkpoints ?? [];
 }
 
+const MAX_PERSISTED_JUDGE_CHECKPOINTS = 200;
+
 export function recordJudgeCheckpoint(
   base: string,
   runId: string,
@@ -449,7 +451,9 @@ export function recordJudgeCheckpoint(
 ): JudgeCheckpoint {
   const next: JudgeCheckpoints = {
     version: 1,
-    checkpoints: [...readJudgeCheckpoints(base, runId), checkpoint],
+    checkpoints: [...readJudgeCheckpoints(base, runId), checkpoint].slice(
+      -MAX_PERSISTED_JUDGE_CHECKPOINTS,
+    ),
   };
   write(judgeCheckpointsFile(base, runId), next);
   return checkpoint;

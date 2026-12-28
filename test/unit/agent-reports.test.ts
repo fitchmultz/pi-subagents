@@ -1,12 +1,15 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { createCodemodeExtension, SessionManager } from "@earendil-works/pi-coding-agent";
 import agents from "../../src/agent/index.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
+import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
+import { branchReports } from "../../src/agent/reports.ts";
 import { record, records, text, textAt } from "../support/assertions.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 
@@ -142,5 +145,36 @@ nodeTest(
     await run({ action: "handled", id: b });
     assert.deepEqual(markers(), [{ owner, ids: [a, b] }]);
     assert.equal((await pending()).total, 49);
+  },
+);
+
+nodeTest(
+  "branchReports treats a run with successor.json as handled even if agent-completion lands later",
+  (t) => {
+    const agentDir = getPiAgentDir();
+    const manager = SessionManager.inMemory(process.cwd());
+    const owner = manager.getSessionId();
+    const base = ownerDirectory(agentDir, owner);
+    const continuedId = randomUUID();
+    const openId = randomUUID();
+    const continuedDir = runDirectory(base, continuedId);
+    write(path.join(continuedDir, "successor.json"), { id: randomUUID() });
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+
+    // Continuation happened before the fire-and-forget completion notice landed.
+    for (const id of [continuedId, openId]) {
+      manager.appendCustomMessageEntry("agent-completion", "report body", true, {
+        owner,
+        id,
+        name: "Worker",
+        completed: true,
+        reportVersion: 1,
+        result: { status: "completed" },
+      });
+    }
+    const derived = branchReports(manager, base);
+    assert.equal(derived.has(continuedId), true);
+    assert.equal(derived.get(continuedId), undefined);
+    assert.equal(derived.get(openId)?.id, openId);
   },
 );

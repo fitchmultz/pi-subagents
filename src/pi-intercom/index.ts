@@ -16,6 +16,8 @@ import { isParkRequest, PARK, PARKED_HISTORY, WAKE, type WakeResult } from "../s
 import type { NativeHistory } from "./last-message.ts";
 import { BackgroundReporter } from "../shared/background-reporting.ts";
 import type { CompactCards } from "../shared/compact-cards.ts";
+import { isToolHostEvent } from "../shared/tool-host.ts";
+import { toolError } from "./tool-arguments.ts";
 
 /** The agent runtime answers for its exited parked child from the captured native session. */
 function parkedHistory(pi: ExtensionAPI, peer: string): Promise<NativeHistory | undefined> {
@@ -162,7 +164,13 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     return peersPromise;
   };
   let warmup: NodeJS.Timeout | undefined;
-  pi.on("session_start", () => {
+  let toolHost = false;
+  pi.on("session_start", (event) => {
+    if (isToolHostEvent(event)) {
+      clearTimeout(warmup);
+      warmup = undefined;
+      return;
+    }
     // Children can also use Intercom. Pin the tool and broker modules after startup
     // yields, without opening a connection or delaying an earlier tool call.
     warmup ??= setTimeout(() => {
@@ -188,6 +196,9 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
     connection,
     delivery,
     journal,
+    setToolHost: (next) => {
+      toolHost = next;
+    },
   }).register();
   let publishWaitingLead: (() => void) | undefined;
   if (child) {
@@ -205,7 +216,10 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
   registerIntercomTools(
     pi,
     {
-      execute: async (params, signal, ctx) => (await loadTools()).execute(params, signal, ctx),
+      execute: async (params, signal, ctx) =>
+        toolHost
+          ? toolError("Intercom is disabled in tool-host mode.")
+          : (await loadTools()).execute(params, signal, ctx),
     },
     child ? undefined : compactCards,
   );
