@@ -1278,6 +1278,13 @@ nodeTest(
     assert.ok(Math.abs(adoptRow.usage.cost.total - 1.0) < 1e-9);
     assert.equal(adoptRow.usage.cacheWrite12h, 200);
     assert.deepEqual(adoptRow.usage.inputTokensByModality, { text: 150, image: 40, audio: 10 });
+
+    // Once legacy-<pred>.json and successor.json appear for a previously unverified dir,
+    // the negative cache is invalidated and its external journal spend is picked up.
+    write(path.join(adoptBase, "legacy-missing-link.json"), { id: "run-unverified" });
+    write(path.join(unverifiedDir, "successor.json"), { id: "run-unverified-next" });
+    const adoptAfter = await collectSubagentSessionUsage({ base: adoptBase, owner: adoptOwner });
+    assert.ok(Math.abs((adoptAfter.sources[0]?.rows[0]?.usage.cost.total ?? 0) - 100.0) < 1e-9);
   },
 );
 

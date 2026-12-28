@@ -116,7 +116,7 @@ interface CachedChildJournal {
 }
 
 interface CachedAdoption {
-  readonly settled: boolean;
+  readonly hasSuccessor: boolean;
   readonly resolved: string | null;
 }
 
@@ -186,16 +186,16 @@ function resolveAdoptedJournal(
   id: string,
   dir: string,
   owner: string,
-  settled: boolean,
+  hasSuccessor: boolean,
   ownerCache: OwnerCache,
 ): string | undefined {
   const cached = ownerCache.adoptedJournals.get(dir);
-  if (cached !== undefined && (cached.resolved !== null || cached.settled)) {
+  if (cached !== undefined && (cached.resolved !== null || cached.hasSuccessor === hasSuccessor)) {
     return cached.resolved ?? undefined;
   }
   const resolved = verifiedAdoptedJournal(base, id, owner)?.sessionFile ?? null;
-  if (resolved !== null || settled) {
-    ownerCache.adoptedJournals.set(dir, { settled: settled || resolved !== null, resolved });
+  if (resolved !== null || hasSuccessor) {
+    ownerCache.adoptedJournals.set(dir, { hasSuccessor, resolved });
   }
   return resolved ?? undefined;
 }
@@ -737,13 +737,13 @@ function collectRunJournals(
     readonly dir: string;
     readonly owner: string;
     readonly hasLaunch: boolean;
-    readonly settled: boolean;
+    readonly hasSuccessor: boolean;
     readonly journalNames: readonly string[];
   },
   ownerCache: OwnerCache,
   acc: ScanAccumulator,
 ): void {
-  const { base, id, dir, owner, hasLaunch, settled, journalNames } = options;
+  const { base, id, dir, owner, hasLaunch, hasSuccessor, journalNames } = options;
   if (journalNames.length > 0) {
     for (const journalName of journalNames) {
       const journalFile = path.join(dir, journalName);
@@ -755,7 +755,7 @@ function collectRunJournals(
   if (!hasLaunch) {
     return;
   }
-  const adopted = resolveAdoptedJournal(base, id, dir, owner, settled, ownerCache);
+  const adopted = resolveAdoptedJournal(base, id, dir, owner, hasSuccessor, ownerCache);
   if (adopted !== undefined && !acc.seenJournals.has(adopted)) {
     acc.seenJournals.add(adopted);
     acc.discoveredJournals.push({ rootDir: dir, journalFile: adopted });
@@ -807,7 +807,7 @@ function discoverRunDirectory(
     }
   }
   collectRunJournals(
-    { base, id, dir, owner, hasLaunch, settled: hasResult || hasSuccessor, journalNames },
+    { base, id, dir, owner, hasLaunch, hasSuccessor, journalNames },
     ownerCache,
     acc,
   );
