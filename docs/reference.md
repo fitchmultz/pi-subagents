@@ -113,11 +113,17 @@ or forking sessions in place (`/new`, `/resume`, `/fork`) detaches the previous
 session while keeping its active background children running; exiting the parent
 process stops its children, including active work, and preserves their saved conversations.
 
-As each `delegate` call streams in, the main session starts one Node process to
-load the Pi SDK while the model writes the arguments. Delegation waits for that
-worker if it is still loading. Each worker serves one child only, with no project,
-session or Intercom identity before assignment. Cancelled and unused calls release
-their workers. Calls without streaming start normally on demand.
+As each `delegate` call streams in, the main session keeps at most one unclaimed
+Node process loading the Pi SDK while the model writes the arguments. That
+lookahead worker can serve the first streamed call if it is still available;
+other calls start normally on demand. Delegation waits for that worker if it is
+still loading. Each worker serves one child only, with no project, session or
+Intercom identity before assignment. A warmup worker that does not become ready
+within 10 seconds of startup is discarded; once ready, an unclaimed worker is
+released after the same five-minute idle period as parked runners, measured from
+readiness without refreshing on streamed deltas or unrelated turn activity.
+A completed delegate call releases its own unclaimed worker, and turn end,
+session changes, and cancellation release any unclaimed worker.
 
 `readOnly: true` disables repository file-editing tools (`edit`, `write`, `replace_text`,
 `write_files`, `apply_patch`) and limits `notes` to `list`, `read`, and `search`.
@@ -274,7 +280,11 @@ answers `last` from the saved history, and
 without its main the read reports that history unavailable. Receipt reads also do
 not wake it and report `publication_unavailable`. A
 sent message or continuation restores the saved state into a new
-process, which then receives retained messages in order. If the final save
+process, which then receives retained messages in order. While siblings are
+idle under the same main, the most recently observed idle sibling keeps the warm
+slot for that five-minute period (not necessarily the last to finish if runner
+ticks interleave); earlier idle siblings park promptly through the same path and
+restore on their next message or continuation. If the final save
 fails, the child records `park-failed.json` and nothing restarts implicitly;
 retained messages stay queued and continuing reports the failure. A failed wake
 is recorded as the run's `lastWakeFailure`: `agent_runs list` marks the run and
