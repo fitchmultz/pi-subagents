@@ -19,5 +19,5 @@ nodeTest("startup failures retain exact text for non-Error throws", () => {
     }),
     '{"code":"EACCES","path":"/tmp/config.json"}',
   );
-  assert.equal(errorMessage({ token: "secret-token" }), "Non-Error failure");
+  assert.equal(errorMessage({ token: "secret-token" }), "Unserializable failure");
 });

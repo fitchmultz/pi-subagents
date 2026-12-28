@@ -57,9 +57,9 @@ export function errorMessage(error: unknown): string {
       return String(error);
     }
     if (isRecord(error)) {
-      return diagnosticRecord(error) ?? "Non-Error failure";
+      return diagnosticRecord(error) ?? "Unserializable failure";
     }
-    return "Non-Error failure";
+    return "Unserializable failure";
   } catch {
     return "Unserializable failure";
   }

@@ -46,7 +46,6 @@ interface NativeTurnHandlers {
 
 function observeNativeTurn(session: AgentSession, wake: () => void, stopping: () => boolean) {
   let settled: PromiseWithResolvers<undefined> | undefined;
-  let idleWait: Promise<void> | undefined;
   let turnWait: PromiseWithResolvers<undefined> | undefined;
   let activeTurns = 0;
   let settlements = 0;
@@ -69,17 +68,6 @@ function observeNativeTurn(session: AgentSession, wake: () => void, stopping: ()
     return agentPrompt(input);
   };
   agent.prompt = guardedAgentPrompt;
-  const captureIdleWait = (): void => {
-    if (!idleWait) {
-      const wait = session.waitForIdle().finally(() => {
-        if (idleWait === wait) {
-          idleWait = undefined;
-          wake();
-        }
-      });
-      idleWait = wait;
-    }
-  };
   const beginTurn = (): void => {
     activeTurns++;
   };
@@ -127,7 +115,6 @@ function observeNativeTurn(session: AgentSession, wake: () => void, stopping: ()
   const unsubscribe = session.subscribe((event) => {
     if (event.type === "agent_start") {
       settled ??= Promise.withResolvers<undefined>();
-      captureIdleWait();
     } else if (event.type === "tool_execution_start" || event.type === "turn_end") {
       // Both hosts persist after message_end. Refresh before a long tool or a background wait.
       handlers?.refreshUsage();
@@ -158,6 +145,9 @@ function observeNativeTurn(session: AgentSession, wake: () => void, stopping: ()
     get settlements() {
       return settlements;
     },
+    get busy(): boolean {
+      return !session.isIdle || settled !== undefined || activeTurns > 0;
+    },
     watch(next: NativeTurnHandlers): () => void {
       handlers = next;
       return () => {
@@ -166,18 +156,20 @@ function observeNativeTurn(session: AgentSession, wake: () => void, stopping: ()
         }
       };
     },
-    // Pi reports idle during agent_settled hooks while its settlement flag is set.
-    // The event promise clears after that flag; the idle promise spans deferred actions.
+    // Join an active native turn via session.waitForIdle() first, then hold
+    // through agent_settled and any deferred turn preflight/settlement work.
     waiting: (): Promise<void> | undefined => {
+      if (!session.isIdle) {
+        return session.waitForIdle();
+      }
+      if (settled !== undefined) {
+        return settled.promise;
+      }
       if (activeTurns > 0) {
         turnWait ??= Promise.withResolvers<undefined>();
         return turnWait.promise;
       }
-      if (!session.isIdle) {
-        captureIdleWait();
-        return idleWait;
-      }
-      return settled?.promise ?? idleWait;
+      return;
     },
   };
 }
@@ -633,10 +625,7 @@ class Actor {
       this.stop();
       return;
     }
-    if (
-      command.action === "run" &&
-      (this.exiting || this.work.kind === "running" || turns.waiting() !== undefined)
-    ) {
+    if (command.action === "run" && (this.exiting || this.work.kind === "running" || turns.busy)) {
       this.deferredRun = true;
       return;
     }
