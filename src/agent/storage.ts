@@ -73,13 +73,31 @@ function publication(file: string, exclusive: boolean) {
 }
 
 export function write(file: string, value: unknown, exclusive = false): void {
+  writeAtomic(file, value, { exclusive });
+}
+
+/** Live display only. Readers tolerate missing snapshots after a crash. */
+export function writeLiveSnapshot(file: string, value: unknown): void {
+  writeAtomic(file, value, { durable: false });
+}
+
+function writeAtomic(
+  file: string,
+  value: unknown,
+  {
+    exclusive = false,
+    durable = true,
+  }: { readonly exclusive?: boolean; readonly durable?: boolean },
+): void {
   const { temp, publish } = publication(file, exclusive);
   const fd = fs.openSync(temp, "wx", 0o600);
   let retained = false;
   try {
     try {
       fs.writeFileSync(fd, `${JSON.stringify(value)}\n`);
-      fs.fsyncSync(fd);
+      if (durable) {
+        fs.fsyncSync(fd);
+      }
     } finally {
       fs.closeSync(fd);
     }

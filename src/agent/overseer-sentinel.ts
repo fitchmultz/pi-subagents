@@ -5,6 +5,7 @@ import type {
   BoundaryResult,
   ExtensionAPI,
   ExtensionContext,
+  ModelRuntime,
   TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -201,6 +202,7 @@ export class OverseerSentinel {
   private deferredRun: string | undefined;
   private pause: EscalationPause | undefined;
   private readonly reviews = new ChildReviews();
+  private modelRuntime: ModelRuntime | undefined;
   private readonly options: SentinelOptions;
 
   constructor(options: SentinelOptions) {
@@ -423,6 +425,7 @@ export class OverseerSentinel {
     recordPhase("evidence", started);
     const outcome = await this.reviews.evaluate(this.options, live, launch, {
       modelRegistry: ctx.modelRegistry,
+      modelRuntime: this.modelRuntime,
       recordUsage: overseerUsageRecorder(pi),
       judgeSpec: live.judge,
       ownerContext,
@@ -786,7 +789,8 @@ export class OverseerSentinel {
     });
   }
 
-  attach(pi: ExtensionAPI): void {
+  attach(pi: ExtensionAPI, modelRuntime?: ModelRuntime): void {
+    this.modelRuntime = modelRuntime;
     pi.on("session_shutdown", () => {
       flushNoteHints(this.options.base);
       this.reviews.cancel();

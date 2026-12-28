@@ -94,6 +94,13 @@ export function shutdownMode(event: { readonly reason: string }): ShutdownMode {
   return "release";
 }
 
+/** Fitch Pi can return a provider-local startup snapshot while other credentials load. */
+export function hasStartupWait(runtime: SDK.ModelRuntime): runtime is SDK.ModelRuntime & {
+  readonly waitForStartup: (provider?: string, signal?: AbortSignal) => Promise<void>;
+} {
+  return "waitForStartup" in runtime && typeof runtime.waitForStartup === "function";
+}
+
 type Settings = ReturnType<SDK.SettingsManager["getGlobalSettings"]>;
 
 /** Fork-only exact native working state; official Pi lacks it, so its children stay resident. */

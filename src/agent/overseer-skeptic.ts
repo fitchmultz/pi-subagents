@@ -1,6 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { AssistantMessage, ThinkingLevel, Tool } from "@earendil-works/pi-ai";
-import type { UsageRecord } from "@earendil-works/pi-coding-agent";
+import type { ModelRuntime, UsageRecord } from "@earendil-works/pi-coding-agent";
 import { arr, compile, obj } from "@earendil-works/pi-schema";
 import {
   ReviewMetrics,
@@ -21,7 +21,7 @@ import {
   type SkepticFinding,
 } from "./contracts.ts";
 import { diffByFile, compactDiff, hunkDigest } from "./overseer-evidence.ts";
-import { errorText } from "./host.ts";
+import { errorText, hasStartupWait } from "./host.ts";
 import type { SharedScope, WorktreeReview } from "./overseer-worktree.ts";
 import { activeOverseer, OVERSEER_STATE_FILE, splitModelSpec } from "./overseer.ts";
 import { DirectoryWatch } from "./wake.ts";
@@ -64,6 +64,7 @@ export type { SkepticCandidate, SkepticModelRegistry };
 export interface SkepticEvaluationInput {
   readonly runId: string;
   readonly modelRegistry: SkepticModelRegistry;
+  readonly modelRuntime?: ModelRuntime | undefined;
   readonly recordUsage?: ((record: UsageRecord) => void) | undefined;
   readonly measurement?: ReviewMeasurement | undefined;
   readonly judgeSpec: string | undefined;
@@ -738,6 +739,14 @@ async function runSkepticCheckpoint(
   const spec = input.judgeSpec ?? "auto";
   if (spec === "off" || input.changedFiles.length === 0) {
     return { kind: "skipped" };
+  }
+  // Live and shadow reviews choose independently. Auto needs every provider before ranking.
+  if (input.modelRuntime && hasStartupWait(input.modelRuntime)) {
+    const slash = spec.indexOf("/");
+    await input.modelRuntime.waitForStartup(
+      slash > 0 ? spec.slice(0, slash) : undefined,
+      input.signal,
+    );
   }
   const candidates = resolveCandidates(input.modelRegistry, spec).filter(
     (candidate) => !input.failed.has(modelLabel(candidate)),

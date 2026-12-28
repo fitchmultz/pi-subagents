@@ -19,7 +19,7 @@ import {
   type Result,
   type RunTelemetry,
 } from "./contracts.ts";
-import { read, runDirectory, write, type InventoryReader } from "./storage.ts";
+import { read, runDirectory, write, writeLiveSnapshot, type InventoryReader } from "./storage.ts";
 import { DirectoryWatch } from "./wake.ts";
 
 const contributionsValidator = compile(contributionsSchema);
@@ -395,7 +395,7 @@ export class UsageIndex {
         last.compactions !== telemetry.compactions ||
         last.costUsd !== telemetry.costUsd
       ) {
-        write(file, telemetry);
+        writeLiveSnapshot(file, telemetry);
         last = telemetry;
       }
     };
