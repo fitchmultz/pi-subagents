@@ -175,6 +175,7 @@ function buildObserverRow(input: {
   readonly waiting: Waiting | undefined;
   readonly telemetry: RunTelemetry | undefined;
   readonly peer: ObservationClient | undefined;
+  readonly actorToken?: string | undefined;
 }): ObserverRow {
   const { id, launch, status, result, telemetry } = input;
   const mode =
@@ -186,6 +187,7 @@ function buildObserverRow(input: {
     name: plainText(launch.name ?? id, 120),
     status,
     live: status === "running",
+    ...(input.actorToken === undefined ? {} : { actorToken: input.actorToken }),
     createdAt: launch.createdAt,
     mode,
     rootId: launch.rootId,
@@ -413,6 +415,7 @@ export class ObserverStore {
         const waiting = readOptional(() => runWaiting(this.base, launch, status));
         const telemetry = loadTelemetry(this.base, launch, status, result);
         const peer = status === "running" ? this.peers.get(id)?.client : undefined;
+        const actorToken = status === "running" ? roots.get(launch.rootId)?.token : undefined;
         this.rows.set(
           id,
           buildObserverRow({
@@ -425,6 +428,7 @@ export class ObserverStore {
             waiting,
             telemetry,
             peer,
+            actorToken,
           }),
         );
       },

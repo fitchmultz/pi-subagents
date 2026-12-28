@@ -20,8 +20,9 @@ import {
   signalProcess,
 } from "../../src/agent/process.ts";
 import { OwnershipLock, serializeLocalOwnership } from "../../src/agent/ownership-lock.ts";
+import { publishAttachment } from "../../src/agent/attachment.ts";
 import { stopChildren } from "../../src/agent/shutdown.ts";
-import { executeOwnerRuns } from "../../src/agent/run-controls.ts";
+import { executeOwnerRuns, releaseOwnerAttachment } from "../../src/agent/run-controls.ts";
 import { commandSchema, type Attachment } from "../../src/agent/contracts.ts";
 import { read, write } from "../../src/agent/storage.ts";
 import { ParentCheck } from "../../src/agent/parent-check.ts";
@@ -31,7 +32,7 @@ import {
   observeChildProcessReplaced,
 } from "../../src/shared/post-exit-stdio-guard.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
-import { assertRecord, textAt } from "../support/assertions.ts";
+import { assertRecord, record, textAt } from "../support/assertions.ts";
 import { hasErrorCode } from "../../src/shared/unknown.ts";
 
 nodeTest(
@@ -611,5 +612,168 @@ nodeTest(
       await check.check();
       assert.equal(stops, 4, "a fresh kernel birth must not obscure proven PID reuse");
     }
+  },
+);
+
+nodeTest(
+  "ensureActor reclaims an empty actor.lock and an exited launcher-only claim without live shells",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-actor-reclaim-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const launch = usageLaunch(path.join(base, "child.jsonl"));
+    const lock = path.join(base, "run", "actor.lock");
+    fs.mkdirSync(lock, { recursive: true });
+    assert.equal(inspectActorClaim(base, launch).kind, "uncertain");
+    t.mock.method(fs, "mkdirSync", (target: fs.PathLike) => {
+      if (target === lock) {
+        throw Object.assign(new Error("stop after reclaim"), { code: "EACCES" });
+      }
+    });
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(ensureActor(base, launch), /stop after reclaim/);
+      assert.equal(fs.existsSync(lock), false, "empty actor.lock must be reclaimed");
+
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+      const exited = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+      await once(exited, "exit");
+      assert.ok(exited.pid !== undefined);
+      const token = "exited-launcher-token";
+      write(path.join(lock, "claim.json"), {
+        pid: exited.pid,
+        identity: "dead-launcher-birth",
+        token,
+      });
+      assert.equal(inspectActorClaim(base, launch).kind, "launcher-only");
+      const liveShellFile = path.join(base, "run", "shells", token, "live.json");
+      write(liveShellFile, { ...ownIdentity(), token });
+      await assert.rejects(ensureActor(base, launch), /Owned native shell work remains live/);
+      assert.equal(fs.existsSync(lock), true, "live shell must block launcher-only reclaim");
+      fs.rmSync(liveShellFile, { force: true });
+
+      t.mock.method(fs, "mkdirSync", (target: fs.PathLike) => {
+        if (target === lock) {
+          throw Object.assign(new Error("stop after launcher reclaim"), { code: "EACCES" });
+        }
+      });
+      syncBuiltinESMExports();
+      await assert.rejects(ensureActor(base, launch), /stop after launcher reclaim/);
+      assert.equal(fs.existsSync(lock), false, "exited launcher-only claim must be reclaimed");
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeTest(
+  "releaseOwnerAttachment aborts stopChildren when a new main attaches under OwnershipLock",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-release-race-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const launch = usageLaunch(path.join(base, "child.jsonl"));
+    const dir = path.join(base, launch.id);
+    fs.mkdirSync(path.join(dir, "actor.lock"), { recursive: true });
+    write(path.join(dir, "launch.json"), launch);
+    write(path.join(dir, "actor.lock", "process.json"), { ...ownIdentity(), token: "tok-live" });
+    publishAttachment(base, ownIdentity(), "gen-old", false);
+
+    // Simulate a new main attaching right as stopChildren acquires OwnershipLock(base).
+    const writeFileSync = fs.writeFileSync;
+    const realRename = fs.renameSync.bind(fs);
+    const reports: string[] = [];
+    const attachmentFile = path.join(base, "attachment.json");
+    let replaced = false;
+    t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+      realRename(from, to);
+      if (!replaced && to === attachmentFile) {
+        const current = record(JSON.parse(fs.readFileSync(attachmentFile, "utf8")));
+        if (current.attached !== true) {
+          replaced = true;
+          writeFileSync(
+            attachmentFile,
+            JSON.stringify({ ...ownIdentity(), generation: "gen-new", attached: true }),
+          );
+        }
+      }
+    });
+    syncBuiltinESMExports();
+    try {
+      await releaseOwnerAttachment({
+        base,
+        owner: launch.owner,
+        matches: (attachment) => attachment.generation === "gen-old",
+        report: (message) => reports.push(message),
+      });
+    } finally {
+      t.mock.restoreAll();
+      syncBuiltinESMExports();
+    }
+    assert.equal(replaced, true);
+    assert.equal(
+      fs.existsSync(path.join(dir, "commands")),
+      false,
+      "newly attached main's child must not receive a stop command",
+    );
+    assert.equal(reports.length, 0);
+
+    // Also verify stopChildren exits early during OwnershipLock(base) contention
+    // when canContinue() becomes false (a new owner took over).
+    const checkCounts = { skip: 0, proceed: 0 };
+    const lock = new OwnershipLock(base);
+    try {
+      await stopChildren(
+        base,
+        launch.owner,
+        (message) => reports.push(message),
+        () => {
+          checkCounts.skip += 1;
+          return false;
+        },
+      );
+    } finally {
+      lock.close();
+    }
+    assert.equal(checkCounts.skip, 1);
+    assert.equal(fs.existsSync(path.join(dir, "commands")), false);
+
+    // When the lock clears and the attachment is still retired, stopChildren proceeds to stop.
+    const liveChild = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      stdio: "ignore",
+    });
+    t.after(() => {
+      if (liveChild.exitCode === null && liveChild.signalCode === null) {
+        liveChild.kill("SIGKILL");
+      }
+    });
+    await once(liveChild, "spawn");
+    assert.ok(liveChild.pid !== undefined);
+    write(path.join(dir, "actor.lock", "process.json"), {
+      ...ownIdentity(liveChild.pid),
+      token: "tok-live-stop",
+    });
+    const proceedCount = () => checkCounts.proceed;
+    const liveLock = new OwnershipLock(base);
+    let stopLive: Promise<void>;
+    try {
+      stopLive = stopChildren(
+        base,
+        launch.owner,
+        (message) => reports.push(message),
+        () => {
+          checkCounts.proceed += 1;
+          return true;
+        },
+      );
+      await nextTurn();
+      assert.equal(fs.existsSync(path.join(dir, "commands")), false);
+      assert.ok(proceedCount() >= 1);
+    } finally {
+      liveLock.close();
+    }
+    await stopLive;
+    assert.ok(proceedCount() >= 2);
+    assert.equal(fs.existsSync(path.join(dir, "commands")), true);
   },
 );

@@ -152,13 +152,12 @@ export function retireAttachment(options: {
   readonly base: string;
   readonly ownerPid?: number | undefined;
   readonly matches: (attachment: Attachment) => boolean;
-}): boolean {
-  const retired = updateOwnedAttachment(options.base, options.matches, (current) => ({
+}): Attachment | undefined {
+  return updateOwnedAttachment(options.base, options.matches, (current) => ({
     ...ownIdentity(options.ownerPid),
     generation: current.generation,
     attached: false,
   }));
-  return retired !== undefined;
 }
 
 interface AttachmentHandoff {

@@ -14,6 +14,7 @@ export interface ObserverRow {
   name: string;
   status: RunStatus | "unavailable";
   live: boolean;
+  actorToken?: string | undefined;
   createdAt: number;
   mode?: string | undefined;
   activity?: string | undefined;

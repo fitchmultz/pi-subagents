@@ -1,6 +1,6 @@
 import { SettingsManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container } from "@earendil-works/pi-tui";
-import { getPiAgentDir } from "../pi-intercom/agent-dir.ts";
+import { resolveAgentDir } from "../pi-intercom/agent-dir.ts";
 import { errorText } from "./host.ts";
 import { ObserverStore, type ScanTrigger } from "./observe-store.ts";
 import { populateStrip, type WidgetSnapshot } from "./observe-strip.ts";
@@ -22,6 +22,7 @@ export class Observer {
   private screen?: ScreenHandle | undefined;
   private widgetTimer: NodeJS.Timeout | undefined;
   private readonly loadScreen: () => Promise<typeof ObserveScreenMod>;
+  private readonly agentDir: string | undefined;
   private widgetCache?:
     | {
         signature: string;
@@ -34,10 +35,12 @@ export class Observer {
     base: string,
     changed: () => void,
     loadScreen: () => Promise<typeof ObserveScreenMod> = () => import("./observe-screen.ts"),
+    agentDir?: string,
   ) {
     this.ctx = ctx;
     this.owner = ctx.sessionManager.getSessionId();
     this.loadScreen = loadScreen;
+    this.agentDir = agentDir;
     this.store = new ObserverStore({
       owner: this.owner,
       base,
@@ -194,7 +197,10 @@ export class Observer {
             keys,
             done: () => done(true),
             selected: args.trim(),
-            hideThinking: SettingsManager.create(ctx.cwd, getPiAgentDir()).getHideThinkingBlock(),
+            hideThinking: SettingsManager.create(
+              ctx.cwd,
+              this.agentDir ?? resolveAgentDir(ctx),
+            ).getHideThinkingBlock(),
           });
           const handle: ScreenHandle = {
             close: () => done(true),
