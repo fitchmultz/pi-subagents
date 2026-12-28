@@ -17,8 +17,9 @@ import {
   validateIntercomArguments,
 } from "../tool-arguments.ts";
 import { failureDetails, type SendProgress } from "../tool-results.ts";
+import { formatLastPage, withReaderStatus } from "../tools.ts";
 import type { IntercomTransport } from "../transport.ts";
-import type { LastMessageResult, SendResult, SessionInfo } from "../types.ts";
+import type { SendResult, SessionInfo } from "../types.ts";
 import {
   formatBrokerStatus,
   formatDeviceListings,
@@ -36,52 +37,6 @@ export interface ExternalToolPeer {
   readonly markActivity: () => void;
   readonly syncPresence: () => void;
   readonly senderInfo?: () => Pick<SessionInfo, "id" | "name" | "cwd">;
-}
-
-function withReaderStatus(peer: SessionInfo): SessionInfo {
-  return peer.lastReader === false
-    ? { ...peer, status: [peer.status, "no last reader"].filter(Boolean).join(", ") }
-    : peer;
-}
-
-function formatLastPage(
-  result: Exclude<LastMessageResult, { readonly error: string }>,
-  requested = 0,
-  limit?: number,
-): ToolResultLike {
-  const identity = `${result.session.name ?? result.session.id} (${result.session.id})`;
-  const page =
-    result.entryId === null
-      ? "No completed assistant response."
-      : `Entry: ${result.entryId}\nCharacters (UTF-16): ${result.offset}–${result.offset + result.text.length} of ${result.totalLength}`;
-  const end =
-    requested > result.totalLength
-      ? `\nOffset ${requested} is past the end; valid offsets: 0–${result.totalLength} (UTF-16 code units).`
-      : "";
-  const failure =
-    result.latestTurnError === undefined
-      ? ""
-      : `\nLatest turn failed (${result.latestTurnError.entryId}): ${result.latestTurnError.error}`;
-  const next =
-    result.nextOffset === undefined
-      ? ""
-      : `\nNext page: intercom(${JSON.stringify({
-          action: "last",
-          to: result.session.id,
-          entryId: result.entryId,
-          offset: result.nextOffset,
-          ...(limit === undefined ? {} : { limit }),
-        })})`;
-  return {
-    content: [
-      { type: "text", text: result.text },
-      {
-        type: "text",
-        text: `Session: ${identity}\nStatus: ${result.session.status ?? "unknown"}${failure}\n${page}${end}${next}`,
-      },
-    ],
-    details: { ...result },
-  };
 }
 
 async function executeList(

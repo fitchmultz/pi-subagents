@@ -1,6 +1,7 @@
 import type net from "node:net";
 import { randomUUID } from "node:crypto";
 import { isRecord, type UnknownRecord } from "../../shared/unknown.ts";
+import { isSurrogatePairAt } from "../../shared/utf16-page.ts";
 import { loadConfig } from "../config.ts";
 import {
   isDeliveryGuard,
@@ -178,15 +179,6 @@ function matchesPage(result: NativeReadResult, pending: PendingLast, fromId: str
     return false;
   }
   return matchesLastPage(result, pending.query, fromId);
-}
-
-function isSurrogatePairAt(text: string, index: number): boolean {
-  if (index < 0 || index + 1 >= text.length) {
-    return false;
-  }
-  const high = text.charCodeAt(index);
-  const low = text.charCodeAt(index + 1);
-  return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff;
 }
 
 function matchesLastPage(

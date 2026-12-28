@@ -191,24 +191,30 @@ export function hooks(
       if (!marked) {
         return;
       }
-      const result = await review(
-        {
-          stage: "yield",
-          runId,
-          conversationId: api.conversationId,
-          answer: assistantText(answer),
-          toolErrors: await evidence(p, api, context, child.first),
-        },
-        context,
-      );
+      let result: Awaited<ReturnType<typeof review>>;
+      try {
+        result = await review(
+          {
+            stage: "yield",
+            runId,
+            conversationId: api.conversationId,
+            answer: assistantText(answer),
+            toolErrors: await evidence(p, api, context, child.first),
+          },
+          context,
+        );
+      } finally {
+        if (result === undefined) {
+          await api.commit(async (tx) => {
+            const group = await tx.doc(docs.group, child.parentId);
+            const run = group.runs[runId];
+            if (run !== undefined) {
+              delete run.reviewing;
+            }
+          }, context);
+        }
+      }
       if (result === undefined) {
-        await api.commit(async (tx) => {
-          const group = await tx.doc(docs.group, child.parentId);
-          const run = group.runs[runId];
-          if (run?.reviewing === true && run.status === "running") {
-            delete run.reviewing;
-          }
-        }, context);
         return;
       }
       return {

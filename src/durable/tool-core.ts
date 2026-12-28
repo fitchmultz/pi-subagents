@@ -32,20 +32,16 @@ const help = {
   prompt: "Continue: omit only to approve a checkpoint.",
   checkpointId: "Active pause ID. Without it, guidance queues behind the pause.",
   cwd: "Resume directory.",
-  resumeModel:
-    "Exact provider/model (optional :thinking on hosts supporting suffixes). Changing models resets persistent unless set.",
+  resumeModel: "Exact provider/model ID.",
   editing: "False restores editing tools; true restricts them, not shell writes.",
   thinking: "Changing effort can reduce cache reuse.",
   readOnly: "Disable editing tools; notes list/read/search only. Shell can still write.",
   endOffset: "Inspect up to this exclusive UTF-8 byte offset.",
-  length: "Inspect bytes (default 32768). Follow next offset (50 KiB/2000 lines).",
+  length: "List/unhandled rows (default 50, max 200) or inspect UTF-8 bytes (default 32768).",
 } as const;
 function buildToolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrimitives) {
   const text = (description: string) => str({ minLength: 1, description });
   const id = (description: string) => int({ minimum: 1, description });
-  const offset = opt(
-    int({ minimum: 0, description: "List/unhandled rows or inspect bytes (default 0)." }),
-  );
   const model = opt(str({ pattern: "^[^/]+/.+$", description: help.resumeModel }));
   const thinking = opt(
     oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"], {
@@ -74,7 +70,9 @@ function buildToolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrim
     runId: opt(id("Run ID from list or creation receipt; never the display name.")),
     prompt: opt(text(help.prompt)),
     checkpointId: opt(id(help.checkpointId)),
-    offset,
+    offset: opt(
+      int({ minimum: 0, description: "List/unhandled rows or inspect UTF-8 bytes (default 0)." }),
+    ),
     endOffset: opt(id(help.endOffset)),
     length: opt(id(help.length)),
     model,
@@ -94,7 +92,7 @@ function buildToolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrim
       }),
     ),
     workingOn: opt(str({ description: "Claim text to set; empty clears the current claim." })),
-    offset,
+    offset: opt(int({ minimum: 0, description: "last: UTF-16 code unit offset (default 0)." })),
     limit: opt(id("last: UTF-16 page size (default 16384).")),
     external: opt(bool({ description: "Send through the host's external transport." })),
     entryId: opt(id("Pin an assistant reply entry returned by an earlier last call.")),
@@ -102,9 +100,7 @@ function buildToolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrim
   return { delegateSchema, runsSchema, intercomSchema };
 }
 type Schemas = ReturnType<typeof buildToolSchemas>;
-export function toolSchemas(primitives: SchemaPrimitives): Schemas {
-  return buildToolSchemas(primitives);
-}
+export const toolSchemas: (primitives: SchemaPrimitives) => Schemas = buildToolSchemas;
 export type Delegate = Static<Schemas["delegateSchema"]>;
 export type Control = Static<Schemas["runsSchema"]> & { placement?: Placement };
 export type Intercom = Static<Schemas["intercomSchema"]>;
@@ -117,6 +113,7 @@ export type Engine = {
 };
 export type ClosedSignal = {
   readonly closed: {
+    readonly reporterClosed: boolean;
     readonly reason: string;
     readonly runId: number;
     readonly conversationId: number;

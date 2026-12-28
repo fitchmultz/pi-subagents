@@ -398,6 +398,36 @@ nodeTest(
         "explicit unattended credentials can remain valid for ten years",
       );
       writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+      await t.test("failed broker disconnect blocks a replacement bridge session", async () => {
+        const client = new URL("../../src/pi-intercom/broker/client.ts", import.meta.url);
+        const preload = join(root, "failed-disconnect.mjs");
+        writeFileSync(
+          preload,
+          `import { IntercomClient } from ${JSON.stringify(client.href)};
+          const disconnect = IntercomClient.prototype.disconnect;
+          IntercomClient.prototype.disconnect = async function () {
+            await disconnect.call(this);
+            throw new Error("disconnect failed");
+          };`,
+        );
+        const isolated = start("src/pi-intercom/bridge.ts", ["--config", configPath], {
+          ...env,
+          NODE_OPTIONS: `${process.env.NODE_OPTIONS ?? ""} --import=${preload}`,
+        });
+        try {
+          const { api } = await bridgeApi(isolated, credential);
+          // No broker yet. The failed connection closes this generation.
+          assert.equal(record((await api("list")).body.error).code, "broker_unavailable");
+          await isolated.wait(/"event":"session_cleanup".*"result":"failed"/);
+          for (const action of ["list", "inbox"]) {
+            const retry = await api(action);
+            assert.equal(retry.status, 503);
+            assert.equal(record(retry.body.error).code, "session_cleanup_failed");
+          }
+        } finally {
+          await stop(isolated.child);
+        }
+      });
       broker = start("src/pi-intercom/broker/broker.ts", [], env);
       await broker.wait(/Intercom broker started/);
       const peer = await agent("known-peer");

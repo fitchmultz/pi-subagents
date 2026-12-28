@@ -223,7 +223,11 @@ class Bridge {
         return existing;
       }
       if (existing !== undefined) {
-        await (signal === undefined ? existing.settled() : wait(existing.settled(), signal));
+        const retirement = existing.settled();
+        const outcome = await (signal === undefined ? retirement : wait(retirement, signal));
+        if (outcome.kind !== "retired") {
+          throw new Fault(503, "session_cleanup_failed", "Previous session cleanup failed.");
+        }
         if (this.sessions.get(fp) === existing) {
           this.sessions.delete(fp);
         }

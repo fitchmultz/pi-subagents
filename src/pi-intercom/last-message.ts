@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getDeferredBranch } from "../shared/session-entries.ts";
+import { sliceUtf16Page } from "../shared/utf16-page.ts";
 import { hasVisibleText } from "./harness/delivery.ts";
 import { getSanitizedAssistantError } from "./message-format.ts";
 import {
@@ -68,50 +69,6 @@ function lastResponse(manager: NativeHistory | LiveHistory, entryId?: string) {
   return { response, latestTurnError: latestTurnFailure(latest, entryId) };
 }
 /** Reads finalized native history only; no model invocation or synthesized response. */
-export interface Utf16Page {
-  readonly text: string;
-  readonly offset: number;
-  readonly endOffset: number;
-}
-
-/** Slice a UTF-16 page without splitting surrogate pairs; returned offsets are the ones used. */
-export function sliceUtf16Page(text: string, offset: number, limit: number): Utf16Page {
-  const total = text.length;
-  let start = Math.max(0, Math.min(offset, total));
-  if (
-    start > 0 &&
-    start < total &&
-    isLowSurrogate(text.charCodeAt(start)) &&
-    isHighSurrogate(text.charCodeAt(start - 1))
-  ) {
-    start -= 1;
-  }
-  let end = Math.min(total, start + limit);
-  if (
-    end > start &&
-    end < total &&
-    isLowSurrogate(text.charCodeAt(end)) &&
-    isHighSurrogate(text.charCodeAt(end - 1))
-  ) {
-    end -= 1;
-  }
-  if (end === start && start < total) {
-    // A limit smaller than one surrogate pair still advances one complete code point.
-    const pair =
-      isHighSurrogate(text.charCodeAt(start)) && isLowSurrogate(text.charCodeAt(start + 1));
-    end = Math.min(total, start + (pair ? 2 : 1));
-  }
-  return { text: text.slice(start, end), offset: start, endOffset: end };
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
 export function readLastMessage(
   manager: NativeHistory | LiveHistory,
   session: SessionInfo,

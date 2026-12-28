@@ -13,9 +13,10 @@ import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
 import { IntercomInbound } from "../../src/pi-intercom/inbound.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
-import { readLastMessage, sliceUtf16Page } from "../../src/pi-intercom/last-message.ts";
+import { readLastMessage } from "../../src/pi-intercom/last-message.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
+import { sliceUtf16Page } from "../../src/shared/utf16-page.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
 import { createNativeSessionFixture } from "../support/native-session.ts";
 

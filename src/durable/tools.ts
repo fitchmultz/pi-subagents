@@ -61,10 +61,23 @@ function delivered(result: SignalResult) {
       throw new Error(`Signal ${result}; inspect the current run before retrying`);
   }
 }
-function holdClosed(run: Run, reason: string): ClosedSignal {
-  // Keep the child fenced while reconciliation aborts it; only the final commit marks it failed.
+function holdClosed(run: Run, reason: string, signal: SignalResult): ClosedSignal {
+  if (signal !== "closed" && signal !== "duplicate") {
+    delivered(signal);
+  }
+  // A live reporter owns the abort and failure notice. Only replace a closed reporter.
   run.status = "stopping";
-  return { closed: { reason, runId: run.runId, conversationId: run.conversationId } };
+  run.reason = reason;
+  delete run.checkpoint;
+  delete run.reviewing;
+  return {
+    closed: {
+      reporterClosed: signal === "closed",
+      reason,
+      runId: run.runId,
+      conversationId: run.conversationId,
+    },
+  };
 }
 async function stop(
   engine: Engine,
@@ -81,15 +94,6 @@ async function stop(
       `Cannot stop run ${run.runId}: its unplaced child was retired; start a new delegate`,
     );
   }
-  if (run.status === "stopping") {
-    const signal = await tx.signal(run.reporterId, engine.tasks.stop, "stop", {
-      runId: run.runId,
-    });
-    if (signal === "closed") {
-      return holdClosed(run, "Reporter closed unexpectedly");
-    }
-    throw new Error(`Run is already ${run.status}`);
-  }
   if (!active(run)) {
     throw new Error(`Run is already ${run.status}`);
   }
@@ -103,9 +107,11 @@ async function stop(
       : tx.signal(checkpoint.checkpointId, engine.tasks.stop, "stop", { runId: run.runId });
   const [signal] = await Promise.all([reporterSignal, checkpointSignal]);
   if (signal === "closed") {
-    return holdClosed(run, "Reporter closed unexpectedly");
+    return holdClosed(run, run.reason ?? "Reporter closed unexpectedly", signal);
   }
-  delivered(signal);
+  if (signal !== "duplicate" || run.status !== "stopping") {
+    delivered(signal);
+  }
   if (checkpoint !== undefined) {
     delete run.checkpoint;
     delete run.reviewing;
@@ -137,7 +143,8 @@ async function decide(
     ...(args.prompt === undefined ? {} : { prompt: args.prompt }),
   });
   if (result === "closed") {
-    return holdClosed(run, "Checkpoint task closed unexpectedly");
+    const signal = await tx.signal(run.reporterId, engine.tasks.stop, "stop", { runId });
+    return holdClosed(run, "Checkpoint task closed unexpectedly", signal);
   }
   delivered(result);
   return remember(group, taskId, "continue", {
@@ -370,49 +377,31 @@ async function reconcileClosed(
   context: DurableContext,
   closed: ClosedSignal["closed"],
 ): Promise<ToolExecutionResult> {
+  if (!closed.reporterClosed) {
+    throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} is stopping`);
+  }
+  const child = await handle(api, closed.conversationId, context);
   const before = await api.snapshot(engine.docs.group, api.conversationId, context);
   const member = (await api.snapshot(engine.docs.member, closed.conversationId, context))?.child;
   const current = before?.runs[closed.runId];
-  if (current === undefined || !active(current) || member?.latestRunId !== current.runId) {
+  if (current?.status !== "stopping" || member?.latestRunId !== current.runId) {
     throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} is no longer active`);
   }
-  const child = await handle(api, closed.conversationId, context);
   await child.abort(context);
   const parent = await handle(api, api.conversationId, context);
   const reconciled = await api.commit(async (tx) => {
     const group = await mainGroup(tx, engine.docs, api.conversationId);
     const run = group.runs[closed.runId];
     const childMember = (await tx.doc(engine.docs.member, closed.conversationId)).child;
-    if (run === undefined || !active(run) || childMember?.latestRunId !== run.runId) {
+    if (run?.status !== "stopping" || childMember?.latestRunId !== run.runId) {
       return false;
     }
-    if (run.checkpoint !== undefined) {
-      await tx.signal(run.checkpoint.checkpointId, engine.tasks.stop, "stop", {
-        runId: closed.runId,
-      });
-    }
-    run.status = "failed";
-    run.reason = closed.reason;
-    delete run.checkpoint;
-    delete run.reviewing;
-    delete run.drainingBefore;
-    delete run.secondary;
+    await engine.tasks.failClosed(tx, group, run, parent, closed.reason);
     return true;
   }, context);
   if (!reconciled) {
     throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} is no longer active`);
   }
-  await api.commit(async (tx) => {
-    const group = await mainGroup(tx, engine.docs, api.conversationId);
-    const run = group.runs[closed.runId];
-    if (run === undefined) {
-      return;
-    }
-    await parent.admit(
-      tx,
-      engine.tasks.notice(run, "failed", closed.reason, { reason: closed.reason }),
-    );
-  }, context);
   throw new Error(`Signal closed: ${closed.reason}; run ${closed.runId} marked failed`);
 }
 

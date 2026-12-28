@@ -43,14 +43,19 @@ nodeTest("Durable stays host-injected and separate from the Node Intercom client
   const folder = resolve(dist, "durable");
   const files = readdirSync(folder).filter((name) => name.endsWith(".js"));
   assert.ok(files.includes("index.js"));
-  for (const file of files) {
+  for (const file of [...files, "../shared/utf16-page.js"]) {
     const source = readFileSync(resolve(folder, file), "utf8");
     assert.doesNotMatch(
       source,
       /node:|@earendil-works\/(?:pi-coding-agent|pi-roam|chord)|(?:from|import)\s*[("'\s]+@earendil-works\/pi-durable/,
     );
     for (const [, specifier] of source.matchAll(/(?:from|import)\s*["']([^"']+)["']/g)) {
-      assert.match(text(specifier), /^(?:\.\/[^/]+\.js|@earendil-works\/pi-schema)$/);
+      assert.notEqual(file, "../shared/utf16-page.js", "shared paging must stay dependency-free");
+      if (specifier === "../shared/utf16-page.js") {
+        assert.equal(file, "state.js");
+      } else {
+        assert.match(text(specifier), /^(?:\.\/[^/]+\.js|@earendil-works\/pi-schema)$/);
+      }
     }
   }
   const queue = [resolve(dist, "intercom-client.js")];
@@ -217,7 +222,7 @@ function memory(options: SubagentsDurableOptions = {}) {
   const signals = new Map<string, unknown>();
   const memos = new Map<string, unknown>();
   const forks: number[] = [];
-  const failures: { result?: SignalResult } = {};
+  const failures: { result?: SignalResult; taskId?: number; deferAbort?: boolean } = {};
   const live = { definition: { kind: "pi.live", initial: () => ({}) } };
   const primitives = {
     LiveDoc: live,
@@ -327,7 +332,7 @@ function memory(options: SubagentsDurableOptions = {}) {
       readable();
       assert.ok(tokens.has(token));
       return Promise.resolve().then((): SignalResult => {
-        if (failures.result !== undefined) {
+        if (failures.result !== undefined && (failures.taskId ?? taskId) === taskId) {
           return failures.result;
         }
         const address = `${taskId}:${key}`;
@@ -402,6 +407,9 @@ function memory(options: SubagentsDurableOptions = {}) {
       abort: () => {
         assert.equal(inside, false);
         aborted.push(conversationId);
+        if (failures.deferAbort === true) {
+          return;
+        }
         for (const item of admissions) {
           if (item.conversationId !== conversationId) {
             continue;
@@ -969,6 +977,41 @@ nodeTest(
     assert.equal(prior.successor, 4);
   },
 );
+nodeTest("aborting a superseded reporter leaves the successor's input running", async () => {
+  const h = memory();
+  const first = await h.call("delegate", { task: "first" }, 1);
+  const reporter = numberValue(first.reporterId);
+  await h.step(reporter);
+  h.settle(numberValue(h.admissions[0]?.id), "done");
+  const next = await h.runs("continue", 1, { prompt: "second" }, 2);
+  await h.step(numberValue(next.reporterId));
+  const input = numberValue(h.admissions.at(-1)?.id);
+  await h.step(reporter, true);
+  assert.deepEqual(h.aborted, []);
+  assert.equal(h.submissions.get(input)?.status, "placed");
+  h.settle(input, "still running");
+  await h.step(numberValue(next.reporterId));
+  assert.equal((await h.runs("inspect", 2)).text, "still running");
+});
+
+nodeTest("yield failures release the review fence before further guidance", async () => {
+  for (const stage of ["evidence", "review"]) {
+    const fail = () => {
+      throw new Error(stage);
+    };
+    const h = memory({ review: stage === "review" ? fail : () => undefined });
+    const run = await h.call("delegate", { task: "review" }, 1);
+    await h.step(numberValue(run.reporterId));
+    const api = h.api(42, numberValue(run.conversationId));
+    if (stage === "evidence") {
+      api.entries = fail;
+    }
+    const review = h.hook("pi.generation")?.onYield;
+    await assert.rejects(async () => invoke(review, { content: [] }, api, {}), new RegExp(stage));
+    assert.equal((await h.runs("continue", 1, { prompt: "next" })).status, "steered");
+  }
+});
+
 nodeTest("review parks only when requested and decisions are fenced across retries", async () => {
   const h = memory({
     review: ({ answer }) => (answer === "pause" ? { prompt: "check" } : undefined),
@@ -1523,6 +1566,32 @@ nodeTest(
     assert.equal((await h.step(reporter)).status, "terminal");
   },
 );
+
+nodeTest("reporters wait only for outstanding submission and stop signals", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "first" }, 1);
+  const reporter = numberValue(run.reporterId);
+  await h.runs("continue", 1, { prompt: "second" }, 2);
+  await h.runs("continue", 1, { prompt: "third" }, 3);
+  await h.step(reporter);
+  await h.step(reporter);
+  await h.step(reporter);
+  async function settle(index: number) {
+    const item = h.admissions[index];
+    assert.ok(item?.draft.notify);
+    h.settle(item.id, "done");
+    h.signals.set(`${reporter}:${item.draft.notify.key}`, h.submissions.get(item.id));
+    return h.wake(reporter);
+  }
+  const keys = (state: Record<string, unknown>) => records(state.signals).map((item) => item.key);
+  assert.deepEqual(keys(await settle(1)), ["settled", "stop", "secondary:3"]);
+  assert.deepEqual(keys(await settle(0)), ["stop", "secondary:3"]);
+  h.failures.deferAbort = true;
+  await h.runs("stop", 1);
+  assert.deepEqual(keys(await h.wake(reporter)), ["secondary:3"]);
+  assert.equal((await settle(2)).status, "terminal");
+  assert.deepEqual(h.aborted, [run.conversationId]);
+});
 
 nodeTest("stopping a tracked Intercom follow-up withdraws its queued primary", async () => {
   const h = memory();
@@ -2181,7 +2250,7 @@ nodeTest("read-only settings exclude namespaced mutations and keep user-pruned t
     ["read", "deferred"],
   );
   assert.deepEqual(member.readOnlyExcluded, ["write", "runtime__edit"]);
-  assert.equal(member.readOnlyExcludedModelTools, undefined);
+  assert.deepEqual(member.readOnlyExcludedModelTools, []);
   const off = agentSettings(
     member,
     { readOnly: false },
@@ -2196,6 +2265,29 @@ nodeTest("read-only settings exclude namespaced mutations and keep user-pruned t
     ["read", "deferred"],
   );
   assert.equal(member.readOnlyExcluded, undefined);
+});
+
+nodeTest("pre-upgrade read-only children restore inherited editing and notes tools", () => {
+  const change = agentSettings(
+    {
+      parentId: 1,
+      latestRunId: 1,
+      name: "legacy",
+      readOnly: true,
+      tools: ["read", "write", "edit", "notes", "apply_patch", "pruned"],
+      modelTools: ["read", "write", "notes"],
+    },
+    { readOnly: false },
+    { tools: ["read"], modelTools: ["read"] },
+  );
+  assert.deepEqual(
+    change.tools?.map((tool) => tool.name),
+    ["read", "write", "edit", "notes", "apply_patch"],
+  );
+  assert.deepEqual(
+    change.modelTools?.map((tool) => tool.name),
+    ["read", "write", "notes"],
+  );
 });
 
 nodeTest("explicit undefined tool names are treated as absent", () => {
@@ -2344,6 +2436,36 @@ nodeTest("stop clears an active checkpoint and stops its parked task", async () 
   assert.deepEqual(record((await h.wake(checkpointId)).outcome), { status: "aborted" });
 });
 
+nodeTest("closed checkpoint leaves abort and failure reporting to its live reporter", async () => {
+  const h = memory({ review: () => ({ prompt: "check" }) });
+  const run = await h.call("delegate", { task: "review" }, 1);
+  const child = numberValue(run.conversationId);
+  const reporter = numberValue(run.reporterId);
+  await h.step(reporter);
+  const request = checkpointRequest(
+    await invoke(h.hook("pi.generation")?.onYield, { content: [] }, h.api(42, child), {}),
+  );
+  const checkpointId = h.spawn(request.task, request.input, child);
+  await h.step(checkpointId);
+  h.failures.taskId = checkpointId;
+  h.failures.result = "closed";
+  await assert.rejects(h.runs("continue", 1, { checkpointId }), /closed/);
+  assert.deepEqual(h.signals.get(`${reporter}:stop`), { runId: 1 });
+  assert.deepEqual(h.aborted, []);
+  assert.equal((await h.runs("stop", 1)).status, "stopping");
+  // An older worker could have committed the fence without signaling the reporter.
+  h.signals.delete(`${reporter}:stop`);
+  assert.equal((await h.runs("stop", 1)).status, "stopping");
+  await h.wake(reporter);
+  assert.deepEqual(h.aborted, [child]);
+  assert.equal((await h.runs("inspect", 1)).status, "failed");
+  const reports = h.admissions.filter((item) =>
+    item.draft.requestId.endsWith(`:report:${reporter}`),
+  );
+  assert.equal(reports.length, 1);
+  assert.match(text(reports[0]?.draft.content), /Checkpoint task closed/);
+});
+
 nodeTest("stop reconciles a stopping run when its reporter is already closed", async () => {
   const h = memory();
   const run = await h.call("delegate", { task: "crash" }, 1);
@@ -2359,6 +2481,9 @@ nodeTest("stop reconciles a stopping run when its reporter is already closed", a
   assert.match(text(inspected.reason), /closed/);
   assert.deepEqual(h.aborted, [child]);
   assert.match(text(h.admissions.at(-1)?.draft.content), /failed/);
+  await h.step(numberValue(run.reporterId), true);
+  assert.deepEqual(await h.runs("inspect", 1), inspected);
+  assert.deepEqual(h.aborted, [child]);
 });
 
 nodeTest("stop reconciles a closed reporter and active checkpoint", async () => {
@@ -2372,8 +2497,27 @@ nodeTest("stop reconciles a closed reporter and active checkpoint", async () => 
   assert.ok(request);
   const checkpointId = h.spawn(request.task, request.input, child);
   await h.step(checkpointId);
+  await h.call("intercom", { action: "send", to: child, message: "keep" });
+  await h.runs("continue", 1, { prompt: "withdraw" });
+  h.failures.taskId = numberValue(run.reporterId);
   h.failures.result = "closed";
-  await assert.rejects(h.runs("stop", 1, {}, 7), /closed/);
+  const api = h.api(7, 1);
+  const control = h.extension.tools.find((tool) => tool.name === "agent_runs");
+  assert.ok(control);
+  // Observe each commit as a restart would. A failure must never be visible on its own.
+  const commit = async (change: unknown) => {
+    const committed = await api.commit(change);
+    const current = await h.runs("inspect", 1);
+    if (current.status === "failed") {
+      assert.equal(h.member(child).latestRunId, current.successor);
+      assert.match(text(h.admissions.at(-1)?.draft.content), /failed/);
+    }
+    return committed;
+  };
+  await assert.rejects(
+    async () => invoke(control.execute, { action: "stop", runId: 1 }, { ...api, commit }, {}),
+    /closed/,
+  );
   delete h.failures.result;
   const inspected = await h.runs("inspect", 1);
   assert.equal(inspected.status, "failed");
@@ -2381,6 +2525,11 @@ nodeTest("stop reconciles a closed reporter and active checkpoint", async () => 
   assert.equal(inspected.checkpoint, undefined);
   assert.deepEqual(h.aborted, [child]);
   assert.match(text(h.admissions.at(-1)?.draft.content), /failed/);
+  assert.deepEqual(h.signals.get(`${checkpointId}:stop`), { runId: 1 });
+  const successor = await h.runs("inspect", numberValue(inspected.successor));
+  const dispatch = await h.step(numberValue(successor.reporterId));
+  assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: keep");
+  assert.equal(dispatch.status, "sleeping", "the withdrawn prompt was not handed off");
 });
 
 nodeTest(

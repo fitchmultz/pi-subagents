@@ -1,3 +1,4 @@
+import { sliceUtf16Page } from "../shared/utf16-page.ts";
 import type {
   AgentChange,
   AgentDocState,
@@ -112,25 +113,22 @@ export function agentSettings(
   let tools: string[];
   let modelTools: string[];
   if (readOnly) {
-    const excludedTools = baseTools.filter(mutatingName);
-    const excludedModelTools = baseModelTools.filter(mutatingName);
+    // Persist empty exclusions too: older read-only children recorded neither list.
+    member.readOnlyExcluded = baseTools.filter(mutatingName);
+    member.readOnlyExcludedModelTools = baseModelTools.filter(mutatingName);
     tools = baseTools.filter((name) => !mutatingName(name));
     modelTools = baseModelTools.filter((name) => !mutatingName(name));
-    if (excludedTools.length > 0) {
-      member.readOnlyExcluded = excludedTools;
-    } else {
-      delete member.readOnlyExcluded;
-    }
-    if (excludedModelTools.length > 0) {
-      member.readOnlyExcludedModelTools = excludedModelTools;
-    } else {
-      delete member.readOnlyExcludedModelTools;
-    }
   } else if (!fresh) {
-    const restoreTools = member.readOnlyExcluded ?? [];
-    const restoreModelTools = member.readOnlyExcludedModelTools ?? [];
-    tools = orderedRestore(member.tools, baseTools, restoreTools);
-    modelTools = orderedRestore(member.modelTools, baseModelTools, restoreModelTools);
+    const legacy =
+      member.readOnlyExcluded === undefined && member.readOnlyExcludedModelTools === undefined;
+    const restore = (base: string[], currentList: string[], excluded?: string[]) =>
+      orderedRestore(
+        base,
+        currentList,
+        legacy ? base.filter((name) => mutatingTool(name)) : (excluded ?? []),
+      );
+    tools = restore(member.tools, baseTools, member.readOnlyExcluded);
+    modelTools = restore(member.modelTools, baseModelTools, member.readOnlyExcludedModelTools);
     delete member.readOnlyExcluded;
     delete member.readOnlyExcludedModelTools;
   } else {
@@ -322,20 +320,6 @@ export function normalizeLine(value: unknown): string | undefined {
   return normalized === "" ? undefined : normalized;
 }
 
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-function splitsPair(value: string, index: number): boolean {
-  return (
-    index > 0 &&
-    index < value.length &&
-    isHighSurrogate(value.charCodeAt(index - 1)) &&
-    isLowSurrogate(value.charCodeAt(index))
-  );
-}
 export function pageText(
   value: string,
   args: { offset?: number | undefined; limit?: number | undefined },
@@ -348,29 +332,16 @@ export function pageText(
   nextOffset?: number;
 } {
   const length = value.length;
-  let start = args.offset ?? 0;
-  if (start > length) {
-    throw new Error(`Offset ${start} exceeds reply length ${length} (valid offsets 0-${length})`);
+  const offset = args.offset ?? 0;
+  if (offset > length) {
+    throw new Error(`Offset ${offset} exceeds reply length ${length} (valid offsets 0-${length})`);
   }
-  if (splitsPair(value, start)) {
-    start -= 1;
-  }
-  const limit = args.limit ?? 16_384;
-  let end = Math.min(length, start + limit);
-  if (splitsPair(value, end)) {
-    if (end - start <= 1) {
-      end += 1;
-    } else {
-      end -= 1;
-    }
-  }
-  const truncated = end < length;
+  const page = sliceUtf16Page(value, offset, args.limit ?? 16_384);
+  const truncated = page.endOffset < length;
   return {
-    offset: start,
-    endOffset: end,
+    ...page,
     length,
-    text: value.slice(start, end),
     truncated,
-    ...(truncated ? { nextOffset: end } : {}),
+    ...(truncated ? { nextOffset: page.endOffset } : {}),
   };
 }

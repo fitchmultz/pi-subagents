@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import { basename } from "node:path";
 import type { Completion } from "../../agent/notifications.ts";
+import { sliceUtf16Page } from "../../shared/utf16-page.ts";
 import { formatInboundHeader, formatMessageBody, normalizeLine } from "../message-format.ts";
 import type { LastMessageResult, Message, SessionInfo } from "../types.ts";
 import { isRecord } from "../validation.ts";
@@ -238,44 +239,14 @@ export function sliceLastPage(options: {
   readonly latestTurnError?: { readonly entryId: string; readonly error: string } | undefined;
 }): LastMessageResult {
   const { session, entryId, fullText, limit, latestTurnError } = options;
-  const offset = alignPageOffset(fullText, Math.min(options.offset, fullText.length));
-  const end = alignPageEnd(fullText, offset, Math.min(fullText.length, offset + limit));
+  const { text, offset, endOffset } = sliceUtf16Page(fullText, options.offset, limit);
   return {
     session,
     entryId,
-    text: fullText.slice(offset, end),
+    text,
     offset,
     totalLength: fullText.length,
-    ...(end < fullText.length ? { nextOffset: end } : {}),
+    ...(endOffset < fullText.length ? { nextOffset: endOffset } : {}),
     ...(latestTurnError ? { latestTurnError } : {}),
   };
-}
-
-function isHighSurrogate(code: number): boolean {
-  return code >= 0xd800 && code <= 0xdbff;
-}
-
-function isLowSurrogate(code: number): boolean {
-  return code >= 0xdc00 && code <= 0xdfff;
-}
-
-function alignPageOffset(text: string, offset: number): number {
-  return offset > 0 &&
-    offset < text.length &&
-    isHighSurrogate(text.charCodeAt(offset - 1)) &&
-    isLowSurrogate(text.charCodeAt(offset))
-    ? offset - 1
-    : offset;
-}
-
-function alignPageEnd(text: string, start: number, end: number): number {
-  if (
-    end <= start ||
-    end >= text.length ||
-    !isHighSurrogate(text.charCodeAt(end - 1)) ||
-    !isLowSurrogate(text.charCodeAt(end))
-  ) {
-    return end;
-  }
-  return end - start > 1 ? end - 1 : end + 1;
 }
