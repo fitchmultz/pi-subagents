@@ -1,0 +1,579 @@
+import assert from "node:assert/strict";
+import { join } from "node:path";
+import { isRecord } from "../../src/shared/unknown.ts";
+import {
+  assertArray,
+  assertBoolean,
+  assertNumber,
+  assertRecord,
+  assertString,
+  callAsyncMethod,
+  callMethod,
+  type CellCheckResult,
+  createShortTempDir,
+  pollUntil,
+  removeTempDir,
+  runCheck,
+} from "./common.ts";
+import {
+  allConversationEntries,
+  createRoutedResponder,
+  type DurableHost,
+  findToolResults,
+  getFauxHelpers,
+  lastNonSystemMessage,
+  latestUserText,
+  makeTextMessage,
+  makeToolCallMessage,
+  openDurableHarness,
+  parseToolResultMessageJson,
+  submitAndWait,
+} from "./durable-helpers.ts";
+
+export async function checkCheckpointsReopenAndSleepWake(
+  host: DurableHost,
+  checks: CellCheckResult[],
+  keepTemp: boolean,
+): Promise<void> {
+  await runCheck(
+    checks,
+    "durable: checkpoint sleep (wake.active=false, no deadline), close/reopen, stale reject, approve & correct, post-settlement reopen",
+    async () => {
+      const helpers = getFauxHelpers(host);
+      const tempDir = createShortTempDir("ps-6cell-dur-cp-");
+      const dbPath = join(tempDir, "checkpoint.sqlite");
+      let activeRunId = 0;
+      let activeCheckpointId = "";
+      let approveRunId = 0;
+      let approveCheckpointId = "";
+      let correctedReportCount = 0;
+
+      const review = (info: unknown): { readonly prompt: string } | undefined => {
+        const rec = assertRecord(info, "review info");
+        const answer = typeof rec.answer === "string" ? rec.answer : "";
+        if (answer.includes("DRAFT_NEEDS_REVIEW")) {
+          return { prompt: "Please verify draft before settling" };
+        }
+        return undefined;
+      };
+
+      const makeResponses = (): readonly unknown[] =>
+        createRoutedResponder((ctx) => {
+          const last = lastNonSystemMessage(ctx);
+          const userText = latestUserText(ctx);
+
+          if (last?.role === "toolResult") {
+            return makeTextMessage(helpers, "PARENT_CP_TOOL_ACK");
+          }
+          if (userText === "CORRECTION_PROMPT_FIX") {
+            return makeTextMessage(helpers, "CORRECTED_FINAL_ANSWER");
+          }
+          if (userText === "CHECKPOINT_CHILD_TASK" || userText === "CHECKPOINT_APPROVE_TASK") {
+            return makeTextMessage(helpers, "DRAFT_NEEDS_REVIEW");
+          }
+          if (userText.includes("CORRECTED_FINAL_ANSWER")) {
+            correctedReportCount += 1;
+            return makeTextMessage(helpers, "PARENT_GOT_CORRECTED");
+          }
+          if (userText === "START_CHECKPOINT_CHILD") {
+            return makeToolCallMessage(helpers, [
+              ["delegate", { task: "CHECKPOINT_CHILD_TASK", name: "cp-child" }, "del-cp"],
+            ]);
+          }
+          if (userText === "START_APPROVE_CHILD") {
+            return makeToolCallMessage(helpers, [
+              [
+                "delegate",
+                { task: "CHECKPOINT_APPROVE_TASK", name: "cp-approve-child" },
+                "del-cp-app",
+              ],
+            ]);
+          }
+          if (userText === "INSPECT_CP_RUN") {
+            return makeToolCallMessage(helpers, [
+              ["agent_runs", { action: "inspect", runId: activeRunId }, "insp-cp"],
+            ]);
+          }
+          if (userText === "INSPECT_APPROVE_RUN") {
+            return makeToolCallMessage(helpers, [
+              ["agent_runs", { action: "inspect", runId: approveRunId }, "insp-app"],
+            ]);
+          }
+          if (userText === "TRY_STALE_CP") {
+            return makeToolCallMessage(helpers, [
+              [
+                "agent_runs",
+                { action: "continue", runId: activeRunId, checkpointId: "stale-invalid-cp" },
+                "cont-stale",
+              ],
+            ]);
+          }
+          if (userText === "CORRECT_CP_NOW") {
+            return makeToolCallMessage(helpers, [
+              [
+                "agent_runs",
+                {
+                  action: "continue",
+                  runId: activeRunId,
+                  checkpointId: activeCheckpointId,
+                  prompt: "CORRECTION_PROMPT_FIX",
+                },
+                "cont-correct",
+              ],
+            ]);
+          }
+          if (userText === "APPROVE_CP_NOW") {
+            return makeToolCallMessage(helpers, [
+              [
+                "agent_runs",
+                { action: "continue", runId: approveRunId, checkpointId: approveCheckpointId },
+                "cont-approve",
+              ],
+            ]);
+          }
+          return makeTextMessage(helpers, "PARENT_CP_ACK");
+        });
+
+      try {
+        const opened1 = await openDurableHarness(host, {
+          sqliteFile: dbPath,
+          extensionOptions: { review },
+          responses: makeResponses(),
+        });
+        try {
+          await submitAndWait(host, opened1.root, "START_CHECKPOINT_CHILD");
+          const entries = await allConversationEntries(host, opened1.root);
+          const receipt = parseToolResultMessageJson(
+            findToolResults(entries, "delegate")[0] ?? {},
+            "cp delegate",
+          );
+          activeRunId = assertNumber(receipt.runId, "cp runId");
+
+          await pollUntil(
+            async () => {
+              const wake = assertRecord(callMethod(opened1.harness, "wake"), "harness.wake()");
+              return wake.active === false;
+            },
+            "checkpoint sleep wake().active === false",
+            15_000,
+          );
+          const wakeBeforeClose = assertRecord(
+            callMethod(opened1.harness, "wake"),
+            "wake before close",
+          );
+          assert.equal(
+            wakeBeforeClose.active,
+            false,
+            "sleeping checkpoint must have wake().active === false",
+          );
+          assert.equal(
+            wakeBeforeClose.at,
+            undefined,
+            `sleeping solely on decision signal must have absent deadline, got at=${String(wakeBeforeClose.at)}`,
+          );
+        } finally {
+          await opened1.close();
+        }
+
+        const opened2 = await openDurableHarness(host, {
+          sqliteFile: dbPath,
+          extensionOptions: { review },
+          responses: makeResponses(),
+        });
+        try {
+          const wakeAfterReopen = assertRecord(
+            callMethod(opened2.harness, "wake"),
+            "wake after reopen",
+          );
+          assert.equal(
+            wakeAfterReopen.active,
+            false,
+            "reopened checkpoint sleep must stay inactive",
+          );
+          assert.equal(
+            wakeAfterReopen.at,
+            undefined,
+            "reopened checkpoint sleep must have no timer deadline",
+          );
+
+          await submitAndWait(host, opened2.root, "INSPECT_CP_RUN");
+          const inspectEntries = await allConversationEntries(host, opened2.root);
+          const inspected = parseToolResultMessageJson(
+            findToolResults(inspectEntries, "agent_runs").at(-1) ?? {},
+            "inspect checkpoint",
+          );
+          const checkpoint = assertRecord(inspected.checkpoint, "inspected.checkpoint");
+          activeCheckpointId = assertString(checkpoint.checkpointId, "checkpoint.checkpointId");
+
+          await submitAndWait(host, opened2.root, "TRY_STALE_CP");
+          const staleEntries = await allConversationEntries(host, opened2.root);
+          const staleMsg = findToolResults(staleEntries, "agent_runs").at(-1) ?? {};
+          assert.equal(
+            assertBoolean(staleMsg.isError, "stale checkpoint isError"),
+            true,
+            "stale checkpointId must be explicitly rejected",
+          );
+
+          await submitAndWait(host, opened2.root, "CORRECT_CP_NOW");
+          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await pollUntil(
+            async () => correctedReportCount >= 1,
+            "parent report after correction",
+            15_000,
+          );
+          assert.equal(
+            correctedReportCount,
+            1,
+            "parent must receive exactly one report after correction",
+          );
+
+          await submitAndWait(host, opened2.root, "START_APPROVE_CHILD");
+          const appEntries = await allConversationEntries(host, opened2.root);
+          const appReceipt = parseToolResultMessageJson(
+            findToolResults(appEntries, "delegate").at(-1) ?? {},
+            "approve delegate",
+          );
+          approveRunId = assertNumber(appReceipt.runId, "approveRunId");
+          await pollUntil(
+            async () => assertRecord(callMethod(opened2.harness, "wake"), "wake").active === false,
+            "approve checkpoint sleep",
+            15_000,
+          );
+          await submitAndWait(host, opened2.root, "INSPECT_APPROVE_RUN");
+          const appInspect = parseToolResultMessageJson(
+            findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
+              -1,
+            ) ?? {},
+            "inspect approve checkpoint",
+          );
+          approveCheckpointId = assertString(
+            assertRecord(appInspect.checkpoint, "approve checkpoint").checkpointId,
+            "approve checkpointId",
+          );
+          await submitAndWait(host, opened2.root, "APPROVE_CP_NOW");
+          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await submitAndWait(host, opened2.root, "INSPECT_APPROVE_RUN");
+          const approvedFinal = parseToolResultMessageJson(
+            findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
+              -1,
+            ) ?? {},
+            "inspect approved run after settlement",
+          );
+          assert.equal(
+            approvedFinal.status,
+            "completed",
+            `approved checkpoint run must settle as completed, got ${String(approvedFinal.status)}`,
+          );
+          assert.ok(
+            assertString(approvedFinal.text, "approved final text").includes("DRAFT_NEEDS_REVIEW"),
+            "approved checkpoint run must preserve its approved answer",
+          );
+        } finally {
+          await opened2.close();
+        }
+
+        const opened3 = await openDurableHarness(host, {
+          sqliteFile: dbPath,
+          extensionOptions: { review },
+          responses: makeResponses(),
+        });
+        try {
+          await callAsyncMethod(opened3.harness, "waitForIdle", host.backgroundContext);
+          assert.equal(
+            correctedReportCount,
+            1,
+            "reopen after settlement must not emit duplicate parent report",
+          );
+          await submitAndWait(host, opened3.root, "INSPECT_CP_RUN");
+          const finalInspect = parseToolResultMessageJson(
+            findToolResults(await allConversationEntries(host, opened3.root), "agent_runs").at(
+              -1,
+            ) ?? {},
+            "post-reopen inspect",
+          );
+          assert.equal(finalInspect.status, "completed");
+          const text = assertString(finalInspect.text, "post-reopen inspect text");
+          assert.ok(
+            text.includes("CORRECTED_FINAL_ANSWER"),
+            `expected corrected answer in ${text}`,
+          );
+          return `checkpointId=${activeCheckpointId} survived reopen, rejected stale, approved & corrected`;
+        } finally {
+          await opened3.close();
+        }
+      } finally {
+        if (!keepTemp) {
+          removeTempDir(tempDir);
+        }
+      }
+    },
+  );
+}
+
+export async function checkStopNoResurrectionAndIntercomWake(
+  host: DurableHost,
+  checks: CellCheckResult[],
+  keepTemp: boolean,
+): Promise<void> {
+  await runCheck(
+    checks,
+    "durable: immediate stop (no resurrection on reopen) & intercom idle child wake",
+    async () => {
+      const helpers = getFauxHelpers(host);
+      const tempDir = createShortTempDir("ps-6cell-dur-stop-");
+      const dbPath = join(tempDir, "stop-ic.sqlite");
+      let stopRunId = 0;
+      let idleChildConvId = 0;
+      let stoppedChildRanAfterReopen = false;
+
+      const makeResponses = (afterReopen: boolean): readonly unknown[] =>
+        createRoutedResponder((ctx, callOptions) => {
+          const last = lastNonSystemMessage(ctx);
+          const userText = latestUserText(ctx);
+
+          if (last?.role === "toolResult") {
+            return makeTextMessage(helpers, "PARENT_STOP_IC_TOOL_ACK");
+          }
+          if (userText === "STOP_ME_IMMEDIATELY") {
+            if (afterReopen) {
+              stoppedChildRanAfterReopen = true;
+              return makeTextMessage(helpers, "RESURRECTED_BAD");
+            }
+            const signal = isRecord(callOptions) ? callOptions.signal : undefined;
+            return new Promise((_resolve, reject) => {
+              if (signal instanceof AbortSignal) {
+                signal.addEventListener("abort", () => reject(new Error("ABORTED_BY_STOP")), {
+                  once: true,
+                });
+              }
+            });
+          }
+          if (userText.includes("INTERCOM_WAKE_PING")) {
+            return makeTextMessage(helpers, "INTERCOM_WOKEN_REPLY");
+          }
+          if (userText === "IDLE_CHILD_INIT") {
+            return makeTextMessage(helpers, "IDLE_CHILD_READY");
+          }
+          if (userText === "LAUNCH_AND_STOP") {
+            return makeToolCallMessage(helpers, [
+              ["delegate", { task: "STOP_ME_IMMEDIATELY", name: "stop-child" }, "del-stop"],
+            ]);
+          }
+          if (userText === "ISSUE_STOP") {
+            return makeToolCallMessage(helpers, [
+              ["agent_runs", { action: "stop", runId: stopRunId }, "act-stop"],
+            ]);
+          }
+          if (userText === "LAUNCH_IDLE_CHILD") {
+            return makeToolCallMessage(helpers, [
+              ["delegate", { task: "IDLE_CHILD_INIT", name: "ic-child" }, "del-ic"],
+            ]);
+          }
+          if (userText === "SEND_INTERCOM_WAKE") {
+            return makeToolCallMessage(helpers, [
+              [
+                "intercom",
+                { action: "send", to: idleChildConvId, message: "INTERCOM_WAKE_PING" },
+                "ic-send",
+              ],
+            ]);
+          }
+          if (userText === "LIST_AFTER_WAKE") {
+            return makeToolCallMessage(helpers, [["agent_runs", { action: "list" }, "list-ic"]]);
+          }
+          return makeTextMessage(helpers, "PARENT_STOP_IC_ACK");
+        });
+
+      try {
+        const opened1 = await openDurableHarness(host, {
+          sqliteFile: dbPath,
+          responses: makeResponses(false),
+        });
+        try {
+          await submitAndWait(host, opened1.root, "LAUNCH_AND_STOP");
+          const entries = await allConversationEntries(host, opened1.root);
+          const stopReceipt = parseToolResultMessageJson(
+            findToolResults(entries, "delegate")[0] ?? {},
+            "stop delegate",
+          );
+          stopRunId = assertNumber(stopReceipt.runId, "stopRunId");
+          await submitAndWait(host, opened1.root, "ISSUE_STOP");
+          await callAsyncMethod(opened1.harness, "waitForIdle", host.backgroundContext);
+        } finally {
+          await opened1.close();
+        }
+
+        const opened2 = await openDurableHarness(host, {
+          sqliteFile: dbPath,
+          responses: makeResponses(true),
+        });
+        try {
+          callMethod(opened2.harness, "resume");
+          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          assert.equal(
+            stoppedChildRanAfterReopen,
+            false,
+            "stopped child must never resurrect after reopen",
+          );
+
+          await submitAndWait(host, opened2.root, "LAUNCH_IDLE_CHILD");
+          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          const entriesAfterIdle = await allConversationEntries(host, opened2.root);
+          const icDelegate = parseToolResultMessageJson(
+            findToolResults(entriesAfterIdle, "delegate").at(-1) ?? {},
+            "idle child delegate",
+          );
+          idleChildConvId = assertNumber(icDelegate.conversationId, "idleChildConvId");
+
+          await submitAndWait(host, opened2.root, "SEND_INTERCOM_WAKE");
+          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          await submitAndWait(host, opened2.root, "LIST_AFTER_WAKE");
+          const finalEntries = await allConversationEntries(host, opened2.root);
+          const listJson = parseToolResultMessageJson(
+            findToolResults(finalEntries, "agent_runs").at(-1) ?? {},
+            "list after wake",
+          );
+          const runs = assertArray(listJson.runs, "runs after wake");
+          assert.ok(
+            runs.length >= 3,
+            `expected intercom wake to create a tracked run; runs=${runs.length}`,
+          );
+          return `stopped run ${stopRunId} did not resurrect; intercom wake created tracked run`;
+        } finally {
+          await opened2.close();
+        }
+      } finally {
+        if (!keepTemp) {
+          removeTempDir(tempDir);
+        }
+      }
+    },
+  );
+}
+
+export async function checkExternalTransportCrashReplaySafety(
+  host: DurableHost,
+  checks: CellCheckResult[],
+  keepTemp: boolean,
+): Promise<void> {
+  await runCheck(
+    checks,
+    "durable: external transport crash-replay after receiver delivery (receiverEffectCount stays 1, no blind resend)",
+    async () => {
+      const helpers = getFauxHelpers(host);
+      const tempDir = createShortTempDir("ps-6cell-dur-ext-");
+      const dbPath = join(tempDir, "ext-crash.sqlite");
+      let receiverEffectCount = 0;
+      const seenOperationIds: string[] = [];
+
+      let acceptedResolver: (() => void) | undefined;
+      const deliveryAccepted = new Promise<void>((resolve) => {
+        acceptedResolver = resolve;
+      });
+
+      const makeTransport = (crashMidFlight: boolean) => ({
+        send: async (req: unknown, sendCtx: unknown) => {
+          const rec = assertRecord(req, "externalTransport.send req");
+          const opId = assertString(rec.operationId, "externalTransport operationId");
+          receiverEffectCount += 1;
+          seenOperationIds.push(opId);
+          if (crashMidFlight) {
+            acceptedResolver?.();
+            const signal = isRecord(sendCtx) ? sendCtx.signal : undefined;
+            await new Promise((_resolve, reject) => {
+              if (signal instanceof AbortSignal) {
+                signal.addEventListener("abort", () => reject(new Error("CRASH_AFTER_DELIVERY")), {
+                  once: true,
+                });
+              }
+            });
+          }
+          return { delivered: true, operationId: opId, to: rec.to };
+        },
+      });
+
+      const makeResponses = (): readonly unknown[] =>
+        createRoutedResponder((ctx) => {
+          const last = lastNonSystemMessage(ctx);
+          const userText = latestUserText(ctx);
+          if (last?.role === "toolResult") {
+            return makeTextMessage(helpers, "EXTERNAL_SEND_DONE");
+          }
+          if (userText === "SEND_EXTERNAL_MSG") {
+            return makeToolCallMessage(helpers, [
+              [
+                "intercom",
+                {
+                  action: "send",
+                  external: true,
+                  to: "remote-peer-1",
+                  message: "HELLO_EXTERNAL",
+                },
+                "ext-send-1",
+              ],
+            ]);
+          }
+          return makeTextMessage(helpers, "EXTERNAL_IDLE");
+        });
+
+      try {
+        const opened1 = await openDurableHarness(host, {
+          sqliteFile: dbPath,
+          extensionOptions: { externalTransport: makeTransport(true) },
+          responses: makeResponses(),
+        });
+        try {
+          await callAsyncMethod(
+            opened1.root,
+            "submit",
+            { type: "input", content: "SEND_EXTERNAL_MSG" },
+            host.backgroundContext,
+          );
+          await deliveryAccepted;
+          assert.equal(
+            receiverEffectCount,
+            1,
+            "receiver must have accepted delivery once before crash",
+          );
+          await opened1.close();
+        } finally {
+          await opened1.close();
+        }
+
+        const opened2 = await openDurableHarness(host, {
+          sqliteFile: dbPath,
+          extensionOptions: { externalTransport: makeTransport(false) },
+          responses: makeResponses(),
+        });
+        try {
+          callMethod(opened2.harness, "resume");
+          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          assert.equal(
+            receiverEffectCount,
+            1,
+            `externalTransport.send must NOT blindly resend on crash-replay; receiverEffectCount=${receiverEffectCount}`,
+          );
+          const entries = await allConversationEntries(host, opened2.root);
+          const extResults = findToolResults(entries, "intercom");
+          assert.equal(extResults.length, 1, "expected 1 replayed external intercom result");
+          const receipt = parseToolResultMessageJson(
+            extResults[0] ?? {},
+            "replayed external intercom receipt",
+          );
+          assert.equal(
+            receipt.status,
+            "uncertain",
+            `expected status:"uncertain" after interrupted external send, got ${JSON.stringify(receipt)}`,
+          );
+          return `receiverEffectCount=${receiverEffectCount}, status=uncertain (opId=${seenOperationIds[0] ?? ""})`;
+        } finally {
+          await opened2.close();
+        }
+      } finally {
+        if (!keepTemp) {
+          removeTempDir(tempDir);
+        }
+      }
+    },
+  );
+}

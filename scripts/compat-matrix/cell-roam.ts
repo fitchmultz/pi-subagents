@@ -1,0 +1,697 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import { errorMessage, isRecord } from "../../src/shared/unknown.ts";
+import {
+  assertArray,
+  assertBoolean,
+  assertFunction,
+  assertNumber,
+  assertRecord,
+  assertSame,
+  assertString,
+  callAsyncMethod,
+  callMethod,
+  type CellCheckResult,
+  type CellId,
+  type CellReport,
+  type DynamicFn,
+  importDynamicModule,
+  pollUntil,
+  resolveRoamPluginDir,
+  runCheck,
+  runCommandSync,
+  verifyPackageGraph,
+  writeReportFile,
+} from "./common.ts";
+
+const TOOL_DELEGATE = "fitchmultz__subagents__tools__delegate";
+const TOOL_RUNS = "fitchmultz__subagents__tools__agent_runs";
+const TOOL_INTERCOM = "fitchmultz__subagents__tools__intercom";
+
+interface RoamHost {
+  readonly v1: Record<string, unknown>;
+  readonly worker: Record<string, unknown>;
+  readonly testing: Record<string, unknown>;
+  readonly backgroundContext: unknown;
+  readonly testServer: DynamicFn;
+  readonly testHarness: DynamicFn;
+  readonly builtInPlugin: DynamicFn;
+  readonly testModelProvider: string;
+  readonly fauxAssistantMessage: DynamicFn;
+  readonly fauxText: DynamicFn;
+  readonly fauxToolCall: DynamicFn;
+}
+
+function messageText(message: unknown): string {
+  if (!isRecord(message)) {
+    return "";
+  }
+  const content = message.content;
+  if (typeof content === "string") {
+    return content;
+  }
+  if (!Array.isArray(content)) {
+    return "";
+  }
+  return content
+    .map((part) => (isRecord(part) && typeof part.text === "string" ? part.text : ""))
+    .join("\n");
+}
+
+function latestUserText(requestContext: Record<string, unknown>): string {
+  const msgs = assertArray(requestContext.messages, "requestContext.messages");
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const msg = msgs[i];
+    if (isRecord(msg) && msg.role === "user") {
+      return messageText(msg);
+    }
+  }
+  return "";
+}
+
+function lastNonSystemMessage(
+  requestContext: Record<string, unknown>,
+): Record<string, unknown> | undefined {
+  const msgs = assertArray(requestContext.messages, "requestContext.messages");
+  for (let i = msgs.length - 1; i >= 0; i -= 1) {
+    const msg = msgs[i];
+    if (isRecord(msg) && msg.role !== "system") {
+      return msg;
+    }
+  }
+  return undefined;
+}
+
+function requestToolNames(requestContext: Record<string, unknown>): readonly string[] {
+  const tools = requestContext.tools;
+  if (!Array.isArray(tools)) {
+    return [];
+  }
+  return tools.flatMap((t) => (isRecord(t) && typeof t.name === "string" ? [t.name] : []));
+}
+
+async function loadRoamHost(
+  cell: CellId,
+  roamRoot: string,
+  expectedAncestor: string,
+  targetRoot: string,
+): Promise<{
+  readonly host: RoamHost;
+  readonly roamPluginDir: string;
+  readonly graph: Record<string, string>;
+}> {
+  const anchor = join(roamRoot, "package.json");
+  const graph = verifyPackageGraph(
+    anchor,
+    expectedAncestor,
+    [
+      "@earendil-works/pi-roam",
+      "@earendil-works/chord",
+      "@earendil-works/pi-durable",
+      "@earendil-works/pi-env",
+      "@earendil-works/pi-ai",
+      "@earendil-works/pi-schema",
+    ],
+    "1.12.0",
+    cell === 6 ? expectedAncestor : undefined,
+  );
+  const roamPluginDir = resolveRoamPluginDir(targetRoot);
+  const manifestRaw: unknown = JSON.parse(readFileSync(join(roamPluginDir, "plugin.json"), "utf8"));
+  const manifest = assertRecord(manifestRaw, `${roamPluginDir}/plugin.json`);
+  assert.equal(
+    manifest.name,
+    "fitchmultz.subagents",
+    `Expected roam plugin name "fitchmultz.subagents", got ${String(manifest.name)}`,
+  );
+  graph["fitchmultz.subagents"] = roamPluginDir;
+
+  const [v1, worker, testing] = await Promise.all([
+    importDynamicModule(join(roamRoot, "dist/src/api/v1/index.js")),
+    importDynamicModule(join(roamRoot, "dist/src/api/v1/worker.js")),
+    importDynamicModule(join(roamRoot, "dist/src/api/v1/testing.js")),
+  ]);
+
+  return {
+    roamPluginDir,
+    graph,
+    host: {
+      v1,
+      worker,
+      testing,
+      backgroundContext: v1.BACKGROUND_CONTEXT,
+      testServer: assertFunction(testing.testServer, "testing.testServer"),
+      testHarness: assertFunction(testing.testHarness, "testing.testHarness"),
+      builtInPlugin: assertFunction(testing.builtInPlugin, "testing.builtInPlugin"),
+      testModelProvider: assertString(testing.TEST_MODEL_PROVIDER, "testing.TEST_MODEL_PROVIDER"),
+      fauxAssistantMessage: assertFunction(
+        worker.fauxAssistantMessage,
+        "worker.fauxAssistantMessage",
+      ),
+      fauxText: assertFunction(worker.fauxText, "worker.fauxText"),
+      fauxToolCall: assertFunction(worker.fauxToolCall, "worker.fauxToolCall"),
+    },
+  };
+}
+
+function makeCall(
+  host: RoamHost,
+  name: string,
+  args: Record<string, unknown>,
+  id?: string,
+): unknown {
+  const call =
+    id === undefined ? host.fauxToolCall(name, args) : host.fauxToolCall(name, args, { id });
+  return host.fauxAssistantMessage([call], { stopReason: "toolUse" });
+}
+
+function makeText(host: RoamHost, text: string): unknown {
+  return host.fauxAssistantMessage([host.fauxText(text)]);
+}
+
+function checkPluginCli(
+  checks: CellCheckResult[],
+  roamCli: string,
+  roamPluginDir: string,
+): Promise<void> {
+  return runCheck(checks, "roam: pi-roam plugin check zero findings", async () => {
+    const isJs = roamCli.endsWith(".js") || roamCli.endsWith(".mjs");
+    const cmd = isJs ? process.execPath : roamCli;
+    const args = isJs
+      ? [roamCli, "plugin", "check", roamPluginDir]
+      : ["plugin", "check", roamPluginDir];
+    const res = runCommandSync(cmd, args, {
+      cwd: roamPluginDir,
+      env: process.env,
+      timeoutMs: 60_000,
+    });
+    assert.equal(
+      res.status,
+      0,
+      `pi-roam plugin check failed (exit ${String(res.status)}):\n${res.stdout}\n${res.stderr}`,
+    );
+    assert.match(res.stdout, /no findings/i, `Expected "no findings", got:\n${res.stdout}`);
+    return res.stdout.trim();
+  });
+}
+
+interface RoamScenarioState {
+  mainToolsObserved: readonly string[];
+  childToolsObserved: readonly string[];
+  childTriedMainTool: boolean;
+  parentCompletionCount: number;
+  pausedChildCompletionCount: number;
+  pausedChildStarted: boolean;
+  pausedStartedResolver: (() => void) | undefined;
+}
+
+function routeRoamChildRequest(
+  host: RoamHost,
+  state: RoamScenarioState,
+  afterRestart: boolean,
+  info: {
+    readonly userText: string;
+    readonly last: Record<string, unknown> | undefined;
+    readonly tools: readonly string[];
+    readonly callOptions: unknown;
+  },
+): unknown {
+  if (info.userText === "ROAM_CHILD_SCOPE_PROBE") {
+    if (info.last?.role === "toolResult") {
+      return makeText(
+        host,
+        info.last.isError === true ? "CHILD_SCOPE_VERIFIED_OK" : "CHILD_SCOPE_LEAKED_BAD",
+      );
+    }
+    state.childToolsObserved = info.tools;
+    state.childTriedMainTool = true;
+    return makeCall(
+      host,
+      TOOL_DELEGATE,
+      { task: "NESTED_UNAUTHORIZED", name: "illegal-grandchild" },
+      "child-illegal-delegate",
+    );
+  }
+  if (info.userText === "ROAM_PAUSED_ACROSS_RESTART") {
+    if (!afterRestart) {
+      state.pausedChildStarted = true;
+      state.pausedStartedResolver?.();
+      const signal = isRecord(info.callOptions) ? info.callOptions.signal : undefined;
+      return new Promise((_resolve, reject) => {
+        if (signal instanceof AbortSignal) {
+          signal.addEventListener("abort", () => reject(new Error("RESTART_INTERRUPTED")), {
+            once: true,
+          });
+        }
+      });
+    }
+    return makeText(host, "PAUSED_CHILD_RESUMED_AFTER_RESTART");
+  }
+  return undefined;
+}
+
+function buildRoamResponder(
+  host: RoamHost,
+  state: RoamScenarioState,
+  afterRestart: boolean,
+): (requestContext: unknown, callOptions: unknown) => unknown {
+  return (requestContext: unknown, callOptions: unknown): unknown => {
+    const ctx = assertRecord(requestContext, "roam faux requestContext");
+    const tools = requestToolNames(ctx);
+    const last = lastNonSystemMessage(ctx);
+    const userText = latestUserText(ctx);
+
+    const childReply = routeRoamChildRequest(host, state, afterRestart, {
+      userText,
+      last,
+      tools,
+      callOptions,
+    });
+    if (childReply !== undefined) {
+      return childReply;
+    }
+    if (last?.role === "toolResult") {
+      return makeText(host, "MAIN_TOOL_ACK");
+    }
+    if (userText.includes("CHILD_SCOPE_VERIFIED_OK")) {
+      state.parentCompletionCount += 1;
+      return makeText(host, "MAIN_GOT_CHILD_REPORT");
+    }
+    if (userText.includes("PAUSED_CHILD_RESUMED_AFTER_RESTART")) {
+      state.pausedChildCompletionCount += 1;
+      return makeText(host, "MAIN_GOT_PAUSED_REPORT");
+    }
+    if (userText === "ROAM_PROBE_MAIN_AND_DELEGATE") {
+      state.mainToolsObserved = tools;
+      return makeCall(
+        host,
+        TOOL_DELEGATE,
+        { task: "ROAM_CHILD_SCOPE_PROBE", name: "roam-child-1" },
+        "roam-del-1",
+      );
+    }
+    if (userText === "ROAM_START_PAUSED_CHILD") {
+      return makeCall(
+        host,
+        TOOL_DELEGATE,
+        { task: "ROAM_PAUSED_ACROSS_RESTART", name: "roam-paused-child" },
+        "roam-del-paused",
+      );
+    }
+    if (userText === "ROAM_REJECT_BAD_CWD") {
+      return makeCall(
+        host,
+        TOOL_DELEGATE,
+        { task: "SHOULD_REJECT_CWD", name: "bad-cwd-child", cwd: "/tmp/unsupported-roam-cwd" },
+        "roam-del-bad-cwd",
+      );
+    }
+    if (userText === "ROAM_LIST_AFTER_RESTART") {
+      return makeCall(host, TOOL_RUNS, { action: "list" }, "roam-list-post-restart");
+    }
+    return makeText(host, "ROAM_MAIN_IDLE");
+  };
+}
+
+async function runRoamOrderScenario(options: {
+  readonly host: RoamHost;
+  readonly roamPluginDir: string;
+  readonly orderLabel: string;
+  readonly pluginFirst: boolean;
+  readonly checks: CellCheckResult[];
+}): Promise<void> {
+  const { host, roamPluginDir, orderLabel, pluginFirst, checks } = options;
+  await runCheck(
+    checks,
+    `roam (${orderLabel}): coexistence, scoping, location, cwd reject & restart`,
+    async () => {
+      const builtInSubagents = assertString(
+        host.builtInPlugin("subagents"),
+        "builtInPlugin(subagents)",
+      );
+      const builtInA2a = assertString(
+        host.builtInPlugin("agent-to-agent"),
+        "builtInPlugin(agent-to-agent)",
+      );
+
+      const serverPlugins = pluginFirst
+        ? [roamPluginDir, host.testModelProvider]
+        : [host.testModelProvider, roamPluginDir];
+      const harnessPlugins = pluginFirst
+        ? [roamPluginDir, builtInSubagents, builtInA2a]
+        : [builtInSubagents, builtInA2a, roamPluginDir];
+
+      const server = await Promise.resolve(
+        host.testServer({ plugins: serverPlugins }, host.backgroundContext),
+      );
+      let harness: unknown;
+      try {
+        harness = await Promise.resolve(
+          host.testHarness(
+            server,
+            { plugins: harnessPlugins, settings: "agent thing" },
+            host.backgroundContext,
+          ),
+        );
+
+        const state: RoamScenarioState = {
+          mainToolsObserved: [],
+          childToolsObserved: [],
+          childTriedMainTool: false,
+          parentCompletionCount: 0,
+          pausedChildCompletionCount: 0,
+          pausedChildStarted: false,
+          pausedStartedResolver: undefined,
+        };
+        const pausedStartedSignal = new Promise<void>((resolve) => {
+          state.pausedStartedResolver = resolve;
+        });
+
+        const installResponder = (afterRestart: boolean): void => {
+          const responder = buildRoamResponder(host, state, afterRestart);
+          callMethod(
+            harness,
+            "respond",
+            Array.from({ length: 40 }, () => responder),
+          );
+        };
+
+        installResponder(false);
+
+        const ask1 = assertRecord(
+          await callAsyncMethod(
+            harness,
+            "ask",
+            "ROAM_PROBE_MAIN_AND_DELEGATE",
+            host.backgroundContext,
+          ),
+          "ask1 result",
+        );
+        assert.equal(ask1.status, "done", `expected ask1 done, got ${JSON.stringify(ask1)}`);
+        const ask1Results = assertArray(
+          await callAsyncMethod(harness, "results"),
+          "harness.results() after ask1",
+        );
+        const del1Result = assertRecord(
+          ask1Results.findLast((entry) => isRecord(entry) && entry.tool === TOOL_DELEGATE),
+          "ask1 delegate tool result",
+        );
+        assert.equal(del1Result.isError, false, `ask1 delegate failed: ${String(del1Result.text)}`);
+        const del1Parsed: unknown = JSON.parse(assertString(del1Result.text, "ask1 delegate text"));
+        const del1Rec = assertRecord(del1Parsed, "ask1 delegate JSON");
+        const expectedRunId = assertNumber(del1Rec.runId, "ask1 delegate runId");
+        const childConvId = assertNumber(del1Rec.conversationId, "ask1 delegate conversationId");
+
+        assert.ok(
+          state.mainToolsObserved.includes(TOOL_DELEGATE),
+          `main missing ${TOOL_DELEGATE}; got ${JSON.stringify(state.mainToolsObserved)}`,
+        );
+        assert.ok(state.mainToolsObserved.includes(TOOL_RUNS), `main missing ${TOOL_RUNS}`);
+        assert.ok(state.mainToolsObserved.includes(TOOL_INTERCOM), `main missing ${TOOL_INTERCOM}`);
+
+        const openHarness1 = await callAsyncMethod(harness, "harness", host.backgroundContext);
+        const durable1 = assertRecord(openHarness1, "openHarness1").durable;
+        await callAsyncMethod(durable1, "waitForIdle", host.backgroundContext);
+
+        // Verify inherited Roam location on child conversation AgentDoc matches root conversation.
+        const rootAgentDoc = await callAsyncMethod(
+          durable1,
+          "snapshot",
+          host.worker.AgentDoc,
+          host.worker.ROOT_CONVERSATION_ID,
+          host.backgroundContext,
+        );
+        const childAgentDoc = await callAsyncMethod(
+          durable1,
+          "snapshot",
+          host.worker.AgentDoc,
+          childConvId,
+          host.backgroundContext,
+        );
+        const rootCwd = isRecord(rootAgentDoc) ? rootAgentDoc.cwd : undefined;
+        const childCwd = isRecord(childAgentDoc) ? childAgentDoc.cwd : undefined;
+        assertSame(
+          childCwd,
+          rootCwd,
+          `child must inherit parent Roam location cwd=${String(rootCwd)}, got ${String(childCwd)}`,
+        );
+
+        await pollUntil(
+          async () => state.parentCompletionCount >= 1,
+          "roam parent completion report",
+          15_000,
+        );
+        assert.equal(
+          state.parentCompletionCount,
+          1,
+          "parent must receive exactly one completion report",
+        );
+        assert.equal(state.childTriedMainTool, true, "child scope probe must have run");
+        assert.equal(
+          state.childToolsObserved.includes(TOOL_DELEGATE),
+          false,
+          `child must NOT see main-only tool ${TOOL_DELEGATE}; got ${JSON.stringify(state.childToolsObserved)}`,
+        );
+        assert.equal(
+          state.childToolsObserved.includes(TOOL_RUNS),
+          false,
+          `child must NOT see main-only tool ${TOOL_RUNS}`,
+        );
+        assert.ok(
+          state.childToolsObserved.includes(TOOL_INTERCOM),
+          `child must see intercom tool ${TOOL_INTERCOM}; got ${JSON.stringify(state.childToolsObserved)}`,
+        );
+
+        // Arbitrary unsupported cwd MUST be explicitly rejected!
+        const prevResultsLen = assertArray(
+          await callAsyncMethod(harness, "results"),
+          "harness.results() before bad cwd",
+        ).length;
+        const askBadCwd = assertRecord(
+          await callAsyncMethod(harness, "ask", "ROAM_REJECT_BAD_CWD", host.backgroundContext),
+          "askBadCwd result",
+        );
+        assert.equal(askBadCwd.status, "done");
+        const allBadCwdResults = assertArray(
+          await callAsyncMethod(harness, "results"),
+          "harness.results() after bad cwd",
+        );
+        const newResults = allBadCwdResults.slice(prevResultsLen);
+        const badCwdToolResult = newResults.findLast(
+          (entry) => isRecord(entry) && entry.tool === TOOL_DELEGATE,
+        );
+        const badRec = assertRecord(badCwdToolResult, "bad cwd delegate tool result (latest turn)");
+        assert.equal(
+          assertBoolean(badRec.isError, "bad cwd isError"),
+          true,
+          "arbitrary cwd in Roam must be explicitly rejected (isError: true)",
+        );
+        assert.match(
+          assertString(badRec.text, "bad cwd error text"),
+          /This host inherits its location\. Omit cwd\./,
+          `unexpected cwd rejection message: ${String(badRec.text)}`,
+        );
+
+        // Start a paused/in-flight child run before restart, then restart worker and verify both survive!
+        const prevPausedLen = assertArray(
+          await callAsyncMethod(harness, "results"),
+          "results before paused child",
+        ).length;
+        const askPaused = assertRecord(
+          await callAsyncMethod(harness, "ask", "ROAM_START_PAUSED_CHILD", host.backgroundContext),
+          "askPaused",
+        );
+        assert.equal(askPaused.status, "done");
+        const pausedResults = assertArray(
+          await callAsyncMethod(harness, "results"),
+          "results after paused child",
+        ).slice(prevPausedLen);
+        const pausedDel = assertRecord(
+          pausedResults.findLast((entry) => isRecord(entry) && entry.tool === TOOL_DELEGATE),
+          "paused delegate tool result",
+        );
+        const pausedParsed: unknown = JSON.parse(
+          assertString(pausedDel.text, "paused delegate text"),
+        );
+        const pausedRunId = assertNumber(
+          assertRecord(pausedParsed, "paused delegate JSON").runId,
+          "pausedRunId",
+        );
+        await pausedStartedSignal;
+        assert.equal(state.pausedChildStarted, true, "paused child must be active before restart");
+
+        await callAsyncMethod(harness, "restart", host.backgroundContext);
+        installResponder(true);
+        const openHarness2 = await callAsyncMethod(harness, "harness", host.backgroundContext);
+        const durable2 = assertRecord(openHarness2, "openHarness2").durable;
+        await callAsyncMethod(durable2, "waitForIdle", host.backgroundContext);
+        await pollUntil(
+          async () => state.pausedChildCompletionCount >= 1,
+          "paused child completion after restart",
+          15_000,
+        );
+        assert.equal(
+          state.parentCompletionCount,
+          1,
+          `harness.restart() must not emit duplicate parent reports; count=${state.parentCompletionCount}`,
+        );
+        assert.equal(
+          state.pausedChildCompletionCount,
+          1,
+          `paused child must complete once after restart; count=${state.pausedChildCompletionCount}`,
+        );
+
+        const askAfterRestart = assertRecord(
+          await callAsyncMethod(harness, "ask", "ROAM_LIST_AFTER_RESTART", host.backgroundContext),
+          "askAfterRestart",
+        );
+        assert.equal(askAfterRestart.status, "done");
+        const postRestartResults = assertArray(
+          await callAsyncMethod(harness, "results"),
+          "post-restart results",
+        );
+        const listResult = assertRecord(
+          postRestartResults.findLast((entry) => isRecord(entry) && entry.tool === TOOL_RUNS),
+          "post-restart agent_runs list result",
+        );
+        assert.equal(
+          listResult.isError,
+          false,
+          `post-restart list failed: ${String(listResult.text)}`,
+        );
+        const parsedList: unknown = JSON.parse(
+          assertString(listResult.text, "post-restart list text"),
+        );
+        const runs = assertArray(assertRecord(parsedList, "parsed list").runs, "parsed list runs");
+        const persistedCompleted = assertRecord(
+          runs.find((entry) => isRecord(entry) && entry.runId === expectedRunId),
+          `expected pre-restart runId=${expectedRunId} to survive harness.restart()`,
+        );
+        assert.equal(
+          persistedCompleted.status,
+          "completed",
+          `persisted run ${expectedRunId} must retain status "completed", got ${String(persistedCompleted.status)}`,
+        );
+        const persistedPaused = assertRecord(
+          runs.find((entry) => isRecord(entry) && entry.runId === pausedRunId),
+          `expected paused runId=${pausedRunId} to survive harness.restart() and settle`,
+        );
+        assert.equal(
+          persistedPaused.status,
+          "completed",
+          `resumed paused run ${pausedRunId} must settle as "completed", got ${String(persistedPaused.status)}`,
+        );
+
+        // 4. Zero withheld-tool diagnostics, zero server/harness errors!
+        const serverErrors = assertArray(assertRecord(server, "server").errors, "server.errors");
+        const harnessErrors = assertArray(
+          assertRecord(harness, "harness").errors,
+          "harness.errors",
+        );
+        assert.deepEqual(
+          serverErrors,
+          [],
+          `Roam server reported errors (${orderLabel}): ${JSON.stringify(serverErrors)}`,
+        );
+        assert.deepEqual(
+          harnessErrors,
+          [],
+          `Roam worker harness reported errors/withheld diagnostics (${orderLabel}): ${JSON.stringify(harnessErrors)}`,
+        );
+
+        return `${orderLabel}: 0 errors/withheld, scope enforced, cwd rejected, ${runs.length} run survived restart`;
+      } finally {
+        try {
+          if (harness !== undefined) {
+            await callAsyncMethod(harness, "close", host.backgroundContext);
+          }
+        } finally {
+          await callAsyncMethod(server, "close", host.backgroundContext);
+        }
+      }
+    },
+  );
+}
+
+async function main(): Promise<void> {
+  const cellNum = Number(process.env.COMPAT_CELL);
+  assert.ok(
+    cellNum === 5 || cellNum === 6,
+    `Expected COMPAT_CELL=5 or 6, got ${String(process.env.COMPAT_CELL)}`,
+  );
+  const cell: CellId = cellNum;
+  const label = cell === 5 ? "Official Roam 1.12.0" : "Fitch Roam 1.12.0";
+  const targetRoot = assertString(process.env.COMPAT_TARGET_ROOT, "COMPAT_TARGET_ROOT");
+  const roamRoot = assertString(process.env.COMPAT_ROAM_ROOT, "COMPAT_ROAM_ROOT");
+  const roamCli = assertString(process.env.COMPAT_ROAM_CLI, "COMPAT_ROAM_CLI");
+  const expectedAncestor = assertString(
+    process.env.COMPAT_EXPECTED_ANCESTOR,
+    "COMPAT_EXPECTED_ANCESTOR",
+  );
+  const reportFile = process.env.COMPAT_REPORT_FILE;
+
+  const startedAt = Date.now();
+  const checks: CellCheckResult[] = [];
+  let graph: Record<string, string> = {};
+
+  globalThis.fetch = async () => {
+    throw new Error(`Cell ${cell} forbids all network requests`);
+  };
+
+  try {
+    let loaded:
+      | {
+          readonly host: RoamHost;
+          readonly roamPluginDir: string;
+          readonly graph: Record<string, string>;
+        }
+      | undefined;
+    await runCheck(checks, "graph: verify Roam, Chord, Durable, Env & target roam/", async () => {
+      loaded = await loadRoamHost(cell, roamRoot, expectedAncestor, targetRoot);
+      graph = loaded.graph;
+      return graph["@earendil-works/pi-roam"];
+    });
+    assert.ok(loaded !== undefined);
+
+    await checkPluginCli(checks, roamCli, loaded.roamPluginDir);
+    await runRoamOrderScenario({
+      host: loaded.host,
+      roamPluginDir: loaded.roamPluginDir,
+      orderLabel: "built-ins first",
+      pluginFirst: false,
+      checks,
+    });
+    await runRoamOrderScenario({
+      host: loaded.host,
+      roamPluginDir: loaded.roamPluginDir,
+      orderLabel: "fitchmultz.subagents first",
+      pluginFirst: true,
+      checks,
+    });
+
+    const report: CellReport = {
+      cell,
+      label,
+      passed: true,
+      durationMs: Date.now() - startedAt,
+      graph,
+      checks,
+    };
+    writeReportFile(reportFile, report);
+  } catch (error) {
+    const report: CellReport = {
+      cell,
+      label,
+      passed: false,
+      durationMs: Date.now() - startedAt,
+      graph,
+      checks,
+      error: error instanceof Error ? (error.stack ?? error.message) : errorMessage(error),
+    };
+    writeReportFile(reportFile, report);
+    console.error(`[cell-${cell}] FAILED: ${errorMessage(error)}`);
+    process.exitCode = 1;
+  }
+}
+
+await main();
