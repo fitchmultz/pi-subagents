@@ -40,8 +40,9 @@ type Report = {
   placement?: Placement;
 };
 type BeforeSubmission = { submissionId: number; key: string };
+type MoveCheckpoint = { phase: "move"; attempted?: true };
 type ReporterState =
-  | { phase: "move" }
+  | MoveCheckpoint
   | { phase: "dispatch"; before?: BeforeSubmission }
   | { phase: "drainBefore"; abortedNotified: true }
   | { phase: "flush"; submissionId: number; flushed?: number }
@@ -347,18 +348,50 @@ export function tasks(
       entry.placementIncomplete = true;
     }
   }
+  async function stopMove(tx: Tx, group: Group, run: Run, parent: ConversationHandle) {
+    const kept = pending(group, run.runId).filter((message) => message.keep);
+    if (kept.length > 0) {
+      group.pendingMessages[run.runId] = kept;
+    } else {
+      delete group.pendingMessages[run.runId];
+    }
+    run.status = "aborted";
+    await parent.admit(tx, notice(run, run.status));
+    return completed({ status: run.status });
+  }
   const reporter: Tasks["reporter"] = p.defineTask<Report, ReporterState>({
     name: `${NAME}.reporter`,
     version: 1,
     initial: ({ placement }) =>
       placement === undefined ? { phase: "dispatch" } : { phase: "move" },
     phases: {
-      move: async ({ input }, runtime, context) => {
+      move: async ({ input, state }, runtime, context) => {
         const { placement, conversationId } = input;
         if (placement === undefined) {
           throw new Error("Missing child placement");
         }
+        const priorAttempt = state.checkpoint.attempted === true;
         const parent = await handle(runtime, runtime.conversationId, context);
+        if (!priorAttempt) {
+          // The host can commit its move before Durable records the outcome. Persist
+          // intent first so a skipped or failed replay cannot erase that uncertainty.
+          const intent: MoveCheckpoint = { phase: "move" };
+          await runtime.commit(async (tx): Promise<Next<ReporterState>> => {
+            const { group, run } = await current(tx, runtime, input);
+            if (!isLatest(group, run) || (run.status !== "pending" && run.status !== "stopping")) {
+              return aborted;
+            }
+            if (run.status === "stopping") {
+              interruptedPlacement(group, run, placement, "skipped");
+              return stopMove(tx, group, run, parent);
+            }
+            intent.attempted = true;
+            return { status: "running", checkpoint: intent };
+          }, context);
+          if (intent.attempted !== true) {
+            return;
+          }
+        }
         const result = await place(input, placement, runtime, context);
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
@@ -371,17 +404,12 @@ export function tasks(
             return aborted;
           }
           if (result.status !== "placed" || run.status === "stopping") {
-            interruptedPlacement(group, run, placement, result.status);
+            const status = priorAttempt && result.status !== "placed" ? "unknown" : result.status;
+            interruptedPlacement(group, run, placement, status);
             if (run.status === "stopping" || result.status === "skipped") {
-              const kept = pending(group, run.runId).filter((message) => message.keep);
-              if (kept.length > 0) {
-                group.pendingMessages[run.runId] = kept;
-              } else {
-                delete group.pendingMessages[run.runId];
-              }
-              run.status = "aborted";
-              await parent.admit(tx, notice(run, run.status));
-            } else if (result.status === "failed") {
+              return stopMove(tx, group, run, parent);
+            }
+            if (result.status === "failed") {
               run.status = "failed";
               run.reason = result.detail;
               await parent.admit(
@@ -556,7 +584,12 @@ export function tasks(
       runtime.commit(async (tx) => {
         const { group, run } = await current(tx, runtime, input);
         if (state.checkpoint.phase === "move" && input.placement !== undefined) {
-          interruptedPlacement(group, run, input.placement, "unknown");
+          interruptedPlacement(
+            group,
+            run,
+            input.placement,
+            state.checkpoint.attempted === true ? "unknown" : "skipped",
+          );
         }
         if (state.checkpoint.phase === "drainBefore") {
           delete run.drainingBefore;
