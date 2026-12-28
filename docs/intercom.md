@@ -388,6 +388,24 @@ the last line on stdout. The replies are wrapped here for reading:
 }
 ```
 
+Listings may include `lastReader` to indicate whether the peer supports reply
+reads. The Roam bridge can request a page without waking the peer:
+
+```json
+{
+  "version": 1,
+  "command": "last",
+  "origin": "desk",
+  "to": "api-fix",
+  "query": { "offset": 0, "limit": 1024 }
+}
+```
+
+The reply contains `version: 1` and the broker page under `result`, or a
+top-level `error` with exit status 1. Pass the returned `entryId` in `query`
+to keep reading the same reply. The page limit is 16,384 UTF-16 units.
+The coding-agent Intercom tool still reads replies locally.
+
 A send carries the sending main as its own broker lists it, the
 target without its `@device` ending, and the message:
 

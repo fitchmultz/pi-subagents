@@ -2,6 +2,7 @@ import type * as schema from "@earendil-works/pi-schema";
 import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
 
 export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
+  arr: <T>(item: schema.Schema<T>) => schema.Schema<T[]>;
   bool: () => schema.Schema<boolean>;
   int: (bounds?: { minimum: number }) => schema.Schema<number>;
   str: (options?: { minLength?: number; pattern?: string }) => schema.Schema<string>;
@@ -304,6 +305,43 @@ export type Review = (
   context: DurableContext,
 ) => ReviewDecision | Promise<ReviewDecision>;
 export type ExternalTransport = {
+  list?: (
+    input: {
+      device?: string;
+      group?: string;
+      resolveTarget?: string;
+      scope?: "project" | "all";
+      children?: boolean;
+    },
+    context: DurableContext,
+  ) => Promise<Json>;
+  last?: (
+    input: { to: string; device?: string; entryId?: string; offset?: number; limit?: number },
+    context: DurableContext,
+  ) => Promise<Json>;
+  claim?: (input: { workingOn: string }, context: DurableContext) => Promise<Json>;
+  status?: (
+    context: DurableContext,
+    input?: { scope?: "project" | "all"; device?: string },
+  ) => Promise<Json>;
+  sendMessage?: (
+    input: {
+      operationId?: number;
+      conversationId?: number;
+      to: string;
+      message: string;
+      messageId?: string;
+      device?: string;
+      exact?: boolean;
+      attachments?: readonly {
+        type: "file" | "snippet" | "context";
+        name: string;
+        content: string;
+        language?: string;
+      }[];
+    },
+    context: DurableContext,
+  ) => Promise<Json>;
   send: (
     input: { operationId: number; conversationId: number; to: string; message: string },
     context: DurableContext,
