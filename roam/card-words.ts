@@ -199,6 +199,10 @@ export function words(call: ItemCall, running = false): Label {
     }
     switch (action) {
       case "delegate":
+        // Standalone rows get no failure badge for a cancellation.
+        return call.status === "cancelled"
+          ? messages.message("cancelledDelegation", name)
+          : messages.message("delegate", name, live);
       case "inspect":
       case "stop":
       case "handled":

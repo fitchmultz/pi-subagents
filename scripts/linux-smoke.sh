@@ -12,7 +12,7 @@ Example:
 
 Environment:
   PI_LINUX_PI_ARCHIVE  Absolute archive path (required)
-  PI_LINUX_IMAGE       Custom Node 24.22.3+ Linux image (default: pinned node:24.22.3-bookworm)
+  PI_LINUX_IMAGE       Custom Node 26.13.1+ Linux image (default: pinned node:26.15.1-bookworm)
 
 Exit codes: 0 passed; 1 validation failed; 2 invalid arguments.'
   exit 0
@@ -23,7 +23,7 @@ if [[ $# -ne 0 ]]; then
 fi
 : "${PI_LINUX_PI_ARCHIVE:?Set PI_LINUX_PI_ARCHIVE to an absolute path to a credential-free prebuilt supported Linux Pi .tar.gz (top-level pi/) with its Linux dependencies and built SDK/CLI.}"
 
-image=${PI_LINUX_IMAGE:-node:24.22.3-bookworm@sha256:49f7adaf9f1574bc45c20ea317139b39a59d7e758d0e93745e112fd85cb42623}
+image=${PI_LINUX_IMAGE:-node:26.15.1-bookworm@sha256:46b1474ea201f33d5e7e48161021d9951de265d886ec0e638ebfb430ac3e84be}
 child=
 container_name=
 scratch=$(mktemp -d)
