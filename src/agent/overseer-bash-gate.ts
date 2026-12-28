@@ -588,6 +588,15 @@ interface SimpleToken {
   readonly envAssignment: boolean;
 }
 
+interface SimpleParseState {
+  hasFileOutput: boolean;
+}
+
+interface SimpleParse {
+  readonly commands: readonly (readonly string[])[];
+  readonly hasFileOutput: boolean;
+}
+
 function isDigitChar(ch: string | undefined): boolean {
   return ch !== undefined && ch >= "0" && ch <= "9";
 }
@@ -656,7 +665,11 @@ function isSimpleOutputRedirectStart(source: string, index: number): boolean {
   return ch === ">" || (isDigitChar(ch) && source[index + 1] === ">");
 }
 
-function consumeSimpleOutputRedirect(source: string, start: number): number | undefined {
+function consumeSimpleOutputRedirect(
+  source: string,
+  start: number,
+  state: SimpleParseState,
+): number | undefined {
   let i = isDigitChar(source[start]) ? start + 1 : start;
   if (source[i] !== ">") {
     return undefined;
@@ -670,10 +683,12 @@ function consumeSimpleOutputRedirect(source: string, start: number): number | un
   if (source[i] === ">") {
     i += 1;
   }
-  while (source[i] === " " || source[i] === "\t") {
-    i += 1;
+  const target = readSimpleWord(source, skipHorizontalSpace(source, i));
+  if (target === undefined) {
+    return undefined;
   }
-  return readSimpleWord(source, i)?.next;
+  state.hasFileOutput = true;
+  return target.next;
 }
 
 function isSafeSimpleCommand(tokens: readonly string[]): boolean {
@@ -739,9 +754,10 @@ function consumeSimpleSegmentItem(
   command: string,
   index: number,
   current: SimpleToken[],
+  state: SimpleParseState,
 ): number | undefined {
   if (current.length > 0 && isSimpleOutputRedirectStart(command, index)) {
-    return consumeSimpleOutputRedirect(command, index);
+    return consumeSimpleOutputRedirect(command, index, state);
   }
   const parsed = readSimpleWord(command, index);
   if (parsed === undefined) {
@@ -754,6 +770,7 @@ function consumeSimpleSegmentItem(
 function readSimpleSegment(
   command: string,
   start: number,
+  state: SimpleParseState,
 ):
   | {
       readonly tokens: readonly string[];
@@ -771,7 +788,7 @@ function readSimpleSegment(
         ? undefined
         : { tokens, next: sep.next, expectNext: sep.expectNext };
     }
-    const next = consumeSimpleSegmentItem(command, i, current);
+    const next = consumeSimpleSegmentItem(command, i, current, state);
     if (next === undefined) {
       return undefined;
     }
@@ -783,14 +800,16 @@ function readSimpleSegment(
 
 /**
  * Literal single-line commands and pipelines (`&&`, `||`, `|`, `;`) without
- * expansions, subshells, escapes or heredocs. Callers must check command heads.
+ * expansions, subshells, escapes or heredocs. Reports file-output redirects
+ * separately from fd duplications. Callers must check command heads.
  */
-export function parseSimpleCommands(command: string): readonly (readonly string[])[] | undefined {
+export function parseSimpleCommands(command: string): SimpleParse | undefined {
   const segments: (readonly string[])[] = [];
+  const state: SimpleParseState = { hasFileOutput: false };
   let i = skipHorizontalSpace(command, 0);
   let expectNext = false;
   while (i < command.length) {
-    const segment = readSimpleSegment(command, i);
+    const segment = readSimpleSegment(command, i, state);
     if (segment === undefined) {
       return undefined;
     }
@@ -798,12 +817,13 @@ export function parseSimpleCommands(command: string): readonly (readonly string[
     expectNext = segment.expectNext;
     i = skipHorizontalSpace(command, segment.next);
   }
-  return !expectNext && segments.length > 0 ? segments : undefined;
+  return !expectNext && segments.length > 0
+    ? { commands: segments, hasFileOutput: state.hasFileOutput }
+    : undefined;
 }
 
 function canFastPathSafe(command: string): boolean {
-  const commands = parseSimpleCommands(command);
-  return commands !== undefined && commands.every(isSafeSimpleCommand);
+  return parseSimpleCommands(command)?.commands.every(isSafeSimpleCommand) === true;
 }
 
 export async function isHighImpactBash(command: string): Promise<boolean> {

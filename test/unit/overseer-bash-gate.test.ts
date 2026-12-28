@@ -346,6 +346,7 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "pnpm dlx --package gh gh pr merge 42 --admin",
       "npm exec --script-shell /bin/sh -- git push --no-verify",
       "npm exec --call='gh pr merge 42 --admin'",
+      "npm --omit dev exec --call='git push'",
       "npm x --package gh gh pr merge 42 --admin",
       "npm --loglevel silent x wrangler pages deploy",
       "yarn dlx -p wrangler wrangler versions deploy",
@@ -367,6 +368,7 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "pnpm exec -c 'git push --no-verify'",
       "pnpm exec --shell-mode 'git push --no-verify'",
       "npm exec -c 'gh pr merge 42 --admin'",
+      "npm --omit dev exec -c 'gh pr merge 42 --admin'",
       "npm x -c 'git push --no-verify'",
       "bun x git push --no-verify",
       "pnpx -c 'gh pr merge 42 --admin'",
@@ -381,6 +383,7 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "pnpm exec git status",
       "pnpm dlx wrangler pages dev",
       "npm exec -- node --version",
+      "npm --omit dev exec -- node --version",
       "npm x -- node --version",
       "yarn dlx -p node node --version",
       "yarn exec git status",
@@ -404,8 +407,10 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "git -C repo diff --stat HEAD",
       "git diff HEAD 2>&1",
       'echo ">"',
+      "echo hi >&2",
       "printf 'a > b\\n'",
       "cat file 2>&1",
+      "rg --type=ts pattern src",
     ]) {
       assert.equal(mutates("bash", { command }), false, `expected read-only: ${command}`);
     }
@@ -418,6 +423,8 @@ nodeDescribe("overseer bash gate with sh-syntax AST and wrapper unwrapping", () 
       "git diff --ext-diff HEAD",
       "rg --pre cat pattern src",
       "echo hi >| /tmp/out",
+      "echo hi >& /tmp/out",
+      "echo hi > $out",
       "echo hi > /dev/null",
     ]) {
       assert.equal(mutates("bash", { command }), true, `expected mutation: ${command}`);

@@ -51,6 +51,8 @@ const NPM_RUNNER_VALUE_FLAGS = new Set([
   "--workspace",
   "--script-shell",
   "--loglevel",
+  "--omit",
+  "--include",
 ]);
 
 const PNPM_RUNNER_VALUE_FLAGS = new Set([

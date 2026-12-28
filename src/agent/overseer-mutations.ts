@@ -54,7 +54,7 @@ const GIT_GLOBAL_FLAGS = new Set([
   "--literal-pathspecs",
 ]);
 const RG_LONG_FLAGS =
-  /^(?:--files|--hidden|--line-number|--no-line-number|--glob(?:=.*)?|--iglob(?:=.*)?|--count|--count-matches|--type(?:=.*)?|--type-not(?:=.*)?|--type-add(?:=.*)?|--type-clear|--no-heading|--heading|--no-ignore|--ignore-case|--case-sensitive|--smart-case|--fixed-strings|--word-regexp|--invert-match|--with-filename|--no-filename|--color(?:=.*)?|--no-color|--column|--vimgrep|--json|--files-with-matches|--files-without-match|--only-matching|--quiet|--passthru|--text|--multiline|--multiline-dotall|--pcre2|--engine=.*|--max-count(?:=.*)?|--max-depth(?:=.*)?|--max-columns(?:=.*)?|--after-context(?:=.*)?|--before-context(?:=.*)?|--context(?:=.*)?|--threads(?:=.*)?|--sort(?:=.*)?|--sortr(?:=.*)?|--encoding(?:=.*)?|--replace(?:=.*)?|--ignore-file(?:=.*)?|--path-separator(?:=.*)?|--field-match-regexp(?:=.*)?)$/u;
+  /^--(?:(?:files(?:-with-matches|-without-match)?|hidden|line-number|count(?:-matches)?|type-clear|no-(?:line-number|heading|ignore|color|filename)|heading|ignore-case|case-sensitive|smart-case|fixed-strings|word-regexp|invert-match|with-filename|column|vimgrep|json|only-matching|quiet|passthru|text|multiline(?:-dotall)?|pcre2)|(?:glob|iglob|type(?:-not|-add)?|color|max-(?:count|depth|columns)|(?:after-|before-)?context|threads|sortr?|encoding|replace|ignore-file|path-separator|field-match-regexp)(?:=.*)?|engine=.*)$/u;
 
 function gitInspection(args: readonly string[]): boolean {
   let index = 0;
@@ -106,60 +106,6 @@ function rgInspection(args: readonly string[]): boolean {
   return true;
 }
 
-function duplicateOutputTargetEnd(command: string, start: number): number | undefined {
-  let targetEnd = start;
-  while (/[0-9-]/u.test(command[targetEnd] ?? "")) {
-    targetEnd += 1;
-  }
-  const target = command.slice(start, targetEnd);
-  const after = command[targetEnd];
-  return target !== "" && (after === undefined || /[\s;&|<>()]/u.test(after))
-    ? targetEnd
-    : undefined;
-}
-
-function hasFileOutputRedirect(command: string): boolean {
-  let quote: "'" | '"' | undefined;
-  for (let index = 0; index < command.length; index += 1) {
-    const ch = command[index];
-    if (quote === "'") {
-      if (ch === "'") {
-        quote = undefined;
-      }
-      continue;
-    }
-    if (quote === '"') {
-      if (ch === "\\") {
-        index += 1;
-      } else if (ch === '"') {
-        quote = undefined;
-      }
-      continue;
-    }
-    if (ch === "\\") {
-      index += 1;
-      continue;
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch;
-      continue;
-    }
-    if (ch !== ">") {
-      continue;
-    }
-    const next = command[index + 1];
-    if (next !== "&") {
-      return true;
-    }
-    const targetEnd = duplicateOutputTargetEnd(command, index + 2);
-    if (targetEnd === undefined) {
-      return true;
-    }
-    index = targetEnd - 1;
-  }
-  return false;
-}
-
 function inspection([head = "", ...args]: readonly string[]): boolean {
   const name = head;
   if (READ_COMMANDS.has(name)) {
@@ -196,13 +142,9 @@ export function mutates(name: string, input: Record<string, unknown> | undefined
   if (name !== "bash") {
     return false;
   }
-  // parseSimpleCommands intentionally discards output redirects.
   const command = input === undefined ? undefined : submittedCommand(input);
-  return (
-    typeof command !== "string" ||
-    hasFileOutputRedirect(command) ||
-    parseSimpleCommands(command)?.every(inspection) !== true
-  );
+  const parsed = typeof command === "string" ? parseSimpleCommands(command) : undefined;
+  return parsed === undefined || parsed.hasFileOutput || !parsed.commands.every(inspection);
 }
 
 function editedPaths({ input, details, toolName, isError }: ToolResultEvent): string[] {
@@ -713,7 +655,8 @@ async function simpleProgram(command: string | undefined) {
   }
   const index = createSourceIndex(command);
   const operand = (word: { start: number; end: number }) =>
-    parseSimpleCommands(`arg ${command.slice(index(word.start), index(word.end))}`)?.[0]?.[1];
+    parseSimpleCommands(`arg ${command.slice(index(word.start), index(word.end))}`)
+      ?.commands[0]?.[1];
   const output = new Set<number>([
     RedirOperator.RdrOut,
     RedirOperator.AppOut,
@@ -804,14 +747,11 @@ async function shellWrites(
 }
 
 function onlyLiteralOutputs(command?: string): boolean {
-  if (command === undefined || !hasFileOutputRedirect(command) || /[*?]/u.test(command)) {
+  if (command === undefined || /[*?]/u.test(command)) {
     return false;
   }
-  const commands = parseSimpleCommands(command);
-  return (
-    commands?.every((args) => inspection(args) || args[0] === "printf" || args[0] === "echo") ===
-    true
-  );
+  const parsed = parseSimpleCommands(command);
+  return parsed !== undefined && parsed.hasFileOutput && parsed.commands.every(inspection);
 }
 
 async function committedTargets(before: TreeSnapshot, after: TreeSnapshot, signal: AbortSignal) {

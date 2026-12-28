@@ -21,7 +21,7 @@ const JOB_ID = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/u;
 const WATCHER_SCRIPT = /^watch-(?:pr|run)\.mjs$/u;
 
 export function watcherCommand(command: string, depth = 0): boolean {
-  const commands = parseSimpleCommands(command) ?? [];
+  const commands = parseSimpleCommands(command)?.commands ?? [];
   const last = commands.at(-1);
   if (!last || commands.slice(0, -1).some(([head]) => head !== "cd")) {
     return false;
