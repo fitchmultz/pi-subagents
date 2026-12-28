@@ -233,6 +233,27 @@ function omissions(parts: string[]) {
   });
 }
 
+function focusOnlyParts(full: string[], diff: string, focus: string | undefined) {
+  const incremental = distinctFocus(diff, focus);
+  // Under pressure, keep the intended patch over a second view of the same file.
+  const files = new Set(omissions(full).map((candidate) => candidate.file));
+  const extra = patchParts(incremental ?? "").filter((part) => {
+    const section = patchSection(part);
+    return section === undefined || !files.has(section.file);
+  });
+  return { incremental, extra };
+}
+
+function hasDroppableFocus(diff: string, full: string[], extra: string[]): boolean {
+  return diff.length > 0 && (omissions(full).length > 0 || omissions(extra).length === 0);
+}
+
+export function canDropFocus(diff: string, focus: string | undefined): boolean {
+  const full = patchParts(diff);
+  const { extra } = focusOnlyParts(full, diff, focus);
+  return hasDroppableFocus(diff, full, extra);
+}
+
 /** Keep file patches indivisible. Spend the budget on source before pure deletions. */
 export function compactDiff(
   diff: string,
@@ -243,50 +264,68 @@ export function compactDiff(
     return;
   }
   const full = patchParts(diff);
-  const incremental = distinctFocus(diff, focus);
+  const { incremental, extra } = focusOnlyParts(full, diff, focus);
   if (diff.length + (incremental?.length ?? 0) <= budget) {
     return { diff, focus: incremental };
   }
-  // Under pressure, keep the intended patch over a second view of the same file.
-  const files = new Set(full.map((part) => patchSection(part)?.file));
-  const extra = patchParts(incremental ?? "").filter((part) => {
-    const section = patchSection(part);
-    return section === undefined || !files.has(section.file);
-  });
   const focusOnly = extra.join("");
+  const droppableFocus = hasDroppableFocus(diff, full, extra);
   const total = diff.length + focusOnly.length;
   if (total <= budget) {
     return { diff, focus: focusOnly === "" ? undefined : focusOnly };
   }
-  const candidates = [...omissions(full), ...omissions(extra)];
-  candidates.sort((a, b) =>
-    a.deleted === b.deleted ? b.length - a.length : Number(b.deleted) - Number(a.deleted),
-  );
-  const banner = "## Context limit — summarized files: ";
-  const omitted = new Set<string>();
-  let separator = "";
-  let retained = candidates.length;
-  let size = total + banner.length + 1;
-  for (const { parts, index, length, file, hunks } of candidates) {
-    const note = omission(file, hunks);
-    const label = omitted.has(file) ? "" : separator + file;
-    const saved = length - note.length - label.length;
-    if (saved <= 0) {
-      continue;
+  const omitToFit = (
+    fullParts: readonly string[],
+    extraParts: readonly string[],
+    limit: number,
+    omitFull: boolean,
+  ): { diff: string; focus: string | undefined } | undefined => {
+    const compactedFull = [...fullParts];
+    const compactedExtra = [...extraParts];
+    const fullCandidates = omissions(compactedFull);
+    const extraCandidates = omissions(compactedExtra);
+    let retained = fullCandidates.length + extraCandidates.length;
+    const candidates = omitFull ? [...fullCandidates, ...extraCandidates] : extraCandidates;
+    candidates.sort((a, b) =>
+      a.deleted === b.deleted ? b.length - a.length : Number(b.deleted) - Number(a.deleted),
+    );
+    const banner = "## Context limit — summarized files: ";
+    const omitted = new Set<string>();
+    let separator = "";
+    let size = compactedFull.join("").length + compactedExtra.join("").length + banner.length + 1;
+    for (const { parts, index, length, file, hunks } of candidates) {
+      const note = omission(file, hunks);
+      const label = omitted.has(file) ? "" : separator + file;
+      const saved = length - note.length - label.length;
+      if (saved <= 0) {
+        continue;
+      }
+      omitted.add(file);
+      separator = ", ";
+      retained--;
+      parts[index] = note;
+      size -= saved;
+      if (size <= limit && retained > 0) {
+        const compactedFocus = compactedExtra.join("");
+        return {
+          diff: `${banner}${[...omitted].join(", ")}\n${compactedFull.join("")}`,
+          focus: compactedFocus === "" ? undefined : compactedFocus,
+        };
+      }
     }
-    omitted.add(file);
-    separator = ", ";
-    retained--;
-    parts[index] = note;
-    size -= saved;
-    if (size <= budget && retained > 0) {
-      return {
-        diff: `${banner}${[...omitted].join(", ")}\n${full.join("")}`,
-        focus: focusOnly === "" ? undefined : extra.join(""),
-      };
-    }
+    return undefined;
+  };
+  if (diff.length > 0 && diff.length <= budget) {
+    return (
+      omitToFit(full, extra, budget, false) ??
+      (droppableFocus ? { diff, focus: undefined } : undefined)
+    );
   }
-  return undefined;
+  const compacted = omitToFit(full, extra, budget, true);
+  if (compacted !== undefined || focusOnly === "" || !droppableFocus) {
+    return compacted;
+  }
+  return omitToFit(full, [], budget, true);
 }
 
 function literalPart(part: WordPart): string {

@@ -10,12 +10,17 @@ import {
   fauxAssistantMessage,
   InMemoryCredentialStore,
   normalizeContext,
+  type Context,
 } from "@earendil-works/pi-ai";
 import { estimateContextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import { ModelRuntime } from "@earendil-works/pi-coding-agent";
 import type { PriorFinding } from "../../src/agent/contracts.ts";
-import { compactDiff, distinctFocus } from "../../src/agent/overseer-evidence.ts";
-import { oversizedRequest, requestReviewer } from "../../src/agent/overseer-request.ts";
+import { canDropFocus, compactDiff, distinctFocus } from "../../src/agent/overseer-evidence.ts";
+import {
+  oversizedRequest,
+  remainingReviewChars,
+  requestReviewer,
+} from "../../src/agent/overseer-request.ts";
 import {
   evaluateLiveSkeptic,
   isPermanentReviewerFailure,
@@ -527,6 +532,86 @@ nodeTest("deduplicates only byte-identical file sections, preserving focus-only 
   assert.equal(compactDiff(diff + empty, focus, 1024), undefined);
 });
 
+nodeTest("preserves fitting full diffs when non-omittable focus content exceeds the budget", () => {
+  const diff = `diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-old();\n+${"source".repeat(500)}\n`;
+  const revert =
+    "diff --git a/revert.ts b/revert.ts\n--- a/revert.ts\n+++ b/revert.ts\n@@ -1 +1 @@\n-temporary();\n+original();\n";
+  const metadata =
+    "diff --git a/logo.png b/logo.png\nnew file mode 100644\nBinary files /dev/null and b/logo.png differ\n" +
+    "diff --git a/old.ts b/new.ts\nsimilarity index 100%\nrename from old.ts\nrename to new.ts\n";
+  const big = `diff --git a/big.ts b/big.ts\n--- /dev/null\n+++ b/big.ts\n@@ -0,0 +1 @@\n+${"huge".repeat(500)}\n`;
+  const small =
+    "diff --git a/small.ts b/small.ts\n--- a/small.ts\n+++ b/small.ts\n@@ -1 +1 @@\n-before();\n+after();\n";
+  const summary = "## Summarized generated/asset files (stat only)\nlockfile +1/-2\n\n";
+  assert.deepEqual(compactDiff(diff, summary, diff.length), {
+    diff,
+    focus: undefined,
+  });
+  assert.deepEqual(compactDiff(metadata, summary, metadata.length), {
+    diff: metadata,
+    focus: undefined,
+  });
+  assert.deepEqual(compactDiff(diff, revert, diff.length), { diff, focus: undefined });
+  const wide =
+    "diff --git a/main.ts b/main.ts\n--- a/main.ts\n+++ b/main.ts\n@@ -1 +1 @@\n-old();\n+" +
+    "source".repeat(1320) +
+    "\n";
+  const smallRevert =
+    "diff --git a/small.ts b/small.ts\n--- a/small.ts\n+++ b/small.ts\n@@ -1 +1 @@\n-temporary();\n+" +
+    "restored".repeat(20) +
+    "\n";
+  const largeRevert =
+    "diff --git a/large.ts b/large.ts\n--- a/large.ts\n+++ b/large.ts\n@@ -1 +1 @@\n-temporary();\n+" +
+    "restored".repeat(650) +
+    "\n";
+  const partial = compactDiff(wide, smallRevert + largeRevert, 9_000);
+  assert.ok(partial);
+  assert.equal(partial.diff, `## Context limit — summarized files: large.ts\n${wide}`);
+  assert.equal(partial.focus?.startsWith(smallRevert), true);
+  assert.match(partial.focus, /Omitted 2 lines in large\.ts due to context limit/u);
+  assert.doesNotMatch(partial.focus, new RegExp("restored".repeat(650), "u"));
+  const compact = compactDiff(big + small, summary, 240);
+  assert.ok(compact);
+  assert.equal(compact.focus, undefined);
+  assert.equal(compact.diff.split("\n")[0], "## Context limit — summarized files: big.ts");
+  assert.match(
+    compact.diff,
+    /\[Omitted 1 lines in big\.ts due to context limit — inspect file directly\] \+1\/-0\n/u,
+  );
+  assert.ok(compact.diff.endsWith(small));
+});
+
+nodeTest(
+  "unknown reviewer output limits use the default reserve while positive limits clamp",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skeptic-budget-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const baseModel = { ...native.faux.getModel(), contextWindow: 200_000 };
+    const remaining = (maxTokens: number, contextWindow = 200_000) =>
+      remainingReviewChars(
+        { model: { ...baseModel, maxTokens, contextWindow }, thinking: undefined },
+        {
+          sessionId: "parent",
+          signal: undefined,
+          modelRegistry: native.context.modelRegistry,
+        },
+        {
+          systemPrompt: "Review",
+          tool: { name: "review", description: "Review", parameters: {} },
+          prompt: { prefix: "stable", tail: "changing" },
+        },
+      );
+    const unknown = await remaining(0);
+    assert.equal(await remaining(65_536), unknown);
+    assert.equal((await remaining(16_384)) - unknown, (32_768 - 16_384) * 3.5);
+    const smallWindow = await remaining(0, 65_536);
+    assert.equal(await remaining(16_384, 65_536), smallWindow);
+    assert.equal(unknown - smallWindow, (200_000 - 32_768 - 4_096 - (65_536 - 16_384)) * 3.5);
+  },
+);
+
 nodeTest(
   "implicit Responses cache separate messages and budget the normalized request on retries",
   async (t) => {
@@ -718,6 +803,182 @@ nodeTest(
     }
   },
 );
+
+nodeTest(
+  "keeps the intact full diff when tight focus evidence overflows the reviewer window",
+  async (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-focus-budget-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+    t.after(native.dispose);
+    const baseModel = { ...native.faux.getModel(), id: "review", maxTokens: 65_536 };
+    const judge = `${baseModel.provider}/${baseModel.id}`;
+    const diff = `diff --git a/app.ts b/app.ts\n--- a/app.ts\n+++ b/app.ts\n@@ -1 +1 @@\n-before();\n+${"source".repeat(600)}\n`;
+    const statFocus =
+      "## Summarized generated/asset files (stat only)\npackage-lock.json +1/-2\n\n";
+    const revertFocus =
+      "diff --git a/r.ts b/r.ts\n--- a/r.ts\n+++ b/r.ts\n@@ -1 +1 @@\n-old();\n+new();";
+    const evaluate = async (contextWindow: number, focus: string | undefined) => {
+      const model = { ...baseModel, contextWindow };
+      let captured: Context | undefined;
+      const outcome = await evaluateLiveSkeptic(
+        base,
+        { id: "child", overseer: { enabled: true, judge } },
+        {
+          modelRegistry: {
+            getAvailable: () => [model],
+            find: () => model,
+            streamSimple: (_, context) => ({
+              result: async () => {
+                captured = context;
+                return fauxAssistantMessage('{"action":"ok","findings":[]}');
+              },
+            }),
+          },
+          judgeSpec: judge,
+          ownerContext: undefined,
+          taskPrompt: "Review",
+          guidance: [],
+          changedFiles: ["app.ts"],
+          diff,
+          review: {
+            description: "repo",
+            history: [],
+            priorFindings: [],
+            tree: "tree",
+            final: true,
+            focus,
+            sharedScope: undefined,
+          },
+          failed: new Set(),
+          signal: undefined,
+        },
+      );
+      return { outcome, context: captured };
+    };
+    const baseline = await evaluate(200_000, undefined);
+    assert.equal(baseline.outcome.kind, "verdict");
+    const baselineContext = baseline.context;
+    assert.ok(baselineContext);
+    const tokens = estimateContextTokens(normalizeContext(baselineContext)).tokens;
+    const contextWindow = Math.ceil((4 * (tokens + 10)) / 3);
+    for (const [name, focus] of [
+      ["stat-only", statFocus],
+      ["revert", revertFocus],
+    ] as const) {
+      const { outcome, context } = await evaluate(contextWindow, focus);
+      assert.equal(outcome.kind, "verdict", name);
+      assert.ok(context);
+      const content = context.messages[0]?.content;
+      assert.ok(typeof content === "string", name);
+      assert.ok(content.includes(diff), `${name} must retain the full diff`);
+      assert.doesNotMatch(content, /## Context limit/u, name);
+      assert.doesNotMatch(content, /## Incremental review focus/u, name);
+    }
+  },
+);
+
+nodeTest("never drops focus that holds the only reviewable hunks", async (t) => {
+  const statOnly = "## Summarized generated/asset files (stat only)\npackage-lock.json +1/-2\n\n";
+  const blankLineDiff =
+    "diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1,2 @@\n const value = 1;\n+\n";
+  const revert = (file: string) =>
+    [
+      `diff --git a/${file} b/${file}`,
+      `--- a/${file}`,
+      `+++ b/${file}`,
+      "@@ -1,500 +1,500 @@",
+      ...Array.from({ length: 500 }, (_, index) => `-temporary(${index});`),
+      ...Array.from({ length: 500 }, (_, index) => `+restored(${index});`),
+      "",
+    ].join("\n");
+  const restoredTestRevert = revert("test/restored.test.ts");
+  const sameFileRevert = revert("a.ts");
+  const budget = Math.floor(restoredTestRevert.length / 2);
+  assert.ok(budget > statOnly.length);
+  assert.equal(compactDiff(statOnly, restoredTestRevert, budget), undefined);
+  assert.equal(canDropFocus(blankLineDiff, sameFileRevert), false);
+  const cases = [
+    {
+      name: "stat-only",
+      diff: statOnly,
+      changedFiles: ["package-lock.json", "test/restored.test.ts"],
+      focus: restoredTestRevert,
+    },
+    {
+      name: "blank-line",
+      diff: blankLineDiff,
+      changedFiles: ["a.ts"],
+      focus: sameFileRevert,
+    },
+  ] as const;
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-focus-only-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const native = await createNativeSessionFixture({ cwd: base, agentDir: base });
+  t.after(native.dispose);
+  const small = { ...native.faux.getModel(), id: "small", contextWindow: 4_096 };
+  const large = { ...native.faux.getModel(), id: "large", contextWindow: 200_000 };
+  const run = async (
+    testCase: (typeof cases)[number],
+    focus: string | undefined,
+    models: readonly (typeof small)[],
+  ) => {
+    const judge = models.map((model) => `${model.provider}/${model.id}`).join(",");
+    const calls: string[] = [];
+    const prompts: string[] = [];
+    const outcome = await evaluateLiveSkeptic(
+      base,
+      { id: "child", overseer: { enabled: true, judge } },
+      {
+        modelRegistry: {
+          getAvailable: () => [...models],
+          find: () => undefined,
+          streamSimple: (model, context) => ({
+            result: async () => {
+              calls.push(model.id);
+              const content = context.messages[0]?.content;
+              assert.ok(typeof content === "string");
+              prompts.push(content);
+              return fauxAssistantMessage('{"action":"ok","findings":[]}');
+            },
+          }),
+        },
+        judgeSpec: judge,
+        ownerContext: undefined,
+        taskPrompt: "Review",
+        guidance: [],
+        changedFiles: testCase.changedFiles,
+        diff: testCase.diff,
+        review: {
+          description: "repo",
+          history: [],
+          priorFindings: [],
+          tree: "tree",
+          final: true,
+          focus,
+          sharedScope: undefined,
+        },
+        failed: new Set(),
+        signal: undefined,
+      },
+    );
+    return { outcome, calls, prompts };
+  };
+  for (const testCase of cases) {
+    const probe = await run(testCase, undefined, [small]);
+    assert.equal(probe.outcome.kind, "verdict", testCase.name);
+    assert.deepEqual(probe.calls, ["small"], testCase.name);
+    const probePrompt = probe.prompts[0] ?? "";
+    assert.equal(probePrompt.includes(testCase.diff), true, testCase.name);
+    assert.doesNotMatch(probePrompt, /## Incremental review focus/u, testCase.name);
+    const fallback = await run(testCase, testCase.focus, [small, large]);
+    assert.equal(fallback.outcome.kind, "verdict", testCase.name);
+    assert.deepEqual(fallback.calls, ["large"], testCase.name);
+    const fallbackPrompt = fallback.prompts[0] ?? "";
+    assert.equal(fallbackPrompt.includes(testCase.diff), true, testCase.name);
+    assert.equal(fallbackPrompt.includes(testCase.focus), true, testCase.name);
+  }
+});
 
 nodeTest("thrown permanent provider errors blacklist immediately without retrying", async (t) => {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-skeptic-throw-"));

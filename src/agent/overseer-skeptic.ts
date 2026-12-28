@@ -21,7 +21,13 @@ import {
   type PriorFinding,
   type SkepticFinding,
 } from "./contracts.ts";
-import { diffByFile, compactDiff, distinctFocus, hunkDigest } from "./overseer-evidence.ts";
+import {
+  canDropFocus,
+  compactDiff,
+  diffByFile,
+  distinctFocus,
+  hunkDigest,
+} from "./overseer-evidence.ts";
 import { errorText, hasStartupWait } from "./host.ts";
 import type { SharedScope, WorktreeReview } from "./overseer-worktree.ts";
 import { activeOverseer, OVERSEER_STATE_FILE, splitModelSpec } from "./overseer.ts";
@@ -660,8 +666,41 @@ function compactEvidence(input: SkepticRequest, budget: number) {
   };
 }
 
+type RemainingChars = (request: SkepticRequest) => Promise<number>;
+
+async function fittingCompact(
+  request: SkepticRequest,
+  budget: number,
+  remaining: RemainingChars,
+): Promise<SkepticRequest | undefined> {
+  const compact = compactEvidence(request, budget);
+  return compact !== undefined && (await remaining(compact)) >= 0 ? compact : undefined;
+}
+
+async function budgetFocusEvidence(
+  withoutFocus: SkepticRequest,
+  primary: SkepticRequest,
+  room: number,
+  remaining: RemainingChars,
+): Promise<SkepticRequest | undefined> {
+  const fullRoom = await remaining(withoutFocus);
+  if (fullRoom >= 0) {
+    if (evidenceSize(primary) + room >= primary.diff.length) {
+      const compact = await fittingCompact(primary, evidenceSize(primary) + room, remaining);
+      if (compact !== undefined) {
+        return compact;
+      }
+    }
+    return withoutFocus;
+  }
+  return (
+    (await fittingCompact(primary, evidenceSize(primary) + room, remaining)) ??
+    (await fittingCompact(withoutFocus, withoutFocus.diff.length + fullRoom, remaining))
+  );
+}
+
 async function budgetEvidence(input: SkepticRequest, candidate: SkepticCandidate) {
-  const remaining = (request: SkepticRequest) =>
+  const remaining: RemainingChars = (request) =>
     remainingReviewChars(candidate, input, skepticRequest(request));
   if (input.supplementalContext !== undefined && (await remaining(input)) >= 0) {
     return input;
@@ -671,8 +710,14 @@ async function budgetEvidence(input: SkepticRequest, candidate: SkepticCandidate
   if (room >= 0) {
     return primary;
   }
-  const compact = compactEvidence(primary, evidenceSize(primary) + room);
-  return compact !== undefined && (await remaining(compact)) >= 0 ? compact : undefined;
+  const withoutFocus =
+    primary.review?.focus !== undefined && canDropFocus(primary.diff, primary.review.focus)
+      ? { ...primary, review: { ...primary.review, focus: undefined } }
+      : undefined;
+  if (withoutFocus !== undefined) {
+    return budgetFocusEvidence(withoutFocus, primary, room, remaining);
+  }
+  return fittingCompact(primary, evidenceSize(primary) + room, remaining);
 }
 
 async function askWithRetry(

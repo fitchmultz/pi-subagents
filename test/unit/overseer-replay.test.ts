@@ -489,6 +489,10 @@ nodeIt(
     if (baselinePrefix?.role !== "user" || typeof baselinePrefix.content !== "string") {
       throw new Error("Expected a string user prefix");
     }
+    const baselineTail = baseline.messages[1];
+    if (baselineTail?.role !== "user" || typeof baselineTail.content !== "string") {
+      throw new Error("Expected a string user tail");
+    }
     for (const strategy of ["evidence-rich", "causal-rich"]) {
       const context = contexts.get(strategy);
       assert.ok(context);
@@ -502,6 +506,7 @@ nodeIt(
         throw new Error("Expected two string user messages");
       }
       assert.equal(enrichedPrefix.content, baselinePrefix.content);
+      assert.ok(tail.content.startsWith(baselineTail.content));
       assert.equal(tail.content.split("## Additional context").length - 1, 1);
     }
   },

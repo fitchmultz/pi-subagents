@@ -875,10 +875,11 @@ export async function remainingReviewChars(
     return sum + estimate(ai.contentText(message.content, ""));
   }, 0);
   const window = model.contextWindow;
-  const reserve = Math.min(
-    Math.min(model.maxTokens, MIN_OUTPUT_WITH_RATIO_MARGIN) + CONTEXT_SAFETY_TOKENS,
-    Math.floor(window / 4),
-  );
+  const output =
+    model.maxTokens > 0
+      ? Math.min(model.maxTokens, MIN_OUTPUT_WITH_RATIO_MARGIN)
+      : MIN_OUTPUT_WITH_RATIO_MARGIN;
+  const reserve = Math.min(output + CONTEXT_SAFETY_TOKENS, Math.floor(window / 4));
   return Math.floor((window - reserve - tokens) * CHARS_PER_TOKEN);
 }
 
