@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { test as nodeTest, type TestContext } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import type { Launch } from "../../src/agent/contracts.ts";
 import { generation, handoffToken, recordWakeFailure } from "../../src/agent/generation.ts";
@@ -32,7 +33,9 @@ import {
   successor,
   write,
 } from "../../src/agent/storage.ts";
+import { isRecord } from "../../src/shared/unknown.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
 import { until } from "../support/single-agent-runtime.ts";
 
 function fixture(t: TestContext) {
@@ -187,6 +190,73 @@ nodeTest("prunes orphaned snapshots without deleting current parking authority",
   assert.ok(fs.existsSync(authority));
   assert.ok(fs.existsSync(state));
 });
+
+nodeTest(
+  "fast between-tick turn reclaims the warm slot while journal-only entries do not",
+  async (t) => {
+    const sdk = await loadSDK(packageRoot());
+    if (typeof sdk.writeWorkingSession !== "function") {
+      t.skip("native working-session parking requires Fitch Pi");
+      return;
+    }
+    const { agentDir, base, cwd, launch } = fixture(t);
+    const older = await createNativeSessionFixture({ cwd, agentDir });
+    const newer = await createNativeSessionFixture({ cwd, agentDir });
+    t.after(async () => {
+      await older.dispose();
+      await newer.dispose();
+    });
+    const markerDir = path.join(agentDir, "sessions", ".agent-idle");
+    const lastIdleToken = () => {
+      const files = fs.readdirSync(markerDir).filter((name) => name.endsWith(".json"));
+      assert.equal(files.length, 1, "one last-idle hint per owner");
+      const [file] = files;
+      assert.ok(file !== undefined);
+      const value: unknown = JSON.parse(fs.readFileSync(path.join(markerDir, file), "utf8"));
+      assert.ok(isRecord(value) && typeof value.token === "string");
+      return value.token;
+    };
+    const parkingOlder = new Parking(base, launch, "token-older", sdk);
+    const parkingNewer = new Parking(base, launch, "token-newer", sdk);
+    assert.equal(parkingOlder.eligible(older.session, false), false);
+    assert.equal(lastIdleToken(), "token-older");
+    assert.equal(parkingNewer.eligible(newer.session, false), false);
+    assert.equal(lastIdleToken(), "token-newer");
+
+    // A full turn settles between runner checks, so neither busy nor !isIdle is observed.
+    older.faux.setResponses([fauxAssistantMessage("FAST_TURN_DONE")]);
+    await older.session.prompt("FAST_TURN", { expandPromptTemplates: false });
+    assert.equal(older.session.isIdle, true);
+    assert.equal(parkingOlder.eligible(older.session, false), false);
+    assert.equal(lastIdleToken(), "token-older", "the newly active sibling reclaims the warm slot");
+    assert.equal(
+      parkingNewer.eligible(newer.session, false),
+      true,
+      "the reclaimed warm slot displaces the newer sibling",
+    );
+
+    // A journal-only entry changes the leaf but not the conversation; it cannot reclaim.
+    const newerAgain = new Parking(base, launch, "token-newer-again", sdk);
+    assert.equal(newerAgain.eligible(newer.session, false), false);
+    assert.equal(lastIdleToken(), "token-newer-again");
+    const leaf = older.session.sessionManager.getLeafId();
+    const messageCount = older.session.messages.length;
+    older.session.sessionManager.appendCustomEntry("park-journal-only", { at: 1 });
+    assert.notEqual(older.session.sessionManager.getLeafId(), leaf);
+    assert.equal(older.session.messages.length, messageCount);
+    assert.equal(parkingOlder.eligible(older.session, false), false);
+    assert.equal(
+      lastIdleToken(),
+      "token-newer-again",
+      "journal-only entry cannot steal the warm slot",
+    );
+    assert.equal(
+      parkingOlder.eligible(older.session, false),
+      true,
+      "the displaced sibling still parks after the journal-only entry",
+    );
+  },
+);
 
 nodeTest(
   "only a dead failed wake with explicit before-open evidence can hand off parked state",

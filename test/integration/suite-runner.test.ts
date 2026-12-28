@@ -2,16 +2,21 @@ import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
-import { existsSync, mkdtempDisposableSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempDisposableSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test as nodeTest } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { isChildProcessZombie } from "../../src/shared/post-exit-stdio-guard.ts";
 import { numberValue, readJson, record, text } from "../support/assertions.ts";
+import { killIfPresent } from "../support/cleanup.ts";
 import { waitFor } from "../support/native-readiness.ts";
 
 const runner = fileURLToPath(new URL("../../scripts/run-tests.mjs", import.meta.url));
+const supervisor = fileURLToPath(
+  new URL("../../scripts/run-tests-supervisor.mjs", import.meta.url),
+);
 const isolatedHome = new URL("../support/isolated-home.ts", import.meta.url).href;
 
 // Publish from the innermost process so cancellation cannot pass by stopping at startup.
@@ -25,7 +30,43 @@ fs.renameSync("pending", "ready");
 setTimeout(() => process.exit(1), 30000);
 `;
 
-async function checkStop(mode: string, reason: "SIGINT" | "SIGTERM" | "timeout") {
+const blockedInner = `
+const fs = require("node:fs");
+process.on("SIGTERM", () => {});
+fs.writeFileSync("pending", JSON.stringify({
+  home: process.env.HOME, suite: process.ppid, inner: process.pid,
+}));
+fs.renameSync("pending", "ready");
+setTimeout(() => process.exit(1), 30000);
+`;
+
+const blockedSuite = `
+import { spawn } from "node:child_process";
+spawn(process.execPath, ["-e", ${JSON.stringify(blockedInner)}], {
+  stdio: "ignore",
+});
+Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 30000);
+`;
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function running(child: {
+  readonly exitCode: number | null;
+  readonly signalCode: NodeJS.Signals | null;
+}): boolean {
+  return child.exitCode === null && child.signalCode === null;
+}
+
+type StopReason = "SIGINT" | "SIGTERM" | "timeout" | "SIGKILL";
+
+async function checkStop(mode: string, reason: StopReason) {
   using fixture = mkdtempDisposableSync(join(tmpdir(), "ps-stop-"));
   const file = join(fixture.path, "hold.mjs");
   const ready = join(fixture.path, "ready");
@@ -51,23 +92,34 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
   child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
     errors += chunk;
   });
+  let published: Record<string, unknown> | undefined;
+  let root: string | undefined;
   try {
     await waitFor(() => existsSync(ready) || child.exitCode !== null, "suite worker publication");
     assert.ok(existsSync(ready), errors);
-    const published = record(readJson(ready));
-    const root = dirname(text(published.home));
-    assert.ok(existsSync(root));
+    const publishedReady = record(readJson(ready));
+    published = publishedReady;
+    const suiteRoot = dirname(text(publishedReady.home));
+    root = suiteRoot;
+    assert.ok(existsSync(suiteRoot));
     if (reason !== "timeout") {
       child.kill(reason);
     }
     await exit;
-    for (const value of [published.runner, published.test, published.worker]) {
-      const pid = numberValue(value);
+    const pids = [published.runner, published.test, published.worker].map(numberValue);
+    if (reason === "SIGKILL") {
+      await waitFor(
+        () =>
+          pids.every((pid) => isChildProcessZombie(pid) || !alive(pid)) && !existsSync(suiteRoot),
+        "wrapper SIGKILL cleanup",
+      );
+    }
+    for (const pid of pids) {
       if (!isChildProcessZombie(pid)) {
         assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
       }
     }
-    assert.equal(existsSync(root), false, "suite home must be gone at wrapper exit");
+    assert.equal(existsSync(suiteRoot), false, "suite home must be gone at wrapper exit");
     await closed;
     if (reason === "timeout") {
       assert.equal(child.exitCode, 1);
@@ -79,6 +131,17 @@ spawn(process.execPath, ["-e", ${JSON.stringify(worker)}, String(process.ppid)],
     if (child.exitCode === null && child.signalCode === null) {
       child.kill("SIGTERM");
       await exit;
+    }
+    if (published !== undefined) {
+      for (const value of [published.runner, published.test, published.worker]) {
+        const pid = numberValue(value);
+        if (alive(pid) && !isChildProcessZombie(pid)) {
+          killIfPresent(pid);
+        }
+      }
+    }
+    if (root !== undefined && root !== "") {
+      rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 }
@@ -106,5 +169,94 @@ nodeTest(
         ),
       ),
     );
+  },
+);
+
+nodeTest(
+  "wrapper SIGKILL retires explicit --test and run-suite groups and their homes",
+  { concurrency: 2, skip: process.platform === "win32" },
+  async (t) => {
+    await Promise.all(
+      ["unit", "integration"].map((mode) => t.test(mode, () => checkStop(mode, "SIGKILL"))),
+    );
+  },
+);
+
+nodeTest(
+  "owner loss cleans a synchronously blocked suite and its group",
+  { skip: process.platform === "win32" },
+  async () => {
+    using fixture = mkdtempDisposableSync(join(tmpdir(), "ps-blocked-"));
+    const file = join(fixture.path, "blocked.mjs");
+    const ready = join(fixture.path, "ready");
+    writeFileSync(file, blockedSuite);
+    const child = spawn(process.execPath, [supervisor, file], {
+      cwd: fixture.path,
+      detached: true,
+      stdio: ["ignore", "ignore", "pipe", "ipc"],
+      env: {
+        HOME: fixture.path,
+        TMPDIR: fixture.path,
+        PI_INTERCOM_RUNTIME_DIR: join(fixture.path, "ic"),
+      },
+    });
+    const exited = once(child, "exit");
+    let errors = "";
+    child.stderr?.setEncoding("utf8").on("data", (chunk: string) => {
+      errors += chunk;
+    });
+    let published: Record<string, unknown> | undefined;
+    let root: string | undefined;
+    try {
+      await waitFor(
+        () => existsSync(ready) || child.exitCode !== null,
+        "blocked suite publication",
+      );
+      assert.ok(existsSync(ready), errors);
+      const publishedReady = record(readJson(ready));
+      published = publishedReady;
+      const suiteRoot = text(publishedReady.home);
+      root = suiteRoot;
+      assert.ok(existsSync(suiteRoot));
+      const pids = [publishedReady.suite, publishedReady.inner].map(numberValue);
+      child.disconnect();
+      await waitFor(
+        () =>
+          (child.exitCode !== null || child.signalCode !== null) &&
+          pids.every((pid) => isChildProcessZombie(pid) || !alive(pid)) &&
+          !existsSync(suiteRoot),
+        "blocked suite owner-loss cleanup",
+      );
+      for (const pid of pids) {
+        if (!isChildProcessZombie(pid)) {
+          assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+        }
+      }
+      assert.equal(child.exitCode, 0, errors);
+    } finally {
+      if (running(child)) {
+        try {
+          child.disconnect();
+        } catch {
+          // The channel already closed with the supervisor.
+        }
+        await Promise.race([exited, delay(10_000)]);
+        if (running(child)) {
+          child.kill("SIGKILL");
+          await exited;
+        }
+      }
+      if (published !== undefined) {
+        for (const value of [published.suite, published.inner]) {
+          const pid = numberValue(value);
+          if (alive(pid) && !isChildProcessZombie(pid)) {
+            killIfPresent(pid);
+          }
+        }
+      }
+      if (root !== undefined && root !== "") {
+        rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      }
+    }
   },
 );

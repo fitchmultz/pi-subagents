@@ -5,7 +5,7 @@ import defaultFs from "node:fs";
 import * as fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as path from "node:path";
-import { test as nodeTest } from "node:test";
+import { test as nodeTest, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { fauxAssistantMessage, fauxToolCall, fauxProvider } from "@earendil-works/pi-ai";
 import { ProjectTrustStore, SessionManager } from "@earendil-works/pi-coding-agent";
@@ -186,7 +186,7 @@ nodeTest("standby subscribes only to tool calls and skips idle assistant content
 });
 
 nodeTest(
-  "streaming joins one SDK worker per delegate; cancellation and shutdown retire only unassigned workers",
+  "streaming keeps one lookahead worker for a delegate burst; cancellation and shutdown retire only unassigned workers",
   async (t) => {
     const cwd = text(process.env.HOME);
     const agentDir = getPiAgentDir();
@@ -241,7 +241,7 @@ export default function fixture(pi) {
     const owner = manager.getSessionId();
     const base = ownerDirectory(agentDir, owner);
     // Direct tool calls leave the owner idle. Record completions without starting
-    // a new assistant turn that would retire the other calls' standby workers.
+    // a new assistant turn that would retire any unclaimed standby worker.
     const sendMessage = native.pi.sendMessage.bind(native.pi);
     t.mock.method(
       native.pi,
@@ -287,8 +287,10 @@ export default function fixture(pi) {
       for (const index of [0, 0, 1, 2]) {
         await update(names, index);
       }
-      assert.equal(workers.length, 3);
-      assert.equal(ready.size, 0);
+      assert.equal(workers.length, 1);
+      const warm = workers[0];
+      assert.ok(warm);
+      await until(() => ready.has(warm), "one unclaimed SDK ready");
       assert.equal(fs.existsSync(marker), false);
       await native.session.extensionRunner.emitMessageEnd({
         type: "message_end",
@@ -305,10 +307,7 @@ export default function fixture(pi) {
       const ids = receipts.map((receipt) => text(json(textAt(receipt.content)).id));
       const pids = ids.map((id) => actor(base, launchAt(base, id, owner))?.pid);
       assert.equal(new Set(pids).size, 3);
-      assert.deepEqual(
-        pids,
-        workers.map((worker) => worker.pid),
-      );
+      assert.equal(pids[0], warm.pid);
       await until(
         () => ids.every((id) => fs.existsSync(path.join(base, id, "result.json"))),
         "all native completions",
@@ -327,7 +326,7 @@ export default function fixture(pi) {
       const coldId = text(json(textAt(cold.content)).id);
       await until(() => fs.existsSync(path.join(base, coldId, "result.json")), "cold completion");
       assert.ok(!pids.includes(actor(base, launchAt(base, coldId, owner))?.pid));
-      assert.equal(workers.length, 3);
+      assert.equal(workers.length, 1);
       await update(["delegate"], 0, "replaced");
       await update(["bash"], 0, "other");
       await update(["delegate"], 0, "aborted");
@@ -337,14 +336,14 @@ export default function fixture(pi) {
       });
       await update(["delegate"], 0, "unexecuted");
       await native.session.extensionRunner.emit({ type: "agent_end", messages: [] });
-      assert.equal(workers.length, 6);
+      assert.equal(workers.length, 4);
       await until(
         () =>
-          workers.slice(3).every((child) => child.exitCode !== null || child.signalCode !== null),
+          workers.slice(1).every((child) => child.exitCode !== null || child.signalCode !== null),
         "unused workers exited before shutdown",
       );
       await update(["delegate"], 0, "shutdown");
-      assert.equal(workers.length, 7);
+      assert.equal(workers.length, 5);
       assert.equal(fs.readFileSync(marker, "utf8").trim().split("\n").length, 4);
     } finally {
       await native.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
@@ -612,9 +611,14 @@ nodeTest(
   },
 );
 
-nodeTest("standby take times out and tears down a wedged warming runner", async (t) => {
+function standbyStubs(t: TestContext, mode: "ready" | "wedged") {
   const realFork = childProcess.fork;
   const spawned: ChildProcess[] = [];
+  const readiness = new Map<ChildProcess, Promise<void>>();
+  const script =
+    mode === "ready"
+      ? 'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); process.send?.("ready"); setInterval(() => {}, 1000)'
+      : 'process.once("disconnect", () => process.exit(0)); setTimeout(() => process.exit(0), 30_000); setInterval(() => {}, 1000)';
   const fork = t.mock.method(
     childProcess,
     "fork",
@@ -622,32 +626,70 @@ nodeTest("standby take times out and tears down a wedged warming runner", async 
       if (!args.includes("--standby")) {
         return realFork(entry, args, options);
       }
-      // Spawn a real detached child with IPC that never sends "ready".
-      const wedged = childProcess.spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
+      const child = childProcess.spawn(process.execPath, ["-e", script], {
         detached: true,
         stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"],
       });
-      spawned.push(wedged);
-      return wedged;
+      spawned.push(child);
+      if (mode === "ready") {
+        readiness.set(
+          child,
+          new Promise<void>((resolve) => {
+            child.once("message", (message: unknown) => {
+              if (message === "ready") {
+                resolve();
+              }
+            });
+          }),
+        );
+      }
+      return child;
     },
   );
   syncBuiltinESMExports();
+  const waitReady = async (child: ChildProcess) => {
+    await readiness.get(child);
+  };
+  const waitExited = async (child: ChildProcess) => {
+    assert.ok(child.pid !== undefined);
+    if (child.exitCode === null && child.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+      });
+    }
+    assert.ok(dead(child.pid));
+  };
+  t.after(() => {
+    for (const child of spawned) {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+      }
+    }
+    fork.mock.restore();
+    syncBuiltinESMExports();
+  });
+  return { spawned, waitReady, waitExited };
+}
+
+nodeTest("standby take times out and tears down a wedged warming runner", async (t) => {
+  const { spawned } = standbyStubs(t, "wedged");
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const runners = new RunnerStandby();
   try {
     runners.update(0, "wedged", undefined);
     const wedged = spawned[0];
     assert.ok(wedged?.pid !== undefined);
+    t.mock.timers.tick(5_000);
     const taking = runners.take(
       "wedged",
       new AbortController().signal,
       process.cwd(),
       childEnvironment({ sdk: packageRoot(), agentDir: getPiAgentDir(), owner: "wedged" }),
     );
-    t.mock.timers.tick(10_000);
+    t.mock.timers.tick(5_000);
+    assert.equal(runners.active, false);
     const result = await taking;
     assert.equal(result, undefined);
-    assert.equal(runners.active, false);
     t.mock.timers.reset();
     await until(
       () => wedged.exitCode !== null || wedged.signalCode !== null,
@@ -657,15 +699,245 @@ nodeTest("standby take times out and tears down a wedged warming runner", async 
   } finally {
     t.mock.timers.reset();
     runners.close();
-    for (const child of spawned) {
-      if (child.exitCode === null && child.signalCode === null) {
-        child.kill("SIGKILL");
-      }
-    }
-    fork.mock.restore();
-    syncBuiltinESMExports();
   }
 });
+
+nodeTest(
+  "ready standby idles out after the shared five-minute policy without activity refresh",
+  async (t) => {
+    const realFork = childProcess.fork;
+    const spawned: ChildProcess[] = [];
+    const fork = t.mock.method(
+      childProcess,
+      "fork",
+      (entry: string | URL, args: readonly string[], options: ForkOptions) => {
+        const child = realFork(entry, args, options);
+        if (args.includes("--standby")) {
+          spawned.push(child);
+        }
+        return child;
+      },
+    );
+    syncBuiltinESMExports();
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const runners = new RunnerStandby();
+    try {
+      runners.update(0, "warm-call", undefined);
+      const warm = spawned[0];
+      assert.ok(warm?.pid !== undefined);
+      await new Promise<void>((resolve) => {
+        warm.once("message", () => resolve());
+      });
+      assert.equal(runners.active, true);
+      t.mock.timers.tick(10_000);
+      assert.equal(dead(warm.pid), false);
+      assert.equal(runners.active, true);
+      t.mock.timers.tick(4 * 60_000);
+      assert.equal(dead(warm.pid), false);
+      assert.equal(runners.active, true);
+      runners.update(1, "second-call", undefined);
+      runners.update(1, undefined, undefined);
+      runners.update(0, "warm-call", undefined);
+      runners.discard("unrelated-tool");
+      assert.equal(spawned.length, 1);
+      assert.equal(runners.active, true);
+      assert.equal(dead(warm.pid), false);
+      t.mock.timers.tick(50_000);
+      assert.equal(runners.active, false);
+      if (warm.exitCode === null && warm.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          warm.once("exit", () => resolve());
+        });
+      }
+      assert.ok(dead(warm.pid));
+      const forked = spawned.length;
+      runners.update(0, "warm-call", undefined);
+      runners.update(0, "", undefined);
+      assert.equal(spawned.length, forked);
+      assert.equal(runners.active, false);
+
+      runners.update(1, "", undefined);
+      const unnamed = spawned[forked];
+      assert.ok(unnamed?.pid !== undefined);
+      await new Promise<void>((resolve) => {
+        unnamed.once("message", () => resolve());
+      });
+      t.mock.timers.tick(5 * 60_000);
+      assert.equal(runners.active, false);
+      if (unnamed.exitCode === null && unnamed.signalCode === null) {
+        await new Promise<void>((resolve) => {
+          unnamed.once("exit", () => resolve());
+        });
+      }
+      assert.ok(dead(unnamed.pid));
+      runners.update(1, "final-id", undefined);
+      runners.update(1, "final-id", undefined);
+      runners.update(1, "", undefined);
+      assert.equal(spawned.length, forked + 1);
+      assert.equal(runners.active, false);
+    } finally {
+      t.mock.timers.reset();
+      runners.close();
+      for (const child of spawned) {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }
+      fork.mock.restore();
+      syncBuiltinESMExports();
+    }
+  },
+);
+
+nodeTest("timed-out warming call ID does not fork again on late updates", async (t) => {
+  const { spawned } = standbyStubs(t, "wedged");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runners = new RunnerStandby();
+  try {
+    runners.update(0, "expired-call", undefined);
+    const standby = spawned[0];
+    assert.ok(standby?.pid !== undefined);
+    t.mock.timers.tick(10_000);
+    assert.equal(runners.active, false);
+    if (standby.exitCode === null && standby.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        standby.once("exit", () => resolve());
+      });
+    }
+    assert.equal(
+      standby.exitCode !== null || standby.signalCode !== null,
+      true,
+      "warming standby killed after readiness budget",
+    );
+    assert.ok(dead(standby.pid));
+    runners.update(0, "expired-call", undefined);
+    runners.update(0, "", undefined);
+    assert.equal(spawned.length, 1);
+    assert.equal(runners.active, false);
+    runners.update(0, "next-call", undefined);
+    assert.equal(spawned.length, 2);
+    assert.equal(runners.active, true);
+  } finally {
+    t.mock.timers.reset();
+    runners.close();
+  }
+});
+
+nodeTest("timed-out warming calls remain suppressed per call index", async (t) => {
+  const { spawned } = standbyStubs(t, "wedged");
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const runners = new RunnerStandby();
+  const expire = async (index: number, id: string) => {
+    const before = spawned.length;
+    runners.update(index, id, undefined);
+    const standby = spawned[before];
+    assert.ok(standby?.pid !== undefined);
+    t.mock.timers.tick(10_000);
+    if (standby.exitCode === null && standby.signalCode === null) {
+      await new Promise<void>((resolve) => {
+        standby.once("exit", () => resolve());
+      });
+    }
+    assert.ok(dead(standby.pid));
+    assert.equal(runners.active, false);
+  };
+  try {
+    await expire(0, "call-a");
+    await expire(1, "call-b");
+    const forked = spawned.length;
+    runners.update(0, "call-a", undefined);
+    assert.equal(spawned.length, forked);
+    assert.equal(runners.active, false);
+  } finally {
+    t.mock.timers.reset();
+    runners.close();
+  }
+});
+
+nodeTest("retain, close, abort, and claim deterministically retire a ready standby", async (t) => {
+  const { spawned, waitReady, waitExited } = standbyStubs(t, "ready");
+  const runners = new RunnerStandby();
+  try {
+    runners.update(0, "retained", undefined);
+    const retained = spawned[0];
+    assert.ok(retained?.pid !== undefined);
+    await waitReady(retained);
+    runners.retain(new Set(["other-call"]));
+    assert.equal(runners.active, false);
+    await waitExited(retained);
+
+    runners.update(1, "closed", undefined);
+    const closed = spawned[1];
+    assert.ok(closed?.pid !== undefined);
+    await waitReady(closed);
+    runners.close();
+    assert.equal(runners.active, false);
+    await waitExited(closed);
+
+    const controller = new AbortController();
+    runners.update(2, "aborted", controller.signal);
+    const aborted = spawned[2];
+    assert.ok(aborted?.pid !== undefined);
+    await waitReady(aborted);
+    controller.abort();
+    assert.equal(runners.active, false);
+    await waitExited(aborted);
+
+    runners.update(3, "claimed", undefined);
+    const claimed = spawned[3];
+    assert.ok(claimed?.pid !== undefined);
+    await waitReady(claimed);
+    const worker = await runners.take(
+      "claimed",
+      new AbortController().signal,
+      process.cwd(),
+      childEnvironment({ sdk: packageRoot(), agentDir: getPiAgentDir(), owner: "claim" }),
+    );
+    assert.equal(worker, claimed);
+    assert.equal(runners.active, false);
+    assert.equal(dead(claimed.pid), false);
+  } finally {
+    runners.close();
+  }
+});
+
+nodeTest(
+  "post-ready standby exit or disconnect suppresses late updates for its call",
+  async (t) => {
+    const { spawned, waitReady, waitExited } = standbyStubs(t, "ready");
+    const runners = new RunnerStandby();
+    try {
+      runners.update(0, "warm-call", undefined);
+      const exited = spawned[0];
+      assert.ok(exited?.pid !== undefined);
+      await waitReady(exited);
+      exited.kill("SIGKILL");
+      await waitExited(exited);
+      assert.equal(runners.active, false);
+      const afterExit = spawned.length;
+      runners.update(0, "warm-call", undefined);
+      runners.update(0, "", undefined);
+      assert.equal(spawned.length, afterExit);
+      assert.equal(runners.active, false);
+
+      runners.update(1, "", undefined);
+      const disconnected = spawned[afterExit];
+      assert.ok(disconnected?.pid !== undefined);
+      await waitReady(disconnected);
+      disconnected.disconnect();
+      await waitExited(disconnected);
+      assert.equal(runners.active, false);
+      const afterDisconnect = spawned.length;
+      runners.update(1, "final-id", undefined);
+      runners.update(1, "final-id", undefined);
+      runners.update(1, "", undefined);
+      assert.equal(spawned.length, afterDisconnect);
+      assert.equal(runners.active, false);
+    } finally {
+      runners.close();
+    }
+  },
+);
 
 nodeTest(
   "spawnActor surfaces foreground publication failure without killing the spawned runner",

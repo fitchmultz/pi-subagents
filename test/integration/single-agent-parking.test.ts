@@ -14,6 +14,7 @@ for (const phase of [
   "park-wake-outcome",
   "park-shells",
   "park-command",
+  "park-idle-siblings",
   "dropped-hints",
 ]) {
   nodeTest(`single-agent native ${phase}`, { timeout: 60000 }, async () => {
