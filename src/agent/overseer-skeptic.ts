@@ -732,6 +732,23 @@ function verdictOutcome(verdict: SkepticVerdict): "ok" | "flagged" | "notes" {
   return verdict.notes.length > 0 ? "notes" : "ok";
 }
 
+function priorJudgeFailures(
+  failedReasons: ReadonlyMap<string, JudgeFailure> | undefined,
+  allCandidates: ReturnType<typeof resolveCandidates>,
+): JudgeFailure[] {
+  if (failedReasons === undefined) {
+    return [];
+  }
+  const failures: JudgeFailure[] = [];
+  for (const candidate of allCandidates) {
+    const reason = failedReasons.get(modelLabel(candidate));
+    if (reason !== undefined) {
+      failures.push(reason);
+    }
+  }
+  return failures;
+}
+
 async function runSkepticCheckpoint(
   input: SkepticEvaluationInput,
   metrics: ReviewMetrics,
@@ -748,18 +765,10 @@ async function runSkepticCheckpoint(
       input.signal,
     );
   }
-  const candidates = resolveCandidates(input.modelRegistry, spec).filter(
-    (candidate) => !input.failed.has(modelLabel(candidate)),
-  );
-  const failures: JudgeFailure[] = [];
-  if (candidates.length === 0 && input.failedReasons !== undefined) {
-    for (const candidate of resolveCandidates(input.modelRegistry, spec)) {
-      const reason = input.failedReasons.get(modelLabel(candidate));
-      if (reason !== undefined) {
-        failures.push(reason);
-      }
-    }
-  }
+  const allCandidates = resolveCandidates(input.modelRegistry, spec);
+  const candidates = allCandidates.filter((candidate) => !input.failed.has(modelLabel(candidate)));
+  const failures =
+    candidates.length === 0 ? priorJudgeFailures(input.failedReasons, allCandidates) : [];
   for (const candidate of candidates) {
     input.signal?.throwIfAborted();
     const asked = await askWithRetry(candidate, input, metrics);
