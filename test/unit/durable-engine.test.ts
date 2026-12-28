@@ -82,6 +82,39 @@ nodeTest("peers explicitly negotiate host, tool-only mode, names, and location",
   for (const name of Object.values(roam.toolNames)) {
     assert.match(name, /^fitchmultz__subagents__tools__/);
   }
+  const namespace = { name: "other__agents", description: "Other agents" };
+  const custom = negotiateSubagentsComposition({
+    protocol,
+    host: "roam",
+    namespace,
+    toolNames: { delegate: "other__agents__launch" },
+  });
+  for (const name of Object.values(custom.toolNames)) {
+    assert.match(name, /^other__agents__.+/);
+  }
+  for (const name of ["pi", "earendil", "mcp", "pi__tools", "earendil__tools", "mcp__tools"]) {
+    assert.throws(
+      () =>
+        negotiateSubagentsComposition({
+          protocol,
+          host: "roam",
+          namespace: { ...namespace, name },
+        }),
+      /Reserved Roam/,
+    );
+  }
+  for (const toolNames of [
+    { delegate: "delegate" },
+    { agentRuns: "agent_runs" },
+    { intercom: "intercom" },
+    { delegate: "other__agents__" },
+    { intercom: "unrelated__intercom" },
+  ]) {
+    assert.throws(
+      () => negotiateSubagentsComposition({ protocol, host: "roam", namespace, toolNames }),
+      /namespace/,
+    );
+  }
   for (const invalid of [
     { host: "other" },
     { protocol: "v0" },
@@ -606,7 +639,10 @@ nodeTest(
     await h.call("intercom", { ...send, message: "keep two" }, 4);
     await h.runs("stop", 1, {}, 5);
     await h.step(numberValue(first.reporterId));
-    assert.equal(h.admissions.length, 0);
+    assert.deepEqual(
+      h.admissions.map((item) => item.conversationId),
+      [1],
+    );
     const prior = await h.runs("inspect", 1);
     assert.equal(prior.status, "aborted");
     const successor = await h.runs("inspect", numberValue(prior.successor));
@@ -622,7 +658,7 @@ nodeTest(
     const again = await h.runs("inspect", numberValue(successor.runId));
     const final = await h.runs("inspect", numberValue(again.successor));
     await h.step(numberValue(final.reporterId));
-    const sent = h.admissions.at(0);
+    const sent = h.admissions.find((item) => item.conversationId === child);
     assert.ok(sent);
     assert.equal(sent.conversationId, child);
     assert.equal(sent.draft.content, "Intercom from 1: keep one");
@@ -688,6 +724,26 @@ nodeTest(
   },
 );
 
+nodeTest("Intercom arriving during a flush queues behind earlier sends", async () => {
+  const h = memory();
+  const run = await h.call("delegate", { task: "primary" }, 1);
+  const reporter = numberValue(run.reporterId);
+  const send = (message: string, id: number) =>
+    h.call("intercom", { action: "send", to: run.conversationId, message }, id);
+  await send("first", 2);
+  await send("second", 3);
+  await h.step(reporter);
+  await h.step(reporter);
+  assert.equal((await send("third", 4)).status, "queued");
+  assert.equal(h.admissions.length, 2);
+  await h.step(reporter);
+  assert.equal((await h.step(reporter)).status, "sleeping");
+  assert.deepEqual(
+    h.admissions.map((item) => item.draft.content),
+    ["primary", "Intercom from 1: first", "Intercom from 1: second", "Intercom from 1: third"],
+  );
+});
+
 nodeTest("stop before dispatch, live abort, and answer winning the race", async () => {
   for (const stage of ["pending", "running", "answered"]) {
     const h = memory();
@@ -706,7 +762,14 @@ nodeTest("stop before dispatch, live abort, and answer winning the race", async 
     const result = await h.runs("inspect", 1);
     assert.equal(result.status, stage === "answered" ? "answered" : "aborted");
     if (stage === "pending") {
-      assert.equal(h.admissions.length, 0);
+      assert.equal(h.admissions.length, 1);
+      const notice = h.admissions.at(0);
+      assert.ok(notice);
+      assert.equal(notice.conversationId, 1);
+      assert.match(notice.draft.content, /aborted/);
+      assert.equal(notice.draft.requestId, `fitchmultz.subagents:report:${reporter}`);
+      assert.equal(notice.draft.whenBusy, "followUp");
+      assert.equal(notice.draft.onAbort, "keep");
     } else {
       assert.deepEqual(h.aborted, [run.conversationId]);
     }

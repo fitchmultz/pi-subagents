@@ -18,6 +18,7 @@ import type {
   SignalToken,
   Next,
   Submission,
+  SubmissionDraft,
   SubagentsDurablePrimitives,
   TaskRuntime,
   TaskOptions,
@@ -39,6 +40,16 @@ type ReviewState = { phase: "pause" } | { phase: "decide"; key: string };
 const completed = (result: Json = null) =>
   ({ status: "terminal", outcome: { status: "completed", result } }) as const;
 const aborted = { status: "terminal", outcome: { status: "aborted" } } as const;
+
+function notice(run: Run, status: Run["status"], text?: string): SubmissionDraft {
+  return {
+    type: "input",
+    content: `Subagent ${run.name} (run ${run.runId}) ${status}${text === undefined ? "" : `: ${text}`}`,
+    whenBusy: "followUp",
+    onAbort: "keep",
+    requestId: `${NAME}:report:${run.reporterId}`,
+  };
+}
 
 function settlement(record: Submission): Pick<Run, "status" | "answerEntryId" | "reason"> {
   if (record.status === "done" && record.answer !== undefined) {
@@ -179,11 +190,13 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
     phases: {
       dispatch: async ({ input }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
+        const parent = await handle(runtime, runtime.conversationId, context);
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           const messages = pending(group, input.runId);
           // Stop and dispatch serialize on the group document. No input exists to withdraw yet.
           if (run.status === "stopping") {
+            await parent.admit(tx, notice(run, "aborted"));
             run.status = "aborted";
             if (input.message) {
               messages.unshift({ operationId: input.runId, content: input.prompt, keep: true });
@@ -287,13 +300,7 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
             result.answerEntryId === undefined
               ? result.reason
               : await answerText(p, tx, run.conversationId, result.answerEntryId);
-          await parent.admit(tx, {
-            type: "input",
-            content: `Subagent ${run.name} (run ${run.runId}) ${result.status}: ${text ?? ""}`,
-            whenBusy: "followUp",
-            onAbort: "keep",
-            requestId: `${NAME}:report:${runtime.taskId}`,
-          });
+          await parent.admit(tx, notice(run, result.status, text));
           const remaining = pending(group, input.runId);
           if (remaining.length > 0) {
             await handoff(

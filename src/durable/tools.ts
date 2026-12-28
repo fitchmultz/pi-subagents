@@ -341,9 +341,12 @@ async function routeChild(
   content: string,
   args?: Control,
 ) {
+  const queue = group.pendingMessages[run.runId];
+  const draining = args === undefined && run.status === "running" && (queue?.length ?? 0) > 0;
   if (
     !active(run) ||
     (run.status === "running" &&
+      !draining &&
       (await tx.doc(engine.p.LiveDoc, run.conversationId)).run === undefined)
   ) {
     return restart(engine, tx, group, run, taskId, content, args);
@@ -351,8 +354,7 @@ async function routeChild(
   if (args !== undefined && changesSettings(args)) {
     throw new Error("Only settled runs can change settings");
   }
-  if (run.status === "pending") {
-    const queue = group.pendingMessages[run.runId];
+  if (run.status === "pending" || draining) {
     const message = { operationId: taskId, content, keep: args === undefined };
     if (queue === undefined) {
       group.pendingMessages[run.runId] = [message];

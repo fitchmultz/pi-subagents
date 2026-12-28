@@ -19,6 +19,10 @@ const capabilities = obj({
   toolHostOnly: opt(bool()),
 });
 const validator = compile(capabilities);
+const roamNamespace = {
+  name: "fitchmultz__subagents",
+  description: "Subagent coordination and messaging",
+};
 export type SubagentsPeerCapabilities = Static<typeof capabilities>;
 export type SubagentsToolNames = Required<NonNullable<SubagentsPeerCapabilities["toolNames"]>>;
 export type SubagentsCompositionPlan = {
@@ -45,8 +49,14 @@ export function validateSubagentsPeerCapabilities(value: unknown): SubagentsPeer
     if (value.locationPolicy === "agent-cwd") {
       throw new TypeError("Roam locations require inheritance or a host adapter");
     }
-    if (names.some((name) => name.startsWith("pi__"))) {
-      throw new TypeError("Reserved Roam tool name");
+    const prefix = `${(value.namespace ?? roamNamespace).name}__`;
+    if (/^(?:pi|earendil|mcp)__/.test(prefix)) {
+      throw new TypeError("Reserved Roam namespace");
+    }
+    if (names.some((name) => !name.startsWith(prefix) || name.length === prefix.length)) {
+      throw new TypeError(
+        `Roam tool names must use the namespace prefix ${prefix} followed by a tool name`,
+      );
     }
   }
   return value;
@@ -56,7 +66,8 @@ export function negotiateSubagentsComposition(
 ): SubagentsCompositionPlan {
   const peer = validateSubagentsPeerCapabilities(input);
   const roam = peer.host === "roam";
-  const prefix = roam ? "fitchmultz__subagents__tools__" : "";
+  const namespace = peer.namespace ?? (roam ? roamNamespace : undefined);
+  const prefix = roam ? `${(namespace ?? roamNamespace).name}__tools__` : "";
   const toolNames = {
     delegate: `${prefix}delegate`,
     agentRuns: `${prefix}agent_runs`,
@@ -66,11 +77,6 @@ export function negotiateSubagentsComposition(
   if (new Set(Object.values(toolNames)).size !== 3) {
     throw new TypeError("Duplicate tool names");
   }
-  const namespace =
-    peer.namespace ??
-    (roam
-      ? { name: "fitchmultz__subagents", description: "Subagent coordination and messaging" }
-      : undefined);
   return {
     host: peer.host,
     toolHostOnly: peer.toolHostOnly ?? false,
