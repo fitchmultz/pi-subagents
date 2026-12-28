@@ -230,10 +230,13 @@ async function main() {
       return;
     }
     cleanedUp = true;
-    if (reportsDir !== undefined) {
-      removeTempDir(reportsDir);
+    try {
+      if (reportsDir !== undefined) {
+        removeTempDir(reportsDir);
+      }
+    } finally {
+      removeTempDir(prepared.cleanupDir);
     }
-    removeTempDir(prepared.cleanupDir);
   };
   /** @type {Record<string, unknown>[]} */
   const results = [];
