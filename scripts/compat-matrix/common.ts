@@ -221,22 +221,37 @@ function discoverWorkspacePackages(rootDir: string): ReadonlyMap<string, string>
   return workspaces;
 }
 
-function readScopedDependencies(packageDir: string): ReadonlyMap<string, string> {
+interface ScopedDependency {
+  readonly name: string;
+  readonly version: string;
+  readonly required: boolean;
+}
+
+function readScopedDependencies(packageDir: string): readonly ScopedDependency[] {
   const raw: unknown = JSON.parse(readFileSync(join(packageDir, "package.json"), "utf8"));
   const manifest = assertRecord(raw, `${packageDir}/package.json`);
-  const deps = new Map<string, string>();
-  if (!isRecord(manifest.dependencies)) {
-    return deps;
-  }
-  for (const [name, version] of Object.entries(manifest.dependencies)) {
-    if (
-      (name === "@earendil-works/chord" || name.startsWith("@earendil-works/pi-")) &&
-      typeof version === "string"
-    ) {
-      deps.set(name, version);
+  const seen = new Map<string, ScopedDependency>();
+  const sections: readonly (readonly [string, boolean])[] = [
+    ["dependencies", true],
+    ["optionalDependencies", false],
+    ["peerDependencies", false],
+  ];
+  for (const [sectionName, required] of sections) {
+    const section = manifest[sectionName];
+    if (!isRecord(section)) {
+      continue;
+    }
+    for (const [name, version] of Object.entries(section)) {
+      if (!name.startsWith("@earendil-works/") || typeof version !== "string") {
+        continue;
+      }
+      const existing = seen.get(name);
+      if (existing === undefined || (required && !existing.required)) {
+        seen.set(name, { name, version, required });
+      }
     }
   }
-  return deps;
+  return [...seen.values()];
 }
 
 export function assertSame(actual: unknown, expected: unknown, message?: string): void {
@@ -267,10 +282,12 @@ export function verifyPackageGraph(
     readonly name: string;
     readonly fromAnchor: string;
     readonly expectedDepVersion: string | undefined;
+    readonly required: boolean;
   }[] = packageNames.map((name) => ({
     name,
     fromAnchor: anchorFile,
     expectedDepVersion: expectedVersion,
+    required: true,
   }));
   const visitedAnchors = new Set<string>();
 
@@ -279,7 +296,16 @@ export function verifyPackageGraph(
     if (next === undefined) {
       break;
     }
-    const dir = realpathSync(resolvePackageDir(next.name, next.fromAnchor));
+    let resolvedDir: string;
+    try {
+      resolvedDir = resolvePackageDir(next.name, next.fromAnchor);
+    } catch (error) {
+      if (!next.required) {
+        continue;
+      }
+      throw error;
+    }
+    const dir = realpathSync(resolvedDir);
     assertPathUnder(dir, expectedAncestor, `${next.name} (from ${next.fromAnchor})`);
     const expectedWorkspaceDir = fitchWorkspaces?.get(next.name);
     if (expectedWorkspaceDir !== undefined) {
@@ -310,8 +336,13 @@ export function verifyPackageGraph(
     const pkgAnchor = join(dir, "package.json");
     if (!visitedAnchors.has(pkgAnchor)) {
       visitedAnchors.add(pkgAnchor);
-      for (const [dep, depVersion] of readScopedDependencies(dir)) {
-        queue.push({ name: dep, fromAnchor: pkgAnchor, expectedDepVersion: depVersion });
+      for (const dep of readScopedDependencies(dir)) {
+        queue.push({
+          name: dep.name,
+          fromAnchor: pkgAnchor,
+          expectedDepVersion: dep.version,
+          required: dep.required,
+        });
       }
     }
   }

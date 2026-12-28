@@ -207,6 +207,8 @@ function printHumanReport(report) {
   }
 }
 
+let emittedJson = false;
+
 async function main() {
   const { values } = parseCli(process.argv.slice(2));
   if (values.help) {
@@ -221,6 +223,15 @@ async function main() {
 
   const prepared = prepareTarget(targetInput, values.pack, REPO_ROOT);
   const reportsDir = createShortTempDir("ps-6cell-reports-");
+  let cleanedUp = false;
+  const cleanupFixtures = () => {
+    if (cleanedUp || keepTemp) {
+      return;
+    }
+    cleanedUp = true;
+    removeTempDir(reportsDir);
+    removeTempDir(prepared.cleanupDir);
+  };
   /** @type {Record<string, unknown>[]} */
   const results = [];
 
@@ -282,8 +293,11 @@ async function main() {
       }
     }
 
+    cleanupFixtures();
+
     const allPassed = results.every((r) => r.passed === true);
     if (jsonOutput) {
+      emittedJson = true;
       console.log(
         JSON.stringify(
           {
@@ -305,15 +319,13 @@ async function main() {
       process.exitCode = 1;
     }
   } finally {
-    if (!keepTemp) {
-      removeTempDir(reportsDir);
-      removeTempDir(prepared.cleanupDir);
-    }
+    cleanupFixtures();
   }
 }
 
 main().catch((/** @type {unknown} */ error) => {
-  if (process.argv.includes("--json")) {
+  if (process.argv.includes("--json") && !emittedJson) {
+    emittedJson = true;
     console.log(JSON.stringify({ ok: false, error: errorMessage(error) }, null, 2));
   } else {
     console.error(`[verify-6cell-matrix] ${errorMessage(error)}`);

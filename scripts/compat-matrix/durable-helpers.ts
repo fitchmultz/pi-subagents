@@ -228,11 +228,63 @@ function wrapStorageWithCommitObserver(
   });
 }
 
+function wrapExtensionTaskPhases(
+  extension: unknown,
+  taskName: string,
+  beforePhase: (task: Record<string, unknown>, runtime: Record<string, unknown>) => Promise<void>,
+): unknown {
+  if (!isRecord(extension) || !Array.isArray(extension.tasks)) {
+    return extension;
+  }
+  const wrappedTasks = extension.tasks.map((taskEntry: unknown) => {
+    if (!isRecord(taskEntry) || !isRecord(taskEntry.definition)) {
+      return taskEntry;
+    }
+    const definition = taskEntry.definition;
+    if (definition.name !== taskName || !isRecord(definition.phases)) {
+      return taskEntry;
+    }
+    const phases = definition.phases;
+    const wrappedPhases: Record<string, unknown> = {};
+    for (const [phaseName, handler] of Object.entries(phases)) {
+      if (!isCallable(handler)) {
+        wrappedPhases[phaseName] = handler;
+        continue;
+      }
+      wrappedPhases[phaseName] = async (
+        runningTask: unknown,
+        runtime: unknown,
+        context: unknown,
+      ): Promise<unknown> => {
+        const taskRec = assertRecord(runningTask, `${taskName}.${phaseName} task`);
+        const runtimeRec = assertRecord(runtime, `${taskName}.${phaseName} runtime`);
+        await beforePhase(taskRec, runtimeRec);
+        if (runtimeRec.signal instanceof AbortSignal && runtimeRec.signal.aborted) {
+          return undefined;
+        }
+        return Reflect.apply(handler, phases, [runningTask, runtime, context]);
+      };
+    }
+    return {
+      ...taskEntry,
+      definition: {
+        ...definition,
+        phases: wrappedPhases,
+      },
+    };
+  });
+  return { ...extension, tasks: wrappedTasks };
+}
+
 export async function openDurableHarness(
   host: DurableHost,
   options: {
     readonly sqliteFile?: string | undefined;
     readonly extensionOptions?: Record<string, unknown> | undefined;
+    readonly extraExtensions?: readonly unknown[] | undefined;
+    readonly beforeReporterPhase?:
+      | ((task: Record<string, unknown>, runtime: Record<string, unknown>) => Promise<void>)
+      | undefined;
     readonly withCodingTools?: boolean | undefined;
     readonly workspaceDir?: string | undefined;
     readonly responses: readonly unknown[];
@@ -262,11 +314,24 @@ export async function openDurableHarness(
     callMethod(registry, "install", createCodemodeExtension());
   }
 
-  const subagentsExt = host.createSubagentsDurableExtension(
+  const rawSubagentsExt = host.createSubagentsDurableExtension(
     host.durable,
     options.extensionOptions ?? {},
   );
+  const subagentsExt =
+    options.beforeReporterPhase === undefined
+      ? rawSubagentsExt
+      : wrapExtensionTaskPhases(
+          rawSubagentsExt,
+          "fitchmultz.subagents.reporter",
+          options.beforeReporterPhase,
+        );
   callMethod(registry, "install", subagentsExt);
+  if (options.extraExtensions !== undefined) {
+    for (const ext of options.extraExtensions) {
+      callMethod(registry, "install", ext);
+    }
+  }
 
   let rawStorage: unknown;
   if (options.sqliteFile !== undefined) {

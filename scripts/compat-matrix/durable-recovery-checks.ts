@@ -311,6 +311,103 @@ export async function checkCheckpointsReopenAndSleepWake(
   );
 }
 
+function extractIntercomMembers(parsed: Record<string, unknown>): readonly unknown[] {
+  for (const key of ["members", "peers", "sessions", "conversations"]) {
+    const candidate = parsed[key];
+    if (Array.isArray(candidate)) {
+      return candidate;
+    }
+  }
+  assert.fail(
+    `intercom list JSON must expose a structured members/peers array, got keys: ${Object.keys(parsed).join(", ")}`,
+  );
+}
+
+interface StopIntercomState {
+  stopRunId: number;
+  stopChildModelCalls: number;
+  idleChildConvId: number;
+  wokenRunId: number;
+  childSentIntercomToParent: boolean;
+  parentReceivedChildIntercom: boolean;
+}
+
+function buildStopIntercomResponses(
+  helpers: ReturnType<typeof getFauxHelpers>,
+  state: StopIntercomState,
+): readonly unknown[] {
+  return createRoutedResponder((ctx) => {
+    const last = lastNonSystemMessage(ctx);
+    const userText = latestUserText(ctx);
+
+    if (userText.includes("INTERCOM_WAKE_PING_99")) {
+      if (last?.role === "toolResult" && last.toolName === "intercom") {
+        assert.notEqual(
+          last.isError,
+          true,
+          `child intercom send to parent failed: ${JSON.stringify(last)}`,
+        );
+        state.childSentIntercomToParent = true;
+        return makeTextMessage(helpers, "INTERCOM_WOKEN_REPLY_99");
+      }
+      return makeToolCallMessage(helpers, [
+        [
+          "intercom",
+          { action: "send", to: 0, message: "CHILD_TO_PARENT_GROUP_MSG_99" },
+          "ic-child-reply",
+        ],
+      ]);
+    }
+    if (userText.includes("CHILD_TO_PARENT_GROUP_MSG_99")) {
+      state.parentReceivedChildIntercom = true;
+      return makeTextMessage(helpers, "PARENT_ACK_CHILD_INTERCOM_99");
+    }
+    if (last?.role === "toolResult") {
+      return makeTextMessage(helpers, "PARENT_STOP_IC_TOOL_ACK");
+    }
+    if (userText === "STOP_BEFORE_DISPATCH_TASK") {
+      state.stopChildModelCalls += 1;
+      return makeTextMessage(helpers, "SHOULD_NEVER_RUN");
+    }
+    if (userText === "IDLE_CHILD_INIT") {
+      return makeTextMessage(helpers, "IDLE_CHILD_READY");
+    }
+    const parentTools: Readonly<
+      Record<string, readonly [string, Record<string, unknown>, string]>
+    > = {
+      LAUNCH_STOP_CHILD: [
+        "delegate",
+        { task: "STOP_BEFORE_DISPATCH_TASK", name: "stop-before-dispatch" },
+        "del-stop",
+      ],
+      ISSUE_STOP: ["agent_runs", { action: "stop", runId: state.stopRunId }, "act-stop"],
+      INSPECT_STOPPED_RUN: [
+        "agent_runs",
+        { action: "inspect", runId: state.stopRunId },
+        "insp-stop",
+      ],
+      LAUNCH_IDLE_CHILD: ["delegate", { task: "IDLE_CHILD_INIT", name: "ic-child" }, "del-ic"],
+      INTERCOM_LIST_GROUP: ["intercom", { action: "list" }, "ic-list"],
+      SEND_INTERCOM_WAKE: [
+        "intercom",
+        { action: "send", to: state.idleChildConvId, message: "INTERCOM_WAKE_PING_99" },
+        "ic-send",
+      ],
+      LIST_AFTER_WAKE: ["agent_runs", { action: "list" }, "list-ic"],
+      INSPECT_WOKEN_RUN: [
+        "agent_runs",
+        { action: "inspect", runId: state.wokenRunId },
+        "insp-woken",
+      ],
+    };
+    const toolCall = parentTools[userText];
+    if (toolCall !== undefined) {
+      return makeToolCallMessage(helpers, [toolCall]);
+    }
+    return makeTextMessage(helpers, "PARENT_STOP_IC_ACK");
+  });
+}
+
 export async function checkStopNoResurrectionAndIntercomWake(
   host: DurableHost,
   checks: CellCheckResult[],
@@ -318,111 +415,65 @@ export async function checkStopNoResurrectionAndIntercomWake(
 ): Promise<void> {
   await runCheck(
     checks,
-    "durable: stop before dispatch (0 child model calls, aborted across reopen) & intercom group list + idle wake",
+    "durable: stop before dispatch (0 child calls & 0 child entries, aborted across reopen) & intercom group routing + idle wake",
     async () => {
       const helpers = getFauxHelpers(host);
       const tempDir = createShortTempDir("ps-6cell-dur-stop-");
       const dbPath = join(tempDir, "stop-ic.sqlite");
-      let stopRunId = 0;
+      const state: StopIntercomState = {
+        stopRunId: 0,
+        stopChildModelCalls: 0,
+        idleChildConvId: 0,
+        wokenRunId: 0,
+        childSentIntercomToParent: false,
+        parentReceivedChildIntercom: false,
+      };
       let stopChildConvId: number | undefined;
-      let reporterTaskId: number | undefined;
-      let stopChildModelCalls = 0;
+      let reporterPendingSeen = false;
+      let reporterDispatchGateSeen = false;
       let idleInitialRunId = 0;
-      let idleChildConvId = 0;
-      let wokenRunId = 0;
 
-      // Intercept the structured fitchmultz.subagents.reporter pending task write and crash before it can dispatch.
-      let stopDispatchedResolver: (() => void) | undefined;
-      const stopChildReadyToAbort = new Promise<void>((resolve) => {
-        stopDispatchedResolver = resolve;
+      let reporterReadyResolver: (() => void) | undefined;
+      const reporterPendingReady = new Promise<void>((resolve) => {
+        reporterReadyResolver = resolve;
       });
+      let dispatchGateResolver: (() => void) | undefined;
+      const reporterDispatchGateReady = new Promise<void>((resolve) => {
+        dispatchGateResolver = resolve;
+      });
+      const gateReleasers: (() => void)[] = [];
+      const releaseAllGates = (): void => {
+        while (gateReleasers.length > 0) {
+          gateReleasers.pop()?.();
+        }
+      };
 
-      const makeResponses = (): readonly unknown[] =>
-        createRoutedResponder((ctx) => {
-          const last = lastNonSystemMessage(ctx);
-          const userText = latestUserText(ctx);
-
-          if (last?.role === "toolResult") {
-            return makeTextMessage(helpers, "PARENT_STOP_IC_TOOL_ACK");
-          }
-          if (userText === "STOP_BEFORE_DISPATCH_TASK") {
-            stopChildModelCalls += 1;
-            return makeTextMessage(helpers, "SHOULD_NEVER_RUN");
-          }
-          if (userText.includes("INTERCOM_WAKE_PING_99")) {
-            return makeTextMessage(helpers, "INTERCOM_WOKEN_REPLY_99");
-          }
-          if (userText === "IDLE_CHILD_INIT") {
-            return makeTextMessage(helpers, "IDLE_CHILD_READY");
-          }
-          if (userText === "LAUNCH_STOP_CHILD") {
-            return makeToolCallMessage(helpers, [
-              [
-                "delegate",
-                { task: "STOP_BEFORE_DISPATCH_TASK", name: "stop-before-dispatch" },
-                "del-stop",
-              ],
-            ]);
-          }
-          if (userText === "LIST_STOPPED_RUNS") {
-            return makeToolCallMessage(helpers, [["agent_runs", { action: "list" }, "list-stop"]]);
-          }
-          if (userText === "INSPECT_STOPPED_RUN") {
-            return makeToolCallMessage(helpers, [
-              ["agent_runs", { action: "inspect", runId: stopRunId }, "insp-stop"],
-            ]);
-          }
-          if (userText === "LAUNCH_IDLE_CHILD") {
-            return makeToolCallMessage(helpers, [
-              ["delegate", { task: "IDLE_CHILD_INIT", name: "ic-child" }, "del-ic"],
-            ]);
-          }
-          if (userText === "INTERCOM_LIST_GROUP") {
-            return makeToolCallMessage(helpers, [["intercom", { action: "list" }, "ic-list"]]);
-          }
-          if (userText === "SEND_INTERCOM_WAKE") {
-            return makeToolCallMessage(helpers, [
-              [
-                "intercom",
-                { action: "send", to: idleChildConvId, message: "INTERCOM_WAKE_PING_99" },
-                "ic-send",
-              ],
-            ]);
-          }
-          if (userText === "LIST_AFTER_WAKE") {
-            return makeToolCallMessage(helpers, [["agent_runs", { action: "list" }, "list-ic"]]);
-          }
-          if (userText === "INSPECT_WOKEN_RUN") {
-            return makeToolCallMessage(helpers, [
-              ["agent_runs", { action: "inspect", runId: wokenRunId }, "insp-woken"],
-            ]);
-          }
-          return makeTextMessage(helpers, "PARENT_STOP_IC_ACK");
-        });
+      const makeResponses = (): readonly unknown[] => buildStopIntercomResponses(helpers, state);
 
       try {
         const opened1 = await openDurableHarness(host, {
           sqliteFile: dbPath,
           responses: makeResponses(),
-          beforeCommit: (batches) => {
-            if (reporterTaskId === undefined) {
+          // Gate fitchmultz.subagents.reporter BEFORE its dispatch phase runs (0 child UserEntry/AssistantEntry rows & 0 model calls).
+          beforeReporterPhase: async (_task, runtime) => {
+            const signal = runtime.signal instanceof AbortSignal ? runtime.signal : undefined;
+            reporterDispatchGateSeen = true;
+            dispatchGateResolver?.();
+            if (signal?.aborted === true) {
               return;
             }
-            const writes = flattenStorageWrites(batches);
-            const dispatchesChild = writes.some(
-              (write) =>
-                write.type === "task" &&
-                isRecord(write.value) &&
-                isRecord(write.value.state) &&
-                write.value.state.status === "running" &&
-                (write.value.id === reporterTaskId ||
-                  write.value.kind === "fitchmultz.subagents.reporter" ||
-                  (stopChildConvId !== undefined &&
-                    write.value.conversationId === stopChildConvId)),
-            );
-            if (dispatchesChild) {
-              throw new Error("INJECTED_CRASH_BEFORE_REPORTER_DISPATCH");
-            }
+            await new Promise<void>((resolve) => {
+              const done = (): void => {
+                if (signal !== undefined) {
+                  signal.removeEventListener("abort", done);
+                }
+                resolve();
+              };
+              if (signal !== undefined) {
+                signal.addEventListener("abort", done, { once: true });
+              }
+              gateReleasers.push(done);
+            });
           },
           onCommit: (batches) => {
             const writes = flattenStorageWrites(batches);
@@ -442,112 +493,103 @@ export async function checkStopNoResurrectionAndIntercomWake(
                 stopChildConvId = childCreate.value.id;
               }
             }
-            if (reporterTaskId === undefined) {
+            if (!reporterPendingSeen) {
               const pendingReporter = writes.find(
                 (write) =>
                   write.type === "task" &&
                   isRecord(write.value) &&
                   write.value.kind === "fitchmultz.subagents.reporter" &&
                   isRecord(write.value.state) &&
-                  write.value.state.status === "pending" &&
-                  typeof write.value.id === "number",
+                  write.value.state.status === "pending",
               );
-              if (
-                pendingReporter !== undefined &&
-                isRecord(pendingReporter.value) &&
-                typeof pendingReporter.value.id === "number"
-              ) {
-                reporterTaskId = pendingReporter.value.id;
-                stopDispatchedResolver?.();
+              if (pendingReporter !== undefined) {
+                reporterPendingSeen = true;
+                reporterReadyResolver?.();
               }
             }
           },
         });
         try {
-          await submitAndWait(host, opened1.root, "LAUNCH_STOP_CHILD").catch(() => undefined);
+          await submitAndWait(host, opened1.root, "LAUNCH_STOP_CHILD");
+          const entries = await allConversationEntries(host, opened1.root);
+          const stopReceipt = parseToolResultMessageJson(
+            findToolResults(entries, "delegate")[0] ?? {},
+            "stop delegate",
+          );
+          state.stopRunId = assertNumber(stopReceipt.runId, "stopRunId");
+          stopChildConvId = assertNumber(stopReceipt.conversationId, "stopChildConvId");
+
           await Promise.race([
-            stopChildReadyToAbort,
+            Promise.all([reporterPendingReady, reporterDispatchGateReady]),
             new Promise<never>((_resolve, reject) => {
               setTimeout(
                 () =>
                   reject(
                     new Error(
-                      "fitchmultz.subagents.reporter pending task write was never intercepted before dispatch",
+                      `pre-dispatch stop gates not reached (reporterPending=${String(reporterPendingSeen)}, reporterDispatchGate=${String(reporterDispatchGateSeen)})`,
                     ),
                   ),
                 10_000,
               );
             }),
           ]);
+
+          // Stop via the extension's actual agent_runs { action: "stop" } tool BEFORE reporter dispatches child work.
+          await submitAndWait(host, opened1.root, "ISSUE_STOP");
+          const stopToolMsg = findToolResults(
+            await allConversationEntries(host, opened1.root),
+            "agent_runs",
+          ).at(-1);
+          assert.notEqual(
+            assertRecord(stopToolMsg, "agent_runs stop result").isError,
+            true,
+            `agent_runs stop failed: ${JSON.stringify(stopToolMsg)}`,
+          );
+          releaseAllGates();
+          await callAsyncMethod(opened1.harness, "waitForIdle", host.backgroundContext);
           assert.equal(
-            stopChildModelCalls,
+            state.stopChildModelCalls,
             0,
-            `stop-before-dispatch child must have 0 model invocations before close, got ${stopChildModelCalls}`,
+            `stop-before-dispatch child must have 0 model invocations before close, got ${state.stopChildModelCalls}`,
           );
         } finally {
+          releaseAllGates();
           await opened1.close();
         }
-
-        const pendingTaskId = assertNumber(
-          reporterTaskId,
-          "captured fitchmultz.subagents.reporter taskId",
-        );
 
         const opened2 = await openDurableHarness(host, {
           sqliteFile: dbPath,
           responses: makeResponses(),
         });
         try {
-          // Abort the pending reporter task BEFORE resume() so it never enters run mode or invokes the child model.
-          await callAsyncMethod(
-            opened2.harness,
-            "abortTask",
-            pendingTaskId,
-            host.backgroundContext,
-          );
           callMethod(opened2.harness, "resume");
           await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
           assert.equal(
-            stopChildModelCalls,
+            state.stopChildModelCalls,
             0,
-            `stopped child must stay at 0 model invocations after abort + resume, got ${stopChildModelCalls}`,
+            `stopped child must stay at 0 model invocations after reopen, got ${state.stopChildModelCalls}`,
           );
-          await submitAndWait(host, opened2.root, "LIST_STOPPED_RUNS");
-          const listStopped = parseToolResultMessageJson(
-            findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
-              -1,
-            ) ?? {},
-            "list stopped runs",
+          const stoppedChildConv = await callAsyncMethod(
+            opened2.harness,
+            "conversation",
+            stopChildConvId,
+            host.backgroundContext,
           );
-          const stoppedRun = assertArray(listStopped.runs, "stopped runs list").find(
-            (r) => isRecord(r) && r.name === "stop-before-dispatch",
-          );
-          const stoppedRec = assertRecord(stoppedRun, "stop-before-dispatch run entry");
-          stopRunId = assertNumber(stoppedRec.runId, "stopRunId");
-          assert.equal(
-            stoppedRec.status,
-            "aborted",
-            `expected stopped run status "aborted" after stop before dispatch, got ${String(stoppedRec.status)}`,
-          );
-        } finally {
-          await opened2.close();
-        }
+          if (stoppedChildConv !== undefined) {
+            const childEntries = await allConversationEntries(host, stoppedChildConv);
+            const childUserOrAssistant = childEntries.filter(
+              (entry) => entry.kind === "pi.user" || entry.kind === "pi.assistant",
+            );
+            assert.equal(
+              childUserOrAssistant.length,
+              0,
+              `stopped-before-dispatch child must have 0 UserEntry/AssistantEntry rows, got ${JSON.stringify(childUserOrAssistant)}`,
+            );
+          }
 
-        const opened3 = await openDurableHarness(host, {
-          sqliteFile: dbPath,
-          responses: makeResponses(),
-        });
-        try {
-          callMethod(opened3.harness, "resume");
-          await callAsyncMethod(opened3.harness, "waitForIdle", host.backgroundContext);
-          assert.equal(
-            stopChildModelCalls,
-            0,
-            `stopped child must stay at 0 model invocations after reopen, got ${stopChildModelCalls}`,
-          );
-          await submitAndWait(host, opened3.root, "INSPECT_STOPPED_RUN");
+          await submitAndWait(host, opened2.root, "INSPECT_STOPPED_RUN");
           const stoppedInspect = parseToolResultMessageJson(
-            findToolResults(await allConversationEntries(host, opened3.root), "agent_runs").at(
+            findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
               -1,
             ) ?? {},
             "inspect stopped run after reopen",
@@ -558,31 +600,52 @@ export async function checkStopNoResurrectionAndIntercomWake(
             `expected stopped run status "aborted" after reopen, got ${String(stoppedInspect.status)}`,
           );
 
-          // Intercom group membership + idle child wake creating a successor tracked run on the exact child conversation!
-          await submitAndWait(host, opened3.root, "LAUNCH_IDLE_CHILD");
-          await callAsyncMethod(opened3.harness, "waitForIdle", host.backgroundContext);
-          const entriesAfterIdle = await allConversationEntries(host, opened3.root);
+          // Intercom group membership (structured match on BOTH name and conversationId) + bidirectional group routing + idle wake.
+          await submitAndWait(host, opened2.root, "LAUNCH_IDLE_CHILD");
+          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          const entriesAfterIdle = await allConversationEntries(host, opened2.root);
           const icDelegate = parseToolResultMessageJson(
             findToolResults(entriesAfterIdle, "delegate").at(-1) ?? {},
             "idle child delegate",
           );
           idleInitialRunId = assertNumber(icDelegate.runId, "idleInitialRunId");
-          idleChildConvId = assertNumber(icDelegate.conversationId, "idleChildConvId");
+          state.idleChildConvId = assertNumber(icDelegate.conversationId, "idleChildConvId");
 
-          await submitAndWait(host, opened3.root, "INTERCOM_LIST_GROUP");
-          const groupEntries = await allConversationEntries(host, opened3.root);
-          const groupListResult = findToolResults(groupEntries, "intercom").at(-1) ?? {};
-          const groupListText = JSON.stringify(groupListResult);
-          assert.ok(
-            groupListText.includes("ic-child") || groupListText.includes(String(idleChildConvId)),
-            `intercom list must include group member ic-child (${idleChildConvId}): ${groupListText}`,
+          await submitAndWait(host, opened2.root, "INTERCOM_LIST_GROUP");
+          const groupEntries = await allConversationEntries(host, opened2.root);
+          const groupListJson = parseToolResultMessageJson(
+            findToolResults(groupEntries, "intercom").at(-1) ?? {},
+            "intercom list group",
+          );
+          const groupMembers = extractIntercomMembers(groupListJson);
+          const matchedMember = groupMembers.find(
+            (member) =>
+              isRecord(member) &&
+              member.name === "ic-child" &&
+              (member.conversationId === state.idleChildConvId ||
+                member.id === state.idleChildConvId),
+          );
+          assertRecord(
+            matchedMember,
+            `intercom list must include member matching BOTH name="ic-child" and conversationId=${state.idleChildConvId}; got ${JSON.stringify(groupMembers)}`,
           );
 
-          await submitAndWait(host, opened3.root, "SEND_INTERCOM_WAKE");
-          await callAsyncMethod(opened3.harness, "waitForIdle", host.backgroundContext);
-          await submitAndWait(host, opened3.root, "LIST_AFTER_WAKE");
+          await submitAndWait(host, opened2.root, "SEND_INTERCOM_WAKE");
+          await callAsyncMethod(opened2.harness, "waitForIdle", host.backgroundContext);
+          assert.equal(
+            state.childSentIntercomToParent,
+            true,
+            "woken child must successfully send an intercom group message to parent",
+          );
+          assert.equal(
+            state.parentReceivedChildIntercom,
+            true,
+            "parent must receive child-to-parent intercom group message",
+          );
+
+          await submitAndWait(host, opened2.root, "LIST_AFTER_WAKE");
           const listJson = parseToolResultMessageJson(
-            findToolResults(await allConversationEntries(host, opened3.root), "agent_runs").at(
+            findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
               -1,
             ) ?? {},
             "list after wake",
@@ -591,19 +654,19 @@ export async function checkStopNoResurrectionAndIntercomWake(
           const wokenRun = runs.find(
             (r) =>
               isRecord(r) &&
-              r.conversationId === idleChildConvId &&
+              r.conversationId === state.idleChildConvId &&
               r.runId !== idleInitialRunId &&
               r.predecessor === idleInitialRunId,
           );
           const wokenRec = assertRecord(
             wokenRun,
-            `expected new tracked run on child conversation ${idleChildConvId} with predecessor=${idleInitialRunId} after intercom wake`,
+            `expected new tracked run on child conversation ${state.idleChildConvId} with predecessor=${idleInitialRunId} after intercom wake`,
           );
-          wokenRunId = assertNumber(wokenRec.runId, "wokenRunId");
+          state.wokenRunId = assertNumber(wokenRec.runId, "wokenRunId");
 
-          await submitAndWait(host, opened3.root, "INSPECT_WOKEN_RUN");
+          await submitAndWait(host, opened2.root, "INSPECT_WOKEN_RUN");
           const wokenInspect = parseToolResultMessageJson(
-            findToolResults(await allConversationEntries(host, opened3.root), "agent_runs").at(
+            findToolResults(await allConversationEntries(host, opened2.root), "agent_runs").at(
               -1,
             ) ?? {},
             "inspect woken run",
@@ -613,11 +676,12 @@ export async function checkStopNoResurrectionAndIntercomWake(
             assertString(wokenInspect.text, "woken run text").includes("INTERCOM_WOKEN_REPLY_99"),
             `expected woken run answer to include INTERCOM_WOKEN_REPLY_99, got ${String(wokenInspect.text)}`,
           );
-          return `stopped run ${stopRunId} stayed aborted with 0 calls; intercom woke conv ${idleChildConvId} -> run ${wokenRunId}`;
+          return `stopped run ${state.stopRunId} via agent_runs stop before dispatch (0 calls, 0 child entries); intercom group verified & woke conv ${state.idleChildConvId} -> run ${state.wokenRunId}`;
         } finally {
-          await opened3.close();
+          await opened2.close();
         }
       } finally {
+        releaseAllGates();
         if (!keepTemp) {
           removeTempDir(tempDir);
         }
