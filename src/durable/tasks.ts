@@ -786,7 +786,9 @@ export function tasks(
     abort: async ({ input, state }, runtime, context) => {
       const moving = state.checkpoint.phase === "move" && input.placement !== undefined;
       if (!moving) {
-        await abortOwnedChild(p, docs, runtime, input, context, false);
+        const before = "before" in state.checkpoint ? state.checkpoint.before : undefined;
+        const extraOwned = before?.keep === false ? [before.submissionId] : [];
+        await abortOwnedChild(p, docs, runtime, input, context, false, extraOwned);
       }
       const parent = await handle(runtime, runtime.conversationId, context);
       let deferredCheckpoint: Fence | undefined;
