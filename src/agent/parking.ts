@@ -6,7 +6,7 @@ import { obj, str } from "@earendil-works/pi-schema";
 import type { AgentSession, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { stableManagedGitPath } from "../shared/runtime-module-path.ts";
 import { isRecord, isUnknownArray } from "../shared/unknown.ts";
-import type { Launch, Parked } from "./contracts.ts";
+import { RUNNER_IDLE_PARK_MS, type Launch, type Parked } from "./contracts.ts";
 import { errorText, loadSDK, runtimeEntry, type WorkerSDK, type WorkingState } from "./host.ts";
 import {
   conversation,
@@ -127,7 +127,7 @@ async function cut(
   }
   return undefined;
 }
-const PARK_AFTER_MS = 5 * 60_000;
+const PARK_AFTER_MS = RUNNER_IDLE_PARK_MS;
 /** Ephemeral owner hint outside the watched owner directory; absent hints use the timer. */
 const lastIdleSchema = obj({ token: str() }, { open: true });
 function lastIdleFile(agentDir: string, base: string): string {

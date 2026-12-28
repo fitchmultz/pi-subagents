@@ -18,6 +18,8 @@ import { stringEnum } from "../shared/schema.ts";
 export const STOP_ABORT_TIMEOUT_MS = 3000;
 /** Session/tool abort budget plus BrokerConnection.disconnect's graceful socket close ceiling. */
 export const STOP_ESCALATION_TIMEOUT_MS = STOP_ABORT_TIMEOUT_MS + BROKER_DISCONNECT_TIMEOUT_MS;
+/** Shared five-minute idle policy for parked child runners and ready speculative runners. */
+export const RUNNER_IDLE_PARK_MS = 5 * 60_000;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export const thinkingSchema = oneOf(THINKING_LEVELS);
