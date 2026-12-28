@@ -68,6 +68,50 @@ function lastResponse(manager: NativeHistory | LiveHistory, entryId?: string) {
   return { response, latestTurnError: latestTurnFailure(latest, entryId) };
 }
 /** Reads finalized native history only; no model invocation or synthesized response. */
+export interface Utf16Page {
+  readonly text: string;
+  readonly offset: number;
+  readonly endOffset: number;
+}
+
+/** Slice a UTF-16 page without splitting surrogate pairs; returned offsets are the ones used. */
+export function sliceUtf16Page(text: string, offset: number, limit: number): Utf16Page {
+  const total = text.length;
+  let start = Math.max(0, Math.min(offset, total));
+  if (
+    start > 0 &&
+    start < total &&
+    isLowSurrogate(text.charCodeAt(start)) &&
+    isHighSurrogate(text.charCodeAt(start - 1))
+  ) {
+    start -= 1;
+  }
+  let end = Math.min(total, start + limit);
+  if (
+    end > start &&
+    end < total &&
+    isLowSurrogate(text.charCodeAt(end)) &&
+    isHighSurrogate(text.charCodeAt(end - 1))
+  ) {
+    end -= 1;
+  }
+  if (end === start && start < total) {
+    // A limit smaller than one surrogate pair still advances one complete code point.
+    const pair =
+      isHighSurrogate(text.charCodeAt(start)) && isLowSurrogate(text.charCodeAt(start + 1));
+    end = Math.min(total, start + (pair ? 2 : 1));
+  }
+  return { text: text.slice(start, end), offset: start, endOffset: end };
+}
+
+function isHighSurrogate(code: number): boolean {
+  return code >= 0xd800 && code <= 0xdbff;
+}
+
+function isLowSurrogate(code: number): boolean {
+  return code >= 0xdc00 && code <= 0xdfff;
+}
+
 export function readLastMessage(
   manager: NativeHistory | LiveHistory,
   session: SessionInfo,
@@ -87,15 +131,14 @@ export function readLastMessage(
       ? { error: "Requested completed assistant response is not on the active session branch." }
       : { session, entryId: null, text: "", offset: 0, totalLength: 0, ...errorMeta };
   }
-  const offset = Math.min(requested, response.text.length);
-  const end = Math.min(response.text.length, offset + limit);
+  const page = sliceUtf16Page(response.text, requested, limit);
   return {
     session,
     entryId: response.id,
-    text: response.text.slice(offset, end),
-    offset,
+    text: page.text,
+    offset: page.offset,
     totalLength: response.text.length,
-    ...(end < response.text.length ? { nextOffset: end } : {}),
+    ...(page.endOffset < response.text.length ? { nextOffset: page.endOffset } : {}),
     ...errorMeta,
   };
 }

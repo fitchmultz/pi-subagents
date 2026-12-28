@@ -68,11 +68,21 @@ interface GitOutput {
 }
 
 const GIT_OUTPUT_BYTES = 4096;
+const GIT_LS_FILES_BASE_BYTES = 4 * 1024 * 1024;
+
+function lsFilesMaxBuffer(files: ReadonlySet<string>): number {
+  let bytes = 0;
+  for (const file of files) {
+    bytes += Buffer.byteLength(file) + 1;
+  }
+  return Math.max(GIT_LS_FILES_BASE_BYTES, bytes * 4);
+}
 
 function runGitLines(
   cwd: string,
   args: readonly string[],
   signal?: AbortSignal,
+  maxBuffer = GIT_OUTPUT_BYTES,
 ): Promise<GitOutput> {
   return new Promise((resolve) => {
     execFile(
@@ -82,7 +92,7 @@ function runGitLines(
         cwd: path.dirname(process.execPath),
         encoding: "utf8",
         env: sanitizedGitEnv(),
-        maxBuffer: GIT_OUTPUT_BYTES,
+        maxBuffer,
         timeout: GIT_QUERY_TIMEOUT_MS,
         ...(signal ? { signal } : {}),
       },
@@ -148,16 +158,14 @@ export async function trackedRequestPaths(
   if (files.size === 0) {
     return [];
   }
-  const result = await runGitLines(root, [
-    "-c",
-    "core.quotePath=false",
-    "--literal-pathspecs",
-    "ls-files",
-    "--",
-    ...files,
-  ]);
+  const result = await runGitLines(
+    root,
+    ["-c", "core.quotePath=false", "--literal-pathspecs", "ls-files", "--", ...files],
+    undefined,
+    lsFilesMaxBuffer(files),
+  );
   if (!result.ok) {
-    return [];
+    throw new Error("Failed to verify tracked request paths with git ls-files.");
   }
   return result.lines.filter((file) => files.has(file));
 }

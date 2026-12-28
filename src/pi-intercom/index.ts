@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { loadConfig } from "./config.ts";
+import { resolveAgentDir } from "./agent-dir.ts";
+import { intercomConfigPath, loadConfig, type IntercomConfig } from "./config.ts";
 import { readIntercomLineage } from "./identity.ts";
 import { IntercomLifecycle } from "./lifecycle.ts";
 import { InboundJournal } from "./inbound-journal.ts";
@@ -48,15 +49,49 @@ function wakeParked(pi: ExtensionAPI, peer: string, signal?: AbortSignal): Promi
 
 function setupReporting(pi: ExtensionAPI) {
   let configError: string | undefined;
-  const config = loadConfig((message) => {
+  const reportConfig = (message: string) => {
     configError = message;
-  });
+  };
+  let activeAgentDir = resolveAgentDir();
+  let loaded = loadConfig(reportConfig, activeAgentDir);
+  const config: IntercomConfig = {
+    get brokerCommand() {
+      return loaded.brokerCommand;
+    },
+    get brokerArgs() {
+      return loaded.brokerArgs;
+    },
+    get confirmSend() {
+      return loaded.confirmSend;
+    },
+    get status() {
+      return loaded.status;
+    },
+    get sendTimeoutMs() {
+      return loaded.sendTimeoutMs;
+    },
+    get listTimeoutMs() {
+      return loaded.listTimeoutMs;
+    },
+    get device() {
+      return loaded.device;
+    },
+    get otherDevices() {
+      return loaded.otherDevices;
+    },
+  };
   const lineage = readIntercomLineage();
   const lifecycle = new IntercomLifecycle(pi, config, lineage);
   const reporter = new BackgroundReporter(() => lifecycle.live());
   let pendingConfigError = configError;
-  pi.on("session_start", (_event, ctx) => {
+  pi.on("session_start", (event, ctx) => {
     reporter.start();
+    if (!isToolHostEvent(event)) {
+      activeAgentDir = resolveAgentDir(ctx, event);
+      configError = undefined;
+      loaded = loadConfig(reportConfig, activeAgentDir);
+      pendingConfigError = configError;
+    }
     if (pendingConfigError !== undefined) {
       if (ctx.hasUI) {
         ctx.ui.notify(pendingConfigError, "warning");
@@ -67,7 +102,13 @@ function setupReporting(pi: ExtensionAPI) {
     }
   });
   pi.on("session_shutdown", () => reporter.shutdown());
-  return { config, lifecycle, reporter, child: lineage !== undefined };
+  return {
+    config,
+    lifecycle,
+    reporter,
+    child: lineage !== undefined,
+    configPath: () => intercomConfigPath(activeAgentDir),
+  };
 }
 
 function registerParkingHooks(
@@ -104,7 +145,7 @@ function registerParkingHooks(
 }
 
 export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: CompactCards): void {
-  const { config, lifecycle, reporter, child } = setupReporting(pi);
+  const { config, lifecycle, reporter, child, configPath } = setupReporting(pi);
   const journal = new InboundJournal(pi, lifecycle);
   const connection = new IntercomConnection(
     lifecycle,
@@ -141,7 +182,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
       import("./tools.ts"),
     ]).then(
       ([{ RemoteDevices }, { IntercomOutbound }, { IntercomInspection }, { IntercomTools }]) => {
-        const devices = new RemoteDevices(config, child);
+        const devices = new RemoteDevices(config, child, configPath);
         const outbound = new IntercomOutbound(
           {
             pi,
@@ -210,7 +251,7 @@ export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: Com
       handler: async (_args, ctx) => {
         const peers = toolHost ? undefined : await loadPeers();
         if (peers !== undefined && !toolHost) {
-          await peers.showPeers(ctx, config, connection);
+          await peers.showPeers(ctx, config, connection, configPath);
         }
       },
     });

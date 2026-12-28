@@ -1,5 +1,6 @@
 import type { SendResult } from "./types.ts";
 import { SendError } from "./broker/client-send.ts";
+import { errorMessage } from "./validation.ts";
 
 export type SendProgress =
   | { readonly kind: SendError["outcome"]["kind"] }
@@ -29,13 +30,85 @@ export function sendErrorFacts(error: unknown, progress: SendProgress): SendErro
     ? { ...identity, deliveryUnknown: false, accepted: false, delivered: false }
     : { ...identity, deliveryUnknown: true };
 }
-export function sendRecoveryGuidance(facts: SendErrorFacts): string {
+export type SendFailureCategory =
+  | "unknown"
+  | "accepted"
+  | "validation"
+  | "access"
+  | "transport"
+  | "version"
+  | "target";
+
+function sendCause(error: unknown): unknown {
+  return error instanceof SendError ? error.cause : error;
+}
+
+export function sendFailureCategory(error: unknown, progress: SendProgress): SendFailureCategory {
+  const facts = sendErrorFacts(error, progress);
   if (facts.deliveryUnknown) {
-    return "Delivery unknown. Check the recipient before retrying; the original message may still arrive.";
+    return "unknown";
   }
-  return facts.accepted
-    ? "The original message was accepted. Check the recipient before sending it again."
-    : "Retry with an exact active recipient target.";
+  if (facts.accepted) {
+    return "accepted";
+  }
+  const cause = sendCause(error);
+  if (cause instanceof RecoveryError) {
+    return "target";
+  }
+  const message = errorMessage(cause);
+  if (/Only a main session reaches other devices|No devices are configured/u.test(message)) {
+    return "access";
+  }
+  if (
+    /message too large|plain text|nonempty|attachments|Invalid message format|file, snippet or context/iu.test(
+      message,
+    )
+  ) {
+    return "validation";
+  }
+  if (
+    /Upgrade the .*Intercom broker|Exact-ID format rejected|does not support guarded delivery|update pi-subagents there/iu.test(
+      message,
+    )
+  ) {
+    return "version";
+  }
+  if (
+    /connected session not found|Session not found|Guarded target not found|Multiple sessions named|matches multiple sessions|is too short|no longer connected|original peer/iu.test(
+      message,
+    )
+  ) {
+    return "target";
+  }
+  return "transport";
+}
+
+export function sendRecoveryGuidance(category: SendFailureCategory, error: unknown): string {
+  const message = errorMessage(sendCause(error));
+  switch (category) {
+    case "unknown":
+      return "Delivery unknown. Check the recipient before retrying; the original message may still arrive.";
+    case "accepted":
+      return "The original message was accepted. Check the recipient before sending it again.";
+    case "validation":
+      return "Correct the message content or size, then send again.";
+    case "access":
+      if (/Ask your main/u.test(message)) {
+        return "Ask your main to send to the other device.";
+      }
+      if (/"(?:device|otherDevices)"/u.test(message)) {
+        return "Update the Intercom device configuration and retry.";
+      }
+      return "Configure the device alias and other devices, then retry.";
+    case "version":
+      return /update pi-subagents there/iu.test(message)
+        ? "Update pi-subagents on that device before retrying."
+        : "Upgrade the local Intercom broker before retrying.";
+    case "transport":
+      return "Check the connection or device availability, then retry.";
+    case "target":
+      return "Retry with an exact active recipient target.";
+  }
 }
 
 type RecoveryCode = "ambiguous_target";

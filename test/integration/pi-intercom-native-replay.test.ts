@@ -353,9 +353,6 @@ async function makeSession(
   } finally {
     delete process.env.PI_INTERCOM_ROOT_SESSION_ID;
     delete process.env.PI_INTERCOM_PARENT_SESSION_ID;
-    if (options.config) {
-      rmSync(configPath);
-    }
   }
   assert.deepEqual(loader.getExtensions().errors, []);
   const { session } = await createAgentSession({
@@ -446,20 +443,26 @@ async function makeSession(
     }
   });
   await sender.connect({ name: `sender-${name}`, cwd, model: "fixture", ...options.lineage });
-  await session.bindExtensions({
-    mode: options.hasUI === true ? "rpc" : "print",
-    ...(options.hasUI === true
-      ? {
-          uiContext: {
-            ...session.extensionRunner.getUIContext(),
-            ...(options.confirm ? { confirm: options.confirm } : {}),
-          },
-        }
-      : {}),
-    onError: (error) => {
-      errors.push(error);
-    },
-  });
+  try {
+    await session.bindExtensions({
+      mode: options.hasUI === true ? "rpc" : "print",
+      ...(options.hasUI === true
+        ? {
+            uiContext: {
+              ...session.extensionRunner.getUIContext(),
+              ...(options.confirm ? { confirm: options.confirm } : {}),
+            },
+          }
+        : {}),
+      onError: (error) => {
+        errors.push(error);
+      },
+    });
+  } finally {
+    if (options.config) {
+      rmSync(configPath);
+    }
+  }
   if (options.waitForRegistration !== false) {
     await registeredSession(sender, session.sessionManager.getSessionId());
   }
@@ -2060,6 +2063,153 @@ nodeTest("native abort retaining custom queues does not enqueue a second copy", 
   assert.deepEqual(receiver.errors, []);
   t.diagnostic(
     "retained native queues survive reload; next prompt delivers both once, without a recovery-only turn.",
+  );
+});
+
+nodeTest(
+  "native consecutive reloads deliver a retained steer and fresh mail exactly once",
+  async (t) => {
+    const responseGate = gate(t);
+    const receiver = await makeSession(t, "reload-retained-fresh");
+    receiver.faux.setResponses([
+      async () => {
+        await responseGate.promise;
+        return fauxAssistantMessage("Cancelled response");
+      },
+      fauxAssistantMessage("Handled retained steer"),
+      fauxAssistantMessage("Handled fresh message"),
+    ]);
+    const running = receiver.session.prompt("Start abortable work");
+    await waitFor(() => receiver.faux.state.callCount === 1, "active provider request");
+    await receiver.send("retained-reload");
+    await waitFor(
+      async () => (await receiver.status()).includes("Pending inbound messages: 1"),
+      "native retained steer",
+    );
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    const aborting = receiver.session.abort();
+    responseGate.resolve();
+    await running;
+    await aborting;
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    await receiver.session.reload();
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    await receiver.session.reload();
+    assert.equal(receiver.session.agent.hasQueuedMessages(), true);
+    await receiver.send("fresh-after-reload");
+    await waitFor(
+      () =>
+        receiver.visible("retained-reload").length === 1 &&
+        receiver.visible("fresh-after-reload").length === 1 &&
+        receiver.session.isIdle,
+      "retained and fresh messages delivered",
+    );
+    await waitFor(
+      async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+      "empty inbound journal",
+    );
+    assert.equal(receiver.visible("retained-reload").length, 1);
+    assert.equal(receiver.visible("fresh-after-reload").length, 1);
+    assert.deepEqual(receiver.errors, []);
+  },
+);
+
+nodeTest("native reload retries an idle trigger whose preparation failed", async (t) => {
+  let failPreparation = true;
+  const receiver = await makeSession(t, "failed-trigger-reload", {
+    fixtureFirst: true,
+    configure(pi) {
+      pi.on("before_agent_start", (event) => {
+        if ("messageType" in event && event.messageType === "custom" && failPreparation) {
+          return {
+            message: {
+              customType: "broken-preparation",
+              display: false,
+              get content(): string {
+                throw new Error("Failed to prepare draft");
+              },
+            },
+          };
+        }
+        return;
+      });
+    },
+  });
+  receiver.faux.setResponses([fauxAssistantMessage("Handled retried trigger")]);
+  await receiver.send("failed-idle-trigger");
+  await waitFor(
+    () => receiver.errors.length > 0 && receiver.session.isIdle,
+    "failed idle trigger preparation",
+  );
+  const failures = receiver.errors.length;
+  await sleep(500);
+  assert.equal(
+    receiver.errors.length,
+    failures,
+    "a persistently failing idle trigger must not loop on timer retries",
+  );
+  await waitFor(
+    async () => (await receiver.status()).includes("Pending inbound messages: 1"),
+    "retryable trigger handoff",
+  );
+  assert.equal(receiver.faux.state.callCount, 0);
+  await receiver.session.reload();
+  failPreparation = false;
+  await waitFor(
+    () =>
+      receiver.faux.state.callCount === 1 && receiver.visible("failed-idle-trigger").length === 1,
+    "trigger retried after reload",
+  );
+  await waitFor(
+    async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+    "delivered trigger journal",
+  );
+  assert.equal(receiver.visible("failed-idle-trigger").length, 1);
+});
+
+nodeTest("native persistently failed idle trigger recovers on the next prompt", async (t) => {
+  let failPreparation = true;
+  const receiver = await makeSession(t, "failed-trigger-prompt", {
+    fixtureFirst: true,
+    configure(pi) {
+      pi.on("before_agent_start", (event) => {
+        if ("messageType" in event && event.messageType === "custom" && failPreparation) {
+          return {
+            message: {
+              customType: "broken-preparation",
+              display: false,
+              get content(): string {
+                throw new Error("Failed to prepare draft");
+              },
+            },
+          };
+        }
+        return;
+      });
+    },
+  });
+  receiver.faux.setResponses([
+    fauxAssistantMessage("Prompt handled"),
+    fauxAssistantMessage("Recovered trigger handled"),
+  ]);
+  await receiver.send("prompt-recovered-trigger");
+  await waitFor(
+    () => receiver.errors.length > 0 && receiver.session.isIdle,
+    "failed idle trigger preparation",
+  );
+  failPreparation = false;
+  await receiver.session.prompt("Continue");
+  await waitFor(
+    () =>
+      receiver.faux.state.callCount === 2 &&
+      receiver.visible("prompt-recovered-trigger").length === 1 &&
+      receiver.session.isIdle,
+    "trigger recovered after the next prompt",
+  );
+  assert.equal(receiver.visible("prompt-recovered-trigger").length, 1);
+  await waitFor(
+    async () => (await receiver.status()).includes("Pending inbound messages: 0"),
+    "delivered trigger journal",
   );
 });
 

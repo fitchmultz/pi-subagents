@@ -5,7 +5,9 @@ import {
   failureDetails,
   recoveryCode,
   sendErrorFacts,
+  sendFailureCategory,
   sendRecoveryGuidance,
+  type SendFailureCategory,
   type RecoveryAction,
   type SendProgress,
 } from "./tool-results.ts";
@@ -23,24 +25,45 @@ export function outboundError(
   return toolError(`${message}\n${hint}`, failureDetails(reasonCode, actions, details));
 }
 
+function recoveryActions(
+  category: SendFailureCategory,
+  guidance: string,
+): readonly RecoveryAction[] {
+  return category === "unknown" || category === "accepted" || category === "target"
+    ? [{ action: "list" }, { action: "send", guidance }]
+    : [{ action: "send", guidance }];
+}
+
 /** What `send` answers, for a local target and for one on another device. */
 export function sendFailure(error: unknown, progress: SendProgress): ToolResultLike {
   const facts = sendErrorFacts(error, progress);
+  const category = sendFailureCategory(error, progress);
+  const guidance = sendRecoveryGuidance(category, error);
   return outboundError(
     `Failed to send: ${errorMessage(error)}`,
     recoveryCode(error, "send_failed"),
-    [{ action: "list" }, { action: "send", guidance: sendRecoveryGuidance(facts) }],
+    recoveryActions(category, guidance),
     { error: true, ...facts },
   );
 }
+function deliveryCategory(reason: string | undefined): SendFailureCategory {
+  if (reason === undefined) {
+    return "target";
+  }
+  if (/message too large|Invalid message format/iu.test(reason)) {
+    return "validation";
+  }
+  if (/Upgrade the .*Intercom broker|Exact-ID format rejected/iu.test(reason)) {
+    return "version";
+  }
+  return "target";
+}
 export function deliveryFailure(to: string, result: SendResult): ToolResultLike {
+  const category = deliveryCategory(result.reason);
   return outboundError(
     `Message to "${to}" was not delivered: ${result.reason ?? "Session may not exist or has disconnected."}`,
     "delivery_failed",
-    [
-      { action: "list" },
-      { action: "send", guidance: "Retry with an exact active recipient target." },
-    ],
+    recoveryActions(category, sendRecoveryGuidance(category, new Error(result.reason ?? ""))),
     {
       messageId: result.id,
       deliveryUnknown: false,
@@ -64,10 +87,7 @@ export function missingLocalTarget(to: string): ToolResultLike {
   return outboundError(
     `Message to "${to}" was not sent: connected session not found.`,
     "delivery_failed",
-    [
-      { action: "list" },
-      { action: "send", guidance: "Retry with an exact active recipient target." },
-    ],
+    recoveryActions("target", sendRecoveryGuidance("target", new Error(""))),
     { accepted: false, delivered: false, deliveryUnknown: false },
   );
 }

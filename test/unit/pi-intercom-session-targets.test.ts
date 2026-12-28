@@ -632,6 +632,52 @@ nodeTest(
   },
 );
 
+nodeTest(
+  "trackedRequestPaths reads large ls-files output and surfaces ls-files failures",
+  { skip: process.platform === "win32" },
+  async (t) => {
+    const { root, repo } = gitFixture(t);
+    const files = Array.from(
+      { length: 200 },
+      (_, index) =>
+        `src/tracked-inventory-file-with-a-long-name-${String(index).padStart(4, "0")}.ts`,
+    );
+    mkdirSync(path.join(repo, "src"));
+    for (const file of files) {
+      writeFileSync(path.join(repo, file), "export {};\n");
+    }
+    execFileSync("git", ["-C", repo, "add", "src"], { stdio: "ignore" });
+    assert.deepEqual((await trackedRequestPaths(repo, files)).toSorted(), files.toSorted());
+
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const shim = path.join(root, "git-ls-files-fail");
+    mkdirSync(shim);
+    writeFileSync(
+      path.join(shim, "git"),
+      `#!${process.execPath}
+const { spawnSync } = process.getBuiltinModule("node:child_process");
+if (process.argv.includes("ls-files")) {
+  process.exit(1);
+}
+const result = spawnSync(${JSON.stringify(realGit)}, process.argv.slice(2), { stdio: "inherit" });
+process.exit(result.status ?? 1);
+`,
+      { mode: 0o755 },
+    );
+    const restoreEnv = setTestEnv({
+      PATH: `${shim}${path.delimiter}${process.env.PATH ?? ""}`,
+    });
+    try {
+      await assert.rejects(
+        trackedRequestPaths(repo, files.slice(0, 2)),
+        /Failed to verify tracked request paths with git ls-files/u,
+      );
+    } finally {
+      restoreEnv();
+    }
+  },
+);
+
 nodeTest("git lookups ignore inherited Git repository overrides", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "pi-intercom-git-env-"));
   const previous = new Map(

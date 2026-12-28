@@ -29,6 +29,7 @@ type Lifecycle = Pick<
   | "identity"
   | "lastTurnError"
   | "live"
+  | "model"
   | "registration"
   | "status"
   | "workingOn"
@@ -84,6 +85,7 @@ export class IntercomConnection {
     readonly promise: Promise<void>;
   } | null = null;
   private gitHeadCache: (NativeGitHeadSnapshot & { readonly cwd: string }) | null = null;
+  private gitRefreshPending = false;
   private readonly reporter: BackgroundReporter;
   constructor(
     lifecycle: Lifecycle,
@@ -148,6 +150,7 @@ export class IntercomConnection {
   start(ctx: ExtensionContext, generation: number): void {
     this.attempt = 0;
     this.gitHeadCache = null;
+    this.gitRefreshPending = false;
     this.clearTimers();
     this.scheduleStartup(ctx, generation);
   }
@@ -163,10 +166,11 @@ export class IntercomConnection {
       if (!this.lifecycle.live(ctx, generation)) {
         return;
       }
-      this.ensure().catch(() => {
+      this.ensure().catch((error: unknown) => {
         if (!this.lifecycle.live(ctx, generation)) {
           return;
         }
+        this.reporter.report("connection", `Intercom connection failed: ${asError(error).message}`);
         this.client = null;
         this.scheduleReconnect();
       });
@@ -195,8 +199,13 @@ export class IntercomConnection {
         return;
       }
       this.attempt += 1;
-      this.ensure().catch(() => {
-        /* ensure owns the next retry after settlement. */
+      this.ensure().catch((error: unknown) => {
+        if (this.lifecycle.live()) {
+          this.reporter.report(
+            "connection",
+            `Intercom connection failed: ${asError(error).message}`,
+          );
+        }
       });
     }, delay);
     this.acquisition = { kind: "backoff", generation, timer };
@@ -206,6 +215,7 @@ export class IntercomConnection {
     const health = this.lifecycle.health();
     const git = this.lifecycle.gitContext;
     return {
+      model: this.lifecycle.model,
       status: this.lifecycle.status(),
       ...health,
       lastTurnError: health.lastTurnError ?? null,
@@ -333,9 +343,14 @@ export class IntercomConnection {
   }
   private startGitRefresh(force = true): Promise<void> {
     const ctx = this.lifecycle.live();
-    if (!this.client || !ctx) {
+    if (!ctx) {
       return Promise.resolve();
     }
+    if (!this.client) {
+      this.gitRefreshPending = true;
+      return Promise.resolve();
+    }
+    this.gitRefreshPending = false;
     const cwd = this.lifecycle.currentCwd(ctx);
     // A scheduled cwd event and the next request can observe the same move.
     // Replacing the in-flight lookup would release its waiter with the old cwd.
@@ -550,7 +565,13 @@ export class IntercomConnection {
       this.presence.seed(registration);
       this.lifecycle.transport(next.sessionId, next.supportsGuardedDelivery);
       this.syncIdentity(ctx.sessionManager.getSessionId());
+      const gitRefreshPending = this.gitRefreshPending;
+      this.gitRefreshPending = false;
+      if (gitRefreshPending) {
+        await this.syncGitContextIfCwdChanged(ctx);
+      }
       this.attempt = 0;
+      this.reporter.recover("connection");
       this.reporter.recover("connection-cleanup");
       return next;
     } catch (error) {
@@ -606,6 +627,7 @@ export class IntercomConnection {
     this.gitRefresh?.controller.abort();
     this.gitRefresh = null;
     this.gitHeadCache = null;
+    this.gitRefreshPending = false;
     const task =
       this.acquisition.kind === "connecting" || this.acquisition.kind === "shutdown"
         ? this.acquisition.task
@@ -619,7 +641,7 @@ export class IntercomConnection {
       this.presence.reset();
     }
   }
-  private cancelWakes(): void {
+  cancelWakes(): void {
     for (const wake of this.wakes.values()) {
       wake.abort();
     }

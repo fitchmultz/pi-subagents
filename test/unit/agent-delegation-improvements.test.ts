@@ -397,6 +397,7 @@ nodeTest(
         lifecycle = lc;
         const connection = {
           active: null,
+          cancelWakes: () => undefined,
           clearTimers: () => undefined,
           refreshGitContext: () => undefined,
           setWorkingOn: (value: string | undefined) => {
@@ -413,6 +414,7 @@ nodeTest(
           clearNative: () => undefined,
           consume: () => undefined,
           hasQueued: false,
+          prepareReload: () => undefined,
           reconcileConsumed: () => undefined,
           reset: () => undefined,
         };

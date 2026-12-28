@@ -262,13 +262,20 @@ export async function listDeviceLeads(
   return "sessions" in result ? result.sessions : [];
 }
 
-function access(config: DeviceConfig, child: boolean): Access {
+function access(config: DeviceConfig, child: boolean, configPath: string): Access {
   if (child) {
     return { refusal: "Only a main session reaches other devices. Ask your main to do it." };
   }
   if (config.device === undefined || config.otherDevices.length === 0) {
+    const missing: string[] = [];
+    if (config.device === undefined) {
+      missing.push('"device" (this device\'s SSH alias)');
+    }
+    if (config.otherDevices.length === 0) {
+      missing.push('"otherDevices" (the SSH aliases of your other devices)');
+    }
     return {
-      refusal: `No devices are configured. Set "device" (this device's SSH alias) and "otherDevices" (the SSH aliases of your other devices) in ${intercomConfigPath()}.`,
+      refusal: `No devices are configured. Set ${missing.join(" and ")} in ${configPath}.`,
     };
   }
   return { self: config.device, others: config.otherDevices };
@@ -276,28 +283,39 @@ function access(config: DeviceConfig, child: boolean): Access {
 
 export class RemoteDevices {
   private readonly config: DeviceConfig;
-  private readonly access: Access;
-  constructor(config: DeviceConfig, child: boolean) {
+  private readonly child: boolean;
+  private readonly configPath: () => string;
+  constructor(
+    config: DeviceConfig,
+    child: boolean,
+    configPath: () => string = () => intercomConfigPath(),
+  ) {
     this.config = config;
-    this.access = access(config, child);
+    this.child = child;
+    this.configPath = configPath;
+  }
+  private access(): Access {
+    return access(this.config, this.child, this.configPath());
   }
   async list(
     selector: string,
     signal?: AbortSignal,
   ): Promise<{ readonly listings: readonly DeviceListing[] } | { readonly refusal: string }> {
-    if ("refusal" in this.access) {
-      return this.access;
-    }
-    const { self, others } = this.access;
-    if (selector === self) {
+    const self = this.config.device;
+    if (self !== undefined && selector === self) {
       return { refusal: `"${self}" is this device. Omit 'device' to list its sessions.` };
     }
+    const resolved = this.access();
+    if ("refusal" in resolved) {
+      return resolved;
+    }
+    const { others } = resolved;
     if (selector !== "all" && !others.includes(selector)) {
       return {
         refusal: `Unknown device ${JSON.stringify(selector)}. Use "all" or one of: ${others.join(", ")}.`,
       };
     }
-    const request: RemoteRequest = { version: 1, command: "list", origin: self };
+    const request: RemoteRequest = { version: 1, command: "list", origin: resolved.self };
     return {
       listings: await Promise.all(
         (selector === "all" ? others : [selector]).map(async (device) =>
@@ -326,10 +344,11 @@ export class RemoteDevices {
     if (destination?.kind !== "remote") {
       return destination;
     }
-    if ("refusal" in this.access) {
-      throw new Error(this.access.refusal);
+    const resolved = this.access();
+    if ("refusal" in resolved) {
+      throw new Error(resolved.refusal);
     }
-    return { ...destination, origin: this.access.self };
+    return { ...destination, origin: resolved.self };
   }
   private async resolveSender(
     sender: Sender,

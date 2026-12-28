@@ -13,7 +13,7 @@ import { InboundJournal } from "../../src/pi-intercom/inbound-journal.ts";
 import { IntercomInbound } from "../../src/pi-intercom/inbound.ts";
 import { loadConfig } from "../../src/pi-intercom/config.ts";
 import { IntercomLifecycle } from "../../src/pi-intercom/lifecycle.ts";
-import { readLastMessage } from "../../src/pi-intercom/last-message.ts";
+import { readLastMessage, sliceUtf16Page } from "../../src/pi-intercom/last-message.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
 import { BackgroundReporter } from "../../src/shared/background-reporting.ts";
 import { usageLaunch } from "../support/agent-launch.ts";
@@ -43,6 +43,63 @@ nodeTest("checkpoint guidance matches admitted IDs and exact new or legacy text 
     [labeled, `Checkpoint #2 correction: ${prompt}`, `Checkpoint #3 correction: ${prompt}`],
   );
 });
+
+nodeTest("UTF-16 pages never split surrogate pairs and report returned offsets", () => {
+  const text = "a😀b";
+  assert.deepEqual(sliceUtf16Page(text, 1, 1), { text: "😀", offset: 1, endOffset: 3 });
+  assert.deepEqual(sliceUtf16Page(text, 2, 1), { text: "😀", offset: 1, endOffset: 3 });
+  assert.deepEqual(sliceUtf16Page(text, 0, 2), { text: "a", offset: 0, endOffset: 1 });
+  assert.deepEqual(sliceUtf16Page(text, 3, 5), { text: "b", offset: 3, endOffset: 4 });
+});
+
+nodeTest(
+  "InboundJournal tracks live native ownership and requeues absent handoffs on reload",
+  async (t) => {
+    const sessionManager = SessionManager.inMemory();
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir: getPiAgentDir(),
+      sessionManager,
+    });
+    t.after(native.dispose);
+    const sessionId = sessionManager.getSessionId();
+    const lifecycle = { generation: 1, currentSessionId: sessionId, live: () => native.context };
+    const journal = new InboundJournal(native.pi, lifecycle);
+    const from = { id: "peer", cwd: "/tmp", model: "test", rootSessionId: "parent" };
+    const entry = (id: string) => ({
+      from,
+      message: { id, timestamp: 1, content: { text: id } },
+      bodyText: id,
+      stage: "native" as const,
+      receivedAt: 1,
+    });
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      entry: entry("trigger"),
+    });
+    sessionManager.appendCustomEntry("intercom_delivery", {
+      sessionId,
+      entry: entry("steer"),
+    });
+    Array.from(journal.restore(native.context, 1));
+    assert.equal(journal.pendingKind("trigger"), "handoff");
+    assert.equal(journal.pendingKind("steer"), "handoff");
+    journal.markNative("steer");
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    journal.prepareReload();
+    assert.equal(journal.pendingKind("trigger"), "queued");
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    journal.reset();
+    Array.from(journal.restore(native.context, 1));
+    assert.equal(journal.pendingKind("trigger"), "queued");
+    assert.equal(journal.pendingKind("steer"), "handoff");
+    journal.reload();
+    assert.equal(journal.pendingKind("trigger"), "queued");
+    assert.equal(journal.pendingKind("steer"), "queue-owned");
+    journal.clearNative();
+    assert.equal(journal.pendingKind("steer"), "handoff");
+  },
+);
 
 nodeTest("Intercom replays one durable body per checkpoint and visible message", async (t) => {
   const sessionManager = SessionManager.inMemory();

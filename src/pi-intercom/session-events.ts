@@ -41,6 +41,7 @@ type Connection = Readonly<
   Pick<
     IntercomConnection,
     | "active"
+    | "cancelWakes"
     | "clearTimers"
     | "refreshGitContext"
     | "setWorkingOn"
@@ -52,7 +53,10 @@ type Connection = Readonly<
   >
 >;
 type Journal = Readonly<
-  Pick<InboundJournal, "clearNative" | "consume" | "hasQueued" | "reconcileConsumed" | "reset">
+  Pick<
+    InboundJournal,
+    "clearNative" | "consume" | "hasQueued" | "prepareReload" | "reconcileConsumed" | "reset"
+  >
 > & { readonly size?: number };
 type InboundDeliveryHandle = Readonly<
   Pick<
@@ -127,6 +131,7 @@ export class IntercomSessionEvents {
     const { connection, delivery, lifecycle, journal } = this.owners;
     this.gitMayHaveChanged = false;
     connection.clearTimers();
+    connection.cancelWakes();
     clearImmediate(this.pendingGitRefresh);
     this.pendingGitRefresh = undefined;
     delivery.clearTimer();
@@ -161,7 +166,10 @@ export class IntercomSessionEvents {
     this.pi.on("session_start", async (event, ctx) => {
       await this.start(event.reason, ctx, event);
     });
-    this.pi.on("session_shutdown", async () => {
+    this.pi.on("session_shutdown", async (event) => {
+      if (event.reason === "reload") {
+        this.owners.journal.prepareReload();
+      }
       await this.shutdown();
     });
     this.pi.on("session_info_changed", (_event, ctx) => {
@@ -217,10 +225,7 @@ export class IntercomSessionEvents {
         return;
       }
       if (journal.size !== 0) {
-        // Prefer ctx.hasPendingMessages() to avoid building BoundaryContextPreview when
-        // pending messages are already known; fall back to event.context.pendingMessages
-        // only when empty (official Pi tracks steer custom messages on the agent queue).
-        if (!ctx.hasPendingMessages() && event.context.pendingMessages.length === 0) {
+        if (event.context.pendingMessages.length === 0) {
           journal.clearNative();
         }
         if (journal.hasQueued) {

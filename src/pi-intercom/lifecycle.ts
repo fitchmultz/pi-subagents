@@ -22,6 +22,19 @@ export function isExplicitCompactionDetails(details: unknown): boolean {
   return isRecord(details) && details.posthorse === 1 && details.reason === "explicit";
 }
 
+/** Branch entries still retained in native context after the latest compaction. */
+export function retainedBranchEntries(branch: readonly SessionEntry[]): readonly SessionEntry[] {
+  const index = branch.findLastIndex((entry) => entry.type === "compaction");
+  if (index === -1) {
+    return branch;
+  }
+  const compaction = branch[index];
+  const firstKept = compaction?.type === "compaction" ? compaction.firstKeptEntryId : undefined;
+  const kept = firstKept === undefined ? -1 : branch.findIndex((entry) => entry.id === firstKept);
+  const start = kept === -1 ? index + 1 : kept;
+  return branch.slice(start).filter((entry) => entry.type !== "compaction");
+}
+
 function appendedExplicitResetIds(
   ctx: Pick<ExtensionContext, "sessionManager">,
   sinceIndex: number,
@@ -69,7 +82,7 @@ interface TransportState {
 /** Owns native context validity and occupancy, never journal or socket state. */
 export class IntercomLifecycle {
   private state: ContextState = { kind: "inactive", epoch: 0 };
-  private model = "unknown";
+  private modelId = "unknown";
   private transportPeer?: TransportState | undefined;
   private applicationGuard: string | undefined;
   private turnError: string | undefined;
@@ -97,6 +110,9 @@ export class IntercomLifecycle {
   }
   get lastTurnError(): string | undefined {
     return this.turnError;
+  }
+  get model(): string {
+    return this.modelId;
   }
   get workingOn(): string | undefined {
     return this.workingOnText;
@@ -240,7 +256,7 @@ export class IntercomLifecycle {
     this.workingOnAt = undefined;
     this.workingOnEntryCount = undefined;
     this.git = undefined;
-    this.model = ctx.model?.id ?? "unknown";
+    this.modelId = ctx.model?.id ?? "unknown";
     this.syncTurnError(ctx);
     // Reload may bind after agent_start. Adopt only that specific live run.
     this.run = ctx.signal ? { joined: ctx.signal } : "idle";
@@ -337,7 +353,7 @@ export class IntercomLifecycle {
     this.tools.delete(id);
   }
   selectModel(id: string): void {
-    this.model = id;
+    this.modelId = id;
   }
   markActivity(): void {
     this.activity = Date.now();
@@ -376,12 +392,23 @@ export class IntercomLifecycle {
     }
     const generation = this.state.epoch;
     const cwd = this.currentCwd(live);
-    const { context: git, headSnapshot } = await resolveGitHeadContext(
+    let { context: git, headSnapshot } = await resolveGitHeadContext(
       cwd,
       await readNativeGitHeadSnapshot(cwd),
     );
     if (this.live(live, generation)) {
-      this.updateGitContext(git);
+      const latestCwd = this.currentCwd(live);
+      if (latestCwd !== cwd) {
+        const refreshed = await resolveGitHeadContext(
+          latestCwd,
+          await readNativeGitHeadSnapshot(latestCwd),
+        );
+        git = refreshed.context;
+        headSnapshot = refreshed.headSnapshot;
+      }
+      if (this.live(live, generation) && this.currentCwd(live) === git.cwd) {
+        this.updateGitContext(git);
+      }
     }
     const registration = {
       ...this.identity(this.state.sessionId),
@@ -389,7 +416,7 @@ export class IntercomLifecycle {
       guardedDelivery: 1,
       applicationGuard: this.applicationGuard,
       ...git,
-      model: this.model,
+      model: this.modelId,
       ...(this.workingOnText !== undefined
         ? {
             workingOn: this.workingOnText,

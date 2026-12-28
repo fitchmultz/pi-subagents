@@ -1,6 +1,8 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
 import { test as nodeTest } from "node:test";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { retainedBranchEntries } from "../../src/pi-intercom/lifecycle.ts";
 import { applySiblingCue, siblingCue } from "../../src/pi-intercom/sibling-roster.ts";
 
 const full =
@@ -89,4 +91,22 @@ nodeTest("malformed history and deltas without an active baseline require a fres
     assert.equal(invalid, undefined);
     assert.equal(siblingCue(invalid, [reviewer]), initial);
   }
+});
+
+nodeTest("retainedBranchEntries follows the latest compaction first kept entry", () => {
+  const manager = SessionManager.inMemory();
+  manager.appendCustomMessageEntry("intercom-siblings", "old", false);
+  const kept = manager.appendCustomMessageEntry("intercom-siblings", "kept", false);
+  manager.appendCompaction("summary", kept, 10);
+  const after = manager.appendCustomMessageEntry("intercom-siblings", "after", false);
+  assert.deepEqual(
+    retainedBranchEntries(manager.getBranch()).map((entry) => entry.id),
+    [kept, after],
+  );
+  manager.appendCompaction("summary two", "missing-entry", 10);
+  const afterReset = manager.appendCustomMessageEntry("intercom-siblings", "after reset", false);
+  assert.deepEqual(
+    retainedBranchEntries(manager.getBranch()).map((entry) => entry.id),
+    [afterReset],
+  );
 });

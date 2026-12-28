@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { getPiAgentDir } from "./agent-dir.ts";
-import { isAddressName, isRecord, isUnknownArray } from "./validation.ts";
+import { isAddressName, isRecord, isUnknownArray, normalizeLabel } from "./validation.ts";
 import { errorMessage } from "../shared/unknown.ts";
 
 export interface IntercomConfig {
@@ -42,7 +42,7 @@ function configuredString(
     throw new Error(`"${key}" must be a string`);
   }
   if (key === "status") {
-    return value;
+    return normalizeLabel(value);
   }
   if (value.trim() === "") {
     throw new Error('"brokerCommand" must not be empty');
@@ -115,11 +115,14 @@ function configuredOtherDevices(
   // One list can be shared by every device: a device skips its own alias.
   return otherDevices.filter((alias) => alias !== self);
 }
-export function intercomConfigPath(): string {
-  return join(getPiAgentDir(), "intercom", "config.json");
+export function intercomConfigPath(agentDir: string = getPiAgentDir()): string {
+  return join(agentDir, "intercom", "config.json");
 }
-export function loadConfig(report: (message: string) => void = console.error): IntercomConfig {
-  const configPath = intercomConfigPath();
+export function loadConfig(
+  report: (message: string) => void = console.error,
+  agentDir: string = getPiAgentDir(),
+): IntercomConfig {
+  const configPath = intercomConfigPath(agentDir);
   if (!existsSync(configPath)) {
     return { ...defaults };
   }

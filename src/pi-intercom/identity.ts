@@ -1,4 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { normalizeLabel } from "./validation.ts";
 
 export const WORKER_STARTED_AT = Math.floor(performance.timeOrigin);
 
@@ -31,8 +32,8 @@ export function resolveIntercomPresenceName(
   sessionName: string | undefined,
   sessionId: string,
 ): string {
-  const name = sessionName?.trim();
-  if (name !== undefined && name !== "") {
+  const name = normalizeLabel(sessionName);
+  if (name !== undefined) {
     return name;
   }
   const normalized = sessionId.startsWith("session-")
@@ -44,5 +45,15 @@ export function buildPresenceIdentity(
   pi: ExtensionAPI,
   sessionId: string,
 ): { readonly name: string } {
-  return { name: resolveIntercomPresenceName(pi.getSessionName(), sessionId) };
+  const name = normalizeLabel(pi.getSessionName());
+  if (name !== undefined) {
+    return { name };
+  }
+  const normalized = sessionId.startsWith("session-")
+    ? sessionId.slice("session-".length)
+    : sessionId;
+  // UUIDv7 session IDs share their leading timestamp hex within a 65.5s window;
+  // derive unnamed mains from trailing random session-ID entropy instead.
+  const suffix = normalized.replace(/[^a-zA-Z0-9]/gu, "").slice(-8);
+  return { name: `pi-main-${suffix === "" ? "unknown" : suffix}` };
 }

@@ -2,10 +2,11 @@ import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-wor
 import { settleWithin } from "./async.ts";
 import { BROKER_CONNECT_TIMEOUT_MS } from "./broker/connection.ts";
 import type { IntercomConnection } from "./connection.ts";
-import type { IntercomLifecycle } from "./lifecycle.ts";
+import { retainedBranchEntries, type IntercomLifecycle } from "./lifecycle.ts";
 import { previewText } from "./message-format.ts";
 import { applySiblingCue, siblingCue, type SiblingRoster } from "./sibling-roster.ts";
 import { sessionBusyState } from "./ui/session-format.ts";
+import { getDeferredBranch } from "../shared/session-entries.ts";
 
 const TYPE = "intercom-siblings";
 
@@ -18,18 +19,14 @@ export function registerSiblings(
 
   function restore(branch: readonly SessionEntry[]): void {
     last = undefined;
-    const compacted = branch.findLastIndex((entry) => entry.type === "compaction");
-    for (let index = compacted + 1; index < branch.length; index++) {
-      const entry = branch[index];
-      if (entry?.type === "custom_message" && entry.customType === TYPE) {
+    for (const entry of retainedBranchEntries(branch)) {
+      if (entry.type === "custom_message" && entry.customType === TYPE) {
         last = applySiblingCue(last, entry.content);
       }
     }
   }
   lifecycle.registerLeadRestore(restore);
-  pi.on("session_compact", () => {
-    last = undefined;
-  });
+  pi.on("session_compact", (_event, ctx) => restore(getDeferredBranch(ctx.sessionManager)));
 
   async function snapshot(ctx: ExtensionContext) {
     const generation = lifecycle.generation;

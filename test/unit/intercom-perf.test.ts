@@ -863,6 +863,77 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
     },
   );
 
+  nodeIt(
+    "InboundDeliveryOwner.sendSteers stops before touching later entries when delivery mode changes",
+    async (t) => {
+      const cwd = makeTempDir(t, "steer-mode-");
+      let piRef: ExtensionAPI | undefined;
+      const native = await createNativeSessionFixture({
+        cwd,
+        agentDir: getPiAgentDir(),
+        configure: (pi) => {
+          piRef = pi;
+        },
+      });
+      t.after(() => native.dispose());
+      assert.ok(piRef);
+      const from = {
+        id: "peer",
+        name: "peer",
+        cwd: "/repo",
+        model: "fixture",
+        startedAt: 1,
+        lastSeen: 1,
+        lastIntercomActivity: 1,
+      };
+      const entries = ["first", "second"].map((id, index) => ({
+        from,
+        message: { id, timestamp: index + 1, content: { text: id } },
+        stage: "queued" as const,
+        receivedAt: index + 1,
+      }));
+      let mode: "steer" | "queue" = "steer";
+      const remembered: string[] = [];
+      const delivery = new InboundDeliveryOwner(
+        piRef,
+        {
+          generation: 1,
+          deliveryMode: () => mode,
+          live: () => native.context,
+        },
+        {
+          size: entries.length,
+          freshRuntime: () => undefined,
+          hasQueued: true,
+          markNative: () => undefined,
+          owns: () => true,
+          queued: () => entries,
+          reconcileConsumed: () => undefined,
+          reload: () => undefined,
+          remember: (entry) => {
+            remembered.push(entry.message.id);
+          },
+          reset: () => undefined,
+          restore: function* () {
+            // Empty generator.
+          },
+          unconsumed: () => [],
+        },
+        {
+          syncStatus: () => undefined,
+          reporter: new BackgroundReporter(() => null),
+        },
+      );
+      const send = t.mock.method(piRef, "sendMessage", () => {
+        mode = "queue";
+      });
+      await delivery.flush(1);
+      delivery.reset();
+      assert.equal(send.mock.callCount(), 1);
+      assert.deepEqual(remembered, ["first"]);
+    },
+  );
+
   nodeIt("turn_end skips event.context.pendingMessages when journal.size is 0", async (t) => {
     const cwd = makeTempDir(t, "turn-end-perf-");
     let pendingReads = 0;
@@ -897,6 +968,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
           },
           connection: {
             active: null,
+            cancelWakes: () => undefined,
             clearTimers: () => undefined,
             refreshGitContext: () => undefined,
             setWorkingOn: () => undefined,
@@ -917,6 +989,7 @@ nodeDescribe("Track 3 Intercom performance optimizations", () => {
           },
           journal: {
             size: 0,
+            prepareReload: () => undefined,
             clearNative: () => {
               clearNativeCalls += 1;
             },

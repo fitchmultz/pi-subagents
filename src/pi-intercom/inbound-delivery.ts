@@ -187,12 +187,10 @@ export class InboundDeliveryOwner {
         return;
       }
       this.phase.batch = { kind: "idle" };
-      if (
-        this.lifecycle.generation === generation &&
-        this.lifecycle.live() &&
-        this.journal.hasQueued
-      ) {
-        this.schedule(0);
+      if (this.lifecycle.generation === generation && this.lifecycle.live()) {
+        if (this.journal.hasQueued) {
+          this.schedule(0);
+        }
       }
       this.hooks.reporter.recover("inbound-cleanup");
     };
@@ -240,6 +238,10 @@ export class InboundDeliveryOwner {
       if (!this.live(generation)) {
         return;
       }
+      const ctx = this.lifecycle.live();
+      if (!ctx || this.lifecycle.deliveryMode(ctx) !== "steer") {
+        return;
+      }
       if (!this.journal.owns(entry)) {
         continue;
       }
@@ -254,25 +256,38 @@ export class InboundDeliveryOwner {
     if (this.journal.size === 0) {
       return;
     }
-    const entries = this.journal.queued();
     const ctx = this.lifecycle.live();
-    if (entries.length === 0 || !ctx || !this.live(generation)) {
+    if (!ctx || !this.live(generation)) {
       return;
     }
     const mode = this.lifecycle.deliveryMode(ctx);
+    const queued = this.journal.queued();
+    const handoffs = this.journal.unconsumed();
     if (mode === "queue") {
       // session_compact fires before the SDK clears busy, and later hooks may still be awaiting.
-      this.scheduleQueueFallback();
+      if (queued.length > 0 || handoffs.length > 0) {
+        this.scheduleQueueFallback();
+      }
       return;
     }
-    this.queueBackoffStep = 0;
     if (mode === "trigger") {
+      if (queued.length > 0) {
+        this.queueBackoffStep = 0;
+      }
+      const entries = queued.length > 0 ? [...handoffs, ...queued] : handoffs;
+      if (entries.length === 0) {
+        return;
+      }
       return this.runBatch(
         () => runCooperatively(this.sendTriggerLast(entries, generation)),
         generation,
       );
     }
-    return this.runBatch(() => runCooperatively(this.sendSteers(entries, generation)), generation);
+    if (queued.length === 0) {
+      return;
+    }
+    this.queueBackoffStep = 0;
+    return this.runBatch(() => runCooperatively(this.sendSteers(queued, generation)), generation);
   }
   private messageOptions(delivery: InboundDelivery): {
     readonly triggerTurn?: boolean;
@@ -331,8 +346,14 @@ export class InboundDeliveryOwner {
     if (this.journal.size === 0 || ctx.hasPendingMessages()) {
       return;
     }
+    const queued = this.journal.queued();
+    const unconsumed = this.journal.unconsumed();
+    const entries = queued.length > 0 ? [...unconsumed, ...queued] : unconsumed;
+    if (entries.length === 0) {
+      return;
+    }
     await this.runBatch(
-      () => runCooperatively(this.sendTriggerLast(this.journal.unconsumed(), generation)),
+      () => runCooperatively(this.sendTriggerLast(entries, generation)),
       generation,
     );
   }

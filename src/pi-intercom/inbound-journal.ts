@@ -146,6 +146,9 @@ export class InboundJournal {
   get(id: string): PendingInboundMessage | undefined {
     return this.active.get(id)?.entry;
   }
+  pendingKind(id: string): "queued" | "handoff" | "queue-owned" | undefined {
+    return this.active.get(id)?.kind;
+  }
   owns(entry: InboundMessageEntry): boolean {
     const id = entry.message.id;
     return "stage" in entry
@@ -180,6 +183,13 @@ export class InboundJournal {
     for (const [id, state] of this.active) {
       if (state.kind === "queue-owned") {
         this.active.set(id, { kind: "handoff", entry: state.entry });
+      }
+    }
+  }
+  prepareReload(): void {
+    for (const entry of this.entries()) {
+      if (entry.stage === "native" && this.pendingKind(entry.message.id) !== "queue-owned") {
+        this.setStage(entry, "queued");
       }
     }
   }

@@ -631,6 +631,7 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
           };
           const connection = {
             active: null,
+            cancelWakes: () => undefined,
             clearTimers: () => undefined,
             refreshGitContext: () => {
               gitRefreshes += 1;
@@ -646,6 +647,7 @@ assert.equal(await gate.hasProtectionBypassFlag("echo (("), true);
             clearNative: () => undefined,
             consume: () => undefined,
             hasQueued: false,
+            prepareReload: () => undefined,
             reconcileConsumed: () => undefined,
             reset: () => undefined,
           };

@@ -1,37 +1,6 @@
-/** JSON objects are untrusted at the broker and journal boundaries. */
-export function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
+import { errorMessage, isRecord, isUnknownArray } from "../shared/unknown.ts";
 
-export function isUnknownArray(value: unknown): value is readonly unknown[] {
-  return Array.isArray(value);
-}
-
-export function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message;
-  }
-  if (error === null) {
-    return "null";
-  }
-  switch (typeof error) {
-    case "string":
-      return error;
-    case "undefined":
-      return "undefined";
-    case "boolean":
-    case "number":
-    case "bigint":
-    case "symbol":
-      return String(error);
-    case "object":
-    case "function":
-      // Do not inspect arbitrary thrown objects: they can contain private state.
-      return Object.prototype.toString.call(error);
-    default:
-      return "Unknown error";
-  }
-}
+export { errorMessage, isRecord, isUnknownArray };
 
 export function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(errorMessage(error));
@@ -54,6 +23,15 @@ export type SafeLabel = string & { readonly [label]: true };
 
 export function safeLabel(value: unknown): value is SafeLabel {
   return typeof value === "string" && value.length > 0 && !UNSAFE_LABEL_CONTROLS.test(value);
+}
+
+/** Replace C0/C1 controls with spaces and trim into a protocol-safe single-line label. */
+export function normalizeLabel(value: unknown): string | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const normalized = value.replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ").trim();
+  return normalized === "" ? undefined : normalized;
 }
 
 /** Bare device alias or mailbox name, never a qualified address or SSH option. */

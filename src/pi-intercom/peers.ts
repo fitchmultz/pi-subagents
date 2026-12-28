@@ -4,17 +4,37 @@ import type { LayoutFrame } from "../agent/observe-layout.ts";
 import type { IntercomConfig } from "./config.ts";
 import type { IntercomConnection } from "./connection.ts";
 import { RemoteDevices } from "./devices.ts";
-import { sessionTargetFormatter } from "./session-targets.ts";
+import { sessionTargetFormatter, targetDisplayName } from "./session-targets.ts";
 import type { SessionInfo } from "./types.ts";
 import { errorMessage } from "./validation.ts";
 
-function peerRows(sessions: readonly SessionInfo[], self?: string | null): string[] {
+function peerLabel(
+  peer: SessionInfo,
+  sessions: readonly SessionInfo[],
+  target: ReturnType<typeof sessionTargetFormatter>,
+  device?: string,
+): string {
+  const at = device === undefined ? "" : `@${device}`;
+  if (peer.name === undefined || peer.name.trim() === "") {
+    return `${target(peer)}${at}`;
+  }
+  if (targetDisplayName(peer, sessions) === peer.name) {
+    return `${peer.name}${at}`;
+  }
+  return `${peer.name}${at} (${target(peer)}${at})`;
+}
+
+function peerRows(
+  sessions: readonly SessionInfo[],
+  self?: string | null,
+  device?: string,
+): string[] {
   const target = sessionTargetFormatter(sessions);
   return sessions
     .filter((peer) => peer.id !== self)
     .sort((a, b) => Number(Boolean(b.workingOn)) - Number(Boolean(a.workingOn)))
     .map((peer) => {
-      const name = peer.name ?? target(peer);
+      const name = peerLabel(peer, sessions, target, device);
       return [name, peer.status, peer.workingOn, peer.gitRepo].filter(Boolean).join(" · ");
     });
 }
@@ -24,8 +44,9 @@ export async function showPeers(
   ctx: ExtensionContext,
   config: IntercomConfig,
   connection: Pick<IntercomConnection, "ensure">,
+  configPath?: () => string,
 ): Promise<void> {
-  const devices = new RemoteDevices(config, false);
+  const devices = new RemoteDevices(config, false, configPath);
   const local = config.device ?? "Local";
   const names = [local, ...(config.device === undefined ? [] : config.otherDevices)];
   const sections = new Map(names.map((device) => [device, [`${device} · checking…`]]));
@@ -44,7 +65,7 @@ export async function showPeers(
     if (!listing || "failure" in listing) {
       throw new Error(listing?.failure ?? "No reply");
     }
-    return peerRows(listing.sessions);
+    return peerRows(listing.sessions, undefined, device);
   }
   async function load(update?: () => void): Promise<void> {
     await Promise.all(
