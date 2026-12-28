@@ -727,7 +727,12 @@ nodeTest(
 nodeTest(
   "a continuation racing settlement admits older kept messages first and newer messages last",
   async () => {
-    const h = memory();
+    const reviews: number[] = [];
+    const review = ({ runId }: { runId: number }) => {
+      reviews.push(runId);
+      return { prompt: "review" };
+    };
+    const h = memory({ review, reviewAfterTools: review });
     const run = await h.call("delegate", { task: "first" }, 1);
     const to = numberValue(run.conversationId);
     const send = (message: string, id: number) =>
@@ -755,21 +760,37 @@ nodeTest(
     assert.equal(prompt.onAbort, "withdraw");
     assert.equal(prompt.whenBusy, "followUp");
     assert.deepEqual(prompt.notify, { taskId: reporter, key: "settled" });
+    const hooks = h.hook("pi.generation");
+    const yieldReview = () => invoke(hooks?.onYield, { content: [] }, h.api(42, to), {});
+    const roundReview = () => invoke(hooks?.afterTools, 1, [], h.api(42, to), {});
+    assert.equal(await yieldReview(), undefined);
+    assert.equal(await roundReview(), undefined);
+    assert.deepEqual(reviews, []);
     assert.equal((await h.step(reporter)).status, "sleeping");
-    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after");
-    assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
-    assert.equal(h.admissions.length, 5);
-    await send("after flush", 6);
-    assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
-    await h.runs("continue", 4, { prompt: "correction" }, 7);
-    assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
+    assert.equal((await send("after flush", 6)).status, "queued");
+    assert.equal((await h.runs("continue", 4, { prompt: "correction" }, 7)).status, "queued");
+    assert.equal(h.admissions.length, 4);
     const primary = h.admissions.find((item) => item.draft.notify?.taskId === reporter);
     assert.ok(primary);
     h.doc(h.live, to).run = { inputs: [primary.id] };
+    assert.notEqual(await yieldReview(), undefined);
+    assert.notEqual(await roundReview(), undefined);
+    assert.deepEqual(reviews, [4, 4]);
     await h.runs("continue", 4, { prompt: "now active" }, 8);
     assert.equal(h.admissions.at(-1)?.draft.whenBusy, "steer");
-    await send("active send", 9);
-    assert.equal(h.admissions.at(-1)?.draft.whenBusy, "steer");
+    h.settle(primary.id, "answered");
+    await h.step(reporter);
+    const settled = await h.runs("inspect", 4);
+    const successor = await h.runs("inspect", numberValue(settled.successor));
+    const followup = numberValue(successor.reporterId);
+    await h.step(followup);
+    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after");
+    assert.deepEqual(h.admissions.at(-1)?.draft.notify, { taskId: followup, key: "settled" });
+    await h.step(followup);
+    assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after flush");
+    await h.step(followup);
+    assert.equal(h.admissions.at(-1)?.draft.content, "correction");
+    assert.equal(h.admissions.at(-1)?.draft.onAbort, "withdraw");
   },
 );
 

@@ -1,5 +1,5 @@
 import type { SubagentsCompositionPlan } from "./peer-contract.ts";
-import { assistantText, type Documents } from "./state.ts";
+import { assistantText, isPrimaryActive, type Documents } from "./state.ts";
 import type { Tasks } from "./tasks.ts";
 import { edits, mainOnly } from "./tools.ts";
 import type {
@@ -21,8 +21,12 @@ function failed(entry: Entry) {
 }
 // Generation hooks have a read-only API. The transcript is already the durable error
 // ledger, including across tool rounds, generation task replacements, and crashes.
-async function evidence(p: SubagentsDurablePrimitives, api: HookApi, context: DurableContext) {
-  const first = (await api.snapshot(p.LiveDoc, api.conversationId, context))?.run?.first;
+async function evidence(
+  p: SubagentsDurablePrimitives,
+  api: HookApi,
+  context: DurableContext,
+  first: number | undefined,
+) {
   const errors: number[] = [];
   if (first === undefined) {
     return errors;
@@ -65,21 +69,34 @@ export function hooks(
     },
   });
   const handlers: HookHandlers = {};
+  async function reviewTarget(api: HookApi, context: DurableContext) {
+    const child = (await api.snapshot(docs.member, api.conversationId, context))?.child;
+    if (child === undefined) {
+      return;
+    }
+    const group = await api.snapshot(docs.group, child.parentId, context);
+    const run = group?.runs[child.latestRunId];
+    const live = (await api.snapshot(p.LiveDoc, api.conversationId, context))?.run;
+    if (run?.status !== "running" || !isPrimaryActive(live, run.submissionId)) {
+      return;
+    }
+    return { runId: run.runId, parentId: child.parentId, first: live?.first };
+  }
   const { review, reviewAfterTools } = options;
   if (review !== undefined) {
     handlers.onYield = async (answer, api, context) => {
-      const child = (await api.snapshot(docs.member, api.conversationId, context))?.child;
+      const child = await reviewTarget(api, context);
       if (child === undefined) {
         return;
       }
-      const runId = child.latestRunId;
+      const { runId } = child;
       const result = await review(
         {
           stage: "yield",
           runId,
           conversationId: api.conversationId,
           answer: assistantText(answer),
-          toolErrors: await evidence(p, api, context),
+          toolErrors: await evidence(p, api, context, child.first),
         },
         context,
       );
@@ -101,11 +118,11 @@ export function hooks(
   }
   if (reviewAfterTools !== undefined) {
     handlers.afterTools = async (_assistant, results, api, context) => {
-      const child = (await api.snapshot(docs.member, api.conversationId, context))?.child;
+      const child = await reviewTarget(api, context);
       if (child === undefined) {
         return;
       }
-      const runId = child.latestRunId;
+      const { runId } = child;
       const toolErrors: number[] = [];
       for (const id of results) {
         const entry = await api.entry(p.ToolResultEntry, id, context);

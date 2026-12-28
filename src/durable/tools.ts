@@ -343,19 +343,18 @@ async function routeChild(
   args?: Control,
 ) {
   const queue = group.pendingMessages[run.runId];
-  const draining = args === undefined && run.status === "running" && (queue?.length ?? 0) > 0;
-  if (
-    !active(run) ||
-    (run.status === "running" &&
-      !draining &&
-      (await tx.doc(engine.p.LiveDoc, run.conversationId)).run === undefined)
-  ) {
+  const draining = args === undefined && (queue?.length ?? 0) > 0;
+  const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
+  if (!active(run) || (run.status === "running" && !draining && live === undefined)) {
     return restart(engine, tx, group, run, taskId, content, args);
+  }
+  if (run.status === "stopping") {
+    throw new Error("Run is stopping");
   }
   if (args !== undefined && changesSettings(args)) {
     throw new Error("Only settled runs can change settings");
   }
-  if (run.status === "pending" || draining) {
+  if (draining || !isPrimaryActive(live, run.submissionId)) {
     const message = { operationId: taskId, content, keep: args === undefined };
     if (queue === undefined) {
       group.pendingMessages[run.runId] = [message];
@@ -367,9 +366,6 @@ async function routeChild(
       runId: run.runId,
       status: "queued",
     });
-  }
-  if (run.status !== "running") {
-    throw new Error(`Run is ${run.status}`);
   }
   return;
 }
@@ -406,19 +402,17 @@ async function resume(
   if (routed !== undefined) {
     return routed;
   }
-  const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
-  const whenBusy = isPrimaryActive(live, run.submissionId) ? "steer" : "followUp";
   const submissionId = await child.admit(tx, {
     type: "input",
     content: args.prompt,
     requestId: `${NAME}:steer:${taskId}`,
-    whenBusy,
+    whenBusy: "steer",
     whenIdle: "reject",
   });
   return remember(group, taskId, {
     runId: run.runId,
     submissionId,
-    status: whenBusy === "steer" ? "steered" : "queued",
+    status: "steered",
   });
 }
 async function restart(
@@ -645,20 +639,17 @@ async function intercom(
           throw new Error("Send requires a recipient and message");
         }
         const content = `Intercom from ${api.conversationId}: ${args.message}`;
-        let whenBusy: "steer" | "followUp" = "steer";
         if (target.latestRunId !== undefined) {
           const run = requireRun(group, target.latestRunId);
           const routed = await routeChild(engine, tx, group, run, api.taskId, content);
           if (routed !== undefined) {
             return routed;
           }
-          const live = (await tx.doc(engine.p.LiveDoc, target.conversationId)).run;
-          whenBusy = isPrimaryActive(live, run.submissionId) ? "steer" : "followUp";
         }
         const submissionId = await recipient.admit(tx, {
           type: "input",
           content,
-          whenBusy,
+          whenBusy: "steer",
           onAbort: "keep",
           requestId: `${NAME}:send:${api.taskId}`,
           ...(target.latestRunId === undefined ? {} : { whenIdle: "reject" }),

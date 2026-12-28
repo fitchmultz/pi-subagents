@@ -272,17 +272,16 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
             queue === undefined ||
             message === undefined ||
             run.status === "stopping" ||
-            live === undefined
+            !isPrimaryActive(live, submissionId)
           ) {
-            // A stop or a fast answer can win between commits. Settlement transfers
-            // unsent work to a tracked successor rather than waking an idle child.
+            // A busy conversation may still be running an older input. Leave
+            // unsent work for settlement to transfer to a tracked successor.
             return waitForSettlement(submissionId);
           }
           await child.admit(tx, {
             type: "input",
             content: message.content,
-            // Do not steer an earlier backlog run ahead of the queued primary.
-            whenBusy: isPrimaryActive(live, submissionId) ? "steer" : "followUp",
+            whenBusy: "steer",
             whenIdle: "reject",
             onAbort: message.keep ? "keep" : "withdraw",
             requestId: `${NAME}:${message.keep ? "send" : "steer"}:${message.operationId}`,
