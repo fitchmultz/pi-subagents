@@ -49,7 +49,7 @@ export class PersistentPresence {
     return join(this.owner.stateDir, `presence-${fingerprint}.json`);
   }
 
-  private restore(identity: Identity): boolean {
+  private proof(identity: Identity): number | undefined {
     try {
       const value: unknown = JSON.parse(
         readBridgeFile(this.path(identity.fingerprint256), true, 8192).toString("utf8"),
@@ -57,20 +57,30 @@ export class PersistentPresence {
       if (
         isRecord(value) &&
         value.fingerprint === identity.fingerprint256 &&
-        value.name === identity.name &&
-        value.cwd === identity.cwd &&
         typeof value.expires === "number" &&
         Number.isFinite(value.expires) &&
         value.expires > Date.now()
       ) {
-        this.owner.restored(identity, value.expires);
-        this.register(identity, value.expires);
-        return true;
+        return value.expires;
       }
     } catch {
       // An absent/invalid saved registration never grants a certificate identity.
     }
-    return false;
+    return undefined;
+  }
+
+  private restore(identity: Identity): boolean {
+    const expires = this.proof(identity);
+    if (expires === undefined) {
+      return false;
+    }
+    try {
+      this.owner.restored(identity, expires);
+    } catch {
+      log("presence_restore", { name: identity.name, result: "storage_failed" });
+    }
+    this.register(identity, expires);
+    return true;
   }
 
   private matching(identity: Identity, expires: number): Registration | undefined {

@@ -171,23 +171,37 @@ async function reload(release: BridgeRelease, cwd: string | undefined): Promise<
   throw new Error(`Intercom bridge is not running ${release.script} after bootstrap.`);
 }
 
+function executable(path: string): boolean {
+  try {
+    fs.accessSync(path, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function staleNodePath(agent: Agent): boolean {
+  const [node] = agent.args;
+  return (
+    node !== undefined && node !== agent.release.script && node.includes("/") && !executable(node)
+  );
+}
+
 function nodeForAgent(agent: Agent): string {
   const [node] = agent.args;
-  if (node !== undefined && node !== agent.release.script) {
-    try {
-      fs.accessSync(node, fs.constants.X_OK);
-      return node;
-    } catch {
-      // launchd may resolve a bare command via PATH.
-    }
-  }
-  return process.execPath;
+  return node !== undefined && node !== agent.release.script && executable(node)
+    ? node
+    : process.execPath;
 }
 
 function replacementArgs(agent: Agent, script: string): string[] {
   const index = agent.args.indexOf(agent.release.script);
+  const staleNode = staleNodePath(agent);
   const { cwd } = agent;
   return agent.args.map((arg, i) => {
+    if (i === 0 && staleNode) {
+      return process.execPath;
+    }
     if (i === index) {
       return script;
     }
@@ -248,6 +262,9 @@ function pinProblem(agent: Agent, target: BrokerBuild): string | undefined {
   const { version, commit } = target;
   if (commit === undefined || release.version !== version || release.commit !== commit) {
     return "Intercom bridge pin does not match the installed build.";
+  }
+  if (staleNodePath(agent)) {
+    return "Intercom bridge Node executable path is not executable.";
   }
   try {
     const verified = verifyRelease(release.release_dir, { version, commit }, nodeForAgent(agent));
