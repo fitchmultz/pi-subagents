@@ -669,35 +669,31 @@ nodeTest("standby take times out and tears down a wedged warming runner", async 
 nodeTest("idle standby expires after the readiness budget without session events", async (t) => {
   const realFork = childProcess.fork;
   const spawned: ChildProcess[] = [];
-  const ready = Promise.withResolvers<undefined>();
+  const ready = new Set<ChildProcess>();
   const fork = t.mock.method(
     childProcess,
     "fork",
     (entry: string | URL, args: readonly string[], options: ForkOptions) => {
-      if (!args.includes("--standby")) {
-        return realFork(entry, args, options);
+      const child = realFork(entry, args, options);
+      if (args.includes("--standby")) {
+        spawned.push(child);
+        child.once("message", (message: unknown) => {
+          if (message === "ready") {
+            ready.add(child);
+          }
+        });
       }
-      const idle = childProcess.spawn(
-        process.execPath,
-        ["-e", 'process.send?.("ready"); setInterval(() => {}, 1000)'],
-        { detached: true, stdio: ["ignore", "ignore", "ignore", "pipe", "ipc"] },
-      );
-      spawned.push(idle);
-      idle.once("message", () => ready.resolve(undefined));
-      return idle;
+      return child;
     },
   );
   syncBuiltinESMExports();
-  t.mock.timers.enable({ apis: ["setTimeout"] });
   const runners = new RunnerStandby();
   try {
     runners.update(0, "idle", undefined);
     const idle = spawned[0];
     assert.ok(idle?.pid !== undefined);
-    await ready.promise;
+    await until(() => ready.has(idle), "idle standby ready");
     assert.equal(runners.active, true);
-    t.mock.timers.tick(10_000);
-    t.mock.timers.reset();
     await until(
       () => idle.exitCode !== null || idle.signalCode !== null,
       "idle standby process expired",
@@ -705,7 +701,6 @@ nodeTest("idle standby expires after the readiness budget without session events
     assert.ok(dead(idle.pid));
     assert.equal(runners.active, false);
   } finally {
-    t.mock.timers.reset();
     runners.close();
     for (const child of spawned) {
       if (child.exitCode === null && child.signalCode === null) {
