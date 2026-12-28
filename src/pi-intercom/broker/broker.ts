@@ -2,6 +2,7 @@ import net from "node:net";
 import { chmodSync, rmSync } from "node:fs";
 import { parseArgs } from "node:util";
 import { once } from "node:events";
+import { getPiAgentDir } from "../agent-dir.ts";
 import { brokerPackageBuild, parseBrokerBuild, shouldUpgrade } from "./version.ts";
 import { prepareHandoff, sendParked } from "./handoff.ts";
 import { join } from "node:path";
@@ -370,7 +371,12 @@ class IntercomBroker {
       return;
     }
     if (msg.type === "broker_status") {
-      writeMessage(socket, { type: "broker_status", pid: process.pid, ...this.build });
+      writeMessage(socket, {
+        type: "broker_status",
+        pid: process.pid,
+        ...this.build,
+        agentDir: getPiAgentDir(),
+      });
       socket.end();
       return;
     }

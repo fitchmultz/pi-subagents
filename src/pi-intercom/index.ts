@@ -81,6 +81,7 @@ function setupReporting(pi: ExtensionAPI) {
     lifecycle,
     reporter,
     child: lineage !== undefined,
+    agentDir: () => activeAgentDir,
     configPath: () => intercomConfigPath(activeAgentDir),
   };
 }
@@ -119,12 +120,13 @@ function registerParkingHooks(
 }
 
 export default function piIntercomExtension(pi: ExtensionAPI, compactCards?: CompactCards): void {
-  const { config, lifecycle, reporter, child, configPath } = setupReporting(pi);
+  const { config, lifecycle, reporter, child, agentDir, configPath } = setupReporting(pi);
   const journal = new InboundJournal(pi, lifecycle);
   const connection = new IntercomConnection(
     lifecycle,
     config,
     {
+      agentDir,
       gitMoved: () => publishWaitingLead?.(),
       receipt: (query) => journal.receipt(query),
       incoming: (ctx, from, message) => inbound.receive(ctx, from, message),

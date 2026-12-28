@@ -38,6 +38,7 @@ type Lifecycle = Pick<
   Pick<Readonly<IntercomLifecycle>, "setWorkingOn" | "snapshot" | "transport" | "updateGitContext">;
 
 interface ConnectionHooks {
+  readonly agentDir?: () => string;
   readonly gitMoved?: () => void;
   readonly receipt: (query: ReceiptQuery) => ReceiptResult;
   readonly incoming: (ctx: ExtensionContext, from: SessionInfo, message: Message) => Promise<void>;
@@ -549,13 +550,18 @@ export class IntercomConnection {
     }
     this.gitHeadCache = headSnapshot === null ? null : { cwd: registration.cwd, ...headSnapshot };
     const peerId = nativePeerId(sessionId);
-    const next = await connectOrSpawnBroker(this.config.brokerCommand, this.config.brokerArgs, {
-      create: () => this.createClient(IntercomClient),
-      connect: (client) => client.connect(registration, peerId),
-      discard: (client) => this.discardClient(client),
-      isCurrent: (client) => this.client === client,
-      warning: (message) => this.reportOlderBroker(message),
-    });
+    const next = await connectOrSpawnBroker(
+      this.config.brokerCommand,
+      this.config.brokerArgs,
+      {
+        create: () => this.createClient(IntercomClient),
+        connect: (client) => client.connect(registration, peerId),
+        discard: (client) => this.discardClient(client),
+        isCurrent: (client) => this.client === client,
+        warning: (message) => this.reportOlderBroker(message),
+      },
+      this.hooks.agentDir?.(),
+    );
     try {
       if (!this.lifecycle.live(ctx, generation)) {
         await this.discardClient(next);

@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { setTimeout as delay } from "node:timers/promises";
 import { test as nodeTest, type TestContext } from "node:test";
 import { isChildProcessZombie } from "../../src/shared/post-exit-stdio-guard.ts";
@@ -577,15 +578,23 @@ for (const failure of [
     assert.equal(Number.parseInt(readFileSync(marker, "utf8"), 10), old.pid);
     if (failure.startsWith("incumbent death")) {
       const contended = `${marker}.contended`;
+      const statusObserved = `import fs from 'node:fs'; import {Socket} from 'node:net';
+        const write = Socket.prototype.write;
+        Socket.prototype.write = function(frame, ...args) {
+          if (Buffer.isBuffer(frame) && frame.subarray(4).toString() === '{"type":"broker_status"}') {
+            fs.writeFileSync(${JSON.stringify(contended)}, '');
+          }
+          return write.call(this, frame, ...args);
+        };`;
       const cli = runNode(process.execPath, [entry, "--upgrade"], {
         env: {
           ...process.env,
-          NODE_OPTIONS: preloadFlags(observeContendedClaim(contended)).join("="),
+          NODE_OPTIONS: preloadFlags(statusObserved).join("="),
         },
       });
       await waitFor(
         () => existsSync(contended),
-        "concurrent --upgrade saw an uncommitted listener and waited",
+        "concurrent --upgrade observed the uncommitted listener before waiting",
       );
       const exited = once(old, "exit");
       old.kill("SIGKILL");
@@ -812,18 +821,37 @@ nodeTest(
     const preload = `import {writeFileSync} from "node:fs";
     writeFileSync(${JSON.stringify(path.join(dir, "candidate-"))} + process.pid, JSON.stringify(process.execArgv));
     process.on("exit", code => { if (code !== 0) writeFileSync(${JSON.stringify(path.join(dir, "lost-claim"))}, ""); });`;
-    const upgrading = spawnBrokerIfNeeded(process.execPath, [
-      flag,
-      "--import",
-      `data:text/javascript,${encodeURIComponent(preload)}`,
-    ]);
-    await waitFor(
-      () => existsSync(path.join(dir, "lost-claim")),
-      "newest candidate lost the intermediate owner's spawn claim",
+    const observed = path.join(dir, "newest-observed-claim");
+    const claimObserved = `import fs from 'node:fs'; import {syncBuiltinESMExports} from 'node:module';
+      const open = fs.openSync; fs.openSync = (...args) => {
+        if (String(args[0]).endsWith('/broker.spawn.lock')) fs.writeFileSync(${JSON.stringify(observed)}, '');
+        return open(...args);
+      }; syncBuiltinESMExports();`;
+    const upgrading = runNode(
+      process.execPath,
+      [
+        "--input-type=module",
+        "-e",
+        `import { spawnBrokerIfNeeded } from ${JSON.stringify(pathToFileURL(path.resolve("src/pi-intercom/broker/spawn.ts")).href)};
+        await spawnBrokerIfNeeded(process.execPath, ${JSON.stringify([flag, ...preloadFlags(preload)])});`,
+      ],
+      {
+        env: {
+          ...process.env,
+          NODE_OPTIONS: preloadFlags(claimObserved).join("="),
+        },
+        timeout: 12_000,
+      },
     );
+    await waitFor(
+      () => existsSync(observed),
+      "newest upgrade observed the intermediate owner's spawn claim",
+    );
+    assert.equal(existsSync(path.join(dir, "lost-claim")), false);
     intermediate.resume();
     await upgrading;
     assert.deepEqual(await intermediate.exited, [0, null]);
+    assert.equal(existsSync(path.join(dir, "lost-claim")), false);
     const pid = Number.parseInt(readFileSync(pidPath(), "utf8"), 10);
     stopReplacement(t, pid);
     assert.ok(
