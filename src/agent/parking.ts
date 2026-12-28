@@ -245,6 +245,8 @@ export class Parking {
   private restore: RestorePhase = { kind: "unopened" };
   private since: number | undefined;
   private leaf?: string | null;
+  private messageCount: number | undefined;
+  private messageTail: AgentSession["messages"][number] | undefined;
   private shell?: string | undefined;
   private finalIdle = false;
   private marked = false;
@@ -342,8 +344,13 @@ export class Parking {
     const now = performance.now();
     const leaf = session.sessionManager.getLeafId();
     if (leaf !== this.leaf) {
-      this.leaf = leaf;
+      const messagesChanged = this.observeLeaf(session, leaf);
       this.since = undefined;
+      if (messagesChanged) {
+        this.finalIdle = false;
+        this.marked = false;
+        this.yielded = false;
+      }
     }
     if (busy || !session.isIdle) {
       this.since = undefined;
@@ -382,6 +389,21 @@ export class Parking {
       return false;
     }
     return true;
+  }
+  /**
+   * Observe a new leaf with the live message tail. A pure journal entry keeps the same
+   * messages, so only genuine message activity invalidates a final-idle claim.
+   */
+  private observeLeaf(session: AgentSession, leaf: string | null): boolean {
+    const messages = session.messages;
+    const tail = messages.at(-1);
+    const changed =
+      this.messageCount !== undefined &&
+      (this.messageCount !== messages.length || this.messageTail !== tail);
+    this.leaf = leaf;
+    this.messageCount = messages.length;
+    this.messageTail = tail;
+    return changed;
   }
   /** A sibling finishing later becomes the one warm child; this idle actor parks normally. */
   private displaced(session: AgentSession): boolean {
@@ -443,8 +465,14 @@ export class Parking {
     } finally {
       if (outcome !== "committed") {
         await rollbackParking(outcome === "resident" ? marker : undefined, hold, pi, errors);
-        // Save participants may have appended entries; do not treat that as a new idle claim.
-        this.leaf = session.sessionManager.getLeafId();
+        // Save participants may have appended entries; only message activity is a new idle claim.
+        const leaf = session.sessionManager.getLeafId();
+        if (leaf !== this.leaf && this.observeLeaf(session, leaf)) {
+          this.since = undefined;
+          this.finalIdle = false;
+          this.marked = false;
+          this.yielded = false;
+        }
       }
     }
   }
