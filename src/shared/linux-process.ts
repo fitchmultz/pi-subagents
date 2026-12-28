@@ -88,8 +88,11 @@ export function readLinuxProcess(
 }
 
 /** True only when a live Linux PID provably names a different process than the identity. */
-export function isLinuxProcessReplaced(pid: number, identity: string): boolean {
-  const current = readLinuxProcess(pid);
+export function isLinuxProcessReplaced(
+  pid: number,
+  identity: string,
+  current = readLinuxProcess(pid),
+): boolean {
   if (!current) {
     return false;
   }

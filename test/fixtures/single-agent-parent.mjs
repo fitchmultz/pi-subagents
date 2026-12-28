@@ -6108,6 +6108,17 @@ try {
     );
     assert.equal(fs.existsSync(path.join(runDir(id), "stop-acknowledged.json")), true);
     const child = requestFor("HOLD:foreground");
+    const actor = readActorIdentity(runDir(id));
+    assert.equal(actor.pid, child.pid, "the held child belongs to the disposed actor");
+    const exit = readValidated(
+      ExitOutcomeSchema,
+      path.join(runDir(id), `exit-${actor.token}.json`),
+    );
+    assert.deepEqual(
+      [exit.code, exit.signal],
+      [0, null],
+      "parent shutdown joins the actor's native exit receipt",
+    );
     assert.throws(
       () => process.kill(child.pid, 0),
       { code: "ESRCH" },

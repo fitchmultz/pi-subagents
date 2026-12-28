@@ -19,12 +19,12 @@ nodeTest("Darwin never signals a PID whose repeated local birth masks a replacem
   t.mock.method(
     childProcess,
     "execFileSync",
-    (_command: string, _args: string[], options: { env: NodeJS.ProcessEnv }) => {
+    (_command: string, args: string[], options: { env: NodeJS.ProcessEnv }) => {
       const birth = options.env.TZ === "UTC0" ? utc : local;
       if (birth === undefined) {
         throw new Error("ps failed");
       }
-      return birth;
+      return args.includes("state=") ? `S ${birth}` : birth;
     },
   );
   const kill = t.mock.method(process, "kill", () => true);

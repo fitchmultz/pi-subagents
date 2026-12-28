@@ -5,9 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import {
   darwinBirthAtPublication,
   isChildProcessReplaced,
-  isChildProcessZombie,
   isShellBirth,
-  observeProcessReplacements,
+  observeProcessExits,
   readChildProcessIdentity,
   readChildProcessStatus,
   readProcessClock,
@@ -95,15 +94,26 @@ function probe(identity: ClaimedProcess): boolean | undefined {
 function hasExitReceipt(identity: ActorIdentity): boolean {
   return exitReceipt(identity.directory, identity) !== undefined;
 }
+function localActorPresence(identity: ClaimedProcess | ActorIdentity): boolean | undefined {
+  if (!("directory" in identity)) {
+    return undefined;
+  }
+  return hasExitReceipt(identity) ? false : localActorAlive(identity);
+}
 function presence(identity: ClaimedProcess | ActorIdentity): "live" | "exited" | "uncertain" {
-  if (isChildProcessZombie(identity.pid) || ("directory" in identity && hasExitReceipt(identity))) {
+  const local = localActorPresence(identity);
+  if (local !== undefined) {
+    return local ? "live" : "exited";
+  }
+  const status = readChildProcessStatus(identity.pid);
+  if (status?.zombie === true) {
     return "exited";
   }
   const probed = probe(identity);
   if (probed !== undefined) {
     return probed ? "uncertain" : "exited";
   }
-  if (readChildProcessIdentity(identity.pid) === identity.identity) {
+  if (status?.identity === identity.identity) {
     return "live";
   }
   return replaced(identity) ? "exited" : "uncertain";
@@ -118,21 +128,20 @@ export async function observeAlive(
 ): Promise<boolean[]> {
   const pending: { index: number; claim: ClaimedProcess }[] = [];
   const verdicts = identities.map((claim, index) => {
-    if (
-      (process.platform === "linux" && readChildProcessStatus(claim.pid)?.zombie === true) ||
-      ("directory" in claim && hasExitReceipt(claim))
-    ) {
+    const local = localActorPresence(claim);
+    if (local !== undefined) {
+      return local;
+    }
+    const live = probe(claim);
+    if (live === false) {
       return false;
     }
-    const live = ("directory" in claim ? localActorAlive(claim) : undefined) ?? probe(claim);
-    if (live === undefined) {
-      pending.push({ index, claim });
-    }
+    pending.push({ index, claim });
     return live ?? true;
   });
-  const replacements = await observeProcessReplacements(pending.map(({ claim }) => claim));
+  const exits = await observeProcessExits(pending.map(({ claim }) => claim));
   pending.forEach(({ index }, i) => {
-    verdicts[index] = replacements[i] !== true;
+    verdicts[index] = exits[i] !== true;
   });
   return verdicts;
 }
@@ -433,17 +442,17 @@ function verifyDarwinBirth(identity: OwnedProcess, actual: string | undefined): 
   throw new Error("Cannot verify actor process identity; no signal sent.");
 }
 export function verifyProcess(identity: OwnedProcess | ActorIdentity): boolean {
-  if (
-    isChildProcessZombie(identity.pid) ||
-    ("directory" in identity && hasExitReceipt(identity)) ||
-    !verifyLiveness(identity)
-  ) {
+  if ("directory" in identity && hasExitReceipt(identity)) {
+    return false;
+  }
+  const status = readChildProcessStatus(identity.pid);
+  if (status?.zombie === true || !verifyLiveness(identity)) {
     return false;
   }
   if (identity.identity === "unverified") {
     throw new Error("Cannot verify actor process identity; no signal sent.");
   }
-  const actual = readChildProcessIdentity(identity.pid);
+  const actual = status?.identity;
   if (process.platform === "darwin") {
     return verifyDarwinBirth(identity, actual);
   }
