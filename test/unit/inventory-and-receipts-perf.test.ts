@@ -1803,10 +1803,13 @@ nodeTest("expiry scan rechecks a missed late-note file once before retiring its 
   // The recovery probe wakes after expiry and triggers the expiry scan.
   t.mock.timers.setTime(startNow + LATE_OVERSEER_NOTE_WINDOW_MS + 1);
   const stats = t.mock.method(fs, "statSync");
+  const opens = t.mock.method(fs, "openSync");
   syncBuiltinESMExports();
   try {
     const statsNotes = () =>
       stats.mock.calls.filter((call) => String(call.arguments[0]) === notesPath).length;
+    const opensNotes = () =>
+      opens.mock.calls.filter((call) => String(call.arguments[0]) === notesPath).length;
     const expiry = watches.scan(receipts, base, owner);
     assert.ok(expiry.notices.some((notice) => notice.id === "note:note-just-before-expiry"));
     assert.equal(expiry.watchPaths.has(notesPath), false);
@@ -1816,17 +1819,33 @@ nodeTest("expiry scan rechecks a missed late-note file once before retiring its 
       2,
       "the expiry watcher recheck and the race-safe read guard each check the file once",
     );
+    assert.equal(opensNotes(), 1);
     seenNotes.add("note-just-before-expiry");
     stats.mock.resetCalls();
+    opens.mock.resetCalls();
     const later = watches.scan(receipts, base, owner);
     assert.equal(later.notices.length, 0);
-    assert.equal(statsNotes(), 1, "the pending confirmation reads the notes file once");
+    assert.equal(opensNotes(), 1, "the pending confirmation reads the notes file once");
     stats.mock.resetCalls();
+    opens.mock.resetCalls();
     const stable = watches.scan(receipts, base, owner);
     assert.equal(stable.notices.length, 0);
-    assert.equal(statsNotes(), 0, "the retired watch and confirmed notes are not rechecked");
+    assert.equal(opensNotes(), 0, "confirmed aged notes are not re-read on subsequent scans");
+    assert.equal(statsNotes(), 1, "an existing aged notes file only checks presence");
+    fs.rmSync(notesPath);
+    stats.mock.resetCalls();
+    opens.mock.resetCalls();
+    const removed = watches.scan(receipts, base, owner);
+    assert.equal(removed.outcome.kind, "complete");
+    assert.equal(removed.outcome.liveNotes.has("note-just-before-expiry"), false);
+    assert.equal(opensNotes(), 0);
+    stats.mock.resetCalls();
+    const afterRemoval = watches.scan(receipts, base, owner);
+    assert.equal(afterRemoval.notices.length, 0);
+    assert.equal(statsNotes(), 0, "after notes are removed the aged run needs no stats");
   } finally {
     stats.mock.restore();
+    opens.mock.restore();
     syncBuiltinESMExports();
   }
 });

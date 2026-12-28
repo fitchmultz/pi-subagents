@@ -68,44 +68,64 @@ nodeTest(
   },
 );
 
-nodeTest("inspection preserves the full intended diff command beyond the evidence cap", (t) => {
-  const base = tempBase(t);
-  const id = "paused-run";
-  const launch = savedLaunch(base, id);
-  const dir = runDirectory(base, id);
-  write(path.join(dir, "actor.lock", "process.json"), { ...ownIdentity(), token: id });
-  const command = `git -c core.quotePath=false diff --no-ext-diff --no-color ${Array.from(
-    { length: 12 },
-    (_, index) => `':(top,literal)src/very/long/path/component-${index}/file-${index}.ts'`,
-  ).join(" ")}`;
-  assert.ok(command.length > 512);
-  write(path.join(dir, "escalation.json"), {
-    id: "esc-diff",
-    runId: id,
-    owner: "parent",
-    at: 1000,
-    pauseNumber: 1,
-    kind: "final_diff",
-    summary: "Review the full change",
-    findings: Array.from({ length: 12 }, (_, index) => ({
-      kind: "bug",
-      file: `src/file-${index}.ts`,
-      excerpt: `excerpt ${index}`,
-      why: `finding ${index}`,
-      blocking: true,
-    })),
-    changedFiles: ["src/file-0.ts"],
-    diffExcerpt: "",
-    diffDigest: "digest",
-    since: "launch",
-    intendedDiffCommand: command,
-  });
-  const reply = renderInspection(base, launch);
-  const text = reply.content[0]?.text ?? "";
-  assert.match(text, /… \+6 more evidence lines/u);
-  assert.ok(
-    text.includes(`Full intended change for these findings: ${command}`),
-    "the full intended diff command stays verbatim beyond the evidence cap",
-  );
-  assert.doesNotMatch(text, /7 more|5 more/u);
-});
+nodeTest(
+  "inspection preserves all Overseer findings, changed files, and intended diff command within the header budget",
+  (t) => {
+    const base = tempBase(t);
+    const id = "paused-run";
+    const launch = savedLaunch(base, id);
+    const dir = runDirectory(base, id);
+    write(path.join(dir, "actor.lock", "process.json"), { ...ownIdentity(), token: id });
+    const changedFiles = Array.from(
+      { length: 15 },
+      (_, index) =>
+        `src/very/long/directory/name/for/changed/file/path/segment-${index}/nested/subdir/more-segments-past-160-chars/${"deep/".repeat(12)}file-${index}.ts`,
+    );
+    assert.ok((changedFiles[0]?.length ?? 0) > 160);
+    const longWhy = `finding detail ${"x".repeat(540)}`;
+    assert.ok(longWhy.length > 512);
+    const command = `git -c core.quotePath=false diff --no-ext-diff --no-color ${Array.from(
+      { length: 12 },
+      (_, index) => `':(top,literal)src/very/long/path/component-${index}/file-${index}.ts'`,
+    ).join(" ")}`;
+    assert.ok(command.length > 512);
+    write(path.join(dir, "escalation.json"), {
+      id: "esc-diff",
+      runId: id,
+      owner: "parent",
+      at: 1000,
+      pauseNumber: 1,
+      kind: "final_diff",
+      summary: "Review the full change",
+      findings: Array.from({ length: 12 }, (_, index) => ({
+        kind: "bug",
+        file: `src/file-${index}.ts`,
+        excerpt: `excerpt ${index}`,
+        why: index === 0 ? longWhy : `finding ${index}`,
+        blocking: true,
+      })),
+      changedFiles,
+      diffExcerpt: "",
+      diffDigest: "digest",
+      since: "launch",
+      intendedDiffCommand: command,
+    });
+    const reply = renderInspection(base, launch);
+    const text = reply.content[0]?.text ?? "";
+    assert.doesNotMatch(text, /more evidence lines|\(\+\d+ more\)/u);
+    assert.ok(text.includes(longWhy), "evidence lines past 512 characters stay verbatim");
+    for (let index = 0; index < 12; index += 1) {
+      assert.ok(
+        text.includes(`src/file-${index}.ts: "excerpt ${index}"`),
+        `finding ${index} must be preserved within the 16 KiB header budget`,
+      );
+    }
+    assert.ok(
+      text.includes(`Full intended change for these findings: ${command}`),
+      "the full intended diff command stays verbatim",
+    );
+    for (const file of changedFiles) {
+      assert.ok(text.includes(file), `changed file ${file} must stay verbatim`);
+    }
+  },
+);

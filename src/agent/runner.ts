@@ -2,7 +2,12 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import type { ValidatedTarget } from "./preflight.ts";
-import type { AgentSession, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type {
+  AgentSession,
+  ExtensionAPI,
+  ExtensionContext,
+  PromptOptions,
+} from "@earendil-works/pi-coding-agent";
 import { getDeferredEntries } from "../shared/session-entries.ts";
 import { resolveIntercomPresenceName } from "../pi-intercom/identity.ts";
 import {
@@ -37,9 +42,47 @@ import { OverseerSentinel } from "./overseer-sentinel.ts";
 import { admitInlineSteer, queueCorrections } from "./overseer-pause.ts";
 import { captureResult, saveResult, saveTerminalResult } from "./runner-result.ts";
 
+type PromptDispositionResult =
+  | { readonly kind: "started" | "handled" }
+  | { readonly kind: "rejected"; readonly fromHost?: boolean; readonly error?: unknown };
+interface DeferredPromptOptions extends PromptOptions {
+  readonly preflightRejected?: (error?: unknown) => void;
+}
+
+function isAlreadyProcessing(failure: unknown): boolean {
+  return errorText(failure).startsWith("Agent is already processing.");
+}
+
+function assertRetryableRejection(
+  outcome: Extract<PromptDispositionResult, { readonly kind: "rejected" }>,
+  deferredRetryable: boolean,
+): "retry" {
+  if (outcome.error !== undefined) {
+    if (!isAlreadyProcessing(outcome.error)) {
+      throw outcome.error instanceof Error ? outcome.error : new Error(errorText(outcome.error));
+    }
+    return "retry";
+  }
+  if (outcome.fromHost === true || deferredRetryable) {
+    return "retry";
+  }
+  throw new Error("Pi did not report a prompt disposition.");
+}
+
 function isSettling(session: AgentSession): boolean {
   const value: unknown = Reflect.get(session, "isSettling");
-  return value === true;
+  if (typeof value === "boolean") {
+    return value;
+  }
+  if (Reflect.get(session, "_isEmittingAgentSettled") === true) {
+    return true;
+  }
+  const deferred: unknown = Reflect.get(session, "_deferredSettledActions");
+  if (Array.isArray(deferred) && deferred.length > 0) {
+    return true;
+  }
+  const preflight: unknown = Reflect.get(session, "_promptPreflightCount");
+  return typeof preflight === "number" && preflight > 0;
 }
 
 function observeNativeTurn(session: AgentSession, onSettled: () => void, refreshUsage: () => void) {
@@ -291,16 +334,62 @@ class Actor {
     }
   }
   private async awaitDisposition(
-    admitted: Promise<"started" | "handled">,
-  ): Promise<"started" | "handled"> {
+    session: AgentSession,
+    nativeTurn: ReturnType<typeof observeNativeTurn>,
+    admitted: Promise<PromptDispositionResult>,
+  ): Promise<PromptDispositionResult> {
     const signal = this.stoppingController.signal;
     signal.throwIfAborted();
     const aborted = Promise.withResolvers<never>();
     const onAbort = () => aborted.reject(signal.reason);
     signal.addEventListener("abort", onAbort, { once: true });
+    const fallback = new AbortController();
+    const waitSignal = AbortSignal.any([signal, fallback.signal]);
+    const sleep = (ms: number): Promise<void> =>
+      delay(ms, undefined, { ref: false, signal: waitSignal }).catch(() => undefined);
+    const raceWait = async (pending: Promise<unknown>): Promise<void> => {
+      if (waitSignal.aborted) {
+        return;
+      }
+      const done = Promise.withResolvers<undefined>();
+      const onDone = () => done.resolve(undefined);
+      waitSignal.addEventListener("abort", onDone, { once: true });
+      try {
+        await Promise.race([pending.catch(() => undefined), done.promise]);
+      } finally {
+        waitSignal.removeEventListener("abort", onDone);
+      }
+    };
+    const isAborted = (): boolean => waitSignal.aborted;
+    const isIdleAndSettled = (): boolean =>
+      nativeTurn.waiting() === undefined && session.isIdle && !isSettling(session);
+    const settleFallback = (async (): Promise<PromptDispositionResult> => {
+      await sleep(0);
+      while (!isAborted()) {
+        const wake = nativeTurn.waiting();
+        if (wake !== undefined) {
+          await raceWait(wake);
+          continue;
+        }
+        if (!session.isIdle) {
+          await raceWait(session.waitForIdle());
+          continue;
+        }
+        if (isSettling(session)) {
+          await sleep(10);
+          continue;
+        }
+        await sleep(0);
+        if (!isAborted() && isIdleAndSettled()) {
+          return { kind: "rejected" };
+        }
+      }
+      return { kind: "rejected" };
+    })();
     try {
-      return await Promise.race([admitted, aborted.promise]);
+      return await Promise.race([admitted, settleFallback, aborted.promise]);
     } finally {
+      fallback.abort();
       signal.removeEventListener("abort", onAbort);
     }
   }
@@ -320,6 +409,71 @@ class Actor {
       }
       await session.waitForIdle();
     }
+  }
+  private async promptOnce(
+    session: AgentSession,
+    launch: Launch,
+    nativeTurn: ReturnType<typeof observeNativeTurn>,
+    settlements: number,
+    onStarted: () => void,
+  ): Promise<"started" | "handled" | "retry"> {
+    let disposition: PromptDispositionResult | undefined;
+    const admission = { started: false };
+    const admitted = Promise.withResolvers<PromptDispositionResult>();
+    const resolveDisposition = (result: PromptDispositionResult) => {
+      if (disposition === undefined) {
+        disposition = result;
+        admitted.resolve(result);
+      }
+    };
+    const promptOptions: DeferredPromptOptions = {
+      expandPromptTemplates: false,
+      preflightResult: (result) => {
+        if (result !== "started" && result !== "handled") {
+          return;
+        }
+        if (result === "started" && !admission.started) {
+          admission.started = true;
+          onStarted();
+        }
+        resolveDisposition({ kind: result });
+      },
+      preflightRejected: (error) => {
+        resolveDisposition({ kind: "rejected", fromHost: true, error });
+      },
+    };
+    try {
+      assertLaunchModel(launch, session.model);
+      if (launch.persistent === true) {
+        assertDeadlineRenewable(session);
+      }
+      await session.prompt(launch.prompt, promptOptions);
+    } catch (failure) {
+      // Pi can still lose the idle slot during async input/auth preflight. This refusal
+      // is emitted before any delegated message is admitted.
+      if (admission.started || !isAlreadyProcessing(failure)) {
+        throw failure;
+      }
+      return "retry";
+    }
+    const deferred = disposition === undefined;
+    const settlingAtReturn = isSettling(session);
+    const outcome: PromptDispositionResult =
+      disposition === undefined
+        ? // Pi can defer a prompt while settlement hooks still run; keep tracking alive until
+          // the explicit disposition arrives, then join any turn it started.
+          await this.awaitDisposition(session, nativeTurn, admitted.promise)
+        : disposition;
+    if (outcome.kind === "rejected") {
+      return assertRetryableRejection(
+        outcome,
+        settlingAtReturn || settlements !== nativeTurn.settlements || !session.isIdle,
+      );
+    }
+    if (deferred && outcome.kind === "started") {
+      await this.awaitTurn(session, nativeTurn);
+    }
+    return outcome.kind;
   }
   private async submitPrompt(
     { session, context }: LiveActor,
@@ -350,47 +504,10 @@ class Actor {
       if (settlements !== nativeTurn.settlements) {
         continue;
       }
-      let disposition: "started" | "handled" | undefined;
-      const admission = { started: false };
-      const admitted = Promise.withResolvers<"started" | "handled">();
-      try {
-        assertLaunchModel(launch, session.model);
-        if (launch.persistent === true) {
-          assertDeadlineRenewable(session);
-        }
-        await session.prompt(launch.prompt, {
-          expandPromptTemplates: false,
-          preflightResult: (result) => {
-            if (result !== "started" && result !== "handled") {
-              return;
-            }
-            if (result === "started" && !admission.started) {
-              admission.started = true;
-              onStarted();
-            }
-            if (disposition === undefined) {
-              disposition = result;
-              admitted.resolve(result);
-            }
-          },
-        });
-      } catch (failure) {
-        // Pi can still lose the idle slot during async input/auth preflight. This refusal
-        // is emitted before any delegated message is admitted.
-        if (admission.started || !errorText(failure).startsWith("Agent is already processing.")) {
-          throw failure;
-        }
-        continue;
+      const outcome = await this.promptOnce(session, launch, nativeTurn, settlements, onStarted);
+      if (outcome !== "retry") {
+        return outcome;
       }
-      if (disposition === undefined) {
-        // Pi can defer a prompt while settlement hooks still run; keep tracking alive until
-        // the explicit disposition arrives, then join any turn it started.
-        disposition = await this.awaitDisposition(admitted.promise);
-        if (disposition === "started") {
-          await this.awaitTurn(session, nativeTurn);
-        }
-      }
-      return disposition;
     }
   }
   private async executeRun(launch: Launch, actor: LiveActor): Promise<void> {

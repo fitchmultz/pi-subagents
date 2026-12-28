@@ -330,13 +330,18 @@ export function cachedResult(
     const watching = shouldCheckLateNotes(prior, scan.now);
     const dirty = scan.dirtyRunIds === undefined || scan.dirtyRunIds.has(id);
     const hasNotes =
-      watching || prior.lateWatched || dirty
+      watching || prior.lateWatched || prior.hasNotes || dirty
         ? fileStamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined
         : prior.hasNotes;
     const updated =
       hasNotes === prior.hasNotes && watching === prior.lateWatched
         ? prior
-        : { ...prior, hasNotes, lateWatched: watching };
+        : {
+            ...prior,
+            hasNotes,
+            lateWatched: watching,
+            ...(hasNotes ? {} : { noteIds: undefined, notesPending: undefined }),
+          };
     scan.settled.set(id, updated);
     return completedFrom(id, updated, updated.pending, prior.lateWatched && !watching);
   }
@@ -368,10 +373,18 @@ export function unchangedSettled(scan: CacheState, id: string): Completed | unde
     return;
   }
   const watching = shouldCheckLateNotes(prior, scan.now);
-  if (watching || prior.lateWatched) {
+  if (watching || prior.lateWatched || prior.hasNotes) {
     const hasNotes =
       fileStamp(path.join(runDirectory(scan.base, id), "overseer-notes.json")) !== undefined;
-    const updated = { ...prior, hasNotes, lateWatched: watching };
+    const updated =
+      hasNotes === prior.hasNotes && watching === prior.lateWatched
+        ? prior
+        : {
+            ...prior,
+            hasNotes,
+            lateWatched: watching,
+            ...(hasNotes ? {} : { noteIds: undefined, notesPending: undefined }),
+          };
     scan.settled.set(id, updated);
     return completedFrom(id, updated, undefined, prior.lateWatched && !watching);
   }
@@ -400,9 +413,8 @@ export function retryableIO(error: unknown): boolean {
   return isRecord(failure) && typeof failure.code === "string" && transientIO.has(failure.code);
 }
 
-const damagedOptionalFiles = new Map<string, string>();
-
 export function readOptionalFile<T>(
+  damagedOptionalFiles: Map<string, string> | undefined,
   file: string,
   label: string,
   watchPaths: Set<string>,
@@ -415,11 +427,11 @@ export function readOptionalFile<T>(
   } catch {
     before = undefined;
   }
-  if (before !== undefined && damagedOptionalFiles.get(file) === before) {
+  if (before !== undefined && damagedOptionalFiles?.get(file) === before) {
     watchPaths.add(file);
     return undefined;
   }
-  damagedOptionalFiles.delete(file);
+  damagedOptionalFiles?.delete(file);
   try {
     const value = readValue();
     return { value };
@@ -430,7 +442,12 @@ export function readOptionalFile<T>(
     } catch {
       after = undefined;
     }
-    if (before !== undefined && after === before && !retryableIO(error)) {
+    if (
+      damagedOptionalFiles !== undefined &&
+      before !== undefined &&
+      after === before &&
+      !retryableIO(error)
+    ) {
       damagedOptionalFiles.set(file, before);
     }
     watchPaths.add(file);
@@ -439,8 +456,12 @@ export function readOptionalFile<T>(
   }
 }
 
-export function pruneDamagedOptionalFiles(base: string, liveRunIds: readonly string[]): void {
-  if (damagedOptionalFiles.size === 0) {
+export function pruneDamagedOptionalFiles(
+  damagedOptionalFiles: Map<string, string> | undefined,
+  base: string,
+  liveRunIds: readonly string[],
+): void {
+  if (damagedOptionalFiles === undefined || damagedOptionalFiles.size === 0) {
     return;
   }
   const basePrefix = `${base}${path.sep}`;

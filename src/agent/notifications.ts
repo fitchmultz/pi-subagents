@@ -249,6 +249,7 @@ function inspectRunEscalation(
   watchPaths: Set<string>,
   diagnostics: string[],
   incomplete: { escalations: boolean },
+  damagedOptionalFiles: Map<string, string> | undefined,
 ): { launch: Launch; escalation: Escalation } | undefined {
   const live = activeOverseer(base, launch);
   if (!live.enabled) {
@@ -258,6 +259,7 @@ function inspectRunEscalation(
   const escFile = path.join(dir, "escalation.json");
   watchPaths.add(escFile);
   const escalationResult = readOptionalFile(
+    damagedOptionalFiles,
     escFile,
     `Run ${launch.id} escalation (${escFile})`,
     watchPaths,
@@ -277,6 +279,7 @@ function inspectRunEscalation(
   }
   const resolutionFile = path.join(dir, "escalation-resolution.json");
   const resolutionResult = readOptionalFile(
+    damagedOptionalFiles,
     resolutionFile,
     `Run ${launch.id} escalation resolution (${resolutionFile})`,
     watchPaths,
@@ -361,6 +364,7 @@ interface NoteScan {
   readonly seenNotes: { value?: ReadonlySet<string> | undefined };
   readonly notes: Completion[];
   readonly incomplete: { notes: boolean; escalations: boolean };
+  readonly damagedOptionalFiles: Map<string, string> | undefined;
 }
 
 function collectRunNotes(scan: NoteScan, id: string, loaded: Launch | undefined): boolean {
@@ -375,9 +379,11 @@ function collectRunNotes(scan: NoteScan, id: string, loaded: Launch | undefined)
     settled,
     seenNotes,
     incomplete,
+    damagedOptionalFiles,
   } = scan;
   const notesFile = path.join(runDirectory(base, id), "overseer-notes.json");
   const notesResult = readOptionalFile(
+    damagedOptionalFiles,
     notesFile,
     `Run ${id} notes (${notesFile})`,
     watchPaths,
@@ -426,19 +432,15 @@ function collectCompletedNotes(
   for (const run of completedRuns) {
     const recent = shouldCheckLateNotes(run, now);
     const dirty = dirtyRunIds === undefined || dirtyRunIds.has(run.id);
-    if (run.hasNotes && (recent || dirty || run.finalNotesCheck === true)) {
+    const cached = run.hasNotes ? settled.get(run.id)?.noteIds : undefined;
+    if (run.hasNotes && (recent || dirty || run.finalNotesCheck === true || cached === undefined)) {
       const undelivered = collectRunNotes(scan, run.id, run.loaded?.launch);
       if (!recent) {
         markNotesPending(settled, run.id, undelivered);
       }
-    } else if (run.hasNotes) {
-      const cached = settled.get(run.id)?.noteIds;
-      if (cached === undefined) {
-        scan.incomplete.notes = true;
-      } else {
-        for (const noteId of cached) {
-          liveNotes.add(noteId);
-        }
+    } else if (cached !== undefined) {
+      for (const noteId of cached) {
+        liveNotes.add(noteId);
       }
     }
     if (recent) {
@@ -463,10 +465,20 @@ function pendingOverseerNotices(
     diagnostics: string[];
     settled: Map<string, Settled>;
     now: number;
+    damagedOptionalFiles: Map<string, string> | undefined;
   },
 ): Completion[] {
-  const { base, owner, unfinished, watchPaths, liveEscalations, liveNotes, diagnostics, settled } =
-    options;
+  const {
+    base,
+    owner,
+    unfinished,
+    watchPaths,
+    liveEscalations,
+    liveNotes,
+    diagnostics,
+    settled,
+    damagedOptionalFiles,
+  } = options;
   let seenEsc: ReadonlySet<string> | undefined;
   const seenNotes: { value?: ReadonlySet<string> | undefined } = {};
   const { where } = receipts;
@@ -485,11 +497,19 @@ function pendingOverseerNotices(
     seenNotes,
     notes,
     incomplete,
+    damagedOptionalFiles,
   };
   for (const launch of unfinished) {
     let found: { launch: Launch; escalation: Escalation } | undefined;
     try {
-      found = inspectRunEscalation(base, launch, watchPaths, diagnostics, incomplete);
+      found = inspectRunEscalation(
+        base,
+        launch,
+        watchPaths,
+        diagnostics,
+        incomplete,
+        damagedOptionalFiles,
+      );
     } catch (error) {
       diagnostics.push(`Run ${launch.id} escalation: ${errorMessage(error)}`);
       incomplete.escalations = true;
@@ -870,10 +890,12 @@ export function notifications(
     observedActors,
     waveBudget,
     dirtyRunIds,
+    damagedOptionalFiles,
   }: {
     readonly observedActors?: ReadonlyMap<string, ActorObservation>;
     readonly waveBudget?: WaveBudget | undefined;
     readonly dirtyRunIds?: ReadonlySet<string> | undefined;
+    readonly damagedOptionalFiles?: Map<string, string> | undefined;
   } = {},
 ): Reconciliation {
   const receiptSource = resolveReceiptSource(source, owner);
@@ -910,6 +932,7 @@ export function notifications(
       diagnostics,
       settled,
       now,
+      damagedOptionalFiles,
     }),
   );
   const receipts = runs.length === 0 ? undefined : receiptSource.completions();
@@ -950,7 +973,7 @@ export function notifications(
   const deferredCount = pending.length - budgets.length;
   appendQueueHint(notices, deferredCount);
   if (scanFailure === undefined) {
-    pruneDamagedOptionalFiles(base, [
+    pruneDamagedOptionalFiles(damagedOptionalFiles, base, [
       ...unfinished.map((run) => run.id),
       ...runs.map((run) => run.id),
     ]);

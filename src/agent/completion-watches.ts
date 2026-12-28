@@ -48,6 +48,7 @@ export class CompletionWatches {
   private remoteActors: readonly ActorIdentity[] = [];
   private checking: readonly ActorIdentity[] | undefined;
   private observedActors = new Map<string, ActorObservation>();
+  private readonly damagedOptionalFiles = new Map<string, string>();
   private readonly reporter: BackgroundReporter;
   private readonly wake: () => void;
   constructor(reporter: BackgroundReporter, wake: () => void) {
@@ -129,6 +130,9 @@ export class CompletionWatches {
     owner: string,
     budget?: WaveBudget,
   ): ReturnType<typeof notifications> {
+    if (this.baseDir !== "" && this.baseDir !== base) {
+      this.damagedOptionalFiles.clear();
+    }
     this.baseDir = base;
     const currentBaseStamp = stamp(base) ?? "";
     const currentEvents = noteEventsInfo(base);
@@ -138,6 +142,7 @@ export class CompletionWatches {
       observedActors: this.observedActors,
       waveBudget: budget,
       dirtyRunIds: this.revalidateAll ? undefined : this.dirtyRunIds,
+      damagedOptionalFiles: this.damagedOptionalFiles,
     });
     if (result.outcome.kind === "complete") {
       // A missing result still needs its proof on the next scan. A real result,
@@ -253,6 +258,7 @@ export class CompletionWatches {
     this.remoteActors = [];
     this.checking = undefined;
     this.observedActors.clear();
+    this.damagedOptionalFiles.clear();
     for (const [directory, watch] of this.watches) {
       watch.close();
       this.reporter.recover(`watch:${directory}`);

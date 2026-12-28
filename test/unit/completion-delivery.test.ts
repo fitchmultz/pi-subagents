@@ -1,16 +1,23 @@
 import "../support/isolated-home.ts";
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { test as nodeTest, type TestContext } from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { SessionManager, type SessionCompactEvent } from "@earendil-works/pi-coding-agent";
+import { childEnvironment } from "../../src/agent/actor-spawn.ts";
 import {
   allocateCompletionBudgets,
   computeWaveBudget,
   formatCompletionOutput,
 } from "../../src/agent/completion-budget.ts";
 import { CompletionCoordinator } from "../../src/agent/completion-coordinator.ts";
+import { CompletionWatches } from "../../src/agent/completion-watches.ts";
+import { packageRoot } from "../../src/agent/host.ts";
 import { LATE_OVERSEER_NOTE_WINDOW_MS } from "../../src/agent/notification-scan-cache.ts";
 import { subagentBackgroundWork } from "../../src/agent/background-work.ts";
 import agents from "../../src/agent/index.ts";
@@ -21,7 +28,8 @@ import {
   settle,
   type Completion,
 } from "../../src/agent/notifications.ts";
-import { ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
+import { ownIdentity } from "../../src/agent/process.ts";
+import { enqueue, ownerDirectory, runDirectory, write } from "../../src/agent/storage.ts";
 import { runsSchema } from "../../src/agent/tool-schemas.ts";
 import { renderInspection } from "../../src/agent/view.ts";
 import { getPiAgentDir } from "../../src/pi-intercom/agent-dir.ts";
@@ -524,7 +532,9 @@ nodeTest(
       since: "launch",
     });
     fs.writeFileSync(path.join(resolutionDir, "escalation-resolution.json"), "{");
-    const result = notifications({ sessionManager }, base, owner);
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
+    t.after(() => watches.close());
+    const result = watches.scan({ sessionManager }, base, owner);
     assert.equal(result.outcome.kind, "complete");
     assert.ok(result.notices.some((notice) => notice.id === healthy.launch.id));
     for (const id of ["bad-notes", "bad-escalation", "bad-resolution"]) {
@@ -541,13 +551,13 @@ nodeTest(
     for (const file of damagedFiles) {
       assert.equal(result.watchPaths.has(file), true, `${file} must stay watched`);
     }
-    const repeated = notifications({ sessionManager }, base, owner);
+    const repeated = watches.scan({ sessionManager }, base, owner);
     assert.equal(repeated.outcome.kind, "complete");
     assert.deepEqual(repeated.warnings, []);
     for (const file of damagedFiles) {
       assert.equal(repeated.watchPaths.has(file), true, `${file} must stay watched`);
     }
-    const retained = notifications(
+    const retained = watches.scan(
       {
         where: "file",
         completions: () => new Map([[healthy.launch.id, "receipt-healthy"]]),
@@ -560,6 +570,152 @@ nodeTest(
     assert.equal(retained.outcome.kind, "complete");
     assert.equal(retained.outcome.liveNotes.has("kept-note"), true);
     assert.equal(retained.outcome.liveEscalations.has("kept-escalation"), true);
+    // Closing the watches deterministically releases damaged-file state so a fresh attachment re-checks.
+    watches.close();
+    const reopened = watches.scan({ sessionManager }, base, owner);
+    assert.equal(reopened.outcome.kind, "complete");
+    assert.equal(reopened.warnings.length, 3);
+  },
+);
+
+nodeTest(
+  "aged runs with uncached noteIds read overseer-notes.json without freezing receipt pruning",
+  (t) => {
+    const { base, owner } = reports(t);
+    const agedId = "aged-uncached-notes";
+    const dir = runDirectory(base, agedId);
+    const agedEndedAt = Date.now() - LATE_OVERSEER_NOTE_WINDOW_MS - 60_000;
+    write(path.join(dir, "launch.json"), {
+      ...usageLaunch(path.join(dir, "child.jsonl")),
+      id: agedId,
+      rootId: agedId,
+      owner,
+      prompt: "aged",
+    });
+    write(path.join(dir, "result.json"), {
+      id: agedId,
+      owner,
+      status: "completed",
+      endedAt: agedEndedAt,
+    });
+    const notesFile = path.join(dir, "overseer-notes.json");
+    write(notesFile, {
+      version: 1,
+      notes: [
+        {
+          id: "note-aged-live",
+          runId: agedId,
+          owner,
+          at: agedEndedAt,
+          model: "test/model",
+          findings: [
+            {
+              kind: "bug",
+              file: "src/aged.ts",
+              excerpt: "const aged = 1;",
+              why: "Still live on disk.",
+              blocking: false,
+            },
+          ],
+        },
+      ],
+    });
+    const receipts = {
+      where: "file" as const,
+      completions: () => new Map([[agedId, "receipt-aged"]]),
+      escalations: () => new Set<string>(),
+      notes: () => new Set(["note-aged-live", "note-stale-deleted"]),
+    };
+    // A cold incremental scan (e.g. after restart or cache eviction) populates settled without noteIds;
+    // collectCompletedNotes must read overseer-notes.json instead of freezing receipt pruning.
+    const incremental = notifications(receipts, base, owner, { dirtyRunIds: new Set() });
+    assert.equal(incremental.outcome.kind, "complete");
+    assert.equal(incremental.outcome.liveNotes.has("note-aged-live"), true);
+    assert.equal(
+      incremental.outcome.liveNotes.has("note-stale-deleted"),
+      false,
+      "missing noteIds must read overseer-notes.json instead of freezing receipt pruning",
+    );
+
+    // A follow-up incremental scan reuses the cached noteIds while still pruning stale receipts.
+    const cachedScan = notifications(receipts, base, owner, { dirtyRunIds: new Set() });
+    assert.equal(cachedScan.outcome.kind, "complete");
+    assert.equal(cachedScan.outcome.liveNotes.has("note-aged-live"), true);
+    assert.equal(cachedScan.outcome.liveNotes.has("note-stale-deleted"), false);
+
+    // Deleting overseer-notes.json on the aged run updates hasNotes to false and clears noteIds.
+    fs.rmSync(notesFile);
+    const pruned = notifications(receipts, base, owner, { dirtyRunIds: new Set() });
+    assert.equal(pruned.outcome.kind, "complete");
+    assert.equal(pruned.outcome.liveNotes.has("note-aged-live"), false);
+  },
+);
+
+nodeTest(
+  "manual compaction delivers deferred completions after a later async session_compact handler finishes",
+  async (t) => {
+    const reachedCompact = Promise.withResolvers<undefined>();
+    const releaseCompact = Promise.withResolvers<undefined>();
+    const fixture = reports(t);
+    const { agentDir, sessionManager, finish } = fixture;
+    let deferredId = "";
+    const native = await createNativeSessionFixture({
+      cwd: process.cwd(),
+      agentDir,
+      sessionManager,
+      settings: {
+        compaction: { enabled: true, keepRecentTokens: 1, reserveTokens: 1 },
+      },
+      configure(pi) {
+        agents(pi);
+        pi.on("session_before_compact", () => {
+          deferredId = finish("Completed during manual compaction.").launch.id;
+        });
+        pi.on("session_compact", async () => {
+          reachedCompact.resolve(undefined);
+          await releaseCompact.promise;
+        });
+      },
+    });
+    const { session, pi, faux } = native;
+    t.after(async () => {
+      releaseCompact.resolve(undefined);
+      await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      await native.dispose();
+    });
+    faux.setResponses([
+      fauxAssistantMessage("First reply with enough text to compact cleanly."),
+      fauxAssistantMessage("Second reply with enough text to keep recent."),
+      fauxAssistantMessage("Compaction summary."),
+      fauxAssistantMessage("Received deferred completion."),
+    ]);
+    await session.prompt("Seed first turn of conversation history.");
+    await session.prompt("Seed second turn of conversation history.");
+    const sent = t.mock.method(pi, "sendMessage");
+    const compacting = session.compact();
+    try {
+      await reachedCompact.promise;
+      assert.equal(session.isIdle, false, "compaction stays busy while later handlers await");
+      // Let the coordinator's initial setImmediate flush run while compaction is still busy.
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      await new Promise<void>((resolve) => {
+        setImmediate(resolve);
+      });
+      assert.equal(sent.mock.callCount(), 0, "deferred completion waits until compaction is idle");
+    } finally {
+      releaseCompact.resolve(undefined);
+    }
+    await compacting;
+    await t.waitFor(() => {
+      assert.ok(
+        sent.mock.calls.some(
+          ({ arguments: [message] }) => record(message.details).id === deferredId,
+        ),
+      );
+    });
+    await session.waitForIdle();
   },
 );
 
@@ -905,3 +1061,191 @@ nodeTest("a superseded runtime cannot release its replacement's completion holds
   await current.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   assert.equal(completionDelivery(owner, id, undefined).kind, "deliverable");
 });
+
+nodeTest(
+  "runner never hangs on deferred prompt rejection across preflightRejected and silent settlement fallback",
+  async (t) => {
+    const runnerPath = fileURLToPath(new URL("../../src/agent/runner.ts", import.meta.url));
+    const hostUrl = new URL("../../src/agent/host.ts", import.meta.url).href;
+    const sdk = fs.realpathSync(packageRoot());
+    const piAiUrl = pathToFileURL(fileURLToPath(import.meta.resolve("@earendil-works/pi-ai"))).href;
+
+    const runScenario = async (mode: "auth-error" | "busy-retry" | "silent-settlement") => {
+      const workDir = fs.mkdtempSync(path.join(os.tmpdir(), `runner-deferred-${mode}-`));
+      const agentDir = path.join(workDir, "agent-dir");
+      const extDir = path.join(agentDir, "extensions");
+      const cwd = path.join(workDir, "cwd");
+      fs.mkdirSync(extDir, { recursive: true });
+      fs.mkdirSync(cwd, { recursive: true });
+      const owner = `owner-${mode}`;
+      const base = ownerDirectory(agentDir, owner);
+      const id = `run-${mode}`;
+      const dir = runDirectory(base, id);
+      const sessionFile = path.join(dir, "child.jsonl");
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(sessionFile, "");
+      write(path.join(base, "attachment.json"), {
+        ...ownIdentity(),
+        generation: `gen-${mode}`,
+        attached: true,
+      });
+      const providerFile = path.join(extDir, "provider.mjs");
+      fs.writeFileSync(
+        providerFile,
+        `import { fauxAssistantMessage, fauxProvider } from ${JSON.stringify(piAiUrl)};
+export default function (pi) {
+  const provider = fauxProvider({
+    provider: "deferred-test",
+    models: [{ id: "m1", reasoning: false }],
+  });
+  provider.setResponses([fauxAssistantMessage("DEFERRED_OK_${mode}")]);
+  pi.registerProvider(provider.provider);
+}
+`,
+      );
+      fs.writeFileSync(
+        path.join(agentDir, "settings.json"),
+        JSON.stringify({ extensions: [providerFile] }),
+      );
+      const callsFile = path.join(workDir, "prompt-calls.json");
+      const preloadFile = path.join(workDir, "preload.mjs");
+      fs.writeFileSync(
+        preloadFile,
+        `import * as fs from "node:fs";
+import { selectWorkerSDK } from ${JSON.stringify(hostUrl)};
+const mode = ${JSON.stringify(mode)};
+const callsFile = ${JSON.stringify(callsFile)};
+const { AgentSession } = await selectWorkerSDK(${JSON.stringify(sdk)}).load();
+const originalPrompt = AgentSession.prototype.prompt;
+let calls = 0;
+let sawPreflightRejected = false;
+const recordCalls = () => {
+  fs.writeFileSync(callsFile, JSON.stringify({ calls, sawPreflightRejected }));
+};
+AgentSession.prototype.prompt = async function patchedPrompt(text, options) {
+  calls += 1;
+  if (typeof options?.preflightRejected === "function") {
+    sawPreflightRejected = true;
+  }
+  recordCalls();
+  if (calls === 1) {
+    if (mode === "auth-error" || mode === "busy-retry") {
+      this._isEmittingAgentSettled = true;
+      setTimeout(() => {
+        this._isEmittingAgentSettled = false;
+        const failure =
+          mode === "auth-error"
+            ? new Error("Simulated deferred auth failure")
+            : new Error("Agent is already processing. Specify streamingBehavior");
+        options?.preflightRejected?.(failure);
+      }, 20);
+      return;
+    }
+    this._isEmittingAgentSettled = true;
+    const withoutRejected = options === undefined ? undefined : { ...options, preflightRejected: undefined };
+    const deferredResult = await originalPrompt.call(this, text, withoutRejected);
+    setTimeout(() => {
+      const controller = new AbortController();
+      this._compactionAbortController = controller;
+      void this._emitAgentSettled()
+        .catch(() => undefined)
+        .finally(() => {
+          if (this._compactionAbortController === controller) {
+            this._compactionAbortController = undefined;
+          }
+        });
+    }, 20);
+    return deferredResult;
+  }
+  return originalPrompt.call(this, text, options);
+};
+`,
+      );
+      const launch = {
+        ...usageLaunch(sessionFile),
+        id,
+        rootId: id,
+        owner,
+        cwd,
+        agentDir,
+        sdk,
+        entry: fileURLToPath(new URL("../../src/index.ts", import.meta.url)),
+        trusted: true,
+        provider: "deferred-test",
+        model: "m1",
+        prompt: `Run ${mode}`,
+      };
+      write(path.join(dir, "launch.json"), launch);
+      enqueue(base, launch, { action: "run" });
+      const runtimeDir = fs.mkdtempSync(
+        path.join(process.platform === "android" ? os.tmpdir() : "/tmp", "pi-rd-"),
+      );
+      const inheritedNodeOptions = process.env.NODE_OPTIONS ?? "";
+      const env = {
+        ...childEnvironment(launch),
+        PI_INTERCOM_RUNTIME_DIR: runtimeDir,
+        NODE_OPTIONS: `${inheritedNodeOptions} --import=${pathToFileURL(preloadFile).href}`.trim(),
+      };
+      const child = spawn(process.execPath, [runnerPath, base, id, `tok-${mode}`, id], {
+        cwd,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stderr = "";
+      child.stderr.setEncoding("utf8");
+      child.stderr.on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+          await once(child, "exit").catch(() => undefined);
+        }
+        fs.rmSync(workDir, { recursive: true, force: true });
+        fs.rmSync(runtimeDir, { recursive: true, force: true });
+      });
+      const resultFile = path.join(dir, "result.json");
+      await t.waitFor(
+        () => {
+          assert.equal(fs.existsSync(resultFile), true, `result.json not written yet: ${stderr}`);
+        },
+        { timeout: 15_000 },
+      );
+      const result = record(JSON.parse(fs.readFileSync(resultFile, "utf8")));
+      assert.equal(
+        fs.existsSync(callsFile),
+        true,
+        `prompt was never called; result=${JSON.stringify(result)}, stderr=${stderr}`,
+      );
+      const stats = record(JSON.parse(fs.readFileSync(callsFile, "utf8")));
+      const outputFile = path.join(dir, "output.txt");
+      const output = fs.existsSync(outputFile) ? fs.readFileSync(outputFile, "utf8") : "";
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGTERM");
+        await once(child, "exit");
+      }
+      return { result, stats, output };
+    };
+
+    const auth = await runScenario("auth-error");
+    assert.equal(auth.stats.sawPreflightRejected, true);
+    assert.equal(auth.stats.calls, 1, "non-busy preflightRejected error must not blindly retry");
+    assert.equal(auth.result.status, "failed");
+    assert.match(text(auth.result.error), /Simulated deferred auth failure/);
+
+    const busy = await runScenario("busy-retry");
+    assert.equal(busy.stats.sawPreflightRejected, true);
+    assert.equal(busy.stats.calls, 2, "busy preflightRejected retries once idle");
+    assert.equal(busy.result.status, "completed");
+    assert.match(busy.output, /DEFERRED_OK_busy-retry/);
+
+    const silent = await runScenario("silent-settlement");
+    assert.equal(
+      silent.stats.calls,
+      3,
+      "initial deferred prompt, rejected settlement replay, and recovered retry",
+    );
+    assert.equal(silent.result.status, "completed");
+    assert.match(silent.output, /DEFERRED_OK_silent-settlement/);
+  },
+);

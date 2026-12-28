@@ -736,32 +736,12 @@ function escalationLines(escalation: Escalation | undefined): string[] {
   if (escalation === undefined) {
     return [];
   }
-  const isDiffCommandLine = (line: string): boolean => line.startsWith("Full intended change");
-  const evidence = checkpointEvidenceLines(escalation);
-  const maxEvidenceLines = 8;
-  const leadingEvidence = evidence.slice(0, maxEvidenceLines);
-  const remainingEvidence = evidence.slice(maxEvidenceLines);
-  const diffCommands = remainingEvidence.filter(isDiffCommandLine);
-  const omittedEvidence = remainingEvidence.length - diffCommands.length;
-  const boundedLine = (line: string): string =>
-    isDiffCommandLine(line) ? line : (previewText(line, 512) ?? "");
-  const boundedEvidence = leadingEvidence.map(boundedLine);
-  if (omittedEvidence > 0) {
-    boundedEvidence.push(`… +${omittedEvidence} more evidence lines`);
-  }
-  boundedEvidence.push(...diffCommands.map(boundedLine));
-  const changedFiles = escalation.changedFiles
-    .slice(0, 12)
-    .map((file) => previewText(file, 160) ?? "");
-  const moreFiles = escalation.changedFiles.length - changedFiles.length;
   const changedFilesText =
-    changedFiles.length > 0
-      ? `${changedFiles.join(", ")}${moreFiles > 0 ? ` (+${moreFiles} more)` : ""}`
-      : "(none)";
+    escalation.changedFiles.length > 0 ? escalation.changedFiles.join(", ") : "(none)";
   return [
     `Paused on Overseer checkpoint (${pauseLabel(escalation)}) since ${utc(escalation.at)}.`,
     `checkpointId: ${escalation.id}`,
-    ...boundedEvidence.filter((line) => line.length > 0),
+    ...checkpointEvidenceLines(escalation).filter((line) => line.length > 0),
     `Changed files: ${changedFilesText}`,
   ];
 }

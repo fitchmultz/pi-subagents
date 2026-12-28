@@ -37,6 +37,7 @@ export class CompletionCoordinator {
   private deferred = false;
   private deferredPhase?: "compaction" | "tree" | undefined;
   private flush?: NodeJS.Immediate | undefined;
+  private flushRecheck?: NodeJS.Timeout | undefined;
   private treeAbort?: (() => void) | undefined;
   private treeRecheck?: NodeJS.Timeout | undefined;
   private readonly pi: ExtensionAPI;
@@ -277,19 +278,28 @@ export class CompletionCoordinator {
       return;
     }
     const binding = this.binding;
-    // Pi still reports isCompacting while this event is emitted; clear on the next turn.
+    // Pi clears compaction state only after all session_compact handlers resolve; keep rechecking
+    // while another handler awaits async work so deferred notices are not stranded.
     this.cancelFlush();
-    this.flush = setImmediate(() => {
-      this.flush = undefined;
+    const finish = () => {
       if (this.binding !== binding) {
         return;
       }
-      this.clearDeferredPhase();
       if (!context.isIdle()) {
+        this.flushRecheck = setTimeout(() => {
+          this.flushRecheck = undefined;
+          finish();
+        }, 50);
+        this.flushRecheck.unref();
         return;
       }
+      this.clearDeferredPhase();
       this.consumed();
       this.wake();
+    };
+    this.flush = setImmediate(() => {
+      this.flush = undefined;
+      finish();
     });
   }
   endTreeIfPending(): void {
@@ -335,6 +345,10 @@ export class CompletionCoordinator {
     if (this.flush !== undefined) {
       clearImmediate(this.flush);
       this.flush = undefined;
+    }
+    if (this.flushRecheck !== undefined) {
+      clearTimeout(this.flushRecheck);
+      this.flushRecheck = undefined;
     }
   }
   branchChanged(): void {
