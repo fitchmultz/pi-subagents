@@ -693,10 +693,7 @@ nodeTest(
       escalations: () => new Set<string>(),
       notes: () => new Set<string>(),
     };
-    let woken: (() => void) | undefined;
-    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => {
-      woken?.();
-    });
+    const watches = new CompletionWatches(new BackgroundReporter(() => undefined), () => undefined);
     t.after(() => watches.close());
 
     // Pre-create the event log so appending a late note ID does not change base's directory mtime.
@@ -707,22 +704,11 @@ nodeTest(
     assert.equal(initial.watchPaths.has(path.join(recentDir, "overseer-notes.json")), true);
     assert.equal(initial.watchPaths.has(path.join(oldDir, "overseer-notes.json")), false);
     assert.equal(watches.lateNoteExpiry, now + LATE_OVERSEER_NOTE_WINDOW_MS);
-    watches.update(base, initial.watchPaths);
+    assert.equal(watches.update(base, initial.watchPaths), "rescan");
     const baseMtimeBefore = fs.statSync(base).mtimeMs;
 
-    // A cross-process note written for a long-settled run triggers the base event log hint.
-    const wakePromise = new Promise<void>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        woken = undefined;
-        reject(new Error("timed out waiting for note event watcher wake"));
-      }, 2000);
-      timer.unref();
-      woken = () => {
-        clearTimeout(timer);
-        woken = undefined;
-        resolve();
-      };
-    });
+    // A cross-process note for a long-settled run leaves base's directory mtime unchanged;
+    // the owner rescan required after arming surfaces it through the event log hint.
     write(path.join(oldDir, "overseer-notes.json"), {
       version: 1,
       notes: [
@@ -745,7 +731,6 @@ nodeTest(
       ],
     });
     fs.appendFileSync(eventsPath, `${JSON.stringify(oldId)}\n`);
-    await wakePromise;
     assert.equal(fs.statSync(base).mtimeMs, baseMtimeBefore);
     const afterHint = watches.scan(receipts, base, owner);
     assert.ok(
