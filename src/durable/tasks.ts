@@ -165,7 +165,7 @@ export async function freezePredecessorUsage(
   p: SubagentsDurablePrimitives,
   tx: Tx,
   predecessor: Run | undefined,
-  usageNow?: UsageTotals,
+  options: { readonly usageNow?: UsageTotals | undefined; readonly markOverlapped?: boolean } = {},
 ): Promise<boolean> {
   if (predecessor === undefined || predecessor.submissionId === undefined) {
     return false;
@@ -175,12 +175,14 @@ export async function freezePredecessorUsage(
     return false;
   }
   if (record.status === "queued" || record.status === "placed") {
-    predecessor.usageOverlapped = true;
+    if (options.markOverlapped === true) {
+      predecessor.usageOverlapped = true;
+    }
     return true;
   }
   if (predecessor.usageEnd === undefined) {
     const end =
-      usageNow ??
+      options.usageNow ??
       (p.UsageDoc === undefined
         ? undefined
         : summarizeUsageState(await tx.doc(p.UsageDoc, predecessor.conversationId)));
@@ -562,7 +564,7 @@ export function tasks(
             p,
             tx,
             group.runs[String(run.predecessor)],
-            usageNow,
+            { usageNow, markOverlapped: true },
           );
           const queue = group.pendingMessages[input.runId];
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;

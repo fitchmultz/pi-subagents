@@ -5,7 +5,7 @@ import { readJsonProjection, scanJournal } from "../shared/journal-frames.ts";
 import type { Projection } from "../shared/json-projection.ts";
 import { journalStamp, nativeAppend, type JournalStat } from "../shared/native-journal.ts";
 import type { UnknownRecord } from "../shared/unknown.ts";
-import { processSchema, successorSchema } from "./contracts.ts";
+import { processSchema } from "./contracts.ts";
 import { published, type ActorIdentity } from "./process.ts";
 import {
   addRowToMap,
@@ -21,7 +21,7 @@ import {
   type SessionUsageRow,
   type SessionUsageSource,
 } from "./session-usage-records.ts";
-import { missing, read, runDirectories, safeId } from "./storage.ts";
+import { missing, read, runDirectories, verifiedAdoptedJournal } from "./storage.ts";
 
 export {
   buildConversationUsageSnapshot,
@@ -85,18 +85,6 @@ const forkLaunchProjection: Projection = (keys) =>
 
 const rootIdProjection: Projection = (keys) =>
   keys.length === 0 || (keys.length === 1 && keys[0] === "rootId");
-
-const adoptedLaunchFields = new Set([
-  "id",
-  "rootId",
-  "owner",
-  "predecessor",
-  "sessionFile",
-  "sessionId",
-]);
-
-const adoptedLaunchProjection: Projection = (keys) =>
-  keys.length === 0 || (keys.length === 1 && adoptedLaunchFields.has(String(keys[0])));
 
 function headerStub(version: number | undefined): UnknownRecord {
   return version === undefined ? { type: "session" } : { type: "session", version };
@@ -188,25 +176,6 @@ function resolveCachedRootId(dir: string, ownerCache: OwnerCache): string | unde
   return undefined;
 }
 
-function isAdoptedLaunchMetadata(
-  data: UnknownRecord,
-  id: string,
-  owner: string,
-): data is UnknownRecord & { predecessor: string; sessionFile: string } {
-  if (data.id !== id || data.rootId !== id || data.owner !== owner) {
-    return false;
-  }
-  return (
-    typeof data.predecessor === "string" &&
-    data.predecessor.length > 0 &&
-    typeof data.sessionFile === "string" &&
-    path.isAbsolute(data.sessionFile) &&
-    path.extname(data.sessionFile) === ".jsonl" &&
-    typeof data.sessionId === "string" &&
-    data.sessionId.length > 0
-  );
-}
-
 function resolveAdoptedJournal(
   base: string,
   id: string,
@@ -218,18 +187,7 @@ function resolveAdoptedJournal(
   if (cached !== undefined) {
     return cached ?? undefined;
   }
-  let resolved: string | null = null;
-  try {
-    const data = readJsonProjection(path.join(dir, "launch.json"), adoptedLaunchProjection);
-    if (
-      isAdoptedLaunchMetadata(data, id, owner) &&
-      read(path.join(base, `legacy-${safeId(data.predecessor)}.json`), successorSchema)?.id === id
-    ) {
-      resolved = data.sessionFile;
-    }
-  } catch {
-    // Missing or unreadable launch.json is not an adopted conversation.
-  }
+  const resolved = verifiedAdoptedJournal(base, id, owner)?.sessionFile ?? null;
   ownerCache.adoptedJournals.set(dir, resolved);
   return resolved ?? undefined;
 }

@@ -2384,5 +2384,52 @@ nodeTest(
     assert.equal(firstReport.text, "Subagent worker (runId 10) answered: run 1 done");
     assert.equal(secondReport.usage, undefined);
     assert.equal(secondReport.text, "Subagent worker (runId 20) answered: run 2 done");
+
+    // Conversely, if predecessor is still "placed" at restart() time but settles BEFORE
+    // successor dispatch runs, dispatch captures the exact boundary cleanly for both runs!
+    const third = await h.call("delegate", { task: "run 3", name: "worker2" }, 30);
+    const child2 = numberValue(third.conversationId);
+    const reporter3 = numberValue(third.reporterId);
+    await h.step(reporter3);
+    const input3 = h.admissions.at(-1);
+    assert.ok(input3 !== undefined);
+    delete h.doc(h.live, child2).run;
+    const fourth = await h.runs("continue", 30, { prompt: "run 4" }, 40);
+    const reporter4 = numberValue(fourth.reporterId);
+
+    // Predecessor settles BEFORE run 4 dispatches!
+    const usageState2 = h.doc(h.usageDoc, child2);
+    usageState2.models = {
+      "openai/gpt-6.3-astra": {
+        input: 80_000,
+        output: 20_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 100_000,
+        cost: { total: 1.0 },
+      },
+    };
+    h.settle(input3.id, "run 3 done");
+
+    await h.step(reporter4);
+    const input4 = h.admissions.at(-1);
+    assert.ok(input4 !== undefined);
+    usageState2.models = {
+      "openai/gpt-6.3-astra": {
+        input: 240_000,
+        output: 60_000,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 300_000,
+        cost: { total: 3.0 },
+      },
+    };
+    h.settle(input4.id, "run 4 done");
+    await h.step(reporter3);
+    await h.step(reporter4);
+
+    assert.equal(reports.length, 4);
+    assert.equal(reports[2]?.usage, "$1.00, 100.0K tokens");
+    assert.equal(reports[3]?.usage, "$2.00, 200.0K tokens");
   },
 );

@@ -632,6 +632,73 @@ export function list(base: string): string[] {
   );
 }
 
+const ADOPTED_LAUNCH_FIELDS = new Set([
+  "id",
+  "rootId",
+  "owner",
+  "predecessor",
+  "sessionFile",
+  "sessionId",
+]);
+
+const adoptedLaunchProjection: Projection = (keys) =>
+  keys.length === 0 || (keys.length === 1 && ADOPTED_LAUNCH_FIELDS.has(String(keys[0])));
+
+export interface AdoptedJournalIdentity {
+  readonly sessionFile: string;
+  readonly sessionId: string;
+}
+
+function isAdoptedLaunchFields(
+  data: Record<string, unknown>,
+  rootId: string,
+  owner: string,
+): data is Record<string, unknown> & {
+  predecessor: string;
+  sessionFile: string;
+  sessionId: string;
+} {
+  if (data.id !== rootId || data.rootId !== rootId || data.owner !== owner) {
+    return false;
+  }
+  return (
+    typeof data.predecessor === "string" &&
+    data.predecessor.length > 0 &&
+    typeof data.sessionFile === "string" &&
+    path.isAbsolute(data.sessionFile) &&
+    path.extname(data.sessionFile) === ".jsonl" &&
+    typeof data.sessionId === "string" &&
+    data.sessionId.length > 0
+  );
+}
+
+/** Verifies an adopted external `.jsonl` journal via projected `launch.json` + `legacy-<predecessor>.json`. */
+export function verifiedAdoptedJournal(
+  base: string,
+  rootId: string,
+  owner: string,
+): AdoptedJournalIdentity | undefined {
+  let data: Record<string, unknown>;
+  try {
+    data = readJsonProjection(
+      path.join(runDirectory(base, rootId), "launch.json"),
+      adoptedLaunchProjection,
+    );
+  } catch {
+    return undefined;
+  }
+  if (!isAdoptedLaunchFields(data, rootId, owner)) {
+    return undefined;
+  }
+  const legacySuccessor = read(
+    path.join(base, `legacy-${safeId(data.predecessor)}.json`),
+    successorSchema,
+  );
+  return legacySuccessor?.id === rootId
+    ? { sessionFile: data.sessionFile, sessionId: data.sessionId }
+    : undefined;
+}
+
 export function runDirectories(base: string): string[] {
   try {
     return fs

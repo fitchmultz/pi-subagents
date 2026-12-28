@@ -34,7 +34,14 @@ import {
   runWaiting,
   type RunStatus,
 } from "./run-state.ts";
-import { conversation, launchAt, list, read, runDirectory, safeId } from "./storage.ts";
+import {
+  conversation,
+  launchAt,
+  list,
+  read,
+  runDirectory,
+  verifiedAdoptedJournal,
+} from "./storage.ts";
 import { collectSubagentSessionUsage, formatSessionUsageSummary } from "./session-usage.ts";
 import { readCanonicalResult, runTelemetry } from "./usage.ts";
 
@@ -51,20 +58,11 @@ function stripPriority(row: ObserverRow): number {
 }
 
 function adoptedJournal(base: string, launch: Launch): boolean {
-  const root = launchAt(base, launch.rootId, launch.owner);
-  if (
-    root.id !== root.rootId ||
-    root.predecessor === undefined ||
-    !path.isAbsolute(root.sessionFile) ||
-    path.extname(root.sessionFile) !== ".jsonl" ||
-    root.sessionFile !== launch.sessionFile ||
-    root.sessionId !== launch.sessionId
-  ) {
-    return false;
-  }
+  const adopted = verifiedAdoptedJournal(base, launch.rootId, launch.owner);
   return (
-    read(path.join(base, `legacy-${safeId(root.predecessor)}.json`), successorSchema)?.id ===
-    root.id
+    adopted !== undefined &&
+    adopted.sessionFile === launch.sessionFile &&
+    adopted.sessionId === launch.sessionId
   );
 }
 
