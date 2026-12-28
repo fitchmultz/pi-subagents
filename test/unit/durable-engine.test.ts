@@ -761,6 +761,15 @@ nodeTest(
     assert.equal(h.admissions.length, 5);
     await send("after flush", 6);
     assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
+    await h.runs("continue", 4, { prompt: "correction" }, 7);
+    assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
+    const primary = h.admissions.find((item) => item.draft.notify?.taskId === reporter);
+    assert.ok(primary);
+    h.doc(h.live, to).run = { inputs: [primary.id] };
+    await h.runs("continue", 4, { prompt: "now active" }, 8);
+    assert.equal(h.admissions.at(-1)?.draft.whenBusy, "steer");
+    await send("active send", 9);
+    assert.equal(h.admissions.at(-1)?.draft.whenBusy, "steer");
   },
 );
 

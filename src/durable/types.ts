@@ -230,6 +230,7 @@ export type DocDefinition<T> = {
     info: { deltasSinceBase: number },
   ) => boolean;
 };
+export type LiveRun = { first?: number; inputs: number[] };
 export interface SubagentsDurablePrimitives {
   defineExtension: (extension: DurableExtension) => DurableExtension;
   defineTool: <T>(tool: Tool<T> & { parameters: Schema<T> }) => Tool<T>;
@@ -244,7 +245,7 @@ export interface SubagentsDurablePrimitives {
   hookTask: <I extends Json, S extends Phase>(task: Task<I, S>, input: NoInfer<I>) => HookTask;
   section: (key: string, render: PromptSection["render"], options: { tag: true }) => PromptSection;
   configure: (tx: Tx, id: number, change: AgentChange) => Promise<void>;
-  readonly LiveDoc: Doc<{ run?: { first?: number; inputs: number[] } }>;
+  readonly LiveDoc: Doc<{ run?: LiveRun }>;
   readonly AssistantEntry: EntryToken;
   readonly ToolResultEntry: EntryToken;
   readonly GenerationTask: TaskToken;

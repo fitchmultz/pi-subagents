@@ -3,6 +3,7 @@ import {
   answerText,
   handle,
   isLatest,
+  isPrimaryActive,
   NAME,
   requireRun,
   type Documents,
@@ -204,7 +205,15 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
             await parent.admit(tx, notice(run, "aborted"));
             run.status = "aborted";
             if (input.message) {
-              messages.unshift({ operationId: input.runId, content: input.prompt, keep: true });
+              const lastBefore =
+                group.pendingMessages[input.runId]?.findLastIndex(
+                  (item) => item.beforePrimary === true,
+                ) ?? -1;
+              messages.splice(lastBefore + 1, 0, {
+                operationId: input.runId,
+                content: input.prompt,
+                keep: true,
+              });
             }
             await handoff(
               tx,
@@ -273,7 +282,7 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
             type: "input",
             content: message.content,
             // Do not steer an earlier backlog run ahead of the queued primary.
-            whenBusy: live.inputs.includes(submissionId) ? "steer" : "followUp",
+            whenBusy: isPrimaryActive(live, submissionId) ? "steer" : "followUp",
             whenIdle: "reject",
             onAbort: message.keep ? "keep" : "withdraw",
             requestId: `${NAME}:${message.keep ? "send" : "steer"}:${message.operationId}`,

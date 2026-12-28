@@ -3,6 +3,7 @@ import type { SubagentsCompositionPlan } from "./peer-contract.ts";
 import {
   active,
   isLatest,
+  isPrimaryActive,
   answerText,
   entryText,
   handle,
@@ -405,14 +406,20 @@ async function resume(
   if (routed !== undefined) {
     return routed;
   }
+  const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
+  const whenBusy = isPrimaryActive(live, run.submissionId) ? "steer" : "followUp";
   const submissionId = await child.admit(tx, {
     type: "input",
     content: args.prompt,
     requestId: `${NAME}:steer:${taskId}`,
-    whenBusy: "steer",
+    whenBusy,
     whenIdle: "reject",
   });
-  return remember(group, taskId, { runId: run.runId, submissionId, status: "steered" });
+  return remember(group, taskId, {
+    runId: run.runId,
+    submissionId,
+    status: whenBusy === "steer" ? "steered" : "queued",
+  });
 }
 async function restart(
   engine: Engine,
@@ -646,10 +653,7 @@ async function intercom(
             return routed;
           }
           const live = (await tx.doc(engine.p.LiveDoc, target.conversationId)).run;
-          whenBusy =
-            run.submissionId !== undefined && live?.inputs.includes(run.submissionId) === false
-              ? "followUp"
-              : "steer";
+          whenBusy = isPrimaryActive(live, run.submissionId) ? "steer" : "followUp";
         }
         const submissionId = await recipient.admit(tx, {
           type: "input",

@@ -5,6 +5,7 @@ import type {
   DurableContext,
   Entry,
   Invocation,
+  LiveRun,
   SubagentsDurablePrimitives,
   Tx,
 } from "./types.ts";
@@ -85,6 +86,13 @@ export function isLatest(group: Readonly<Group>, run: Run): boolean {
   return (
     run.successor === undefined && group.children[run.conversationId]?.latestRunId === run.runId
   );
+}
+// Durable lists placed submissions here, never inputs still waiting in the inbox.
+export function isPrimaryActive(
+  live: LiveRun | undefined,
+  submissionId: number | undefined,
+): boolean {
+  return submissionId !== undefined && live?.inputs.includes(submissionId) === true;
 }
 export async function handle(
   api: Invocation,
