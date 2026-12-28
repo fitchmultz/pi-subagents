@@ -21,6 +21,10 @@ function noticeIds({ customType, details }: { customType: string; details?: unkn
 
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "timed_out", "unknown"]);
 
+export function isTerminalJobStatus(value: unknown): value is string {
+  return typeof value === "string" && TERMINAL_STATUSES.has(value);
+}
+
 export function completedJobsFromDetails(details: unknown): string[] {
   if (!isRecord(details)) {
     return [];
@@ -29,8 +33,7 @@ export function completedJobsFromDetails(details: unknown): string[] {
   return jobs.flatMap((job) =>
     isRecord(job) &&
     typeof job.id === "string" &&
-    (typeof job.finishedAt === "string" ||
-      (typeof job.status === "string" && TERMINAL_STATUSES.has(job.status)))
+    (typeof job.finishedAt === "string" || isTerminalJobStatus(job.status))
       ? [job.id]
       : [],
   );
