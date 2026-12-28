@@ -2,6 +2,12 @@ import type { Static } from "@earendil-works/pi-schema";
 import type { SchemaPrimitives, ToolNamespace } from "./types.ts";
 
 export const SUBAGENTS_PEER_PROTOCOL = "fitchmultz.subagents/v1";
+export function roamStringOptions({
+  minLength,
+  ...rest
+}: Parameters<SchemaPrimitives["str"]>[0] = {}): { min?: number; pattern?: string } {
+  return minLength === undefined ? rest : { ...rest, min: minLength };
+}
 function capabilities({ bool, lit, obj, oneOf, opt, str }: SchemaPrimitives) {
   const identifier = str({ pattern: "^[A-Za-z_][A-Za-z0-9_-]*$" });
   return obj({
@@ -58,7 +64,11 @@ export function validateSubagentsPeerCapabilities(
     if (value.locationPolicy === "agent-cwd") {
       throw new TypeError("Roam locations require inheritance or a host adapter");
     }
-    const prefix = `${(value.namespace ?? roamNamespace).name}__`;
+    const namespace = (value.namespace ?? roamNamespace).name;
+    if ([namespace, ...names].some((name) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))) {
+      throw new TypeError("Roam namespace and tool names must be code-mode identifiers");
+    }
+    const prefix = `${namespace}__`;
     if (/^(?:pi|earendil|mcp)__/.test(prefix)) {
       throw new TypeError("Reserved Roam namespace");
     }

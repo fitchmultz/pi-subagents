@@ -24,9 +24,13 @@ import {
   type TaskOptions,
   type TaskToken,
 } from "../../src/durable/index.ts";
+import { roamStringOptions } from "../../src/durable/peer-contract.ts";
 import { array, json, numberValue, record, records, text, textAt } from "../support/assertions.ts";
 
 const protocol = SUBAGENTS_PEER_PROTOCOL;
+nodeTest("Roam string schemas preserve both length and pattern constraints", () => {
+  assert.deepEqual(roamStringOptions({ minLength: 1, pattern: "^a" }), { min: 1, pattern: "^a" });
+});
 nodeTest("Roam cannot load a standalone Durable instance", async () => {
   await assert.rejects(async () => {
     await invoke(loadSubagentsDurableExtension, { host: "roam" });
@@ -103,6 +107,26 @@ nodeTest("peers explicitly negotiate host, tool-only mode, names, and location",
     agentRuns: "other__agents__agent_runs",
     intercom: "other__agents__intercom",
   });
+  const hyphenated = { ...namespace, name: "other-agents" };
+  assert.throws(
+    () => negotiateSubagentsComposition({ protocol, host: "roam", namespace: hyphenated }),
+    TypeError,
+  );
+  for (const tool of ["delegate", "agentRuns", "intercom"]) {
+    const toolNames = { [tool]: "other__agents__send-message" };
+    assert.throws(
+      () => negotiateSubagentsComposition({ protocol, host: "roam", namespace, toolNames }),
+      TypeError,
+    );
+  }
+  assert.equal(
+    negotiateSubagentsComposition({
+      protocol,
+      host: "durable",
+      toolNames: { intercom: "send-message" },
+    }).toolNames.intercom,
+    "send-message",
+  );
   for (const name of ["pi", "earendil", "mcp", "pi__tools", "earendil__tools", "mcp__tools"]) {
     assert.throws(
       () =>
@@ -229,8 +253,8 @@ function memory(options: SubagentsDurableOptions = {}) {
     owners.set(id, ownership);
     return { id };
   }
-  function spawn(task: TaskToken, input: unknown, conversationId: number) {
-    const definition = record(task.definition);
+  function spawn(task: unknown, input: unknown, conversationId: number) {
+    const definition = record(record(task).definition);
     const taskId = ++next;
     tasks.set(taskId, {
       definition,
@@ -336,16 +360,21 @@ function memory(options: SubagentsDurableOptions = {}) {
           assert.notEqual(state.run, undefined, "conversation idle");
         }
         const id = ++next;
+        const status = state.run === undefined ? "placed" : "queued";
         state.run ??= { first: id, inputs: [id] };
         admissions.push({ conversationId, draft, id });
-        submissions.set(id, { conversationId, id, type: "input", status: "placed" });
+        submissions.set(id, { conversationId, id, type: "input", status });
         return id;
       },
       abort: () => {
         assert.equal(inside, false);
         aborted.push(conversationId);
-        for (const item of submissions.values()) {
-          if (item.conversationId === conversationId && item.status === "placed") {
+        for (const item of admissions) {
+          if (item.conversationId !== conversationId) {
+            continue;
+          }
+          const status = submissions.get(item.id)?.status;
+          if (status === "placed" || (status === "queued" && item.draft.onAbort !== "keep")) {
             settle(item.id);
           }
         }
@@ -392,7 +421,8 @@ function memory(options: SubagentsDurableOptions = {}) {
     const task = tasks.get(taskId);
     assert.ok(task);
     const { definition, state, conversationId } = task;
-    const phase = text(record(state.checkpoint).phase);
+    const previous = structuredClone(record(state.checkpoint));
+    const phase = text(previous.phase);
     const handler = cancel ? definition.abort : record(definition.phases)[phase];
     const runtime = {
       ...api(taskId, conversationId),
@@ -401,6 +431,13 @@ function memory(options: SubagentsDurableOptions = {}) {
       },
     };
     await invoke(handler, task, runtime, {});
+    if (task.state.status === "running") {
+      assert.notDeepEqual(
+        task.state.checkpoint,
+        previous,
+        `${phase} returned without durable progress`,
+      );
+    }
     return task.state;
   }
   async function call(name: string, args: object, taskId = ++next, conversationId = 1) {
@@ -425,6 +462,7 @@ function memory(options: SubagentsDurableOptions = {}) {
     live,
     tasks,
     admissions,
+    submissions,
     settle,
     aborted,
     entries,
@@ -604,12 +642,7 @@ nodeTest("review parks only when requested and decisions are fenced across retri
   async function park() {
     const request = records(record(await ask("pause")).tasks)[0];
     assert.ok(request);
-    const task = record(request.task);
-    const id = h.spawn(
-      { definition: { name: text(record(task.definition).name), ...record(task.definition) } },
-      request.input,
-      child,
-    );
+    const id = h.spawn(request.task, request.input, child);
     const parked = await h.step(id);
     assert.equal(parked.status, "sleeping");
     assert.ok(!("until" in parked));
@@ -641,6 +674,58 @@ nodeTest("review parks only when requested and decisions are fenced across retri
   await h.step(numberValue(third.checkpointId), true);
   assert.equal((await h.runs("inspect", 1)).checkpoint, undefined);
 });
+
+nodeTest(
+  "Intercom waits for settlement instead of preempting a checkpoint correction",
+  async () => {
+    for (const stage of ["yield", "afterTools"]) {
+      const review = () => ({ prompt: "check" });
+      const h = memory({ review, reviewAfterTools: review });
+      const run = await h.call("delegate", { task: "review" }, 1);
+      const to = numberValue(run.conversationId);
+      const reporter = numberValue(run.reporterId);
+      const send = (message: string) => h.call("intercom", { action: "send", to, message });
+      // A review can also park while an existing flush is runnable.
+      if (stage === "afterTools") {
+        await send("earlier");
+      }
+      await h.step(reporter);
+      const hooks = h.hook("pi.generation");
+      const api = h.api(42, to);
+      const result =
+        stage === "yield"
+          ? await invoke(hooks?.onYield, { content: [] }, api, {})
+          : await invoke(hooks?.afterTools, 1, [], api, {});
+      const request = records(record(result).tasks)[0];
+      assert.ok(request);
+      const checkpointId = h.spawn(request.task, request.input, to);
+      assert.equal((await h.step(checkpointId)).status, "sleeping");
+      assert.equal((await send("during")).status, "queued");
+      if (stage === "afterTools") {
+        assert.equal((await h.step(reporter)).status, "sleeping");
+      }
+      const inputs = () =>
+        h.admissions.filter((item) => item.conversationId === to).map((item) => item.draft.content);
+      assert.deepEqual(inputs(), ["review"]);
+      await h.runs("continue", 1, { checkpointId, prompt: "change" });
+      const decision = record((await h.step(checkpointId)).outcome).result;
+      assert.deepEqual(decision, stage === "yield" ? { continue: "change" } : {});
+      const corrected = stage === "yield" ? ["review"] : ["review", "change"];
+      assert.deepEqual(inputs(), corrected);
+      h.settle(numberValue(h.admissions[0]?.id), "revised");
+      await h.step(reporter);
+      const prior = await h.runs("inspect", 1);
+      const successor = await h.runs("inspect", numberValue(prior.successor));
+      const followup = numberValue(successor.reporterId);
+      await h.step(followup);
+      if (stage === "afterTools") {
+        await h.step(followup);
+        corrected.push("Intercom from 1: earlier");
+      }
+      assert.deepEqual(inputs(), [...corrected, "Intercom from 1: during"]);
+    }
+  },
+);
 
 nodeTest(
   "stop before dispatch hands kept messages to one tracked successor without the abandoned task or steers",
@@ -677,7 +762,7 @@ nodeTest(
     assert.ok(sent);
     assert.equal(sent.conversationId, child);
     assert.equal(sent.draft.content, "Intercom from 1: keep one");
-    assert.equal(sent.draft.onAbort, "keep");
+    assert.equal(sent.draft.onAbort, "withdraw");
     assert.equal(sent.draft.notify?.taskId, final.reporterId);
     await h.step(numberValue(final.reporterId));
     assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: keep two");
@@ -739,7 +824,7 @@ nodeTest(
         assert.equal(h.admissions.at(-1)?.draft.requestId, "fitchmultz.subagents:send:4");
       }
       assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: second");
-      assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
+      assert.equal(h.admissions.at(-1)?.draft.onAbort, stopped ? "withdraw" : "keep");
       assert.equal(
         h.admissions.filter((item) => item.draft.content === "Intercom from 1: first").length,
         1,
@@ -916,24 +1001,61 @@ nodeTest("a queued correction cannot bypass messages while the reporter catches 
   assert.equal(h.admissions.at(-1)?.draft.onAbort, "withdraw");
 });
 
-nodeTest("Intercom arriving during a flush queues behind earlier sends", async () => {
+nodeTest(
+  "flush makes durable progress through three queued sends and a fourth arriving mid-flush",
+  async () => {
+    const h = memory();
+    const run = await h.call("delegate", { task: "primary" }, 1);
+    const reporter = numberValue(run.reporterId);
+    const send = (message: string, id: number) =>
+      h.call("intercom", { action: "send", to: run.conversationId, message }, id);
+    await send("first", 2);
+    await send("second", 3);
+    await send("third", 4);
+    await h.step(reporter);
+    await h.step(reporter);
+    assert.equal((await send("fourth", 5)).status, "queued");
+    assert.equal(h.admissions.length, 2);
+    await h.step(reporter);
+    await h.step(reporter);
+    assert.equal((await h.step(reporter)).status, "sleeping");
+    assert.deepEqual(
+      h.admissions.map((item) => item.draft.content),
+      [
+        "primary",
+        "Intercom from 1: first",
+        "Intercom from 1: second",
+        "Intercom from 1: third",
+        "Intercom from 1: fourth",
+      ],
+    );
+    h.settle(numberValue(h.admissions[0]?.id), "done");
+    assert.equal((await h.step(reporter)).status, "terminal");
+  },
+);
+
+nodeTest("stopping a tracked Intercom follow-up withdraws its queued primary", async () => {
   const h = memory();
-  const run = await h.call("delegate", { task: "primary" }, 1);
+  const run = await h.call("delegate", { task: "original" }, 1);
   const reporter = numberValue(run.reporterId);
-  const send = (message: string, id: number) =>
-    h.call("intercom", { action: "send", to: run.conversationId, message }, id);
-  await send("first", 2);
-  await send("second", 3);
+  const to = numberValue(run.conversationId);
   await h.step(reporter);
+  h.settle(numberValue(h.admissions[0]?.id), "answered");
   await h.step(reporter);
-  assert.equal((await send("third", 4)).status, "queued");
-  assert.equal(h.admissions.length, 2);
-  await h.step(reporter);
-  assert.equal((await h.step(reporter)).status, "sleeping");
-  assert.deepEqual(
-    h.admissions.map((item) => item.draft.content),
-    ["primary", "Intercom from 1: first", "Intercom from 1: second", "Intercom from 1: third"],
-  );
+  const wake = await h.call("intercom", { action: "send", to, message: "wake" }, 2);
+  // Another input took the conversation before the wake reporter dispatched.
+  h.doc(h.live, to).run = { first: 7, inputs: [7] };
+  const followup = numberValue(wake.reporterId);
+  await h.step(followup);
+  const input = h.admissions.at(-1);
+  assert.ok(input);
+  assert.equal(input.draft.whenBusy, "followUp");
+  assert.equal(h.submissions.get(input.id)?.status, "queued");
+  await h.runs("stop", 2);
+  assert.equal((await h.step(followup)).status, "terminal");
+  assert.equal((await h.runs("inspect", 2)).status, "aborted");
+  assert.equal(h.submissions.get(input.id)?.status, "unanswered");
+  assert.match(text(h.admissions.at(-1)?.draft.content), /aborted/);
 });
 
 nodeTest("stop before dispatch, live abort, and answer winning the race", async () => {
@@ -1012,7 +1134,7 @@ nodeTest(
       assert.deepEqual(await h.call("intercom", pending, 12), queued);
       await h.step(numberValue(wake.reporterId));
       assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: again");
-      assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
+      assert.equal(h.admissions.at(-1)?.draft.onAbort, "withdraw");
       assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
       await h.step(numberValue(wake.reporterId));
       assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: queued before dispatch");

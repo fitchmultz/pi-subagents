@@ -348,7 +348,9 @@ async function routeChild(
   args?: Control,
 ) {
   const queue = group.pendingMessages[run.runId];
-  const draining = run.drainingBefore === true || (queue?.length ?? 0) > 0;
+  // Inbox items take precedence over Durable's onYield continuation.
+  const draining =
+    run.checkpoint !== undefined || run.drainingBefore === true || queue !== undefined;
   const changes = changesSettings(args);
   const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
   if (

@@ -4,7 +4,7 @@ import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
 export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
   bool: () => schema.Schema<boolean>;
   int: (bounds?: { minimum: number }) => schema.Schema<number>;
-  str: (options?: { minLength: number } | { pattern: string }) => schema.Schema<string>;
+  str: (options?: { minLength?: number; pattern?: string }) => schema.Schema<string>;
   lit: <const V extends string>(value: V) => schema.Schema<V>;
   oneOf: <const V extends readonly string[]>(values: V) => schema.Schema<V[number]>;
   checkValue: (shape: schema.Schema, value: unknown) => string | undefined;
@@ -143,16 +143,12 @@ export type ToolExecutionResult = {
   details: Json;
   isError?: boolean;
 };
-export type Tool<T = unknown> = AgentTool & {
+export type Tool<T = unknown, Api = ToolExecutionApi> = AgentTool & {
   description: string;
   replay: "safe";
   parameters: schema.Schema;
   direct?: true;
-  execute: (
-    args: T,
-    api: ToolExecutionApi,
-    context: DurableContext,
-  ) => Promise<ToolExecutionResult>;
+  execute: (args: T, api: Api, context: DurableContext) => Promise<ToolExecutionResult>;
 };
 export type Phase = { phase: string };
 export type Next<S> =
@@ -210,21 +206,29 @@ export type HookHandlers = {
   ) => Promise<{ kind: "tasks"; tasks: HookTask[] } | undefined>;
 };
 export type HookRegistration = { task: string; handlers: HookHandlers };
-export type PromptSection = {
+export type PromptSection<Input = { conversationId: number; read: Reader }> = {
   key: string;
   tag?: boolean;
-  render: (
-    input: { conversationId: number; read: Reader },
-    context: DurableContext,
-  ) => Promise<string | undefined>;
+  render: (input: Input, context: DurableContext) => Promise<string | undefined>;
+};
+// The registry retains the task definition, but only its host can invoke
+// callbacks with the branded API and prompt input that it created.
+type RegisteredTask = {
+  readonly definition: {
+    readonly name: string;
+    readonly version: number;
+    readonly initial: unknown;
+    readonly phases: Readonly<Record<string, unknown>>;
+    readonly abort: unknown;
+  };
 };
 export type DurableExtension = {
-  name: string;
-  namespace?: ToolNamespace;
-  tools: Tool<never>[];
-  tasks: TaskToken[];
-  hooks: HookRegistration[];
-  sections: PromptSection[];
+  readonly name: string;
+  readonly namespace?: ToolNamespace;
+  readonly tools: readonly Tool<never, never>[];
+  readonly tasks: readonly RegisteredTask[];
+  readonly hooks: readonly HookRegistration[];
+  readonly sections: readonly PromptSection<never>[];
 };
 export type DocDefinition<T> = {
   kind: string;

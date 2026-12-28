@@ -13,6 +13,7 @@ import {
 import * as worker from "@earendil-works/pi-roam/v1/worker";
 import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
 import { createSubagentsDurableExtensionWithPrimitives } from "../src/durable/core.ts";
+import { roamStringOptions } from "../src/durable/peer-contract.ts";
 import type { SchemaPrimitives } from "../src/durable/types.ts";
 
 // Roam's Chord builders take short bounds and variadic literals. Its `compile`
@@ -25,7 +26,7 @@ const schema: SchemaPrimitives = {
   opt,
   union,
   int: (bounds) => int(bounds && { min: bounds.minimum }),
-  str: (options) => str(options && "minLength" in options ? { min: options.minLength } : options),
+  str: (options) => str(roamStringOptions(options)),
   oneOf: (values) => oneOf(...values),
 };
 

@@ -32,7 +32,7 @@ type BeforeSubmission = { submissionId: number; key: string };
 type ReporterState =
   | { phase: "dispatch"; before?: BeforeSubmission }
   | { phase: "drainBefore"; abortedNotified: true }
-  | { phase: "flush"; submissionId: number }
+  | { phase: "flush"; submissionId: number; flushed?: number }
   | { phase: "settled"; submissionId: number };
 type Checkpoint = {
   parentId: number;
@@ -274,7 +274,8 @@ export function tasks(
             requestId: `${NAME}:input:${runtime.taskId}`,
             notify: { taskId: runtime.taskId, key: "settled" },
             whenBusy: run.predecessor !== undefined ? "followUp" : "steer",
-            onAbort: input.message ? "keep" : "withdraw",
+            // Once admitted, this is the tracked run's own input, even for an Intercom wake.
+            onAbort: "withdraw",
           });
           run.submissionId = submissionId;
           run.status = "running";
@@ -293,7 +294,7 @@ export function tasks(
         }, context),
       flush: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
-        const { submissionId } = state.checkpoint;
+        const { submissionId, flushed = 0 } = state.checkpoint;
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           const queue = group.pendingMessages[input.runId];
@@ -303,10 +304,11 @@ export function tasks(
             queue === undefined ||
             message === undefined ||
             run.status === "stopping" ||
+            run.checkpoint !== undefined ||
             !isPrimaryActive(live, submissionId)
           ) {
-            // A busy conversation may still be running an older input. Leave
-            // unsent work for settlement to transfer to a tracked successor.
+            // Leave unsent work for a successor rather than steering an older
+            // input or competing with a pending checkpoint correction.
             return waitForSettlement(submissionId);
           }
           await child.admit(tx, {
@@ -319,7 +321,10 @@ export function tasks(
           });
           queue.shift();
           if (queue.length > 0) {
-            return { status: "running", checkpoint: { phase: "flush", submissionId } };
+            return {
+              status: "running",
+              checkpoint: { phase: "flush", submissionId, flushed: flushed + 1 },
+            };
           }
           delete group.pendingMessages[input.runId];
           return waitForSettlement(submissionId);
