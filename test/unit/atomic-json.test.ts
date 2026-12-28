@@ -6,12 +6,104 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import * as os from "node:os";
 import * as path from "node:path";
-import { it as nodeIt } from "node:test";
+import { it as nodeIt, type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { obj, str } from "@earendil-works/pi-schema";
+import { readRunActivity, trackRunActivity } from "../../src/agent/activity.ts";
 import { read, runDirectory, write } from "../../src/agent/storage.ts";
+import { runTelemetry, UsageIndex } from "../../src/agent/usage.ts";
+import { usageLaunch } from "../support/agent-launch.ts";
+import { createNativeSessionFixture } from "../support/native-session.ts";
 import { observeReads } from "../support/runtime-fs.ts";
+
+function syncMocks(t: TestContext): void {
+  syncBuiltinESMExports();
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  });
+}
+
+nodeIt("live activity and telemetry replace snapshots atomically without fsync", async (t) => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "pi-live-json-"));
+  t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+  const manager = SessionManager.create(base, base);
+  const journal = manager.getSessionFile();
+  assert.ok(journal !== undefined);
+  const launch = { ...usageLaunch(journal), sessionId: manager.getSessionId() };
+  const dir = runDirectory(base, launch.id);
+  const activity = path.join(dir, "activity.json");
+  const telemetry = path.join(dir, "telemetry.json");
+  const native = await createNativeSessionFixture({
+    agentDir: base,
+    cwd: base,
+    sessionManager: manager,
+  });
+  t.after(native.dispose);
+  const fsync = fs.fsyncSync;
+  const synced = new Set<number>();
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    fsync(fd);
+    synced.add(fs.fstatSync(fd).ino);
+  });
+  const rename = fs.renameSync;
+  const publications: { file: string; temp: string; ino: number }[] = [];
+  t.mock.method(fs, "renameSync", (temp: string, file: string) => {
+    rename(temp, file);
+    publications.push({ file, temp, ino: fs.statSync(file).ino });
+  });
+  syncMocks(t);
+  const tracker = trackRunActivity(base, launch, native.session);
+  t.after(tracker.close);
+  const live = new UsageIndex().watch(base, launch, new Set());
+  t.after(live.close);
+  native.faux.setResponses([fauxAssistantMessage("Done.")]);
+  await native.session.prompt("Finish");
+  live.refresh();
+  assert.ok(readRunActivity(base, launch, "running")?.lastTurnAt !== undefined);
+  assert.deepEqual(runTelemetry(base, launch, undefined), { turns: 1, compactions: 0, costUsd: 0 });
+  for (const file of [activity, telemetry]) {
+    const updates = publications.filter((entry) => entry.file === file);
+    const temps = updates.map(({ temp }) => temp);
+    assert.ok(temps.length >= 2);
+    assert.ok(temps.every((temp) => temp.startsWith(`${file}.`) && temp.endsWith(".tmp")));
+    assert.equal(new Set(temps).size, temps.length);
+    for (const [i, update] of updates.entries()) {
+      assert.equal(synced.has(update.ino), false, `${file} must not fsync`);
+      assert.notEqual(update.ino, updates[i - 1]?.ino);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(dir).sort(), ["activity.json", "telemetry.json"]);
+});
+
+nodeIt("durable records fsync the written inode before publication", (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-durable-json-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const fsync = fs.fsyncSync;
+  const synced: number[] = [];
+  const files = ["record.json", "launch.json", "result.json"].map((name) => path.join(dir, name));
+  t.mock.method(fs, "fsyncSync", (fd: number) => {
+    fsync(fd);
+    const stat = fs.fstatSync(fd);
+    assert.ok(stat.size > 0);
+    assert.equal(
+      files.some((file) => fs.statSync(file, { throwIfNoEntry: false })?.ino === stat.ino),
+      false,
+    );
+    synced.push(stat.ino);
+  });
+  syncMocks(t);
+  write(path.join(dir, "record.json"), { ok: true });
+  write(path.join(dir, "launch.json"), { prompt: "start" }, true);
+  write(path.join(dir, "result.json"), { status: "completed" });
+  assert.deepEqual(
+    synced,
+    files.map((file) => fs.statSync(file).ino),
+  );
+});
 
 nodeIt("native agent storage creates private files", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-atomic-json-"));
@@ -33,11 +125,7 @@ nodeIt(
     t.mock.method(fs, "linkSync", () => {
       throw Object.assign(new Error("Hard links are denied"), { code: "EACCES" });
     });
-    syncBuiltinESMExports();
-    t.after(() => {
-      t.mock.restoreAll();
-      syncBuiltinESMExports();
-    });
+    syncMocks(t);
     const file = path.join(dir, "launch.json");
     const value = { prompt: "雪🦄".repeat(20_000) };
     write(file, value, true);
@@ -61,11 +149,7 @@ nodeIt("exclusive record failures do not publish data or hide unrelated filesyst
   t.mock.method(fs, "linkSync", () => {
     throw failure;
   });
-  syncBuiltinESMExports();
-  t.after(() => {
-    t.mock.restoreAll();
-    syncBuiltinESMExports();
-  });
+  syncMocks(t);
   assert.throws(() => write(path.join(dir, "launch.json"), { prompt: "lost" }, true), failure);
   assert.deepEqual(fs.readdirSync(dir), []);
 });

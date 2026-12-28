@@ -3,7 +3,7 @@ import * as path from "node:path";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { runActivitySchema, type Launch, type RunActivity } from "./contracts.ts";
 import { narrowDuration, type RunStatus } from "./run-state.ts";
-import { read, runDirectory, write } from "./storage.ts";
+import { read, runDirectory, writeLiveSnapshot } from "./storage.ts";
 
 function activityFile(base: string, launch: Launch): string {
   return path.join(runDirectory(base, launch.id), "activity.json");
@@ -124,7 +124,7 @@ export function trackRunActivity(
     activity.tools = runningTools.values().take(3).toArray();
     activity.running = runningTools.size;
     try {
-      write(file, activity);
+      writeLiveSnapshot(file, activity);
     } catch {
       // Activity is best effort and must never interrupt the child.
     }
