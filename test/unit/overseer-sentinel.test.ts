@@ -1378,7 +1378,20 @@ nodeDescribe("overseer sentinel checkpoints", () => {
         },
       }),
     );
-    const prepared = await prepareChildServices(sdk, launch, undefined);
+    const stalled = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      credential?.destroy();
+      stalled.reject(
+        new assert.AssertionError({
+          message:
+            "Pinned child services did not start within 5s with the gateway credential gated",
+        }),
+      );
+    }, 5_000);
+    const prepared = await Promise.race([
+      prepareChildServices(sdk, launch, undefined),
+      stalled.promise,
+    ]).finally(() => clearTimeout(timer));
     const { services } = prepared;
     const { modelRuntime } = services;
     t.after(() => modelRuntime.dispose());
