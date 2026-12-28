@@ -25,13 +25,14 @@ import {
 import { assertReasoningChoice } from "./persistent.ts";
 import { checkpointEvidenceLines } from "./overseer-evidence.ts";
 import { resolveActiveEscalation } from "./overseer-pause.ts";
-import { serializeLocalOwnership } from "./ownership-lock.ts";
+import { OwnershipLock, serializeLocalOwnership } from "./ownership-lock.ts";
 import { awaitParkRestore } from "./parking.ts";
 import { ensureActor, inspectActorClaim, possiblyLive } from "./process.ts";
 import { branchReports, markHandled, resolveReportIds } from "./reports.ts";
 import { continuationDecision, hasQueuedRun, readRunState, runEscalation } from "./run-state.ts";
 import { stopChildren, stopRun } from "./shutdown.ts";
 import {
+  conversation,
   enqueue,
   inventoryReader,
   latest,
@@ -43,6 +44,7 @@ import {
   RUN_ID_HELP,
   successor,
 } from "./storage.ts";
+import { readCanonicalResult } from "./usage.ts";
 import {
   assertSpawnCwd,
   repeatsCwdReset,
@@ -237,6 +239,35 @@ function hasPublishedSuccessor(base: string, launch: Launch): boolean {
   return link?.id === launch.id;
 }
 
+function enqueueRecoveredRun(base: string, launch: Launch): void {
+  const ownership = new OwnershipLock(conversation(base, launch));
+  try {
+    const currentClaim = inspectActorClaim(base, launch);
+    if (readCanonicalResult(base, launch) !== undefined) {
+      throw new Error(
+        `Run ${launch.id} has already settled. No retry was launched. Inspect with agent_runs inspect id=${launch.id}.`,
+      );
+    }
+    if (hasQueuedRun(base, launch)) {
+      return;
+    }
+    if (currentClaim.kind !== "absent") {
+      throw new Error(
+        `Run ${launch.id} is awaiting native admission without an absent claim or queued Run command. No retry was launched. Inspect with agent_runs inspect id=${launch.id}.`,
+      );
+    }
+    try {
+      enqueue(base, launch, { action: "run" });
+    } catch (error) {
+      if (!hasErrorCode(error, "EEXIST") || !hasQueuedRun(base, launch)) {
+        throw error;
+      }
+    }
+  } finally {
+    ownership.close();
+  }
+}
+
 async function retryContinuation(
   ownerCtx: OwnerRunContext,
   launch: Launch,
@@ -275,14 +306,8 @@ async function retryContinuation(
   using preparation = new RunnerPreparation(signal);
   await assertContinuationMode(base, launch, preparation.signal);
   signal.throwIfAborted();
-  if (!queued && !hasQueuedRun(base, launch)) {
-    try {
-      enqueue(base, launch, { action: "run" });
-    } catch (error) {
-      if (!hasErrorCode(error, "EEXIST") || !hasQueuedRun(base, launch)) {
-        throw error;
-      }
-    }
+  if (!queued) {
+    enqueueRecoveredRun(base, launch);
   }
   preparation.bind(launch);
   await ensureActor(base, launch, shutdown);
