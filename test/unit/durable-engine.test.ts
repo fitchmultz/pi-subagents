@@ -85,9 +85,12 @@ nodeTest("peers explicitly negotiate host, tool-only mode, names, and location",
   assert.equal(roam.locationPolicy, "inherit-only");
   assert.equal(roam.direct, false);
   assert.equal(roam.mainToolScope, "main");
-  for (const name of Object.values(roam.toolNames)) {
-    assert.match(name, /^fitchmultz__subagents__tools__/);
-  }
+  assert.equal(roam.namespace?.name, "fitchmultz__subagents__tools");
+  assert.deepEqual(roam.toolNames, {
+    delegate: "fitchmultz__subagents__tools__delegate",
+    agentRuns: "fitchmultz__subagents__tools__agent_runs",
+    intercom: "fitchmultz__subagents__tools__intercom",
+  });
   const namespace = { name: "other__agents", description: "Other agents" };
   const custom = negotiateSubagentsComposition({
     protocol,
@@ -95,9 +98,11 @@ nodeTest("peers explicitly negotiate host, tool-only mode, names, and location",
     namespace,
     toolNames: { delegate: "other__agents__launch" },
   });
-  for (const name of Object.values(custom.toolNames)) {
-    assert.match(name, /^other__agents__.+/);
-  }
+  assert.deepEqual(custom.toolNames, {
+    delegate: "other__agents__launch",
+    agentRuns: "other__agents__agent_runs",
+    intercom: "other__agents__intercom",
+  });
   for (const name of ["pi", "earendil", "mcp", "pi__tools", "earendil__tools", "mcp__tools"]) {
     assert.throws(
       () =>
@@ -348,13 +353,14 @@ function memory(options: SubagentsDurableOptions = {}) {
     };
   }
   const agent = {
+    cwd: "/parent",
     extensions: [named("base"), named(extension.name)],
     thinkingLevel: "off",
     tools: [...extension.tools, "read", "write", "edit", "ask_question", "private"].map((tool) =>
       typeof tool === "string" ? named(tool) : tool,
     ),
     callable: [named("apply_patch"), named("nested")],
-    deferred: [named("deferred")],
+    deferred: [named("deferred"), { name: "host_main_only", scope: "main" }],
   };
   function api(taskId: number, conversationId: number) {
     return {
@@ -1051,12 +1057,33 @@ nodeTest(
 );
 nodeTest("Roam scope, explicit location adapters, and swapped tool names", async () => {
   const roam = memory({ host: "roam" });
-  const delegate = roam.extension.tools[0];
-  assert.ok(delegate);
-  assert.equal(delegate.scope, "main");
-  assert.equal(delegate.direct, true);
+  assert.deepEqual(
+    roam.extension.tools.map(({ name, scope, direct }) => [name, scope, direct]),
+    [
+      ["fitchmultz__subagents__tools__delegate", "main", true],
+      ["fitchmultz__subagents__tools__agent_runs", "main", true],
+      ["fitchmultz__subagents__tools__intercom", undefined, true],
+    ],
+  );
+  const started = await roam.call("fitchmultz__subagents__tools__delegate", { task: "go" });
+  const change = roam.config.get(numberValue(started.conversationId));
+  assert.ok(change);
+  assert.equal("cwd" in change, false);
+  assert.deepEqual(
+    change.tools?.map((tool) => tool.name),
+    [
+      "fitchmultz__subagents__tools__intercom",
+      "read",
+      "write",
+      "edit",
+      "private",
+      "apply_patch",
+      "nested",
+      "deferred",
+    ],
+  );
   await assert.rejects(
-    roam.call(delegate.name, { task: "go", cwd: "/elsewhere" }),
+    roam.call("fitchmultz__subagents__tools__delegate", { task: "go", cwd: "/elsewhere" }),
     /inherits its location/,
   );
   const moved: string[] = [];

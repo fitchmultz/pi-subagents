@@ -5,6 +5,7 @@ import { tasks } from "./tasks.ts";
 import { registrations } from "./tools.ts";
 import type {
   DurableExtension,
+  SchemaPrimitives,
   SubagentsDurableOptions,
   SubagentsDurablePrimitives,
 } from "./types.ts";
@@ -46,12 +47,14 @@ export function isHost(value: unknown): value is SubagentsDurablePrimitives {
   );
 }
 
-export function createSubagentsDurableExtension<H extends DurableModule>(
+export function createSubagentsDurableExtensionWithPrimitives<H extends DurableModule>(
   p: H,
+  schema: SchemaPrimitives,
   options?: SubagentsDurableOptions,
 ): ReturnType<H["defineExtension"]>;
-export function createSubagentsDurableExtension(
+export function createSubagentsDurableExtensionWithPrimitives(
   p: DurableModule,
+  schema: SchemaPrimitives,
   options: SubagentsDurableOptions = {},
 ): DurableExtension {
   if (!isHost(p)) {
@@ -66,21 +69,24 @@ export function createSubagentsDurableExtension(
     host = "durable",
     ...peer
   } = options;
-  const plan = negotiateSubagentsComposition({
-    ...peer,
-    protocol: SUBAGENTS_PEER_PROTOCOL,
-    host,
-    externalTransport: externalTransport !== undefined,
-  });
+  const plan = negotiateSubagentsComposition(
+    {
+      ...peer,
+      protocol: SUBAGENTS_PEER_PROTOCOL,
+      host,
+      externalTransport: externalTransport !== undefined,
+    },
+    schema,
+  );
   if (plan.locationPolicy === "host-adapter" && moveLocation === undefined) {
     throw new TypeError("host-adapter requires moveLocation");
   }
   const docs = documents(p);
-  const definitions = tasks(p, docs);
+  const definitions = tasks(p, docs, schema);
   return p.defineExtension({
     name: NAME,
     ...(plan.namespace === undefined ? {} : { namespace: plan.namespace }),
-    tools: registrations({ p, docs, tasks: definitions, plan, options }),
+    tools: registrations({ p, docs, tasks: definitions, plan, options }, schema),
     tasks: [definitions.anchor, definitions.reporter, definitions.checkpoint],
     ...hooks(p, docs, definitions, plan, options),
   });

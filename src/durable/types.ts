@@ -1,5 +1,14 @@
-import type { Schema } from "@earendil-works/pi-schema";
+import type * as schema from "@earendil-works/pi-schema";
 import type { SubagentsPeerCapabilities } from "./peer-contract.ts";
+
+export type SchemaPrimitives = Pick<typeof schema, "obj" | "opt" | "union"> & {
+  bool: () => schema.Schema<boolean>;
+  int: (bounds?: { minimum: number }) => schema.Schema<number>;
+  str: (options?: { minLength: number } | { pattern: string }) => schema.Schema<string>;
+  lit: <const V extends string>(value: V) => schema.Schema<V>;
+  oneOf: <const V extends readonly string[]>(values: V) => schema.Schema<V[number]>;
+  checkValue: (shape: schema.Schema, value: unknown) => string | undefined;
+};
 
 // Only the common 1.12 surface used by the engine. The host owns the opaque context,
 // branded numeric IDs, task definitions, and (importantly) the signal token registry.
@@ -137,7 +146,7 @@ export type ToolExecutionResult = {
 export type Tool<T = unknown> = AgentTool & {
   description: string;
   replay: "safe";
-  parameters: Schema;
+  parameters: schema.Schema;
   direct?: true;
   execute: (
     args: T,
@@ -233,12 +242,12 @@ export type DocDefinition<T> = {
 export type LiveRun = { first?: number; inputs: number[] };
 export interface SubagentsDurablePrimitives {
   defineExtension: (extension: DurableExtension) => DurableExtension;
-  defineTool: <T>(tool: Tool<T> & { parameters: Schema<T> }) => Tool<T>;
+  defineTool: <T>(tool: Tool<T> & { parameters: schema.Schema<T> }) => Tool<T>;
   defineDoc: <T extends object>(definition: DocDefinition<T>) => Doc<T>;
   defineSignal: <T>(definition: {
     name: string;
     version: number;
-    schema: Schema<T>;
+    schema: schema.Schema<T>;
   }) => SignalToken<T>;
   defineTask: <I, S extends Phase>(definition: TaskDefinition<I, S>) => Task<I, S>;
   hook: (task: TaskToken, handlers: HookHandlers) => HookRegistration;

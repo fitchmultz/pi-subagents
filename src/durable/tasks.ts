@@ -1,4 +1,3 @@
-import { int, obj, opt, str } from "@earendil-works/pi-schema";
 import {
   answerText,
   handle,
@@ -17,6 +16,7 @@ import type {
   Json,
   ConversationHandle,
   Task,
+  SchemaPrimitives,
   SignalToken,
   Next,
   Submission,
@@ -129,7 +129,11 @@ export async function startRun(
   return run;
 }
 
-export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
+export function tasks(
+  p: SubagentsDurablePrimitives,
+  docs: Documents,
+  { int, obj, opt, str }: SchemaPrimitives,
+): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const decision = p.defineSignal({
     name: `${NAME}.decision`,

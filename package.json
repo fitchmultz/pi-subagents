@@ -11,6 +11,7 @@
     "pi",
     "pi-coding-agent",
     "pi-package",
+    "pi-roam-plugin",
     "subagents"
   ],
   "homepage": "https://github.com/fitchmultz/pi-subagents#readme",
@@ -24,6 +25,7 @@
   },
   "files": [
     "dist",
+    "roam",
     "src/**/*.ts",
     "tsconfig.build.json",
     "tsconfig.client.json",
@@ -148,6 +150,11 @@
   },
   "engines": {
     "node": ">=24.22.3 <25 || >=26.13.1"
+  },
+  "chord": {
+    "plugins": [
+      "roam"
+    ]
   },
   "pi": {
     "extensions": [

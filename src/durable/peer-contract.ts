@@ -1,29 +1,30 @@
-import { bool, compile, lit, obj, oneOf, opt, str, type Static } from "@earendil-works/pi-schema";
-import type { ToolNamespace } from "./types.ts";
+import type { Static } from "@earendil-works/pi-schema";
+import type { SchemaPrimitives, ToolNamespace } from "./types.ts";
 
 export const SUBAGENTS_PEER_PROTOCOL = "fitchmultz.subagents/v1";
-const identifier = str({ pattern: "^[A-Za-z_][A-Za-z0-9_-]*$" });
-const capabilities = obj({
-  protocol: lit(SUBAGENTS_PEER_PROTOCOL),
-  host: oneOf(["coding-agent", "durable", "roam"]),
-  toolNames: opt(
-    obj({ delegate: opt(identifier), agentRuns: opt(identifier), intercom: opt(identifier) }),
-  ),
-  namespace: opt(
-    obj({ name: identifier, description: str({ minLength: 1 }), instructions: opt(str()) }),
-  ),
-  direct: opt(bool()),
-  mainToolScope: opt(lit("main")),
-  locationPolicy: opt(oneOf(["agent-cwd", "inherit-only", "host-adapter"])),
-  externalTransport: opt(bool()),
-  toolHostOnly: opt(bool()),
-});
-const validator = compile(capabilities);
+function capabilities({ bool, lit, obj, oneOf, opt, str }: SchemaPrimitives) {
+  const identifier = str({ pattern: "^[A-Za-z_][A-Za-z0-9_-]*$" });
+  return obj({
+    protocol: lit(SUBAGENTS_PEER_PROTOCOL),
+    host: oneOf(["coding-agent", "durable", "roam"]),
+    toolNames: opt(
+      obj({ delegate: opt(identifier), agentRuns: opt(identifier), intercom: opt(identifier) }),
+    ),
+    namespace: opt(
+      obj({ name: identifier, description: str({ minLength: 1 }), instructions: opt(str()) }),
+    ),
+    direct: opt(bool()),
+    mainToolScope: opt(lit("main")),
+    locationPolicy: opt(oneOf(["agent-cwd", "inherit-only", "host-adapter"])),
+    externalTransport: opt(bool()),
+    toolHostOnly: opt(bool()),
+  });
+}
 const roamNamespace = {
-  name: "fitchmultz__subagents",
+  name: "fitchmultz__subagents__tools",
   description: "Subagent coordination and messaging",
 };
-export type SubagentsPeerCapabilities = Static<typeof capabilities>;
+export type SubagentsPeerCapabilities = Static<ReturnType<typeof capabilities>>;
 export type SubagentsToolNames = Required<NonNullable<SubagentsPeerCapabilities["toolNames"]>>;
 export type SubagentsCompositionPlan = {
   host: SubagentsPeerCapabilities["host"];
@@ -35,12 +36,20 @@ export type SubagentsCompositionPlan = {
   locationPolicy: NonNullable<SubagentsPeerCapabilities["locationPolicy"]>;
   externalTransport: boolean;
 };
-export function validateSubagentsPeerCapabilities(value: unknown): SubagentsPeerCapabilities {
-  if (!validator.check(value)) {
-    throw new TypeError(
-      `Invalid subagents capabilities: ${validator.errors(value)[0]?.message ?? "protocol mismatch"}`,
-    );
+function assertCapabilities(
+  value: unknown,
+  schema: SchemaPrimitives,
+): asserts value is SubagentsPeerCapabilities {
+  const error = schema.checkValue(capabilities(schema), value);
+  if (error !== undefined) {
+    throw new TypeError(`Invalid subagents capabilities: ${error}`);
   }
+}
+export function validateSubagentsPeerCapabilities(
+  value: unknown,
+  schema: SchemaPrimitives,
+): SubagentsPeerCapabilities {
+  assertCapabilities(value, schema);
   const names = Object.values(value.toolNames ?? {});
   if (new Set(names).size !== names.length) {
     throw new TypeError("Duplicate tool names");
@@ -63,11 +72,12 @@ export function validateSubagentsPeerCapabilities(value: unknown): SubagentsPeer
 }
 export function negotiateSubagentsComposition(
   input: SubagentsPeerCapabilities,
+  schema: SchemaPrimitives,
 ): SubagentsCompositionPlan {
-  const peer = validateSubagentsPeerCapabilities(input);
+  const peer = validateSubagentsPeerCapabilities(input, schema);
   const roam = peer.host === "roam";
   const namespace = peer.namespace ?? (roam ? roamNamespace : undefined);
-  const prefix = roam ? `${(namespace ?? roamNamespace).name}__tools__` : "";
+  const prefix = roam ? `${(namespace ?? roamNamespace).name}__` : "";
   const toolNames = {
     delegate: `${prefix}delegate`,
     agentRuns: `${prefix}agent_runs`,

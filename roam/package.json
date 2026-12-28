@@ -1,0 +1,19 @@
+{
+  "name": "@fitchmultz/pi-subagents-roam",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Background delegation, run controls, Intercom messaging, and Overseer checkpoints.",
+  "keywords": [
+    "pi-roam-plugin"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "peerDependencies": {
+    "@earendil-works/pi-roam": "*"
+  },
+  "peerDependenciesMeta": {
+    "@earendil-works/pi-roam": {
+      "optional": true
+    }
+  }
+}

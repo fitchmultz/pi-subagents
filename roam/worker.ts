@@ -1,0 +1,36 @@
+import {
+  bool,
+  checkValue,
+  defineFacet,
+  int,
+  lit,
+  obj,
+  oneOf,
+  opt,
+  str,
+  union,
+} from "@earendil-works/pi-roam/v1";
+import * as worker from "@earendil-works/pi-roam/v1/worker";
+import { HarnessPlugins } from "@earendil-works/pi-roam/v1/worker/harness";
+import { createSubagentsDurableExtensionWithPrimitives } from "../src/durable/core.ts";
+import type { SchemaPrimitives } from "../src/durable/types.ts";
+
+// Roam's Chord builders take short bounds and variadic literals. Its `compile`
+// compiles store expressions; `checkValue` is the schema validator.
+const schema: SchemaPrimitives = {
+  bool,
+  checkValue,
+  lit,
+  obj,
+  opt,
+  union,
+  int: (bounds) => int(bounds && { min: bounds.minimum }),
+  str: (options) => str(options && "minLength" in options ? { min: options.minLength } : options),
+  oneOf: (values) => oneOf(...values),
+};
+
+export default defineFacet((_host, self) => {
+  self.contribute(HarnessPlugins, [
+    createSubagentsDurableExtensionWithPrimitives(worker, schema, { host: "roam" }),
+  ]);
+});

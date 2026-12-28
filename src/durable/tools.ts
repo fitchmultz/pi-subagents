@@ -1,4 +1,4 @@
-import { bool, int, obj, oneOf, opt, str, union, type Static } from "@earendil-works/pi-schema";
+import type { Static } from "@earendil-works/pi-schema";
 import type { SubagentsCompositionPlan } from "./peer-contract.ts";
 import {
   active,
@@ -22,6 +22,7 @@ import type {
   Cursor,
   DurableContext,
   Json,
+  SchemaPrimitives,
   SignalResult,
   SubagentsDurableOptions,
   SubagentsDurablePrimitives,
@@ -31,44 +32,48 @@ import type {
   Tx,
 } from "./types.ts";
 
-const text = str({ minLength: 1 });
-const id = int({ minimum: 1 });
-const offset = opt(int({ minimum: 0 }));
-const settings = {
-  model: opt(str({ pattern: "^[^/]+/.+$" })),
-  thinking: opt(oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"])),
-  readOnly: opt(bool()),
-  cwd: opt(text),
-};
-const delegateSchema = obj({
-  task: text,
-  name: opt(text),
-  context: opt(oneOf(["fresh", "fork"])),
-  forkEntryId: opt(id),
-  ...settings,
-});
-const runsSchema = obj({
-  action: oneOf(["list", "inspect", "continue", "stop", "unhandled", "handled"]),
-  runId: opt(id),
-  prompt: opt(text),
-  checkpointId: opt(id),
-  offset,
-  endOffset: opt(id),
-  length: opt(id),
-  ...settings,
-});
-const intercomSchema = obj({
-  action: oneOf(["list", "send", "last", "claim", "status"]),
-  to: opt(union([id, text])),
-  message: opt(text),
-  workingOn: opt(str()),
-  offset,
-  limit: opt(id),
-  external: opt(bool()),
-});
-type Delegate = Static<typeof delegateSchema>;
-type Control = Static<typeof runsSchema>;
-type Intercom = Static<typeof intercomSchema>;
+function toolSchemas({ bool, int, obj, oneOf, opt, str, union }: SchemaPrimitives) {
+  const text = str({ minLength: 1 });
+  const id = int({ minimum: 1 });
+  const offset = opt(int({ minimum: 0 }));
+  const settings = {
+    model: opt(str({ pattern: "^[^/]+/.+$" })),
+    thinking: opt(oneOf(["off", "minimal", "low", "medium", "high", "xhigh", "max"])),
+    readOnly: opt(bool()),
+    cwd: opt(text),
+  };
+  const delegateSchema = obj({
+    task: text,
+    name: opt(text),
+    context: opt(oneOf(["fresh", "fork"])),
+    forkEntryId: opt(id),
+    ...settings,
+  });
+  const runsSchema = obj({
+    action: oneOf(["list", "inspect", "continue", "stop", "unhandled", "handled"]),
+    runId: opt(id),
+    prompt: opt(text),
+    checkpointId: opt(id),
+    offset,
+    endOffset: opt(id),
+    length: opt(id),
+    ...settings,
+  });
+  const intercomSchema = obj({
+    action: oneOf(["list", "send", "last", "claim", "status"]),
+    to: opt(union([id, text])),
+    message: opt(text),
+    workingOn: opt(str()),
+    offset,
+    limit: opt(id),
+    external: opt(bool()),
+  });
+  return { delegateSchema, runsSchema, intercomSchema };
+}
+type Schemas = ReturnType<typeof toolSchemas>;
+type Delegate = Static<Schemas["delegateSchema"]>;
+type Control = Static<Schemas["runsSchema"]>;
+type Intercom = Static<Schemas["intercomSchema"]>;
 type Engine = {
   p: SubagentsDurablePrimitives;
   docs: Documents;
@@ -670,8 +675,9 @@ async function intercom(
     }
   }, context);
 }
-export function registrations(engine: Engine): Tool<never>[] {
+export function registrations(engine: Engine, schema: SchemaPrimitives): Tool<never>[] {
   const { p, plan } = engine;
+  const { delegateSchema, runsSchema, intercomSchema } = toolSchemas(schema);
   const common = { replay: "safe", ...(plan.direct ? { direct: true as const } : {}) } as const;
   const main = {
     ...common,
