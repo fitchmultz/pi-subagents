@@ -759,6 +759,8 @@ nodeTest(
     assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: after");
     assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
     assert.equal(h.admissions.length, 5);
+    await send("after flush", 6);
+    assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
   },
 );
 
@@ -859,6 +861,7 @@ nodeTest(
       await h.step(numberValue(wake.reporterId));
       assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: again");
       assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");
+      assert.equal(h.admissions.at(-1)?.draft.whenBusy, "followUp");
       await h.step(numberValue(wake.reporterId));
       assert.equal(h.admissions.at(-1)?.draft.content, "Intercom from 1: queued before dispatch");
       assert.equal(h.admissions.at(-1)?.draft.onAbort, "keep");

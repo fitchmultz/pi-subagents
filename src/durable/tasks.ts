@@ -238,7 +238,7 @@ export function tasks(p: SubagentsDurablePrimitives, docs: Documents): Tasks {
             content: [input.prompt, ...steers].join("\n\n"),
             requestId: `${NAME}:input:${runtime.taskId}`,
             notify: { taskId: runtime.taskId, key: "settled" },
-            whenBusy: run.predecessor !== undefined && !input.message ? "followUp" : "steer",
+            whenBusy: run.predecessor !== undefined ? "followUp" : "steer",
             onAbort: input.message ? "keep" : "withdraw",
           });
           delete group.pendingMessages[input.runId];

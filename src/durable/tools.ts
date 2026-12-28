@@ -638,17 +638,23 @@ async function intercom(
           throw new Error("Send requires a recipient and message");
         }
         const content = `Intercom from ${api.conversationId}: ${args.message}`;
+        let whenBusy: "steer" | "followUp" = "steer";
         if (target.latestRunId !== undefined) {
           const run = requireRun(group, target.latestRunId);
           const routed = await routeChild(engine, tx, group, run, api.taskId, content);
           if (routed !== undefined) {
             return routed;
           }
+          const live = (await tx.doc(engine.p.LiveDoc, target.conversationId)).run;
+          whenBusy =
+            run.submissionId !== undefined && live?.inputs.includes(run.submissionId) === false
+              ? "followUp"
+              : "steer";
         }
         const submissionId = await recipient.admit(tx, {
           type: "input",
           content,
-          whenBusy: "steer",
+          whenBusy,
           onAbort: "keep",
           requestId: `${NAME}:send:${api.taskId}`,
           ...(target.latestRunId === undefined ? {} : { whenIdle: "reject" }),
