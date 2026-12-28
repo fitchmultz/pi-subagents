@@ -1,56 +1,25 @@
 import type { SubagentsCompositionPlan } from "./peer-contract.ts";
-import { assistantText, isPrimaryActive, mutatingTool, type Documents } from "./state.ts";
+import {
+  assistantText,
+  failed,
+  isRunActive,
+  mutatingTool,
+  newestFirst,
+  toolErrorEvidence,
+  YIELD_REVIEW_MEMO,
+  type Documents,
+} from "./state.ts";
 import type { Tasks } from "./tasks.ts";
 import { mainOnly } from "./tool-core.ts";
 import type {
-  Cursor,
   DurableExtension,
   DurableContext,
   Entry,
-  EntryQuery,
   HookApi,
   HookHandlers,
   SubagentsDurableOptions,
   SubagentsDurablePrimitives,
 } from "./types.ts";
-
-function failed(entry: Entry) {
-  return (
-    entry.model?.some((message) => message.role === "toolResult" && message.isError === true) ===
-    true
-  );
-}
-// Generation hooks have a read-only API. The transcript is already the durable error
-// ledger, including across tool rounds, generation task replacements, and crashes.
-async function* newestFirst(
-  api: HookApi,
-  context: DurableContext,
-  query: Omit<EntryQuery, "conversationId">,
-) {
-  let cursor: Cursor | undefined;
-  do {
-    const page = await api.entries(query, 64, cursor, context);
-    yield* page.items;
-    cursor = page.next;
-  } while (cursor !== undefined);
-}
-async function evidence(
-  p: SubagentsDurablePrimitives,
-  api: HookApi,
-  context: DurableContext,
-  first: number | undefined,
-) {
-  const errors: number[] = [];
-  if (first === undefined) {
-    return errors;
-  }
-  for await (const entry of newestFirst(api, context, { minEntryId: first })) {
-    if (entry.kind === p.ToolResultEntry.kind && failed(entry)) {
-      errors.push(entry.id);
-    }
-  }
-  return errors.reverse();
-}
 
 function assistantMessage(entry: Entry) {
   return entry.model?.find((message) => message.role === "assistant");
@@ -144,7 +113,7 @@ export function hooks(
     const group = await api.snapshot(docs.group, child.parentId, context);
     const run = group?.runs[child.latestRunId];
     const live = (await api.snapshot(p.LiveDoc, api.conversationId, context))?.run;
-    if (run?.status !== "running" || !isPrimaryActive(live, run.submissionId)) {
+    if (run?.status !== "running" || !isRunActive(live, run)) {
       return;
     }
     return {
@@ -179,42 +148,18 @@ export function hooks(
         return;
       }
       const { runId } = child;
-      const marked = await api.commit(async (tx) => {
-        const group = await tx.doc(docs.group, child.parentId);
-        const run = group.runs[runId];
-        if (run?.status !== "running") {
-          return false;
-        }
-        run.reviewing = true;
-        return true;
-      }, context);
-      if (!marked) {
-        return;
-      }
-      let result: Awaited<ReturnType<typeof review>>;
-      try {
-        result = await review(
-          {
-            stage: "yield",
-            runId,
-            conversationId: api.conversationId,
-            answer: assistantText(answer),
-            toolErrors: await evidence(p, api, context, child.first),
-          },
-          context,
-        );
-      } finally {
-        if (result === undefined) {
-          await api.commit(async (tx) => {
-            const group = await tx.doc(docs.group, child.parentId);
-            const run = group.runs[runId];
-            if (run !== undefined) {
-              delete run.reviewing;
-            }
-          }, context);
-        }
-      }
-      if (result === undefined) {
+      await api.memo(YIELD_REVIEW_MEMO, true, context);
+      const decision = await review(
+        {
+          stage: "yield",
+          runId,
+          conversationId: api.conversationId,
+          answer: assistantText(answer),
+          toolErrors: await toolErrorEvidence(p, api, context, child.first),
+        },
+        context,
+      );
+      if (decision?.prompt === undefined) {
         return;
       }
       return {
@@ -224,7 +169,7 @@ export function hooks(
             stage: "yield",
             parentId: child.parentId,
             runId,
-            prompt: result.prompt,
+            prompt: decision.prompt,
           }),
         ],
       };

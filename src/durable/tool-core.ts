@@ -447,7 +447,7 @@ export async function delegate(
     doc.child = member;
     return creation(
       group,
-      await startRun(engine.tasks.reporter, tx, group, member, {
+      await startRun(engine.p, engine.tasks.reporter, tx, group, member, {
         conversationId: child.id,
         anchorId,
         prompt: args.task,

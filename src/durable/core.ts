@@ -38,6 +38,7 @@ export function isHost(value: unknown): value is SubagentsDurablePrimitives {
     methods.every((key) => typeof Reflect.get(value, key) === "function") &&
     [
       "LiveDoc",
+      "InboxDoc",
       "AssistantEntry",
       "ToolResultEntry",
       "ToolTask",
@@ -97,7 +98,15 @@ export function createSubagentsDurableExtensionWithPrimitives(
     throw new TypeError("host-adapter requires moveLocation or hostLocation");
   }
   const docs = documents(p);
-  const definitions = tasks(p, docs, schema, plan.toolNames.agentRuns, inputDraft, hostLocation);
+  const definitions = tasks(
+    p,
+    docs,
+    schema,
+    plan.toolNames.agentRuns,
+    inputDraft,
+    hostLocation,
+    () => options.hostAdapters?.()?.review ?? options.review,
+  );
   return p.defineExtension({
     name: NAME,
     ...(plan.namespace === undefined ? {} : { namespace: plan.namespace }),

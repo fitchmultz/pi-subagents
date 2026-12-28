@@ -6,8 +6,11 @@ import type {
   Doc,
   ConversationHandle,
   Assistant,
+  Cursor,
   DurableContext,
   Entry,
+  EntryQuery,
+  HookApi,
   Invocation,
   Json,
   LiveRun,
@@ -17,6 +20,7 @@ import type {
 } from "./types.ts";
 
 export const NAME = "fitchmultz.subagents";
+export const YIELD_REVIEW_MEMO = `${NAME}.yieldReview`;
 const edits = new Set(["edit", "write", "replace_text", "write_files", "apply_patch"]);
 function baseName(name: string): string {
   const split = name.lastIndexOf("__");
@@ -154,16 +158,35 @@ export type Run = {
   predecessor?: number;
   successor?: number;
   drainingBefore?: true;
-  reviewing?: true;
   checkpoint?: Fence;
   lastErrorCheckpointEntryId?: number;
   secondary?: Secondary[];
+  yieldAborted?: true;
+  corrections?: number[];
+  pendingCorrection?: PendingCorrection;
+};
+export type PendingCorrection = {
+  prompt: string;
+  checkpointId: number;
+  submissionId: number;
+  answer?: number;
 };
 export type Secondary = {
   submissionId: number;
   key: string;
   keep: boolean;
+  inherited?: true;
 };
+export function trackSecondary(run: Run, secondary: Secondary): void {
+  run.secondary ??= [];
+  run.secondary.push(secondary);
+}
+export function trackCorrection(run: Run, submissionId: number): void {
+  run.corrections ??= [];
+  if (!run.corrections.includes(submissionId)) {
+    run.corrections.push(submissionId);
+  }
+}
 export type Member = {
   parentId: number;
   latestRunId: number;
@@ -230,11 +253,21 @@ export function isLatest(group: Readonly<Group>, run: Run): boolean {
   );
 }
 // Durable lists placed submissions here, never inputs still waiting in the inbox.
-export function isPrimaryActive(
-  live: LiveRun | undefined,
-  submissionId: number | undefined,
-): boolean {
-  return submissionId !== undefined && live?.inputs.includes(submissionId) === true;
+export function isRunActive(live: LiveRun | undefined, run: Run): boolean {
+  if (live === undefined) {
+    return false;
+  }
+  if (run.submissionId !== undefined && live.inputs.includes(run.submissionId)) {
+    return true;
+  }
+  return (run.secondary ?? []).some((entry) => live.inputs.includes(entry.submissionId));
+}
+export async function yieldReviewing(tx: Tx, live: LiveRun | undefined): Promise<boolean> {
+  const taskId = live?.taskId;
+  if (taskId === undefined) {
+    return false;
+  }
+  return (await tx.task(taskId))?.memos?.[YIELD_REVIEW_MEMO] === true;
 }
 export async function handle(
   api: Invocation,
@@ -251,6 +284,41 @@ export function assistantText(answer: Assistant): string {
   return answer.content
     .flatMap((block) => (block.type === "text" ? [block.text ?? ""] : []))
     .join("\n");
+}
+export function failed(entry: Entry): boolean {
+  return (
+    entry.model?.some((message) => message.role === "toolResult" && message.isError === true) ===
+    true
+  );
+}
+export async function* newestFirst(
+  api: Pick<HookApi, "entries">,
+  context: DurableContext,
+  query: Omit<EntryQuery, "conversationId">,
+): AsyncGenerator<Entry, void, void> {
+  let cursor: Cursor | undefined;
+  do {
+    const page = await api.entries(query, 64, cursor, context);
+    yield* page.items;
+    cursor = page.next;
+  } while (cursor !== undefined);
+}
+export async function toolErrorEvidence(
+  p: Pick<SubagentsDurablePrimitives, "ToolResultEntry">,
+  api: Pick<HookApi, "entries">,
+  context: DurableContext,
+  first: number | undefined,
+): Promise<number[]> {
+  const errors: number[] = [];
+  if (first === undefined) {
+    return errors;
+  }
+  for await (const entry of newestFirst(api, context, { minEntryId: first })) {
+    if (entry.kind === p.ToolResultEntry.kind && failed(entry)) {
+      errors.push(entry.id);
+    }
+  }
+  return errors.reverse();
 }
 export function entryText(entry: Entry | undefined, conversationId: number): string {
   if (entry?.conversationId !== conversationId) {

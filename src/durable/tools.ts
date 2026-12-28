@@ -5,12 +5,13 @@ import {
   entryText,
   handle,
   isLatest,
-  isPrimaryActive,
+  isRunActive,
   NAME,
   normalizeLine,
   pageBytes,
   pageText,
   requireRun,
+  yieldReviewing,
   type Group,
   type Run,
 } from "./state.ts";
@@ -72,7 +73,6 @@ function holdClosed(run: Run, reason: string, signal: SignalResult): ClosedSigna
   run.status = "stopping";
   run.reason = reason;
   delete run.checkpoint;
-  delete run.reviewing;
   return {
     closed: {
       reporterClosed: signal === "closed",
@@ -117,7 +117,6 @@ async function stop(
   }
   if (checkpoint !== undefined) {
     delete run.checkpoint;
-    delete run.reviewing;
   }
   run.status = "stopping";
   return remember(group, taskId, "stop", { runId: run.runId, status: run.status });
@@ -182,22 +181,32 @@ type RouteRequest = {
   readonly fromChild?: boolean;
   readonly extra?: Record<string, string | number | boolean>;
 };
+function mustRestart(
+  run: Run,
+  live: LiveRun | undefined,
+  draining: boolean,
+  changes: boolean,
+): boolean {
+  return (
+    (!active(run) && run.drainingBefore !== true) ||
+    (run.status === "running" && live === undefined && (!draining || changes))
+  );
+}
 function routeDisposition(
   run: Run,
   queue: Group["pendingMessages"][string] | undefined,
   changes: boolean,
   live: LiveRun | undefined,
+  reviewing: boolean,
 ): "restart" | "stopping" | "settings" | "queue" | "steer" {
   // Inbox items take precedence over Durable's onYield continuation.
   const draining =
     run.checkpoint !== undefined ||
     run.drainingBefore === true ||
-    run.reviewing === true ||
+    live?.yield !== undefined ||
+    reviewing ||
     queue !== undefined;
-  if (
-    (!active(run) && run.drainingBefore !== true) ||
-    (run.status === "running" && (!draining || changes) && live === undefined)
-  ) {
+  if (mustRestart(run, live, draining, changes)) {
     return "restart";
   }
   if (run.status === "stopping") {
@@ -206,7 +215,7 @@ function routeDisposition(
   if (changes) {
     return "settings";
   }
-  if (draining || !isPrimaryActive(live, run.submissionId)) {
+  if (draining || !isRunActive(live, run)) {
     return "queue";
   }
   return "steer";
@@ -217,7 +226,7 @@ async function routeChild(engine: Engine, tx: Tx, group: Group, run: Run, reques
   const queue = group.pendingMessages[run.runId];
   const changes = changesSettings(args);
   const live = (await tx.doc(engine.p.LiveDoc, run.conversationId)).run;
-  const disposition = routeDisposition(run, queue, changes, live);
+  const disposition = routeDisposition(run, queue, changes, live, await yieldReviewing(tx, live));
   if (disposition === "restart") {
     return restart(engine, tx, group, run, taskId, content, args);
   }
@@ -356,6 +365,7 @@ async function restart(
   return creation(
     group,
     await startRun(
+      engine.p,
       engine.tasks.reporter,
       tx,
       group,

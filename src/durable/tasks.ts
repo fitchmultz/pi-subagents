@@ -1,22 +1,75 @@
 import {
   active,
   agentSettings,
-  answerText,
   handle,
   isLatest,
-  isPrimaryActive,
+  isRunActive,
   NAME,
-  pageBytes,
   requireRun,
+  trackSecondary,
+  yieldReviewing,
   type Documents,
   type Fence,
-  type Member,
-  type PendingMessage,
   type Placement,
+  type PendingMessage,
   type Group,
   type Run,
-  type Secondary,
 } from "./state.ts";
+import {
+  aborted,
+  adoptDispatch,
+  completed,
+  adoptKept,
+  interruptedPlacement,
+  admitBeforeMessage,
+  admitPrimary,
+  handoff,
+  noticeDraft,
+  pending,
+  secondaryRecords,
+  settledCheckpoint,
+  settledNext,
+  startRun,
+  type BeforeSubmission,
+  type MoveCheckpoint,
+  type Report,
+  type ReporterState,
+  type SecondaryRecord,
+} from "./reporter.ts";
+import {
+  abortCheckpoint,
+  resolveCheckpointDecision,
+  stopCheckpointDecision,
+  type Checkpoint,
+  type ReviewState,
+} from "./checkpoint.ts";
+import {
+  abandonUnkeptEntries,
+  abortedBeforeStop,
+  prepareAbandonUnkept,
+  settleAbandoned,
+  hasKeptEntries,
+  hasUnsettledKept,
+  nextBeforeSubmission,
+  notifyAbortedRun,
+  queuedCorrectionId,
+  publishSettlement,
+  isAbortedYield,
+  lateStop,
+  markQueuedCorrectionYield,
+  preemptSettledCorrection,
+  requireSettledRecord,
+  resolvePendingCorrection,
+  resumeSettledOwned,
+  shouldAdoptAborted,
+  stopBeforeOutcome,
+  unsettledRecord,
+  waitForSettlement,
+  waitOrWatch,
+  watchQueuedPrimary,
+} from "./settlement.ts";
+import { reviewYield } from "./review.ts";
+import { watchReporterChange } from "./watch.ts";
 import type {
   Json,
   ConversationHandle,
@@ -25,131 +78,16 @@ import type {
   SchemaPrimitives,
   SignalToken,
   Next,
-  Submission,
   SubmissionDraft,
   SubagentsDurableOptions,
   SubagentsDurablePrimitives,
+  Review,
   TaskRuntime,
-  TaskOptions,
   Tx,
 } from "./types.ts";
 
-type Report = {
-  runId: number;
-  conversationId: number;
-  prompt: string;
-  message: boolean;
-  placement?: Placement;
-  adopt?: true;
-};
-type BeforeSubmission = { submissionId: number; key: string };
-type MoveCheckpoint = { phase: "move"; attempted?: true };
-type ReporterState =
-  | MoveCheckpoint
-  | { phase: "dispatch"; before?: BeforeSubmission }
-  | { phase: "drainBefore"; abortedNotified: true }
-  | { phase: "flush"; submissionId: number; flushed?: number }
-  | { phase: "settled"; submissionId: number; stopping?: true };
-type Checkpoint = {
-  parentId: number;
-  runId: number;
-  prompt: string;
-  stage: "yield" | "afterTools";
-  afterEntryId?: number;
-};
-type ReviewState = { phase: "pause" } | { phase: "decide"; key: string };
-const completed = (result: Json = null) =>
-  ({ status: "terminal", outcome: { status: "completed", result } }) as const;
-const aborted = { status: "terminal", outcome: { status: "aborted" } } as const;
-
-const MAX_NOTICE_BYTES = 32_768;
-
-function settlement(record: Submission): Pick<Run, "status" | "answerEntryId" | "reason"> {
-  if (record.status === "done" && record.answer !== undefined) {
-    return { status: "answered", answerEntryId: record.answer };
-  }
-  if (record.status !== "unanswered") {
-    throw new Error("Input has not settled");
-  }
-  const { reason } = record;
-  if (reason === "aborted") {
-    const detail =
-      typeof record.detail === "string" &&
-      record.detail.trim() !== "" &&
-      record.detail !== "aborted"
-        ? record.detail
-        : undefined;
-    return { status: "aborted", ...(detail === undefined ? {} : { reason: detail }) };
-  }
-  const unanswered = ["nothing_to_answer", "reset", "turn_limit"].includes(reason);
-  return {
-    status: unanswered ? "unanswered" : "failed",
-    reason: typeof record.detail === "string" ? `${reason}: ${record.detail}` : reason,
-  };
-}
-
-export function background(conversationId: number): TaskOptions {
-  return { conversationId, ownership: { kind: "conversation" }, background: true } as const;
-}
-function pending(group: Group, runId: number): PendingMessage[] {
-  return (group.pendingMessages[runId] ?? []).map(({ operationId, content, keep }) => ({
-    operationId,
-    content,
-    keep,
-  }));
-}
-export async function startRun(
-  reporter: Tasks["reporter"],
-  tx: Tx,
-  group: Group,
-  member: Member,
-  input: Omit<Report, "runId"> & { anchorId: number },
-  predecessor?: Run,
-): Promise<Run> {
-  const runId = member.latestRunId;
-  const { anchorId, ...report } = input;
-  const { conversationId, message } = report;
-  const reporterId = await tx.createTask(
-    reporter,
-    { runId, ...report },
-    background(member.parentId),
-  );
-  const run: Run = {
-    runId,
-    conversationId,
-    anchorId,
-    reporterId,
-    name: member.name,
-    ...(member.label === undefined ? {} : { label: member.label }),
-    status: "pending",
-    readOnly: member.readOnly,
-    handled: false,
-  };
-  if (predecessor !== undefined) {
-    // A tool can see an idle child before its prior reporter has drained the queue.
-    const remaining = pending(group, predecessor.runId);
-    if (remaining.length > 0) {
-      for (const item of remaining) {
-        item.beforePrimary = true;
-      }
-      group.pendingMessages[runId] = remaining;
-      delete group.pendingMessages[predecessor.runId];
-    }
-    run.predecessor = predecessor.runId;
-    predecessor.successor = runId;
-    if (!message) {
-      predecessor.handled = true;
-    }
-  }
-  group.runs[runId] = run;
-  // Starting a retry must not lift a placement fence before its move commits.
-  group.children[conversationId] = {
-    ...group.children[conversationId],
-    latestRunId: runId,
-    name: member.name,
-  };
-  return run;
-}
+export { background } from "./reporter.ts";
+export { startRun };
 
 export function tasks(
   p: SubagentsDurablePrimitives,
@@ -158,6 +96,7 @@ export function tasks(
   agentRuns: string,
   inputDraft: SubagentsDurableOptions["inputDraft"],
   hostLocation: SubagentsDurableOptions["hostLocation"],
+  resolveReview: () => Review | undefined,
 ): Tasks {
   const stop = p.defineSignal({ name: `${NAME}.stop`, version: 1, schema: obj({ runId: int() }) });
   const decision = p.defineSignal({
@@ -175,50 +114,12 @@ export function tasks(
     abort: (_task, runtime, context) => runtime.commit(() => aborted, context),
   });
 
-  function notice(
+  const notice = (
     run: Run,
     status: Run["status"],
     text?: string,
     record?: { reason: string; detail?: Json },
-  ): SubmissionDraft {
-    let preview = text;
-    let body = "";
-    if (status === "answered" && text !== undefined) {
-      const page = pageBytes(text, { length: MAX_NOTICE_BYTES });
-      body = page.text;
-      if (page.endOffset < page.length) {
-        body += "…";
-        preview = `${page.text}\n[Truncated: bytes 0-${page.endOffset - 1} of ${page.length}; continue with ${agentRuns} inspect runId=${run.runId} offset=${page.endOffset}]`;
-      }
-    }
-    const unsuccessful = status === "aborted" ? "stopped" : "failed";
-    const outcome = status === "answered" ? "answered" : unsuccessful;
-    const input = inputDraft?.({
-      kind: "report",
-      conversation: String(run.conversationId),
-      label: run.label ?? "Subagent",
-      outcome,
-      text: `Subagent ${run.name} (runId ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
-      body,
-      ...(outcome === "failed" && record !== undefined
-        ? {
-            failure: {
-              reason: record.reason,
-              ...(typeof record.detail === "string" ? { detail: record.detail } : {}),
-            },
-          }
-        : {}),
-    });
-    return {
-      type: "input",
-      ...(input ?? {
-        content: `Subagent ${run.name} (run ${run.runId}) ${status}${preview === undefined ? "" : `: ${preview}`}`,
-      }),
-      whenBusy: "followUp",
-      onAbort: "keep",
-      requestId: `${NAME}:report:${run.reporterId}`,
-    };
-  }
+  ): SubmissionDraft => noticeDraft(run, status, text, record, agentRuns, inputDraft);
   async function reporterRun(tx: Tx, runtime: TaskRuntime<ReporterState>, input: Report) {
     const group = await tx.doc(docs.group, runtime.conversationId);
     const run = requireRun(group, input.runId);
@@ -234,83 +135,24 @@ export function tasks(
     }
     return owner;
   }
-  function waitForSettlement(
-    submissionId: number,
-    secondary: readonly Secondary[] = [],
-    primaryPending = true,
-    stopping = false,
-  ): Next<ReporterState> {
-    return {
-      status: "sleeping",
-      checkpoint: { phase: "settled", submissionId, ...(stopping ? { stopping: true } : {}) },
-      signals: [
-        ...(primaryPending ? [p.SubmissionSettled.key("settled")] : []),
-        ...(stopping ? [] : [stop.key("stop")]),
-        ...secondary.map((entry) => p.SubmissionSettled.key(entry.key)),
-      ],
-    };
-  }
-  function trackSecondary(run: Run, secondary: Secondary) {
-    run.secondary ??= [];
-    run.secondary.push(secondary);
-  }
-  async function handoff(tx: Tx, group: Group, run: Run, remaining: PendingMessage[]) {
-    const [first, ...rest] = remaining;
-    delete group.pendingMessages[run.runId];
-    if (first === undefined) {
-      return;
+  async function handOff(
+    tx: Tx,
+    group: Group,
+    run: Run,
+    adopt: boolean,
+    messages: PendingMessage[],
+    stopping: boolean,
+  ) {
+    const abandoned = stopping ? await prepareAbandonUnkept(p, tx, run) : undefined;
+    if (isLatest(group, run)) {
+      if (adopt) {
+        await adoptKept(p, reporter, docs.member, tx, group, run, messages);
+      } else {
+        await handoff(p, reporter, docs.member, tx, group, run, messages);
+      }
     }
-    const member = (await tx.doc(docs.member, run.conversationId)).child;
-    if (member?.latestRunId !== run.runId) {
-      throw new Error("Stale child run");
-    }
-    // The previous reporter's ID uniquely identifies a wake without a new tool call.
-    member.latestRunId = run.reporterId;
-    await startRun(
-      reporter,
-      tx,
-      group,
-      member,
-      {
-        conversationId: run.conversationId,
-        anchorId: run.anchorId,
-        prompt: first.content,
-        message: first.keep,
-      },
-      run,
-    );
-    if (rest.length > 0) {
-      group.pendingMessages[member.latestRunId] = rest;
-    }
-  }
-  async function adoptKept(tx: Tx, group: Group, run: Run, messages: PendingMessage[]) {
-    const member = (await tx.doc(docs.member, run.conversationId)).child;
-    if (member?.latestRunId !== run.runId) {
-      throw new Error("Stale child run");
-    }
-    member.latestRunId = run.reporterId;
-    if (messages.length > 0) {
-      group.pendingMessages[run.runId] = messages;
-    } else {
-      delete group.pendingMessages[run.runId];
-    }
-    const next = await startRun(
-      reporter,
-      tx,
-      group,
-      member,
-      {
-        conversationId: run.conversationId,
-        anchorId: run.anchorId,
-        prompt: "",
-        message: true,
-        adopt: true,
-      },
-      run,
-    );
-    // Queued messages follow the adopted continue rather than running ahead of it.
-    for (const item of group.pendingMessages[next.runId] ?? []) {
-      delete item.beforePrimary;
+    if (abandoned !== undefined) {
+      settleAbandoned(tx, abandoned);
     }
   }
   async function stopBeforeDispatch(
@@ -323,9 +165,16 @@ export function tasks(
   ): Promise<Next<ReporterState>> {
     const messages = pending(group, input.runId);
     const prior = before === undefined ? undefined : await tx.submission(before.submissionId);
+    const raced = abortedBeforeStop(before, prior);
+    if (raced !== undefined) {
+      return raced;
+    }
+    const keptEntries = await hasKeptEntries(p, tx, run);
     await parent.admit(tx, notice(run, "aborted"));
     run.status = "aborted";
-    if (input.message) {
+    // An adopted continuation has no user prompt of its own; its successor keeps the
+    // adoption and queued keep items instead of manufacturing an empty user message.
+    if (input.message && input.adopt !== true) {
       const lastBefore =
         group.pendingMessages[input.runId]?.findLastIndex((item) => item.beforePrimary === true) ??
         -1;
@@ -338,16 +187,22 @@ export function tasks(
     const kept = messages.filter((message) => message.keep);
     // The stop may race settlement. Only wait again if the submission
     // is still open: a settled key may have already woken dispatch.
-    if (before !== undefined && (prior?.status === "queued" || prior?.status === "placed")) {
-      run.drainingBefore = true;
-      group.pendingMessages[input.runId] = kept;
-      return {
-        status: "sleeping",
-        checkpoint: { phase: "drainBefore", abortedNotified: true },
-        signals: [p.SubmissionSettled.key(before.key)],
-      };
+    if (before !== undefined && prior !== undefined) {
+      const outcome = await stopBeforeOutcome({
+        p,
+        tx,
+        group,
+        run,
+        runId: input.runId,
+        before,
+        prior,
+        kept,
+      });
+      if (outcome !== undefined) {
+        return outcome;
+      }
     }
-    await handoff(tx, group, run, kept);
+    await handOff(tx, group, run, keptEntries, kept, true);
     return completed({ status: "aborted" });
   }
   async function place(
@@ -386,29 +241,10 @@ export function tasks(
       } as const;
     }
   }
-  function interruptedPlacement(
-    group: Group,
-    run: Run,
-    placement: Placement,
-    status: Awaited<ReturnType<typeof place>>["status"] | "unknown",
-  ) {
-    const entry = group.children[run.conversationId];
-    if (entry?.latestRunId !== run.runId) {
-      return;
-    }
-    if (placement.fresh) {
-      // An unplaced new child must never wake at the inherited location.
-      if (status !== "placed") {
-        delete group.children[run.conversationId];
-        delete group.pendingMessages[run.runId];
-      }
-    } else if (status === "placed" || status === "unknown") {
-      // The host may have moved the child without the new permissions taking effect.
-      entry.placementIncomplete = true;
-    }
-  }
   async function stopMove(tx: Tx, group: Group, run: Run, parent: ConversationHandle) {
     const kept = pending(group, run.runId).filter((message) => message.keep);
+    const keptEntries = await hasKeptEntries(p, tx, run);
+    const fenced = group.children[run.conversationId]?.placementIncomplete === true;
     if (kept.length > 0) {
       group.pendingMessages[run.runId] = kept;
     } else {
@@ -416,6 +252,11 @@ export function tasks(
     }
     run.status = "aborted";
     await parent.admit(tx, notice(run, run.status));
+    if (!fenced && (keptEntries || kept.length > 0)) {
+      await handOff(tx, group, run, keptEntries, kept, true);
+    } else {
+      await abandonUnkeptEntries(p, tx, run);
+    }
     return completed({ status: run.status });
   }
   async function applyPlacementSettings(
@@ -461,43 +302,64 @@ export function tasks(
       await child.abort(context);
     }
   }
-  function unsettledRecord(record: Submission | undefined): boolean {
-    return record !== undefined && (record.status === "queued" || record.status === "placed");
-  }
-  function requireSettledRecord(record: Submission | undefined, run: Run): Submission {
-    if (
-      (record?.type !== "input" && record?.type !== "continue") ||
-      record.conversationId !== run.conversationId
-    ) {
-      throw new Error("Missing child submission");
+  async function markParkedYield(tx: Tx, run: Run) {
+    const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
+    if (live?.yield !== undefined) {
+      run.yieldAborted = true;
     }
-    return record;
   }
-  async function secondaryRecords(tx: Tx, run: Run) {
-    const records: { entry: Secondary; record: Submission | undefined }[] = [];
-    for (const entry of run.secondary ?? []) {
-      records.push({ entry, record: await tx.submission(entry.submissionId) });
+  async function stopRace(
+    checkpoint: { submissionId: number; stopping?: true; abortedYield?: true },
+    runtime: TaskRuntime<ReporterState>,
+    input: Report,
+    context: DurableContext,
+  ): Promise<{ stopping: boolean; abortedYield: boolean }> {
+    let stopping = checkpoint.stopping === true;
+    let abortedYield = checkpoint.abortedYield === true;
+    if (stopping) {
+      return { stopping, abortedYield };
     }
-    return records;
-  }
-  function hasUnsettledKept(records: { entry: Secondary; record: Submission | undefined }[]) {
-    return records.some(
-      ({ entry, record }) =>
-        entry.keep && record !== undefined && record.type === "input" && unsettledRecord(record),
-    );
+    const stopped = await runtime.readSignal(stop, "stop", context);
+    stopping = stopped?.kind === "value" && stopped.value.runId === input.runId;
+    if (!stopping) {
+      return { stopping, abortedYield };
+    }
+    const groupRun = (await runtime.snapshot(docs.group, runtime.conversationId, context))?.runs[
+      input.runId
+    ];
+    const live = (await runtime.snapshot(p.LiveDoc, input.conversationId, context))?.run;
+    if (groupRun?.status === "stopping") {
+      abortedYield = live?.yield !== undefined || groupRun.yieldAborted === true;
+    }
+    if (live?.yield !== undefined) {
+      abortedYield = true;
+      await runtime.commit(async (tx) => {
+        const group = await tx.doc(docs.group, runtime.conversationId);
+        const run = group.runs[input.runId];
+        if (run !== undefined) {
+          await markParkedYield(tx, run);
+        }
+        return settledNext(checkpoint.submissionId, { abortedYield: true });
+      }, context);
+    }
+    await abortOwnedChild(runtime, input, context, true);
+    return { stopping, abortedYield };
   }
   async function finish(tx: Tx, group: Group, run: Run, adopt: boolean, stopping: boolean) {
     const remaining = pending(group, run.runId);
     const messages = stopping ? remaining.filter((message) => message.keep) : remaining;
-    if (adopt) {
-      await adoptKept(tx, group, run, messages);
+    if (isLatest(group, run)) {
+      await handOff(tx, group, run, adopt, messages, stopping);
     } else {
-      await handoff(tx, group, run, messages);
+      if (stopping) {
+        await abandonUnkeptEntries(p, tx, run);
+      }
+      delete group.pendingMessages[run.runId];
     }
     delete run.checkpoint;
-    delete run.reviewing;
     delete run.drainingBefore;
     delete run.secondary;
+    delete run.pendingCorrection;
   }
   async function failClosed(
     tx: Tx,
@@ -505,31 +367,13 @@ export function tasks(
     run: Run,
     parent: ConversationHandle,
     reason: string,
-    secondary?: Awaited<ReturnType<typeof secondaryRecords>>,
+    secondary?: SecondaryRecord[],
   ) {
     const adopt = hasUnsettledKept(secondary ?? (await secondaryRecords(tx, run)));
     await parent.admit(tx, notice(run, "failed", reason, { reason }));
     await finish(tx, group, run, adopt, true);
     run.status = "failed";
     run.reason = reason;
-  }
-  function effectiveOutcome(
-    primary: Submission,
-    secondary: { entry: Secondary; record: Submission | undefined }[],
-  ) {
-    let outcomeRecord = primary;
-    for (const { record } of secondary) {
-      if (
-        record === undefined ||
-        unsettledRecord(record) ||
-        record.type !== "input" ||
-        record.conversationId !== primary.conversationId
-      ) {
-        continue;
-      }
-      outcomeRecord = record;
-    }
-    return { outcomeRecord, result: settlement(outcomeRecord) };
   }
   const reporter: Tasks["reporter"] = p.defineTask<Report, ReporterState>({
     name: `${NAME}.reporter`,
@@ -599,69 +443,118 @@ export function tasks(
       dispatch: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
         const parent = await handle(runtime, runtime.conversationId, context);
+        const storedBefore = state.checkpoint.before;
+        if (storedBefore !== undefined && storedBefore.keep === false) {
+          const live = await runtime.snapshot(p.LiveDoc, input.conversationId, context);
+          const group = await runtime.snapshot(docs.group, runtime.conversationId, context);
+          if (
+            state.checkpoint.abortBefore === true ||
+            (live?.run?.inputs.includes(storedBefore.submissionId) === true &&
+              group?.runs[input.runId]?.status === "stopping")
+          ) {
+            await abortOwnedChild(runtime, input, context, true);
+          }
+        }
         return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await current(tx, runtime, input);
           // Stop and dispatch serialize on the group document. The primary is not admitted yet.
           if (run.status === "stopping") {
-            return stopBeforeDispatch(tx, group, run, input, parent, state.checkpoint.before);
+            return stopBeforeDispatch(tx, group, run, input, parent, storedBefore);
+          }
+          if (storedBefore !== undefined) {
+            const waiting = await nextBeforeSubmission({
+              p,
+              stop,
+              tx,
+              child,
+              run,
+              before: storedBefore,
+            });
+            if (waiting !== undefined) {
+              return waiting;
+            }
           }
           const queue = group.pendingMessages[input.runId];
           const index = queue?.findIndex((item) => item.beforePrimary === true) ?? -1;
           const earlier = queue?.[index];
           if (queue !== undefined && earlier !== undefined) {
-            const key = `before:${earlier.operationId}`;
-            const submissionId = await child.admit(tx, {
-              type: "input",
-              content: earlier.content,
-              requestId: `${NAME}:${earlier.keep ? "send" : "steer"}:${earlier.operationId}`,
-              notify: { taskId: runtime.taskId, key },
-              whenBusy: "followUp",
-              onAbort: earlier.keep ? "keep" : "withdraw",
+            return admitBeforeMessage({
+              p,
+              stop,
+              tx,
+              child,
+              group,
+              input,
+              queue,
+              index,
+              earlier,
+              run,
+              taskId: runtime.taskId,
             });
-            queue.splice(index, 1);
-            if (queue.length === 0) {
-              delete group.pendingMessages[input.runId];
-            }
-            return {
-              status: "sleeping",
-              checkpoint: { phase: "dispatch", before: { submissionId, key } },
-              signals: [p.SubmissionSettled.key(key), stop.key("stop")],
-            };
           }
-          const submissionId =
-            input.adopt === true
-              ? await child.admit(tx, {
-                  type: "continue",
-                  requestId: `${NAME}:adopt:${runtime.taskId}`,
-                  notify: { taskId: runtime.taskId, key: "settled" },
-                })
-              : await child.admit(tx, {
-                  type: "input",
-                  content: input.prompt,
-                  requestId: `${NAME}:input:${runtime.taskId}`,
-                  notify: { taskId: runtime.taskId, key: "settled" },
-                  whenBusy: run.predecessor !== undefined ? "followUp" : "steer",
-                  // Once admitted, this is the tracked run's own input, even for an Intercom wake.
-                  onAbort: "withdraw",
-                });
+          const adopt = await adoptDispatch({
+            p,
+            tx,
+            group,
+            run,
+            adopt: input.adopt === true,
+            parent,
+            notice,
+            finish,
+          });
+          if (adopt !== undefined) {
+            return adopt;
+          }
+          const submissionId = await admitPrimary({
+            tx,
+            child,
+            input,
+            run,
+            taskId: runtime.taskId,
+          });
           run.submissionId = submissionId;
           run.status = "running";
-          if (queue === undefined || queue.length === 0) {
-            return waitForSettlement(submissionId, run.secondary);
+          if (queue !== undefined && queue.length > 0) {
+            return { status: "running", checkpoint: { phase: "flush", submissionId } };
           }
-          return { status: "running", checkpoint: { phase: "flush", submissionId } };
+          const latest = isLatest(group, run);
+          const queued = await watchQueuedPrimary(p, tx, run, submissionId, latest);
+          if (queued !== undefined) {
+            return queued;
+          }
+          return waitForSettlement(p, stop, submissionId, run.secondary);
         }, context);
       },
-      drainBefore: ({ input }, runtime, context) =>
-        runtime.commit(async (tx) => {
+      drainBefore: async ({ input, state }, runtime, context) => {
+        const child = await handle(runtime, input.conversationId, context);
+        return runtime.commit(async (tx): Promise<Next<ReporterState>> => {
           const { group, run } = await reporterRun(tx, runtime, input);
           if (!run.drainingBefore) {
             return aborted;
           }
-          await handoff(tx, group, run, pending(group, input.runId));
+          const before = state.checkpoint.before;
+          if (before !== undefined) {
+            const waiting = await nextBeforeSubmission({
+              p,
+              stop,
+              tx,
+              child,
+              run,
+              before,
+              draining: true,
+            });
+            if (waiting !== undefined) {
+              return waiting;
+            }
+          }
+          const messages = pending(group, input.runId);
+          const adopt =
+            (input.adopt === true && messages.length > 0) || (await hasKeptEntries(p, tx, run));
+          await handOff(tx, group, run, adopt, messages, true);
           delete run.drainingBefore;
           return completed({ status: "aborted" });
-        }, context),
+        }, context);
+      },
       flush: async ({ input, state }, runtime, context) => {
         const child = await handle(runtime, input.conversationId, context);
         const { submissionId, flushed = 0 } = state.checkpoint;
@@ -670,17 +563,24 @@ export function tasks(
           const queue = group.pendingMessages[input.runId];
           const message = queue?.[0];
           const live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
+          const reviewing = await yieldReviewing(tx, live);
           if (
             queue === undefined ||
             message === undefined ||
             run.status === "stopping" ||
             run.checkpoint !== undefined ||
-            run.reviewing === true ||
-            !isPrimaryActive(live, submissionId)
+            live?.yield !== undefined ||
+            reviewing ||
+            !isRunActive(live, run)
           ) {
             // Leave unsent work for a successor rather than steering an older
             // input or competing with a pending checkpoint correction.
-            return waitForSettlement(submissionId, run.secondary);
+            const latest = isLatest(group, run);
+            const queued = await watchQueuedPrimary(p, tx, run, submissionId, latest);
+            if (queued !== undefined) {
+              return queued;
+            }
+            return waitForSettlement(p, stop, submissionId, run.secondary);
           }
           const key = `secondary:${message.operationId}`;
           const admitted = await child.admit(tx, {
@@ -701,66 +601,208 @@ export function tasks(
             };
           }
           delete group.pendingMessages[input.runId];
-          return waitForSettlement(submissionId, run.secondary);
+          const latest = isLatest(group, run);
+          const queued = await watchQueuedPrimary(p, tx, run, submissionId, latest);
+          if (queued !== undefined) {
+            return queued;
+          }
+          return waitForSettlement(p, stop, submissionId, run.secondary);
         }, context);
       },
       settled: async ({ input, state }, runtime, context) => {
-        let stopping = state.checkpoint.stopping === true;
-        if (!stopping) {
-          const stopped = await runtime.readSignal(stop, "stop", context);
-          stopping = stopped?.kind === "value" && stopped.value.runId === input.runId;
-          if (stopping) {
-            await abortOwnedChild(runtime, input, context, true);
-          }
-        }
+        const race = await stopRace(state.checkpoint, runtime, input, context);
+        let stopping = race.stopping;
+        const abortedYield = race.abortedYield;
+        let resuming = state.checkpoint.resumeCorrection;
         const parent = await handle(runtime, runtime.conversationId, context);
-        return runtime.commit(async (tx) => {
-          const { group, run } = await current(tx, runtime, input);
-          const record = requireSettledRecord(
-            await tx.submission(state.checkpoint.submissionId),
-            run,
-          );
-          const secondary = await secondaryRecords(tx, run);
-          const outstanding = secondary.flatMap(({ entry, record: item }) =>
-            unsettledRecord(item) && !(stopping && entry.keep) ? [entry] : [],
-          );
-          const primaryPending = unsettledRecord(record);
-          if (primaryPending || outstanding.length > 0) {
-            return waitForSettlement(
-              state.checkpoint.submissionId,
-              outstanding,
-              primaryPending,
-              stopping,
-            );
-          }
-          if (run.status === "stopping" && run.reason !== undefined) {
-            await failClosed(tx, group, run, parent, run.reason, secondary);
-            return completed({ status: "failed", reason: run.reason });
-          }
-          const { outcomeRecord, result } = effectiveOutcome(record, secondary);
-          const text =
-            result.answerEntryId !== undefined
-              ? await answerText(p, tx, run.conversationId, result.answerEntryId)
-              : result.reason;
-          await parent.admit(
-            tx,
-            notice(
+        const child = await handle(runtime, input.conversationId, context);
+        const submissionId = state.checkpoint.submissionId;
+        for (;;) {
+          const progress = { stopDetected: false, rerun: false };
+          await runtime.commit(async (tx): Promise<Next<ReporterState>> => {
+            const { group, run } = await current(tx, runtime, input);
+            if (lateStop(stopping, run)) {
+              await markParkedYield(tx, run);
+              progress.stopDetected = true;
+              return settledNext(submissionId, { abortedYield });
+            }
+            let record = requireSettledRecord(await tx.submission(submissionId), run);
+            const secondary = await secondaryRecords(tx, run);
+            let live = (await tx.doc(p.LiveDoc, run.conversationId)).run;
+            const effectiveStopping = stopping || run.status === "stopping";
+            const latest = isLatest(group, run);
+            const inbox = await tx.doc(p.InboxDoc, run.conversationId);
+            let inboxIds = inbox.items.map((item) => item.id);
+            let queuedIds = new Set(inboxIds);
+            const resolution = await resolvePendingCorrection(tx, {
               run,
-              result.status,
-              text,
-              outcomeRecord.status === "unanswered" ? outcomeRecord : undefined,
-            ),
-          );
-          await finish(
-            tx,
-            group,
-            run,
-            hasUnsettledKept(secondary),
-            stopping || run.status === "stopping",
-          );
-          Object.assign(run, result);
-          return completed(result);
-        }, context);
+              submissionId,
+              record,
+              latest,
+              stopping: effectiveStopping,
+            });
+            let effectiveAbortedYield = isAbortedYield(abortedYield, run, effectiveStopping, live);
+            if (resolution.preempted) {
+              const preempted = await preemptSettledCorrection({
+                p,
+                tx,
+                child,
+                run,
+                taskId: runtime.taskId,
+                correction: resolution.correction,
+                secondary,
+                submissionId,
+                abortedYield: effectiveAbortedYield,
+              });
+              live = preempted.live;
+              inboxIds = preempted.inboxIds;
+              queuedIds = preempted.queuedIds;
+              if (preempted.next !== undefined) {
+                resuming = preempted.resuming;
+                progress.rerun = true;
+                return preempted.next;
+              }
+            }
+            const queuedCorrection = queuedCorrectionId(
+              run,
+              secondary,
+              queuedIds,
+              resuming,
+              latest,
+            );
+            resuming = undefined;
+            effectiveAbortedYield = markQueuedCorrectionYield(
+              run,
+              queuedCorrection,
+              effectiveStopping,
+              latest,
+              effectiveAbortedYield,
+            );
+            const resumed = await resumeSettledOwned({
+              p,
+              stop,
+              tx,
+              child,
+              run,
+              record,
+              secondary,
+              live,
+              inboxIds,
+              queuedIds,
+              queuedCorrection,
+              latest,
+              effectiveStopping,
+              effectiveAbortedYield,
+              submissionId,
+            });
+            live = resumed.live;
+            inboxIds = resumed.inboxIds;
+            queuedIds = resumed.queuedIds;
+            record = resumed.record;
+            if (resumed.next !== undefined) {
+              return resumed.next;
+            }
+            const pendingNext = latest
+              ? waitOrWatch({
+                  p,
+                  stop,
+                  checkpoint: settledCheckpoint(submissionId, {
+                    stopping: effectiveStopping,
+                    abortedYield: effectiveAbortedYield,
+                  }),
+                  run,
+                  record,
+                  secondary,
+                  live,
+                  inbox: inboxIds,
+                })
+              : undefined;
+            if (pendingNext !== undefined) {
+              return pendingNext;
+            }
+            if (run.status === "stopping" && run.reason !== undefined) {
+              await failClosed(tx, group, run, parent, run.reason, secondary);
+              return completed({ status: "failed", reason: run.reason });
+            }
+            if (unsettledRecord(record)) {
+              return waitForSettlement(
+                p,
+                stop,
+                submissionId,
+                [],
+                true,
+                effectiveStopping,
+                effectiveAbortedYield,
+              );
+            }
+            return publishSettlement({
+              p,
+              tx,
+              group,
+              run,
+              parent,
+              record,
+              secondary,
+              latest,
+              stopping: effectiveStopping,
+              abortedYield: effectiveAbortedYield,
+              queuedIds,
+              notice,
+              finish,
+            });
+          }, context);
+          if (progress.rerun) {
+            continue;
+          }
+          if (!progress.stopDetected) {
+            return;
+          }
+          await abortOwnedChild(runtime, input, context, true);
+          stopping = true;
+        }
+      },
+      watch: async ({ input, state }, runtime, context) => {
+        const checkpoint = state.checkpoint;
+        const next = (): Next<ReporterState> => {
+          if (checkpoint.adopt === true) {
+            return { status: "running", checkpoint: { phase: "dispatch" } };
+          }
+          if (checkpoint.before !== undefined) {
+            const { before, draining } = checkpoint;
+            return {
+              status: "running",
+              checkpoint:
+                draining === true
+                  ? { phase: "drainBefore", abortedNotified: true, before }
+                  : { phase: "dispatch", before },
+            };
+          }
+          if (checkpoint.submissionId === undefined) {
+            return aborted;
+          }
+          return settledNext(checkpoint.submissionId, {
+            stopping: checkpoint.stopping === true,
+            abortedYield: checkpoint.abortedYield === true,
+          });
+        };
+        const baseline = checkpoint.baseline;
+        if (baseline === undefined) {
+          return runtime.commit(async () => next(), context);
+        }
+        const changed = await watchReporterChange(
+          p,
+          docs.group,
+          runtime,
+          input.conversationId,
+          runtime.conversationId,
+          input.runId,
+          baseline,
+          context,
+        );
+        if (!changed) {
+          return;
+        }
+        return runtime.commit(async () => next(), context);
       },
     },
     abort: async ({ input, state }, runtime, context) => {
@@ -795,25 +837,22 @@ export function tasks(
           return aborted;
         }
         deferredCheckpoint = run.checkpoint;
-        if (run.status === "stopping") {
-          run.status = "aborted";
-          await parent.admit(tx, notice(run, run.status));
-        } else {
-          run.status = "failed";
-          run.reason = "Reporter aborted";
-          await parent.admit(tx, notice(run, run.status, run.reason, { reason: run.reason }));
-        }
+        const secondary = moving ? undefined : await secondaryRecords(tx, run);
+        await notifyAbortedRun(tx, run, parent, notice);
         // A placement-only abort leaves the existing child's inbox intact for retry.
         if (!moving) {
-          await handoff(
+          const kept = pending(group, input.runId).filter((message) => message.keep);
+          await handOff(
             tx,
             group,
             run,
-            pending(group, input.runId).filter((message) => message.keep),
+            shouldAdoptAborted(input.adopt === true, run, secondary),
+            kept,
+            true,
           );
         }
-        delete run.reviewing;
         delete run.secondary;
+        delete run.pendingCorrection;
         delete run.drainingBefore;
         if (deferredCheckpoint === undefined) {
           delete run.checkpoint;
@@ -835,17 +874,18 @@ export function tasks(
     },
   });
 
-  async function matching(tx: Tx, input: Checkpoint, checkpointId: number) {
-    const group = await tx.doc(docs.group, input.parentId);
-    const run = group.runs[input.runId];
-    return run?.checkpoint?.checkpointId === checkpointId ? run : undefined;
-  }
   const checkpoint = p.defineTask<Checkpoint, ReviewState>({
     name: `${NAME}.checkpoint`,
     version: 1,
     initial: () => ({ phase: "pause" }),
     phases: {
       pause: async ({ input }, runtime, context) => {
+        const prompt =
+          input.prompt ??
+          (await reviewYield(p, docs, runtime, input, resolveReview, context))?.prompt;
+        if (prompt === undefined) {
+          return runtime.commit(() => completed({}), context);
+        }
         const parent = await handle(runtime, input.parentId, context);
         return runtime.commit(async (tx): Promise<Next<ReviewState>> => {
           const run = requireRun(await tx.doc(docs.group, input.parentId), input.runId);
@@ -854,18 +894,32 @@ export function tasks(
             run.status !== "running" ||
             run.checkpoint !== undefined
           ) {
+            if (
+              input.stage === "yield" &&
+              run.conversationId === runtime.conversationId &&
+              (run.status === "stopping" || run.status === "aborted" || run.status === "failed")
+            ) {
+              run.yieldAborted = true;
+            }
             return completed({});
+          }
+          if (input.stage === "yield") {
+            const live = (await tx.doc(p.LiveDoc, runtime.conversationId)).run;
+            if (live?.yield === undefined) {
+              run.yieldAborted = true;
+              return completed({});
+            }
           }
           const checkpointId = runtime.taskId;
           const key = `review:${input.runId}:${checkpointId}`;
           const fence: Fence = { checkpointId, runId: input.runId, key };
-          const text = `Review ${run.name}, runId ${run.runId}, checkpointId ${checkpointId}. Continue with both IDs to approve, or include a correction.\n${input.prompt}`;
+          const text = `Review ${run.name}, runId ${run.runId}, checkpointId ${checkpointId}. Continue with both IDs to approve, or include a correction.\n${prompt}`;
           await parent.admit(tx, {
             type: "input",
             ...(inputDraft?.({
               kind: "checkpoint",
               label: run.label ?? "Subagent",
-              reason: input.prompt,
+              reason: prompt,
               text,
             }) ?? { content: text }),
             requestId: `${NAME}:review:${checkpointId}`,
@@ -884,69 +938,36 @@ export function tasks(
         const key = state.checkpoint.key;
         const stopped = await runtime.readSignal(stop, "stop", context);
         if (stopped?.kind === "value" && stopped.value.runId === input.runId) {
-          return runtime.commit(async (tx) => {
-            const run = await matching(tx, input, runtime.taskId);
-            if (run !== undefined) {
-              delete run.checkpoint;
-              delete run.reviewing;
-            }
-            return aborted;
-          }, context);
+          return runtime.commit(
+            async (tx) => stopCheckpointDecision(tx, docs.group, input, runtime.taskId),
+            context,
+          );
         }
         const signal = await runtime.readSignal(decision, key, context);
-        const correction =
-          input.stage === "afterTools"
-            ? await handle(runtime, runtime.conversationId, context)
-            : undefined;
-        return runtime.commit(async (tx) => {
-          const run = await matching(tx, input, runtime.taskId);
-          if (run?.checkpoint?.key !== key) {
-            return aborted;
-          }
-          if (
-            signal?.kind !== "value" ||
-            signal.value.runId !== input.runId ||
-            signal.value.checkpointId !== runtime.taskId
-          ) {
-            throw new Error("Mismatched checkpoint decision");
-          }
-          const { prompt } = signal.value;
-          if (correction !== undefined && prompt !== undefined) {
-            const correctionKey = `correction:${runtime.taskId}`;
-            const submissionId = await correction.admit(tx, {
-              type: "input",
-              content: prompt,
-              requestId: `${NAME}:correction:${runtime.taskId}`,
-              whenBusy: "steer",
-              whenIdle: "reject",
-              onAbort: "withdraw",
-              notify: { taskId: run.reporterId, key: correctionKey },
-            });
-            trackSecondary(run, { submissionId, key: correctionKey, keep: false });
-          }
-          if (input.afterEntryId !== undefined) {
-            run.lastErrorCheckpointEntryId = Math.max(
-              run.lastErrorCheckpointEntryId ?? 0,
-              input.afterEntryId,
-            );
-          }
-          delete run.checkpoint;
-          delete run.reviewing;
-          return completed(
-            prompt === undefined || correction !== undefined ? {} : { continue: prompt },
-          );
-        }, context);
+        const correction = await handle(runtime, runtime.conversationId, context);
+        return runtime.commit(
+          async (tx) =>
+            resolveCheckpointDecision({
+              p,
+              docs,
+              tx,
+              input,
+              taskId: runtime.taskId,
+              key,
+              signal,
+              correction,
+              conversationId: runtime.conversationId,
+            }),
+          context,
+        );
       },
     },
     abort: ({ input }, runtime, context) =>
-      runtime.commit(async (tx) => {
-        const run = await matching(tx, input, runtime.taskId);
-        if (run !== undefined) {
-          delete run.checkpoint;
-          delete run.reviewing;
-        }
-        return aborted;
-      }, context),
+      runtime.commit(
+        async (tx) =>
+          abortCheckpoint(tx, docs.group, input, runtime.taskId, runtime.conversationId),
+        context,
+      ),
   });
   return { anchor, reporter, checkpoint, stop, decision, failClosed };
 }

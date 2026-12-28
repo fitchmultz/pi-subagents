@@ -55,11 +55,15 @@ export type Submission = {
   id: number;
   conversationId: number;
   type: "input" | "write" | "continue";
+  entry?: number;
 } & (
   | { status: "queued" | "placed" }
   | { status: "done"; answer?: number }
   | { status: "unanswered"; reason: string; detail?: Json }
 );
+export type SubmissionSettlement =
+  | { readonly status: "done"; readonly answer: number }
+  | { readonly status: "unanswered"; readonly reason: string; readonly detail?: Json };
 type InputFields = {
   content:
     | string
@@ -124,6 +128,19 @@ export type TaskOptions = {
   background: true;
 };
 export type ConversationOptions = { ownership: { kind: "task"; taskId: number } };
+export type TaskMemories = { readonly memos?: Readonly<Record<string, Json>> };
+export type DocumentWatch<T> = {
+  readonly value: Readonly<T>;
+  start: (
+    listener: (
+      call:
+        | { readonly kind: "value"; readonly value: Readonly<T> }
+        | { readonly kind: "failed"; readonly error: unknown },
+    ) => Promise<void>,
+  ) => void;
+  stop: () => Promise<unknown>;
+  readonly closed: Promise<unknown>;
+};
 export interface Tx {
   doc: <T extends object>(token: Doc<T>, id: number) => Promise<T>;
   conversation: (id: number) => Promise<Conversation | undefined>;
@@ -138,7 +155,9 @@ export interface Tx {
     input: NoInfer<I>,
     options: TaskOptions,
   ) => Promise<number>;
+  task: (id: number) => Promise<TaskMemories | undefined>;
   submission: (id: number) => Promise<Submission | undefined>;
+  settleSubmission: (id: number, settlement: SubmissionSettlement) => void;
   signal: <T>(
     taskId: number,
     token: SignalToken<T>,
@@ -155,9 +174,7 @@ export interface Reader {
     context: DurableContext,
   ) => Promise<Readonly<T> | undefined>;
 }
-export interface HookApi extends Reader {
-  readonly conversationId: number;
-  readonly taskId: number;
+export interface EntryReader extends Reader {
   entry: (token: EntryToken, id: number, context: DurableContext) => Promise<Entry | undefined>;
   entries: (
     query: Omit<EntryQuery, "conversationId">,
@@ -165,9 +182,16 @@ export interface HookApi extends Reader {
     cursor: Cursor | undefined,
     context: DurableContext,
   ) => Promise<Page>;
-  commit: <T>(change: (tx: Tx) => Promise<T>, context: DurableContext) => Promise<T>;
 }
-export interface Invocation extends Reader {
+export interface HookApi extends EntryReader {
+  readonly conversationId: number;
+  readonly taskId: number;
+  memo: {
+    <T extends Json>(key: string, context: DurableContext): Promise<T | undefined>;
+    <T extends Json>(key: string, value: T, context: DurableContext): Promise<T>;
+  };
+}
+export interface Invocation extends EntryReader {
   readonly conversationId: number;
   readonly taskId: number;
   conversation: (id: number, context: DurableContext) => Promise<ConversationHandle | undefined>;
@@ -203,10 +227,16 @@ export type Next<S> =
   | { status: "terminal"; outcome: { status: "completed"; result: Json } | { status: "aborted" } }
   | { status: "sleeping"; checkpoint: S; signals: SignalKey<unknown>[] };
 export interface TaskRuntime<S> extends Invocation {
+  readonly signal?: AbortSignal;
   commit: (
     change: (tx: Tx) => Next<S> | Promise<Next<S>>,
     context: DurableContext,
   ) => Promise<void>;
+  watchDoc: <T extends object>(
+    token: Doc<T>,
+    conversationId: number,
+    context: DurableContext,
+  ) => Promise<DocumentWatch<T> | undefined>;
   readSignal: <T>(
     token: SignalToken<T>,
     key: string,
@@ -296,7 +326,12 @@ export type DocDefinition<T> = {
     info: { deltasSinceBase: number },
   ) => boolean;
 };
-export type LiveRun = { first?: number; inputs: number[] };
+export type LiveRun = {
+  first?: number;
+  inputs: number[];
+  taskId?: number;
+  yield?: { readonly answer: number; readonly tasks: readonly number[] };
+};
 export interface SubagentsDurablePrimitives {
   defineExtension: (extension: DurableExtension) => DurableExtension;
   defineTool: <T>(tool: Tool<T> & { parameters: schema.Schema<T> }) => Tool<T>;
@@ -312,6 +347,13 @@ export interface SubagentsDurablePrimitives {
   section: (key: string, render: PromptSection["render"], options: { tag: true }) => PromptSection;
   configure: (tx: Tx, id: number, change: AgentChange) => Promise<void>;
   readonly LiveDoc: Doc<{ run?: LiveRun }>;
+  readonly InboxDoc: Doc<{
+    items: {
+      readonly id: number;
+      readonly mode: string;
+      readonly entry?: { readonly head?: unknown };
+    }[];
+  }>;
   readonly AgentDoc: Doc<AgentDocState>;
   readonly AssistantEntry: EntryToken;
   readonly ToolResultEntry: EntryToken;
