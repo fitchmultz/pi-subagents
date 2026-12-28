@@ -451,18 +451,20 @@ export async function runRoamOverseerCheckpointRestartCheck(options: {
             drawn: { label: CHILD_NAME, reason: "3 consecutive turns reported tool errors." },
           },
         ]);
-        assert.deepEqual(drawn("report"), [
-          {
-            harness: "drawn",
-            author: {
-              kind: "subagent",
-              conversation: String(delJson.conversationId),
-              name: CHILD_NAME,
-              outcome: "answered",
-            },
-            drawn: { body: FINAL_ANSWER, outcome: "answered" },
-          },
-        ]);
+        const reportEntries = drawn("report");
+        assert.equal(reportEntries.length, 1);
+        const reportEntry = assertRecord(reportEntries[0], "drawn report entry");
+        assert.equal(reportEntry.harness, "drawn");
+        assert.deepEqual(reportEntry.author, {
+          kind: "subagent",
+          conversation: String(delJson.conversationId),
+          name: CHILD_NAME,
+          outcome: "answered",
+        });
+        const reportDrawn = assertRecord(reportEntry.drawn, "drawn report body");
+        assert.equal(reportDrawn.body, FINAL_ANSWER);
+        assert.equal(reportDrawn.outcome, "answered");
+        assert.ok(typeof reportDrawn.usage === "string" && /tokens/u.test(reportDrawn.usage));
         assert.equal(
           state.finalCompletionNotices[0]?.includes(`runId ${state.runId}) answered`),
           true,

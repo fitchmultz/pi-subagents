@@ -578,10 +578,10 @@ async function runRoamOrderScenario(options: {
           `No child report: ${JSON.stringify(firstEntries.map((entry) => entry.kind))}`,
         );
         const reportData = assertRecord(report.data, "child report");
-        assert.deepEqual(reportData.drawn, {
-          body: `CHILD_SCOPE_AND_LOC_OK:${state.markerToken}`,
-          outcome: "answered",
-        });
+        const drawn = assertRecord(reportData.drawn, "child report drawn");
+        assert.equal(drawn.body, `CHILD_SCOPE_AND_LOC_OK:${state.markerToken}`);
+        assert.equal(drawn.outcome, "answered");
+        assert.ok(typeof drawn.usage === "string" && /tokens/u.test(drawn.usage));
         assert.equal(
           state.parentCompletionCount,
           1,
